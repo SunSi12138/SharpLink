@@ -1,0 +1,197 @@
+namespace SharpLink.Transport.Quic.Tests;
+
+internal static class Smoke
+{
+    internal static async Task RunAsync(CancellationToken token)
+    {
+        using var certs = new TestCertificates();
+        await VerifyStreamsAsync(certs, token);
+        await VerifyDisconnectAsync(certs, token);
+        await using var host = await Program.StartAsync("quic", new IPEndPoint(IPAddress.Loopback, 0),
+            certs.Server, token);
+        var endpoint = (IPEndPoint)host.Endpoint;
+        using var wrong = new TestCertificates();
+        await ExpectCertificateFailureAsync(endpoint, "localhost", wrong.Root, token);
+        await ExpectCertificateFailureAsync(endpoint, "wrong.invalid", certs.Root, token);
+        await ExpectProtocolFailureAsync(endpoint, certs.Root, token);
+        // A rejected peer must not terminate the SharpLink accept loop.
+        if (await Program.RunClientAsync("quic", endpoint, certs.Root, 3, 6, 24, "mixed", 3, token) != 0)
+            throw new InvalidDataException("The multiplexed RPC workload failed.");
+        await host.Runtime.StopAsync(TimeSpan.FromSeconds(10), token);
+        await host.Runtime.WaitForShutdownAsync(token);
+    }
+
+    private static async Task VerifyDisconnectAsync(TestCertificates certs, CancellationToken token)
+    {
+        await using var listener = await QuicServerTransportListener.ListenAsync(
+            new IPEndPoint(IPAddress.Loopback, 0), certs.Server, token);
+        var tls = TestCertificates.ClientTls(certs.Root);
+        tls.ApplicationProtocols = [new SslApplicationProtocol("sharplink-v2-exp1")];
+        await using var peer = await QuicConnection.ConnectAsync(new QuicClientConnectionOptions
+        {
+            RemoteEndPoint = listener.LocalEndPoint,
+            DefaultStreamErrorCode = 1,
+            DefaultCloseErrorCode = 0,
+            ClientAuthenticationOptions = tls
+        }, token);
+        await using var first = await peer.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, token);
+        await first.WriteAsync(new byte[] { 1 }, token);
+        await using var remoteFirst = await listener.AcceptAsync(token);
+        await ReceiveAsync(remoteFirst, 1, token);
+        await using var second = await peer.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, token);
+        await second.WriteAsync(new byte[] { 2 }, token);
+        await using var remoteSecond = await listener.AcceptAsync(token);
+        await ReceiveAsync(remoteSecond, 2, token);
+
+        async Task ObserveCloseAsync(ITransportConnection session)
+        {
+            try
+            {
+                var data = await session.Input.ReadAsync(token);
+                session.Input.AdvanceTo(data.Buffer.End);
+                throw new InvalidDataException("Missing physical connection abort.");
+            }
+            catch (QuicException ex) when (ex.QuicError == QuicError.ConnectionAborted &&
+                ex.ApplicationErrorCode == 42)
+            {
+            }
+        }
+
+        var closed = Task.WhenAll(ObserveCloseAsync(remoteFirst), ObserveCloseAsync(remoteSecond));
+        await peer.CloseAsync(42, token);
+        await closed;
+    }
+
+    private static async Task ExpectCertificateFailureAsync(IPEndPoint endpoint, string name,
+        X509Certificate2 root, CancellationToken token)
+    {
+        await using var factory = new QuicClientTransportFactory(endpoint, name, root);
+        try
+        {
+            await using var unexpected = await factory.ConnectAsync(token);
+        }
+        catch (AuthenticationException)
+        {
+            return;
+        }
+        throw new InvalidDataException("A peer with an invalid certificate was accepted.");
+    }
+
+    private static async Task ExpectProtocolFailureAsync(IPEndPoint endpoint, X509Certificate2 root,
+        CancellationToken token)
+    {
+        var tls = TestCertificates.ClientTls(root);
+        tls.ApplicationProtocols = [new SslApplicationProtocol("different-protocol")];
+        try
+        {
+            await using var unexpected = await QuicConnection.ConnectAsync(new QuicClientConnectionOptions
+            {
+                RemoteEndPoint = endpoint,
+                DefaultStreamErrorCode = 1,
+                DefaultCloseErrorCode = 0,
+                ClientAuthenticationOptions = tls,
+                HandshakeTimeout = TimeSpan.FromSeconds(10)
+            }, token);
+        }
+        catch (AuthenticationException)
+        {
+            return;
+        }
+        catch (QuicException ex) when (ex.QuicError is QuicError.TransportError or QuicError.ConnectionRefused
+            or QuicError.ConnectionAborted)
+        {
+            return;
+        }
+        throw new InvalidDataException("A peer with a mismatched ALPN was accepted.");
+    }
+
+    private static async Task VerifyStreamsAsync(TestCertificates certs, CancellationToken token)
+    {
+        await using var listener = await QuicServerTransportListener.ListenAsync(
+            new IPEndPoint(IPAddress.Loopback, 0), certs.Server, token);
+        await using var factory = new QuicClientTransportFactory((IPEndPoint)listener.LocalEndPoint,
+            "localhost", certs.Root);
+        using (var cancelled = new CancellationTokenSource())
+        {
+            var accept = listener.AcceptAsync(cancelled.Token);
+            cancelled.Cancel();
+            try
+            {
+                await using var unexpected = await accept;
+                throw new InvalidDataException("Canceled accept succeeded.");
+            }
+            catch (OperationCanceledException) when (cancelled.IsCancellationRequested)
+            {
+            }
+        }
+
+        await using var first = (QuicSessionConnection)await factory.ConnectAsync(token);
+        await SendAsync(first, 1, token);
+        await using var remoteFirst = (QuicSessionConnection)await listener.AcceptAsync(token);
+        await ReceiveAsync(remoteFirst, 1, token);
+
+        await using var second = (QuicSessionConnection)await factory.ConnectAsync(token);
+        await SendAsync(second, 2, token);
+        await using var remoteSecond = (QuicSessionConnection)await listener.AcceptAsync(token);
+        await ReceiveAsync(remoteSecond, 2, token);
+        if (first.PhysicalConnectionId != second.PhysicalConnectionId ||
+            remoteFirst.PhysicalConnectionId != remoteSecond.PhysicalConnectionId ||
+            first.StreamId != remoteFirst.StreamId || second.StreamId != remoteSecond.StreamId ||
+            first.StreamId == second.StreamId || factory.ConnectionsOpened != 1 || listener.ConnectionsAccepted != 1)
+            throw new InvalidDataException("Expected two distinct streams on one QUIC connection.");
+        foreach (var stream in new[] { first, second, remoteFirst, remoteSecond })
+        {
+            if (stream.SslProtocol != SslProtocols.Tls13 ||
+                stream.NegotiatedProtocol != new SslApplicationProtocol("sharplink-v2-exp1"))
+                throw new InvalidDataException("TLS or ALPN negotiation failed.");
+        }
+
+        // Keep a pending read on the first stream while exercising the second.
+        var pending = remoteFirst.Input.ReadAsync(token);
+        await SendAsync(remoteSecond, 3, token);
+        await ReceiveAsync(second, 3, token);
+        first.Abort();
+        try
+        {
+            var data = await pending;
+            remoteFirst.Input.AdvanceTo(data.Buffer.End);
+            throw new InvalidDataException("Reset was not observed by the peer.");
+        }
+        catch (QuicException ex) when (ex.QuicError == QuicError.StreamAborted)
+        {
+        }
+        await Task.WhenAll(first.DisposeAsync().AsTask(), first.DisposeAsync().AsTask());
+        await remoteFirst.DisposeAsync();
+
+        // Even closing both owners cannot tear down a stream transferred before drain.
+        await listener.DisposeAsync();
+        await factory.DisposeAsync();
+        await SendAsync(second, 4, token);
+        await ReceiveAsync(remoteSecond, 4, token);
+        await SendAsync(remoteSecond, 5, token);
+        await ReceiveAsync(second, 5, token);
+        Console.WriteLine($"QUIC_STREAM_PASS tls={second.SslProtocol} alpn={second.NegotiatedProtocol} " +
+            $"streams={first.StreamId},{second.StreamId}");
+    }
+
+    private static async Task SendAsync(ITransportConnection session, byte value, CancellationToken token)
+    {
+        var result = await session.Output.WriteAsync(new byte[] { value }, token);
+        if (result.IsCanceled || result.IsCompleted)
+            throw new IOException("Unexpected early write termination.");
+    }
+
+    private static async Task ReceiveAsync(ITransportConnection session, byte expected, CancellationToken token)
+    {
+        var result = await session.Input.ReadAsync(token);
+        try
+        {
+            if (result.IsCanceled || result.Buffer.Length != 1 || result.Buffer.FirstSpan[0] != expected)
+                throw new InvalidDataException("Unexpected stream data.");
+        }
+        finally
+        {
+            session.Input.AdvanceTo(result.Buffer.End);
+        }
+    }
+}
