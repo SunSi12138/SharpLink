@@ -528,7 +528,7 @@ internal sealed partial class SharpLinkClient
                             {
                                 connection.PendingCalls.TryComplete(
                                     requestId,
-                                    PendingCallCompletionReason.ConsumerAbandoned,
+                                    PendingCallCompletionReason.StreamDecodeFailure,
                                     exception);
                             }
                             else

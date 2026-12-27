@@ -31,6 +31,14 @@ internal interface IStreamDispatchState
 
     ValueTask WaitForDetachedAsync(CancellationToken cancellationToken);
 
+    // A local terminal and a late abandonment can both observe an empty pending slot.
+    // The route, unlike its dispatcher, is never reused for another call.
+    bool TryClaimCancellation() => true;
+
+    void AllowLateAbandonment() { }
+
+    bool TryClaimLateAbandonment() => TryClaimCancellation();
+
     void Close();
 }
 

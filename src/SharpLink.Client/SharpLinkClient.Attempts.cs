@@ -242,7 +242,8 @@ internal sealed partial class SharpLinkClient
             PendingCallCompletionReason.RemoteError => SharpLinkEndpointOutcomeKind.RemoteError,
             PendingCallCompletionReason.RemoteStreamComplete when exception is null => SharpLinkEndpointOutcomeKind.Success,
             PendingCallCompletionReason.RemoteStreamComplete => SharpLinkEndpointOutcomeKind.RemoteError,
-            PendingCallCompletionReason.SendFailure => SharpLinkEndpointOutcomeKind.SendFailure,
+            PendingCallCompletionReason.SendFailure or
+            PendingCallCompletionReason.InvalidClientInput => SharpLinkEndpointOutcomeKind.SendFailure,
             PendingCallCompletionReason.ConnectionClosed => SharpLinkEndpointOutcomeKind.ConnectionClosed,
             PendingCallCompletionReason.GoAway => SharpLinkEndpointOutcomeKind.GoAway,
             PendingCallCompletionReason.DeadlineExceeded => SharpLinkEndpointOutcomeKind.DeadlineExceeded,

@@ -208,11 +208,33 @@ internal static class SharpLinkModuleRpcChannel
     // A failed start or a detached enumerator must never make a static RPC startable again.
     private struct StaticOutputState<T>
     {
-        private const int Claimed = 1, Started = 2, Active = 3, Closed = 4;
+        private const int Claimed = 1, Entering = 2, Active = 3, Closed = 4;
         private int _state;
         private IAsyncEnumerator<T>? _enumerator;
 
-        internal IAsyncEnumerator<T>? Enumerator => Volatile.Read(ref _state) == Active ? _enumerator : null;
+        // Selecting a reader must exclude disposal until the inner call has actually
+        // returned. Otherwise the dispatcher can already be on another lease by the
+        // time MoveNextAsync samples its generation, or Current reads the next item.
+        internal bool TryEnterRead() => Interlocked.CompareExchange(ref _state, Entering, Active) == Active;
+
+        internal T Current
+        {
+            get
+            {
+                if (!TryEnterRead())
+                    return default!;
+                try { return _enumerator!.Current; }
+                finally { Volatile.Write(ref _state, Active); }
+            }
+        }
+
+        internal ValueTask<bool> MoveNextAsync()
+        {
+            // A suspended dispatcher move owns its own wait lease. Allow disposal to
+            // wake that wait as soon as the synchronous call has returned its ValueTask.
+            try { return _enumerator!.MoveNextAsync(); }
+            finally { Volatile.Write(ref _state, Active); }
+        }
 
         internal void Claim()
         {
@@ -220,19 +242,16 @@ internal static class SharpLinkModuleRpcChannel
                 throw new InvalidOperationException("A logical RPC stream can only be enumerated once.");
         }
 
-        internal bool TryStart() => Interlocked.CompareExchange(ref _state, Started, Claimed) == Claimed;
+        internal bool TryStart() => Interlocked.CompareExchange(ref _state, Entering, Claimed) == Claimed;
 
-        internal void Publish(IAsyncEnumerator<T> enumerator)
+        // Startup hands its exclusive access directly to the first move.
+        internal void Attach(IAsyncEnumerator<T> enumerator) => _enumerator = enumerator;
+
+        internal void FailStart() => Volatile.Write(ref _state, Closed);
+
+        internal bool TryClose(out IAsyncEnumerator<T>? enumerator, out bool unstarted)
         {
-            _enumerator = enumerator;
-            Volatile.Write(ref _state, Active);
-        }
-
-        // A synchronous first move can also throw after publication. Leave its reader disposable.
-        internal void FailStart() => Interlocked.CompareExchange(ref _state, Closed, Started);
-
-        internal bool TryClose(out IAsyncEnumerator<T>? enumerator)
-        {
+            unstarted = false;
             enumerator = null;
             int state;
             do
@@ -240,20 +259,21 @@ internal static class SharpLinkModuleRpcChannel
                 state = Volatile.Read(ref _state);
                 // An interceptor may already have started transport before returning its stream.
                 // Disposing an unstarted iterator would skip its body and lose the pending result.
-                if (state == Started)
+                if (state == Entering)
                     return false;
                 if (state == Closed)
                     return true;
             } while (Interlocked.CompareExchange(ref _state, Closed, state) != state);
 
+            unstarted = state is 0 or Claimed;
             enumerator = _enumerator;
             _enumerator = null;
             return true;
         }
     }
 
-    private static ValueTask RejectStartupClose() => ValueTask.FromException(
-        new InvalidOperationException("Cannot dispose an RPC stream during startup. Await the first move before disposing."));
+    private static ValueTask RejectReentrantClose() => ValueTask.FromException(
+        new InvalidOperationException("Cannot dispose an RPC stream during startup or synchronous read entry. Retry after the call returns."));
 
 #pragma warning disable CS1998 // Cold cancellation path preserves original OperationCanceledException instance and token.
     private static async ValueTask<bool> CanceledMoveNext(OperationCanceledException canceled)
@@ -307,16 +327,12 @@ internal static class SharpLinkModuleRpcChannel
             return this;
         }
 
-        public TResponse Current => _output.Enumerator is { } enumerator ? enumerator.Current : default!;
+        public TResponse Current => _output.Current;
 
         public ValueTask<bool> MoveNextAsync()
         {
-            if (_output.Enumerator is { } enumerator)
-            {
-                try { return enumerator.MoveNextAsync(); }
-                catch (OperationCanceledException canceled) { return CanceledMoveNext(canceled); }
-                catch (Exception exception) { return ValueTask.FromException<bool>(exception); }
-            }
+            if (_output.TryEnterRead())
+                return MoveNextWithReader();
 
             if (!_output.TryStart())
                 return ValueTask.FromResult(false);
@@ -340,9 +356,7 @@ internal static class SharpLinkModuleRpcChannel
                 SharpLinkClient.EnsureLogicalCallProgress(control);
                 var stream = inner.InvokeServerStreamingResolved(method, request, requestCodec, responseCodec,
                     interceptors, control, callCancellation, metricIdentity);
-                var enumerator = stream.GetAsyncEnumerator(_enumerationCancellation);
-                _output.Publish(enumerator);
-                return enumerator.MoveNextAsync();
+                _output.Attach(stream.GetAsyncEnumerator(_enumerationCancellation));
             }
             catch (OperationCanceledException canceled)
             {
@@ -354,12 +368,20 @@ internal static class SharpLinkModuleRpcChannel
                 _output.FailStart();
                 return ValueTask.FromException<bool>(exception);
             }
+            return MoveNextWithReader();
+        }
+
+        private ValueTask<bool> MoveNextWithReader()
+        {
+            try { return _output.MoveNextAsync(); }
+            catch (OperationCanceledException canceled) { return CanceledMoveNext(canceled); }
+            catch (Exception exception) { return ValueTask.FromException<bool>(exception); }
         }
 
         public ValueTask DisposeAsync()
         {
-            if (!_output.TryClose(out var enumerator))
-                return RejectStartupClose();
+            if (!_output.TryClose(out var enumerator, out _))
+                return RejectReentrantClose();
             return enumerator is not null ? enumerator.DisposeAsync() : ValueTask.CompletedTask;
         }
     }
@@ -413,7 +435,11 @@ internal static class SharpLinkModuleRpcChannel
     {
         private StaticOutputState<TResponse> _output;
         private CancellationToken _enumerationCancellation;
-        private bool _ownsLogicalCall;
+        private SharpLinkClient? _logicalOwner;
+
+        // A suspended move and disposal can both complete the same logical call.
+        private void ReleaseLogicalCall()
+            => Interlocked.Exchange(ref _logicalOwner, null)?.ReleaseDirectLogicalInvocation();
 
         public IAsyncEnumerator<TResponse> GetAsyncEnumerator(CancellationToken cancellationToken = default)
         {
@@ -424,12 +450,12 @@ internal static class SharpLinkModuleRpcChannel
             return this;
         }
 
-        public TResponse Current => _output.Enumerator is { } enumerator ? enumerator.Current : default!;
+        public TResponse Current => _output.Current;
 
         public ValueTask<bool> MoveNextAsync()
         {
-            if (_output.Enumerator is { } enumerator)
-                return MoveNextWithEnumerator(enumerator);
+            if (_output.TryEnterRead())
+                return MoveNextWithReader();
 
             return _output.TryStart() ? StartInitialMoveNextIsolated().Result : ValueTask.FromResult(false);
         }
@@ -441,52 +467,58 @@ internal static class SharpLinkModuleRpcChannel
 
         private ValueTask<bool> StartInitialMoveNextCore()
         {
-            IAsyncEnumerator<TResponse> enumerator;
             try
             {
                 SharpLinkClient.EnsureLogicalCallProgress(control);
                 var stream = inner.BeginDuplexStreamingResolved(
                     method, request, requestCodec, responseCodec, streams, interceptors,
                     control, callCancellation, metricIdentity);
-                _ownsLogicalCall = true;
-                enumerator = stream.GetAsyncEnumerator(_enumerationCancellation);
-                _output.Publish(enumerator);
+                _logicalOwner = inner;
+                _output.Attach(stream.GetAsyncEnumerator(_enumerationCancellation));
             }
             catch (OperationCanceledException canceled)
             {
                 _output.FailStart();
-                ReleaseLogicalCall(ref _ownsLogicalCall);
+                ReleaseLogicalCall();
                 return CanceledMoveNext(canceled);
             }
             catch (Exception exception)
             {
                 _output.FailStart();
-                ReleaseLogicalCall(ref _ownsLogicalCall);
+                ReleaseLogicalCall();
                 return ValueTask.FromException<bool>(exception);
             }
+            finally { ReleaseStaticInputs(); }
 
-            return MoveNextWithEnumerator(enumerator);
+            return MoveNextWithReader();
         }
 
-        private ValueTask<bool> MoveNextWithEnumerator(IAsyncEnumerator<TResponse> enumerator)
+        // A static reader cannot restart after Begin returns, fails, or is skipped by disposal.
+        private void ReleaseStaticInputs()
+        {
+            streams = default;
+            _enumerationCancellation = default;
+        }
+
+        private ValueTask<bool> MoveNextWithReader()
         {
             ValueTask<bool> move;
-            try { move = enumerator.MoveNextAsync(); }
+            try { move = _output.MoveNextAsync(); }
             catch (OperationCanceledException canceled)
             {
-                ReleaseLogicalCall(ref _ownsLogicalCall);
+                ReleaseLogicalCall();
                 return CanceledMoveNext(canceled);
             }
             catch (Exception exception)
             {
-                ReleaseLogicalCall(ref _ownsLogicalCall);
+                ReleaseLogicalCall();
                 return ValueTask.FromException<bool>(exception);
             }
             if (move.IsCompletedSuccessfully)
             {
                 var hasNext = move.Result;
                 if (!hasNext)
-                    ReleaseLogicalCall(ref _ownsLogicalCall);
+                    ReleaseLogicalCall();
                 return ValueTask.FromResult(hasNext);
             }
             return typeof(TRequest).IsCollectible || typeof(TResponse).IsCollectible || typeof(TStreams).IsCollectible
@@ -496,8 +528,10 @@ internal static class SharpLinkModuleRpcChannel
 
         public ValueTask DisposeAsync()
         {
-            if (!_output.TryClose(out var enumerator))
-                return RejectStartupClose();
+            if (!_output.TryClose(out var enumerator, out var unstarted))
+                return RejectReentrantClose();
+            if (unstarted)
+                ReleaseStaticInputs();
             if (enumerator is null)
                 return ValueTask.CompletedTask;
 
@@ -505,12 +539,12 @@ internal static class SharpLinkModuleRpcChannel
             try { disposal = enumerator.DisposeAsync(); }
             catch
             {
-                ReleaseLogicalCall(ref _ownsLogicalCall);
+                ReleaseLogicalCall();
                 throw;
             }
             if (disposal.IsCompletedSuccessfully)
             {
-                ReleaseLogicalCall(ref _ownsLogicalCall);
+                ReleaseLogicalCall();
                 return ValueTask.CompletedTask;
             }
             return AwaitDisposeAsync(disposal);
@@ -521,9 +555,9 @@ internal static class SharpLinkModuleRpcChannel
         {
             bool hasNext;
             try { hasNext = await move.ConfigureAwait(false); }
-            catch { ReleaseLogicalCall(ref _ownsLogicalCall); throw; }
+            catch { ReleaseLogicalCall(); throw; }
             if (!hasNext)
-                ReleaseLogicalCall(ref _ownsLogicalCall);
+                ReleaseLogicalCall();
             return hasNext;
         }
 
@@ -531,16 +565,16 @@ internal static class SharpLinkModuleRpcChannel
         {
             bool hasNext;
             try { hasNext = await move.ConfigureAwait(false); }
-            catch { ReleaseLogicalCall(ref _ownsLogicalCall); throw; }
+            catch { ReleaseLogicalCall(); throw; }
             if (!hasNext)
-                ReleaseLogicalCall(ref _ownsLogicalCall);
+                ReleaseLogicalCall();
             return hasNext;
         }
 
         private async ValueTask AwaitDisposeAsync(ValueTask disposal)
         {
             try { await disposal.ConfigureAwait(false); }
-            finally { ReleaseLogicalCall(ref _ownsLogicalCall); }
+            finally { ReleaseLogicalCall(); }
         }
 
         internal async IAsyncEnumerable<TResponse> EnumerateAsync(

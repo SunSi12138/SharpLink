@@ -16,8 +16,10 @@ public sealed partial class RpcGeneratedUnaryInterceptors
     /// <summary>Applies request-item hooks in registration order, without buffering items ahead.</summary>
     public IAsyncEnumerable<T> InterceptRequestMessages<T>(IAsyncEnumerable<T> source, SharpLinkUnaryCallContext context,
         bool payloadNullable)
-        => _requestMessages?.For(typeof(T)) is { Length: > 0 } stages
-            ? EnumerateMessages(source, context, stages, response: false, payloadNullable) : source;
+        // Older proxies rely on the sink to reject a missing source and stop sibling producers.
+        // Wrapping null would defer the failure until enumeration of this direction alone.
+        => source is not null && _requestMessages?.For(typeof(T)) is { Length: > 0 } stages
+            ? EnumerateMessages(source, context, stages, response: false, payloadNullable) : source!;
 
     /// <summary>Applies response-item hooks in reverse registration order, without buffering items ahead.</summary>
     public IAsyncEnumerable<T> InterceptResponseMessages<T>(IAsyncEnumerable<T> source, SharpLinkUnaryCallContext context)

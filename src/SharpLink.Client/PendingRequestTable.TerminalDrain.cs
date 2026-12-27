@@ -72,6 +72,19 @@ internal sealed partial class PendingRequestTable
         ref ReadOnlySequence<byte> payload, ref List<Exception>? failures, IBuiltinWireRetryObserver? retry = null)
     {
         var reusable = call.DisposeCancellationRegistration(ref failures);
+        var localAbort = StreamLocalAbortResult.None;
+        // A producer's cancellation callback can dispose its own response reader.
+        // Claim the duplex terminal and its dispatch retention before that callback
+        // can report abandonment. The owner still drains and sends Cancel afterwards.
+        if (call.Kind == PendingCallKind.DuplexStreaming &&
+            reason is (PendingCallCompletionReason.InvalidClientInput or PendingCallCompletionReason.StreamDecodeFailure or
+                PendingCallCompletionReason.UserCancellation or PendingCallCompletionReason.DeadlineExceeded) &&
+            call.Dispatcher is IStreamLocalAbortDispatcher dispatcher)
+        {
+            exception ??= CreateCompletionException(call, reason);
+            try { localAbort = _owner.OnDuplexLocalAbort(dispatcher, call.DispatcherGeneration, exception); }
+            catch (Exception failure) { (failures ??= []).Add(failure); }
+        }
         try
         {
             var producerFailure = call.CancelProducer(reason);
@@ -126,7 +139,15 @@ internal sealed partial class PendingRequestTable
                     "A pending request completed without a result."));
         }
         catch (Exception failure) { (failures ??= []).Add(failure); }
-        try { _owner.OnPendingCallCompleted(in completion); }
+        try
+        {
+            // Only a response-stream owner uses the physical rental and drain decision.
+            // Keep those details out of ordinary completions and attempt observers.
+            if (completion.Kind is PendingCallKind.ServerStreaming or PendingCallKind.DuplexStreaming)
+                _owner.OnResponseStreamCompleted(in completion, call.DispatcherGeneration, localAbort);
+            else
+                _owner.OnPendingCallCompleted(in completion);
+        }
         catch (Exception failure) { (failures ??= []).Add(failure); }
         try { call.ReturnCompleted(reusable); }
         catch (Exception failure) { (failures ??= []).Add(failure); }

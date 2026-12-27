@@ -17,11 +17,19 @@ using System.Collections.Generic;
 using System.Threading.Tasks;
 using SharpLink.Sdk;
 
+// A user type in global scope must not change the duplex failure iterator's return type.
+public interface IAsyncEnumerator<T> { }
+
 [RpcContract]
 public interface IStreamFieldCollision : IService
 {
     [NonCancellable] ValueTask<int> _channel();
     [NonCancellable] ValueTask<int> Echo(int _channel);
+
+    // The null-input guard must not bind to a user method called nameof.
+    [NonCancellable] Task<int> nameof(IAsyncEnumerable<int> @event);
+    [NonCancellable] IAsyncEnumerable<int> Duplex(IAsyncEnumerable<int> @event);
+    [Oneway, NonCancellable] Task Notify(IAsyncEnumerable<int> @event);
 
     // _codec_x produces the same field spelling as x's codec without
     // a shared stream-field/codec-field allocator.

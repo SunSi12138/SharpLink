@@ -36,7 +36,7 @@ public sealed class StaticOutputEnumerationTests
         var logical = (ISharpLinkClientDrainInspector)client;
         var producerStarts = 0;
 
-        var stream = NewCall();
+        var stream = NewCall(out _);
         await using (var reader = stream.GetAsyncEnumerator(ct))
         {
             await RejectSecondEnumerator(stream, ct);
@@ -48,7 +48,7 @@ public sealed class StaticOutputEnumerationTests
         Ensure(calls.Count == 1 && Volatile.Read(ref producerStarts) == (duplex ? 1 : 0) && logical.ActiveCallCount == 0,
             "Completing the only enumeration dispatches once and releases the logical call.");
 
-        var abandoned = NewCall();
+        var abandoned = NewCall(out var unusedInput);
         var unused = abandoned.GetAsyncEnumerator(ct);
         await unused.DisposeAsync();
         Ensure(!await unused.MoveNextAsync().AsTask().WaitAsync(ct),
@@ -57,14 +57,34 @@ public sealed class StaticOutputEnumerationTests
         Ensure(calls.Count == 1 && Volatile.Read(ref producerStarts) == (duplex ? 1 : 0),
             "Even when disposed unused, the first enumerator consumes the claim without starting a call.");
 
-        await using (var reader = NewCall().GetAsyncEnumerator(ct))
+        if (unusedInput is not null)
+        {
+            // Keep the closed reader reachable while checking that its unused input can be collected.
+            GC.Collect();
+            Ensure(!unusedInput.IsAlive, "Closing an unused duplex reader must release its input.");
+        }
+
+        var next = NewCall(out _);
+        await unused.DisposeAsync();
+        await RejectSecondEnumerator(abandoned, ct);
+        await using (var reader = next.GetAsyncEnumerator(ct))
             await ReadOne(reader);
         Ensure(calls.Count == 2 && Volatile.Read(ref producerStarts) == (duplex ? 2 : 0) && logical.ActiveCallCount == 0,
             "Calling the generated method again creates a new, independent stream.");
 
-        IAsyncEnumerable<byte[]> NewCall() => duplex
-            ? proxy.Service.DuplexBytesAsync(Input())
-            : proxy.Service.DownloadBytesAsync(1, 1);
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        IAsyncEnumerable<byte[]> NewCall(out WeakReference? capturedInput)
+        {
+            if (!duplex)
+            {
+                capturedInput = null;
+                return proxy.Service.DownloadBytesAsync(1, 1);
+            }
+
+            var input = Input();
+            capturedInput = new WeakReference(input);
+            return proxy.Service.DuplexBytesAsync(input);
+        }
 
         async IAsyncEnumerable<byte[]> Input()
         {
@@ -299,16 +319,20 @@ public sealed class StaticOutputEnumerationTests
         var interceptor = new HeldOutput();
         await using var harness = await InterceptorHarness.CreateAsync(clientInterceptor: interceptor);
         var logical = (ISharpLinkClientDrainInspector)harness.Client;
+        using var caller = new CancellationTokenSource();
         var stream = duplex
-            ? harness.Service.FailDuplexAsync(AsyncEnumerable.Empty<int>(), ct)
+            ? harness.Service.FailDuplexAsync(AsyncEnumerable.Empty<int>(), caller.Token)
             : harness.Service.FailStreamAsync();
         var reader = stream.GetAsyncEnumerator(ct);
         Ensure(await reader.MoveNextAsync().AsTask().WaitAsync(ct) && reader.Current == 7,
             "The interceptor must produce one item before disposal.");
 
+        IAsyncEnumerable<int>? deferred = null;
         var closing = reader.DisposeAsync();
         try
         {
+            if (duplex)
+                deferred = harness.Service.FailDuplexAsync(AsyncEnumerable.Empty<int>(), ct);
             Ensure(!closing.IsCompleted && logical.ActiveCallCount == 1,
                 "Logical ownership must survive the pending physical close.");
             await RejectSecondEnumerator(stream, ct);
@@ -328,6 +352,22 @@ public sealed class StaticOutputEnumerationTests
         Ensure(!await reader.MoveNextAsync().AsTask().WaitAsync(ct) && interceptor.Calls == 1,
             "A completed close must not permit another call.");
         Ensure(logical.ActiveCallCount == 0, "The completed close releases logical ownership once.");
+
+        if (deferred is not null)
+        {
+            // The second call was captured while the old close still owned its logical call.
+            caller.Cancel();
+            await using (var next = deferred.GetAsyncEnumerator(ct))
+            {
+                Ensure(await next.MoveNextAsync().AsTask().WaitAsync(ct) && next.Current == 7 &&
+                    interceptor.LastCancellation == ct && interceptor.Calls == 2,
+                    "A later duplex call must keep its own token and dispatch exactly once.");
+                await reader.DisposeAsync();
+                Ensure(!await reader.MoveNextAsync().AsTask().WaitAsync(ct) && logical.ActiveCallCount == 1,
+                    "A stale close or move must not affect the next reader.");
+            }
+            Ensure(logical.ActiveCallCount == 0, "The next reader releases its own logical call.");
+        }
     }
 
     [Test]
@@ -374,11 +414,146 @@ public sealed class StaticOutputEnumerationTests
                 "A rejected close must preserve the first item.");
             Ensure(logical.ActiveCallCount == 1, "The consumer still owns the active stream.");
         }
-        await AssertStartupCloseRejected(close);
+        await AssertReentrantCloseRejected(close);
         await reader.DisposeAsync().AsTask().WaitAsync(ct);
         Ensure(!await reader.MoveNextAsync().AsTask().WaitAsync(ct) && interceptor.Calls == 1,
             "A subsequent normal close must prevent a second invocation.");
         Ensure(logical.ActiveCallCount == 0, "Normal close must release ownership exactly once.");
+    }
+
+    [Test]
+    [NotInParallel]
+    [Arguments(false, false)]
+    [Arguments(false, true)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public async Task StaticReadCannotEnterAnotherDispatcherLease(bool duplex, bool readCurrent)
+    {
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ct = budget.Token;
+        var interceptor = new HeldOutput();
+        interceptor.Release.TrySetResult();
+        await using var harness = await InterceptorHarness.CreateAsync(clientInterceptor: interceptor);
+        var stream = duplex
+            ? harness.Service.FailDuplexAsync(AsyncEnumerable.Empty<int>(), ct)
+            : harness.Service.FailStreamAsync();
+        await using var reader = stream.GetAsyncEnumerator(ct);
+        Ensure(await reader.MoveNextAsync().AsTask().WaitAsync(ct), "Expected an active reader.");
+
+        var codec = new ItemCodec();
+        var first = PooledAsyncStreamDispatcher<int>.Rent(default, codec);
+        var inner = first.GetAsyncEnumerator();
+        await first.DispatchAsync(new ReadOnlySequence<byte>(new byte[] { 41 }));
+        await first.DispatchAsync(new ReadOnlySequence<byte>(new byte[] { 42 }));
+        first.Complete(null);
+        Ensure(await inner.MoveNextAsync() && inner.Current == 41, "Expected the first lease to have another item.");
+
+        Task? close = null;
+        PooledAsyncStreamDispatcher<int>? next = null;
+        // Insert a gate after the outer reader has selected its inner enumerator but before
+        // that enumerator can sample the dispatcher generation. No timing or pool hooks needed.
+        await using var original = ReplaceInner(reader, new ReadGate(inner, CloseAndRent));
+        try
+        {
+            if (readCurrent)
+                Ensure(reader.Current == 41, "The old reader exposed another lease's Current.");
+            else
+                Ensure(await reader.MoveNextAsync().AsTask().WaitAsync(ct) && reader.Current == 42,
+                    "The old move must consume only its own item.");
+            await AssertReentrantCloseRejected(close);
+            Ensure(next is not null && !ReferenceEquals(first, next),
+                "The selected dispatcher must be unavailable to a new consumer during a read.");
+            await reader.DisposeAsync().AsTask().WaitAsync(ct);
+            Ensure(!await reader.MoveNextAsync() && reader.Current == default,
+                "A later ordinary close must detach the reader.");
+        }
+        finally
+        {
+            if (next is not null)
+                await next.DisposeAsync();
+        }
+
+        void CloseAndRent()
+        {
+            if (close is not null)
+                return;
+            close = reader.DisposeAsync().AsTask();
+            next = PooledAsyncStreamDispatcher<int>.Rent(default, codec);
+            next.GetAsyncEnumerator();
+            next.Complete(new InvalidOperationException("The stale move observed the next lease's terminal error."));
+        }
+    }
+
+    [Test]
+    [NotInParallel]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task StaticReaderCanStillCloseWhileDispatcherMoveIsSuspended(bool duplex)
+    {
+        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ct = budget.Token;
+        var interceptor = new HeldOutput();
+        interceptor.Release.TrySetResult();
+        await using var harness = await InterceptorHarness.CreateAsync(clientInterceptor: interceptor);
+        var stream = duplex
+            ? harness.Service.FailDuplexAsync(AsyncEnumerable.Empty<int>(), ct)
+            : harness.Service.FailStreamAsync();
+        await using var reader = stream.GetAsyncEnumerator(ct);
+        Ensure(await reader.MoveNextAsync().AsTask().WaitAsync(ct), "Expected an active reader.");
+
+        var dispatcher = PooledAsyncStreamDispatcher<int>.Rent(default, new ItemCodec());
+        // Server streaming places logical ownership on the original inner reader.
+        await ReplaceInner(reader, dispatcher.GetAsyncEnumerator()).DisposeAsync().AsTask().WaitAsync(ct);
+        var pending = reader.MoveNextAsync().AsTask();
+        Ensure(!pending.IsCompleted, "The dispatcher must wait on an empty stream.");
+        await reader.DisposeAsync().AsTask().WaitAsync(ct);
+        try
+        {
+            await pending.WaitAsync(ct);
+            throw new InvalidOperationException("Disposal must cancel the outstanding dispatcher read.");
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+        Ensure(((ISharpLinkClientDrainInspector)harness.Client).ActiveCallCount == 0,
+            "The pending move and close must release logical ownership exactly once.");
+    }
+
+    private static IAsyncEnumerator<int> ReplaceInner(IAsyncEnumerator<int> reader, IAsyncEnumerator<int> replacement)
+    {
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.NonPublic |
+            System.Reflection.BindingFlags.Instance;
+        var field = reader.GetType().GetField("_output", flags)!;
+        var output = field.GetValue(reader)!;
+        var inner = output.GetType().GetField("_enumerator", flags)!;
+        var original = (IAsyncEnumerator<int>)inner.GetValue(output)!;
+        inner.SetValue(output, replacement);
+        field.SetValue(reader, output);
+        return original;
+    }
+
+    private sealed class ItemCodec : IRpcCodec<int>
+    {
+        public int Deserialize(in ReadOnlySequence<byte> buffer) => buffer.FirstSpan[0];
+        public void Serialize(in int value, IBufferWriter<byte> buffer) => throw new NotSupportedException();
+    }
+
+    private sealed class ReadGate(IAsyncEnumerator<int> inner, Action enter) : IAsyncEnumerator<int>
+    {
+        public int Current
+        {
+            get
+            {
+                enter();
+                return inner.Current;
+            }
+        }
+
+        public ValueTask<bool> MoveNextAsync()
+        {
+            enter();
+            return inner.MoveNextAsync();
+        }
+
+        public ValueTask DisposeAsync() => inner.DisposeAsync();
     }
 
     [Test]
@@ -412,7 +587,7 @@ public sealed class StaticOutputEnumerationTests
                 interceptor.Reader = reader;
                 Ensure(await reader.MoveNextAsync().AsTask().WaitAsync(ct) && reader.Current == 42,
                     "Reentrant disposal after next must not discard the live transport.");
-                await AssertStartupCloseRejected(interceptor.Close);
+                await AssertReentrantCloseRejected(interceptor.Close);
                 await implementation.Waiting.Task.WaitAsync(ct);
                 Ensure(drain.ActiveCallCount == 1 && drain.ActiveStreamCount == 1,
                     "The reader must still own one logical call and one physical stream.");
@@ -433,7 +608,7 @@ public sealed class StaticOutputEnumerationTests
         }
     }
 
-    private static async Task AssertStartupCloseRejected(Task? close)
+    private static async Task AssertReentrantCloseRejected(Task? close)
     {
         if (close is not { IsFaulted: true })
             throw new InvalidOperationException("Reentrant DisposeAsync must return a faulted task.");
@@ -461,11 +636,13 @@ public sealed class StaticOutputEnumerationTests
     {
         internal readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal Action? OnFirstCall;
+        internal CancellationToken LastCancellation;
         internal int Calls;
 
         public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
             SharpLinkClientInvocationContext context, SharpLinkClientInvocationDelegate next)
         {
+            LastCancellation = context.CancellationToken;
             if (Interlocked.Increment(ref Calls) == 1)
                 OnFirstCall?.Invoke();
             return ValueTask.FromResult(new SharpLinkClientInvocationResult(Items()));

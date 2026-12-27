@@ -262,6 +262,7 @@ partial class PendingRequestTable
         public PendingCallKind Kind { get; private set; }
         public IRpcOperation? Operation { get; private set; }
         public IStreamDispatcher? Dispatcher { get; private set; }
+        public long DispatcherGeneration { get; private set; }
         public RpcDeadline Deadline { get; private set; }
         public CancellationToken CancellationToken { get; private set; }
         public CancellationToken ProducerCancellationToken
@@ -320,6 +321,9 @@ partial class PendingRequestTable
             call.Kind = kind;
             call.Operation = operation;
             call.Dispatcher = dispatcher;
+            // Only response streams own a dispatcher. Other calls never consult its generation.
+            if (kind is PendingCallKind.ServerStreaming or PendingCallKind.DuplexStreaming)
+                call.DispatcherGeneration = (dispatcher as IStreamLocalAbortDispatcher)?.CapturePhysicalLeaseGeneration() ?? 0;
             call.Deadline = deadline;
             call.CancellationToken = cancellationToken;
             call._completionObserver = completionObserver;

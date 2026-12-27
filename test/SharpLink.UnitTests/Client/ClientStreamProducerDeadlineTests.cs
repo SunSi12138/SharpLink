@@ -8,7 +8,7 @@ using SharpLink.UnitTests.Runtime;
 
 namespace SharpLink.UnitTests.Client;
 
-public class ClientStreamProducerDeadlineTests
+public partial class ClientStreamProducerDeadlineTests
 {
     [Test]
     public async Task ExpiredCallShouldNotReenterProducerBeforeDeadlineTimerRuns()
@@ -180,6 +180,106 @@ public class ClientStreamProducerDeadlineTests
         await VerifyPublishedDisposalTerminalAsync(PendingCallCompletionReason.UserCancellation);
         await VerifyPublishedDisposalTerminalAsync(PendingCallCompletionReason.DeadlineExceeded);
         await VerifyPublishedDisposalTerminalAsync(PendingCallCompletionReason.ConnectionClosed);
+    }
+
+    [Test]
+    public Task MissingInputAfterPublicationStopsSiblingsAndNotifiesThePeerOnce()
+        => VerifyPublishedDisposalTerminalAsync(PendingCallCompletionReason.InvalidClientInput);
+
+    [Test]
+    [Arguments(false, false)]
+    [Arguments(true, false)]
+    [Arguments(false, true)]
+    public async Task DuplexProducerReentrantDisposalPreservesLocalAbortAndSendsOneCancel(
+        bool expired, bool callerCanceled)
+    {
+        var clock = new ManualTimeProvider();
+        await using var owner = ClientBuilderTestHelper.Build(
+            new TestClientTransportFactory(), builder => builder.UseTimeProvider(clock));
+        var context = (SharpLinkRuntimeContext)owner.RuntimeContext;
+        var input = new Pipe();
+        var output = new Pipe();
+        await using var session = RpcSessionTestFixture.CreateSessionOverTestTransport(
+            "reentrant-duplex-close", input.Reader, output.Writer, RpcSessionTestFixture.ClientOptions(context));
+        using var connectionCancellation = new CancellationTokenSource();
+        await using var connection = new ClientConnection(owner, session, connectionCancellation, 8, context);
+        using var caller = new CancellationTokenSource();
+        var table = connection.PendingCalls;
+        var codec = context.Codecs.GetCodec<int>();
+        var dispatcher = PooledAsyncStreamDispatcher<int>.Rent(default, codec);
+        var registration = dispatcher.RetainForRegistration();
+        var deadline = expired ? RpcDeadline.Create(TimeSpan.FromSeconds(1), clock) : default;
+        var id = table.RegisterStream(PendingCallKind.DuplexStreaming, dispatcher, deadline, caller.Token);
+        dispatcher.SetConsumerAbandonedCallback(connection.ConsumerAbandonedCallback, id);
+        session.StreamManager.Register(id, 0, dispatcher);
+        var admission = table.RetainInputProducer(id) ?? throw new InvalidOperationException("missing producer");
+        Task? close = null;
+        Task<bool>? move = null;
+        try
+        {
+            PublishFixtureRequest(session, table, id, deadline, clock);
+            await session.FlushSendQueueAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(table.TryStartInputProducer(id, admission), "producer must start after publication");
+            var reader = dispatcher.GetAsyncEnumerator();
+            move = reader.MoveNextAsync().AsTask();
+            Ensure(!move.IsCompleted, "response reader must be suspended");
+
+            // The first input closes the output synchronously when its sibling fails.
+            // The pending slot is already empty when this callback runs.
+            using var callback = admission.ProducerToken.Register(() => close = reader.DisposeAsync().AsTask());
+            if (expired)
+                clock.AdvanceWithoutRunningTimers(TimeSpan.FromSeconds(1));
+            if (callerCanceled)
+                caller.Cancel();
+            var missing = await CaptureDisposalFailureAsync(
+                connection.SendClientStreamAsync(id, 2, null!, codec, admission.ProducerToken));
+            Ensure(missing is ArgumentNullException { ParamName: "stream" }, "sink must reject the missing input");
+            await (close ?? throw new InvalidOperationException("producer callback did not run"))
+                .WaitAsync(TimeSpan.FromSeconds(5));
+
+            var frames = await FlushAndReadDisposalFramesAsync(session, output);
+            Ensure(frames.Count == 2 && frames[0].Type == ProtocolV2FrameType.Request &&
+                frames[1].Type == ProtocolV2FrameType.Cancel &&
+                frames.TrueForAll(frame => frame.RequestId == unchecked((ulong)id)),
+                "the published duplex request must have exactly one Cancel");
+            var terminal = await CaptureDisposalFailureAsync(move);
+            Ensure(expired ? terminal is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded } :
+                callerCanceled ? terminal is OperationCanceledException canceled && canceled.CancellationToken == caller.Token :
+                ReferenceEquals(terminal, missing), "reentrant disposal must preserve the selected output failure");
+            Ensure(!table.Contains(id) && session.StreamManager.ActiveStreamCount == 0 &&
+                table.ActiveInputProducerCount == 1, "only the physical producer should remain");
+        }
+        finally
+        {
+            table.TryComplete(id, PendingCallCompletionReason.ConsumerAbandoned);
+            await dispatcher.DisposeCapturedLeaseAsync(registration);
+            table.ReleaseInputProducer(admission);
+            dispatcher.ReleaseRegistrationRetention(registration);
+            if (move is not null)
+                _ = await CaptureDisposalFailureAsync(move);
+            await output.Reader.CompleteAsync();
+            await input.Writer.CompleteAsync();
+        }
+        Ensure(connection.ActiveCallCount == 0, "the writer must release its final ownership");
+    }
+
+    [Test]
+    public async Task InterceptedMissingInputStillStopsSiblingsAndNotifiesThePeerOnce()
+    {
+        var registration = SharpLinkInterceptorRegistration.RequestMessages(new IncrementInput());
+        var chain = new RpcGeneratedUnaryInterceptors([registration.Stage]);
+        var valid = chain.InterceptRequestMessages(Values(41), default, payloadNullable: false);
+        await using (var reader = valid.GetAsyncEnumerator())
+            Ensure(await reader.MoveNextAsync() && reader.Current == 42, "the exact item hook must match");
+
+        // Older generated writers project all inputs before starting the first producer.
+        var second = chain.InterceptRequestMessages<int>(null!, default, payloadNullable: false);
+        await VerifyPublishedDisposalTerminalAsync(PendingCallCompletionReason.InvalidClientInput, second);
+    }
+
+    private sealed class IncrementInput : ISharpLinkRequestInterceptor<int>
+    {
+        public int OnRequest(int request, SharpLinkUnaryCallContext context) => request + 1;
     }
 
     [Test]
@@ -359,7 +459,8 @@ public class ClientStreamProducerDeadlineTests
     // The peer is a controlled transport so that the actual Request, StreamData,
     // Cancel and absence of any late EOF can be inspected. The pending slot and
     // producer lease use the same publication/start/terminal APIs as real RPCs.
-    private static async Task VerifyPublishedDisposalTerminalAsync(PendingCallCompletionReason reason)
+    private static async Task VerifyPublishedDisposalTerminalAsync(
+        PendingCallCompletionReason reason, IAsyncEnumerable<int>? secondInput = null)
     {
         const int windowBytes = 64;
         const ushort streamId = 1;
@@ -398,7 +499,7 @@ public class ClientStreamProducerDeadlineTests
         var released = false;
         try
         {
-            PublishDisposalFixtureRequest(session, table, requestId, deadline, clock);
+            PublishFixtureRequest(session, table, requestId, deadline, clock);
             Ensure(admission.RequestPublished && table.TryStartInputProducer(requestId, admission),
                 "producer must own an actually published Request");
             send = connection.SendClientStreamAsync(requestId, streamId, producer, codec, admission.ProducerToken);
@@ -415,7 +516,18 @@ public class ClientStreamProducerDeadlineTests
                 "the suspended producer must own a real send-credit debt and producer lease");
 
             var closed = new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "injected connection closure");
-            if (reason == PendingCallCompletionReason.UserCancellation)
+            Exception? missing = null;
+            if (reason == PendingCallCompletionReason.InvalidClientInput)
+            {
+                // A previously compiled writer can supply a missing second input while the
+                // first one is still disposing. It cannot report Task.WhenAll's failure yet.
+                missing = await CaptureDisposalFailureAsync(
+                    connection.SendClientStreamAsync(requestId, 2, secondInput!, codec, admission.ProducerToken));
+                Ensure(missing is ArgumentNullException { ParamName: "stream" } &&
+                    admission.ProducerToken.IsCancellationRequested,
+                    "the missing source must release siblings without waiting for the writer to join");
+            }
+            else if (reason == PendingCallCompletionReason.UserCancellation)
                 await caller.CancelAsync();
             else if (reason == PendingCallCompletionReason.DeadlineExceeded)
             {
@@ -436,6 +548,7 @@ public class ClientStreamProducerDeadlineTests
                     canceled.CancellationToken == caller.Token,
                 PendingCallCompletionReason.DeadlineExceeded =>
                     terminal is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded },
+                PendingCallCompletionReason.InvalidClientInput => ReferenceEquals(terminal, missing),
                 _ => ReferenceEquals(terminal, closed)
             }, "the public operation must preserve the selected terminal");
             Ensure(!table.Contains(requestId) && admission.ProducerToken.IsCancellationRequested &&
@@ -445,7 +558,7 @@ public class ClientStreamProducerDeadlineTests
             Ensure(reason == PendingCallCompletionReason.ConnectionClosed ? terminalFrames.Count == 0 :
                 terminalFrames.Count == 1 && terminalFrames[0].Type == ProtocolV2FrameType.Cancel &&
                 terminalFrames[0].RequestId == unchecked((ulong)requestId),
-                "published cancel/deadline must emit exactly one Cancel; closure emits none");
+                "a published local abort must emit exactly one Cancel; closure emits none");
 
             var late = new InvalidOperationException("late disposal fault after published terminal");
             producer.Release.TrySetException(late);
@@ -481,7 +594,7 @@ public class ClientStreamProducerDeadlineTests
         }
     }
 
-    private static void PublishDisposalFixtureRequest(RpcSession session, PendingRequestTable table,
+    private static void PublishFixtureRequest(RpcSession session, PendingRequestTable table,
         long requestId, RpcDeadline deadline, TimeProvider clock)
     {
         var flags = ProtocolV2FrameFlags.Cancellable | ProtocolV2FrameFlags.HasReturn;
@@ -535,7 +648,8 @@ public class ClientStreamProducerDeadlineTests
     }
 
     private static async Task<List<ProtocolV2FrameHeader>> FlushAndReadDisposalFramesAsync(
-        RpcSession session, Pipe output)
+        RpcSession session, Pipe output, ProtocolV2CancelReason? cancelReason = null,
+        Action<uint>? onCredit = null)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         const long marker = 999;
@@ -553,8 +667,12 @@ public class ClientStreamProducerDeadlineTests
             try
             {
                 while (ProtocolV2FrameParser.TryReadFrame(
-                    ref remaining, session.RuntimeContext.Protocol, out var header, out _))
+                    ref remaining, session.RuntimeContext.Protocol, out var header, out var payload))
                 {
+                    if (header.Type == ProtocolV2FrameType.Cancel && cancelReason is { } reason)
+                        Ensure(ProtocolV2PayloadCodec.ReadCancelReason(payload) == reason, "wrong cancellation reason");
+                    if (header.Type == ProtocolV2FrameType.WindowUpdate)
+                        onCredit?.Invoke(ProtocolV2PayloadCodec.ReadWindowUpdate(payload).Credit);
                     if (header.Type == ProtocolV2FrameType.Response && header.RequestId == marker)
                     {
                         Ensure(remaining.IsEmpty, "the flushed boundary marker must be the last frame");

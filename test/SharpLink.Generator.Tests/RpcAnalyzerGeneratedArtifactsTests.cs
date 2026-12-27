@@ -39,7 +39,9 @@ public interface IShapes : IService
         var generated = RunGeneratorAndGetSources(source, reference);
         var proxy = generated.Single(text => text.Contains("private sealed class __Proxy_", StringComparison.Ordinal));
         var invocations = proxy.Split('\n').Where(static line => line.Contains("return ", StringComparison.Ordinal)).ToArray();
-        Ensure(invocations.Length == 5 &&
+        Ensure(invocations.Length == 6 &&
+               invocations.Count(line => line.Contains("ValueTask.FromException(", StringComparison.Ordinal) &&
+                                        line.Contains("ArgumentNullException", StringComparison.Ordinal)) == 1 &&
                invocations.Count(line => line.Contains(".__AwaitUnaryAcknowledgement(", StringComparison.Ordinal) &&
                                         line.Contains(".InvokeUnaryAsync(", StringComparison.Ordinal)) == 1 &&
                invocations.Count(line => line.Contains(".InvokeUnaryAsync(", StringComparison.Ordinal) &&
@@ -61,6 +63,31 @@ public interface IShapes : IService
             .Single(text => text.Contains("public const string CompileTimeDescriptor", StringComparison.Ordinal));
         Ensure(!manifestWithoutAck.Contains("PoolingAsyncValueTaskMethodBuilder", StringComparison.Ordinal),
             "manifests without an eligible acknowledgement must not emit the pooled ACK bridge");
+        return Task.CompletedTask;
+    }
+
+    [Test]
+    public Task StreamWritersShouldBindFrameworkTypesInsideTheContractNamespace()
+    {
+        const string source = """
+            using System.Collections.Generic;
+            using SharpLink.Sdk;
+            namespace Consumer;
+            public sealed class Task { }
+            public sealed class ValueTask { }
+            public sealed class CancellationToken { }
+            public interface IRpcClientStreamSink { }
+
+            [RpcContract]
+            public interface IUploads : IService
+            {
+                global::System.Threading.Tasks.ValueTask<int> UploadSingle(
+                    IAsyncEnumerable<int> input, global::System.Threading.CancellationToken token);
+                global::System.Threading.Tasks.ValueTask<int> Upload(
+                    IAsyncEnumerable<int> left, IAsyncEnumerable<int> right, global::System.Threading.CancellationToken token);
+            }
+            """;
+        EnsureGeneratorOutputCompiles(source, RealAbstractionsCompilationReference.Create());
         return Task.CompletedTask;
     }
 
