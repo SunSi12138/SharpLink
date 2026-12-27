@@ -20,6 +20,7 @@
 
   <ItemGroup>
     <Compile Include="../Shared/RuntimeControlPublicationAssertions.cs" Link="Testing/RuntimeControlPublicationAssertions.cs" />
+    <Compile Include="../SharpLink.IntegrationTests/Tls13TestCertificates.cs" Link="Testing/Tls13TestCertificates.cs" />
     <ProjectReference Include="..\..\src\SharpLink.Abstractions\SharpLink.Abstractions.csproj" />
     <ProjectReference Include="..\..\src\SharpLink.Server\SharpLink.Server.csproj" />
     <ProjectReference Include="..\..\src\SharpLink.Client\SharpLink.Client.csproj" />

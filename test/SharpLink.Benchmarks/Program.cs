@@ -15,6 +15,11 @@ public static class Program
             return;
         }
 #endif
+        if (args is ["--tls13-rpc", ..])
+        {
+            await Tls13RpcRunner.RunAsync(args[1..]);
+            return;
+        }
         if (args is ["--activity-tag-allocation"])
         {
             ActivityTagAllocationProbe.Run();
