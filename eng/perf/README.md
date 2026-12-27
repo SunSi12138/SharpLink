@@ -101,6 +101,18 @@ python3 eng/feature-matrix.py --mode performance --output artifacts/perf/feature
 
 这是 [3.0 #1194](https://github.com/SunSi12138/SharpLink/issues/1194) 的窄 smoke，不是冻结候选的完整配置或发布资格。发布矩阵的组合、精确候选、平台及正式阈值仍须独立验收。
 
+### 生产负载与传输对照
+
+在 [Performance Matrix Smoke](../../.github/workflows/performance-evidence.yml) 手动选择以下模式。留空 `source_sha`，工作流使用所选引用的实际提交。每次可运行 1 至 5 轮。原始报告与运行环境随工作流产物上传。
+
+| mode | 工作负载 | 统计范围 |
+| --- | --- | --- |
+| `tcp-mixed` | [单连接和四连接混跑](../../test/SharpLink.Benchmarks/RpcTcpMixed.md)，并发 16、32、64 | 每一轮覆盖 18 组，每组预热 2 秒、测量 10 秒。按 Unary 和流分别统计。 |
+| `tls13` | TLS 1.3 和双向认证，比较 Balanced、LowLatency | 每轮分别测量延迟、吞吐和写入次数。诊断轮的 SslStream 写入、发送批次与 TCP 系统调用使用不同口径。 |
+| `quic` | [独立 QUIC 实验](../../experiments/SharpLink.Transport.Quic.Tests/README.md)与 TCP + TLS 1.3 | 先在 .NET 10 和 11 上检查互操作和断连隔离，再在两端施加相同的延迟、丢包，按 RPC 类型比较 P99。建议至少两轮以交替顺序。 |
+
+托管机的可用处理器数见 `cpu.txt`。并发数表示同时工作的调用方数量。比较版本时请固定机器、运行时、会话数量、连接准备状态和负载。默认 `smoke` 与 `allocation` 无需安装 QUIC 依赖。
+
 ### Linux 全量分配复测
 
 手动运行 [Performance Matrix Smoke](../../.github/workflows/performance-evidence.yml) 时，默认 `smoke` 沿用原矩阵。
