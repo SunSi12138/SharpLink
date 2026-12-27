@@ -10,6 +10,22 @@ public partial class RpcManifestCodecProviderTests
         internal int Rented;
     }
 
+    private sealed class OtherSnapshotShell : IRpcSizedCodecSnapshot { }
+
+    [Test]
+    public void ActivatedSnapshotPoolShouldDropOtherShellTypesEvenWhenEmpty()
+    {
+        using var provider = new RpcCodecProvider(240);
+        var pool = RpcGeneratedSnapshotPool.Create(provider, 16)!;
+        var first = new Shell();
+        pool.Return(first);
+        Ensure(ReferenceEquals(pool.TryRent(), first), "The first shell did not activate the pool");
+        pool.Return(new OtherSnapshotShell());
+        Ensure(pool.TryRent() is null, "An empty slot accepted a shell of another type");
+        pool.Return(first);
+        Ensure(ReferenceEquals(pool.TryRent(), first), "A rejected shell disabled reuse");
+    }
+
     [Test]
     public void SnapshotBudgetShouldBeSharedAcrossOwnersAndRefundedAtRetirement()
     {

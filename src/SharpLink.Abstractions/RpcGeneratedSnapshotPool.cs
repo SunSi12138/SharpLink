@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 
 namespace SharpLink.Abstractions;
@@ -18,11 +19,26 @@ internal sealed class RpcSnapshotPoolScope : IDisposable
     }
 
     private readonly Budget _budget;
+    private Assembly? _ownerAssembly;
     private object? _head; // null, a pool, or this scope once closed
 
-    internal RpcSnapshotPoolScope(int bytes) : this(new Budget(bytes)) { }
-    private RpcSnapshotPoolScope(Budget budget) => _budget = budget;
-    internal RpcSnapshotPoolScope CreateChild() => new(_budget);
+    internal RpcSnapshotPoolScope(int bytes) => _budget = new Budget(bytes);
+    private RpcSnapshotPoolScope(Budget budget, Assembly ownerAssembly)
+    {
+        _budget = budget;
+        _ownerAssembly = ownerAssembly;
+    }
+
+    internal RpcSnapshotPoolScope CreateChild(Assembly ownerAssembly) => new(_budget, ownerAssembly);
+
+    // A public factory can be invoked with the root provider or an unrelated manifest.
+    // Generated shells are non-generic. A collectible constructed type could depend
+    // on another loader through its type arguments even when its assembly matches.
+    internal bool CanRetain(Type shellType)
+        => !shellType.IsCollectible ||
+            (!shellType.IsConstructedGenericType &&
+             ReferenceEquals(shellType.Assembly, Volatile.Read(ref _ownerAssembly)));
+
     internal int Remaining => ReferenceEquals(Volatile.Read(ref _head), this)
         ? 0
         : Volatile.Read(ref _budget.Remaining);
@@ -61,6 +77,7 @@ internal sealed class RpcSnapshotPoolScope : IDisposable
     public void Dispose()
     {
         var pool = Interlocked.Exchange(ref _head, this) as RpcGeneratedSnapshotPool;
+        Volatile.Write(ref _ownerAssembly, null);
         while (pool is not null)
         {
             var next = pool.Next;
@@ -88,6 +105,7 @@ public sealed class RpcGeneratedSnapshotPool
     private readonly long _slotBytes;
     private readonly RpcSnapshotPoolScope _scope;
     internal RpcGeneratedSnapshotPool? Next;
+    private Type? _shellType;
     private Slot[]? _slots;
 
     private RpcGeneratedSnapshotPool(RpcSnapshotPoolScope scope, int fieldBytes)
@@ -116,12 +134,17 @@ public sealed class RpcGeneratedSnapshotPool
         return Interlocked.Exchange(ref slots[home].Value, null) ?? RentOther(slots, home);
     }
 
-    /// <summary>Offers one cleared shell. Excess returns are dropped.</summary>
+    /// <summary>
+    /// Offers one cleared shell. Each pool accepts a single concrete type.
+    /// Excess, mismatched and foreign collectible shells are dropped.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Return(IRpcSizedCodecSnapshot snapshot)
     {
-        var slots = Volatile.Read(ref _slots) ?? Activate();
-        if (slots.Length == 0)
+        ArgumentNullException.ThrowIfNull(snapshot);
+        var shellType = snapshot.GetType();
+        var slots = Volatile.Read(ref _slots) ?? Activate(shellType);
+        if (slots.Length == 0 || !ReferenceEquals(shellType, _shellType))
             return;
         var home = Home(slots.Length);
         if (Interlocked.CompareExchange(ref slots[home].Value, snapshot, null) is not null)
@@ -167,12 +190,12 @@ public sealed class RpcGeneratedSnapshotPool
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private Slot[] Activate()
+    private Slot[] Activate(Type shellType)
     {
         // Only first use touches the shared counter. While activation is in progress,
         // concurrent returns may drop a shell instead of waiting for the allocator.
         var empty = Array.Empty<Slot>();
-        if (_scope.Remaining < PoolBytes + _slotBytes)
+        if (_scope.Remaining < PoolBytes + _slotBytes || !_scope.CanRetain(shellType))
             return empty;
         if (Interlocked.CompareExchange(ref _slots, empty, null) is { } existing)
             return existing;
@@ -191,8 +214,10 @@ public sealed class RpcGeneratedSnapshotPool
         catch
         {
             _scope.Refund(capacity, _slotBytes);
+            Volatile.Write(ref _slots, null);
             throw;
         }
+        _shellType = shellType;
         Volatile.Write(ref _slots, slots);
         if (_scope.Register(this))
             return slots;
@@ -204,6 +229,7 @@ public sealed class RpcGeneratedSnapshotPool
     {
         // Late offers can only reach a detached array held by an in-flight caller.
         var slots = Interlocked.Exchange(ref _slots, Array.Empty<Slot>())!;
+        _shellType = null;
         Next = null;
         _scope.Refund(slots.Length, _slotBytes);
     }

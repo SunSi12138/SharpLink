@@ -57,17 +57,38 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             {
                 context.AdoptGeneratedManifest(registration);
                 var type = assembly.GetType("SharpLink.AotSmoke.ConcreteCodecSmallPayload", true)!;
+                var factory = registration.Manifest.Codecs.Concat(registration.Manifest.ContractCodecs)
+                    .First(candidate => candidate.TargetType == type);
+                var hostProvider = RpcGeneratedCodecResolver.GetProvider(context, typeof(ISnapshotUpload));
+                Ensure(!ReferenceEquals(hostProvider, context.Codecs), "Missing host manifest provider");
+                foreach (var foreign in new[] { context.Codecs, hostProvider })
+                {
+                    var direct = factory.Create(foreign, null);
+                    var released = CaptureAndRelease(direct, type);
+                    var foreignPool = SnapshotField(direct, "__snapshotPool");
+                    Ensure(ReadSnapshotField(foreignPool, "_slots") is null,
+                        "Direct factory use retained a plugin shell under a foreign owner");
+                    tracked.Add("direct factory codec", direct);
+                    tracked.Add("direct factory pool", foreignPool);
+                    tracked.Add("direct factory shell", released);
+                }
+
+                // The generic definition belongs to the host, its argument to the plugin.
+                var closed = typeof(HostSnapshot<>).MakeGenericType(type);
+                Ensure(closed.IsCollectible && !closed.Assembly.IsCollectible,
+                    "The probe needs a collectible type defined by a permanent assembly");
+                var mixed = RpcGeneratedSnapshotPool.Create(hostProvider, 16)!;
+                var foreignShell = (IRpcSizedCodecSnapshot)Activator.CreateInstance(closed)!;
+                mixed.Return(foreignShell);
+                Ensure(ReadSnapshotField(mixed, "_slots") is null, "A generic shell pinned its argument");
+                tracked.Add("closed host shell", foreignShell);
+
                 var provider = RpcGeneratedCodecResolver.GetProvider(registration);
                 var get = typeof(IRpcCodecProvider).GetMethod(nameof(IRpcCodecProvider.GetCodec))!;
                 var codec = get.MakeGenericMethod(type).Invoke(provider, null)!;
-                var size = codec.GetType().GetMethods().Single(method =>
-                    method.Name == "TryGetEncodedSize" && method.GetParameters().Length == 3);
-                object?[] args = [Activator.CreateInstance(type), null, null];
-                Ensure(size.Invoke(codec, args) is true && args[2] is not null, "Missing plugin snapshot");
-                codec.GetType().GetMethod("ReleaseSnapshot")!.Invoke(codec, [args[2]]);
+                var shell = CaptureAndRelease(codec, type);
                 var pool = SnapshotField(codec, "__snapshotPool");
-                var slots = SnapshotSlots(pool);
-                Ensure(ReferenceEquals(slots.Single(), args[2]), "Plugin did not claim the single slot");
+                Ensure(ReferenceEquals(SnapshotSlots(pool).Single(), shell), "Plugin did not claim the single slot");
                 Ensure(host.TryGetEncodedSize(new SnapshotChild(), out _, out var blocked), "Missing host size");
                 host.ReleaseSnapshot(blocked);
                 Ensure(ReadSnapshotField(SnapshotField(host, "__snapshotPool"), "_slots") is null,
@@ -76,8 +97,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 tracked.Add("assembly", assembly);
                 tracked.Add("plugin codec", codec);
                 tracked.Add("plugin pool", pool);
-                tracked.Add("plugin array", slots);
-                tracked.Add("plugin shell", args[2]!);
+                tracked.Add("plugin array", SnapshotField(pool, "_slots"));
+                tracked.Add("plugin shell", shell);
             }
             finally
             {
@@ -89,7 +110,20 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         {
             loader.Unload();
         }
+
+        static IRpcSizedCodecSnapshot CaptureAndRelease(object codec, Type type)
+        {
+            var size = codec.GetType().GetMethods().Single(method =>
+                method.Name == "TryGetEncodedSize" && method.GetParameters().Length == 3);
+            object?[] args = [Activator.CreateInstance(type), null, null];
+            if (size.Invoke(codec, args) is not true || args[2] is not IRpcSizedCodecSnapshot shell)
+                throw new InvalidOperationException("Missing plugin snapshot");
+            codec.GetType().GetMethod("ReleaseSnapshot")!.Invoke(codec, [shell]);
+            return shell;
+        }
     }
+
+    private sealed class HostSnapshot<T> : IRpcSizedCodecSnapshot { }
 
     [Test]
     [Arguments(0, 0, 0)]

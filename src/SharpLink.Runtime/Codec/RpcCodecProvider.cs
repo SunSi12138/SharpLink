@@ -249,7 +249,7 @@ internal sealed class RpcGeneratedManifestRegistration : IDisposable
         ContractCodecs = contractCodecs;
         Codecs = codecs;
         BaseProvider = baseProvider;
-        SnapshotPools = (baseProvider as IRpcSnapshotPoolProvider)?.SnapshotPools?.CreateChild();
+        SnapshotPools = (baseProvider as IRpcSnapshotPoolProvider)?.SnapshotPools?.CreateChild(OwnerAssembly);
         _scopes = scopes;
     }
 
