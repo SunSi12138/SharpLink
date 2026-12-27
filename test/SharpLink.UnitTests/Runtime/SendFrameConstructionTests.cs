@@ -170,7 +170,7 @@ public sealed class SendFrameConstructionTests
             ? table.TryPublishRequest(id, session, prepared, false, default, table, out var emission, out var rejection)
             : session.TryEnqueuePreparedFrame(prepared, true, default, null, out emission, out rejection);
         Ensure(!accepted && emission == default && rejection is AggregateException
-               { InnerExceptions: [SharpLinkException { Code: SharpLinkErrorCode.ResourceExhausted }, var cleanup] }
+        { InnerExceptions: [SharpLinkException { Code: SharpLinkErrorCode.ResourceExhausted }, var cleanup] }
                && ReferenceEquals(cleanup, writer.CleanupFailure), "cleanup cannot hide a capacity rejection");
         Ensure(table.DispatchError(id, writer.ReadFailure), "finish the pending operation");
         await ObserveFailure(operation, writer.ReadFailure);

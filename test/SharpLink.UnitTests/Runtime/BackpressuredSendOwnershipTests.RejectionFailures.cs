@@ -28,7 +28,7 @@ public sealed partial class BackpressuredSendOwnershipTests
 
     private static bool IsClosedWithCleanup(Exception? failure, ReturnGateWriter packet)
         => failure is AggregateException
-           { InnerExceptions: [SharpLinkException { Code: SharpLinkErrorCode.ConnectionClosed }, var cleanup] }
+        { InnerExceptions: [SharpLinkException { Code: SharpLinkErrorCode.ConnectionClosed }, var cleanup] }
            && ReferenceEquals(cleanup, packet.ReturnFailure);
 
     [Test]

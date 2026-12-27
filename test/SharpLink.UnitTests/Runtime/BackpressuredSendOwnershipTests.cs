@@ -414,7 +414,7 @@ public sealed partial class BackpressuredSendOwnershipTests
             packet.ReleaseReturn();
         }
         Ensure(await FailureAsync(send) is AggregateException
-               { InnerExceptions: [OperationCanceledException canceled, var cleanup] } &&
+        { InnerExceptions: [OperationCanceledException canceled, var cleanup] } &&
                canceled.CancellationToken == cancellation.Token && ReferenceEquals(cleanup, packet.ReturnFailure),
             "the send must retain its original cancellation token followed by the writer failure");
         await drain.WaitAsync(Timeout);
