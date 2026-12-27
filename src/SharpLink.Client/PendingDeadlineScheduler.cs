@@ -121,6 +121,14 @@ internal sealed class PendingDeadlineScheduler : IDisposable
         catch (ObjectDisposedException)
         {
         }
+        catch
+        {
+            // A failed disable can leave the callback rooted. This is the only
+            // disposal attempt, even if the provider reenters Dispose.
+            try { _timer.Dispose(); }
+            catch { /* Preserve the disable failure. */ }
+            throw;
+        }
         _timer.Dispose();
     }
 
