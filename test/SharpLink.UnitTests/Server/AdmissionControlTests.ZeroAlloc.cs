@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Diagnostics.Metrics;
+using System.Reflection;
 using System.Threading;
 using SharpLink.Abstractions;
 using SharpLink.Runtime;
@@ -90,6 +91,9 @@ public sealed partial class AdmissionControlTests
             Ensure(controller.GlobalConcurrencyStateForTests!.RetainedAdmissionWaitersForTests == 0,
                 "a bound grant should not need a second lease receipt from the limiter");
             await VerifyBoundWaitRegistrationRacesAsync(controller, context);
+            await VerifyNativeDeadlineOrderingAsync(controller, context);
+            await VerifyClaimedCancellationRetirementAsync(controller, context);
+            await VerifyNativeCallerCancellationAsync(controller, context);
             VerifyCanonicalAdmissionRejectionErrorRoundTrip();
         }
         finally
@@ -129,11 +133,13 @@ public sealed partial class AdmissionControlTests
             finally { limiter.BeforeWaiterRegistrationForTests = null; }
         }
 
-        await VerifyBoundWaitContextAsync(controller, context, limiter);
+        await VerifyBoundWaitContextAsync(controller, context, limiter, reuseNode: true);
+        await VerifyBoundWaitContextAsync(controller, context, limiter, reuseNode: false);
     }
 
     private static async Task VerifyBoundWaitContextAsync(
-        SharpLinkAdmissionController controller, AdmissionRequestContext context, ResizableConcurrencyState limiter)
+        SharpLinkAdmissionController controller, AdmissionRequestContext context,
+        ResizableConcurrencyState limiter, bool reuseNode)
     {
         var ambient = new AsyncLocal<int>();
         var observed = 0;
@@ -155,7 +161,14 @@ public sealed partial class AdmissionControlTests
         using var first = (await controller.AcquireAsync(context, 1, false, default, default)).Lease!;
         using var early = RentPlainAdmissionCall(22);
         using var caller = new CancellationTokenSource();
-        limiter.BeforeWaiterRegistrationForTests = first.Dispose;
+        var head = typeof(ResizableConcurrencyState).GetField(
+            "_waiterHead", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        object? earlyNode = null;
+        limiter.BeforeWaiterRegistrationForTests = () =>
+        {
+            earlyNode = head.GetValue(limiter);
+            first.Dispose();
+        };
         ambient.Value = 22;
         ValueTask<AdmissionDecision> grant;
         try { grant = controller.AcquireAsync(context, 16, true, default, caller.Token, queuedPlainCall: early); }
@@ -167,12 +180,17 @@ public sealed partial class AdmissionControlTests
         Ensure(Volatile.Read(ref observed) == 22 && ambient.Value == 22,
             "early grant metrics must not overwrite the dispatch context");
         using var next = RentPlainAdmissionCall(23);
+        using var nextCaller = new CancellationTokenSource();
         ambient.Value = 23;
-        var queued = controller.AcquireAsync(context, 32, true, default, default, queuedPlainCall: next);
+        var queued = controller.AcquireAsync(context, 32, true, default,
+            reuseNode ? nextCaller.Token : default, queuedPlainCall: next);
         ambient.Value = 24;
+        if (reuseNode)
+            Ensure(earlyNode is not null && ReferenceEquals(earlyNode, head.GetValue(limiter)),
+                "the second explicit token must be registered on the same recycled FIFO node");
         caller.Cancel();
         Ensure(!queued.IsCompleted && limiter.WaitingCount == 1 && controller.QueuedBytes == 32,
-            "a late cancellation from the early grant must not detach a reused node");
+            "a late cancellation from the early grant must not detach the next waiter");
 
         early.ReleaseBoundLogicalAdmission();
         Ensure(SpinWait.SpinUntil(() => queued.IsCompleted, TimeSpan.FromSeconds(5)) &&

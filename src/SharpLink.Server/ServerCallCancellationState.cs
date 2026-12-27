@@ -65,7 +65,7 @@ internal sealed partial class ServerCallCancellationState : IDisposable
     private readonly Lock _lifetimeGate = new();
     private readonly Lock _terminalGate = new();
     private CancellationTokenSource? _invocationCancellation;
-    private SystemAdmissionQueueCancellation? _deferredAdmissionCancellation;
+    private IDeferredAdmissionCancellation? _deferredAdmissionCancellation;
     private CancellationTokenRegistration _serverStoppingRegistration;
     private CancellationTokenRegistration _connectionClosedRegistration;
     private CancellationTokenRegistration _moduleDrainingRegistration;
@@ -118,7 +118,7 @@ internal sealed partial class ServerCallCancellationState : IDisposable
         }
     }
 
-    internal bool TryAttachDeferredAdmissionCancellation(SystemAdmissionQueueCancellation waitCancellation)
+    internal bool TryAttachDeferredAdmissionCancellation(IDeferredAdmissionCancellation waitCancellation)
     {
         lock (_terminalGate)
         {
@@ -131,7 +131,7 @@ internal sealed partial class ServerCallCancellationState : IDisposable
         }
     }
 
-    internal bool TryDetachDeferredAdmissionCancellation(SystemAdmissionQueueCancellation waitCancellation)
+    internal bool TryDetachDeferredAdmissionCancellation(IDeferredAdmissionCancellation waitCancellation)
     {
         lock (_terminalGate)
         {
@@ -299,6 +299,10 @@ internal sealed partial class ServerCallCancellationState : IDisposable
         AttachAdmissionPermit(kernel);
         kernel.OnLeaseCreated();
     }
+
+    // Only valid while holding a generation use. It already prevents a pool
+    // return, but Dispose can still win before we choose the permit owner.
+    internal bool CanBindPinnedAdmission => !Volatile.Read(ref _disposeRequested);
 
     internal void BindConcurrencyAdmission(ResizableConcurrencyState concurrency)
     {
@@ -504,7 +508,7 @@ internal sealed partial class ServerCallCancellationState : IDisposable
 
         var claimed = false;
         cancellationNotificationRequired = false;
-        SystemAdmissionQueueCancellation? deferredAdmissionCancellation = null;
+        IDeferredAdmissionCancellation? deferredAdmissionCancellation = null;
         lock (_terminalGate)
         {
             var reason = proposedReason;
@@ -558,7 +562,7 @@ internal sealed partial class ServerCallCancellationState : IDisposable
         {
             if (_disposeRequested)
                 return;
-            _disposeRequested = true;
+            Volatile.Write(ref _disposeRequested, true);
             shouldDispose = _externalUsers == 0;
         }
         if (shouldDispose)

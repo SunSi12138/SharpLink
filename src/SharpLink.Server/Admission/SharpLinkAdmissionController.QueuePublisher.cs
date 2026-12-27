@@ -37,7 +37,7 @@ internal sealed partial class SharpLinkAdmissionController
         internal ValueTask<AdmissionDecision> Start(
             AdmissionQueueWait wait, ValueTask<RateLimitLease> pending, ServerCallCancellationLease logicalOwner)
         {
-            var task = Begin(wait, logicalOwner);
+            var task = Begin(in wait, logicalOwner);
             _pending = pending;
             if (pending.IsCompleted)
                 Resume();
@@ -55,7 +55,7 @@ internal sealed partial class SharpLinkAdmissionController
     }
 
     private sealed class ConcurrencyWaitPublisher : WaitPublisher<ConcurrencyWaitPublisher>,
-        ResizableConcurrencyState.IWaiter, IThreadPoolWorkItem
+        ResizableConcurrencyState.IReservedWaiter, IDeferredAdmissionCancellation, IThreadPoolWorkItem
     {
         private static readonly ContextCallback ResumeContext = static state => ((ConcurrencyWaitPublisher)state!).Resume();
         private ResizableConcurrencyState.WaiterState _state;
@@ -63,18 +63,38 @@ internal sealed partial class SharpLinkAdmissionController
         private Exception? _registrationFailure;
         private ExecutionContext? _context;
         private int _ready;
+        private bool _attached;
+        private int _detachedFinished;
+        private ServerCallCancellationState.DeferredWaitSlot? _slot;
 
+        internal static ConcurrencyWaitPublisher RentFor(ServerCallCancellationState caller)
+        {
+            var slot = caller.GetDeferredWaitSlot();
+            return (ConcurrencyWaitPublisher?)Interlocked.Exchange(ref slot.Spare, null) ??
+                new ConcurrencyWaitPublisher { _slot = slot };
+        }
+
+        public RpcDeadline NativeDeadline => Wait.NativeDeadline;
         public ref ResizableConcurrencyState.WaiterState State => ref _state;
 
         internal ValueTask<AdmissionDecision> Start(
-            AdmissionQueueWait wait, ResizableConcurrencyState limiter, ServerCallCancellationLease logicalOwner)
+            in AdmissionQueueWait wait, ResizableConcurrencyState limiter, ServerCallCancellationLease logicalOwner)
         {
-            var task = Begin(wait, logicalOwner);
-            var immediate = limiter.TryAcquireOrQueueReserved(this, wait.WaitToken, out _registrationFailure);
-            if (immediate is not null)
+            var task = Begin(in wait, logicalOwner);
+            var immediate = limiter.TryAcquireOrQueueReserved(
+                this, wait.WaitToken, out _registrationFailure, out var drained);
+            if (immediate is not null || drained)
             {
                 _lease = immediate;
                 return CompleteInlineAsync(task);
+            }
+
+            if (wait.NativeDeferredCaller is { } caller)
+            {
+                if (caller.TryAttachDeferredAdmissionCancellation(this))
+                    _attached = true;
+                else
+                    limiter.CancelWaiter(this);
             }
 
             // A synchronous cancellation or grant may beat token registration.
@@ -101,6 +121,42 @@ internal sealed partial class SharpLinkAdmissionController
 
         public void PublishCanceled(CancellationToken token) => Signal();
 
+        public void CancelFromDeferredCaller()
+        {
+            // The caller claimed the link under its terminal gate but invokes us
+            // outside it. A grant or timeout can already be in publication.
+            try { _state.Owner.CancelWaiter(this); }
+            finally
+            {
+                ReleaseDetachedState();
+                FinishDeferredCancellation();
+            }
+        }
+
+        // Only a claimed callback can overlap Resume. The second of the two
+        // releases the limiter and token even if the decision stays unread.
+        private void ReleaseDetachedState()
+        {
+            if (Interlocked.Exchange(ref _detachedFinished, 1) == 0)
+                return;
+            _state = default;
+            _detachedFinished = 0;
+        }
+
+        protected override void Recycle(bool reusable)
+        {
+            if (!reusable)
+                return;
+            if (_slot is { } slot)
+            {
+                // A late third party can finish after another lease of the call
+                // has already used the empty slot. Never displace its result.
+                Interlocked.CompareExchange(ref slot.Spare, this, null);
+                return;
+            }
+            base.Recycle(reusable);
+        }
+
         private void Signal()
         {
             if (Interlocked.Exchange(ref _ready, 1) != 0)
@@ -125,13 +181,18 @@ internal sealed partial class SharpLinkAdmissionController
                 catch (Exception) { } // Preserve the registration fault.
             }
 
+            var callbackClaimed = _attached && !Wait.NativeDeferredCaller!.TryDetachDeferredAdmissionCancellation(this);
+            if (callbackClaimed)
+                ReleaseDetachedState();
+            else
+                _state = default;
+            _attached = false;
             _context = null;
-            _state = default;
             _lease = null;
             _registrationFailure = null;
             _ready = 0;
             PublishDecision(lease is null ? default : ValueTask.FromResult<RateLimitLease>(lease),
-                failure, canceledWait: lease is null && failure is null);
+                failure, canceledWait: lease is null && failure is null, callbackClaimed: callbackClaimed);
         }
     }
 
@@ -139,26 +200,29 @@ internal sealed partial class SharpLinkAdmissionController
     {
         private const int ProducerDone = 1;
         private const int ConsumerDone = 2;
+        private const int DeferredDone = 4;
+        private const int AllDone = ProducerDone | ConsumerDone | DeferredDone;
         private ManualResetValueTaskSourceCore<AdmissionDecision> _result;
-        private AdmissionQueueWait _wait;
+        protected AdmissionQueueWait Wait;
         private ServerCallCancellationLease _logicalOwner;
         private int _finished;
         internal T?[] Cache { get; init; } = null!;
 
-        protected ValueTask<AdmissionDecision> Begin(AdmissionQueueWait wait, ServerCallCancellationLease logicalOwner)
+        protected ValueTask<AdmissionDecision> Begin(in AdmissionQueueWait wait, ServerCallCancellationLease logicalOwner)
         {
             _finished = 0;
-            _wait = wait;
+            Wait = wait;
             _logicalOwner = logicalOwner;
             return new ValueTask<AdmissionDecision>(this, _result.Version);
         }
 
         protected void PublishDecision(
-            ValueTask<RateLimitLease> pending, Exception? failure = null, bool canceledWait = false)
+            ValueTask<RateLimitLease> pending, Exception? failure = null, bool canceledWait = false,
+            bool callbackClaimed = false)
         {
-            var wait = _wait;
+            var wait = Wait;
             var logicalOwner = _logicalOwner;
-            _wait = default;
+            Wait = default;
             _logicalOwner = default;
             try
             {
@@ -167,7 +231,7 @@ internal sealed partial class SharpLinkAdmissionController
                 {
                     // Dispose the timer, request and controller queue charge
                     // before publication, independently of response observation.
-                    decision = ConsumeReadyWait(wait, pending, failure, logicalOwner, canceledWait);
+                    decision = ConsumeReadyWait(ref wait, pending, failure, logicalOwner, canceledWait);
                 }
                 catch (Exception exception)
                 {
@@ -178,7 +242,7 @@ internal sealed partial class SharpLinkAdmissionController
             }
             finally
             {
-                Finish(ProducerDone);
+                Finish(callbackClaimed ? ProducerDone : ProducerDone | DeferredDone);
             }
         }
 
@@ -197,15 +261,23 @@ internal sealed partial class SharpLinkAdmissionController
             Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
             => _result.OnCompleted(continuation, state, token, flags);
 
+        protected void FinishDeferredCancellation() => Finish(DeferredDone);
+
         private void Finish(int party)
         {
-            if (Interlocked.Or(ref _finished, party) != ((ProducerDone | ConsumerDone) ^ party))
+            if (Interlocked.Or(ref _finished, party) != (AllDone ^ party))
                 return;
 
-            // The producer no longer touches the source and its one consumer is
-            // finished. Clear the decision/context and never reissue a wrapped token.
+            // A detached cancellation may read the old limiter even after
+            // consumption. Only recycle after all parties have acknowledged it,
+            // and never reissue a wrapped token.
             bool reusable = _result.Version != short.MaxValue;
             _result.Reset();
+            Recycle(reusable);
+        }
+
+        protected virtual void Recycle(bool reusable)
+        {
             if (!reusable)
                 return;
 

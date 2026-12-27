@@ -56,19 +56,39 @@ public sealed partial class AdmissionControlTests
     [Test]
     public async Task BoundConcurrencyWaitExpiresOnTheSystemQueueTimer()
     {
-        var options = QueuedConcurrencyOptions(TimeSpan.FromMilliseconds(250));
+        var options = QueuedConcurrencyOptions(TimeSpan.FromMilliseconds(600));
+        options.MaxQueuedCalls = 2;
         await using var controller = SharpLinkAdmissionController.Create(options, []);
         var context = CreateContext();
+        var limiter = controller.GlobalConcurrencyStateForTests!;
+        var timeout = TimeSpan.FromSeconds(5);
         using var holder = (await controller.AcquireAsync(context, 1, false, default)).Lease!;
         using var call = RentPlainAdmissionCall(1);
+        using var urgent = RentPlainAdmissionCall(2);
         var pending = controller.AcquireAsync(context, 32, true, default, default, call);
         Ensure(!pending.IsCompleted && controller.QueuedCalls == 1 && controller.QueuedBytes == 32,
             "the waiter must enter the queue before the timer expires");
-        var expired = await pending.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+
+        // The shorter RPC deadline replaces the original timer arm. Keep the
+        // holder and FIFO untouched after that wake so only a rearm can expire the head.
+        var deadline = RpcDeadline.Create(TimeSpan.FromMilliseconds(100), TimeProvider.System);
+        var earlier = controller.AcquireAsync(context, 16, true, deadline, default, urgent);
+        Ensure(!earlier.IsCompleted && limiter.WaitingCount == 2 && controller.QueuedBytes == 48,
+            "both waiters must share the same FIFO before the first expiry");
+        var firstExpiry = await earlier.AsTask().WaitAsync(timeout);
+        using var unexpectedUrgentLease = firstExpiry.Lease;
+        Ensure(deadline.IsExpired(TimeProvider.System) &&
+               firstExpiry == AdmissionDecision.Reject("deadline", SharpLinkErrorCode.DeadlineExceeded) &&
+               !pending.IsCompleted && limiter.WaitingCount == 1 && controller.QueuedCalls == 1 &&
+               controller.QueuedBytes == 32 && controller.ActivePermits == 1,
+            "the first wake must expire only the urgent tail and retain the original queue charge");
+
+        var expired = await pending.AsTask().WaitAsync(timeout);
         using var unexpectedLease = expired.Lease;
         Ensure(expired == AdmissionDecision.Reject("concurrency", "global") &&
-               controller.ActivePermits == 1 && controller.QueuedCalls == 0 && controller.QueuedBytes == 0,
-            "the queue timer must reject only the waiting call and preserve the holder");
+               limiter.WaitingCount == 0 && controller.ActivePermits == 1 &&
+               controller.QueuedCalls == 0 && controller.QueuedBytes == 0,
+            "the rearmed queue timer must expire the head and preserve the holder");
 
         holder.Dispose();
         using var recovered = (await controller.AcquireAsync(context, 1, false, default)).Lease;
