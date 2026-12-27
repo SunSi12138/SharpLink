@@ -79,6 +79,92 @@ public sealed class SendFrameConstructionTests
     }
 
     [Test]
+    public async Task AcceptedOneWayKeepsThePooledWriterAndByteChargeUntilFlush()
+    {
+        await using var fixture = new Fixture();
+        var session = fixture.Session;
+        var route = new PreparedContractRoute(session, default);
+        var pool = session.RuntimeContext.Buffers;
+        var writer = SharpLinkClient.RentSmallOneWayWriter(session);
+        using (writer.BeginPlainOneWay(1, 2, 3))
+        {
+            writer.GetSpan(1)[0] = 42;
+            writer.Advance(1);
+        }
+        var length = writer.WrittenCount;
+        var prepared = session.PrepareOutboundFrame(writer, default);
+        Ensure(session.TryEnqueuePreparedRequest(route, prepared, false, default, null,
+                out var emission, out var rejection) && emission == default && rejection is null,
+            "a plain OneWay is complete locally once the pump accepts it");
+        await fixture.Output.FirstFlushEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Ensure(route.Retire().IsCompletedSuccessfully, "route retirement can finish before the transport flushes");
+        Ensure(session.QueuedSendBytes == length && pool.CountRetainedCopiesForTests(writer) == 0,
+            "an in-flight OneWay must retain the exact encoded byte charge and its writer");
+
+        // Rent the flush marker before releasing the first write so it cannot reuse this writer.
+        var flushed = session.FlushSendQueueAsync();
+        fixture.Output.Release();
+        await flushed.AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        Ensure(session.QueuedSendBytes == 0 && pool.CountRetainedCopiesForTests(writer) == 1,
+            "flush must refund the charge and return the writer exactly once");
+        Ensure(await fixture.ReadRequestIdsAsync() is [1], "only the accepted request should be on the wire");
+    }
+
+    [Test]
+    [Arguments("retired")]
+    [Arguments("memory")]
+    [Arguments("count")]
+    [Arguments("span")]
+    [Arguments("full")]
+    [Arguments("disconnect")]
+    public async Task RejectedOneWayMustReturnTheWriterAndPreserveBothFailures(string path)
+    {
+        await using var fixture = new Fixture(32 * 1024);
+        var session = fixture.Session;
+        var route = new PreparedContractRoute(session, default);
+        var writer = Request(1, path == "full" ? 32 * 1024 : 0, ProtocolV2FrameFlags.OneWay);
+        writer.FailCleanup = true;
+        var prepared = session.PrepareOutboundFrame(writer, default);
+        var disconnect = new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "closed during capture");
+        Task? drain = null;
+        if (path == "retired")
+            await route.Retire();
+        else if (path is "memory" or "count" or "span")
+            writer.Fail = path;
+        else if (path == "disconnect")
+            writer.OnMemory = () =>
+            {
+                drain = route.Retire();
+                Ensure(!drain.IsCompleted, "retirement must wait for the current publisher");
+                session.NotifyDisconnected(disconnect);
+            };
+
+        var accepted = session.TryEnqueuePreparedRequest(route, prepared, false, default, null,
+            out var emission, out var rejection);
+        Ensure(!accepted && emission == default, "a rejected OneWay must not produce a receipt");
+        Ensure(rejection is AggregateException { InnerExceptions: [var primary, var cleanup] } &&
+               ReferenceEquals(cleanup, writer.CleanupFailure) && (path switch
+               {
+                   "retired" => primary is SharpLinkException { Code: SharpLinkErrorCode.Unavailable },
+                   "memory" or "count" or "span" => ReferenceEquals(primary, writer.ReadFailure),
+                   "full" => primary is SharpLinkException
+                   {
+                       Code: SharpLinkErrorCode.ResourceExhausted,
+                       DetailCode: SharpLinkErrorDetails.ResourceExhausted.SendQueueCapacity
+                   },
+                   _ => ReferenceEquals(primary, disconnect)
+               }), "the original rejection must precede the exact return failure");
+        Ensure(route.Retire().IsCompletedSuccessfully, "rejection must release the publisher");
+        if (path == "disconnect")
+        {
+            Ensure(drain is { IsCompletedSuccessfully: true } && writer.Returns == 1 && session.QueuedSendBytes == 0,
+                "disconnect during capture must leave no publisher, writer or queued bytes");
+            return;
+        }
+        await VerifyNextFrame(fixture, writer);
+    }
+
+    [Test]
     [Arguments("count", false)]
     [Arguments("span", false)]
     [Arguments("memory", false)]
@@ -222,10 +308,11 @@ public sealed class SendFrameConstructionTests
         throw new InvalidOperationException("The failed operation unexpectedly succeeded.");
     }
 
-    private static FailingWriter Request(long id, int payloadBytes = 0)
+    private static FailingWriter Request(long id, int payloadBytes = 0,
+        ProtocolV2FrameFlags flags = ProtocolV2FrameFlags.HasReturn)
     {
         var writer = new FailingWriter();
-        using var packet = writer.BeginPacketScope(ProtocolV2FrameType.Request, ProtocolV2FrameFlags.HasReturn, (ulong)id);
+        using var packet = writer.BeginPacketScope(ProtocolV2FrameType.Request, flags, (ulong)id);
         var span = writer.GetSpan(ProtocolV2Constants.RequestPrefixBytes + payloadBytes);
         BinaryPrimitives.WriteInt64LittleEndian(span, 1);
         BinaryPrimitives.WriteInt64LittleEndian(span[8..], 1);

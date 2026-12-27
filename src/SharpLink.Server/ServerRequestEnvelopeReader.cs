@@ -75,7 +75,8 @@ internal static class ServerRequestEnvelopeReader
         RpcDeadline resolvedDeadline,
         SharpLinkMetadata? retainedMetadata)
     {
-        const ProtocolV2FrameFlags plainFlags = ProtocolV2FrameFlags.HasReturn |
+        // OneWay changes how the call completes, but the request prefix has the same layout.
+        const ProtocolV2FrameFlags plainFlags = ProtocolV2FrameFlags.HasReturn | ProtocolV2FrameFlags.OneWay |
             ProtocolV2FrameFlags.Cancellable | ProtocolV2FrameFlags.HasTimeBudget;
         if (payload.IsSingleSegment && (flags & ~plainFlags) == 0)
         {
