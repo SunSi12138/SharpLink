@@ -828,6 +828,47 @@ public class ProtocolV2Tests
     }
 
     [Test]
+    public void FrameBoundaryShouldSurviveEmptySegmentsAndNonzeroOffsets()
+    {
+        var next = CreateFrame(ProtocolV2FrameType.Response, 0, 9, [7]);
+        // Share the backing of repeated chunks so the maximum-sized frame does
+        // not need a second large temporary array just to check cursor math.
+        const int max = SharpLinkProtocolOptions.MaxMaxFramePayloadBytes;
+        var limits = new SharpLinkProtocolOptions { MaxFramePayloadBytes = max };
+        var chunk = new byte[64 * 1024];
+        var header = MutateHeader(length: max, type: (byte)ProtocolV2FrameType.Response);
+        var first = new BufferSegment(new byte[5]);
+        var last = first;
+        void Append(ReadOnlyMemory<byte> bytes) => last = last.SetNext(new BufferSegment(bytes));
+        void Gap()
+        {
+            Append(ReadOnlyMemory<byte>.Empty);
+            Append(ReadOnlyMemory<byte>.Empty);
+        }
+
+        Gap();
+        Append(header.AsMemory(0, 4));
+        Gap();
+        Append(header.AsMemory(4));
+        Gap();
+        for (var written = 0; written < max; written += chunk.Length)
+            Append(chunk);
+        Gap();
+        Append(next);
+        Gap();
+        var source = new ReadOnlySequence<byte>(first, 5, last, 0);
+        var expected = source.Slice(ProtocolV2Constants.HeaderBytes + max);
+        var buffer = source;
+        Ensure(ProtocolV2FrameParser.TryReadFrame(ref buffer, limits, max, out var frame, out var body) &&
+               frame.RequestId == 1 && body.Length == max && buffer.Start.Equals(expected.Start) &&
+               buffer.Length == next.Length, "the maximum frame should consume exactly its own bytes");
+        Ensure(ProtocolV2FrameParser.TryReadFrame(ref buffer, limits, max, out frame, out body) &&
+               frame.RequestId == 9 && body.Length == 1 && body.ToArray()[0] == 7 && buffer.IsEmpty &&
+               buffer.Start.Equals(expected.Slice(next.Length).Start),
+            "empty segments around a frame boundary must not consume the next header");
+    }
+
+    [Test]
     public void InvalidDataFramesShouldFailAtTheOriginalValidationBoundary()
     {
         foreach (var type in new[] { ProtocolV2FrameType.StreamData, ProtocolV2FrameType.StreamComplete })
