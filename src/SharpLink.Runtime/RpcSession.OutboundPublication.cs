@@ -147,6 +147,46 @@ internal sealed partial class RpcSession
         return true;
     }
 
+    // A send without a receipt has no pending owner or emission waiter.
+    private bool TryEnqueueUnobservedFrame(IRpcByteBufferWriter packet, out Exception? rejection)
+    {
+        SendPump pump;
+        OwnedFrame frame;
+        try
+        {
+            pump = GetOrCreateActivePump();
+            if (packet is PooledByteBufferWriter pooled)
+            {
+                var memory = pooled.WrittenMemory;
+                frame = new OwnedFrame(pooled, memory, IsProtocolProgressFrame(memory.Span));
+            }
+            else
+            {
+                frame = new OwnedFrame(packet, false, null, IsProtocolProgressFrame(packet.WrittenSpan));
+            }
+        }
+        catch (Exception failure)
+        {
+            rejection = ReturnRejectedWriter(packet, failure);
+            return false;
+        }
+
+        // Construction can run custom code. Recheck shutdown before transferring ownership.
+        if (Volatile.Read(ref _terminal) is { } terminal)
+        {
+            rejection = ReturnRejectedWriter(packet, terminal.Exception);
+            return false;
+        }
+        var result = pump.TryAppend(frame, pending: false);
+        if (result != SendEnqueueResult.Accepted)
+        {
+            rejection = ReturnRejectedWriter(packet, CreateSendEnqueueFailure(result));
+            return false;
+        }
+        rejection = null;
+        return true;
+    }
+
     // Custom writer access and pump construction can run caller code. Capture
     // both before taking a pending call's gate, then recheck the slot there.
     // After admission, only immutable facts and the receipt remain accessible.
@@ -191,11 +231,7 @@ internal sealed partial class RpcSession
         }
 
         internal Exception ReturnRejected(Exception rejection)
-        {
-            try { _session.RuntimeContext.Buffers.Return(_frame.Owner); }
-            catch (Exception cleanup) { return new AggregateException(rejection, cleanup); }
-            return rejection;
-        }
+            => _session.ReturnRejectedWriter(_frame.Owner, rejection);
 
         internal ValueTask ObserveEmission(CancellationToken token)
         {
@@ -205,6 +241,13 @@ internal sealed partial class RpcSession
                 return default;
             return token.CanBeCanceled ? AwaitEmissionAsync(completion, token) : new ValueTask(completion.Task);
         }
+    }
+
+    private Exception ReturnRejectedWriter(IRpcByteBufferWriter writer, Exception rejection)
+    {
+        try { RuntimeContext.Buffers.Return(writer); }
+        catch (Exception cleanup) { return new AggregateException(rejection, cleanup); }
+        return rejection;
     }
 
     /// <summary>Maps a rejected admission result to the failure the caller has to observe.</summary>

@@ -329,6 +329,7 @@ internal sealed partial class SharpLinkClient
         private readonly ContractPreparation _preparation;
         private readonly bool _balancePreparedEndpoints;
         private readonly FrozenDictionary<long, PreparedClientMethodFacts> _methods;
+        private readonly StaticOneWayPath _plainOneWayPath;
 
         internal PreparedContractSite(SharpLinkClient client, ClientProxyRegistration registration,
             SharpLinkMetadata? metadata, ContractPreparation preparation, bool balancePreparedEndpoints = false)
@@ -340,6 +341,7 @@ internal sealed partial class SharpLinkClient
             _preparation = preparation;
             _balancePreparedEndpoints = balancePreparedEndpoints;
             _methods = registration.ContractPreparationState.GetMethods(registration.Descriptor);
+            _plainOneWayPath = this is IGeneratedProxySite ? StaticOneWayPath.GeneratedPlain : StaticOneWayPath.None;
         }
 
         public IRpcRuntimeContext RuntimeContext => _client.RuntimeContext;
@@ -724,7 +726,7 @@ internal sealed partial class SharpLinkClient
                 ? SharpLinkModuleRpcChannel.InvokeOneWayWithModule(_client, module, method, request, codec, streams,
                     metadata ?? _metadata, ct, prepared, facts.MetricIdentity, parent: in parentDeadline)
                 : _client.InvokeOneWay(method, request, codec, streams, metadata ?? _metadata, ct, prepared,
-                    facts.MetricIdentity, parent: in parentDeadline, oneWayPath: GetStaticOneWayPath(this, method.ClientStreamCount));
+                    facts.MetricIdentity, parent: in parentDeadline, oneWayPath: GetStaticOneWayPath(_plainOneWayPath, method.ClientStreamCount));
         }
 
         private PreparedBindingSite CaptureSiteForCall(RpcMethodDescriptor method, RpcMethodKind kind)

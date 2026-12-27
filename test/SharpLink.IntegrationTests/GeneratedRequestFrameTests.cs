@@ -41,12 +41,46 @@ public sealed class GeneratedRequestFrameTests
     }
 
     [Test]
+    [Arguments(0)]
+    [Arguments(1)]
+    [Arguments(1024)]
+    public void PlainOneWayMatchesTheRegularPacketLayoutAcrossGrowth(int payloadBytes)
+    {
+        const ulong requestId = 0xFEDCBA9876543210;
+        const long token = 0x0102030405060708;
+        const long method = long.MinValue + 42;
+        using var expected = new PooledByteBufferWriter(16);
+        using var actual = new PooledByteBufferWriter(16);
+        // A nonzero offset catches length backfills that overwrite a previous frame.
+        expected.WritePacket(ProtocolV2FrameType.Ping, ProtocolV2FrameFlags.None, 1);
+        actual.WritePacket(ProtocolV2FrameType.Ping, ProtocolV2FrameFlags.None, 1);
+        using (expected.BeginPacketScope(ProtocolV2FrameType.Request, ProtocolV2FrameFlags.OneWay, requestId))
+        {
+            var prefix = expected.GetSpan(ProtocolV2Constants.RequestPrefixBytes);
+            BinaryPrimitives.WriteInt64LittleEndian(prefix, token);
+            BinaryPrimitives.WriteInt64LittleEndian(prefix[sizeof(long)..], method);
+            expected.Advance(ProtocolV2Constants.RequestPrefixBytes);
+            WritePayload(expected, payloadBytes);
+        }
+        using (actual.BeginPlainOneWay(requestId, token, method))
+            WritePayload(actual, payloadBytes);
+
+        if (!expected.WrittenSpan.SequenceEqual(actual.WrittenSpan))
+            throw new InvalidOperationException("The complete OneWay frame must match the regular packet layout.");
+
+        static void WritePayload(PooledByteBufferWriter writer, int count)
+        {
+            writer.GetSpan(count)[..count].Fill(0xA5);
+            writer.Advance(count);
+        }
+    }
+
+    [Test]
     public async Task OnlySmallGeneratedPlainOneWayRequestsUseSmallInitialStorage()
     {
         using var context = new SharpLinkRuntimeContextBuilder().Build();
         await using var session = new RpcSession(new StreamTransportConnection(new MemoryStream()),
             new RpcSessionCreationOptions(RpcSessionRole.Client, context));
-        const ProtocolV2FrameFlags oneWay = ProtocolV2FrameFlags.OneWay;
         var codec = RequestCodec<IRequestFrameProbe_FixedAsync_Boolean_Int64>(context.Codecs);
         var request = new IRequestFrameProbe_FixedAsync_Boolean_Int64(true, 42);
         if (codec is not IRpcSizedCodec<IRequestFrameProbe_FixedAsync_Boolean_Int64> { CanExactSize: true } sized ||
@@ -57,12 +91,8 @@ public sealed class GeneratedRequestFrameTests
         if (!SharpLinkClient.CanSendSmallOneWay(codec, generated, false, null))
             throw new InvalidOperationException("The fixed request must qualify for a small writer.");
         var writer = SharpLinkClient.RentSmallOneWayWriter(session);
-        using (writer.BeginPacketScope(ProtocolV2FrameType.Request, oneWay, 1))
-        {
-            writer.GetSpan(ProtocolV2Constants.RequestPrefixBytes)[..ProtocolV2Constants.RequestPrefixBytes].Clear();
-            writer.Advance(ProtocolV2Constants.RequestPrefixBytes);
+        using (writer.BeginPlainOneWay(1, 2, 3))
             codec.Serialize(request, writer);
-        }
         if (writer.Capacity != 64 || writer.WrittenCount != ProtocolV2Constants.HeaderBytes +
             ProtocolV2Constants.RequestPrefixBytes + size)
             throw new InvalidOperationException("A fixed small request should fit in the first 64-byte slab.");

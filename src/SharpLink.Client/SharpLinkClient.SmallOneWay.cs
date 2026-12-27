@@ -6,10 +6,10 @@ internal sealed partial class SharpLinkClient
     // if its codec implements both interfaces used by generated requests.
     private interface IGeneratedProxySite { }
 
-    private static StaticOneWayPath GetStaticOneWayPath(PreparedContractSite site, int inputCount)
+    private static StaticOneWayPath GetStaticOneWayPath(StaticOneWayPath plain, int inputCount)
         => inputCount switch
         {
-            0 when site is IGeneratedProxySite => StaticOneWayPath.GeneratedPlain,
+            0 => plain,
             1 => StaticOneWayPath.SingleInput,
             _ => StaticOneWayPath.None
         };
@@ -17,6 +17,7 @@ internal sealed partial class SharpLinkClient
     // The generator advertises both interfaces for fixed OneWay payloads up to
     // 32 bytes. A custom proxy can also opt in. This is only an initial size hint,
     // so the writer can grow without calling user sizing code before serialization.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static bool CanSendSmallOneWay<TRequest>(IRpcCodec<TRequest> codec,
         StaticOneWayPath path, bool timed, SharpLinkMetadata? metadata)
         => path == StaticOneWayPath.GeneratedPlain && !timed && metadata is not { Count: > 0 } &&
@@ -37,12 +38,7 @@ internal sealed partial class SharpLinkClient
         var writer = RentSmallOneWayWriter(session);
         try
         {
-            using var packet = writer.BeginPacketScope(ProtocolV2FrameType.Request,
-                ProtocolV2FrameFlags.OneWay, unchecked((ulong)requestId));
-            var span = writer.GetSpan(ProtocolV2Constants.RequestPrefixBytes);
-            BinaryPrimitives.WriteInt64LittleEndian(span, binding.Token);
-            BinaryPrimitives.WriteInt64LittleEndian(span[8..], methodId);
-            writer.Advance(ProtocolV2Constants.RequestPrefixBytes);
+            using var packet = writer.BeginPlainOneWay(unchecked((ulong)requestId), binding.Token, methodId);
             codec.Serialize(request, writer);
         }
         catch
