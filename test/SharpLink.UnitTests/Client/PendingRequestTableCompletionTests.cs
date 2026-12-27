@@ -511,6 +511,44 @@ public sealed class PendingRequestTableCompletionTests
     }
 
     [Test]
+    [Arguments(false, false)]
+    [Arguments(false, true)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public void FailedTimerDisableShouldStillDisposeOnceAndPreserveTheFirstError(
+        bool alreadyDisposed, bool failDispose)
+    {
+        var clock = new FailingClock();
+        using var scheduler = new PendingDeadlineScheduler(clock, static () => { });
+        scheduler.Observe(RpcDeadline.Create(TimeSpan.FromMinutes(1), clock));
+        var disableError = alreadyDisposed ? new ObjectDisposedException("timer") : clock.Failure;
+        var disposeError = new InvalidOperationException("Timer disposal failed.");
+        var disposeCalls = 0;
+        clock.OnChange = () =>
+        {
+            scheduler.Dispose();
+            throw disableError;
+        };
+        clock.OnDispose = () =>
+        {
+            disposeCalls++;
+            if (failDispose)
+                throw disposeError;
+        };
+
+        Exception? observed = null;
+        try { scheduler.Dispose(); }
+        catch (Exception failure) { observed = failure; }
+        scheduler.Dispose();
+
+        var expected = alreadyDisposed ? (failDispose ? disposeError : null) : disableError;
+        if (!ReferenceEquals(observed, expected))
+            throw new InvalidOperationException("Unexpected timer shutdown error.", observed);
+        if (disposeCalls != 1 || clock.TimerClock.ActiveTimerCount != 0)
+            throw new InvalidOperationException("A failed disable must still release the timer exactly once.");
+    }
+
+    [Test]
     public void FailedClockDuringPostRegistrationDisposalShouldDrainTheLateSlot()
     {
         var clock = new FailingClock();
@@ -718,6 +756,7 @@ public sealed class PendingRequestTableCompletionTests
         internal readonly Exception Failure = new InvalidOperationException("Clock read failed.");
         internal int FailOnSample;
         internal Action? OnChange;
+        internal Action? OnDispose;
         internal Func<ITimer, bool>? OverrideChange;
         internal Action? OnSample;
         public override long TimestampFrequency => TimerClock.TimestampFrequency;
@@ -742,7 +781,12 @@ public sealed class PendingRequestTableCompletionTests
                 return inner.Change(dueTime, period);
             }
 
-            public void Dispose() => inner.Dispose();
+            public void Dispose()
+            {
+                inner.Dispose();
+                clock.OnDispose?.Invoke();
+            }
+
             public ValueTask DisposeAsync() => inner.DisposeAsync();
         }
     }
