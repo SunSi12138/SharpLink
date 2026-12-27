@@ -320,7 +320,7 @@ internal sealed partial class SharpLinkClient
             new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
-    internal class PreparedContractSite : IRpcContractChannel
+    internal partial class PreparedContractSite : IRpcContractChannel
     {
         private readonly SharpLinkClient _client;
         private readonly ClientProxyRegistration _registration;
@@ -709,24 +709,6 @@ internal sealed partial class SharpLinkClient
                     responseCodec, metadata ?? _metadata, cancellationToken, prepared, in parent, facts.MetricIdentity)
                 : _client.InvokeUnary(method, request, requestCodec, responseCodec, metadata ?? _metadata,
                     cancellationToken, prepared, in parent, facts.MetricIdentity);
-        }
-
-        ValueTask IRpcContractChannel.InvokeOneWayAsync<TRequest, TStreams>(RpcMethodDescriptor method, in TRequest request,
-            IRpcCodec<TRequest> codec, in TStreams streams, SharpLinkMetadata? metadata, CancellationToken ct, SharpLinkParentDeadline parentDeadline)
-            => InvokeOneWay(ValidateMethod(method), request, codec, streams, metadata, ct, parentDeadline);
-
-        private ValueTask InvokeOneWay<TRequest, TStreams>(PreparedClientMethodFacts facts, in TRequest request,
-            IRpcCodec<TRequest> codec, in TStreams streams, SharpLinkMetadata? metadata, CancellationToken ct, SharpLinkParentDeadline parentDeadline)
-            where TStreams : struct, IRpcClientStreamWriter
-        {
-            ct.ThrowIfCancellationRequested();
-            var method = facts.Descriptor;
-            var prepared = CaptureSiteForCall(method, RpcMethodKind.OneWay);
-            return _registration.Module is { } module
-                ? SharpLinkModuleRpcChannel.InvokeOneWayWithModule(_client, module, method, request, codec, streams,
-                    metadata ?? _metadata, ct, prepared, facts.MetricIdentity, parent: in parentDeadline)
-                : _client.InvokeOneWay(method, request, codec, streams, metadata ?? _metadata, ct, prepared,
-                    facts.MetricIdentity, parent: in parentDeadline, oneWayPath: GetStaticOneWayPath(_plainOneWayPath, method.ClientStreamCount));
         }
 
         private PreparedBindingSite CaptureSiteForCall(RpcMethodDescriptor method, RpcMethodKind kind)
