@@ -11,7 +11,7 @@ public sealed partial class DynamicEndpointIntegrationTests
         var initial = Endpoint("first", first.Port, "blue");
         var resolver = new ControllableResolver(new SharpLinkEndpointSnapshot(1, [initial]));
         var clock = new SharpLink.UnitTests.Runtime.ManualTimeProvider();
-        await using var client = SharpClientBuilder.Create().UseTimeProvider(clock)
+        await using var client = SharpClientBuilder.Create().DisableRequestTimeout().UseTimeProvider(clock)
             .UseEndpointResolver(resolver, SharpLinkTransportFactories.Sockets())
             .UseEndpointSelector(new IdSelector("second"))
             .Build();
@@ -72,7 +72,7 @@ public sealed partial class DynamicEndpointIntegrationTests
         var three = Endpoint("third", third.Port, "green");
         var resolver = new ControllableResolver(new SharpLinkEndpointSnapshot(1, [one]));
         var clock = new SharpLink.UnitTests.Runtime.ManualTimeProvider();
-        await using var client = SharpClientBuilder.Create().UseTimeProvider(clock)
+        await using var client = SharpClientBuilder.Create().DisableRequestTimeout().UseTimeProvider(clock)
             .UseEndpointResolver(resolver, SharpLinkTransportFactories.Sockets())
             .UseCluster(options => options.MinReadyEndpoints = 3)
             .UseEndpointSelector(new IdSelector("third"))

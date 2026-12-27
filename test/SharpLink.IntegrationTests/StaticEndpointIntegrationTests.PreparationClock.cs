@@ -9,7 +9,8 @@ public sealed partial class StaticEndpointIntegrationTests
     {
         await using var server = await TcpServerScope.StartAsync();
         var clock = new FailingPreparationClock();
-        var client = SharpClientBuilder.Create().UseTcp("127.0.0.1", server.Port).UseTimeProvider(clock).Build();
+        var client = SharpClientBuilder.Create().DisableRequestTimeout()
+            .UseTcp("127.0.0.1", server.Port).UseTimeProvider(clock).Build();
         var timeout = TimeSpan.FromSeconds(3);
         try
         {
