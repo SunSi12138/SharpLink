@@ -378,20 +378,22 @@ internal sealed partial class SharpLinkClient
             CancellationToken cancellationToken)
             => PrepareAsync(timeout, cancellationToken, observed);
 
+        internal ValueTask<ContractBindAck> PrepareAutomaticAsync(ClientConnection[] cohort, CancellationToken cancellationToken)
+            => PrepareAsync(RpcSession.ContractBindingTimeout, cancellationToken, null, cohort);
+
         private ValueTask<ContractBindAck> PrepareAsync(TimeSpan timeout, CancellationToken cancellationToken,
-            ObservedVersionTarget? observed)
+            ObservedVersionTarget? observed, ClientConnection[]? cohort = null)
         {
             ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
             ArgumentOutOfRangeException.ThrowIfGreaterThan(timeout, SharpLinkTimer.MaximumDelay);
             cancellationToken.ThrowIfCancellationRequested();
             var deadline = RpcDeadline.Create(timeout, _client._runtimeContext.TimeProvider);
             EnsureLocalReady();
-            ClientConnection[]? cohort = null;
             if (_balancePreparedEndpoints)
             {
                 if (observed is not null)
                     throw new NotSupportedException("An exact observed registration names one physical Session, not a cohort.");
-                cohort = _client.CaptureReadyPreparationConnections();
+                cohort ??= _client.CaptureReadyPreparationConnections();
                 if (cohort.Length == 0)
                     throw PreparedBindingSite.Unavailable();
                 if (cohort.Length > ContractPreparation.MaximumCohortSize)
@@ -638,7 +640,7 @@ internal sealed partial class SharpLinkClient
                 if (observation is null)
                     _client.ValidateRemoteContractOnConnection(_registration, session);
                 var ack = await session.PrepareContractBindingAsync(new ContractBind(contract, _hash,
-                    observation?.Target ?? default), ct).ConfigureAwait(false);
+                    observation?.Target ?? default), ct, localModule: _registration.Module).ConfigureAwait(false);
                 if (ack.Status == ContractBindStatus.Full)
                     throw CreatePreparedBindingCapacityError();
                 if (ack.Status != ContractBindStatus.Bound)

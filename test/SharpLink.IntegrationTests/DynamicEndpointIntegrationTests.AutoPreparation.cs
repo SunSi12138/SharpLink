@@ -1,7 +1,22 @@
+using SharpLink.UnitTests.Runtime;
+
 namespace SharpLink.IntegrationTests;
 
 public sealed partial class DynamicEndpointIntegrationTests
 {
+    private static readonly SharpLinkReconnectPolicy RefillPolicy =
+        new(TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(1), 1, 1, 1, TimeSpan.Zero);
+
+    private static async Task PublishAdditionAsync(ControllableResolver resolver, ManualTimeProvider clock,
+        SharpLinkEndpointSnapshot snapshot)
+    {
+        // Resolver additions use the reconnect delay before the new Session can bind.
+        var due = clock.GetTimestamp() + RefillPolicy.InitialDelay.Ticks;
+        await resolver.PublishAndWaitAsync(snapshot);
+        await WaitUntilAsync(() => clock.HasActiveTimerAt(due), TimeSpan.FromSeconds(4));
+        clock.Advance(RefillPolicy.InitialDelay);
+    }
+
     [Test]
     [NotInParallel]
     public async Task AutoPrepareShouldIsolateContractFailuresAndBackoff()
@@ -10,8 +25,9 @@ public sealed partial class DynamicEndpointIntegrationTests
         await using var second = await TcpServerScope.StartAsync("second");
         var initial = Endpoint("first", first.Port, "blue");
         var resolver = new ControllableResolver(new SharpLinkEndpointSnapshot(1, [initial]));
-        var clock = new SharpLink.UnitTests.Runtime.ManualTimeProvider();
+        var clock = new ManualTimeProvider();
         await using var client = SharpClientBuilder.Create().DisableRequestTimeout().UseTimeProvider(clock)
+            .UseReconnectPolicy(RefillPolicy)
             .UseEndpointResolver(resolver, SharpLinkTransportFactories.Sockets())
             .UseEndpointSelector(new IdSelector("second"))
             .Build();
@@ -41,23 +57,93 @@ public sealed partial class DynamicEndpointIntegrationTests
             recovered.TrySetResult(TimeSpan.FromTicks(clock.GetTimestamp()));
             return ValueTask.CompletedTask;
         };
-        await resolver.PublishAndWaitAsync(new SharpLinkEndpointSnapshot(2, [initial, Endpoint("second", second.Port, "green")]));
+        await PublishAdditionAsync(resolver, clock, new(2, [initial, Endpoint("second", second.Port, "green")]));
         var delay = TimeSpan.FromMilliseconds(250);
+        var due = clock.GetTimestamp() + delay.Ticks;
         await WaitUntilAsync(() => Volatile.Read(ref attempts) > 0 && Volatile.Read(ref rejected) > 0 &&
-            implementation.ContractPrepareWaitersForDiagnostics == 0 && clock.HasActiveTimerAt(delay.Ticks), timeout);
+            implementation.ContractPrepareWaitersForDiagnostics == 0 && clock.HasActiveTimerAt(due), timeout);
         // An unrelated opt-in pulses the shared worker. It must honor B's retry
         // deadline and must not acquire another grant for the unchanged A.
+        await client.CreateProxy<ICompressionService>(new RpcProxyOptions { BalancePreparedEndpoints = true })
+            .PrepareAsync(timeout).AsTask().WaitAsync(timeout);
+        var timers = clock.CreatedTimerCount;
         await client.CreateProxy<ICompressionService>(options).PrepareAsync(timeout).AsTask().WaitAsync(timeout);
+        await WaitUntilAsync(() => clock.CreatedTimerCount > timers && clock.HasActiveTimerAt(due), timeout);
         clock.Advance(delay);
         var waited = await recovered.Task.WaitAsync(timeout);
         await WaitUntilAsync(() => implementation.ContractPrepareWaitersForDiagnostics == 0, timeout);
-        Ensure(rejected == 1 && attempts == 2 && waited == delay,
+        Ensure(rejected == 1 && attempts == 2 && waited.Ticks == due,
             "one contract waits for a manifest change while another independently backs off");
         Ensure(await incompatible.Service.GetEndpointIdAsync() == "first" && second.OpenBindings == 2,
             "the failed cohort retains its healthy route and rolls back only its own new grant");
         a.BeforePublishingPreparationForTests = null;
         await incompatible.PrepareAsync(timeout);
         Ensure(await incompatible.Service.GetEndpointIdAsync() == "second", "manual recovery bypasses automatic deferral");
+    }
+
+    [Test]
+    [NotInParallel]
+    public async Task AutoPrepareShouldBackOffForTheCohortCapturedAfterAnotherContractWaits()
+    {
+        await using var first = await TcpServerScope.StartAsync("first");
+        await using var second = await TcpServerScope.StartAsync("second");
+        await using var third = await TcpServerScope.StartAsync("third");
+        var one = Endpoint("first", first.Port, "blue");
+        var two = Endpoint("second", second.Port, "green");
+        var three = Endpoint("third", third.Port, "green");
+        var resolver = new ControllableResolver(new SharpLinkEndpointSnapshot(1, [one]));
+        var clock = new ManualTimeProvider();
+        await using var client = SharpClientBuilder.Create().DisableRequestTimeout().UseTimeProvider(clock)
+            .UseReconnectPolicy(RefillPolicy)
+            .UseEndpointResolver(resolver, SharpLinkTransportFactories.Sockets())
+            .UseCluster(options => options.MinReadyEndpoints = 3)
+            .Build();
+        var implementation = (SharpLinkClient)client;
+        var timeout = TimeSpan.FromSeconds(5);
+        var options = new RpcProxyOptions { BalancePreparedEndpoints = true, AutoPrepareNewConnections = true };
+        await client.ConnectAsync();
+        await client.CreateProxy<IConnectionBehaviorService>(options).PrepareAsync(timeout);
+        await client.CreateProxy<ITestService>(options).PrepareAsync(timeout);
+
+        // FrozenDictionary order is unspecified. Block whichever contract runs first.
+        var leader = 0;
+        var leading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var retried = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var attempts = 0;
+        ValueTask Stage(int contract, CancellationToken token)
+        {
+            if (Interlocked.CompareExchange(ref leader, contract, 0) == 0)
+            {
+                leading.TrySetResult();
+                return new(release.Task.WaitAsync(token));
+            }
+            if (contract == leader)
+                return ValueTask.CompletedTask;
+            if (Interlocked.Increment(ref attempts) == 1)
+                throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "busy binding control");
+            retried.TrySetResult(clock.GetTimestamp());
+            return ValueTask.CompletedTask;
+        }
+        implementation.GetAutomaticSiteForTesting<IConnectionBehaviorService>()!.BeforePublishingPreparationForTests =
+            (_, token) => Stage(1, token);
+        implementation.GetAutomaticSiteForTesting<ITestService>()!.BeforePublishingPreparationForTests =
+            (_, token) => Stage(2, token);
+
+        await PublishAdditionAsync(resolver, clock, new(2, [one, two]));
+        await leading.Task.WaitAsync(timeout);
+        await PublishAdditionAsync(resolver, clock, new(3, [one, two, three]));
+        await client.WaitForReadinessAsync(3).AsTask().WaitAsync(timeout);
+        var delay = TimeSpan.FromMilliseconds(250);
+        var due = clock.GetTimestamp() + delay.Ticks;
+        release.TrySetResult();
+        await WaitUntilAsync(() => retried.Task.IsCompleted || clock.HasActiveTimerAt(due), timeout);
+        Ensure(!retried.Task.IsCompleted && Volatile.Read(ref attempts) == 1,
+            "the earlier topology pulse cannot reset the second contract's new backoff");
+        clock.Advance(delay);
+        Ensure(await retried.Task.WaitAsync(timeout) == due, "retry starts when the captured cohort's delay expires");
+        await WaitUntilAsync(() => implementation.ContractPrepareWaitersForDiagnostics == 0 &&
+            second.OpenBindings == 2 && third.OpenBindings == 2, timeout);
     }
 
     [Test]
@@ -71,8 +157,9 @@ public sealed partial class DynamicEndpointIntegrationTests
         var two = Endpoint("second", second.Port, "green");
         var three = Endpoint("third", third.Port, "green");
         var resolver = new ControllableResolver(new SharpLinkEndpointSnapshot(1, [one]));
-        var clock = new SharpLink.UnitTests.Runtime.ManualTimeProvider();
+        var clock = new ManualTimeProvider();
         await using var client = SharpClientBuilder.Create().DisableRequestTimeout().UseTimeProvider(clock)
+            .UseReconnectPolicy(RefillPolicy)
             .UseEndpointResolver(resolver, SharpLinkTransportFactories.Sockets())
             .UseCluster(options => options.MinReadyEndpoints = 3)
             .UseEndpointSelector(new IdSelector("third"))
@@ -101,9 +188,9 @@ public sealed partial class DynamicEndpointIntegrationTests
             largerStaged.TrySetResult();
             return new(publishLarger.Task.WaitAsync(token));
         };
-        await resolver.PublishAndWaitAsync(new SharpLinkEndpointSnapshot(2, [one, two]));
+        await PublishAdditionAsync(resolver, clock, new(2, [one, two]));
         await staged.Task.WaitAsync(timeout);
-        await resolver.PublishAndWaitAsync(new SharpLinkEndpointSnapshot(3, [one, two, three]));
+        await PublishAdditionAsync(resolver, clock, new(3, [one, two, three]));
         await client.WaitForReadinessAsync(3).AsTask().WaitAsync(timeout);
         var survivor = channel.PrepareAsync(timeout).AsTask();
         var impatient = channel.PrepareAsync(TimeSpan.FromMilliseconds(200)).AsTask();

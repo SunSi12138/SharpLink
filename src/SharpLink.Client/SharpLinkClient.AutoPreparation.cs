@@ -120,12 +120,9 @@ internal sealed partial class SharpLinkClient
     // operation at a time, so process opted-in contracts serially across the client.
     private async Task<RpcDeadline> PrepareNewConnectionsAsync(CancellationToken ct)
     {
-        var connections = CaptureReadyPreparationConnections();
-        if (connections.Length is 0 or > ContractPreparation.MaximumCohortSize)
-            return default;
-        var manifest = Volatile.Read(ref _remoteContractManifestSnapshot);
         var clock = _runtimeContext.TimeProvider;
         var next = default(RpcDeadline);
+        ClientConnection[]? connections = null;
         foreach (var registration in _assemblyRegistry.CaptureProxySnapshot().Values)
         {
             if (ct.IsCancellationRequested || Volatile.Read(ref _stopStarted) != 0)
@@ -134,17 +131,23 @@ internal sealed partial class SharpLinkClient
             if (Volatile.Read(ref cell.Automatic) is not { } automatic ||
                 registration.Module is { State: not SharpLinkDynamicModuleState.Running })
                 continue;
+            // A preceding contract may have awaited a Bind across topology changes.
+            // Eligibility, preparation and retry must describe the same physical peers.
+            connections ??= CaptureReadyPreparationConnections();
+            if (connections.Length is 0 or > ContractPreparation.MaximumCohortSize)
+                return default;
             var prepared = Volatile.Read(ref cell.Get().BalancedReady);
             if (prepared is null || Array.TrueForAll(connections, prepared.ContainsConnection))
             {
                 automatic.Reset();
                 continue;
             }
+            var manifest = Volatile.Read(ref _remoteContractManifestSnapshot);
             if (automatic.IsDue(connections, manifest, clock))
             {
                 try
                 {
-                    await automatic.Site.PrepareAsync(RpcSession.ContractBindingTimeout, ct).ConfigureAwait(false);
+                    await automatic.Site.PrepareAutomaticAsync(connections, ct).ConfigureAwait(false);
                     automatic.Reset();
                 }
                 catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException)
@@ -152,6 +155,7 @@ internal sealed partial class SharpLinkClient
                     var incompatible = error is SharpLinkException { Code: SharpLinkErrorCode.FailedPrecondition };
                     automatic.Defer(connections, clock, incompatible ? manifest : null);
                 }
+                connections = null;
             }
             if (automatic.RetryAt.HasValue &&
                 (!next.HasValue || automatic.RetryAt.IsEarlierOrEqual(next, clock.GetTimestamp())))

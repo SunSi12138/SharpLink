@@ -39,7 +39,7 @@ internal sealed partial class RpcSession
     }
 
     internal async Task<ContractBindAck> PrepareContractBindingAsync(ContractBind bind, CancellationToken cancellationToken,
-        VersionCoordinationChange? resuming = null)
+        VersionCoordinationChange? resuming = null, SharpLinkDynamicModule? localModule = null)
     {
         EnsureContractBindingReady(RpcSessionRole.Client);
         cancellationToken.ThrowIfCancellationRequested();
@@ -52,6 +52,11 @@ internal sealed partial class RpcSession
         ulong operation;
         lock (_preparedBindingGate)
         {
+            // A same-hash local replacement can prepare its own route while the old
+            // caller creates its timer. Check inside the Session admission gate so
+            // the old Bind cannot displace a grant published by that replacement.
+            if (localModule is { State: not SharpLinkDynamicModuleState.Running })
+                throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "The local contract registration retired.");
             if (resuming is { } change)
             {
                 if (!_versionSourceFrozen || _versionCandidate != change || bind.Contract != change.Contract ||
