@@ -217,6 +217,7 @@ public partial class SharpLinkServerInvocationTests
         using var logs = new CaptureLoggerFactory();
         var stub = new AdmissionProbeStub(oneWay);
         await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024, clock, logs);
+        harness.Server.UpdateCallCapacity(1, 1);
         harness.Server.EnableAdmissionControl(options => options.Global.UseConcurrency(1));
         var program = harness.Server.CurrentAdmissionProgramForTests!;
         var calls = harness.Connection.CallCancellations;
@@ -238,10 +239,14 @@ public partial class SharpLinkServerInvocationTests
                program.Controller.ActivePermits == 0 && program.ActiveUses == 0 &&
                program.DuplicateReleaseAttempts == 0 && harness.Connection.PreparedBindings.Snapshot().Users == 0,
             "failed deadline registration must retire the published generation and preserve the clock error");
+        Ensure(harness.GlobalActiveCalls == 0 && harness.Connection.ActiveCalls == 0 &&
+               harness.Server.ActiveDecodeCountForDiagnostics == 0 && harness.Server.DecodedBytesInFlightForDiagnostics == 0,
+            "failed deadline registration must leave call and decode capacity available");
         stub.Holder.Complete();
         await harness.Dispatch(2, flags, TimeSpan.FromSeconds(10)).AsTask().WaitAsync(timeout);
-        Ensure(stub.Invocations == 1 && stub.Holder.Consumptions == 1 && calls.Count == 0 && program.ActiveUses == 0,
-            "a subsequent timed request must still dispatch on this connection");
+        Ensure(stub.Invocations == 1 && stub.Holder.Consumptions == 1 && calls.Count == 0 && program.ActiveUses == 0 &&
+               harness.GlobalActiveCalls == 0 && harness.Connection.ActiveCalls == 0,
+            "a subsequent timed request must be able to use and return the only slot");
         await harness.Session.FlushSendQueueAsync().AsTask().WaitAsync(timeout);
         await output.Reader.CompleteAsync();
     }

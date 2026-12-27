@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test signed 3.0.0 interoperability and 2.0.3 rejection using isolated local package feeds."""
+"""Test signed 3.1.0 and 3.0.0 interoperability and 2.0.3 rejection using isolated local package feeds."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -17,10 +17,13 @@ from zipfile import ZipFile
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "test/fixtures/protocol-v2-cross-version"
 ABI_HOST = ROOT / "test/fixtures/protocol-v2-abi-host"
+BASELINE = "3.1.0"
+COMPATIBLE = "3.0.0"
 LEGACY = "2.0.3"
 PUBLISHED = {
     LEGACY: "4f9295ffb37ce68985051c11bfd9afc0e23166f3",
-    "3.0.0": "9b081c916e062c252767a556a8eda52b38ed8913",
+    COMPATIBLE: "9b081c916e062c252767a556a8eda52b38ed8913",
+    BASELINE: "de394a5bc5ab996c6d53462eb5f6a56d641cd5c5",
 }
 ABI = "sharplink-3.0-api5-prepared-contract-v1"
 CORE = ("SharpLink.Abstractions", "SharpLink.Client", "SharpLink.Runtime", "SharpLink.Sdk", "SharpLink.Server")
@@ -161,16 +164,21 @@ def verify_abi(host, plugin, version, candidate):
 def published_inputs(args, ledger):
     before = ledger["publishedBaseline"]
     version = before["version"]
-    require(version == "3.0.0" and before["commit"] == PUBLISHED[version],
-            "Expected the reviewed 3.0.0 baseline and source commit")
-    require(re.fullmatch(r"3\.\d+\.\d+", ledger["release"]) and ledger["release"] != version,
-            "Expected a distinct stable 3.x candidate")
+    require(version == BASELINE and before["commit"] == PUBLISHED[version],
+            f"Expected the reviewed {BASELINE} baseline and source commit")
+    candidate = ledger["release"]
+    require(re.fullmatch(r"3(?:\.(?:0|[1-9][0-9]*)){2}", candidate) and
+            tuple(map(int, candidate.split("."))) > tuple(map(int, BASELINE.split("."))),
+            "Expected a newer stable 3.x candidate")
+    require(bool(args.compatible) == bool(args.compatible_hashes),
+            "Supply --compatible and --compatible-hashes together")
     require(bool(args.legacy) == bool(args.legacy_hashes), "Supply --legacy and --legacy-hashes together")
-    # Keep the original two-directory CLI for the historical negative control.
-    # A combined run always requires both inventories in their explicit roles.
-    if not args.legacy and (args.baseline / f"SharpLink.Sdk.{LEGACY}.nupkg").is_file():
+    # Only the original two-directory CLI can use the baseline slot for the negative control.
+    if not args.compatible and not args.legacy and (args.baseline / f"SharpLink.Sdk.{LEGACY}.nupkg").is_file():
         version = LEGACY
     inputs = [(version, args.baseline, args.baseline_hashes)]
+    if args.compatible:
+        inputs.append((COMPATIBLE, args.compatible, args.compatible_hashes))
     if args.legacy:
         inputs.append((LEGACY, args.legacy, args.legacy_hashes))
     return inputs
@@ -195,7 +203,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for option in ("baseline", "baseline-hashes", "candidate", "candidate-hashes", "dependencies"):
         parser.add_argument("--" + option, type=Path, required=True)
-    parser.add_argument("--legacy", type=Path, help="Additional signed 2.0.3 negative control alongside 3.0.0")
+    parser.add_argument("--compatible", type=Path, help="Additional signed 3.0.0 interoperability control")
+    parser.add_argument("--compatible-hashes", type=Path, help="Trusted SHA256SUMS for the five 3.0.0 packages")
+    parser.add_argument("--legacy", type=Path, help="Additional signed 2.0.3 negative control")
     parser.add_argument("--legacy-hashes", type=Path, help="Trusted SHA256SUMS for the five 2.0.3 packages")
     parser.add_argument("--commit", required=True, help="Exact 40-hex candidate package source commit")
     parser.add_argument("--unsigned-candidate", action="store_true", help="Precheck only; published packages must be signed")

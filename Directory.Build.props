@@ -64,10 +64,11 @@
 
     <!-- Nuget包信息 -->
     <PropertyGroup>
-        <VersionPrefix>3.1.0</VersionPrefix>
+        <VersionPrefix>3.2.0</VersionPrefix>
         <!-- After the first release of a major, validate shipping packages against
              its published binary baseline as well as the reviewed API inventory. -->
         <PackageValidationBaselineVersion Condition="'$(PackageValidationBaselineVersion)' == '' and $([MSBuild]::VersionGreaterThan('$(VersionPrefix)', '2.0.0')) and $([MSBuild]::VersionLessThan('$(VersionPrefix)', '3.0.0'))">2.0.0</PackageValidationBaselineVersion>
+        <PackageValidationBaselineVersion Condition="'$(SharpLinkShippingLibrary)' == 'true' and '$(PackageValidationBaselineVersion)' == '' and $([MSBuild]::VersionGreaterThan('$(VersionPrefix)', '3.1.0')) and $([MSBuild]::VersionLessThan('$(VersionPrefix)', '4.0.0'))">3.1.0</PackageValidationBaselineVersion>
         <PackageValidationBaselineVersion Condition="'$(SharpLinkShippingLibrary)' == 'true' and '$(PackageValidationBaselineVersion)' == '' and $([MSBuild]::VersionGreaterThan('$(VersionPrefix)', '3.0.0')) and $([MSBuild]::VersionLessThan('$(VersionPrefix)', '4.0.0'))">3.0.0</PackageValidationBaselineVersion>
         <Authors>sunsi</Authors>
         <PackageLicenseExpression>MIT</PackageLicenseExpression>
