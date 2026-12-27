@@ -31,6 +31,17 @@ internal struct AdmissionRateWaitQueue
     internal readonly int Count => _count;
     internal readonly bool IsEmpty => _head is null;
 
+    // The timer lives as long as the limiter. The caller's ambient state belongs
+    // to its waiting continuation, never to the shared replenishment callback.
+    internal static ITimer CreateTimer(TimeProvider clock, TimerCallback callback, object owner)
+    {
+        if (ExecutionContext.IsFlowSuppressed())
+            return clock.CreateTimer(callback, owner, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+
+        using var flow = ExecutionContext.SuppressFlow();
+        return clock.CreateTimer(callback, owner, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+    }
+
     internal void Enqueue(IAdmissionRateWaiter waiter)
     {
         waiter.IsQueued = true;
