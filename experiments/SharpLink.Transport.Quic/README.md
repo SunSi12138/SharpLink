@@ -19,7 +19,9 @@ await using var client = SharpClientBuilder.Create()
     .UseConnectionPool(pool => pool.MinConnections = pool.MaxConnections = 3)
     .UseRequestTimeout(TimeSpan.FromSeconds(15))
     .Build();
+var proxy = client.CreateProxy<IMyService>(new RpcProxyOptions { BalancePreparedEndpoints = true });
 await client.ConnectAsync();
+await proxy.PrepareAsync(TimeSpan.FromSeconds(15));
 ```
 
 - 默认限制为 16 个接收工作任务、16 个监听积压名额、每连接 64 条并行双向流、0 条单向流和 64 个待交付会话。TLS 握手先于 SharpLink 连接准入，握手和客户端开流各自受时间限制。客户端单次工厂调用的 10 秒预算包括排队、建连和开流。连接空闲超时为 2 分钟。
@@ -40,7 +42,7 @@ dotnet "$probe10" smoke
 dotnet "$probe11" smoke
 ```
 
-`smoke` 用真实 UDP loopback 和内存中临时 CA 签发的 localhost 证书，检查握手、单次 accept 取消、同连接两流同时存在、单流挂起和重置、关闭接入方后已交付流继续读写、父连接关闭传播、错误根证书、错误主机名及 ALPN 拒绝。随后在同一个 SharpLink 监听服务上建立三个会话执行生成代理的混合 RPC。成功时输出 `QUIC_SMOKE_PASS`。
+`smoke` 用真实 UDP loopback 和内存中临时 CA 签发的 localhost 证书，检查握手、单次 accept 取消、同连接两流同时存在、单流挂起和重置、关闭接入方后已交付流继续读写、最后一个会话释放后对端收到父连接关闭、父连接中止传播、错误根证书和错误主机名。ALPN 先以正确协议握手，再只改变协议名，要求明确的协商失败或 TLS `no_application_protocol` 警报。随后在同一个 SharpLink 监听服务上建立三个会话，以 6 个并发调用方执行 24 次混合 RPC，要求三个会话都实际完成业务请求。成功时输出 `QUIC_SMOKE_PASS`。
 
 ## 双进程和跨版本
 
@@ -64,6 +66,7 @@ wait "$server_pid" && test "$client_status" -eq 0
 
 分别交换两端运行时，覆盖 10→10、10→11、11→10 和 11→11。两端传输参数同时改为 `tcp` 即使用 TLS 1.3 TCP 对照。两项使用同样的证书校验策略、会话池大小和业务契约。进程退出码非零时整轮无效。
 
-- `sessions` 固定 1–64，`concurrency` 为 1–1024，`count` 为 1–1,000,000，`warmup` 为 0–1,000,000（默认 12）。先单独执行一次 Unary，再串行预热，最后按固定并发闭环发出 `count` 次 RPC。`mixed` 按 Unary、Named、Duplex 循环。Named 校验两路输入，Duplex 逐条回显。每方向 8 条 4096 字节消息，校验操作 ID、方向、顺序、数量与完整内容。
+- `sessions` 固定 1–64，`concurrency` 与 `count` 都必须至少为会话数，上限分别为 1024、1,000,000。`warmup` 为 0–1,000,000（默认 12）。代理启用 `BalancePreparedEndpoints`，在显式准备好的会话中优先选择低负载会话。串行调用不保证轮转。先单独执行一次 Unary，再串行预热，最后按固定并发闭环发出 `count` 次 RPC。`mixed` 按 Unary、Named、Duplex 循环。Named 校验两路输入，Duplex 逐条回显。每方向 8 条 4096 字节业务消息，校验操作 ID、方向、顺序、数量与完整内容。回复另含服务端注入的会话标识，Duplex 的所有回包必须来自同一会话。
+- `sessionIds` 记录客户端建连，`callsPerServerSession` 按实际回复中的 `SharpLinkCallContextValue.SessionId` 统计测量窗口内验证成功的 RPC，排除首调和预热。未命中所有会话即视为拓扑验证失败。QUIC 还要求两端各自只有一个父连接 ID 且双方流 ID 集合完全相等。
 - 最后一行 JSON 保存 `connectUs`（整个池就绪）、`prepareUs`、`firstCallUs`、`physicalConnections`、`sessionIds`、`topologyValid`、`errors` 和成功吞吐 `throughput`（RPC/s）。`operations` 和 `latencyUs` 按操作序号对齐，失败样本为 null，P50/P95/P99 按成功样本的最近秩计算。混合负载应再按操作类型拆分，另报错误数。任一错误、池连接不足或新增拨号都会使该轮返回失败。
 - 探针不改变网络配置。弱网对照需另行控制和记录双向延迟、抖动、丢包与带宽，保持相同会话数、并发和工作量，交换测试顺序、重复采样。闭环结果不包含固定到达率下的排队等待。没有预设 QUIC 的 P99 优势。

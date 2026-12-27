@@ -98,7 +98,7 @@ internal static class Program
     internal static async Task<int> RunClientAsync(string transport, IPEndPoint endpoint, X509Certificate2 root,
         int sessions, int concurrency, int count, string workload, int warmup, CancellationToken token)
     {
-        if (sessions is < 1 or > 64 || concurrency is < 1 or > 1024 || count is < 1 or > 1_000_000 ||
+        if (sessions is < 1 or > 64 || concurrency < sessions || concurrency > 1024 || count < sessions || count > 1_000_000 ||
             warmup is < 0 or > 1_000_000 || workload is not ("unary" or "named" or "duplex" or "mixed"))
             throw new ArgumentException("Invalid workload or bounds (see README).");
 
@@ -109,7 +109,7 @@ internal static class Program
         await using var client = SharpClientBuilder.Create().UseTransport(factory)
             .UseRequestTimeout(TimeSpan.FromSeconds(15))
             .UseConnectionPool(pool => pool.MinConnections = pool.MaxConnections = sessions).Build();
-        var proxy = client.CreateProxy<IProbeService>();
+        var proxy = client.CreateProxy<IProbeService>(new RpcProxyOptions { BalancePreparedEndpoints = true });
         var timer = Stopwatch.StartNew();
         await client.ConnectAsync(token);
         var ready = await client.WaitForReadinessAsync(1, token);
@@ -129,6 +129,7 @@ internal static class Program
 
         var operations = Enumerable.Range(0, count).Select(i => kinds[i % kinds.Length]).ToArray();
         var latencyUs = new double?[count];
+        var serverSessionIds = new string?[count];
         var errors = 0;
         var next = -1;
         async Task WorkerAsync()
@@ -144,7 +145,7 @@ internal static class Program
                 var start = Stopwatch.GetTimestamp();
                 try
                 {
-                    await Payload.InvokeAsync(proxy.Service, operations[id], id, deadline.Token);
+                    serverSessionIds[id] = await Payload.InvokeAsync(proxy.Service, operations[id], id, deadline.Token);
                     latencyUs[id] = Stopwatch.GetElapsedTime(start).TotalMicroseconds;
                 }
                 catch (Exception ex) when (!token.IsCancellationRequested)
@@ -163,16 +164,41 @@ internal static class Program
         var sample = latencyUs.OfType<double>().Order().ToArray();
         double? Percentile(double p) => sample.Length == 0 ? null : sample[(int)Math.Ceiling(p * sample.Length) - 1];
         var sessionIds = factory.SessionIds.ToArray();
+        var callsPerServerSession = serverSessionIds.OfType<string>().CountBy(id => id).ToDictionary();
         var physicalConnections = quic?.ConnectionsOpened ?? sessionIds.Length;
         var topologyValid = finalReady == sessions && sessionIds.Length == sessions &&
-            sessionIds.Distinct().Count() == sessions && physicalConnections == (quic is null ? sessions : 1);
+            sessionIds.Distinct().Count() == sessions && physicalConnections == (quic is null ? sessions : 1) &&
+            callsPerServerSession.Count == sessions && callsPerServerSession.Values.Sum() == sample.Length &&
+            (quic is null || MatchingStreams(sessionIds, callsPerServerSession.Keys));
         Console.WriteLine(JsonSerializer.Serialize(new
         {
             transport, runtime = Environment.Version.ToString(), pid = Environment.ProcessId, sessions,
-            physicalConnections, sessionIds, topologyValid, concurrency, workload, warmup, count, errors,
+            physicalConnections, sessionIds, callsPerServerSession, topologyValid, concurrency, workload, warmup, count, errors,
             connectUs, prepareUs, firstCallUs, elapsedSeconds, throughput = sample.Length / elapsedSeconds,
             p50Us = Percentile(0.5), p95Us = Percentile(0.95), p99Us = Percentile(0.99), latencyUs, operations
         }));
         return errors == 0 && topologyValid && sample.Length == count ? 0 : 1;
+    }
+
+    // Parent GUIDs are local to each process; QUIC stream IDs agree across the wire.
+    private static bool MatchingStreams(IEnumerable<string> client, IEnumerable<string> server)
+    {
+        static HashSet<long> Streams(IEnumerable<string> ids)
+        {
+            string? parent = null;
+            var streams = new HashSet<long>();
+            foreach (var id in ids)
+            {
+                var parts = id.Split('/');
+                if (parts.Length != 2 || !Guid.TryParseExact(parts[0], "N", out _) ||
+                    !long.TryParse(parts[1], out var stream) || !streams.Add(stream))
+                    throw new InvalidDataException("Invalid QUIC session identifier.");
+                parent ??= parts[0];
+                if (parent != parts[0])
+                    throw new InvalidDataException("Multiple QUIC connections observed.");
+            }
+            return streams;
+        }
+        return Streams(client).SetEquals(Streams(server));
     }
 }

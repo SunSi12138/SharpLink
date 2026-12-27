@@ -6,7 +6,8 @@ internal static class Smoke
     {
         using var certs = new TestCertificates();
         await VerifyStreamsAsync(certs, token);
-        await VerifyDisconnectAsync(certs, token);
+        await VerifyDisconnectAsync(certs, false, token);
+        await VerifyDisconnectAsync(certs, true, token);
         await using var host = await Program.StartAsync("quic", new IPEndPoint(IPAddress.Loopback, 0),
             certs.Server, token);
         var endpoint = (IPEndPoint)host.Endpoint;
@@ -21,7 +22,7 @@ internal static class Smoke
         await host.Runtime.WaitForShutdownAsync(token);
     }
 
-    private static async Task VerifyDisconnectAsync(TestCertificates certs, CancellationToken token)
+    private static async Task VerifyDisconnectAsync(TestCertificates certs, bool releaseLastOwner, CancellationToken token)
     {
         await using var listener = await QuicServerTransportListener.ListenAsync(
             new IPEndPoint(IPAddress.Loopback, 0), certs.Server, token);
@@ -32,6 +33,7 @@ internal static class Smoke
             RemoteEndPoint = listener.LocalEndPoint,
             DefaultStreamErrorCode = 1,
             DefaultCloseErrorCode = 0,
+            MaxInboundBidirectionalStreams = 1,
             ClientAuthenticationOptions = tls
         }, token);
         await using var first = await peer.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, token);
@@ -42,6 +44,32 @@ internal static class Smoke
         await second.WriteAsync(new byte[] { 2 }, token);
         await using var remoteSecond = await listener.AcceptAsync(token);
         await ReceiveAsync(remoteSecond, 2, token);
+
+        if (releaseLastOwner)
+        {
+            // Observe the peer's CONNECTION_CLOSE directly, with no pending stream read
+            // that could mistake a stream FIN or RESET for physical connection teardown.
+            var close = peer.AcceptInboundStreamAsync(token).AsTask();
+            await listener.DisposeAsync();
+            await remoteFirst.DisposeAsync();
+            await SendAsync(remoteSecond, 3, token);
+            var buffer = new byte[1];
+            if (await second.ReadAsync(buffer, token) != 1 || buffer[0] != 3 || close.IsCompleted)
+                throw new InvalidDataException("Connection closed before the last session ended.");
+            await remoteSecond.DisposeAsync();
+            QuicStream unexpected;
+            try
+            {
+                unexpected = await close.WaitAsync(TimeSpan.FromSeconds(5), token);
+            }
+            catch (QuicException ex) when (ex.QuicError == QuicError.ConnectionAborted &&
+                ex.ApplicationErrorCode == 0)
+            {
+                return;
+            }
+            await unexpected.DisposeAsync();
+            throw new InvalidDataException("Unexpected server-initiated stream.");
+        }
 
         async Task ObserveCloseAsync(ITransportConnection session)
         {
@@ -66,25 +94,27 @@ internal static class Smoke
         X509Certificate2 root, CancellationToken token)
     {
         await using var factory = new QuicClientTransportFactory(endpoint, name, root);
+        ITransportConnection unexpected;
         try
         {
-            await using var unexpected = await factory.ConnectAsync(token);
+            unexpected = await factory.ConnectAsync(token);
         }
         catch (AuthenticationException)
         {
             return;
         }
+        await unexpected.DisposeAsync();
         throw new InvalidDataException("A peer with an invalid certificate was accepted.");
     }
 
     private static async Task ExpectProtocolFailureAsync(IPEndPoint endpoint, X509Certificate2 root,
         CancellationToken token)
     {
-        var tls = TestCertificates.ClientTls(root);
-        tls.ApplicationProtocols = [new SslApplicationProtocol("different-protocol")];
-        try
+        ValueTask<QuicConnection> ConnectAsync(string protocol)
         {
-            await using var unexpected = await QuicConnection.ConnectAsync(new QuicClientConnectionOptions
+            var tls = TestCertificates.ClientTls(root);
+            tls.ApplicationProtocols = [new SslApplicationProtocol(protocol)];
+            return QuicConnection.ConnectAsync(new QuicClientConnectionOptions
             {
                 RemoteEndPoint = endpoint,
                 DefaultStreamErrorCode = 1,
@@ -93,16 +123,36 @@ internal static class Smoke
                 HandshakeTimeout = TimeSpan.FromSeconds(10)
             }, token);
         }
-        catch (AuthenticationException)
+        const string expected = "sharplink-v2-exp1";
+        await using var control = await ConnectAsync(expected);
+        if (control.NegotiatedApplicationProtocol != new SslApplicationProtocol(expected) ||
+            control.SslProtocol != SslProtocols.Tls13)
+            throw new InvalidDataException("ALPN positive control failed.");
+        QuicConnection unexpected;
+        try
+        {
+            unexpected = await ConnectAsync("different-protocol");
+        }
+        catch (AuthenticationException ex) when (IsAlpnFailure(ex.HResult))
         {
             return;
         }
-        catch (QuicException ex) when (ex.QuicError is QuicError.TransportError or QuicError.ConnectionRefused
-            or QuicError.ConnectionAborted)
+        catch (QuicException ex) when (ex.QuicError == QuicError.TransportError &&
+            ex.TransportErrorCode == 0x178) // QUIC CRYPTO_ERROR + TLS no_application_protocol (120).
         {
             return;
         }
+        await unexpected.DisposeAsync();
         throw new InvalidDataException("A peer with a mismatched ALPN was accepted.");
+    }
+
+    // System.Net.Quic ThrowHelper preserves the native status in HResult. Accept only
+    // QUIC_STATUS_ALPN_NEG_FAILURE or QUIC_STATUS_TLS_ALERT(120) from msquic_{posix,winuser}.h.
+    private static bool IsAlpnFailure(int status)
+    {
+        if (OperatingSystem.IsWindows())
+            return unchecked((uint)status) is 0x80410007 or 0x80410178;
+        return status == (OperatingSystem.IsMacOS() ? 42 : 92) || status == 0x0BEBC378;
     }
 
     private static async Task VerifyStreamsAsync(TestCertificates certs, CancellationToken token)

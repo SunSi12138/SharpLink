@@ -7,40 +7,59 @@ namespace SharpLink.Transport.Quic.Tests;
 [RpcContract]
 public interface IProbeService : IService
 {
-    ValueTask<int> EchoAsync(int operation, CancellationToken cancellationToken);
+    ValueTask<ProbeReply> EchoAsync(int operation, CancellationToken cancellationToken,
+        SharpLinkCallContextValue context = default);
 
-    ValueTask<int> NamedAsync(int operation, IAsyncEnumerable<byte[]> left,
-        IAsyncEnumerable<byte[]> right, CancellationToken cancellationToken);
+    ValueTask<ProbeReply> NamedAsync(int operation, IAsyncEnumerable<byte[]> left,
+        IAsyncEnumerable<byte[]> right, CancellationToken cancellationToken,
+        SharpLinkCallContextValue context = default);
 
-    IAsyncEnumerable<byte[]> DuplexAsync(int operation, IAsyncEnumerable<byte[]> input,
-        CancellationToken cancellationToken);
+    IAsyncEnumerable<ProbeReply> DuplexAsync(int operation, IAsyncEnumerable<byte[]> input,
+        CancellationToken cancellationToken, SharpLinkCallContextValue context = default);
+}
+
+public sealed class ProbeReply
+{
+    public int Operation { get; init; }
+    public string SessionId { get; init; } = string.Empty;
+    public byte[] Data { get; init; } = [];
 }
 
 [RpcService]
 public sealed class ProbeService : IProbeService
 {
-    public ValueTask<int> EchoAsync(int operation, CancellationToken cancellationToken)
+    private static ProbeReply Reply(int operation, SharpLinkCallContextValue context, byte[]? data = null)
+        => new()
+        {
+            Operation = operation,
+            SessionId = context.SessionId ?? throw new InvalidDataException("Missing server session."),
+            Data = data ?? []
+        };
+
+    public ValueTask<ProbeReply> EchoAsync(int operation, CancellationToken cancellationToken,
+        SharpLinkCallContextValue context = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return ValueTask.FromResult(operation);
+        return ValueTask.FromResult(Reply(operation, context));
     }
 
-    public async ValueTask<int> NamedAsync(int operation, IAsyncEnumerable<byte[]> left,
-        IAsyncEnumerable<byte[]> right, CancellationToken cancellationToken)
+    public async ValueTask<ProbeReply> NamedAsync(int operation, IAsyncEnumerable<byte[]> left,
+        IAsyncEnumerable<byte[]> right, CancellationToken cancellationToken,
+        SharpLinkCallContextValue context = default)
     {
         await Task.WhenAll(Payload.ValidateAsync(left, operation, 1, cancellationToken),
             Payload.ValidateAsync(right, operation, 2, cancellationToken));
-        return operation;
+        return Reply(operation, context);
     }
 
-    public async IAsyncEnumerable<byte[]> DuplexAsync(int operation, IAsyncEnumerable<byte[]> input,
-        [EnumeratorCancellation] CancellationToken cancellationToken)
+    public async IAsyncEnumerable<ProbeReply> DuplexAsync(int operation, IAsyncEnumerable<byte[]> input,
+        [EnumeratorCancellation] CancellationToken cancellationToken, SharpLinkCallContextValue context = default)
     {
         var sequence = 0;
         await foreach (var item in input.WithCancellation(cancellationToken))
         {
             Payload.Validate(item, operation, 1, sequence++);
-            yield return item;
+            yield return Reply(operation, context, item);
         }
         Payload.VerifyCount(sequence);
     }
@@ -94,22 +113,35 @@ internal static class Payload
         VerifyCount(sequence);
     }
 
-    internal static async Task InvokeAsync(IProbeService service, string operation, int id, CancellationToken token)
+    internal static async Task<string> InvokeAsync(IProbeService service, string operation, int id, CancellationToken token)
     {
+        static string Session(ProbeReply reply, int expected)
+        {
+            if (reply.Operation != expected || string.IsNullOrWhiteSpace(reply.SessionId))
+                throw new InvalidDataException("Missing server session or wrong operation ID.");
+            return reply.SessionId;
+        }
+
         switch (operation)
         {
             case "duplex":
+                string? session = null;
+                var sequence = 0;
                 var replies = service.DuplexAsync(id, Generate(id, 1), token);
-                await ValidateAsync(replies, id, 1, token);
-                break;
+                await foreach (var reply in replies.WithCancellation(token))
+                {
+                    var observed = Session(reply, id);
+                    session ??= observed;
+                    if (session != observed)
+                        throw new InvalidDataException("Session changed during a duplex RPC.");
+                    Validate(reply.Data, id, 1, sequence++);
+                }
+                VerifyCount(sequence);
+                return session!;
             case "named":
-                if (await service.NamedAsync(id, Generate(id, 1), Generate(id, 2), token) != id)
-                    throw new InvalidDataException("Named response ID mismatch.");
-                break;
+                return Session(await service.NamedAsync(id, Generate(id, 1), Generate(id, 2), token), id);
             case "unary":
-                if (await service.EchoAsync(id, token) != id)
-                    throw new InvalidDataException("Unary response ID mismatch.");
-                break;
+                return Session(await service.EchoAsync(id, token), id);
             default:
                 throw new ArgumentException("Unknown workload.", nameof(operation));
         }
