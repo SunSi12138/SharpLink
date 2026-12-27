@@ -21,6 +21,7 @@ public interface IProbeService : IService
 public sealed class ProbeReply
 {
     public int Operation { get; init; }
+    public string Method { get; init; } = string.Empty;
     public bool Authenticated { get; init; }
     public string SessionId { get; init; } = string.Empty;
     public byte[] Data { get; init; } = [];
@@ -29,10 +30,13 @@ public sealed class ProbeReply
 [RpcService]
 public sealed class ProbeService : IProbeService
 {
-    private static ProbeReply Reply(int operation, SharpLinkCallContextValue context, byte[]? data = null)
+    internal ProbeLedger? Ledger { get; init; }
+
+    private static ProbeReply Reply(int operation, string method, SharpLinkCallContextValue context, byte[]? data = null)
         => new()
         {
             Operation = operation,
+            Method = method,
             Authenticated = context.Authentication?.Subject == ProbeCredential.Subject,
             SessionId = context.SessionId ?? throw new InvalidDataException("Missing server session."),
             Data = data ?? []
@@ -41,29 +45,39 @@ public sealed class ProbeService : IProbeService
     public ValueTask<ProbeReply> EchoAsync(int operation, CancellationToken cancellationToken,
         SharpLinkCallContextValue context = default)
     {
+        using var call = Ledger?.Begin(operation, "unary", context);
         cancellationToken.ThrowIfCancellationRequested();
-        return ValueTask.FromResult(Reply(operation, context));
+        var reply = Reply(operation, "unary", context);
+        call?.Complete();
+        return ValueTask.FromResult(reply);
     }
 
     public async ValueTask<ProbeReply> NamedAsync(int operation, IAsyncEnumerable<byte[]> left,
         IAsyncEnumerable<byte[]> right, CancellationToken cancellationToken,
         SharpLinkCallContextValue context = default)
     {
-        await Task.WhenAll(Payload.ValidateAsync(left, operation, 1, cancellationToken),
+        using var call = Ledger?.Begin(operation, "named", context);
+        var counts = await Task.WhenAll(Payload.ValidateAsync(left, operation, 1, cancellationToken),
             Payload.ValidateAsync(right, operation, 2, cancellationToken));
-        return Reply(operation, context);
+        var reply = Reply(operation, "named", context);
+        call?.Complete(left: counts[0], right: counts[1]);
+        return reply;
     }
 
     public async IAsyncEnumerable<ProbeReply> DuplexAsync(int operation, IAsyncEnumerable<byte[]> input,
         [EnumeratorCancellation] CancellationToken cancellationToken, SharpLinkCallContextValue context = default)
     {
+        using var call = Ledger?.Begin(operation, "duplex", context);
         var sequence = 0;
+        var output = 0;
         await foreach (var item in input.WithCancellation(cancellationToken))
         {
             Payload.Validate(item, operation, 1, sequence++);
-            yield return Reply(operation, context, item);
+            yield return Reply(operation, "duplex", context, item);
+            output++;
         }
         Payload.VerifyCount(sequence);
+        call?.Complete(left: sequence, output: output);
     }
 }
 
@@ -106,13 +120,14 @@ internal static class Payload
             throw new InvalidDataException($"Expected {Count} items, received {actual}.");
     }
 
-    internal static async Task ValidateAsync(IAsyncEnumerable<byte[]> items, int operation,
+    internal static async Task<int> ValidateAsync(IAsyncEnumerable<byte[]> items, int operation,
         int direction, CancellationToken token)
     {
         var sequence = 0;
         await foreach (var item in items.WithCancellation(token))
             Validate(item, operation, direction, sequence++);
         VerifyCount(sequence);
+        return sequence;
     }
 
     internal static async Task<string> InvokeAsync(IProbeService service, string operation, int id,
@@ -122,8 +137,8 @@ internal static class Payload
         {
             if (reply.Authenticated != authenticated)
                 throw new InvalidDataException("Unexpected server authentication state.");
-            if (reply.Operation != expected || string.IsNullOrWhiteSpace(reply.SessionId))
-                throw new InvalidDataException("Missing server session or wrong operation ID.");
+            if (reply.Operation != expected || reply.Method != operation || string.IsNullOrWhiteSpace(reply.SessionId))
+                throw new InvalidDataException("Missing server session or wrong operation ID or method.");
             return reply.SessionId;
         }
 

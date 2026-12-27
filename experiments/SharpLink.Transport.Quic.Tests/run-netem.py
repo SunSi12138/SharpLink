@@ -2,6 +2,7 @@
 """Paired, closed-loop SharpLink RPC measurements on disposable Ubuntu runners."""
 
 import argparse
+from collections import Counter
 import contextlib
 import hashlib
 import json
@@ -119,10 +120,10 @@ def network(folder):
             ip("-n", name, "link", "set", "lo", "up")
             ip("-n", name, "addr", "add", f"{address}/30", "dev", "rpc0")
             ip("-n", name, "link", "set", "rpc0", "mtu", "1500", "up")
-            run(*ns_command(name, "ethtool", "-K", "rpc0", "tso", "off", "gso", "off", "gro", "off"))
+            run(*ns_command(name, "ethtool", "-K", "rpc0", "tso", "off", "gso", "off", "gro", "off",
+                            "tx-udp-segmentation", "off"))
             flags = run(*ns_command(name, "ethtool", "-k", "rpc0"))
-            for feature in ("tcp-segmentation-offload", "generic-segmentation-offload", "generic-receive-offload"):
-                require(f"{feature}: off" in flags, f"{feature} still enabled in {name}")
+            verify_offloads(flags, name)
             details[name] = dict(address=address, offloads=flags,
                                  links=json.loads(ip("-n", name, "-j", "addr", "show")))
         save(folder / "network.json", details)
@@ -142,6 +143,13 @@ def network(folder):
                 errors.append(str(exc))
         save(folder / "cleanup.json", dict(created=created, errors=errors))
         require(not errors, f"namespace cleanup incomplete: {errors}")
+
+
+def verify_offloads(flags, name):
+    for feature in ("tcp-segmentation-offload", "generic-segmentation-offload", "generic-receive-offload",
+                    "tx-udp-segmentation"):
+        require(re.search(rf"^\s*{feature}: off(?: \[fixed\])?$", flags, re.MULTILINE),
+                f"{feature} not verified off in {name}")
 
 
 def configure(names, args, number, folder):
@@ -164,7 +172,10 @@ def counters(config, folder, phase):
                 f"missing netem configuration or counters on {name}: {text}")
         require(re.search(r"\bseed " + params[-1] + r"\b", text), f"unexpected netem seed on {name}: {text}")
         size, packets, dropped = map(int, match.groups())
-        result[name] = dict(bytes=size, packets=packets, dropped=dropped, raw=text)
+        link, = json.loads(ip("-n", name, "-j", "-s", "link", "show", "dev", "rpc0"))
+        require(link["ifname"] == "rpc0", f"unexpected link in {name}")
+        tx = link["stats64"]["tx"]
+        result[name] = dict(bytes=size, packets=packets, dropped=dropped, raw=text, linkTx=tx)
     save(folder / f"qdisc-{phase}.json", result)
     return result
 
@@ -274,6 +285,35 @@ def quantiles(samples, include_tail):
     return result
 
 
+def validate_server(report, data, args):
+    total = 1 + args.warmup + args.count
+    expected = dict(started=total, duplicates=0, late=0, activeAtStop=0, active=0, incomplete=0, forced=0)
+    for field, value in expected.items():
+        require(type(report[field]) is int and report[field] == value, f"unexpected server {field}")
+    require(report["drained"] is True and len(report["calls"]) == total, "server drain or call count mismatch")
+    sessions = data["serverSessionIds"]
+    require(len(sessions) == args.count, "missing per-call session IDs")
+    counts = {"unary": (0, 0, 0), "named": (8, 8, 0), "duplex": (8, 0, 8)}
+    hits = Counter()
+    seen = set()
+    for call in report["calls"]:
+        index = call["id"]
+        require(type(index) is int and -1 - args.warmup <= index < args.count and index not in seen,
+                "invalid or duplicate server operation ID")
+        seen.add(index)
+        kind = "unary" if index == -1 else KINDS[(index if index >= 0 else -2 - index) % 3]
+        items = (call["leftItems"], call["rightItems"], call["outputItems"])
+        require(call["method"] == kind and all(type(x) is int for x in items) and items == counts[kind],
+                f"wrong server method or stream length for operation {index}")
+        session = call["sessionId"]
+        require(session in data["callsPerServerSession"], f"unexpected server session for operation {index}")
+        if index >= 0:
+            require(session == sessions[index], f"session mismatch for operation {index}")
+            hits[session] += 1
+    require(dict(hits) == data["callsPerServerSession"], "server and client session totals disagree")
+    return {k: v for k, v in report.items() if k != "calls"} | {"measuredPerSession": dict(hits)}
+
+
 def validate(data, args, transport, folder):
     expected = dict(transport=transport, count=args.count, sessions=args.sessions, concurrency=args.concurrency,
                     warmup=args.warmup, workload="mixed", errors=0, topologyValid=True, authenticated=True,
@@ -303,6 +343,8 @@ def validate(data, args, transport, folder):
         require(data[key] == value, f"mixed nearest-rank {key} mismatch")
     require(0 < data["elapsedSeconds"] < math.inf and
             math.isclose(data["throughput"], args.count / data["elapsedSeconds"]), "invalid measured throughput")
+    report = json.loads((folder / "server.stdout").read_text().splitlines()[-1])
+    server = validate_server(report, data, args)
     metrics = {}
     for offset, kind in enumerate(KINDS):
         subset = values[offset::3]
@@ -310,7 +352,7 @@ def validate(data, args, transport, folder):
         metrics[kind] = quantiles(subset, args.mode == "p99")
     return {key: data[key] for key in ("runtime", "transport", "physicalConnections", "callsPerServerSession",
                                       "elapsedSeconds", "throughput", "connectUs", "prepareUs", "firstCallUs",
-                                      "errors", "authenticated", "topologyValid")} | {"metrics": metrics}
+                                      "errors", "authenticated", "topologyValid")} | {"metrics": metrics, "server": server}
 
 
 def measure(dotnet, args, number, transport):
@@ -330,6 +372,11 @@ def measure(dotnet, args, number, transport):
             require(stats["packets"] > 0 and stats["bytes"] > 0 and stats["dropped"] >= 0,
                     f"no traffic or inconsistent counters on {name}")
             require(args.mode == "smoke" or stats["dropped"] > 0, f"no observed drops on {name}")
+            tx = {k: after[name]["linkTx"][k] - before[name]["linkTx"][k]
+                  for k in ("bytes", "packets", "dropped", "errors")}
+            require(tx["bytes"] > 0 and tx["packets"] > 0 and tx["dropped"] == tx["errors"] == 0,
+                    f"no egress traffic or unexpected link loss on {name}: {tx}")
+            stats["linkTx"] = tx
             delta[direction] = stats
     result = validate(data, args, transport, folder) | dict(round=number, network=delta)
     save(folder / "result.json", result)
@@ -371,7 +418,7 @@ def main():
     plan = [["tcp", "quic"] if i % 2 == 0 else ["quic", "tcp"] for i in range(args.rounds)]
     params = {key: value for key, value in vars(args).items() if key not in ("output", "dll")}
     save(args.output / "manifest.json", dict(
-        schema=1, parameters=params, order=plan, load="closed-loop-mixed", latencyUnit="us",
+        schema=2, parameters=params, order=plan, load="closed-loop-mixed", latencyUnit="us",
         utcStart=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), runnerUid=os.getuid(),
         kernel=platform.release(), architecture=platform.machine(), python=platform.python_version(),
         workflowSha=os.environ.get("GITHUB_SHA"), scriptSha256=digest(Path(__file__)),

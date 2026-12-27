@@ -20,8 +20,22 @@ internal static class Smoke
         // A rejected peer must not terminate the SharpLink accept loop.
         if (await Program.RunClientAsync("quic", endpoint, certs.Root, 3, 6, 24, "mixed", 3, credential, token) != 0)
             throw new InvalidDataException("The multiplexed RPC workload failed.");
-        await host.Runtime.StopAsync(TimeSpan.FromSeconds(10), token);
-        await host.Runtime.WaitForShutdownAsync(token);
+        var report = await host.Ledger!.StopAsync(host.Runtime, token);
+        if (!report.Drained || report.Started != 28 ||
+            !report.Calls.Select(call => call.Id).ToHashSet().SetEquals(Enumerable.Range(-4, 28)))
+            throw new InvalidDataException("Missing, duplicate or incomplete server operations.");
+        foreach (var call in report.Calls)
+        {
+            var index = call.Id == -1 ? 0 : call.Id < 0 ? -2 - call.Id : call.Id;
+            var expected = (index % 3) switch
+            {
+                0 => ("unary", 0, 0, 0),
+                1 => ("named", 8, 8, 0),
+                _ => ("duplex", 8, 0, 8)
+            };
+            if ((call.Method, call.LeftItems, call.RightItems, call.OutputItems) != expected)
+                throw new InvalidDataException($"Unexpected server operation at {call.Id}.");
+        }
     }
 
     private static async Task ExpectCredentialRejectionAsync(IPEndPoint endpoint, X509Certificate2 root,

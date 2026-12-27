@@ -1,0 +1,97 @@
+using System.Diagnostics.Metrics;
+
+namespace SharpLink.Transport.Quic.Tests;
+
+// One authenticated server per client run. No request data or credentials are retained.
+internal sealed class ProbeLedger
+{
+    private readonly Lock _gate = new();
+    private readonly HashSet<int> _started = [];
+    private readonly List<Receipt> _completed = [];
+    private int _active;
+    private int _duplicates;
+    private int _late;
+    private bool _stopping;
+
+    internal readonly record struct Receipt(int Id, string Method, string SessionId,
+        int LeftItems, int RightItems, int OutputItems);
+
+    internal sealed record Report(int Started, int Duplicates, int Late, int ActiveAtStop,
+        int Active, int Incomplete, long Forced, Receipt[] Calls)
+    {
+        public bool Drained => Duplicates == 0 && Late == 0 && ActiveAtStop == 0 &&
+            Active == 0 && Incomplete == 0 && Forced == 0;
+    }
+
+    internal sealed class Call(ProbeLedger owner, int id, string method, string sessionId) : IDisposable
+    {
+        private Receipt? _receipt;
+
+        internal void Complete(int left = 0, int right = 0, int output = 0)
+            => _receipt = new Receipt(id, method, sessionId, left, right, output);
+
+        public void Dispose()
+        {
+            lock (owner._gate)
+            {
+                if (_receipt is { } receipt)
+                    owner._completed.Add(receipt);
+                owner._active--;
+            }
+        }
+    }
+
+    internal Call Begin(int id, string method, SharpLinkCallContextValue context)
+    {
+        lock (_gate)
+        {
+            if (_stopping)
+            {
+                _late++;
+                throw new InvalidDataException("RPC started during probe shutdown.");
+            }
+            if (!_started.Add(id))
+            {
+                _duplicates++;
+                throw new InvalidDataException($"Duplicate operation {id}.");
+            }
+            var call = new Call(this, id, method,
+                context.SessionId ?? throw new InvalidDataException("Missing server session."));
+            _active++;
+            return call;
+        }
+    }
+
+    internal async Task<Report> StopAsync(ISharpLinkServer server, CancellationToken token)
+    {
+        int activeAtStop;
+        lock (_gate)
+        {
+            _stopping = true;
+            activeAtStop = _active;
+        }
+        // StopAsync may return successfully after forcing outstanding calls to cancel.
+        // Observe that counter only after measurement, through terminal cleanup.
+        long forced = 0;
+        var subscribed = false;
+        using var listener = new MeterListener();
+        listener.InstrumentPublished = (instrument, meter) =>
+        {
+            if (ReferenceEquals(instrument.Meter, SharpLinkTelemetry.Meter) &&
+                instrument.Name == "sharplink.server.stop.unfinished_calls")
+            {
+                meter.EnableMeasurementEvents(instrument);
+                subscribed = true;
+            }
+        };
+        listener.SetMeasurementEventCallback<long>((_, count, _, _) => Interlocked.Add(ref forced, count));
+        listener.Start();
+        await server.StopAsync(TimeSpan.FromSeconds(10), token);
+        await server.WaitForShutdownAsync(token);
+        if (!subscribed)
+            throw new InvalidDataException("Missing unfinished-call counter.");
+        lock (_gate)
+            return new Report(_started.Count, _duplicates, _late, activeAtStop, _active,
+                _started.Count - _completed.Count, Interlocked.Read(ref forced), _completed.ToArray());
+    }
+}

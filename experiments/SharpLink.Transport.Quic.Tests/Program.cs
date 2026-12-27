@@ -38,6 +38,12 @@ internal static class Program
             Console.WriteLine($"READY {((IPEndPoint)server.Endpoint).Port}");
             var terminal = server.Runtime.WaitForShutdownAsync();
             await Task.WhenAny(terminal, Task.Run(Console.ReadLine));
+            if (server.Ledger is { } ledger)
+            {
+                var report = await ledger.StopAsync(server.Runtime, CancellationToken.None);
+                Console.WriteLine(JsonSerializer.Serialize(report, JsonSerializerOptions.Web));
+                return report.Drained ? 0 : 1;
+            }
             await server.Runtime.StopAsync(TimeSpan.FromSeconds(10));
             await terminal;
             return 0;
@@ -53,7 +59,7 @@ internal static class Program
         throw new ArgumentException("Unexpected arguments (see README).");
     }
 
-    internal sealed record ServerHandle(ISharpLinkServer Runtime, EndPoint Endpoint) : IAsyncDisposable
+    internal sealed record ServerHandle(ISharpLinkServer Runtime, EndPoint Endpoint, ProbeLedger? Ledger) : IAsyncDisposable
     {
         public ValueTask DisposeAsync() => Runtime.DisposeAsync();
     }
@@ -62,6 +68,8 @@ internal static class Program
         X509Certificate2 certificate, ProbeCredential? credential, CancellationToken token)
     {
         var builder = SharpLinkServerBuilder.Create();
+        var ledger = credential is null ? null : new ProbeLedger();
+        builder.ReplaceService<IProbeService>(new ProbeService { Ledger = ledger });
         if (credential is not null)
             builder.UseAuthenticator(credential.Server()).RequireAuthentication();
         else if (!IPAddress.IsLoopback(endpoint.Address))
@@ -79,7 +87,7 @@ internal static class Program
         try
         {
             await server.StartAsync(token);
-            return new ServerHandle(server, local);
+            return new ServerHandle(server, local, ledger);
         }
         catch
         {
@@ -190,7 +198,8 @@ internal static class Program
             transport, runtime = Environment.Version.ToString(), pid = Environment.ProcessId, sessions, authenticated,
             physicalConnections, sessionIds, callsPerServerSession, topologyValid, concurrency, workload, warmup, count, errors,
             connectUs, prepareUs, firstCallUs, elapsedSeconds, throughput = sample.Length / elapsedSeconds,
-            p50Us = Percentile(0.5), p95Us = Percentile(0.95), p99Us = Percentile(0.99), latencyUs, operations
+            p50Us = Percentile(0.5), p95Us = Percentile(0.95), p99Us = Percentile(0.99), latencyUs, operations,
+            serverSessionIds
         }));
         return errors == 0 && topologyValid && sample.Length == count ? 0 : 1;
     }

@@ -68,7 +68,7 @@ wait "$server_pid" && test "$client_status" -eq 0
 
 分别交换两端运行时，覆盖 10→10、10→11、11→10 和 11→11。两端传输参数同时改为 `tcp` 即使用 TLS 1.3 TCP 对照。两项使用同样的证书校验策略、会话池大小和业务契约。进程退出码非零时整轮无效。
 
-- `sessions` 固定 1–64，`concurrency` 与 `count` 都必须至少为会话数，上限分别为 1024、1,000,000。`warmup` 为 0–1,000,000（默认 12）。代理启用 `BalancePreparedEndpoints`，在显式准备好的会话中优先选择低负载会话。串行调用不保证轮转。先单独执行一次 Unary，再串行预热，最后按固定并发闭环发出 `count` 次 RPC。`mixed` 按 Unary、Named、Duplex 循环。Named 校验两路输入，Duplex 逐条回显。每方向 8 条 4096 字节业务消息，校验操作 ID、方向、顺序、数量与完整内容。回复另含服务端注入的会话标识，Duplex 的所有回包必须来自同一会话。
-- `sessionIds` 记录客户端建连，`callsPerServerSession` 按实际回复中的 `SharpLinkCallContextValue.SessionId` 统计测量窗口内验证成功的 RPC，排除首调和预热。未命中所有会话即视为拓扑验证失败。QUIC 还要求两端各自只有一个父连接 ID 且双方流 ID 集合完全相等。
+- `sessions` 固定 1–64，`concurrency` 与 `count` 都必须至少为会话数，上限分别为 1024、1,000,000。`warmup` 为 0–1,000,000（默认 12）。代理启用 `BalancePreparedEndpoints`，在显式准备好的会话中优先选择低负载会话。串行调用不保证轮转。先单独执行一次 Unary，再串行预热，最后按固定并发闭环发出 `count` 次 RPC。`mixed` 按 Unary、Named、Duplex 循环。Named 校验两路输入，Duplex 逐条回显。每方向 8 条 4096 字节业务消息，校验操作 ID、方向、顺序、数量与完整内容。回复另含实际处理方法和服务端注入的会话标识，Duplex 的所有回包必须来自同一会话。
+- `sessionIds` 记录客户端建连，`serverSessionIds` 按操作序号记录回复中的会话，`callsPerServerSession` 按实际回复中的 `SharpLinkCallContextValue.SessionId` 统计测量窗口内验证成功的 RPC，排除首调和预热。未命中所有会话即视为拓扑验证失败。启用认证的弱网对照还由服务端独立登记并在关停后核验业务完成记录。QUIC 还要求两端各自只有一个父连接 ID 且双方流 ID 集合完全相等。
 - 最后一行 JSON 保存 `connectUs`（整个池就绪）、`prepareUs`、`firstCallUs`、`physicalConnections`、`sessionIds`、`topologyValid`、`errors` 和成功吞吐 `throughput`（RPC/s）。`operations` 和 `latencyUs` 按操作序号对齐，失败样本为 null，P50/P95/P99 按成功样本的最近秩计算。混合负载应再按操作类型拆分，另报错误数。任一错误、池连接不足或新增拨号都会使该轮返回失败。
 - 探针不改变网络配置。弱网对照需另行控制和记录双向延迟、抖动、丢包与带宽，保持相同会话数、并发和工作量，交换测试顺序、重复采样。闭环结果不包含固定到达率下的排队等待。没有预设 QUIC 的 P99 优势。
