@@ -62,8 +62,18 @@ partial class PendingRequestTable
         if (current is null || current.Id != id)
             return false;
 
-        // The pump may recycle the writer as soon as it accepts the frame.
-        var requestBytes = writer.WrittenCount;
+        RpcSession.RequestFrame request;
+        try
+        {
+            request = new RpcSession.RequestFrame(session, writer, observeEmission, cancellationToken,
+                failureObserver, useInputHeadReceipt);
+        }
+        catch (Exception failure)
+        {
+            rejection = failure;
+            return false;
+        }
+
         PendingCall? expiredCall = null;
         lock (current.CompletionGate)
         {
@@ -85,30 +95,28 @@ partial class PendingRequestTable
             }
             else
             {
-                // Admission is the linearization point and it is synchronous: the frame is either in
-                // the queue now or it was already returned. Marking the call published on a faulted
-                // or deferred send is what produced a cancel for a Request the peer never received.
-                var published = binding is not null
-                    ? session.TryEnqueuePreparedRequest(binding, writer, observeEmission, cancellationToken,
-                        failureObserver, out emission, out rejection, useInputHeadReceipt, deferQueueMeasurement: true)
-                    : session.TryEnqueuePreparedFrame(writer, observeEmission, cancellationToken,
-                        failureObserver, out emission, out rejection, useInputHeadReceipt, deferQueueMeasurement: true);
-                if (!published)
-                {
-                    emission = default;
-                    return false;
-                }
-
-                current.MarkRequestPublished();
+                // No writer access, callbacks or receipt registration under the gate.
+                rejection = request.TryAppend(binding, pending: true);
+                if (rejection is null)
+                    current.MarkRequestPublished();
             }
+        }
+
+        if (rejection is not null)
+        {
+            rejection = request.ReturnRejected(rejection);
+            return false;
         }
 
         if (expiredCall is null)
         {
-            // Monitor is reentrant. A synchronous listener can cancel, send a
-            // Cancel and rent the same PendingCall again before Add returns.
-            // Both FIFO admission and the publication flag must precede it.
-            SharpLinkTelemetry.AddSendQueueBytes(requestBytes);
+            // Waking a timed batch can synchronously dispose a custom timer.
+            // Like a meter listener, it can cancel and reuse this PendingCall.
+            // Signal before registering a receipt or notifying any listeners.
+            request.SignalAfterQueued();
+            if (observeEmission)
+                emission = request.ObserveEmission(cancellationToken);
+            SharpLinkTelemetry.AddSendQueueBytes(request.Length);
             return true;
         }
 

@@ -247,12 +247,10 @@ public class SendPumpNamedPipeTests
                 _context.Buffers.Return(owner);
                 onReturn?.Invoke(owner);
             };
-            var failed = typeof(RpcSession).GetMethod("FaultAfterSendPumpFailure", flags)!
-                .CreateDelegate<Func<Exception, bool>>(Session);
             // Force the private selector for controlled writer orderings without
             // giving custom transports a runtime switch into the named path.
             var pump = Activator.CreateInstance(slot.FieldType, Writer, namedPipe, policy, 1024 * 1024,
-                TimeProvider.System, Session.LifetimeToken, giveBack, failed);
+                TimeProvider.System, Session.LifetimeToken, giveBack, Session);
             slot.SetValue(Session, pump);
         }
 

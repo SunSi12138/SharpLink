@@ -10,6 +10,93 @@ public sealed class SendPumpReceiptFailureTests
     private static readonly TimeSpan Limit = TimeSpan.FromSeconds(10);
 
     [Test]
+    [Arguments(false, false)]
+    [Arguments(true, false)]
+    [Arguments(false, true)]
+    [Arguments(true, true)]
+    public async Task UnreadableRequestMustReleaseItsOwnerAndFailEveryPendingRequest(
+        bool throwInObserver, bool throwOnReturn)
+    {
+        using var context = new SharpLinkRuntimeContextBuilder()
+            .Configure(options => options.PerformanceProfile = SharpLinkPerformanceProfile.LowLatency)
+            .Build(includeGeneratedAssemblyCatalog: false);
+        using var table = PendingRequestTableTestFixture.Create(1);
+        var input = new Pipe();
+        var output = new Pipe();
+        var gate = new GatePipeWriter(output.Writer);
+        var session = RpcSessionTestFixture.CreateSessionOverTestTransport("unreadable-request",
+            input.Reader, gate, RpcSessionTestFixture.ClientOptions(context));
+        var observer = new FailureObserver(throwInObserver);
+        Exception? disconnected = null;
+        session.OnDisconnected += error => disconnected = error;
+        try
+        {
+            // Block the pump until the failing copy, an untouched request, and the marker are admitted.
+            var sentinel = CreateFrame(true, 1);
+            session.SendPacket(sentinel);
+            await gate.FirstFlushEntered.Task.WaitAsync(Limit);
+            const long firstId = 0x123456789abcdef;
+            var first = new ThrowingCopyRequest(throwOnReturn);
+            WriteRequest(first, firstId, ProtocolV2FrameFlags.HasReturn);
+            session.SendPacket(first, observer);
+
+            var operation = table.Rent<int>(out var id);
+            var queued = new ThrowingCopyRequest();
+            WriteRequest(queued, (ulong)id, ProtocolV2FrameFlags.HasReturn);
+            var prepared = session.PrepareOutboundFrame(queued, default);
+            if (!table.TryPublishRequest(id, session, prepared, false, default, table, out _, out var rejection))
+            {
+                if (rejection is null)
+                    context.Buffers.Return(prepared);
+                throw new InvalidOperationException("The queued request was not published.", rejection);
+            }
+            var pooled = session.RentFrameWriter();
+            WriteRequest(pooled, firstId + 1, ProtocolV2FrameFlags.HasReturn);
+            session.SendPacket(pooled, observer);
+            var marker = session.FlushSendQueueAsync();
+
+            gate.Release();
+            var failure = await Capture(marker);
+            var cleanup = await Capture(session.DisposeAsync());
+            Ensure(failure is SharpLinkException { Code: SharpLinkErrorCode.ConnectionClosed } &&
+                ReferenceEquals(failure.InnerException, first.CopyFailure) && ReferenceEquals(failure, disconnected),
+                "the marker and disconnect must retain the original copy failure");
+            Ensure(first.ReturnCount == 1 && queued.ReturnCount == 1 && sentinel.ReturnCount == 1 &&
+                first.CopyAttempts == 1 && queued.CopyAttempts == 0 && session.QueuedSendBytes == 0,
+                "terminal drain must return every writer and reservation without reading failed or queued memory");
+            Ensure(observer.Failures is [(firstId, var firstError), (var lastId, var lastError)] &&
+                lastId == firstId + 1 && ReferenceEquals(firstError, failure) && ReferenceEquals(lastError, failure),
+                "custom and pooled requests must each report the correct identity and failure once");
+            Ensure(table.ActiveCount == 0 && table.Count == 0, "the untouched request must release its pending slot");
+            try
+            {
+                await operation.AsValueTask().AsTask().WaitAsync(Limit);
+                throw new InvalidOperationException("The pending request unexpectedly succeeded.");
+            }
+            catch (Exception error) when (ReferenceEquals(error, failure)) { }
+            if (throwOnReturn && throwInObserver)
+            {
+                Ensure(cleanup is AggregateException { InnerExceptions: [var returned, var notified] } &&
+                    ReferenceEquals(returned, first.ReturnFailure) && ReferenceEquals(notified, observer.CallbackFailure),
+                    "joined cleanup must preserve both the writer return and observer failures exactly once");
+            }
+            else
+            {
+                Ensure(ReferenceEquals(cleanup, first.ReturnFailure ?? observer.CallbackFailure),
+                    "joined cleanup must preserve the original single failure or succeed");
+            }
+            session.AssertStateInvariant();
+        }
+        finally
+        {
+            gate.Release();
+            _ = await Capture(session.DisposeAsync());
+            await input.Writer.CompleteAsync();
+            await output.Reader.CompleteAsync();
+        }
+    }
+
+    [Test]
     [Arguments(false)]
     [Arguments(true)]
     public async Task LateDeadlineCleanupMustNotReplayReturnedOwnersOrLoseReceipts(bool failWriter)
@@ -95,9 +182,10 @@ public sealed class SendPumpReceiptFailureTests
         }
     }
 
-    private static void WriteRequest(IRpcByteBufferWriter owner, ulong id)
+    private static void WriteRequest(IRpcByteBufferWriter owner, ulong id,
+        ProtocolV2FrameFlags flags = ProtocolV2FrameFlags.OneWay)
     {
-        using var packet = owner.BeginPacketScope(ProtocolV2FrameType.Request, ProtocolV2FrameFlags.OneWay, id);
+        using var packet = owner.BeginPacketScope(ProtocolV2FrameType.Request, flags, id);
         owner.GetSpan(ProtocolV2Constants.RequestPrefixBytes)[..ProtocolV2Constants.RequestPrefixBytes].Clear();
         owner.Advance(ProtocolV2Constants.RequestPrefixBytes);
     }
@@ -119,6 +207,52 @@ public sealed class SendPumpReceiptFailureTests
     private static bool Contains(Exception? error, Exception expected) =>
         ReferenceEquals(error, expected) || error is AggregateException aggregate &&
         aggregate.Flatten().InnerExceptions.Contains(expected);
+
+    private sealed class FailureObserver(bool throwOnFirst) : IRequestEmissionFailureObserver
+    {
+        internal Exception? CallbackFailure { get; } = throwOnFirst ? new InvalidOperationException("observer failed") : null;
+        internal List<(long Id, Exception Error)> Failures { get; } = [];
+
+        public void OnRequestEmissionFailure(long requestId, Exception exception)
+        {
+            Failures.Add((requestId, exception));
+            if (Failures.Count == 1 && CallbackFailure is { } failure)
+                throw failure;
+        }
+    }
+
+    private sealed class ThrowingCopyRequest(bool throwOnReturn = false) : MemoryManager<byte>, IRpcByteBufferWriter
+    {
+        private readonly PooledByteBufferWriter _inner = new();
+        internal IOException CopyFailure { get; } = new("request memory unavailable");
+        internal Exception? ReturnFailure { get; } = throwOnReturn ? new IOException("request return failed") : null;
+        internal int CopyAttempts;
+        internal int ReturnCount;
+        public int WrittenCount => _inner.WrittenCount;
+        public ReadOnlyMemory<byte> WrittenMemory => CreateMemory(WrittenCount);
+        public Span<byte> WrittenSpan => CopyAttempts == 0 ? _inner.WrittenSpan : throw CopyFailure;
+        public int Capacity => _inner.Capacity;
+        public void Clear() => _inner.Clear();
+        public void Advance(int count) => _inner.Advance(count);
+        public Span<byte> GetSpan(int sizeHint) => _inner.GetSpan(sizeHint);
+        Memory<byte> IBufferWriter<byte>.GetMemory(int sizeHint) => _inner.GetMemory(sizeHint);
+
+        public override Span<byte> GetSpan()
+        {
+            CopyAttempts++;
+            throw CopyFailure;
+        }
+
+        public override MemoryHandle Pin(int elementIndex = 0) => throw new NotSupportedException();
+        public override void Unpin() { }
+        protected override void Dispose(bool disposing)
+        {
+            ReturnCount++;
+            _inner.Dispose();
+            if (ReturnFailure is { } failure)
+                throw failure;
+        }
+    }
 
     private sealed class ReentrantClock(SharpLinkBufferWriterPool pool) : TimeProvider
     {

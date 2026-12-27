@@ -1,5 +1,6 @@
 using System.IO.Pipelines;
 using System.Net;
+using System.Reflection;
 
 namespace SharpLink.UnitTests.Runtime;
 
@@ -55,10 +56,67 @@ public partial class RpcSessionLifecycleTests
         }
     }
 
+    [Test]
+    public async Task ReentrantOutputGetterMustNotReplaceThePublishedPump()
+    {
+        using var context = new SharpLinkRuntimeContextBuilder()
+            .Configure(options => options.FlowControl.MaxSendQueueBytes = 32 * 1024)
+            .Build(includeGeneratedAssemblyCatalog: false);
+        var input = new Pipe();
+        var output = new Pipe();
+        var inner = RpcSessionTestFixture.Transport("nested-pump", input.Reader, output.Writer);
+        using var transport = new PumpPublicationTransport(inner);
+        var session = new RpcSession(transport, RpcSessionTestFixture.ClientOptions(context));
+        RpcSessionTestFixture.CompleteHandshake(session);
+        var field = typeof(RpcSession).GetField("_pump", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        object? nestedPump = null;
+        var packet = new BlockingPacketWriter();
+        const int size = 32 * 1024;
+        using (packet.BeginPacketScope(ProtocolV2FrameType.Request, ProtocolV2FrameFlags.None, 1))
+        {
+            packet.GetSpan(size)[..size].Clear();
+            packet.Advance(size);
+        }
+        transport.OnOutput = () =>
+        {
+            // Force pump creation without racing two writes on the broken path.
+            // The data frame is larger than the normal queue's reserved limit.
+            try { session.SendPacket(packet); }
+            catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.ResourceExhausted)
+            {
+                nestedPump = field.GetValue(session);
+            }
+        };
+        try
+        {
+            await session.FlushSendQueueAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(nestedPump is not null && ReferenceEquals(nestedPump, field.GetValue(session)),
+                "a nested sender must retain the only pump registered with this session");
+            Ensure(packet.DisposeCount == 1 && session.QueuedSendBytes == 0,
+                "the nested rejection must return exactly one frame");
+            await session.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(inner.DisposeCount == 1, "the transport must be disposed once");
+        }
+        finally
+        {
+            if (nestedPump is not null && !ReferenceEquals(nestedPump, field.GetValue(session)))
+            {
+                // Only a broken implementation can leave a second idle pump behind.
+                nestedPump.GetType().GetMethod("Stop")!.Invoke(nestedPump, null);
+                var join = (ValueTask)nestedPump.GetType().GetMethod("WaitForStopAsync")!.Invoke(nestedPump, null)!;
+                await join.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            await session.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            await input.Writer.CompleteAsync();
+            await output.Reader.CompleteAsync();
+        }
+    }
+
     private sealed class PumpPublicationTransport(ITransportConnection inner) : ITransportConnection, IDisposable
     {
         private readonly ManualResetEventSlim _release = new();
         private int _armed;
+        internal Action? OnOutput;
         internal TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal void Arm() => Volatile.Write(ref _armed, 1);
         internal void Release() => _release.Set();
@@ -68,6 +126,7 @@ public partial class RpcSessionLifecycleTests
         {
             get
             {
+                Interlocked.Exchange(ref OnOutput, null)?.Invoke();
                 if (Interlocked.Exchange(ref _armed, 0) != 0)
                 {
                     Entered.TrySetResult();
