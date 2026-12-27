@@ -108,8 +108,12 @@ python3 eng/feature-matrix.py --mode performance --output artifacts/perf/feature
 | mode | 工作负载 | 统计范围 |
 | --- | --- | --- |
 | `tcp-mixed` | [单连接和四连接混跑](../../test/SharpLink.Benchmarks/RpcTcpMixed.md)，并发 16、32、64 | 每一轮覆盖 18 组，每组预热 2 秒、测量 10 秒。按 Unary 和流分别统计。 |
-| `tls13` | TLS 1.3 和双向认证，比较 Balanced、LowLatency | 每轮分别测量延迟、吞吐和写入次数。诊断轮的 SslStream 写入、发送批次与 TCP 系统调用使用不同口径。 |
-| `quic` | [独立 QUIC 实验](../../experiments/SharpLink.Transport.Quic.Tests/README.md)与 TCP + TLS 1.3 | 先在 .NET 10 和 11 上检查互操作和断连隔离，再在两端施加相同的延迟、丢包，按 RPC 类型比较 P99。建议至少两轮以交替顺序。 |
+| `tls13` | TLS 1.3 和双向认证，在并发 1、8、16、32、64 下比较 Balanced 与 LowLatency | 计时进程测量延迟、吞吐、CPU 与进程托管分配。独立诊断进程记录发送批次和 SslStream 写入次数。系统调用、TLS 记录和网络包需要单独跟踪。 |
+| `quic` | [独立 QUIC 实验](../../experiments/SharpLink.Transport.Quic.Tests/README.md)与 TCP + TLS 1.3 | 先在 .NET 10 和 11 上检查互操作和断连隔离。然后在相同延迟和丢包配置下，分别比较单会话和三会话的混跑 P99。建议使用偶数轮交替执行顺序。 |
+
+TLS 计时进程在预热和分配采样数组后开始统计，到本轮 RPC 逻辑完成为止。每调用分配量包含客户端、服务端、运行时和测试任务的托管分配，不含握手、结束后的排空检查与原生内存。
+
+QUIC 的 `quic-1` 目录记录两端各一条物理连接的对照。`quic-3` 目录记录同一条 QUIC 连接上的三条双向流与三条独立 TCP 连接的对照。每条双向流承载一个 SharpLink 会话。两组的物理连接数和拥塞控制范围不同，结果请分开解释。
 
 托管机的可用处理器数见 `cpu.txt`。并发数表示同时工作的调用方数量。比较版本时请固定机器、运行时、会话数量、连接准备状态和负载。默认 `smoke` 与 `allocation` 无需安装 QUIC 依赖。
 
