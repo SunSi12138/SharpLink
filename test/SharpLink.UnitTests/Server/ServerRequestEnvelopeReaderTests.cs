@@ -93,7 +93,8 @@ public sealed class ServerRequestEnvelopeReaderTests
         ProtocolV2FrameFlags[] variants =
         [
             ProtocolV2FrameFlags.None, ProtocolV2FrameFlags.HasReturn, ProtocolV2FrameFlags.Cancellable,
-            ProtocolV2FrameFlags.HasReturn | ProtocolV2FrameFlags.Cancellable
+            ProtocolV2FrameFlags.HasReturn | ProtocolV2FrameFlags.Cancellable,
+            ProtocolV2FrameFlags.OneWay, ProtocolV2FrameFlags.OneWay | ProtocolV2FrameFlags.Cancellable
         ];
         var cases = 0;
         foreach (var budget in new long?[] { null, 0, 1, long.MaxValue })
@@ -132,7 +133,7 @@ public sealed class ServerRequestEnvelopeReaderTests
                     }
                     cases++;
                 }
-        Ensure(cases == 64, "plain request layout coverage");
+        Ensure(cases == 96, "plain request layout coverage");
     }
 
     [Test]

@@ -66,13 +66,18 @@ internal sealed partial class RpcSession
         }
     }
 
+    private SendPump GetOrCreateActivePump()
+    {
+        if (Volatile.Read(ref _terminal) is { } terminal)
+            throw terminal.Exception;
+        return GetOrCreatePump();
+    }
+
     private SendPump GetOrCreatePumpOrReturn(IRpcByteBufferWriter packet)
     {
         try
         {
-            if (Volatile.Read(ref _terminal) is { } terminal)
-                throw terminal.Exception;
-            return GetOrCreatePump();
+            return GetOrCreateActivePump();
         }
         catch (Exception failure)
         {
