@@ -83,6 +83,8 @@ public sealed class SendPumpDeadlineDisposalTests
         var frame = SendPumpPooledFlushTests.CreateFrame(progress: false, requestId: 1);
         var disconnects = 0;
         session.OnDisconnected += _ => Interlocked.Increment(ref disconnects);
+        var cancelledAtTimerDisposal = false;
+        clock.OnDispose = () => cancelledAtTimerDisposal = session.LifetimeToken.IsCancellationRequested;
         Task? firstDispose = null;
         if (stopDuringCreation)
         {
@@ -114,6 +116,8 @@ public sealed class SendPumpDeadlineDisposalTests
                 catch (Exception error) when (ReferenceEquals(error, clock.Failure))
                 {
                 }
+                Ensure(!timerThrowsCancellation || cancelledAtTimerDisposal,
+                    "the session must already be cancelled when the timer throws cancellation");
                 Ensure(frame.ReturnCount == 1 && session.QueuedSendBytes == 0 && clock.Inner.ActiveTimerCount == 0,
                     "the original failure must only escape after all physical owners drain");
                 Ensure(disconnects == 1 && session.PublishedFailure is null,
