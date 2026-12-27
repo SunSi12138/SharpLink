@@ -1,3 +1,5 @@
+using SharpLink.UnitTests.Runtime;
+
 namespace SharpLink.IntegrationTests;
 
 public partial class IntegrationBehaviorTests
@@ -203,16 +205,21 @@ public partial class IntegrationBehaviorTests
     [Test]
     public async Task MethodRateLimitShouldNotThrottleOtherMethodsAndShouldRecover()
     {
+        var clock = new ManualTimeProvider();
+        var window = TimeSpan.FromMilliseconds(100);
         await using var harness = await TestHarness.CreateAsync(serverConfigure: builder =>
-            builder.UseAdmissionControl(options =>
+            builder.UseTimeProvider(clock).UseAdmissionControl(options =>
                 options.AddMethod<ITestService>(nameof(ITestService.AddAsync), rule =>
                     rule.UseFixedWindow(rate =>
                     {
                         rate.PermitLimit = 1;
-                        rate.Window = TimeSpan.FromMilliseconds(100);
+                        rate.Window = window;
                     }))));
         var service = await harness.PrepareServiceAsync<ITestService>();
 
+        // Start the first call partway through the window opened at limiter creation.
+        var offset = TimeSpan.FromMilliseconds(10);
+        clock.Advance(offset);
         Ensure(await service.AddAsync(1, 1) == 2, "first method-rate permit");
         await EnsureThrowsSharpLinkFast(
             service.AddAsync(2, 2).AsTask(),
@@ -220,29 +227,16 @@ public partial class IntegrationBehaviorTests
             SharpLinkErrorCode.ResourceExhausted);
         Ensure((await service.EchoAsync(new Person { Name = "other", Age = 1 })).Age == 2,
             "unlimited method remains healthy");
-        using var recoveryTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-        try
-        {
-            while (true)
-            {
-                try
-                {
-                    var result = await service.AddAsync(3, 4).AsTask()
-                        .WaitAsync(recoveryTimeout.Token);
-                    Ensure(result == 7, "method rate replenishment");
-                    break;
-                }
-                catch (SharpLinkException exception) when (
-                    exception.Code == SharpLinkErrorCode.ResourceExhausted)
-                {
-                    await Task.Delay(20, recoveryTimeout.Token);
-                }
-            }
-        }
-        catch (OperationCanceledException) when (recoveryTimeout.IsCancellationRequested)
-        {
-            throw new Exception("assert failed: method rate permit did not replenish within 3 seconds");
-        }
+
+        var tick = TimeSpan.FromTicks(1);
+        clock.Advance(window - offset - tick);
+        await EnsureThrowsSharpLinkFast(
+            service.AddAsync(2, 2).AsTask(),
+            "method rate rejection just before replenishment",
+            SharpLinkErrorCode.ResourceExhausted);
+        clock.Advance(tick);
+        var result = await service.AddAsync(3, 4).AsTask().WaitAsync(TimeSpan.FromSeconds(3));
+        Ensure(result == 7, "method rate replenishment at the window boundary");
     }
 
     [Test]
