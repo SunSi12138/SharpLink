@@ -1,0 +1,199 @@
+using System.Buffers;
+using System.IO.Pipelines;
+
+namespace SharpLink.Transport.Quic;
+
+/// <summary>One bidirectional QUIC stream, owned by one SharpLink session.</summary>
+public sealed class QuicSessionConnection : ITransportConnection
+{
+    private readonly SharedConnection _parent;
+    private readonly QuicStream _stream;
+    private readonly Lock _disposeGate = new();
+    private Task? _shutdown;
+
+    internal QuicSessionConnection(SharedConnection parent, QuicStream stream)
+    {
+        _parent = parent;
+        _stream = stream;
+        PhysicalConnectionId = parent.Id;
+        StreamId = stream.Id;
+        Id = $"{PhysicalConnectionId:N}/{StreamId}";
+        LocalEndPoint = parent.Connection.LocalEndPoint;
+        RemoteEndPoint = parent.Connection.RemoteEndPoint;
+        Input = new SessionReader(PipeReader.Create(stream,
+            new StreamPipeReaderOptions(bufferSize: 16 * 1024, leaveOpen: true)));
+        Output = new SessionWriter(stream);
+    }
+
+    public Guid PhysicalConnectionId { get; }
+    public long StreamId { get; }
+    public string Id { get; }
+    public EndPoint LocalEndPoint { get; }
+    public EndPoint RemoteEndPoint { get; }
+    public PipeReader Input { get; }
+    public PipeWriter Output { get; }
+    public SslProtocols SslProtocol => _parent.Connection.SslProtocol;
+    public SslApplicationProtocol NegotiatedProtocol => _parent.Connection.NegotiatedApplicationProtocol;
+
+    /// <summary>Reset only this session. The owner must still dispose it.</summary>
+    public void Abort() => _stream.Abort(QuicAbortDirection.Both, QuicTransport.StreamError);
+
+    public ValueTask DisposeAsync()
+    {
+        lock (_disposeGate)
+            return new ValueTask(_shutdown ??= StopAsync());
+    }
+
+    private async Task StopAsync()
+    {
+        await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+        try
+        {
+            try
+            {
+                Output.Complete();
+            }
+            finally
+            {
+                await Input.CompleteAsync().ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            try
+            {
+                await _stream.DisposeAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                await _parent.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    // A returned ReadResult still owns pooled memory until the parser calls AdvanceTo.
+    // Shutdown can race either a pending read or dispatch of a frame from that result.
+    private sealed class SessionReader(PipeReader inner) : PipeReader
+    {
+        private readonly SemaphoreSlim _lease = new(1, 1);
+        private readonly Lock _gate = new();
+        private Task? _completion;
+
+        private void Acquire()
+        {
+            lock (_gate)
+            {
+                ObjectDisposedException.ThrowIf(_completion is not null, this);
+                if (!_lease.Wait(0))
+                    throw new InvalidOperationException("A read is still outstanding.");
+            }
+        }
+
+        public override async ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            Acquire();
+            try
+            {
+                return await inner.ReadAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                _lease.Release();
+                throw;
+            }
+        }
+
+        public override bool TryRead(out ReadResult result)
+        {
+            Acquire();
+            var held = false;
+            try
+            {
+                return held = inner.TryRead(out result);
+            }
+            finally
+            {
+                if (!held)
+                    _lease.Release();
+            }
+        }
+
+        public override void AdvanceTo(SequencePosition consumed) => AdvanceTo(consumed, consumed);
+
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined)
+        {
+            try
+            {
+                inner.AdvanceTo(consumed, examined);
+            }
+            finally
+            {
+                _lease.Release();
+            }
+        }
+
+        public override void CancelPendingRead() => inner.CancelPendingRead();
+        public override void Complete(Exception? exception = null) => _ = CompleteAsync(exception);
+
+        public override ValueTask CompleteAsync(Exception? exception = null)
+        {
+            lock (_gate)
+                return new ValueTask(_completion ??= FinishAsync(exception));
+        }
+
+        private async Task FinishAsync(Exception? exception)
+        {
+            await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+            inner.CancelPendingRead();
+            await _lease.WaitAsync().ConfigureAwait(false);
+            await inner.CompleteAsync(exception).ConfigureAwait(false);
+        }
+    }
+
+    // Only FlushAsync submits data to QUIC. Never resubmit an uncertain write during cleanup.
+    // The single producer owns the managed buffer throughout submission, even if stop races it.
+    private sealed class SessionWriter(QuicStream stream) : PipeWriter
+    {
+        private readonly ArrayBufferWriter<byte> _bytes = new();
+        private readonly CancellationTokenSource _stop = new();
+        private int _completed;
+
+        public override bool CanGetUnflushedBytes => true;
+        public override long UnflushedBytes => _bytes.WrittenCount;
+        public override void Advance(int bytes) => _bytes.Advance(bytes);
+
+        public override Memory<byte> GetMemory(int sizeHint = 0)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _completed) != 0, this);
+            return _bytes.GetMemory(sizeHint);
+        }
+
+        public override Span<byte> GetSpan(int sizeHint = 0) => GetMemory(sizeHint).Span;
+        public override void CancelPendingFlush() => _stop.Cancel();
+
+        public override void Complete(Exception? exception = null)
+        {
+            if (Interlocked.Exchange(ref _completed, 1) == 0)
+                _stop.Cancel();
+        }
+
+        public override async ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _completed) != 0, this);
+            using var flush = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stop.Token);
+            try
+            {
+                await stream.WriteAsync(_bytes.WrittenMemory, flush.Token).ConfigureAwait(false);
+                return new FlushResult(isCanceled: false, isCompleted: false);
+            }
+            catch (OperationCanceledException) when (_stop.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                return new FlushResult(isCanceled: true, isCompleted: false);
+            }
+            finally
+            {
+                _bytes.ResetWrittenCount();
+            }
+        }
+    }
+}
