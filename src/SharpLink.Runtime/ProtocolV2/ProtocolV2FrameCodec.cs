@@ -59,7 +59,8 @@ public static class ProtocolV2FrameParser
         Debug.Assert(maxFramePayloadBytes <= limits.MaxFramePayloadBytes);
         header = default;
         payload = default;
-        if (buffer.Length < ProtocolV2Constants.HeaderBytes)
+        var available = buffer.Length - ProtocolV2Constants.HeaderBytes;
+        if (available < 0)
             return false;
 
         byte magic, typeRaw, flagsRaw;
@@ -101,42 +102,56 @@ public static class ProtocolV2FrameParser
         var type = (ProtocolV2FrameType)typeRaw;
         var flags = (ProtocolV2FrameFlags)flagsRaw;
         var requestId = unchecked((ulong)requestIdBits);
-        // Common data frames can be validated from their header alone. Keep invalid
-        // combinations on the full path so header errors still precede a short read,
-        // while payload shape errors still wait for the declared bytes to arrive.
-        const ProtocolV2FrameFlags optional =
-            ProtocolV2FrameFlags.HasTimeBudget | ProtocolV2FrameFlags.Cancellable;
-        var plainRpc = requestId != 0 && (type switch
+        if (requestId != 0 && IsPlainDataFrame(type, flags, payloadLength))
         {
-            ProtocolV2FrameType.Request =>
-                (flags & ~optional) is (ProtocolV2FrameFlags.HasReturn or
-                    ProtocolV2FrameFlags.OneWay or ProtocolV2FrameFlags.None) &&
-                payloadLength >= RequestPrefixBytes(flags),
-            ProtocolV2FrameType.Response => flags == ProtocolV2FrameFlags.None,
-            ProtocolV2FrameType.StreamData =>
-                flags == ProtocolV2FrameFlags.None && payloadLength >= sizeof(ushort),
-            ProtocolV2FrameType.StreamComplete =>
-                flags == ProtocolV2FrameFlags.None && payloadLength == sizeof(ushort),
-            _ => false
-        });
-        if (!plainRpc)
+            if (available < payloadLength)
+                return false;
+            payload = buffer.Slice(ProtocolV2Constants.HeaderBytes, payloadLength);
+        }
+        else
         {
+            // Header errors precede a short read. Payload shape errors must wait
+            // for the declared bytes, even for a malformed fixed-length prefix.
             type = ParseType(typeRaw);
             flags = ParseFlags(flagsRaw);
             ValidateHeader(type, flags, requestId);
             if (ContractBindingWire.IsBindingFrame(type))
                 ContractBindingWire.ValidateLength(type, payloadLength);
-        }
-        if (buffer.Length - ProtocolV2Constants.HeaderBytes < payloadLength)
-            return false;
+            if (available < payloadLength)
+                return false;
 
-        payload = buffer.Slice(ProtocolV2Constants.HeaderBytes, payloadLength);
-        if (!plainRpc)
+            payload = buffer.Slice(ProtocolV2Constants.HeaderBytes, payloadLength);
             ValidatePayloadShape(type, flags, payload, limits);
+        }
+
         header = new ProtocolV2FrameHeader(type, flags, requestId);
-        // Slicing the payload already located the next frame, even across segments.
-        buffer = buffer.Slice(payload.End);
+        // Single-segment batches need only an offset. Reuse the position already
+        // located by Slice for a segmented read to avoid walking its segments again.
+        buffer = buffer.IsSingleSegment
+            ? buffer.Slice(ProtocolV2Constants.HeaderBytes + payloadLength)
+            : buffer.Slice(payload.End);
         return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsPlainDataFrame(ProtocolV2FrameType type, ProtocolV2FrameFlags flags, int payloadLength)
+    {
+        if (type == ProtocolV2FrameType.Request)
+        {
+            if (flags == ProtocolV2FrameFlags.HasReturn)
+                return payloadLength >= ProtocolV2Constants.RequestPrefixBytes;
+
+            const ProtocolV2FrameFlags optional =
+                ProtocolV2FrameFlags.HasTimeBudget | ProtocolV2FrameFlags.Cancellable;
+            return (flags & ~optional) is (ProtocolV2FrameFlags.HasReturn or
+                       ProtocolV2FrameFlags.OneWay or ProtocolV2FrameFlags.None) &&
+                   payloadLength >= RequestPrefixBytes(flags);
+        }
+
+        return flags == ProtocolV2FrameFlags.None &&
+            (type == ProtocolV2FrameType.Response ||
+             (type == ProtocolV2FrameType.StreamData && payloadLength >= sizeof(ushort)) ||
+             (type == ProtocolV2FrameType.StreamComplete && payloadLength == sizeof(ushort)));
     }
 
     private static ProtocolV2FrameType ParseType(byte value) => value switch
