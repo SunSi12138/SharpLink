@@ -567,7 +567,7 @@ internal sealed partial class SharpLinkClient
                 // this operation already and must always see its completion.
                 var clock = _client._runtimeContext.TimeProvider;
                 var deadline = RpcDeadline.Create(RpcSession.ContractBindingTimeout, clock);
-                using var timer = new CancellationTokenSource(RpcSession.ContractBindingTimeout, clock);
+                using var timer = new RpcSession.ContractBindingTimer(clock, _client._logger);
                 timerToken = timer.Token;
                 using var budget = CancellationTokenSource.CreateLinkedTokenSource(timerToken, _client._shutdownCts.Token);
                 var ct = budget.Token;
@@ -655,7 +655,8 @@ internal sealed partial class SharpLinkClient
                 if (observation is null)
                     _client.ValidateRemoteContractOnConnection(_registration, session);
                 var ack = await session.PrepareContractBindingAsync(new ContractBind(contract, _hash,
-                    observation?.Target ?? default), ct, localModule: _registration.Module).ConfigureAwait(false);
+                    observation?.Target ?? default), ct, localModule: _registration.Module, logger: _client._logger)
+                    .ConfigureAwait(false);
                 if (ack.Status == ContractBindStatus.Full)
                     throw CreatePreparedBindingCapacityError();
                 if (ack.Status != ContractBindStatus.Bound)
