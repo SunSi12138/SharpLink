@@ -134,5 +134,5 @@ Streaming 沿用相同边界：Runtime 拥有 frame/stream/flow-control 机制�
 [ADR 0001](adr/0001-2.0-public-api-and-packages.md) 固定业务 API、扩展 SPI 和 generated
 infrastructure 的分类。生成程序集只引用 Abstractions；Catalog 是弱引用 bootstrap，
 `SharpLinkRuntimeContext` 是实例级服务容器，普通应用通过 Client/Server Builder 配置。
-内部 Session/StreamManager 的创建、发布和关闭只能由 owner 完成。九个发布包的实际 public API
-由 [API baseline](../eng/public-api/3.0.0) 和 Release Gate 检查；SharedMemory/Telemetry 本轮不拆包。
+内部 Session/StreamManager 的创建、发布和关闭只能由 owner 完成。Release Gate 对八个发布包的两个目标框架分别核对
+[公开 API 和类型转发清单](../eng/public-api/3.3.0)。[3.0.0 清单](../eng/public-api/3.0.0) 保留用于核对旧版本。

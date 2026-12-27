@@ -43,10 +43,12 @@ class PackedApiGateTests(unittest.TestCase):
             with patch("sys.argv", args), self.assertRaises(FileNotFoundError):
                 main()
             self.assertEqual(extract.call_args.args[1], "3.1.0")
-            with patch("sys.argv", args + ["--update"]), patch("sys.stderr", new_callable=io.StringIO) as error, \
-                    self.assertRaises(SystemExit):
-                main()
-            self.assertIn("published 3.0.0 baseline is frozen", error.getvalue())
+            for version in (None, "3.0.0", "3.3.0"):
+                target = ["--baseline", str(script.parent / "public-api" / version)] if version else []
+                with self.subTest(baseline=version), patch("sys.argv", args + ["--update"] + target), \
+                        patch("sys.stderr", new_callable=io.StringIO) as error, self.assertRaises(SystemExit):
+                    main()
+                self.assertIn("published 3.0.0 baseline is frozen", error.getvalue())
             extract.assert_called_once()
 
     def test_matching_targets_pass(self):
