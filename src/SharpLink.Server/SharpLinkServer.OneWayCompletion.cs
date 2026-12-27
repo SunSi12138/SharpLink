@@ -72,35 +72,44 @@ internal sealed partial class SharpLinkServer
     }
 
     private ValueTask FinishFailedOneWayDispatch(
-        Exception serviceFailure,
+        Exception dispatchFailure,
         ServerCallCancellationState? callState,
         long requestId,
         StripedLongMap<ServerCallCancellationState> requestCancellationMap,
         ServerConnectionState connection,
-        SharpLinkCallContextSnapshot callContext,
+        SharpLinkCallContextSnapshot? callContext,
         RpcMethodDescriptor method,
         RpcDeadline deadline,
         CancellationToken serverLoopToken,
         CancellationToken invokeToken,
-        ServerDispatchPermit requestPermit)
+        ServerDispatchPermit requestPermit,
+        bool queued)
     {
-        Exception? failure = null;
+        // A transport endpoint can fail before a context exists. Preserve that
+        // setup error for the request observer without invoking the service mapper.
+        Exception? failure = callContext is null ? dispatchFailure : null;
         try
         {
             var session = connection.Session;
             DrainFailedOneWayStreams(session, requestId, method.ClientStreamCount);
-            if (TryClaimCallCompletion(callState, deadline, serverLoopToken))
+            if (callContext is not null && TryClaimCallCompletion(callState, deadline, serverLoopToken))
             {
                 LogOnewayRpcDispatchFailed(_logger, MapServiceException(
-                    serviceFailure, callContext, session, method, requestId, invokeToken));
+                    dispatchFailure, callContext, session, method, requestId, invokeToken));
             }
         }
-        catch (Exception exception) { failure = exception; }
+        catch (Exception exception) { failure = CombineTerminalExceptions(failure, exception); }
 
         // The queued caller transfers ownership when dispatch returns. Report
         // faults on the receipt so that it cannot dispose this generation twice.
         try { ReleaseOneWayDispatchResources(callState, requestId, requestCancellationMap, connection, requestPermit); }
         catch (Exception exception) { failure = CombineTerminalExceptions(failure, exception); }
+        if (!queued && callContext is null)
+        {
+            // Keep direct protocol violations visible to the connection-close boundary.
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(
+                PreserveSetupProtocolViolation(dispatchFailure, failure!));
+        }
         return failure is null ? ValueTask.CompletedTask : ValueTask.FromException(failure);
     }
 

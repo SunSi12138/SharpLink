@@ -409,7 +409,7 @@ public partial class SharpLinkServerInvocationTests
             long? maxRetainedBytes = null, int? maxFramePayloadBytes = null, IRpcExceptionMapper? mapper = null,
             ISharpLinkCompressionProvider? compression = null,
             long? maxPreAdmissionStreamBytes = null, int? negotiatedMaxFramePayloadBytes = null,
-            int? maxErrorMessageBytes = null)
+            int? maxErrorMessageBytes = null, Func<System.Net.EndPoint?>? interceptedEndpoint = null)
         {
             _output = output;
             var builder = SharpLinkServerBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
@@ -431,6 +431,8 @@ public partial class SharpLinkServerInvocationTests
                         options.Protocol.MaxConcurrentStreamsPerConnection = maxConcurrentStreams.Value;
                 })
                 .UseTransport(new IdleListener());
+            if (interceptedEndpoint is not null)
+                builder.AddInterceptor(new CallContextTestInterceptor());
             if (mapper is not null)
                 builder.UseExceptionMapper(mapper);
             if (timeProvider is not null)
@@ -443,11 +445,10 @@ public partial class SharpLinkServerInvocationTests
                     "_runtimeContext",
                     BindingFlags.Instance | BindingFlags.NonPublic)!
                 .GetValue(Server)!);
-            Session = RpcSessionTestFixture.CreateSessionOverTestTransport(
-                "response-capacity",
-                _input.Reader,
-                output,
-                RpcSessionTestFixture.ServerOptions(runtimeContext), completeHandshake: false);
+            ITransportConnection transport = RpcSessionTestFixture.Transport("response-capacity", _input.Reader, output);
+            if (interceptedEndpoint is not null)
+                transport = new EndpointProbeTransport(transport, interceptedEndpoint);
+            Session = new RpcSession(transport, RpcSessionTestFixture.ServerOptions(runtimeContext));
             RpcSessionTestFixture.CompleteHandshake(Session,
                 compression is null ? ProtocolV2Capabilities.None : ProtocolV2Capabilities.Compression,
                 maxFramePayloadBytes: negotiatedMaxFramePayloadBytes,

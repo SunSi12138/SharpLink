@@ -118,16 +118,8 @@ internal sealed partial class SharpLinkServer
                         retainedAdmissionPayload?.Dispose();
                         var rejection = resourceRejection ?? throw new InvalidOperationException(
                             "Compressed request decode resource rejection is missing its error.");
-                        CompleteFailedRequestStreams(session, requestId, rejection);
-                        var responseSend = session.SendRpcErrorWithBackpressureAsync(
-                            requestId, rejection, connection.ConnectionToken);
-                        return ReleaseDispatchResourcesAfterResponseAsync(
-                            responseSend,
-                            admittedCallState,
-                            requestId,
-                            requestCancellationMap,
-                            connection,
-                            requestOwner);
+                        return CompleteDecodeFailureAsync(rejection, admittedCallState, request.RpcDeadline,
+                            requestId, requestCancellationMap, connection, requestOwner);
                     }
 
                     if ((flags & ProtocolV2FrameFlags.HasMetadata) == 0)
@@ -163,50 +155,19 @@ internal sealed partial class SharpLinkServer
                     }
                 }
             }
-            catch (SharpLinkException exception) when (
-                exception.Code is SharpLinkErrorCode.DataLoss or SharpLinkErrorCode.Internal)
+            catch (Exception exception) when (IsHandledDecodeFailure(exception))
             {
                 retainedAdmissionPayload?.Dispose();
                 session.ReturnDecodedPayload(decodedRequestOwner);
-                decodedRequestOwner = null;
-                CompleteFailedRequestStreams(session, requestId, exception);
-                var responseSend = session.SendRpcErrorWithBackpressureAsync(
-                    requestId, exception, connection.ConnectionToken);
-                return ReleaseDispatchResourcesAfterResponseAsync(
-                    responseSend,
-                    admittedCallState,
-                    requestId,
-                    requestCancellationMap,
-                    connection,
-                    requestOwner);
-            }
-            catch (OperationCanceledException exception)
-            {
-                retainedAdmissionPayload?.Dispose();
-                session.ReturnDecodedPayload(decodedRequestOwner);
-                decodedRequestOwner = null;
-                CompleteFailedRequestStreams(session, requestId, exception);
-                var responseSend = SendServerCancellationAsync(
-                    session, requestId, admittedCallState, request.RpcDeadline, connection.ConnectionToken);
-                return ReleaseDispatchResourcesAfterResponseAsync(
-                    responseSend,
-                    admittedCallState,
-                    requestId,
-                    requestCancellationMap,
-                    connection,
-                    requestOwner);
+                return CompleteDecodeFailureAsync(exception, admittedCallState, request.RpcDeadline,
+                    requestId, requestCancellationMap, connection, requestOwner);
             }
             catch (Exception exception)
             {
                 retainedAdmissionPayload?.Dispose();
                 session.ReturnDecodedPayload(decodedRequestOwner);
-                CompleteFailedRequestStreams(session, requestId, exception);
-                ReleaseDispatchResources(
-                    admittedCallState,
-                    requestId,
-                    requestCancellationMap,
-                    connection,
-                    requestOwner);
+                ReleaseFailedInvocationSetup(exception, null, admittedCallState, requestId,
+                    requestCancellationMap, connection, requestOwner);
                 throw;
             }
 

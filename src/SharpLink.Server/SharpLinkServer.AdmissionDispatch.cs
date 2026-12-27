@@ -320,11 +320,13 @@ internal sealed partial class SharpLinkServer
                 ? callState!.InvocationToken
                 : serverLoopToken;
 
-            var callContext = CreateCallContext(
-                connection, descriptor, requestId,
-                request.RpcDeadline, request.Metadata, invokeToken);
+            SharpLinkCallContextSnapshot? callContext = null;
             try
             {
+                callContext = CreateCallContext(
+                    connection, descriptor, requestId,
+                    request.RpcDeadline, request.Metadata, invokeToken);
+
                 // #299 deliberately excludes OneWay from generic pre-invocation reservation. Install
                 // the same promoted route here, before interceptors can short-circuit, and retain it
                 // until local OneWay completion so typed-input abandonment has a stable owner.
@@ -383,7 +385,7 @@ internal sealed partial class SharpLinkServer
             {
                 return FinishFailedOneWayDispatch(
                     ex, callState, requestId, requestCancellationMap, connection, callContext, descriptor,
-                    request.RpcDeadline, serverLoopToken, invokeToken, requestOwner);
+                    request.RpcDeadline, serverLoopToken, invokeToken, requestOwner, queued: admissionGranted);
             }
         }
         finally

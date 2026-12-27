@@ -165,8 +165,10 @@ internal sealed partial class SharpLinkServer
         CancellationToken moduleCancellation)
     {
         var transferred = false;
+        var generation = callState.CaptureLease(requestId).Generation;
         var inputOwner = facts.Descriptor.ClientStreamCount == 0 ? null : admissionProgram.Kernel;
         inputOwner?.BeginQueuedInput();
+        Exception? failure;
         try
         {
             AdmissionDecision decision;
@@ -178,6 +180,8 @@ internal sealed partial class SharpLinkServer
             {
                 decision = CreateAdmissionCancellationDecision(callState);
             }
+            if (decision.IsAcquired && !decision.HasBoundLogicalPermit)
+                callState.AttachAdmissionLease(decision.Lease!);
             if (!decision.IsAcquired)
             {
                 await RejectAdmission(
@@ -187,49 +191,68 @@ internal sealed partial class SharpLinkServer
                     oneWay: false,
                     callState: callState,
                     cancellationToken: connection.ConnectionToken).ConfigureAwait(false);
-                return;
             }
-
-            if (!decision.HasBoundLogicalPermit)
-                callState.AttachAdmissionLease(decision.Lease!);
-            if (!binding.CanPrepareDispatch())
+            else if (!binding.CanPrepareDispatch())
             {
                 await PublishAdmissionError(connection.Session, requestId, callState, PreparedBindingRetiredError(),
                     connection.ConnectionToken).ConfigureAwait(false);
-                return;
             }
-            var dispatchTask = DispatchAdmittedRpcAsync(
-                moduleCancellation,
-                facts,
-                binding,
-                connection,
-                requestId,
-                flags,
-                retainedPayload.Payload,
-                requestCancellationMap,
-                serverLoopToken,
-                admissionProgram,
-                ref inputOwner, callState, true, retainedPayload.Retained);
-            transferred = true;
-            ReleaseQueuedInput(ref inputOwner);
-            if ((flags & ProtocolV2FrameFlags.Compressed) != 0)
-                retainedPayload.Retained!.Dispose();
-            if (!TryConsumeCompletedDispatch(dispatchTask))
-                await dispatchTask.ConfigureAwait(false);
-        }
-        finally
-        {
-            try { retainedPayload.Release(_runtimeContext.Buffers); }
-            finally
+            else
             {
-                if (!transferred)
-                {
-                    try { ReleasePendingAdmissionState(connection.Session, requestCancellationMap, requestId, callState); }
-                    finally { ReleaseQueuedInput(ref inputOwner); }
-                }
+                var dispatchTask = DispatchAdmittedRpcAsync(
+                    moduleCancellation,
+                    facts,
+                    binding,
+                    connection,
+                    requestId,
+                    flags,
+                    retainedPayload.Payload,
+                    requestCancellationMap,
+                    serverLoopToken,
+                    admissionProgram,
+                    ref inputOwner, callState, true, retainedPayload.Retained);
+                transferred = true;
+                ReleaseQueuedInput(ref inputOwner);
+                if ((flags & ProtocolV2FrameFlags.Compressed) != 0)
+                    retainedPayload.Retained!.Dispose();
+                if (!TryConsumeCompletedDispatch(dispatchTask))
+                    await dispatchTask.ConfigureAwait(false);
             }
+            failure = null;
         }
+        catch (Exception error) { failure = error; }
+
+        // Only carry failures after the final await. Payload return can reenter
+        // the pool and must precede the generation check even on dispatch failure.
+        try { retainedPayload.Release(_runtimeContext.Buffers); }
+        catch (Exception error) { failure = AppendQueuedCleanupFailure(failure, error); }
+        if (!transferred)
+        {
+            if (callState.TryAcquire(requestId, generation))
+            {
+                try { ReleasePendingAdmissionState(connection.Session, requestCancellationMap, requestId, callState); }
+                catch (Exception error) { failure = AppendQueuedCleanupFailure(failure, error); }
+                try { callState.ReleaseUse(); }
+                catch (Exception error) { failure = AppendQueuedCleanupFailure(failure, error); }
+            }
+            try { ReleaseQueuedInput(ref inputOwner); }
+            catch (Exception error) { failure = AppendQueuedCleanupFailure(failure, error); }
+        }
+        if (failure is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
     }
+
+    // Only concatenate lists we created at this boundary. An aggregate thrown by
+    // application code is a single original failure with its own dispatch identity.
+    private sealed class DispatchCleanupFailures(IEnumerable<Exception> errors) : AggregateException(errors) { }
+
+    private static Exception AppendQueuedCleanupFailure(Exception? failure, Exception error)
+        => failure switch
+        {
+            null => error,
+            DispatchCleanupFailures prior => new DispatchCleanupFailures(prior.InnerExceptions.Append(error)),
+            _ => PreserveSetupProtocolViolation(failure, new DispatchCleanupFailures([failure, error]))
+        };
 }
 
 // The value moves through the existing queued handoff with one reference. A raw

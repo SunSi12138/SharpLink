@@ -99,6 +99,61 @@ public partial class SharpLinkServerInvocationTests
             "the dispatch observer must receive the original logger failure once");
     }
 
+    [Test]
+    [Arguments(true, true)]
+    [Arguments(false, true)]
+    [Arguments(true, false)]
+    [Arguments(false, false)]
+    public async Task ContextSetupFailureReturnsTheResponseAndReleasesTheDispatch(bool payload, bool admission)
+    {
+        var output = new Pipe();
+        var failure = new IOException("failed to read the transport endpoint");
+        using var logger = new CaptureLoggerFactory();
+        var armed = false;
+        var entered = 0;
+        var stub = new SynchronouslyRespondingStub(() =>
+        {
+            entered++;
+            return ValueTask.CompletedTask;
+        }, hasResponsePayload: payload);
+        await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024,
+            loggerFactory: logger, interceptedEndpoint: () => armed ? throw failure : null);
+        if (admission)
+            harness.Server.EnableAdmissionControl(options => options.Global.UseConcurrency(1));
+        var flags = ProtocolV2FrameFlags.Cancellable;
+        if (payload)
+            flags |= ProtocolV2FrameFlags.HasReturn;
+
+        var pool = harness.Session.RuntimeContext.Buffers;
+        var writer = harness.Session.RentFrameWriter();
+        pool.Return(writer);
+        armed = true;
+        try { await harness.Dispatch(145, flags).AsTask().WaitAsync(TimeSpan.FromSeconds(5)); }
+        finally { armed = false; }
+
+        Ensure(entered == 0 && logger.ErrorEntries.Count(x => ReferenceEquals(x.Exception, failure)) == 1,
+            "a failed context must reach the dispatch observer once without entering user code");
+        Ensure(pool.CountRetainedCopiesForTests(writer) == 1, "the original response writer must be returned once");
+        Ensure(harness.GlobalActiveCalls == 0 && harness.Connection.ActiveCalls == 0 &&
+               harness.Connection.CallCancellations.Count == 0 && harness.Connection.PreparedBindings.Snapshot().Users == 0,
+            "context failure must release active calls, cancellation and the binding");
+        if (admission)
+            EnsureFailedDispatchReleased(harness, logger, failure);
+        Ensure(!output.Reader.TryRead(out _), "context setup failure must not generate a service response");
+        await output.Reader.CompleteAsync();
+    }
+
+    private sealed class EndpointProbeTransport(ITransportConnection transport, Func<System.Net.EndPoint?> read)
+        : ITransportConnection
+    {
+        public string Id => transport.Id;
+        public PipeReader Input => transport.Input;
+        public PipeWriter Output => transport.Output;
+        public System.Net.EndPoint? LocalEndPoint => transport.LocalEndPoint;
+        public System.Net.EndPoint? RemoteEndPoint => read();
+        public ValueTask DisposeAsync() => transport.DisposeAsync();
+    }
+
     private sealed class ThrowingMapper : IRpcExceptionMapper
     {
         internal int Calls { get; private set; }

@@ -1,6 +1,7 @@
-using Microsoft.Extensions.Logging;
-using System.Linq;
+using System.Buffers.Binary;
 using System.IO.Pipelines;
+using System.Linq;
+using Microsoft.Extensions.Logging;
 using SharpLink.Server;
 
 namespace SharpLink.UnitTests.Server;
@@ -321,6 +322,138 @@ public partial class SharpLinkServerInvocationTests
         await output.Reader.CompleteAsync();
     }
 
+    [Test]
+    [NotInParallel]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task QueuedContextFailureCannotRetireTheNextRental(bool payload)
+    {
+        var output = new Pipe();
+        var failure = new IOException("failed to read the queued endpoint");
+        var armed = false;
+        var stub = new SynchronouslyRespondingStub(hasResponsePayload: payload);
+        await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024,
+            interceptedEndpoint: () => armed ? throw failure : null);
+        harness.Server.EnableAdmissionControl(options => options.Global.UseConcurrency(1));
+        var program = harness.Server.CurrentAdmissionProgramForTests!;
+        var context = new AdmissionRequestContext(stub.InterfaceHash, 1, RpcMethodKind.Unary, "test", null, null);
+        var decision = await program.Controller.AcquireAsync(context, 16, false, default, default);
+        var bindingId = ContractBindingWire.BindingId(0, 1);
+        var preparation = harness.Connection.PreparedBindings.BorrowDispatch(bindingId, 1, out var binding);
+        var prefix = new byte[ProtocolV2Constants.RequestPrefixBytes];
+        BinaryPrimitives.WriteInt64LittleEndian(prefix, bindingId);
+        BinaryPrimitives.WriteInt64LittleEndian(prefix.AsSpan(sizeof(long)), 1);
+        var calls = harness.Connection.CallCancellations;
+        var state = ServerCallCancellationState.Rent(1, default, TimeProvider.System, default, default, true);
+        Ensure(program.TryAcquireUse(), "the original call must own its admission program");
+        state.AttachAdmissionProgramUse(program);
+        calls.Set(1, state);
+        var original = state.CaptureLease(1);
+        ServerCallCancellationState? replacement = null;
+        var writer = new ReservationWriter(fail: false)
+        {
+            Payload = prefix,
+            // Reenter between physical cleanup and queue rollback on the same pool shard.
+            // A different connection may reuse the request id as well as the state.
+            OnReturn = () => replacement = ServerCallCancellationState.Rent(
+                1, default, TimeProvider.System, default, default, true)
+        };
+        var flags = ProtocolV2FrameFlags.Cancellable;
+        if (payload)
+            flags |= ProtocolV2FrameFlags.HasReturn;
+        try
+        {
+            armed = true;
+            try
+            {
+                using (binding)
+                    await harness.Server.AwaitRpcAdmissionAsync(ValueTask.FromResult(decision),
+                        new QueuedAdmissionPayload(writer), harness.Connection, 1, flags, calls, default,
+                        state, program, binding, preparation.Facts, preparation.ModuleCancellation);
+                throw new Exception("the queued observer must receive the setup failure");
+            }
+            catch (IOException error) when (ReferenceEquals(error, failure)) { }
+            Ensure(writer.Returns == 1 && ReferenceEquals(replacement, state) && !original.TryAcquire(),
+                "payload release must reacquire the exact retired state with a new generation");
+            var next = replacement!.CaptureLease(1);
+            Ensure(next.TryAcquire(), "queue rollback must leave the new generation usable");
+            next.ReleaseUse();
+            Ensure(calls.Count == 0 && program.ActiveUses == 0 && program.DuplicateReleaseAttempts == 0 &&
+                   program.Controller.ActivePermits == 0 && harness.GlobalActiveCalls == 0 &&
+                   harness.Connection.ActiveCalls == 0 && harness.Connection.PreparedBindings.Snapshot().Users == 0,
+                "the original call must release its dispatch, binding and admission owners");
+        }
+        finally
+        {
+            armed = false;
+            replacement?.Dispose();
+        }
+        await output.Reader.CompleteAsync();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task QueuedSetupFaultPreservesPinnedOwnershipAndCleanupErrors(bool pin)
+    {
+        var output = new Pipe();
+        var armed = false;
+        var failure = new IOException("failed to read the queued endpoint");
+        using var logs = new CaptureLoggerFactory();
+        await using var harness = new ServerDispatchHarness(new SynchronouslyRespondingStub(), output.Writer, 1024,
+            loggerFactory: logs, interceptedEndpoint: () => armed ? throw failure : null);
+        harness.Server.EnableAdmissionControl(options =>
+        {
+            options.Global.UseConcurrency(1);
+            options.MaxQueuedCalls = 1;
+            options.MaxQueuedBytes = 1024;
+            options.MaxQueueDelay = TimeSpan.FromSeconds(30);
+        });
+        var program = harness.Server.CurrentAdmissionProgramForTests!;
+        var controller = program.Controller;
+        using var holder = controller.GlobalConcurrencyStateForTests!.AttemptAcquire(1);
+        var pending = harness.Dispatch(1, ProtocolV2FrameFlags.HasReturn | ProtocolV2FrameFlags.Cancellable);
+        Ensure(!pending.IsCompleted && controller.QueuedCalls == 1, "logical admission must suspend this request");
+        Ensure(harness.Connection.CallCancellations.TryGetValue(1, out var state), "the waiter must be tracked");
+        var observer = state.CaptureLease(1);
+        var writer = new ReservationWriter(fail: !pin);
+        state.AttachPayloadOwner(harness.Session.RuntimeContext.Buffers, writer);
+        if (pin)
+            Ensure(observer.TryAcquire(), "the observer must pin the queued generation");
+        try
+        {
+            armed = true;
+            holder.Dispose();
+            await pending.AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(!observer.TryAcquire() && harness.Connection.CallCancellations.Count == 0 &&
+                   harness.GlobalActiveCalls == 0 && harness.Connection.ActiveCalls == 0 &&
+                   harness.Connection.PreparedBindings.Snapshot().Users == 0,
+                "a disposed request must reject new observers even while an existing observer pins it");
+            var error = logs.ErrorEntries.Single().Exception;
+            if (pin)
+            {
+                Ensure(ReferenceEquals(error, failure) && writer.Returns == 0 && program.ActiveUses == 1,
+                    "the observer must retain physical ownership after receiving the original error");
+            }
+            else
+            {
+                Ensure(error is AggregateException aggregate &&
+                       aggregate.InnerExceptions.SequenceEqual(new[] { failure, writer.Failure }),
+                    "the dispatch observer must receive the setup and cleanup errors once, in order");
+            }
+        }
+        finally
+        {
+            armed = false;
+            if (pin)
+                observer.ReleaseUse();
+        }
+        Ensure(writer.Returns == 1 && controller.ActivePermits == 0 && controller.QueuedCalls == 0 &&
+               controller.QueuedBytes == 0 && program.ActiveUses == 0 && program.DuplicateReleaseAttempts == 0,
+            "the final owner must retire all queued resources exactly once");
+        await output.Reader.CompleteAsync();
+    }
+
     private sealed class ReservationClock(bool fail) : TimeProvider
     {
         internal Exception Failure { get; } = new InvalidOperationException("reservation clock failed");
@@ -337,10 +470,12 @@ public partial class SharpLinkServerInvocationTests
     {
         internal Exception Failure { get; } = new InvalidOperationException("reservation writer failed");
         internal int Returns { get; private set; }
-        public int WrittenCount => 0;
-        public ReadOnlyMemory<byte> WrittenMemory => default;
-        public Span<byte> WrittenSpan => default;
-        public int Capacity => 0;
+        internal Action? OnReturn { get; init; }
+        internal byte[] Payload { get; init; } = [];
+        public int WrittenCount => Payload.Length;
+        public ReadOnlyMemory<byte> WrittenMemory => Payload;
+        public Span<byte> WrittenSpan => Payload;
+        public int Capacity => Payload.Length;
         public void Advance(int count) => throw new NotSupportedException();
         public Memory<byte> GetMemory(int sizeHint = 0) => throw new NotSupportedException();
         public Span<byte> GetSpan(int sizeHint = 0) => throw new NotSupportedException();
@@ -349,6 +484,7 @@ public partial class SharpLinkServerInvocationTests
         public void Dispose()
         {
             Returns++;
+            OnReturn?.Invoke();
             if (fail)
                 throw Failure;
         }
