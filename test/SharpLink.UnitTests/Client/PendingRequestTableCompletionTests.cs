@@ -71,6 +71,137 @@ public sealed class PendingRequestTableCompletionTests
     }
 
     [Test]
+    public async Task WireRejectionsShouldKeepSeparateErrorsAndPreserveObservedDispatchState()
+    {
+        var clock = new ManualTimeProvider();
+        await using var client = ClientBuilderTestHelper.Build(
+            new TestClientTransportFactory(), builder => builder.UseTimeProvider(clock));
+        var context = (SharpLinkRuntimeContext)client.RuntimeContext;
+        var input = new Pipe();
+        var output = new Pipe();
+        await using var session = RpcSessionTestFixture.CreateSessionOverTestTransport("wire-rejection",
+            input.Reader, output.Writer, RpcSessionTestFixture.ClientOptions(context), completeHandshake: false);
+        RpcSessionTestFixture.CompleteHandshake(session, ProtocolV2Capabilities.CancellationReason);
+        using var lifetime = new CancellationTokenSource();
+        await using var connection = new ClientConnection(client, session, lifetime, 1, context);
+        var table = connection.PendingCalls;
+        var error = new ProtocolV2Error(SharpLinkErrorCode.ResourceExhausted,
+            SharpLinkErrorDetails.ResourceExhausted.AdmissionQueue,
+            "Server admission rejected the call (admission_queue; queue/queue_count).", false);
+
+        var stagedError = typeof(RpcRequestOperation<int>).GetField("_wireError",
+            BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var first = Reject();
+        first.Data.Add("private", 1);
+        var second = Reject();
+        if (ReferenceEquals(first, second) || second.Data.Contains("private"))
+            throw new InvalidOperationException("A queue rejection leaked a previous caller's exception.");
+
+        await VerifyTaskBridgeAsync(convertBeforeDispatch: true);
+        await VerifyTaskBridgeAsync(convertBeforeDispatch: false);
+
+        var observer = new ThrowingWireObserver();
+        var observed = Reject(observer);
+        if (!ReferenceEquals(observed, observer.Observed) ||
+            observed.StackTrace?.Contains(nameof(ThrowingWireObserver), StringComparison.Ordinal) != true)
+            throw new InvalidOperationException("An observer's original dispatch state was lost.");
+
+        var local = table.Rent(Int32Codec.Instance, out var localId);
+        if (!table.DispatchError(localId, observed) || stagedError.GetValue(local) is not null)
+            throw new InvalidOperationException("A previously thrown error used the fresh wire path.");
+        try
+        {
+            _ = await local.AsValueTask();
+            throw new InvalidOperationException("The existing exception was lost.");
+        }
+        catch (SharpLinkException failure) when (ReferenceEquals(failure, observed)) { }
+
+        var expired = table.Rent(Int32Codec.Instance, PendingCallKind.Unary,
+            RpcDeadline.Create(TimeSpan.FromSeconds(1), clock), default, out var expiredId);
+        clock.AdvanceWithoutRunningTimers(TimeSpan.FromSeconds(1));
+        if (!table.DispatchWireError(expiredId, in error) || stagedError.GetValue(expired) is not null)
+            throw new InvalidOperationException("The wire error displaced the deadline.");
+        ExpectDeadline(expired);
+
+        var reentrant = table.Rent(Int32Codec.Instance, out var requestId);
+        var consumer = new ThrowAfterPostContext(reentrant);
+        try
+        {
+            table.DispatchWireError(requestId, in error);
+            throw new InvalidOperationException("The reentrant Post failure was lost.");
+        }
+        catch (Exception failure) when (ReferenceEquals(failure, consumer.Failure)) { }
+        if (consumer.Calls != 1 || consumer.Error is not SharpLinkException remote ||
+            remote.DetailCode != error.DetailCode || remote.Message != error.Message ||
+            table.Count != 0 || connection.ActiveCallCount != 0)
+            throw new InvalidOperationException("A failing Post lost the rejection or stranded its slot.");
+        await input.Writer.CompleteAsync();
+        await output.Reader.CompleteAsync();
+
+        async Task VerifyTaskBridgeAsync(bool convertBeforeDispatch)
+        {
+            var operation = table.Rent(Int32Codec.Instance, out var id);
+            var receipt = operation.AsValueTask();
+            var task = convertBeforeDispatch ? receipt.AsTask() : null;
+            if (task?.IsCompleted == true)
+                throw new InvalidOperationException("The task bridge completed before dispatch.");
+
+            // Inspect the error while publication still owns the rental. AsTask
+            // may consume it and recycle the operation before Dispatch returns.
+            object? staged = null;
+            operation.BeforeCompleteFinishForTests = () =>
+            {
+                operation.BeforeCompleteFinishForTests = null;
+                staged = stagedError.GetValue(operation);
+            };
+            if (!table.DispatchWireError(id, in error) || staged is not SharpLinkException expected)
+                throw new InvalidOperationException("The task bridge lost the private wire error.");
+            task ??= receipt.AsTask();
+            try
+            {
+                _ = await task.WaitAsync(TimeSpan.FromSeconds(5));
+                throw new InvalidOperationException("The wire rejection must fault the task.");
+            }
+            catch (SharpLinkException failure) when (ReferenceEquals(failure, expected)) { }
+            if (!task.IsFaulted || !ReferenceEquals(task.Exception?.InnerException, expected) ||
+                table.Count != 0 || connection.ActiveCallCount != 0)
+                throw new InvalidOperationException("AsTask changed the exception or retained the call.");
+        }
+
+        SharpLinkException Reject(IPendingCallCompletionObserver? observer = null)
+        {
+            var operation = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, default, default, out var id, observer);
+            var receipt = operation.AsValueTask();
+            if (!table.DispatchWireError(id, in error) || !receipt.IsFaulted || receipt.IsCompletedSuccessfully ||
+                table.DispatchWireError(id, in error) || connection.ActiveCallCount != 0)
+                throw new InvalidOperationException("The rejected Unary did not finish exactly once.");
+            var staged = stagedError.GetValue(operation);
+            if ((staged is null) != (observer is not null))
+                throw new InvalidOperationException("Only private errors should bypass dispatch capture.");
+            try { _ = receipt.GetAwaiter().GetResult(); }
+            catch (SharpLinkException failure) when (failure.Code == error.Code &&
+                failure.DetailCode == error.DetailCode && failure.Message == error.Message)
+            {
+                if (staged is not null && !ReferenceEquals(failure, staged))
+                    throw new InvalidOperationException("The caller did not receive the staged exception.");
+                return failure;
+            }
+            throw new InvalidOperationException("The rejected Unary succeeded.");
+        }
+    }
+
+    private sealed class ThrowingWireObserver : IPendingCallCompletionObserver
+    {
+        internal Exception? Observed;
+        public void OnResponseObserved() => throw new InvalidOperationException("Unexpected response.");
+        public void OnPendingCallCompleted(in PendingCallCompletion completion)
+        {
+            try { throw completion.Exception!; }
+            catch (SharpLinkException error) { Observed = error; }
+        }
+    }
+
+    [Test]
     [Arguments(false)]
     [Arguments(true)]
     public void ResponseShouldFinishEveryOwnerDespiteCallbackFailures(bool wireRetry)
