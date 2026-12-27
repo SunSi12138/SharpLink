@@ -245,6 +245,7 @@ namespace SharpLink.Runtime
         public SharpLinkRuntimeOptions() { }
         public SharpLink.Runtime.SharpLinkCompressionOptions Compression { get; }
         public SharpLink.Runtime.SharpLinkFlowControlOptions FlowControl { get; }
+        public int MaxPooledDtoSnapshotBytes { get; set; }
         public SharpLink.Runtime.SharpLinkPerformanceProfile PerformanceProfile { get; set; }
         public SharpLink.Runtime.SharpLinkProtocolOptions Protocol { get; }
     }
