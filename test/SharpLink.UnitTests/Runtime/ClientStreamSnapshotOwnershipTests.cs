@@ -58,6 +58,17 @@ public class ClientStreamSnapshotOwnershipTests
     public async Task SerializerFailureWithNullSnapshotMustReturnWriterWithoutRelease()
         => await VerifyAsync(serializeThrows: true, nullSnapshot: true);
 
+    [Test]
+    public async Task ProducerEarlyExitMustReturnCreditAndKeepSerializerFailure()
+    {
+        await VerifyAsync(cancelBeforeCredit: true, releaseThrows: true, returnOnCancel: true);
+        await VerifyAsync(creditPath: CreditPath.CancelPending, releaseThrows: true, returnOnCancel: true);
+        await VerifyAsync(cancelDuringSerialization: true, returnOnCancel: true);
+        await VerifyAsync(cancelDuringSerialization: true, creditPath: CreditPath.EligiblePending, returnOnCancel: true);
+        await VerifyAsync(serializeThrows: true, cancelDuringSerialization: true, releaseThrows: true,
+            creditPath: CreditPath.EligiblePending, returnOnCancel: true);
+    }
+
     private enum CreditPath { Ordinary, EligibleImmediate, EligiblePending, CancelPending }
 
     private static async Task VerifyAsync(
@@ -66,7 +77,8 @@ public class ClientStreamSnapshotOwnershipTests
         bool cancelDuringSerialization = false,
         bool cancelBeforeCredit = false,
         bool nullSnapshot = false,
-        CreditPath creditPath = CreditPath.Ordinary)
+        CreditPath creditPath = CreditPath.Ordinary,
+        bool returnOnCancel = false)
     {
         using var context = new SharpLinkRuntimeContextBuilder()
             .Build(includeGeneratedAssemblyCatalog: false);
@@ -101,7 +113,8 @@ public class ClientStreamSnapshotOwnershipTests
                 await controller.AcquireSendCreditAsync(71, 1, 16, CancellationToken.None);
             var send = session.SendClientStreamChunkAsync(71, 1, 7, codec, codec,
                 default, TimeProvider.System, cancellation.Token,
-                RpcSession.ClientSizedCreditMode<int>.ForSerialGeneratedProducer(creditPath != CreditPath.Ordinary));
+                RpcSession.ClientSizedCreditMode<int>.ForSerialGeneratedProducer(creditPath != CreditPath.Ordinary),
+                returnOnCancel);
             if (expectPublished && !holdCredit)
                 Ensure(send.IsCompletedSuccessfully && ChargedSlots(controller) == 0,
                     "immediate credit must publish without renting either pending owner");
@@ -130,7 +143,9 @@ public class ClientStreamSnapshotOwnershipTests
             var primaryPreserved = serializationFailure is not null
                 ? ReferenceEquals(observed, serializationFailure)
                 : skipSerialization || cancelDuringSerialization
-                    ? observed is OperationCanceledException canceled && canceled.CancellationToken == cancellation.Token
+                    ? returnOnCancel
+                        ? observed is null && cancellation.IsCancellationRequested
+                        : observed is OperationCanceledException canceled && canceled.CancellationToken == cancellation.Token
                     : releaseThrows ? ReferenceEquals(observed, releaseFailure) : observed is null;
             var releaseCallsExpected = nullSnapshot ? 0 : 1;
             Ensure(primaryPreserved && codec.ReleaseCalls == releaseCallsExpected && writerReturned &&

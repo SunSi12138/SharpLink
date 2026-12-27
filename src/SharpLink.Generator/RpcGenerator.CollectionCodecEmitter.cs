@@ -5,7 +5,8 @@ public partial class RpcGenerator
     private static void AppendCollectionCodec(
         StringBuilder sb,
         GeneratedCodecModel model,
-        IReadOnlyDictionary<string, string> concreteCodecTypes)
+        IReadOnlyDictionary<string, string> concreteCodecTypes,
+        bool directReadItem)
     {
         sb.AppendLine($"internal sealed class {model.CodecName} : IRpcCodec<{model.TypeName}>");
         sb.AppendLine("{");
@@ -43,7 +44,7 @@ public partial class RpcGenerator
         var returnType = model.IsReferenceType ? model.TypeName + "?" : model.TypeName;
         sb.AppendLine($"    public {returnType} Deserialize(in ReadOnlySequence<byte> buffer)");
         sb.AppendLine("    {");
-        AppendCollectionRead(sb, model);
+        AppendCollectionRead(sb, model, directReadItem);
         sb.AppendLine("    }");
         AppendFactory(sb, model);
         sb.AppendLine("}");
@@ -137,7 +138,7 @@ public partial class RpcGenerator
         sb.AppendLine($"{indent}RpcGeneratedCodecWire.EndLength(rpcWriter, {suffix}LengthToken);");
     }
 
-    private static void AppendCollectionRead(StringBuilder sb, GeneratedCodecModel model)
+    private static void AppendCollectionRead(StringBuilder sb, GeneratedCodecModel model, bool directReadItem)
     {
         sb.AppendLine("        var reader = new SequenceReader<byte>(buffer);");
         if (model.Kind == GeneratedCodecKind.Nullable)
@@ -182,8 +183,7 @@ public partial class RpcGenerator
         if (model.Kind == GeneratedCodecKind.List)
         {
             sb.AppendLine($"        var result = new {model.TypeName}(count);");
-            sb.AppendLine("        for (var index = 0; index < count; index++)");
-            sb.AppendLine("            result.Add(__elementCodec.Deserialize(RpcGeneratedCodecWire.ReadLengthDelimited(ref reader))!);");
+            AppendCollectionItemsRead(sb, directReadItem, isList: true);
             sb.AppendLine("        RpcGeneratedCodecWire.EnsureFullyConsumed(reader);");
             sb.AppendLine("        return result;");
             return;
@@ -202,8 +202,7 @@ public partial class RpcGenerator
             sb.AppendLine($"        var items = count == 0 ? global::System.Array.Empty<{model.ElementType}>() : new {GetArrayCreationType(model.ElementType!, "count")};");
         else
             sb.AppendLine($"        var items = new {GetArrayCreationType(model.ElementType!, "count")};");
-        sb.AppendLine("        for (var index = 0; index < count; index++)");
-        sb.AppendLine("            items[index] = __elementCodec.Deserialize(RpcGeneratedCodecWire.ReadLengthDelimited(ref reader))!;");
+        AppendCollectionItemsRead(sb, directReadItem, isList: false);
         sb.AppendLine("        RpcGeneratedCodecWire.EnsureFullyConsumed(reader);");
         var returnExpression = model.Kind switch
         {
@@ -215,6 +214,42 @@ public partial class RpcGenerator
             _ => "items"
         };
         sb.AppendLine($"        return {returnExpression};");
+    }
+
+    private static void AppendCollectionItemsRead(StringBuilder sb, bool directReadItem, bool isList)
+    {
+        const string fallback = "__elementCodec.Deserialize(RpcGeneratedCodecWire.ReadLengthDelimited(ref reader))!";
+        if (!directReadItem)
+        {
+            sb.AppendLine("        for (var index = 0; index < count; index++)");
+            sb.AppendLine($"            {Store(fallback)}");
+            return;
+        }
+
+        // Commit a run of complete frames with one advance. At a segment boundary
+        // start a new run, otherwise let the ordinary codec consume one frame.
+        sb.AppendLine("        for (var index = 0; index < count;)");
+        sb.AppendLine("        {");
+        sb.AppendLine("            var batch = reader.UnreadSpan;");
+        sb.AppendLine("            while (index < count && batch.Length >= sizeof(uint))");
+        sb.AppendLine("            {");
+        sb.AppendLine("                var length = global::System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(batch);");
+        sb.AppendLine("                if (length > (uint)(batch.Length - sizeof(uint)) ||");
+        sb.AppendLine("                    !__elementCodec.TryDeserializeOrdered(batch.Slice(sizeof(uint), (int)length), out var item))");
+        sb.AppendLine("                    break;");
+        sb.AppendLine($"                {Store("item!")}");
+        sb.AppendLine("                index++;");
+        sb.AppendLine("                batch = batch.Slice(sizeof(uint) + (int)length);");
+        sb.AppendLine("            }");
+        sb.AppendLine("            reader.Advance(reader.UnreadSpan.Length - batch.Length);");
+        sb.AppendLine("            if (index < count && (!batch.IsEmpty || reader.End))");
+        sb.AppendLine("            {");
+        sb.AppendLine($"                {Store(fallback)}");
+        sb.AppendLine("                index++;");
+        sb.AppendLine("            }");
+        sb.AppendLine("        }");
+
+        string Store(string value) => isList ? $"result.Add({value});" : $"items[index] = {value};";
     }
 
     private static string GetArrayCreationType(string elementType, string lengthExpression)

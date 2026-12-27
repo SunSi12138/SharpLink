@@ -6,6 +6,28 @@ namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkAdmissionController
 {
+    internal void GrantConcurrencyWaitersAfterTargetCommit()
+    {
+        foreach (var binding in _ruleStateBindings)
+            binding.ConcurrencyState?.GrantWaitersAfterTargetCommit();
+        _partitions?.GrantConcurrencyWaitersAfterTargetCommit();
+    }
+
+    // Immediate rejections never expose an invocation token. Once admission
+    // waits, use the same source for pre-admission streams and the handler.
+    private CancellationToken BeginQueuedInvocation(
+        ServerCallCancellationState deferredInvocation, AdmissionRequest? request, int retainedBytes)
+    {
+        try { return deferredInvocation.BeginDeferredAdmissionCancellation(); }
+        catch
+        {
+            // The queue wait does not own these resources until it starts.
+            try { _kernel.ReleaseQueue(retainedBytes); }
+            finally { request?.Dispose(); }
+            throw;
+        }
+    }
+
     private ValueTask<AdmissionDecision> WaitForAdmissionAsync(
         AdmissionRequest request, AdmissionLimiterSlot failedSlot, int retainedBytes, RpcDeadline deadline,
         CancellationToken caller, ServerCallCancellationState? deferredCaller = null)
@@ -30,7 +52,7 @@ internal sealed partial class SharpLinkAdmissionController
                 }
                 catch (OperationCanceledException exception)
                 {
-                    if (wait.TryMapCancellation(exception, out var canceled))
+                    if (wait.TryMapCancellation(exception.CancellationToken, out var canceled))
                         return canceled;
                     throw;
                 }
@@ -64,6 +86,14 @@ internal sealed partial class SharpLinkAdmissionController
             // deferred calls are explicitly selected by the plain request dispatch.
             var deferredCaller = !caller.CanBeCanceled && CanDeferPlainUnaryQueueCancellation
                 ? logicalOwner.State : null;
+            if (failedSlot.Limiter is ResizableConcurrencyState concurrency)
+            {
+                wait.Arm(deadline, deferredCaller, nativeConcurrency: true, logicalOwner);
+                var publisher = wait.NativeDeferredCaller is { } callerState
+                    ? ConcurrencyWaitPublisher.RentFor(callerState)
+                    : RentPublisher(ref _concurrencyPublishers);
+                return publisher.Start(in wait, concurrency, logicalOwner);
+            }
             wait.Arm(deadline, deferredCaller);
             pending = wait.AcquireAsync();
         }
@@ -74,7 +104,7 @@ internal sealed partial class SharpLinkAdmissionController
 
         if (pending.IsCompleted)
             return ConsumeReadyAsValueTask(wait, pending, logicalOwner: logicalOwner);
-        return RentRateWaitPublisher().Start(wait, pending, logicalOwner);
+        return RentPublisher(ref _ratePublishers).Start(wait, pending, logicalOwner);
     }
 
     private static async ValueTask<AdmissionDecision> ConsumeReadyAsValueTask(
@@ -83,17 +113,32 @@ internal sealed partial class SharpLinkAdmissionController
     {
         // Preserve the controller's faulted/canceled receipt for a synchronous outcome.
         await ValueTask.CompletedTask.ConfigureAwait(false);
-        return ConsumeReadyWait(wait, pending, startupFailure, logicalOwner);
+        return ConsumeReadyWait(ref wait, pending, startupFailure, logicalOwner);
     }
 
     private static AdmissionDecision ConsumeReadyWait(
-        AdmissionQueueWait wait, ValueTask<RateLimitLease> pending, Exception? startupFailure = null,
-        ServerCallCancellationLease logicalOwner = default)
+        ref AdmissionQueueWait wait, ValueTask<RateLimitLease> pending, Exception? startupFailure = null,
+        ServerCallCancellationLease logicalOwner = default, bool canceledWait = false)
     {
         try
         {
             if (!wait.IsArmed)
                 ExceptionDispatchInfo.Throw(startupFailure!);
+
+            if (canceledWait)
+            {
+                var token = wait.WaitToken;
+                if (wait.TryMapCancellation(token, out var mapped))
+                    return mapped;
+                if (!wait.NativeDeadline.HasValue)
+                    throw new TaskCanceledException(null, null, token);
+
+                // The old linked token was private, canceled, and disposed at
+                // publication. Preserve that identity boundary only on escape.
+                using var canceledSource = new CancellationTokenSource();
+                canceledSource.Cancel();
+                throw new TaskCanceledException(null, null, canceledSource.Token);
+            }
 
             RateLimitLease lease;
             try
@@ -105,7 +150,7 @@ internal sealed partial class SharpLinkAdmissionController
             }
             catch (OperationCanceledException exception)
             {
-                if (wait.TryMapCancellation(exception, out var canceled))
+                if (wait.TryMapCancellation(exception.CancellationToken, out var canceled))
                     return canceled;
                 throw;
             }
@@ -138,31 +183,52 @@ internal sealed partial class SharpLinkAdmissionController
     {
         private AdmissionLimiterSlot _failedSlot = failedSlot;
         private long _started;
-        private CancellationTokenSource? _timeoutCancellation;
+        // A native wait borrows its caller in the same slot that a custom
+        // clock or already-expired wait uses for its private timeout source.
+        private object? _timeoutOrDeferredCaller;
         private CancellationTokenSource? _waitCancellation;
         private AdmissionLease? _acceptedLease;
         private RpcDeadline _waitDeadline;
         private bool _deadlineLimitsWait;
+        private bool _nativeConcurrency;
 
         internal readonly Func<bool, Task>? QueueReleaseForTests => owner._kernel.QueueReleaseForTests;
-        internal readonly bool IsArmed => _waitCancellation is not null;
+        internal readonly ServerCallCancellationState? NativeDeferredCaller
+            => _timeoutOrDeferredCaller as ServerCallCancellationState;
+        internal readonly bool IsArmed => _nativeConcurrency || _waitCancellation is not null;
+        internal readonly CancellationToken WaitToken => _nativeConcurrency ? caller : _waitCancellation!.Token;
+        internal readonly RpcDeadline NativeDeadline => _nativeConcurrency ? _waitDeadline : default;
         internal bool HasBoundLogicalPermit { get; private set; }
 
         private readonly bool IsCallerCanceled
-            => caller.IsCancellationRequested ||
+            => caller.IsCancellationRequested || NativeDeferredCaller is { IsAbandoned: true } ||
                (_waitCancellation is SystemAdmissionQueueCancellation systemWait && systemWait.IsDeferredCallerCanceled);
 
-        internal void Arm(RpcDeadline deadline, ServerCallCancellationState? deferredCaller = null)
+        internal void Arm(
+            RpcDeadline deadline, ServerCallCancellationState? deferredCaller = null,
+            bool nativeConcurrency = false, ServerCallCancellationLease logicalOwner = default)
         {
             // The queue charge belongs to this wait before the clock or timer can fault.
             _started = owner._timeProvider.GetTimestamp();
-            var queueDeadline = RpcDeadline.Create(
-                owner._maxQueueDelay, _started, owner._timeProvider.TimestampFrequency);
-            _deadlineLimitsWait = deadline.HasValue && deadline.WouldExpireBeforeOrAt(owner._maxQueueDelay, owner._timeProvider);
+            var frequency = owner._timeProvider.TimestampFrequency;
+            var queueDeadline = RpcDeadline.Create(owner._maxQueueDelay, _started, frequency);
+            // Compare both limits at queue entry. A later sample can shorten
+            // the timer delay, but must not change which limit expires first.
+            _deadlineLimitsWait = deadline.HasValue &&
+                deadline.GetRemainingAt(_started, frequency) <= owner._maxQueueDelay;
             _waitDeadline = _deadlineLimitsWait ? deadline : queueDeadline;
             var waitDelay = _waitDeadline.GetRemaining(owner._timeProvider);
             if (waitDelay > TimeSpan.Zero && ReferenceEquals(owner._timeProvider, TimeProvider.System))
             {
+                if (nativeConcurrency)
+                {
+                    // Pin the captured generation across registration and late
+                    // terminal checks. A disposed owner cannot lend a new caller.
+                    if (deferredCaller is not null && logicalOwner.TryAcquire())
+                        _timeoutOrDeferredCaller = deferredCaller;
+                    _nativeConcurrency = true;
+                    return;
+                }
                 var systemWait = owner._kernel.RentQueueCancellation();
                 systemWait.Arm(waitDelay, caller, owner._kernel.DrainingToken, deferredCaller);
                 _waitCancellation = systemWait;
@@ -171,13 +237,14 @@ internal sealed partial class SharpLinkAdmissionController
 
             if (deferredCaller is not null)
                 caller = deferredCaller.BeginDeferredAdmissionCancellation();
-            _timeoutCancellation = waitDelay <= TimeSpan.Zero
+            var timeout = waitDelay <= TimeSpan.Zero
                 ? new CancellationTokenSource()
                 : new CancellationTokenSource(waitDelay, owner._timeProvider);
+            _timeoutOrDeferredCaller = timeout;
             if (waitDelay <= TimeSpan.Zero)
-                _timeoutCancellation.Cancel();
+                timeout.Cancel();
             _waitCancellation = CancellationTokenSource.CreateLinkedTokenSource(
-                caller, owner._kernel.DrainingToken, _timeoutCancellation.Token);
+                caller, owner._kernel.DrainingToken, timeout.Token);
         }
 
         internal readonly ValueTask<RateLimitLease> AcquireAsync()
@@ -190,7 +257,7 @@ internal sealed partial class SharpLinkAdmissionController
                     ? rate.AcquireAsyncForAdmission(_waitCancellation!.Token)
                     : _failedSlot.Limiter.AcquireAsync(1, _waitCancellation!.Token);
 
-        internal readonly bool TryMapCancellation(OperationCanceledException exception, out AdmissionDecision decision)
+        internal readonly bool TryMapCancellation(CancellationToken token, out AdmissionDecision decision)
         {
             var callerCanceled = IsCallerCanceled;
             if (owner._kernel.IsDraining && !callerCanceled)
@@ -210,9 +277,15 @@ internal sealed partial class SharpLinkAdmissionController
                 decision = default;
                 return false;
             }
-            if (_timeoutCancellation?.IsCancellationRequested ??
+            if (_nativeConcurrency)
+            {
+                // Timer wakes are hints. An early wake cannot detach this node.
+                decision = RejectExpiredAdmissionWait(_failedSlot, _deadlineLimitsWait);
+                return _waitDeadline.IsExpired(owner._timeProvider);
+            }
+            if ((_timeoutOrDeferredCaller as CancellationTokenSource)?.IsCancellationRequested ??
                 (_waitCancellation is { IsCancellationRequested: true } wait &&
-                    exception.CancellationToken == wait.Token))
+                    token == wait.Token))
             {
                 decision = RejectExpiredAdmissionWait(_failedSlot, _deadlineLimitsWait);
                 return true;
@@ -273,7 +346,10 @@ internal sealed partial class SharpLinkAdmissionController
             if (ReferenceEquals(waitedLease, ResizableConcurrencyState.ReservedPermitSentinel))
             {
                 var concurrency = (ResizableConcurrencyState)_failedSlot.Limiter;
-                if (logicalOwner.TryAcquire())
+                // Arm already holds the deferred caller's exact generation
+                // through Release. Only unpinned receipts need a second use.
+                var pinned = NativeDeferredCaller;
+                if (pinned?.CanBindPinnedAdmission ?? logicalOwner.TryAcquire())
                 {
                     try
                     {
@@ -287,7 +363,11 @@ internal sealed partial class SharpLinkAdmissionController
                         concurrency.ReleaseReservedPermit();
                         throw;
                     }
-                    finally { logicalOwner.ReleaseUse(); }
+                    finally
+                    {
+                        if (pinned is null)
+                            logicalOwner.ReleaseUse();
+                    }
                 }
 
                 try
@@ -348,13 +428,15 @@ internal sealed partial class SharpLinkAdmissionController
 
         internal readonly void Release()
         {
-            Exception? queueDurationClockFailure = null;
+            Exception? releaseFailure = null;
             try
             {
-                using var timeoutToDispose = _timeoutCancellation;
+                using var timeoutToDispose = _timeoutOrDeferredCaller as CancellationTokenSource;
                 try
                 {
-                    if (_waitCancellation is SystemAdmissionQueueCancellation systemWait)
+                    if (NativeDeferredCaller is { } nativeCaller)
+                        nativeCaller.ReleaseUse();
+                    else if (_waitCancellation is SystemAdmissionQueueCancellation systemWait)
                         systemWait.Release(owner._kernel);
                     else
                         _waitCancellation?.Dispose();
@@ -364,7 +446,7 @@ internal sealed partial class SharpLinkAdmissionController
                     try
                     {
                         owner._kernel.ReleaseQueue(retainedBytes);
-                        if (_waitCancellation is not null)
+                        if (IsArmed)
                         {
                             TimeSpan elapsed;
                             try
@@ -373,7 +455,7 @@ internal sealed partial class SharpLinkAdmissionController
                             }
                             catch (Exception exception) when (_acceptedLease is not null)
                             {
-                                queueDurationClockFailure = exception;
+                                releaseFailure = exception;
                                 throw;
                             }
 
@@ -386,17 +468,23 @@ internal sealed partial class SharpLinkAdmissionController
                     }
                 }
             }
-            catch (Exception) when (_waitCancellation is null)
+            catch (Exception) when (!IsArmed)
             {
                 // Initialization is already faulting. Keep that original fault.
             }
+            catch (Exception exception) when (_acceptedLease is not null)
+            {
+                // Disposing a user timer can fault after acceptance, too.
+                // A prior duration sampling failure remains the primary error.
+                releaseFailure ??= exception;
+            }
             finally
             {
-                if (queueDurationClockFailure is not null)
+                if (releaseFailure is not null)
                 {
                     // The fault prevents the pending return from publishing this lease.
                     try { _acceptedLease!.Dispose(); }
-                    finally { ExceptionDispatchInfo.Throw(queueDurationClockFailure); }
+                    finally { ExceptionDispatchInfo.Throw(releaseFailure); }
                 }
             }
         }

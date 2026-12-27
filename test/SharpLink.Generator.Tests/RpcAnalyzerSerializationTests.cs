@@ -126,6 +126,41 @@ public interface IHelloService : SharpLink.Sdk.IService
     }
 
     [Test]
+    public Task CollectionsShouldShareAnOrderedReaderOnlyForDirectGeneratedDtoElements()
+    {
+        var source = BuildSource("""
+[SharpLink.Sdk.RpcSerializable]
+public sealed class Envelope
+{
+    public List<Row> Rows { get; init; } = new();
+    public Row[] Array { get; init; } = [];
+    public List<Validated> Dates { get; init; } = new();
+    public List<Custom> CustomRows { get; init; } = new();
+}
+
+public sealed record Row([property: SharpLink.Sdk.RpcMember(1)] string Name,
+    [property: SharpLink.Sdk.RpcMember(2)] int Id);
+public sealed record Validated([property: SharpLink.Sdk.RpcMember(1)] string Name,
+    [property: SharpLink.Sdk.RpcMember(2)] DateTime Date);
+[SharpLink.Sdk.RpcCodec(typeof(CustomCodec))]
+public sealed record Custom([property: SharpLink.Sdk.RpcMember(1)] string Name,
+    [property: SharpLink.Sdk.RpcMember(2)] int Id);
+[SharpLink.Sdk.RpcCodecImplementation("custom-wire/v1", "custom-schema/v1")]
+public sealed class CustomCodec : SharpLink.Abstractions.IRpcCodec<Custom> { }
+""");
+        var generated = string.Join("\n", RunGeneratorAndGetSources(source));
+        Ensure(CountOccurrences(generated, "internal bool TryDeserializeOrdered(") == 1 &&
+               CountOccurrences(generated, "__elementCodec.TryDeserializeOrdered(") == 2,
+            "the array and list should share the same direct DTO reader");
+        Ensure(CountOccurrences(generated, "reader.Advance(reader.UnreadSpan.Length - batch.Length);") == 2,
+            "the reader should advance once per contiguous run");
+        Ensure(generated.Contains("new global::CustomCodec()", StringComparison.Ordinal) &&
+               generated.Contains("RpcGeneratedCodecWire.ReadDateTime(ref reader)", StringComparison.Ordinal),
+            "custom and validating codecs must still own their formats");
+        return Task.CompletedTask;
+    }
+
+    [Test]
     public Task DirectStringDtosShouldCacheExactUtf16SizesAndPreReserveOnce()
     {
         var source = BuildDirectStringDtoSource(1, 4, 16, 64);
@@ -147,8 +182,13 @@ public interface IHelloService : SharpLink.Sdk.IService
             "each eligible DTO must gate whole-payload reservation on the SharpLink packet writer");
         Ensure(CountOccurrences(generated, "__rpcWriter.GetSpan(checked(__encodedSize + 4));") == 4,
             "each eligible DTO must make one capacity request including existing varuint request slack");
-        Ensure(CountOccurrences(generated, "__rpcWriter.Advance(0);") == 4,
-            "the discarded reservation must complete its buffer lease");
+        Ensure(CountOccurrences(generated, "__rpcWriter.Advance(0);") == 3 &&
+               CountOccurrences(generated, "__rpcWriter.Advance(__offset);") == 1,
+            "the four-field DTO must write into its reservation and all others must release theirs");
+        Ensure(CountOccurrences(generated, "reader.Advance(reader.UnreadSpan.Length - __fields.Length);") == 1,
+            "only the four-field DTO has multiple direct fields with single-byte keys");
+        Ensure(CountOccurrences(generated, "global::System.MemoryExtensions.AsSpan(__string_") == 4,
+            "the contiguous writer must not bind consumer-defined AsSpan extensions");
         Ensure(CountOccurrences(generated, "var __encodedSize =") == 4,
             "each eligible DTO must compute one checked encoded size");
         Ensure(!generated.Contains("RpcGeneratedCodecWire.WriteString(writer, value.Field", StringComparison.Ordinal),

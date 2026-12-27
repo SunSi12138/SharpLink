@@ -84,6 +84,8 @@ public partial class RpcGenerator
 
         for (var memberIndex = 0; memberIndex < model.Members.Length; memberIndex++)
         {
+            if (useCachedMembers && TryAppendCachedFixedRun(sb, model, ref memberIndex, "writer", "__fixed_"))
+                continue;
             AppendDtoMemberWrite(
                 sb,
                 model.Members[memberIndex],
@@ -95,8 +97,6 @@ public partial class RpcGenerator
 
         sb.AppendLine($"{indent}RpcGeneratedCodecWire.WriteObjectEnd(writer);");
     }
-
-
 
     private static void AppendDtoMemberWrite(
         StringBuilder sb,
@@ -232,8 +232,15 @@ public partial class RpcGenerator
         // contiguous lease; segmented or generic writers retain the per-field streaming path.
         sb.AppendLine("        if (writer is IRpcByteBufferWriter __rpcWriter)");
         sb.AppendLine("        {");
-        sb.AppendLine("            __rpcWriter.GetSpan(checked(__encodedSize + 4));");
-        sb.AppendLine("            __rpcWriter.Advance(0);");
+        if (CanUseDirectDtoSpan(model))
+        {
+            AppendDtoSpanWrite(sb, model);
+        }
+        else
+        {
+            sb.AppendLine("            __rpcWriter.GetSpan(checked(__encodedSize + 4));");
+            sb.AppendLine("            __rpcWriter.Advance(0);");
+        }
         sb.AppendLine("        }");
     }
 

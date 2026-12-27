@@ -1,11 +1,16 @@
 namespace SharpLink.Server;
 
+internal interface IDeferredAdmissionCancellation
+{
+    void CancelFromDeferredCaller();
+}
+
 /// <summary>
 /// Owns a reusable System timer and upstream cancellation links for a queued
 /// admission wait. Uncanceled instances reset and return to the kernel's
 /// bounded pool; canceled or raced instances dispose without reuse.
 /// </summary>
-internal sealed class SystemAdmissionQueueCancellation : CancellationTokenSource
+internal sealed class SystemAdmissionQueueCancellation : CancellationTokenSource, IDeferredAdmissionCancellation
 {
     private static readonly Action<object?> CancelWait = static state => ((SystemAdmissionQueueCancellation)state!).Cancel();
 
@@ -56,7 +61,7 @@ internal sealed class SystemAdmissionQueueCancellation : CancellationTokenSource
         }
     }
 
-    internal void CancelFromDeferredCaller()
+    public void CancelFromDeferredCaller()
     {
         try
         {

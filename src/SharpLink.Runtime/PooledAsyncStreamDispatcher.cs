@@ -6,6 +6,7 @@ namespace SharpLink.Runtime;
 internal sealed partial class PooledAsyncStreamDispatcher<T> :
     IStreamConsumptionAwareDispatcher,
     IStreamDispatchLease,
+    IStreamPhysicalLeaseOwner,
     IStreamLocalAbortDispatcher,
     IAsyncEnumerable<T>,
     IAsyncEnumerator<T>,
@@ -52,7 +53,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
     // already completed without observing fields from a later rental.
     private long _disposeFinalizedLeaseState;
     private DisposeCompletion? _disposeCompletion;
-    private TaskCompletionSource? _terminalPublication;
+    private TerminalWaiters? _terminalWaiters;
     // Test hooks allocate storage only when a test installs a callback.
     private Action?[]? _testHooks;
     private int _terminalDispatchStateClosed;
@@ -251,7 +252,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
         Volatile.Write(ref _localAbortBufferRetired, 0);
         Volatile.Write(ref _consumerTerminal, 0);
         Volatile.Write(ref _terminalDispatchStateClosed, 0);
-        Volatile.Write(ref _terminalPublication, null);
+        Volatile.Write(ref _terminalWaiters, null);
         Volatile.Write(ref _testHooks, null);
         Volatile.Write(ref _terminalPublicationState, 0);
     }
@@ -328,13 +329,20 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
 
     void IStreamDispatchLease.BindDispatchState(IStreamDispatchState state)
     {
+        if (!((IStreamDispatchLease)this).TryBindDispatchState(state))
+            throw new InvalidOperationException("Stream dispatcher is already registered.");
+    }
+
+    bool IStreamDispatchLease.TryBindDispatchState(IStreamDispatchState state)
+    {
         ArgumentNullException.ThrowIfNull(state);
         lock (_dispatchStateGate)
         {
             if (Interlocked.CompareExchange(ref _dispatchState, state, null) is not null)
-                throw new InvalidOperationException("Stream dispatcher is already registered.");
+                return false;
             if (Volatile.Read(ref _completed) || Volatile.Read(ref _disposed))
                 CloseFirstTerminalDispatchState(state);
+            return true;
         }
     }
 
@@ -343,6 +351,11 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
     private bool TryAcquireDispatch(out long leaseState)
     {
         leaseState = Volatile.Read(ref _leaseState);
+        return TryAcquireObservedDispatch(leaseState);
+    }
+
+    private bool TryAcquireObservedDispatch(long leaseState)
+    {
         if (GetLeaseStatus(leaseState) != LeaseActive)
             return false;
 
@@ -443,6 +456,10 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
 
     internal void SetAfterReturnTransitionForTests(Action? callback)
         => SetTestHook(8, callback);
+
+    internal void SetAfterDisposeFinalizedForTests(Action? callback)
+        => SetTestHook(9, callback);
+
     private void SetTestHook(int index, Action? callback)
     {
         var hooks = Volatile.Read(ref _testHooks);
@@ -450,7 +467,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
         {
             if (callback is null)
                 return;
-            var candidate = new Action?[9];
+            var candidate = new Action?[10];
             hooks = Interlocked.CompareExchange(ref _testHooks, candidate, null) ?? candidate;
         }
         Volatile.Write(ref hooks[index], callback);
@@ -496,39 +513,50 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
         _flowControlStreamId = streamId;
     }
 
+    // The winner owns the credit callback through its return. Disposal need not
+    // join an owner already draining the buffer (the owner holds a dispatch lease).
+    // In the opposite direction the owner must join before publishing Cancel.
+    private void DrainLocalAbortBufferOnDispose()
+    {
+        if (Volatile.Read(ref _localAbortBufferRetired) != 0 || IsEmpty())
+            return;
+
+        // Only the disposing consumer can install this join. Publish it before
+        // transferring ownership so a late cancellation can always find it.
+        var completion = new TaskCompletionSource<Exception?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var waiters = GetTerminalWaiters();
+        waiters.DisposalCredit = completion.Task;
+        if (Interlocked.CompareExchange(ref _localAbortBufferRetired, DisposalDrainsBuffer, 0) != 0)
+            return;
+        try
+        {
+            DrainLocalAbortBuffer();
+            completion.SetResult(null);
+        }
+        catch (Exception failure)
+        {
+            completion.SetResult(failure);
+            throw;
+        }
+    }
+
     private void DrainLocalAbortBuffer()
     {
-        if (Volatile.Read(ref _consumerTerminal) != ConsumerTerminalLocalAbort ||
-            Interlocked.Exchange(ref _localAbortBufferRetired, 1) != 0)
-        {
-            return;
-        }
-
-        var spinner = new SpinWait();
-        while ((Volatile.Read(ref _localAbortDeliveryState) & LocalAbortDelivery) != 0)
-            spinner.SpinOnce();
-
+        // Both entry points have closed delivery and waited for its last credit callback.
         var discardedBytes = 0;
         while (TryDequeueCore(out _, out var encodedByteCount))
             discardedBytes = checked(discardedBytes + encodedByteCount);
         if (discardedBytes != 0)
         {
-            _localAbortBytesConsumed?.Invoke(
-                _localAbortRequestId,
-                _localAbortStreamId,
-                discardedBytes);
+            if (Volatile.Read(ref _consumerTerminal) == ConsumerTerminalLocalReceiveFailure)
+                NotifyBytesConsumed(discardedBytes);
+            else
+                _localAbortBytesConsumed?.Invoke(_localAbortRequestId, _localAbortStreamId, discardedBytes);
         }
 
         _localAbortBytesConsumed = null;
         _localAbortRequestId = 0;
         _localAbortStreamId = 0;
-    }
-
-    private void ReleaseLocalAbortRetention()
-    {
-        var retentionLeaseState = Interlocked.Exchange(ref _localAbortRetentionLeaseState, 0);
-        if (retentionLeaseState != 0)
-            ReleaseDispatch(retentionLeaseState);
     }
 
     private bool TryClaimLocalAbort(Exception? exception)
@@ -540,7 +568,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
         while (true)
         {
             var state = Volatile.Read(ref _localAbortDeliveryState);
-            if ((state & LocalAbortClaimed) != 0)
+            if ((state & (LocalAbortClaimed | DeliveryClosed)) != 0)
                 return false;
             if ((state & LocalAbortDelivery) != 0)
             {
@@ -556,6 +584,10 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
             }
         }
 
+        // Publish a complete credit snapshot before Dispose can see the abort.
+        _localAbortBytesConsumed = _bytesConsumed;
+        _localAbortRequestId = _flowControlRequestId;
+        _localAbortStreamId = _flowControlStreamId;
         if (Interlocked.CompareExchange(
                 ref _consumerTerminal,
                 ConsumerTerminalLocalAbort,
@@ -566,6 +598,9 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
             return true;
         }
 
+        _localAbortBytesConsumed = null;
+        _localAbortRequestId = 0;
+        _localAbortStreamId = 0;
         ClearLocalAbortClaim();
         return false;
     }
@@ -613,8 +648,10 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
         while (true)
         {
             var state = Volatile.Read(ref _localAbortDeliveryState);
-            if ((state & LocalAbortClaimed) != 0)
+            if ((state & (LocalAbortClaimed | DeliveryClosed)) != 0)
             {
+                if ((state & DeliveryClosed) != 0)
+                    return false;
                 // A claimant that later loses to a peer terminal or consumer disposal clears
                 // the bit again. Only treat the boundary as closed after the winning local
                 // terminal has published its error/completed state.
@@ -640,19 +677,9 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
 
     private void ReleaseLocalAbortDelivery()
     {
-        while (true)
-        {
-            var state = Volatile.Read(ref _localAbortDeliveryState);
-            if ((state & LocalAbortDelivery) == 0)
-                return;
-            if (Interlocked.CompareExchange(
-                    ref _localAbortDeliveryState,
-                    state & ~LocalAbortDelivery,
-                    state) == state)
-            {
-                return;
-            }
-        }
+        if (Interlocked.CompareExchange(ref _localAbortDeliveryState, 0, LocalAbortDelivery) == LocalAbortDelivery)
+            return;
+        FinishObservedDelivery();
     }
 
     /// <summary>Registers a callback that cancels the remote request when the consumer abandons the stream.</summary>
@@ -722,12 +749,8 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
             // even though the path completes synchronously and allocates nothing (issue #218).
             if (TryDequeue(out var value, out var encodedByteCount))
             {
+                // Releasing delivery can wake disposal and return this rental.
                 PublishDequeuedItem(value, encodedByteCount);
-
-                // 如果已经 complete 且队列空且已 Dispose，则回收
-                if (Volatile.Read(ref _completed) && IsEmpty() && Volatile.Read(ref _disposed))
-                    TryReturnToPool();
-
                 return ValueTask.FromResult(true);
             }
 
@@ -779,12 +802,9 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
 
                 if (TryDequeue(out var value, out var encodedByteCount))
                 {
+                    // A suspended reader retries pool return in finally. Before the
+                    // first suspension this lease can end as soon as delivery is released.
                     PublishDequeuedItem(value, encodedByteCount);
-
-                    // 如果已经 complete 且队列空且已 Dispose，则回收
-                    if (Volatile.Read(ref _completed) && IsEmpty() && Volatile.Read(ref _disposed))
-                        TryReturnToPool();
-
                     return true;
                 }
 
@@ -848,22 +868,6 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
 
     /// <inheritdoc />
     public ValueTask DisposeAsync() => DisposeObservedLeaseAsync(Volatile.Read(ref _leaseState));
-
-    internal Func<ValueTask> CapturePhysicalLeaseClose()
-    {
-        var captured = CapturePhysicalLeaseGeneration();
-        return () => DisposeCapturedLeaseAsync(captured);
-    }
-
-    internal long CapturePhysicalLeaseGeneration() => Volatile.Read(ref _leaseState);
-
-    internal ValueTask DisposeCapturedLeaseAsync(long captured)
-    {
-        var observed = Volatile.Read(ref _leaseState);
-        return IsSameLeaseGeneration(captured, observed)
-            ? DisposeObservedLeaseAsync(observed)
-            : ValueTask.CompletedTask;
-    }
 
     private ValueTask DisposeObservedLeaseAsync(long activeLeaseState)
     {
@@ -940,6 +944,9 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
             {
                 if (existing.LeaseState != disposingLeaseState)
                 {
+                    // We may be the delayed caller. Never clear a newer rental's waiter.
+                    if (Volatile.Read(ref _leaseState) != disposingLeaseState)
+                        return ValueTask.CompletedTask;
                     // A delayed old-generation contender can lose the return race and install
                     // after this instance has already been rented again. Remove only the stale
                     // holder it observed, then let the current generation establish its own.
@@ -977,8 +984,10 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
         bool terminalPublished,
         long disposingLeaseState)
     {
+        // Close the single-consumer boundary before waking a suspended move.
+        // Any delivery that already owns it may finish before the buffer drain.
+        Interlocked.Or(ref _localAbortDeliveryState, DeliveryClosed);
         Volatile.Write(ref _disposed, true);
-        _current = default;
 
         var dispatchState = Volatile.Read(ref _dispatchState);
         if (dispatchState is null)
@@ -1045,14 +1054,18 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
         IStreamDispatchState? dispatchState,
         long disposingLeaseState)
     {
+        if ((Volatile.Read(ref _localAbortDeliveryState) & LocalAbortDelivery) != 0 &&
+            ObserveDelivery() is { } delivery)
+            return AwaitDeliveryAndFinishDisposeAsync(delivery, notifyConsumerAbandoned, dispatchState, disposingLeaseState);
+
+        _current = default;
         try
         {
-            if (Volatile.Read(ref _consumerTerminal) == ConsumerTerminalLocalAbort)
+            if (Volatile.Read(ref _consumerTerminal) is ConsumerTerminalLocalAbort or ConsumerTerminalLocalReceiveFailure)
             {
-                // A local lifetime terminal owns buffered retirement and receive-credit return.
-                // Dispose may race it after dispatch drain, so share the one-shot drain without
-                // releasing the terminal owner's retention lease.
-                DrainLocalAbortBuffer();
+                // A strong local stop can race disposal after overflow. Whichever side
+                // drains the items must own their credit callback through its return.
+                DrainLocalAbortBufferOnDispose();
             }
             else
             {
@@ -1117,7 +1130,9 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
         // installed immediately afterwards observes this state and completes itself, so the
         // common first-dispose path needs neither a lock nor a completion allocation.
         Signal();
+        var afterFinalized = Volatile.Read(ref _testHooks)?[9];
         Volatile.Write(ref _disposeFinalizedLeaseState, disposingLeaseState);
+        afterFinalized?.Invoke();
         // Fenced re-read (issue #206): same store->load hazard as the remote-terminal
         // publication pair — a plain Volatile.Read could observe a null completion before the
         // finalization store above is globally visible and miss a waiter that installed itself
@@ -1199,6 +1214,14 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
     {
         if (!TryAcquireLocalAbortDelivery())
         {
+            // A pending move woken by disposal must see its original EOF or error.
+            // Disposal is now the only reader allowed to touch the remaining buffer.
+            if (Volatile.Read(ref _consumerTerminal) != ConsumerTerminalLocalAbort)
+            {
+                value = default!;
+                encodedByteCount = 0;
+                return false;
+            }
             var error = _error ?? new OperationCanceledException(
                 "The response stream was terminated before buffered delivery.");
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw();
@@ -1435,8 +1458,14 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
         Volatile.Write(ref _localAbortDeliveryState, 0);
         Volatile.Write(ref _localAbortBufferRetired, 0);
         Volatile.Write(ref _dispatchState, null);
+        // Another thread can return this rental as soon as FinalizeDispose
+        // publishes its lease, before it reads the waiter. Complete that same
+        // lease here too. Later installers observe the return and self-signal.
+        var waiter = Volatile.Read(ref _disposeCompletion);
+        if (waiter?.LeaseState == disposingLeaseState)
+            waiter.Completion.TrySetResult();
         Volatile.Write(ref _disposeCompletion, null);
-        Volatile.Write(ref _terminalPublication, null);
+        Volatile.Write(ref _terminalWaiters, null);
         Volatile.Write(ref _testHooks, null);
 
         // 复位枚举器占用标记
@@ -1514,7 +1543,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
                 !_enumerationCancellationRegistration.Equals(default) ||
                 !_additionalEnumerationCancellationRegistration.Equals(default) ||
                 Volatile.Read(ref _disposeCompletion) is not null ||
-                Volatile.Read(ref _terminalPublication) is not null ||
+                Volatile.Read(ref _terminalWaiters) is not null ||
                 HasTestHooks())
             {
                 return true;

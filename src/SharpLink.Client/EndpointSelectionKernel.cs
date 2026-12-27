@@ -2,6 +2,27 @@ namespace SharpLink.Client;
 
 internal static class EndpointSelectionKernel
 {
+    internal static int CountActiveCalls(ClientConnection[] connections)
+    {
+        var count = 0;
+        for (var index = 0; index < connections.Length; index++)
+            count += connections[index].ActiveCallCount;
+        return count;
+    }
+
+    internal static int SelectByNormalizedLoad(int first, ClientConnection[] left, int second, ClientConnection[] right)
+    {
+        // Endpoint membership can outlive the ready arrays. Use one array per load ratio.
+        // If both drained, let the reservation loop miss and exclude the first draw.
+        if (right.Length == 0)
+            return first;
+        if (left.Length == 0)
+            return second;
+        return CompareNormalizedLoad(CountActiveCalls(left), left.Length, CountActiveCalls(right), right.Length) <= 0
+            ? first
+            : second;
+    }
+
     public static int CompareNormalizedLoad(
         int firstActiveCalls,
         int firstReadyConnections,

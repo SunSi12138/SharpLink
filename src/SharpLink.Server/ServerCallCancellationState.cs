@@ -65,7 +65,7 @@ internal sealed partial class ServerCallCancellationState : IDisposable
     private readonly Lock _lifetimeGate = new();
     private readonly Lock _terminalGate = new();
     private CancellationTokenSource? _invocationCancellation;
-    private SystemAdmissionQueueCancellation? _deferredAdmissionCancellation;
+    private IDeferredAdmissionCancellation? _deferredAdmissionCancellation;
     private CancellationTokenRegistration _serverStoppingRegistration;
     private CancellationTokenRegistration _connectionClosedRegistration;
     private CancellationTokenRegistration _moduleDrainingRegistration;
@@ -118,7 +118,7 @@ internal sealed partial class ServerCallCancellationState : IDisposable
         }
     }
 
-    internal bool TryAttachDeferredAdmissionCancellation(SystemAdmissionQueueCancellation waitCancellation)
+    internal bool TryAttachDeferredAdmissionCancellation(IDeferredAdmissionCancellation waitCancellation)
     {
         lock (_terminalGate)
         {
@@ -131,7 +131,7 @@ internal sealed partial class ServerCallCancellationState : IDisposable
         }
     }
 
-    internal bool TryDetachDeferredAdmissionCancellation(SystemAdmissionQueueCancellation waitCancellation)
+    internal bool TryDetachDeferredAdmissionCancellation(IDeferredAdmissionCancellation waitCancellation)
     {
         lock (_terminalGate)
         {
@@ -299,6 +299,10 @@ internal sealed partial class ServerCallCancellationState : IDisposable
         AttachAdmissionPermit(kernel);
         kernel.OnLeaseCreated();
     }
+
+    // Only valid while holding a generation use. It already prevents a pool
+    // return, but Dispose can still win before we choose the permit owner.
+    internal bool CanBindPinnedAdmission => !Volatile.Read(ref _disposeRequested);
 
     internal void BindConcurrencyAdmission(ResizableConcurrencyState concurrency)
     {
@@ -496,20 +500,22 @@ internal sealed partial class ServerCallCancellationState : IDisposable
         ServerCallCancellationReason proposedReason,
         bool signalCancellation,
         out ServerCallCancellationReason claimedReason,
-        out bool cancellationNotificationRequired)
+        out bool cancellationNotificationRequired,
+        bool checkDeadline = true)
     {
         if (proposedReason == ServerCallCancellationReason.None)
             throw new ArgumentOutOfRangeException(nameof(proposedReason));
 
         var claimed = false;
         cancellationNotificationRequired = false;
-        SystemAdmissionQueueCancellation? deferredAdmissionCancellation = null;
+        IDeferredAdmissionCancellation? deferredAdmissionCancellation = null;
         lock (_terminalGate)
         {
             var reason = proposedReason;
             var timeProvider = _timeProvider ?? throw new InvalidOperationException(
                 "Server call state has no time provider.");
-            if (reason != ServerCallCancellationReason.DeadlineExceeded && Deadline.IsExpired(timeProvider))
+            if (checkDeadline && reason != ServerCallCancellationReason.DeadlineExceeded &&
+                Deadline.IsExpired(timeProvider))
                 reason = ServerCallCancellationReason.DeadlineExceeded;
 
             if (Interlocked.CompareExchange(ref _reason, (int)reason, (int)ServerCallCancellationReason.None) !=
@@ -556,7 +562,7 @@ internal sealed partial class ServerCallCancellationState : IDisposable
         {
             if (_disposeRequested)
                 return;
-            _disposeRequested = true;
+            Volatile.Write(ref _disposeRequested, true);
             shouldDispose = _externalUsers == 0;
         }
         if (shouldDispose)
@@ -734,8 +740,13 @@ internal sealed partial class ServerCallCancellationState : IDisposable
         _connectionClosedRegistration.Dispose();
         _serverStoppingRegistration.Dispose();
         _invocationCancellation?.Dispose();
-        ReleaseAdmissionPermit();
-        Interlocked.Exchange(ref _admissionProgramUse, null)?.ReleaseUse();
+        // A partition may sample a user clock as its last permit is returned.
+        // Finish the remaining ownership chain even when that sample fails.
+        Exception? failure = null;
+        try { ReleaseAdmissionPermit(); }
+        catch (Exception exception) { failure = exception; }
+        try { Interlocked.Exchange(ref _admissionProgramUse, null)?.ReleaseUse(); }
+        catch (Exception exception) { failure ??= exception; }
         var payloadOwner = Interlocked.Exchange(ref _payloadOwner, null);
         var payloadPool = Interlocked.Exchange(ref _payloadPool, null);
         var decodedBytesOwner = Interlocked.Exchange(ref _decodedBytesOwner, null);
@@ -743,14 +754,20 @@ internal sealed partial class ServerCallCancellationState : IDisposable
         _decodedBytes = 0;
         if (payloadOwner is not null)
         {
-            (payloadPool ?? throw new InvalidOperationException("A retained payload has no owning pool."))
-                .Return(payloadOwner);
-            ReleaseDecodedBytesOwner(decodedBytesOwner, decodedBytes);
+            try
+            {
+                (payloadPool ?? throw new InvalidOperationException("A retained payload has no owning pool."))
+                    .Return(payloadOwner);
+            }
+            catch (Exception exception) { failure ??= exception; }
         }
-        else if (decodedBytesOwner is not null)
+        if (decodedBytesOwner is not null)
         {
-            ReleaseDecodedBytesOwner(decodedBytesOwner, decodedBytes);
+            try { ReleaseDecodedBytesOwner(decodedBytesOwner, decodedBytes); }
+            catch (Exception exception) { failure ??= exception; }
         }
+        if (failure is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
         System.Diagnostics.Debug.Assert(_deferredAdmissionCancellation is null);
         _deferredAdmissionCancellation = null;
         _invocationCancellation = null;

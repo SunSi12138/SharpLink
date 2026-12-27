@@ -13,12 +13,15 @@ internal sealed partial class SharpLinkClient
         // exists and of the response observation exposed to the retry policy.
         private const int WireRetryArmed = 1;
         private const int WireRetryReported = 2;
+        private const int WireTerminalArmed = 3;
         private readonly SharpLinkClient _client;
         private RpcMethodDescriptor _method;
         private long _attemptStarted;
         private long _endpointStarted;
         private int _responseObserved;
         private int _builtinWireRetry;
+        internal IUnaryRetryFailure? Relay { get; set; }
+        internal SharpLinkException? TerminalError { get; private set; }
         private SharpLinkEndpointCandidate _admissionEndpoint;
         private ISharpLinkEndpointAdmissionPolicy? _admissionPolicy;
         private long _admissionToken;
@@ -56,6 +59,7 @@ internal sealed partial class SharpLinkClient
             if (Volatile.Read(ref _hasAdmissionLease) != 0)
                 return false;
 
+            Relay = null;
             _method = default;
             _attemptStarted = 0;
             ClearAttempt();
@@ -67,6 +71,7 @@ internal sealed partial class SharpLinkClient
             Volatile.Write(ref _endpointStarted, 0);
             Volatile.Write(ref _responseObserved, 0);
             Volatile.Write(ref _builtinWireRetry, 0);
+            TerminalError = null;
             _admissionEndpoint = default;
             _admissionPolicy = null;
             _admissionToken = 0;
@@ -145,6 +150,17 @@ internal sealed partial class SharpLinkClient
         {
             if (_admissionPolicy is null || Volatile.Read(ref _hasAdmissionLease) != 0)
                 Volatile.Write(ref _builtinWireRetry, WireRetryArmed);
+        }
+
+        internal void ArmTerminalReceipt()
+            => Volatile.Write(ref _builtinWireRetry, WireTerminalArmed);
+
+        bool IBuiltinWireRetryObserver.TryRecordTerminal(SharpLinkException error)
+        {
+            if (Volatile.Read(ref _builtinWireRetry) != WireTerminalArmed || _admissionPolicy is not null)
+                return false;
+            TerminalError = error;
+            return true;
         }
 
         bool IBuiltinWireRetryObserver.WireRetryIsArmed
@@ -226,7 +242,8 @@ internal sealed partial class SharpLinkClient
             PendingCallCompletionReason.RemoteError => SharpLinkEndpointOutcomeKind.RemoteError,
             PendingCallCompletionReason.RemoteStreamComplete when exception is null => SharpLinkEndpointOutcomeKind.Success,
             PendingCallCompletionReason.RemoteStreamComplete => SharpLinkEndpointOutcomeKind.RemoteError,
-            PendingCallCompletionReason.SendFailure => SharpLinkEndpointOutcomeKind.SendFailure,
+            PendingCallCompletionReason.SendFailure or
+            PendingCallCompletionReason.InvalidClientInput => SharpLinkEndpointOutcomeKind.SendFailure,
             PendingCallCompletionReason.ConnectionClosed => SharpLinkEndpointOutcomeKind.ConnectionClosed,
             PendingCallCompletionReason.GoAway => SharpLinkEndpointOutcomeKind.GoAway,
             PendingCallCompletionReason.DeadlineExceeded => SharpLinkEndpointOutcomeKind.DeadlineExceeded,

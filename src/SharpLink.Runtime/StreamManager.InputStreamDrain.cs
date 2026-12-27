@@ -14,9 +14,10 @@ internal sealed partial class StreamManager
 
     internal readonly struct InputStreamDrain(
         PreAdmissionStreamDispatcher? first,
+        PreAdmissionStreamDispatcher? second,
         PreAdmissionStreamDispatcher?[]? remaining)
     {
-        internal bool IsEmpty => first is null && remaining is null;
+        internal bool IsEmpty => first is null && second is null && remaining is null;
 
         internal async ValueTask CompleteAsync()
         {
@@ -24,15 +25,18 @@ internal sealed partial class StreamManager
             // Closing admission invokes no cleanup: even a synchronous Dispose/credit
             // callback from the first child must find every sibling's business gate closed.
             first?.CloseChildAdmission();
+            second?.CloseChildAdmission();
             if (remaining is not null)
                 foreach (var child in remaining)
                     child?.CloseChildAdmission();
             // Already-admitted dispatches remain counted by their stable mailbox.
             Close(first, ref failure);
+            Close(second, ref failure);
             if (remaining is not null)
                 foreach (var child in remaining)
                     Close(child, ref failure);
             await JoinAsync(first).ConfigureAwait(false);
+            await JoinAsync(second).ConfigureAwait(false);
             if (remaining is not null)
                 foreach (var child in remaining)
                     await JoinAsync(child).ConfigureAwait(false);
@@ -59,22 +63,28 @@ internal sealed partial class StreamManager
         {
             lock (NamedRouteGate)
             {
-                if (_namedRoutes is null)
+                if (_drained || _namedRoutes is null)
                     return default;
                 var first = GetNamedUnderGate(FirstInputStreamId)?.Dispatcher as PreAdmissionStreamDispatcher;
                 first?.RequirePhysicalChildJoin();
-                PreAdmissionStreamDispatcher?[]? remaining = null;
+                PreAdmissionStreamDispatcher? second = null;
                 if (count > 1)
                 {
-                    remaining = new PreAdmissionStreamDispatcher?[count - 1];
-                    for (var id = 2; id <= count; id++)
+                    second = GetNamedUnderGate(SecondInputStreamId)?.Dispatcher as PreAdmissionStreamDispatcher;
+                    second?.RequirePhysicalChildJoin();
+                }
+                PreAdmissionStreamDispatcher?[]? remaining = null;
+                if (count > 2)
+                {
+                    remaining = new PreAdmissionStreamDispatcher?[count - 2];
+                    for (var id = 3; id <= count; id++)
                     {
                         var child = GetNamedUnderGate((ushort)id)?.Dispatcher as PreAdmissionStreamDispatcher;
-                        remaining[id - 2] = child;
+                        remaining[id - 3] = child;
                         child?.RequirePhysicalChildJoin();
                     }
                 }
-                return new InputStreamDrain(first, remaining);
+                return new InputStreamDrain(first, second, remaining);
             }
         }
     }

@@ -15,31 +15,11 @@ internal sealed partial class RpcSession
         IRequestEmissionFailureObserver? failureObserver,
         ProtocolV2FrameType streamControl)
     {
-        ArgumentNullException.ThrowIfNull(packet);
-        if (Volatile.Read(ref _terminal) is { } terminal)
-        {
-            RuntimeContext.Buffers.Return(packet);
-            throw terminal.Exception;
-        }
-
-        try
-        {
-            packet = PrepareOutboundPacket(packet, CancellationToken.None);
-        }
-        catch
-        {
-            RuntimeContext.Buffers.Return(packet);
-            throw;
-        }
-        ValidateOutboundPacketOrReturn(packet, allowEmpty: false);
-
+        packet = PrepareOutboundFrame(packet, CancellationToken.None);
         var pump = GetOrCreatePumpOrReturn(packet);
-        var frame = streamControl switch
-        {
-            ProtocolV2FrameType.WindowUpdate => OwnedFrame.WindowUpdate(packet),
-            ProtocolV2FrameType.Cancel => OwnedFrame.Cancel(packet, pump.CapturePendingWindowUpdates()),
-            _ => CreateFrame(packet, forceFlush: false, flushCompletion: null, failureObserver)
-        };
+        var frame = streamControl is ProtocolV2FrameType.WindowUpdate or ProtocolV2FrameType.Cancel
+            ? CreateControlFrameOrReturn(packet, streamControl, pump)
+            : CreateFrameOrReturn(packet, forceFlush: false, flushCompletion: null, failureObserver);
         var result = pump.TryEnqueue(frame);
         if (result == SendEnqueueResult.Full)
         {
@@ -51,6 +31,22 @@ internal sealed partial class RpcSession
             throw GetTerminalException();
     }
 
+    private OwnedFrame CreateControlFrameOrReturn(
+        IRpcByteBufferWriter packet, ProtocolV2FrameType type, SendPump pump)
+    {
+        try
+        {
+            return type == ProtocolV2FrameType.WindowUpdate
+                ? OwnedFrame.WindowUpdate(packet)
+                : OwnedFrame.Cancel(packet, pump.CapturePendingWindowUpdates());
+        }
+        catch (Exception failure)
+        {
+            ReturnUnpublishedFrame(packet, failure);
+            throw;
+        }
+    }
+
     /// <summary>
     /// Runs the outbound frame preparation that has to happen outside any call-level arbitration.
     /// </summary>
@@ -60,43 +56,46 @@ internal sealed partial class RpcSession
     /// a terminal reason therefore cannot run this while it holds that decision's gate: the gate
     /// would be held across arbitrary extension code, and a fault raised here has to surface
     /// synchronously, before the caller decides whether the frame was published.
-    /// Ownership: on success the caller owns the returned packet. When this throws, the packet the
-    /// caller passed in has already been returned to the pool.
+    /// On success the caller owns the returned packet. On failure this method has already
+    /// attempted to return each writer it owned, even when a return itself failed.
     /// </remarks>
     internal IRpcByteBufferWriter PrepareOutboundFrame(
         IRpcByteBufferWriter packet,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool allowEmpty = false)
     {
         ArgumentNullException.ThrowIfNull(packet);
-        if (Volatile.Read(ref _terminal) is { } terminal)
-        {
-            RuntimeContext.Buffers.Return(packet);
-            throw terminal.Exception;
-        }
-
         try
         {
-            packet = PrepareOutboundPacket(packet, cancellationToken);
+            if (Volatile.Read(ref _terminal) is { } terminal)
+                throw terminal.Exception;
+
+            if (!allowEmpty && TryCompressOutboundPacket(packet, cancellationToken) is { } compressed)
+            {
+                // Return can recycle the original before throwing. Transfer cleanup
+                // responsibility first so a failure releases only the replacement.
+                var original = packet;
+                packet = compressed;
+                RuntimeContext.Buffers.Return(original);
+            }
+
+            ValidateOutboundPacket(packet, allowEmpty);
+            return packet;
         }
-        catch
+        catch (Exception failure)
         {
-            RuntimeContext.Buffers.Return(packet);
+            ReturnUnpublishedFrame(packet, failure);
             throw;
         }
-
-        // Validation returns the packet itself through this helper when it rejects the frame.
-        ValidateOutboundPacketOrReturn(packet, allowEmpty: false);
-        return packet;
     }
 
     /// <summary>
     /// Attempts the synchronous half of a send: admission of one prepared frame into the send queue.
     /// </summary>
     /// <remarks>
-    /// This is the linearization point that a caller runs under its own completion gate, so it never
-    /// awaits. Pending calls defer synchronous queue telemetry until after publication.
-    /// The frame owns the packet on entry, so every rejected
-    /// result has already returned it through the pump. Only an accepted frame produces an
+    /// Admission and wakeup are synchronous. Pending calls use <see cref="RequestFrame"/>
+    /// directly so they can release the completion gate before waking the pump.
+    /// Rejection returns the packet to its pool. Only an accepted frame produces an
     /// <paramref name="emission"/> waiter.
     /// </remarks>
     /// <param name="packet">A frame that <see cref="PrepareOutboundFrame"/> already accepted.</param>
@@ -113,8 +112,6 @@ internal sealed partial class RpcSession
     /// <param name="useInputHeadReceipt">Uses the single-consumer receipt of a generated input pump.</param>
     /// <param name="directCompletion">Exclusive physical completion owner for a plain timed OneWay.
     /// The caller waits on that owner instead of the returned value.</param>
-    /// <param name="deferQueueMeasurement">The pending owner reports the positive byte delta
-    /// after a successful append and only after releasing its completion gate.</param>
     /// <returns><c>true</c> when the frame is in the send queue.</returns>
     internal bool TryEnqueuePreparedFrame(
         IRpcByteBufferWriter packet,
@@ -124,55 +121,90 @@ internal sealed partial class RpcSession
         out ValueTask emission,
         out Exception? rejection,
         bool useInputHeadReceipt = false,
-        IFrameFlushCompletion? directCompletion = null,
-        bool deferQueueMeasurement = false)
+        IFrameFlushCompletion? directCompletion = null)
     {
         emission = default;
-        rejection = null;
-        SendPump pump;
+        RequestFrame request;
         try
         {
-            pump = GetOrCreatePumpOrReturn(packet);
+            request = new RequestFrame(this, packet, observeEmission, cancellationToken,
+                failureObserver, useInputHeadReceipt, directCompletion);
         }
-        catch (Exception exception)
+        catch (Exception failure)
         {
-            // The pump helper returns the packet on every failure path, including a terminal race.
-            rejection = exception;
+            rejection = failure;
             return false;
         }
 
-        // A queued frame owns exactly one receipt. Only generated input heads can
-        // use the cancellable receipt; a plain timed OneWay already owns its direct slot.
-        var inputHead = directCompletion is null && observeEmission && useInputHeadReceipt &&
-                         cancellationToken.CanBeCanceled && failureObserver is null
-            ? new InputHeadEmission()
-            : null;
-        var completion = observeEmission && inputHead is null && directCompletion is null
-            ? new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)
-            : null;
-        var frame = directCompletion is null
-            ? CreateFrame(packet, forceFlush: false, flushCompletion: completion, failureObserver, inputHead)
-            : OwnedFrame.WithDirectCompletion(
-                packet, forceFlush: false, directCompletion, IsProtocolProgressFrame(packet.WrittenSpan));
-        var result = pump.TryEnqueue(frame, deferQueueMeasurement);
-        if (result != SendEnqueueResult.Accepted)
+        rejection = request.TryAppend(binding: null, pending: false);
+        if (rejection is not null)
         {
-            rejection = CreateSendEnqueueFailure(result);
+            rejection = request.ReturnRejected(rejection);
             return false;
         }
-
-        if (inputHead is not null)
-        {
-            emission = inputHead.Wait(cancellationToken);
-        }
-        else if (completion is not null)
-        {
-            // The pump already owns completion; only a cancellable caller needs a separate wait.
-            emission = cancellationToken.CanBeCanceled
-                ? AwaitEmissionAsync(completion, cancellationToken)
-                : new ValueTask(completion.Task);
-        }
+        if (observeEmission)
+            emission = request.ObserveEmission(cancellationToken);
         return true;
+    }
+
+    // Custom writer access and pump construction can run caller code. Capture
+    // both before taking a pending call's gate, then recheck the slot there.
+    // After admission, only immutable facts and the receipt remain accessible.
+    internal readonly struct RequestFrame
+    {
+        private readonly RpcSession _session;
+        private readonly SendPump _pump;
+        private readonly OwnedFrame _frame;
+
+        internal RequestFrame(RpcSession session, IRpcByteBufferWriter writer,
+            bool observeEmission, CancellationToken token, IRequestEmissionFailureObserver? observer,
+            bool useInputHeadReceipt, IFrameFlushCompletion? directCompletion = null)
+        {
+            _session = session;
+            _pump = session.GetOrCreatePumpOrReturn(writer);
+            var inputHead = directCompletion is null && observeEmission && useInputHeadReceipt &&
+                            token.CanBeCanceled && observer is null
+                ? new InputHeadEmission()
+                : null;
+            var completion = observeEmission && inputHead is null && directCompletion is null
+                ? new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)
+                : null;
+            _frame = session.CreateFrameOrReturn(writer, false, completion, observer, inputHead, directCompletion);
+        }
+
+        internal int Length => _frame.Length;
+
+        internal void SignalAfterQueued() => _pump.SignalAfterQueued();
+
+        internal Exception? TryAppend(PreparedContractRoute? binding, bool pending)
+        {
+            if (binding is not null && !binding.TryEnter(_session))
+                return new SharpLinkException(SharpLinkErrorCode.Unavailable, "This private binding is retired.");
+            try
+            {
+                if (Volatile.Read(ref _session._terminal) is { } terminal)
+                    return terminal.Exception;
+                var result = _pump.TryAppend(_frame, pending);
+                return result == SendEnqueueResult.Accepted ? null : _session.CreateSendEnqueueFailure(result);
+            }
+            finally { binding?.Leave(); }
+        }
+
+        internal Exception ReturnRejected(Exception rejection)
+        {
+            try { _session.RuntimeContext.Buffers.Return(_frame.Owner); }
+            catch (Exception cleanup) { return new AggregateException(rejection, cleanup); }
+            return rejection;
+        }
+
+        internal ValueTask ObserveEmission(CancellationToken token)
+        {
+            if (_frame.InputHead is { } inputHead)
+                return inputHead.Wait(token);
+            if (_frame.FlushCompletion is not { } completion)
+                return default;
+            return token.CanBeCanceled ? AwaitEmissionAsync(completion, token) : new ValueTask(completion.Task);
+        }
     }
 
     /// <summary>Maps a rejected admission result to the failure the caller has to observe.</summary>

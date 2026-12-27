@@ -169,6 +169,28 @@ public partial class RpcGenerator
             var supplied = injected.IsCallContextValue ? $"{name}.SessionId" : name;
             sb.AppendLine($"        if ({supplied} is not null) throw new global::System.ArgumentException(\"Call context is supplied by the server.\", nameof({name}));");
         }
+        // The channel publishes the request before the writer starts. Reject every missing
+        // source here, before a message interceptor can wrap it or a sibling can start.
+        foreach (var stream in streamParameters)
+        {
+            var name = EscapeIdentifier(stream.Name);
+            var parameterName = EscapeString(stream.Name);
+            sb.AppendLine($"        if ({name} is null)");
+            sb.AppendLine("        {");
+            if (method.IsStreamReturn)
+            {
+                sb.AppendLine($"            return new global::SharpLink.Generated.{manifestTypeName}.__MissingInput<{method.DisplayStreamItemType}>(\"{parameterName}\", {cancellationToken});");
+            }
+            else
+            {
+                if (cancellationParameter is not null)
+                    sb.AppendLine($"            {cancellationToken}.ThrowIfCancellationRequested();");
+                var task = method.ReturnsValueTask ? "ValueTask" : "Task";
+                var result = method.IsVoid ? "" : $"<{method.DisplayGenericArgumentType}>";
+                sb.AppendLine($"            return global::System.Threading.Tasks.{task}.FromException{result}(new global::System.ArgumentNullException(\"{parameterName}\"));");
+            }
+            sb.AppendLine("        }");
+        }
         sb.AppendLine($"        var {requestLocal} = {requestValue};");
         if (streamParameters.Length != 0 || method.IsOneWay)
             sb.AppendLine($"        var {streamsLocal} = {streamsValue};");
@@ -301,7 +323,9 @@ public partial class RpcGenerator
         string WireMember(RpcParameterModel parameter) => EscapeIdentifier(
             automatic is null ? parameter.Name : automatic.Members[Array.IndexOf(parameters, parameter)]);
 
-        sb.AppendLine($"internal sealed class {codecType} : IRpcCodec<{requestType}>, IRpcGeneratedUnaryClientRequest<{requestType}>");
+        var smallSize = GetSmallOneWayPayloadSize(method, parameters);
+        var sizing = smallSize == 0 ? "" : $", global::SharpLink.Abstractions.IRpcSizedCodec<{requestType}>";
+        sb.AppendLine($"internal sealed class {codecType} : IRpcCodec<{requestType}>, IRpcGeneratedUnaryClientRequest<{requestType}>{sizing}");
         sb.AppendLine("{");
         foreach (var parameter in complex)
             sb.AppendLine($"    private readonly {GetCodecStorageType(parameter.DisplayType, parameter.Type, concreteCodecTypes)} __codec_{parameter.Name};");
@@ -386,8 +410,49 @@ public partial class RpcGenerator
         sb.AppendLine("        if (reader.Remaining != 0) throw RpcGeneratedCodecWire.DataLoss(\"Request contains trailing data.\");");
         sb.AppendLine($"        return new {requestType}({string.Join(", ", parameters.Select(static parameter => $"value_{parameter.Name}"))});");
         sb.AppendLine("    }");
+        if (smallSize != 0)
+            AppendFixedRequestSizing(sb, requestType, smallSize);
         AppendUnaryClientProjection(sb, requestType, parameters, method.UnaryRequest);
         sb.AppendLine("}");
+    }
+
+    // The client recognizes this capability without invoking any sizing code. Only
+    // advertise it for a fixed wire payload that fits in the first 64-byte frame slab.
+    private static int GetSmallOneWayPayloadSize(RpcMethodModel method, RpcParameterModel[] parameters)
+    {
+        if (!method.IsOneWay || method.Parameters.Any(static parameter => parameter.IsStream))
+            return 0;
+
+        var total = 0;
+        foreach (var parameter in parameters)
+        {
+            if (!parameter.IsBlittable || !TryGetConstantSize(parameter.Type, out var size))
+                return 0;
+            total += size;
+            if (total > 32)
+                return 0;
+        }
+        return total;
+    }
+
+    private static void AppendFixedRequestSizing(StringBuilder sb, string requestType, int size)
+    {
+        sb.AppendLine($$"""
+                public bool CanExactSize => true;
+                public bool TryGetEncodedSize(in {{requestType}} value, out int size)
+                {
+                    size = {{size.ToString(InvariantCulture)}};
+                    return true;
+                }
+                public bool TryGetEncodedSize(in {{requestType}} value, out int size, out global::SharpLink.Abstractions.IRpcSizedCodecSnapshot? snapshot)
+                {
+                    snapshot = null;
+                    return TryGetEncodedSize(in value, out size);
+                }
+                public void SerializeSized(in {{requestType}} value, IBufferWriter<byte> buffer, int size, global::SharpLink.Abstractions.IRpcSizedCodecSnapshot? snapshot)
+                    => Serialize(in value, buffer);
+                public void ReleaseSnapshot(global::SharpLink.Abstractions.IRpcSizedCodecSnapshot? snapshot) { }
+            """);
     }
 
     private static void AppendGeneratedStreams(
@@ -435,18 +500,19 @@ public partial class RpcGenerator
         }
         sb.AppendLine("    }");
 
+        const string writerParameters = "global::SharpLink.Abstractions.IRpcClientStreamSink sink, long requestId, global::System.Threading.CancellationToken cancellationToken";
         if (streams.Length == 1)
         {
-            sb.AppendLine("    public ValueTask WriteAsync(IRpcClientStreamSink sink, long requestId, CancellationToken cancellationToken)");
+            sb.AppendLine($"    public global::System.Threading.Tasks.ValueTask WriteAsync({writerParameters})");
             sb.AppendLine($"        => new(sink.SendClientStreamAsync(requestId, (ushort)1, {streamFields[0]}, {codecFields[0]}, cancellationToken));");
         }
         else
         {
-            sb.AppendLine("    public async ValueTask WriteAsync(IRpcClientStreamSink sink, long requestId, CancellationToken cancellationToken)");
+            sb.AppendLine($"    public async global::System.Threading.Tasks.ValueTask WriteAsync({writerParameters})");
             sb.AppendLine("    {");
             for (var index = 0; index < streams.Length; index++)
                 sb.AppendLine($"        var pending_{index} = sink.SendClientStreamAsync(requestId, (ushort){index + 1}, {streamFields[index]}, {codecFields[index]}, cancellationToken);");
-            sb.AppendLine($"        await Task.WhenAll({string.Join(", ", Enumerable.Range(0, streams.Length).Select(static index => $"pending_{index}"))}).ConfigureAwait(false);");
+            sb.AppendLine($"        await global::System.Threading.Tasks.Task.WhenAll({string.Join(", ", Enumerable.Range(0, streams.Length).Select(static index => $"pending_{index}"))}).ConfigureAwait(false);");
             sb.AppendLine("    }");
         }
 

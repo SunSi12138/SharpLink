@@ -315,6 +315,8 @@ public partial class RpcGenerator
 
         for (var memberIndex = 0; memberIndex < model.Members.Length; memberIndex++)
         {
+            if (TryAppendCachedFixedRun(sb, model, ref memberIndex, "buffer", "__snapshot.__fixed_"))
+                continue;
             var member = model.Members[memberIndex];
             var fieldId = member.FieldId.ToString(InvariantCulture) + "U";
             switch (member.Kind)

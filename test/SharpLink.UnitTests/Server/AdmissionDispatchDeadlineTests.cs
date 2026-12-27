@@ -11,9 +11,9 @@ public partial class SharpLinkServerInvocationTests
     {
         var clock = new ManualTimeProvider();
         var output = new Pipe();
-        var stub = new AdmissionDeadlineStub(clientStreaming: true);
+        var stub = new QueuedStreamCapacityStub();
         await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024, clock,
-            maxPreAdmissionStreamBytes: sizeof(int));
+            maxConcurrentStreams: 1, maxPreAdmissionStreamBytes: sizeof(int));
         harness.Server.EnableAdmissionControl(options =>
         {
             options.Global.UseConcurrency(1);
@@ -63,6 +63,7 @@ public partial class SharpLinkServerInvocationTests
         {
             publish.TrySetResult();
             program.Kernel.QueueReleaseForTests = null;
+            stub.Release.TrySetResult();
         }
         await pending.WaitAsync(timeout);
         var error = await ReadSingleDispatchErrorAsync(harness.Session, output.Reader, timeout);
@@ -84,7 +85,8 @@ public partial class SharpLinkServerInvocationTests
     {
         var clock = new ManualTimeProvider();
         var output = new Pipe();
-        var stub = new AdmissionDeadlineStub(clientStreaming: false);
+        var stub = new AdmissionProbeStub(oneWay: false);
+        stub.Holder.Complete();
         await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024, clock);
         var calls = harness.Connection.CallCancellations;
         var budget = TimeSpan.FromSeconds(1);
@@ -112,6 +114,55 @@ public partial class SharpLinkServerInvocationTests
             "dispatch must release the reservation and admission owners without invoking the handler");
     }
 
+    [Test]
+    public async Task ExpiredDispatchStillReleasesOwnersWhenStreamDrainThrows()
+    {
+        var clock = new ManualTimeProvider();
+        var output = new Pipe();
+        using var logger = new CaptureLoggerFactory();
+        var stub = new AdmissionProbeStub(oneWay: false);
+        stub.Holder.Complete();
+        await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024, clock, loggerFactory: logger);
+        var dispatcher = new ThrowOnExpirationDispatcher();
+        var budget = TimeSpan.FromSeconds(1);
+        harness.Server.EnableAdmissionControl(options =>
+        {
+            options.Global.UseConcurrency(1);
+            options.UsePartition(_ =>
+            {
+                // Inject a throwing receive route after reservation but before activation.
+                harness.Session.StreamManager.Register(1, 1, dispatcher);
+                clock.AdvanceWithoutRunningTimers(budget);
+                return "partition";
+            }, rule => rule.UseConcurrency(1));
+        });
+        const ProtocolV2FrameFlags flags = ProtocolV2FrameFlags.Cancellable | ProtocolV2FrameFlags.HasTimeBudget;
+        await harness.Dispatch(1, flags, budget).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(stub.Invocations == 0 && dispatcher.Completions == 1 &&
+               dispatcher.Error is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded } &&
+               harness.Session.StreamManager.ActiveStreamCount == 0,
+            "expiration must retire the input once without running the handler");
+        EnsureFailedDispatchReleased(harness, logger, dispatcher.Failure);
+        await output.Reader.CompleteAsync();
+    }
+
+    private sealed class ThrowOnExpirationDispatcher : IStreamDispatcher
+    {
+        internal Exception Failure { get; } = new InvalidOperationException("input completion failed");
+        internal Exception? Error { get; private set; }
+        internal int Completions { get; private set; }
+
+        public ValueTask DispatchAsync(ReadOnlySequence<byte> payload) => throw new NotSupportedException();
+        public void Complete(bool isError, string? errorMessage) => throw new NotSupportedException();
+
+        public void Complete(Exception? exception)
+        {
+            Completions++;
+            Error = exception;
+            throw Failure;
+        }
+    }
+
     private static async Task<ProtocolV2Error> ReadSingleDispatchErrorAsync(
         RpcSession session, PipeReader reader, TimeSpan timeout)
     {
@@ -131,31 +182,6 @@ public partial class SharpLinkServerInvocationTests
         {
             reader.AdvanceTo(read.Buffer.End);
             await reader.CompleteAsync();
-        }
-    }
-
-    private sealed class AdmissionDeadlineStub(bool clientStreaming) : IRpcStub
-    {
-        public long InterfaceHash => 803;
-        internal int Invocations { get; private set; }
-
-        public bool TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)
-        {
-            method = methodId == 1
-                ? new(new RpcMethodDescriptor(InterfaceHash, methodId,
-                    clientStreaming ? RpcMethodKind.ClientStreaming : RpcMethodKind.Unary,
-                    false, clientStreaming, false, null, ClientStreamCount: clientStreaming ? 1 : 0)
-                { SupportsCancellation = true }, Execute)
-                : default;
-            return methodId == 1;
-        }
-
-        private ValueTask Execute(object service, IRpcGeneratedServerBridge bridge, in RpcMethodDescriptor method,
-            long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte>? output,
-            CancellationToken cancellationToken, in RpcGeneratedEntryDeadline entryDeadline)
-        {
-            Invocations++;
-            return ValueTask.CompletedTask;
         }
     }
 }

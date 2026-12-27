@@ -116,6 +116,14 @@ internal sealed partial class SharpLinkServer
                         decodePermit!.CompleteDecode();
                     }
                 }
+
+                if (IsDeadlineExceeded(request.RpcDeadline) || serverLoopToken.IsCancellationRequested ||
+                    (admittedCallState is not null && !admittedCallState.TryActivateRequest(requestOwner)))
+                {
+                    return FinishUnactivatedOneWayDispatch(
+                        admittedCallState, requestId, requestCancellationMap, connection, requestOwner,
+                        descriptor.ClientStreamCount, null, decodedRequestOwner);
+                }
             }
             catch (Exception exception)
             {
@@ -125,42 +133,8 @@ internal sealed partial class SharpLinkServer
                     exception, queued: admissionGranted);
             }
 
-            if (IsDeadlineExceeded(request.RpcDeadline) || serverLoopToken.IsCancellationRequested)
-            {
-                session.ReturnDecodedPayload(decodedRequestOwner);
-                decodedRequestOwner = null;
-                requestOwner.ReleaseDecodeResources();
-                DrainFailedOneWayStreams(session, requestId, descriptor.ClientStreamCount);
-                ReleaseOneWayDispatchResources(
-                    admittedCallState,
-                    requestId,
-                    requestCancellationMap,
-                    connection,
-                    requestOwner);
-                return ValueTask.CompletedTask;
-            }
-
-            if (admittedCallState is not null)
-            {
-                if (!admittedCallState.TryActivateRequest(requestOwner))
-                {
-                    session.ReturnDecodedPayload(decodedRequestOwner);
-                    decodedRequestOwner = null;
-                    requestOwner.ReleaseDecodeResources();
-                    DrainFailedOneWayStreams(session, requestId, descriptor.ClientStreamCount);
-                    ReleaseOneWayDispatchResources(
-                        admittedCallState,
-                        requestId,
-                        requestCancellationMap,
-                        connection,
-                        requestOwner);
-                    return ValueTask.CompletedTask;
-                }
-            }
-            else
-            {
+            if (admittedCallState is null)
                 requestOwner.Activate();
-            }
 
             var supportsCooperativeCancellation =
                 (isCancellable || moduleCancellation.CanBeCanceled) &&
@@ -186,11 +160,13 @@ internal sealed partial class SharpLinkServer
                 ? callState!.InvocationToken
                 : serverLoopToken;
 
-            var callContext = CreateCallContext(
-                connection, descriptor, requestId,
-                request.RpcDeadline, request.Metadata, invokeToken);
+            SharpLinkCallContextSnapshot? callContext = null;
             try
             {
+                callContext = CreateCallContext(
+                    connection, descriptor, requestId,
+                    request.RpcDeadline, request.Metadata, invokeToken);
+
                 // #299 deliberately excludes OneWay from generic pre-invocation reservation. Install
                 // the same promoted route here, before interceptors can short-circuit, and retain it
                 // until local OneWay completion so typed-input abandonment has a stable owner.
@@ -217,7 +193,7 @@ internal sealed partial class SharpLinkServer
                     output: null,
                     invokeToken,
                     callContext);
-                if (invokeTask.IsCompletedSuccessfully)
+                if (TryConsumeCompletedDispatch(invokeTask))
                 {
                     if (callContext is SharpLinkServerInvocationContext
                         {
@@ -226,13 +202,8 @@ internal sealed partial class SharpLinkServer
                         interceptorContext.Status = SharpLinkInvocationStatus.Succeeded;
                     DrainCompletedOneWayStreams(session, requestId, descriptor.ClientStreamCount);
                     TryClaimCallCompletion(callState, request.RpcDeadline, serverLoopToken);
-                    ReleaseOneWayDispatchResources(
-                        callState,
-                        requestId,
-                        requestCancellationMap,
-                        connection,
-                        requestOwner);
-                    return ValueTask.CompletedTask;
+                    return ReleaseInlineDispatchResources(
+                        callState, requestId, requestCancellationMap, connection, requestOwner, oneWay: true);
                 }
 
                 callState = EnsureTrackedCallState(
@@ -254,7 +225,7 @@ internal sealed partial class SharpLinkServer
             {
                 return FinishFailedOneWayDispatch(
                     ex, callState, requestId, requestCancellationMap, connection, callContext, descriptor,
-                    request.RpcDeadline, serverLoopToken, invokeToken, requestOwner);
+                    request.RpcDeadline, serverLoopToken, invokeToken, requestOwner, queued: admissionGranted);
             }
         }
         finally

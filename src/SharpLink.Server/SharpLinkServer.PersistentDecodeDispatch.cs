@@ -31,18 +31,8 @@ internal sealed partial class SharpLinkServer
             {
                 retainedPayload?.Dispose();
                 var rejection = CreateDecodeQueueResourceExhaustion();
-                CompleteFailedRequestStreams(session, requestId, rejection);
-                var responseSend = session.SendRpcErrorWithBackpressureAsync(
-                    requestId,
-                    rejection,
-                    connection.ConnectionToken);
-                return ReleaseDispatchResourcesAfterResponseAsync(
-                    responseSend,
-                    callState,
-                    requestId,
-                    requestCancellationMap,
-                    connection,
-                    requestOwner);
+                return CompleteDecodeFailureAsync(rejection, callState, request.RpcDeadline,
+                    requestId, requestCancellationMap, connection, requestOwner);
             }
 
             var reservedQueuePermit = queuePermit ?? throw new InvalidOperationException(
@@ -55,18 +45,8 @@ internal sealed partial class SharpLinkServer
                     reservedQueuePermit.Dispose();
                     queuePermit = null;
                     var rejection = CreateRetainedCompressedResourceExhaustion();
-                    CompleteFailedRequestStreams(session, requestId, rejection);
-                    var responseSend = session.SendRpcErrorWithBackpressureAsync(
-                        requestId,
-                        rejection,
-                        connection.ConnectionToken);
-                    return ReleaseDispatchResourcesAfterResponseAsync(
-                        responseSend,
-                        callState,
-                        requestId,
-                        requestCancellationMap,
-                        connection,
-                        requestOwner);
+                    return CompleteDecodeFailureAsync(rejection, callState, request.RpcDeadline,
+                        requestId, requestCancellationMap, connection, requestOwner);
                 }
             }
 
@@ -172,13 +152,10 @@ internal sealed partial class SharpLinkServer
             if (retainedPayload is not null)
                 ReleaseRetainedPayloadUse(retainedPayload, ref retainedUseOwned);
             if (facts.Descriptor.HasClientStreams)
-                CompleteFailedRequestStreams(session, requestId, exception);
-            ReleaseDispatchResources(
-                callState,
-                requestId,
-                requestCancellationMap,
-                connection,
-                requestOwner);
+                ReleaseFailedInvocationSetup(exception, null, callState, requestId,
+                    requestCancellationMap, connection, requestOwner);
+            else
+                ReleaseDispatchResources(callState, requestId, requestCancellationMap, connection, requestOwner);
             throw;
         }
     }
@@ -227,107 +204,44 @@ internal sealed partial class SharpLinkServer
     {
         var session = connection.Session;
         var retainedUseOwned = true;
+        Exception? failure;
         try
         {
             await decodeTask.ConfigureAwait(false);
             ReconcileRetainedPayloadUse(result, retainedPayload, ref retainedUseOwned);
-
-            if (result.ResourceRejection is { } resourceRejection)
-            {
-                session.ReturnDecodedPayload(result.Owner);
-                result.Owner = null;
-                CompleteFailedRequestStreams(session, requestId, resourceRejection);
-                var rejectionSend = session.SendRpcErrorWithBackpressureAsync(
-                    requestId,
-                    resourceRejection,
-                    connection.ConnectionToken);
-                await ReleaseDispatchResourcesAfterResponseAsync(
-                    rejectionSend,
-                    callState,
-                    requestId,
-                    requestCancellationMap,
-                    connection,
-                    requestOwner.AsDispatchPermit()).ConfigureAwait(false);
-                return;
-            }
-
-            request = ReadRequestEnvelope(
-                session, result.Payload, flags, request.RpcDeadline);
+            failure = result.ResourceRejection;
+            if (failure is null)
+                request = ReadRequestEnvelope(session, result.Payload, flags, request.RpcDeadline);
         }
         catch (ServerDecodeExecutorClosedException)
         {
             ReconcileRetainedPayloadUse(result, retainedPayload, ref retainedUseOwned);
-            session.ReturnDecodedPayload(result.Owner);
-            result.Owner = null;
-            var exception = new SharpLinkException(
-                SharpLinkErrorCode.Unavailable,
-                "Server is draining.");
-            CompleteFailedRequestStreams(session, requestId, exception);
-            var responseSend = session.SendRpcErrorWithBackpressureAsync(
-                requestId,
-                exception,
-                connection.ConnectionToken);
-            await ReleaseDispatchResourcesAfterResponseAsync(
-                responseSend,
-                callState,
-                requestId,
-                requestCancellationMap,
-                connection,
-                requestOwner.AsDispatchPermit()).ConfigureAwait(false);
-            return;
+            failure = new SharpLinkException(SharpLinkErrorCode.Unavailable, "Server is draining.");
         }
-        catch (SharpLinkException exception) when (
-            exception.Code is SharpLinkErrorCode.DataLoss or SharpLinkErrorCode.Internal)
+        catch (Exception exception) when (IsHandledDecodeFailure(exception))
         {
             ReconcileRetainedPayloadUse(result, retainedPayload, ref retainedUseOwned);
-            session.ReturnDecodedPayload(result.Owner);
-            result.Owner = null;
-            CompleteFailedRequestStreams(session, requestId, exception);
-            var responseSend = session.SendRpcErrorWithBackpressureAsync(
-                requestId,
-                exception,
-                connection.ConnectionToken);
-            await ReleaseDispatchResourcesAfterResponseAsync(
-                responseSend,
-                callState,
-                requestId,
-                requestCancellationMap,
-                connection,
-                requestOwner.AsDispatchPermit()).ConfigureAwait(false);
-            return;
-        }
-        catch (OperationCanceledException exception)
-        {
-            ReconcileRetainedPayloadUse(result, retainedPayload, ref retainedUseOwned);
-            session.ReturnDecodedPayload(result.Owner);
-            result.Owner = null;
-            CompleteFailedRequestStreams(session, requestId, exception);
-            var responseSend = session.SendRpcErrorWithBackpressureAsync(
-                requestId,
-                MapServerCancellationException(callState, request.RpcDeadline),
-                connection.ConnectionToken);
-            await ReleaseDispatchResourcesAfterResponseAsync(
-                responseSend,
-                callState,
-                requestId,
-                requestCancellationMap,
-                connection,
-                requestOwner.AsDispatchPermit()).ConfigureAwait(false);
-            return;
+            failure = exception;
         }
         catch (Exception exception)
         {
             ReconcileRetainedPayloadUse(result, retainedPayload, ref retainedUseOwned);
             session.ReturnDecodedPayload(result.Owner);
             result.Owner = null;
-            CompleteFailedRequestStreams(session, requestId, exception);
-            ReleaseDispatchResources(
-                callState,
-                requestId,
-                requestCancellationMap,
-                connection,
-                requestOwner.AsDispatchPermit());
+            ReleaseFailedInvocationSetup(exception, null, callState, requestId,
+                requestCancellationMap, connection, requestOwner.AsDispatchPermit());
             throw;
+        }
+
+        // A failed response receipt already owns dispatch teardown. Keep its await
+        // outside the decode catches, including when a worker rejected the request.
+        if (failure is not null)
+        {
+            session.ReturnDecodedPayload(result.Owner);
+            result.Owner = null;
+            await CompleteDecodeFailureAsync(failure, callState, request.RpcDeadline, requestId,
+                requestCancellationMap, connection, requestOwner.AsDispatchPermit()).ConfigureAwait(false);
+            return;
         }
 
         var decodedOwner = result.Owner;

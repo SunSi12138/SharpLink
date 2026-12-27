@@ -19,13 +19,14 @@ Run `eng/verify-protocol-v2-cross-version.sh` after packing the current `Version
 `artifacts/nuget`. A successful run is evidence only for those exact current packages. This README
 states the intended coverage, not the test status of any release candidate.
 
-## 3.1.0 release boundary
+## 3.2.0 release boundary
 
-The release job checks the candidate against the signed 3.0.0 packages. Both
-self-pairs and both directions between the releases must complete all five RPC
-shapes. A separate ABI host loads the 3.0.0 generated assembly. The signed
-2.0.3 control must work with itself, fail both mixed connections with
-`Unimplemented` before business dispatch, and fail ABI admission on 3.1.0.
+The release job checks the candidate against the signed 3.1.0 baseline and
+signed 3.0.0 packages. Each self-pair and both directions between the candidate
+and each published 3.x version must complete all five RPC shapes. A separate
+candidate ABI host must register each published 3.x generated assembly.
+The signed 2.0.3 control must work with itself, fail both mixed connections
+with `Unimplemented` before business dispatch, and fail ABI admission on 3.2.0.
 
 Use the 16 candidate packages and symbols from a single build. Extract
 `packages.sha256` from its `pack-origin.zip` and pass the full source commit.
@@ -45,6 +46,16 @@ Client, Runtime, Sdk and Server), checks `eng/package-hashes`, and stages
 Microsoft.* and System.* dependencies in a temporary local feed. The underlying
 `eng/verify-package-pairs.py` checks signatures, package identities and hashes,
 then restores consumers from local feeds only. Revocation checks follow host
-policy. To run with existing feeds, pass `--baseline`, `--baseline-hashes`,
-`--legacy`, `--legacy-hashes` and `--dependencies` in addition to the candidate
-arguments. Use fresh build and cache directories for each peer.
+policy. To run the full matrix with existing feeds, pass `--dependencies` and
+the following options in addition to the candidate arguments.
+
+| Signed version | Package directory | Trusted inventory |
+| --- | --- | --- |
+| 3.1.0 | `--baseline` | `--baseline-hashes eng/package-hashes/3.1.0.sha256` |
+| 3.0.0 | `--compatible` | `--compatible-hashes eng/package-hashes/3.0.0.sha256` |
+| 2.0.3 | `--legacy` | `--legacy-hashes eng/package-hashes/2.0.3.sha256` |
+
+Each peer uses fresh build and cache directories. The original two-directory
+CLI still accepts 2.0.3 as `--baseline` with its matching inventory when both
+additional package sets are omitted. That run covers only the negative control
+and the two self-pairs.

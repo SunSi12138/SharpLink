@@ -67,6 +67,16 @@ public class ProtocolV2Tests
         await ExpectProtocolViolation(MutateHeader(type: 0xFF));
         await ExpectProtocolViolation(MutateHeader(flags: (byte)ProtocolV2FrameFlags.Error));
 
+        // Every flag bit is assigned. Reject bits reserved for other frame types
+        // and contradictory request flags even when the payload is incomplete.
+        const byte request = (byte)ProtocolV2FrameType.Request;
+        const byte hasReturn = (byte)ProtocolV2FrameFlags.HasReturn;
+        await ExpectProtocolViolation(MutateHeader(int.MaxValue, request, hasReturn));
+        await ExpectProtocolViolation(MutateHeader(int.MinValue, request, hasReturn));
+        foreach (var invalid in new[] { ProtocolV2FrameFlags.Error, ProtocolV2FrameFlags.Truncated, ProtocolV2FrameFlags.OneWay })
+            await ExpectProtocolViolation(MutateHeader(ProtocolV2Constants.RequestPrefixBytes, request,
+                (byte)(ProtocolV2FrameFlags.HasReturn | invalid)));
+
         var controlWithRequestId = CreateFrame(ProtocolV2FrameType.Ping, ProtocolV2FrameFlags.None, 1, new byte[8]);
         await ExpectProtocolViolation(controlWithRequestId);
         var requestWithZeroId = CreateFrame(

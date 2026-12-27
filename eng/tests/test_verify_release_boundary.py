@@ -16,7 +16,7 @@ from zipfile import ZipFile, ZipInfo
 boundary = runpy.run_path(str(Path(__file__).resolve().parents[1] / "verify-release-boundary.py"))
 pairs = boundary["pairs"]
 COMMIT = "a" * 40
-DEPS = {"3.0.0": "11.0.0", "2.0.3": "10.0.12", "3.1.0": "11.0.1"}
+DEPS = {"3.0.0": "11.0.0", "2.0.3": "10.0.12", "3.1.0": "11.0.1", "3.2.0": "11.0.2"}
 
 
 def package(name, version, commit=COMMIT, dependency="Microsoft.Example"):
@@ -44,7 +44,7 @@ class ReleaseBoundaryTests(unittest.TestCase):
         eng.mkdir()
         (self.root / "global.json").write_text("{}", encoding="utf-8")
         (eng / "release-versions.json").write_text(json.dumps({
-            "release": "3.1.0", "publishedBaseline": {"version": "3.0.0", "commit": pairs["PUBLISHED"]["3.0.0"]}
+            "release": "3.2.0", "publishedBaseline": {"version": "3.1.0", "commit": pairs["PUBLISHED"]["3.1.0"]}
         }), encoding="utf-8")
         self.hashes = eng / "package-hashes"
         self.hashes.mkdir()
@@ -60,8 +60,8 @@ class ReleaseBoundaryTests(unittest.TestCase):
         hashes = []
         for name in pairs["smoke"]["PACKAGES"]:
             for suffix in ("nupkg", "snupkg"):
-                filename = f"{name}.3.1.0.{suffix}"
-                data = package(name, "3.1.0")
+                filename = f"{name}.3.2.0.{suffix}"
+                data = package(name, "3.2.0")
                 (self.candidate / filename).write_bytes(data)
                 hashes.append(f"{hashlib.sha256(data).hexdigest()}  {filename}\n")
         self.pins = self.candidate / "SHA256SUMS"
@@ -85,15 +85,17 @@ class ReleaseBoundaryTests(unittest.TestCase):
         if command[1] != "restore":
             self.assertEqual(command[2], boundary["GATE"])
             self.assertEqual("--unsigned-candidate" in command, self.args.unsigned_candidate)
-            for key, version in (("--baseline", "3.0.0"), ("--legacy", "2.0.3")):
+            for key, version in (("--baseline", "3.1.0"), ("--compatible", "3.0.0"), ("--legacy", "2.0.3")):
                 directory = command[command.index(key) + 1]
                 self.assertEqual(command[command.index(key + "-hashes") + 1], self.hashes / f"{version}.sha256")
-                self.assertEqual(len(list(directory.glob("*.nupkg"))), 5)
+                self.assertEqual({p.name for p in directory.glob("*.nupkg")},
+                                 {f"{name}.{version}.nupkg" for name in pairs["CORE"]})
             self.assertEqual(command[command.index("--candidate-hashes") + 1], self.args.candidate_hashes or self.pins)
             self.assertEqual(command[command.index("--commit") + 1], COMMIT)
             feed = command[command.index("--dependencies") + 1]
             self.assertEqual({p.name for p in feed.iterdir()},
                              {f"Microsoft.Example.{v}.nupkg" for v in DEPS.values()} | {"System.Transitive.1.0.0.nupkg"})
+            self.check_local_gate(command)
             return
 
         config = ET.parse(command[command.index("--configfile") + 1])
@@ -115,14 +117,30 @@ class ReleaseBoundaryTests(unittest.TestCase):
         (cwd / "obj").mkdir()
         (cwd / "obj/project.assets.json").write_text(json.dumps({"libraries": libraries}), encoding="utf-8")
 
+    def check_local_gate(self, command):
+        # Parse the wrapper's actual CLI and recheck staged bytes without invoking the SDK.
+        signatures = Mock()
+        with patch("sys.argv", list(map(str, command[2:]))), patch("builtins.print") as log, \
+                patch.dict(pairs["main"].__globals__, ROOT=self.root, verify_signatures=signatures,
+                           build=Mock(), exercise=Mock()):
+            pairs["main"]()
+        unsigned = self.args.unsigned_candidate
+        signed = [c.args[0] for c in signatures.call_args_list]
+        expected = [command[command.index(key) + 1] for key in ("--baseline", "--compatible", "--legacy")]
+        self.assertEqual(signed, expected if unsigned else [self.candidate, *expected])
+        label = "PRECHECK (unsigned candidate)" if unsigned else "Signed-package boundary"
+        log.assert_any_call(f"{label}: 3.2.0 self-pair passed")
+        for version, result in (("3.1.0", "accepted"), ("3.0.0", "accepted"), ("2.0.3", "rejected")):
+            log.assert_any_call(f"{label}: {version} self-pair passed, both mixed directions and generated ABI {result}")
+
     def test_signed_and_unsigned_gate_invocations(self):
         for unsigned in (True, False):
             self.args.unsigned_candidate = unsigned
             if not unsigned:
                 self.args.candidate_hashes = self.pins.rename(self.root / "signed.sha256")
             boundary["verify"](self.args)
-            self.assertEqual(self.download.call_count, 10)
-            self.assertEqual(self.run.call_count, 4)
+            self.assertEqual(self.download.call_count, 15)
+            self.assertEqual(self.run.call_count, 5)
             self.download.reset_mock()
             self.run.reset_mock()
 
@@ -139,12 +157,18 @@ class ReleaseBoundaryTests(unittest.TestCase):
             boundary["verify"](self.args)
         self.run.assert_not_called()
 
+    def test_swapped_compatible_inventory_never_reaches_gate(self):
+        (self.hashes / "3.0.0.sha256").write_bytes((self.hashes / "3.1.0.sha256").read_bytes())
+        with self.assertRaisesRegex(ValueError, "Hash inventory"):
+            boundary["verify"](self.args)
+        self.assertEqual([c.args[0][1] for c in self.run.call_args_list], ["restore"])
+
     def test_direct_and_transitive_dependencies_cannot_supply_product_packages(self):
         name = pairs["CORE"][0]
-        (self.candidate / f"{name}.3.1.0.nupkg").write_bytes(
-            package(name, "3.1.0", dependency="SharpLink.Unknown"))
+        (self.candidate / f"{name}.3.2.0.nupkg").write_bytes(
+            package(name, "3.2.0", dependency="SharpLink.Unknown"))
         with self.assertRaisesRegex(ValueError, "Unexpected external dependency"):
-            boundary["direct_dependencies"](self.candidate, "3.1.0")
+            boundary["direct_dependencies"](self.candidate, "3.2.0")
         for name, kind in (("SharpLink.Client", "package"), ("System.Example", "project"), ("Other", "package")):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "Unexpected external asset"):
                 boundary["stage_dependencies"]({"libraries": {f"{name}/1.0.0": {"type": kind}}},

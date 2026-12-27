@@ -34,6 +34,58 @@ public class SharedMemoryPipelineLifecycleTests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ConcurrentCloseMustJoinTheBufferThroughAdvance(bool staged)
+    {
+        await using var harness = await PipelineHarness.CreateAsync();
+        var reader = new SharedMemoryPipeReader(harness.Direction, harness.Control, spinCount: 0);
+        var writer = new SharedMemoryPipeWriter(harness.Direction, harness.PeerControl, spinCount: 0);
+        var timeout = TimeSpan.FromSeconds(5);
+        await WriteByte(21);
+        if (staged)
+        {
+            var prefix = await reader.ReadAsync().AsTask().WaitAsync(timeout);
+            reader.AdvanceTo(prefix.Buffer.Start, prefix.Buffer.End);
+            await WriteByte(34);
+        }
+        var result = await reader.ReadAsync().AsTask().WaitAsync(timeout);
+        Task first;
+        Task second;
+        try
+        {
+            first = reader.CompleteAsync().AsTask();
+            second = reader.CompleteAsync().AsTask();
+            if (first.IsCompleted || second.IsCompleted || result.Buffer.FirstSpan[0] != 21 ||
+                result.Buffer.Length != (staged ? 2 : 1))
+                throw new InvalidOperationException("A close crossed the consumer's live buffer.");
+            try
+            {
+                reader.TryRead(out _);
+                throw new Exception("A late read claimed a live buffer.");
+            }
+            catch (InvalidOperationException) { }
+            if (first.IsCompleted || second.IsCompleted)
+                throw new InvalidOperationException("A rejected read released another consumer's lease.");
+        }
+        finally
+        {
+            reader.AdvanceTo(result.Buffer.End);
+        }
+        await Task.WhenAll(first, second).WaitAsync(timeout);
+        if (!reader.TryRead(out var end) || !end.IsCompleted || !end.Buffer.IsEmpty)
+            throw new InvalidOperationException("Expected an empty completed read.");
+        await writer.CompleteAsync();
+
+        async Task WriteByte(byte value)
+        {
+            writer.GetSpan(1)[0] = value;
+            writer.Advance(1);
+            await writer.FlushAsync().AsTask().WaitAsync(timeout);
+        }
+    }
+
+    [Test]
     public async Task RejectedSecondReadShouldNotBreakTheActiveReadCancellation()
     {
         await using var harness = await PipelineHarness.CreateAsync();
@@ -196,6 +248,80 @@ public class SharedMemoryPipelineLifecycleTests
             writer.GetSpan(length)[..length].Fill(value);
             writer.Advance(length);
             await writer.FlushAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        }
+    }
+
+    [Test]
+    [Arguments(false, false, false)]
+    [Arguments(true, false, false)]
+    [Arguments(false, true, false)]
+    [Arguments(true, true, false)]
+    [Arguments(false, true, true)]
+    public async Task StagedReadShouldDrainPublishedBytesBeforeReportingControlFault(
+        bool useTryRead, bool publishTail, bool waitBeforeFault)
+    {
+        await using var harness = await PipelineHarness.CreateAsync();
+        var direction = harness.Direction;
+        var reader = new SharedMemoryPipeReader(direction, harness.Control, spinCount: 0);
+        var timeout = TimeSpan.FromSeconds(5);
+        try
+        {
+            direction.Memory.Span[0] = 1;
+            direction.PublishWritePosition(1);
+            var prefix = await ReadAsync();
+            reader.AdvanceTo(prefix.Buffer.Start, prefix.Buffer.End);
+
+            var pending = waitBeforeFault ? ReadAsync() : null;
+            if (publishTail)
+            {
+                direction.Memory.Span[1] = 2;
+                direction.PublishWritePosition(2);
+            }
+
+            // Publish without a data pulse so the invalid signal is the only wake.
+            await harness.SendUnknownSignalAsync();
+            if (pending is null)
+                await harness.Control.WaitForDataPulseAsync().AsTask().WaitAsync(timeout);
+
+            if (publishTail)
+            {
+                var tail = await (pending ?? ReadAsync());
+                var bytes = tail.Buffer.ToArray();
+                reader.AdvanceTo(tail.Buffer.GetPosition(1));
+                await Assert.That(tail.IsCompleted).IsFalse();
+                await Assert.That(bytes).IsEquivalentTo(new byte[] { 1, 2 });
+
+                // Leave the final byte unexamined, then examine it without consuming it.
+                var remaining = await ReadAsync();
+                bytes = remaining.Buffer.ToArray();
+                reader.AdvanceTo(remaining.Buffer.Start, remaining.Buffer.End);
+                await Assert.That(remaining.IsCompleted).IsFalse();
+                await Assert.That(bytes).IsEquivalentTo(new byte[] { 2 });
+            }
+
+            try
+            {
+                var unexpected = await ReadAsync();
+                reader.AdvanceTo(unexpected.Buffer.End);
+                throw new Exception("The staged reader returned a buffer instead of the control fault.");
+            }
+            catch (SharpLinkException exception)
+            {
+                await Assert.That(exception.Code).IsEqualTo(SharpLinkErrorCode.ProtocolViolation);
+            }
+        }
+        finally
+        {
+            reader.Complete();
+        }
+
+        Task<System.IO.Pipelines.ReadResult> ReadAsync()
+        {
+            if (!useTryRead)
+                return reader.ReadAsync().AsTask().WaitAsync(timeout);
+            if (!reader.TryRead(out var result))
+                throw new Exception("Expected a readable buffer or a control fault.");
+            return Task.FromResult(result);
         }
     }
 
@@ -389,6 +515,8 @@ public class SharedMemoryPipelineLifecycleTests
             var direction = SharedMemoryLayout.GetDirection(mapping, clientToServer: true);
             return new PipelineHarness(server, client, mapping, control, peerControl, direction);
         }
+
+        internal ValueTask SendUnknownSignalAsync() => _client.WriteAsync(new byte[] { 0x7F });
 
         public async ValueTask DisposeAsync()
         {

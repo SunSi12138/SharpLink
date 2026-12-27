@@ -6,6 +6,57 @@ namespace SharpLink.UnitTests.Server;
 public class AdmissionDeadlineWaitArbitrationTests
 {
     [Test]
+    [Arguments(15, 8)]
+    [Arguments(15, 16)]
+    [Arguments(10, 8)]
+    [Arguments(9, 8)]
+    public async Task QueueStartDeterminesTheEarlierLimitEvenIfTimerSetupStalls(int rpcRemainingMs, int stallMs)
+    {
+        // Cross the signed timestamp boundary during setup. The timer itself
+        // runs on the backing clock, whose zero is the start of the RPC.
+        var provider = new FailingTimerProvider(timestampOrigin: long.MaxValue - TimeSpan.FromMilliseconds(9).Ticks);
+        var options = new SharpLinkAdmissionControlOptions
+        {
+            MaxQueuedCalls = 1,
+            MaxQueuedBytes = 128,
+            MaxQueueDelay = TimeSpan.FromMilliseconds(10)
+        };
+        options.Global.UseConcurrency(1);
+        await using var controller = SharpLinkAdmissionController.Create(options, [], provider);
+        var context = new SharpLinkAdmissionContext(1, 2, RpcMethodKind.Unary, "connection", null, null);
+        using var holder = (await controller.AcquireAsync(context, 1, false, CancellationToken.None)).Lease
+            ?? throw new InvalidOperationException("The holder must occupy the only permit.");
+
+        const int beforeQueueMs = 4;
+        var deadline = RpcDeadline.Create(TimeSpan.FromMilliseconds(beforeQueueMs + rpcRemainingMs), provider);
+        provider.Advance(TimeSpan.FromMilliseconds(beforeQueueMs));
+        int reads = 0;
+        provider.BeforeTimestampRead = () =>
+        {
+            if (++reads == 2)
+                provider.Advance(TimeSpan.FromMilliseconds(stallMs));
+        };
+        var pending = controller.AcquireAsync(context, 64, true, deadline, CancellationToken.None).AsTask();
+        provider.BeforeTimestampRead = null;
+        var due = provider.EarliestTimerTimestamp;
+
+        // Let both candidate deadlines pass so a late timer still settles the
+        // request and the original winner can be checked independently.
+        provider.Advance(TimeSpan.FromMilliseconds(20));
+        var rejected = await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        var expected = rpcRemainingMs <= 10
+            ? AdmissionDecision.Reject("deadline", SharpLinkErrorCode.DeadlineExceeded)
+            : AdmissionDecision.Reject("concurrency", "global");
+        Ensure(rejected == expected, "the earlier limit at queue entry must win, with ties going to the RPC");
+        var waitMs = Math.Min(10, rpcRemainingMs);
+        var expectedDue = stallMs >= waitMs ? long.MaxValue : TimeSpan.FromMilliseconds(beforeQueueMs + waitMs).Ticks;
+        Ensure(due == expectedDue, "timer setup must consume elapsed time from the winning budget");
+        Ensure(controller.QueuedCalls == 0 && controller.QueuedBytes == 0 && controller.ActivePermits == 1 &&
+            controller.GlobalConcurrencyStateForTests!.WaitingCount == 0 && provider.ActiveTimers == 0,
+            "expiry must retire the timer, waiter and queue charge while preserving the holder");
+    }
+
+    [Test]
     public async Task ExpiredDeadlineShouldWinLaterCallerCancellationWithoutTimerCallback()
     {
         var timeProvider = new ManualTimeProvider();
@@ -66,7 +117,7 @@ public class AdmissionDeadlineWaitArbitrationTests
         }
         await VerifyRateArmFailureDoesNotKeepTheWaiterAsync("fixed", failCreate: false, keepEarlierWaiter: true);
         await VerifyClockFailuresDoNotStrandAPartitionAsync();
-        await VerifyQueueDurationClockFailureDoesNotLoseAGrantedLeaseAsync();
+        await VerifyQueueCleanupFailureDoesNotLoseAGrantedLeaseAsync(failClock: true, failDispose: false);
     }
 
     private static async Task VerifyTimerArmFailureDoesNotKeepTheQueueSlotAsync()
@@ -272,7 +323,13 @@ public class AdmissionDeadlineWaitArbitrationTests
             "the fault and recovery must not leak the permit or a wait timer");
     }
 
-    private static async Task VerifyQueueDurationClockFailureDoesNotLoseAGrantedLeaseAsync()
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public Task QueueTimerDisposeFailureReturnsAcceptedPermitAndPreservesEarlierFault(bool failClock)
+        => VerifyQueueCleanupFailureDoesNotLoseAGrantedLeaseAsync(failClock, failDispose: true);
+
+    private static async Task VerifyQueueCleanupFailureDoesNotLoseAGrantedLeaseAsync(bool failClock, bool failDispose)
     {
         var provider = new FailingTimerProvider();
         var idleTimeout = TimeSpan.FromSeconds(5);
@@ -296,6 +353,7 @@ public class AdmissionDeadlineWaitArbitrationTests
         var limiter = controller.GlobalConcurrencyStateForTests!;
         var context = new SharpLinkAdmissionContext(1, 2, RpcMethodKind.Unary, "connection", null, null);
         var durationFailure = new InvalidOperationException("queue duration clock failure after acceptance");
+        provider.FailQueueTimerDispose = failDispose;
 
         try
         {
@@ -326,10 +384,12 @@ public class AdmissionDeadlineWaitArbitrationTests
                         observedAcceptedGrant = limiter.ActiveCount == 1 && limiter.WaitingCount == 0 &&
                             controller.ActivePermits == 1 && controller.QueuedCalls == 0 &&
                             controller.QueuedBytes == 0 && provider.ActiveTimers == 1;
-                        throw durationFailure;
+                        if (failClock)
+                            throw durationFailure;
+                        break;
                     case 3:
                         // A secondary partition cleanup failure must not replace
-                        // the duration error or skip final permit accounting.
+                        // the first error or skip final permit accounting.
                         observedFaultingPartitionRelease = limiter.ActiveCount == 0 &&
                             controller.ActivePermits == 1 && provider.ActiveTimers == 0;
                         throw provider.CleanupFailure;
@@ -352,14 +412,16 @@ public class AdmissionDeadlineWaitArbitrationTests
                 provider.BeforeTimestampRead = null;
             }
 
-            Ensure(observedRawGrant && observedAcceptedGrant && ReferenceEquals(observed, durationFailure),
-                "the second clock read must throw the original duration failure only after a real grant was accepted");
+            Ensure(observedRawGrant && observedAcceptedGrant &&
+                   ReferenceEquals(observed, failClock ? durationFailure : provider.TimerDisposeFailure) &&
+                   provider.TimerDisposeAttempts == (failDispose ? 1 : 0),
+                "the first failure after acceptance must survive timer disposal and partition cleanup");
             Ensure(controller.QueuedCalls == 0 && controller.QueuedBytes == 0 && provider.ActiveTimers == 0,
                 "the fault must release the queue slot, retained bytes and actual timer");
             Ensure(controller.ActivePermits == 0 && limiter.ActiveCount == 0 && limiter.WaitingCount == 0,
-                "a queue duration clock fault after Accept must return the accepted permit");
+                "a queue cleanup fault after Accept must return the accepted permit");
             Ensure(observedFaultingPartitionRelease,
-                "the distinct partition cleanup fault must occur after physical release and not mask the duration fault");
+                "the distinct partition cleanup fault must occur after physical release and not mask the first fault");
 
             key = "replacement";
             var tooSoon = await controller.AcquireAsync(context, 1, allowQueue: false, CancellationToken.None);
@@ -381,7 +443,7 @@ public class AdmissionDeadlineWaitArbitrationTests
         }
     }
 
-    private sealed class FailingTimerProvider(bool wrapRateTimers = false) : TimeProvider
+    private sealed class FailingTimerProvider(bool wrapRateTimers = false, long timestampOrigin = 0) : TimeProvider
     {
         private readonly ManualTimeProvider _clock = new();
         private int _failNextArm;
@@ -391,7 +453,11 @@ public class AdmissionDeadlineWaitArbitrationTests
         internal InvalidOperationException CleanupFailure { get; } = new("partition cleanup clock failure");
         internal InvalidOperationException Failure { get; } = new("queue timer factory failure");
         internal InvalidOperationException RateArmFailure { get; } = new("limiter timer arm failure");
+        internal bool FailQueueTimerDispose { get; set; }
+        internal int TimerDisposeAttempts { get; private set; }
+        internal InvalidOperationException TimerDisposeFailure { get; } = new("queue timer disposal failure");
         internal int ActiveTimers => _clock.ActiveTimerCount;
+        internal long EarliestTimerTimestamp => _clock.EarliestTimerTimestamp;
         internal void FailNextRateArm(bool create) => Volatile.Write(ref _rateArmFault, create ? 1 : 2);
         internal void FailNextArm() => Volatile.Write(ref _failNextArm, 1);
         internal Action? BeforeTimestampRead { get; set; }
@@ -406,7 +472,7 @@ public class AdmissionDeadlineWaitArbitrationTests
             {
                 var remaining = ClockFailuresRemaining;
                 if (remaining == 0)
-                    return _clock.GetTimestamp();
+                    return unchecked(timestampOrigin + _clock.GetTimestamp());
                 if (Interlocked.CompareExchange(ref _clockFailuresRemaining, remaining - 1, remaining) == remaining)
                     throw remaining == 2 ? InitializationFailure : CleanupFailure;
             }
@@ -416,11 +482,25 @@ public class AdmissionDeadlineWaitArbitrationTests
         {
             if (Interlocked.Exchange(ref _failNextArm, 0) != 0)
                 throw Failure;
+            if (FailQueueTimerDispose && dueTime != Timeout.InfiniteTimeSpan)
+                return new FaultingQueueTimer(this, _clock.CreateTimer(callback, state, dueTime, period));
             if (!wrapRateTimers || dueTime != Timeout.InfiniteTimeSpan)
                 return _clock.CreateTimer(callback, state, dueTime, period);
             if (Interlocked.CompareExchange(ref _rateArmFault, 0, 1) == 1)
                 throw RateArmFailure;
             return new FaultingRateTimer(this, _clock.CreateTimer(callback, state, dueTime, period));
+        }
+
+        private sealed class FaultingQueueTimer(FailingTimerProvider owner, ITimer timer) : ITimer
+        {
+            public bool Change(TimeSpan dueTime, TimeSpan period) => timer.Change(dueTime, period);
+            public void Dispose()
+            {
+                timer.Dispose();
+                owner.TimerDisposeAttempts++;
+                throw owner.TimerDisposeFailure;
+            }
+            public ValueTask DisposeAsync() => timer.DisposeAsync();
         }
 
         private sealed class FaultingRateTimer(FailingTimerProvider owner, ITimer timer) : ITimer

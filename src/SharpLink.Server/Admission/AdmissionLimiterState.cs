@@ -150,7 +150,7 @@ internal sealed partial class ResizableConcurrencyState : RateLimiter
         while (true)
         {
             var targetVersion = versionOwner.ReadStableConcurrencyTargetVersion();
-            IWaiter? waiter = null;
+            IReceiptWaiter? waiter = null;
             RateLimitLease? immediateLease = null;
 
             lock (_gate)
@@ -192,7 +192,7 @@ internal sealed partial class ResizableConcurrencyState : RateLimiter
         bool forAdmission,
         bool useReservedSentinel = false)
     {
-        IWaiter waiter;
+        IReceiptWaiter waiter;
         lock (_gate)
         {
             if (_disposed != 0)
@@ -244,6 +244,7 @@ internal sealed partial class ResizableConcurrencyState : RateLimiter
             return;
 
         IWaiter? failed;
+        ReservedDeadlines? deadlines;
         lock (_gate)
         {
             if (_disposed != 0)
@@ -253,8 +254,11 @@ internal sealed partial class ResizableConcurrencyState : RateLimiter
             _retainedAdmissionWaiterCount = 0;
             RefreshFastRejectStateLocked();
             failed = DetachAllWaitersLocked();
+            deadlines = _reservedDeadlines;
+            _reservedDeadlines = null;
         }
 
+        deadlines?.Dispose();
         CompleteFailed(failed);
     }
 
@@ -348,7 +352,7 @@ internal sealed partial class ResizableConcurrencyState : RateLimiter
             Volatile.Write(ref _fastRejectUnavailable, unavailable);
     }
 
-    private void CancelWaiter(IWaiter waiter)
+    internal void CancelWaiter(IWaiter waiter)
     {
         var removed = false;
         lock (_gate)

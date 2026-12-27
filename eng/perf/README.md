@@ -54,8 +54,8 @@ Run the same negative control as CI:
 bash ./eng/run-allocation-negative-control.sh
 ```
 
-It injects 2,048 B per `rpc-add-sharedmemory-c1` operation, well above the tightened 200 B/op
-budget even if the uninstrumented path's allocations fall to zero. The script succeeds only when the
+It injects 2,048 B per `rpc-add-sharedmemory-c1` operation. This exceeds the checked-in
+budget even if the uninstrumented path allocates zero bytes. The script succeeds only when the
 harness exits with its failure status and a fresh, single-case report shows a median over the
 checked-in budget with a complete, stable sample set. A crash or inconclusive measurement does not
 prove the gate rejected the injection.
@@ -100,6 +100,21 @@ python3 eng/feature-matrix.py --mode performance --output artifacts/perf/feature
 分配独立调用 M01，保存进程总字节、真实完成数、逻辑及物理排空边界、夹具与注入对照；不报告伪客户端/服务端分配。性能窗口不读取分配计数，独立保存总 CPU/墙钟和每 RPC tick，供计算 QPS 与各分位；`elapsedTicks` 和 `latencyTicks` 用原始报告的 `frequency` 换算，`cpuTicks` 是 TimeSpan tick（100 ns），不能用 Stopwatch 频率换算。物理排空在计时窗口之后单独验。没有 A/A、AB/BA 或通过性能门的结论。每个新的 attempt 目录保存共用清单的 hash 和选中计划，为每个组合单独保存原始输出与日志；缺文件、未命中或不同配置均不得通过。摘要中的 `checkoutCommit` 和 `benchmarkDllSha256` 只记录运行侧来源，不能独立证明 DLL 来源。双具名输入 `tcp-named-stream-credit512` 已支持分配和独立性能冒烟，不代表双工或发布资格。
 
 这是 [3.0 #1194](https://github.com/SunSi12138/SharpLink/issues/1194) 的窄 smoke，不是冻结候选的完整配置或发布资格。发布矩阵的组合、精确候选、平台及正式阈值仍须独立验收。
+
+### Linux 全量分配复测
+
+手动运行 [Performance Matrix Smoke](../../.github/workflows/performance-evidence.yml) 时，默认 `smoke` 沿用原矩阵。
+选择 `allocation` 并保留 `repetitions=1`，可按受测提交的清单顺序运行 Linux 支持的全部分配组合。
+`source_sha` 留空测量所选分支或标签的工作流提交。复测历史版本时从 `dev` 或 `main` 发起，填写本库这两条分支第一父链上的完整小写提交 SHA。
+该版本须具备功能矩阵及批次校验器。可在干净的 Linux 工作树根目录完成上面的 Release 构建后复现：
+
+```bash
+python3 -B eng/run-feature-allocations.py --commit "$(git rev-parse HEAD)" --output artifacts/perf/alloc-all-01
+```
+
+`catalog.json` 保留全部组合及跳过原因，`expected.json` 在运行前锁定可执行组合。
+`build.json` 和作业日志在测试开始前记录受测提交和基准 DLL 的 SHA-256，供下载后独立校验。
+`batch/` 保存计划、摘要、原始报告、日志及逐项回执。仅当全部通过且按提交 SHA 与运行前 DLL 哈希重放成功时才写入 `verified.json`。
 
 ### Typed Unary 分侧分配（仅 allocation）
 

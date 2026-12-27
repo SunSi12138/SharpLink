@@ -389,25 +389,25 @@ internal sealed class SharedMemoryTransportConnection : ITransportConnection
 {
     private readonly SharedMemoryMapping _mapping;
     private readonly SharedMemoryControlChannel _control;
-    private readonly Lock _disposeGate = new();
+    private readonly SharedMemoryPipeWriter _output;
     private Task? _disposeTask;
 
     private SharedMemoryTransportConnection(
         SharedMemoryMapping mapping,
         SharedMemoryControlChannel control,
         PipeReader input,
-        PipeWriter output)
+        SharedMemoryPipeWriter output)
     {
         _mapping = mapping;
         _control = control;
         Input = input;
-        Output = output;
+        _output = output;
         Id = Guid.NewGuid().ToString("N");
     }
 
     public string Id { get; }
     public PipeReader Input { get; }
-    public PipeWriter Output { get; }
+    public PipeWriter Output => _output;
     public EndPoint? LocalEndPoint => null;
     public EndPoint? RemoteEndPoint => null;
 
@@ -434,16 +434,24 @@ internal sealed class SharedMemoryTransportConnection : ITransportConnection
 
     public ValueTask DisposeAsync()
     {
-        lock (_disposeGate)
-            return new ValueTask(_disposeTask ??= DisposeCoreAsync());
+        // Closing either side can synchronously publish a notification whose
+        // listener disposes us again. Expose the shared task before starting it.
+        if (Volatile.Read(ref _disposeTask) is { } existing)
+            return new ValueTask(existing);
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (Interlocked.CompareExchange(ref _disposeTask, completion.Task, null) is { } other)
+            return new ValueTask(other);
+
+        _ = DisposeCoreAsync(completion);
+        return new ValueTask(completion.Task);
     }
 
-    private async Task DisposeCoreAsync()
+    private async Task DisposeCoreAsync(TaskCompletionSource completion)
     {
         Exception? cleanupException = null;
         try
         {
-            Output.Complete();
+            await _output.CompleteWriterAsync(publishDirect: false).ConfigureAwait(false);
         }
         catch (Exception ex) when (StreamTransportConnection.IsExpectedDisposeException(ex) || ex is SharpLinkException)
         {
@@ -481,7 +489,9 @@ internal sealed class SharedMemoryTransportConnection : ITransportConnection
         }
 
         if (cleanupException is not null)
-            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(cleanupException).Throw();
+            completion.SetException(cleanupException);
+        else
+            completion.SetResult();
     }
 }
 

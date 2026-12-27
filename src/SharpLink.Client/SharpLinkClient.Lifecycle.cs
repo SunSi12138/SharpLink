@@ -528,7 +528,7 @@ internal sealed partial class SharpLinkClient
                             {
                                 connection.PendingCalls.TryComplete(
                                     requestId,
-                                    PendingCallCompletionReason.ConsumerAbandoned,
+                                    PendingCallCompletionReason.StreamDecodeFailure,
                                     exception);
                             }
                             else
@@ -735,11 +735,7 @@ internal sealed partial class SharpLinkClient
             else
             {
                 var error = ProtocolV2PayloadCodec.ReadError(payload, flags, _protocolOptions.MaxErrorMessageBytes);
-                var remoteException = SharpLinkResourceExhaustion.CreateRemote(
-                    error.Code,
-                    error.DetailCode,
-                    error.Message);
-                if (connection.PendingCalls.DispatchError(requestId, remoteException))
+                if (connection.PendingCalls.DispatchWireError(requestId, in error))
                     return;
             }
         }

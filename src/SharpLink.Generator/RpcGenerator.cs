@@ -399,7 +399,7 @@ public sealed partial class RpcGenerator : IIncrementalGenerator
                 value.Left.Left.Left,
                 value.Left.Left.Right,
                 GetContractManifestCodecs(value.Left.Right),
-                value.Left.Right.CodecHashes,
+                value.Left.Right.CodecHashes.AddRange(value.Left.Right.StandaloneEnumHashes),
                 value.Left.Right.Enums,
                 value.Right));
         var contractManifestOptions = context.AnalyzerConfigOptionsProvider

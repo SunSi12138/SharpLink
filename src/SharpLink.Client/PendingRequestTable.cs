@@ -21,7 +21,9 @@ internal enum PendingCallCompletionReason : byte
     LocalStreamComplete,
     SendFailure,
     ConnectionClosed,
-    GoAway
+    GoAway,
+    InvalidClientInput,
+    StreamDecodeFailure
 }
 
 internal readonly record struct PendingCallCompletion(
@@ -35,8 +37,18 @@ internal readonly record struct PendingCallCompletion(
 internal interface IPendingCallOwner
 {
     void OnPendingCallRegistered();
+    StreamLocalAbortResult OnDuplexLocalAbort(
+        IStreamLocalAbortDispatcher dispatcher, long generation, Exception? exception)
+        => StreamLocalAbortResult.None;
     void OnPendingCallCompleted(in PendingCallCompletion completion);
+    void OnResponseStreamCompleted(
+        in PendingCallCompletion completion, long dispatcherGeneration, StreamLocalAbortResult localAbort)
+        => OnPendingCallCompleted(in completion);
     void OnProducerCancellationCallbackFailed(Exception exception);
+
+    void OnDeadlineCompletionFailed(Exception exception)
+    {
+    }
 
     void OnPendingCallCapacityIdle()
     {
@@ -60,6 +72,7 @@ internal interface IBuiltinWireRetryObserver
     bool WireRetryIsArmed { get; }
     bool RequiresRemoteException { get; }
     void MarkReportedWireRetry();
+    bool TryRecordTerminal(SharpLinkException error) => false;
 }
 
 /// <summary>Optionally keeps an observer alive until its pending entry releases it.</summary>
@@ -376,6 +389,30 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
     public bool DispatchError(long id, Exception exception)
         => TryComplete(id, PendingCallCompletionReason.RemoteError, exception);
 
+    internal bool DispatchWireError(long id, in ProtocolV2Error error)
+    {
+        // DispatchError and TryComplete can receive previously thrown or shared
+        // exceptions. Only the wire decoder can establish exclusive ownership here.
+        var exception = SharpLinkResourceExhaustion.CreateRemote(error.Code, error.DetailCode, error.Message);
+        if (!TryTakeMatchingCall(id, PendingCallCompletionReason.RemoteError, out var claimed, out var deadlineExpired))
+            return false;
+
+        var call = claimed!;
+        var payload = ReadOnlySequence<byte>.Empty;
+        if (deadlineExpired)
+        {
+            CompleteTakenCall(call, PendingCallCompletionReason.DeadlineExceeded, null, ref payload);
+            return true;
+        }
+
+        // The physical connection ignores Unary errors. No attempt observer can
+        // see this instance before publication, so its first throw belongs to GetResult.
+        if (call.Kind == PendingCallKind.Unary && call.CompletionObserver is null && _owner is ClientConnection)
+            call.Operation!.PrepareFreshWireError(exception);
+        CompleteTakenCall(call, PendingCallCompletionReason.RemoteError, exception, ref payload);
+        return true;
+    }
+
     internal bool DispatchWireUnavailable(
         long id,
         ReadOnlySequence<byte> payload,
@@ -383,11 +420,12 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
         int maxErrorMessageBytes)
     {
         ProtocolV2PayloadCodec.ValidateErrorPayload(payload, maxErrorMessageBytes);
-        if (!TryTakeMatchingCall(id, out var claimed, out var deadlineExpired))
+        if (!TryTakeMatchingCall(id, PendingCallCompletionReason.RemoteError, out var claimed, out var deadlineExpired))
             return false;
 
         var call = claimed!;
-        if (!deadlineExpired && call.Kind == PendingCallKind.Unary && call.Operation is { } operation &&
+        var emptyPayload = ReadOnlySequence<byte>.Empty;
+        if (!deadlineExpired && call.Kind == PendingCallKind.Unary && call.Operation is not null &&
             call.CompletionObserver is IBuiltinWireRetryObserver { WireRetryIsArmed: true } retry)
         {
             SharpLinkException? remoteException = null;
@@ -399,11 +437,10 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
                     error.DetailCode,
                     error.Message);
             }
-            CompleteReportedBuiltinWireRetry(call, operation, retry, remoteException);
+            CompleteTakenCall(call, PendingCallCompletionReason.RemoteError, remoteException, ref emptyPayload, retry);
             return true;
         }
 
-        var emptyPayload = ReadOnlySequence<byte>.Empty;
         if (deadlineExpired)
         {
             CompleteTakenCall(
@@ -419,37 +456,18 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
             decodedError.Code,
             decodedError.DetailCode,
             decodedError.Message);
+        if (call.Kind == PendingCallKind.Unary && call.Operation is not null &&
+            call.CompletionObserver is IBuiltinWireRetryObserver observer && observer.TryRecordTerminal(exception))
+        {
+            CompleteTakenCall(call, PendingCallCompletionReason.RemoteError, exception, ref emptyPayload, observer);
+            return true;
+        }
         CompleteTakenCall(
             call,
             PendingCallCompletionReason.RemoteError,
             exception,
             ref emptyPayload);
         return true;
-    }
-
-    private void CompleteReportedBuiltinWireRetry(
-        PendingCall call, IRpcOperation operation, IBuiltinWireRetryObserver retry, SharpLinkException? remoteException)
-    {
-        try
-        {
-            // Unary has no input producer. The exact wire exception still belongs
-            // to the synchronous admission report, not to the awaiting Retry loop.
-            call.DisposeCancellationRegistration();
-            var completion = new PendingCallCompletion(call.Id, call.Kind, PendingCallCompletionReason.RemoteError,
-                call.Dispatcher, remoteException, call.RequestPublished);
-            call.CompletionObserver!.OnPendingCallCompleted(in completion);
-            retry.MarkReportedWireRetry();
-            operation.CompleteResponse(exception: null);
-            _owner.OnPendingCallCompleted(in completion);
-            call.ReturnCompleted();
-        }
-        catch
-        {
-            call.ReleaseObserverAfterFailedCompletion();
-            ReleaseSlot();
-            throw;
-        }
-        ReleaseSlot();
     }
 
     void IRequestEmissionFailureObserver.OnRequestEmissionFailure(long requestId, Exception exception)
@@ -466,7 +484,7 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
         PendingCallCompletionReason reason,
         Exception? exception = null)
     {
-        if (!TryTakeMatchingCall(id, out var call, out var deadlineExpired))
+        if (!TryTakeMatchingCall(id, reason, out var call, out var deadlineExpired))
             return false;
 
         if (deadlineExpired && reason != PendingCallCompletionReason.DeadlineExceeded)
@@ -932,6 +950,7 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
 
     private bool TryTakeMatchingCall(
         long id,
+        PendingCallCompletionReason reason,
         out PendingCall? call,
         out bool deadlineExpired)
     {
@@ -951,12 +970,31 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
                 if (!ReferenceEquals(Volatile.Read(ref slot), current) || current.Id != id)
                     continue;
 
+                // Decompression runs before TryAcceptStreamData. Apply the same shape
+                // check under this gate without sampling the deadline a second time.
+                if (reason == PendingCallCompletionReason.StreamDecodeFailure &&
+                    current.Kind is not (PendingCallKind.ServerStreaming or PendingCallKind.DuplexStreaming))
+                {
+                    call = null;
+                    deadlineExpired = false;
+                    return false;
+                }
+
                 // Sample the authoritative monotonic boundary while owning the same
                 // completion gate that claims/removes the terminal slot. A response that
                 // wins before the boundary remains a response even if completion work is
                 // descheduled until after the boundary; a response claiming after it loses.
                 if (!TrySampleDeadline(ref slot, current, id, out deadlineExpired))
                     continue;
+
+                // A missing slot alone cannot tell a disposing reader whether the
+                // request was published or a local terminal already owes a Cancel.
+                // All removers hold this gate. Grant the remote-winner fallback
+                // before removal, after the last reentrant clock sample.
+                if (current.Dispatcher is IStreamLocalAbortDispatcher stream && current.RequestPublished &&
+                    !deadlineExpired && reason is PendingCallCompletionReason.RemoteStreamComplete or
+                        PendingCallCompletionReason.RemoteError)
+                    stream.AllowLateAbandonment(current.DispatcherGeneration);
 
                 var exchanged = Interlocked.CompareExchange(ref slot, null, current);
                 if (!ReferenceEquals(exchanged, current))
@@ -973,64 +1011,12 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
         PendingCall call,
         PendingCallCompletionReason reason,
         Exception? exception,
-        ref ReadOnlySequence<byte> payload)
+        ref ReadOnlySequence<byte> payload,
+        IBuiltinWireRetryObserver? retry = null)
     {
-        try
-        {
-            call.DisposeCancellationRegistration();
-            var producerCancellationFailure = call.CancelProducer(reason);
-            if (producerCancellationFailure is not null)
-            {
-                try
-                {
-                    _owner.OnProducerCancellationCallbackFailed(producerCancellationFailure);
-                }
-                catch
-                {
-                    // Diagnostics must never interrupt the terminal pending-call transition.
-                }
-            }
-            var isResponse = reason is PendingCallCompletionReason.Response or PendingCallCompletionReason.LocalStreamComplete;
-            if (isResponse && call.Operation is { } responseOperation)
-            {
-                exception = responseOperation.TryDeserializeResponse(ref payload);
-                if (exception is not null)
-                    reason = PendingCallCompletionReason.RemoteError;
-            }
-            exception ??= CreateCompletionException(call, reason);
-
-            var completion = new PendingCallCompletion(
-                call.Id,
-                call.Kind,
-                reason,
-                call.Dispatcher,
-                exception,
-                call.RequestPublished);
-            // Decode response payloads before reporting the terminal admission outcome so malformed
-            // endpoint responses are not published as successful attempts.
-            call.CompletionObserver?.OnPendingCallCompleted(in completion);
-
-            if (call.Operation is { } operation)
-            {
-                if (isResponse)
-                    operation.CompleteResponse(exception);
-                else
-                    operation.SetError(exception ?? new SharpLinkException(
-                        SharpLinkErrorCode.Internal,
-                        "A pending request completed without a result."));
-            }
-
-            _owner.OnPendingCallCompleted(in completion);
-            call.ReturnCompleted();
-        }
-        catch
-        {
-            call.ReleaseObserverAfterFailedCompletion();
-            ReleaseSlot();
-            throw;
-        }
-
-        ReleaseSlot();
+        List<Exception>? failures = null;
+        DrainTakenCall(call, reason, exception, ref payload, ref failures, retry);
+        ThrowTerminalCleanupFailures(failures);
     }
 
     private static Exception? CreateCompletionException(
@@ -1110,8 +1096,11 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
     {
         lock (expected.CompletionGate)
         {
+            // A previous timer can fire between slot publication and MarkRegistered.
+            // Registration will observe the deadline again. Leave the slot in place
+            // instead of claiming it and waiting on the registering thread.
             if (!ReferenceEquals(Volatile.Read(ref slot), expected) ||
-                expected.Id != expectedId ||
+                expected.Id != expectedId || !expected.IsRegistered ||
                 !TrySampleDeadline(ref slot, expected, expectedId, out var expired) || !expired)
             {
                 call = null;
@@ -1124,7 +1113,6 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
                 return false;
             }
 
-            expected.WaitUntilRegistered();
             call = expected;
             return true;
         }
@@ -1135,21 +1123,26 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
         if (Volatile.Read(ref _disposed) != 0)
             return;
 
+        Exception? clockFailure = null;
         var slots = Volatile.Read(ref _slots);
         if (slots is null)
         {
-            ScanSlotDeadline(ref _inlineSlot);
+            ScanSlotDeadline(ref _inlineSlot, ref clockFailure);
             slots = Volatile.Read(ref _transitionSlots);
         }
-        if (slots is null)
-            return;
+        if (slots is not null)
+        {
+            for (var index = 0; index < slots.Length; index++)
+                ScanSlotDeadline(ref slots[index], ref clockFailure);
+        }
 
-        for (var index = 0; index < slots.Length; index++)
-            ScanSlotDeadline(ref slots[index]);
+        // Preserve the first provider failure after giving the other slots their wake-up.
+        if (clockFailure is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(clockFailure).Throw();
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void ScanSlotDeadline(ref PendingCall? slot)
+    private void ScanSlotDeadline(ref PendingCall? slot, ref Exception? clockFailure)
     {
         var call = Volatile.Read(ref slot);
         if (call is null)
@@ -1159,19 +1152,56 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
         // together, even if dense storage was published after this read.
         var expectedId = call.Id;
         var deadline = call.Deadline;
-        if (!deadline.HasValue)
-            return;
-        if (!deadline.IsExpired(_timeProvider))
+        if (deadline.HasValue)
+            ScanLiveDeadline(ref slot, call, expectedId, deadline, ref clockFailure);
+    }
+
+    private void ScanLiveDeadline(ref PendingCall? slot, PendingCall call, long expectedId,
+        RpcDeadline deadline, ref Exception? clockFailure)
+    {
+        PendingCall? expiredCall = null;
+        try
         {
-            _deadlineScheduler.Observe(deadline);
+            if (deadline.IsExpired(_timeProvider) &&
+                !TryTakeExpiredCall(ref slot, call, expectedId, out expiredCall))
+                return;
+        }
+        catch (Exception failure)
+        {
+            // A failed sample cannot decide expiry. A reentrant clock may also have replaced the call.
+            clockFailure ??= failure;
+            if (!call.MatchesSlot(ref slot, expectedId))
+                return;
+        }
+
+        if (expiredCall is null)
+        {
+            try { _deadlineScheduler.Observe(deadline); }
+            catch (Exception failure)
+            {
+                clockFailure ??= failure;
+                // A failed comparison leaves the previous (possibly later) deadline armed.
+                // Retry once after Observe releases its gate, unless the clock replaced this call.
+                if (!call.MatchesSlot(ref slot, expectedId))
+                    return;
+                try { _deadlineScheduler.Observe(deadline); }
+                catch { /* Preserve the first failure and continue scanning the other slots. */ }
+            }
             return;
         }
-        if (!TryTakeExpiredCall(ref slot, call, expectedId, out var expiredCall))
-            return;
 
+        // A timer has no synchronous operation caller to receive notification failures.
+        // Report them after releasing the slot, then keep scanning and rearming other calls.
         var emptyPayload = ReadOnlySequence<byte>.Empty;
-        CompleteTakenCall(
-            expiredCall!, PendingCallCompletionReason.DeadlineExceeded, exception: null, ref emptyPayload);
+        List<Exception>? failures = null;
+        DrainTakenCall(expiredCall, PendingCallCompletionReason.DeadlineExceeded, null, ref emptyPayload, ref failures);
+        if (failures is null)
+            return;
+        foreach (var failure in failures)
+        {
+            try { _owner.OnDeadlineCompletionFailed(failure); }
+            catch { /* A diagnostic sink cannot interrupt the timer. */ }
+        }
     }
 
     private static SharpLinkException CreateResourceExhaustedException()

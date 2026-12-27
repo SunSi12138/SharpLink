@@ -61,8 +61,7 @@ internal sealed partial class SharpLinkServer
         var session = connection.Session;
         var authority = ReadVersionSessionAuthority(connection);
         var authenticated = connection.AuthenticationContext is { } auth && !auth.IsExpired();
-        var snapshot = CaptureServerVersionInventory(authority,
-            ContractBindingWire.GetInventoryCapacity(session.NegotiatedMaxFramePayloadBytes),
+        var snapshot = CaptureServerVersionInventory(authority, session.VersionInventoryReplyCapacity,
             connection, authenticated);
         using var timer = new CancellationTokenSource(RpcSession.ContractBindingTimeout, _runtimeContext.TimeProvider);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct, timer.Token);

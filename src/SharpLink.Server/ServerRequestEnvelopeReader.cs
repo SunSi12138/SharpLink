@@ -1,3 +1,6 @@
+using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
+
 namespace SharpLink.Server;
 
 internal static class ServerRequestEnvelopeReader
@@ -60,7 +63,49 @@ internal static class ServerRequestEnvelopeReader
         SharpLinkMetadata? retainedMetadata)
         => ReadCore(session, payload, flags, maxMetadataBytes, timeProvider, resolvedDeadline, retainedMetadata);
 
+    // Inline the layout check so segmented calls pass the sequence and deadline
+    // straight to the general reader, without an extra forwarding frame.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static ServerRequestEnvelope ReadCore(
+        RpcSession session,
+        ReadOnlySequence<byte> payload,
+        ProtocolV2FrameFlags flags,
+        int maxMetadataBytes,
+        TimeProvider timeProvider,
+        RpcDeadline resolvedDeadline,
+        SharpLinkMetadata? retainedMetadata)
+    {
+        const ProtocolV2FrameFlags plainFlags = ProtocolV2FrameFlags.HasReturn |
+            ProtocolV2FrameFlags.Cancellable | ProtocolV2FrameFlags.HasTimeBudget;
+        if (payload.IsSingleSegment && (flags & ~plainFlags) == 0)
+        {
+            ArgumentNullException.ThrowIfNull(timeProvider);
+            var span = payload.FirstSpan;
+            var timed = (flags & ProtocolV2FrameFlags.HasTimeBudget) != 0;
+            var prefixBytes = ProtocolV2Constants.RequestPrefixBytes + (timed ? sizeof(long) : 0);
+            if (span.Length >= prefixBytes)
+            {
+                var ticks = timed
+                    ? BinaryPrimitives.ReadInt64LittleEndian(span[ProtocolV2Constants.RequestPrefixBytes..])
+                    : 0;
+                if (ticks >= 0)
+                {
+                    var interfaceHash = BinaryPrimitives.ReadInt64LittleEndian(span);
+                    var methodHash = BinaryPrimitives.ReadInt64LittleEndian(span[sizeof(long)..]);
+                    var deadline = timed && !resolvedDeadline.HasValue
+                        ? RpcDeadline.Create(TimeSpan.FromTicks(ticks), timeProvider)
+                        : resolvedDeadline;
+                    return new ServerRequestEnvelope(interfaceHash, methodHash, payload.Slice(prefixBytes), deadline, null);
+                }
+            }
+        }
+
+        // Keep all diagnostics, including short prefixes and negative budgets, in one place.
+        return ReadWithReader(session, payload, flags, maxMetadataBytes, timeProvider, resolvedDeadline, retainedMetadata);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static ServerRequestEnvelope ReadWithReader(
         RpcSession session,
         ReadOnlySequence<byte> payload,
         ProtocolV2FrameFlags flags,
