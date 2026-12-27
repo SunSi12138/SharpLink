@@ -1,4 +1,5 @@
 using System.Threading;
+using System.Threading.RateLimiting;
 using SharpLink.Server;
 using SharpLink.UnitTests.Runtime;
 
@@ -6,6 +7,62 @@ namespace SharpLink.UnitTests.Server;
 
 public sealed class AdmissionDynamicRateLegacyWaiterRegressionTests
 {
+    [Test]
+    [Arguments(false, false)]
+    [Arguments(false, true)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public async Task RateTimerShouldNotRetainTheFirstWaitingCall(bool fixedWindow, bool alreadySuppressed)
+    {
+        var options = new SharpLinkAdmissionControlOptions();
+        if (fixedWindow)
+            ConfigureFixedWindowQueue(options);
+        else
+            ConfigureFastTokenBucketQueue(options);
+        var clock = new RateFaultClock();
+        using var limiter = AdmissionRateState.Create(options.Global, clock);
+        using var first = limiter.AttemptAcquire(1);
+        Ensure(first.IsAcquired, "first permit should be available");
+        var context = new AsyncLocal<object?>();
+        var marker = new object();
+        context.Value = marker;
+        var original = ExecutionContext.IsFlowSuppressed();
+        try
+        {
+            ValueTask<RateLimitLease> pending;
+            if (alreadySuppressed && !original)
+            {
+                using var flow = ExecutionContext.SuppressFlow();
+                pending = limiter.AcquireAsync(1);
+                Ensure(ExecutionContext.IsFlowSuppressed(), "timer creation restored its caller's suppressed flow");
+            }
+            else
+            {
+                pending = limiter.AcquireAsync(1);
+            }
+
+            Ensure(!pending.IsCompleted && clock.Created == 1, "the second call should arm one shared rate timer");
+            Ensure(!clock.TimerCapturedContext, "the limiter's timer captured the first queued request");
+            Ensure(ExecutionContext.IsFlowSuppressed() == original && ReferenceEquals(context.Value, marker),
+                "suppressing timer flow changed the caller's execution context");
+            var completion = AwaitPermit();
+            context.Value = null;
+            clock.Advance(TimeSpan.FromSeconds(40));
+            await completion.WaitAsync(TimeSpan.FromSeconds(5));
+
+            async Task AwaitPermit()
+            {
+                using var permit = await pending;
+                Ensure(permit.IsAcquired && ReferenceEquals(context.Value, marker),
+                    "the continuation must still have the caller's execution context");
+            }
+        }
+        finally
+        {
+            context.Value = null;
+        }
+    }
+
     [Test]
     public async Task OldFixedWindowWaiterShouldDrainIndependentlyOfFreshTokenBucketTarget()
     {
@@ -214,13 +271,17 @@ public sealed class AdmissionDynamicRateLegacyWaiterRegressionTests
         internal TimerFault FailNext;
         internal int FailTimer;
         internal int Created { get; private set; }
+        internal bool TimerCapturedContext { get; private set; }
         public override DateTimeOffset GetUtcNow() => _clock.GetUtcNow();
         public override long TimestampFrequency => _clock.TimestampFrequency;
         public override long GetTimestamp() => _clock.GetTimestamp();
         internal void Advance(TimeSpan amount) => _clock.Advance(amount);
 
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
-            => new FaultTimer(this, ++Created, _clock.CreateTimer(callback, state, dueTime, period));
+        {
+            TimerCapturedContext |= ExecutionContext.Capture() is not null;
+            return new FaultTimer(this, ++Created, _clock.CreateTimer(callback, state, dueTime, period));
+        }
 
         private void ThrowIfSelected(int id, TimerFault failure)
         {

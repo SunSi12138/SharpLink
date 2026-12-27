@@ -591,11 +591,8 @@ internal sealed class AdmissionDynamicRateState : IDisposable, IAdmissionRateWai
         if (next == long.MaxValue)
             return;
         var due = TimestampDeltaToTimeSpan(Math.Max(1, next - now));
-        _timer ??= _timeProvider.CreateTimer(
-            static state => ((AdmissionDynamicRateState)state!).OnTimer(),
-            this,
-            Timeout.InfiniteTimeSpan,
-            Timeout.InfiniteTimeSpan);
+        _timer ??= AdmissionRateWaitQueue.CreateTimer(
+            _timeProvider, static state => ((AdmissionDynamicRateState)state!).OnTimer(), this);
         _timer.Change(due, Timeout.InfiniteTimeSpan);
     }
 
