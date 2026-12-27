@@ -26,10 +26,22 @@ internal readonly struct OwnedFrame
         bool forceFlush,
         TaskCompletionSource<bool>? flushCompletion,
         bool isProtocolProgress,
-        IRequestEmissionFailureObserver? failureObserver = null,
         InputHeadEmission? inputHead = null)
-        : this(owner, forceFlush, (object?)flushCompletion ?? (object?)inputHead ?? failureObserver, isProtocolProgress)
+        : this(owner, forceFlush, (object?)flushCompletion ?? inputHead, isProtocolProgress)
     {
+    }
+
+    internal static OwnedFrame WithFailureObserver(
+        IRpcByteBufferWriter owner, bool forceFlush, IRequestEmissionFailureObserver observer,
+        bool isProtocolProgress, ReadOnlySpan<byte> header)
+    {
+        // Only the sealed pool writer guarantees array-backed memory through return.
+        // A custom MemoryManager may fail on every access after publication. Capture
+        // its ID in the existing completion slot while the producer has the header.
+        object completion = owner is PooledByteBufferWriter
+            ? observer
+            : new RequestFailure(observer, ReadRequestId(header));
+        return new(owner, forceFlush, completion, isProtocolProgress);
     }
 
     internal static OwnedFrame WithDirectCompletion(
@@ -78,6 +90,9 @@ internal readonly struct OwnedFrame
     internal bool RequiresWindowUpdates { get; private init; }
     internal long RequiredWindowUpdates => (long)_completionState!;
 
+    internal InputHeadEmission? InputHead => _completionState as InputHeadEmission;
+    internal TaskCompletionSource<bool>? FlushCompletion => _completionState as TaskCompletionSource<bool>;
+
     internal bool HasEmissionObservation => _completionState is not null && !RequiresWindowUpdates;
 
     internal void CompleteEmission(Exception? failure)
@@ -99,6 +114,15 @@ internal readonly struct OwnedFrame
         }
     }
 
-    public IRequestEmissionFailureObserver? FailureObserver
-        => _completionState as IRequestEmissionFailureObserver;
+    internal readonly record struct RequestFailure(IRequestEmissionFailureObserver Observer, long RequestId);
+
+    internal RequestFailure? CaptureRequestFailure() => _completionState switch
+    {
+        RequestFailure captured => captured,
+        IRequestEmissionFailureObserver observer => new RequestFailure(observer, ReadRequestId(Memory.Span)),
+        _ => null
+    };
+
+    private static long ReadRequestId(ReadOnlySpan<byte> header)
+        => BinaryPrimitives.ReadInt64LittleEndian(header.Slice(7, sizeof(long)));
 }

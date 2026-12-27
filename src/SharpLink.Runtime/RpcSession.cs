@@ -223,39 +223,11 @@ internal sealed partial class RpcSession
         PooledFlushCompletion? flushCompletion = null;
         try
         {
-            ArgumentNullException.ThrowIfNull(packet);
-            if (Volatile.Read(ref _terminal) is { } terminal)
-            {
-                RuntimeContext.Buffers.Return(packet);
-                return ValueTask.FromException(terminal.Exception);
-            }
-
-            if (!allowEmpty)
-            {
-                try
-                {
-                    packet = PrepareOutboundPacket(packet, ct);
-                }
-                catch
-                {
-                    RuntimeContext.Buffers.Return(packet);
-                    throw;
-                }
-            }
-            ValidateOutboundPacketOrReturn(packet, allowEmpty);
-
+            packet = PrepareOutboundFrame(packet, ct, allowEmpty);
             var pump = GetOrCreatePumpOrReturn(packet);
-            OwnedFrame frame;
             if (forceFlush)
-            {
                 flushCompletion = RentFlushCompletion();
-                frame = OwnedFrame.WithDirectCompletion(
-                    packet, forceFlush: true, flushCompletion, IsProtocolProgressFrame(packet.WrittenSpan));
-            }
-            else
-            {
-                frame = CreateFrame(packet, forceFlush: false, flushCompletion: null);
-            }
+            var frame = CreateFrameOrReturn(packet, forceFlush, null, directCompletion: flushCompletion);
 
             SendEnqueueResult result;
             if (waitForCapacity)
@@ -294,25 +266,8 @@ internal sealed partial class RpcSession
     {
         try
         {
-            ArgumentNullException.ThrowIfNull(packet);
-            if (Volatile.Read(ref _terminal) is { } terminal)
-            {
-                RuntimeContext.Buffers.Return(packet);
-                throw terminal.Exception;
-            }
-
-            try
-            {
-                packet = PrepareOutboundPacket(packet, cancellationToken);
-            }
-            catch
-            {
-                RuntimeContext.Buffers.Return(packet);
-                throw;
-            }
-            ValidateOutboundPacketOrReturn(packet, allowEmpty: false);
-
-            var frame = CreateFrame(packet, forceFlush: false, flushCompletion: null);
+            packet = PrepareOutboundFrame(packet, cancellationToken);
+            var frame = CreateFrameOrReturn(packet, forceFlush: false, flushCompletion: null);
             var pump = GetOrCreatePumpOrReturn(packet);
             var result = pump.TryEnqueueForBackpressure(frame);
             if (result == SendEnqueueResult.Accepted)
@@ -362,19 +317,38 @@ internal sealed partial class RpcSession
     internal Task CaptureBackpressuredSendDrain()
         => Volatile.Read(ref _pump)?.CaptureBackpressuredSendDrain() ?? Task.CompletedTask;
 
-    private static OwnedFrame CreateFrame(
+    // The writer is still ours until the pump receives the frame. Custom writers
+    // can fail while exposing either the header or the memory used by the pump.
+    private OwnedFrame CreateFrameOrReturn(
         IRpcByteBufferWriter packet,
         bool forceFlush,
         TaskCompletionSource<bool>? flushCompletion,
         IRequestEmissionFailureObserver? failureObserver = null,
-        InputHeadEmission? inputHead = null)
-        => new(
-            packet,
-            forceFlush,
-            flushCompletion,
-            IsProtocolProgressFrame(packet.WrittenSpan),
-            failureObserver,
-            inputHead);
+        InputHeadEmission? inputHead = null,
+        IFrameFlushCompletion? directCompletion = null)
+    {
+        try
+        {
+            var header = packet.WrittenSpan;
+            var progress = IsProtocolProgressFrame(header);
+            if (directCompletion is not null)
+                return OwnedFrame.WithDirectCompletion(packet, forceFlush, directCompletion, progress);
+            return failureObserver is not null && flushCompletion is null && inputHead is null
+                ? OwnedFrame.WithFailureObserver(packet, forceFlush, failureObserver, progress, header)
+                : new OwnedFrame(packet, forceFlush, flushCompletion, progress, inputHead);
+        }
+        catch (Exception failure)
+        {
+            ReturnUnpublishedFrame(packet, failure);
+            throw;
+        }
+    }
+
+    internal void ReturnUnpublishedFrame(IRpcByteBufferWriter packet, Exception failure)
+    {
+        try { RuntimeContext.Buffers.Return(packet); }
+        catch (Exception cleanup) { throw new AggregateException(failure, cleanup); }
+    }
 
     private static void ObserveAbandonedFlushCompletion(Task flushCompletion)
         => _ = ObserveAbandonedFlushCompletionAsync(flushCompletion);
@@ -411,52 +385,44 @@ internal sealed partial class RpcSession
             ProtocolV2FrameType.GoAway;
     }
 
-    private void ValidateOutboundPacketOrReturn(IRpcByteBufferWriter packet, bool allowEmpty)
+    private void ValidateOutboundPacket(IRpcByteBufferWriter packet, bool allowEmpty)
     {
-        try
+        if (Volatile.Read(ref _terminal) is { } terminal)
+            throw terminal.Exception;
+
+        var length = packet.WrittenCount;
+        if (length == 0)
         {
-            if (Volatile.Read(ref _terminal) is { } terminal)
-                throw terminal.Exception;
-
-            var length = packet.WrittenCount;
-            if (length == 0)
-            {
-                if (allowEmpty)
-                    return;
-                throw new InvalidOperationException("Only an internal flush marker may be empty.");
-            }
-            if (length < ProtocolV2Constants.HeaderBytes)
-                throw new InvalidOperationException("Outbound frame is shorter than the protocol header.");
-
-            var protocolState = Volatile.Read(ref _protocolState);
-            if (protocolState.Phase is RpcSessionProtocolPhase.Stopping or RpcSessionProtocolPhase.Terminal &&
-                Volatile.Read(ref _terminal) is { } phaseTerminal)
-            {
-                throw phaseTerminal.Exception;
-            }
-            var maxFramePayloadBytes = protocolState.Options?.MaxFramePayloadBytes ??
-                RuntimeContext.Protocol.MaxFramePayloadBytes;
-            var payloadLength = length - ProtocolV2Constants.HeaderBytes;
-            if (payloadLength > maxFramePayloadBytes)
-            {
-                throw new SharpLinkException(
-                    SharpLinkErrorCode.ResourceExhausted,
-                    $"Outbound frame payload exceeds the negotiated {maxFramePayloadBytes}-byte limit.");
-            }
-
-            var span = packet.WrittenSpan;
-            if (span[0] != ProtocolV2Constants.Magic)
-                throw new InvalidOperationException("Outbound frame has an invalid protocol magic byte.");
-            EnsureOutboundFrameAllowed(protocolState.Phase, (ProtocolV2FrameType)span[5]);
-            var encodedPayloadLength = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(1, sizeof(int)));
-            if (encodedPayloadLength != payloadLength)
-                throw new InvalidOperationException("Outbound frame payload length does not match its header.");
+            if (allowEmpty)
+                return;
+            throw new InvalidOperationException("Only an internal flush marker may be empty.");
         }
-        catch
+        if (length < ProtocolV2Constants.HeaderBytes)
+            throw new InvalidOperationException("Outbound frame is shorter than the protocol header.");
+
+        var protocolState = Volatile.Read(ref _protocolState);
+        if (protocolState.Phase is RpcSessionProtocolPhase.Stopping or RpcSessionProtocolPhase.Terminal &&
+            Volatile.Read(ref _terminal) is { } phaseTerminal)
         {
-            RuntimeContext.Buffers.Return(packet);
-            throw;
+            throw phaseTerminal.Exception;
         }
+        var maxFramePayloadBytes = protocolState.Options?.MaxFramePayloadBytes ??
+            RuntimeContext.Protocol.MaxFramePayloadBytes;
+        var payloadLength = length - ProtocolV2Constants.HeaderBytes;
+        if (payloadLength > maxFramePayloadBytes)
+        {
+            throw new SharpLinkException(
+                SharpLinkErrorCode.ResourceExhausted,
+                $"Outbound frame payload exceeds the negotiated {maxFramePayloadBytes}-byte limit.");
+        }
+
+        var span = packet.WrittenSpan;
+        if (span[0] != ProtocolV2Constants.Magic)
+            throw new InvalidOperationException("Outbound frame has an invalid protocol magic byte.");
+        EnsureOutboundFrameAllowed(protocolState.Phase, (ProtocolV2FrameType)span[5]);
+        var encodedPayloadLength = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(1, sizeof(int)));
+        if (encodedPayloadLength != payloadLength)
+            throw new InvalidOperationException("Outbound frame payload length does not match its header.");
     }
 
     internal long QueuedSendBytes => Volatile.Read(ref _pump)?.QueuedBytes ?? 0;
@@ -538,37 +504,42 @@ internal sealed partial class RpcSession
         => Fault(exception ?? new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "Transport closed."));
 
     private void Fault(Exception exception)
-        => Fault(exception, SessionTerminalState.Faulted);
-
-    // A quiescent pump failure can originate in write/flush, copy, time-provider or
-    // owner cleanup. Every output await has terminated when its terminal catch reports.
-    // Read-side/other session faults cannot certify release of an in-flight writer.
-    private bool FaultAfterSendPumpFailure(Exception exception)
-        => Fault(exception, SessionTerminalState.QuiescentPumpFault);
-
-    private bool Fault(Exception exception, SessionTerminalState state)
     {
         var structured = exception as SharpLinkException ??
             new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "Transport closed.", exception);
-        var terminal = new SessionTerminal(state, structured);
-        if (Interlocked.CompareExchange(ref _terminal, terminal, null) is not null)
-            return false;
+        if (!TryPublishFault(structured, SessionTerminalState.Faulted))
+            return;
 
+        // Release capacity waiters before callbacks, without waking the pump
+        // to flush already queued writes before its cancellation token is set.
+        Volatile.Read(ref _pump)?.PulseCapacityWaiters();
+        CompleteFault(structured);
+    }
+
+    private bool TryPublishFault(SharpLinkException exception, SessionTerminalState state)
+        => Interlocked.CompareExchange(ref _terminal, new SessionTerminal(state, exception), null) is null;
+
+    private void CompleteFault(SharpLinkException structured)
+    {
         TransitionProtocolPhaseToTerminal();
         RecordTelemetryConnectionClosed();
-        CancelSession();
-        Volatile.Read(ref _protocolState).FlowController?.Complete(structured);
-        CapturePumpForStop()?.Stop();
-        CompleteReceiveStreams(structured);
-        ObserveTransportDispose(StartTransportDispose());
-        try
+        try { CancelSession(); }
+        finally
         {
-            OnDisconnected?.Invoke(structured);
+            // Cancel invokes external callbacks. Their failure must not strand
+            // receive routes, a stopped transport or pending-call observers.
+            Volatile.Read(ref _protocolState).FlowController?.Complete(structured);
+            CapturePumpForStop()?.Stop();
+            CompleteReceiveStreams(structured);
+            ObserveTransportDispose(StartTransportDispose());
+            try
+            {
+                OnDisconnected?.Invoke(structured);
+            }
+            catch
+            {
+            }
         }
-        catch
-        {
-        }
-        return true;
     }
 
     internal async ValueTask DisposeAsync()
@@ -644,7 +615,13 @@ internal sealed partial class RpcSession
         var existing = Interlocked.CompareExchange(ref _terminal, stopping, null);
         var terminal = existing ?? stopping;
         if (existing is null)
+        {
+            // Callbacks can release capacity or join waiting sends. Stop the
+            // published pump first, but only join an in-flight constructor
+            // after notification: its Output getter may be waiting for it.
+            Volatile.Read(ref _pump)?.Stop();
             RecordTelemetryConnectionClosed();
+        }
 
         TransitionProtocolPhaseToStopping();
 

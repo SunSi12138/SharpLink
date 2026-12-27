@@ -1,0 +1,301 @@
+using System.Buffers.Binary;
+using SharpLink.Client;
+using static SharpLink.UnitTests.Runtime.BackpressuredSendOwnershipTests;
+
+namespace SharpLink.UnitTests.Runtime;
+
+[NotInParallel]
+public sealed class SendFrameConstructionTests
+{
+    [Test]
+    [Arguments("send")]
+    [Arguments("flush")]
+    [Arguments("backpressure")]
+    [Arguments("window")]
+    [Arguments("cancel")]
+    [Arguments("receipt")]
+    [Arguments("cleanup")]
+    public async Task UnreadableMemoryMustNotTransferTheFrameToThePump(string path)
+    {
+        await using var fixture = new Fixture();
+        var session = fixture.Session;
+        var writer = new FailingWriter();
+        var control = path == "window" ? ProtocolV2FrameType.WindowUpdate : ProtocolV2FrameType.Cancel;
+        if (path is "window" or "cancel")
+        {
+            using var packet = writer.BeginPacketScope(control, ProtocolV2FrameFlags.None, 1);
+            if (control == ProtocolV2FrameType.WindowUpdate)
+                ProtocolV2PayloadCodec.WriteWindowUpdate(writer, new ProtocolV2WindowUpdate(1, 10));
+        }
+        else
+        {
+            fixture.WriteFrame(writer, 1, sizeof(int));
+        }
+        writer.Fail = "memory";
+        writer.FailCleanup = path == "cleanup";
+        Exception? failure = null;
+        try
+        {
+            switch (path)
+            {
+                case "send":
+                    session.SendPacket(writer);
+                    break;
+                case "window":
+                case "cancel":
+                    session.SendStreamControl(writer, control);
+                    break;
+                case "flush":
+                    await session.SendPacketAndFlushAsync(writer);
+                    break;
+                case "backpressure":
+                    await session.SendPacketWithBackpressureAsync(writer);
+                    break;
+                default:
+                    var prepared = session.PrepareOutboundFrame(writer, default);
+                    var accepted = session.TryEnqueuePreparedFrame(
+                        prepared, true, default, null, out var emission, out failure);
+                    Ensure(!accepted && emission == default && failure is not null,
+                        "a failed construction must be a synchronous rejection without a receipt");
+                    break;
+            }
+        }
+        catch (Exception exception) when (path is not ("receipt" or "cleanup"))
+        {
+            failure = exception;
+        }
+
+        if (writer.FailCleanup)
+        {
+            Ensure(failure is AggregateException { InnerExceptions: [var read, var cleanup] } &&
+                   ReferenceEquals(read, writer.ReadFailure) && ReferenceEquals(cleanup, writer.CleanupFailure),
+                "report both frame construction and cleanup failures");
+        }
+        else
+        {
+            Ensure(ReferenceEquals(failure, writer.ReadFailure), "preserve the original getter failure");
+        }
+        await VerifyNextFrame(fixture, writer);
+    }
+
+    [Test]
+    [Arguments("count", false)]
+    [Arguments("span", false)]
+    [Arguments("memory", false)]
+    [Arguments("count", true)]
+    [Arguments("span", true)]
+    [Arguments("memory", true)]
+    public async Task FailedPendingFrameMustBeRejectedBeforeItsPublication(string getter, bool failCleanup)
+    {
+        await using var fixture = new Fixture();
+        using var table = PendingRequestTableTestFixture.Create(1);
+        var owner = new Observer();
+        var operation = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, default, default, out var id, owner);
+        var writer = Request(id);
+        writer.FailCleanup = failCleanup;
+        var prepared = fixture.Session.PrepareOutboundFrame(writer, default);
+        writer.Fail = getter;
+        var published = table.TryPublishRequest(id, fixture.Session, prepared, false, default, table,
+            out var emission, out var rejection);
+        Ensure(!published && emission == default, "a failed frame cannot publish a receipt");
+        if (failCleanup)
+        {
+            Ensure(rejection is AggregateException { InnerExceptions: [var read, var cleanup] } &&
+                   ReferenceEquals(read, writer.ReadFailure) && ReferenceEquals(cleanup, writer.CleanupFailure),
+                "the getter failure and return failure must both reach the caller");
+        }
+        else
+        {
+            Ensure(ReferenceEquals(rejection, writer.ReadFailure), "return the original getter failure");
+        }
+        Ensure(table.DispatchError(id, writer.ReadFailure), "the rejected request must remain caller-owned");
+        try
+        {
+            await operation.AsValueTask();
+            throw new InvalidOperationException("the failed request succeeded");
+        }
+        catch (Exception error) when (ReferenceEquals(error, writer.ReadFailure)) { }
+        Ensure(table.Count == 0 && table.ActiveCount == 0 && owner is { Count: 1, Published: false },
+            "release exactly one unpublished pending slot");
+        await VerifyNextFrame(fixture, writer);
+    }
+
+    [Test]
+    public async Task ReaderCallbackCannotPublishAfterItTerminatesAndReusesTheSlot()
+    {
+        await using var fixture = new Fixture();
+        using var table = PendingRequestTableTestFixture.Create(1);
+        var first = new Observer();
+        var second = new Observer();
+        var operation = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, default, default, out var id, first);
+        var original = PendingRequestTableTestFixture.CaptureSinglePendingCall(table);
+        var writer = Request(id);
+        var prepared = fixture.Session.PrepareOutboundFrame(writer, default);
+        RpcRequestOperation<int>? replacement = null;
+        long nextId = 0;
+        writer.OnMemory = () =>
+        {
+            Ensure(table.DispatchError(id, writer.ReadFailure), "the getter must win the terminal race");
+            replacement = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, default, default, out nextId, second);
+        };
+        var published = table.TryPublishRequest(id, fixture.Session, prepared, false, default, table,
+            out var emission, out var rejection);
+        if (!published && rejection is null)
+            fixture.Session.RuntimeContext.Buffers.Return(prepared);
+        Ensure(!published && rejection is null && emission == default, "a retired request cannot publish");
+        Ensure(replacement is not null && nextId != id &&
+               ReferenceEquals(original, PendingRequestTableTestFixture.CaptureSinglePendingCall(table)),
+            "the callback must reuse the same pooled pending call");
+        Ensure(table.DispatchError(nextId, writer.ReadFailure), "complete the replacement");
+        await ObserveFailure(operation, writer.ReadFailure);
+        await ObserveFailure(replacement!, writer.ReadFailure);
+        Ensure(first is { Count: 1, Published: false } && second is { Count: 1, Published: false },
+            "neither request was published");
+        await VerifyNextFrame(fixture, writer);
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task QueueRejectionAndWriterCleanupBothReachTheCaller(bool pending)
+    {
+        await using var fixture = new Fixture(32 * 1024);
+        using var table = PendingRequestTableTestFixture.Create(1);
+        var operation = table.Rent<int>(out var id);
+        var writer = Request(id, payloadBytes: 32 * 1024);
+        writer.FailCleanup = true;
+        var session = fixture.Session;
+        var prepared = session.PrepareOutboundFrame(writer, default);
+        var accepted = pending
+            ? table.TryPublishRequest(id, session, prepared, false, default, table, out var emission, out var rejection)
+            : session.TryEnqueuePreparedFrame(prepared, true, default, null, out emission, out rejection);
+        Ensure(!accepted && emission == default && rejection is AggregateException
+               { InnerExceptions: [SharpLinkException { Code: SharpLinkErrorCode.ResourceExhausted }, var cleanup] }
+               && ReferenceEquals(cleanup, writer.CleanupFailure), "cleanup cannot hide a capacity rejection");
+        Ensure(table.DispatchError(id, writer.ReadFailure), "finish the pending operation");
+        await ObserveFailure(operation, writer.ReadFailure);
+        await VerifyNextFrame(fixture, writer);
+    }
+
+    [Test]
+    [Arguments(false, false)]
+    [Arguments(false, true)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public async Task ImpossibleAsyncFramePreservesRejectionAndWriterFailure(bool flush, bool cancel)
+    {
+        await using var fixture = new Fixture(32 * 1024);
+        using var cancellation = new CancellationTokenSource();
+        if (cancel)
+            cancellation.Cancel();
+        var writer = new FailingWriter { FailCleanup = true };
+        fixture.WriteFrame(writer, 1, 32 * 1024);
+        var send = flush
+            ? fixture.Session.SendPacketAndFlushAsync(writer, cancellation.Token)
+            : fixture.Session.SendPacketWithBackpressureAsync(writer, cancellation.Token);
+        Ensure(send.IsFaulted, "an impossible reservation must fault immediately even with a throwing writer");
+        try
+        {
+            await send;
+            throw new InvalidOperationException("The impossible send succeeded.");
+        }
+        catch (AggregateException failure)
+        {
+            Ensure(failure.InnerExceptions is [var primary, var cleanup] &&
+                   ReferenceEquals(cleanup, writer.CleanupFailure) &&
+                   (cancel ? primary is OperationCanceledException error && error.CancellationToken == cancellation.Token
+                       : primary is SharpLinkException
+                       {
+                           Code: SharpLinkErrorCode.ResourceExhausted,
+                           DetailCode: SharpLinkErrorDetails.ResourceExhausted.SendQueueCapacity
+                       }), "preserve cancellation or the capacity error ahead of the exact cleanup failure");
+        }
+        Ensure(fixture.Session.CaptureBackpressuredSendDrain().IsCompletedSuccessfully,
+            "an impossible frame must never register a capacity waiter");
+        await VerifyNextFrame(fixture, writer);
+    }
+
+    private static async Task ObserveFailure(RpcRequestOperation<int> operation, Exception failure)
+    {
+        try { await operation.AsValueTask(); }
+        catch (Exception error) when (ReferenceEquals(error, failure)) { return; }
+        throw new InvalidOperationException("The failed operation unexpectedly succeeded.");
+    }
+
+    private static FailingWriter Request(long id, int payloadBytes = 0)
+    {
+        var writer = new FailingWriter();
+        using var packet = writer.BeginPacketScope(ProtocolV2FrameType.Request, ProtocolV2FrameFlags.HasReturn, (ulong)id);
+        var span = writer.GetSpan(ProtocolV2Constants.RequestPrefixBytes + payloadBytes);
+        BinaryPrimitives.WriteInt64LittleEndian(span, 1);
+        BinaryPrimitives.WriteInt64LittleEndian(span[8..], 1);
+        span.Slice(ProtocolV2Constants.RequestPrefixBytes, payloadBytes).Clear();
+        writer.Advance(ProtocolV2Constants.RequestPrefixBytes + payloadBytes);
+        return writer;
+    }
+
+    private sealed class Observer : IPendingCallCompletionObserver
+    {
+        internal bool Published;
+        internal int Count;
+        public void OnResponseObserved() { }
+        public void OnPendingCallCompleted(in PendingCallCompletion completion)
+        {
+            Count++;
+            Published |= completion.RequestPublished;
+        }
+    }
+
+    private static async Task VerifyNextFrame(Fixture fixture, FailingWriter writer)
+    {
+        Ensure(writer.Returns == 1 && fixture.Session.QueuedSendBytes == 0,
+            "return the unpublished writer exactly once without reserving send credit");
+        fixture.Output.Release();
+        await fixture.Session.SendPacketAndFlushAsync(fixture.Frame(2, sizeof(int))).AsTask()
+            .WaitAsync(TimeSpan.FromSeconds(10));
+        var ids = await fixture.ReadRequestIdsAsync();
+        Ensure(ids is [2] && writer.Returns == 1, "the next flush must contain only the accepted frame");
+    }
+
+    private sealed class FailingWriter : IRpcByteBufferWriter
+    {
+        private readonly PooledByteBufferWriter _inner = new();
+        internal IOException ReadFailure { get; } = new("writer read failed");
+        internal IOException CleanupFailure { get; } = new("writer return failed");
+        internal int Returns;
+        internal string? Fail;
+        internal bool FailCleanup;
+        public int WrittenCount => Fail == "count" ? throw ReadFailure : _inner.WrittenCount;
+        internal Action? OnMemory;
+        public ReadOnlyMemory<byte> WrittenMemory
+        {
+            get
+            {
+                var callback = OnMemory;
+                OnMemory = null;
+                callback?.Invoke();
+                return Fail == "memory" ? throw ReadFailure : _inner.WrittenMemory;
+            }
+        }
+        public Span<byte> WrittenSpan => Fail == "span" ? throw ReadFailure : _inner.WrittenSpan;
+        public int Capacity => _inner.Capacity;
+        public void Clear() => _inner.Clear();
+        public void Advance(int count) => _inner.Advance(count);
+        public Span<byte> GetSpan(int sizeHint = 0) => _inner.GetSpan(sizeHint);
+        public Memory<byte> GetMemory(int sizeHint = 0) => _inner.GetMemory(sizeHint);
+
+        public void Dispose()
+        {
+            Returns++;
+            _inner.Dispose();
+            if (FailCleanup)
+                throw CleanupFailure;
+        }
+    }
+
+    private static void Ensure(bool condition, string message)
+    {
+        if (!condition)
+            throw new InvalidOperationException(message);
+    }
+}

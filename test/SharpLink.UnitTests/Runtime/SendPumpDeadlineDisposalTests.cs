@@ -4,13 +4,13 @@ namespace SharpLink.UnitTests.Runtime;
 
 public sealed class SendPumpDeadlineDisposalTests
 {
-    private static readonly TimeSpan BatchDelay = TimeSpan.FromSeconds(30);
+    internal static readonly TimeSpan BatchDelay = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan TestTimeout = TimeSpan.FromSeconds(5);
 
     [Test]
     public async Task DisposalFailureAfterOneWayAdmissionMustReachThePumpAndDrainBothOwners()
     {
-        var clock = new ThrowingClock();
+        var clock = new BatchClock();
         using var context = new SharpLinkRuntimeContextBuilder()
             .UseTimeProvider(clock)
             .Build(includeGeneratedAssemblyCatalog: false);
@@ -67,7 +67,7 @@ public sealed class SendPumpDeadlineDisposalTests
     [Arguments(true)]
     public async Task ShutdownMustJoinTimerDisposalFailureAfterDrainingTheStagedFrame(bool stopDuringCreation)
     {
-        var clock = new ThrowingClock();
+        var clock = new BatchClock();
         using var context = new SharpLinkRuntimeContextBuilder()
             .UseTimeProvider(clock)
             .Build(includeGeneratedAssemblyCatalog: false);
@@ -120,7 +120,7 @@ public sealed class SendPumpDeadlineDisposalTests
     [Arguments(true)]
     public async Task DeadlineWinnerPublishesBeforeReentrantTimerDisposal(bool pump)
     {
-        var clock = new ThrowingClock();
+        var clock = new BatchClock();
         var signal = new WakeupSignal();
         var wait = pump ? signal.WaitForPumpAsync(clock, BatchDelay) : signal.WaitAsync(clock, BatchDelay);
         ValueTask<bool> next = default;
@@ -152,7 +152,7 @@ public sealed class SendPumpDeadlineDisposalTests
     [Arguments(true, true)]
     public async Task OnlyTheClaimedWaitObservesTimerDisposalFailure(bool pump, bool signalDuringChange)
     {
-        var clock = new ThrowingClock();
+        var clock = new BatchClock();
         var signal = new WakeupSignal();
         if (signalDuringChange)
             clock.OnChange = signal.Signal;
@@ -177,8 +177,9 @@ public sealed class SendPumpDeadlineDisposalTests
         Ensure(await next.ConfigureAwait(false), "the next generation must consume its own signal");
     }
 
-    private sealed class ThrowingClock : TimeProvider
+    internal sealed class BatchClock : TimeProvider
     {
+        internal bool ThrowOnDispose { get; init; } = true;
         internal readonly ManualTimeProvider Inner = new();
         internal readonly TaskCompletionSource Armed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly InvalidOperationException Failure = new("batch timer disposal");
@@ -192,12 +193,12 @@ public sealed class SendPumpDeadlineDisposalTests
 
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
         {
-            var timer = new ThrowingTimer(this, Inner.CreateTimer(callback, state, dueTime, period));
+            var timer = new BatchTimer(this, Inner.CreateTimer(callback, state, dueTime, period));
             OnCreate?.Invoke();
             return timer;
         }
 
-        private sealed class ThrowingTimer(ThrowingClock clock, ITimer inner) : ITimer
+        private sealed class BatchTimer(BatchClock clock, ITimer inner) : ITimer
         {
             public bool Change(TimeSpan dueTime, TimeSpan period)
             {
@@ -214,7 +215,8 @@ public sealed class SendPumpDeadlineDisposalTests
             {
                 inner.Dispose();
                 clock.OnDispose?.Invoke();
-                throw clock.Failure;
+                if (clock.ThrowOnDispose)
+                    throw clock.Failure;
             }
 
             public ValueTask DisposeAsync()

@@ -5,7 +5,7 @@ using System.Reflection;
 
 namespace SharpLink.UnitTests.Runtime;
 
-public sealed class BackpressuredSendOwnershipTests
+public sealed partial class BackpressuredSendOwnershipTests
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
 
@@ -124,7 +124,9 @@ public sealed class BackpressuredSendOwnershipTests
     }
 
     [Test]
-    public async Task ReservationMetricStopRetainsCleanupUntilWriterReturns()
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ReservationMetricStopRetainsCleanupUntilWriterReturns(bool throwOnReturn)
     {
         var scope = new AsyncLocal<bool>();
         scope.Value = true;
@@ -132,7 +134,7 @@ public sealed class BackpressuredSendOwnershipTests
         fixture.Session.SendPacket(fixture.Frame(1, 800));
         scope.Value = false;
         await fixture.Output.FirstFlushEntered.Task.WaitAsync(Timeout);
-        var packet = new ReturnGateWriter();
+        var packet = new ReturnGateWriter(throwOnReturn);
         fixture.WriteFrame(packet, 2, 800);
         var send = fixture.Session.SendPacketWithBackpressureAsync(packet).AsTask();
         var drain = fixture.Session.CaptureBackpressuredSendDrain();
@@ -152,8 +154,9 @@ public sealed class BackpressuredSendOwnershipTests
                 "stopping inside a reservation callback cannot retire a physically held writer");
         }
         finally { packet.ReleaseReturn(); }
-        Ensure(await FailureAsync(send) is SharpLinkException,
-            "a synchronously stopped pump must reject the frame rather than enqueue it");
+        var failure = await FailureAsync(send);
+        Ensure(throwOnReturn ? IsClosedWithCleanup(failure, packet) : failure is SharpLinkException,
+            "a stopped pump must report the rejection and any subsequent return failure");
         await drain.WaitAsync(Timeout);
         await fixture.Session.DisposeAsync().AsTask().WaitAsync(Timeout);
         Ensure(callbacks == 1 && callbackFailure is null && packet.ReturnCount == 1 &&
@@ -291,7 +294,10 @@ public sealed class BackpressuredSendOwnershipTests
         }
     }
 
-    private static MeterListener ListenForReservation(AsyncLocal<bool> scope, Action callback)
+    private static MeterListener ListenForReservation(AsyncLocal<bool> scope, Action callback, int ordinal = 1)
+        => ListenForQueueDelta(scope, callback, release: false, ordinal);
+
+    private static MeterListener ListenForQueueDelta(AsyncLocal<bool> scope, Action callback, bool release, int ordinal = 1)
     {
         var listener = new MeterListener();
         var observed = 0;
@@ -304,7 +310,7 @@ public sealed class BackpressuredSendOwnershipTests
         {
             // Only the selected fixture operation inherits this context;
             // unrelated parallel sessions cannot trigger this observer.
-            if (scope.Value && bytes > 0 && Interlocked.Exchange(ref observed, 1) == 0)
+            if (scope.Value && (release ? bytes < 0 : bytes > 0) && Interlocked.Increment(ref observed) == ordinal)
                 callback();
         });
         listener.Start();
@@ -407,8 +413,10 @@ public sealed class BackpressuredSendOwnershipTests
         {
             packet.ReleaseReturn();
         }
-        Ensure(await FailureAsync(send) is InvalidOperationException,
-            "a throwing return remains visible to the send caller");
+        Ensure(await FailureAsync(send) is AggregateException
+               { InnerExceptions: [OperationCanceledException canceled, var cleanup] } &&
+               canceled.CancellationToken == cancellation.Token && ReferenceEquals(cleanup, packet.ReturnFailure),
+            "the send must retain its original cancellation token followed by the writer failure");
         await drain.WaitAsync(Timeout);
         Ensure(packet.ReturnCount == 1 && fixture.Session.CaptureBackpressuredSendDrain().IsCompletedSuccessfully,
             "failed cleanup releases the census exactly once without poisoning later captures");
@@ -760,16 +768,17 @@ public sealed class BackpressuredSendOwnershipTests
     }
 
     [Test]
-    [Arguments(false)]
-    [Arguments(true)]
-    public async Task ReleaseOrStopBeforeFirstWaiterPublicationIsObservedByFinalRecheck(bool stop)
+    [Arguments(false, false)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public async Task ReleaseOrStopBeforeFirstWaiterPublicationIsObservedByFinalRecheck(bool stop, bool throwOnReturn)
     {
         await using var fixture = new Fixture();
         fixture.Session.SendPacket(fixture.Frame(1, 1000));
         await fixture.Output.FirstFlushEntered.Task.WaitAsync(Timeout);
         var pump = Pump(fixture.Session);
         var gate = (Lock)Field(pump, "_admissionGate")!;
-        var packet = new ReturnGateWriter();
+        var packet = new ReturnGateWriter(throwOnReturn);
         packet.ReleaseReturn();
         fixture.WriteFrame(packet, 2, 800);
         using var started = new ManualResetEventSlim();
@@ -801,7 +810,10 @@ public sealed class BackpressuredSendOwnershipTests
         var result = await submitted.Task.WaitAsync(Timeout);
         Ensure(result.CompletedSynchronously, "final recheck observes released capacity or stop without stranding");
         var failure = await FailureAsync(result.Send);
-        Ensure(stop ? failure is SharpLinkException : failure is null, "preserve terminal versus accepted result");
+        if (throwOnReturn)
+            Ensure(IsClosedWithCleanup(failure, packet), "the final recheck must preserve stop and cleanup failures");
+        else
+            Ensure(stop ? failure is SharpLinkException : failure is null, "preserve terminal versus accepted result");
         if (!stop) await fixture.Session.FlushSendQueueAsync();
         Ensure(packet.ReturnCount == 1 && fixture.Session.CaptureBackpressuredSendDrain().IsCompletedSuccessfully,
             "immediate final recheck leaves no physical owner or duplicate return");
