@@ -10,6 +10,7 @@ internal interface IRpcOperation
     Exception? TryDeserializeResponse(ref ReadOnlySequence<byte> payload);
     void CompleteResponse(Exception? exception);
     void SetError(Exception ex);
+    void PrepareFreshWireError(SharpLinkException error);
 }
 
 
@@ -33,6 +34,7 @@ internal sealed class RpcRequestOperation<T> : IValueTaskSource<T>, IRpcOperatio
     private bool _hasResponsePayload;
     private bool _responseNullable;
     private SharpLinkClient? _logicalOwner;
+    private SharpLinkException? _wireError;
 
     private readonly Action<RpcRequestOperation<T>> _returnAction;
 
@@ -76,6 +78,8 @@ internal sealed class RpcRequestOperation<T> : IValueTaskSource<T>, IRpcOperatio
         var prior = Claim(token, ResultClaimed, ResultClaimed);
         try
         {
+            if (_wireError is { } error)
+                throw error;
             return _core.GetResult(token);
         }
         finally
@@ -104,7 +108,12 @@ internal sealed class RpcRequestOperation<T> : IValueTaskSource<T>, IRpcOperatio
         }
     }
 
-    public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
+    public ValueTaskSourceStatus GetStatus(short token)
+    {
+        var status = _core.GetStatus(token);
+        return status == ValueTaskSourceStatus.Succeeded && _wireError is not null
+            ? ValueTaskSourceStatus.Faulted : status;
+    }
 
     public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
     {
@@ -195,10 +204,22 @@ internal sealed class RpcRequestOperation<T> : IValueTaskSource<T>, IRpcOperatio
         CompleteCore(hasResult: exception is null, response, exception);
     }
 
+    // Only the pending slot's terminal winner may stage a fresh wire error.
+    // The normal drain still owns cleanup and calls SetError to publish it.
+    void IRpcOperation.PrepareFreshWireError(SharpLinkException error) => _wireError = error;
+
     public void SetError(Exception ex)
     {
         ReleaseCompletionOwners();
-        CompleteCore(hasResult: false, default, ex);
+        // Signal a never-thrown private error without capturing an empty dispatch
+        // state. Other errors still require SetException to preserve the original.
+        if (_wireError is not null && ReferenceEquals(ex, _wireError))
+            CompleteCore(hasResult: true, default, null);
+        else
+        {
+            _wireError = null;
+            CompleteCore(hasResult: false, default, ex);
+        }
     }
 
     private void CompleteCore(bool hasResult, T? response, Exception? exception)
@@ -256,6 +277,7 @@ internal sealed class RpcRequestOperation<T> : IValueTaskSource<T>, IRpcOperatio
         // process-wide generic pool. A continuation can close over request types
         // from a collectible AssemblyLoadContext even when T itself is static.
         _core.Reset();
+        _wireError = null;
         Volatile.Write(ref _rental, unchecked((ushort)_core.Version));
         _returnAction(this);
     }

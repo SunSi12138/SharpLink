@@ -150,9 +150,12 @@ public sealed class RpcRequestOperationNotificationTests
         VerifyNotification(registration, failure: null);
         VerifyNotification(registration, new InvalidDataException("Response failed."));
         VerifyNotification(registration, new IOException("Transport failed."), transportFailure: true);
+        VerifyNotification(registration, new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
+            SharpLinkErrorDetails.ResourceExhausted.AdmissionQueue, "queue full"), freshWireError: true);
     }
 
-    private static void VerifyNotification(string registration, Exception? failure, bool transportFailure = false)
+    private static void VerifyNotification(string registration, Exception? failure, bool transportFailure = false,
+        bool freshWireError = false)
     {
         var posts = new Queue<IThreadPoolWorkItem>();
         var firstState = new object();
@@ -194,7 +197,9 @@ public sealed class RpcRequestOperationNotificationTests
 
         void Complete()
         {
-            if (transportFailure)
+            if (freshWireError)
+                ((IRpcOperation)op).PrepareFreshWireError((SharpLinkException)failure!);
+            if (transportFailure || freshWireError)
                 op.SetError(failure!);
             else
                 op.CompleteResponse(failure);
@@ -258,6 +263,8 @@ public sealed class RpcRequestOperationNotificationTests
             returns != 1 || op.GetStatus(1) != ValueTaskSourceStatus.Pending)
             throw new InvalidOperationException("The first notification interfered with the next rental.");
 
+        Reject(() => op.GetStatus(0));
+        Reject(() => op.GetResult(0));
         Decode(op, 73);
         op.CompleteResponse(null);
         ExecuteOnlyPost(posts);
@@ -265,6 +272,35 @@ public sealed class RpcRequestOperationNotificationTests
             throw new InvalidOperationException("The next notification was lost, replayed or misrouted.");
         if (op.GetResult(1) != 73 || returns != 2 || posts.Count != 0)
             throw new InvalidOperationException("The next rental did not complete and return exactly once.");
+    }
+
+    [Test]
+    public void PublishingFreshWireErrorsShouldAllocateNothingBeyondTheException()
+    {
+        var op = new RpcRequestOperation<int>(static _ => { });
+        IRpcOperation publisher = op;
+        for (short token = 0; token < 128; token++)
+        {
+            op.Initialize(token + 1, Int32Codec.Instance);
+            var failure = new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
+                SharpLinkErrorDetails.ResourceExhausted.AdmissionQueue, "queue full");
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            publisher.PrepareFreshWireError(failure);
+            if (op.GetStatus(token) != ValueTaskSourceStatus.Pending)
+                throw new InvalidOperationException("Staging an error published the result too early.");
+            publisher.SetError(failure);
+            var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+            if (token >= 64 && allocated != 0)
+                throw new InvalidOperationException($"Publishing the wire error allocated {allocated} bytes.");
+            if (op.GetStatus(token) != ValueTaskSourceStatus.Faulted)
+                throw new InvalidOperationException("A wire error must fault the operation.");
+            try
+            {
+                _ = op.GetResult(token);
+                throw new InvalidOperationException("The wire error was lost.");
+            }
+            catch (SharpLinkException error) when (ReferenceEquals(error, failure)) { }
+        }
     }
 
     private static void Decode(RpcRequestOperation<int> op, int value)

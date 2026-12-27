@@ -381,6 +381,30 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
     public bool DispatchError(long id, Exception exception)
         => TryComplete(id, PendingCallCompletionReason.RemoteError, exception);
 
+    internal bool DispatchWireError(long id, in ProtocolV2Error error)
+    {
+        // DispatchError and TryComplete can receive previously thrown or shared
+        // exceptions. Only the wire decoder can establish exclusive ownership here.
+        var exception = SharpLinkResourceExhaustion.CreateRemote(error.Code, error.DetailCode, error.Message);
+        if (!TryTakeMatchingCall(id, out var claimed, out var deadlineExpired))
+            return false;
+
+        var call = claimed!;
+        var payload = ReadOnlySequence<byte>.Empty;
+        if (deadlineExpired)
+        {
+            CompleteTakenCall(call, PendingCallCompletionReason.DeadlineExceeded, null, ref payload);
+            return true;
+        }
+
+        // The physical connection ignores Unary errors. No attempt observer can
+        // see this instance before publication, so its first throw belongs to GetResult.
+        if (call.Kind == PendingCallKind.Unary && call.CompletionObserver is null && _owner is ClientConnection)
+            call.Operation!.PrepareFreshWireError(exception);
+        CompleteTakenCall(call, PendingCallCompletionReason.RemoteError, exception, ref payload);
+        return true;
+    }
+
     internal bool DispatchWireUnavailable(
         long id,
         ReadOnlySequence<byte> payload,
