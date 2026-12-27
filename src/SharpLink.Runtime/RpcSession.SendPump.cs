@@ -228,6 +228,14 @@ internal sealed partial class RpcSession
             }
         }
 
+        private bool IsTimerFailureOrCancellation(Exception error, out bool timerFailure)
+        {
+            // Decide in the filter. Unwinding a custom timer's Change can run
+            // shutdown and record the same exception object from Dispose.
+            timerFailure = _wakeup.IsPumpTimerDisposalFailure(error);
+            return timerFailure || (error is OperationCanceledException && _sessionCancellation.IsCancellationRequested);
+        }
+
         private async Task RunAsync(bool namedPipe)
         {
             var pending = new List<OwnedFrame>(32);
@@ -406,16 +414,16 @@ internal sealed partial class RpcSession
                     batchStartTimestamp = 0;
                 }
             }
-            catch (Exception ex) when (_wakeup.IsPumpTimerDisposalFailure(ex))
+            catch (Exception ex) when (IsTimerFailureOrCancellation(ex, out var timerFailure))
             {
-                terminalException = NormalizeTransportException(ex);
-                // A prior shutdown or read fault already owns the disconnect.
-                // Join the timer failure after draining instead of losing it.
-                if (!ReportFaultOnce(terminalException))
-                    flushCleanupFailure = ex;
-            }
-            catch (OperationCanceledException) when (_sessionCancellation.IsCancellationRequested)
-            {
+                if (timerFailure)
+                {
+                    terminalException = NormalizeTransportException(ex);
+                    // A prior shutdown or read fault already owns the disconnect.
+                    // Join the timer failure after draining instead of losing it.
+                    if (!ReportFaultOnce(terminalException))
+                        flushCleanupFailure = ex;
+                }
             }
             catch (FlushCleanupException ex)
             {

@@ -116,6 +116,51 @@ public sealed class SendPumpDeadlineDisposalTests
     }
 
     [Test]
+    public async Task ShutdownDuringChangeUnwindMustNotReclassifyTheOriginalFailure()
+    {
+        var clock = new BatchClock();
+        using var context = new SharpLinkRuntimeContextBuilder()
+            .UseTimeProvider(clock)
+            .Build(includeGeneratedAssemblyCatalog: false);
+        var input = new Pipe();
+        var output = new Pipe();
+        var session = RpcSessionTestFixture.CreateSessionOverTestTransport(
+            "batch-timer-unwind", input.Reader, output.Writer,
+            RpcSessionTestFixture.ClientOptions(context, new RpcSessionFlushOptions(1024, BatchDelay)));
+        var frame = SendPumpPooledFlushTests.CreateFrame(progress: false, requestId: 1);
+        var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disposals = 0;
+        clock.OnDispose = () => Interlocked.Increment(ref disposals);
+        clock.OnChange = () =>
+        {
+            // Change fails first. During unwind, Stop disposes the same timer
+            // and Dispose throws the very same exception object a second time.
+            try { throw clock.Failure; }
+            finally
+            {
+                session.BeginShutdown();
+                stopped.TrySetResult();
+            }
+        };
+        try
+        {
+            session.SendPacket(frame);
+            await stopped.Task.WaitAsync(TestTimeout);
+            await session.DisposeAsync().AsTask().WaitAsync(TestTimeout);
+            Ensure(disposals == 1 && clock.Inner.ActiveTimerCount == 0,
+                "shutdown must dispose the armed timer exactly once");
+            Ensure(session.PublishedFailure is null && frame.ReturnCount == 1 && session.QueuedSendBytes == 0,
+                "the change failure must not replace shutdown or retain the staged frame");
+        }
+        finally
+        {
+            await output.Reader.CompleteAsync();
+            await input.Writer.CompleteAsync();
+            await session.DisposeAsync().AsTask().WaitAsync(TestTimeout);
+        }
+    }
+
+    [Test]
     [Arguments(false)]
     [Arguments(true)]
     public async Task DeadlineWinnerPublishesBeforeReentrantTimerDisposal(bool pump)
