@@ -169,6 +169,28 @@ public partial class RpcGenerator
             var supplied = injected.IsCallContextValue ? $"{name}.SessionId" : name;
             sb.AppendLine($"        if ({supplied} is not null) throw new global::System.ArgumentException(\"Call context is supplied by the server.\", nameof({name}));");
         }
+        // The channel publishes the request before the writer starts. Reject every missing
+        // source here, before a message interceptor can wrap it or a sibling can start.
+        foreach (var stream in streamParameters)
+        {
+            var name = EscapeIdentifier(stream.Name);
+            var parameterName = EscapeString(stream.Name);
+            sb.AppendLine($"        if ({name} is null)");
+            sb.AppendLine("        {");
+            if (method.IsStreamReturn)
+            {
+                sb.AppendLine($"            return new global::SharpLink.Generated.{manifestTypeName}.__MissingInput<{method.DisplayStreamItemType}>(\"{parameterName}\", {cancellationToken});");
+            }
+            else
+            {
+                if (cancellationParameter is not null)
+                    sb.AppendLine($"            {cancellationToken}.ThrowIfCancellationRequested();");
+                var task = method.ReturnsValueTask ? "ValueTask" : "Task";
+                var result = method.IsVoid ? "" : $"<{method.DisplayGenericArgumentType}>";
+                sb.AppendLine($"            return global::System.Threading.Tasks.{task}.FromException{result}(new global::System.ArgumentNullException(\"{parameterName}\"));");
+            }
+            sb.AppendLine("        }");
+        }
         sb.AppendLine($"        var {requestLocal} = {requestValue};");
         if (streamParameters.Length != 0 || method.IsOneWay)
             sb.AppendLine($"        var {streamsLocal} = {streamsValue};");
@@ -478,18 +500,19 @@ public partial class RpcGenerator
         }
         sb.AppendLine("    }");
 
+        const string writerParameters = "global::SharpLink.Abstractions.IRpcClientStreamSink sink, long requestId, global::System.Threading.CancellationToken cancellationToken";
         if (streams.Length == 1)
         {
-            sb.AppendLine("    public ValueTask WriteAsync(IRpcClientStreamSink sink, long requestId, CancellationToken cancellationToken)");
+            sb.AppendLine($"    public global::System.Threading.Tasks.ValueTask WriteAsync({writerParameters})");
             sb.AppendLine($"        => new(sink.SendClientStreamAsync(requestId, (ushort)1, {streamFields[0]}, {codecFields[0]}, cancellationToken));");
         }
         else
         {
-            sb.AppendLine("    public async ValueTask WriteAsync(IRpcClientStreamSink sink, long requestId, CancellationToken cancellationToken)");
+            sb.AppendLine($"    public async global::System.Threading.Tasks.ValueTask WriteAsync({writerParameters})");
             sb.AppendLine("    {");
             for (var index = 0; index < streams.Length; index++)
                 sb.AppendLine($"        var pending_{index} = sink.SendClientStreamAsync(requestId, (ushort){index + 1}, {streamFields[index]}, {codecFields[index]}, cancellationToken);");
-            sb.AppendLine($"        await Task.WhenAll({string.Join(", ", Enumerable.Range(0, streams.Length).Select(static index => $"pending_{index}"))}).ConfigureAwait(false);");
+            sb.AppendLine($"        await global::System.Threading.Tasks.Task.WhenAll({string.Join(", ", Enumerable.Range(0, streams.Length).Select(static index => $"pending_{index}"))}).ConfigureAwait(false);");
             sb.AppendLine("    }");
         }
 

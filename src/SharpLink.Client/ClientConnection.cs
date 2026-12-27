@@ -8,7 +8,7 @@ internal enum ClientConnectionState : byte
 }
 
 /// <summary>Owns all mutable call state associated with one physical RPC session.</summary>
-internal sealed class ClientConnection :
+internal sealed partial class ClientConnection :
     IPendingCallOwner,
     IRpcClientStreamSink,
     IStreamConsumerDeliveryGate,
@@ -418,8 +418,15 @@ internal sealed class ClientConnection :
         IRpcCodec<T> codec,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(stream);
-        ArgumentNullException.ThrowIfNull(codec);
+        if (stream is null || codec is null)
+        {
+            // Older writers can discover a missing input after publishing the Request.
+            // Their join may be waiting on another producer that needs this cancellation.
+            var failure = new ArgumentNullException(stream is null ? nameof(stream) : nameof(codec));
+            if (PendingCalls.TryGetProducerDeadline(requestId, out _))
+                PendingCalls.TryComplete(requestId, PendingCallCompletionReason.InvalidClientInput, failure);
+            throw failure;
+        }
         cancellationToken.ThrowIfCancellationRequested();
         if (!PendingCalls.TryGetProducerDeadline(requestId, streamId, out var deadline, out var poolPendingSizedCredit))
             throw new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "The owning RPC call is no longer active.");
@@ -491,111 +498,43 @@ internal sealed class ClientConnection :
         }
     }
 
-    public ValueTask OnConsumerAbandonedAsync(
-        long requestId,
-        IStreamDispatchState? dispatchState)
-    {
-        if (PendingCalls.TryComplete(requestId, PendingCallCompletionReason.ConsumerAbandoned))
-            return ValueTask.CompletedTask;
-
-        Session.StreamManager.Unregister(requestId, 0);
-        if (dispatchState is null || dispatchState.IsDetached)
-        {
-            if (Session.IsConnected)
-                TrySendCancel(requestId, ProtocolV2CancelReason.ConsumerAbandoned);
-            return ValueTask.CompletedTask;
-        }
-
-        if (!Session.IsConnected)
-            return ValueTask.CompletedTask;
-
-        return AwaitRemoteCompletionAndSendCancelAsync(requestId, dispatchState);
-    }
-
     void IPendingCallOwner.OnPendingCallRegistered()
     {
         ReleaseCallAdmissionReservation();
     }
 
+    StreamLocalAbortResult IPendingCallOwner.OnDuplexLocalAbort(
+        IStreamLocalAbortDispatcher dispatcher, long generation, Exception? exception)
+    {
+        try { return dispatcher.TryCompleteLocalAbort(generation, exception); }
+        catch (Exception failure)
+        {
+            FailStreamCleanup(failure);
+            return StreamLocalAbortResult.ConsumerOwnsCancellation;
+        }
+    }
+
+    private void FailStreamCleanup(Exception exception)
+    {
+        try { Fail(exception); }
+        finally { _client.HandleConnectionFatalFailure(this, exception); }
+    }
+
     void IPendingCallOwner.OnPendingCallCompleted(in PendingCallCompletion completion)
     {
-        var shouldSendCancel = completion.Reason is
-            PendingCallCompletionReason.UserCancellation or
-            PendingCallCompletionReason.DeadlineExceeded or
-            PendingCallCompletionReason.ConsumerAbandoned;
-        // Local cleanup follows shouldSendCancel - a dispatcher must be torn down even when the
-        // Request never reached the peer. Only the transport cancel is gated on publication: a
-        // cancel for a Request the peer never received is discarded by it, and emitting one would
-        // also let the cancel overtake a Request this connection is still serializing.
-        var shouldNotifyPeer = shouldSendCancel && completion.RequestPublished;
-
-        if (completion.Kind is PendingCallKind.ServerStreaming or PendingCallKind.DuplexStreaming)
-        {
-            if (completion.Reason == PendingCallCompletionReason.ConsumerAbandoned)
-            {
-                Session.StreamManager.Unregister(completion.RequestId, 0);
-                completion.Dispatcher?.Complete(completion.Exception);
-            }
-            else if (shouldSendCancel)
-            {
-                var localAbort = completion.Dispatcher as IStreamLocalAbortDispatcher;
-                ValueTask drain;
-                try
-                {
-                    localAbort?.CompleteLocalAbort(completion.Exception);
-                    drain = Session.StreamManager.CompleteStreamAfterDispatchesAsync(
-                        completion.RequestId,
-                        0,
-                        completion.Exception);
-                    if (drain.IsCompletedSuccessfully)
-                        localAbort?.RetireLocalAbortBuffer();
-                }
-                catch (Exception exception)
-                {
-                    try
-                    {
-                        Fail(exception);
-                    }
-                    finally
-                    {
-                        _client.HandleConnectionFatalFailure(this, exception);
-                    }
-                    return;
-                }
-                if (!drain.IsCompletedSuccessfully)
-                {
-                    Interlocked.Increment(ref _auxiliaryActiveCallCount);
-                    try
-                    {
-                        _client.TrackFrameworkTask(
-                            FinishCancellationAfterDispatchesAsync(
-                                drain,
-                                completion.RequestId,
-                                GetCancelReason(completion.Reason),
-                                shouldNotifyPeer,
-                                localAbort),
-                            "CancellationDispatchCleanup");
-                    }
-                    catch
-                    {
-                        ReleaseAuxiliaryActiveCall();
-                        throw;
-                    }
-                    return;
-                }
-            }
-            else
-            {
-                Session.StreamManager.CompleteStream(
-                    completion.RequestId,
-                    0,
-                    completion.Exception);
-            }
-        }
-
-        if (shouldNotifyPeer)
+        if (completion.RequestPublished && ShouldSendCancel(in completion))
             TrySendCancel(completion.RequestId, GetCancelReason(completion.Reason));
     }
+
+    private static bool ShouldSendCancel(in PendingCallCompletion completion)
+        => completion.Reason is
+            PendingCallCompletionReason.UserCancellation or
+            PendingCallCompletionReason.DeadlineExceeded or
+            PendingCallCompletionReason.StreamDecodeFailure or
+            PendingCallCompletionReason.ConsumerAbandoned ||
+            // OneWay already sends a failure tail for each input on physical writer exit.
+            (completion.Reason == PendingCallCompletionReason.InvalidClientInput &&
+                completion.Kind != PendingCallKind.OneWayClientStreaming);
 
     void IPendingCallOwner.OnProducerCancellationCallbackFailed(Exception exception)
         => _client.ReportProducerCancellationCallbackFailure(exception);
@@ -607,54 +546,6 @@ internal sealed class ClientConnection :
     {
         _client.TryAdvancePlannedSessionRefreshRetirement(this);
         _client.RetireDrainingConnectionIfIdle(this);
-    }
-
-    private async Task FinishCancellationAfterDispatchesAsync(
-        ValueTask drain,
-        long requestId,
-        ProtocolV2CancelReason reason,
-        bool notifyPeer,
-        IStreamLocalAbortDispatcher? localAbort)
-    {
-        try
-        {
-            await drain.ConfigureAwait(false);
-            localAbort?.RetireLocalAbortBuffer();
-            if (notifyPeer)
-                TrySendCancel(requestId, reason);
-        }
-        catch (Exception exception)
-        {
-            try
-            {
-                Fail(exception);
-            }
-            finally
-            {
-                _client.HandleConnectionFatalFailure(this, exception);
-            }
-        }
-        finally
-        {
-            ReleaseAuxiliaryActiveCall();
-        }
-    }
-
-    private async ValueTask AwaitRemoteCompletionAndSendCancelAsync(
-        long requestId,
-        IStreamDispatchState dispatchState)
-    {
-        try
-        {
-            await dispatchState.WaitForDetachedAsync(Session.LifetimeToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (!Session.IsConnected)
-        {
-            return;
-        }
-
-        if (Session.IsConnected)
-            TrySendCancel(requestId, ProtocolV2CancelReason.ConsumerAbandoned);
     }
 
     public async ValueTask DisposeAsync()
@@ -706,7 +597,9 @@ internal sealed class ClientConnection :
         {
             PendingCallCompletionReason.UserCancellation => ProtocolV2CancelReason.UserCancellation,
             PendingCallCompletionReason.DeadlineExceeded => ProtocolV2CancelReason.DeadlineExceeded,
-            PendingCallCompletionReason.ConsumerAbandoned => ProtocolV2CancelReason.ConsumerAbandoned,
+            PendingCallCompletionReason.ConsumerAbandoned or
+            PendingCallCompletionReason.StreamDecodeFailure or
+            PendingCallCompletionReason.InvalidClientInput => ProtocolV2CancelReason.ConsumerAbandoned,
             _ => throw new ArgumentOutOfRangeException(nameof(reason), reason, null)
         };
 

@@ -21,7 +21,9 @@ internal enum PendingCallCompletionReason : byte
     LocalStreamComplete,
     SendFailure,
     ConnectionClosed,
-    GoAway
+    GoAway,
+    InvalidClientInput,
+    StreamDecodeFailure
 }
 
 internal readonly record struct PendingCallCompletion(
@@ -35,7 +37,13 @@ internal readonly record struct PendingCallCompletion(
 internal interface IPendingCallOwner
 {
     void OnPendingCallRegistered();
+    StreamLocalAbortResult OnDuplexLocalAbort(
+        IStreamLocalAbortDispatcher dispatcher, long generation, Exception? exception)
+        => StreamLocalAbortResult.None;
     void OnPendingCallCompleted(in PendingCallCompletion completion);
+    void OnResponseStreamCompleted(
+        in PendingCallCompletion completion, long dispatcherGeneration, StreamLocalAbortResult localAbort)
+        => OnPendingCallCompleted(in completion);
     void OnProducerCancellationCallbackFailed(Exception exception);
 
     void OnDeadlineCompletionFailed(Exception exception)
@@ -386,7 +394,7 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
         // DispatchError and TryComplete can receive previously thrown or shared
         // exceptions. Only the wire decoder can establish exclusive ownership here.
         var exception = SharpLinkResourceExhaustion.CreateRemote(error.Code, error.DetailCode, error.Message);
-        if (!TryTakeMatchingCall(id, out var claimed, out var deadlineExpired))
+        if (!TryTakeMatchingCall(id, PendingCallCompletionReason.RemoteError, out var claimed, out var deadlineExpired))
             return false;
 
         var call = claimed!;
@@ -412,7 +420,7 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
         int maxErrorMessageBytes)
     {
         ProtocolV2PayloadCodec.ValidateErrorPayload(payload, maxErrorMessageBytes);
-        if (!TryTakeMatchingCall(id, out var claimed, out var deadlineExpired))
+        if (!TryTakeMatchingCall(id, PendingCallCompletionReason.RemoteError, out var claimed, out var deadlineExpired))
             return false;
 
         var call = claimed!;
@@ -476,7 +484,7 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
         PendingCallCompletionReason reason,
         Exception? exception = null)
     {
-        if (!TryTakeMatchingCall(id, out var call, out var deadlineExpired))
+        if (!TryTakeMatchingCall(id, reason, out var call, out var deadlineExpired))
             return false;
 
         if (deadlineExpired && reason != PendingCallCompletionReason.DeadlineExceeded)
@@ -942,6 +950,7 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
 
     private bool TryTakeMatchingCall(
         long id,
+        PendingCallCompletionReason reason,
         out PendingCall? call,
         out bool deadlineExpired)
     {
@@ -961,12 +970,31 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
                 if (!ReferenceEquals(Volatile.Read(ref slot), current) || current.Id != id)
                     continue;
 
+                // Decompression runs before TryAcceptStreamData. Apply the same shape
+                // check under this gate without sampling the deadline a second time.
+                if (reason == PendingCallCompletionReason.StreamDecodeFailure &&
+                    current.Kind is not (PendingCallKind.ServerStreaming or PendingCallKind.DuplexStreaming))
+                {
+                    call = null;
+                    deadlineExpired = false;
+                    return false;
+                }
+
                 // Sample the authoritative monotonic boundary while owning the same
                 // completion gate that claims/removes the terminal slot. A response that
                 // wins before the boundary remains a response even if completion work is
                 // descheduled until after the boundary; a response claiming after it loses.
                 if (!TrySampleDeadline(ref slot, current, id, out deadlineExpired))
                     continue;
+
+                // A missing slot alone cannot tell a disposing reader whether the
+                // request was published or a local terminal already owes a Cancel.
+                // All removers hold this gate. Grant the remote-winner fallback
+                // before removal, after the last reentrant clock sample.
+                if (current.Dispatcher is IStreamLocalAbortDispatcher stream && current.RequestPublished &&
+                    !deadlineExpired && reason is PendingCallCompletionReason.RemoteStreamComplete or
+                        PendingCallCompletionReason.RemoteError)
+                    stream.AllowLateAbandonment(current.DispatcherGeneration);
 
                 var exchanged = Interlocked.CompareExchange(ref slot, null, current);
                 if (!ReferenceEquals(exchanged, current))

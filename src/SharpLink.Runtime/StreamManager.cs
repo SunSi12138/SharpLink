@@ -403,6 +403,10 @@ internal sealed partial class StreamManager
         long requestId,
         ushort streamId,
         Exception? exception)
+        => CompleteStreamAfterDispatchesAsync(requestId, streamId, exception, preserveCredit: false);
+
+    internal ValueTask CompleteStreamAfterDispatchesAsync(
+        long requestId, ushort streamId, Exception? exception, bool preserveCredit)
     {
         var dispatchersByRequestId = Volatile.Read(ref _dispatchersByRequestId);
         if (dispatchersByRequestId is null ||
@@ -425,7 +429,7 @@ internal sealed partial class StreamManager
         }
         if (!entry.HasActiveDispatches)
         {
-            FinalizeLocallyTerminatedStream(requestId, streamId, requestDispatchers, entry);
+            FinalizeLocallyTerminatedStream(requestId, streamId, requestDispatchers, entry, preserveCredit);
             return ValueTask.CompletedTask;
         }
 
@@ -433,28 +437,33 @@ internal sealed partial class StreamManager
             requestId,
             streamId,
             requestDispatchers,
-            entry);
+            entry,
+            preserveCredit);
     }
 
     private async ValueTask AwaitDispatchesAndFinalizeAsync(
         long requestId,
         ushort streamId,
         RequestDispatchers requestDispatchers,
-        DispatcherEntry entry)
+        DispatcherEntry entry,
+        bool preserveCredit)
     {
         await entry.WaitForDispatchesDrainedAsync().ConfigureAwait(false);
-        FinalizeLocallyTerminatedStream(requestId, streamId, requestDispatchers, entry);
+        FinalizeLocallyTerminatedStream(requestId, streamId, requestDispatchers, entry, preserveCredit);
     }
 
     private void FinalizeLocallyTerminatedStream(
         long requestId,
         ushort streamId,
         RequestDispatchers requestDispatchers,
-        DispatcherEntry entry)
+        DispatcherEntry entry,
+        bool preserveCredit)
     {
         try
         {
-            if (entry.Dispatcher is IStreamConsumptionAwareDispatcher consumptionAware)
+            // With an earlier receive failure the dispatcher still needs the live
+            // credit callback to finish delivery or discard unread items after detach.
+            if (!preserveCredit && entry.Dispatcher is IStreamConsumptionAwareDispatcher consumptionAware)
                 consumptionAware.SetBytesConsumedCallback(null, 0, 0);
             PublishReceiveTerminal(requestId, streamId, entry);
         }
@@ -948,6 +957,8 @@ internal sealed partial class StreamManager
         private const int ReceiveTerminalPublished = 2;
         private const int Detached = 4;
         private const int DrainedNotified = 8;
+        private const int CancellationClaimed = 16;
+        private const int LateAbandonmentAllowed = 32;
         private int _signals;
 
         // Lazily shares the distinct drain/detach completions without growing common entries.
@@ -966,6 +977,15 @@ internal sealed partial class StreamManager
 
         internal void MarkPeerTerminalReceived()
             => Interlocked.Or(ref _signals, PeerTerminal);
+
+        public bool TryClaimCancellation()
+            => (Interlocked.Or(ref _signals, CancellationClaimed) & CancellationClaimed) == 0;
+
+        public void AllowLateAbandonment() => Interlocked.Or(ref _signals, LateAbandonmentAllowed);
+
+        public bool TryClaimLateAbandonment()
+            => (Dispatcher is not IStreamLocalAbortDispatcher ||
+                (Volatile.Read(ref _signals) & LateAbandonmentAllowed) != 0) && TryClaimCancellation();
 
         internal bool TryPublishReceiveTerminal()
             => (Interlocked.Or(ref _signals, ReceiveTerminalPublished) & ReceiveTerminalPublished) == 0;
