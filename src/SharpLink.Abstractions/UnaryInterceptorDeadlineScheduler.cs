@@ -117,6 +117,7 @@ internal sealed class UnaryInterceptorDeadlineScheduler : IDisposable
         private readonly ITimer _timer;
         private ulong _occupied;
         private RpcDeadline _approximateEarliest;
+        private int _nextScanIndex;
         private bool _disposed;
 
         internal Shard(UnaryInterceptorDeadlineScheduler scheduler)
@@ -211,11 +212,15 @@ internal sealed class UnaryInterceptorDeadlineScheduler : IDisposable
                         return;
 
                     var now = _scheduler._timeProvider.GetTimestamp();
-                    var pending = _occupied;
+                    // Resume after the last pop, even across callbacks. A new
+                    // deadline in that slot can expire during notification and
+                    // must not repeatedly jump ahead of an already expired peer.
+                    var start = _nextScanIndex;
+                    var pending = BitOperations.RotateRight(_occupied, start);
                     RpcDeadline earliest = default;
                     while (pending != 0)
                     {
-                        var index = BitOperations.TrailingZeroCount(pending);
+                        var index = (start + BitOperations.TrailingZeroCount(pending)) & (ShardCapacity - 1);
                         pending &= pending - 1;
                         ref var entry = ref _entries[index];
                         if (entry.Deadline.IsExpired(now))
@@ -223,6 +228,7 @@ internal sealed class UnaryInterceptorDeadlineScheduler : IDisposable
                             expired = entry.Race!;
                             lease = entry.Lease;
                             RemoveUnderGate(index);
+                            _nextScanIndex = (index + 1) & (ShardCapacity - 1);
                             break;
                         }
 
@@ -251,7 +257,10 @@ internal sealed class UnaryInterceptorDeadlineScheduler : IDisposable
             {
                 if (_disposed)
                     return;
-                _approximateEarliest = default;
+                // Keep the lower bound until the rescan. Clearing it for a live
+                // shard lets a later registration replace the immediate wake.
+                if (_occupied == 0)
+                    _approximateEarliest = default;
                 _timer.Change(_occupied == 0 ? Timeout.InfiniteTimeSpan : TimeSpan.Zero,
                     Timeout.InfiniteTimeSpan);
             }

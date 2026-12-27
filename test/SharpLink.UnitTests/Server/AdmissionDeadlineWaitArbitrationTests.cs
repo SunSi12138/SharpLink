@@ -6,6 +6,57 @@ namespace SharpLink.UnitTests.Server;
 public class AdmissionDeadlineWaitArbitrationTests
 {
     [Test]
+    [Arguments(15, 8)]
+    [Arguments(15, 16)]
+    [Arguments(10, 8)]
+    [Arguments(9, 8)]
+    public async Task QueueStartDeterminesTheEarlierLimitEvenIfTimerSetupStalls(int rpcRemainingMs, int stallMs)
+    {
+        // Cross the signed timestamp boundary during setup. The timer itself
+        // runs on the backing clock, whose zero is the start of the RPC.
+        var provider = new FailingTimerProvider(timestampOrigin: long.MaxValue - TimeSpan.FromMilliseconds(9).Ticks);
+        var options = new SharpLinkAdmissionControlOptions
+        {
+            MaxQueuedCalls = 1,
+            MaxQueuedBytes = 128,
+            MaxQueueDelay = TimeSpan.FromMilliseconds(10)
+        };
+        options.Global.UseConcurrency(1);
+        await using var controller = SharpLinkAdmissionController.Create(options, [], provider);
+        var context = new SharpLinkAdmissionContext(1, 2, RpcMethodKind.Unary, "connection", null, null);
+        using var holder = (await controller.AcquireAsync(context, 1, false, CancellationToken.None)).Lease
+            ?? throw new InvalidOperationException("The holder must occupy the only permit.");
+
+        const int beforeQueueMs = 4;
+        var deadline = RpcDeadline.Create(TimeSpan.FromMilliseconds(beforeQueueMs + rpcRemainingMs), provider);
+        provider.Advance(TimeSpan.FromMilliseconds(beforeQueueMs));
+        int reads = 0;
+        provider.BeforeTimestampRead = () =>
+        {
+            if (++reads == 2)
+                provider.Advance(TimeSpan.FromMilliseconds(stallMs));
+        };
+        var pending = controller.AcquireAsync(context, 64, true, deadline, CancellationToken.None).AsTask();
+        provider.BeforeTimestampRead = null;
+        var due = provider.EarliestTimerTimestamp;
+
+        // Let both candidate deadlines pass so a late timer still settles the
+        // request and the original winner can be checked independently.
+        provider.Advance(TimeSpan.FromMilliseconds(20));
+        var rejected = await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        var expected = rpcRemainingMs <= 10
+            ? AdmissionDecision.Reject("deadline", SharpLinkErrorCode.DeadlineExceeded)
+            : AdmissionDecision.Reject("concurrency", "global");
+        Ensure(rejected == expected, "the earlier limit at queue entry must win, with ties going to the RPC");
+        var waitMs = Math.Min(10, rpcRemainingMs);
+        var expectedDue = stallMs >= waitMs ? long.MaxValue : TimeSpan.FromMilliseconds(beforeQueueMs + waitMs).Ticks;
+        Ensure(due == expectedDue, "timer setup must consume elapsed time from the winning budget");
+        Ensure(controller.QueuedCalls == 0 && controller.QueuedBytes == 0 && controller.ActivePermits == 1 &&
+            controller.GlobalConcurrencyStateForTests!.WaitingCount == 0 && provider.ActiveTimers == 0,
+            "expiry must retire the timer, waiter and queue charge while preserving the holder");
+    }
+
+    [Test]
     public async Task ExpiredDeadlineShouldWinLaterCallerCancellationWithoutTimerCallback()
     {
         var timeProvider = new ManualTimeProvider();
@@ -392,7 +443,7 @@ public class AdmissionDeadlineWaitArbitrationTests
         }
     }
 
-    private sealed class FailingTimerProvider(bool wrapRateTimers = false) : TimeProvider
+    private sealed class FailingTimerProvider(bool wrapRateTimers = false, long timestampOrigin = 0) : TimeProvider
     {
         private readonly ManualTimeProvider _clock = new();
         private int _failNextArm;
@@ -406,6 +457,7 @@ public class AdmissionDeadlineWaitArbitrationTests
         internal int TimerDisposeAttempts { get; private set; }
         internal InvalidOperationException TimerDisposeFailure { get; } = new("queue timer disposal failure");
         internal int ActiveTimers => _clock.ActiveTimerCount;
+        internal long EarliestTimerTimestamp => _clock.EarliestTimerTimestamp;
         internal void FailNextRateArm(bool create) => Volatile.Write(ref _rateArmFault, create ? 1 : 2);
         internal void FailNextArm() => Volatile.Write(ref _failNextArm, 1);
         internal Action? BeforeTimestampRead { get; set; }
@@ -420,7 +472,7 @@ public class AdmissionDeadlineWaitArbitrationTests
             {
                 var remaining = ClockFailuresRemaining;
                 if (remaining == 0)
-                    return _clock.GetTimestamp();
+                    return unchecked(timestampOrigin + _clock.GetTimestamp());
                 if (Interlocked.CompareExchange(ref _clockFailuresRemaining, remaining - 1, remaining) == remaining)
                     throw remaining == 2 ? InitializationFailure : CleanupFailure;
             }
