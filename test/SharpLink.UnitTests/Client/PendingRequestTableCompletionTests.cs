@@ -264,6 +264,102 @@ public sealed class PendingRequestTableCompletionTests
     }
 
     [Test]
+    [Arguments("sample")]
+    [Arguments("change")]
+    [Arguments("compare")]
+    [Arguments("replace")]
+    public void FailedDeadlineRegistrationShouldReleaseCapacityAndPreserveWakeups(string failure)
+    {
+        var clock = new FailingClock();
+        var owner = new RecordingOwner();
+        var overlap = failure is "compare" or "replace";
+        using var table = PendingRequestTableTestFixture.Create(overlap ? 2 : 1, owner, timeProvider: clock);
+        var first = RpcDeadline.Create(TimeSpan.FromSeconds(1), clock);
+        var next = RpcDeadline.Create(TimeSpan.FromSeconds(2), clock);
+        var last = RpcDeadline.Create(TimeSpan.FromSeconds(3), clock);
+        var survivor = overlap ? table.Rent(Int32Codec.Instance, PendingCallKind.Unary, last, default, out _) : null;
+        if (failure is "sample" or "compare")
+            clock.FailOnSample = 1;
+        else
+            clock.OnChange = () => throw clock.Failure;
+
+        try
+        {
+            if (overlap)
+                table.RegisterStream(PendingCallKind.DuplexStreaming, new Sink(), first, default, owner);
+            else
+                table.Rent(Int32Codec.Instance, PendingCallKind.ClientStreaming, first, default, out _, owner);
+            throw new InvalidOperationException("Expected the original scheduling failure.");
+        }
+        catch (Exception error) when (ReferenceEquals(error, clock.Failure)) { }
+
+        var live = overlap ? 1 : 0;
+        if (table.ActiveCount != live || table.Count != live || owner.Completed != 1 ||
+            owner.Observed != 1 || owner.References != 0)
+            throw new InvalidOperationException("Failed registration leaked a slot or its completion observer.");
+
+        var replacement = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, next, default, out _);
+        clock.TimerClock.Advance(TimeSpan.FromSeconds(2));
+        ExpectDeadline(replacement);
+        if (survivor is not null)
+        {
+            if (survivor.AsValueTask().IsCompleted || !clock.TimerClock.HasActiveTimerAt(last.Timestamp))
+                throw new InvalidOperationException("An existing timer was lost during failed registration.");
+            clock.TimerClock.Advance(TimeSpan.FromSeconds(1));
+            ExpectDeadline(survivor);
+        }
+        if (owner.Completed != live + 2 || table.ActiveCount != 0 || table.Count != 0)
+            throw new InvalidOperationException("Subsequent registrations did not drain exactly once.");
+    }
+
+    [Test]
+    public void FailedArmShouldPreserveAReentrantReplacementAndTheOriginalFailure()
+    {
+        var clock = new FailingClock();
+        using var table = PendingRequestTableTestFixture.Create(1, timeProvider: clock);
+        using var cancellation = new CancellationTokenSource();
+        var first = RpcDeadline.Create(TimeSpan.FromSeconds(1), clock);
+        var later = RpcDeadline.Create(TimeSpan.FromSeconds(2), clock);
+        RpcRequestOperation<int>? replacement = null;
+        clock.OnChange = () =>
+        {
+            cancellation.Cancel();
+            replacement = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, later, default, out _);
+            throw clock.Failure;
+        };
+        try
+        {
+            table.Rent(Int32Codec.Instance, PendingCallKind.Unary, first, cancellation.Token, out _);
+            throw new InvalidOperationException("Expected the timer failure.");
+        }
+        catch (Exception error) when (ReferenceEquals(error, clock.Failure)) { }
+
+        if (replacement is null || !table.Contains(replacement.Id) || table.ActiveCount != 1)
+            throw new InvalidOperationException("Failed registration removed a replacement.");
+        clock.TimerClock.Advance(TimeSpan.FromSeconds(2));
+        ExpectDeadline(replacement);
+    }
+
+    [Test]
+    public void FailedRegistrationShouldPreserveSchedulingErrorWhenCleanupThrows()
+    {
+        var clock = new FailingClock();
+        var owner = new FailingOwner();
+        using var table = PendingRequestTableTestFixture.Create(1, owner, timeProvider: clock);
+        var deadline = RpcDeadline.Create(TimeSpan.FromSeconds(1), clock);
+        clock.FailOnSample = 1;
+        try
+        {
+            table.Rent(Int32Codec.Instance, PendingCallKind.Unary, deadline, default, out _, owner);
+            throw new InvalidOperationException("Expected the clock failure.");
+        }
+        catch (Exception error) when (ReferenceEquals(error, clock.Failure)) { }
+
+        if (owner.References != 0 || table.Count != 0 || table.ActiveCount != 0)
+            throw new InvalidOperationException("Cleanup failures stranded a registration.");
+    }
+
+    [Test]
     public void DeadlineScanShouldPreserveClockFailureAndRetryUnclaimedSlot()
     {
         var clock = new FailingClock();
@@ -449,6 +545,7 @@ public sealed class PendingRequestTableCompletionTests
         internal readonly ManualTimeProvider TimerClock = new();
         internal readonly Exception Failure = new InvalidOperationException("Clock read failed.");
         internal int FailOnSample;
+        internal Action? OnChange;
         public override long TimestampFrequency => TimerClock.TimestampFrequency;
         public override long GetTimestamp()
         {
@@ -458,7 +555,26 @@ public sealed class PendingRequestTableCompletionTests
         }
 
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
-            => TimerClock.CreateTimer(callback, state, dueTime, period);
+            => new Timer(this, TimerClock.CreateTimer(callback, state, dueTime, period));
+
+        private sealed class Timer(FailingClock clock, ITimer inner) : ITimer
+        {
+            public bool Change(TimeSpan dueTime, TimeSpan period)
+            {
+                Interlocked.Exchange(ref clock.OnChange, null)?.Invoke();
+                return inner.Change(dueTime, period);
+            }
+
+            public void Dispose() => inner.Dispose();
+            public ValueTask DisposeAsync() => inner.DisposeAsync();
+        }
+    }
+
+    private sealed class Sink : IStreamDispatcher
+    {
+        public ValueTask DispatchAsync(ReadOnlySequence<byte> payload) => ValueTask.CompletedTask;
+        public void Complete(bool isError, string? errorMessage) { }
+        public void Complete(Exception? exception) { }
     }
 
     private sealed class RecordingOwner : IPendingCallOwner, IPendingCallCompletionObserver, IPendingCallObserverLifetime
