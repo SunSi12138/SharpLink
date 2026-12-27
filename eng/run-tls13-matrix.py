@@ -22,6 +22,8 @@ import sys
 from uuid import UUID
 
 ROOT = Path(__file__).resolve().parents[1]
+SCHEMA_VERSION = 2
+DEFAULT_CONCURRENCY = (1, 8, 32)
 PROFILES = {"balanced": "Balanced", "low-latency": "LowLatency"}
 TLS13_CIPHERS = {
     "TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256",
@@ -62,13 +64,13 @@ def integer(value, minimum=1):
     return type(value) is int and minimum <= value <= 2**63 - 1
 
 
-def plan(repeat):
+def plan(repeat, concurrencies):
     for iteration in range(1, repeat + 1):
         # Reverse the two profile runs on even repetitions to vary ordering.
         profiles = list(PROFILES) if iteration % 2 else list(reversed(PROFILES))
         for mode in ("timing", "writes"):
             for auth in ("tls", "mtls"):
-                for workers in (1, 8, 32):
+                for workers in concurrencies:
                     for profile in profiles:
                         name = f"r{iteration:02d}-{auth}-c{workers}-{profile}-{mode}"
                         yield dict(name=name, repetition=iteration, auth=auth, concurrency=workers,
@@ -86,7 +88,17 @@ def timing_metrics(data, operations, workers):
     reported = data["operationsPerSecond"]
     require(type(reported) in (int, float) and math.isclose(qps, reported, rel_tol=1e-12),
             "Throughput disagrees with elapsed ticks")
-    metrics = {"rpcPerSecond": qps, "cpuUsPerRpc": cpu / (10 * operations)}
+    require(data["allocationCounter"] == "GC.GetTotalAllocatedBytes(precise: true)" and
+            data["allocationWindow"] == "worker-launch-through-logical-completion",
+            "Unexpected allocation counter or window")
+    start, end = data["processAllocatedBytesStart"], data["processAllocatedBytesEnd"]
+    total, per_rpc = data["processAllocatedBytes"], data["processAllocatedBytesPerRpc"]
+    require(integer(start, 0) and integer(end) and integer(total) and end - start == total,
+            "Invalid process allocation counters")
+    require(type(per_rpc) in (int, float) and math.isclose(total / operations, per_rpc, rel_tol=1e-12),
+            "Process B/RPC disagrees with allocation counters")
+    metrics = {"rpcPerSecond": qps, "cpuUsPerRpc": cpu / (10 * operations),
+               "processAllocatedBytes": total, "processAllocatedBytesPerRpc": total / operations}
     ordered = sorted(latency)
     for percentile in (50, 95, 99):
         ticks = data[f"p{percentile}Ticks"]
@@ -129,7 +141,7 @@ def write_metrics(data, operations, workers, profile):
 
 def validate(report, run, manifest, sessions):
     operations = manifest["operations"]
-    expected = dict(schemaVersion=1, commit=manifest["commit"], configuration="Release",
+    expected = dict(schemaVersion=SCHEMA_VERSION, commit=manifest["commit"], configuration="Release",
                     transport="tcp-loopback-same-process", shape="prepared-generated-unary-int32-int32-to-int32",
                     tlsProtocol="Tls13", mutualAuthentication=run["auth"] == "mtls", sameSessionDrained=True,
                     mode=run["mode"], runtimeProfile=PROFILES[run["profile"]], concurrency=run["concurrency"],
@@ -157,10 +169,10 @@ def validate(report, run, manifest, sessions):
     return environment, dict(**run, physicalSession=session, cipher=report["cipher"], metrics=metrics)
 
 
-def summarize(rows, repeat):
+def summarize(rows, repeat, concurrencies):
     groups = []
     for auth in ("tls", "mtls"):
-        for concurrency in (1, 8, 32):
+        for concurrency in concurrencies:
             for profile in PROFILES:
                 group = dict(auth=auth, concurrency=concurrency, profile=profile)
                 matching = [row for row in rows if all(row[key] == value for key, value in group.items())]
@@ -190,21 +202,28 @@ def markdown(summary, manifest):
         lines.extend([
             f"Medians across {manifest['repeat']} repetition(s) per configuration. "
             "Timing uses the built-in TCP transport on one prepared connection. "
-            "CPU includes both endpoints in one process.",
+            "CPU covers both endpoints and includes two allocation counter reads outside the wall-clock interval.",
+            "",
+            "Process B measures managed allocations between worker launch and logical completion using "
+            "`GC.GetTotalAllocatedBytes(precise: true)`. B/RPC divides this total by completed RPCs. "
+            "The total includes both endpoints, runtime activity and benchmark tasks, timers and continuations. "
+            "It excludes native memory, handshake, warmup, sample array creation, post-run drain checks "
+            "and reporting. These totals cannot isolate SharpLink allocations.",
             "",
             "The independent write runs count nonempty pump batches and calls to "
             "`SslStream.WriteAsync` on each side. These measurements cannot identify "
-            "TLS record boundaries or TCP packet counts.",
+            "system calls, TLS record boundaries or TCP packet counts.",
             "",
-            "| Auth | Workers | Profile | RPC/s | CPU µs/RPC | p50 µs | p95 µs | p99 µs | "
+            "| Auth | Workers | Profile | RPC/s | CPU µs/RPC | Process B | Process B/RPC | p50 µs | p95 µs | p99 µs | "
             "Batches/RPC | Client writes/RPC | Server writes/RPC | Writes ≤256 B/RPC |",
-            "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ])
         for group in summary["medians"]:
             t, w = group["timing"], group["writes"]
             lines.append(
                 f"| {group['auth']} | {group['concurrency']} | {group['profile']} | "
-                f"{t['rpcPerSecond']:.0f} | {t['cpuUsPerRpc']:.2f} | {t['p50Us']:.2f} | "
+                f"{t['rpcPerSecond']:.0f} | {t['cpuUsPerRpc']:.2f} | "
+                f"{t['processAllocatedBytes']:,} | {t['processAllocatedBytesPerRpc']:.2f} | {t['p50Us']:.2f} | "
                 f"{t['p95Us']:.2f} | {t['p99Us']:.2f} | {w['pumpBatchesPerRpc']:.3f} | "
                 f"{w['clientWritesPerRpc']:.3f} | {w['serverWritesPerRpc']:.3f} | {w['smallSslWritesPerRpc']:.3f} |")
     return "\n".join(lines) + "\n"
@@ -213,7 +232,7 @@ def markdown(summary, manifest):
 def run_matrix(args, manifest):
     output = args.output
     sessions = set()
-    summary = dict(schemaVersion=1, passed=False, commit=manifest["commit"], runs=[], medians=[])
+    summary = dict(schemaVersion=SCHEMA_VERSION, passed=False, commit=manifest["commit"], runs=[], medians=[])
     current = "setup"
     try:
         for run in manifest["plan"]:
@@ -234,12 +253,12 @@ def run_matrix(args, manifest):
         require(sha256(args.dll) == manifest["benchmarkDllSha256"], "Benchmark DLL changed during run")
         for name, expected in manifest["sharpLinkDlls"].items():
             require(sha256(args.dll.parent / name) == expected, f"{name} changed during run")
-        require(len(sessions) == 24 * args.repeat, "Incomplete matrix")
+        require(len(sessions) == len(manifest["plan"]), "Incomplete matrix")
         require({p.name for p in (output / "raw").iterdir()} ==
                 {run["name"] + ".json" for run in manifest["plan"]}, "Unexpected raw file set")
         for row in summary["runs"]:
             require(sha256(output / row["raw"]) == row["sha256"], f"{row['raw']} changed during run")
-        summary["medians"] = summarize(summary["runs"], args.repeat)
+        summary["medians"] = summarize(summary["runs"], args.repeat, args.concurrency)
         summary["passed"] = True
     except (KeyError, TypeError, ValueError, OverflowError, OSError, subprocess.SubprocessError) as error:
         summary["error"] = f"{current} failed ({type(error).__name__}) {error}"
@@ -258,6 +277,8 @@ def main():
     parser.add_argument("--dll", required=True, type=Path, help="Built Release SharpLink.Benchmarks.dll")
     parser.add_argument("--output", required=True, type=Path, help="New or empty artifact directory")
     parser.add_argument("--repeat", type=int, help="Repetitions per combination (default 3, smoke 1)")
+    parser.add_argument("--concurrency", nargs="+", type=int, choices=(1, 8, 16, 32, 64),
+                        default=DEFAULT_CONCURRENCY, help="Unique worker counts (default 1 8 32)")
     parser.add_argument("--operations", type=int, help="RPCs per measurement (default 16384, smoke 512)")
     parser.add_argument("--smoke", action="store_true", help="Shorter defaults, same matrix and checks")
     parser.add_argument("--commit", help="Benchmark source revision, defaults to checkout HEAD")
@@ -268,8 +289,11 @@ def main():
         args.repeat = 1 if args.smoke else 3
     if args.operations is None:
         args.operations = 512 if args.smoke else 16384
-    if args.repeat < 1 or not 128 <= args.operations <= 1_000_000 or args.operations % 32:
-        parser.error("Require positive --repeat and --operations divisible by 32 in [128, 1000000]")
+    if len(set(args.concurrency)) != len(args.concurrency):
+        parser.error("Require unique --concurrency values")
+    if (args.repeat < 1 or not 128 <= args.operations <= 1_000_000 or
+            any(args.operations % workers for workers in args.concurrency)):
+        parser.error("Require positive --repeat and --operations in [128, 1000000] divisible by every worker count")
     if not args.dll.is_file() or args.dll.name != "SharpLink.Benchmarks.dll":
         parser.error("--dll must point to an existing SharpLink.Benchmarks.dll")
     if args.output.exists() and (not args.output.is_dir() or any(args.output.iterdir())):
@@ -280,12 +304,13 @@ def main():
         parser.error("--commit must be a full lower-case git SHA")
     # The caller's commit label and on-disk hashes describe the inputs. They cannot
     # independently prove that the DLL was compiled from this checkout.
-    manifest = dict(schemaVersion=1, startedUtc=datetime.now(timezone.utc).isoformat(),
+    manifest = dict(schemaVersion=SCHEMA_VERSION, startedUtc=datetime.now(timezone.utc).isoformat(),
                     commit=commit, checkoutCommit=checkout, benchmarkDllSha256=sha256(args.dll),
                     benchmarkDll=str(args.dll), runnerSha256=sha256(Path(__file__)),
                     python=platform.python_version(), host=platform.platform(),
                     sharpLinkDlls={path.name: sha256(path) for path in sorted(args.dll.parent.glob("SharpLink.*.dll"))},
-                    smoke=args.smoke, operations=args.operations, repeat=args.repeat, plan=list(plan(args.repeat)))
+                    smoke=args.smoke, operations=args.operations, repeat=args.repeat,
+                    concurrency=args.concurrency, plan=list(plan(args.repeat, args.concurrency)))
     (args.output / "raw").mkdir(parents=True)
     (args.output / "logs").mkdir()
     write_json(args.output / "manifest.json", manifest)

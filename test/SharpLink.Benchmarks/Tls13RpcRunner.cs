@@ -18,7 +18,7 @@ using SharpLink.Testing;
 namespace SharpLink.Benchmarks;
 
 // Example: --tls13-rpc mtls 8 16384 writes balanced writes.json
-// Repeat with "timing" and a fresh file for process CPU and per-RPC wall-clock samples.
+// Repeat with "timing" and a fresh file for process CPU, managed allocations and RPC latency.
 // LowLatency is a per-frame control. Compare revisions within the same profile and mode.
 // A run owns one prepared generated RPC connection. Only UseTcp produces timings.
 internal static class Tls13RpcRunner
@@ -29,11 +29,11 @@ internal static class Tls13RpcRunner
     {
         if (args.Length != 6 || args[0] is not ("tls" or "mtls") ||
             !int.TryParse(args[1], NumberStyles.None, CultureInfo.InvariantCulture, out var workers) ||
-            workers is not (1 or 8 or 32) ||
+            workers is not (1 or 8 or 16 or 32 or 64) ||
             !int.TryParse(args[2], NumberStyles.None, CultureInfo.InvariantCulture, out var operations) ||
             operations is < 128 or > 1_000_000 || operations % workers != 0 ||
             args[3] is not ("timing" or "writes") || args[4] is not ("balanced" or "low-latency"))
-            throw new ArgumentException("Usage: --tls13-rpc <tls|mtls> <1|8|32> <operations divisible by concurrency> " +
+            throw new ArgumentException("Usage: --tls13-rpc <tls|mtls> <1|8|16|32|64> <operations divisible by concurrency> " +
                 "<timing|writes> <balanced|low-latency> <output-json>");
         RequireRelease();
         var mutual = args[0] == "mtls";
@@ -94,19 +94,32 @@ internal static class Tls13RpcRunner
             var samples = new long[operations];
             using var process = Process.GetCurrentProcess();
             var cpuStart = process.TotalProcessorTime.Ticks;
+            // Include both endpoints, runtime activity and worker/task setup through logical
+            // completion. Keep the CPU queries, drain checks and sample processing outside.
+            var allocatedStart = GC.GetTotalAllocatedBytes(precise: true);
             var start = Stopwatch.GetTimestamp();
             await RunWindowAsync(rpc, workers, operations, samples).ConfigureAwait(false);
             var elapsed = Stopwatch.GetTimestamp() - start;
+            var allocatedEnd = GC.GetTotalAllocatedBytes(precise: true);
             var cpu = process.TotalProcessorTime.Ticks - cpuStart;
             RequireDrain(client, server, connection, peer, registry);
             if (elapsed <= 0 || cpu < 0)
                 throw new InvalidOperationException("Invalid process timing.");
+            if (allocatedStart < 0 || allocatedEnd <= allocatedStart)
+                throw new InvalidOperationException("Expected process allocations from at least the worker tasks.");
+            var processAllocatedBytes = allocatedEnd - allocatedStart;
             var ordered = samples.Order().ToArray();
             timing = new
             {
                 frequency = Stopwatch.Frequency,
                 elapsedTicks = elapsed,
                 processCpuTimeSpanTicks = cpu,
+                allocationCounter = "GC.GetTotalAllocatedBytes(precise: true)",
+                allocationWindow = "worker-launch-through-logical-completion",
+                processAllocatedBytesStart = allocatedStart,
+                processAllocatedBytesEnd = allocatedEnd,
+                processAllocatedBytes,
+                processAllocatedBytesPerRpc = (double)processAllocatedBytes / operations,
                 operationsPerSecond = operations * (double)Stopwatch.Frequency / elapsed,
                 p50Ticks = ordered[(operations * 50 - 1) / 100],
                 p95Ticks = ordered[(operations * 95 - 1) / 100],
@@ -128,7 +141,7 @@ internal static class Tls13RpcRunner
         using var output = new FileStream(args[5], FileMode.CreateNew, FileAccess.Write, FileShare.Read);
         JsonSerializer.Serialize(output, new
         {
-            schemaVersion = 1,
+            schemaVersion = 2,
             commit = Environment.GetEnvironmentVariable("SHARPLINK_BENCHMARK_SHA") ?? "unknown",
             framework = RuntimeInformation.FrameworkDescription,
             operatingSystem = RuntimeInformation.OSDescription,
