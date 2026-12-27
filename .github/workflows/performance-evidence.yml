@@ -113,7 +113,7 @@ jobs:
           python3 -B eng/run-tls13-matrix.py \
             --dll test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll \
             --output "$SHARPLINK_MATRIX_OUTPUT/tls" --commit "$GITHUB_SHA" \
-            --repeat "$SHARPLINK_MATRIX_REPETITIONS"
+            --repeat "$SHARPLINK_MATRIX_REPETITIONS" --concurrency 1 8 16 32 64
 
       - name: Compare independent QUIC streams with TCP over TLS
         if: inputs.mode == 'quic'
