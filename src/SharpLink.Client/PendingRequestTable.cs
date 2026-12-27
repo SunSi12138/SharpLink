@@ -36,7 +36,10 @@ internal readonly record struct PendingCallCompletion(
 
 internal interface IPendingCallOwner
 {
-    void OnPendingCallRegistered();
+    // Registration accounting precedes any terminal callback. Selection ownership
+    // transfers only if the registration can actually return to the caller.
+    void OnPendingCallRegistered() { }
+    void OnPendingCallRegistrationSucceeded() { }
     StreamLocalAbortResult OnDuplexLocalAbort(
         IStreamLocalAbortDispatcher dispatcher, long generation, Exception? exception)
         => StreamLocalAbortResult.None;
@@ -799,8 +802,18 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
         {
             if (!published)
                 ReleaseCapacity();
+            else
+                _ = ConsumeFailedRegistrationAsync(operation);
             throw;
         }
+    }
+
+    // A published operation belongs to the terminal winner, even if a clock callback
+    // completed it before registration threw. No caller will receive its single read.
+    private static async Task ConsumeFailedRegistrationAsync<T>(RpcRequestOperation<T> operation)
+    {
+        try { _ = await operation.AsValueTask().ConfigureAwait(false); }
+        catch { /* Preserve the registration failure. */ }
     }
 
     private bool TryRegister(
@@ -922,12 +935,20 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
         // wait for this thread to mark the call registered. From here on even
         // the listener may have returned 'call' to the pool and reused it.
         SharpLinkTelemetry.AddPendingRequests(1);
-        if (deadline.HasValue)
-            _deadlineScheduler.Observe(deadline);
-        if (cancellationToken.IsCancellationRequested)
+        try
         {
-            BeforePostRegistrationCancelForTests?.Invoke(id);
-            TryComplete(id, PendingCallCompletionReason.UserCancellation);
+            if (deadline.HasValue)
+                _deadlineScheduler.Observe(deadline);
+            if (cancellationToken.IsCancellationRequested)
+            {
+                BeforePostRegistrationCancelForTests?.Invoke(id);
+                TryComplete(id, PendingCallCompletionReason.UserCancellation);
+            }
+        }
+        catch (Exception failure)
+        {
+            AbortRegistration(id, failure);
+            throw;
         }
     }
 
@@ -935,6 +956,10 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
     {
         if (Volatile.Read(ref _disposed) != 0)
             TryComplete(id, PendingCallCompletionReason.ConnectionClosed);
+
+        // Until registration returns, the invoking code releases its own selection
+        // reservation on failure. Transferring it earlier can consume a second caller's.
+        _owner.OnPendingCallRegistrationSucceeded();
     }
 
     // Caller has checked the slot and ID under CompletionGate. The gate is

@@ -13,6 +13,7 @@ internal sealed class PendingDeadlineScheduler : IDisposable
     private RpcDeadline _approximateEarliestDeadline;
     private long _revision;
     private bool _hasApproximateEarliestDeadline;
+    private bool _armFailed;
     private int _scanRunning;
     private int _disposed;
 
@@ -34,25 +35,53 @@ internal sealed class PendingDeadlineScheduler : IDisposable
 
     internal void Observe(RpcDeadline deadline)
     {
-        lock (_gate)
+        long? sampledRevision = null;
+        long now = default;
+        while (true)
         {
-            if (Volatile.Read(ref _disposed) != 0)
-                return;
-
-            if (_hasApproximateEarliestDeadline &&
-                _approximateEarliestDeadline.IsEarlierOrEqual(
-                    deadline,
-                    _timeProvider.GetTimestamp()))
+            lock (_gate)
             {
-                return;
+                if (Volatile.Read(ref _disposed) != 0)
+                    return;
+
+                if (!_hasApproximateEarliestDeadline || sampledRevision == _revision)
+                {
+                    if (_hasApproximateEarliestDeadline && _approximateEarliestDeadline.IsEarlierOrEqual(deadline, now))
+                    {
+                        if (!_armFailed)
+                            return;
+                    }
+                    else
+                    {
+                        _approximateEarliestDeadline = deadline;
+                        _hasApproximateEarliestDeadline = true;
+                        _revision++;
+                    }
+                    break;
+                }
+
+                sampledRevision = _revision;
             }
 
-            _approximateEarliestDeadline = deadline;
-            _hasApproximateEarliestDeadline = true;
-            _revision++;
+            // An application clock can register a different deadline while sampling.
+            // Only compare with the hint for which this timestamp was requested.
+            now = _timeProvider.GetTimestamp();
         }
 
-        ReconcileTimer();
+        try { ReconcileTimer(); }
+        catch
+        {
+            // Another registration may already be relying on this wake-up. Change
+            // can throw even after disturbing the previous timer. Repair the latest
+            // revision once, leaving persistent failures retryable by a later Observe.
+            try { ReconcileTimer(); }
+            catch
+            {
+                lock (_gate)
+                    _armFailed = true;
+            }
+            throw;
+        }
     }
 
     public void Dispose()
@@ -118,10 +147,11 @@ internal sealed class PendingDeadlineScheduler : IDisposable
 
             lock (_gate)
             {
-                if (Volatile.Read(ref _disposed) != 0 ||
-                    !_hasApproximateEarliestDeadline ||
-                    revision == _revision)
+                if (Volatile.Read(ref _disposed) != 0 || !_hasApproximateEarliestDeadline)
+                    return;
+                if (revision == _revision)
                 {
+                    _armFailed = false;
                     return;
                 }
             }
@@ -138,7 +168,8 @@ internal sealed class PendingDeadlineScheduler : IDisposable
             delay = SharpLinkTimer.MaximumDelay;
         try
         {
-            _timer.Change(delay, Timeout.InfiniteTimeSpan);
+            if (!_timer.Change(delay, Timeout.InfiniteTimeSpan) && Volatile.Read(ref _disposed) == 0)
+                throw new InvalidOperationException("The pending deadline timer refused to arm.");
         }
         catch (ObjectDisposedException) when (Volatile.Read(ref _disposed) != 0)
         {

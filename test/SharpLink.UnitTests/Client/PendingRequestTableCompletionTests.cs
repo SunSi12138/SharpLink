@@ -266,6 +266,7 @@ public sealed class PendingRequestTableCompletionTests
     [Test]
     [Arguments("sample")]
     [Arguments("change")]
+    [Arguments("repeat")]
     [Arguments("compare")]
     [Arguments("replace")]
     public void FailedDeadlineRegistrationShouldReleaseCapacityAndPreserveWakeups(string failure)
@@ -281,7 +282,12 @@ public sealed class PendingRequestTableCompletionTests
         if (failure is "sample" or "compare")
             clock.FailOnSample = 1;
         else
-            clock.OnChange = () => throw clock.Failure;
+            clock.OnChange = () =>
+            {
+                if (failure == "repeat")
+                    clock.OnChange = () => throw new InvalidOperationException("Repair failed.");
+                throw clock.Failure;
+            };
 
         try
         {
@@ -338,6 +344,28 @@ public sealed class PendingRequestTableCompletionTests
             throw new InvalidOperationException("Failed registration removed a replacement.");
         clock.TimerClock.Advance(TimeSpan.FromSeconds(2));
         ExpectDeadline(replacement);
+    }
+
+    [Test]
+    public void ClockReentryDuringComparisonMustNotOverwriteAnEarlierDeadline()
+    {
+        var clock = new FailingClock();
+        using var table = PendingRequestTableTestFixture.Create(4, timeProvider: clock);
+        var first = RpcDeadline.Create(TimeSpan.FromSeconds(1), clock);
+        var middle = RpcDeadline.Create(TimeSpan.FromSeconds(2), clock);
+        var last = RpcDeadline.Create(TimeSpan.FromSeconds(3), clock);
+        var existing = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, last, default, out _);
+        RpcRequestOperation<int>? nested = null;
+        clock.OnSample = () => nested = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, first, default, out _);
+        var outer = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, middle, default, out _);
+        if (nested is null || !clock.TimerClock.HasActiveTimerAt(first.Timestamp))
+            throw new InvalidOperationException("The outer comparison lost a reentrant registration.");
+        clock.TimerClock.Advance(TimeSpan.FromSeconds(1));
+        ExpectDeadline(nested);
+        clock.TimerClock.Advance(TimeSpan.FromSeconds(1));
+        ExpectDeadline(outer);
+        clock.TimerClock.Advance(TimeSpan.FromSeconds(1));
+        ExpectDeadline(existing);
     }
 
     [Test]
@@ -546,9 +574,11 @@ public sealed class PendingRequestTableCompletionTests
         internal readonly Exception Failure = new InvalidOperationException("Clock read failed.");
         internal int FailOnSample;
         internal Action? OnChange;
+        internal Action? OnSample;
         public override long TimestampFrequency => TimerClock.TimestampFrequency;
         public override long GetTimestamp()
         {
+            Interlocked.Exchange(ref OnSample, null)?.Invoke();
             if (FailOnSample > 0 && --FailOnSample == 0)
                 throw Failure;
             return TimerClock.GetTimestamp();
