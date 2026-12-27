@@ -47,7 +47,16 @@ internal sealed partial class SharpLinkServer
         var isCancellable = (flags & ProtocolV2FrameFlags.Cancellable) != 0;
         var hasReturnPayload = (flags & ProtocolV2FrameFlags.HasReturn) != 0;
 
-        if (IsDeadlineExceeded(request.RpcDeadline))
+        bool deadlineExceeded;
+        try { deadlineExceeded = IsDeadlineExceeded(request.RpcDeadline); }
+        catch (Exception failure)
+        {
+            // The permit is reserved and the decoded payload has not moved to the call yet.
+            ReleaseFailedInvocationSetup(failure, decodedRequestOwner, callState, requestId,
+                requestCancellationMap, connection, requestOwner);
+            throw;
+        }
+        if (deadlineExceeded)
         {
             ValueTask responseSend;
             try
@@ -151,9 +160,19 @@ internal sealed partial class SharpLinkServer
 
         if (!hasReturnPayload)
         {
-            var callContext = CreateCallContextIfNeeded(
-                connection, method, requestId,
-                request.RpcDeadline, request.Metadata, invokeToken, facts.CanOmitCallContext, facts.UsesCallContextValue);
+            SharpLinkCallContextSnapshot? callContext;
+            try
+            {
+                callContext = CreateCallContextIfNeeded(
+                    connection, method, requestId,
+                    request.RpcDeadline, request.Metadata, invokeToken, facts.CanOmitCallContext, facts.UsesCallContextValue);
+            }
+            catch (Exception failure)
+            {
+                ReleaseFailedInvocationSetup(failure, null, callState, requestId, requestCancellationMap,
+                    connection, requestOwner);
+                throw;
+            }
             try
             {
                 var invokeTask = InvokeServiceWithResponseHandoffAsync(
@@ -263,13 +282,25 @@ internal sealed partial class SharpLinkServer
             }
         }
 
-        var writer = session.RentFrameWriter();
+        IRpcByteBufferWriter? writer = null;
+        PacketToken token;
+        SharpLinkCallContextSnapshot? responseCallContext;
+        try
+        {
+            writer = session.RentFrameWriter();
+            token = writer.BeginPacket(
+                ProtocolV2FrameType.Response, ProtocolV2FrameFlags.None, unchecked((ulong)requestId));
+            responseCallContext = CreateCallContextIfNeeded(
+                connection, method, requestId,
+                request.RpcDeadline, request.Metadata, invokeToken, facts.CanOmitCallContext, facts.UsesCallContextValue);
+        }
+        catch (Exception failure)
+        {
+            ReleaseFailedInvocationSetup(failure, writer, callState, requestId, requestCancellationMap,
+                connection, requestOwner);
+            throw;
+        }
         var ownsWriter = true;
-        var token = writer.BeginPacket(
-            ProtocolV2FrameType.Response, ProtocolV2FrameFlags.None, unchecked((ulong)requestId));
-        var responseCallContext = CreateCallContextIfNeeded(
-            connection, method, requestId,
-            request.RpcDeadline, request.Metadata, invokeToken, facts.CanOmitCallContext, facts.UsesCallContextValue);
         var invocationHandoff = default(ServiceInvocationHandoff);
         try
         {
@@ -414,6 +445,36 @@ internal sealed partial class SharpLinkServer
                 compressionErrorSend, callState, requestId, requestCancellationMap, connection, requestOwner);
         }
     }
+
+    // Before invocation, a clock or endpoint read can fail while dispatch owns
+    // input routes and either a decoded payload or a response writer.
+    private void ReleaseFailedInvocationSetup(
+        Exception failure, IRpcByteBufferWriter? writer, ServerCallCancellationState? callState,
+        long requestId, StripedLongMap<ServerCallCancellationState> requestCancellationMap,
+        ServerConnectionState connection, ServerDispatchPermit requestOwner)
+    {
+        List<Exception>? cleanup = null;
+        try { CompleteFailedRequestStreams(connection.Session, requestId, failure); }
+        catch (Exception error) { (cleanup ??= [failure]).Add(error); }
+        if (writer is not null)
+        {
+            try { _runtimeContext.Buffers.Return(writer); }
+            catch (Exception error) { (cleanup ??= [failure]).Add(error); }
+        }
+        try { ReleaseDispatchResources(callState, requestId, requestCancellationMap, connection, requestOwner); }
+        catch (Exception error) { (cleanup ??= [failure]).Add(error); }
+        if (cleanup is not null)
+            throw PreserveSetupProtocolViolation(failure, new DispatchCleanupFailures(cleanup));
+    }
+
+    // Keep the close decision and its classification at the request boundary,
+    // while retaining both the original violation and secondary cleanup errors.
+    private static Exception PreserveSetupProtocolViolation(Exception primary, Exception combined)
+        => !ReferenceEquals(primary, combined) &&
+           primary is SharpLinkException { Code: SharpLinkErrorCode.ProtocolViolation } violation
+            ? new SharpLinkProtocolViolationException(SharpLinkProtocolViolationException.Classify(violation),
+                "Dispatch failed before invocation and cleanup also failed.", combined)
+            : combined;
 
     private static bool TryExtractCompletedFault(ref ValueTask task, out Exception? exception)
     {
