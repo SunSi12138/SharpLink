@@ -139,7 +139,7 @@ Coordinator 的 `ReplaceClusterAsync` 先把 candidate child connect/validate �
 
 ### 4.3 Dynamic endpoint topology / selection policy
 
-连接 Ready 不等于该契约已准备。resolver 更新、扩池或重连得到的新连接默认须经显式 `PrepareAsync` 才能用于调用。若同时启用 `BalancePreparedEndpoints` 和 `AutoPrepareNewConnections`，首次显式准备成功后，客户端会为该本地契约注册[自动准备新连接](resilience.md#自动准备新连接)。后台准备只在整组校验成功后发布结果。准备期间或失败后，已有健康路由仍可调用。没有可用路由时，调用以 `Unavailable` 失败。
+连接 Ready 不等于该契约已准备。resolver 更新、扩池或重连得到的新连接默认须经显式 `PrepareAsync` 才能用于调用。若同时启用 `BalancePreparedEndpoints` 和 `AutoPrepareNewConnections`，首次显式准备成功后，客户端会为该本地契约注册[自动准备新连接](resilience.md#自动准备新连接)。后台准备只在整组校验成功后发布结果。显式准备加入已有准备任务后，仍需在原截止时间内覆盖本次快照中的所有连接才能成功。准备期间或失败后，已有健康路由仍可调用。没有可用路由时，调用以 `Unavailable` 失败。
 
 版本协调只能在同一物理会话恢复已有代理的获准路由，不会迁移固定绑定或扩充连接组。选择策略只在该调用的已准备候选内生效，已经选中的 attempt 不会中途换连接。
 

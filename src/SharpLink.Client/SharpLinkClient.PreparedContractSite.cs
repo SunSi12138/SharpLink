@@ -200,7 +200,7 @@ internal sealed partial class SharpLinkClient
     {
         private ContractPreparation? _state;
         private FrozenDictionary<long, PreparedClientMethodFacts>? _methods;
-        internal PreparedContractSite? AutomaticSite;
+        internal AutomaticPreparation? Automatic;
 
         internal ContractPreparation Get() => LazyInitializer.EnsureInitialized(ref _state);
 
@@ -416,51 +416,68 @@ internal sealed partial class SharpLinkClient
             _client.ReserveContractPrepareWaiter();
             try
             {
-                PrepareOperation operation;
-                var start = false;
-                PreparedBindingSite? alreadyReady = null;
-                lock (_preparation.Gate)
-                {
-                    if (ReadPrepared() is { } current && CanReuse(current, connection, observed, cohort))
-                    {
-                        alreadyReady = current;
-                        operation = null!;
-                    }
-                    else if (_preparation.Coordinating)
-                    {
-                        throw PreparedBindingSite.Unavailable();
-                    }
-                    else if (_preparation.InFlight is { } pending)
-                    {
-                        if (!ReferenceEquals(pending.FixedConnection, connection) || pending.Observation != observed ||
-                            (pending.Cohort is null) != (cohort is null))
-                            throw PreparedBindingSite.Unavailable();
-                        operation = pending;
-                    }
-                    else
-                    {
-                        operation = _preparation.InFlight = new PrepareOperation(connection, observed, cohort);
-                        start = true;
-                    }
-                }
-                if (alreadyReady is not null)
-                    return ConfirmWaiter(alreadyReady, cohort, deadline, cancellationToken);
-
-                if (start)
-                    StartPreparation(operation);
-                cancellationToken.ThrowIfCancellationRequested();
                 var clock = _client._runtimeContext.TimeProvider;
-                var remaining = deadline.GetRemaining(clock);
-                if (remaining <= TimeSpan.Zero)
-                    throw CreateDeadlineExceededException();
-                PreparedBindingSite prepared;
-                try
+                while (true)
                 {
-                    prepared = await operation.Completion.Task.WaitAsync(remaining, clock, cancellationToken)
-                        .ConfigureAwait(false);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (deadline.IsExpired(clock))
+                        throw CreateDeadlineExceededException();
+                    EnsureLocalReady();
+                    PrepareOperation operation;
+                    var start = false;
+                    PreparedBindingSite? alreadyReady = null;
+                    lock (_preparation.Gate)
+                    {
+                        if (ReadPrepared() is { } current && CanReuse(current, connection, observed, cohort))
+                        {
+                            alreadyReady = current;
+                            operation = null!;
+                        }
+                        else if (_preparation.Coordinating)
+                        {
+                            throw PreparedBindingSite.Unavailable();
+                        }
+                        else if (_preparation.InFlight is { } pending)
+                        {
+                            if (!ReferenceEquals(pending.FixedConnection, connection) || pending.Observation != observed ||
+                                (pending.Cohort is null) != (cohort is null))
+                                throw PreparedBindingSite.Unavailable();
+                            operation = pending;
+                        }
+                        else
+                        {
+                            operation = _preparation.InFlight = new PrepareOperation(connection, observed, cohort);
+                            start = true;
+                        }
+                    }
+                    if (alreadyReady is not null)
+                        return ConfirmWaiter(alreadyReady, cohort, deadline, cancellationToken);
+
+                    if (start)
+                        StartPreparation(operation);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var remaining = deadline.GetRemaining(clock);
+                    if (remaining <= TimeSpan.Zero)
+                        throw CreateDeadlineExceededException();
+                    PreparedBindingSite prepared;
+                    try
+                    {
+                        prepared = await operation.Completion.Task.WaitAsync(remaining, clock, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                    catch (TimeoutException) { throw CreateDeadlineExceededException(); }
+                    // Another caller can capture a larger cohort while this operation is
+                    // binding. Join its work, then acquire any missing peers under the
+                    // original waiter reservation, cancellation token and deadline.
+                    if (cohort is not null && !ReferenceEquals(cohort, operation.Cohort) &&
+                        Array.Exists(cohort, peer => Array.IndexOf(operation.Cohort!, peer) < 0))
+                    {
+                        if (!Array.TrueForAll(cohort, _client.IsPreparationConnectionCurrent))
+                            throw PreparedBindingSite.Unavailable();
+                        continue;
+                    }
+                    return ConfirmWaiter(prepared, cohort, deadline, cancellationToken);
                 }
-                catch (TimeoutException) { throw CreateDeadlineExceededException(); }
-                return ConfirmWaiter(prepared, cohort, deadline, cancellationToken);
             }
             finally { _client.ReturnContractPrepareWaiter(); }
         }

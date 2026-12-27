@@ -7,7 +7,7 @@ internal sealed partial class SharpLinkClient
     private void EnableAutomaticPreparation(ClientProxyRegistration registration)
     {
         var cell = registration.ContractPreparationState;
-        if (Volatile.Read(ref cell.AutomaticSite) is not null)
+        if (Volatile.Read(ref cell.Automatic) is not null)
             return;
 
         // Keep neither the user's generated service nor its per-call metadata alive.
@@ -15,9 +15,9 @@ internal sealed partial class SharpLinkClient
         var site = new PreparedContractSite(this, registration, null, cell.Get(), balancePreparedEndpoints: true);
         lock (_poolGate)
         {
-            if (_poolStopping || Volatile.Read(ref _stopStarted) != 0 || cell.AutomaticSite is not null)
+            if (_poolStopping || Volatile.Read(ref _stopStarted) != 0 || cell.Automatic is not null)
                 return;
-            Volatile.Write(ref cell.AutomaticSite, site);
+            Volatile.Write(ref cell.Automatic, new AutomaticPreparation(site));
             if (!_automaticPreparationStarted)
             {
                 _automaticPreparationStarted = true;
@@ -31,81 +31,132 @@ internal sealed partial class SharpLinkClient
     }
 
     internal PreparedContractSite? GetAutomaticSiteForTesting<T>() where T : IService
-        => Volatile.Read(ref _assemblyRegistry.ResolvePreparedLocalRegistration(typeof(T)).ContractPreparationState.AutomaticSite);
+        => Volatile.Read(ref _assemblyRegistry.ResolvePreparedLocalRegistration(typeof(T)).ContractPreparationState.Automatic)?.Site;
+
+    // One worker writes these fields. Neither a rejected manifest nor a backoff
+    // should keep a retired Session alive or affect a different contract.
+    internal sealed class AutomaticPreparation(PreparedContractSite site)
+    {
+        internal PreparedContractSite Site { get; } = site;
+        private WeakReference<ClientConnection>[]? _failedPeers;
+        private WeakReference<object>? _rejectedManifest;
+        private int _delayMilliseconds;
+        internal RpcDeadline RetryAt { get; private set; }
+
+        internal void Reset()
+        {
+            _failedPeers = null;
+            _rejectedManifest = null;
+            _delayMilliseconds = 0;
+            RetryAt = default;
+        }
+
+        internal bool IsDue(ClientConnection[] peers, object manifest, TimeProvider clock)
+        {
+            if (_failedPeers is null)
+                return true;
+            if (_failedPeers.Length != peers.Length ||
+                !Array.TrueForAll(_failedPeers, weak => weak.TryGetTarget(out var peer) && Array.IndexOf(peers, peer) >= 0))
+            {
+                Reset();
+                return true;
+            }
+            if (_rejectedManifest is not null)
+                return !_rejectedManifest.TryGetTarget(out var prior) || !ReferenceEquals(prior, manifest);
+            return !RetryAt.HasValue || RetryAt.IsExpired(clock);
+        }
+
+        internal void Defer(ClientConnection[] peers, TimeProvider clock, object? rejectedManifest)
+        {
+            _failedPeers ??= Array.ConvertAll(peers, static peer => new WeakReference<ClientConnection>(peer));
+            if (rejectedManifest is not null)
+            {
+                _rejectedManifest = new(rejectedManifest);
+                RetryAt = default;
+                _delayMilliseconds = 0;
+                return;
+            }
+            _rejectedManifest = null;
+            _delayMilliseconds = _delayMilliseconds == 0 ? 250 : Math.Min(30_000, _delayMilliseconds * 2);
+            RetryAt = RpcDeadline.Create(TimeSpan.FromMilliseconds(_delayMilliseconds), clock);
+        }
+    }
 
     private async Task RunAutomaticPreparationAsync()
     {
         var ct = _shutdownCts.Token;
-        var retryMilliseconds = 250;
+        var clock = _runtimeContext.TimeProvider;
         try
         {
             while (!ct.IsCancellationRequested && Volatile.Read(ref _stopStarted) == 0)
             {
-                // This signal also covers changes of physical identity with unchanged
-                // readiness counts. Capture before scanning so a concurrent change wakes us.
-                var changed = Volatile.Read(ref _remoteContractChanged).Task;
-                if (await PrepareNewConnectionsAsync(ct).ConfigureAwait(false))
+                try
                 {
-                    var delay = TimeSpan.FromMilliseconds(retryMilliseconds);
-                    retryMilliseconds = Math.Min(30_000, retryMilliseconds * 2);
-                    await WaitForAutomaticRetryAsync(changed, delay, ct).ConfigureAwait(false);
+                    // Capture before scanning so a concurrent change wakes us, even
+                    // when a replacement has the same endpoint and readiness counts.
+                    var changed = Volatile.Read(ref _remoteContractChanged).Task;
+                    var next = await PrepareNewConnectionsAsync(ct).ConfigureAwait(false);
+                    if (!next.HasValue)
+                        await changed.WaitAsync(ct).ConfigureAwait(false);
+                    else
+                    {
+                        try { await changed.WaitAsync(next.GetRemaining(clock), clock, ct).ConfigureAwait(false); }
+                        catch (TimeoutException) { }
+                    }
                 }
-                else
+                catch (Exception error) when (!ct.IsCancellationRequested &&
+                    error is not OutOfMemoryException and not StackOverflowException)
                 {
-                    retryMilliseconds = 250;
-                    await changed.WaitAsync(ct).ConfigureAwait(false);
+                    // Even the scheduler's custom clock can fail. Avoid a hot loop
+                    // and retry with a fresh snapshot after a system-clock delay.
+                    await Task.Delay(TimeSpan.FromSeconds(1), ct).ConfigureAwait(false);
                 }
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
     }
 
-    private async Task WaitForAutomaticRetryAsync(Task changed, TimeSpan delay, CancellationToken ct)
-    {
-        try { await changed.WaitAsync(delay, _runtimeContext.TimeProvider, ct).ConfigureAwait(false); }
-        catch (TimeoutException) { }
-        catch (Exception error) when (!ct.IsCancellationRequested &&
-            error is not OutOfMemoryException and not StackOverflowException)
-        {
-            // A failing TimeProvider must not kill the only worker or spin without a timer.
-            await Task.Delay(delay, ct).ConfigureAwait(false);
-        }
-    }
-
     // Keep snapshots out of the idle wait. Each Session admits just one binding
     // operation at a time, so process opted-in contracts serially across the client.
-    private async Task<bool> PrepareNewConnectionsAsync(CancellationToken ct)
+    private async Task<RpcDeadline> PrepareNewConnectionsAsync(CancellationToken ct)
     {
         var connections = CaptureReadyPreparationConnections();
         if (connections.Length is 0 or > ContractPreparation.MaximumCohortSize)
-            return false;
-        var retry = false;
+            return default;
+        var manifest = Volatile.Read(ref _remoteContractManifestSnapshot);
+        var clock = _runtimeContext.TimeProvider;
+        var next = default(RpcDeadline);
         foreach (var registration in _assemblyRegistry.CaptureProxySnapshot().Values)
         {
             if (ct.IsCancellationRequested || Volatile.Read(ref _stopStarted) != 0)
                 break;
             var cell = registration.ContractPreparationState;
-            if (Volatile.Read(ref cell.AutomaticSite) is not { } site ||
+            if (Volatile.Read(ref cell.Automatic) is not { } automatic ||
                 registration.Module is { State: not SharpLinkDynamicModuleState.Running })
                 continue;
             var prepared = Volatile.Read(ref cell.Get().BalancedReady);
             if (prepared is null || Array.TrueForAll(connections, prepared.ContainsConnection))
+            {
+                automatic.Reset();
                 continue;
-            try
-            {
-                // Share the bounded Prepare operation, including its rollback and
-                // final Session validation. No RPC waits for the background pass.
-                await site.PrepareAsync(RpcSession.ContractBindingTimeout, ct).ConfigureAwait(false);
             }
-            catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.FailedPrecondition)
+            if (automatic.IsDue(connections, manifest, clock))
             {
-                // A different manifest or a topology change will wake the loop.
+                try
+                {
+                    await automatic.Site.PrepareAsync(RpcSession.ContractBindingTimeout, ct).ConfigureAwait(false);
+                    automatic.Reset();
+                }
+                catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException)
+                {
+                    var incompatible = error is SharpLinkException { Code: SharpLinkErrorCode.FailedPrecondition };
+                    automatic.Defer(connections, clock, incompatible ? manifest : null);
+                }
             }
-            catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException)
-            {
-                retry = true;
-            }
+            if (automatic.RetryAt.HasValue &&
+                (!next.HasValue || automatic.RetryAt.IsEarlierOrEqual(next, clock.GetTimestamp())))
+                next = automatic.RetryAt;
         }
-        return retry;
+        return next;
     }
 }
