@@ -217,6 +217,9 @@ public partial class IntegrationBehaviorTests
                     }))));
         var service = await harness.PrepareServiceAsync<ITestService>();
 
+        // Start the first call partway through the window opened at limiter creation.
+        var offset = TimeSpan.FromMilliseconds(10);
+        clock.Advance(offset);
         Ensure(await service.AddAsync(1, 1) == 2, "first method-rate permit");
         await EnsureThrowsSharpLinkFast(
             service.AddAsync(2, 2).AsTask(),
@@ -225,10 +228,8 @@ public partial class IntegrationBehaviorTests
         Ensure((await service.EchoAsync(new Person { Name = "other", Age = 1 })).Age == 2,
             "unlimited method remains healthy");
 
-        // The window starts when the limiter is created, before service preparation.
-        // Only advance the server clock once the preceding RPC has completed.
         var tick = TimeSpan.FromTicks(1);
-        clock.Advance(window - tick);
+        clock.Advance(window - offset - tick);
         await EnsureThrowsSharpLinkFast(
             service.AddAsync(2, 2).AsTask(),
             "method rate rejection just before replenishment",
