@@ -811,6 +811,44 @@ public sealed class BackpressuredSendOwnershipTests
             "the shared immutable publication marker must never contain session operations");
     }
 
+    [Test]
+    public async Task FirstWaiterRacingTheOnlyReleaseMustCompleteWithoutAnotherPulse()
+    {
+        for (var i = 0; i < 8; i++)
+        {
+            await using var fixture = new Fixture();
+            fixture.Session.SendPacket(fixture.Frame(1, 1000));
+            await fixture.Output.FirstFlushEntered.Task.WaitAsync(Timeout);
+            var gate = (Lock)Field(Pump(fixture.Session), "_admissionGate")!;
+            var packet = new ReturnGateWriter();
+            packet.ReleaseReturn();
+            fixture.WriteFrame(packet, 2, 800);
+            var submitted = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var producer = new Thread(() =>
+            {
+                try { submitted.TrySetResult(fixture.Session.SendPacketWithBackpressureAsync(packet).AsTask()); }
+                catch (Exception error) { submitted.TrySetException(error); }
+            })
+            { IsBackground = true };
+            using (gate.EnterScope())
+            {
+                producer.Start();
+                Ensure(SpinWait.SpinUntil(() => (producer.ThreadState & ThreadState.WaitSleepJoin) != 0, Timeout),
+                    "the producer must reach admission while the only batch still owns capacity");
+                // Let the last batch race registration. Do not wait for it under the gate.
+                fixture.Output.Release();
+            }
+
+            // No fence frame, shutdown or cancellation may rescue the waiter.
+            await submitted.Task.Unwrap().WaitAsync(Timeout);
+            await fixture.Session.CaptureBackpressuredSendDrain().WaitAsync(Timeout);
+            await fixture.Session.FlushSendQueueAsync().AsTask().WaitAsync(Timeout);
+            Ensure(packet.ReturnCount == 1 && fixture.Session.QueuedSendBytes == 0 &&
+                await fixture.ReadRequestIdsAsync() is [1L, 2L],
+                "the final release must admit and retire the waiter exactly once");
+        }
+    }
+
     private static object Pump(RpcSession session) => Field(session, "_pump")!;
     private static object? Field(object owner, string name)
         => owner.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(owner);

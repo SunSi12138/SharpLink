@@ -131,7 +131,14 @@ internal readonly struct RpcDeadline
             : GetRemaining(Timestamp, timeProvider.GetTimestamp(), timeProvider.TimestampFrequency);
     }
 
-
+    internal TimeSpan GetRemainingAt(long timestampNow, long timestampFrequency)
+    {
+        if (!HasValue)
+            return TimeSpan.MaxValue;
+        return UsesTimeBudget
+            ? GetBudgetRemaining(timestampNow)
+            : GetRemaining(Timestamp, timestampNow, timestampFrequency);
+    }
 
     private TimeSpan GetBudgetRemaining(long timestampNow)
     {

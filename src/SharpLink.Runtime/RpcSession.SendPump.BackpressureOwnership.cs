@@ -19,9 +19,10 @@ internal sealed partial class RpcSession
             lock (_admissionGate)
             {
                 var queue = _pumpLifetime as PendingEnqueueQueue;
-                // Publish before the final capacity AND stop rechecks. A pulse
-                // may skip this gate only while the capacity slot is null.
-                Volatile.Write(ref _capacityChanged, queue ?? RegistrationInProgress);
+                // A full queue can fail the final reserve with a load alone.
+                // Order the marker store before that load and the stop recheck,
+                // paired with the pump's interlocked release before its pulse.
+                Interlocked.Exchange(ref _capacityChanged, queue ?? RegistrationInProgress);
                 if (cancellationToken.IsCancellationRequested)
                     failure = new OperationCanceledException(cancellationToken);
                 else if (Volatile.Read(ref _stopped) != 0)

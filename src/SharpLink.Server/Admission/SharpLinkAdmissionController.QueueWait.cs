@@ -192,9 +192,12 @@ internal sealed partial class SharpLinkAdmissionController
         {
             // The queue charge belongs to this wait before the clock or timer can fault.
             _started = owner._timeProvider.GetTimestamp();
-            var queueDeadline = RpcDeadline.Create(
-                owner._maxQueueDelay, _started, owner._timeProvider.TimestampFrequency);
-            _deadlineLimitsWait = deadline.HasValue && deadline.WouldExpireBeforeOrAt(owner._maxQueueDelay, owner._timeProvider);
+            var frequency = owner._timeProvider.TimestampFrequency;
+            var queueDeadline = RpcDeadline.Create(owner._maxQueueDelay, _started, frequency);
+            // Compare both limits at queue entry. A later sample can shorten
+            // the timer delay, but must not change which limit expires first.
+            _deadlineLimitsWait = deadline.HasValue &&
+                deadline.GetRemainingAt(_started, frequency) <= owner._maxQueueDelay;
             _waitDeadline = _deadlineLimitsWait ? deadline : queueDeadline;
             var waitDelay = _waitDeadline.GetRemaining(owner._timeProvider);
             if (waitDelay > TimeSpan.Zero && ReferenceEquals(owner._timeProvider, TimeProvider.System))
