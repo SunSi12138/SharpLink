@@ -99,10 +99,7 @@ internal sealed partial class SharpLinkClient
                     if (!next.HasValue)
                         await changed.WaitAsync(ct).ConfigureAwait(false);
                     else
-                    {
-                        try { await changed.WaitAsync(next.GetRemaining(clock), clock, ct).ConfigureAwait(false); }
-                        catch (TimeoutException) { }
-                    }
+                        _ = await SharpLinkTimer.WaitAsync(changed, next, clock, ct).ConfigureAwait(false);
                 }
                 catch (Exception error) when (!ct.IsCancellationRequested &&
                     error is not OutOfMemoryException and not StackOverflowException)
