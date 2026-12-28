@@ -7,9 +7,10 @@ internal sealed partial class StreamManager
 
     // Only the second input needs a sibling slot. This link is routing metadata
     // protected by NamedRouteGate, cleared on removal, promotion and drain.
-    private sealed class SecondInputEntry(IStreamDispatcher dispatcher) : DispatcherEntry(dispatcher)
+    private sealed class SecondInputEntry(IStreamDispatcher dispatcher) : DirectEntry(dispatcher)
     {
-        internal DispatcherEntry? First;
+        internal override bool IsSecondInput => true;
+        internal override DispatcherEntry? First { get; set; }
     }
 
     private sealed partial class RequestDispatchers
@@ -23,7 +24,7 @@ internal sealed partial class StreamManager
         private DispatcherEntry? GetNamedUnderGate(ushort streamId)
             => _namedRoutes switch
             {
-                SecondInputEntry second => streamId switch
+                DispatcherEntry { IsSecondInput: true } second => streamId switch
                 {
                     FirstInputStreamId => second.First,
                     SecondInputStreamId => second,
@@ -47,7 +48,7 @@ internal sealed partial class StreamManager
             if (entry is null || (expected is not null && !ReferenceEquals(entry, expected)))
                 return null;
 
-            if (_namedRoutes is SecondInputEntry second)
+            if (_namedRoutes is DispatcherEntry { IsSecondInput: true } second)
             {
                 if (streamId == SecondInputStreamId)
                     _namedRoutes = second.First;
@@ -75,23 +76,23 @@ internal sealed partial class StreamManager
 
                 if (streamId == FirstInputStreamId)
                 {
-                    if (_namedRoutes is SecondInputEntry sibling)
+                    if (_namedRoutes is DispatcherEntry { IsSecondInput: true } sibling)
                         sibling.First = entry;
                     else
                         _namedRoutes = entry;
                     return true;
                 }
-                if (entry is SecondInputEntry second)
+                if (entry.IsSecondInput)
                 {
-                    second.First = _namedRoutes as DispatcherEntry;
-                    _namedRoutes = second;
+                    entry.First = _namedRoutes as DispatcherEntry;
+                    _namedRoutes = entry;
                     return true;
                 }
 
                 var promoted = new Dictionary<ushort, DispatcherEntry>();
                 if (GetNamedUnderGate(FirstInputStreamId) is { } first)
                     promoted.Add(FirstInputStreamId, first);
-                var pair = _namedRoutes as SecondInputEntry;
+                var pair = _namedRoutes is DispatcherEntry { IsSecondInput: true } second ? second : null;
                 if (pair is not null)
                     promoted.Add(SecondInputStreamId, pair);
                 promoted.Add(streamId, entry);
@@ -137,7 +138,7 @@ internal sealed partial class StreamManager
             {
                 if (_drained)
                     return default;
-                var second = _namedRoutes as SecondInputEntry;
+                var second = _namedRoutes is DispatcherEntry { IsSecondInput: true } pair ? pair : null;
                 var first = second is null ? _namedRoutes as DispatcherEntry : second.First;
                 var named = _namedRoutes as Dictionary<ushort, DispatcherEntry>;
                 _drained = true;
@@ -152,10 +153,10 @@ internal sealed partial class StreamManager
                     entries[index++] = new RequestDrainEntry(0, defaultDispatcher);
                 if (named is not null)
                 {
-                    foreach (var pair in named)
+                    foreach (var route in named)
                     {
-                        pair.Value.Close();
-                        entries[index++] = new RequestDrainEntry(pair.Key, pair.Value);
+                        route.Value.Close();
+                        entries[index++] = new RequestDrainEntry(route.Key, route.Value);
                     }
                     named.Clear();
                 }

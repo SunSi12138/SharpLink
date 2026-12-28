@@ -24,11 +24,11 @@ fi
 package_cache="$(mktemp -d)"
 trap 'rm -rf -- "$package_cache"' EXIT
 
+python3 -B "$ROOT/eng/package_inventory.py" --consumer-config "$ARTIFACT_DIR" "$package_cache/NuGet.config"
 NUGET_PACKAGES="$package_cache" dotnet restore "$PROJECT" \
   --force \
   --no-cache \
-  --source "$ARTIFACT_DIR" \
-  --source https://api.nuget.org/v3/index.json \
+  --configfile "$package_cache/NuGet.config" \
   -p:SharpLinkPackageVersion="$version"
 NUGET_PACKAGES="$package_cache" dotnet run \
   --configuration Release \

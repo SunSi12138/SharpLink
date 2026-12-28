@@ -9,29 +9,12 @@ internal sealed partial class SharpLinkClient :
         ResponseCompressionPreferenceSnapshot.InitialAllowed;
     internal Action? BeforeResponseCompressionReadyReconciliationTestHook { get; set; }
 
-    public void UpdateRequestCompressionPolicy(SharpLinkCompressionSendPolicy policy)
-    {
-        var result = TryUpdateRequestCompressionPolicyCore(policy);
-        if (!result.Succeeded)
-            throw new InvalidOperationException(result.Message ?? "Request compression policy publication was rejected.");
-    }
-
-    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientRequestCompressionControl.TryUpdateRequestCompressionPolicy(
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientRequestCompressionControl.UpdateRequestCompressionPolicy(
         SharpLinkCompressionSendPolicy policy)
-        => TryUpdateRequestCompressionPolicyCore(policy);
-
-    public ValueTask SetResponseCompressionPreferenceAsync(
-        bool allowResponseCompression,
-        CancellationToken cancellationToken = default)
-    {
-        var result = TryPublishResponseCompressionPreference(allowResponseCompression, out var desired);
-        if (!result.Succeeded)
-            throw new InvalidOperationException(result.Message ?? "Response compression preference publication was rejected.");
-        return ReconcilePublishedResponseCompressionPreferenceAsync(desired, cancellationToken);
-    }
+        => UpdateRequestCompressionPolicyCore(policy);
 
     async ValueTask<SharpLinkRuntimeConfigurationUpdateResult>
-        ISharpLinkClientResponseCompressionPreferenceControl.TrySetResponseCompressionPreferenceAsync(
+        ISharpLinkClientResponseCompressionPreferenceControl.SetResponseCompressionPreferenceAsync(
             bool allowResponseCompression,
             CancellationToken cancellationToken)
     {

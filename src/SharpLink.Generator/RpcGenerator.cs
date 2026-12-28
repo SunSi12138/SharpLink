@@ -38,6 +38,7 @@ public sealed partial class RpcGenerator : IIncrementalGenerator
             .Combine(generatedCodecs)
             .Select(static (value, _) => BindFinalCodecSelections(value.Left, value.Right))
             .Where(static model => model is not null);
+        RegisterSchemaOutput(context, boundInterfaces, generatedCodecs, sharpPackIntegration);
 
         var services = context.SyntaxProvider.ForAttributeWithMetadataName(
                 RpcServiceAttributeMetadataName,
@@ -255,9 +256,12 @@ public sealed partial class RpcGenerator : IIncrementalGenerator
             }
         });
 
-        context.RegisterSourceOutput(referencedManifestBootstraps, static (spc, manifests) =>
+        context.RegisterSourceOutput(referencedManifestBootstraps, static (spc, analysis) =>
         {
-            var code = GenerateReferencedManifestBootstrap(manifests);
+            foreach (var assembly in analysis.LegacyAssemblies)
+                spc.ReportDiagnostic(Diagnostic.Create(LegacyGeneratedAssemblyRule, Location.None, assembly));
+
+            var code = GenerateReferencedManifestBootstrap(analysis.Manifests);
             if (!string.IsNullOrEmpty(code))
             {
                 spc.AddSource(

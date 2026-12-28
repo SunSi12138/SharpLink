@@ -57,7 +57,7 @@ public sealed class RpcSessionRefreshAccountingTests
         {
             notifications++;
             Ensure(actual == request, "dispatch preserves the desired generation");
-            Ensure(receivedBytes == notifications * (ProtocolV2Constants.HeaderBytes + 24),
+            Ensure(receivedBytes == notifications * (ProtocolV3Constants.HeaderBytes + 24),
                 "each complete refresh frame is counted before dispatch");
             Ensure(session.TimeSinceLastActivity == TimeSpan.Zero &&
                    session.LastActive == clock.GetUtcNow().UtcDateTime,
@@ -65,7 +65,7 @@ public sealed class RpcSessionRefreshAccountingTests
         };
 
         // An incomplete frame must neither count traffic nor dispatch a notification.
-        var partial = new ReadOnlySequence<byte>(frames.AsMemory(0, ProtocolV2Constants.HeaderBytes + 23));
+        var partial = new ReadOnlySequence<byte>(frames.AsMemory(0, ProtocolV3Constants.HeaderBytes + 23));
         Ensure(!session.TryReadInboundFrame(ref partial, context.Protocol, out _, out _) &&
                receivedBytes == 0 && notifications == 0 &&
                session.TimeSinceLastActivity == TimeSpan.FromSeconds(5),

@@ -16,18 +16,18 @@ public partial class RpcAnalyzerTests
             """
 using System;
 
-[assembly: SharpLink.Abstractions.SharpLinkGeneratedCodecIdentityAttribute(
+[assembly: SharpLink.Abstractions.Generated.SharpLinkGeneratedCodecIdentityAttribute(
     typeof(Referenced.Payload),
     0x5151515151515151UL,
     0x6262626262626262UL)]
-[assembly: SharpLink.Abstractions.SharpLinkGeneratedAssemblyManifestAttribute(
+[assembly: SharpLink.Abstractions.Generated.SharpLinkGeneratedAssemblyManifestAttribute(
     typeof(Referenced.Manifest),
-    5,
-    2,
+    6,
+    3,
     "2.0.0-test",
-    "sharplink-3.0-api5-prepared-contract-v1")]
+    "sharplink-4.0-api6-route64-schema-v1")]
 
-namespace SharpLink.Abstractions
+namespace SharpLink.Abstractions.Generated
 {
     [AttributeUsage(AttributeTargets.Assembly, AllowMultiple = true)]
     public sealed class SharpLinkGeneratedCodecIdentityAttribute : Attribute

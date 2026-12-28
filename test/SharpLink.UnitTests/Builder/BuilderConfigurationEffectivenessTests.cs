@@ -14,7 +14,7 @@ public sealed class BuilderConfigurationEffectivenessTests
     [Test]
     public async Task ClientBufferAndStateStoreConfigurationShouldReachTheMaterializedRuntime()
     {
-        await using var client = SharpClientBuilder.Create()
+        await using var client = SharpLinkClientBuilder.Create()
             .UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .UseTransport(new NoopTransport())
             .DisableRequestTimeout()

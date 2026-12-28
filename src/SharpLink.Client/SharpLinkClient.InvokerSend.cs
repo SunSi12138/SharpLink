@@ -15,11 +15,13 @@ internal sealed partial class SharpLinkClient
         bool observeEmission = false,
         CancellationToken cancellationToken = default,
         IRequestEmissionFailureObserver? failureObserver = null,
-        PendingRequestTable? publicationTable = null,
+        OutboundPendingTable? publicationTable = null,
         int oneWayInputCount = 0,
         bool useInputHeadReceipt = false,
         IFrameFlushCompletion? directCompletion = null)
     {
+        var observation = metadata?.Observation;
+        metadata = metadata?.RequestOnly;
         var hasMetadata = metadata is { Count: > 0 };
         var metadataLength = 0;
         if (deadline.HasValue)
@@ -58,18 +60,18 @@ internal sealed partial class SharpLinkClient
                     writer.GetSpan(1)[0] = checked((byte)oneWayInputCount);
                     writer.Advance(1);
                 }
-                var prefixLength = ProtocolV2Constants.RequestPrefixBytes + (deadline.HasValue ? sizeof(long) : 0);
+                var prefixLength = ProtocolV3Constants.RequestPrefixBytes + (deadline.HasValue ? sizeof(long) : 0);
                 var span = writer.GetSpan(prefixLength);
-                BinaryPrimitives.WriteInt64LittleEndian(span, binding.Token);
-                BinaryPrimitives.WriteInt64LittleEndian(span[8..], methodId);
+                BinaryPrimitives.WriteUInt64LittleEndian(span, binding.GetRouteId(methodId).RawValue);
                 if (deadline.HasValue)
                     BinaryPrimitives.WriteInt64LittleEndian(
-                        span[ProtocolV2Constants.RequestPrefixBytes..],
+                        span[ProtocolV3Constants.RequestPrefixBytes..],
                         deadline.GetRemaining(_runtimeContext.TimeProvider).Ticks);
                 writer.Advance(prefixLength);
                 if (hasMetadata)
                 {
-                    ProtocolV2PayloadCodec.WriteVarUInt32(writer, checked((uint)metadataLength));
+                    BinaryPrimitives.WriteInt32LittleEndian(writer.GetSpan(sizeof(int)), metadataLength);
+                    writer.Advance(sizeof(int));
                     ProtocolV2PayloadCodec.WriteMetadata(writer, metadata!);
                 }
                 requestCodec.Serialize(request, writer);
@@ -94,7 +96,7 @@ internal sealed partial class SharpLinkClient
                         out var emission,
                         out var rejection,
                         binding,
-                        useInputHeadReceipt))
+                        useInputHeadReceipt, observation))
                 {
                     if (rejection is not null)
                     {

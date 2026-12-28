@@ -207,6 +207,7 @@ jobs:
       DOTNET_CLI_TELEMETRY_OPTOUT: '1'
       DOTNET_PROCESSOR_COUNT: '2'
       MSBUILDDISABLENODEREUSE: '1'
+      IOS_SIMULATOR_LOG: artifacts/codec-compat/ios-coreclr-simulator.log
       SHARPLINK_COMMIT: ${{ github.sha }}
     steps:
       - name: Checkout
@@ -258,46 +259,31 @@ jobs:
             -m:1 -p:BuildInParallel=false -p:UseSharedCompilation=false
 
       - name: Boot an iOS simulator
+        timeout-minutes: 5
         shell: bash
         run: |
-          xcrun simctl shutdown all || true
-          udid="$(python3 - <<'PY'
-          import json, subprocess
-          data = json.loads(subprocess.check_output(['xcrun', 'simctl', 'list', 'devices', 'available', '-j']))
-          for runtime, devices in data['devices'].items():
-              if 'iOS' not in runtime:
-                  continue
-              for device in devices:
-                  if device.get('isAvailable') and device.get('name', '').startswith('iPhone'):
-                      print(device['udid'])
-                      raise SystemExit
-          raise SystemExit('No available iPhone simulator found')
-          PY
-          )"
-          echo "IOS_SIMULATOR_UDID=$udid" >> "$GITHUB_ENV"
-          xcrun simctl boot "$udid" || true
-          for attempt in $(seq 1 90); do
-            if xcrun simctl list devices | grep "$udid" | grep -q '(Booted)'; then
-              break
-            fi
-            sleep 2
-          done
-          xcrun simctl list devices | grep "$udid" | grep '(Booted)'
+          set -o pipefail
+          mkdir -p artifacts/codec-compat
+          node test/SharpLink.CodecCompatibility.iOS/run-ios.mjs boot "$GITHUB_ENV" 2>&1 | tee "$IOS_SIMULATOR_LOG"
 
       - name: Install iOS CoreCLR producer
+        timeout-minutes: 6
         shell: bash
         run: |
+          set -o pipefail
           app="$(find test/SharpLink.CodecCompatibility.iOS/bin/Debug -path "*/net11.0-ios/${{ matrix.rid }}/*" -name '*.app' -type d | head -n 1)"
           test -n "$app"
-          xcrun simctl install "$IOS_SIMULATOR_UDID" "$app"
+          node test/SharpLink.CodecCompatibility.iOS/run-ios.mjs install "$app" 2>&1 | tee -a "$IOS_SIMULATOR_LOG"
 
       - name: Run iOS CoreCLR producer
+        timeout-minutes: 16
         shell: bash
         run: |
+          set -o pipefail
           node test/SharpLink.CodecCompatibility.iOS/run-ios.mjs \
             produce artifacts/codec-compat/ios-coreclr-corpus \
             "$SHARPLINK_COMMIT" "$SHARPLINK_SDK_VERSION" \
-            "net11.0-ios/${{ matrix.rid }}"
+            "net11.0-ios/${{ matrix.rid }}" 2>&1 | tee -a "$IOS_SIMULATOR_LOG"
 
       - name: Assemble iOS CoreCLR producer fan-in
         shell: bash
@@ -307,15 +293,17 @@ jobs:
             artifacts/codec-compat/producers/codec-mobile-corpus-${{ matrix.id }}-coreclr/
 
       - name: Verify desktop and self edges on iOS CoreCLR
+        timeout-minutes: 16
         shell: bash
         env:
           SHARPLINK_SKIP_BUILTIN_RAW: '1'
         run: |
+          set -o pipefail
           node test/SharpLink.CodecCompatibility.iOS/run-ios.mjs \
             verify artifacts/codec-compat/producers \
             artifacts/codec-compat/ios-coreclr-verification/verification.json \
             "$SHARPLINK_COMMIT" "$SHARPLINK_SDK_VERSION" \
-            "net11.0-ios/${{ matrix.rid }}"
+            "net11.0-ios/${{ matrix.rid }}" 2>&1 | tee -a "$IOS_SIMULATOR_LOG"
 
       - name: Validate iOS CoreCLR semantic evidence
         shell: bash
@@ -344,6 +332,7 @@ jobs:
           path: |
             artifacts/codec-compat/ios-coreclr-corpus
             artifacts/codec-compat/ios-coreclr-verification/verification.json
+            ${{ env.IOS_SIMULATOR_LOG }}
           if-no-files-found: warn
           retention-days: 30
 

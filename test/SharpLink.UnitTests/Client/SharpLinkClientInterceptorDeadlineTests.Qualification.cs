@@ -28,7 +28,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
         {
             var expires = wave == 3;
             var sources = new PendingShortCircuitInterceptor[count];
-            var races = new UnaryInterceptorDeadlineRace.Receipt<SharpLinkClientInvocationResult>[count];
+            var races = new UnaryInterceptorDeadlineRace.Receipt<int>[count];
             var waits = new Task[count];
             var budget = TimeSpan.FromSeconds(expires ? 2 : 30);
             var deadline = RpcDeadline.Create(budget, clock);
@@ -42,7 +42,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
                 for (var i = 0; i < count; i++)
                 {
                     sources[i] = new PendingShortCircuitInterceptor(sourceBacked: true);
-                    races[i] = pool.Rent(sources[i].CreateInvocation(), deadline);
+                    races[i] = pool.RentTyped<int>(sources[i].CreateInvocation(), deadline);
                     if (prior.Contains(races[i])) hits++;
                     waits[i] = races[i].WaitForReadyAsync().AsTask();
                     Ensure(!waits[i].IsCompleted, "every source must actually be pending");
@@ -73,7 +73,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
                     try
                     {
                         var claimed = races[i].TryClaim(out var result);
-                        Ensure(expires ? !claimed : claimed && result.GetValue<int>() == i,
+                        Ensure(expires ? !claimed : claimed && result == i,
                             "each ready lease retains its own outcome");
                     }
                     finally { races[i].Dispose(); }

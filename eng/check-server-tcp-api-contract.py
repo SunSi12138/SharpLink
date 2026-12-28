@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""External consumer compilation gate for 3.0's TCP, Builder and logger APIs.
+"""External consumer compilation gate for the current TCP, Builder and logger APIs.
 
 This compiles a fresh project *outside* the repository against the real production
 projects. The negative compilations must fail for the removed Server overloads;
@@ -31,7 +31,7 @@ RUNTIME = ROOT / "src/SharpLink.Runtime/SharpLink.Runtime.csproj"
 HOSTING = ROOT / "src/SharpLink.Hosting/SharpLink.Hosting.csproj"
 SERVER_SOURCE = ROOT / "src/SharpLink.Server/TransportExtensions.cs"
 CLIENT_SOURCE = ROOT / "src/SharpLink.Client/TransportExtensions.cs"
-SERVER_BASELINE = ROOT / "eng/public-api/3.0.0/SharpLink.Server.api.txt"
+RELEASE = json.loads((ROOT / "eng/release-versions.json").read_text(encoding="utf-8"))["release"]
 
 PREFIX = """
 using System.Net;
@@ -57,15 +57,15 @@ POSITIVE = """
         _ = SharpLinkServerBuilder.Create().UseTcp(
             0, new SslServerAuthenticationOptions(), IPAddress.Loopback,
             tlsHandshakeTimeout: System.TimeSpan.FromSeconds(2));
-        _ = SharpClientBuilder.Create().UseTcp("127.0.0.1", 19090);
-        _ = SharpClientBuilder.Create().UseTcp(
+        _ = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", 19090);
+        _ = SharpLinkClientBuilder.Create().UseTcp(
             "127.0.0.1", 19090, new SslClientAuthenticationOptions());
-        _ = new SharpClientBuilder().UseRequestTimeout().UseTcp("127.0.0.1", 19090);
+        _ = new SharpLinkClientBuilder().UseRequestTimeout().UseTcp("127.0.0.1", 19090);
         _ = new SharpLinkServerBuilder().UseTcp(0, IPAddress.Loopback);
         _ = (ISharpLinkServerBuilder)SharpLinkServerBuilder.Create();
         using var runtime = new SharpLinkRuntimeContextBuilder().Build();
         _ = runtime.Codecs.GetCodec<int>();
-        _ = SharpClientBuilder.Create().UseLoggerFactory(NullLoggerFactory.Instance);
+        _ = SharpLinkClientBuilder.Create().UseLoggerFactory(NullLoggerFactory.Instance);
         _ = SharpLinkServerBuilder.Create().UseLoggerFactory(NullLoggerFactory.Instance);
         _ = SharpLinkMultiClusterClientBuilder.Create().UseLoggerFactory(NullLoggerFactory.Instance);
         var services = new ServiceCollection();
@@ -73,11 +73,12 @@ POSITIVE = """
         _ = services.AddSharpLinkServer(builder => builder.UseLoggerFactory(NullLoggerFactory.Instance));
         _ = services.AddSharpLinkMultiClusterClient(builder => builder.UseLoggerFactory(NullLoggerFactory.Instance));
 """
-# Compile-only consumers of the 3.0 channel, authorization and generated bridge contracts.
+# Compile-only consumers of the 4.0 channel, authorization and generated bridge contracts.
 EXPLICIT_CONTEXT = """
 namespace ExplicitContextProbe
 {
     using SharpLink.Abstractions;
+    using SharpLink.Abstractions.Generated;
 
     internal static class Consumer
     {
@@ -122,17 +123,20 @@ def run(*command: str, cwd: Path) -> subprocess.CompletedProcess[str]:
 def verify_static_contract() -> None:
     server = SERVER_SOURCE.read_text(encoding="utf-8")
     client = CLIENT_SOURCE.read_text(encoding="utf-8")
-    baseline = SERVER_BASELINE.read_text(encoding="utf-8")
     assert "UseTcp(int port, string ip" not in server, "Legacy plain Server method was restored"
     assert "SslServerAuthenticationOptions tlsOptions,\n            string ip" not in server, (
         "Legacy TLS Server method was restored"
     )
-    assert "UseTcp(int port, string ip" not in baseline, "3.0 Server baseline restored legacy API"
-    assert "SslServerAuthenticationOptions tlsOptions, string ip" not in baseline, (
-        "3.0 Server TLS API baseline restored legacy API"
-    )
+    # Check the original removal as well as the API shipped by the candidate.
+    for version in ("3.0.0", RELEASE):
+        baseline = (ROOT / "eng/public-api" / version / "SharpLink.Server.api.txt").read_text(encoding="utf-8")
+        for prefix in ("UseTcp(int port, ", "UseTcp(int port, System.Net.Security.SslServerAuthenticationOptions tlsOptions, "):
+            if prefix + "string " in baseline:
+                raise AssertionError(f"{version} restored the Server string overload for {prefix}")
+            if prefix + "System.Net.IPAddress " not in baseline:
+                raise AssertionError(f"{version} is missing the Server IPAddress overload for {prefix}")
     assert "UseTcp(int port, IPAddress address" in server, "Typed Server method disappeared"
-    assert "public SharpClientBuilder UseTcp(string ip, int port)" in client, (
+    assert "public SharpLinkClientBuilder UseTcp(string ip, int port)" in client, (
         "The independent Client string-IP API must remain"
     )
 
@@ -209,7 +213,7 @@ def compile_project(code: str, path: Path, *, declarations: str = "") -> subproc
 
 
 def verify_sealed_builders(folder: Path) -> None:
-    for builder in ("SharpClientBuilder", "SharpLinkServerBuilder"):
+    for builder in ("SharpLinkClientBuilder", "SharpLinkServerBuilder"):
         rejected = compile_project(
             "", folder, declarations=f"\npublic class ExternalSubclass : {builder} {{ }}\n"
         )
@@ -229,7 +233,7 @@ def verify_sealed_builders(folder: Path) -> None:
 
 
 def verify_host_only_logger_fallbacks(folder: Path) -> None:
-    for builder in ("SharpClientBuilder", "SharpLinkServerBuilder", "SharpLinkMultiClusterClientBuilder"):
+    for builder in ("SharpLinkClientBuilder", "SharpLinkServerBuilder", "SharpLinkMultiClusterClientBuilder"):
         rejected = compile_project(
             f"        {builder}.Create().UseLoggerFactoryIfUnset(NullLoggerFactory.Instance);", folder
         )
@@ -363,12 +367,11 @@ def main() -> None:
                 and re.fullmatch(r"[0-9a-f]{40}", options.commit or "")):
             parser.error("Supply --packages, --audit-hashes, --dependencies (local feed) and --commit (full SHA)")
         pairs = runpy.run_path(str(ROOT / "eng/verify-package-pairs.py"))
-        version = json.loads((ROOT / "eng/release-versions.json").read_text(encoding="utf-8"))["release"]
-        inventory = pairs["smoke"]["package_manifest"](options.packages, version, options.commit)
+        inventory = pairs["smoke"]["package_manifest"](options.packages, RELEASE, options.commit)
         pairs["check_pins"](options.audit_hashes, inventory)
         for tfm in ("net10.0", "net11.0"):
-            run_consumer(tfm, options, (version, inventory, pairs["verify_assets"]))
-    print("PASS: 3.0 TCP, Builder and logger external-API contracts")
+            run_consumer(tfm, options, (RELEASE, inventory, pairs["verify_assets"]))
+    print(f"PASS: {RELEASE} TCP, Builder and logger external-API contracts")
 
 
 if __name__ == "__main__":

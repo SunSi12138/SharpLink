@@ -588,39 +588,6 @@ public partial class SharedMemoryTransportConnectionIntegrationTests
         Ensure(await secondService.PingAsync(3) == 4, "second shared-memory ping");
     }
 
-    [Test]
-    public async Task SharedMemorySameProxyShouldReprepareAfterServerRestart()
-    {
-        using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        var ct = budget.Token;
-        var name = $"sharplink-shm-int-{Guid.NewGuid():N}";
-        await using var original = await SharedMemoryHarness.CreateAsync(name);
-        var proxy = original.Proxy;
-        Ensure(await proxy.Service.PingAsync(2) == 3, "first prepared session serves");
-
-        await original.DisposeServerOnlyAsync();
-        while (original.Client.GetReadinessSnapshot() is not
-            { ClusterState: SharpLinkClusterState.Reconnecting, ReadyConnections: 0 })
-            await Task.Delay(10, ct);
-        var readiness = original.Client.WaitForReadinessAsync(1, ct).AsTask();
-        Ensure(!readiness.IsCompleted, "readiness remains pending while the server is down");
-
-        var replacementService = new ConnectionBehaviorService { EndpointId = "replacement" };
-        await using var replacement = SharedMemoryHarness.BuildServer(name, replacementService);
-        await replacement.StartAsync(ct);
-        Ensure((await readiness).ReadyConnections == 1, "one replacement connection restores readiness");
-        await EnsureThrowsSharpLinkFast(proxy.Service.PingAsync(3).AsTask(),
-            "replacement ready without preparation", SharpLinkErrorCode.Unavailable);
-        Ensure(OpenBindings() == 0, "the replacement session has not been bound");
-
-        await proxy.PrepareAsync(TimeSpan.FromSeconds(4), ct);
-        Ensure(await proxy.Service.GetEndpointIdAsync() == "replacement" && OpenBindings() == 1,
-            "explicit preparation of the same handle binds to the replacement server");
-
-        int OpenBindings() => ServerRegistryTestAccessor.ActiveConnections((SharpLinkServer)replacement)
-            .Values.Sum(connection => connection.PreparedBindings.Snapshot().Open);
-    }
-
     private static async Task EnsureThrowsSharpLinkFast(Task task, string name,
         SharpLinkErrorCode expected = SharpLinkErrorCode.ConnectionClosed)
     {
@@ -742,7 +709,7 @@ public partial class SharedMemoryTransportConnectionIntegrationTests
     private static ISharpLinkClient CreateAuthenticatedSharedMemoryClient(string name, string token)
     {
         var payload = Encoding.UTF8.GetBytes(token);
-        return SharpClientBuilder.Create().DisableRequestTimeout()
+        return SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseSharedMemory(name)
 
             .UseAuthenticator(SharpLinkAuthenticator.CreateClient(
@@ -816,144 +783,5 @@ public partial class SharedMemoryTransportConnectionIntegrationTests
     {
         if (!condition)
             throw new Exception($"assert failed: {name}");
-    }
-
-    private sealed class SharedMemoryHarness : IAsyncDisposable
-    {
-        private readonly CancellationTokenSource _serverCts;
-        private readonly Task _serverTask;
-        private readonly ISharpLinkServer _server;
-        private bool _serverDisposed;
-        private bool _clientDisposed;
-
-        public ISharpLinkClient Client { get; }
-        public RpcProxy<IConnectionBehaviorService> Proxy { get; }
-        public Task PendingCallStarted { get; }
-
-        private SharedMemoryHarness(
-            ISharpLinkServer server,
-            Task serverTask,
-            CancellationTokenSource serverCts,
-            ISharpLinkClient client,
-            RpcProxy<IConnectionBehaviorService> proxy,
-            Task pendingCallStarted)
-        {
-            _server = server;
-            _serverTask = serverTask;
-            _serverCts = serverCts;
-            Client = client;
-            Proxy = proxy;
-            PendingCallStarted = pendingCallStarted;
-        }
-
-        public static Task<SharedMemoryHarness> CreateAsync()
-            => CreateAsync($"sharplink-shm-int-{Guid.NewGuid():N}");
-
-        public static ISharpLinkServer BuildServer(string name, ConnectionBehaviorService service)
-            => SharpLinkServerBuilder.Create()
-                .UseSharedMemory(name, options =>
-                {
-                    options.CapacityPerDirectionBytes = 64 * 1024;
-                    options.HandshakeTimeout = TimeSpan.FromSeconds(5);
-                })
-
-                .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(500))
-                .ReplaceService<IConnectionBehaviorService>(service)
-                .Build();
-
-        public static async Task<SharedMemoryHarness> CreateAsync(string name)
-        {
-            var cts = new CancellationTokenSource();
-            var pendingCallStarted = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var server = BuildServer(name, new ConnectionBehaviorService { SlowUnaryStarted = pendingCallStarted });
-            var client = SharpClientBuilder.Create().DisableRequestTimeout()
-                .UseSharedMemory(name, options =>
-                {
-                    options.CapacityPerDirectionBytes = 64 * 1024;
-                    options.HandshakeTimeout = TimeSpan.FromSeconds(5);
-                })
-
-                .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(500))
-                .Build();
-            var serverTask = Task.Run(async () =>
-            {
-                try
-                {
-                    await server.RunUntilStoppedAsync(cts.Token);
-                }
-                catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or IOException or SocketException)
-                {
-                    _ = ex.HResult;
-                }
-            }, CancellationToken.None);
-
-            try
-            {
-                await client.ConnectAsync(cts.Token);
-                var proxy = client.CreateProxy<IConnectionBehaviorService>();
-                await proxy.PrepareAsync(TimeSpan.FromSeconds(4), cts.Token);
-                return new SharedMemoryHarness(server, serverTask, cts, client, proxy, pendingCallStarted.Task);
-            }
-            catch
-            {
-                try
-                {
-                    await client.DisposeAsync();
-                    await cts.CancelAsync();
-                    await server.DisposeAsync();
-                    await Task.WhenAny(serverTask, Task.Delay(1000, CancellationToken.None));
-                }
-                finally
-                {
-                    cts.Dispose();
-                }
-                throw;
-            }
-        }
-
-        public async ValueTask DisposeServerOnlyAsync()
-        {
-            if (_serverDisposed)
-                return;
-            _serverDisposed = true;
-            try
-            {
-                await _server.StopAsync(TimeSpan.Zero);
-            }
-            catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException or ArgumentException)
-            {
-                _ = ex.HResult;
-            }
-        }
-
-        public async ValueTask DisposeClientOnlyAsync()
-        {
-            if (_clientDisposed)
-                return;
-            _clientDisposed = true;
-            try
-            {
-                await Client.StopAsync();
-            }
-            catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException or ArgumentException)
-            {
-                _ = ex.HResult;
-            }
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            await DisposeClientOnlyAsync();
-            try
-            {
-                await _serverCts.CancelAsync();
-            }
-            catch (ObjectDisposedException)
-            {
-            }
-            await DisposeServerOnlyAsync();
-            await Task.WhenAny(_serverTask, Task.Delay(1000, CancellationToken.None));
-            _serverCts.Dispose();
-        }
     }
 }

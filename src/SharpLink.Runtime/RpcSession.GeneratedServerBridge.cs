@@ -8,15 +8,33 @@ internal sealed partial class RpcSession
         IRpcCodec<T> codec,
         bool payloadNullable,
         CancellationToken cancellationToken)
+        => RegisterGeneratedInboundStream(requestId, streamId, codec, payloadNullable, cancellationToken, out _);
+
+    internal PooledAsyncStreamDispatcher<T>.Reader CreateGeneratedInboundReader<T>(
+        long requestId, ushort streamId, IRpcCodec<T> codec, bool payloadNullable, CancellationToken cancellationToken)
+    {
+        var buffer = RegisterGeneratedInboundStream(requestId, streamId, codec, payloadNullable, cancellationToken,
+            out var generation);
+        return new PooledAsyncStreamDispatcher<T>.Reader(buffer, generation);
+    }
+
+    private PooledAsyncStreamDispatcher<T> RegisterGeneratedInboundStream<T>(
+        long requestId, ushort streamId, IRpcCodec<T> codec, bool payloadNullable, CancellationToken cancellationToken,
+        out long generation)
     {
         ArgumentNullException.ThrowIfNull(codec);
         var dispatcher = PooledAsyncStreamDispatcher<T>.Rent(
             cancellationToken,
             codec,
             payloadNullable);
+        // Replay may synchronously abandon this stream. Keep its generation
+        // pinned through registration and any failure cleanup.
+        generation = dispatcher.RetainForRegistration();
         try
         {
             StreamManager.Register(requestId, streamId, dispatcher);
+            if (dispatcher.CapturePhysicalLeaseGeneration() != generation)
+                throw new OperationCanceledException("The inbound stream closed during registration.");
             return dispatcher;
         }
         catch (Exception registrationException)
@@ -25,6 +43,7 @@ internal sealed partial class RpcSession
             SharpLinkAsyncCleanup.DisposeSynchronously(dispatcher);
             throw;
         }
+        finally { dispatcher.ReleaseRegistrationRetention(generation); }
     }
 
     // The bridge consumes this receipt once; physical tails retain their own work and CTS.
@@ -457,7 +476,7 @@ internal sealed partial class RpcSession
                 }
             }
 
-            var actualEncodedBytes = writer.WrittenCount - ProtocolV2Constants.HeaderBytes - sizeof(ushort);
+            var actualEncodedBytes = writer.WrittenCount - ProtocolV3Constants.HeaderBytes - sizeof(ushort);
             if (actualEncodedBytes != encodedBytes)
             {
                 throw new InvalidOperationException(

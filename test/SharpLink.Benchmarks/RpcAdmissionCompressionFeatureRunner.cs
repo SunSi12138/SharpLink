@@ -169,7 +169,7 @@ internal static class RpcAdmissionCompressionFeatureRunner
         var sb = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
             .UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20));
         var port = ((IPEndPoint)sb.Transport!.LocalEndPoint!).Port;
-        var cb = SharpClientBuilder.Create().UseTcp(IPAddress.Loopback.ToString(), port)
+        var cb = SharpLinkClientBuilder.Create().UseTcp(IPAddress.Loopback.ToString(), port)
             .UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20))
             .DisableRequestTimeout();
         if (service is not null)
@@ -200,8 +200,8 @@ internal static class RpcAdmissionCompressionFeatureRunner
             client.UpdateRequestCompressionPolicy(new SharpLinkCompressionSendPolicy
             {
                 MinimumPayloadBytes = compressed ? CompressThreshold : RawThreshold
-            });
-            server.UpdateResponseCompressionPolicy(new SharpLinkCompressionSendPolicy { Enabled = false });
+            }).RequirePublished();
+            server.UpdateResponseCompressionPolicy(new SharpLinkCompressionSendPolicy { Enabled = false }).RequirePublished();
         }
         using var startup = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         await server.StartAsync(startup.Token).ConfigureAwait(false);

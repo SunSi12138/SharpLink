@@ -57,6 +57,8 @@ public partial class SharpLinkClientInterceptorDeadlineTests
 
             if (!directReturn)
             {
+                // A caller may observe logical cancellation before the typed physical invocation unwinds.
+                await interceptor.Unwound.WaitAsync(TimeSpan.FromSeconds(5));
                 Ensure(interceptor.Consumed == i + 1 && interceptor.RestoredAmbient,
                     "the interceptor awaits its terminal once and resumes in its own ExecutionContext");
                 Ensure(interceptor.Status == (i == 1 ? SharpLinkInvocationStatus.Failed :
@@ -72,29 +74,33 @@ public partial class SharpLinkClientInterceptorDeadlineTests
     }
 
     private sealed class TerminalConsumptionInterceptor(bool directReturn, AsyncLocal<string?> ambient)
-        : ISharpLinkClientInterceptor
+        : ISharpLinkInterceptor
     {
         internal int Calls;
         internal int Consumed;
+        private TaskCompletionSource _unwound = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal Task Unwound => _unwound.Task;
         internal bool RestoredAmbient;
         internal SharpLinkInvocationStatus Status;
         internal SharpLinkErrorCode? ErrorCode;
 
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context, SharpLinkClientInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             Calls++;
-            return directReturn ? next(context) : AwaitNextAsync(context, next);
+            _unwound = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            return directReturn ? next.InvokeAsync(request) : AwaitNextAsync(request, next);
         }
 
-        private async ValueTask<SharpLinkClientInvocationResult> AwaitNextAsync(
-            SharpLinkClientInvocationContext context, SharpLinkClientInvocationDelegate next)
+        private async ValueTask<TResponse> AwaitNextAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
+            var context = next.Observe();
             var expected = ambient.Value + "-interceptor";
             ambient.Value = expected;
             try
             {
-                return await next(context).ConfigureAwait(false);
+                return await next.InvokeAsync(request).ConfigureAwait(false);
             }
             finally
             {
@@ -102,6 +108,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
                 RestoredAmbient = ambient.Value == expected;
                 Status = context.Status;
                 ErrorCode = context.ErrorCode;
+                _unwound.TrySetResult();
             }
         }
     }

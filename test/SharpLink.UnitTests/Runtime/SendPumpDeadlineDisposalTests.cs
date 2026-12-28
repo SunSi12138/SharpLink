@@ -31,7 +31,7 @@ public sealed class SendPumpDeadlineDisposalTests
 
             var second = new SendPumpPooledFlushTests.CountingFrame();
             using (second.BeginPacketScope(ProtocolV2FrameType.Request, ProtocolV2FrameFlags.OneWay, 2))
-                second.Write(new byte[ProtocolV2Constants.RequestPrefixBytes]);
+                RpcSessionTestFixture.WriteRequestRoute(second);
             var prepared = session.PrepareOutboundFrame(second, default);
             // Queue admission precedes the signal. Only the physical receipt can fail now.
             Ensure(session.TryEnqueuePreparedFrame(prepared, true, default, null, out var emission, out var rejection)

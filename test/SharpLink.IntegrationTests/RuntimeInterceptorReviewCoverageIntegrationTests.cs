@@ -132,7 +132,7 @@ public class RuntimeInterceptorReviewCoverageIntegrationTests
     public async Task ConcurrentClientReplacementsShouldNeverMixPublishedGenerations()
     {
         await using var harness = await InterceptorHarness.CreateAsync();
-        var traces = new ConcurrentDictionary<SharpLinkClientInvocationContext, ConcurrentQueue<string>>();
+        var traces = new ConcurrentDictionary<SharpLinkInvocationObservation, ConcurrentQueue<string>>();
         var a = new CorrelatedClientInterceptor("A", traces);
         var b = new CorrelatedClientInterceptor("B", traces);
         var c = new CorrelatedClientInterceptor("C", traces);
@@ -175,7 +175,7 @@ public class RuntimeInterceptorReviewCoverageIntegrationTests
     public async Task ConcurrentServerReplacementsShouldNeverMixPublishedGenerations()
     {
         await using var harness = await InterceptorHarness.CreateAsync();
-        var traces = new ConcurrentDictionary<SharpLinkServerInvocationContext, ConcurrentQueue<string>>();
+        var traces = new ConcurrentDictionary<SharpLinkInvocationObservation, ConcurrentQueue<string>>();
         var a = new CorrelatedServerInterceptor("A", traces);
         var b = new CorrelatedServerInterceptor("B", traces);
         var c = new CorrelatedServerInterceptor("C", traces);
@@ -292,58 +292,53 @@ public class RuntimeInterceptorReviewCoverageIntegrationTests
     }
 
     private sealed class TraceClientInterceptor(string id, ConcurrentQueue<string> log)
-        : ISharpLinkClientInterceptor
+        : ISharpLinkInterceptor
     {
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             log.Enqueue(id);
-            return next(context);
+            return next.InvokeAsync(request);
         }
     }
 
     private sealed class CorrelatedClientInterceptor(
         string id,
-        ConcurrentDictionary<SharpLinkClientInvocationContext, ConcurrentQueue<string>> traces)
-        : ISharpLinkClientInterceptor
+        ConcurrentDictionary<SharpLinkInvocationObservation, ConcurrentQueue<string>> traces)
+        : ISharpLinkInterceptor
     {
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
-            traces.GetOrAdd(context, static _ => new ConcurrentQueue<string>()).Enqueue(id);
-            return next(context);
+            traces.GetOrAdd(next.Observe(), static _ => new ConcurrentQueue<string>()).Enqueue(id);
+            return next.InvokeAsync(request);
         }
     }
 
     private sealed class CorrelatedServerInterceptor(
         string id,
-        ConcurrentDictionary<SharpLinkServerInvocationContext, ConcurrentQueue<string>> traces)
-        : ISharpLinkServerInterceptor
+        ConcurrentDictionary<SharpLinkInvocationObservation, ConcurrentQueue<string>> traces)
+        : ISharpLinkInterceptor
     {
-        public ValueTask InvokeAsync(
-            SharpLinkServerInvocationContext context,
-            SharpLinkServerInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
-            traces.GetOrAdd(context, static _ => new ConcurrentQueue<string>()).Enqueue(id);
-            return next(context);
+            traces.GetOrAdd(next.Observe(), static _ => new ConcurrentQueue<string>()).Enqueue(id);
+            return next.InvokeAsync(request);
         }
     }
 
-    private sealed class PassThroughClientInterceptor : ISharpLinkClientInterceptor
+    private sealed class PassThroughClientInterceptor : ISharpLinkInterceptor
     {
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
-            => next(context);
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+            => next.InvokeAsync(request);
     }
 
-    private sealed class PassThroughServerInterceptor : ISharpLinkServerInterceptor
+    private sealed class PassThroughServerInterceptor : ISharpLinkInterceptor
     {
-        public ValueTask InvokeAsync(
-            SharpLinkServerInvocationContext context,
-            SharpLinkServerInvocationDelegate next)
-            => next(context);
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+            => next.InvokeAsync(request);
     }
 }

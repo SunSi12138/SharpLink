@@ -34,7 +34,7 @@ internal static class PreCreditStarvedMemoryEvidenceRunner
             transport,
             new RpcSessionCreationOptions(RpcSessionRole.Client, context));
         var negotiated = new NegotiatedSessionOptions(
-            ProtocolV2Constants.MinorVersion,
+            ProtocolV3Constants.MinorVersion,
             ProtocolV2Capabilities.FlowControl,
             context.Protocol.MaxFramePayloadBytes,
             StarvedWindowBytes,
@@ -166,7 +166,7 @@ internal static class PreCreditStarvedMemoryEvidenceRunner
             transport,
             new RpcSessionCreationOptions(RpcSessionRole.Client, context));
         var negotiated = new NegotiatedSessionOptions(
-            ProtocolV2Constants.MinorVersion,
+            ProtocolV3Constants.MinorVersion,
             ProtocolV2Capabilities.FlowControl,
             context.Protocol.MaxFramePayloadBytes,
             WarmupWindowBytes,

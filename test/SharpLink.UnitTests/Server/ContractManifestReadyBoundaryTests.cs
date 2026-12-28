@@ -56,7 +56,7 @@ public class ContractManifestReadyBoundaryTests
 
             var requestPayload = new PooledByteBufferWriter();
             var request = new ProtocolV2HandshakeRequest(
-                ProtocolV2Constants.MinorVersion,
+                ProtocolV3Constants.MinorVersion,
                 ProtocolV2Capabilities.ContractManifest,
                 ProtocolV2Capabilities.ContractManifest,
                 4 * 1024 * 1024,

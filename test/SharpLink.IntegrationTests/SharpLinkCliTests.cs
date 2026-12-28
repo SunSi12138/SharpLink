@@ -1,0 +1,236 @@
+using System.Text;
+using System.Text.Json;
+using SharpLink.Cli;
+using SharpLink.Schema;
+using CliProgram = SharpLink.Cli.Program;
+
+namespace SharpLink.IntegrationTests;
+
+[RpcContract, SharpLinkDiscoverable]
+public interface ICliCalculator : IService
+{
+    [Idempotent, SharpLink.Sdk.Timeout(1.25)]
+    ValueTask<int> AddAsync(int left, int right, CancellationToken cancellationToken);
+
+    ValueTask<int> SumAsync(IAsyncEnumerable<int> rows, int offset, CancellationToken cancellationToken);
+
+    IAsyncEnumerable<int> RepeatAsync(IAsyncEnumerable<int> rows, CancellationToken cancellationToken);
+}
+
+public sealed class CliCalculator : ICliCalculator
+{
+    public ValueTask<int> AddAsync(int left, int right, CancellationToken cancellationToken)
+        => ValueTask.FromResult(left + right);
+
+    public async ValueTask<int> SumAsync(IAsyncEnumerable<int> rows, int offset, CancellationToken cancellationToken)
+    {
+        await foreach (var value in rows.WithCancellation(cancellationToken))
+            offset += value;
+        return offset;
+    }
+
+    public IAsyncEnumerable<int> RepeatAsync(IAsyncEnumerable<int> rows, CancellationToken cancellationToken)
+        => rows;
+}
+
+public sealed class CliProduct
+{
+    [RpcMember(3)] public int? Count { get; set; }
+    [RpcMember(8), RpcRequired] public string Label { get; set; } = "";
+    [RpcMember(12)] public byte[]? Bytes { get; set; }
+    [RpcMember(21)] public Dictionary<string, string?>? Tags { get; set; }
+}
+
+[RpcContract, SharpLinkDiscoverable(Version = "ignored\n#error ignored")]
+public interface ICliProducts : IService
+{
+    [NonCancellable, Oneway] ValueTask NotifyAsync(CliProduct product);
+    [SharpLink.Sdk.Timeout] Task<CliProduct?> FindAsync(Guid id, CancellationToken cancellationToken);
+    IAsyncEnumerable<CliProduct> JoinAsync(IAsyncEnumerable<int> left, int position, IAsyncEnumerable<int> right,
+        CancellationToken cancellationToken);
+}
+
+[NotInParallel]
+public sealed class SharpLinkCliTests
+{
+    [Test]
+    public void PullReconstructsActualGeneratedShapesAndCodecIdentities()
+    {
+        var schema = Read<ICliProducts>();
+        var source = ContractSource.Generate(schema);
+        Check(source.Contains("namespace SharpLink.IntegrationTests", StringComparison.Ordinal));
+        Check(source.Contains("public interface ICliProducts : global::SharpLink.Sdk.IService", StringComparison.Ordinal));
+        Check(source.Contains("public sealed class CliProduct", StringComparison.Ordinal));
+        Check(source.Contains("[global::SharpLink.Sdk.RpcMember(8)]", StringComparison.Ordinal));
+        Check(source.Contains("[global::SharpLink.Sdk.RpcRequired]", StringComparison.Ordinal));
+        Check(source.Contains("public int? Count", StringComparison.Ordinal));
+        Check(source.Contains("public byte[]? Bytes", StringComparison.Ordinal));
+        Check(source.Contains("Dictionary<string, string?>? Tags", StringComparison.Ordinal));
+        Check(source.Contains("[global::SharpLink.Sdk.Oneway]", StringComparison.Ordinal));
+        Check(source.Contains("[global::SharpLink.Sdk.NonCancellable]", StringComparison.Ordinal));
+        Check(source.Contains("[global::SharpLink.Sdk.Timeout]", StringComparison.Ordinal));
+        Check(source.Contains("CliProduct?> FindAsync(global::System.Guid id,", StringComparison.Ordinal));
+        Check(source.Contains("IAsyncEnumerable<global::SharpLink.IntegrationTests.CliProduct> JoinAsync(",
+            StringComparison.Ordinal));
+        Check(source.Contains("IAsyncEnumerable<int> left, int position, global::System.Collections.Generic.IAsyncEnumerable<int> right",
+            StringComparison.Ordinal));
+        Check(!source.Contains("ignored", StringComparison.Ordinal));
+        Check(!source.Contains("SharpLinkDiscoverable", StringComparison.Ordinal));
+        Check(source == ContractSource.Generate(SharpLinkSchemaCodec.Decode(SharpLinkSchemaCodec.Encode(schema))));
+
+        var calculator = ContractSource.Generate(Read<ICliCalculator>());
+        Check(calculator.Contains("[global::SharpLink.Sdk.Timeout(1.25d)]", StringComparison.Ordinal));
+        Check(calculator.Contains("[global::SharpLink.Sdk.Idempotent]", StringComparison.Ordinal));
+        Check(calculator.Contains("global::System.Threading.CancellationToken cancellationToken = default",
+            StringComparison.Ordinal));
+    }
+
+    [Test]
+    public void PullRejectsUnknownLayoutsNamesAndMismatchedSignatures()
+    {
+        var schema = Read<ICliProducts>();
+        Reject(schema with { ContractName = "ICliProducts\n#error rejected" });
+        Reject(schema with { ContractId = schema.ContractId ^ 1 });
+        Reject(schema with { AssemblyName = "Contracts\n#error rejected" });
+        var methods = schema.Methods.ToArray();
+        methods[0] = methods[0] with { SignatureHash = methods[0].SignatureHash ^ 1 };
+        Reject(schema with { Methods = methods });
+        methods = schema.Methods.Select(m => m with { HasCancellationToken = !m.HasCancellationToken }).ToArray();
+        Reject(schema with { Methods = methods });
+        methods = schema.Methods.Select(m => m with { ParameterLayout = null }).ToArray();
+        Reject(schema with { Methods = methods });
+
+        var types = schema.Types.ToArray();
+        var index = Array.FindIndex(types, t => t.Kind == SchemaTypeKind.GeneratedClass);
+        var fields = types[index].Fields!.ToArray();
+        var first = fields[0];
+        fields[0] = first with { Name = "Count; public int Bogus" };
+        types[index] = types[index] with { Fields = fields };
+        Reject(schema with { Types = types });
+        fields[0] = first with { FieldId = 101 };
+        Reject(schema with { Types = types });
+        fields[0] = first with { IsLengthDelimited = !first.IsLengthDelimited };
+        Reject(schema with { Types = types });
+        types = schema.Types.Select(t => t.Kind == SchemaTypeKind.Bytes ? t with { Name = "System.IO.File" } : t).ToArray();
+        Reject(schema with { Types = types });
+        types = schema.Types.Select(t => t.Kind == SchemaTypeKind.Bytes
+            ? t with { Kind = SchemaTypeKind.String, Name = "string" } : t).ToArray();
+        Reject(schema with { Types = types });
+    }
+
+    [Test]
+    public async Task OfflinePullValidatesBeforeReplacingAnExplicitOutputFile()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var folder = Directory.CreateTempSubdirectory("sharplink-cli-");
+        try
+        {
+            var input = Path.Combine(folder.FullName, "schema.json");
+            var output = Path.Combine(folder.FullName, "Contract.cs");
+            var schema = Read<ICliProducts>();
+            await File.WriteAllBytesAsync(input, SharpLinkSchemaCodec.Encode(schema), guard.Token);
+            string[] args = ["pull", "--schema", input, "--output", output];
+            await Command(args, guard.Token);
+            var expected = ContractSource.Generate(schema);
+            Check(await File.ReadAllTextAsync(output, guard.Token) == expected);
+            await Command(args, guard.Token, 1);
+            await File.WriteAllTextAsync(input, "{}", guard.Token);
+            await Command([.. args, "--force"], guard.Token, 1);
+            Check(await File.ReadAllTextAsync(output, guard.Token) == expected);
+            Check(folder.GetFiles().Length == 2);
+            await Command(["pull", "--schema", input, "--json", "null"], guard.Token, 2);
+            await Command(args, new CancellationToken(true), 130);
+        }
+        finally
+        {
+            folder.Delete(recursive: true);
+        }
+    }
+
+    [Test]
+    public async Task AuthenticatedTcpCommandsUseTheRemoteSchemaAndInvokeWithoutLocalProxies()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var builder = SharpLinkServerBuilder.Create()
+            .DisableAutomaticServiceRegistration()
+            .ReplaceService<ICliCalculator>(new CliCalculator())
+            .RequireAuthentication()
+            .UseAuthenticator(SharpLinkAuthenticator.CreateServer(static (request, _) =>
+                ValueTask.FromResult(request.Payload.Span.SequenceEqual("cli-test"u8)
+                    ? SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext("cli"))
+                    : SharpLinkAuthenticationResult.Reject())))
+            .EnableSchemaIntrospection(options =>
+            {
+                options.Allow<ICliCalculator>();
+                options.Authorize = identity => identity.Subject == "cli";
+            })
+            .UseTcp(0);
+        var endpoint = builder.Transport!.LocalEndPoint!.ToString()!;
+        await using var server = builder.Build();
+        await server.StartAsync(guard.Token);
+        var variable = "SHARPLINK_TEST_" + Guid.NewGuid().ToString("N");
+        Environment.SetEnvironmentVariable(variable, "cli-test");
+        try
+        {
+            string[] auth = ["--auth-env", variable];
+            var contract = typeof(ICliCalculator).FullName!;
+            var listing = await Command(["list", endpoint, .. auth], guard.Token);
+            using var json = JsonDocument.Parse(listing);
+            Check(json.RootElement.GetArrayLength() == 1);
+            Check(json.RootElement[0].GetProperty("contractName").GetString() == contract);
+            var id = json.RootElement[0].GetProperty("contractId").GetString()!;
+            var document = await Command(["get", endpoint, id, .. auth], guard.Token);
+            var schema = SharpLinkSchemaCodec.Decode(Encoding.UTF8.GetBytes(document));
+            Check(schema.ContractId == Read<ICliCalculator>().ContractId);
+            var source = await Command(["pull", endpoint, contract, .. auth], guard.Token);
+            Check(source == ContractSource.Generate(schema));
+            // This test assembly includes other, deliberately undisclosed contracts.
+            await Command(["pull", endpoint, contract, "--assembly", .. auth], guard.Token, 1);
+            var sum = await Command(["call", endpoint, contract, "AddAsync", "--json", "[19,23]", .. auth], guard.Token);
+            Check(sum.Trim() == "42");
+            var streamed = await Command(["call", endpoint, contract, "SumAsync", "--json", "[2]",
+                "--streams", """{"rows":[18,22]}""", .. auth], guard.Token);
+            Check(streamed.Trim() == "42");
+            var repeated = await Command(["call", endpoint, contract, "RepeatAsync", "--streams",
+                """{"rows":[17,25]}""", .. auth], guard.Token);
+            Check(repeated.Trim().ReplaceLineEndings("\n") == "17\n25");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(variable, null);
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await server.StopAsync(TimeSpan.FromSeconds(2), stop.Token);
+        }
+    }
+
+    private static async Task<string> Command(string[] args, CancellationToken ct, int expected = 0)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var exit = await CliProgram.RunAsync(args, output, error, ct).WaitAsync(TimeSpan.FromSeconds(10));
+        if (exit != expected)
+            throw new InvalidOperationException($"Unexpected {args[0]} exit {exit}, expected {expected}. {error}");
+        if (exit != 0)
+            Check(output.ToString().Length == 0);
+        return output.ToString();
+    }
+
+    private static SharpLinkContractSchema Read<T>()
+        => SharpLinkSchemaCodec.Decode(SharpLinkGeneratedSchemas.Get<T>());
+
+    private static void Reject(SharpLinkContractSchema schema)
+    {
+        try
+        {
+            ContractSource.Generate(schema);
+        }
+        catch (InvalidDataException) { return; }
+        throw new InvalidOperationException("Invalid contract source was accepted.");
+    }
+
+    private static void Check(bool condition, [CallerArgumentExpression(nameof(condition))] string? expression = null)
+    {
+        if (!condition)
+            throw new InvalidOperationException(expression);
+    }
+}

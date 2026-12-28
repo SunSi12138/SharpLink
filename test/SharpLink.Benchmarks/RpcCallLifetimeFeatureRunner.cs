@@ -58,7 +58,7 @@ internal static class RpcCallLifetimeFeatureRunner
                 static scope => new CallService(scope.GetRequiredService<Dependency>()), SharpLinkServiceLifetime.Call);
         var port = ((IPEndPoint)sb.Transport!.LocalEndPoint!).Port;
         await using var server = (SharpLinkServer)sb.Build();
-        await using var client = (SharpLinkClient)SharpClientBuilder.Create()
+        await using var client = (SharpLinkClient)SharpLinkClientBuilder.Create()
             .UseTcp(IPAddress.Loopback.ToString(), port)
             .UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20))
             .DisableRequestTimeout().Build();

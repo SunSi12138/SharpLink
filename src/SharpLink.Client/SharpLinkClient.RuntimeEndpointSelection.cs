@@ -16,15 +16,15 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientEndpointSelectio
         return true;
     }
 
-    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientEndpointSelectionControl.TryUpdateLoadBalancing(
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientEndpointSelectionControl.UpdateLoadBalancing(
         SharpLinkLoadBalancingStrategy strategy)
-        => TryUpdateLoadBalancingCore(strategy);
+        => UpdateLoadBalancingCore(strategy);
 
-    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientEndpointSelectionControl.TryUpdateEndpointSelector(
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientEndpointSelectionControl.UpdateEndpointSelector(
         ISharpLinkEndpointSelector selector)
-        => TryUpdateEndpointSelectorCore(selector);
+        => UpdateEndpointSelectorCore(selector);
 
-    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateLoadBalancingCore(
+    private SharpLinkRuntimeConfigurationUpdateResult UpdateLoadBalancingCore(
         SharpLinkLoadBalancingStrategy strategy)
     {
         if (!Enum.IsDefined(strategy))
@@ -43,7 +43,7 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientEndpointSelectio
         }
     }
 
-    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateEndpointSelectorCore(
+    private SharpLinkRuntimeConfigurationUpdateResult UpdateEndpointSelectorCore(
         ISharpLinkEndpointSelector selector)
     {
         ArgumentNullException.ThrowIfNull(selector);

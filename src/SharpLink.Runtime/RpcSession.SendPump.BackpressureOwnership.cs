@@ -53,7 +53,7 @@ internal sealed partial class RpcSession
                     failure = new OperationCanceledException(cancellationToken);
                 else if (RejectingCapacity)
                     failure = _session.GetTerminalException();
-                else if (!TryReserve(frame.Length, frame.IsProtocolProgress, deferQueueMeasurement: true))
+                else if (!TryReserve(frame.Length, frame.Priority, deferQueueMeasurement: true))
                 {
                     if (queue is null)
                     {
@@ -73,7 +73,7 @@ internal sealed partial class RpcSession
                 return FailUnreservedEnqueue(frame, failure);
             SharpLinkTelemetry.AddSendQueueBytes(frame.Length);
             if (!RejectingCapacity &&
-                (frame.IsProtocolProgress ? _progressQueue : _normalQueue).Writer.TryWrite(frame))
+                TryPublishFrame(frame))
             {
                 _wakeup.SignalAfterQueued();
                 return ValueTask.FromResult(SendEnqueueResult.Accepted);
@@ -123,7 +123,7 @@ internal sealed partial class RpcSession
                             if (!ReferenceEquals(pending, measured))
                                 break;
                             var frame = pending.Frame;
-                            if ((frame.IsProtocolProgress ? _progressQueue : _normalQueue).Writer.TryWrite(frame))
+                            if (TryPublishFrame(frame))
                             {
                                 pending.Accepted = true;
                                 pending.Frame = default;
@@ -136,7 +136,7 @@ internal sealed partial class RpcSession
                         else
                         {
                             var frame = pending.Frame;
-                            if (!TryReserve(frame.Length, frame.IsProtocolProgress, deferQueueMeasurement: true))
+                            if (!TryReserve(frame.Length, frame.Priority, deferQueueMeasurement: true))
                             {
                                 pending = pending.Next;
                                 continue;

@@ -44,6 +44,7 @@ public partial class RpcGenerator
         sb.AppendLine("using System.Collections.Immutable;");
         sb.AppendLine("using System.Runtime.CompilerServices;");
         sb.AppendLine("using SharpLink.Abstractions;");
+        sb.AppendLine("using SharpLink.Abstractions.Generated;");
         sb.AppendLine();
         sb.AppendLine("namespace SharpLink.Generated;");
         sb.AppendLine();
@@ -131,11 +132,14 @@ public partial class RpcGenerator
             _ => null
         };
 
+    // A generated concrete codec implements IRpcCodec<T> with canonical CLR spelling.
+    // When annotations differ, the provider exposes the same instance as IRpcCodec<TUse>.
+    // This keeps generic inference (especially Task<T?> and stream items) at the use site.
     private static string GetCodecStorageType(
         string payloadType,
         string codecLookupType,
         IReadOnlyDictionary<string, string> concreteCodecTypes)
-        => concreteCodecTypes.TryGetValue(codecLookupType, out var concreteType)
+        => payloadType == codecLookupType && concreteCodecTypes.TryGetValue(codecLookupType, out var concreteType)
             ? concreteType
             : $"IRpcCodec<{payloadType}>";
 
@@ -144,7 +148,7 @@ public partial class RpcGenerator
         string payloadType,
         string codecLookupType,
         IReadOnlyDictionary<string, string> concreteCodecTypes)
-        => concreteCodecTypes.TryGetValue(codecLookupType, out var concreteType)
+        => payloadType == codecLookupType && concreteCodecTypes.TryGetValue(codecLookupType, out var concreteType)
             ? $"({concreteType}){providerExpression}.GetCodec<{codecLookupType}>()"
             : $"{providerExpression}.GetCodec<{payloadType}>()";
 

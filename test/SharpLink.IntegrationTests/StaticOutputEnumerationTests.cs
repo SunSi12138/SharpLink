@@ -14,7 +14,7 @@ public sealed class StaticOutputEnumerationTests
         var ct = budget.Token;
         var calls = new CallCounter();
         var serverBuilder = SharpLinkServerBuilder.Create().AddInterceptor(calls);
-        var clientBuilder = SharpClientBuilder.Create().DisableRequestTimeout();
+        var clientBuilder = SharpLinkClientBuilder.Create().DisableRequestTimeout();
         if (transport == "tcp")
         {
             serverBuilder.UseTcp(0, IPAddress.Loopback);
@@ -154,7 +154,7 @@ public sealed class StaticOutputEnumerationTests
         var serverBuilder = SharpLinkServerBuilder.Create();
         serverBuilder.UseTcp(0, IPAddress.Loopback);
         var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
-        var clientBuilder = SharpClientBuilder.Create()
+        var clientBuilder = SharpLinkClientBuilder.Create()
             .UseTcp(IPAddress.Loopback.ToString(), port)
             .UseTimeProvider(clock)
             .DisableRequestTimeout();
@@ -224,7 +224,7 @@ public sealed class StaticOutputEnumerationTests
         serverBuilder.UseTcp(0, IPAddress.Loopback);
         var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
         await using var server = serverBuilder.Build();
-        await using var client = SharpClientBuilder.Create()
+        await using var client = SharpLinkClientBuilder.Create()
             .UseTcp(IPAddress.Loopback.ToString(), port)
             .UseTimeProvider(clock)
             .DisableRequestTimeout()
@@ -569,7 +569,7 @@ public sealed class StaticOutputEnumerationTests
             .ReplaceService<IStaticCancellationService>(implementation);
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         await using var server = builder.Build();
-        await using var client = SharpClientBuilder.Create()
+        await using var client = SharpLinkClientBuilder.Create()
             .UseTcp(IPAddress.Loopback.ToString(), port)
             .DisableRequestTimeout()
             .AddInterceptor(interceptor)
@@ -617,35 +617,35 @@ public sealed class StaticOutputEnumerationTests
         throw new InvalidOperationException("Expected reentrant disposal to be rejected.");
     }
 
-    private sealed class CloseAfterNext : ISharpLinkClientInterceptor
+    private sealed class CloseAfterNext : ISharpLinkInterceptor
     {
         internal IAsyncEnumerator<int>? Reader;
         internal Task? Close;
 
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context, SharpLinkClientInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
-            var invocation = next(context);
+            var invocation = next.InvokeAsync(request);
             if (Reader is { } reader)
                 Close = reader.DisposeAsync().AsTask();
             return invocation;
         }
     }
 
-    private sealed class HeldOutput : ISharpLinkClientInterceptor
+    private sealed class HeldOutput : ISharpLinkInterceptor
     {
         internal readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal Action? OnFirstCall;
         internal CancellationToken LastCancellation;
         internal int Calls;
 
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context, SharpLinkClientInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             LastCancellation = context.CancellationToken;
             if (Interlocked.Increment(ref Calls) == 1)
                 OnFirstCall?.Invoke();
-            return ValueTask.FromResult(new SharpLinkClientInvocationResult(Items()));
+            return ValueTask.FromResult((TResponse)(object)Items());
         }
 
         private async IAsyncEnumerable<int> Items()
@@ -689,17 +689,18 @@ public sealed class StaticOutputEnumerationTests
             throw new InvalidOperationException(message);
     }
 
-    private sealed class CallCounter : ISharpLinkServerInterceptor
+    private sealed class CallCounter : ISharpLinkInterceptor
     {
         private int _count;
         internal int Count => Volatile.Read(ref _count);
         internal string? LastLabel { get; private set; }
 
-        public ValueTask InvokeAsync(SharpLinkServerInvocationContext context, SharpLinkServerInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
-            LastLabel = context.Metadata?.FirstOrDefault(entry => entry.Key == "label").Value;
+            LastLabel = context.Call.Metadata?.FirstOrDefault(entry => entry.Key == "label").Value;
             Interlocked.Increment(ref _count);
-            return next(context);
+            return next.InvokeAsync(request);
         }
     }
 }

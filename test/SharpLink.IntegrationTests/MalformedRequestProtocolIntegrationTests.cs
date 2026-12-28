@@ -28,7 +28,7 @@ public class MalformedRequestProtocolIntegrationTests
             ProtocolV2PayloadCodec.WriteHandshakeRequest(
                 frames,
                 new ProtocolV2HandshakeRequest(
-                    ProtocolV2Constants.MinorVersion,
+                    ProtocolV3Constants.MinorVersion,
                     ProtocolV2Capabilities.None,
                     ProtocolV2Capabilities.None,
                     SharpLinkProtocolOptions.DefaultMaxFramePayloadBytes,
@@ -43,8 +43,8 @@ public class MalformedRequestProtocolIntegrationTests
                 ProtocolV2FrameType.Request,
                 ProtocolV2FrameFlags.None,
                 1);
-            // A request routing prefix requires both interface and method hashes (16 bytes).
-            frames.Write(new byte[sizeof(long)]);
+            // Truncate the generational route by exactly one byte.
+            frames.Write(new byte[ProtocolV3Constants.RequestPrefixBytes - 1]);
             ProtocolV2FrameWriter.EndFrame(frames, requestToken);
 
             await stream.WriteAsync(frames.WrittenMemory);

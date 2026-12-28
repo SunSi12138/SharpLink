@@ -1,12 +1,12 @@
 namespace SharpLink.Runtime;
 
 /// <summary>
-/// Coarse, fixed-cardinality categories for inbound Protocol v2 violations. Values are
+/// Coarse, fixed-cardinality categories for inbound Protocol v3 violations. Values are
 /// mapped to stable lowercase log tokens; never derive them from attacker-controlled text.
 /// </summary>
 internal enum ProtocolViolationReason
 {
-    /// <summary>The frame did not start with the Protocol v2 magic byte.</summary>
+    /// <summary>The frame did not start with the Protocol v3 magic byte.</summary>
     InvalidMagic,
 
     /// <summary>The frame structure, payload shape, or field encoding was malformed.</summary>
@@ -23,7 +23,7 @@ internal enum ProtocolViolationReason
 }
 
 /// <summary>
-/// A Protocol v2 violation that carries its stable low-cardinality classification. The
+/// A Protocol v3 violation that carries its stable low-cardinality classification. The
 /// classification is the only thing the server may forward into structured logs; the message
 /// itself must never be treated as safe log material.
 /// </summary>

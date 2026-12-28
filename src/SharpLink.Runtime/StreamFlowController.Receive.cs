@@ -87,7 +87,7 @@ internal sealed partial class StreamFlowController
     {
         // Connection-threshold flushes are rare. Avoid taking the flow-control gate after every
         // ordinary stream item when there are no cross-stream updates to drain.
-        if (Volatile.Read(ref _consumedCreditUpdates) is null)
+        if (!Volatile.Read(ref _creditUpdatesPending))
         {
             requestId = 0;
             streamId = 0;
@@ -100,7 +100,6 @@ internal sealed partial class StreamFlowController
             var updates = _consumedCreditUpdates;
             if (updates is null || !updates.TryDequeue(out var update))
             {
-                _consumedCreditUpdates = null;
                 requestId = 0;
                 streamId = 0;
                 credit = 0;
@@ -111,7 +110,13 @@ internal sealed partial class StreamFlowController
             streamId = update.Key.StreamId;
             credit = update.Credit;
             if (updates.Count == 0)
-                _consumedCreditUpdates = null;
+            {
+                Volatile.Write(ref _creditUpdatesPending, false);
+                // Reuse a small warm queue. A large fan-out burst must not
+                // leave its backing array attached to the connection.
+                if (updates.EnsureCapacity(0) > MaxRetainedCreditUpdates)
+                    _consumedCreditUpdates = null;
+            }
             return true;
         }
     }
@@ -141,5 +146,45 @@ internal sealed partial class StreamFlowController
             lock (_gate)
                 return _receiveStates.Count;
         }
+    }
+
+    private const int MaxRetainedCreditUpdates = 16;
+
+    private int TakePendingCredit(ReceiveState state)
+    {
+        var delta = state.PendingConsumed;
+        if (delta == 0)
+            return 0;
+        state.PendingConsumed = 0;
+        _pendingConnectionConsumed -= delta;
+        return checked((int)delta);
+    }
+
+    private int FlushPendingConnectionCredit(StreamKey currentKey)
+    {
+        var currentCredit = 0;
+        foreach (var pair in _receiveStates)
+        {
+            var state = pair.Value;
+            var credit = TakePendingCredit(state);
+            if (credit != 0)
+            {
+                if (pair.Key == currentKey)
+                    currentCredit = credit;
+                else
+                {
+                    // Snapshot the key and amount before receive state reuse.
+                    var updates = _consumedCreditUpdates ??= new Queue<ConsumedCreditUpdate>();
+                    updates.Enqueue(new ConsumedCreditUpdate(pair.Key, credit));
+                    if (updates.Count == 1)
+                        Volatile.Write(ref _creditUpdatesPending, true);
+                }
+            }
+            // FlushConsumed and the final RecordConsumed remove completed
+            // streams under this same gate as soon as their debt reaches zero.
+            Debug.Assert(!state.Completed || state.Credit != _streamWindow);
+        }
+
+        return currentCredit;
     }
 }

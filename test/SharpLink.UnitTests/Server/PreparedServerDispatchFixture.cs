@@ -27,21 +27,20 @@ internal sealed class PreparedServerDispatchFixture
     private static readonly OneWayEntry SDispatchOneWay = FindEntry<OneWayEntry>("DispatchOneWayRpc");
     private readonly SharpLinkServer _server;
     private readonly ServerConnectionState _connection;
-    private readonly long _binding;
-    private readonly long _methodId;
+    private readonly RpcRouteId _route;
 
     internal PreparedServerDispatchFixture(SharpLinkServer server, ServerConnectionState connection,
         ServiceRegistration registration, long methodId)
     {
         _server = server;
         _connection = connection;
-        _methodId = methodId;
         if (!registration.Stub.TryPrepareMethod(methodId, out var prepared))
             throw new InvalidOperationException("The fixture does not expose its expected method.");
 
         PrepareRegistration(registration, prepared.Descriptor);
-        if (!connection.PreparedBindings.TryInstall(registration, out _binding))
+        if (!connection.PreparedBindings.TryInstall(registration, out _, out var routes))
             throw new InvalidOperationException("The fixture could not install its prepared Session binding.");
+        _route = routes[0].RouteId;
     }
 
     internal static void PrepareRegistration(ServiceRegistration registration, RpcMethodDescriptor method)
@@ -61,8 +60,7 @@ internal sealed class PreparedServerDispatchFixture
     internal Task DispatchOneWayInput(long requestId)
     {
         var payload = CreatePayload(null);
-        BinaryPrimitives.WriteInt64LittleEndian(payload, _binding);
-        BinaryPrimitives.WriteInt64LittleEndian(payload.AsSpan(sizeof(long)), _methodId);
+        BinaryPrimitives.WriteUInt64LittleEndian(payload, _route.RawValue);
         return SDispatch(_server, _connection, requestId, ProtocolV2FrameFlags.OneWay,
             new(payload), _connection.CallCancellations, default, oneWayInputCount: 1, detachResponse: false);
     }
@@ -71,8 +69,7 @@ internal sealed class PreparedServerDispatchFixture
         ProtocolV2FrameFlags flags = ProtocolV2FrameFlags.None, CancellationToken serverLoopToken = default,
         bool detachResponse = false)
     {
-        BinaryPrimitives.WriteInt64LittleEndian(payload, _binding);
-        BinaryPrimitives.WriteInt64LittleEndian(payload.AsSpan(sizeof(long)), _methodId);
+        BinaryPrimitives.WriteUInt64LittleEndian(payload, _route.RawValue);
         return DispatchRequestPayload(_server, _connection, requestId, flags, new(payload), serverLoopToken, detachResponse);
     }
 
@@ -85,13 +82,13 @@ internal sealed class PreparedServerDispatchFixture
     // real binding for that test and retains it through completion, as the request entry does.
     internal async ValueTask DispatchOneWayInsideCallerScope(long requestId)
     {
-        var preparation = _connection.PreparedBindings.BorrowDispatch(_binding, _methodId, out var use);
+        var preparation = _connection.PreparedBindings.BorrowDispatch(_route, out var use);
         using (use)
         {
             if (!preparation.IsBound || !preparation.HasMethod)
                 throw new InvalidOperationException("The fixture lost the prepared binding or method.");
 
-            var request = new ServerRequestEnvelope(_binding, _methodId, default, default, null);
+            var request = new ServerRequestEnvelope(_route, default, default, null);
             await SDispatchOneWay(_server, _connection, requestId, ProtocolV2FrameFlags.OneWay,
                 ReadOnlySequence<byte>.Empty, _connection.CallCancellations, default,
                 null, request, in preparation, use, 0, null, false, 0, null).ConfigureAwait(false);
@@ -100,9 +97,9 @@ internal sealed class PreparedServerDispatchFixture
 
     private static byte[] CreatePayload(TimeSpan? timeBudget)
     {
-        var payload = new byte[ProtocolV2Constants.RequestPrefixBytes + (timeBudget.HasValue ? sizeof(long) : 0)];
+        var payload = new byte[ProtocolV3Constants.RequestPrefixBytes + (timeBudget.HasValue ? sizeof(long) : 0)];
         if (timeBudget is { } budget)
-            BinaryPrimitives.WriteInt64LittleEndian(payload.AsSpan(ProtocolV2Constants.RequestPrefixBytes), budget.Ticks);
+            BinaryPrimitives.WriteInt64LittleEndian(payload.AsSpan(ProtocolV3Constants.RequestPrefixBytes), budget.Ticks);
         return payload;
     }
 

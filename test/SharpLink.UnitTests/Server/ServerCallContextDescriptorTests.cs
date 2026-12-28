@@ -1,6 +1,5 @@
 using System.Buffers;
 using System.IO.Pipelines;
-using System.Reflection;
 using System.Threading;
 using SharpLink.Server;
 using SharpLink.UnitTests.Runtime;
@@ -9,26 +8,27 @@ namespace SharpLink.UnitTests.Server;
 
 public partial class SharpLinkServerInvocationTests
 {
-    private static readonly MethodInfo CreateCallContextMethod = typeof(SharpLinkServer).GetMethod(
-        "CreateCallContext", BindingFlags.Instance | BindingFlags.NonPublic)
-        ?? throw new MissingMethodException(nameof(SharpLinkServer), "CreateCallContext");
-
     [Test]
     public async Task InterceptedCallContextShouldResolveDescriptorExactlyOnce()
     {
+        var interceptor = new CallContextTestInterceptor();
         await using var server = (SharpLinkServer)SharpLinkServerBuilder.Create()
             .UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .DisableAutomaticServiceRegistration()
             .UseTransport(new IdleListener())
-            .AddInterceptor(new CallContextTestInterceptor())
+            .AddInterceptor(interceptor)
             .Build();
         var input = new Pipe();
         var output = new Pipe();
-        await using var session = RpcSessionTestFixture.CreateSessionOverTestTransport(
-            "descriptor-with-interceptor",
-            input.Reader,
-            output.Writer,
-            RpcSessionTestFixture.ServerOptions());
+        var endpoint = new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 1212);
+        var reads = 0;
+        var transport = RpcSessionTestFixture.Transport("descriptor-with-interceptor", input.Reader, output.Writer);
+        await using var session = new RpcSession(new EndpointProbeTransport(transport, () =>
+        {
+            reads++;
+            return endpoint;
+        }), RpcSessionTestFixture.ServerOptions());
+        RpcSessionTestFixture.CompleteHandshake(session);
         var connection = CreateConnection(session);
         Ensure(connection.MarkReady(null), "connection ready");
 
@@ -48,15 +48,24 @@ public partial class SharpLinkServerInvocationTests
             await using var registration = ServiceRegistration.CreateSingleton(
                 typeof(object), stub, new object(), ownsService: false);
             var prepared = PrepareContextDescriptor(registration, descriptor);
-            var context = (SharpLinkServerInvocationContext)CreateContext(server, connection, prepared, requestId: 42);
+            reads = 0;
+            var snapshot = server.CreateCallContext(connection, prepared, 42, default, null, out var interceptors)!;
+            Ensure(reads == 1, "dispatch setup must capture the transport endpoint before service execution");
+            var bridge = new ServerGeneratedBridge(server, session, connection.CallCancellations);
+            var entry = new RpcGeneratedEntryDeadline(snapshot, interceptors);
+            server.TypedInterceptors.Clear();
+            var reply = await bridge.InvokeUnary<int, int, DescriptorTerminal>(in prepared, 42, 17, default, in entry, default);
+            var context = interceptor.Context;
 
             Ensure(stub.LookupCount == 1,
                 "interceptor context must reuse the descriptor resolved once at publication");
             Ensure(context.Method == descriptor,
                 "interceptor context must expose the exact previously resolved descriptor");
-            Ensure(context.RequestId == 42 && context.ConnectionId == session.Id,
+            Ensure(context.RequestId == 42 && context.Call.SessionId == session.Id,
                 "interceptor context must preserve request and connection identity");
-            Ensure(context.InterceptorGeneration is not null,
+            Ensure(reads == 1 && ReferenceEquals(context.RemoteEndPoint, endpoint),
+                "generated execution must reuse the captured transport endpoint");
+            Ensure(entry.HasTypedInterceptors && reply == 17 && interceptor.Hits == 1,
                 "interceptor context must retain its captured generation");
 
             // A custom stub that lacks the declared method cannot publish a binding;
@@ -106,7 +115,7 @@ public partial class SharpLinkServerInvocationTests
             await using var registration = ServiceRegistration.CreateSingleton(
                 typeof(object), stub, new object(), ownsService: false);
             var prepared = PrepareContextDescriptor(registration, descriptor);
-            var context = CreateContext(server, connection, prepared, requestId: 44);
+            var context = server.CreateCallContext(connection, prepared, 44, default, null, out _);
 
             Ensure(stub.LookupCount == 1,
                 "no-interceptor fast path must not perform another lookup after publication");
@@ -144,28 +153,23 @@ public partial class SharpLinkServerInvocationTests
         return facts.Descriptor;
     }
 
-    private static SharpLinkCallContextSnapshot CreateContext(
-        SharpLinkServer server,
-        ServerConnectionState connection,
-        RpcMethodDescriptor method,
-        long requestId)
-        => (SharpLinkCallContextSnapshot)(CreateCallContextMethod.Invoke(
-            server,
-            [
-                connection,
-                method,
-                requestId,
-                default(RpcDeadline),
-                null,
-                CancellationToken.None
-            ]) ?? throw new Exception("CreateCallContext returned null"));
-
-    private sealed class CallContextTestInterceptor : ISharpLinkServerInterceptor
+    private readonly struct DescriptorTerminal : IRpcGeneratedUnaryTerminal<int, int>
     {
-        public ValueTask InvokeAsync(
-            SharpLinkServerInvocationContext context,
-            SharpLinkServerInvocationDelegate next)
-            => next(context);
+        public ValueTask<int> InvokeAsync(int request, SharpLink.Sdk.SharpLinkMetadata? metadata)
+            => ValueTask.FromResult(request);
+    }
+
+    private sealed class CallContextTestInterceptor : ISharpLinkInterceptor
+    {
+        internal SharpLinkUnaryCallContext Context;
+        internal int Hits;
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+        {
+            Hits++;
+            Context = context;
+            return next.InvokeAsync(request);
+        }
     }
 
     private sealed class CallContextCountingStub(RpcMethodDescriptor descriptor, bool found) : IRpcStub

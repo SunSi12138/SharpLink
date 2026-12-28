@@ -25,7 +25,7 @@ public sealed class SharpLinkClientRuntimeHeartbeatTests
             "initial heartbeat schedule was not armed at ten seconds");
 
         provider.Advance(TimeSpan.FromSeconds(3));
-        Ensure(client.TryUpdateHeartbeatInterval(TimeSpan.FromSeconds(4)).Succeeded,
+        Ensure(client.UpdateHeartbeatInterval(TimeSpan.FromSeconds(4)).Succeeded,
             "the typed interval facade must reschedule this same heartbeat owner");
         var snapshot = client.GetHeartbeatConfigurationSnapshot();
         Ensure(snapshot.Generation == 1 &&
@@ -61,7 +61,7 @@ public sealed class SharpLinkClientRuntimeHeartbeatTests
             "initial five-second heartbeat schedule");
 
         provider.Advance(TimeSpan.FromSeconds(2));
-        client.TryUpdateHeartbeatInterval(TimeSpan.FromSeconds(10)).RequirePublished();
+        client.UpdateHeartbeatInterval(TimeSpan.FromSeconds(10)).RequirePublished();
         await YieldUntilAsync(
             () => provider.EarliestTimerTimestamp == TimeSpan.FromSeconds(10).Ticks,
             "lengthening the interval must replace rather than retain the five-second schedule");
@@ -103,7 +103,7 @@ public sealed class SharpLinkClientRuntimeHeartbeatTests
             provider.Advance(TimeSpan.FromSeconds(3));
 
             var sessionStopped = GetSessionStoppedTask(connection.Session);
-            client.TryUpdateHeartbeatTimeout(TimeSpan.FromSeconds(7)).RequirePublished();
+            client.UpdateHeartbeatTimeout(TimeSpan.FromSeconds(7)).RequirePublished();
             await sessionStopped.WaitAsync(TimeSpan.FromSeconds(2));
             await WaitUntilAsync(
                 () => connection.State == ClientConnectionState.Closed,
@@ -144,7 +144,7 @@ public sealed class SharpLinkClientRuntimeHeartbeatTests
             provider.Advance(TimeSpan.FromSeconds(3));
             var timerCountBeforeUpdate = provider.CreatedTimerCount;
             var owner = (ISharpLinkClientHeartbeatControl)client;
-            Ensure(owner.TryUpdateHeartbeatTimeout(TimeSpan.FromSeconds(20)).Succeeded,
+            Ensure(owner.UpdateHeartbeatTimeout(TimeSpan.FromSeconds(20)).Succeeded,
                 "the direct typed capability must publish the longer timeout");
 
             // Updating the timeout replaces the timer even though its due time is unchanged.
@@ -200,14 +200,14 @@ public sealed class SharpLinkClientRuntimeHeartbeatTests
         var owner = (ISharpLinkClientHeartbeatControl)client;
         var initial = owner.GetHeartbeatConfigurationSnapshot();
 
-        EnsureThrows<ArgumentOutOfRangeException>(() => client.TryUpdateHeartbeatInterval(TimeSpan.Zero));
-        EnsureThrows<ArgumentException>(() => client.TryUpdateHeartbeatInterval(TimeSpan.FromSeconds(10)));
-        EnsureThrows<ArgumentException>(() => client.TryUpdateHeartbeatTimeout(TimeSpan.FromSeconds(5)));
-        EnsureThrows<ArgumentException>(() => client.TryUpdateHeartbeat(TimeSpan.FromSeconds(8), TimeSpan.FromSeconds(7)));
+        EnsureThrows<ArgumentOutOfRangeException>(() => client.UpdateHeartbeatInterval(TimeSpan.Zero));
+        EnsureThrows<ArgumentException>(() => client.UpdateHeartbeatInterval(TimeSpan.FromSeconds(10)));
+        EnsureThrows<ArgumentException>(() => client.UpdateHeartbeatTimeout(TimeSpan.FromSeconds(5)));
+        EnsureThrows<ArgumentException>(() => client.UpdateHeartbeat(TimeSpan.FromSeconds(8), TimeSpan.FromSeconds(7)));
         Ensure(client.GetHeartbeatConfigurationSnapshot() == initial,
             "invalid candidates must not advance the heartbeat generation");
 
-        Ensure(client.TryUpdateHeartbeat(initial.Interval, initial.Timeout).Succeeded &&
+        Ensure(client.UpdateHeartbeat(initial.Interval, initial.Timeout).Succeeded &&
                owner.GetHeartbeatConfigurationSnapshot() == initial,
             "publishing the same complete pair is a no-op");
 
@@ -215,12 +215,12 @@ public sealed class SharpLinkClientRuntimeHeartbeatTests
         var intervalUpdate = Task.Run(async () =>
         {
             await start.Task;
-            return owner.TryUpdateHeartbeatInterval(TimeSpan.FromSeconds(6));
+            return owner.UpdateHeartbeatInterval(TimeSpan.FromSeconds(6));
         });
         var timeoutUpdate = Task.Run(async () =>
         {
             await start.Task;
-            return client.TryUpdateHeartbeatTimeout(TimeSpan.FromSeconds(12));
+            return client.UpdateHeartbeatTimeout(TimeSpan.FromSeconds(12));
         });
         start.SetResult();
         var updates = await Task.WhenAll(intervalUpdate, timeoutUpdate).WaitAsync(TimeSpan.FromSeconds(5));
@@ -234,25 +234,25 @@ public sealed class SharpLinkClientRuntimeHeartbeatTests
 
         await client.ConnectAsync();
         _ = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Ping);
-        client.TryUpdateHeartbeat(TimeSpan.FromSeconds(4), TimeSpan.FromSeconds(12)).RequirePublished();
+        client.UpdateHeartbeat(TimeSpan.FromSeconds(4), TimeSpan.FromSeconds(12)).RequirePublished();
         var published = client.GetHeartbeatConfigurationSnapshot();
         await client.StopAsync();
 
-        Ensure(client.TryUpdateHeartbeatInterval(TimeSpan.FromSeconds(3)).FailureCode ==
+        Ensure(client.UpdateHeartbeatInterval(TimeSpan.FromSeconds(3)).FailureCode ==
                SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
-               client.TryUpdateHeartbeatTimeout(TimeSpan.FromSeconds(15)).FailureCode ==
+               client.UpdateHeartbeatTimeout(TimeSpan.FromSeconds(15)).FailureCode ==
                SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
-               client.TryUpdateHeartbeat(TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(15)).FailureCode ==
+               client.UpdateHeartbeat(TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(15)).FailureCode ==
                SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
             "a stopped client rejects each valid heartbeat write");
-        Ensure(owner.TryUpdateHeartbeatInterval(TimeSpan.FromSeconds(99)).FailureCode ==
+        Ensure(owner.UpdateHeartbeatInterval(TimeSpan.FromSeconds(99)).FailureCode ==
                SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
-               owner.TryUpdateHeartbeatTimeout(TimeSpan.FromSeconds(1)).FailureCode ==
+               owner.UpdateHeartbeatTimeout(TimeSpan.FromSeconds(1)).FailureCode ==
                SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
-               client.TryUpdateHeartbeat(TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(15)).FailureCode ==
+               client.UpdateHeartbeat(TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(15)).FailureCode ==
                SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
             "Stop wins before resolving the other field for a positive partial candidate");
-        EnsureThrows<ArgumentException>(() => client.TryUpdateHeartbeat(TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(4)));
+        EnsureThrows<ArgumentException>(() => client.UpdateHeartbeat(TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(4)));
         Ensure(client.GetHeartbeatConfigurationSnapshot() == published,
             "Stop-rejected updates must leave the last heartbeat generation unchanged");
         Ensure(provider.ActiveTimerCount == 0,

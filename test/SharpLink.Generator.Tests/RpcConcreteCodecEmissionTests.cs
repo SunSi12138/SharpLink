@@ -160,7 +160,7 @@ public sealed class StructCodecPayload
 [SharpLink.Sdk.RpcCodecSemanticIdentity(0x7269UL, 0x726AUL)]
 public struct StructPayloadCodec :
     SharpLink.Abstractions.IRpcCodec<StructCodecPayload>,
-    SharpLink.Abstractions.IRpcSizedCodec<StructCodecPayload>
+    SharpLink.Abstractions.Generated.IRpcSizedCodec<StructCodecPayload>
 {
     private int _state;
 
@@ -190,7 +190,7 @@ public interface IStructCodecContract : SharpLink.Sdk.IService
             "public interface IRpcCodec<T> : IRpcCodec { }",
             """
 public interface IRpcCodec<T> : IRpcCodec { }
-    public interface IRpcSizedCodec<T> { }
+    namespace Generated { public interface IRpcSizedCodec<T> { } }
 """,
             StringComparison.Ordinal);
         source = AddAssemblyAttribute(
@@ -276,7 +276,7 @@ public interface IRpcCodec<T> : IRpcCodec
             """
 using System;
 
-namespace SharpLink.Abstractions
+namespace SharpLink.Abstractions.Generated
 {
     [AttributeUsage(AttributeTargets.Assembly, AllowMultiple = true)]
     public sealed class SharpLinkGeneratedCodecIdentityAttribute : Attribute
@@ -299,15 +299,15 @@ namespace SharpLink.Abstractions
         var owner = CreateMetadataReference(
             "Issue726ReferencedOwner",
             """
-using SharpLink.Abstractions;
+using SharpLink.Abstractions.Generated;
 
 [assembly: SharpLinkGeneratedCodecIdentityAttribute(typeof(Vendor.ReferencedPayload), 0x7265UL, 0x7266UL)]
 [assembly: SharpLinkGeneratedAssemblyManifestAttribute(
     typeof(Vendor.Manifest),
-    5,
-    2,
+    6,
+    3,
     "2.0.0",
-    "sharplink-3.0-api5-prepared-contract-v1")]
+    "sharplink-4.0-api6-route64-schema-v1")]
 
 namespace Vendor
 {

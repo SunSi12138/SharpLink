@@ -53,7 +53,9 @@ internal static class InventoryRunner
             LoggerGeneratorBinding? loggerBinding = null;
             foreach (var reference in project.AnalyzerReferences.OfType<AnalyzerFileReference>())
             {
-                reference.AnalyzerLoadFailed += (_, failure) => failures.Enqueue($"analyzer {failure.ErrorCode}: {failure.Message}");
+                var analyzerPath = InventoryReport.Relative(root, reference.FullPath);
+                reference.AnalyzerLoadFailed += (_, failure) =>
+                    failures.Enqueue($"analyzer {failure.ErrorCode} ({analyzerPath}): {failure.Message}".TrimEnd(' ', ':'));
                 var generators = reference.GetGenerators(LanguageNames.CSharp);
                 foreach (var generator in generators.Where(generator => generator.GetGeneratorType().FullName == LoggerGeneratorBinding.TypeName))
                 {
@@ -63,7 +65,7 @@ internal static class InventoryRunner
                 }
                 analyzers.Add(new
                 {
-                    Path = InventoryReport.Relative(root, reference.FullPath),
+                    Path = analyzerPath,
                     Sha256 = InventoryReport.FileHash(reference.FullPath),
                     Identity = AssemblyName.GetAssemblyName(reference.FullPath).FullName,
                     ModuleVersionId = ReadMvid(reference.FullPath),

@@ -1,4 +1,4 @@
-namespace SharpLink.Abstractions;
+namespace SharpLink.Abstractions.Generated;
 
 /// <summary>
 /// Publishes the deterministic default Codec identity of one closed payload type for downstream

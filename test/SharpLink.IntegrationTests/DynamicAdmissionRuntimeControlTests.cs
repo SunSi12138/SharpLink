@@ -9,7 +9,7 @@ public sealed class DynamicAdmissionRuntimeControlTests
         await using var harness = await Harness.CreateAsync();
         var service = await harness.ClientA.PrepareTestServiceAsync<ITestService>();
         var publicServer = (ISharpLinkServer)harness.Server;
-        Ensure(publicServer.TryEnableAdmissionControl(options => options.Global.UseConcurrency(1)).Succeeded,
+        Ensure(publicServer.EnableAdmissionControl(options => options.Global.UseConcurrency(1)).Succeeded,
             "typed enable must publish a generation for future RPCs");
         var program = harness.Server.CurrentAdmissionProgramForTests
             ?? throw new Exception("public enable must publish an admission program");
@@ -31,7 +31,7 @@ public sealed class DynamicAdmissionRuntimeControlTests
 
         Ensure(await service.AddAsync(20, 22) == 42,
             "connection must remain reusable after controlled admission rejection");
-        publicServer.DisableAdmissionControl();
+        publicServer.DisableAdmissionControl().RequirePublished();
         await WaitUntilAsync(() => program.IsReclaimed,
             "disabled public generation reclaims after its final request releases");
         AssertKernelEmpty(harness.Server.AdmissionStateKernelForTests!, "enable/disable request path");
@@ -56,7 +56,7 @@ public sealed class DynamicAdmissionRuntimeControlTests
                     Interlocked.Exchange(ref hookCount, 1) != 0)
                     return;
 
-                publicServer.EnableAdmissionControl(options => options.Global.UseConcurrency(1));
+                publicServer.EnableAdmissionControl(options => options.Global.UseConcurrency(1)).RequirePublished();
                 replacement = owner.CurrentAdmissionProgramForTests
                     ?? throw new Exception("public enable must publish inside the capture seam");
                 held = replacement.Controller.AcquireAsync(
@@ -80,7 +80,7 @@ public sealed class DynamicAdmissionRuntimeControlTests
         {
             SharpLinkServer.AfterAdmissionCaptureForTests = null;
             held.Lease?.Dispose();
-            publicServer.DisableAdmissionControl();
+            publicServer.DisableAdmissionControl().RequirePublished();
         }
 
         if (replacement is not null)
@@ -107,9 +107,9 @@ public sealed class DynamicAdmissionRuntimeControlTests
         try
         {
             await TestService.WaitForBlockingAddStartedAsync().WaitAsync(TimeSpan.FromSeconds(5));
-            Ensure(publicServer.TryDisableAdmissionControl().Succeeded,
+            Ensure(publicServer.DisableAdmissionControl().Succeeded,
                 "typed disable must succeed during an active invocation");
-            publicServer.DisableAdmissionControl();
+            publicServer.DisableAdmissionControl().RequirePublished();
             Ensure(original.IsRetired && !original.IsReclaimed && original.ActiveUses == 1,
                 "disable must retire the current program without cancelling its captured active request");
             Ensure(await secondService.AddAsync(20, 22) == 42,
@@ -165,7 +165,7 @@ public sealed class DynamicAdmissionRuntimeControlTests
 
             await WaitUntilAsync(() => original.Controller.QueuedCalls == 1,
                 "target request must enter the enabled generation queue before disable");
-            publicServer.DisableAdmissionControl();
+            publicServer.DisableAdmissionControl().RequirePublished();
             Ensure(original.IsRetired && !original.IsReclaimed && original.ActiveUses == 2,
                 "active and queued captures must keep the retired generation alive");
             Ensure(await secondService.AddAsync(3, 4) == 7,
@@ -229,7 +229,7 @@ public sealed class DynamicAdmissionRuntimeControlTests
         try
         {
             await TestService.WaitForBlockingAddStartedAsync().WaitAsync(TimeSpan.FromSeconds(5));
-            publicServer.DisableAdmissionControl();
+            publicServer.DisableAdmissionControl().RequirePublished();
             var first = await CaptureFailureAsync(rejectedService.AddAsync(20, 22).AsTask());
             var second = await CaptureFailureAsync(rejectedService.AddAsync(20, 22).AsTask());
             Ensure(IsExpectedCapacityRejection(first, perConnection) && IsExpectedCapacityRejection(second, perConnection) &&
@@ -270,7 +270,7 @@ public sealed class DynamicAdmissionRuntimeControlTests
                 options.MaxQueuedCalls = 2;
                 options.MaxQueuedBytes = 64 * 1024;
                 options.MaxQueueDelay = TimeSpan.FromSeconds(10);
-            });
+            }).RequirePublished();
             var program = harness.Server.CurrentAdmissionProgramForTests!;
             var held = await program.Controller.AcquireAsync(
                 CreateAdmissionContext(), 1, allowQueue: false, CancellationToken.None);
@@ -413,11 +413,11 @@ public sealed class DynamicAdmissionRuntimeControlTests
             var server = (SharpLinkServer)serverBuilder.Build();
             var serverTask = RunServerAsync(server, serverCancellation.Token);
 
-            var clientA = SharpClientBuilder.Create().DisableRequestTimeout()
+            var clientA = SharpLinkClientBuilder.Create().DisableRequestTimeout()
                 .UseHeartbeat(TimeSpan.FromMilliseconds(250), TimeSpan.FromSeconds(5))
                 .UseTcp(IPAddress.Loopback.ToString(), port)
                 .Build();
-            var clientB = SharpClientBuilder.Create().DisableRequestTimeout()
+            var clientB = SharpLinkClientBuilder.Create().DisableRequestTimeout()
                 .UseHeartbeat(TimeSpan.FromMilliseconds(250), TimeSpan.FromSeconds(5))
                 .UseTcp(IPAddress.Loopback.ToString(), port)
                 .Build();

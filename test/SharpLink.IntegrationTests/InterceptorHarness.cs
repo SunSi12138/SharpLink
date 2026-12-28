@@ -24,8 +24,8 @@ internal sealed class InterceptorHarness : IAsyncDisposable
     }
 
     public static async Task<InterceptorHarness> CreateAsync(
-        ISharpLinkClientInterceptor? clientInterceptor = null,
-        ISharpLinkServerInterceptor? serverInterceptor = null,
+        ISharpLinkInterceptor? clientInterceptor = null,
+        ISharpLinkInterceptor? serverInterceptor = null,
         IRpcExceptionMapper? exceptionMapper = null,
         bool enableDetailedErrors = false,
         TimeSpan? requestTimeout = null,
@@ -50,7 +50,7 @@ internal sealed class InterceptorHarness : IAsyncDisposable
         var server = serverBuilder.Build();
         var serverTask = Task.Run(() => server.RunUntilStoppedAsync(cts.Token).AsTask(), CancellationToken.None);
 
-        var clientBuilder = SharpClientBuilder.Create().DisableRequestTimeout()
+        var clientBuilder = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), port)
             .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(2));
         if (clientInterceptor is not null)
@@ -63,7 +63,9 @@ internal sealed class InterceptorHarness : IAsyncDisposable
         try
         {
             await client.ConnectAsync(cts.Token);
-            var proxy = client.CreateProxy<IInterceptorTestService>();
+            // Tests that deliberately keep the proxy unprepared exercise explicit gating.
+            var proxy = client.CreateProxy<IInterceptorTestService>(
+                prepare ? null : new RpcProxyOptions { RequireExplicitPreparation = true });
             if (prepare)
                 await proxy.PrepareAsync(TimeSpan.FromSeconds(5), cts.Token);
             return new InterceptorHarness(cts, serverTask, server, client, proxy);

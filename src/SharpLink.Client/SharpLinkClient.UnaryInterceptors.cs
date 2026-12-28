@@ -21,15 +21,14 @@ internal sealed partial class SharpLinkClient
         ArgumentNullException.ThrowIfNull(responseCodec);
         cancellationToken.ThrowIfCancellationRequested();
         RequirePreparedRpcShape(method);
-        var interceptors = CaptureInterceptorGenerationForInvocation();
         var control = ResolveCallControlForInvocation(
-            method, metadata, includeClientDefault: true, interceptors, in parent, metricIdentity, typedSelection) with
+            method, metadata, includeClientDefault: true, in parent, metricIdentity, typedSelection) with
         { PreparedSite = prepared };
         var telemetryEnabled = SharpLinkTelemetry.ClientCallsEnabled;
         Interlocked.Increment(ref _activeLogicalInvocations);
         // A bare one-attempt Unary releases its logical count with the pending result.
         // A prepared idempotent call can use that path with its captured disabled generation.
-        if (!telemetryEnabled && control.TypedInterceptors is null && interceptors.Count == 0 && _endpointAdmissionPolicy is null &&
+        if (prepared.AutoBind is null && !telemetryEnabled && control.TypedInterceptors is null && _endpointAdmissionPolicy is null &&
             (!method.IsIdempotent ||
              (control.RetryGeneration is { Enabled: false } &&
               !ReferenceEquals(control.SiteForDispatch, PreparedBindingSite.Unprepared))))
@@ -40,27 +39,11 @@ internal sealed partial class SharpLinkClient
             ValueTask<TResponse> invocation;
             if (telemetryEnabled)
             {
-                var launch = StartObservedUnary(method, request, requestCodec, responseCodec, interceptors, control,
+                var launch = StartObservedUnary(method, request, requestCodec, responseCodec, control,
                     cancellationToken, metricIdentity, unaryLifetime).GetAwaiter().GetResult();
                 return CompleteObservedLogicalInvocation(launch);
             }
-            if (interceptors.Count != 0)
-            {
-                var poolChain = CanPoolUnaryInterceptorChain<TRequest, TResponse>(
-                    control.Deadline, _runtimeContext.TimeProvider);
-                invocation = InvokeUnaryInterceptedAsync(method, request, requestCodec, responseCodec,
-                    interceptors, control, cancellationToken, poolChain, unaryLifetime);
-                // CompleteLogicalInvocation may return an already-completed
-                // invocation directly. Consume the new inner pooled frame
-                // here in both cases. Keep the ordinary completed observer
-                // for synchronous results/errors; pending public results
-                // retain the existing pooled logical observer policy.
-                if (poolChain)
-                    return typeof(TResponse).IsCollectible
-                        ? AwaitLogicalInvocationAsync(invocation)
-                        : UnaryCompletionObserver<TResponse>.ObserveLogical(invocation, this, consumeCompleted: true);
-            }
-            else if (control.TypedInterceptors is not null)
+            if (control.TypedInterceptors is not null)
             {
                 invocation = InvokeConfiguredUnaryAsync(method, request, requestCodec, responseCodec, control,
                     cancellationToken, unaryLifetime);
@@ -69,6 +52,9 @@ internal sealed partial class SharpLinkClient
                     _runtimeContext.TimeProvider, cancellationToken, unaryLifetime))
                     return UnaryCompletionObserver<TResponse>.ObserveLogical(invocation, this, consumeCompleted: true);
             }
+            else if (prepared.AutoBind is not null)
+                invocation = BindAndInvokeUnaryAsync(method, request, requestCodec, responseCodec, control,
+                    cancellationToken, metricIdentity);
             else if (HasEnabledUnaryRetryGeneration(in method, ref control))
                 return InvokeDirectUnaryRetryAndCompleteAsync(
                     in method, in request, requestCodec, responseCodec, in control, cancellationToken);
@@ -88,29 +74,25 @@ internal sealed partial class SharpLinkClient
     private ValueTask<TResponse> InvokeConfiguredUnaryAsync<TRequest, TResponse>(RpcMethodDescriptor method,
         TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
         ResolvedCallControl control, CancellationToken cancellationToken,
-        UnaryModuleLifetime? lifetime, bool deadlineEnforcedOutside = false, RpcMetricIdentity? metricIdentity = null)
+        UnaryModuleLifetime? lifetime, RpcMetricIdentity? metricIdentity = null)
     {
         if (control.TypedInterceptors is not { } chain)
             return InvokeUnaryWithOptionalRetryAsync(method, request, requestCodec, responseCodec, control, cancellationToken, metricIdentity);
 
-        var projection = requestCodec as IRpcGeneratedUnaryClientRequest<TRequest>;
-        if (projection is null && typeof(TRequest) != typeof(RpcEmptyRequest))
-            return ValueTask.FromException<TResponse>(new SharpLinkException(SharpLinkErrorCode.FailedPrecondition,
-                "Regenerate the local Client proxy to enable typed Unary interception."));
         if (lifetime is not null && !lifetime.TryRetain())
             return ValueTask.FromException<TResponse>(new SharpLinkException(SharpLinkErrorCode.Unavailable, "RPC module is draining."));
 
         var clock = _runtimeContext.TimeProvider;
         var context = new SharpLinkUnaryCallContext(method,
-            new SharpLinkCallContextValue(null, null, control.Metadata, control.Deadline, clock), cancellationToken);
+            new SharpLinkCallContextValue(null, null, control.Metadata, control.Deadline, clock), cancellationToken)
+        { DeadlineSink = control.LogicalCall };
         var terminal = new UnaryTerminal<TRequest, TResponse>(
             this, method, requestCodec, responseCodec, control, cancellationToken, metricIdentity);
         ValueTask<TResponse> physical;
         try
         {
-            physical = projection is not null
-                ? projection.InterceptAsync<TResponse, UnaryTerminal<TRequest, TResponse>>(chain, request, context, terminal)
-                : chain.InvokeAsync<TRequest, TResponse, UnaryTerminal<TRequest, TResponse>>(request, context, terminal);
+            physical = InvokeTypedGeneratedAsync<TRequest, TResponse, UnaryTerminal<TRequest, TResponse>>(
+                chain, request, requestCodec, context, terminal);
         }
         catch
         {
@@ -123,21 +105,12 @@ internal sealed partial class SharpLinkClient
         if (!method.ResponseNullable && default(TResponse) is null)
             physical = ValidateTypedUnaryResponseAsync(physical);
 
-        var deadline = deadlineEnforcedOutside ? default : control.Deadline;
+        var deadline = control.Deadline;
         if (!deadline.HasValue && !cancellationToken.CanBeCanceled)
             return physical;
-        var useOwner = !deadlineEnforcedOutside &&
-            CanUseTypedOwner<TRequest, TResponse>(deadline, clock, cancellationToken, lifetime);
-        if (useOwner && physical.IsCompletedSuccessfully)
-        {
-            var result = physical.Result;
-            if (deadline.HasValue && deadline.IsExpired(clock))
-            {
-                control.LogicalCall?.TryClaimDeadline();
-                return ValueTask.FromException<TResponse>(CreateDeadlineExceededException());
-            }
-            return ValueTask.FromResult(result);
-        }
+        var useOwner = CanUseTypedOwner<TRequest, TResponse>(deadline, clock, cancellationToken, lifetime);
+        if (physical.IsCompletedSuccessfully && !cancellationToken.IsCancellationRequested)
+            return CompleteConfiguredScalar(physical, in control);
         if (useOwner && !physical.IsCompleted)
             return UnaryInterceptorDeadlineRace.Rent(physical, deadline)
                 .StartDirectAsync(control.LogicalCall, cancellationToken);
@@ -150,9 +123,9 @@ internal sealed partial class SharpLinkClient
         IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec, ResolvedCallControl control,
         CancellationToken cancellationToken, RpcMetricIdentity? metricIdentity) : IRpcGeneratedUnaryTerminal<TRequest, TResponse>
     {
-        public ValueTask<TResponse> InvokeAsync(TRequest request)
+        public ValueTask<TResponse> InvokeAsync(TRequest request, SharpLinkMetadata? metadata)
             => client.InvokeUnaryWithOptionalRetryAsync(
-                method, request, requestCodec, responseCodec, control, cancellationToken, metricIdentity);
+                method, request, requestCodec, responseCodec, control with { Metadata = metadata }, cancellationToken, metricIdentity);
     }
 
     private static async ValueTask<TResponse> ValidateTypedUnaryResponseAsync<TResponse>(ValueTask<TResponse> pending)
@@ -168,12 +141,22 @@ internal sealed partial class SharpLinkClient
 
     // Keep the shared stock independent of collectible closures, large payloads
     // and dynamic module leases. All other shapes retain the existing Task path.
-    private static bool CanUseTypedOwner<TRequest, TResponse>(RpcDeadline deadline,
-        TimeProvider clock, CancellationToken cancellationToken, UnaryModuleLifetime? lifetime)
+    internal static bool CanUseTypedOwner<TRequest, TResponse>(RpcDeadline deadline,
+        TimeProvider clock, CancellationToken cancellationToken = default, UnaryModuleLifetime? lifetime = null)
         => lifetime is null && ReferenceEquals(clock, TimeProvider.System) &&
             (deadline.HasValue || cancellationToken.CanBeCanceled) &&
             !typeof(TRequest).IsCollectible && !typeof(TResponse).IsCollectible &&
             !RuntimeHelpers.IsReferenceOrContainsReferences<TResponse>() && Unsafe.SizeOf<TResponse>() <= 16;
+
+    private ValueTask<TResponse> CompleteConfiguredScalar<TResponse>(
+        ValueTask<TResponse> physical, in ResolvedCallControl control)
+    {
+        var result = physical.Result;
+        if (!control.Deadline.IsExpired(_runtimeContext.TimeProvider))
+            return ValueTask.FromResult(result);
+        control.LogicalCall?.TryClaimDeadline();
+        return ValueTask.FromException<TResponse>(CreateDeadlineExceededException());
+    }
 
     private static async ValueTask<TResponse> WaitForConfiguredUnaryAsync<TResponse>(Task<TResponse> physical,
         RpcDeadline deadline, TimeProvider clock, ClientLogicalCallState? logical, CancellationToken cancellationToken)

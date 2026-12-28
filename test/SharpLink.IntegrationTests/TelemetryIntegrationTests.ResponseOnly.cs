@@ -10,7 +10,7 @@ public partial class TelemetryIntegrationTests
     {
         await using var harness = await InterceptorHarness.CreateAsync();
         var response = new RejectFirstResponse();
-        harness.Server.TypedInterceptors.Add(SharpLinkInterceptorRegistration.Response(response));
+        harness.Server.TypedInterceptors.Add(SharpLinkInterceptorRegistration.Response<int>(response.OnResponse));
         var service = harness.Service;
         using var meter = new ResponseMeter();
 
@@ -113,7 +113,7 @@ public partial class TelemetryIntegrationTests
         }
     }
 
-    internal sealed class RejectFirstResponse : ISharpLinkResponseInterceptor<int>
+    internal sealed class RejectFirstResponse
     {
         private int _hits;
         internal int Hits => Volatile.Read(ref _hits);

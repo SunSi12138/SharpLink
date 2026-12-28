@@ -66,16 +66,16 @@ public sealed class UnaryStageReceiptForwardingTests
     }
 
     [Test]
-    public async Task LegacyUnaryCompatibilityStageNeverSharesAReceipt()
+    public async Task FilteredAroundStageRetainsItsOwnReceipt()
     {
         var reply = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
         var capture = new Forwarder();
-        var result = Run([new(new LegacyForwarder(capture)), new(new Forwarder())], reply.Task);
+        var result = Run([SharpLinkInterceptorRegistration.AroundRequest<int>(capture).Stage, new(new Forwarder())], reply.Task);
         var pending = !result.IsCompleted;
         var shared = result.Equals(capture.Child);
         reply.SetResult(41);
 
-        Check(pending && !shared, "Legacy Unary compatibility stages must retain their own observation boundaries.");
+        Check(pending && !shared, "Filtered around stages must retain their own observation boundaries.");
         Check(await result.AsTask().WaitAsync(TimeSpan.FromSeconds(5)) == 41, "The unchanged path must return the terminal result.");
     }
 
@@ -96,18 +96,11 @@ public sealed class UnaryStageReceiptForwardingTests
 
     private readonly struct Terminal(Task<int> reply, Action? observe) : IRpcGeneratedUnaryTerminal<int, int>
     {
-        public ValueTask<int> InvokeAsync(int request)
+        public ValueTask<int> InvokeAsync(int request, SharpLink.Sdk.SharpLinkMetadata? metadata)
         {
             observe?.Invoke();
             return new(reply);
         }
-    }
-
-    private sealed class LegacyForwarder(Forwarder capture) : ISharpLinkUnaryInterceptor
-    {
-        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
-            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
-            => capture.InvokeAsync(request, context, next);
     }
 
     private sealed class Forwarder(Action? before = null) : ISharpLinkInterceptor
@@ -119,7 +112,8 @@ public sealed class UnaryStageReceiptForwardingTests
         {
             before?.Invoke();
             var child = next.InvokeAsync(request);
-            Child = (ValueTask<int>)(object)child;
+            Check(typeof(TResponse) == typeof(int), "the forwarding probe expects an integer result");
+            Child = System.Runtime.CompilerServices.Unsafe.As<ValueTask<TResponse>, ValueTask<int>>(ref child);
             return child;
         }
     }

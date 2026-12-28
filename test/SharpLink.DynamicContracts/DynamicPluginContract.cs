@@ -14,7 +14,7 @@ public sealed partial class DynamicPayload
 }
 
 [RpcContract]
-public interface IDynamicPluginService : IService
+public partial interface IDynamicPluginService : IService
 {
     ValueTask<int> UnaryAsync(int value, CancellationToken cancellationToken);
 
@@ -87,7 +87,7 @@ public interface IFlakyConnectionService : IService
     ValueTask<int> TouchAsync(int value, CancellationToken cancellationToken);
 }
 
-[RpcContract]
+[RpcContract, SharpLink.Abstractions.SharpLinkDiscoverable]
 public interface IRetiredConnectionService : IService
 {
     ValueTask<int> TouchAsync(int value, CancellationToken cancellationToken);

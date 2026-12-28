@@ -19,7 +19,7 @@ public sealed class SharpLinkClientContractDependencyTests
     [Test]
     public async Task DynamicDependencyValidationShouldIncludeContractDependencies()
     {
-        await using var client = SharpClientBuilder.Create()
+        await using var client = SharpLinkClientBuilder.Create()
             .UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .DisableRequestTimeout()
             .UseTcp("127.0.0.1", 1)
@@ -46,7 +46,7 @@ public sealed class SharpLinkClientContractDependencyTests
     [Test]
     public async Task ClientUnregisterShouldProtectContractDependencies()
     {
-        await using var client = SharpClientBuilder.Create()
+        await using var client = SharpLinkClientBuilder.Create()
             .UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .DisableRequestTimeout()
             .UseTcp("127.0.0.1", 1)
@@ -99,7 +99,7 @@ public sealed class SharpLinkClientContractDependencyTests
     [Test]
     public async Task StaleApi4DescriptorAbiShouldBeRejectedBeforeManifestActivation()
     {
-        await using var client = SharpClientBuilder.Create()
+        await using var client = SharpLinkClientBuilder.Create()
             .UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .DisableRequestTimeout()
             .UseTcp("127.0.0.1", 1)

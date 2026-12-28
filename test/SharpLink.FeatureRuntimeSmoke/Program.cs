@@ -11,6 +11,8 @@ using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using SharpLink.Abstractions;
+using SharpLink.Abstractions.Generated;
+using SharpLink.Abstractions.Versioning;
 using SharpLink.Benchmarks;
 using SharpLink.Client;
 using SharpLink.Sdk;
@@ -94,7 +96,7 @@ internal static class Program
             .ReplaceService<IRpcAllocationBaseline>(service);
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         await using var server = builder.Build();
-        await using var client = SharpClientBuilder.Create().UseTcp(IPAddress.Loopback.ToString(), port)
+        await using var client = SharpLinkClientBuilder.Create().UseTcp(IPAddress.Loopback.ToString(), port)
             .DisableRequestTimeout().Build();
         await server.StartAsync(token);
         await client.ConnectAsync(token);

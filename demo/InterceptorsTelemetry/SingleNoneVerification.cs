@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using DemoBase;
 using SharpLink.Abstractions;
+using SharpLink.Abstractions.Generated;
 using SharpLink.Runtime;
 
 internal static class SingleNoneVerification

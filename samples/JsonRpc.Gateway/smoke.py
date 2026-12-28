@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""Publish or reuse a gateway, start it on an ephemeral port and exercise both clients."""
+import argparse
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parent
+PROJECT = ROOT / "JsonRpc.Gateway.csproj"
+
+
+def publish(output, aot, no_restore):
+    command = ["dotnet", "publish", str(PROJECT), "-c", "Release", "-o", str(output)]
+    if no_restore:
+        command.append("--no-restore")
+    if aot:
+        command.extend(["--use-current-runtime", "--self-contained", "true", "-p:PublishAot=true",
+                        "-p:ILLinkTreatWarningsAsErrors=true", "-p:TrimmerSingleWarn=false"])
+    else:
+        command.extend(["--no-self-contained", "-p:UseAppHost=false"])
+    subprocess.run(command, cwd=ROOT, check=True)
+    extension = (".exe" if os.name == "nt" else "") if aot else ".dll"
+    return output / (PROJECT.stem + extension)
+
+
+def ready_port(server, log):
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if server.poll() is not None:
+            raise RuntimeError(f"Gateway exited with code {server.returncode} before startup")
+        text = log.read_text(encoding="utf-8", errors="replace")
+        match = re.search(r"^JSONRPC_READY http://127\.0\.0\.1:(\d+)/?\r?$", text, re.MULTILINE)
+        if match and 0 < int(match[1]) <= 65535:
+            return match[1]
+        time.sleep(0.05)
+    raise TimeoutError("Gateway did not announce its loopback address")
+
+
+def exercise(gateway, log, node):
+    if not gateway.is_file():
+        raise FileNotFoundError(gateway)
+    command = (["dotnet"] if gateway.suffix.lower() == ".dll" else []) + [str(gateway)]
+    token = secrets.token_urlsafe(32)
+    env = dict(os.environ, SHARPLINK_SAMPLE_PORT="0", SHARPLINK_SAMPLE_TOKEN=token)
+    with log.open("wb") as output:
+        server = subprocess.Popen(command, cwd=gateway.parent, stdout=output, stderr=subprocess.STDOUT, env=env)
+    try:
+        env["SHARPLINK_SAMPLE_PORT"] = ready_port(server, log)
+        for client in ([sys.executable, "-B", "python/client.py"], [node, "node/client.mjs"]):
+            subprocess.run(client, check=True, cwd=ROOT, env=env, timeout=45)
+        if server.poll() is not None:
+            raise RuntimeError("Gateway stopped unexpectedly")
+    except Exception:
+        # Keep the random sample credential out of failure reports.
+        text = log.read_text(encoding="utf-8", errors="replace")
+        print(text.replace(token, "[redacted]"), file=sys.stderr)
+        raise
+    finally:
+        if server.poll() is None:
+            server.terminate()
+            try:
+                server.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+                raise
+    if os.name != "nt" and server.returncode:
+        raise RuntimeError(f"Gateway shutdown failed with code {server.returncode}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--aot", action="store_true", help="publish and exercise a NativeAOT executable")
+    mode.add_argument("--gateway", type=Path, help="use an existing sample .dll or native executable")
+    parser.add_argument("--no-restore", action="store_true", help="pass --no-restore to dotnet publish")
+    args = parser.parse_args()
+    node = shutil.which("node")
+    if not node:
+        parser.error("Install Node.js 20 or newer")
+    with tempfile.TemporaryDirectory(prefix="sharplink-jsonrpc-") as folder:
+        root = Path(folder)
+        gateway = args.gateway.resolve() if args.gateway else publish(root / "publish", args.aot, args.no_restore)
+        exercise(gateway, root / "gateway.log", node)
+    print("JSONRPC_SMOKE_OK")
+
+
+if __name__ == "__main__":
+    main()

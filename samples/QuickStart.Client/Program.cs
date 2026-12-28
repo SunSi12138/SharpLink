@@ -7,17 +7,14 @@ using SharpLink.Sdk;
 
 const int port = 50051;
 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-await using var client = SharpClientBuilder.Create()
+await using var client = SharpLinkClientBuilder.Create()
     .UseRequestTimeout(TimeSpan.FromSeconds(5))
     .UseTcp("127.0.0.1", port)
     .Build();
 
-var proxy = client.CreateProxy<IGreetingService>();
 await client.ConnectAsync(timeout.Token);
-await client.WaitForReadinessAsync(1, timeout.Token);
-await proxy.PrepareAsync(TimeSpan.FromSeconds(5), timeout.Token);
-
-var reply = await proxy.Service.GreetAsync(
+var greetings = client.GetProxy<IGreetingService>();
+var reply = await greetings.GreetAsync(
     new GreetingRequest { Name = "SharpLink" },
     timeout.Token);
 

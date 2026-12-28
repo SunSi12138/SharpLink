@@ -61,7 +61,7 @@ internal static class Tls13RpcRunner
             serverBuilder.ReplaceService<IBenchmarkRpc>(service);
             getCalls = () => service.Calls;
         }
-        var clientBuilder = SharpClientBuilder.Create()
+        var clientBuilder = SharpLinkClientBuilder.Create()
             .UseRuntime(options =>
             {
                 options.PerformanceProfile = profile;

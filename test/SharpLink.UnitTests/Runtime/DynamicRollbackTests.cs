@@ -18,7 +18,7 @@ public class DynamicRollbackTests
     {
         await RollbackState.TestIsolation.WaitAsync();
         Environment.SetEnvironmentVariable("SHARPLINK_ROLLBACK_DISABLE_CODEC", "1");
-        var client = SharpClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+        var client = SharpLinkClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .DisableRequestTimeout()
             .UseTransport(new NoopClientTransport()).Build();
         SharpLinkDynamicModuleLease lease = default;
@@ -74,7 +74,7 @@ public class DynamicRollbackTests
         Environment.SetEnvironmentVariable("SHARPLINK_ROLLBACK_DISABLE_CODEC", "1");
         var ownerProvider = new ManualTimeProvider();
         var unrelatedProvider = new ManualTimeProvider();
-        var client = SharpClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+        var client = SharpLinkClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .DisableRequestTimeout()
             .UseTimeProvider(ownerProvider)
             .UseTransport(new NoopClientTransport())
@@ -206,7 +206,7 @@ public class DynamicRollbackTests
         await RollbackState.TestIsolation.WaitAsync();
         try
         {
-            var client = SharpClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+            var client = SharpLinkClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
                 .DisableRequestTimeout()
                 .UseTransport(new NoopClientTransport()).Build();
             using var loaded = LoadPlugin("client-registration");
@@ -270,7 +270,7 @@ public class DynamicRollbackTests
         await RollbackState.TestIsolation.WaitAsync();
         try
         {
-            var client = SharpClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+            var client = SharpLinkClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
                 .DisableRequestTimeout()
                 .UseTransport(new NoopClientTransport()).Build();
             using var oldPlugin = LoadPlugin("client-old");

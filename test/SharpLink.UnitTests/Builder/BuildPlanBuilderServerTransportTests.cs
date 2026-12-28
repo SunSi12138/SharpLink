@@ -17,7 +17,7 @@ public sealed partial class BuildPlanBuilderTests
     {
         // Issue #805: public Fluent builders are not third-party subclassing SPIs.
         // A sealed CLR type also forbids compilation of derived classes (CS0509).
-        if (!typeof(SharpClientBuilder).IsPublic || !typeof(SharpClientBuilder).IsSealed ||
+        if (!typeof(SharpLinkClientBuilder).IsPublic || !typeof(SharpLinkClientBuilder).IsSealed ||
             !typeof(SharpLinkServerBuilder).IsPublic || !typeof(SharpLinkServerBuilder).IsSealed ||
             !typeof(ISharpLinkServerBuilder).IsAssignableFrom(typeof(SharpLinkServerBuilder)))
         {

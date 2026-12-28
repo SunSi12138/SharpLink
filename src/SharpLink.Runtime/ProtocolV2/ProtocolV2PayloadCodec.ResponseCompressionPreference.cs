@@ -1,9 +1,9 @@
 namespace SharpLink.Runtime;
 
-public static partial class ProtocolV2PayloadCodec
+internal static partial class ProtocolV2PayloadCodec
 {
     /// <summary>Writes one fixed-size response-compression preference update.</summary>
-    public static void WriteResponseCompressionPreferenceUpdate(
+    internal static void WriteResponseCompressionPreferenceUpdate(
         IBufferWriter<byte> writer,
         in ProtocolV2ResponseCompressionPreferenceUpdate update)
     {
@@ -13,7 +13,7 @@ public static partial class ProtocolV2PayloadCodec
     }
 
     /// <summary>Reads one complete fixed-size response-compression preference update.</summary>
-    public static ProtocolV2ResponseCompressionPreferenceUpdate ReadResponseCompressionPreferenceUpdate(
+    internal static ProtocolV2ResponseCompressionPreferenceUpdate ReadResponseCompressionPreferenceUpdate(
         ReadOnlySequence<byte> payload)
     {
         if (payload.Length != sizeof(ulong) + sizeof(byte))
@@ -27,7 +27,7 @@ public static partial class ProtocolV2PayloadCodec
     }
 
     /// <summary>Writes one cumulative response-compression preference acknowledgement.</summary>
-    public static void WriteResponseCompressionPreferenceAck(
+    internal static void WriteResponseCompressionPreferenceAck(
         IBufferWriter<byte> writer,
         in ProtocolV2ResponseCompressionPreferenceAck ack)
     {
@@ -36,7 +36,7 @@ public static partial class ProtocolV2PayloadCodec
     }
 
     /// <summary>Reads one complete cumulative response-compression preference acknowledgement.</summary>
-    public static ProtocolV2ResponseCompressionPreferenceAck ReadResponseCompressionPreferenceAck(
+    internal static ProtocolV2ResponseCompressionPreferenceAck ReadResponseCompressionPreferenceAck(
         ReadOnlySequence<byte> payload)
     {
         if (payload.Length != sizeof(ulong))

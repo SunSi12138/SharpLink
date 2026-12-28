@@ -50,7 +50,7 @@ internal static class RpcOneWayMatrixRunner
             using var output = process.StandardInput.BaseStream;
             var diagnostics = process.StandardError.ReadToEndAsync();
             var port = checked((int)ReceiveInt(input));
-            await using var client = (SharpLinkClient)SharpClientBuilder.Create()
+            await using var client = (SharpLinkClient)SharpLinkClientBuilder.Create()
                 .UseTcp(IPAddress.Loopback.ToString(), port)
                 .UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20))
                 .DisableRequestTimeout()

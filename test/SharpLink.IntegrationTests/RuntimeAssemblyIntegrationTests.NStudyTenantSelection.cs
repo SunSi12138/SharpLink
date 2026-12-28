@@ -34,8 +34,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         await using var second = BuildClient(tenantB);
         await server.StartAsync(ct);
         await Task.WhenAll(first.ConnectAsync(ct).AsTask(), second.ConnectAsync(ct).AsTask());
-        var firstProxy = first.CreateProxy<IConnectionBehaviorService>();
-        var secondProxy = second.CreateProxy<IConnectionBehaviorService>();
+        var options = new RpcProxyOptions { RequireExplicitPreparation = true };
+        var firstProxy = first.CreateProxy<IConnectionBehaviorService>(options);
+        var secondProxy = second.CreateProxy<IConnectionBehaviorService>(options);
         await firstProxy.PrepareAsync(TimeSpan.FromSeconds(5), ct);
         await secondProxy.PrepareAsync(TimeSpan.FromSeconds(5), ct);
         var contractType = typeof(IConnectionBehaviorService);
@@ -78,6 +79,10 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         Ensure(freshA.PreparedBindingCount == 0 && freshB.PreparedBindingCount == 0 &&
                !firstRoute.IsOpenOn(freshA) && !secondRoute.IsOpenOn(freshB),
             "ordinary refresh leaves both fresh sessions without a prepared grant");
+        await ExpectAsync(UseTenantAsync(firstProxy.Service, tenantA), SharpLinkErrorCode.Unavailable);
+        await ExpectAsync(UseTenantAsync(secondProxy.Service, tenantB), SharpLinkErrorCode.Unavailable);
+        Ensure(freshA.ContractBindOperationForDiagnostics == 0 && freshB.ContractBindOperationForDiagnostics == 0,
+            "strict proxies cannot implicitly bind on the fresh tenant sessions");
         await firstProxy.PrepareAsync(TimeSpan.FromSeconds(5), ct);
         await secondProxy.PrepareAsync(TimeSpan.FromSeconds(5), ct);
         Ensure(await firstProxy.Service.RequireTenantAsync(tenantA) == 1 &&
@@ -89,10 +94,14 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         ISharpLinkClient BuildClient(string tenant)
         {
             var payload = System.Text.Encoding.UTF8.GetBytes(tenant);
-            var client = SharpClientBuilder.Create().UseRequestTimeout(TimeSpan.FromSeconds(5))
+            var client = SharpLinkClientBuilder.Create().DisableImplicitContractBinding()
+                .UseRequestTimeout(TimeSpan.FromSeconds(5))
                 .UseAuthenticator(SharpLinkAuthenticator.CreateClient(_ => ValueTask.FromResult<ReadOnlyMemory<byte>>(payload)));
             return (memory is null ? client.UseTcp(IPAddress.Loopback.ToString(), port) : client.UseSharedMemory(memory)).Build();
         }
+
+        static async Task<int> UseTenantAsync(IConnectionBehaviorService service, string tenant)
+            => await service.RequireTenantAsync(tenant);
 
         async Task ExpectAsync(Task operation, SharpLinkErrorCode code)
         {

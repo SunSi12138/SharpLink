@@ -1,12 +1,12 @@
 # SharpLink 文档
 
-本文档集以当前 `dev` 的 `3.3.0` 源码为准，不再按旧开发小版本保存用户文档。公开 API 的精确参数、返回值和异常语义同时通过 NuGet 包内 XML 文档提供。
+本文档介绍 SharpLink `4.0.0`。从旧版升级前，请先阅读[分组部署和重新生成要求](migration.md)。公开 API 的精确参数、返回值和异常语义同时通过 NuGet 包内 XML 文档提供。
 
 ## 学习路径
 
 1. [快速开始](getting-started.md)：包引用、契约、服务、Client/Server 生命周期。
 2. [公开 RPC 语义](public-rpc-semantics.md)：面向 code review 的 deadline、readiness、OneWay、replacement 与 retry 边界。
-3. [Control-plane result 与异常契约](control-plane-results.md)：预期运行失败的 structured result / `Try...` 边界，以及保留异常的场景。
+3. [Control-plane result 与异常契约](control-plane-results.md)：运行时配置更新、集群操作的结构化结果与异常边界。
 4. [Desired Session Configuration 与 Rolling Refresh](session-refresh.md)：new-session-only runtime publication、generation 与蓝绿 Session replacement。
 5. [契约与序列化](contracts-and-codecs.md)：五类 RPC、DTO 规则、原生 Codec、SharpPack 与 Adapter。
 6. [调用、流式与取消](calls-and-streaming.md)：deadline、metadata、背压、OneWay 和取消契约。
@@ -20,9 +20,13 @@
 14. [在现有连接上协调服务换代](coordinated-version-change.md)：启用协调、选择参与者、确认恢复和排空。应用自定义清单见 [部署清单 RPC](generation-control.md)。
 15. [限制与调优](limits-and-tuning.md)：默认值、硬上限和性能 Profile。
 16. [故障排查](troubleshooting.md)：常见配置、协议、资源和生命周期错误。
-17. [迁移到 3.0](migration.md)：Generated API 5、协议升级、代理准备和重新生成要求。[Codec 专项迁移](unsafe-blit-3.0-migration.md)覆盖 owner-bound ABI 和序列化策略。
+17. [双向 Peer RPC](peer-rpc.md)介绍身份、同连接回调和排空。
+18. [Schema 和动态客户端](schema-dynamic-client.md)介绍如何发现契约、绑定并调用。
+19. [JSON-RPC 网关](json-rpc.md)包含 Python 与 Node.js 的请求和流式示例。
+20. [SharpLink CLI](cli.md)介绍安装、检查契约和生成客户端接口。
+21. [迁移到 4.0](migration.md)涵盖 Protocol v3、Generated API 6、命名空间与滚动升级。
 
-深入资料：[架构总览](architecture.md)（[Generator](architecture-generator.md) / [Runtime](architecture-runtime.md) / [Client](architecture-client.md) / [Server](architecture-server.md)）、[生产项目引用边界](project-reference-boundaries.md)、[测试项目引用边界](test-project-reference-boundaries.md)、[构建计划与 Builder 单次使用](runtime-phase-11-build-plan.md)、[Protocol v2](protocol-v2.md)、[Desired Session Configuration 与 Rolling Refresh](session-refresh.md)、[UnsafeBlit 兼容性](codec-compatibility.md)、[UnsafeBlit padding 安全评估](unsafe-blit-padding-security.md)、[负载工具](loadtest.md)、[性能基线](performance.md)、[Issue #430 Zstd 可行性与性能证据](issue-430-zstd-evidence.md)、[发布流程](releasing.md)。
+深入资料：[架构总览](architecture.md)（[Generator](architecture-generator.md) / [Runtime](architecture-runtime.md) / [Client](architecture-client.md) / [Server](architecture-server.md)）、[生产项目引用边界](project-reference-boundaries.md)、[测试项目引用边界](test-project-reference-boundaries.md)、[构建计划与 Builder 单次使用](runtime-phase-11-build-plan.md)、[Protocol v3](protocol-v3.md)、[3.x 的 Protocol v2](protocol-v2.md)、[Desired Session Configuration 与 Rolling Refresh](session-refresh.md)、[UnsafeBlit 兼容性](codec-compatibility.md)、[UnsafeBlit padding 安全评估](unsafe-blit-padding-security.md)、[负载工具](loadtest.md)、[性能基线](performance.md)、[Issue #430 Zstd 可行性与性能证据](issue-430-zstd-evidence.md)、[发布流程](releasing.md)。
 
 工程与 CI 资料：[ADR 约定](adr/README.md)、[CI validation tiers](ci-validation-tiers.md)、[PR Fast gate](pr-fast.md)。
 

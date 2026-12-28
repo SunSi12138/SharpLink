@@ -72,7 +72,7 @@ public class SendPumpIdleWakeBenchmarks
         try
         {
             if (!_session.TryCompleteHandshake(new NegotiatedSessionOptions(
-                ProtocolV2Constants.MinorVersion,
+                ProtocolV3Constants.MinorVersion,
                 ProtocolV2Capabilities.None,
                 _context.Protocol.MaxFramePayloadBytes,
                 _context.FlowControl.StreamReceiveWindowBytes,
@@ -234,7 +234,7 @@ public class SendPumpTimedBatchDeadlineBenchmarks
                 _context,
                 new RpcSessionFlushOptions(1024 * 1024, TimeSpan.FromMilliseconds(1))));
         if (!_session.TryCompleteHandshake(new NegotiatedSessionOptions(
-                ProtocolV2Constants.MinorVersion,
+                ProtocolV3Constants.MinorVersion,
                 ProtocolV2Capabilities.None,
                 _context.Protocol.MaxFramePayloadBytes,
                 _context.FlowControl.StreamReceiveWindowBytes,

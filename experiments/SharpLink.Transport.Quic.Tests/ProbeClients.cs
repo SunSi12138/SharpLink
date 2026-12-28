@@ -66,7 +66,7 @@ internal sealed class ProbeClients(ProbeMapping? mapping) : IAsyncDisposable
         _size = mapping is null ? sessions : 1;
         for (var i = 0; i < sessions / _size; i++)
         {
-            var builder = SharpClientBuilder.Create();
+            var builder = SharpLinkClientBuilder.Create();
             if (batching is { } profile)
                 ProbeBatching.Configure(builder, profile);
             if (trace is not null)

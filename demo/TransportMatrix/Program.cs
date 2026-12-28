@@ -20,7 +20,7 @@ static Task RunTcpAsync()
     return RunPairAsync(
         "tcp",
         SharpLinkServerBuilder.Create().UseTcp(port, IPAddress.Loopback),
-        SharpClientBuilder.Create().UseTcp(IPAddress.Loopback.ToString(), port));
+        SharpLinkClientBuilder.Create().UseTcp(IPAddress.Loopback.ToString(), port));
 }
 
 static Task RunNamedPipeAsync()
@@ -29,7 +29,7 @@ static Task RunNamedPipeAsync()
     return RunPairAsync(
         "named-pipe",
         SharpLinkServerBuilder.Create().UseNamedPipe(name),
-        SharpClientBuilder.Create().UseNamedPipe(name));
+        SharpLinkClientBuilder.Create().UseNamedPipe(name));
 }
 
 static async Task RunUdsAsync()
@@ -40,7 +40,7 @@ static async Task RunUdsAsync()
         await RunPairAsync(
             "uds",
             SharpLinkServerBuilder.Create().UseUds(path),
-            SharpClientBuilder.Create().UseUds(path));
+            SharpLinkClientBuilder.Create().UseUds(path));
     }
     finally
     {
@@ -55,7 +55,7 @@ static Task RunSharedMemoryAsync()
     return RunPairAsync(
         "shared-memory",
         SharpLinkServerBuilder.Create().UseSharedMemory(name),
-        SharpClientBuilder.Create().UseSharedMemory(name));
+        SharpLinkClientBuilder.Create().UseSharedMemory(name));
 }
 
 static async Task RunAnonymousPipeAsync()
@@ -66,7 +66,7 @@ static async Task RunAnonymousPipeAsync()
     using var offer = await allocator.AllocateAsync(app.Token);
     var server = serverBuilder.Build();
     var serverTask = DemoTcp.StartServerAsync(server, app.Token);
-    var client = SharpClientBuilder.Create()
+    var client = SharpLinkClientBuilder.Create()
         .UseTransport(offer.CreateLocalClientTransportFactory())
         .UseRequestTimeout()
         .Build();
@@ -87,7 +87,7 @@ static async Task RunAnonymousPipeAsync()
 static async Task RunPairAsync(
     string name,
     SharpLinkServerBuilder serverBuilder,
-    SharpClientBuilder clientBuilder)
+    SharpLinkClientBuilder clientBuilder)
 {
     using var app = new CancellationTokenSource(TimeSpan.FromSeconds(15));
     var server = serverBuilder.Build();

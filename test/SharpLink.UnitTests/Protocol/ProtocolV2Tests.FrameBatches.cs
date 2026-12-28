@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using SharpLink.Sdk;
 
@@ -10,10 +11,13 @@ public partial class ProtocolV2Tests
     {
         const ProtocolV2FrameFlags oneWay = ProtocolV2FrameFlags.OneWay |
             ProtocolV2FrameFlags.Cancellable | ProtocolV2FrameFlags.HasTimeBudget;
+        var timed = new byte[ProtocolV3Constants.RequestPrefixBytes + sizeof(long)];
+        BinaryPrimitives.WriteUInt64LittleEndian(timed, RpcRouteId.Pack(1, 1).RawValue);
+        BinaryPrimitives.WriteInt64LittleEndian(timed.AsSpan(ProtocolV3Constants.RequestPrefixBytes), TimeSpan.TicksPerSecond);
         var frames = new (ProtocolV2FrameType Type, ProtocolV2FrameFlags Flags, ulong Id, byte[] Body)[]
         {
-            (ProtocolV2FrameType.Request, oneWay, 4, new byte[ProtocolV2Constants.RequestPrefixBytes + sizeof(long)]),
-            (ProtocolV2FrameType.Request, 0, 5, new byte[ProtocolV2Constants.RequestPrefixBytes]),
+            (ProtocolV2FrameType.Request, oneWay, 4, timed),
+            (ProtocolV2FrameType.Request, 0, 5, timed[..ProtocolV3Constants.RequestPrefixBytes]),
             (ProtocolV2FrameType.StreamData, 0, 5, [1, 0, 42, 43, 44]),
             (ProtocolV2FrameType.StreamComplete, 0, 5, [1, 0]),
             (ProtocolV2FrameType.Response, 0, 5, []),
@@ -30,7 +34,7 @@ public partial class ProtocolV2Tests
             var offset = 0;
             foreach (var frame in frames)
             {
-                var length = ProtocolV2Constants.HeaderBytes + frame.Body.Length;
+                var length = ProtocolV3Constants.HeaderBytes + frame.Body.Length;
                 var partial = buffer.Slice(0, length - 1);
                 Ensure(!ProtocolV2FrameParser.TryReadFrame(ref partial, Limits, out _, out _) &&
                        partial.Start.Equals(buffer.Start) && partial.Length == length - 1,
@@ -76,7 +80,7 @@ public partial class ProtocolV2Tests
         Append(next);
         Gap();
         var source = new ReadOnlySequence<byte>(first, 5, last, 0);
-        var expected = source.Slice(ProtocolV2Constants.HeaderBytes + max);
+        var expected = source.Slice(ProtocolV3Constants.HeaderBytes + max);
         var buffer = source;
         Ensure(ProtocolV2FrameParser.TryReadFrame(ref buffer, limits, max, out var frame, out var body) &&
                frame.RequestId == 1 && body.Length == max && buffer.Start.Equals(expected.Start) &&
@@ -99,16 +103,16 @@ public partial class ProtocolV2Tests
         CheckViolation(CreateFrame(ProtocolV2FrameType.StreamComplete, 0, 1, [0, 0, 1]), headerOnly: false);
         CheckViolation(CreateFrame(ProtocolV2FrameType.Request,
             ProtocolV2FrameFlags.OneWay | ProtocolV2FrameFlags.HasReturn, 1,
-            new byte[ProtocolV2Constants.RequestPrefixBytes]), headerOnly: true);
+            new byte[ProtocolV3Constants.RequestPrefixBytes]), headerOnly: true);
         CheckViolation(CreateFrame(ProtocolV2FrameType.Request,
             ProtocolV2FrameFlags.OneWay | ProtocolV2FrameFlags.HasTimeBudget, 1,
-            new byte[ProtocolV2Constants.RequestPrefixBytes + sizeof(long) - 1]), headerOnly: false);
+            new byte[ProtocolV3Constants.RequestPrefixBytes + sizeof(long) - 1]), headerOnly: false);
 
         static void CheckViolation(byte[] bytes, bool headerOnly)
         {
             var frame = CreateSegmented(bytes, 2);
             if (headerOnly)
-                frame = frame.Slice(0, ProtocolV2Constants.HeaderBytes);
+                frame = frame.Slice(0, ProtocolV3Constants.HeaderBytes);
             else
             {
                 var partial = frame.Slice(0, frame.Length - 1);

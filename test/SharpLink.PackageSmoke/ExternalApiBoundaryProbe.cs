@@ -12,11 +12,27 @@ internal static class ExternalApiBoundaryProbe
 {
     public static void Run()
     {
+        VerifySchemaPackages();
         VerifyOwnerResolverForwarding();
         VerifyOwnerResolverFailures();
         SizedCodecPackageProbe.Run();
         VerifyExternalInheritance();
         Console.WriteLine("EXTERNAL_API_BOUNDARIES_PASS resolver+sized-codec+inheritance; transport-constructors=compile-only");
+    }
+
+    private static void VerifySchemaPackages()
+    {
+        var version = typeof(SharpLinkException).Assembly.GetName().Version;
+        Verify(typeof(global::SharpLink.Schema.SharpLinkSchemaCodec), "SharpLink.Schema");
+        Verify(typeof(global::SharpLink.DynamicClient.SharpLinkDynamicClient), "SharpLink.DynamicClient");
+        Verify(typeof(global::SharpLink.Interop.JsonRpc.JsonRpcBridgeDispatcher), "SharpLink.Interop.JsonRpc");
+
+        void Verify(Type type, string package)
+        {
+            var identity = type.Assembly.GetName();
+            if (identity.Name != package || identity.Version != version)
+                throw new InvalidOperationException($"Expected {package} {version}, loaded {identity}.");
+        }
     }
 
     // Intentionally never called: SocketServerTransportListener binds immediately.

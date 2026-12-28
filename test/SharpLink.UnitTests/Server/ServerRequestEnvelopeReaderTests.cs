@@ -11,8 +11,7 @@ namespace SharpLink.UnitTests.Server;
 
 public sealed class ServerRequestEnvelopeReaderTests
 {
-    private const long InterfaceHash = 0x112233445566778;
-    private const long MethodHash = 0x776655443322110;
+    private static readonly RpcRouteId Route = RpcRouteId.Pack(0x554433, 0x1122334455);
     private const int MaxMetadataBytes = 1024;
     private static readonly DateTimeOffset UtcNow =
         DateTimeOffset.FromUnixTimeMilliseconds(1_700_000_000_000);
@@ -111,11 +110,12 @@ public sealed class ServerRequestEnvelopeReaderTests
                         writer.Write(payload);
 
                     var wire = writer.WrittenSpan;
-                    Ensure(wire[0] == ProtocolV2Constants.Magic &&
-                           BinaryPrimitives.ReadInt32LittleEndian(wire[1..]) == payload.Length &&
-                           wire[5] == (byte)ProtocolV2FrameType.Request && wire[6] == (byte)flags &&
-                           BinaryPrimitives.ReadUInt64LittleEndian(wire[7..]) == ulong.MaxValue &&
-                           wire[ProtocolV2Constants.HeaderBytes..].SequenceEqual(payload), "plain wire bytes");
+                    Ensure(wire[0] == ProtocolV3Constants.Magic &&
+                           BinaryPrimitives.ReadInt32LittleEndian(wire[4..]) == payload.Length &&
+                           wire[1] == (byte)ProtocolV2FrameType.Request && wire[2] == (byte)flags &&
+                           wire[3] == (byte)RpcFramePriority.Request &&
+                           BinaryPrimitives.ReadUInt64LittleEndian(wire[8..]) == ulong.MaxValue &&
+                           wire[ProtocolV3Constants.HeaderBytes..].SequenceEqual(payload), "plain wire bytes");
                     var frame = new ReadOnlySequence<byte>(writer.WrittenMemory);
                     Ensure(ProtocolV2FrameParser.TryReadFrame(ref frame, limits, out var header, out var contiguous) &&
                            frame.IsEmpty && header == new ProtocolV2FrameHeader(ProtocolV2FrameType.Request, flags, ulong.MaxValue) &&
@@ -174,8 +174,8 @@ public sealed class ServerRequestEnvelopeReaderTests
 
     [Test]
     [Arguments(0)]
-    [Arguments(sizeof(long))]
-    [Arguments((sizeof(long) * 2) - 1)]
+    [Arguments(1)]
+    [Arguments(sizeof(long) - 1)]
     public async Task ReadShouldRejectEveryTruncatedRoutingPrefix(int payloadBytes)
     {
         await using var session = CreateSession(ProtocolV2Capabilities.None);
@@ -200,7 +200,7 @@ public sealed class ServerRequestEnvelopeReaderTests
         for (var length = 0; length < payload.Length; length++)
         {
             var prefix = payload[..length];
-            var message = length < ProtocolV2Constants.RequestPrefixBytes
+            var message = length < ProtocolV3Constants.RequestPrefixBytes
                 ? "Request routing prefix is truncated."
                 : "Request time budget is truncated.";
             foreach (var layout in new[] { new ReadOnlySequence<byte>(prefix), CreateSegmented(prefix, 1) })
@@ -264,15 +264,15 @@ public sealed class ServerRequestEnvelopeReaderTests
     [Test]
     [Arguments("over_limit")]
     [Arguments("truncated_payload")]
-    [Arguments("truncated_varint")]
+    [Arguments("truncated_length")]
     public async Task ReadShouldRejectInvalidMetadataLength(string shape)
     {
         await using var session = CreateSession(ProtocolV2Capabilities.Metadata);
         var tail = shape switch
         {
-            "over_limit" => new byte[] { 5, 1, 2, 3, 4, 5 },
-            "truncated_payload" => new byte[] { 5, 1 },
-            "truncated_varint" => new byte[] { 0x80 },
+            "over_limit" => new byte[] { 5, 0, 0, 0, 1, 2, 3, 4, 5 },
+            "truncated_payload" => new byte[] { 5, 0, 0, 0, 1 },
+            "truncated_length" => new byte[] { 0x80 },
             _ => throw new ArgumentOutOfRangeException(nameof(shape))
         };
         var maxMetadataBytes = shape == "over_limit" ? 4 : MaxMetadataBytes;
@@ -318,7 +318,7 @@ public sealed class ServerRequestEnvelopeReaderTests
         {
             var envelope = ServerRequestEnvelopeReader.Read(
                 session, sequence, ProtocolV2FrameFlags.None, 1, timeProvider);
-            checksum += envelope.InterfaceHash + envelope.Arguments.Length;
+            checksum += unchecked((long)envelope.RouteId.RawValue) + envelope.Arguments.Length;
         }
         return checksum;
     }
@@ -328,8 +328,7 @@ public sealed class ServerRequestEnvelopeReaderTests
         long expectedDeadlineTimestamp,
         byte[] expectedArguments)
     {
-        Ensure(envelope.InterfaceHash == InterfaceHash, "interface hash");
-        Ensure(envelope.MethodHash == MethodHash, "method hash");
+        Ensure(envelope.RouteId == Route, "exact method route");
         Ensure(envelope.RpcDeadline.Timestamp == expectedDeadlineTimestamp,
             "deterministic monotonic deadline");
         Ensure(envelope.Arguments.ToArray().AsSpan().SequenceEqual(expectedArguments),
@@ -342,10 +341,9 @@ public sealed class ServerRequestEnvelopeReaderTests
         byte[] arguments)
     {
         var writer = new ArrayBufferWriter<byte>();
-        var routing = writer.GetSpan(sizeof(long) * 2);
-        BinaryPrimitives.WriteInt64LittleEndian(routing, InterfaceHash);
-        BinaryPrimitives.WriteInt64LittleEndian(routing[sizeof(long)..], MethodHash);
-        writer.Advance(sizeof(long) * 2);
+        var routing = writer.GetSpan(ProtocolV3Constants.RequestPrefixBytes);
+        BinaryPrimitives.WriteUInt64LittleEndian(routing, Route.RawValue);
+        writer.Advance(ProtocolV3Constants.RequestPrefixBytes);
         if (timeBudgetTicks is { } budget)
         {
             var budgetBytes = writer.GetSpan(sizeof(long));
@@ -356,7 +354,8 @@ public sealed class ServerRequestEnvelopeReaderTests
         {
             using var metadataWriter = new PooledByteBufferWriter();
             ProtocolV2PayloadCodec.WriteMetadata(metadataWriter, metadata);
-            ProtocolV2PayloadCodec.WriteVarUInt32(writer, checked((uint)metadataWriter.WrittenCount));
+            BinaryPrimitives.WriteInt32LittleEndian(writer.GetSpan(sizeof(int)), metadataWriter.WrittenCount);
+            writer.Advance(sizeof(int));
             writer.Write(metadataWriter.WrittenSpan);
         }
         writer.Write(arguments);
@@ -365,10 +364,9 @@ public sealed class ServerRequestEnvelopeReaderTests
 
     private static byte[] CreateRoutingPayload(byte[] tail)
     {
-        var payload = new byte[(sizeof(long) * 2) + tail.Length];
-        BinaryPrimitives.WriteInt64LittleEndian(payload, InterfaceHash);
-        BinaryPrimitives.WriteInt64LittleEndian(payload.AsSpan(sizeof(long)), MethodHash);
-        tail.CopyTo(payload, sizeof(long) * 2);
+        var payload = new byte[(ProtocolV3Constants.RequestPrefixBytes) + tail.Length];
+        BinaryPrimitives.WriteUInt64LittleEndian(payload, Route.RawValue);
+        tail.CopyTo(payload, ProtocolV3Constants.RequestPrefixBytes);
         return payload;
     }
 

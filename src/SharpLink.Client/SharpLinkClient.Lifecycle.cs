@@ -59,36 +59,12 @@ internal sealed partial class SharpLinkClient
         CredentialAttempt? credential,
         bool initialBatch = false)
     {
-        using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(
-            cancellationToken,
-            _shutdownCts.Token);
-        RpcSession? session = null;
-        ITransportConnection? connection = null;
+        var dial = new EndpointDial(this);
+        ClientConnection? unpublished = null;
         try
         {
-            connection = await ConnectTransportAsync(transportFactory, attemptCts.Token).ConfigureAwait(false);
-            if (connection is ITransportSecurityInfo securityInfo)
-                LogTlsEstablished(_logger, securityInfo.Protocol, securityInfo.CipherSuite);
-            session = new RpcSession(
-                connection,
-                new RpcSessionCreationOptions(
-                    RpcSessionRole.Client,
-                    _runtimeContext,
-                    _rpcSessionFlushOptions,
-                    _requestCompressionPolicy));
-            connection = null;
-
-            await CompleteHandshakeAsync(session, attemptCts.Token, cancellationToken, credential).ConfigureAwait(false);
-            if (_beforeReadyPublicationTestHook is not null)
-                await _beforeReadyPublicationTestHook(attemptCts.Token).ConfigureAwait(false);
-
-            var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token);
-            var clientConnection = new ClientConnection(
-                this,
-                session,
-                sessionCts,
-                _protocolOptions.MaxPendingRequestsPerConnection,
-                _runtimeContext);
+            var clientConnection = await dial.OpenAsync(null, cancellationToken, credential).ConfigureAwait(false);
+            unpublished = clientConnection;
             var readySession = clientConnection.Session;
             readySession.OnDisconnected += exception => HandleDisconnected(
                 clientConnection,
@@ -114,33 +90,21 @@ internal sealed partial class SharpLinkClient
                 else
                 {
                     _connections.Add(clientConnection);
-                    PublishReadySnapshotLocked();
                     try
                     {
+                        PublishReadySnapshotLocked();
                         ReconcileResponseCompressionPreferenceAfterReadyPublication(readySession);
+                        if (initialBatch)
+                            published = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                        dial.StartSessionLoops(clientConnection, published?.Task);
                     }
-                    catch (Exception exception)
+                    catch
                     {
+                        published?.TrySetResult(false);
                         _connections.Remove(clientConnection);
                         PublishReadySnapshotLocked();
-                        poolException = exception;
+                        throw;
                     }
-                    if (poolException is not null)
-                        goto PublicationFailed;
-                    if (initialBatch)
-                        published = new(TaskCreationOptions.RunContinuationsAsynchronously);
-                    else
-                        readySession.NotifyConnected();
-                    var token = sessionCts.Token;
-                    TrackFrameworkTask(published is null
-                        ? RunHeartbeatSendLoopAsync(clientConnection, token)
-                        : StartInitialSessionLoopAsync(published.Task, clientConnection, token, heartbeat: true),
-                        "HeartbeatSendLoop");
-                    TrackFrameworkTask(published is null
-                        ? RunProcessRequestLoopAsync(clientConnection, token)
-                        : StartInitialSessionLoopAsync(published.Task, clientConnection, token, heartbeat: false),
-                        "ProcessRequestLoop");
-                PublicationFailed:;
                 }
             }
             if (published is not null)
@@ -159,24 +123,19 @@ internal sealed partial class SharpLinkClient
                     published.SetResult(poolException is null);
                 }
             }
-            if (poolException is not null || surplus)
+            if (poolException is not null)
+                throw poolException;
+            unpublished = null;
+            if (surplus)
             {
-                session = null;
                 await clientConnection.DisposeAsync().ConfigureAwait(false);
-                if (poolException is not null)
-                    throw poolException;
                 return null;
             }
-            session = null;
             return clientConnection;
         }
         catch (Exception exception)
         {
-            await RethrowAfterFailedConnectionCleanupAsync(
-                exception,
-                connection,
-                clientConnection: null,
-                session).ConfigureAwait(false);
+            await dial.RethrowAsync(exception, unpublished).ConfigureAwait(false);
             throw new UnreachableException();
         }
     }
@@ -211,6 +170,8 @@ internal sealed partial class SharpLinkClient
         CancellationToken propagatedCancellation,
         CredentialAttempt? credential)
     {
+        if (PeerHost is { } host)
+            ConfigurePeerSession(session, host);
         using var handshakeTimeout = new CancellationTokenSource(
             _protocolOptions.HandshakeTimeout,
             _runtimeContext.TimeProvider);
@@ -261,15 +222,7 @@ internal sealed partial class SharpLinkClient
 
     private void PublishReadySnapshotLocked()
     {
-        var snapshot = new ClientConnection[_connections.Count];
-        var index = 0;
-        foreach (var candidate in _connections)
-        {
-            if (candidate.CanAcceptCalls)
-                snapshot[index++] = candidate;
-        }
-        if (index != snapshot.Length)
-            Array.Resize(ref snapshot, index);
+        var snapshot = EndpointSelectionKernel.CaptureReadyConnections(_connections);
         Volatile.Write(ref _readyConnections, snapshot);
         PublishReadinessFacts(new ClientReadinessFacts(
             ActiveEndpoints: 1,
@@ -366,7 +319,8 @@ internal sealed partial class SharpLinkClient
             _runtimeContext.FlowControl.ConnectionReceiveWindowBytes,
             compressionProviders,
             enableSessionRefresh: session.SupportsSessionRefreshReplacement,
-            enableVersionCoordination: session.HandshakeVersionCoordinationPolicy != VersionCoordinationPolicy.Disabled);
+            enableVersionCoordination: session.HandshakeVersionCoordinationPolicy != VersionCoordinationPolicy.Disabled,
+            enablePeerRpc: session.SupportsPeerRpc);
         var handshakePreference = CaptureResponseCompressionPreference();
         var handshakeRequest = ProtocolV2Negotiator.CreateClientOffer(
             negotiationPolicy,
@@ -374,7 +328,10 @@ internal sealed partial class SharpLinkClient
             authPayload,
             handshakePreference.Generation,
             handshakePreference.Allowed);
-        await session.SendHandshakeRequestAndFlushAsync(handshakeRequest, _protocolOptions, ct).ConfigureAwait(false);
+        var declarations = Volatile.Read(ref _handshakeBindings);
+        var offer = CreateHandshakeOffer(session, handshakeRequest, declarations);
+        await session.SendHandshakeRequestAndFlushAsync(handshakeRequest, _protocolOptions, ct, offer)
+            .ConfigureAwait(false);
 
         var reader = session.Input;
         Exception? handshakeException = null;
@@ -392,7 +349,7 @@ internal sealed partial class SharpLinkClient
                        session.TryReadInboundFrame(
                            ref buffer, _protocolOptions, out var header, out var payload))
                 {
-                    SharpLinkTelemetry.RecordReceivedBytes(ProtocolV2Constants.HeaderBytes + payload.Length);
+                    SharpLinkTelemetry.RecordReceivedBytes(ProtocolV3Constants.HeaderBytes + payload.Length);
                     session.EnsureInboundFrameAllowed(header.Type);
                     try
                     {
@@ -405,11 +362,13 @@ internal sealed partial class SharpLinkClient
                             }
                             else if ((header.Flags & ProtocolV2FrameFlags.Error) == 0)
                             {
-                                var response = ProtocolV2PayloadCodec.ReadHandshakeResponse(payload, _protocolOptions);
+                                var response = ProtocolV2PayloadCodec.ReadHandshakeResponse(
+                                    payload, _protocolOptions, out var bindings);
                                 negotiated = ProtocolV2Negotiator.ValidateServerResponse(
                                     handshakeRequest,
                                     response,
                                     negotiationPolicy);
+                                VerifyHandshakeResults(offer.Desired.Span, bindings);
                                 if (!session.TryCompleteHandshake(negotiated))
                                 {
                                     handshakeException = CreateProtocolViolationException(
@@ -417,6 +376,7 @@ internal sealed partial class SharpLinkClient
                                 }
                                 else
                                 {
+                                    session.InstallHandshakeBindings(bindings);
                                     session.InitializeClientResponseCompressionPreference(handshakePreference);
                                 }
                             }
@@ -448,6 +408,7 @@ internal sealed partial class SharpLinkClient
                             {
                                 manifest = ProtocolV2ContractManifestCodec.Read(payload, _protocolOptions);
                                 PublishRemoteContractManifest(session, manifest);
+                                StartPeerHost(session);
                                 handshakeCompleted = true;
                             }
                         }
@@ -476,6 +437,8 @@ internal sealed partial class SharpLinkClient
 
             if (handshakeCompleted)
             {
+                if (handshakeException is null && offer.Desired.Length < declarations.Length)
+                    await BindOverflowAsync(session, manifest!, declarations, offer.Desired.Length, ct).ConfigureAwait(false);
                 if (handshakeException is SharpLinkException { Code: SharpLinkErrorCode.ProtocolViolation })
                     SharpLinkTelemetry.RecordProtocolFailure("client");
                 return handshakeException;
@@ -506,7 +469,7 @@ internal sealed partial class SharpLinkClient
                        !ct.IsCancellationRequested &&
                        session.TryReadInboundFrame(ref buffer, _protocolOptions, out var header, out var payload))
                 {
-                    SharpLinkTelemetry.RecordReceivedBytes(ProtocolV2Constants.HeaderBytes + payload.Length);
+                    SharpLinkTelemetry.RecordReceivedBytes(ProtocolV3Constants.HeaderBytes + payload.Length);
                     session.MarkActive();
                     session.EnsureInboundFrameAllowed(header.Type);
                     IRpcByteBufferWriter? decodedOwner = null;
@@ -725,6 +688,9 @@ internal sealed partial class SharpLinkClient
         ProtocolV2FrameFlags flags,
         ref ReadOnlySequence<byte> payload)
     {
+        var headers = (flags & ProtocolV2FrameFlags.HasMetadata) != 0
+            ? ProtocolV3FrameParser.ReadOptionalMetadata(ref payload, flags, _protocolOptions.MaxMetadataBytes)
+            : null;
         var isError = (flags & ProtocolV2FrameFlags.Error) != 0;
 
         if (isError)
@@ -733,19 +699,19 @@ internal sealed partial class SharpLinkClient
                 peekedCode == SharpLinkErrorCode.Unavailable)
             {
                 if (connection.PendingCalls.DispatchWireUnavailable(
-                        requestId, payload, flags, _protocolOptions.MaxErrorMessageBytes))
+                        requestId, payload, flags, _protocolOptions.MaxErrorMessageBytes, headers))
                     return;
             }
             else
             {
                 var error = ProtocolV2PayloadCodec.ReadError(payload, flags, _protocolOptions.MaxErrorMessageBytes);
-                if (connection.PendingCalls.DispatchWireError(requestId, in error))
+                if (connection.PendingCalls.DispatchWireError(requestId, in error, headers))
                     return;
             }
         }
         else
         {
-            if (connection.PendingCalls.Dispatch(requestId, ref payload))
+            if (connection.PendingCalls.Dispatch(requestId, ref payload, headers))
                 return;
         }
 

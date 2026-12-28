@@ -25,7 +25,7 @@ public sealed class Stack13ClockTests
         var clock = new CountingClock();
         await using var publicClient = CreateClient(clock);
         var client = (SharpLinkClient)publicClient;
-        Ensure(client.TryUpdateRequestTimeout(TimeSpan.FromSeconds(1)).Succeeded, "timeout publication should succeed");
+        Ensure(client.UpdateRequestTimeout(TimeSpan.FromSeconds(1)).Succeeded, "timeout publication should succeed");
         clock.Reads = 0;
         var call = client.ResolveCallControl(null, true, false, null);
         // Resolution captures the boundary once. Validating it against a second sample belongs to
@@ -33,7 +33,7 @@ public sealed class Stack13ClockTests
         // checkpoint and the publication gate each take their own authoritative sample, and
         // SharpLinkClientDeadlineClockReadTests pins the resulting per-call read budget.
         Ensure(call.Deadline.HasValue && clock.Reads == 1, "timed call captures its boundary once");
-        Ensure(client.TryDisableRequestTimeout().Succeeded, "timeout disable should succeed");
+        Ensure(client.DisableRequestTimeout().Succeeded, "timeout disable should succeed");
         clock.Reads = 0;
         call = client.ResolveCallControl(null, true, false, null);
         Ensure(!call.Deadline.HasValue && clock.Reads == 0, "disable only affects future calls");
@@ -119,7 +119,7 @@ public sealed class Stack13ClockTests
     }
 
     private static ISharpLinkClient CreateClient(TimeProvider clock)
-        => SharpClientBuilder.Create().UseTransport(new UnusedTransport())
+        => SharpLinkClientBuilder.Create().UseTransport(new UnusedTransport())
             .UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .UseTimeProvider(clock).DisableRequestTimeout().Build();
 

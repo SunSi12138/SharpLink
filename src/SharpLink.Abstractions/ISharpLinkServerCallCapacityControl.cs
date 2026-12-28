@@ -1,4 +1,4 @@
-namespace SharpLink.Abstractions;
+namespace SharpLink.Abstractions.Capabilities;
 
 /// <summary>Optional control of a server's live per-connection and server-wide active RPC limits.</summary>
 /// <remarks>
@@ -9,7 +9,7 @@ public interface ISharpLinkServerCallCapacityControl
 {
     /// <summary>Attempts to publish the two active call limits atomically.</summary>
     /// <remarks>Invalid limits remain argument exceptions; expected rejection must not update either limit.</remarks>
-    SharpLinkRuntimeConfigurationUpdateResult TryUpdateCallCapacity(
+    SharpLinkRuntimeConfigurationUpdateResult UpdateCallCapacity(
         int maxConcurrentCallsPerConnection,
         int maxConcurrentCallsPerServer);
 }

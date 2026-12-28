@@ -4,6 +4,26 @@
 
 ## [Unreleased]
 
+## [4.0.0] - 2026-12-28
+
+### Breaking changes
+
+- Rebuild all contracts, clients, services and plugins with Generated API 6. Protocol v3 uses session-local method routes. Deploy 3.x and 4.0 on separate endpoints during migration. See the [upgrade guide](doc/migration.md).
+- Use `SharpLinkClientBuilder`, the unified `ISharpLinkInterceptor` pipeline and the structured results returned by runtime configuration updates.
+- Import `SharpLink.Abstractions.Generated` for manual contract channels, `.Capabilities` for optional provider interfaces and `.Versioning` for deployment inventories and version coordination.
+
+### Added
+
+- Call services with `GetProxy<T>()`. Bind compatible contracts during the handshake or on first use, warm a set of contracts together or require explicit preparation.
+- Host services on the calling side and invoke them from an authenticated listener over the same connection. Observe response headers and trailers in the typed interceptor pipeline.
+- Publish opt-in schemas, invoke methods without a precompiled proxy and use the JSON-RPC gateway from Python or Node.js. Install `SharpLink.Cli` as a separate .NET tool.
+- Keep old and new service generations live while switching traffic on the same 4.0 connection. Existing calls retain their original generation until completion.
+
+### Changed
+
+- Share pending request storage and connection management between endpoints. Keep pre-admission and active stream ownership in the same dispatcher.
+- Schedule control, response, request and streaming frames with ordered write receipts. Custom transports can accept vectored writes or ordered batches grouped by priority.
+
 ## [3.3.0] - 2026-12-28
 
 ### Added

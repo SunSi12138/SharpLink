@@ -20,14 +20,14 @@ internal sealed partial class RpcSession
         var maxFramePayloadBytes = protocolState.Options!.MaxFramePayloadBytes;
 
         var written = packet.WrittenSpan;
-        if (written.Length < ProtocolV2Constants.HeaderBytes)
+        if (written.Length < ProtocolV3Constants.HeaderBytes)
             return null;
-        var type = (ProtocolV2FrameType)written[5];
-        var flags = (ProtocolV2FrameFlags)written[6];
+        var type = (ProtocolV2FrameType)written[1];
+        var flags = (ProtocolV2FrameFlags)written[2];
         if ((flags & (ProtocolV2FrameFlags.Compressed | ProtocolV2FrameFlags.Error)) != 0)
             return null;
 
-        var payloadMemory = packet.WrittenMemory[ProtocolV2Constants.HeaderBytes..];
+        var payloadMemory = packet.WrittenMemory[ProtocolV3Constants.HeaderBytes..];
         var payload = new ReadOnlySequence<byte>(payloadMemory);
         var prefixLength = GetBusinessPrefixLength(type, flags, payload);
         if (prefixLength < 0)
@@ -51,11 +51,11 @@ internal sealed partial class RpcSession
             return null;
 
         var candidate = RuntimeContext.Buffers.Rent(
-            checked(ProtocolV2Constants.HeaderBytes + maxFramePayloadBytes));
+            checked(ProtocolV3Constants.HeaderBytes + maxFramePayloadBytes));
         try
         {
-            candidate.Write(packet.WrittenSpan[..(ProtocolV2Constants.HeaderBytes + prefixLength)]);
-            candidate.WrittenSpan[6] |= (byte)ProtocolV2FrameFlags.Compressed;
+            candidate.Write(packet.WrittenSpan[..(ProtocolV3Constants.HeaderBytes + prefixLength)]);
+            candidate.WrittenSpan[2] |= (byte)ProtocolV2FrameFlags.Compressed;
             var originalLengthSpan = candidate.GetSpan(sizeof(uint));
             BinaryPrimitives.WriteUInt32LittleEndian(originalLengthSpan, checked((uint)originalLength));
             candidate.Advance(sizeof(uint));
@@ -87,9 +87,9 @@ internal sealed partial class RpcSession
                     originalLength,
                     checked(candidate.WrittenCount - compressedStart + sizeof(uint))))
             {
-                var candidatePayloadLength = candidate.WrittenCount - ProtocolV2Constants.HeaderBytes;
+                var candidatePayloadLength = candidate.WrittenCount - ProtocolV3Constants.HeaderBytes;
                 BinaryPrimitives.WriteInt32LittleEndian(
-                    candidate.WrittenSpan.Slice(1, sizeof(int)),
+                    candidate.WrittenSpan.Slice(4, sizeof(int)),
                     candidatePayloadLength);
                 return candidate;
             }
@@ -271,7 +271,14 @@ internal sealed partial class RpcSession
         ReadOnlySequence<byte> payload)
     {
         if (type == ProtocolV2FrameType.Response)
-            return 0;
+        {
+            if ((flags & ProtocolV2FrameFlags.HasMetadata) == 0)
+                return 0;
+            var response = new SequenceReader<byte>(payload);
+            if (!response.TryReadLittleEndian(out int length) || length < 0 || length > response.Remaining)
+                throw ProtocolV2FrameParser.Violation("Response metadata length is invalid.");
+            return checked(sizeof(int) + length);
+        }
         if (type == ProtocolV2FrameType.StreamData)
         {
             if (payload.Length < sizeof(ushort))
@@ -282,7 +289,7 @@ internal sealed partial class RpcSession
             return -1;
 
         var reader = new SequenceReader<byte>(payload);
-        var routingBytes = ProtocolV2Constants.RequestPrefixBytes + (type == ContractBindingWire.OneWayInputRequest ? 1 : 0);
+        var routingBytes = ProtocolV3Constants.RequestPrefixBytes + (type == ContractBindingWire.OneWayInputRequest ? 1 : 0);
         if (reader.Remaining < routingBytes)
             throw ProtocolV2FrameParser.Violation("Request routing prefix is truncated.");
         reader.Advance(routingBytes);
@@ -294,7 +301,7 @@ internal sealed partial class RpcSession
         }
         if ((flags & ProtocolV2FrameFlags.HasMetadata) != 0)
         {
-            if (!ProtocolV2PayloadCodec.TryReadVarUInt32(ref reader, out var metadataLength) ||
+            if (!reader.TryReadLittleEndian(out int metadataLength) || metadataLength < 0 ||
                 reader.Remaining < metadataLength)
             {
                 throw ProtocolV2FrameParser.Violation("Request metadata length is invalid.");

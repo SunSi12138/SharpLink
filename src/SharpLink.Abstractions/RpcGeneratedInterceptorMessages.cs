@@ -1,9 +1,6 @@
 using System.Runtime.CompilerServices;
 
-namespace SharpLink.Abstractions;
-
-/// <summary>Represents successful completion of a call with no business response, such as ACK or OneWay.</summary>
-public readonly struct SharpLinkNoResponse;
+namespace SharpLink.Abstractions.Generated;
 
 public sealed partial class RpcGeneratedUnaryInterceptors
 {

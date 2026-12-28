@@ -1,17 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
+using SharpLink.Abstractions.Capabilities;
 
 namespace SharpLink.Abstractions;
-
-/// <summary>Exposes an existing runtime-owned typed interceptor registry.</summary>
-/// <remarks>
-/// A client, server, or decorator may opt in by returning the registry already used by its underlying runtime.
-/// This capability discovers or forwards an existing registry; it does not create an interceptor pipeline.
-/// </remarks>
-public interface ISharpLinkTypedInterceptorRegistryProvider
-{
-    /// <summary>Gets the existing runtime-owned registry.</summary>
-    SharpLinkInterceptorRegistry TypedInterceptors { get; }
-}
 
 /// <summary>Discovers existing typed interceptor registries without probing throwing properties.</summary>
 public static class SharpLinkTypedInterceptorRegistryExtensions

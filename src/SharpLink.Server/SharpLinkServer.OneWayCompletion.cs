@@ -151,11 +151,6 @@ internal sealed partial class SharpLinkServer
         try
         {
             await invokeTask.ConfigureAwait(false);
-            if (callContext is SharpLinkServerInvocationContext
-                {
-                    Status: SharpLinkInvocationStatus.Pending
-                } interceptorContext)
-                interceptorContext.Status = SharpLinkInvocationStatus.Succeeded;
             DrainCompletedOneWayStreams(session, requestId, method.ClientStreamCount);
             TryClaimCallCompletion(callState);
         }

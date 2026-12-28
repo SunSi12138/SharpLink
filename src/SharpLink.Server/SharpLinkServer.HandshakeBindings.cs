@@ -1,0 +1,61 @@
+namespace SharpLink.Server;
+
+internal sealed partial class ServiceRegistration
+{
+    // Populated once under the registry gate on first handshake use. A normal
+    // Bind without a method list still needs the registered fingerprint.
+    private Dictionary<long, ulong>? _methodSignatures;
+
+    internal bool IsHandshakeCompatible(ReadOnlySpan<HandshakeMethod> methods, bool sameFingerprint)
+    {
+        if (methods.IsEmpty)
+            return sameFingerprint;
+        var signatures = _methodSignatures ??= _contractDescriptor.Methods.ToDictionary(
+            static method => method.MethodId, static method => method.SignatureHash);
+        foreach (var method in methods)
+        {
+            if (!signatures.TryGetValue(method.MethodId, out var hash) ||
+                hash != method.SignatureHash || hash == 0 && !sameFingerprint)
+                return false;
+        }
+        return true;
+    }
+}
+
+internal sealed partial class SharpLinkServer
+{
+    private ContractBindAck[] BindHandshakeContracts(ServerConnectionState connection,
+        in ProtocolV2HandshakeResponse response, ReadOnlySpan<HandshakeBinding> desired)
+    {
+        if (desired.IsEmpty)
+            return [];
+        var remaining = response.MaxFramePayloadBytes -
+            ProtocolV2PayloadCodec.GetResponseBytes(response.CompressionProfile) - sizeof(ushort);
+        var bindings = new ContractBindAck[desired.Length];
+
+        // One authenticated registry snapshot. The connection is already tracked
+        // for retirement but has no request loop and is not visible as Ready.
+        lock (_registryGate)
+        {
+            for (var i = 0; i < desired.Length; i++)
+            {
+                ref readonly var entry = ref desired[i];
+                // A zero-length method list cannot request an entire nonempty
+                // contract through the legacy fixed-size Bind interpretation.
+                if (entry.Methods.Length == 0 && TryResolveGenerationLocked(entry.Bind, out var service)
+                    && service.PreparedMethods.Count != 0)
+                    throw ProtocolV2FrameParser.Violation("Missing handshake method declarations.");
+                var ack = SelectContractBindingLocked(connection, entry.Bind, entry.Methods);
+                if (entry.Required && ack.Status != ContractBindStatus.Bound)
+                    throw entry.RequiredFailure(ack.Status);
+                remaining -= ContractBindingWire.AckBytes +
+                    (ack.Routes?.Length ?? 0) * ContractBindingWire.MethodRouteBytes;
+                if (remaining < 0)
+                    throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
+                        "Handshake results exceed the negotiated frame limit.");
+                bindings[i] = ack;
+            }
+        }
+        return bindings;
+    }
+}

@@ -92,7 +92,7 @@ public class ServerAuthenticationHandshakeWiringTests
             ProtocolV2FrameFlags.None,
             0);
         var request = new ProtocolV2HandshakeRequest(
-            ProtocolV2Constants.MinorVersion,
+            ProtocolV3Constants.MinorVersion,
             ProtocolV2Capabilities.None,
             ProtocolV2Capabilities.None,
             limits.MaxFramePayloadBytes,

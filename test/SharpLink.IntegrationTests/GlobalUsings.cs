@@ -18,3 +18,6 @@ global using SharpLink.Sdk;
 global using SharpLink.Serializer.SharpPack;
 global using SharpLink.Server;
 global using TUnit.Core;
+global using SharpLink.Abstractions.Capabilities;
+global using SharpLink.Abstractions.Generated;
+global using SharpLink.Abstractions.Versioning;

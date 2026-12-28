@@ -250,7 +250,7 @@ public class RpcChannelCallShapeIntegrationTests
                 }
             }, CancellationToken.None);
 
-            var clientBuilder = SharpClientBuilder.Create()
+            var clientBuilder = SharpLinkClientBuilder.Create()
 
                 .UseHeartbeat(TimeSpan.FromMilliseconds(250), TimeSpan.FromSeconds(5))
                 .UseRequestTimeout(TimeSpan.FromSeconds(5));

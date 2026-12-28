@@ -17,21 +17,21 @@ public sealed partial class GlobalUnaryInterceptorTests
         var clientStreamResponse = new ExactResponse<IAsyncEnumerable<int>>(static x => x);
         var serverStreamResponse = new ExactResponse<IAsyncEnumerable<int>>(static x => x);
         var sb = SharpLinkServerBuilder.Create().ReplaceService<ITypedShapeProbe>(business)
-            .AddTypedInterceptor(serverCalls)
-            .AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.Request(new ExactRequest<int>(static x => x + 2)))
-            .AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.Response(new ExactResponse<int>(static x => x + 1000)))
-            .AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.Response(serverStreamResponse))
-            .AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.RequestMessages(new ExactRequest<int>(static x => x + 100)))
-            .AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.ResponseMessages(new ExactResponse<int>(static x => x + 1)))
-            .AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.ResponseMessages(new ExactResponse<int>(static x => x * 2)));
-        var cb = SharpClientBuilder.Create().DisableRequestTimeout()
-            .AddTypedInterceptor(clientCalls)
-            .AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.Request(new ExactRequest<int>(static x => x + 1)))
-            .AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.Response(new ExactResponse<int>(static x => x + 10000)))
-            .AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.Response(clientStreamResponse))
-            .AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.RequestMessages(new ExactRequest<int>(static x => x + 10)))
-            .AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.RequestMessages(new ExactRequest<int>(static x => x * 2)))
-            .AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.ResponseMessages(new ExactResponse<int>(static x => x + 4)));
+            .AddInterceptor(serverCalls)
+            .AddInterceptor(SharpLinkInterceptorRegistration.Request<int>(new ExactRequest<int>(static x => x + 2).OnRequest))
+            .AddInterceptor(SharpLinkInterceptorRegistration.Response<int>(new ExactResponse<int>(static x => x + 1000).OnResponse))
+            .AddInterceptor(SharpLinkInterceptorRegistration.Response<IAsyncEnumerable<int>>(serverStreamResponse.OnResponse))
+            .AddInterceptor(SharpLinkInterceptorRegistration.RequestMessages<int>(new ExactRequest<int>(static x => x + 100).OnRequest))
+            .AddInterceptor(SharpLinkInterceptorRegistration.ResponseMessages<int>(new ExactResponse<int>(static x => x + 1).OnResponse))
+            .AddInterceptor(SharpLinkInterceptorRegistration.ResponseMessages<int>(new ExactResponse<int>(static x => x * 2).OnResponse));
+        var cb = SharpLinkClientBuilder.Create().DisableRequestTimeout()
+            .AddInterceptor(clientCalls)
+            .AddInterceptor(SharpLinkInterceptorRegistration.Request<int>(new ExactRequest<int>(static x => x + 1).OnRequest))
+            .AddInterceptor(SharpLinkInterceptorRegistration.Response<int>(new ExactResponse<int>(static x => x + 10000).OnResponse))
+            .AddInterceptor(SharpLinkInterceptorRegistration.Response<IAsyncEnumerable<int>>(clientStreamResponse.OnResponse))
+            .AddInterceptor(SharpLinkInterceptorRegistration.RequestMessages<int>(new ExactRequest<int>(static x => x + 10).OnRequest))
+            .AddInterceptor(SharpLinkInterceptorRegistration.RequestMessages<int>(new ExactRequest<int>(static x => x * 2).OnRequest))
+            .AddInterceptor(SharpLinkInterceptorRegistration.ResponseMessages<int>(new ExactResponse<int>(static x => x + 4).OnResponse));
         ConnectTransports(sb, cb, sharedMemory);
         await using var server = sb.Build();
         await using var client = cb.Build();
@@ -90,7 +90,7 @@ public sealed partial class GlobalUnaryInterceptorTests
         var source = new PendingReply();
         var service = new TypedShapeProbe { FirstEcho = source.Start };
         var sb = SharpLinkServerBuilder.Create().ReplaceService<ITypedShapeProbe>(service);
-        var cb = SharpClientBuilder.Create().DisableRequestTimeout();
+        var cb = SharpLinkClientBuilder.Create().DisableRequestTimeout();
         ConnectTransports(sb, cb, sharedMemory);
         await using var server = sb.Build();
         await using var client = cb.Build();
@@ -99,7 +99,7 @@ public sealed partial class GlobalUnaryInterceptorTests
         var proxy = client.CreateProxy<ITypedShapeProbe>();
         await proxy.PrepareAsync(TimeSpan.FromSeconds(5), guard.Token);
 
-        var request = SharpLinkInterceptorRegistration.Request(new ExactRequest<int>(static x => x + 1));
+        var request = SharpLinkInterceptorRegistration.Request<int>(new ExactRequest<int>(static x => x + 1).OnRequest);
         var oldClient = new ExactResponse<int>(static x => x + 10);
         var oldServer = new ExactResponse<int>(static x => x + 100);
         var skip = new ExactRequest<string>(static x => throw new InvalidOperationException("unexpected string shape"));
@@ -115,12 +115,12 @@ public sealed partial class GlobalUnaryInterceptorTests
             "discovery returns the very same runtime registries used by live typed calls");
         var plus = cc.Add(request);
         var repeat = cc.Add(request);
-        var responseId = cc.Add(SharpLinkInterceptorRegistration.Response(oldClient));
-        cc.Add(SharpLinkInterceptorRegistration.Request(skip));
-        cc.Add(SharpLinkInterceptorRegistration.AroundRequest(requestBound));
-        cc.Add(SharpLinkInterceptorRegistration.AroundResponse(responseBound));
-        cc.Add(SharpLinkInterceptorRegistration.Around(pair));
-        sc.Add(SharpLinkInterceptorRegistration.Response(oldServer));
+        var responseId = cc.Add(SharpLinkInterceptorRegistration.Response<int>(oldClient.OnResponse));
+        cc.Add(SharpLinkInterceptorRegistration.Request<string>(skip.OnRequest));
+        cc.Add(SharpLinkInterceptorRegistration.AroundRequest<int>(requestBound));
+        cc.Add(SharpLinkInterceptorRegistration.AroundResponse<int>(responseBound));
+        cc.Add(SharpLinkInterceptorRegistration.Around<int, int>(pair.InvokeAsync));
+        sc.Add(SharpLinkInterceptorRegistration.Response<int>(oldServer.OnResponse));
         var snapshot = cc.GetSnapshot();
 
         var pending = proxy.Service.EchoAsync(10, guard.Token);
@@ -130,10 +130,10 @@ public sealed partial class GlobalUnaryInterceptorTests
             Check(!pending.IsCompleted && plus != repeat && service.LastEcho == 18,
                 "distinct registrations, then fixed-request, fixed-response and fixed-pair adapters select the proper int call");
             Check(cc.SetEnabled(plus, false) && cc.Remove(repeat) && cc.Move(responseId, 0) &&
-                  cc.Replace(responseId, SharpLinkInterceptorRegistration.Response(new ExactResponse<int>(static x => x * 2))),
+                  cc.Replace(responseId, SharpLinkInterceptorRegistration.Response<int>(new ExactResponse<int>(static x => x * 2).OnResponse)),
                 "mutations retain existing IDs and can change independent registrations");
             sc.Clear();
-            sc.Add(SharpLinkInterceptorRegistration.Response(new ExactResponse<int>(static x => x + 1)));
+            sc.Add(SharpLinkInterceptorRegistration.Response<int>(new ExactResponse<int>(static x => x + 1).OnResponse));
             Check(snapshot.Count == 7 && snapshot[0].Id == plus && snapshot[0].Enabled && snapshot[1].Id == repeat,
                 "the previous configuration is immutable");
             Check(cc.GetSnapshot()[0].Id == responseId && !cc.GetSnapshot().Single(x => x.Id == plus).Enabled,
@@ -157,7 +157,7 @@ public sealed partial class GlobalUnaryInterceptorTests
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var business = new TypedShapeProbe { HoldSecondDownload = true };
         var sb = SharpLinkServerBuilder.Create().ReplaceService<ITypedShapeProbe>(business);
-        var cb = SharpClientBuilder.Create().DisableRequestTimeout();
+        var cb = SharpLinkClientBuilder.Create().DisableRequestTimeout();
         ConnectTransports(sb, cb, sharedMemory);
         await using var server = sb.Build();
         await using var client = cb.Build();
@@ -167,18 +167,18 @@ public sealed partial class GlobalUnaryInterceptorTests
         await proxy.PrepareAsync(TimeSpan.FromSeconds(5), guard.Token);
         var clientOld = new ExactResponse<int>(static x => x + 10);
         var serverOld = new ExactResponse<int>(static x => x + 100);
-        client.TypedInterceptors.Add(SharpLinkInterceptorRegistration.ResponseMessages(clientOld));
-        server.TypedInterceptors.Add(SharpLinkInterceptorRegistration.ResponseMessages(serverOld));
+        client.TypedInterceptors.Add(SharpLinkInterceptorRegistration.ResponseMessages<int>(clientOld.OnResponse));
+        server.TypedInterceptors.Add(SharpLinkInterceptorRegistration.ResponseMessages<int>(serverOld.OnResponse));
 
         var deferred = proxy.Service.DownloadAsync(50, 2, guard.Token);
-        client.TypedInterceptors.Replace([SharpLinkInterceptorRegistration.ResponseMessages(new ExactResponse<int>(static x => x + 20))]);
+        client.TypedInterceptors.Replace([SharpLinkInterceptorRegistration.ResponseMessages<int>(new ExactResponse<int>(static x => x + 20).OnResponse)]);
         await using var reader = deferred.GetAsyncEnumerator(guard.Token);
         try
         {
             Check(await reader.MoveNextAsync() && reader.Current == 160,
                 "building the deferred call captures the caller's generation, before first MoveNext");
             await business.SecondDownloadEntered.Task.WaitAsync(guard.Token);
-            server.TypedInterceptors.Replace([SharpLinkInterceptorRegistration.ResponseMessages(new ExactResponse<int>(static x => x + 200))]);
+            server.TypedInterceptors.Replace([SharpLinkInterceptorRegistration.ResponseMessages<int>(new ExactResponse<int>(static x => x + 200).OnResponse)]);
             Check((await ReadItemsAsync(proxy.Service.DownloadAsync(1, 1, guard.Token), guard.Token)).SequenceEqual([221]),
                 "another call on the same connection sees the new client and server generations");
         }
@@ -197,8 +197,8 @@ public sealed partial class GlobalUnaryInterceptorTests
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var business = new TypedShapeProbe();
         var sb = SharpLinkServerBuilder.Create().ReplaceService<ITypedShapeProbe>(business);
-        var cb = SharpClientBuilder.Create().DisableRequestTimeout()
-            .AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.RequestMessages(new ExactRequest<int>(static x => x + 1)));
+        var cb = SharpLinkClientBuilder.Create().DisableRequestTimeout()
+            .AddInterceptor(SharpLinkInterceptorRegistration.RequestMessages<int>(new ExactRequest<int>(static x => x + 1).OnRequest));
         ConnectTransports(sb, cb, sharedMemory);
         await using var server = sb.Build();
         await using var client = cb.Build();
@@ -221,14 +221,14 @@ public sealed partial class GlobalUnaryInterceptorTests
         }
 
         var current = client.TypedInterceptors;
-        var replaced = current.Add(SharpLinkInterceptorRegistration.Response(
-            new ExactResponse<IAsyncEnumerable<int>>(static _ => Items(211))));
+        var replaced = current.Add(SharpLinkInterceptorRegistration.Response<IAsyncEnumerable<int>>(
+            new ExactResponse<IAsyncEnumerable<int>>(static _ => Items(211)).OnResponse));
         Check((await ReadItemsAsync(proxy.Service.DuplexAsync(1, Input(), guard.Token), guard.Token)).SequenceEqual([211]) &&
               started == 0 && business.DuplexStarts == 0,
             "replacing the result returned by next does not begin the discarded dispatcher or producer");
         Check(current.Remove(replaced), "restore the real transport path");
         var observed = new ExactResponse<int>(static x => x + 100);
-        current.Add(SharpLinkInterceptorRegistration.ResponseMessages(observed));
+        current.Add(SharpLinkInterceptorRegistration.ResponseMessages<int>(observed.OnResponse));
 
         await using (var reader = proxy.Service.DuplexAsync(1, Input(), guard.Token).GetAsyncEnumerator())
         {
@@ -254,7 +254,7 @@ public sealed partial class GlobalUnaryInterceptorTests
         }
     }
 
-    private sealed class ExactRequest<T>(Func<T, T> transform) : ISharpLinkRequestInterceptor<T>
+    private sealed class ExactRequest<T>(Func<T, T> transform)
     {
         internal int Hits;
         public T OnRequest(T request, SharpLinkUnaryCallContext context)
@@ -264,7 +264,7 @@ public sealed partial class GlobalUnaryInterceptorTests
         }
     }
 
-    private sealed class ExactResponse<T>(Func<T, T> transform) : ISharpLinkResponseInterceptor<T>
+    private sealed class ExactResponse<T>(Func<T, T> transform)
     {
         internal int Hits;
         public T OnResponse(T response, SharpLinkUnaryCallContext context)
@@ -274,31 +274,34 @@ public sealed partial class GlobalUnaryInterceptorTests
         }
     }
 
-    private sealed class RequestBoundAround : ISharpLinkInterceptorForRequest<int>
+    private sealed class RequestBoundAround : ISharpLinkInterceptor
     {
         internal int Hits;
-        public ValueTask<TResponse> InvokeAsync<TResponse>(int request, SharpLinkUnaryCallContext context,
-            SharpLinkUnaryNext<int, TResponse> next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(TRequest request, SharpLinkUnaryCallContext context,
+            SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             Interlocked.Increment(ref Hits);
-            return next.InvokeAsync(request + 1);
+            Check(typeof(TRequest) == typeof(int), "the registration fixes the request type");
+            Unsafe.As<TRequest, int>(ref request) += 1;
+            return next.InvokeAsync(request);
         }
     }
 
-    private sealed class ResponseBoundAround : ISharpLinkInterceptorForResponse<int>
+    private sealed class ResponseBoundAround : ISharpLinkInterceptor
     {
         internal int Hits;
-        public ValueTask<int> InvokeAsync<TRequest>(TRequest request, SharpLinkUnaryCallContext context,
-            SharpLinkUnaryNext<TRequest, int> next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(TRequest request, SharpLinkUnaryCallContext context,
+            SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             Interlocked.Increment(ref Hits);
+            Check(typeof(TResponse) == typeof(int), "the registration fixes the response type");
             Check(typeof(TRequest) == typeof(int), "the request side is open in the public interface");
             Unsafe.As<TRequest, int>(ref request) += 2;
             return next.InvokeAsync(request);
         }
     }
 
-    private sealed class PairAround : ISharpLinkInterceptor<int, int>
+    private sealed class PairAround
     {
         internal int Hits;
         public ValueTask<int> InvokeAsync(int request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<int, int> next)

@@ -23,7 +23,7 @@ namespace SharpLink.Benchmarks;
 
 /// <summary>
 /// Issue #250 threat-model evidence: compares the legacy explicit-zero handshake behavior
-/// with the secure default candidate (64) while clients are held inside TLS, Protocol v2,
+/// with the secure default candidate (64) while clients are held inside TLS, Protocol v3,
 /// or the application authenticator. The scenarios intentionally keep the server pre-Ready
 /// so the handshake slot remains held and its resource envelope can be observed directly.
 /// </summary>
@@ -62,7 +62,7 @@ public static class HandshakeThreatEvidenceRunner
             AttemptsPerScenario = Attempts,
             MaxConcurrentConnections = MaxConnections,
             Note = "Server and clients run in one process on the same runner. Configured handshake bound 0 is the documented explicit opt-out and materializes to the 1024 connection bound; 64 is the proposed secure default. " +
-                   "TLS stall connects TCP but sends no ClientHello. Protocol stall completes TLS (therefore performs the expensive TLS work) and then sends no Protocol v2 HandshakeRequest. Auth stall completes TLS + Protocol v2 and blocks in the application authenticator. " +
+                   "TLS stall connects TCP but sends no ClientHello. Protocol stall completes TLS (therefore performs the expensive TLS work) and then sends no Protocol v3 HandshakeRequest. Auth stall completes TLS + Protocol v3 and blocks in the application authenticator. " +
                    "Process peak deltas include both server and local clients, but active-handshake/rejection/auth-concurrency observations are server-side admission evidence. Stop/drain is measured while the stalled handshakes are still held. " +
                    "Authenticator client failures are snapshotted before Stop so teardown cancellation does not contaminate admission-failure counts.",
             Scenarios = results
@@ -267,7 +267,7 @@ public static class HandshakeThreatEvidenceRunner
 
         async Task ConnectAsync()
         {
-            var client = SharpClientBuilder.Create()
+            var client = SharpLinkClientBuilder.Create()
                 .UseTransport(new SocketClientTransportFactory(
                     new IPEndPoint(IPAddress.Loopback, TcpPort),
                     tlsOptions: CreateClientTlsOptions(),

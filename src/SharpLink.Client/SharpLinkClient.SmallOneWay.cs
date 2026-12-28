@@ -50,7 +50,7 @@ internal sealed partial class SharpLinkClient
 
     internal static IRpcByteBufferWriter RentSmallOneWayWriter(RpcSession session)
         => session.RuntimeContext.Buffers.RentForKnownFrame(
-            checked(ProtocolV2Constants.HeaderBytes + session.NegotiatedMaxFramePayloadBytes), 64);
+            checked(ProtocolV3Constants.HeaderBytes + session.NegotiatedMaxFramePayloadBytes), 64);
 
     // No metadata, deadline, input streams or pending entry. Keep this specialization
     // outside SendRpcCall so other call shapes retain their existing dispatch.
@@ -62,7 +62,7 @@ internal sealed partial class SharpLinkClient
         var writer = RentSmallOneWayWriter(session);
         try
         {
-            using var packet = writer.BeginPlainOneWay(unchecked((ulong)requestId), binding.Token, methodId);
+            using var packet = writer.BeginPlainOneWay(unchecked((ulong)requestId), binding.GetRouteId(methodId));
             codec.Serialize(request, writer);
         }
         catch

@@ -26,9 +26,13 @@ internal static class PackagedHostingExtensionSmoke
         var serverHooks = new ConsumerHooks("server", trace);
         var clientHooks = new ConsumerHooks("client", trace);
         builder.Services.AddSharpLinkServer(server => server.UseTransport(serverTransport)
-            .AddRequestInterceptor(serverHooks).AddTypedInterceptor(serverHooks).AddResponseInterceptor(serverHooks));
+            .AddInterceptor(SharpLinkInterceptorRegistration.Request(serverHooks))
+            .AddInterceptor(serverHooks)
+            .AddInterceptor(SharpLinkInterceptorRegistration.Response(serverHooks)));
         builder.Services.AddSharpLinkClient(client => client.DisableRequestTimeout().UseTransport(clientTransport)
-            .AddRequestInterceptor(clientHooks).AddTypedInterceptor(clientHooks).AddResponseInterceptor(clientHooks));
+            .AddInterceptor(SharpLinkInterceptorRegistration.Request(clientHooks))
+            .AddInterceptor(clientHooks)
+            .AddInterceptor(SharpLinkInterceptorRegistration.Response(clientHooks)));
         using var host = builder.Build();
         try
         {
@@ -91,7 +95,7 @@ internal static class PackagedHostingExtensionSmoke
     }
 
     private sealed class ConsumerHooks(string side, ConcurrentQueue<string> trace) :
-        ISharpLinkRequestInterceptor, ISharpLinkInterceptor, ISharpLinkResponseInterceptor
+        ISharpLinkInterceptor
     {
         public TRequest OnRequest<TRequest>(TRequest request, SharpLinkUnaryCallContext context)
             => Transform(request, "request");

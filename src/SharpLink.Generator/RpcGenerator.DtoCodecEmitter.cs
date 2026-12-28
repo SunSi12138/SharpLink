@@ -11,6 +11,15 @@ public partial class RpcGenerator
         var complexMembers = model.Members
             .Where(static member => member.Kind == GeneratedMemberKind.Complex)
             .ToArray();
+        // Direct DTO member calls do not infer a response type. An outer nullable
+        // annotation alone can keep the concrete child codec. Sizing and snapshot
+        // fields always retain the declared annotations, including the outer one.
+        string BindingType(DtoMemberAnalysisModel member)
+            => member.TypeName == member.CodecLookupTypeName + "?" &&
+               concreteCodecTypes.ContainsKey(member.CodecLookupTypeName)
+                ? member.CodecLookupTypeName
+                : member.TypeName;
+
         var hasDirectString = model.Members.Any(static member => member.Kind == GeneratedMemberKind.String);
         var hasComplex = complexMembers.Length != 0;
         var complexIndexes = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -38,7 +47,7 @@ public partial class RpcGenerator
         {
             var member = complexMembers[index];
             sb.AppendLine(
-                $"    private readonly {GetCodecStorageType(member.TypeName, member.CodecLookupTypeName, concreteCodecTypes)} __codec_{index};");
+                $"    private readonly {GetCodecStorageType(BindingType(member), member.CodecLookupTypeName, concreteCodecTypes)} __codec_{index};");
             sb.AppendLine(
                 $"    private readonly IRpcSizedCodec<{member.TypeName}>? __sizedCodec_{index};");
         }
@@ -52,7 +61,7 @@ public partial class RpcGenerator
         {
             var member = complexMembers[index];
             sb.AppendLine(
-                $"        __codec_{index} = {GetCodecResolveExpression("provider", member.TypeName, member.CodecLookupTypeName, concreteCodecTypes)};");
+                $"        __codec_{index} = {GetCodecResolveExpression("provider", BindingType(member), member.CodecLookupTypeName, concreteCodecTypes)};");
             sb.AppendLine(
                 $"        __sizedCodec_{index} = (object)__codec_{index} as IRpcSizedCodec<{member.TypeName}>;");
         }

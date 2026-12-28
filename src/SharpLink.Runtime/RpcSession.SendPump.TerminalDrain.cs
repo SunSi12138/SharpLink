@@ -8,6 +8,8 @@ internal sealed partial class RpcSession
         {
             _progressQueue.Writer.TryComplete(exception);
             _normalQueue.Writer.TryComplete(exception);
+            Volatile.Read(ref _responseQueue)?.Writer.TryComplete(exception);
+            Volatile.Read(ref _bulkQueue)?.Writer.TryComplete(exception);
         }
 
         public void Stop()
@@ -71,7 +73,7 @@ internal sealed partial class RpcSession
             List<Exception>? failures = null;
             while (_progressQueue.Reader.TryRead(out var frame))
                 CompleteTerminalFrame(frame, terminalException, ref failures);
-            while (_normalQueue.Reader.TryRead(out var frame))
+            while (TryReadApplicationFrame(out var frame))
                 CompleteTerminalFrame(frame, terminalException, ref failures);
             ThrowTerminalFrameFailures(failures);
         }

@@ -36,7 +36,7 @@ var tlsOptions = new SslClientAuthenticationOptions
     EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13
 };
 using var startupTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-await using var client = SharpClientBuilder.Create()
+await using var client = SharpLinkClientBuilder.Create()
     .UseLoggerFactory(loggerFactory)
     .UseRequestTimeout(TimeSpan.FromSeconds(5))
     .UseProtocol(options => options.MaxPendingRequestsPerConnection = maxPendingRequestsPerConnection)

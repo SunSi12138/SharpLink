@@ -47,8 +47,7 @@ public sealed class GeneratedRequestFrameTests
     public void PlainOneWayMatchesTheRegularPacketLayoutAcrossGrowth(int payloadBytes)
     {
         const ulong requestId = 0xFEDCBA9876543210;
-        const long token = 0x0102030405060708;
-        const long method = long.MinValue + 42;
+        var route = RpcRouteId.Pack(0x060708, RpcRouteId.MaxGeneration);
         using var expected = new PooledByteBufferWriter(16);
         using var actual = new PooledByteBufferWriter(16);
         // A nonzero offset catches length backfills that overwrite a previous frame.
@@ -56,13 +55,12 @@ public sealed class GeneratedRequestFrameTests
         actual.WritePacket(ProtocolV2FrameType.Ping, ProtocolV2FrameFlags.None, 1);
         using (expected.BeginPacketScope(ProtocolV2FrameType.Request, ProtocolV2FrameFlags.OneWay, requestId))
         {
-            var prefix = expected.GetSpan(ProtocolV2Constants.RequestPrefixBytes);
-            BinaryPrimitives.WriteInt64LittleEndian(prefix, token);
-            BinaryPrimitives.WriteInt64LittleEndian(prefix[sizeof(long)..], method);
-            expected.Advance(ProtocolV2Constants.RequestPrefixBytes);
+            var prefix = expected.GetSpan(ProtocolV3Constants.RequestPrefixBytes);
+            BinaryPrimitives.WriteUInt64LittleEndian(prefix, route.RawValue);
+            expected.Advance(ProtocolV3Constants.RequestPrefixBytes);
             WritePayload(expected, payloadBytes);
         }
-        using (actual.BeginPlainOneWay(requestId, token, method))
+        using (actual.BeginPlainOneWay(requestId, route))
             WritePayload(actual, payloadBytes);
 
         if (!expected.WrittenSpan.SequenceEqual(actual.WrittenSpan))
@@ -91,10 +89,10 @@ public sealed class GeneratedRequestFrameTests
         if (!SharpLinkClient.CanSendSmallOneWay(codec, generated, false, null))
             throw new InvalidOperationException("The fixed request must qualify for a small writer.");
         var writer = SharpLinkClient.RentSmallOneWayWriter(session);
-        using (writer.BeginPlainOneWay(1, 2, 3))
+        using (writer.BeginPlainOneWay(1, RpcRouteId.Pack(2, 3)))
             codec.Serialize(request, writer);
-        if (writer.Capacity != 64 || writer.WrittenCount != ProtocolV2Constants.HeaderBytes +
-            ProtocolV2Constants.RequestPrefixBytes + size)
+        if (writer.Capacity != 64 || writer.WrittenCount != ProtocolV3Constants.HeaderBytes +
+            ProtocolV3Constants.RequestPrefixBytes + size)
             throw new InvalidOperationException("A fixed small request should fit in the first 64-byte slab.");
         context.Buffers.Return(writer);
 
@@ -123,7 +121,7 @@ public sealed class GeneratedRequestFrameTests
         _ = empty.GetSpan(2048);
         try
         {
-            _ = empty.GetSpan(ProtocolV2Constants.HeaderBytes + session.NegotiatedMaxFramePayloadBytes + 1);
+            _ = empty.GetSpan(ProtocolV3Constants.HeaderBytes + session.NegotiatedMaxFramePayloadBytes + 1);
             throw new InvalidOperationException("Growth must still respect the negotiated frame limit.");
         }
         catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.ResourceExhausted) { }

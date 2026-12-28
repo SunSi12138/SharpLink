@@ -17,10 +17,10 @@ public sealed partial class GlobalUnaryInterceptorTests
         var serverBuilder = SharpLinkServerBuilder.Create().RequireAuthentication()
             .UseAuthenticator(SharpLinkAuthenticator.CreateServer(static (_, _) => ValueTask.FromResult(
                 SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext("global-unary")))))
-            .ReplaceService<IGlobalUnaryProbe>(service).AddUnaryInterceptor(serverStage);
-        var clientBuilder = SharpClientBuilder.Create().DisableRequestTimeout()
+            .ReplaceService<IGlobalUnaryProbe>(service).AddInterceptor(serverStage);
+        var clientBuilder = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseAuthenticator(SharpLinkAuthenticator.CreateClient(static _ => ValueTask.FromResult<ReadOnlyMemory<byte>>(new byte[] { 1 })))
-            .AddUnaryInterceptor(clientStage);
+            .AddInterceptor(clientStage);
         ConnectTransports(serverBuilder, clientBuilder, sharedMemory);
         await using var server = serverBuilder.Build();
         await using var client = clientBuilder.Build();
@@ -36,7 +36,7 @@ public sealed partial class GlobalUnaryInterceptorTests
         Check(clientStage.Entries == 3 && serverStage.Entries == 3 && service.Entries == 3,
             "the same installed stages see all three methods, including an acknowledgement");
 
-        server.TryReplaceInterceptors([new DenyLegacy()]).RequirePublished();
+        server.TryReplaceInterceptors([new DenyInvocation()]).RequirePublished();
         try
         {
             _ = await proxy.EchoAsync(1);
@@ -44,7 +44,7 @@ public sealed partial class GlobalUnaryInterceptorTests
         }
         catch (SharpLinkException failure) when (failure.Code == SharpLinkErrorCode.AuthorizationDenied) { }
         Check(clientStage.Entries == 4 && serverStage.Entries == 3 && service.Entries == 3,
-            "legacy authorization rejects before the server typed chain or handler");
+            "replacement rejects before the handler and supersedes all previous stages");
     }
 
     [Test]
@@ -57,7 +57,7 @@ public sealed partial class GlobalUnaryInterceptorTests
         var hold = new HoldBeforeNext();
         var service = new GlobalUnaryProbe();
         var serverBuilder = SharpLinkServerBuilder.Create().ReplaceService<IGlobalUnaryProbe>(service);
-        var clientBuilder = SharpClientBuilder.Create().AddUnaryInterceptor(hold);
+        var clientBuilder = SharpLinkClientBuilder.Create().AddInterceptor(hold);
         if (useDeadline)
             clientBuilder.UseRequestTimeout(TimeSpan.FromMilliseconds(200));
         else
@@ -110,8 +110,8 @@ public sealed partial class GlobalUnaryInterceptorTests
         var capture = new ObserveFirstAmbient();
         var service = new GlobalUnaryProbe { FirstReply = source.Start };
         var serverBuilder = SharpLinkServerBuilder.Create()
-            .ReplaceService<IGlobalUnaryProbe>(service).AddUnaryInterceptor(new TransparentUnary());
-        var clientBuilder = SharpClientBuilder.Create().DisableRequestTimeout().AddUnaryInterceptor(capture);
+            .ReplaceService<IGlobalUnaryProbe>(service).AddInterceptor(new TransparentUnary());
+        var clientBuilder = SharpLinkClientBuilder.Create().DisableRequestTimeout().AddInterceptor(capture);
         ConnectTransports(serverBuilder, clientBuilder, sharedMemory: false);
         await using var server = serverBuilder.Build();
         await using var client = clientBuilder.Build();
@@ -163,7 +163,7 @@ public sealed partial class GlobalUnaryInterceptorTests
         var stage = new ShortCircuitThenHold();
         var service = new GlobalUnaryProbe();
         var sb = SharpLinkServerBuilder.Create().ReplaceService<IGlobalUnaryProbe>(service);
-        var cb = SharpClientBuilder.Create().DisableRequestTimeout().AddUnaryInterceptor(stage);
+        var cb = SharpLinkClientBuilder.Create().DisableRequestTimeout().AddInterceptor(stage);
         ConnectTransports(sb, cb, sharedMemory: true);
         await using var server = sb.Build();
         await using var client = cb.Build();
@@ -203,7 +203,7 @@ public sealed partial class GlobalUnaryInterceptorTests
         var source = new PendingReply();
         var service = new GlobalUnaryProbe { FirstReply = source.Start };
         var sb = SharpLinkServerBuilder.Create().ReplaceService<IGlobalUnaryProbe>(service);
-        var cb = SharpClientBuilder.Create().DisableRequestTimeout().AddUnaryInterceptor(new AbandonFirstContinuation());
+        var cb = SharpLinkClientBuilder.Create().DisableRequestTimeout().AddInterceptor(new AbandonFirstContinuation());
         ConnectTransports(sb, cb, sharedMemory: true);
         await using var server = sb.Build();
         await using var client = cb.Build();
@@ -231,7 +231,7 @@ public sealed partial class GlobalUnaryInterceptorTests
         Check(await prepared.Service.EchoAsync(11) == 11, "the same session remains usable");
     }
 
-    private sealed class ShortCircuitThenHold : ISharpLinkUnaryInterceptor
+    private sealed class ShortCircuitThenHold : ISharpLinkInterceptor
     {
         private int _entries;
         internal object? PreviousOwner;
@@ -264,7 +264,7 @@ public sealed partial class GlobalUnaryInterceptorTests
         }
     }
 
-    private sealed class AbandonFirstContinuation : ISharpLinkUnaryInterceptor
+    private sealed class AbandonFirstContinuation : ISharpLinkInterceptor
     {
         private int _entered;
 
@@ -276,7 +276,7 @@ public sealed partial class GlobalUnaryInterceptorTests
         }
     }
 
-    private static void ConnectTransports(SharpLinkServerBuilder server, SharpClientBuilder client, bool sharedMemory)
+    private static void ConnectTransports(SharpLinkServerBuilder server, SharpLinkClientBuilder client, bool sharedMemory)
     {
         if (sharedMemory)
         {
@@ -295,7 +295,7 @@ public sealed partial class GlobalUnaryInterceptorTests
             throw new InvalidOperationException(message);
     }
 
-    private sealed class AddInt(int offset, string? expectedSubject) : ISharpLinkUnaryInterceptor
+    private sealed class AddInt(int offset, string? expectedSubject) : ISharpLinkInterceptor
     {
         internal int Entries;
 
@@ -312,13 +312,14 @@ public sealed partial class GlobalUnaryInterceptorTests
         }
     }
 
-    private sealed class DenyLegacy : ISharpLinkServerInterceptor
+    private sealed class DenyInvocation : ISharpLinkInterceptor
     {
-        public ValueTask InvokeAsync(SharpLinkServerInvocationContext context, SharpLinkServerInvocationDelegate next)
-            => throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Legacy authorization denied.");
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(TRequest request,
+            SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+            => throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Authorization denied.");
     }
 
-    private sealed class HoldBeforeNext : ISharpLinkUnaryInterceptor
+    private sealed class HoldBeforeNext : ISharpLinkInterceptor
     {
         private int _entered;
         internal TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -339,13 +340,13 @@ public sealed partial class GlobalUnaryInterceptorTests
         }
     }
 
-    private sealed class TransparentUnary : ISharpLinkUnaryInterceptor
+    private sealed class TransparentUnary : ISharpLinkInterceptor
     {
         public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(TRequest request, SharpLinkUnaryCallContext context,
             SharpLinkUnaryNext<TRequest, TResponse> next) => next.InvokeAsync(request);
     }
 
-    private sealed class ObserveFirstAmbient : ISharpLinkUnaryInterceptor
+    private sealed class ObserveFirstAmbient : ISharpLinkInterceptor
     {
         private int _entered;
         internal AsyncLocal<int> Ambient { get; } = new();

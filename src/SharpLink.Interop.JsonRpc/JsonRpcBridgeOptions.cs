@@ -1,0 +1,104 @@
+using Microsoft.AspNetCore.Http;
+
+namespace SharpLink.Interop.JsonRpc;
+
+/// <summary>Limits and authorization policy for a JSON-RPC gateway.</summary>
+public sealed class JsonRpcBridgeOptions
+{
+    /// <summary>Maximum UTF-8 size of an incoming JSON message, a normal outgoing message or a batch, in bytes.</summary>
+    /// <remarks>
+    /// Standalone errors have a separate 16 KiB budget. Stream completion messages use the larger of
+    /// this limit and 16 KiB. Allow at least <c>Math.Max(MaxJsonPayloadBytes, 16384)</c> bytes per
+    /// outgoing JSON document in transport and client limits, plus any framing such as an NDJSON newline.
+    /// </remarks>
+    public int MaxJsonPayloadBytes { get; init; } = 1024 * 1024;
+
+    /// <summary>Maximum JSON nesting depth.</summary>
+    public int MaxJsonDepth { get; init; } = 32;
+
+    /// <summary>Maximum requests in one batch.</summary>
+    public int MaxBatchSize { get; init; } = 32;
+
+    /// <summary>Maximum messages running concurrently on one bidirectional connection.</summary>
+    public int MaxConcurrentRequests { get; init; } = 64;
+
+    /// <summary>Maximum concurrently active output streams on each session.</summary>
+    public int MaxActiveStreams { get; init; } = 8;
+
+    /// <summary>Initial and maximum outstanding item credit per stream.</summary>
+    public int StreamWindow { get; init; } = 16;
+
+    /// <summary>Maximum outstanding reverse requests per session.</summary>
+    public int MaxPendingCallbacks { get; init; } = 32;
+
+    /// <summary>Maximum duration of one call or stream, including admission and credit waits.</summary>
+    public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromMinutes(2);
+
+    /// <summary>Maximum combined encoded metadata size in bytes.</summary>
+    public int MaxMetadataBytes { get; init; } = 8192;
+
+    /// <summary>Maximum size in bytes of the opaque authentication payload.</summary>
+    public int MaxCredentialBytes { get; init; } = 8192;
+
+    /// <summary>Server handshake verifier. Required on non-loopback HTTP and WebSocket connections.</summary>
+    public ISharpLinkServerAuthenticator? Authenticator { get; init; }
+
+    /// <summary>Explicit HTTP credential extractor. The default supplies an empty payload.</summary>
+    public Func<HttpContext, ReadOnlyMemory<byte>>? ExtractCredentials { get; init; }
+
+    /// <summary>Exact WebSocket origins allowed when the client sends Origin. Defaults to none.</summary>
+    public IReadOnlyCollection<string> AllowedOrigins { get; init; } = [];
+
+    /// <summary>Optional per-method policy receiving verified authentication facts and the full method name.</summary>
+    public Func<SharpLinkAuthenticationContext?, string, bool>? Authorize { get; init; }
+
+    /// <summary>Configures the gateway's SharpLink admission controller. The default permits 256 concurrent calls.</summary>
+    public Action<SharpLinkAdmissionControlOptions>? ConfigureAdmission { get; init; }
+
+    /// <summary>Enables schema methods. Network discovery also requires a successful server authenticator.</summary>
+    public bool EnableSchemaIntrospection { get; init; }
+
+    /// <summary>Optional contract visibility policy applied to both schema methods.</summary>
+    public Func<SharpLinkAuthenticationContext?, string, bool>? CanDiscover { get; init; }
+
+    /// <summary>Includes exception messages in replies. Use only with trusted peers.</summary>
+    public bool EnableDetailedErrors { get; init; }
+
+    internal void Validate()
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxJsonPayloadBytes);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(MaxJsonPayloadBytes, int.MaxValue / 8);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxJsonDepth);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(MaxJsonDepth, 128);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxBatchSize);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxConcurrentRequests);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxActiveStreams);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(StreamWindow);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxPendingCallbacks);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxMetadataBytes);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxCredentialBytes);
+        ArgumentOutOfRangeException.ThrowIfLessThan(RequestTimeout, TimeSpan.FromMilliseconds(1));
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(RequestTimeout, TimeSpan.FromMilliseconds(int.MaxValue));
+        ArgumentNullException.ThrowIfNull(AllowedOrigins);
+    }
+}
+
+/// <summary>Maps <see cref="SharpLinkErrorCode"/> values to standardized JSON-RPC 2.0 error codes (RFC-004 §3.4).</summary>
+public static class JsonRpcErrorCodeMapper
+{
+    /// <summary>Converts a <see cref="SharpLinkErrorCode"/> into its canonical JSON-RPC 2.0 integer error code.</summary>
+    public static int ToJsonRpcCode(SharpLinkErrorCode code) => code switch
+    {
+        SharpLinkErrorCode.ProtocolViolation => -32600,
+        SharpLinkErrorCode.Unimplemented or SharpLinkErrorCode.NotFound => -32601,
+        SharpLinkErrorCode.InvalidArgument or SharpLinkErrorCode.OutOfRange => -32602,
+        SharpLinkErrorCode.Cancelled => -32001,
+        SharpLinkErrorCode.DeadlineExceeded => -32002,
+        SharpLinkErrorCode.Unavailable or SharpLinkErrorCode.Aborted => -32003,
+        SharpLinkErrorCode.ResourceExhausted => -32004,
+        SharpLinkErrorCode.AuthenticationRejected => -32005,
+        SharpLinkErrorCode.AuthenticationExpired => -32006,
+        SharpLinkErrorCode.AuthorizationDenied or SharpLinkErrorCode.PermissionDenied => -32007,
+        _ => -32603
+    };
+}

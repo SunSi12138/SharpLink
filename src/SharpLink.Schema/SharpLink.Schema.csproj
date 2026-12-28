@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>SharpLink contract schema validation, UTF-8 interchange and schema-driven wire transcoding.</Description>
+    <IsAotCompatible>true</IsAotCompatible>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../SharpLink.Abstractions/SharpLink.Abstractions.csproj" />
+  </ItemGroup>
+</Project>

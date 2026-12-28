@@ -7,11 +7,7 @@ public partial class RpcGenerator
     private const int RpcCodecScopeAll = RpcCodecScopeManaged | RpcCodecScopeUnmanaged;
 
     private static bool HasGeneratedAssemblyManifest(IAssemblySymbol assembly)
-        => assembly.GetAttributes().Any(static attribute =>
-            string.Equals(
-                attribute.AttributeClass?.ToDisplayString(),
-                GeneratedAssemblyManifestAttributeMetadataName,
-                StringComparison.Ordinal));
+        => assembly.GetAttributes().Any(attribute => GetCurrentManifestType(attribute, assembly) is not null);
 
     private static bool TryGetCodecRoute(
         AttributeData attribute,

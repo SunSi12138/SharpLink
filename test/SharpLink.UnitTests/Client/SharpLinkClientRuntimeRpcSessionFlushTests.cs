@@ -14,26 +14,27 @@ public sealed class SharpLinkClientRuntimeRpcSessionFlushTests
             Ensure(initial.Generation == 0, "initial flush generation");
 
             EnsureThrows<ArgumentOutOfRangeException>(() =>
-                client.UpdateRpcSessionFlushPolicy(0, TimeSpan.FromMilliseconds(1)));
+                client.UpdateRpcSessionFlushPolicy(0, TimeSpan.FromMilliseconds(1)).RequirePublished());
             EnsureThrows<ArgumentOutOfRangeException>(() =>
-                client.UpdateRpcSessionFlushPolicy(1024, TimeSpan.Zero));
+                client.UpdateRpcSessionFlushPolicy(1024, TimeSpan.Zero).RequirePublished());
             Ensure(client.GetRpcSessionFlushPolicySnapshot() == initial,
                 "invalid flush candidates must not publish");
 
-            client.UpdateRpcSessionFlushPolicy(4096, TimeSpan.FromMilliseconds(5));
+            client.UpdateRpcSessionFlushPolicy(4096, TimeSpan.FromMilliseconds(5)).RequirePublished();
             var published = client.GetRpcSessionFlushPolicySnapshot();
             Ensure(published.Generation == 1 &&
                    published.FlushSizeThreshold == 4096 &&
                    published.MaxLatency == TimeSpan.FromMilliseconds(5),
                 "valid flush publication snapshot");
 
-            client.UpdateRpcSessionFlushPolicy(4096, TimeSpan.FromMilliseconds(5));
+            client.UpdateRpcSessionFlushPolicy(4096, TimeSpan.FromMilliseconds(5)).RequirePublished();
             Ensure(client.GetRpcSessionFlushPolicySnapshot() == published,
                 "same flush pair must be a generation no-op");
 
             await client.StopAsync();
-            EnsureThrows<InvalidOperationException>(() =>
-                client.UpdateRpcSessionFlushPolicy(2048, TimeSpan.FromMilliseconds(2)));
+            Ensure(client.UpdateRpcSessionFlushPolicy(2048, TimeSpan.FromMilliseconds(2)).FailureCode ==
+                SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
+                "the runtime must reject publication without changing the current policy");
             Ensure(client.GetRpcSessionFlushPolicySnapshot() == published,
                 "Stop-rejected flush update must preserve the last generation");
         }
@@ -44,17 +45,17 @@ public sealed class SharpLinkClientRuntimeRpcSessionFlushTests
     }
 
     [Test]
-    public async Task TryUpdateShouldPublishOrReturnLifecycleClosedWithoutPartialMutation()
+    public async Task UpdateShouldPublishOrReturnLifecycleClosedWithoutPartialMutation()
     {
         await using var client = ClientBuilderTestHelper.Build(new TestClientTransportFactory());
         var initial = client.GetRpcSessionFlushPolicySnapshot();
 
         EnsureThrows<ArgumentOutOfRangeException>(() =>
-            client.TryUpdateRpcSessionFlushPolicy(0, TimeSpan.FromMilliseconds(1)));
+            client.UpdateRpcSessionFlushPolicy(0, TimeSpan.FromMilliseconds(1)));
         Ensure(client.GetRpcSessionFlushPolicySnapshot() == initial,
             "invalid structured flush candidate must not publish");
 
-        var publishedResult = client.TryUpdateRpcSessionFlushPolicy(
+        var publishedResult = client.UpdateRpcSessionFlushPolicy(
             4096,
             TimeSpan.FromMilliseconds(5));
         Ensure(publishedResult.Succeeded &&
@@ -67,7 +68,7 @@ public sealed class SharpLinkClientRuntimeRpcSessionFlushTests
             "structured flush update should atomically publish one generation");
 
         await client.StopAsync();
-        var rejected = client.TryUpdateRpcSessionFlushPolicy(
+        var rejected = client.UpdateRpcSessionFlushPolicy(
             2048,
             TimeSpan.FromMilliseconds(2));
         Ensure(!rejected.Succeeded &&

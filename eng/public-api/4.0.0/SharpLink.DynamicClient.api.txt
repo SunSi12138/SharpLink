@@ -1,0 +1,19 @@
+namespace SharpLink.DynamicClient
+{
+    public static class DynamicClientBuilderExtensions
+    {
+        public static SharpLink.Abstractions.ISharpLinkClient BuildSchemaOnlyClient(this SharpLink.Client.SharpLinkClientBuilder builder) { }
+    }
+    public sealed class SharpLinkDynamicClient
+    {
+        public SharpLink.Abstractions.SharpLinkContractSchema Schema { get; }
+        public System.Threading.Tasks.ValueTask<byte[]> InvokeAsync(string methodName, System.ReadOnlyMemory<byte> utf8Arguments = default, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Threading.Tasks.ValueTask<byte[]> InvokeClientStreamingAsync(string methodName, System.Collections.Generic.IReadOnlyDictionary<string, System.Collections.Generic.IAsyncEnumerable<System.ReadOnlyMemory<byte>>> streams, System.ReadOnlyMemory<byte> utf8Arguments = default, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Collections.Generic.IAsyncEnumerable<byte[]> InvokeDuplexStreamingAsync(string methodName, System.Collections.Generic.IReadOnlyDictionary<string, System.Collections.Generic.IAsyncEnumerable<System.ReadOnlyMemory<byte>>> streams, System.ReadOnlyMemory<byte> utf8Arguments = default, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Collections.Generic.IAsyncEnumerable<byte[]> InvokeServerStreamingAsync(string methodName, System.ReadOnlyMemory<byte> utf8Arguments = default, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Threading.Tasks.ValueTask PrepareAsync(System.TimeSpan timeout, System.Threading.CancellationToken cancellationToken = default) { }
+        public static SharpLink.DynamicClient.SharpLinkDynamicClient Create(SharpLink.Abstractions.ISharpLinkClient client, SharpLink.Abstractions.SharpLinkSchemaDocument document) { }
+        public static System.Threading.Tasks.ValueTask<SharpLink.DynamicClient.SharpLinkDynamicClient> CreateAsync(SharpLink.Abstractions.ISharpLinkClient client, long contractId, System.Threading.CancellationToken cancellationToken = default) { }
+        public static System.Threading.Tasks.ValueTask<SharpLink.DynamicClient.SharpLinkDynamicClient> CreateAsync(SharpLink.Abstractions.ISharpLinkClient client, string contractName, System.Threading.CancellationToken cancellationToken = default) { }
+    }
+}

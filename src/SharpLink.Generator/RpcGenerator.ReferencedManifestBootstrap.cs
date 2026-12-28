@@ -3,15 +3,46 @@ namespace SharpLink.Generator;
 public partial class RpcGenerator
 {
     private const string GeneratedAssemblyManifestAttributeMetadataName =
+        "SharpLink.Abstractions.Generated.SharpLinkGeneratedAssemblyManifestAttribute";
+
+    private const string LegacyAssemblyManifestAttributeMetadataName =
         "SharpLink.Abstractions.SharpLinkGeneratedAssemblyManifestAttribute";
 
-    private static EquatableArray<ReferencedManifestBootstrapModel> AnalyzeReferencedManifestBootstraps(
+    private static readonly DiagnosticDescriptor LegacyGeneratedAssemblyRule = new(
+        id: "SHARPLINK068",
+        title: "Referenced assembly uses a legacy SharpLink generated ABI",
+        messageFormat: "Assembly '{0}' uses an incompatible SharpLink generated ABI. Rebuild/regenerate the referenced assembly with the SharpLink 4 SDK (API 6, Protocol 3).",
+        category: "SharpLink.Generator",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private sealed record ReferencedManifestAnalysis(
+        EquatableArray<ReferencedManifestBootstrapModel> Manifests, EquatableArray<string> LegacyAssemblies);
+
+    private static INamedTypeSymbol? GetCurrentManifestType(AttributeData attribute, IAssemblySymbol owner)
+    {
+        if (attribute.AttributeClass?.ToDisplayString() != GeneratedAssemblyManifestAttributeMetadataName ||
+            attribute.ConstructorArguments.Length != 5 ||
+            attribute.ConstructorArguments[0].Value is not INamedTypeSymbol manifestType ||
+            attribute.ConstructorArguments[1].Value is not GeneratedManifestApi ||
+            attribute.ConstructorArguments[2].Value is not GeneratedProtocolVersion ||
+            attribute.ConstructorArguments[3].Value is not string generatorVersion ||
+            string.IsNullOrWhiteSpace(generatorVersion) ||
+            attribute.ConstructorArguments[4].Value is not GeneratedAbiIdentity ||
+            !SymbolEqualityComparer.Default.Equals(manifestType.ContainingAssembly, owner))
+            return null;
+
+        return manifestType;
+    }
+
+    private static ReferencedManifestAnalysis AnalyzeReferencedManifestBootstraps(
         Compilation compilation,
         CancellationToken cancellationToken)
     {
         // Key by assembly + manifest identity so multiple alias references do not
         // emit duplicate registrations. Prefer global reachability when present,
         // otherwise the lexicographically first valid alias.
+        var legacy = new SortedSet<string>(StringComparer.Ordinal);
         var manifests = new Dictionary<(string Assembly, string Manifest), ReferencedManifestBootstrapModel>();
         foreach (var reference in compilation.References)
         {
@@ -21,19 +52,13 @@ public partial class RpcGenerator
 
             foreach (var attribute in assembly.GetAttributes())
             {
-                if (attribute.AttributeClass?.ToDisplayString() != GeneratedAssemblyManifestAttributeMetadataName ||
-                    attribute.ConstructorArguments.Length != 5 ||
-                    attribute.ConstructorArguments[0].Value is not INamedTypeSymbol manifestType ||
-                    attribute.ConstructorArguments[1].Value is not GeneratedManifestApi ||
-                    attribute.ConstructorArguments[2].Value is not GeneratedProtocolVersion ||
-                    attribute.ConstructorArguments[3].Value is not string generatorVersion ||
-                    string.IsNullOrWhiteSpace(generatorVersion) ||
-                    attribute.ConstructorArguments[4].Value is not string abiIdentity ||
-                    !string.Equals(abiIdentity, GeneratedAbiIdentity, StringComparison.Ordinal) ||
-                    !SymbolEqualityComparer.Default.Equals(manifestType.ContainingAssembly, assembly))
+                if (attribute.AttributeClass?.ToDisplayString() == LegacyAssemblyManifestAttributeMetadataName)
                 {
+                    legacy.Add(assembly.Identity.ToString());
                     continue;
                 }
+                if (GetCurrentManifestType(attribute, assembly) is not { } manifestType)
+                    continue;
 
                 var hasRegisterMethod = manifestType.GetMembers("Register")
                     .OfType<IMethodSymbol>()
@@ -72,10 +97,10 @@ public partial class RpcGenerator
             }
         }
 
-        return manifests.Values
+        return new ReferencedManifestAnalysis(manifests.Values
             .OrderBy(static manifest => manifest.AssemblyIdentity, StringComparer.Ordinal)
             .ThenBy(static manifest => manifest.ManifestTypeName, StringComparer.Ordinal)
-            .ToImmutableArray();
+            .ToImmutableArray(), legacy.ToImmutableArray());
     }
 
     private static string GenerateReferencedManifestBootstrap(
@@ -112,7 +137,7 @@ public partial class RpcGenerator
             if (manifest.HasRegisterMethod)
                 writer.WriteLine($"{typeReference}.Register();");
             else
-                writer.WriteLine($"global::SharpLink.Abstractions.SharpLinkGeneratedAssemblyCatalog.Register({typeReference}.Instance);");
+                writer.WriteLine($"global::SharpLink.Abstractions.Generated.SharpLinkGeneratedAssemblyCatalog.Register({typeReference}.Instance);");
         }
         writer.CloseBlock();
         writer.CloseBlock();

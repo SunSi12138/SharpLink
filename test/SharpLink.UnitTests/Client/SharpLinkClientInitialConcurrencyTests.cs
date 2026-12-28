@@ -109,7 +109,7 @@ public sealed class SharpLinkClientInitialConcurrencyTests
 
         var connect = client.ConnectAsync().AsTask();
         await Task.WhenAll(transport.WaitForDialAsync(0), transport.WaitForDialAsync(1));
-        ((ISharpLinkClient)client).UpdateFixedConnectionPoolSizing(target, target);
+        ((ISharpLinkClient)client).UpdateFixedConnectionPoolSizing(target, target).RequirePublished();
 
         var first = await transport.StartHandshakeAsync(0);
         await first.InjectSuccessfulHandshakeAsync();

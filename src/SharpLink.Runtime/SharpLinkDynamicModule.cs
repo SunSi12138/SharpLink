@@ -35,6 +35,9 @@ internal static class SharpLinkAssemblyManifestLoader
 
         try
         {
+            if (SharpLinkLegacyManifest.GetRejection(assembly) is { } rejection)
+                return Failure(SharpLinkAssemblyRegistrationErrorCode.IncompatibleManifest, rejection, assembly);
+
             CustomAttributeData? locator = null;
             foreach (var attribute in assembly.GetCustomAttributesData())
             {

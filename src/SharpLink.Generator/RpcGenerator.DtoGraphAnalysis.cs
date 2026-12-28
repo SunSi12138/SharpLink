@@ -307,7 +307,7 @@ public partial class RpcGenerator
 
             foreach (var attribute in assembly.GetAttributes())
             {
-                if (IsAttribute(attribute, "SharpLink.Abstractions", "SharpLinkGeneratedCodecIdentityAttribute") &&
+                if (IsAttribute(attribute, "SharpLink.Abstractions.Generated", "SharpLinkGeneratedCodecIdentityAttribute") &&
                     attribute.ConstructorArguments.Length == 3 &&
                     attribute.ConstructorArguments[0].Value is ITypeSymbol targetType &&
                     SymbolEqualityComparer.Default.Equals(targetType, type))
@@ -322,7 +322,7 @@ public partial class RpcGenerator
         private bool IsThirdPartyType(ITypeSymbol type)
             => type.ContainingAssembly is { } assembly && !_allowedAssemblyNames.Contains(assembly.Identity.Name);
 
-        private static bool TryGetCollection(
+        internal static bool TryGetCollection(
             ITypeSymbol type,
             out GeneratedCodecKind kind,
             out ITypeSymbol? elementType,

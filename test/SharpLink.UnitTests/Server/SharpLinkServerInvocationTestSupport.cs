@@ -456,7 +456,7 @@ public partial class SharpLinkServerInvocationTests
             var calls = CreateCallCancellations(runtimeContext);
             Connection = new ServerConnectionState(
                 Session,
-                maxConcurrentStreams.HasValue
+                maxConcurrentStreams.HasValue || interceptedEndpoint is not null
                     ? new ServerGeneratedBridge(Server, Session, calls)
                     : new RpcSessionGeneratedServerBridge(Session),
                 calls,

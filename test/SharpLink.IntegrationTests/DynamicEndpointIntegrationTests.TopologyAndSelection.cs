@@ -16,8 +16,8 @@ public sealed partial class DynamicEndpointIntegrationTests
         var selector = new ZoneSelector("blue");
         var factoryCreates = 0;
         var sockets = SharpLinkTransportFactories.Sockets();
-        var client = SharpClientBuilder.Create().DisableRequestTimeout()
-
+        var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
+            .DisableImplicitContractBinding()
             .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(500))
             .UseEndpointResolver(
                 resolver,
@@ -99,7 +99,8 @@ public sealed partial class DynamicEndpointIntegrationTests
             Endpoint("first", first.Port, "blue"),
             Endpoint("second", second.Port, "green")
         ]));
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
+            .DisableImplicitContractBinding()
             .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(500))
             .UseEndpointResolver(resolver, SharpLinkTransportFactories.Sockets())
             .UseEndpointSelector(new IdSelector("third"))
@@ -244,7 +245,7 @@ public sealed partial class DynamicEndpointIntegrationTests
         await using var first = await TcpServerScope.StartAsync("first");
         await using var second = await TcpServerScope.StartAsync("second");
         var resolver = new ControllableResolver(new SharpLinkEndpointSnapshot(1, []));
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseEndpointResolver(resolver, SharpLinkTransportFactories.Sockets())
             .UseCluster(options =>
             {
@@ -302,7 +303,7 @@ public sealed partial class DynamicEndpointIntegrationTests
             Endpoint("first", first.Port, "blue"),
             Endpoint("second", second.Port, "green")
         ]));
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
 
             .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(500))
             .UseEndpointResolver(resolver, SharpLinkTransportFactories.Sockets())
@@ -362,7 +363,7 @@ public sealed partial class DynamicEndpointIntegrationTests
             new SharpLinkEndpointSnapshot(1, [Endpoint("retiring", server.Port, "blue")]));
         using var selector = new PausingSelector();
         var admission = new TrackingLifecycleAdmissionPolicy();
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseEndpointResolver(resolver, SharpLinkTransportFactories.Sockets())
             .UseEndpointSelector(selector)
             .UseEndpointAdmission(admission)
@@ -403,7 +404,7 @@ public sealed partial class DynamicEndpointIntegrationTests
             Endpoint("east", east.Port, "east"),
             Endpoint("west", west.Port, "west")
         ]));
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
 
             .UseEndpointResolver(resolver, SharpLinkTransportFactories.Sockets())
             .UseEndpointSelector(new ZoneSelector("west"))
@@ -436,7 +437,7 @@ public sealed partial class DynamicEndpointIntegrationTests
         var sockets = SharpLinkTransportFactories.Sockets();
         TrackingTransportFactory? factory = null;
         var factoryCreates = 0;
-        var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
 
             .UseEndpointResolver(
                 resolver,

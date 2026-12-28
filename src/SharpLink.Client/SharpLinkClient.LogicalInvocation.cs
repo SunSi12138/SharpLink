@@ -2,8 +2,10 @@ using System.Runtime.CompilerServices;
 
 namespace SharpLink.Client;
 
-internal sealed partial class SharpLinkClient
+internal sealed partial class SharpLinkClient : ILogicalInvocationOwner
 {
+    void ILogicalInvocationOwner.ReleaseDirectLogicalInvocation() => ReleaseDirectLogicalInvocation();
+
     internal void ReleaseDirectLogicalInvocation() => Interlocked.Decrement(ref _activeLogicalInvocations);
 
     private readonly struct DirectLogicalInvocationRelease(SharpLinkClient? owner) : IDisposable

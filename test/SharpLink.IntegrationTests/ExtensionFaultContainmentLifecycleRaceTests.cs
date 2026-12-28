@@ -216,7 +216,7 @@ public sealed class ExtensionFaultContainmentLifecycleRaceTests
         }
     }
 
-    private sealed class ReentrantRpcClientInterceptor : ISharpLinkClientInterceptor
+    private sealed class ReentrantRpcClientInterceptor : ISharpLinkInterceptor
     {
         private readonly AsyncLocal<int> _depth = new();
         private int _entries;
@@ -234,9 +234,8 @@ public sealed class ExtensionFaultContainmentLifecycleRaceTests
             set => Volatile.Write(ref _reentryEnabled, value ? 1 : 0);
         }
 
-        public async ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             Interlocked.Increment(ref _entries);
             if (ReentryEnabled && _depth.Value == 0)
@@ -255,7 +254,7 @@ public sealed class ExtensionFaultContainmentLifecycleRaceTests
                 }
             }
 
-            return await next(context).ConfigureAwait(false);
+            return await next.InvokeAsync(request).ConfigureAwait(false);
         }
     }
 
@@ -372,7 +371,7 @@ public sealed class ExtensionFaultContainmentLifecycleRaceTests
                 }
             }, CancellationToken.None);
 
-            var client = SharpClientBuilder.Create()
+            var client = SharpLinkClientBuilder.Create()
                 .UseTcp(IPAddress.Loopback.ToString(), port)
                 .UseHeartbeat(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(10))
                 .DisableRequestTimeout()

@@ -87,10 +87,9 @@ public class FrameMixParserBenchmarks
             ProtocolV2FrameType.Request,
             flags,
             requestId);
-        var prefix = writer.GetSpan(ProtocolV2Constants.RequestPrefixBytes);
-        BinaryPrimitives.WriteInt64LittleEndian(prefix, 11);
-        BinaryPrimitives.WriteInt64LittleEndian(prefix[sizeof(long)..], 22);
-        writer.Advance(ProtocolV2Constants.RequestPrefixBytes);
+        var prefix = writer.GetSpan(ProtocolV3Constants.RequestPrefixBytes);
+        BinaryPrimitives.WriteUInt64LittleEndian(prefix, RpcRouteId.Pack(11, 22).RawValue);
+        writer.Advance(ProtocolV3Constants.RequestPrefixBytes);
         ProtocolV2FrameWriter.EndFrame(writer, token);
     }
 

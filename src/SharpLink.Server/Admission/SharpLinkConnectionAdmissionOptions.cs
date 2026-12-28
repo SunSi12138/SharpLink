@@ -3,7 +3,7 @@ namespace SharpLink.Server;
 /// <summary>
 /// Configures the connection-level resource envelope applied before RPC call admission:
 /// one hard bound for simultaneously live accepted connections and one independent hard
-/// bound for connections still inside TLS / Protocol v2 / authentication handshake.
+/// bound for connections still inside TLS / Protocol v3 / authentication handshake.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -25,7 +25,7 @@ public sealed class SharpLinkConnectionAdmissionOptions
     public const int DefaultMaxConcurrentConnections = 1024;
 
     /// <summary>
-    /// The default independent maximum for simultaneous TLS / Protocol v2 / authentication
+    /// The default independent maximum for simultaneous TLS / Protocol v3 / authentication
     /// handshakes (64). If <see cref="MaxConcurrentConnections"/> is configured below this
     /// value and the handshake bound is otherwise left at its default, the effective
     /// handshake bound is clamped to the lower connection bound.
@@ -41,7 +41,7 @@ public sealed class SharpLinkConnectionAdmissionOptions
     public int MaxConcurrentConnections { get; set; } = DefaultMaxConcurrentConnections;
 
     /// <summary>
-    /// Gets or sets the maximum connections simultaneously inside TLS / Protocol v2 /
+    /// Gets or sets the maximum connections simultaneously inside TLS / Protocol v3 /
     /// authentication handshake. The secure default is
     /// <see cref="DefaultMaxConcurrentHandshakes"/> (64), clamped to
     /// <see cref="MaxConcurrentConnections"/> when that outer bound is lower. Explicitly

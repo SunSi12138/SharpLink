@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Invoke SharpLink contracts over native RPC using validated, discoverable schemas and UTF-8 JSON.</Description>
+    <IsAotCompatible>true</IsAotCompatible>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../SharpLink.Client/SharpLink.Client.csproj" />
+    <ProjectReference Include="../SharpLink.Schema/SharpLink.Schema.csproj" />
+  </ItemGroup>
+</Project>

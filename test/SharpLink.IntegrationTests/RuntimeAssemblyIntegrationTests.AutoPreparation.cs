@@ -4,7 +4,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 {
     [Test]
     [NotInParallel]
-    public async Task AutoPrepareShouldNotDisplaceANewerLocalRegistrationAfterRefresh()
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task AutoPrepareShouldNotDisplaceANewerLocalRegistrationAfterRefresh(bool requireExplicitPreparation)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = guard.Token;
@@ -12,12 +14,20 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         using var next = PluginBundle.Load("auto-prepare-next", loadService: false);
         using var resume = new ManualResetEventSlim();
         var clock = new PausingBindClock(resume);
-        await using var harness = await DynamicHarness.CreateAsync(clientTimeProvider: clock);
+        // Only the dynamically loaded contract should issue a Bind on the replacement
+        // session. Unrelated static handshake overflow shares the operation counter.
+        await using var harness = await DynamicHarness.CreateAsync(clientTimeProvider: clock,
+            configureClient: static builder => builder.DisableImplicitContractBinding());
         await RegisterAllAsync(harness, original);
         var client = (SharpLinkClient)harness.Client;
         var manifest = GetDynamicModule(client, original.ContractAssembly).Manifest;
         var contract = manifest.Contracts.Single(c => c.ContractType == original.ContractType).ContractId;
-        var options = new RpcProxyOptions { BalancePreparedEndpoints = true, AutoPrepareNewConnections = true };
+        var options = new RpcProxyOptions
+        {
+            BalancePreparedEndpoints = true,
+            AutoPrepareNewConnections = true,
+            RequireExplicitPreparation = requireExplicitPreparation
+        };
         var timeout = TimeSpan.FromSeconds(4);
         var channel = client.CreateContractChannel(client.GetLocalContract(original.ContractAssembly, contract), options);
         await channel.PrepareAsync(timeout, ct);
@@ -30,15 +40,29 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 SharpLinkSessionRolloutMode.RollingRefresh, ct);
             await clock.Paused.Task.WaitAsync(ct);
             var fresh = NStudyClientSession(client);
-            Ensure(!ReferenceEquals(initial, fresh) && fresh.ContractBindOperationForDiagnostics == 0,
+            Ensure(!ReferenceEquals(initial, fresh), "the rolling refresh published a replacement Session");
+            Ensure(fresh.ContractBindOperationForDiagnostics == 0,
                 "the original automatic Prepare pauses before acquiring the replacement Session's binding control");
             EnsureReplacementReleased(await client.ReplaceAssemblyAsync(original.ContractAssembly,
                 next.ContractAssembly, timeout, ct), "same-hash local replacement");
             var current = client.CreateContractChannel(client.GetLocalContract(next.ContractAssembly, contract), options);
-            await current.PrepareAsync(timeout, ct);
+            var method = GetDynamicModule(client, next.ContractAssembly).Manifest.Contracts
+                .Single(c => c.ContractType == next.ContractType).Methods.Single(m => m.Name == "UnaryAsync").Invocation;
+            var responseCodec = RpcGeneratedCodecResolver.GetProvider(
+                current.RuntimeContext, next.ContractAssembly).GetCodec<int>();
+            ValueTask<int> InvokeAsync() => current.InvokeUnaryAsync(method, 41, new NStudyManualIntRequestCodec(),
+                responseCodec, null, ct);
+
+            if (requireExplicitPreparation)
+                await current.PrepareAsync(timeout, ct);
+            else
+                Ensure(await InvokeAsync() == 42, "the replacement can bind on demand while the old clock is paused");
+            Ensure(client.ContractPrepareWaitersForDiagnostics == 1 && fresh.ContractBindOperationForDiagnostics == 1,
+                "the new registration acquired the Bind slot while the old automatic Prepare is still paused");
             var route = fresh.CapturePreparedRoute(contract);
             resume.Set();
             await WaitForNStudyAsync(() => client.ContractPrepareWaitersForDiagnostics == 0, ct);
+            Ensure(await InvokeAsync() == 42, "the current registration can still use its route after the old Prepare exits");
             Ensure(fresh.ContractBindOperationForDiagnostics == 1 && route.IsOpenOn(fresh) &&
                 ReferenceEquals(route, fresh.CapturePreparedRoute(contract)),
                 "a retired automatic Prepare cannot replace or release the current registration's published route");

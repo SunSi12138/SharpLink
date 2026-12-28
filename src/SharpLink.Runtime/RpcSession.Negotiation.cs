@@ -69,17 +69,12 @@ internal sealed partial class RpcSession
     private StreamFlowController? ValidateAndCreateNegotiatedFlowController(
         NegotiatedSessionOptions options)
     {
-        if (options.ProtocolMinorVersion < ProtocolV2Constants.MinimumCompatibleMinorVersion)
+        if (options.ProtocolMinorVersion < ProtocolV3Constants.MinimumCompatibleMinorVersion ||
+            options.ProtocolMinorVersion > ProtocolV3Constants.MinorVersion)
         {
             throw NegotiationViolation(
-                $"Negotiated protocol minor version {options.ProtocolMinorVersion} is below the local " +
-                $"compatibility floor {ProtocolV2Constants.MinimumCompatibleMinorVersion}.");
-        }
-        if (options.ProtocolMinorVersion > ProtocolV2Constants.MinorVersion)
-        {
-            throw NegotiationViolation(
-                $"Negotiated protocol minor version {options.ProtocolMinorVersion} exceeds the local " +
-                $"version {ProtocolV2Constants.MinorVersion}.");
+                $"Negotiated protocol minor version {options.ProtocolMinorVersion} is outside the supported " +
+                $"range [{ProtocolV3Constants.MinimumCompatibleMinorVersion}, {ProtocolV3Constants.MinorVersion}].");
         }
         if ((options.Capabilities & ~RpcSessionProtocolRules.RecognizedCapabilities) != 0)
             throw NegotiationViolation("Negotiated capabilities contain unknown bits.");

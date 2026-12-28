@@ -24,7 +24,7 @@ public sealed class SharpLinkClientRuntimeConnectionPoolSizingTests
             Ensure(client.ReadyConnectionCount == 1, "fixed pool initial ready count");
 
             var control = (ISharpLinkClientConnectionPoolSizingControl)client;
-            Ensure(control.TryUpdateFixedConnectionPoolSizing(3, 3).Succeeded,
+            Ensure(control.UpdateFixedConnectionPoolSizing(3, 3).Succeeded,
                 "fixed typed control can publish a larger minimum over the current owner");
             await WaitUntilAsync(
                 () => client.ReadyConnectionCount == 3,
@@ -36,9 +36,9 @@ public sealed class SharpLinkClientRuntimeConnectionPoolSizingTests
                    snapshot.MinConnections == 3 && snapshot.MaxConnections == 3,
                 "fixed pool growth snapshot");
             Ensure(transport.ConnectCount == 3, "fixed pool must reuse the existing connection lifecycle for growth");
-            ((ISharpLinkClient)client).UpdateFixedConnectionPoolSizing(3, 3);
+            ((ISharpLinkClient)client).UpdateFixedConnectionPoolSizing(3, 3).RequirePublished();
             Ensure(control.GetConnectionPoolSizingSnapshot() == snapshot && transport.ConnectCount == 3,
-                "legacy same-value publication forwards to the typed no-op");
+                "same-value publication through the extension is a no-op");
         }
         finally
         {
@@ -68,7 +68,7 @@ public sealed class SharpLinkClientRuntimeConnectionPoolSizingTests
             Ensure(first.TryBeginUntrackedCall(), "first active-call setup");
             Ensure(second.TryBeginUntrackedCall(), "second active-call setup");
 
-            ((ISharpLinkClient)client).UpdateFixedConnectionPoolSizing(1, 1);
+            ((ISharpLinkClient)client).UpdateFixedConnectionPoolSizing(1, 1).RequirePublished();
             await WaitUntilAsync(
                 () => first.State == ClientConnectionState.Draining || second.State == ClientConnectionState.Draining,
                 () => $"no active connection entered Draining; first={first.State}, second={second.State}");
@@ -125,7 +125,7 @@ public sealed class SharpLinkClientRuntimeConnectionPoolSizingTests
             for (var index = 0; index < ready.Length; index++)
                 Ensure(ready[index].TryBeginUntrackedCall(), $"static active-call setup {index}");
 
-            ((ISharpLinkClient)client).UpdateClusterConnectionPoolSizing(2, 1);
+            ((ISharpLinkClient)client).UpdateClusterConnectionPoolSizing(2, 1).RequirePublished();
             await Task.Delay(100);
 
             Ensure(ready.All(static connection => connection.State == ClientConnectionState.Ready),
@@ -183,7 +183,7 @@ public sealed class SharpLinkClientRuntimeConnectionPoolSizingTests
             for (var index = 0; index < ready.Length; index++)
                 Ensure(ready[index].TryBeginUntrackedCall(), $"shared-budget active-call setup {index}");
 
-            ((ISharpLinkClient)client).UpdateClusterConnectionPoolSizing(2, 2);
+            ((ISharpLinkClient)client).UpdateClusterConnectionPoolSizing(2, 2).RequirePublished();
             await WaitUntilAsync(
                 () => ready.Count(static connection => connection.State == ClientConnectionState.Draining) == 1,
                 () => "resize did not reserve exactly one active retirement slot");
@@ -229,16 +229,15 @@ public sealed class SharpLinkClientRuntimeConnectionPoolSizingTests
             var initial = runtime.GetConnectionPoolSizingSnapshot();
             Ensure(initial.Generation == 0, "initial sizing generation");
 
-            EnsureThrows<ArgumentException>(() => runtime.UpdateFixedConnectionPoolSizing(2, 1));
+            EnsureThrows<ArgumentException>(() => runtime.UpdateFixedConnectionPoolSizing(2, 1).RequirePublished());
             var afterInvalid = runtime.GetConnectionPoolSizingSnapshot();
             Ensure(afterInvalid == initial, "invalid sizing candidate must not publish");
 
-            Ensure(runtime.TryUpdateClusterConnectionPoolSizing(2, 1).FailureCode ==
+            Ensure(runtime.UpdateClusterConnectionPoolSizing(2, 1).FailureCode ==
                    SharpLinkRuntimeConfigurationUpdateFailureCode.ModeConflict,
                 "a fixed pool rejects the cluster-only operation with an explicit result");
             await client.StopAsync();
-            EnsureThrows<InvalidOperationException>(() => runtime.UpdateFixedConnectionPoolSizing(1, 2));
-            Ensure(runtime.TryUpdateFixedConnectionPoolSizing(1, 2).FailureCode ==
+            Ensure(runtime.UpdateFixedConnectionPoolSizing(1, 2).FailureCode ==
                    SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
                    runtime.GetConnectionPoolSizingSnapshot() == initial,
                 "Stop must seal both sizing callers without changing the last generation");
@@ -268,7 +267,7 @@ public sealed class SharpLinkClientRuntimeConnectionPoolSizingTests
         try
         {
             var runtime = (ISharpLinkClient)staticClient;
-            runtime.UpdateClusterConnectionPoolSizing(3, 1);
+            runtime.UpdateClusterConnectionPoolSizing(3, 1).RequirePublished();
             var snapshot = runtime.GetConnectionPoolSizingSnapshot();
             Ensure(snapshot.Generation == 1 &&
                    snapshot.Kind == SharpLinkConnectionPoolSizingKind.EndpointCluster &&
@@ -276,11 +275,10 @@ public sealed class SharpLinkClientRuntimeConnectionPoolSizingTests
                    snapshot.MaxConnections == 3 &&
                    snapshot.MaxConnectionsPerEndpoint == 1,
                 "static cluster sizing snapshot");
-            Ensure(runtime.TryUpdateFixedConnectionPoolSizing(1, 2).FailureCode ==
+            Ensure(runtime.UpdateFixedConnectionPoolSizing(1, 2).FailureCode ==
                    SharpLinkRuntimeConfigurationUpdateFailureCode.ModeConflict,
                 "cluster must reject fixed-only sizing without changing its generation");
-            EnsureThrows<InvalidOperationException>(() => runtime.UpdateFixedConnectionPoolSizing(1, 2));
-            EnsureThrows<ArgumentException>(() => runtime.TryUpdateClusterConnectionPoolSizing(1, 1));
+            EnsureThrows<ArgumentException>(() => runtime.UpdateClusterConnectionPoolSizing(1, 1));
             Ensure(runtime.GetConnectionPoolSizingSnapshot() == snapshot,
                 "cluster maximum below the Ready target is an invalid candidate, not a runtime result");
         }
@@ -302,14 +300,16 @@ public sealed class SharpLinkClientRuntimeConnectionPoolSizingTests
         try
         {
             var runtime = (ISharpLinkClient)dynamicClient;
-            runtime.UpdateClusterConnectionPoolSizing(2, 1);
+            runtime.UpdateClusterConnectionPoolSizing(2, 1).RequirePublished();
             var snapshot = runtime.GetConnectionPoolSizingSnapshot();
             Ensure(snapshot.Generation == 1 &&
                    snapshot.Kind == SharpLinkConnectionPoolSizingKind.EndpointCluster &&
                    snapshot.MaxConnections == 2 &&
                    snapshot.MaxConnectionsPerEndpoint == 1,
                 "dynamic cluster sizing snapshot");
-            EnsureThrows<InvalidOperationException>(() => runtime.UpdateFixedConnectionPoolSizing(1, 2));
+            Ensure(runtime.UpdateFixedConnectionPoolSizing(1, 2).FailureCode ==
+                SharpLinkRuntimeConfigurationUpdateFailureCode.ModeConflict,
+                "the runtime must reject publication without changing the current policy");
         }
         finally
         {
@@ -334,11 +334,13 @@ public sealed class SharpLinkClientRuntimeConnectionPoolSizingTests
             BindingFlags.Instance | BindingFlags.NonPublic)
             ?? throw new Exception("cannot find static cluster endpoint states");
         var endpoints = (StaticClientRuntimeEndpointState[])endpointsField.GetValue(cluster)!;
-        var ensureExpansion = cluster.GetType().GetMethod(
+        var topology = cluster.GetType().BaseType
+            ?? throw new Exception("cannot find the static endpoint topology engine");
+        var ensureExpansion = topology.GetMethod(
             "EnsureExpansion",
             BindingFlags.Instance | BindingFlags.NonPublic)
             ?? throw new Exception("cannot find static cluster expansion coordinator");
-        var topologyGate = (Lock)(cluster.GetType().GetField(
+        var topologyGate = (Lock)(topology.GetField(
             "_gate", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(cluster)
             ?? throw new Exception("cannot inspect the static cluster topology gate"));
         // Logical readiness can publish before the dial returns its physical reservation.

@@ -24,7 +24,7 @@ public class PendingRequestConcurrencyBenchmarks
     private const int InitialInFlight = WindowSize * WorkerCount;
 
     private SharpLinkRuntimeContext _context = null!;
-    private PendingRequestTable _pending = null!;
+    private OutboundPendingTable _pending = null!;
     private RpcRequestOperation<int>[] _operations = null!;
     private long[] _requestIds = null!;
     private byte[] _responsePayload = null!;
@@ -33,7 +33,7 @@ public class PendingRequestConcurrencyBenchmarks
     public void Setup()
     {
         _context = new SharpLinkRuntimeContextBuilder().Build();
-        _pending = new PendingRequestTable(
+        _pending = new OutboundPendingTable(
             65_536,
             _context.Codecs,
             BenchmarkPendingCallOwner.Instance,
@@ -49,7 +49,7 @@ public class PendingRequestConcurrencyBenchmarks
         {
             var operation = _pending.Rent<int>(out var requestId);
             Complete(operation, requestId);
-            if ((requestId & (WindowSize - 1)) == WindowSize - 1)
+            if (((requestId >> 1) & (WindowSize - 1)) == WindowSize - 1)
                 break;
         }
     }
@@ -67,7 +67,7 @@ public class PendingRequestConcurrencyBenchmarks
         for (var index = 0; index < InitialInFlight; index++)
             _operations[index] = _pending.Rent<int>(out _requestIds[index]);
 
-        if ((_requestIds[0] & (WindowSize - 1)) != 0)
+        if (((_requestIds[0] >> 1) & (WindowSize - 1)) != 0)
             throw new InvalidOperationException("Benchmark request window is not aligned.");
 
         Parallel.For(0, WorkerCount, worker =>

@@ -16,7 +16,7 @@ public sealed class LegacyCodecConfigurationRemovalTests
         Ensure(!runtimeMethods.Any(static method => method.Name is "AddCodec" or "UseCodecResolver"),
             "3.0 must not restore standalone Codec registration or runtime fallback resolver methods");
 
-        var clientMethods = typeof(SharpClientBuilder).GetMethods(instanceMethods);
+        var clientMethods = typeof(SharpLinkClientBuilder).GetMethods(instanceMethods);
         Ensure(!clientMethods.Any(static method => method.Name is "UseCodec" or "UseSerializer"),
             "3.0 Client Builder must not reintroduce runtime Codec/Serializer injection");
 

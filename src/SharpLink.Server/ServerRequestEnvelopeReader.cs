@@ -22,17 +22,17 @@ internal static class ServerRequestEnvelopeReader
         if ((flags & ProtocolV2FrameFlags.HasMetadata) != 0 &&
             (session.NegotiatedCapabilities & ProtocolV2Capabilities.Metadata) != 0)
         {
-            var metadataOffset = ProtocolV2Constants.RequestPrefixBytes +
+            var metadataOffset = ProtocolV3Constants.RequestPrefixBytes +
                 ((flags & ProtocolV2FrameFlags.HasTimeBudget) != 0 ? sizeof(long) : 0);
             var prefixLength = encodedPayload.Length - original.Arguments.Length;
-            if (prefixLength >= ProtocolV2Constants.RequestPrefixBytes &&
+            if (prefixLength >= ProtocolV3Constants.RequestPrefixBytes &&
                 prefixLength <= encodedPayload.FirstSpan.Length &&
                 prefixLength <= decodedPayload.FirstSpan.Length &&
                 encodedPayload.FirstSpan[..(int)prefixLength].SequenceEqual(
                     decodedPayload.FirstSpan[..(int)prefixLength]))
             {
                 var metadataReader = new SequenceReader<byte>(encodedPayload.Slice(metadataOffset));
-                if (ProtocolV2PayloadCodec.TryReadVarUInt32(ref metadataReader, out var metadataLength) &&
+                if (metadataReader.TryReadLittleEndian(out int metadataLength) && metadataLength >= 0 &&
                     metadataLength <= maxMetadataBytes)
                 {
                     return original with { Arguments = decodedPayload.Slice(prefixLength) };
@@ -83,20 +83,19 @@ internal static class ServerRequestEnvelopeReader
             ArgumentNullException.ThrowIfNull(timeProvider);
             var span = payload.FirstSpan;
             var timed = (flags & ProtocolV2FrameFlags.HasTimeBudget) != 0;
-            var prefixBytes = ProtocolV2Constants.RequestPrefixBytes + (timed ? sizeof(long) : 0);
+            var prefixBytes = ProtocolV3Constants.RequestPrefixBytes + (timed ? sizeof(long) : 0);
             if (span.Length >= prefixBytes)
             {
                 var ticks = timed
-                    ? BinaryPrimitives.ReadInt64LittleEndian(span[ProtocolV2Constants.RequestPrefixBytes..])
+                    ? BinaryPrimitives.ReadInt64LittleEndian(span[ProtocolV3Constants.RequestPrefixBytes..])
                     : 0;
                 if (ticks >= 0)
                 {
-                    var interfaceHash = BinaryPrimitives.ReadInt64LittleEndian(span);
-                    var methodHash = BinaryPrimitives.ReadInt64LittleEndian(span[sizeof(long)..]);
+                    var route = ValidateRoute(BinaryPrimitives.ReadUInt64LittleEndian(span));
                     var deadline = timed && !resolvedDeadline.HasValue
                         ? RpcDeadline.Create(TimeSpan.FromTicks(ticks), timeProvider)
                         : resolvedDeadline;
-                    return new ServerRequestEnvelope(interfaceHash, methodHash, payload.Slice(prefixBytes), deadline, null);
+                    return new ServerRequestEnvelope(route, payload.Slice(prefixBytes), deadline, null);
                 }
             }
         }
@@ -117,14 +116,14 @@ internal static class ServerRequestEnvelopeReader
     {
         ArgumentNullException.ThrowIfNull(timeProvider);
         var reader = new SequenceReader<byte>(payload);
-        if (!reader.TryReadLittleEndian(out long interfaceHash) ||
-            !reader.TryReadLittleEndian(out long methodHash))
+        if (!reader.TryReadLittleEndian(out long raw))
         {
             throw new SharpLinkProtocolViolationException(
                 ProtocolViolationReason.MalformedFrame,
                 "Request routing prefix is truncated.");
         }
 
+        var route = ValidateRoute(unchecked((ulong)raw));
         var deadline = resolvedDeadline;
         if ((flags & ProtocolV2FrameFlags.HasTimeBudget) != 0)
         {
@@ -153,7 +152,7 @@ internal static class ServerRequestEnvelopeReader
                     ProtocolViolationReason.ProtocolState,
                     "Request metadata was not negotiated during handshake.");
             }
-            if (!ProtocolV2PayloadCodec.TryReadVarUInt32(ref reader, out var metadataLength) ||
+            if (!reader.TryReadLittleEndian(out int metadataLength) || metadataLength < 0 ||
                 metadataLength > maxMetadataBytes ||
                 reader.Remaining < metadataLength)
             {
@@ -167,17 +166,22 @@ internal static class ServerRequestEnvelopeReader
         }
 
         return new ServerRequestEnvelope(
-            interfaceHash,
-            methodHash,
+            route,
             reader.UnreadSequence,
             deadline,
             metadata);
     }
+
+    private static RpcRouteId ValidateRoute(ulong raw)
+    {
+        var route = RpcRouteId.FromRaw(raw);
+        return route.IsValid ? route : throw new SharpLinkProtocolViolationException(
+            ProtocolViolationReason.MalformedFrame, "Request route has a zero slot or generation.");
+    }
 }
 
 internal readonly record struct ServerRequestEnvelope(
-    long InterfaceHash,
-    long MethodHash,
+    RpcRouteId RouteId,
     ReadOnlySequence<byte> Arguments,
     RpcDeadline RpcDeadline,
     SharpLinkMetadata? Metadata);

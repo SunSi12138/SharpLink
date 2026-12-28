@@ -65,7 +65,7 @@ public class OneWayOuterDrainRejectionIntegrationTests
             throw new Exception(message);
     }
 
-    private sealed class HoldUnaryServerInterceptor : ISharpLinkServerInterceptor
+    private sealed class HoldUnaryServerInterceptor : ISharpLinkInterceptor
     {
         private readonly TaskCompletionSource _entered =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -76,19 +76,17 @@ public class OneWayOuterDrainRejectionIntegrationTests
 
         internal void Release() => _release.TrySetResult();
 
-        public async ValueTask InvokeAsync(
-            SharpLinkServerInvocationContext context,
-            SharpLinkServerInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             if (context.Method.Kind == RpcMethodKind.OneWay)
             {
-                await next(context).ConfigureAwait(false);
-                return;
+                return await next.InvokeAsync(request).ConfigureAwait(false);
             }
 
             _entered.TrySetResult();
             await _release.Task.ConfigureAwait(false);
-            await next(context).ConfigureAwait(false);
+            return await next.InvokeAsync(request).ConfigureAwait(false);
         }
     }
 
@@ -125,7 +123,7 @@ public class OneWayOuterDrainRejectionIntegrationTests
                 () => server.RunUntilStoppedAsync(cts.Token).AsTask(),
                 CancellationToken.None);
 
-            var client = SharpClientBuilder.Create().DisableRequestTimeout()
+            var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
                 .UseTcp(IPAddress.Loopback.ToString(), port)
                 .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(2))
                 .UseRuntime(runtimeConfigure)

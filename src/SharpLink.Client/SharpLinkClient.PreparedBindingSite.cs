@@ -12,6 +12,22 @@ internal sealed partial class SharpLinkClient
 
         private PreparedBindingSite() { }
 
+        // A cold call captures the receiver, not a task. Only a remote interceptor
+        // continuation can start binding, under the original logical call budget.
+        internal PreparedBindingSite(PreparedContractSite source) => AutoBind = source;
+        internal PreparedContractSite? AutoBind { get; }
+
+        internal bool HasLiveRoute()
+        {
+            if (_single is not null)
+                return _single.TryGetReadyConnection(out var pinned) && pinned.CanAcceptCalls;
+            if (_cohort is not null)
+                foreach (var route in _cohort)
+                    if (route.TryGetReadyConnection(out var peer) && peer.CanAcceptCalls)
+                        return true;
+            return false;
+        }
+
         internal PreparedBindingSite(PreparedRoute single) => _single = single;
         internal PreparedBindingSite(PreparedRoute[] cohort) => _cohort = cohort;
 
@@ -47,11 +63,11 @@ internal sealed partial class SharpLinkClient
             return null;
         }
 
-        internal PreparedContractRoute RequireRoute(ClientConnection connection)
+        internal PreparedContractRoute RequireRoute(ClientConnection connection, long methodId = 0,
+            SharpLinkMetadata? metadata = null)
         {
-            // Reuse the route from the readiness check, not a second weak lookup.
             _ = Find(connection, out var route);
-            return route ?? throw Unavailable();
+            return route?.Generation.Select(methodId, metadata) ?? throw Unavailable();
         }
 
         internal bool ContainsReceipt(ClientConnection connection, ContractBindAck receipt)
@@ -111,8 +127,8 @@ internal sealed partial class SharpLinkClient
     {
         // A prepared site is not an owner of a retired physical Session.
         private readonly WeakReference<ClientConnection> _connection = new(connection);
-        private readonly WeakReference<PreparedContractRoute> _route = new(route);
-        internal ContractBindAck Ack { get; } = ack;
+        private readonly WeakReference<PreparedGeneration> _route = new(route.Generation);
+        internal ContractBindAck Ack => _route.TryGetTarget(out var current) ? current.Primary.Acknowledgement : ack;
 
         internal bool TryGetConnection(out ClientConnection connection) => _connection.TryGetTarget(out connection!);
         internal bool TryGetReadyConnection(out ClientConnection connection)
@@ -129,7 +145,12 @@ internal sealed partial class SharpLinkClient
         internal bool IsReadyOn(ClientConnection connection) => ReadReadyRouteOn(connection) is not null;
 
         private PreparedContractRoute? ReadOpenRouteOn(ClientConnection connection)
-            => _route.TryGetTarget(out var route) && route.IsOpenOn(connection.Session) ? route : null;
+        {
+            if (!_route.TryGetTarget(out var generation))
+                return null;
+            var route = generation.Primary;
+            return route.IsOpenOn(connection.Session) ? route : null;
+        }
 
     }
 }

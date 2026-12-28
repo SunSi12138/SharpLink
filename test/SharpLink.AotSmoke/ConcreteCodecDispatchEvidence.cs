@@ -76,7 +76,7 @@ internal static partial class ConcreteCodecDispatchEvidence
             }
         }, CancellationToken.None);
 
-        await using var client = SharpClientBuilder.Create()
+        await using var client = SharpLinkClientBuilder.Create()
             .UseSharedMemory(sharedMemoryName)
             .UseHeartbeat(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(10))
             .DisableRequestTimeout()

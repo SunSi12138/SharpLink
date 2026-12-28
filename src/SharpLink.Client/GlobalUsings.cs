@@ -25,3 +25,6 @@ global using SharpLink.Sdk;
 global using System.IO;
 global using System.IO.Pipelines;
 global using System.Threading.Channels;
+global using SharpLink.Abstractions.Capabilities;
+global using SharpLink.Abstractions.Generated;
+global using SharpLink.Abstractions.Versioning;

@@ -85,7 +85,7 @@ public sealed class SharpLinkMultiClusterDiscoveryTests : SharpLinkMultiClusterC
 
         var prepared = SharpLinkMultiClusterClientBuilder.PrepareRuntimeCluster(
             "orders",
-            SharpClientBuilder.Create()
+            SharpLinkClientBuilder.Create()
                 .DisableRequestTimeout()
                 .UseTransport(new TestClientTransportFactory()),
             allowDynamicContracts: false,

@@ -18,7 +18,7 @@ public partial class SharpLinkServerInvocationTests
         using var logs = new CaptureLoggerFactory();
         var stub = new AdmissionProbeStub(oneWay);
         await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024, clock, logs);
-        harness.Server.UpdateCallCapacity(1, 1);
+        harness.Server.UpdateCallCapacity(1, 1).RequirePublished();
         var calls = harness.Connection.CallCancellations;
         ServerCallCancellationLease published = default;
         clock.FailWhen = () =>

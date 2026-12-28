@@ -133,9 +133,9 @@ public sealed class SharpLinkClientSessionRefreshInteractionTests
             Ensure(source.HasPlannedSessionRefreshRetirement && source.ActiveCallCount == 1,
                 "the old source is physically Ready only to finish its pre-cut call");
             if (pool == "fixed")
-                client.UpdateFixedConnectionPoolSizing(1, 1);
+                client.UpdateFixedConnectionPoolSizing(1, 1).RequirePublished();
             else
-                client.UpdateClusterConnectionPoolSizing(1, 1);
+                client.UpdateClusterConnectionPoolSizing(1, 1).RequirePublished();
             Ensure(replacement.CanAcceptCalls && client.ReadyConnectionCount == 1 && factory.Count == 2,
                 "resizing must retain the one eligible replacement without a zero-ready gap or reconnect");
             await GetField<Task>(client, "_connectionPoolSizingReconcileTask").WaitAsync(Timeout);
@@ -348,7 +348,7 @@ public sealed class SharpLinkClientSessionRefreshInteractionTests
             options.MaxConnectionsPerEndpoint = 1;
             options.MaxRetiringConnections = 1;
         };
-        void Configure(SharpClientBuilder builder)
+        void Configure(SharpLinkClientBuilder builder)
         {
             if (beforeReady is not null)
                 builder.UseBeforeReadyPublicationTestHook(beforeReady);

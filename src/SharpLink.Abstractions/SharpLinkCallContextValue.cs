@@ -1,5 +1,10 @@
 namespace SharpLink.Abstractions;
 
+internal interface IResponseMetadataWriter
+{
+    void Write(long generation, bool trailers, SharpLinkMetadata metadata);
+}
+
 /// <summary>Immutable server-supplied invocation facts. A copy is safe to retain across awaits or after the handler returns.</summary>
 public readonly struct SharpLinkCallContextValue
 {
@@ -8,7 +13,7 @@ public readonly struct SharpLinkCallContextValue
     {
         SessionId = sessionId;
         Authentication = authentication;
-        Metadata = metadata;
+        Metadata = metadata?.RequestOnly;
         Deadline = deadline;
         Clock = clock;
     }
@@ -19,6 +24,31 @@ public readonly struct SharpLinkCallContextValue
     public SharpLinkAuthenticationContext? Authentication { get; }
     /// <summary>Gets the immutable metadata for this request, when present.</summary>
     public SharpLinkMetadata? Metadata { get; }
+
+    private readonly IResponseMetadataWriter? _writer;
+    private readonly long _generation;
+
+    internal SharpLinkCallContextValue(in SharpLinkCallContextValue facts, IResponseMetadataWriter writer, long generation)
+    {
+        this = facts;
+        _writer = writer;
+        _generation = generation;
+    }
+
+    /// <summary>Sets metadata for a unary or client-streaming response, including an empty acknowledgement.</summary>
+    /// <remarks>Call once on the injected server context before the response is sent. Empty metadata emits no bytes.</remarks>
+    public void SetResponseHeaders(SharpLinkMetadata metadata) => Write(metadata, trailers: false);
+
+    /// <summary>Sets metadata on the final output stream frame, after the stream identifier.</summary>
+    /// <remarks>Call once on the injected server context before the output stream completes.</remarks>
+    public void SetResponseTrailers(SharpLinkMetadata metadata) => Write(metadata, trailers: true);
+
+    private void Write(SharpLinkMetadata metadata, bool trailers)
+    {
+        ArgumentNullException.ThrowIfNull(metadata);
+        (_writer ?? throw new InvalidOperationException("This context has no active server response."))
+            .Write(_generation, trailers, metadata);
+    }
 
     /// <summary>Only the remaining lifetime, for an explicitly nested outgoing RPC.</summary>
     public SharpLinkParentDeadline ParentDeadline => new(Deadline, Clock);

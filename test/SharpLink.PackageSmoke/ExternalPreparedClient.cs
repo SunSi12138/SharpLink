@@ -13,20 +13,26 @@ internal static class ExternalPreparedClient
         ISharpLinkClient standalone = new Client(owner);
         if (standalone is ISharpLinkPreparedProxyFactory or ISharpLinkLocalContractBinding)
             throw new InvalidOperationException("A basic external client must not advertise prepared capabilities.");
-        try
-        {
-            _ = standalone.CreateProxy<T>();
-            throw new InvalidOperationException("An unsupported client returned a prepared proxy.");
-        }
-        catch (NotSupportedException) { }
+        ExpectUnsupported(() => standalone.CreateProxy<T>());
+        ExpectUnsupported(() => standalone.GetProxy<T>());
+        ExpectUnsupported(() => _ = standalone.RuntimeContext);
+        ExpectUnsupported(() => standalone.GetLocalContract<T>());
 
         ISharpLinkClient wrapper = new Prepared(owner);
         var local = wrapper.GetLocalContract<T>();
+        ExpectUnsupported(() => standalone.CreateContractChannel(local));
         var channel = wrapper.CreateContractChannel(local);
         if (!ReferenceEquals(wrapper.RuntimeContext, owner.RuntimeContext) ||
             !ReferenceEquals(wrapper.RuntimeContext, channel.RuntimeContext))
             throw new InvalidOperationException("External binding lost its issuing owner's runtime.");
         return wrapper.CreateProxy<T>(); // The caller prepares this exact proxy and verifies a real RPC.
+    }
+
+    private static void ExpectUnsupported(Action action)
+    {
+        try { action(); }
+        catch (NotSupportedException) { return; }
+        throw new InvalidOperationException("A basic external client unexpectedly provided a prepared capability.");
     }
 
     private class Client(ISharpLinkClient owner) : ISharpLinkClient

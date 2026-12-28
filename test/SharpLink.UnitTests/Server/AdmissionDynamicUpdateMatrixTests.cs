@@ -17,7 +17,7 @@ public sealed class AdmissionDynamicUpdateMatrixTests
         {
             options.Global.UseConcurrency(16);
             options.AddContract(101, rule => rule.UseConcurrency(1));
-        });
+        }).RequirePublished();
         var source = Current(server);
         var contract = source.Controller.ContractConcurrencyStateForTests(101)!;
         var first = await source.Controller.AcquireAsync(
@@ -29,7 +29,7 @@ public sealed class AdmissionDynamicUpdateMatrixTests
         {
             options.Global.UseConcurrency(16);
             options.AddContract(101, rule => rule.UseConcurrency(2));
-        });
+        }).RequirePublished();
         var replacement = Current(server);
         Ensure(ReferenceEquals(contract, replacement.Controller.ContractConcurrencyStateForTests(101)) &&
                contract.PermitLimit == 2 && contract.ActiveCount == 1,
@@ -56,7 +56,7 @@ public sealed class AdmissionDynamicUpdateMatrixTests
         {
             options.Global.UseConcurrency(16);
             options.AddMethod(101, 202, rule => rule.UseConcurrency(2));
-        });
+        }).RequirePublished();
         var source = Current(server);
         var method = source.Controller.MethodConcurrencyStateForTests(101, 202)!;
         var first = await source.Controller.AcquireAsync(
@@ -70,7 +70,7 @@ public sealed class AdmissionDynamicUpdateMatrixTests
         {
             options.Global.UseConcurrency(16);
             options.AddMethod(101, 202, rule => rule.UseConcurrency(1));
-        });
+        }).RequirePublished();
         var replacement = Current(server);
         Ensure(ReferenceEquals(method, replacement.Controller.MethodConcurrencyStateForTests(101, 202)) &&
                method.PermitLimit == 1 && method.ActiveCount == 2,
@@ -102,7 +102,7 @@ public sealed class AdmissionDynamicUpdateMatrixTests
     {
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
-        publicServer.EnableAdmissionControl(options => options.Global.UseConcurrency(4));
+        publicServer.EnableAdmissionControl(options => options.Global.UseConcurrency(4)).RequirePublished();
         var source = Current(server);
         var state = source.Controller.GlobalConcurrencyStateForTests!;
         var holder = await source.Controller.AcquireAsync(
@@ -113,7 +113,7 @@ public sealed class AdmissionDynamicUpdateMatrixTests
         for (var index = 0; index < 64; index++)
         {
             var target = 1 + index % 4;
-            publicServer.UpdateAdmissionControl(options => options.Global.UseConcurrency(target));
+            publicServer.UpdateAdmissionControl(options => options.Global.UseConcurrency(target)).RequirePublished();
             var current = Current(server);
             Ensure(ReferenceEquals(state, current.Controller.GlobalConcurrencyStateForTests) &&
                    state.PermitLimit == target && state.ActiveCount == 1,
@@ -150,14 +150,14 @@ public sealed class AdmissionDynamicUpdateMatrixTests
         {
             options.Global.UseConcurrency(8);
             options.AddContract(101, rule => rule.UseConcurrency(1));
-        });
+        }).RequirePublished();
         var original = Current(server);
         var oldContract = original.Controller.ContractConcurrencyStateForTests(101)!;
         var kernel = original.Kernel;
         Ensure(original.TryAcquireUse(),
             "test must retain generation N after its Contract component is removed");
 
-        publicServer.UpdateAdmissionControl(options => options.Global.UseConcurrency(8));
+        publicServer.UpdateAdmissionControl(options => options.Global.UseConcurrency(8)).RequirePublished();
         var withoutContract = Current(server);
         Ensure(withoutContract.Controller.ContractConcurrencyStateForTests(101) is null &&
                original.IsRetired && !original.IsReclaimed && kernel.ConcurrencyStateCount == 2,
@@ -167,7 +167,7 @@ public sealed class AdmissionDynamicUpdateMatrixTests
         {
             options.Global.UseConcurrency(8);
             options.AddContract(101, rule => rule.UseConcurrency(1));
-        });
+        }).RequirePublished();
         var readded = Current(server);
         var newContract = readded.Controller.ContractConcurrencyStateForTests(101)!;
         Ensure(!ReferenceEquals(oldContract, newContract),
@@ -191,12 +191,12 @@ public sealed class AdmissionDynamicUpdateMatrixTests
     {
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
-        publicServer.EnableAdmissionControl(options => options.Global.UseConcurrency(5));
+        publicServer.EnableAdmissionControl(options => options.Global.UseConcurrency(5)).RequirePublished();
         var source = Current(server);
         var state = source.Controller.GlobalConcurrencyStateForTests!;
         var kernel = source.Kernel;
 
-        var failure = CaptureFailure(() => publicServer.UpdateAdmissionControl(_ => { }));
+        var failure = CaptureFailure(() => publicServer.UpdateAdmissionControl(_ => { }).RequirePublished());
 
         Ensure(failure is InvalidOperationException && ReferenceEquals(source, Current(server)),
             "invalid complete candidate must fail before publication and leave current generation unchanged");
@@ -216,20 +216,20 @@ public sealed class AdmissionDynamicUpdateMatrixTests
     {
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
-        Ensure(CaptureFailure(() => publicServer.UpdateAdmissionControl(
-                options => options.Global.UseConcurrency(1))) is InvalidOperationException,
+        Ensure(publicServer.UpdateAdmissionControl(
+                options => options.Global.UseConcurrency(1)).FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.ModeConflict,
             "Update must reject while Admission is disabled");
 
-        publicServer.EnableAdmissionControl(options => options.Global.UseConcurrency(1));
-        publicServer.DisableAdmissionControl();
-        Ensure(CaptureFailure(() => publicServer.UpdateAdmissionControl(
-                options => options.Global.UseConcurrency(2))) is InvalidOperationException,
+        publicServer.EnableAdmissionControl(options => options.Global.UseConcurrency(1)).RequirePublished();
+        publicServer.DisableAdmissionControl().RequirePublished();
+        Ensure(publicServer.UpdateAdmissionControl(
+                options => options.Global.UseConcurrency(2)).FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.ModeConflict,
             "Disable then Update must reject rather than implicitly re-enable Admission");
 
         ISharpLinkServer unsupported = new UnsupportedServer();
-        Ensure(CaptureFailure(() => unsupported.UpdateAdmissionControl(
-                options => options.Global.UseConcurrency(1))) is NotSupportedException,
-            "custom server without runtime-control support must reject Update with NotSupportedException");
+        Ensure(unsupported.UpdateAdmissionControl(
+                options => options.Global.UseConcurrency(1)).FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation,
+            "custom server without runtime-control support must reject Update as unsupported");
     }
 
     private static SharpLinkServer CreateServer()

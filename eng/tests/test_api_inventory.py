@@ -236,10 +236,23 @@ class RoslynInventoryFixtureTests(unittest.TestCase):
             generated_docs = [doc for doc in target["documents"] if doc["kind"] == "source-generated"]
             self.assertEqual([(doc["hintName"], len(doc["sha256"])) for doc in generated_docs], [("Fixture.g.cs", 64)])
 
+    def test_net11_aspnet_framework_generators_load_in_workspace(self):
+        self.one("T:Fixture.IEndpoint", "Fixture.AspNet", "net11.0")
+        path, = self.report.glob("targets/*-AspNet-net11.0/target.json")
+        target = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(target["failures"], [])
+        # Ordinary compilation and an empty generated file set can both succeed
+        # while an older workspace fails to load these framework generators.
+        analyzers = {item["identity"].split(",")[0]: item for item in target["analyzers"]}
+        for name in ("Microsoft.AspNetCore.App.SourceGenerators", "Microsoft.Extensions.Validation.ValidationsGenerator"):
+            with self.subTest(analyzer=name):
+                self.assertIn(name, analyzers)
+                self.assertGreater(analyzers[name]["generatorCount"], 0, analyzers[name])
+
     def test_all_evaluated_tfms_and_conditional_members_are_recorded(self):
         coverage = json.loads((self.report / "coverage.json").read_text(encoding="utf-8"))
         self.assertEqual(coverage["scope"], "synthetic-fixture")
-        self.assertEqual(len(coverage["expectedTargets"]), 4)
+        self.assertEqual(len(coverage["expectedTargets"]), 5)
         self.assertTrue(coverage["complete"])
         self.one("M:Fixture.Derived.WindowsOnly", framework="net10.0-windows")
         self.assertFalse(any(row["semanticId"] == "Fixture.Consumer|M:Fixture.Derived.WindowsOnly" and row["framework"] == "net10.0" for row in self.symbols))
@@ -296,6 +309,7 @@ class RoslynInventoryFixtureTests(unittest.TestCase):
             failed = self.directory / "generator-failure"
             result = self.run_inventory(failed)
             self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Inventory failure: src/Consumer/Consumer.csproj [net10.0]", result.stdout)
             coverage = json.loads((failed / "coverage.json").read_text(encoding="utf-8"))
             self.assertFalse(coverage["complete"])
             consumers = [target for target in coverage["actualTargets"] if target["project"] == "src/Consumer/Consumer.csproj"]

@@ -144,7 +144,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                    NStudyCount(oldType, "Disposed") == 1, "producer, original handler and old service exit once");
             trace.Record("R1OwnersExitOnceAndResourcesDrain", a1, a2);
 
-            server.DisableAdmissionControl();
+            server.DisableAdmissionControl().RequirePublished();
             var direct = await CallNStudyInput(proxy, contracts.ContractType, shape, Values(11, 13), ct).WaitAsync(ct);
             Ensure(direct.SequenceEqual(shape == "client-stream" ? [24] : new[] { 22, 26 }) &&
                    NStudyCount(newType, "InputStreamExits") == 1 &&

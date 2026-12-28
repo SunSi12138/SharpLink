@@ -53,30 +53,6 @@ public interface ISharpLinkClient : ISharpLinkAssemblyRegistry, IAsyncDisposable
             "This ISharpLinkClient implementation does not expose runtime circuit-breaker state.");
 
     /// <summary>
-    /// Atomically replaces the client-local Request compression policy. The next Request or
-    /// client-to-server StreamData frame captures the new policy at its compression decision point.
-    /// </summary>
-    /// <param name="policy">The complete replacement policy.</param>
-    void UpdateRequestCompressionPolicy(SharpLinkCompressionSendPolicy policy)
-    {
-        ArgumentNullException.ThrowIfNull(policy);
-        throw new NotSupportedException(
-            "This ISharpLinkClient implementation does not support runtime request compression policy updates.");
-    }
-
-    /// <summary>
-    /// Publishes the desired Server-to-Client response compression preference and waits for the
-    /// fixed cohort of currently eligible Ready sessions to converge to at least that generation.
-    /// </summary>
-    /// <param name="allowResponseCompression">Whether response-direction compression is allowed.</param>
-    /// <param name="cancellationToken">Cancels only this caller's convergence wait; the desired state remains published.</param>
-    ValueTask SetResponseCompressionPreferenceAsync(
-        bool allowResponseCompression,
-        CancellationToken cancellationToken = default)
-        => ValueTask.FromException(new NotSupportedException(
-            "This ISharpLinkClient implementation does not support response compression preference updates."));
-
-    /// <summary>
     /// Starts locally owned client supervisors and returns without waiting for remote readiness.
     /// </summary>
     /// <param name="cancellationToken">Cancels only this caller's wait for the shared start operation.</param>
@@ -111,25 +87,18 @@ public interface ISharpLinkClient : ISharpLinkAssemblyRegistry, IAsyncDisposable
         CancellationToken cancellationToken = default);
 
     /// <summary>Creates a local generated proxy without connecting or preparing a remote route.</summary>
-    /// <remarks>Use the returned proxy's <c>PrepareAsync</c> on a ready connection before calling its service.</remarks>
+    /// <remarks>The first remote call prepares its route automatically unless explicit preparation is required.</remarks>
     /// <param name="options">Metadata to attach to the proxy's calls.</param>
     /// <typeparam name="TContract">The registered RPC contract interface.</typeparam>
     RpcProxy<TContract> CreateProxy<TContract>(RpcProxyOptions? options = null) where TContract : IService
         => PreparedClientCapabilities.Proxy(this).CreateProxy<TContract>(options);
 
-    /// <summary>Gets the runtime context used by this client and its contract channels.</summary>
-    IRpcRuntimeContext RuntimeContext
-        => PreparedClientCapabilities.Binding(this).RuntimeContext;
+    /// <summary>Creates a generated service that automatically binds its first remote call.</summary>
+    TContract GetProxy<TContract>() where TContract : IService => CreateProxy<TContract>().Service;
 
-    /// <summary>Captures the current local registration of the specified generated contract.</summary>
-    RpcLocalContract GetLocalContract<TContract>() where TContract : IService
-        => PreparedClientCapabilities.Binding(this).GetLocalContract<TContract>();
-
-    /// <summary>Captures the contract belonging to this exact registered assembly instance.</summary>
-    RpcLocalContract GetLocalContract(System.Reflection.Assembly registeredAssembly, long contractId)
-        => PreparedClientCapabilities.Binding(this).GetLocalContract(registeredAssembly, contractId);
-
-    /// <summary>Creates a local channel for the selected registration, without connecting or preparing a route.</summary>
-    IRpcContractChannel CreateContractChannel(RpcLocalContract local, RpcProxyOptions? options = null)
-        => PreparedClientCapabilities.Binding(this).CreateContractChannel(local, options);
+    /// <summary>Waits for the registered contracts to become available and prepares their routes within one timeout.</summary>
+    /// <remarks>Canceling the wait leaves shared binding operations running for other callers.</remarks>
+    ValueTask WaitForContractsReadyAsync(IReadOnlyList<Type> contracts, TimeSpan timeout,
+        CancellationToken cancellationToken = default)
+        => ValueTask.FromException(new NotSupportedException("This client does not support contract readiness."));
 }

@@ -23,8 +23,70 @@ namespace SharpLink.Benchmarks;
 
 internal static partial class PendingRequestMatrixEvidenceRunner
 {
+    private static void RunStaleResponseGate(List<object> cells)
+    {
+        var owner = new RecordingOwner();
+        using var table = CreateTable(64, TimeProvider.System, owner);
+        var first = table.Rent<int>(out var staleId);
+        CompleteSuccess(table, first, staleId);
+        NextIdField.SetValue(table, staleId + 2L * (table.Capacity - 1));
+        var second = table.Rent<int>(out var currentId);
+        Require(currentId == staleId + 2L * table.Capacity,
+            "Stale-response gate did not force reuse of the same physical slot.");
+        var stalePayload = new ReadOnlySequence<byte>(ResponsePayload);
+        Require(!table.Dispatch(staleId, ref stalePayload), "A stale response matched a newer request lifecycle.");
+        Require(table.Contains(currentId), "The current lifecycle disappeared after a stale response.");
+        CompleteSuccess(table, second, currentId);
+        Require(table.ActiveCount == 0 && table.Count == 0, "Stale-response gate did not return to zero.");
+        owner.RequireIdle();
+        cells.Add(new
+        {
+            category = "hard-gate",
+            scenario = "stale-response",
+            capacity = 64,
+            staleRequestId = staleId,
+            currentRequestId = currentId,
+            samePhysicalSlot = true,
+            invariant = true
+        });
+    }
+
+    private static async Task RunDisposeWaiterGateAsync(List<object> cells)
+    {
+        var owner = new RecordingOwner();
+        var table = CreateTable(64, TimeProvider.System, owner);
+        var held = Fill(table, 64);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var waiter = table.RentAsync<int>(true, default, timeout.Token).AsTask();
+        Require(SpinWait.SpinUntil(() => GetWaiterCount(table) == 1, TimeSpan.FromSeconds(5)),
+            "Dispose gate waiter never entered the capacity wait path.");
+        table.Dispose();
+        try
+        {
+            _ = await waiter.ConfigureAwait(false);
+            throw new InvalidOperationException("Disposed pending table unexpectedly granted a waiter.");
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        ObserveFailures(held.Select(static item => item.Operation), static exception =>
+            exception is SharpLinkException { Code: SharpLinkErrorCode.ConnectionClosed });
+        Require(GetWaiterCount(table) == 0, "Dispose gate stranded a capacity waiter.");
+        Require(table.ActiveCount == 0 && table.Count == 0, "Dispose gate stranded pending calls.");
+        owner.RequireIdle();
+        cells.Add(new
+        {
+            category = "hard-gate",
+            scenario = "dispose-waiter-release",
+            capacity = 64,
+            waitersAfterDispose = GetWaiterCount(table),
+            activeAfterDispose = table.ActiveCount,
+            invariant = true
+        });
+    }
+
     private static (double P50, double P95, double P99, double P999, double Max) MeasureSequentialProbe(
-        PendingRequestTable table,
+        OutboundPendingTable table,
         int operations)
     {
         var latencies = new long[operations];
@@ -39,7 +101,7 @@ internal static partial class PendingRequestMatrixEvidenceRunner
         return (stats.P50, stats.P95, stats.P99, stats.P999, stats.Max);
     }
 
-    private static PendingLease[] Fill(PendingRequestTable table, int count)
+    private static PendingLease[] Fill(OutboundPendingTable table, int count)
     {
         var result = new PendingLease[count];
         for (var index = 0; index < count; index++)
@@ -51,7 +113,7 @@ internal static partial class PendingRequestMatrixEvidenceRunner
         return result;
     }
 
-    private static void CompleteSuccess(PendingRequestTable table, RpcRequestOperation<int> operation, long id)
+    private static void CompleteSuccess(OutboundPendingTable table, RpcRequestOperation<int> operation, long id)
     {
         var payload = new ReadOnlySequence<byte>(ResponsePayload);
         Require(table.Dispatch(id, ref payload), "Pending response did not match its live request.");
@@ -87,26 +149,26 @@ internal static partial class PendingRequestMatrixEvidenceRunner
         }
     }
 
-    private static PendingRequestTable CreateTable(int capacity, TimeProvider timeProvider, RecordingOwner owner)
+    private static OutboundPendingTable CreateTable(int capacity, TimeProvider timeProvider, RecordingOwner owner)
         => new(capacity, Int32CodecProvider.Instance, owner, timeProvider);
 
-    private static int GetWaiterCount(PendingRequestTable table)
+    private static int GetWaiterCount(OutboundPendingTable table)
         => (int)WaiterCountField.GetValue(table)!;
 
-    private static long GetNextId(PendingRequestTable table)
+    private static long GetNextId(OutboundPendingTable table)
         => (long)NextIdField.GetValue(table)!;
 
     private static FieldInfo GetRequiredField(string name)
-        => typeof(PendingRequestTable).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)
-           ?? throw new MissingFieldException(typeof(PendingRequestTable).FullName, name);
+        => typeof(OutboundPendingTable).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)
+           ?? throw new MissingFieldException(typeof(OutboundPendingTable).FullName, name);
 
-    private static Action<PendingRequestTable> GetDeadlineScanDelegate()
+    private static Action<OutboundPendingTable> GetDeadlineScanDelegate()
     {
-        var method = typeof(PendingRequestTable).GetMethod(
+        var method = typeof(OutboundPendingTable).GetMethod(
             "ScanExpiredDeadlines",
             BindingFlags.Instance | BindingFlags.NonPublic)
-            ?? throw new MissingMethodException(typeof(PendingRequestTable).FullName, "ScanExpiredDeadlines");
-        return (Action<PendingRequestTable>)method.CreateDelegate(typeof(Action<PendingRequestTable>));
+            ?? throw new MissingMethodException(typeof(OutboundPendingTable).FullName, "ScanExpiredDeadlines");
+        return (Action<OutboundPendingTable>)method.CreateDelegate(typeof(Action<OutboundPendingTable>));
     }
 
     private static Distribution TimingStatistics(long[] ticks)

@@ -73,7 +73,7 @@ public sealed class HostingBuilderRegistrationTests
             "repeated Client setup must not register another hosted service");
 
         await using var provider = services.BuildServiceProvider();
-        Ensure(ReferenceEquals(provider.GetRequiredService<SharpClientBuilder>(), first),
+        Ensure(ReferenceEquals(provider.GetRequiredService(ClientBuilderType), first),
             "DI must resolve the Builder receiving the second configuration callback");
         Ensure(HealthCheckCount(provider, "sharplink_remote") == 1,
             "repeated Client setup must not register two health checks with one name");
@@ -129,8 +129,7 @@ public sealed class HostingBuilderRegistrationTests
             "a factory-registered Server Builder cannot silently receive configuration on a throwaway instance");
 
         var clientServices = new ServiceCollection();
-        clientServices.AddSingleton<SharpClientBuilder>(
-            static _ => SharpClientBuilder.Create());
+        clientServices.AddSingleton(ClientBuilderType, static _ => CreateClientBuilder());
         var clientCallbackCalled = false;
         var clientError = Capture(() => clientServices.AddSharpLinkClient(_ => clientCallbackCalled = true));
 
@@ -173,8 +172,8 @@ public sealed class HostingBuilderRegistrationTests
     public void MultiplePreexistingUnkeyedBuildersMustFailInsteadOfChoosingOneArbitrarily()
     {
         var services = new ServiceCollection();
-        services.AddSingleton(SharpClientBuilder.Create());
-        services.AddSingleton(SharpClientBuilder.Create());
+        services.AddSingleton(ClientBuilderType, CreateClientBuilder());
+        services.AddSingleton(ClientBuilderType, CreateClientBuilder());
 
         var callbackCalled = false;
         var error = Capture(() => services.AddSharpLinkClient(_ => callbackCalled = true));
@@ -257,6 +256,18 @@ public sealed class HostingBuilderRegistrationTests
                CountHosted<SharpLinkClientHostedService>(services) == 1,
             "each Hosting role must retain exactly one independent hosted service");
     }
+
+    // Historical 3.x controls named this type SharpClientBuilder while 4.0 renamed
+    // it to SharpLinkClientBuilder. Resolve the concrete type at runtime so this
+    // identical fixture compiles and runs against both historical and 4.0 assemblies.
+    private static readonly Type ClientBuilderType =
+        typeof(SharpLinkClient).Assembly.GetType("SharpLink.Client.SharpLinkClientBuilder")
+        ?? typeof(SharpLinkClient).Assembly.GetType("SharpLink.Client.SharpClientBuilder")
+        ?? throw new InvalidOperationException("Client builder type was not found.");
+
+    private static object CreateClientBuilder()
+        => ClientBuilderType.GetMethod("Create", BindingFlags.Public | BindingFlags.Static, Type.EmptyTypes)!
+            .Invoke(null, null)!;
 
     private static int CountHosted<T>(IServiceCollection services) where T : IHostedService
         => services.Count(descriptor =>

@@ -25,10 +25,10 @@ public interface ISharpLinkClientConnectionPoolSizingControl
     SharpLinkConnectionPoolSizingSnapshot GetConnectionPoolSizingSnapshot();
 
     /// <summary>Attempts to replace the fixed pool's minimum target and hard maximum.</summary>
-    SharpLinkRuntimeConfigurationUpdateResult TryUpdateFixedConnectionPoolSizing(int minConnections, int maxConnections);
+    SharpLinkRuntimeConfigurationUpdateResult UpdateFixedConnectionPoolSizing(int minConnections, int maxConnections);
 
     /// <summary>Attempts to replace the cluster pool's total and per-endpoint hard maximum.</summary>
-    SharpLinkRuntimeConfigurationUpdateResult TryUpdateClusterConnectionPoolSizing(int maxConnections, int maxConnectionsPerEndpoint);
+    SharpLinkRuntimeConfigurationUpdateResult UpdateClusterConnectionPoolSizing(int maxConnections, int maxConnectionsPerEndpoint);
 }
 
 /// <summary>Runtime connection-capacity controls for <see cref="ISharpLinkClient"/>.</summary>
@@ -42,35 +42,6 @@ public static class SharpLinkConnectionPoolSizingExtensions
             ? runtime.GetConnectionPoolSizingSnapshot()
             : throw new NotSupportedException(
                 "This ISharpLinkClient implementation does not expose runtime connection-pool sizing.");
-    }
-
-    /// <summary>
-    /// Atomically replaces a fixed endpoint pool's minimum target and hard maximum. Increasing the minimum
-    /// converges through the existing reconnect lifecycle; decreasing the maximum gracefully drains surplus connections.
-    /// </summary>
-    public static void UpdateFixedConnectionPoolSizing(
-        this ISharpLinkClient client,
-        int minConnections,
-        int maxConnections)
-        => RequireSucceeded(client.TryUpdateFixedConnectionPoolSizing(minConnections, maxConnections));
-
-    /// <summary>
-    /// Atomically replaces an endpoint cluster's total and per-endpoint hard connection limits. Surplus
-    /// live connections stop accepting new calls and retire after their existing work drains.
-    /// </summary>
-    public static void UpdateClusterConnectionPoolSizing(
-        this ISharpLinkClient client,
-        int maxConnections,
-        int maxConnectionsPerEndpoint)
-        => RequireSucceeded(client.TryUpdateClusterConnectionPoolSizing(maxConnections, maxConnectionsPerEndpoint));
-
-    private static void RequireSucceeded(SharpLinkRuntimeConfigurationUpdateResult result)
-    {
-        if (result.Succeeded)
-            return;
-        if (result.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation)
-            throw new NotSupportedException("This ISharpLinkClient implementation does not support runtime connection-pool sizing.");
-        throw new InvalidOperationException(result.Message ?? "Connection-pool sizing publication was rejected.");
     }
 
     internal static void ValidateFixed(int minConnections, int maxConnections)

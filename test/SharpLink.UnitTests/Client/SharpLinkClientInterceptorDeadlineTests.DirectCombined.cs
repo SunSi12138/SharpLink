@@ -111,7 +111,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
             var sink = new CountingDeadlineClaimSink();
             var source = new PendingShortCircuitInterceptor(sourceBacked: true);
             var deadline = RpcDeadline.Create(TimeSpan.FromSeconds(1), clock);
-            var receipt = pool.Rent(source.CreateInvocation(), deadline);
+            var receipt = pool.RentTyped<int>(source.CreateInvocation(), deadline);
             var pending = receipt.StartDirectAsync(sink, caller.Token).AsTask();
             if (expire)
                 clock.Advance(TimeSpan.FromSeconds(1));

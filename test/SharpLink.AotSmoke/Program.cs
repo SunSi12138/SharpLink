@@ -89,14 +89,14 @@ public static class Program
         ISharpLinkClient client;
         if (useSharedMemory)
         {
-            client = SharpClientBuilder.Create().DisableRequestTimeout()
+            client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
                 .UseRuntime(ConfigureZstd)
                 .UseSharedMemory(sharedMemoryName)
                 .Build();
         }
         else
         {
-            client = SharpClientBuilder.Create().DisableRequestTimeout()
+            client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
                 .UseRuntime(ConfigureZstd)
                 .UseEndpointResolver(
                     new DelegateSharpLinkEndpointResolver(
@@ -171,7 +171,7 @@ public static class Program
     private static async Task<int> RunClientOnlyAsync(string name)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseRuntime(ConfigureZstd)
             .UseSharedMemory(name)
             .Build();
@@ -307,7 +307,7 @@ public static class Program
                 Address = new SharpLinkTcpAddress(IPAddress.Loopback.ToString(), port)
             }
         };
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseRuntime(ConfigureZstd)
             .UseEndpoints(endpoints, SharpLinkTransportFactories.Sockets())
             .UseCluster(options =>
@@ -367,7 +367,7 @@ public static class Program
             .Build();
 
     private static void ConfigureClientTransport(
-        SharpClientBuilder builder,
+        SharpLinkClientBuilder builder,
         bool useSharedMemory,
         string sharedMemoryName,
         int port)

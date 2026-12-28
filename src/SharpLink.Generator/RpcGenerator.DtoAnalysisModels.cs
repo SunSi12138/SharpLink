@@ -48,7 +48,7 @@ public partial class RpcGenerator
                 codec.Members.Select(member => new DtoMemberAnalysisModel(
                     member.Name,
                     member.Identifier,
-                    GetEmissionMemberTypeName(member),
+                    member.DisplayTypeName,
                     member.TypeName,
                     member.FieldId,
                     member.Kind,
@@ -59,9 +59,4 @@ public partial class RpcGenerator
                     member.InitializerBound)).ToImmutableArray(),
                 codec.ConstructorMembers))
             .ToImmutableArray();
-
-    private static string GetEmissionMemberTypeName(GeneratedMemberModel member)
-        => member.Nullable && member.RequiresNullableCodecType
-            ? member.TypeName + "?"
-            : member.TypeName;
 }

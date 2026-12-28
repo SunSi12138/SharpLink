@@ -66,43 +66,54 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         return tracked;
     }
 
-    // Return this source directly: its only awaiter is the composed server invocation.
-    private sealed class RegisteredServerInterceptorHold : ISharpLinkServerInterceptor, IValueTaskSource
+    private sealed class RegisteredServerInterceptorHold : ISharpLinkInterceptor
     {
-        private ManualResetValueTaskSourceCore<bool> _result = new() { RunContinuationsAsynchronously = true };
         internal readonly TaskCompletionSource Registered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        internal int Consumptions { get; private set; }
+        private int _consumptions;
+        internal int Consumptions => Volatile.Read(ref _consumptions);
 
-        public ValueTask InvokeAsync(SharpLinkServerInvocationContext context, SharpLinkServerInvocationDelegate next)
-        {
-            _ = ResumeAsync(context, next);
-            return new ValueTask(this, _result.Version);
-        }
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+            => new PendingResponse<TResponse>(this).Start(request, context, next);
 
-        private async Task ResumeAsync(SharpLinkServerInvocationContext context, SharpLinkServerInvocationDelegate next)
+        // Return this source directly so only the composed server invocation can consume it.
+        private sealed class PendingResponse<TResponse>(RegisteredServerInterceptorHold owner) : IValueTaskSource<TResponse>
         {
-            try
+            private ManualResetValueTaskSourceCore<TResponse> _result = new() { RunContinuationsAsynchronously = true };
+
+            internal ValueTask<TResponse> Start<TRequest>(
+                TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
             {
-                await Release.Task.WaitAsync(context.CancellationToken).ConfigureAwait(false);
-                await next(context).ConfigureAwait(false);
-                _result.SetResult(true);
+                _ = ResumeAsync(request, context, next);
+                return new ValueTask<TResponse>(this, _result.Version);
             }
-            catch (Exception exception) { _result.SetException(exception); }
-        }
 
-        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
-        {
-            _result.OnCompleted(continuation, state, token, flags);
-            Registered.TrySetResult();
-        }
+            private async Task ResumeAsync<TRequest>(
+                TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+            {
+                try
+                {
+                    await owner.Release.Task.WaitAsync(context.CancellationToken).ConfigureAwait(false);
+                    var response = await next.InvokeAsync(request).ConfigureAwait(false);
+                    _result.SetResult(response);
+                }
+                catch (Exception exception) { _result.SetException(exception); }
+            }
 
-        public ValueTaskSourceStatus GetStatus(short token) => _result.GetStatus(token);
+            public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            {
+                _result.OnCompleted(continuation, state, token, flags);
+                owner.Registered.TrySetResult();
+            }
 
-        public void GetResult(short token)
-        {
-            Consumptions++;
-            _result.GetResult(token);
+            public ValueTaskSourceStatus GetStatus(short token) => _result.GetStatus(token);
+
+            public TResponse GetResult(short token)
+            {
+                Interlocked.Increment(ref owner._consumptions);
+                return _result.GetResult(token);
+            }
         }
     }
 
@@ -419,14 +430,16 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     private static bool HasLocalProxyDescriptor(ISharpLinkClient client, Type contractType)
         => GetClientAssemblyRegistry(client).CaptureProxySnapshot().ContainsKey(contractType);
 
-    private static PreparedGeneratedProxy CreatePreparedGeneratedProxy(ISharpLinkClient client, Type contractType)
+    private static PreparedGeneratedProxy CreatePreparedGeneratedProxy(
+        ISharpLinkClient client, Type contractType, RpcProxyOptions? options = null)
         => (PreparedGeneratedProxy)typeof(RuntimeAssemblyIntegrationTests)
             .GetMethod(nameof(CreatePreparedGeneratedProxyTyped), BindingFlags.Static | BindingFlags.NonPublic)!
-            .MakeGenericMethod(contractType).Invoke(null, [client])!;
+            .MakeGenericMethod(contractType).Invoke(null, [client, options])!;
 
-    private static PreparedGeneratedProxy CreatePreparedGeneratedProxyTyped<T>(ISharpLinkClient client) where T : IService
+    private static PreparedGeneratedProxy CreatePreparedGeneratedProxyTyped<T>(
+        ISharpLinkClient client, RpcProxyOptions? options) where T : IService
     {
-        var proxy = client.CreateProxy<T>();
+        var proxy = client.CreateProxy<T>(options);
         var manifest = GetDynamicModule(client, typeof(T).Assembly).Manifest;
         var contract = manifest.Contracts.Single(item => item.ContractType == typeof(T));
         return new(proxy.Service, contract.ContractId, proxy.PrepareAsync);

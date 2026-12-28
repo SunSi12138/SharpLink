@@ -234,15 +234,16 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         finally { flush.Release.TrySetResult(); }
     }
 
-    private sealed class NStudyDelayedNoticeCounter(long contract) : ISharpLinkServerInterceptor
+    private sealed class NStudyDelayedNoticeCounter(long contract) : ISharpLinkInterceptor
     {
         private int _calls;
         internal int Calls => Volatile.Read(ref _calls);
-        public ValueTask InvokeAsync(SharpLinkServerInvocationContext context, SharpLinkServerInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             if (context.Method.ContractId == contract)
                 Interlocked.Increment(ref _calls);
-            return next(context);
+            return next.InvokeAsync(request);
         }
     }
 

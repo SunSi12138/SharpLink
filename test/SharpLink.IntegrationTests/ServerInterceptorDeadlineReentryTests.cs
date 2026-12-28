@@ -22,7 +22,7 @@ public class ServerInterceptorDeadlineReentryTests
         var serverTask = Task.Run(
             () => server.RunUntilStoppedAsync(serverCancellation.Token).AsTask(),
             CancellationToken.None);
-        await using var client = SharpClientBuilder.Create()
+        await using var client = SharpLinkClientBuilder.Create()
             .UseTcp(IPAddress.Loopback.ToString(), port)
             .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(2))
             .UseRequestTimeout(TimeSpan.FromMilliseconds(100))
@@ -76,7 +76,7 @@ public class ServerInterceptorDeadlineReentryTests
             throw new Exception(message);
     }
 
-    private sealed class PausingServerInterceptor : ISharpLinkServerInterceptor
+    private sealed class PausingServerInterceptor : ISharpLinkInterceptor
     {
         private readonly TaskCompletionSource<bool> _entered =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -90,15 +90,14 @@ public class ServerInterceptorDeadlineReentryTests
 
         internal void Release() => _release.TrySetResult(true);
 
-        public async ValueTask InvokeAsync(
-            SharpLinkServerInvocationContext context,
-            SharpLinkServerInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             _entered.TrySetResult(true);
             await _release.Task.ConfigureAwait(false);
             try
             {
-                await next(context).ConfigureAwait(false);
+                return await next.InvokeAsync(request).ConfigureAwait(false);
             }
             finally
             {
@@ -107,18 +106,17 @@ public class ServerInterceptorDeadlineReentryTests
         }
     }
 
-    private sealed class CountingServerInterceptor : ISharpLinkServerInterceptor
+    private sealed class CountingServerInterceptor : ISharpLinkInterceptor
     {
         private int _entryCount;
 
         internal int EntryCount => Volatile.Read(ref _entryCount);
 
-        public async ValueTask InvokeAsync(
-            SharpLinkServerInvocationContext context,
-            SharpLinkServerInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             Interlocked.Increment(ref _entryCount);
-            await next(context).ConfigureAwait(false);
+            return await next.InvokeAsync(request).ConfigureAwait(false);
         }
     }
 }

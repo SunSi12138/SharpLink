@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.IO.Pipelines;
 using System.Net;
 using System.Threading;
@@ -45,6 +46,14 @@ internal static class RpcSessionTestFixture
         return session;
     }
 
+    internal static RpcRouteId WriteRequestRoute(IBufferWriter<byte> writer)
+    {
+        var route = RpcRouteId.Pack(1, 1);
+        BinaryPrimitives.WriteUInt64LittleEndian(writer.GetSpan(ProtocolV3Constants.RequestPrefixBytes), route.RawValue);
+        writer.Advance(ProtocolV3Constants.RequestPrefixBytes);
+        return route;
+    }
+
     internal static NegotiatedSessionOptions CompleteHandshake(
         RpcSession session,
         ProtocolV2Capabilities capabilities = ProtocolV2Capabilities.None,
@@ -55,7 +64,7 @@ internal static class RpcSessionTestFixture
     {
         var context = session.RuntimeContext;
         var options = new NegotiatedSessionOptions(
-            ProtocolV2Constants.MinorVersion,
+            ProtocolV3Constants.MinorVersion,
             capabilities,
             maxFramePayloadBytes ?? context.Protocol.MaxFramePayloadBytes,
             streamReceiveWindowBytes ?? context.FlowControl.StreamReceiveWindowBytes,

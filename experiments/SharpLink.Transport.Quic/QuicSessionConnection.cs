@@ -4,7 +4,7 @@ using System.Runtime.CompilerServices;
 namespace SharpLink.Transport.Quic;
 
 /// <summary>One bidirectional QUIC stream, owned by one SharpLink session.</summary>
-public sealed class QuicSessionConnection : ITransportConnection
+public sealed class QuicSessionConnection : ITransportConnection, IVectoredWriteTransport
 {
     private readonly SharedConnection _parent;
     private readonly QuicStream _stream;
@@ -32,6 +32,10 @@ public sealed class QuicSessionConnection : ITransportConnection
     public EndPoint RemoteEndPoint { get; }
     public PipeReader Input { get; }
     public PipeWriter Output { get; }
+    ValueTask<FlushResult> IVectoredWriteTransport.WriteVectoredAsync(
+        ReadOnlyMemory<ReadOnlyMemory<byte>> segments, CancellationToken cancellationToken)
+        => ((SessionWriter)Output).WriteVectoredAsync(segments, cancellationToken);
+
     public SslProtocols SslProtocol => _parent.Connection.SslProtocol;
     public SslApplicationProtocol NegotiatedProtocol => _parent.Connection.NegotiatedApplicationProtocol;
     public TlsCipherSuite NegotiatedCipherSuite => _parent.Connection.NegotiatedCipherSuite;
@@ -184,7 +188,7 @@ public sealed class QuicSessionConnection : ITransportConnection
         }
     }
 
-    // Only FlushAsync submits data to QUIC. Never resubmit an uncertain write during cleanup.
+    // Both output paths share one writer. Never replay an uncertain write during cleanup.
     // The single producer owns the managed buffer throughout submission, even if stop races it.
     internal sealed class SessionWriter(Stream stream) : PipeWriter
     {
@@ -277,13 +281,15 @@ public sealed class QuicSessionConnection : ITransportConnection
         private readonly CancellationTokenSource _stop = new();
         private CancellationTokenSource? _idleWrite;
         private int _pendingBytes;
+        private int _writing;
 
         private WriteBuffer Buffer =>
             Volatile.Read(ref _buffer) ?? throw new ObjectDisposedException(nameof(SessionWriter));
 
         internal int RetainedBufferCapacityForTests => Volatile.Read(ref _buffer)?.Capacity ?? 0;
         public override bool CanGetUnflushedBytes => true;
-        public override long UnflushedBytes => Volatile.Read(ref _buffer)?.WrittenCount ?? Volatile.Read(ref _pendingBytes);
+        public override long UnflushedBytes => Math.Max(
+            Volatile.Read(ref _buffer)?.WrittenCount ?? 0, Volatile.Read(ref _pendingBytes));
         public override void Advance(int bytes) => Buffer.Advance(bytes);
         public override Memory<byte> GetMemory(int sizeHint = 0) => Buffer.GetMemory(sizeHint);
         public override Span<byte> GetSpan(int sizeHint = 0) => Buffer.GetSpan(sizeHint);
@@ -300,12 +306,27 @@ public sealed class QuicSessionConnection : ITransportConnection
             }
         }
 
+        public override ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default)
+            => SubmitAsync(default, cancellationToken);
+
+        internal ValueTask<FlushResult> WriteVectoredAsync(
+            ReadOnlyMemory<ReadOnlyMemory<byte>> segments, CancellationToken cancellationToken = default)
+            => SubmitAsync(segments, cancellationToken);
+
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-        public override async ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default)
+        private async ValueTask<FlushResult> SubmitAsync(
+            ReadOnlyMemory<ReadOnlyMemory<byte>> segments, CancellationToken cancellationToken)
         {
             var buffer = Buffer;
+            var bytes = buffer.WrittenCount;
+            if (!segments.IsEmpty && bytes != 0)
+                throw new InvalidOperationException("Flush buffered pipe bytes before submitting a QUIC batch.");
+            for (var index = 0; index < segments.Length; index++)
+                bytes = checked(bytes + segments.Span[index].Length);
+            if (Interlocked.CompareExchange(ref _writing, 1, 0) != 0)
+                throw new InvalidOperationException("A QUIC batch is already in flight.");
             // Complete can detach _buffer while the stream still owns these bytes.
-            Volatile.Write(ref _pendingBytes, buffer.WrittenCount);
+            Volatile.Write(ref _pendingBytes, bytes);
             var flush = Interlocked.Exchange(ref _idleWrite, null) ?? new CancellationTokenSource();
             var succeeded = false;
             try
@@ -315,7 +336,23 @@ public sealed class QuicSessionConnection : ITransportConnection
                 using (_stop.Token.UnsafeRegister(CancelWrite, flush))
                 using (cancellationToken.UnsafeRegister(CancelWrite, flush))
                 {
-                    await stream.WriteAsync(buffer.Written, flush.Token).ConfigureAwait(false);
+                    if (segments.IsEmpty)
+                    {
+                        await stream.WriteAsync(buffer.Written, flush.Token).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        // QuicStream takes one memory at a time. Borrow each frame
+                        // directly, with one cancellation scope for the entire batch.
+                        for (var index = 0; index < segments.Length; index++)
+                        {
+                            var segment = segments.Span[index];
+                            if (segment.IsEmpty)
+                                continue;
+                            flush.Token.ThrowIfCancellationRequested();
+                            await stream.WriteAsync(segment, flush.Token).ConfigureAwait(false);
+                        }
+                    }
                 }
                 succeeded = true;
                 return new FlushResult(isCanceled: false, isCompleted: false);
@@ -339,6 +376,7 @@ public sealed class QuicSessionConnection : ITransportConnection
                     if (Volatile.Read(ref _buffer) is null)
                         Interlocked.Exchange(ref _idleWrite, null)?.Dispose();
                 }
+                Volatile.Write(ref _writing, 0);
             }
         }
     }

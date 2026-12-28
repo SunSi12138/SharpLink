@@ -24,7 +24,7 @@ public sealed class SharpLinkClientRuntimeRequestTimeoutTests
         var oldGenerationCall = ClientInvokerTestHelper.InvokeUnaryAsync(client, prepared: prepared).AsTask();
         _ = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request).WaitAsync(TimeSpan.FromSeconds(5));
 
-        Ensure(client.TryUpdateRequestTimeout(TimeSpan.FromSeconds(1)).Succeeded, "request timeout publication should succeed");
+        Ensure(client.UpdateRequestTimeout(TimeSpan.FromSeconds(1)).Succeeded, "request timeout publication should succeed");
         var newGenerationCall = ClientInvokerTestHelper.InvokeUnaryAsync(client, prepared: prepared).AsTask();
         _ = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request).WaitAsync(TimeSpan.FromSeconds(5));
 
@@ -52,26 +52,26 @@ public sealed class SharpLinkClientRuntimeRequestTimeoutTests
                initial.Source == SharpLinkRequestTimeoutPolicySource.Disabled,
             "builder-disabled fallback should be generation zero");
 
-        Ensure(client.TryUpdateRequestTimeout(TimeSpan.FromSeconds(7)).Succeeded, "request timeout publication should succeed");
+        Ensure(client.UpdateRequestTimeout(TimeSpan.FromSeconds(7)).Succeeded, "request timeout publication should succeed");
         var enabled = client.GetRequestTimeoutPolicySnapshot();
         Ensure(enabled.Generation == 1 && enabled.Enabled &&
                enabled.Timeout == TimeSpan.FromSeconds(7) &&
                enabled.Source == SharpLinkRequestTimeoutPolicySource.Custom,
             "runtime enable should publish one complete custom generation");
 
-        var invalid = CaptureException(() => client.TryUpdateRequestTimeout(TimeSpan.Zero));
+        var invalid = CaptureException(() => client.UpdateRequestTimeout(TimeSpan.Zero));
         Ensure(invalid is ArgumentOutOfRangeException,
             "invalid timeout candidate should fail before publication");
         Ensure(client.GetRequestTimeoutPolicySnapshot() == enabled,
             "invalid candidate must not mutate the published generation");
 
-        Ensure(client.TryDisableRequestTimeout().Succeeded, "request timeout disable should succeed");
+        Ensure(client.DisableRequestTimeout().Succeeded, "request timeout disable should succeed");
         var disabled = client.GetRequestTimeoutPolicySnapshot();
         Ensure(disabled.Generation == 2 && !disabled.Enabled && disabled.Timeout is null &&
                disabled.Source == SharpLinkRequestTimeoutPolicySource.Disabled,
             "runtime disable should publish one complete disabled generation");
 
-        Ensure(client.TryDisableRequestTimeout().Succeeded, "request timeout disable should succeed");
+        Ensure(client.DisableRequestTimeout().Succeeded, "request timeout disable should succeed");
         Ensure(client.GetRequestTimeoutPolicySnapshot() == disabled,
             "idempotent disable should not manufacture a new generation");
     }
@@ -87,7 +87,7 @@ public sealed class SharpLinkClientRuntimeRequestTimeoutTests
                 .UseTimeProvider(timeProvider)
                 .UseRequestTimeout(TimeSpan.FromSeconds(30)));
 
-        Ensure(client.TryUpdateRequestTimeout(TimeSpan.FromSeconds(2)).Succeeded, "request timeout publication should succeed");
+        Ensure(client.UpdateRequestTimeout(TimeSpan.FromSeconds(2)).Succeeded, "request timeout publication should succeed");
 
         var explicitMethod = client.ResolveCallControl(
             metadata: null,
@@ -119,9 +119,9 @@ public sealed class SharpLinkClientRuntimeRequestTimeoutTests
         Parallel.For(0, 128, index =>
         {
             if ((index & 1) == 0)
-                Ensure(client.TryUpdateRequestTimeout(TimeSpan.FromMilliseconds(index + 1)).Succeeded, "request timeout publication should succeed");
+                Ensure(client.UpdateRequestTimeout(TimeSpan.FromMilliseconds(index + 1)).Succeeded, "request timeout publication should succeed");
             else
-                Ensure(client.TryDisableRequestTimeout().Succeeded, "request timeout disable should succeed");
+                Ensure(client.DisableRequestTimeout().Succeeded, "request timeout disable should succeed");
 
             var snapshot = client.GetRequestTimeoutPolicySnapshot();
             if (snapshot.Enabled)
@@ -148,8 +148,8 @@ public sealed class SharpLinkClientRuntimeRequestTimeoutTests
         {
             await client.StopAsync();
 
-            var update = client.TryUpdateRequestTimeout(TimeSpan.FromSeconds(1));
-            var disable = client.TryDisableRequestTimeout();
+            var update = client.UpdateRequestTimeout(TimeSpan.FromSeconds(1));
+            var disable = client.DisableRequestTimeout();
             Ensure(!update.Succeeded && update.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
                 "timeout enable must be rejected after stop begins");
             Ensure(!disable.Succeeded && disable.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,

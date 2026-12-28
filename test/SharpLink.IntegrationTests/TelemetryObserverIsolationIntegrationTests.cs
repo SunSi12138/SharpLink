@@ -223,7 +223,7 @@ public sealed class TelemetryObserverIsolationIntegrationTests
                 }
             }, CancellationToken.None);
 
-            var client = SharpClientBuilder.Create()
+            var client = SharpLinkClientBuilder.Create()
                 .DisableRequestTimeout()
                 .UseTcp(IPAddress.Loopback.ToString(), port)
                 .UseHeartbeat(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(10))

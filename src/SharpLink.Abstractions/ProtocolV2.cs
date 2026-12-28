@@ -1,7 +1,7 @@
 namespace SharpLink.Abstractions;
 
 /// <summary>Defines the fixed SharpLink Protocol v2 wire constants.</summary>
-public static class ProtocolV2Constants
+internal static class ProtocolV2Constants
 {
     /// <summary>Protocol v2 frame magic.</summary>
     public const byte Magic = 0x89;
@@ -20,7 +20,7 @@ public static class ProtocolV2Constants
 }
 
 /// <summary>Protocol v2 frame types.</summary>
-public enum ProtocolV2FrameType : byte
+internal enum ProtocolV2FrameType : byte
 {
     /// <summary>Begins capability negotiation and client authentication.</summary>
     HandshakeRequest = 0,
@@ -60,7 +60,7 @@ public enum ProtocolV2FrameType : byte
 
 /// <summary>Protocol v2 frame flags.</summary>
 [Flags]
-public enum ProtocolV2FrameFlags : byte
+internal enum ProtocolV2FrameFlags : byte
 {
     /// <summary>No optional frame semantics are enabled.</summary>
     None = 0,
@@ -84,7 +84,7 @@ public enum ProtocolV2FrameFlags : byte
 
 /// <summary>Protocol v2 negotiated capabilities.</summary>
 [Flags]
-public enum ProtocolV2Capabilities : ulong
+internal enum ProtocolV2Capabilities : ulong
 {
     /// <summary>No optional protocol capability is supported.</summary>
     None = 0,
@@ -101,11 +101,13 @@ public enum ProtocolV2Capabilities : ulong
     /// <summary>Publishes deterministic contract-assembly identities for bind-time compatibility checks.</summary>
     ContractManifest = 1UL << 5,
     /// <summary>Supports server-requested blue-green physical-session replacement.</summary>
-    SessionRefresh = 1UL << 6
+    SessionRefresh = 1UL << 6,
+    /// <summary>Supports a separately authenticated reverse RPC direction on this transport.</summary>
+    PeerBidirectionalRpc = 1UL << 11
 }
 
 /// <summary>Identifies why a client abandoned an active RPC call.</summary>
-public enum ProtocolV2CancelReason : byte
+internal enum ProtocolV2CancelReason : byte
 {
     /// <summary>The peer uses the legacy Cancel form or did not provide a more specific reason.</summary>
     Unspecified = 0,
@@ -122,7 +124,7 @@ public enum ProtocolV2CancelReason : byte
 /// <param name="Flags">Optional semantics applied to the frame.</param>
 /// <param name="RequestId">The connection-scoped request identifier, or zero for connection frames.</param>
 [StructLayout(LayoutKind.Sequential, Pack = 1)]
-public readonly record struct ProtocolV2FrameHeader(
+internal readonly record struct ProtocolV2FrameHeader(
     ProtocolV2FrameType Type,
     ProtocolV2FrameFlags Flags,
     ulong RequestId);
@@ -138,7 +140,7 @@ public readonly record struct ProtocolV2FrameHeader(
 /// <param name="CompressionProfiles">Compression profiles supported by the client, in preference order.</param>
 /// <param name="ResponseCompressionPreferenceGeneration">The client-instance desired response-compression state generation.</param>
 /// <param name="AllowResponseCompression">Whether the client currently allows the server to compress response-direction business payloads.</param>
-public readonly record struct ProtocolV2HandshakeRequest(
+internal readonly record struct ProtocolV2HandshakeRequest(
     ushort MinorVersion,
     ProtocolV2Capabilities SupportedCapabilities,
     ProtocolV2Capabilities RequiredCapabilities,
@@ -157,7 +159,7 @@ public readonly record struct ProtocolV2HandshakeRequest(
 /// <param name="StreamReceiveWindowBytes">The negotiated initial receive window for each stream.</param>
 /// <param name="ConnectionReceiveWindowBytes">The negotiated aggregate receive window for the connection.</param>
 /// <param name="CompressionProfile">The selected compression profile, or <see langword="null"/> when compression is disabled.</param>
-public readonly record struct ProtocolV2HandshakeResponse(
+internal readonly record struct ProtocolV2HandshakeResponse(
     ushort MinorVersion,
     ProtocolV2Capabilities NegotiatedCapabilities,
     int MaxFramePayloadBytes,
@@ -168,26 +170,26 @@ public readonly record struct ProtocolV2HandshakeResponse(
 /// <summary>Updates the client preference governing future server response-compression decisions.</summary>
 /// <param name="Generation">The monotonic desired-state generation.</param>
 /// <param name="AllowResponseCompression">Whether response-direction compression is allowed.</param>
-public readonly record struct ProtocolV2ResponseCompressionPreferenceUpdate(
+internal readonly record struct ProtocolV2ResponseCompressionPreferenceUpdate(
     ulong Generation,
     bool AllowResponseCompression);
 
 /// <summary>Acknowledges the cumulative response-compression preference generation applied by the server.</summary>
 /// <param name="AppliedGeneration">The greatest preference generation published by the server for this session.</param>
-public readonly record struct ProtocolV2ResponseCompressionPreferenceAck(
+internal readonly record struct ProtocolV2ResponseCompressionPreferenceAck(
     ulong AppliedGeneration);
 
 /// <summary>Requests replacement of one healthy physical session to converge to a server desired generation.</summary>
 /// <param name="ServerInstanceId">Stable authority identity for this server process; generations are comparable only within it.</param>
 /// <param name="DesiredGeneration">Monotonic desired-session generation owned by that server instance.</param>
-public readonly record struct ProtocolV2SessionRefreshRequested(
+internal readonly record struct ProtocolV2SessionRefreshRequested(
     Guid ServerInstanceId,
     ulong DesiredGeneration);
 
 /// <summary>Returns consumed byte credit for one request stream.</summary>
 /// <param name="StreamId">The request-local stream identifier, or zero for connection-level credit.</param>
 /// <param name="Credit">The number of additional payload bytes the sender may transmit.</param>
-public readonly record struct ProtocolV2WindowUpdate(
+internal readonly record struct ProtocolV2WindowUpdate(
     ushort StreamId,
     uint Credit);
 
@@ -196,7 +198,7 @@ public readonly record struct ProtocolV2WindowUpdate(
 /// <param name="DetailCode">The stable detail code scoped by <paramref name="Code"/>.</param>
 /// <param name="Message">The diagnostic message returned by the endpoint.</param>
 /// <param name="IsTruncated">Whether the endpoint truncated <paramref name="Message"/>.</param>
-public readonly record struct ProtocolV2Error(
+internal readonly record struct ProtocolV2Error(
     SharpLinkErrorCode Code,
     ushort DetailCode,
     string Message,

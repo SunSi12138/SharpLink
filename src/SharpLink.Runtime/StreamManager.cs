@@ -103,9 +103,14 @@ internal sealed partial class StreamManager
 
     private static DispatcherEntry BindNewRoute(ushort streamId, IStreamDispatcher dispatcher)
     {
+        if (dispatcher is PreAdmissionStreamDispatcher input)
+        {
+            input.BindRoute(streamId);
+            return input;
+        }
         var entry = streamId == SecondInputStreamId
             ? new SecondInputEntry(dispatcher)
-            : new DispatcherEntry(dispatcher);
+            : new DirectEntry(dispatcher);
         if (dispatcher is not IStreamDispatchLease lease)
             return entry;
         try
@@ -358,8 +363,8 @@ internal sealed partial class StreamManager
                 }
                 finally
                 {
-                    // Child completion may synchronously join the request. Its own mailbox
-                    // lease keeps it alive after releasing the parent dispatch count.
+                    // Consumer completion may synchronously join this request.
+                    // Keep its operation pinned after releasing the wire lookup.
                     try { captured.Release(); }
                     finally
                     {
@@ -383,6 +388,22 @@ internal sealed partial class StreamManager
 
         SharpLinkTelemetry.AddActiveStreams(-1);
         Interlocked.Decrement(ref _activeStreamCount);
+        if (peerTerminal && entry.HasActiveDispatches)
+            DeferPeerCompletion(requestId, streamId, request, entry, exception);
+        else
+            CompleteRemovedStream(requestId, streamId, request, entry, exception);
+    }
+
+    // A peer EOF is ordered behind every previously admitted StreamData.
+    // Keep the entry pinned to its original request even if its slot is reused.
+    // Only an overlapping EOF needs the callback and its capture.
+    private void DeferPeerCompletion(long requestId, ushort streamId, RequestDispatchers request,
+        DispatcherEntry entry, Exception? exception)
+        => entry.AfterDispatchesDrained(() => CompleteRemovedStream(requestId, streamId, request, entry, exception));
+
+    private void CompleteRemovedStream(long requestId, ushort streamId, RequestDispatchers request,
+        DispatcherEntry entry, Exception? exception)
+    {
         try
         {
             entry.Dispatcher.Complete(exception);
@@ -463,7 +484,8 @@ internal sealed partial class StreamManager
         {
             // With an earlier receive failure the dispatcher still needs the live
             // credit callback to finish delivery or discard unread items after detach.
-            if (!preserveCredit && entry.Dispatcher is IStreamConsumptionAwareDispatcher consumptionAware)
+            if (!preserveCredit && entry is not PreAdmissionStreamDispatcher &&
+                entry.Dispatcher is IStreamConsumptionAwareDispatcher consumptionAware)
                 consumptionAware.SetBytesConsumedCallback(null, 0, 0);
             PublishReceiveTerminal(requestId, streamId, entry);
         }
@@ -501,200 +523,6 @@ internal sealed partial class StreamManager
             throw new AggregateException(failures);
     }
 
-    internal void ReservePreAdmissionStreams(
-        long requestId,
-        int streamCount,
-        SharpLinkBufferWriterPool buffers,
-        Func<int, bool> reserveBytes,
-        Action<int> releaseBytes,
-        Action capacityExceeded,
-        Func<ReadOnlySequence<byte>, PreAdmissionDecodedPayload>? decodeCompressed = null,
-        bool retainUntilLocalCompletion = false,
-        StreamTerminalOwner retainedInputOwner = default)
-    {
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(streamCount);
-        for (var index = 1; index <= streamCount; index++)
-        {
-            Register(
-                requestId,
-                checked((ushort)index),
-                new PreAdmissionStreamDispatcher(
-                    buffers,
-                    reserveBytes,
-                    releaseBytes,
-                    capacityExceeded,
-                    decodeCompressed,
-                    retainUntilLocalCompletion,
-                    retainedInputOwner: retainedInputOwner));
-        }
-    }
-
-    /// <summary>
-    /// Transitions already-installed inbound routes to discard mode without creating a route when
-    /// no stable route exists. This is the local-completion path for OneWay calls.
-    /// </summary>
-    internal void AbandonExistingRequestStreams(long requestId, int streamCount)
-    {
-        ArgumentOutOfRangeException.ThrowIfNegative(streamCount);
-        var routes = Volatile.Read(ref _dispatchersByRequestId);
-        if (routes is null || !routes.TryGetValue(requestId, out var request))
-            return;
-        AbandonInputs(requestId, request, streamCount, installMissing: false);
-    }
-
-    internal void DrainRejectedRequestStreams(long requestId, int streamCount)
-    {
-        ArgumentOutOfRangeException.ThrowIfNegative(streamCount);
-        if (streamCount == 0 || IsTerminated)
-            return;
-
-        // A callback from the first input may replace the entire request. Keep
-        // every sibling and fallback discard route bound to the same generation.
-        var routes = GetOrCreateDispatchersByRequestId();
-        var request = BeginRegistration(routes, requestId);
-        try
-        {
-            AbandonInputs(requestId, request, streamCount, installMissing: true);
-        }
-        finally
-        {
-            request.RemoveIfEmpty(routes, requestId, endRegistration: true);
-        }
-    }
-
-    private void AbandonInputs(long requestId, RequestDispatchers request, int count, bool installMissing)
-    {
-        var inputs = request.CaptureInputsForAbandonment(count);
-        List<Exception>? failures = null;
-        for (var index = 0; index < inputs.Length; index++)
-        {
-            var captured = inputs[index];
-            try
-            {
-                if (captured.StreamId == 0)
-                {
-                    var streamId = checked((ushort)(index + 1));
-                    if (installMissing && request.CanReserveRoute(streamId, ignoreExisting: true, out _))
-                        RegisterNewRoute(requestId, streamId, new DiscardingStreamDispatcher(),
-                            ignoreExisting: true, request);
-                    continue;
-                }
-
-                AbandonCapturedInput(requestId, request, captured, ref failures);
-            }
-            catch (Exception failure)
-            {
-                (failures ??= []).Add(failure);
-            }
-        }
-        ThrowCompletionFailures(failures);
-    }
-
-    private void AbandonCapturedInput(long requestId, RequestDispatchers request,
-        RequestDrainEntry captured, ref List<Exception>? failures)
-    {
-        if (captured.Entry.Dispatcher is not PreAdmissionStreamDispatcher mailbox ||
-            !captured.Entry.TryAcquire())
-            return;
-
-        bool abandon;
-        bool peerTerminal;
-        try
-        {
-            abandon = mailbox.TryBeginRouteAbandon();
-            peerTerminal = captured.Entry.PeerTerminalReceived;
-        }
-        finally
-        {
-            // Refund and disposal callbacks may synchronously join the parent.
-            try { captured.Entry.Release(); }
-            catch (Exception failure) { (failures ??= []).Add(failure); }
-        }
-
-        try
-        {
-            if (abandon)
-                mailbox.FinishRouteAbandon();
-        }
-        catch (Exception failure) { (failures ??= []).Add(failure); }
-        finally
-        {
-            if (peerTerminal)
-                Unregister(requestId, captured.StreamId, request, captured.Entry);
-        }
-    }
-
-    internal bool TryDispatchPreAdmissionCompressed(
-        long requestId,
-        ushort streamId,
-        ReadOnlySequence<byte> wirePayload,
-        int originalByteCount,
-        out ValueTask dispatch)
-        => TryDispatchPreAdmissionCompressed(
-            requestId, streamId, wirePayload, originalByteCount, out dispatch, out _);
-
-    internal bool TryDispatchPreAdmissionCompressed(
-        long requestId,
-        ushort streamId,
-        ReadOnlySequence<byte> wirePayload,
-        int originalByteCount,
-        out ValueTask dispatch,
-        out bool hasRoute)
-    {
-        var dispatchersByRequestId = Volatile.Read(ref _dispatchersByRequestId);
-        if (dispatchersByRequestId is null ||
-            !dispatchersByRequestId.TryGetValue(requestId, out var requestDispatchers) ||
-            !requestDispatchers.TryAcquire(streamId, out var entry))
-        {
-            dispatch = default;
-            hasRoute = false;
-            return false;
-        }
-
-        hasRoute = true;
-        var pending = false;
-        try
-        {
-            ThrowIfPeerTerminal(entry);
-            if (entry.Dispatcher is PreAdmissionStreamDispatcher preAdmission &&
-                (preAdmission.HasCompressedDecoder || preAdmission.IsDiscarding))
-            {
-                _acceptBytes?.Invoke(requestId, streamId, originalByteCount);
-                ValueTask received;
-                try
-                {
-                    received = preAdmission.DispatchCompressedAsync(wirePayload, originalByteCount);
-                }
-                catch (SharpLinkException exception) when (
-                    exception.Code is SharpLinkErrorCode.DataLoss or SharpLinkErrorCode.Internal)
-                {
-                    // Report a provider failure after handing the accounted frame back to the
-                    // caller. Its mailbox already returned the bytes; do not drain it twice.
-                    dispatch = ValueTask.FromException(exception);
-                    return true;
-                }
-                dispatch = CompleteDispatch(ref pending, entry, received);
-                return true;
-            }
-            if (entry.Dispatcher is DiscardingStreamDispatcher discarding)
-            {
-                _acceptBytes?.Invoke(requestId, streamId, originalByteCount);
-                dispatch = CompleteDispatch(ref pending,
-                    entry,
-                    discarding.DispatchAsync(wirePayload, originalByteCount));
-                return true;
-            }
-
-            dispatch = default;
-            return false;
-        }
-        finally
-        {
-            if (!pending)
-                entry.Release();
-        }
-    }
-
     private void CompleteTerminatedRegistration(
         long requestId,
         ushort streamId,
@@ -707,15 +535,7 @@ internal sealed partial class StreamManager
 
         SharpLinkTelemetry.AddActiveStreams(-1);
         Interlocked.Decrement(ref _activeStreamCount);
-        try
-        {
-            entry.Dispatcher.Complete(exception);
-            PublishReceiveTerminal(requestId, streamId, entry);
-        }
-        finally
-        {
-            DetachAndRemoveEmptyRequest(requestId, requestDispatchers, entry);
-        }
+        CompleteRemovedStream(requestId, streamId, requestDispatchers, entry, exception);
     }
 
     private void PublishReceiveTerminal(long requestId, ushort streamId, DispatcherEntry entry)
@@ -778,405 +598,6 @@ internal sealed partial class StreamManager
     }
 
     private readonly record struct RequestDrainEntry(ushort StreamId, DispatcherEntry Entry);
-
-    private sealed partial class RequestDispatchers
-    {
-        private DispatcherEntry? _defaultDispatcher;
-        private object NamedRouteGate => this;
-        private int _registrations;
-        private bool _removedEmpty;
-        private bool _drained;
-
-        // A lookup may return a container just before its last sibling unregisters.
-        // Retry only an empty eviction. A request drain instead owns the terminal
-        // result of any registration already holding this exact container.
-        internal bool TryBeginRegistration()
-        {
-            lock (NamedRouteGate)
-            {
-                if (_removedEmpty)
-                    return false;
-                _registrations++;
-                return true;
-            }
-        }
-
-        internal void RemoveIfEmpty(StripedLongMap<RequestDispatchers> routes, long requestId,
-            bool endRegistration = false)
-        {
-            lock (NamedRouteGate)
-            {
-                if (endRegistration)
-                    _registrations--;
-                if (_registrations == 0 && !_drained && !_removedEmpty &&
-                    _defaultDispatcher is null &&
-                    _namedRoutes is null or Dictionary<ushort, DispatcherEntry> { Count: 0 })
-                {
-                    // The map never enters a request gate while holding a stripe.
-                    _removedEmpty = routes.TryRemove(requestId, this);
-                }
-            }
-        }
-
-        public bool TryAttachPreAdmission(
-            ushort streamId,
-            IStreamDispatcher dispatcher,
-            out DispatcherEntry? completed)
-        {
-            completed = null;
-            if (!TryAcquire(streamId, out var entry))
-                return false;
-            var mailbox = entry.Dispatcher as PreAdmissionStreamDispatcher;
-            bool alreadyCompleted;
-            try
-            {
-                if (mailbox is null || !mailbox.TryBeginAttach(dispatcher, out alreadyCompleted))
-                    return false;
-            }
-            finally
-            {
-                entry.Release();
-            }
-
-            // The mailbox owns attachment until replay finishes. A synchronous terminal
-            // callback during replay can safely join the parent request at this point.
-            mailbox.FinishAttach(dispatcher);
-            if (alreadyCompleted)
-                completed = entry;
-            return true;
-        }
-
-        public DispatcherEntry? GetForCompletion(ushort streamId)
-        {
-            if (streamId == 0)
-                return Volatile.Read(ref _defaultDispatcher);
-            lock (NamedRouteGate)
-                return GetNamedUnderGate(streamId);
-        }
-
-        public bool TryAcquire(ushort streamId, out DispatcherEntry entry)
-        {
-            if (streamId != 0)
-            {
-                lock (NamedRouteGate)
-                {
-                    var namedEntry = GetNamedUnderGate(streamId);
-                    if (namedEntry is not null && namedEntry.TryAcquire())
-                    {
-                        entry = namedEntry;
-                        return true;
-                    }
-                    entry = null!;
-                    return false;
-                }
-            }
-
-            var defaultEntry = Volatile.Read(ref _defaultDispatcher);
-            if (defaultEntry is not null && defaultEntry.TryAcquire())
-            {
-                entry = defaultEntry;
-                return true;
-            }
-
-            entry = null!;
-            return false;
-        }
-
-        public bool TryRemove(ushort streamId, out DispatcherEntry entry, DispatcherEntry? expected = null)
-        {
-            if (streamId == 0)
-            {
-                var removed = expected is null
-                    ? Interlocked.Exchange(ref _defaultDispatcher, null)
-                    : Interlocked.CompareExchange(ref _defaultDispatcher, null, expected);
-                if (removed is null || (expected is not null && !ReferenceEquals(removed, expected)))
-                {
-                    entry = default!;
-                    return false;
-                }
-
-                removed.Close();
-                entry = removed;
-                return true;
-            }
-
-            lock (NamedRouteGate)
-            {
-                if (RemoveNamedUnderGate(streamId, expected) is { } removed)
-                {
-                    removed.Close();
-                    entry = removed;
-                    return true;
-                }
-                entry = default!;
-                return false;
-            }
-        }
-
-        public int CompleteAll(Exception? exception, ref List<Exception>? failures)
-        {
-            var entries = TakeAllForDrain(exception);
-            for (var index = 0; index < entries.Length; index++)
-                CompleteEntry(entries[index].Entry, exception, ref failures);
-            return entries.Length;
-        }
-
-        private static void CompleteEntry(
-            DispatcherEntry entry,
-            Exception? exception,
-            ref List<Exception>? failures)
-        {
-            try
-            {
-                entry.Dispatcher.Complete(exception);
-            }
-            catch (Exception completionException)
-            {
-                (failures ??= []).Add(completionException);
-            }
-            try
-            {
-                entry.Detach();
-            }
-            catch (Exception detachException)
-            {
-                (failures ??= []).Add(detachException);
-            }
-        }
-    }
-
-    private class DispatcherEntry : IStreamDispatchState
-    {
-        private const int ClosedMask = int.MinValue;
-        private const int CountMask = int.MaxValue;
-        private int _state;
-
-        // Independent, monotonic signals. Never overwrite a concurrent terminal
-        // or detach notification, and leave the full dispatch count available.
-        private const int PeerTerminal = 1;
-        private const int ReceiveTerminalPublished = 2;
-        private const int Detached = 4;
-        private const int DrainedNotified = 8;
-        private const int CancellationClaimed = 16;
-        private const int LateAbandonmentAllowed = 32;
-        private int _signals;
-
-        // Lazily shares the distinct drain/detach completions without growing common entries.
-        private DispatcherEntryCompletions? _completions;
-
-        internal DispatcherEntry(IStreamDispatcher dispatcher)
-            => Dispatcher = dispatcher ?? throw new ArgumentNullException(nameof(dispatcher));
-
-        internal IStreamDispatcher Dispatcher { get; }
-
-        public bool HasActiveDispatches => (Volatile.Read(ref _state) & CountMask) != 0;
-
-        public bool IsDetached => (Volatile.Read(ref _signals) & Detached) != 0;
-
-        internal bool PeerTerminalReceived => (Volatile.Read(ref _signals) & PeerTerminal) != 0;
-
-        internal void MarkPeerTerminalReceived()
-            => Interlocked.Or(ref _signals, PeerTerminal);
-
-        public bool TryClaimCancellation()
-            => (Interlocked.Or(ref _signals, CancellationClaimed) & CancellationClaimed) == 0;
-
-        public void AllowLateAbandonment() => Interlocked.Or(ref _signals, LateAbandonmentAllowed);
-
-        public bool TryClaimLateAbandonment()
-            => (Dispatcher is not IStreamLocalAbortDispatcher ||
-                (Volatile.Read(ref _signals) & LateAbandonmentAllowed) != 0) && TryClaimCancellation();
-
-        internal bool TryPublishReceiveTerminal()
-            => (Interlocked.Or(ref _signals, ReceiveTerminalPublished) & ReceiveTerminalPublished) == 0;
-
-        internal bool TryAcquire()
-        {
-            while (true)
-            {
-                var state = Volatile.Read(ref _state);
-                if ((state & ClosedMask) != 0 || (state & CountMask) == CountMask)
-                    return false;
-                if (Interlocked.CompareExchange(ref _state, state + 1, state) != state)
-                    continue;
-
-                return true;
-            }
-        }
-
-        internal void Release()
-        {
-            var state = Interlocked.Decrement(ref _state);
-            if ((state & CountMask) == CountMask)
-                throw new InvalidOperationException("Stream dispatcher lease underflowed.");
-            if ((state & ClosedMask) != 0 && (state & CountMask) == 0)
-                FinishLastDispatch();
-        }
-
-        private void FinishLastDispatch()
-        {
-            var signaled = false;
-            try
-            {
-                Volatile.Read(ref _completions)?.SignalDispatchesDrained();
-                signaled = true;
-            }
-            finally
-            {
-                if (IsDetached)
-                {
-                    // A deferred terminal can fault. Still release the lease once,
-                    // preserving the terminal fault if the lease callback also fails.
-                    try { NotifyDrainedOnce(); }
-                    catch (Exception) when (!signaled) { }
-                }
-            }
-        }
-
-        public ValueTask WaitForDispatchesDrainedAsync()
-        {
-            if (!HasActiveDispatches)
-                return ValueTask.CompletedTask;
-
-            var completions = GetOrCreateCompletions();
-            if (!HasActiveDispatches)
-            {
-                completions.SignalDispatchesDrained();
-                return ValueTask.CompletedTask;
-            }
-
-            return completions.WaitForDispatchesDrainedAsync();
-        }
-
-        public void AfterDispatchesDrained(Action action)
-        {
-            var completions = GetOrCreateCompletions();
-            completions.SetAfterDispatchesDrained(action);
-            if (!HasActiveDispatches)
-                completions.SignalDispatchesDrained();
-        }
-
-        public ValueTask WaitForDetachedAsync(CancellationToken cancellationToken)
-        {
-            if (IsDetached)
-                return ValueTask.CompletedTask;
-
-            var completions = GetOrCreateCompletions();
-            if (IsDetached)
-            {
-                completions.SignalDetached();
-                return ValueTask.CompletedTask;
-            }
-
-            return completions.WaitForDetachedAsync(cancellationToken);
-        }
-
-        public void Close()
-        {
-            while (true)
-            {
-                var state = Volatile.Read(ref _state);
-                if ((state & ClosedMask) != 0)
-                    return;
-                if (Interlocked.CompareExchange(ref _state, state | ClosedMask, state) == state)
-                    return;
-            }
-        }
-
-        internal void Detach()
-        {
-            Close();
-            if ((Interlocked.Or(ref _signals, Detached) & Detached) != 0)
-                return;
-            Volatile.Read(ref _completions)?.SignalDetached();
-            if (!HasActiveDispatches)
-                NotifyDrainedOnce();
-        }
-
-        private void NotifyDrainedOnce()
-        {
-            // Detach and the last Release can both see a closed, idle entry. Only
-            // one may notify the dispatcher, which could be rented again immediately.
-            if (Dispatcher is IStreamDispatchLease lease &&
-                (Interlocked.Or(ref _signals, DrainedNotified) & DrainedNotified) == 0)
-                lease.OnDispatchesDrained();
-        }
-
-        private DispatcherEntryCompletions GetOrCreateCompletions()
-        {
-            var completions = Volatile.Read(ref _completions);
-            if (completions is not null)
-                return completions;
-
-            var created = new DispatcherEntryCompletions();
-            return Interlocked.CompareExchange(ref _completions, created, null) ?? created;
-        }
-
-        private sealed class DispatcherEntryCompletions
-        {
-            private int _dispatchesDrainedSignaled;
-            private int _detachedSignaled;
-            private Action? _afterDispatchesDrained;
-            private TaskCompletionSource? _dispatchesDrainedCompletion;
-            private TaskCompletionSource? _detachedCompletion;
-
-            internal void SignalDispatchesDrained()
-            {
-                if (Interlocked.Exchange(ref _dispatchesDrainedSignaled, 1) == 0)
-                    Volatile.Read(ref _dispatchesDrainedCompletion)?.TrySetResult();
-                Interlocked.Exchange(ref _afterDispatchesDrained, null)?.Invoke();
-            }
-
-            internal void SetAfterDispatchesDrained(Action action)
-            {
-                Volatile.Write(ref _afterDispatchesDrained, action);
-                if (Volatile.Read(ref _dispatchesDrainedSignaled) != 0)
-                    Interlocked.Exchange(ref _afterDispatchesDrained, null)?.Invoke();
-            }
-
-            internal void SignalDetached()
-            {
-                if (Interlocked.Exchange(ref _detachedSignaled, 1) == 0)
-                    Volatile.Read(ref _detachedCompletion)?.TrySetResult();
-            }
-
-            internal ValueTask WaitForDispatchesDrainedAsync()
-            {
-                if (Volatile.Read(ref _dispatchesDrainedSignaled) != 0)
-                    return ValueTask.CompletedTask;
-
-                var completion = GetOrCreateCompletion(ref _dispatchesDrainedCompletion);
-                if (Volatile.Read(ref _dispatchesDrainedSignaled) != 0)
-                    completion.TrySetResult();
-                return new ValueTask(completion.Task);
-            }
-
-            internal ValueTask WaitForDetachedAsync(CancellationToken cancellationToken)
-            {
-                if (Volatile.Read(ref _detachedSignaled) != 0)
-                    return ValueTask.CompletedTask;
-
-                var completion = GetOrCreateCompletion(ref _detachedCompletion);
-                if (Volatile.Read(ref _detachedSignaled) != 0)
-                    completion.TrySetResult();
-                return cancellationToken.CanBeCanceled
-                    ? new ValueTask(completion.Task.WaitAsync(cancellationToken))
-                    : new ValueTask(completion.Task);
-            }
-
-            private static TaskCompletionSource GetOrCreateCompletion(
-                ref TaskCompletionSource? completion)
-            {
-                var existing = Volatile.Read(ref completion);
-                if (existing is not null)
-                    return existing;
-
-                var created = new TaskCompletionSource(
-                    TaskCreationOptions.RunContinuationsAsynchronously);
-                return Interlocked.CompareExchange(ref completion, created, null) ?? created;
-            }
-        }
-    }
 }
 
 internal sealed class DiscardingStreamDispatcher : IStreamConsumptionAwareDispatcher

@@ -23,7 +23,7 @@ public sealed class CallContextValueTests
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         await using var server = builder.Build();
-        await using var client = SharpClientBuilder.Create().UseTcp("127.0.0.1", port).UseRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", port).UseRequestTimeout()
             .UseAuthenticator(SharpLinkAuthenticator.CreateClient(static _ =>
                 ValueTask.FromResult<ReadOnlyMemory<byte>>(new byte[] { 1 }))).Build();
         await server.StartAsync(guard.Token);
@@ -84,7 +84,7 @@ public sealed class CallContextValueTests
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         await using var server = builder.Build();
-        await using var client = SharpClientBuilder.Create().UseTcp("127.0.0.1", port).UseRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", port).UseRequestTimeout()
             .UseAuthenticator(SharpLinkAuthenticator.CreateClient(static _ =>
                 ValueTask.FromResult<ReadOnlyMemory<byte>>(new byte[] { 1 }))).Build();
         await server.StartAsync(guard.Token);
@@ -127,43 +127,44 @@ public sealed class CallContextValueTests
 
     private static SharpLinkMetadata Label(string label) => new(new KeyValuePair<string, string>("label", label));
 
-    private sealed class WorkerQueueInterceptor : ISharpLinkServerInterceptor, IAsyncDisposable
+    private sealed class WorkerQueueInterceptor : ISharpLinkInterceptor, IAsyncDisposable
     {
-        private sealed record Work(SharpLinkServerInvocationContext Context,
-            SharpLinkServerInvocationDelegate Next, TaskCompletionSource Done);
-
-        private readonly Channel<Work> _queue = Channel.CreateUnbounded<Work>();
+        private readonly Channel<Func<Task>> _queue = Channel.CreateUnbounded<Func<Task>>();
         private readonly Task _workers;
 
         // Two independently running workers: the parent can stay suspended while another call completes.
         internal WorkerQueueInterceptor() => _workers = Task.WhenAll(ConsumeAsync(), ConsumeAsync());
 
-        public ValueTask InvokeAsync(SharpLinkServerInvocationContext context, SharpLinkServerInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
-            var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            if (!_queue.Writer.TryWrite(new(context, next, done)))
+            var done = new TaskCompletionSource<TResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (!_queue.Writer.TryWrite(ResumeAsync))
                 throw new InvalidOperationException("test worker queue closed");
-            return new ValueTask(done.Task);
+            return new ValueTask<TResponse>(done.Task);
+
+            async Task ResumeAsync()
+            {
+                try
+                {
+                    var call = context.Call;
+                    if (call.SessionId is null) throw new InvalidOperationException("missing worker call");
+                    var response = await next.InvokeAsync(request);
+                    if (context.Call.SessionId != call.SessionId || context.Call.Metadata != call.Metadata)
+                        throw new InvalidOperationException("worker call changed while invoking next");
+                    done.SetResult(response);
+                }
+                catch (Exception error)
+                {
+                    done.SetException(error);
+                }
+            }
         }
 
         private async Task ConsumeAsync()
         {
             await foreach (var work in _queue.Reader.ReadAllAsync())
-            {
-                try
-                {
-                    var call = work.Context.Call;
-                    if (call.SessionId is null) throw new InvalidOperationException("missing worker call");
-                    await work.Next(work.Context);
-                    if (work.Context.Call.SessionId != call.SessionId || work.Context.Call.Metadata != call.Metadata)
-                        throw new InvalidOperationException("worker call changed while invoking next");
-                    work.Done.SetResult();
-                }
-                catch (Exception error)
-                {
-                    work.Done.SetException(error);
-                }
-            }
+                await work();
         }
 
         public async ValueTask DisposeAsync()
@@ -173,10 +174,11 @@ public sealed class CallContextValueTests
         }
     }
 
-    private sealed class InvocationObserver : ISharpLinkServerInterceptor
+    private sealed class InvocationObserver : ISharpLinkInterceptor
     {
-        public ValueTask InvokeAsync(SharpLinkServerInvocationContext invocation, SharpLinkServerInvocationDelegate next)
-            => invocation.Call.Authentication?.Subject == "local-test" ? next(invocation) :
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext invocation, SharpLinkUnaryNext<TRequest, TResponse> next)
+            => invocation.Call.Authentication?.Subject == "local-test" ? next.InvokeAsync(request) :
                 throw new InvalidOperationException("interceptor lost its explicit invocation");
     }
 }

@@ -1,4 +1,4 @@
-namespace SharpLink.Abstractions;
+namespace SharpLink.Abstractions.Generated;
 
 /// <summary>
 /// Binds a compile-time referenced generated Codec to the exact runtime target type and semantic hash

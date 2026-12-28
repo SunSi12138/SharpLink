@@ -151,7 +151,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     public async Task MultiClusterDeferredUnregisterShouldRemoveARegistrationReleasedByItsChild()
     {
         using var plugin = PluginBundle.Load("multi-cluster-deferred-unregister", loadService: false);
-        await using var registrationSource = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var registrationSource = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), 1)
             .Build();
         var registrationResult = registrationSource.RegisterAssembly(plugin.ContractAssembly);
@@ -185,7 +185,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     public async Task MultiClusterRejectedUnregisterShouldRestoreCoordinatorRoute()
     {
         using var plugin = PluginBundle.Load("multi-cluster-rejected-unregister", loadService: false);
-        await using var registrationSource = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var registrationSource = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), 1)
             .Build();
         var registrationResult = registrationSource.RegisterAssembly(plugin.ContractAssembly);
@@ -226,7 +226,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     {
         using var originalPlugin = PluginBundle.Load("multi-cluster-rejected-unregister-original", loadService: false);
         using var reloadedPlugin = PluginBundle.Load("multi-cluster-rejected-unregister-reloaded", loadService: false);
-        await using var registrationSource = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var registrationSource = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), 1)
             .Build();
         var registrationResult = registrationSource.RegisterAssembly(originalPlugin.ContractAssembly);
@@ -278,7 +278,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             "multi-cluster-replacement-cleanup-failure-old", loadService: false);
         using var newPlugin = PluginBundle.Load(
             "multi-cluster-replacement-cleanup-failure-new", loadService: false);
-        await using var registrationSource = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var registrationSource = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), 1)
             .Build();
         var registrationResult = registrationSource.RegisterAssembly(oldPlugin.ContractAssembly);

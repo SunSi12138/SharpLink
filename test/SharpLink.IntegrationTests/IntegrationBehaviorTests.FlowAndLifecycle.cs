@@ -48,14 +48,17 @@ public partial class IntegrationBehaviorTests
         Ensure(await first == 21 && await second == 21, "in-flight calls complete during bounded expansion");
         var added = ReadCreditTestField<ClientConnection[]>(client, "_readyConnections")
             .Select(connection => connection.Session).Single(session => !ReferenceEquals(session, original));
-        Ensure(original.PreparedBindingCount == 1 && original.ContractBindOperationForDiagnostics == originalBind &&
-               added.PreparedBindingCount == 0 && added.ContractBindOperationForDiagnostics == 0,
-            "pressure creates one new Ready connection but does not give it a route");
+        var addedBinds = added.ContractBindOperationForDiagnostics;
+        var loaded = SharpLinkAssemblyManifestLoader.TryLoad(typeof(ITestService).Assembly, out var manifest);
+        Ensure(loaded.Succeeded, "generated test manifest");
+        var id = manifest!.Contracts.Single(contract => contract.ContractType == typeof(ITestService)).ContractId;
+        Ensure(original.ContractBindOperationForDiagnostics == originalBind &&
+               added.TryCaptureHandshakeRoute(id, manifest.RpcAssemblyHash, out _),
+            "a new Ready connection owns the declared route before joining the cohort");
         await handle.PrepareAsync(timeout);
         Ensure(client.ReadyConnectionCount == 2 && original.ContractBindOperationForDiagnostics == originalBind &&
-               added.PreparedBindingCount == 1 && added.ContractBindOperationForDiagnostics == 1 &&
-               await svc.AddAsync(20, 22) == 42,
-            "explicit Prepare extends the cohort to the new physical Session and reuses the original route");
+               added.ContractBindOperationForDiagnostics == addedBinds && await svc.AddAsync(20, 22) == 42,
+            "extending the cohort reuses both handshake grants without sending Bind");
     }
 
     [Test]

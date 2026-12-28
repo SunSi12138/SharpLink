@@ -1,5 +1,11 @@
 using System.Net;
 using System.Net.Sockets;
+#if SHARPLINK_2 || SHARPLINK_3
+using Microsoft.Extensions.Logging;
+using ClientBuilder = SharpLink.Client.SharpClientBuilder;
+#else
+using ClientBuilder = SharpLink.Client.SharpLinkClientBuilder;
+#endif
 using SharpLink.Abstractions;
 using SharpLink.Client;
 using SharpLink.Sdk;
@@ -29,6 +35,10 @@ public static class Program
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var builder = SharpLinkServerBuilder.Create()
             .UseTcp(0, IPAddress.Loopback);
+#if SHARPLINK_2 || SHARPLINK_3
+        using var evidence = new ProtocolEvidence();
+        builder.UseLoggerFactory(evidence);
+#endif
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         await using var server = builder.Build();
         await server.StartAsync(timeout.Token).ConfigureAwait(false);
@@ -46,6 +56,14 @@ public static class Program
                 await CrossVersionService.CompletionObserved.Task.WaitAsync(timeout.Token).ConfigureAwait(false);
             }
             await server.StopAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+#if SHARPLINK_2 || SHARPLINK_3
+            if (reject)
+            {
+                if (!evidence.SawInvalidMagic)
+                    throw new InvalidOperationException("Missing published server invalid_magic event.");
+                Console.WriteLine("SERVER_REJECT invalid_magic");
+            }
+#endif
             Console.WriteLine($"SERVER_CALLS {CrossVersionService.Calls}");
             if (CrossVersionService.Calls != (reject ? 0 : 5))
                 return 5;
@@ -62,7 +80,7 @@ public static class Program
     private static async Task<int> RunClientAsync(int port)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        await using var client = SharpClientBuilder.Create()
+        await using var client = ClientBuilder.Create()
             .DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), port)
             .Build();
@@ -72,18 +90,33 @@ public static class Program
             {
                 await client.ConnectAsync(timeout.Token).ConfigureAwait(false);
             }
-            catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.Unimplemented)
+#if SHARPLINK_2 || SHARPLINK_3
+            // Published v2 parsers cannot decode the v3 error frame. The package
+            // gate independently reads the actual rejection before forwarding it.
+            catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.ProtocolViolation &&
+                error.Message.StartsWith("Invalid Protocol v2 frame magic 0x8A;", StringComparison.Ordinal))
             {
-                Console.WriteLine($"CONNECT_REJECT {error.Code}");
+                Console.WriteLine("CONNECT_REJECT ProtocolViolation 0x8A");
                 return 12;
             }
-            Console.WriteLine("CONNECT_OK");
-#if SHARPLINK_BASELINE
-            var service = client.Get<ICrossVersionService>();
 #else
+            // A v2 server closes without a response, after logging invalid_magic.
+            catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.ConnectionClosed &&
+                error.Message == "Server disconnected during handshake.")
+            {
+                Console.WriteLine("CONNECT_REJECT ConnectionClosed handshake");
+                return 12;
+            }
+#endif
+            Console.WriteLine("CONNECT_OK");
+#if SHARPLINK_2
+            var service = client.Get<ICrossVersionService>();
+#elif SHARPLINK_3
             var proxy = client.CreateProxy<ICrossVersionService>();
             await proxy.PrepareAsync(TimeSpan.FromSeconds(5), timeout.Token).ConfigureAwait(false);
             var service = proxy.Service;
+#else
+            var service = client.GetProxy<ICrossVersionService>();
 #endif
             var result = await service.AddAsync(20, 22).ConfigureAwait(false);
             if (result != 42)
@@ -194,3 +227,25 @@ public sealed class CrossVersionService : ICrossVersionService
         return ValueTask.CompletedTask;
     }
 }
+
+#if SHARPLINK_2 || SHARPLINK_3
+// Event 1106 and its bounded reason are part of each published server's log contract.
+internal sealed class ProtocolEvidence : ILoggerFactory, ILogger
+{
+    private int _invalidMagic;
+    internal bool SawInvalidMagic => Volatile.Read(ref _invalidMagic) != 0;
+    public ILogger CreateLogger(string categoryName) => this;
+    public void AddProvider(ILoggerProvider provider) => throw new NotSupportedException();
+    public void Dispose() { }
+    public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+    public bool IsEnabled(LogLevel logLevel) => logLevel >= LogLevel.Warning;
+
+    public void Log<TState>(LogLevel level, EventId id, TState state, Exception? exception,
+        Func<TState, Exception?, string> formatter)
+    {
+        if (level == LogLevel.Warning && id.Id == LogEvents.Connection.ProtocolViolation &&
+            formatter(state, exception).Contains("(invalid_magic)", StringComparison.Ordinal))
+            Volatile.Write(ref _invalidMagic, 1);
+    }
+}
+#endif

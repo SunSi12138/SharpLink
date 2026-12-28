@@ -86,13 +86,9 @@ internal sealed partial class SharpLinkClient
         public int NonRetiringConnectionCount(DynamicEndpointState endpoint)
         {
             ArgumentNullException.ThrowIfNull(endpoint);
-            if (!_connectionsByEndpoint.TryGetValue(endpoint, out var connections))
-                return 0;
-            var count = 0;
-            foreach (var connection in connections)
-                if (connection.State == ClientConnectionState.Ready)
-                    count++;
-            return count;
+            return _connectionsByEndpoint.TryGetValue(endpoint, out var connections)
+                ? EndpointSelectionKernel.CountNonRetiringConnections(connections)
+                : 0;
         }
 
         public int TotalActiveConnections(IReadOnlyList<DynamicEndpointState> states)
@@ -197,17 +193,9 @@ internal sealed partial class SharpLinkClient
             for (var index = 0; index < endpoints.Count; index++)
             {
                 var endpoint = endpoints[index];
-                if (!_connectionsByEndpoint.TryGetValue(endpoint, out var connections) || connections.Count == 0)
-                {
-                    endpoint.PublishReadyConnections([]);
-                    continue;
-                }
-
-                var ready = new List<ClientConnection>(connections.Count);
-                foreach (var connection in connections)
-                    if (connection.CanAcceptCalls)
-                        ready.Add(connection);
-                endpoint.PublishReadyConnections(ready.ToArray());
+                endpoint.PublishReadyConnections(_connectionsByEndpoint.TryGetValue(endpoint, out var connections)
+                    ? EndpointSelectionKernel.CaptureReadyConnections(connections)
+                    : []);
             }
         }
 

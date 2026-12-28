@@ -9,7 +9,7 @@ public sealed class DynamicClusterLifecycleRaceTests
         var resolver = new CountingResolver(
             new SharpLinkEndpointSnapshot(1, [Endpoint("failing", 1)]));
         var factory = new FailThenBlockReconnectFactory();
-        var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseEndpointResolver(resolver, _ => factory)
             .Build();
 

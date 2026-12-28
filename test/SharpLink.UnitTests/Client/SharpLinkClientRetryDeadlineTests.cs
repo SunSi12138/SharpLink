@@ -62,5 +62,53 @@ public sealed class SharpLinkClientRetryDeadlineTests
 
         Ensure(provider.ActiveTimerCount == 0,
             "client shutdown must release the shared scheduler and heartbeat timers");
+
+        await VerifyEarlyPeerDeadlineAsync();
+    }
+
+    private static async Task VerifyEarlyPeerDeadlineAsync()
+    {
+        var transport = new TestClientTransportFactory();
+        var policy = new SharpLinkClientRetryBehaviorSupport.RecordingRetryPolicy();
+        await using var client = SharpLinkClientRetryBehaviorSupport.CreateRetryClient(
+            transport, policy, maxAttempts: 3, requestTimeout: TimeSpan.FromMinutes(1));
+        var hits = 0;
+        client.TypedInterceptors.Add(SharpLinkInterceptorRegistration.Response<int>((value, context) =>
+        {
+            Ensure(context.DeadlineSink is null && context.GetRemainingDeadline() > TimeSpan.Zero,
+                "the response hook must retain its deadline without a shared claim object");
+            hits++;
+            return value + 1;
+        }));
+        await client.ConnectAsync();
+        var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);
+
+        // Exercise both the first attempt and the retry loop. The policy retries
+        // every error it sees, so a peer deadline must stop before policy evaluation.
+        var wait = TimeSpan.FromSeconds(5);
+        foreach (var (retry, expire) in new[] { (false, true), (true, true), (true, false) })
+        {
+            var evaluations = policy.Count;
+            var invocation = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared).AsTask();
+            var request = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request).WaitAsync(wait);
+            if (retry)
+            {
+                await InjectErrorAsync(transport, request, SharpLinkErrorCode.Unavailable);
+                request = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request).WaitAsync(wait);
+            }
+            if (expire)
+            {
+                await InjectErrorAsync(transport, request, SharpLinkErrorCode.DeadlineExceeded);
+                var error = await EnsureThrows<SharpLinkException>(invocation.WaitAsync(wait));
+                Ensure(error.Code == SharpLinkErrorCode.DeadlineExceeded && error.Message == "Request deadline exceeded." &&
+                    hits == 0, "a peer deadline must win before local expiry without invoking the response hook");
+            }
+            else
+            {
+                await transport.Connection.InjectInt32ResponseAsync(unchecked((long)request.RequestId), 41);
+                Ensure(await invocation.WaitAsync(wait) == 42 && hits == 1, "transform the recovered result once");
+            }
+            Ensure(policy.Count - evaluations == (retry ? 1 : 0), "only Unavailable may reach the retry policy");
+        }
     }
 }

@@ -2,7 +2,7 @@ using System.ComponentModel;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 
-namespace SharpLink.Abstractions;
+namespace SharpLink.Abstractions.Generated;
 
 internal interface IRpcSnapshotPoolProvider
 {

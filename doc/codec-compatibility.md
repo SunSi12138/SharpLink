@@ -1,11 +1,72 @@
-# SharpLink 3.0 · UnsafeBlitCodec compatibility
+# SharpLink codec compatibility
 
-`UnsafeBlitCodec<T>` copies the managed representation of a value without managed references.
-The [generated factory declares its ABI requirement](unsafe-blit-3.0-migration.md).
-Equal logical values do not guarantee identical bytes. Compatibility is specific to
-the actual producer, consumer and layout, not just an OS or a successful build.
+## SharpLink 4.0
 
-## Release coverage
+A working RPC deployment needs compatible generated code, matching method
+semantics and a representation that the actual producer and consumer can both
+read. [Protocol v3](protocol-v3.md) negotiates the session. Its little-endian
+frame fields do not change the native memory layout of a raw payload.
+
+### Generated codec identity
+
+Rebuild contract, service and plugin assemblies with the matching 4.0 SDK.
+Generated API 6 uses `sharplink-4.0-api6-route64-schema-v1`. The runtime checks
+this identity when loading the manifest. Changing a version attribute alone
+cannot update a codec factory or a generated method descriptor.
+
+Method signatures incorporate codec identities for arguments, return values
+and stream elements. When an opaque handwritten codec or adapter changes its
+wire semantics, update its `RpcCodecSemanticIdentity` and regenerate dependent
+contracts. The generator combines an adapter's declared identity with the
+closed target type. It cannot infer a schema change inside a third-party
+serializer. Review the [binding rules](rpc-wire-identity.md) before deploying
+an additive change.
+
+### UnsafeBlit runtime requirements
+
+`UnsafeBlitCodec<T>` copies the managed representation, including padding.
+The type must contain no managed references. The generated path checks the
+following conditions before returning a raw codec.
+
+- The active registration, factory instance, target type and declared ABI
+  requirement must belong to the same admitted manifest.
+- The current generated implementation requires both the declared native
+  pointer width and the runtime pointer size to be eight bytes.
+- A layout that uses the raw `DateTimeOffset` ABI also requires the runtime
+  layout probe to succeed. The generator propagates that requirement through
+  nested structures and fixed buffers.
+
+An unsupported generated ABI or a mismatch with the registered factory can
+raise `PlatformNotSupportedException`. An arbitrary unmanaged type cannot
+obtain a raw codec through a reflection fallback. A passing runtime check
+still leaves both endpoints responsible for matching field layout, packing,
+endianness and value semantics. Review [padding exposure](unsafe-blit-padding-security.md)
+before allowing raw values across trust boundaries. Prefer explicit field-wise
+encoding when layouts may differ.
+
+For standalone checks of admitted generated codecs, build and dispose an
+isolated `SharpLinkRuntimeContext` with `SharpLinkRuntimeContextBuilder`.
+Use `context.Codecs.GetCodec<T>()` for a globally registered codec. A contract
+with its own codec policy uses its owning provider, available through
+`RpcGeneratedCodecResolver.GetProvider(context, ownerAssembly)`. Test the same
+provider and payload types used by the application, including segmented input.
+
+### Evaluating a release
+
+Record the exact revision, runtime, platform, compilation mode, producer,
+consumer and payload type for each observation. Verify both directions when
+both directions are required. A direct codec test measures the representation
+independently of RPC setup. Verify generated assembly loading, method binding
+and [version migration](migration.md) separately.
+
+## Historical SharpLink 3.0 evidence plan
+
+The remaining sections preserve the 3.0 matrix, workflow procedure and
+interpretation rules. They establish no pass status for 4.0. The historical
+[UnsafeBlit migration guide](unsafe-blit-3.0-migration.md) describes the
+generated-factory transition in that release.
+
+### Release coverage
 
 [Issue #253](https://github.com/SunSi12138/SharpLink/issues/253) tracks the results for
 one frozen SharpLink 3.0 commit. This is the test plan, **not** a pass list.
@@ -26,7 +87,7 @@ coverage. Additional evidence cannot substitute for the required jobs or silentl
 expand the supported ABI. The separate wire and generated-assembly migration
 checks in [#1194](https://github.com/SunSi12138/SharpLink/issues/1194) still apply.
 
-## Probe and artifacts
+### Probe and artifacts
 
 The [probe](../test/SharpLink.CodecCompatibility) directly exercises the codec through
 a test-only friend assembly. The [fixture registry](../test/SharpLink.CodecCompatibility/Fixtures.cs)
@@ -46,7 +107,7 @@ The desktop aggregator **does not perform remote decodes**. Run `verify` on each
 consumer. Use the mobile workflow's own checks for the required CoreCLR edges;
 the standalone `mobile` and `android-arm64-device` summary profiles have different graphs.
 
-### GitHub Actions runbook
+#### GitHub Actions runbook
 
 Use **Codec Compatibility → Run workflow** on the frozen ref. Select both
 `browser_evidence` and `runtime_pair_evidence`. Verify the run's head SHA before
@@ -76,7 +137,7 @@ compilation mode. Its diagnostic value text may only show the type name. The
 comparison itself always uses the typed values, not the text. If a toolchain is
 unavailable, report the missing edges; a partial graph cannot pass `runtime-pair`.
 
-## Reading and retaining results
+### Reading and retaining results
 
 - Preserve the run URL, build inputs, binary and corpus SHA-256 digests, versioned
   `manifest.json`, raw case bytes, each `verification.json`, and the JSON/Markdown

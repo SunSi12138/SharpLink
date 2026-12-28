@@ -17,37 +17,53 @@ internal sealed partial class SharpLinkServer
         session.EnsureContractBindingReady(RpcSessionRole.Server);
         var table = connection.PreparedBindings;
         table.ObserveOperation(operation);
-        var authority = new VersionSessionAuthority(_desiredSessionServerInstanceId,
-            _bindingRegistryEpoch, connection.VersionSessionIdentity);
-        ContractBindAck ack = new(ContractBindStatus.Unavailable, bind.Contract, bind.Hash, authority, 0, default);
+        ContractBindAck ack;
         lock (_registryGate)
-        {
-            if (CurrentState == ServerState.Running && connection.LifecycleState == ServerConnectionLifecycleState.Ready)
-            {
-                if (!Volatile.Read(ref _services).TryGetValue(bind.Contract, out var service))
-                    ack = ack with { Status = ContractBindStatus.Missing };
-                else if (service.RegisteredContractFingerprint != bind.Hash)
-                    ack = ack with { Status = ContractBindStatus.Incompatible };
-                else if (service.AcceptsCalls)
-                {
-                    var target = service.VersionTarget;
-                    if (bind.Expected != default && bind.Expected != target)
-                        ack = ack with { Status = ContractBindStatus.Superseded };
-                    else if (!session.MayBindVersionTarget(target))
-                        ack = ack with { Status = ContractBindStatus.Unavailable };
-                    else if (table.TryInstall(service, out var token))
-                        ack = ack with { Status = ContractBindStatus.Bound, Target = target, BindingId = token };
-                    else
-                        ack = ack with { Status = ContractBindStatus.Full };
-                }
-            }
-        }
+            ack = SelectContractBindingLocked(connection, bind, bind.Methods);
 
         // The successful exact selection is captured before publication.
         // No external work or send-pump wait is part of the registry gate.
         using var timer = new CancellationTokenSource(TimeSpan.FromSeconds(5), _runtimeContext.TimeProvider);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct, timer.Token);
         await session.SendContractBindAckAsync(operation, ack, budget.Token).ConfigureAwait(false);
+    }
+
+    // Both handshake and cold binding use the same registry cut, including the
+    // exact generation gate. No I/O or user code runs while holding the gate.
+    private ContractBindAck SelectContractBindingLocked(ServerConnectionState connection, ContractBind bind,
+        ReadOnlySpan<HandshakeMethod> methods = default)
+    {
+        ContractBindAck ack = new(ContractBindStatus.Unavailable, bind.Contract, bind.Hash,
+            ReadVersionSessionAuthority(connection), 0, default);
+        if (CurrentState != ServerState.Running ||
+            connection.LifecycleState is not (ServerConnectionLifecycleState.Handshaking or ServerConnectionLifecycleState.Ready))
+            return ack;
+        if (!TryResolveGenerationLocked(bind, out var service))
+            return ack with { Status = ContractBindStatus.Missing };
+        if (!service.IsHandshakeCompatible(methods, service.AcceptsGenerationFingerprint(bind.Hash)))
+            return ack with { Status = ContractBindStatus.Incompatible };
+        var target = service.VersionTarget;
+        if (bind.Expected != default && bind.Expected != target)
+            return ack with { Status = ContractBindStatus.Superseded };
+        if (!service.AcceptsCalls || !connection.Session.MayBindVersionTarget(target))
+            return ack;
+        HashSet<long>? requested = null;
+        if (!methods.IsEmpty && methods.Length < service.PreparedMethods.Count)
+        {
+            requested = new(methods.Length);
+            foreach (var method in methods)
+                requested.Add(method.MethodId);
+        }
+        // Reject an oversized cold receipt before installing routes that the caller
+        // could never learn about. The handshake checks its complete envelope separately.
+        if (connection.LifecycleState == ServerConnectionLifecycleState.Ready &&
+            ContractBindingWire.AckBytes + (long)(requested?.Count ?? service.PreparedMethods.Count) *
+                ContractBindingWire.MethodRouteBytes > connection.Session.NegotiatedMaxFramePayloadBytes)
+            return ack with { Status = ContractBindStatus.Full };
+
+        return connection.PreparedBindings.TryInstall(service, out var token, out var routes, requested)
+            ? ack with { Status = ContractBindStatus.Bound, Target = target, BindingId = token, Routes = routes }
+            : ack with { Status = ContractBindStatus.Full };
     }
 
     // Fixture receipt getter queries the actual currently installed Assembly,
@@ -82,12 +98,25 @@ internal sealed partial class SharpLinkServer
         if (workers is null)
             return;
         foreach (var connection in workers)
-            TrackFrameworkTask(PublishBindingRetirementAsync(connection), "NStudyBindingInvalidation");
+        {
+            Interlocked.Exchange(ref connection.PendingBindingRetirement, 1);
+            FlushDeferredInvalidations(connection);
+        }
+    }
+
+    // The handshake response must precede invalidation of its grants. Either the
+    // Ready transition or the retiring publisher takes the single worker ticket.
+    private void FlushDeferredInvalidations(ServerConnectionState connection)
+    {
+        if (connection.LifecycleState is ServerConnectionLifecycleState.Ready or ServerConnectionLifecycleState.Draining &&
+            Interlocked.Exchange(ref connection.PendingBindingRetirement, 0) != 0)
+            TrackFrameworkTask(PublishBindingRetirementAsync(connection), "BindingInvalidation");
     }
 
     private async Task PublishBindingRetirementAsync(ServerConnectionState connection)
     {
-        var tokens = new long[ContractBindingWire.BindingLimit];
+        var tokens = new long[Math.Min(ContractBindingWire.BindingLimit,
+            connection.Session.NegotiatedMaxFramePayloadBytes / sizeof(long))];
         try
         {
             while (true)
@@ -123,9 +152,12 @@ internal sealed class ServerPreparedBindings
     private const int InitialSlotCount = 4;
     private readonly Lock _gate = new();
     private Slot[]? _slots;
-    // One open bit per protocol slot (64). Mutations hold _gate; an exact Use
-    // can read the published bits because it pins its index until Return.
-    private ulong _openSlots;
+    // A Use pins its binding index until Return, so static admission can read its
+    // open bit without holding the table gate even while the slot array grows.
+    private readonly ulong[] _openSlots = new ulong[ContractBindingWire.BindingLimit / 64];
+    private RpcRouteTable<MethodTarget>? _routes;
+    private ulong[]? _retiredGenerations;
+    private sealed record MethodTarget(long BindingId, PreparedMethodFacts Facts);
     private ulong _operation;
     private bool _publishingInvalidations;
     private bool _closed;
@@ -136,6 +168,7 @@ internal sealed class ServerPreparedBindings
         internal VersionTarget Target;
         internal uint Incarnation;
         internal uint PendingInvalidation;
+        internal RpcMethodRoute[]? Routes;
         internal int Users;
         internal bool Occupied;
     }
@@ -148,7 +181,12 @@ internal sealed class ServerPreparedBindings
     }
 
     internal bool TryInstall(ServiceRegistration service, out long bindingId)
+        => TryInstall(service, out bindingId, out _);
+
+    internal bool TryInstall(ServiceRegistration service, out long bindingId, out RpcMethodRoute[] routes,
+        IReadOnlySet<long>? requested = null)
     {
+        routes = [];
         lock (_gate)
         {
             if (_closed)
@@ -177,12 +215,54 @@ internal sealed class ServerPreparedBindings
             }
 
             ref var entry = ref slots[index];
+            bindingId = ContractBindingWire.BindingId(index, entry.Incarnation + 1);
+            var methods = service.PreparedMethods;
+            // Restrict a piggybacked grant before allocating any slots. A newer
+            // service may expose many more methods than the dialer declared.
+            var count = requested?.Count ?? methods.Count;
+            if (count > ContractBindingWire.MaxMethodRoutes - (_routes?.ActiveRouteCount ?? 0))
+            {
+                bindingId = 0;
+                return false;
+            }
+            routes = new RpcMethodRoute[count];
+            if (count > 0)
+            {
+                var table = _routes ??= new RpcRouteTable<MethodTarget>(ContractBindingWire.MaxMethodRoutes);
+                var allocated = 0;
+                try
+                {
+                    if (requested is null)
+                    {
+                        foreach (var (method, facts) in methods)
+                        {
+                            var id = table.Allocate(new MethodTarget(bindingId, facts));
+                            routes[allocated++] = new(method, id);
+                        }
+                    }
+                    else
+                    {
+                        foreach (var method in requested)
+                        {
+                            var id = table.Allocate(new MethodTarget(bindingId, methods[method]));
+                            routes[allocated++] = new(method, id);
+                        }
+                    }
+                }
+                catch
+                {
+                    for (var i = 0; i < allocated; i++)
+                        table.TryRelease(routes[i].RouteId);
+                    throw;
+                }
+            }
             entry.Service = new(service);
             entry.Target = service.VersionTarget;
+            entry.Routes = routes;
             entry.Occupied = true;
             entry.Incarnation++;
-            bindingId = ContractBindingWire.BindingId(index, entry.Incarnation);
-            Volatile.Write(ref _openSlots, _openSlots | SlotBit(index));
+            ref var word = ref _openSlots[index >> 6];
+            Volatile.Write(ref word, word | SlotBit(index));
             return true;
         }
     }
@@ -218,6 +298,61 @@ internal sealed class ServerPreparedBindings
         return false;
     }
 
+    // The short table lease is converted into the existing exact binding Use
+    // under the same gate as retirement. That Use owns dispatch through admission,
+    // cancellation, async continuations and stream completion, even after slot reuse.
+    internal SharpLinkServer.DispatchPreparation BorrowDispatch(RpcRouteId id, out Use use)
+    {
+        use = default;
+        lock (_gate)
+        {
+            if (_routes is null || !_routes.TryEnterDispatch(id, out var target, out var lease))
+                return default;
+            using (lease)
+            {
+                if (target is null || !TryFind(target.BindingId, out var index) || !IsOpenUnderGate(index))
+                    return default;
+                ref var entry = ref _slots![index];
+                if (!entry.Service.TryGetService(out var registration))
+                    return default;
+                checked { entry.Users++; }
+                use = new(this, target.BindingId);
+                return new(registration.ForDispatch(target.Facts), registration.ModuleCancellation,
+                    IsBound: true, registration.AcceptsCalls, HasMethod: true);
+            }
+        }
+    }
+
+    internal bool IsRetired(RpcRouteId id)
+    {
+        lock (_gate)
+            return id.IsValid && _retiredGenerations is { } retired &&
+                id.SlotIndex < retired.Length && id.Generation <= retired[id.SlotIndex];
+    }
+
+    private void CloseSlot(int index)
+    {
+        ref var word = ref _openSlots[index >> 6];
+        Volatile.Write(ref word, word & ~SlotBit(index));
+        ref var entry = ref _slots![index];
+        if (entry.Routes is { } routes)
+        {
+            foreach (var method in routes)
+            {
+                var id = method.RouteId;
+                var slot = (int)id.SlotIndex;
+                if (_retiredGenerations is null || slot >= _retiredGenerations.Length)
+                    Array.Resize(ref _retiredGenerations, Math.Max(16, (slot + 1) * 2));
+                _retiredGenerations[slot] = id.Generation;
+                // All method lookups and lease returns occur inside _gate.
+                if (!_routes!.TryRelease(id))
+                    throw new InvalidOperationException("A retiring method route still has a pending lookup.");
+            }
+            entry.Routes = null;
+        }
+        ReclaimRetiredIfIdle(ref entry);
+    }
+
     internal SharpLinkServer.DispatchPreparation BorrowDispatch(long bindingId, long method, out Use use)
     {
         if (!TryBorrow(bindingId, out var registration, out use))
@@ -233,8 +368,7 @@ internal sealed class ServerPreparedBindings
         {
             if (!TryFind(bindingId, out var index))
                 return;
-            Volatile.Write(ref _openSlots, _openSlots & ~SlotBit(index));
-            ReclaimRetiredIfIdle(ref _slots![index]);
+            CloseSlot(index);
         }
     }
 
@@ -243,7 +377,11 @@ internal sealed class ServerPreparedBindings
         lock (_gate)
         {
             _closed = true;
-            Volatile.Write(ref _openSlots, 0);
+            for (var i = 0; i < _openSlots.Length; i++)
+                Volatile.Write(ref _openSlots[i], 0);
+            _routes?.ClearAll();
+            _routes = null;
+            _retiredGenerations = null;
             if (_slots is not { } slots)
                 return;
             foreach (ref var entry in slots.AsSpan())
@@ -251,6 +389,7 @@ internal sealed class ServerPreparedBindings
                 // The closed peer cannot consume new invalidations. Physical borrowers
                 // still return their exact original slot through Return.
                 entry.PendingInvalidation = 0;
+                entry.Routes = null;
                 ReclaimRetiredIfIdle(ref entry);
             }
         }
@@ -264,21 +403,17 @@ internal sealed class ServerPreparedBindings
         {
             if (_slots is not { } slots)
                 return false;
-            var open = _openSlots;
+            var changed = false;
             for (var index = 0; index < slots.Length; index++)
             {
                 ref var entry = ref slots[index];
-                var bit = SlotBit(index);
-                if ((open & bit) == 0 || entry.Target != target)
+                if (!IsOpenUnderGate(index) || entry.Target != target)
                     continue;
-                open &= ~bit;
+                changed = true;
                 entry.PendingInvalidation = entry.Incarnation;
-                ReclaimRetiredIfIdle(ref entry);
+                CloseSlot(index);
             }
-            if (open == _openSlots)
-                return false;
-            Volatile.Write(ref _openSlots, open);
-            if (_publishingInvalidations)
+            if (!changed || _publishingInvalidations)
                 return false;
             return _publishingInvalidations = true;
         }
@@ -290,7 +425,7 @@ internal sealed class ServerPreparedBindings
         {
             var count = 0;
             var slots = _slots!;
-            for (var i = 0; i < slots.Length; i++)
+            for (var i = 0; i < slots.Length && count < tokens.Length; i++)
             {
                 ref var entry = ref slots[i];
                 if (entry.PendingInvalidation == 0)
@@ -316,12 +451,15 @@ internal sealed class ServerPreparedBindings
         }
     }
 
-    private static ulong SlotBit(int index) => 1UL << index;
+    private static ulong SlotBit(int index) => 1UL << (index & 63);
 
-    private bool IsOpenUnderGate(int index) => (_openSlots & SlotBit(index)) != 0;
+    private bool IsOpenUnderGate(int index) => (_openSlots[index >> 6] & SlotBit(index)) != 0;
 
     private bool CanPrepareDispatch(long bindingId)
-        => (Volatile.Read(ref _openSlots) & SlotBit(ContractBindingWire.SlotIndex(bindingId))) != 0;
+    {
+        var index = ContractBindingWire.SlotIndex(bindingId);
+        return (Volatile.Read(ref _openSlots[index >> 6]) & SlotBit(index)) != 0;
+    }
 
     private bool TryEnterExecution(long bindingId, bool isStream, out ServiceRegistration registration,
         out SharpLinkDynamicModuleLease lease)
@@ -405,7 +543,7 @@ internal sealed class ServerPreparedBindings
         }
     }
 
-    internal (int Open, int Retiring, int Users) Snapshot()
+    internal (int Open, int Retiring, int Users) Snapshot(long? contractId = null)
     {
         lock (_gate)
         {
@@ -417,6 +555,9 @@ internal sealed class ServerPreparedBindings
                 for (var index = 0; index < slots.Length; index++)
                 {
                     ref var slot = ref slots[index];
+                    if (contractId is { } id && (!slot.Occupied ||
+                        !slot.Service.TryGetService(out var service) || service.GenerationContractId != id))
+                        continue;
                     if (IsOpenUnderGate(index)) open++;
                     else if (slot.Occupied) retiring++;
                     users += slot.Users;

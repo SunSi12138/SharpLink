@@ -14,7 +14,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
         var clock = new RescanClock();
         using var scheduler = new UnaryInterceptorDeadlineScheduler(clock, shardCount: 1);
         var pool = new UnaryInterceptorDeadlineRace.RetainedPool(clock, scheduler);
-        var owners = new UnaryInterceptorDeadlineRace.Receipt<SharpLinkClientInvocationResult>[capacity + 2];
+        var owners = new UnaryInterceptorDeadlineRace.Receipt<int>[capacity + 2];
         var sources = new PendingShortCircuitInterceptor[owners.Length];
         var ready = new ValueTask[owners.Length];
         var tick = TimeSpan.FromTicks(1);
@@ -22,7 +22,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
         void Register(int index)
         {
             var source = sources[index] = new PendingShortCircuitInterceptor(sourceBacked: true);
-            owners[index] = pool.Rent(source.CreateInvocation(), RpcDeadline.Create(tick, clock));
+            owners[index] = pool.RentTyped<int>(source.CreateInvocation(), RpcDeadline.Create(tick, clock));
             ready[index] = owners[index].WaitForReadyAsync();
         }
 
@@ -70,7 +70,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
         var clock = new RescanClock();
         using var scheduler = new UnaryInterceptorDeadlineScheduler(clock, shardCount: 1);
         var pool = new UnaryInterceptorDeadlineRace.RetainedPool(clock, scheduler);
-        var owners = new UnaryInterceptorDeadlineRace.Receipt<SharpLinkClientInvocationResult>[capacity + 2];
+        var owners = new UnaryInterceptorDeadlineRace.Receipt<int>[capacity + 2];
         var sources = new PendingShortCircuitInterceptor[owners.Length];
         var ready = new Task[owners.Length];
         var second = TimeSpan.FromSeconds(1);
@@ -78,7 +78,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
         void Register(int index, TimeSpan timeout)
         {
             var source = sources[index] = new PendingShortCircuitInterceptor(sourceBacked: true);
-            owners[index] = pool.Rent(source.CreateInvocation(), RpcDeadline.Create(timeout, clock));
+            owners[index] = pool.RentTyped<int>(source.CreateInvocation(), RpcDeadline.Create(timeout, clock));
             ready[index] = owners[index].WaitForReadyAsync().AsTask();
         }
 
@@ -117,7 +117,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
         Ensure(!ready[^1].IsCompleted, "the long wait must remain independent");
         sources[^1].Publish(0, late, default, value: 73);
         await ready[^1].WaitAsync(TimeSpan.FromSeconds(5));
-        Ensure(owners[^1].TryClaim(out var value) && value.GetValue<int>() == 73,
+        Ensure(owners[^1].TryClaim(out var value) && value == 73,
             "the surviving owner must receive its original value");
         owners[^1].Dispose();
     }

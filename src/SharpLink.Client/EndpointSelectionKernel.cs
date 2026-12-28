@@ -2,6 +2,32 @@ namespace SharpLink.Client;
 
 internal static class EndpointSelectionKernel
 {
+    /// <summary>Capture under the owner gate, then publish as one immutable ready generation.</summary>
+    internal static ClientConnection[] CaptureReadyConnections(HashSet<ClientConnection> owned)
+    {
+        if (owned.Count == 0)
+            return [];
+
+        var snapshot = new ClientConnection[owned.Count];
+        var index = 0;
+        foreach (var connection in owned)
+            if (connection.CanAcceptCalls)
+                snapshot[index++] = connection;
+        if (index != snapshot.Length)
+            Array.Resize(ref snapshot, index);
+        return snapshot;
+    }
+
+    // A planned refresh source can retain physical capacity after losing call eligibility.
+    internal static int CountNonRetiringConnections(HashSet<ClientConnection> owned)
+    {
+        var count = 0;
+        foreach (var connection in owned)
+            if (connection.State == ClientConnectionState.Ready)
+                count++;
+        return count;
+    }
+
     internal static int CountActiveCalls(ClientConnection[] connections)
     {
         var count = 0;

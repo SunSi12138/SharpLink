@@ -111,8 +111,10 @@ public class TlsTransportIntegrationTests
         await using var client = CreateClient(port, CreateClientOptions("localhost"));
         var proxy = client.CreateProxy<ITlsIntegrationService>();
         await client.ConnectAsync();
+        var original = firstServer.CaptureGrant(client.GetVersionConnections().Single());
         await proxy.PrepareAsync(TimeSpan.FromSeconds(4));
         await VerifyRpcShapesAsync(proxy.Service);
+        original.AssertReused();
 
         await firstServer.StopAsync();
         var concreteClient = (SharpLinkClient)client;
@@ -121,16 +123,14 @@ public class TlsTransportIntegrationTests
         await WaitUntilAsync(() =>
             concreteClient.ReadyConnectionCount != 0 &&
             concreteClient.ClusterState == SharpLinkClusterState.Ready);
-        try
-        {
-            _ = await proxy.Service.AddAsync(20, 22);
-            throw new InvalidOperationException("The new TLS session must not inherit the old binding.");
-        }
-        catch (SharpLinkException ex) when (ex.Code == SharpLinkErrorCode.Unavailable)
-        {
-        }
+        var replacement = secondServer.CaptureGrant(client.GetVersionConnections().Single());
+        Ensure(!original.Session.IsConnected, "the previous TLS session is closed");
+        replacement.AssertIsolatedFrom(original);
+        Ensure(await proxy.Service.AddAsync(20, 22).AsTask().WaitAsync(TimeSpan.FromSeconds(4)) == 42 &&
+               replacement.Peer.LastAcceptedRequestId > 0, "the existing proxy dispatches on the new TLS session");
+        replacement.AssertReused();
         await proxy.PrepareAsync(TimeSpan.FromSeconds(4));
-        Ensure(await proxy.Service.AddAsync(20, 22) == 42, "TLS reconnect uses a new explicit preparation");
+        replacement.AssertReused();
     }
 
     [Test]
@@ -248,7 +248,7 @@ public class TlsTransportIntegrationTests
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
         using var acceptCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var acceptTask = listener.AcceptSocketAsync(acceptCts.Token).AsTask();
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseTcp(
                 IPAddress.Loopback.ToString(),
                 port,
@@ -278,7 +278,7 @@ public class TlsTransportIntegrationTests
         await using var first = await StartServerAsync(0, CreateServerOptions(certificate));
         await using var second = await StartServerAsync(0, CreateServerOptions(certificate));
         var tlsOptions = CreateClientOptions(string.Empty);
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(2))
             .UseEndpoints(
                 [
@@ -296,21 +296,34 @@ public class TlsTransportIntegrationTests
                     }
                 ],
                 SharpLinkTransportFactories.Sockets(tlsOptions, tlsHandshakeTimeout: TimeSpan.FromSeconds(2)))
+            .UseLoadBalancing(SharpLinkLoadBalancingStrategy.RoundRobin)
             .Build();
 
         await client.ConnectAsync();
         await WaitUntilAsync(() => ((SharpLinkClient)client).ReadyConnectionCount == 2);
+        var ready = client.GetVersionConnections();
+        var firstGrant = first.CaptureGrant(ready.Single(selector => selector.EndpointId == "first"));
+        var secondGrant = second.CaptureGrant(ready.Single(selector => selector.EndpointId == "second"));
+        firstGrant.AssertIsolatedFrom(secondGrant);
         var proxy = client.CreateProxy<ITlsIntegrationService>(new RpcProxyOptions { BalancePreparedEndpoints = true });
         await proxy.PrepareAsync(TimeSpan.FromSeconds(5));
-        Ensure(first.HasPreparedPeer && second.HasPreparedPeer, "both TLS endpoint authorities must prepare on their own Sessions");
-        Ensure(await proxy.Service.AddAsync(5, 6) == 11, "static TLS RPC");
+        firstGrant.AssertIdle();
+        secondGrant.AssertIdle();
+        Ensure(await proxy.Service.AddAsync(5, 6) == 11 && await proxy.Service.AddAsync(8, 9) == 17 &&
+               firstGrant.Peer.LastAcceptedRequestId > 0 && secondGrant.Peer.LastAcceptedRequestId > 0,
+            "both static TLS sessions serve RPCs through their own grants");
+        firstGrant.AssertReused();
+        secondGrant.AssertReused();
+        var previousRequest = secondGrant.Peer.LastAcceptedRequestId;
         await first.StopAsync();
         await WaitUntilAsync(() => ((SharpLinkClient)client).ReadyConnectionCount == 1);
-        Ensure(await proxy.Service.AddAsync(7, 8) == 15, "remaining static TLS endpoint");
+        Ensure(await proxy.Service.AddAsync(7, 8) == 15 && secondGrant.Peer.LastAcceptedRequestId > previousRequest,
+            "the surviving TLS session serves the next call");
+        secondGrant.AssertReused();
     }
 
     private static ISharpLinkClient CreateClient(int port, SslClientAuthenticationOptions options)
-        => SharpClientBuilder.Create().DisableRequestTimeout()
+        => SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), port, options, TimeSpan.FromSeconds(2))
             .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(2))
             .Build();
@@ -509,6 +522,35 @@ public class TlsTransportIntegrationTests
             throw new Exception($"assert failed: {name}");
     }
 
+    private sealed record TlsGrant(RpcSession Session, ServerConnectionState Peer, PreparedContractRoute Route, ulong Binds)
+    {
+        public void AssertIdle()
+        {
+            Ensure(Peer.PreparedBindings.Snapshot(Route.Acknowledgement.Contract) == (1, 0, 0) &&
+                   Peer.PreparedBindings.Snapshot() is { Retiring: 0, Users: 0 } &&
+                   Peer.LastAcceptedRequestId == 0, "one idle TLS contract grant before any RPC");
+        }
+
+        public void AssertIsolatedFrom(TlsGrant other)
+        {
+            Ensure(Peer.VersionSessionIdentity != other.Peer.VersionSessionIdentity &&
+                   !ReferenceEquals(Session, other.Session) &&
+                   !Route.IsOpenOn(other.Session) && !other.Route.IsOpenOn(Session),
+                "TLS grants cannot authorize dispatch on another physical session");
+        }
+
+        public void AssertReused()
+        {
+            var receipt = Route.Acknowledgement;
+            Ensure(Session.ContractBindOperationForDiagnostics == Binds &&
+                   ReferenceEquals(Session.CapturePreparedRoute(receipt.Contract), Route) &&
+                   Route.IsOpenOn(Session) && Peer.PreparedBindings.Snapshot(receipt.Contract).Open == 1 &&
+                   Peer.PreparedBindings.TryResolve(receipt.BindingId, out var service) &&
+                   service.GenerationContractId == receipt.Contract,
+                "preparation and dispatch reuse the same TLS grant without another Bind");
+        }
+    }
+
     private sealed class TlsServerHarness(
         int port,
         ISharpLinkServer server,
@@ -517,8 +559,29 @@ public class TlsTransportIntegrationTests
     {
         private int _stopped;
         public int Port { get; } = port;
-        public bool HasPreparedPeer => ServerRegistryTestAccessor.ActiveConnections((SharpLinkServer)server)
-            .Values.Single().PreparedBindings.Snapshot() == (1, 0, 0);
+
+        public TlsGrant CaptureGrant(SharpLinkVersionConnection selector)
+        {
+            Ensure(selector.TryGetConnection(out var connection), "ready TLS endpoint");
+            var session = connection.Session;
+            var peer = ServerRegistryTestAccessor.ActiveConnections((SharpLinkServer)server).Values.Single();
+            var local = session.CaptureSupportSnapshot();
+            var remote = peer.Session.CaptureSupportSnapshot();
+            Ensure(local.Tls && remote.Tls && local.TlsProtocol is not null && local.TlsProtocol == remote.TlsProtocol,
+                "the client and server negotiated TLS on this connection");
+
+            var contract = typeof(ITlsIntegrationService);
+            Ensure(SharpLinkAssemblyManifestLoader.TryLoad(contract.Assembly, out var manifest).Succeeded,
+                "generated TLS service manifest");
+            var descriptor = manifest!.Contracts.Single(entry => entry.ContractType == contract);
+            Ensure(session.TryCaptureHandshakeRoute(descriptor.ContractId, manifest.RpcAssemblyHash, out var route) &&
+                   route.Acknowledgement.Authority.PhysicalSession == peer.VersionSessionIdentity &&
+                   route.Acknowledgement.Routes?.Length == descriptor.Methods.Count,
+                "all TLS methods are bound on this exact endpoint before proxy preparation");
+            var grant = new TlsGrant(session, peer, route, session.ContractBindOperationForDiagnostics);
+            grant.AssertIdle();
+            return grant;
+        }
 
         public async Task StopAsync()
         {

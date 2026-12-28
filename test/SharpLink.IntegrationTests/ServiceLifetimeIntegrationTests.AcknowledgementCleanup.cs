@@ -36,7 +36,7 @@ public sealed partial class ServiceLifetimeIntegrationTests
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         await using var server = (SharpLinkServer)builder.Build();
         var serverTask = server.RunUntilStoppedAsync(shutdown.Token).AsTask();
-        var clientBuilder = SharpClientBuilder.Create()
+        var clientBuilder = SharpLinkClientBuilder.Create()
             .UseTimeProvider(clientClock)
             .UseTcp(IPAddress.Loopback.ToString(), port);
         if (timed)

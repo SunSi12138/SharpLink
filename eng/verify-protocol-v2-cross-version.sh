@@ -20,7 +20,7 @@ cleanup_server() {
 trap cleanup_server EXIT
 
 if [[ ! -f "$ROOT/artifacts/nuget/SharpLink.Sdk.$current_version.nupkg" ]]; then
-  echo "Pack SharpLink $current_version into artifacts/nuget before running the Protocol v2 process gate." >&2
+  echo "Pack SharpLink $current_version into artifacts/nuget before running the Protocol v3 process gate." >&2
   exit 2
 fi
 
@@ -75,4 +75,4 @@ ACTIVE_SERVER_PID=""
 grep -Fx "CLIENT_PASS" "$client_log" >/dev/null
 grep -Fx "SERVER_PASS" "$server_log" >/dev/null
 
-echo "Protocol v2 process gate passed for SharpLink $current_version. Both peers used the same current package build; cross-major compatibility is not asserted."
+echo "Protocol v3 process gate passed for SharpLink $current_version. Both peers used the same current package build; cross-major compatibility is not asserted."
