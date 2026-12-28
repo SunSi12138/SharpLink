@@ -123,6 +123,8 @@ internal static class Program
         internal int DialAttempts => Volatile.Read(ref _attempts);
         internal Action<int>? OnDial { get; set; }
         internal int? StreamsOpened => (factory as QuicClientTransportFactory)?.StreamsOpened;
+        internal QuicClientTransportFactory.Opening?[]? Openings =>
+            (factory as QuicClientTransportFactory)?.Openings;
         internal int PhysicalConnections => factory is QuicClientTransportFactory quic
             ? quic.ConnectionsOpened
             : Connected.Count;
@@ -307,7 +309,7 @@ internal static class Program
             concurrency, workload, warmup, count, errors,
             initial = initialConcurrency is null ? null : new
             {
-                maxConcurrentInitialConnections = initialConcurrency, readyBeforeDial,
+                maxConcurrentInitialConnections = initialConcurrency, readyBeforeDial, openings = factory.Openings,
                 connectStarted, connectedAt, preparedAt, firstCallFinished, measuredStarted = cpuStart.Timestamp,
                 measuredFinished
             },
