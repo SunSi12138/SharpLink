@@ -9,6 +9,8 @@ internal sealed record ProbeInitial(int? MaxConcurrentInitialConnections, int[]?
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public ProbeBatching? Batching { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public QuicClientTransportFactory.Opening?[]? Openings { get; init; }
 }
 
 // Keep the built-in profiles' queue-drain behavior. Explicit RpcSessionFlushOptions

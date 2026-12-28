@@ -340,6 +340,8 @@ class EvidenceTests(unittest.TestCase):
                     elapsedSeconds=0.001, started=[130, 140], finished=[1000, 1130])
         server = dict(clockHz=10**6, calls=[dict(id=-1, started=115)])
         self.assertEqual(check(data, server, args), dict(maxConcurrentInitialConnections=8, peakInitialConnections=8))
+        self.assertEqual(check(data | dict(initial=startup | dict(openings=[0, 1])), server, args),
+                         check(data, server, args))
         partial = [i // 8 * 8 + (i % 8) // 2 for i in range(64)]
         result = check(data | dict(initial=startup | dict(readyBeforeDial=partial)), server, args)
         self.assertEqual(result["peakInitialConnections"], 5)
@@ -394,6 +396,53 @@ class EvidenceTests(unittest.TestCase):
                               (rows[:32] * 2, order[:4] * 2)):
             with self.assertRaises(RuntimeError):
                 controls(invalid, plan, "initial")
+
+    def test_openings_compare_builds_with_eight_parallel_dials_per_topology(self):
+        argv = ["probe", "--scenario", "openings", "--mode", "p99", "--dll", __file__, "--output", "unused"]
+        with patch("sys.argv", argv), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            runner["options"]()
+        with TemporaryDirectory() as tmp:
+            baseline = Path(tmp) / Path(__file__).name
+            baseline.touch()
+            with patch("sys.argv", argv + ["--baseline-dll", str(baseline)]):
+                args = runner["options"]()
+        self.assertEqual((args.rounds, args.concurrency, args.sessions, args.count, args.warmup,
+                          args.delay_ms, args.loss_pct), (8, 64, 8, 3000, 0, 20, 0.1))
+        plan = runner["run_order"]("openings", 8, 64)
+        arms = ["quic:8:8:8", "quic:64:8:8"]
+        for column in zip(*plan, strict=True):
+            self.assertCountEqual(column, [f"{arm}:{b}" for arm in arms for b in ("base", "head")] * 2)
+        options = runner["initial_options"]
+        rows = []
+        for n, order in enumerate(plan, 1):
+            builds = ["base", "head"] if n % 2 else ["head", "base"]
+            self.assertEqual(order, [f"{arm}:{b}" for arm in (arms if n % 4 in (1, 2) else arms[::-1]) for b in builds])
+            for arm in order:
+                opt = options(args, arm)
+                head = arm.endswith(":head")
+                self.assertEqual(opt.dll, Path(__file__).resolve() if head else baseline.resolve())
+                self.assertEqual((opt.scenario, opt.sessions, opt.parents, opt.initial),
+                                 ("initial", int(arm.split(":")[1]), 8, 8))
+                rows.append(dict(arm=arm, round=n, transport="quic", pool=dict(sessions=opt.sessions),
+                                 concurrency=64, physicalConnections=8, cipherSuite="AES", probeSha256=opt.dll,
+                                 maxConcurrentInitialConnections=8, peakInitialConnections=7,
+                                 throughput=n, connectUs=n * opt.sessions * (1 if head else 2), prepareUs=8, firstCallUs=2,
+                                 cpu=dict(totalUsPerRpc=5, allocatedBytesPerRpc=128),
+                                 metrics={k: dict(p99Us=16) for k in runner["KINDS"]}))
+        for bad in ("quic:64:1:8:base", "quic:8:8:1:head", "tcp:8:8:8:base", "quic:8:8:8:other"):
+            with self.assertRaises(RuntimeError):
+                options(args, bad)
+        controls = runner["controls"]
+        result = controls(rows, plan, "openings")
+        self.assertEqual(set(result), {f"{arm}:head/{arm}:base" for arm in arms})
+        ratios = dict(connect=0.5, preparation=1, firstCall=1, throughput=1, cpu=1, allocated=1,
+                      unaryP99=1, namedP99=1, duplexP99=1)
+        for pair in result.values():
+            self.assertEqual(pair, dict(ratios=[ratios] * 8, median=ratios))
+        for change in (dict(probeSha256="other"), dict(cipherSuite="other"), dict(maxConcurrentInitialConnections=1),
+                       dict(physicalConnections=1), dict(peakInitialConnections=1), dict(pool=dict(sessions=64))):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                controls([rows[0] | change] + rows[1:], plan, "openings")
 
     def test_cpu_and_protocol_counters(self):
         sample = dict(userMs=6, systemMs=4, elapsedMs=15)

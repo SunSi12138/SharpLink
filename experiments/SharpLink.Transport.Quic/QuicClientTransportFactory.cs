@@ -8,6 +8,7 @@ public sealed class QuicClientTransportFactory : IClientTransportFactory
         internal readonly QuicClientConnectionOptions Options = options;
         internal readonly SemaphoreSlim Gate = new(1, 1);
         internal SharedConnection? Current;
+        internal Opening? LastOpening;
         internal int Pending;
         internal int Load => Pending + (Current?.SessionCount ?? 0);
     }
@@ -22,6 +23,11 @@ public sealed class QuicClientTransportFactory : IClientTransportFactory
     private int _streams;
 
     internal CancellationToken Stopping => _stop.Token;
+
+    // Snapshot the caller and opening CPUs after all dials complete. These are
+    // processor samples, not MsQuic worker IDs or affinity guarantees.
+    internal readonly record struct Opening(int Caller, int Processor, bool Dispatched);
+    internal Opening?[] Openings => _slots.Select(slot => slot.LastOpening).ToArray();
 
     public int ConnectionsOpened => Volatile.Read(ref _connections);
     public int StreamsOpened => Volatile.Read(ref _streams);
@@ -100,6 +106,19 @@ public sealed class QuicClientTransportFactory : IClientTransportFactory
                 var current = slot.Current;
                 if (current is null)
                 {
+                    // A batch can enter every connection's native open on the
+                    // same caller. Give overlapping physical dials independent
+                    // scheduling opportunities. Never reschedule a stream open.
+                    var caller = Thread.GetCurrentProcessorId();
+                    var dispatch = _slots.Length > 1 && Volatile.Read(ref _dialing) > 1;
+                    if (dispatch)
+                    {
+                        await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+                        Stopping.ThrowIfCancellationRequested();
+                        cancellationToken.ThrowIfCancellationRequested();
+                        token.ThrowIfCancellationRequested();
+                    }
+                    slot.LastOpening = new Opening(caller, Thread.GetCurrentProcessorId(), dispatch);
                     current = new SharedConnection(await QuicConnection.ConnectAsync(slot.Options, token)
                         .ConfigureAwait(false));
                     lock (_admission)
