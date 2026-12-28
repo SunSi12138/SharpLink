@@ -303,18 +303,20 @@ internal sealed partial class RpcSession
                         if (pending.Count == 1)
                             batchStartTimestamp = _timeProvider.GetTimestamp();
 
-                        // The frame already carries the wire TimeBudget stamped once by the
-                        // producer, so the pump never samples, rewrites, or compacts a
-                        // process-local deadline. It only coalesces the batch's frames into one
-                        // output span at flush time.
+                        // The producer stamped the wire TimeBudget. Batching and writing
+                        // never resample or rewrite a process-local deadline.
                         bytesAccumulated += frame.Length;
 
                         var flushPolicy = _flushPolicyState.Capture();
-                        if (frame.ForceFlush ||
-                            flushPolicy.FlushEveryFrame ||
-                            bytesAccumulated >= flushPolicy.FlushSizeThreshold)
+                        if (frame.ForceFlush || flushPolicy.FlushEveryFrame)
                         {
                             await FlushAndReleaseAsync(pending).ConfigureAwait(false);
+                            bytesAccumulated = 0;
+                            batchStartTimestamp = 0;
+                        }
+                        else if (bytesAccumulated >= flushPolicy.FlushSizeThreshold)
+                        {
+                            await FlushThresholdBatchAsync(pending, flushPolicy).ConfigureAwait(false);
                             bytesAccumulated = 0;
                             batchStartTimestamp = 0;
                         }
@@ -508,12 +510,8 @@ internal sealed partial class RpcSession
             return drainedCount != 0;
         }
 
-        /// <summary>
-        /// Copies every frame the batch still owns into one output span before the flush.
-        /// Serializing at flush time keeps the transport segments large instead of emitting one
-        /// span per arriving frame; the frames have already been serialized with their wire
-        /// TimeBudget, so this copy inspects no deadline.
-        /// </summary>
+        // Copy the already serialized batch into one output span at flush time
+        // to keep transport segments large even when individual frames are small.
         private void WritePendingBatch(List<OwnedFrame> pending)
         {
             var length = 0;
@@ -557,6 +555,26 @@ internal sealed partial class RpcSession
                 offset += frame.Length;
             }
             _output.Advance(offset);
+        }
+
+        private ValueTask FlushThresholdBatchAsync(List<OwnedFrame> pending, RpcSessionFlushPolicyGeneration policy)
+            => pending.Count == 1 && !policy.ExplicitBatchWindowEnabled &&
+               _session._transport is TlsStreamTransportConnection &&
+               _session.RuntimeContext.PerformanceProfile == SharpLinkPerformanceProfile.Balanced &&
+               pending[0].Length >= 16 * 1024 && pending[0].Owner is PooledByteBufferWriter
+                ? WriteTlsFrameAsync(pending, pending[0].Memory)
+                : FlushAndReleaseAsync(pending);
+
+        // The built-in stream PipeWriter writes and flushes the supplied plaintext.
+        // Keep its array leased in pending through the write, even on cancellation.
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        private async ValueTask WriteTlsFrameAsync(List<OwnedFrame> pending, ReadOnlyMemory<byte> memory)
+        {
+            SharpLinkTelemetry.RecordSentBytes(memory.Length);
+            var result = await _output.WriteAsync(memory, _sessionCancellation).ConfigureAwait(false);
+            if (result.IsCanceled || result.IsCompleted)
+                throw CreateTransportClosedException();
+            ReleaseFlushedBatch(pending);
         }
 
         // Every caller directly awaits once; ownership stays with pending until the
