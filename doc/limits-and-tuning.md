@@ -114,6 +114,7 @@ Profile 为相关资源提供默认值；显式配置优先。`MaxPreCreditSeria
 ## 连接与 topology
 
 - 固定单 endpoint pool：连接数范围 1–64；默认最小/最大为 1/1。若选择 `Throughput` 且未显式调用 `UseConnectionPool`，最小仍为 1，最大为 `min(Environment.ProcessorCount, 4)`。显式连接池配置优先。见[构建逻辑](https://github.com/SunSi12138/SharpLink/blob/6614a65e4c36796c1bc72f56d7a9410a592dccd6/src/SharpLink.Client/SharpClientBuilder.cs#L756-L770)与[现有测试](https://github.com/SunSi12138/SharpLink/blob/6614a65e4c36796c1bc72f56d7a9410a592dccd6/test/SharpLink.UnitTests/Client/SharpClientBuilderTests.cs#L210-L255)。
+- 固定单 endpoint 的 `MaxConcurrentInitialConnections` 只限制首次建池，每批包含传输和握手。默认 1，可配 1–64，实际并发受待建连接数限制。详见[建连与回滚](resilience.md#单-endpoint-连接池)。
 - 静态/动态 cluster：最多 64 endpoints。
 - `MaxConnectionsPerEndpoint <= MaxConnections`。
 - retiring connection 有独立预算，避免 generation churn 占满 Ready budget。
