@@ -242,6 +242,7 @@ namespace SharpLink.Client
     {
         public const int MaximumConnections = 64;
         public SharpLinkConnectionPoolOptions() { }
+        public int MaxConcurrentInitialConnections { get; set; }
         public int MaxConnections { get; set; }
         public int MinConnections { get; set; }
         public void Validate() { }
