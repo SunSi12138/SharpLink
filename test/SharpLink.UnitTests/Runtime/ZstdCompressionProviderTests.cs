@@ -116,7 +116,7 @@ public class ZstdCompressionProviderTests
             }
         });
         provider.Decompress(CreateSegmented(observed.Memory, 32 * 1024), output,
-            exact ? source.Length : 2 * source.Length);
+            exact ? source.Length : source.Length + 1);
 
         Ensure(early && middle, "observed both stages of the decode");
         Ensure(output.WrittenSpan[0] == 0xA7, "existing prefix preserved");
@@ -134,7 +134,10 @@ public class ZstdCompressionProviderTests
         using var observed = new ObservedInput(compressed, () =>
         {
             if (output.WrittenCount >= source.Length / 2)
+            {
+                Ensure(output.Capacity >= source.Length, "reserved before cancellation");
                 cancellation.Cancel();
+            }
         });
         EnsureThrows<OperationCanceledException>(() => provider.Decompress(
             CreateSegmented(observed.Memory, 13), output, source.Length, cancellation.Token), "mid-frame cancellation");
