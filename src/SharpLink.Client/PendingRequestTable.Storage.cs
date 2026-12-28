@@ -373,11 +373,12 @@ partial class PendingRequestTable
     // call between samples has finished. Zero is not a request ID.
     internal long TrimIdlePageReserve(long previousIdleId)
     {
-        if ((Volatile.Read(ref _sparePage) is null && Volatile.Read(ref _burstPages) is null) ||
-            ActiveCount != 0)
+        if (Volatile.Read(ref _sparePage) is null && Volatile.Read(ref _burstPages) is null)
             return 0;
 
         var id = Volatile.Read(ref _nextId);
+        if (ActiveCount != 0)
+            return 0;
         if (id == 0 || previousIdleId != id || !Monitor.TryEnter(_slotsInitializationGate))
             return id;
         try

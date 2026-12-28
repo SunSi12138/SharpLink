@@ -283,6 +283,7 @@ public class PendingRequestTableStorageTests
             ReferenceEquals(burst, PendingRequestTableTestFixture.CaptureBurstCache(table)),
             "intervening calls must restart the idle interval");
         var warm = PendingRequestTableTestFixture.CapturePage(table, (int)(id / 256));
+        await CheckTrimSkipsBusyGateAsync(table, second);
         Ensure(table.TrimIdlePageReserve(second) == 0 && PendingRequestTableTestFixture.CaptureSpare(table) is null &&
             PendingRequestTableTestFixture.CaptureBurstCache(table) is null, "quiet reserve was retained");
         Ensure(warm is not null && ReferenceEquals(warm, PendingRequestTableTestFixture.CapturePage(table, (int)(id / 256))),
@@ -293,6 +294,34 @@ public class PendingRequestTableStorageTests
         var across = table.Rent<int>(out var acrossId);
         await FinishResponseAsync(table, acrossId, across);
         await FinishResponseAsync(table, nextId, next);
+    }
+
+    private static async Task CheckTrimSkipsBusyGateAsync(PendingRequestTable table, long sample)
+    {
+        var gate = typeof(PendingRequestTable).GetField("_slotsInitializationGate",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(table)!;
+        using var release = new ManualResetEventSlim();
+        var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var owner = Task.Run(() =>
+        {
+            lock (gate)
+            {
+                held.SetResult();
+                Ensure(release.Wait(TimeSpan.FromSeconds(10)), "heartbeat waited for the page gate");
+            }
+        });
+        try
+        {
+            await held.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(table.TrimIdlePageReserve(sample) == sample &&
+                PendingRequestTableTestFixture.CaptureSpare(table) is not null,
+                "busy gate must defer the trim for another heartbeat");
+        }
+        finally
+        {
+            release.Set();
+            await owner;
+        }
     }
 
     [Test]
