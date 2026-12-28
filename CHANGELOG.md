@@ -4,6 +4,26 @@
 
 ## [Unreleased]
 
+## [3.3.0] - 2026-12-28
+
+### Added
+
+- Set `AutoPrepareNewConnections` on a load-balanced proxy to prepare new or reconnected sessions in the background after the first successful `PrepareAsync`. This option is disabled by default.
+- Set `MaxConcurrentInitialConnections` on a fixed endpoint pool to open its initial connections in bounded batches. The default remains one at a time.
+- Limit idle DTO snapshot storage with `MaxPooledDtoSnapshotBytes`. The default budget is 1 MiB per runtime context. Set it to zero to disable reuse. Rebuild generated codecs to apply the budget.
+
+### Changed
+
+- Allocate pending request slots by page and release spare pages after quiet heartbeat intervals. The default per-connection limit remains 65,536.
+- Reduce repeated segment traversal when parsing complete frames. Reserve space for large Zstd output incrementally after decoding starts.
+- Retain Protocol v2 minor/floor 5/5 and generated API 5. See the [3.3 upgrade notes](doc/migration.md) for package and deployment guidance.
+
+### Fixed
+
+- Preserve the original deadline when joining preparation work. Release pending requests and resume deadline scheduling if the time provider throws.
+- Count each connection once as it becomes ready during cluster expansion.
+- Prevent rate-limiter timers from retaining queued call context after a request finishes.
+
 ## [3.2.0] - 2026-12-27
 
 ### Changed
