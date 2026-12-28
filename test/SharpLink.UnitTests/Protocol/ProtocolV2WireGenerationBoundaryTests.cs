@@ -131,56 +131,8 @@ public class ProtocolV2WireGenerationBoundaryTests
         Ensure(decodedTrailers is { Count: 1 } && decodedTrailers[0].Key == "x-server",
             "StreamComplete trailers must roundtrip cleanly");
 
-        // 4. Zero-RTT Handshake piggyback binding + Required fail-fast + MaxHandshakeBindEntries DoS cap.
-        writer.Clear();
-        var hsReq = new ProtocolV3HandshakeRequest(
-            ProtocolV3Constants.MinorVersion,
-            ProtocolV3Capabilities.PeerRpc | ProtocolV3Capabilities.ResponseMetadata | ProtocolV3Capabilities.DualGenerationCanary,
-            ProtocolV3Capabilities.Metadata,
-            limits.MaxFramePayloadBytes,
-            1024,
-            2048,
-            "token"u8.ToArray(),
-            new[]
-            {
-                new ProtocolV3DesiredContractBind(1001, new ulong[] { 11, 22 }, Required: true),
-                new ProtocolV3DesiredContractBind(1002, new ulong[] { 33 }, Required: false)
-            });
-        ProtocolV3HandshakeCodec.WriteHandshakeRequest(writer, hsReq, limits.MaxMetadataBytes);
-        var decodedHsReq = ProtocolV3HandshakeCodec.ReadHandshakeRequest(
-            new ReadOnlySequence<byte>(writer.WrittenMemory), limits.MaxMetadataBytes);
-        Ensure(decodedHsReq.DesiredContracts.Length == 2 &&
-               decodedHsReq.DesiredContracts.Span[0].Required &&
-               decodedHsReq.DesiredContracts.Span[0].MethodSignatureHashes.Length == 2,
-            "Protocol v3 handshake request piggyback entries must roundtrip");
-
-        var bound = ProtocolV3HandshakeCodec.EvaluatePiggybackBinds(
-            decodedHsReq.DesiredContracts.Span,
-            static entry => entry.ContractId == 1001
-                ? new ProtocolV3BoundContractResult(entry.ContractId, 1, null,
-                    new[] { RpcRouteId.Pack(1, 1), RpcRouteId.Pack(2, 2) })
-                : new ProtocolV3BoundContractResult(entry.ContractId, 0, SharpLinkErrorCode.NotFound, default));
-        Ensure(bound.Length == 2 && bound[0].IsSuccess && bound[1].FailureCode == SharpLinkErrorCode.NotFound,
-            "optional missing contract must allow partial zero-RTT handshake binding");
-
-        var requiredFail = Capture(() => ProtocolV3HandshakeCodec.EvaluatePiggybackBinds(
-            new[] { new ProtocolV3DesiredContractBind(9999, new ulong[] { 1 }, Required: true) },
-            static entry => new ProtocolV3BoundContractResult(entry.ContractId, 0, SharpLinkErrorCode.NotFound, default)));
-        Ensure(requiredFail.Code == SharpLinkErrorCode.FailedPrecondition,
-            "missing required contract must fail handshake with FailedPrecondition");
-
-        writer.Clear();
-        var hsResp = new ProtocolV3HandshakeResponse(
-            ProtocolV3Constants.MinorVersion,
-            ProtocolV3Capabilities.PeerRpc | ProtocolV3Capabilities.ResponseMetadata,
-            limits.MaxFramePayloadBytes,
-            1024,
-            2048,
-            bound);
-        ProtocolV3HandshakeCodec.WriteHandshakeResponse(writer, hsResp);
-        var decodedHsResp = ProtocolV3HandshakeCodec.ReadHandshakeResponse(new ReadOnlySequence<byte>(writer.WrittenMemory));
-        Ensure(decodedHsResp.BoundContracts.Length == 2 && decodedHsResp.BoundContracts.Span[0].RouteIds.Length == 2,
-            "Protocol v3 handshake response bound routes must roundtrip");
+        // 4. Production handshake frames, capabilities and contract bindings.
+        VerifyHandshakeBindings(limits);
 
         // 5. CoalescedRouteBinder: 16 concurrent callers coalesce into 1 bind, independent caller cancellation.
         var binder = new CoalescedRouteBinder();
@@ -234,6 +186,80 @@ public class ProtocolV2WireGenerationBoundaryTests
         Ensure(DualGenerationCanaryRouter.IsAdditiveMethodCompatible(clientMethods, serverAdditive) &&
                !DualGenerationCanaryRouter.IsAdditiveMethodCompatible(clientMethods, serverBreaking),
             "additive method compatibility must accept new methods and reject signature drift");
+    }
+
+    private static void VerifyHandshakeBindings(SharpLinkProtocolOptions limits)
+    {
+        var client = ProtocolV2ContractManifestNegotiation.CreateImplementedPolicy(
+            limits.MaxFramePayloadBytes, 1024, 2048, [], enableVersionCoordination: true, enablePeerRpc: true);
+        var server = ProtocolV2ContractManifestNegotiation.CreateImplementedPolicy(
+            4096, 1024, 2048, [], enableSessionRefresh: false, enableVersionCoordination: true, enablePeerRpc: true);
+        var request = ProtocolV2Negotiator.CreateClientOffer(client, ProtocolV2Capabilities.ContractManifest,
+            "token"u8.ToArray(), responseCompressionPreferenceGeneration: 42, allowResponseCompression: false);
+        var required = new HandshakeBinding(new(1001, new(1, 2), default), [new(101, 11), new(102, 22)], true);
+        var optional = new HandshakeBinding(new(1002, new(3, 4), default), [new(103, 33)], false);
+        var offer = new HandshakeOffer(new[] { required, optional }, default);
+
+        using var outgoing = new PooledByteBufferWriter();
+        var token = ProtocolV2FrameWriter.BeginFrame(outgoing, ProtocolV2FrameType.HandshakeRequest,
+            ProtocolV2FrameFlags.None, 0);
+        ProtocolV2PayloadCodec.WriteHandshakeRequest(outgoing, request, limits);
+        offer.Write(outgoing, limits.MaxHandshakeBindEntries);
+        ProtocolV2FrameWriter.EndFrame(outgoing, token);
+        var bytes = new ReadOnlySequence<byte>(outgoing.WrittenMemory);
+        Ensure(ProtocolV2FrameParser.TryReadFrame(ref bytes, limits, out var header, out var payload) &&
+               header.Type == ProtocolV2FrameType.HandshakeRequest && bytes.IsEmpty, "complete v3 handshake request");
+        var decoded = ProtocolV2PayloadCodec.ReadHandshakeRequest(payload, limits, out var declarations);
+        Ensure(decoded.RequiredCapabilities == ProtocolV2Capabilities.ContractManifest &&
+               decoded.SupportedCapabilities == client.SupportedCapabilities &&
+               decoded.AuthenticationPayload.Span.SequenceEqual("token"u8) &&
+               decoded.ResponseCompressionPreferenceGeneration == 42 && !decoded.AllowResponseCompression,
+            "the wire offer preserves credentials, capabilities and compression preferences");
+        Ensure(declarations.Desired.Length == 2 &&
+               declarations.Desired.Span[0].Required && declarations.Desired.Span[0].Bind == required.Bind &&
+               declarations.Desired.Span[0].Methods.AsSpan().SequenceEqual(required.Methods) &&
+               !declarations.Desired.Span[1].Required && declarations.Desired.Span[1].Bind == optional.Bind &&
+               declarations.Desired.Span[1].Methods.AsSpan().SequenceEqual(optional.Methods),
+            "both piggyback declarations preserve their order, hashes, method signatures and required flags");
+        var tighter = new SharpLinkProtocolOptions { MaxHandshakeBindEntries = 2 };
+        Ensure(Capture(() => ProtocolV2PayloadCodec.ReadHandshakeRequest(payload, tighter)).Code ==
+               SharpLinkErrorCode.ProtocolViolation, "two declarations with three methods exceed a two-method budget");
+
+        var negotiation = ProtocolV2Negotiator.NegotiateServer(decoded, server);
+        var authority = new VersionSessionAuthority(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        RpcMethodRoute[] routes = [new(101, RpcRouteId.Pack(1, 1)), new(102, RpcRouteId.Pack(2, 2))];
+        var bound = new ContractBindAck(ContractBindStatus.Bound, required.Bind.Contract, required.Bind.Hash,
+            authority, ContractBindingWire.BindingId(0, 1), new(Guid.NewGuid(), 1), routes);
+        var missing = new ContractBindAck(ContractBindStatus.Missing, optional.Bind.Contract, optional.Bind.Hash,
+            authority, 0, default);
+        using var incoming = new PooledByteBufferWriter();
+        token = ProtocolV2FrameWriter.BeginFrame(incoming, ProtocolV2FrameType.HandshakeResponse,
+            ProtocolV2FrameFlags.None, 0);
+        ProtocolV2PayloadCodec.WriteHandshakeResponse(incoming, negotiation.Response);
+        HandshakeOffer.WriteResults(incoming, [bound, missing]);
+        ProtocolV2FrameWriter.EndFrame(incoming, token);
+        bytes = new ReadOnlySequence<byte>(incoming.WrittenMemory);
+        Ensure(ProtocolV2FrameParser.TryReadFrame(ref bytes, limits, out header, out var reply) &&
+               header.Type == ProtocolV2FrameType.HandshakeResponse && bytes.IsEmpty, "complete v3 handshake response");
+        var response = ProtocolV2PayloadCodec.ReadHandshakeResponse(reply, limits, out var results);
+        var options = ProtocolV2Negotiator.ValidateServerResponse(request, response, client);
+        Ensure(options.Capabilities == (client.SupportedCapabilities & server.SupportedCapabilities) &&
+               options.MaxFramePayloadBytes == 4096 && (options.Capabilities & ProtocolV2Capabilities.SessionRefresh) == 0,
+            "the response selects only common capabilities and the smaller frame limit");
+        var bits = BinaryPrimitives.ReadUInt64LittleEndian(reply.FirstSpan[sizeof(ushort)..]);
+        Ensure((bits & (ulong)ContractBindingWire.CoordinationCapability) == 1UL << 7 &&
+               (bits & (ulong)ContractBindingWire.TargetDeclarationCapability) == 1UL << 8 &&
+               (bits & (ulong)ProtocolV2Capabilities.PeerBidirectionalRpc) == 1UL << 11,
+            "the v3 wire bit assignments for coordination, target declaration and Peer RPC must remain stable");
+        Ensure(results.Length == 2 && results[0].Status == ContractBindStatus.Bound &&
+               results[0].Authority == authority && results[0].BindingId == bound.BindingId &&
+               results[0].Target == bound.Target && results[0].Routes.AsSpan().SequenceEqual(routes) &&
+               results[1] == missing, "the route table and optional missing receipt round trip on the same session");
+        required.Verify(results[0]);
+        optional.Verify(results[1]);
+        var nowRequired = optional with { Required = true };
+        Ensure(Capture(() => nowRequired.Verify(results[1])).Code == SharpLinkErrorCode.FailedPrecondition,
+            "a missing required contract must fail the handshake");
     }
 
     private static async Task VerifySymmetricPeerRpcChaosAndIsolationAsync()

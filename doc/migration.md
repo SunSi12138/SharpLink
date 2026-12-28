@@ -83,6 +83,8 @@ var order = await orders.FindAsync(42, ct);
 | `ISharpLinkInterceptorForRequest<T>`、`ISharpLinkInterceptorForResponse<T>` | 实现 `ISharpLinkInterceptor`，通过 `AroundRequest<T>` 或 `AroundResponse<T>` 限定匹配类型 |
 | `AddTypedInterceptorRegistration(registration)` | `AddInterceptor(registration)`，逐条流元素使用 `RequestMessages` 或 `ResponseMessages` |
 
+旧拦截器如果只处理 Unary，请在 `InvokeAsync` 中检查 `context.Method.Kind`，对其他调用直接转交 `next`。这样可以避免把只适用于单次请求响应的处理逻辑带到流式调用中。
+
 例如，把 3.x 的 `builder.AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.Request<string>(...))` 改为下面的注册。这个转换仅匹配请求类型恰好为 `string` 的方法。
 
 ```csharp
@@ -108,6 +110,8 @@ if (!result.Succeeded)
 ```
 
 按 `SharpLink.SharpLinkRuntimeConfigurationUpdateResult` 的 `FailureCode` 分支，`Message` 只作诊断。遇到 `PublicationConflict` 先重读当前配置再决定是否重试，遇到 `LifecycleClosed` 就停止向该实例发布。参数无效、取消及内部故障仍可能抛异常。只迁移对应的配置接口，保留独立操作的名称，例如 `TryReplaceInterceptors`。
+
+`TryReplaceInterceptors` 会替换整张注册表，新链的每一项都按 `Around` 注册。已有的请求和响应转换、逐条流消息处理也会移除。如需保留这些阶段，请用拦截器注册表的 `Replace` 一次提交完整的有序注册列表。
 
 ### 按需启用 Peer 回调
 

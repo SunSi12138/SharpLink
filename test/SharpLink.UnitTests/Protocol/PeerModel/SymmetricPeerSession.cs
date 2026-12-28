@@ -1,6 +1,13 @@
-namespace SharpLink.Runtime;
+using System.Buffers.Binary;
+using System.IO.Pipelines;
 
-/// <summary>Symmetric peer session over a pair of already negotiated Protocol v3 pipes.</summary>
+namespace SharpLink.UnitTests.Protocol;
+
+/// <summary>Test model for symmetric RPC over already negotiated Protocol v3 pipes.</summary>
+/// <remarks>
+/// Production Peer RPC uses RpcSession and ReversePeerTransport in SharpLink.Runtime/PeerRpc.
+/// SharpLinkClient.Peer.cs and SharpLinkServer.Peer.cs attach the reverse service host and client.
+/// </remarks>
 internal sealed partial class SymmetricPeerSession : IRawPeerSession
 {
     private readonly Lock _gate = new();

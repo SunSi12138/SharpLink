@@ -107,9 +107,9 @@ function simctl(args, { env = process.env, timeout = commandTimeoutMs, optional 
     return result.stdout ?? '';
 }
 
-function remainingMs(deadline) {
+function remainingMs(deadline, stage = 'boot') {
     const remaining = Math.floor(deadline - performance.now());
-    if (remaining <= 0) throw new Error('Simulator boot time budget exhausted.');
+    if (remaining <= 0) throw new Error(`Simulator ${stage} time budget exhausted.`);
     return remaining;
 }
 
@@ -212,12 +212,35 @@ function validateProbeResult(parsed, mode, commit, sdkVersion, targetFramework) 
     }
 }
 
+async function appDataContainer(deadline) {
+    const args = ['get_app_container', simulator, bundleId, 'data'];
+    // A hung process can take longer to exit than its timeout. Charge the actual
+    // elapsed time before starting another read against the same concrete device.
+    const lookup = () => simctl(args, {
+        timeout: Math.min(commandTimeoutMs, remainingMs(deadline, 'data-container lookup'))
+    }).trim();
+    let container;
+    try {
+        container = lookup();
+    } catch (error) {
+        if (error.cause?.code !== 'ETIMEDOUT' || !udidPattern.test(simulator)) throw error;
+        trace(`${error.message}\nRetrying the timed-out data-container lookup once for ${simulator}.`);
+        container = lookup();
+    }
+    if (!container) throw new Error('simctl returned an empty iOS app data-container path.');
+    if (!path.isAbsolute(container) || /[\r\n]/.test(container) || !(await fs.stat(container)).isDirectory()) {
+        throw new Error(`Invalid iOS app data-container path: ${container}`);
+    }
+    return container;
+}
+
 async function runIos(mode, producerRoot, outputPath, commit, sdkVersion, targetFramework) {
+    // Leave ten of the workflow's sixteen minutes for launch, results and diagnostics.
+    const containerDeadline = performance.now() + 360_000;
     trace(`Starting ${mode} for ${targetFramework} on ${simulator}`);
     const input = mode === 'verify' ? JSON.stringify(await loadEnvelopes(producerRoot)) : null;
 
-    const dataContainer = simctl(['get_app_container', simulator, bundleId, 'data']).trim();
-    if (!dataContainer) throw new Error('simctl returned an empty iOS app data-container path.');
+    const dataContainer = await appDataContainer(containerDeadline);
     const documentsDirectory = path.join(dataContainer, 'Documents');
     const inputPath = path.join(documentsDirectory, inputFileName);
     const resultPath = path.join(documentsDirectory, resultFileName);

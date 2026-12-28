@@ -52,7 +52,23 @@ case "$2" in
         if [ -n "$FAIL_BOOT" ]; then echo "boot error" >&2; exit 9; fi
         : > booted ;;
     install) if [ -n "$FAIL_INSTALL" ]; then echo "install error" >&2; exit 4; fi ;;
-    get_app_container) echo "$PWD" ;;
+    get_app_container)
+        case "$CONTAINER_MODE" in
+            once|always|then-error)
+                if [ "$CONTAINER_MODE" = always ] || [ ! -f container-timeout ]; then
+                    : > container-timeout
+                    echo "stalled data-container read" >&2
+                    exec sleep 10
+                fi ;;
+        esac
+        case "$CONTAINER_MODE" in
+            error|then-error) echo "container unavailable" >&2; exit 5 ;;
+            empty) ;;
+            relative) echo "relative" ;;
+            missing) echo "$PWD/absent" ;;
+            file) echo "$PWD/commands" ;;
+            *) echo "$PWD" ;;
+        esac ;;
     launch)
         if [ -n "$HANG" ]; then exec sleep 10; fi
         if [ -n "$RESULT" ]; then echo "$RESULT" > Documents/sharplink-result.json; fi
@@ -71,7 +87,7 @@ esac
             env: {
                 ...process.env, PATH: `${cwd}:${process.env.PATH}`, GITHUB_ACTIONS: 'true',
                 IOS_SIMULATOR_UDID: selected, FAIL_BOOT: '', FAIL_INSTALL: '',
-                LIST_MODE: '', HANG: '', RESULT: '', ...env
+                LIST_MODE: '', CONTAINER_MODE: '', HANG: '', RESULT: '', ...env
             }
         });
         assert.ifError(result.error);
@@ -146,6 +162,49 @@ test('install failure remains fatal and is never retried', t => {
     assert.equal(result.status, 1);
     assert.match(result.stderr, /exit=4[\s\S]*install error/);
     assert.equal(read('commands'), `simctl install ${selected} Codec.app\n`);
+});
+
+const containerCommand = `simctl get_app_container ${selected} com.sharplink.codeccompat.ios data\n`;
+
+for (const args of [produce, verify]) {
+    test(`${args[0]} retries only the timed-out container read on the pinned simulator`, t => {
+        const { run, read } = fixture(t);
+        if (args === verify) assert.equal(run(produce, { RESULT: JSON.stringify(corpus) }).status, 0);
+        const before = args === verify ? read('commands').length : 0;
+        const result = run(args, {
+            CONTAINER_MODE: 'once', SHARPLINK_IOS_SIMCTL_TIMEOUT_MS: '250',
+            RESULT: JSON.stringify(args === produce ? corpus : report)
+        });
+        assert.equal(result.status, 0, result.stderr);
+        assert.match(result.stderr, /error=ETIMEDOUT[\s\S]*stalled data-container read[\s\S]*Retrying/);
+        const commands = read('commands').slice(before);
+        assert.ok(commands.startsWith(containerCommand.repeat(2)));
+        assert.equal(commands.match(/simctl get_app_container/g).length, 2);
+        assert.equal(commands.match(/simctl launch/g).length, 1);
+    });
+}
+
+for (const mode of ['always', 'then-error', 'error', 'empty', 'relative', 'missing', 'file']) {
+    test(`container lookup ${mode} fails without launching the app`, t => {
+        const { run, read, cwd } = fixture(t);
+        const result = run(produce, { CONTAINER_MODE: mode, SHARPLINK_IOS_SIMCTL_TIMEOUT_MS: '250' });
+        assert.equal(result.status, 1);
+        const attempts = mode === 'always' || mode === 'then-error' ? 2 : 1;
+        assert.equal(read('commands'), containerCommand.repeat(attempts));
+        if (mode === 'then-error') assert.match(result.stderr, /exit=5[\s\S]*container unavailable/);
+        assert.ok(!existsSync(path.join(cwd, 'absent')));
+    });
+}
+
+test('a local booted alias cannot be resolved again after a container timeout', t => {
+    const { run, read } = fixture(t);
+    const result = run(produce, {
+        GITHUB_ACTIONS: 'false', IOS_SIMULATOR_UDID: '', CONTAINER_MODE: 'once',
+        SHARPLINK_IOS_SIMCTL_TIMEOUT_MS: '250'
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /error=ETIMEDOUT/);
+    assert.equal(read('commands'), containerCommand.replace(selected, 'booted'));
 });
 
 test('hung launch fails with a timestamp and the original timeout, without retrying', t => {

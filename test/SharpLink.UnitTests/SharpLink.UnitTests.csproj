@@ -28,6 +28,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="Protocol/Vectors/*.json"
+                      LogicalName="SharpLink.UnitTests.Protocol.Vectors.%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="TUnit" />
   </ItemGroup>
 

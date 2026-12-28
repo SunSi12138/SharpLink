@@ -1,5 +1,9 @@
-namespace SharpLink.Runtime;
+using System.Buffers.Binary;
+using SharpLink.Sdk;
 
+namespace SharpLink.UnitTests.Protocol;
+
+// Pipe-based test model. Production peer traffic uses RpcSession and ReversePeerTransport.
 internal sealed partial class SymmetricPeerSession
 {
     internal readonly record struct StreamResult(byte[] Body, SharpLinkMetadata? Trailers);

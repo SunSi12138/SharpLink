@@ -46,6 +46,9 @@ internal sealed partial class PreparedContractRoute
     private PreparedGeneration? _generation;
     internal PreparedGeneration Generation => Volatile.Read(ref _generation) ?? CreateGeneration();
     internal PreparedContractRoute? Candidate => Volatile.Read(ref _generation)?.Candidate;
+    // Only an explicitly bound candidate carries its observed server fingerprint.
+    // The receipt's Hash echoes the client declaration, which may be an older subset.
+    internal RpcHash128 CanaryOwner { get; set; }
 
     private PreparedGeneration CreateGeneration()
     {
@@ -81,7 +84,7 @@ internal sealed partial class RpcSession
 
     // The session owns the exchange. The caller and watch can revoke only its publication.
     internal sealed class CanaryBind(PreparedContractRoute primary, ISharpLinkGenerationRouter router,
-        CanaryWatch? watch, CancellationToken caller)
+        CanaryWatch? watch, CancellationToken caller, RpcHash128 owner)
     {
         internal PreparedContractRoute Primary { get; } = primary;
         internal CancellationToken Caller { get; } = caller;
@@ -94,6 +97,7 @@ internal sealed partial class RpcSession
                 (watch is not null && !ReferenceEquals(watch, Primary.Generation.Watcher)) ||
                 Caller.IsCancellationRequested)
                 return false;
+            candidate.CanaryOwner = owner;
             Primary.Generation.Stage(candidate, router);
             Published = true;
             return true;
@@ -128,7 +132,7 @@ internal sealed partial class RpcSession
             ContractBindingWire.AckBytes + signatures.Length * ContractBindingWire.MethodRouteBytes > NegotiatedMaxFramePayloadBytes)
             return false;
         var bind = new ContractBind(observed.Contract, primary.Hash, observed.Target) { Methods = signatures };
-        var candidate = new CanaryBind(primary, router, watch, ct);
+        var candidate = new CanaryBind(primary, router, watch, ct, observed.Hash);
         // Once the slot is acquired, only the session lifetime and its bounded Bind timer
         // can interrupt the exchange. A cancelled waiter need not wait for a late grant.
         var exchange = PrepareContractBindingAsync(bind, CancellationToken.None, canary: candidate);
@@ -165,6 +169,7 @@ internal sealed partial class RpcSession
         using var timer = new CancellationTokenSource(ContractBindingTimeout, RuntimeContext.TimeProvider);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(LifetimeToken, timer.Token);
         PreparedContractRoute retiring;
+        long schemaToken = 0;
         Task drained;
         lock (_preparedBindingGate)
         {
@@ -178,9 +183,21 @@ internal sealed partial class RpcSession
             var keep = promote ? candidate : primary;
             retiring = promote ? primary : candidate;
             primary.Generation.Watcher = null;
+            // A full schema receipt can coexist with a generated subset. Close only the
+            // departing primary's receipt. A newer document may already be bound to R2.
+            Task? schemaDrained = null;
+            if (promote && _schemaBindings is { } bindings &&
+                bindings.TryGetValue(contract, out var schema) && schema.Target == retiring.Target)
+            {
+                bindings.Remove(contract);
+                schemaToken = schema.Token;
+                schemaDrained = schema.Retire();
+            }
             primary.Generation.Keep(keep);
             _preparedBindings[contract] = keep;
             drained = retiring.Retire();
+            if (schemaDrained is not null)
+                drained = Task.WhenAll(drained, schemaDrained);
         }
 
         // The local cut is irreversible. Complete this release under the
@@ -188,6 +205,8 @@ internal sealed partial class RpcSession
         try
         {
             await drained.WaitAsync(budget.Token).ConfigureAwait(false);
+            if (schemaToken != 0)
+                await SendContractBindingReleaseAsync(schemaToken, budget.Token).ConfigureAwait(false);
             await SendContractBindingReleaseAsync(retiring.Token, budget.Token).ConfigureAwait(false);
             return true;
         }

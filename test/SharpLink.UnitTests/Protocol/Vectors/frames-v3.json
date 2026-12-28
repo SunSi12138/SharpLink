@@ -1,0 +1,334 @@
+{
+  "format": "sharplink.portable.frames.v3",
+  "protocolVersion": 3,
+  "description": "Each frame is an independent example. Each hex string includes the 16-byte header. All fixed-width integers are little-endian. Decimal strings preserve 64-bit integers. GUIDs use little-endian first three fields. A route contains a 24-bit slotIndex followed by a 40-bit generation. Metadata is ordered. The int32 field is the complete business payload.",
+  "vectors": [
+    {
+      "name": "handshake-request",
+      "type": 0,
+      "flags": 0,
+      "priority": 0,
+      "requestId": "0",
+      "payloadLength": 115,
+      "payload": {
+        "minorVersion": 0,
+        "maxFramePayloadBytes": 65536,
+        "streamReceiveWindowBytes": 8192,
+        "connectionReceiveWindowBytes": 32768,
+        "supportedCapabilities": "61",
+        "requiredCapabilities": "32",
+        "responseCompressionPreferenceGeneration": "9",
+        "allowResponseCompression": true,
+        "compressionProfiles": [],
+        "authenticationHex": "aabbcc",
+        "desired": [
+          {
+            "contractId": "72623859790382856",
+            "hashHigh": "9843086184167632639",
+            "hashLow": "1161981756646125696",
+            "required": true,
+            "methods": [
+              {
+                "methodId": "-123456789",
+                "signatureHash": "18364758544493064720"
+              }
+            ]
+          }
+        ],
+        "exposed": []
+      },
+      "hex": "8a00000073000000000000000000000000003d0000000000000020000000000000000000010000200000008000000900000000000000010003aabbcc010000000807060504030201ffeeddccbbaa99888070605040302010000000000000000000000000000000000000000000000000010100eb32a4f8ffffffff1032547698badcfe"
+    },
+    {
+      "name": "handshake-response",
+      "type": 1,
+      "flags": 0,
+      "priority": 0,
+      "requestId": "0",
+      "payloadLength": 157,
+      "payload": {
+        "minorVersion": 0,
+        "maxFramePayloadBytes": 65536,
+        "streamReceiveWindowBytes": 8192,
+        "connectionReceiveWindowBytes": 32768,
+        "negotiatedCapabilities": "61",
+        "compressionProfile": null,
+        "bindings": [
+          {
+            "status": 0,
+            "contractId": "72623859790382856",
+            "hashHigh": "9843086184167632639",
+            "hashLow": "1161981756646125696",
+            "server": "00112233-4455-4677-8899-aabbccddeeff",
+            "registryEpoch": "10112233-4455-4677-8899-aabbccddeeff",
+            "physicalSession": "20112233-4455-4677-8899-aabbccddeeff",
+            "bindingId": "8589934595",
+            "registration": "30112233-4455-4677-8899-aabbccddeeff",
+            "publication": "17",
+            "routes": [
+              {
+                "methodId": "-123456789",
+                "slotIndex": 259,
+                "generation": "552182264000"
+              }
+            ]
+          }
+        ]
+      },
+      "hex": "8a0100009d000000000000000000000000003d0000000000000000000100002000000080000000010000000000000000000807060504030201ffeeddccbbaa9988807060504030201033221100554477468899aabbccddeeff33221110554477468899aabbccddeeff33221120554477468899aabbccddeeff030000000200000033221130554477468899aabbccddeeff110000000000000001000000eb32a4f8ffffffff030100c0b0a09080"
+    },
+    {
+      "name": "contract-manifest",
+      "type": 13,
+      "flags": 0,
+      "priority": 2,
+      "requestId": "0",
+      "payloadLength": 36,
+      "payload": {
+        "generation": "17",
+        "contracts": [
+          {
+            "contractId": "72623859790382856",
+            "hashHigh": "9843086184167632639",
+            "hashLow": "1161981756646125696"
+          }
+        ]
+      },
+      "hex": "8a0d00022400000000000000000000001100000000000000010000000807060504030201ffeeddccbbaa99888070605040302010"
+    },
+    {
+      "name": "bind",
+      "type": 244,
+      "flags": 0,
+      "priority": 2,
+      "requestId": "1",
+      "payloadLength": 64,
+      "payload": {
+        "contractId": "72623859790382856",
+        "hashHigh": "9843086184167632639",
+        "hashLow": "1161981756646125696",
+        "registration": "30112233-4455-4677-8899-aabbccddeeff",
+        "publication": "17",
+        "methods": [
+          {
+            "methodId": "-123456789",
+            "signatureHash": "18364758544493064720"
+          }
+        ]
+      },
+      "hex": "8af400024000000001000000000000000807060504030201ffeeddccbbaa9988807060504030201033221130554477468899aabbccddeeff1100000000000000eb32a4f8ffffffff1032547698badcfe"
+    },
+    {
+      "name": "bind-ack",
+      "type": 245,
+      "flags": 0,
+      "priority": 2,
+      "requestId": "1",
+      "payloadLength": 132,
+      "payload": {
+        "status": 0,
+        "contractId": "72623859790382856",
+        "hashHigh": "9843086184167632639",
+        "hashLow": "1161981756646125696",
+        "server": "00112233-4455-4677-8899-aabbccddeeff",
+        "registryEpoch": "10112233-4455-4677-8899-aabbccddeeff",
+        "physicalSession": "20112233-4455-4677-8899-aabbccddeeff",
+        "bindingId": "8589934595",
+        "registration": "30112233-4455-4677-8899-aabbccddeeff",
+        "publication": "17",
+        "routes": [
+          {
+            "methodId": "-123456789",
+            "slotIndex": 259,
+            "generation": "552182264000"
+          }
+        ]
+      },
+      "hex": "8af5000284000000010000000000000000000000000000000807060504030201ffeeddccbbaa9988807060504030201033221100554477468899aabbccddeeff33221110554477468899aabbccddeeff33221120554477468899aabbccddeeff030000000200000033221130554477468899aabbccddeeff110000000000000001000000eb32a4f8ffffffff030100c0b0a09080"
+    },
+    {
+      "name": "request",
+      "type": 4,
+      "flags": 128,
+      "priority": 2,
+      "requestId": "72623859790382857",
+      "payloadLength": 12,
+      "payload": {
+        "slotIndex": 259,
+        "generation": "552182264000",
+        "int32": -42
+      },
+      "hex": "8a0480020c0000000907060504030201030100c0b0a09080d6ffffff"
+    },
+    {
+      "name": "response",
+      "type": 5,
+      "flags": 0,
+      "priority": 1,
+      "requestId": "72623859790382857",
+      "payloadLength": 4,
+      "payload": {
+        "int32": 42
+      },
+      "hex": "8a0500010400000009070605040302012a000000"
+    },
+    {
+      "name": "request-timed-metadata",
+      "type": 4,
+      "flags": 172,
+      "priority": 2,
+      "requestId": "3",
+      "payloadLength": 33,
+      "payload": {
+        "slotIndex": 259,
+        "generation": "552182264000",
+        "timeBudgetTicks": "1250000",
+        "metadata": [
+          {
+            "key": "x-id",
+            "value": "π"
+          }
+        ],
+        "int32": 16909060
+      },
+      "hex": "8a04ac02210000000300000000000000030100c0b0a09080d012130000000000090000000104782d696402cf8004030201"
+    },
+    {
+      "name": "response-metadata",
+      "type": 5,
+      "flags": 8,
+      "priority": 1,
+      "requestId": "3",
+      "payloadLength": 19,
+      "payload": {
+        "metadata": [
+          {
+            "key": "x-node",
+            "value": "s1"
+          }
+        ],
+        "int32": -2147483648
+      },
+      "hex": "8a0508011300000003000000000000000b0000000106782d6e6f646502733100000080"
+    },
+    {
+      "name": "response-error",
+      "type": 5,
+      "flags": 1,
+      "priority": 1,
+      "requestId": "5",
+      "payloadLength": 11,
+      "payload": {
+        "code": 12,
+        "detailCode": 4660,
+        "message": "bad π"
+      },
+      "hex": "8a0501010b00000005000000000000000c0034120662616420cf80"
+    },
+    {
+      "name": "stream-data",
+      "type": 7,
+      "flags": 0,
+      "priority": 3,
+      "requestId": "7",
+      "payloadLength": 6,
+      "payload": {
+        "streamId": 1,
+        "int32": 17
+      },
+      "hex": "8a070003060000000700000000000000010011000000"
+    },
+    {
+      "name": "window-update",
+      "type": 9,
+      "flags": 0,
+      "priority": 0,
+      "requestId": "7",
+      "payloadLength": 6,
+      "payload": {
+        "streamId": 1,
+        "credit": 4096
+      },
+      "hex": "8a090000060000000700000000000000010000100000"
+    },
+    {
+      "name": "stream-complete",
+      "type": 8,
+      "flags": 0,
+      "priority": 3,
+      "requestId": "7",
+      "payloadLength": 2,
+      "payload": {
+        "streamId": 1
+      },
+      "hex": "8a0800030200000007000000000000000100"
+    },
+    {
+      "name": "stream-trailers",
+      "type": 8,
+      "flags": 8,
+      "priority": 3,
+      "requestId": "7",
+      "payloadLength": 16,
+      "payload": {
+        "streamId": 0,
+        "metadata": [
+          {
+            "key": "x-end",
+            "value": "ok"
+          }
+        ]
+      },
+      "hex": "8a08080310000000070000000000000000000a0000000105782d656e64026f6b"
+    },
+    {
+      "name": "cancel",
+      "type": 6,
+      "flags": 0,
+      "priority": 0,
+      "requestId": "9",
+      "payloadLength": 1,
+      "payload": {
+        "reason": 2
+      },
+      "hex": "8a06000001000000090000000000000002"
+    },
+    {
+      "name": "health-check",
+      "type": 11,
+      "flags": 0,
+      "priority": 0,
+      "requestId": "11",
+      "payloadLength": 0,
+      "payload": {},
+      "hex": "8a0b0000000000000b00000000000000"
+    },
+    {
+      "name": "release",
+      "type": 246,
+      "flags": 0,
+      "priority": 2,
+      "requestId": "0",
+      "payloadLength": 8,
+      "payload": {
+        "bindingId": "8589934595"
+      },
+      "hex": "8af600020800000000000000000000000300000002000000"
+    },
+    {
+      "name": "go-away",
+      "type": 10,
+      "flags": 1,
+      "priority": 0,
+      "requestId": "0",
+      "payloadLength": 18,
+      "payload": {
+        "lastAcceptedRequestId": "72623859790382857",
+        "code": 10,
+        "detailCode": 0,
+        "message": "drain"
+      },
+      "hex": "8a0a010012000000000000000000000009070605040302010a00000005647261696e"
+    }
+  ]
+}

@@ -89,7 +89,7 @@ internal sealed partial class RpcSession
         using var timer = new ContractBindingTimer(RuntimeContext.TimeProvider, logger);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(LifetimeToken, timer.Token, cancellationToken);
         var ct = timeout.Token;
-        var pending = new PendingContractBind(bind, queuePreparation);
+        PendingContractBind pending;
         ulong operation;
         while (true)
         {
@@ -101,6 +101,14 @@ internal sealed partial class RpcSession
                 ct.ThrowIfCancellationRequested();
                 if (!queuePreparation || _pendingContractBind is not { QueuePreparation: true })
                 {
+                    // An unqualified same-hash Bind still selects R1 on the server. Only
+                    // a retained candidate on this session can redirect a matching schema
+                    // to R2. Choose and record Expected atomically with taking the Bind slot.
+                    if (schema && bind.Expected == default &&
+                        _preparedBindings.TryGetValue(bind.Contract, out var primary) &&
+                        primary.CanaryOwner == bind.Hash && !bind.Hash.IsEmpty)
+                        bind = bind with { Expected = primary.Target };
+                    pending = new PendingContractBind(bind, queuePreparation);
                     operation = BeginContractBindLocked(pending, resuming, localModule, canary, schema);
                     break;
                 }

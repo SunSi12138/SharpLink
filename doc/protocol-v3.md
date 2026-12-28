@@ -2,6 +2,8 @@
 
 SharpLink 4.0 使用 Protocol v3，当前 minor 为 0。本文说明如何配置连接、判断契约是否可用，以及排查帧解析、绑定和 Peer 回调问题。协议设计见 [RFC-001](rfc/4.0/RFC-001-protocol-v3-and-auto-binding.md)。
 
+实现其他语言的编解码器时，可按[可移植二进制规范](portable-wire-profile.md)核对帧头、Schema 和载荷字节。
+
 ## 版本边界
 
 | 项目 | SharpLink 3.x | SharpLink 4.0 |

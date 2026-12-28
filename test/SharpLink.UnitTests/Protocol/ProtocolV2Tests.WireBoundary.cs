@@ -2,18 +2,24 @@ namespace SharpLink.UnitTests.Protocol;
 
 public partial class ProtocolV2Tests
 {
+    // The model types live in the test assembly. Check the actual product exports
+    // by name so reintroducing a public copy in either assembly fails the test.
+    private static IEnumerable<Type> GetWireExports()
+    {
+        foreach (var assembly in new[] { typeof(ProtocolV3Constants).Assembly, typeof(ProtocolV2FrameParser).Assembly })
+            foreach (var type in assembly.GetExportedTypes())
+                yield return type;
+    }
+
     [Test]
     public void WireImplementationsStayInternalWhileTransportAndPeerContractsRemainVisible()
     {
-        foreach (var assembly in new[] { typeof(ProtocolV3Constants).Assembly, typeof(ProtocolV2FrameParser).Assembly })
+        foreach (var type in GetWireExports())
         {
-            foreach (var type in assembly.GetExportedTypes())
-            {
-                Ensure(!type.Name.StartsWith("ProtocolV2", StringComparison.Ordinal) &&
-                       !type.Name.StartsWith("ProtocolV3", StringComparison.Ordinal) &&
-                       type != typeof(PeerGoAwayFrame),
-                    $"Wire implementation exposed by {assembly.GetName().Name}: {type.FullName}");
-            }
+            Ensure(!type.Name.StartsWith("ProtocolV2", StringComparison.Ordinal) &&
+                   !type.Name.StartsWith("ProtocolV3", StringComparison.Ordinal) &&
+                   type.Name != nameof(PeerGoAwayFrame),
+                $"Wire implementation exposed by {type.Assembly.GetName().Name}: {type.FullName}");
         }
 
         Ensure(typeof(SharpLinkProtocolOptions).IsVisible && typeof(RpcFramePriority).IsVisible &&
@@ -30,9 +36,13 @@ public partial class ProtocolV2Tests
                peer.GetMethod(nameof(IPeerSession.InitiateGoAwayAsync)) is not null,
             "peer applications need typed service access and graceful shutdown");
         Ensure(peer.GetMethod(nameof(IRawPeerSession.InvokeRawAsync)) is null &&
-               !typeof(IRawPeerSession).IsVisible && !typeof(RpcRouteId).IsVisible &&
-               !typeof(PeerInboundCallContext).IsVisible && !typeof(PeerServiceHandler).IsVisible,
+               !typeof(IRawPeerSession).IsVisible && !typeof(RpcRouteId).IsVisible,
             "connection-local route handles and raw dispatch belong to the protocol implementation");
+        foreach (var type in GetWireExports())
+        {
+            Ensure(type.Name != nameof(PeerInboundCallContext) && type.Name != nameof(PeerServiceHandler),
+                $"Raw peer dispatch exposed by {type.Assembly.GetName().Name}: {type.FullName}");
+        }
     }
 
     [Test]

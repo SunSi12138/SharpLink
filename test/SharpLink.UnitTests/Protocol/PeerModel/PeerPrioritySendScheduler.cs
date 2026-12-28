@@ -1,6 +1,10 @@
-namespace SharpLink.Runtime;
+using System.IO.Pipelines;
+
+namespace SharpLink.UnitTests.Protocol;
 
 /// <summary>
+/// Test scheduler for the pipe-based peer model. Production scheduling lives in
+/// SharpLink.Runtime/RpcSession.SendPump.Lanes.cs.
 /// One writer, four FIFO lanes. Budget reservations include the frame in FlushAsync.
 /// Responses and control frames have independent capacity even under bulk backpressure.
 /// </summary>
