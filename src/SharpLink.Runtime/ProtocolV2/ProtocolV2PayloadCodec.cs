@@ -2,7 +2,7 @@ using System.Text;
 
 namespace SharpLink.Runtime;
 
-/// <summary>Encodes and decodes Protocol v2 control and error payloads.</summary>
+/// <summary>Encodes and decodes control and error payloads carried in Protocol v3 frames.</summary>
 internal static partial class ProtocolV2PayloadCodec
 {
     private const ProtocolV2Capabilities RecognizedCapabilities =

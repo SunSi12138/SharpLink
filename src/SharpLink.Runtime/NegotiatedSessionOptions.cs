@@ -1,6 +1,6 @@
 namespace SharpLink.Runtime;
 
-/// <summary>Immutable result of one successful Protocol v2 handshake.</summary>
+/// <summary>Immutable result of one successful Protocol v3 handshake.</summary>
 internal sealed class NegotiatedSessionOptions
 {
     internal NegotiatedSessionOptions(

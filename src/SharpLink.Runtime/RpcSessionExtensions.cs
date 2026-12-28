@@ -1,6 +1,6 @@
 namespace SharpLink.Runtime;
 
-/// <summary>Writes Protocol v2 control, response, and streaming frames through an RPC session.</summary>
+/// <summary>Writes Protocol v3 control, response, and streaming frames through an RPC session.</summary>
 internal static class RpcSessionExtensions
 {
     extension(RpcSession session)
