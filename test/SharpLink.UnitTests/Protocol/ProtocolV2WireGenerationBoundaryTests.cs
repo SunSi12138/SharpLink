@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.IO.Pipelines;
 using System.Linq;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using SharpLink.Sdk;
 
@@ -52,6 +53,7 @@ public class ProtocolV2WireGenerationBoundaryTests
 
         VerifyProtocolV3FramingHandshakeAutoBindAndCanary();
         VerifySymmetricPeerRpcChaosAndIsolationAsync().GetAwaiter().GetResult();
+        VerifySchemaIntrospectionTranscodingAndJsonRpcAsync().GetAwaiter().GetResult();
     }
 
     private static void VerifyProtocolV3FramingHandshakeAutoBindAndCanary()
@@ -428,6 +430,170 @@ public class ProtocolV2WireGenerationBoundaryTests
         await g1.Reader.CompleteAsync();
         await g2.Writer.CompleteAsync();
         await g2.Reader.CompleteAsync();
+    }
+
+    private static async Task VerifySchemaIntrospectionTranscodingAndJsonRpcAsync()
+    {
+        // Build a nested pure-data contract schema: Pricing.Quote(OrderDto) -> QuoteResult.
+        var types = new SchemaTypeDescriptor[]
+        {
+            new("int64", SchemaTypeKind.Int64),                                 // 0
+            new("string", SchemaTypeKind.String),                               // 1
+            new("float64", SchemaTypeKind.Float64),                             // 2
+            new("nullable_float64", SchemaTypeKind.Nullable, ElementTypeIndex: 2), // 3
+            new("LineItem", SchemaTypeKind.Struct, Fields: new SchemaFieldDescriptor[]
+            {
+                new(0, "sku", 1),
+                new(1, "price", 2)
+            }),                                                                 // 4
+            new("LineItem[]", SchemaTypeKind.Array, ElementTypeIndex: 4),       // 5
+            new("OrderDto", SchemaTypeKind.Struct, Fields: new SchemaFieldDescriptor[]
+            {
+                new(0, "orderId", 0),
+                new(1, "customer", 1),
+                new(2, "items", 5),
+                new(3, "discount", 3)
+            }),                                                                 // 6
+            new("QuoteResult", SchemaTypeKind.Struct, Fields: new SchemaFieldDescriptor[]
+            {
+                new(0, "orderId", 0),
+                new(1, "total", 2)
+            })                                                                  // 7
+        };
+        var methods = new SchemaMethodDescriptor[]
+        {
+            new("Quote", 101, 0x11223344UL, RequestTypeIndex: 6, ResponseTypeIndex: 7),
+            new("Notify", 102, 0x55667788UL, RequestTypeIndex: 0, ResponseTypeIndex: -1, IsOneWay: true)
+        };
+        var schema = new SharpLinkContractSchema("Pricing", "1.0.0", 42, types, methods);
+        SharpLinkSchemaValidator.Validate(schema);
+
+        // 1. Adversarial schemas must fail-closed (oversize, cycle, deep nesting, unknown kind).
+        var oversizeFail = Capture(() => SharpLinkSchemaValidator.Validate(
+            schema, new SharpLinkSchemaValidationOptions { MaxSchemaBytes = 64 }, serializedByteLength: 128));
+        Ensure(oversizeFail.Code == SharpLinkErrorCode.ResourceExhausted,
+            "oversized schema must fail-closed with ResourceExhausted");
+
+        var cyclicSchema = new SharpLinkContractSchema("BadCycle", "1.0", 1,
+            [new("NodeA", SchemaTypeKind.Nullable, ElementTypeIndex: 1), new("NodeB", SchemaTypeKind.Array, ElementTypeIndex: 0)],
+            []);
+        var cycleFail = Capture(() => SharpLinkSchemaValidator.Validate(cyclicSchema));
+        Ensure(cycleFail.Code == SharpLinkErrorCode.ProtocolViolation,
+            "cyclic schema graph must fail-closed with ProtocolViolation");
+
+        var deepTypes = new SchemaTypeDescriptor[10];
+        deepTypes[0] = new("leaf", SchemaTypeKind.Int32);
+        for (var i = 1; i < deepTypes.Length; i++)
+            deepTypes[i] = new($"wrap{i}", SchemaTypeKind.Nullable, ElementTypeIndex: i - 1);
+        var depthFail = Capture(() => SharpLinkSchemaValidator.Validate(
+            new SharpLinkContractSchema("Deep", "1.0", 2, deepTypes, []),
+            new SharpLinkSchemaValidationOptions { MaxNestingDepth = 4 }));
+        Ensure(depthFail.Code == SharpLinkErrorCode.ResourceExhausted,
+            "schema exceeding MaxNestingDepth must fail-closed with ResourceExhausted");
+
+        var unknownKindFail = Capture(() => SharpLinkSchemaValidator.Validate(
+            new SharpLinkContractSchema("BadKind", "1.0", 3, [new("X", (SchemaTypeKind)255)], [])));
+        Ensure(unknownKindFail.Code == SharpLinkErrorCode.ProtocolViolation,
+            "unknown SchemaTypeKind must fail-closed with ProtocolViolation");
+
+        // 2. Mode 2b streaming JSON <-> SharpPack transcoding (reordered object keys == positional array bytes).
+        var namedJson = """{"discount":0.1,"items":[{"price":12.5,"sku":"A1"},{"price":7.5,"sku":"B2"}],"customer":"alice","orderId":7001}"""u8;
+        var positionalJson = """[7001,"alice",[["A1",12.5],["B2",7.5]],0.1]"""u8;
+        var binNamed = new ArrayBufferWriter<byte>();
+        var binPositional = new ArrayBufferWriter<byte>();
+        StreamingJsonSharpPackTranscoder.TranscodeJsonToBinary(namedJson, schema, 6, binNamed);
+        StreamingJsonSharpPackTranscoder.TranscodeJsonToBinary(positionalJson, schema, 6, binPositional);
+        Ensure(binNamed.WrittenSpan.SequenceEqual(binPositional.WrittenSpan),
+            "named JSON with arbitrary key order must transcode to identical positional SharpPack bytes");
+
+        var roundtripJsonBuf = new ArrayBufferWriter<byte>();
+        using (var jw = new Utf8JsonWriter(roundtripJsonBuf))
+            StreamingJsonSharpPackTranscoder.TranscodeBinaryToJson(binNamed.WrittenSpan, schema, 6, jw);
+        using (var parsed = JsonDocument.Parse(roundtripJsonBuf.WrittenMemory))
+        {
+            var root = parsed.RootElement;
+            Ensure(root.GetProperty("orderId").GetInt64() == 7001 &&
+                   root.GetProperty("customer").GetString() == "alice" &&
+                   root.GetProperty("items").GetArrayLength() == 2 &&
+                   Math.Abs(root.GetProperty("discount").GetDouble() - 0.1) < 1e-9,
+                "binary-to-JSON transcoding must preserve all nested struct/array/nullable values");
+        }
+
+        // 3. JSON-RPC 2.0 boundary bridge: Unary, OneWay, Batch, opt-in schema introspection, $/cancelRequest, error mapping.
+        var oneWayObserved = 0L;
+        var cancelStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handlers = new Dictionary<string, Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>>>(StringComparer.Ordinal)
+        {
+            ["Quote"] = async (reqBin, ct) =>
+            {
+                var orderId = BinaryPrimitives.ReadInt64LittleEndian(reqBin.Span);
+                if (orderId == 9999)
+                {
+                    cancelStarted.TrySetResult();
+                    await Task.Delay(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
+                }
+                var outBytes = new byte[16];
+                BinaryPrimitives.WriteInt64LittleEndian(outBytes.AsSpan(0, 8), orderId);
+                BinaryPrimitives.WriteInt64LittleEndian(outBytes.AsSpan(8, 8), BitConverter.DoubleToInt64Bits(42.5));
+                return outBytes;
+            },
+            ["Notify"] = (reqBin, _) =>
+            {
+                Interlocked.Exchange(ref oneWayObserved, BinaryPrimitives.ReadInt64LittleEndian(reqBin.Span));
+                return ValueTask.FromResult(ReadOnlyMemory<byte>.Empty);
+            }
+        };
+
+        // Introspection disabled by default.
+        var defaultBridge = new JsonRpcBridgeDispatcher();
+        defaultBridge.RegisterContract(schema, handlers);
+        var deniedIntrospect = await defaultBridge.HandleMessageAsync(
+            """{"jsonrpc":"2.0","id":1,"method":"sharplink.schema.list"}"""u8.ToArray());
+        Ensure(deniedIntrospect is not null && Encoding.UTF8.GetString(deniedIntrospect).Contains("-32601", StringComparison.Ordinal),
+            "schema introspection must be disabled by default");
+
+        // Enabled introspection + Unary + OneWay + Batch + $/cancelRequest + server callback ID domain separation.
+        var bridge = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions { EnableSchemaIntrospection = true, MaxBatchSize = 2 });
+        bridge.RegisterContract(schema, handlers);
+
+        var unaryResp = await bridge.HandleMessageAsync(
+            """{"jsonrpc":"2.0","id":10,"method":"Pricing.Quote","params":{"orderId":7001,"customer":"alice","items":[],"discount":null}}"""u8.ToArray());
+        Ensure(unaryResp is not null &&
+               Encoding.UTF8.GetString(unaryResp).Contains("\"orderId\":7001", StringComparison.Ordinal) &&
+               Encoding.UTF8.GetString(unaryResp).Contains("\"total\":42.5", StringComparison.Ordinal),
+            "JSON-RPC unary bridge must invoke binary handler and encode JSON result");
+
+        var oneWayResp = await bridge.HandleMessageAsync(
+            """{"jsonrpc":"2.0","method":"Pricing.Notify","params":8888}"""u8.ToArray());
+        Ensure(oneWayResp is null && Volatile.Read(ref oneWayObserved) == 8888,
+            "JSON-RPC notification must invoke OneWay handler without sending a reply");
+
+        var schemaGet = await bridge.HandleMessageAsync(
+            """{"jsonrpc":"2.0","id":11,"method":"sharplink.schema.get","params":{"contract":"Pricing"}}"""u8.ToArray());
+        Ensure(schemaGet is not null && Encoding.UTF8.GetString(schemaGet).Contains("\"contractName\":\"Pricing\"", StringComparison.Ordinal),
+            "opt-in sharplink.schema.get must return pure-data contract metadata");
+
+        var oversizedBatch = await bridge.HandleMessageAsync(
+            """[{"jsonrpc":"2.0","id":1,"method":"sharplink.schema.list"},{"jsonrpc":"2.0","id":2,"method":"sharplink.schema.list"},{"jsonrpc":"2.0","id":3,"method":"sharplink.schema.list"}]"""u8.ToArray());
+        Ensure(oversizedBatch is not null && Encoding.UTF8.GetString(oversizedBatch).Contains("-32004", StringComparison.Ordinal),
+            "oversized JSON-RPC batch must fail with -32004 (ResourceExhausted)");
+
+        var slowCall = bridge.HandleMessageAsync(
+            """{"jsonrpc":"2.0","id":77,"method":"Pricing.Quote","params":{"orderId":9999,"customer":"bob","items":[],"discount":null}}"""u8.ToArray()).AsTask();
+        await cancelStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        _ = await bridge.HandleMessageAsync("""{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":77}}"""u8.ToArray());
+        var canceledResp = await slowCall.WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(canceledResp is not null &&
+               Encoding.UTF8.GetString(canceledResp).Contains("-32001", StringComparison.Ordinal) &&
+               Encoding.UTF8.GetString(canceledResp).Contains("\"Cancelled\"", StringComparison.Ordinal),
+            "$/cancelRequest must cancel active request and map to -32001 Cancelled");
+
+        Ensure(bridge.AllocateServerCallbackId() == "s:1" &&
+               bridge.AllocateServerCallbackId() == "s:2" &&
+               JsonRpcErrorCodeMapper.ToJsonRpcCode(SharpLinkErrorCode.DeadlineExceeded) == -32002 &&
+               JsonRpcErrorCodeMapper.ToJsonRpcCode(SharpLinkErrorCode.AuthenticationRejected) == -32005 &&
+               JsonRpcErrorCodeMapper.ToJsonRpcCode(SharpLinkErrorCode.AuthorizationDenied) == -32007,
+            "server callback IDs must be domain-separated and SharpLinkErrorCode mappings must match RFC-004");
     }
 
     private static SharpLinkException Capture(Action action)
