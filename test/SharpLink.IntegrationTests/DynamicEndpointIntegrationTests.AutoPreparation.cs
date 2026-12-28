@@ -7,6 +7,8 @@ public sealed partial class DynamicEndpointIntegrationTests
     private static readonly SharpLinkReconnectPolicy RefillPolicy =
         new(TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(1), 1, 1, 1, TimeSpan.Zero);
 
+    // During a staged bind the test may hold client time still. Use the same
+    // clock on those servers so a real-time heartbeat cannot evict the peer.
     private static async Task PublishAdditionAsync(ControllableResolver resolver, ManualTimeProvider clock,
         SharpLinkEndpointSnapshot snapshot)
     {
@@ -21,11 +23,11 @@ public sealed partial class DynamicEndpointIntegrationTests
     [NotInParallel]
     public async Task AutoPrepareShouldIsolateContractFailuresAndBackoff()
     {
-        await using var first = await TcpServerScope.StartAsync("first");
-        await using var second = await TcpServerScope.StartAsync("second");
+        var clock = new ManualTimeProvider();
+        await using var first = await TcpServerScope.StartAsync("first", clock);
+        await using var second = await TcpServerScope.StartAsync("second", clock);
         var initial = Endpoint("first", first.Port, "blue");
         var resolver = new ControllableResolver(new SharpLinkEndpointSnapshot(1, [initial]));
-        var clock = new ManualTimeProvider();
         await using var client = SharpClientBuilder.Create().DisableRequestTimeout().UseTimeProvider(clock)
             .UseReconnectPolicy(RefillPolicy)
             .UseEndpointResolver(resolver, SharpLinkTransportFactories.Sockets())
@@ -85,14 +87,14 @@ public sealed partial class DynamicEndpointIntegrationTests
     [NotInParallel]
     public async Task AutoPrepareShouldBackOffForTheCohortCapturedAfterAnotherContractWaits()
     {
-        await using var first = await TcpServerScope.StartAsync("first");
-        await using var second = await TcpServerScope.StartAsync("second");
-        await using var third = await TcpServerScope.StartAsync("third");
+        var clock = new ManualTimeProvider();
+        await using var first = await TcpServerScope.StartAsync("first", clock);
+        await using var second = await TcpServerScope.StartAsync("second", clock);
+        await using var third = await TcpServerScope.StartAsync("third", clock);
         var one = Endpoint("first", first.Port, "blue");
         var two = Endpoint("second", second.Port, "green");
         var three = Endpoint("third", third.Port, "green");
         var resolver = new ControllableResolver(new SharpLinkEndpointSnapshot(1, [one]));
-        var clock = new ManualTimeProvider();
         await using var client = SharpClientBuilder.Create().DisableRequestTimeout().UseTimeProvider(clock)
             .UseReconnectPolicy(RefillPolicy)
             .UseEndpointResolver(resolver, SharpLinkTransportFactories.Sockets())
@@ -152,12 +154,12 @@ public sealed partial class DynamicEndpointIntegrationTests
     [Arguments(true)]
     public async Task AutoPrepareShouldRecheckAJoinedRejectionAfterSnapshotChange(bool manifestOnly)
     {
-        await using var first = await TcpServerScope.StartAsync("first");
-        await using var second = await TcpServerScope.StartAsync("second");
+        var clock = new ManualTimeProvider();
+        await using var first = await TcpServerScope.StartAsync("first", clock);
+        await using var second = await TcpServerScope.StartAsync("second", clock);
         var one = Endpoint("first", first.Port, "blue");
         var two = Endpoint("second", second.Port, "green");
         var resolver = new ControllableResolver(new SharpLinkEndpointSnapshot(1, [one]));
-        var clock = new ManualTimeProvider();
         await using var client = SharpClientBuilder.Create().DisableRequestTimeout().UseTimeProvider(clock)
             .UseReconnectPolicy(RefillPolicy)
             .UseEndpointResolver(resolver, SharpLinkTransportFactories.Sockets())
@@ -228,19 +230,42 @@ public sealed partial class DynamicEndpointIntegrationTests
     [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "PublishRemoteContractManifest")]
     private static extern void PublishManifest(SharpLinkClient client, RpcSession session, ProtocolV2ContractManifest manifest);
 
+    private sealed class PreparationWaitClock(ManualTimeProvider clock) : TimeProvider
+    {
+        private int _delayedThread;
+
+        internal void DelayNextTimerOnThisThread()
+            => Volatile.Write(ref _delayedThread, Environment.CurrentManagedThreadId);
+
+        public override long TimestampFrequency => clock.TimestampFrequency;
+        public override long GetTimestamp() => clock.GetTimestamp();
+        public override DateTimeOffset GetUtcNow() => clock.GetUtcNow();
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            // Only the joining waiter is charged. Neither the original bind
+            // nor a timer on a background thread can consume this advance.
+            var current = Environment.CurrentManagedThreadId;
+            if (Interlocked.CompareExchange(ref _delayedThread, 0, current) == current)
+                clock.Advance(TimeSpan.FromMilliseconds(100));
+            return clock.CreateTimer(callback, state, dueTime, period);
+        }
+    }
+
     [Test]
     [NotInParallel]
     public async Task AutoPrepareShouldLetExplicitWaitersFinishALargerCohort()
     {
-        await using var first = await TcpServerScope.StartAsync("first");
-        await using var second = await TcpServerScope.StartAsync("second");
-        await using var third = await TcpServerScope.StartAsync("third");
+        var clock = new ManualTimeProvider();
+        await using var first = await TcpServerScope.StartAsync("first", clock);
+        await using var second = await TcpServerScope.StartAsync("second", clock);
+        await using var third = await TcpServerScope.StartAsync("third", clock);
         var one = Endpoint("first", first.Port, "blue");
         var two = Endpoint("second", second.Port, "green");
         var three = Endpoint("third", third.Port, "green");
         var resolver = new ControllableResolver(new SharpLinkEndpointSnapshot(1, [one]));
-        var clock = new ManualTimeProvider();
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout().UseTimeProvider(clock)
+        var clientClock = new PreparationWaitClock(clock);
+        await using var client = SharpClientBuilder.Create().DisableRequestTimeout().UseTimeProvider(clientClock)
             .UseReconnectPolicy(RefillPolicy)
             .UseEndpointResolver(resolver, SharpLinkTransportFactories.Sockets())
             .UseCluster(options => options.MinReadyEndpoints = 3)
@@ -275,8 +300,12 @@ public sealed partial class DynamicEndpointIntegrationTests
         await PublishAdditionAsync(resolver, clock, new(3, [one, two, three]));
         await client.WaitForReadinessAsync(3).AsTask().WaitAsync(timeout);
         var survivor = channel.PrepareAsync(timeout).AsTask();
-        var impatient = channel.PrepareAsync(TimeSpan.FromMilliseconds(200)).AsTask();
-        clock.Advance(TimeSpan.FromMilliseconds(100));
+        var shortBudget = TimeSpan.FromMilliseconds(200);
+        var due = clock.GetTimestamp() + shortBudget.Ticks;
+        clientClock.DelayNextTimerOnThisThread();
+        var impatient = channel.PrepareAsync(shortBudget).AsTask();
+        Ensure(clock.GetTimestamp() == due - TimeSpan.FromMilliseconds(100).Ticks &&
+               clock.HasActiveTimerAt(due), "installing the waiter must not extend its original deadline");
         publish.TrySetResult();
         await largerStaged.Task.WaitAsync(timeout);
         clock.Advance(TimeSpan.FromMilliseconds(100));

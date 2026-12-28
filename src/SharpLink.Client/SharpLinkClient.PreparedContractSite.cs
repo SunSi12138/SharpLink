@@ -333,14 +333,16 @@ internal sealed partial class SharpLinkClient
                     if (start)
                         StartPreparation(operation);
                     cancellationToken.ThrowIfCancellationRequested();
-                    var remaining = deadline.GetRemaining(clock);
-                    if (remaining <= TimeSpan.Zero)
-                        throw CreateDeadlineExceededException();
                     PreparedBindingSite prepared;
                     try
                     {
-                        prepared = await operation.Completion.Task.WaitAsync(remaining, clock, cancellationToken)
-                            .ConfigureAwait(false);
+                        // Each join uses the original absolute deadline. Timer creation
+                        // and the transition to a larger cohort consume the same budget.
+                        var completion = operation.Completion.Task;
+                        if (!await SharpLinkTimer.WaitAsync(completion, deadline, clock, cancellationToken)
+                                .ConfigureAwait(false))
+                            throw CreateDeadlineExceededException();
+                        prepared = await completion.ConfigureAwait(false);
                     }
                     catch (TimeoutException) { throw CreateDeadlineExceededException(); }
                     catch (SharpLinkException error) when (!start && automaticManifest is not null &&
