@@ -454,6 +454,19 @@ namespace SharpLink.Abstractions
     {
         System.Threading.Tasks.ValueTask<System.IO.Pipelines.FlushResult> WriteVectoredAsync(System.ReadOnlyMemory<System.ReadOnlyMemory<byte>> segments, System.Threading.CancellationToken cancellationToken = default);
     }
+    public sealed class JsonRpcBridgeOptions
+    {
+        public JsonRpcBridgeOptions() { }
+        public bool EnableDetailedErrors { get; init; }
+        public bool EnableSchemaIntrospection { get; init; }
+        public int MaxBatchSize { get; init; }
+        public int MaxJsonDepth { get; init; }
+        public int MaxJsonPayloadBytes { get; init; }
+    }
+    public static class JsonRpcErrorCodeMapper
+    {
+        public static int ToJsonRpcCode(SharpLink.Abstractions.SharpLinkErrorCode code) { }
+    }
     public static class LogEvents
     {
         public static class Client
@@ -913,6 +926,45 @@ namespace SharpLink.Abstractions
         public static SharpLink.Abstractions.RpcRouteId Pack(uint slotIndex, ulong generation) { }
         public static bool TryPack(uint slotIndex, ulong generation, out SharpLink.Abstractions.RpcRouteId routeId) { }
     }
+    public readonly struct SchemaFieldDescriptor : System.IEquatable<SharpLink.Abstractions.SchemaFieldDescriptor>
+    {
+        public SchemaFieldDescriptor(int Slot, string Name, int TypeIndex) { }
+        public string Name { get; init; }
+        public int Slot { get; init; }
+        public int TypeIndex { get; init; }
+    }
+    public readonly struct SchemaMethodDescriptor : System.IEquatable<SharpLink.Abstractions.SchemaMethodDescriptor>
+    {
+        public SchemaMethodDescriptor(string Name, long MethodId, ulong SignatureHash, int RequestTypeIndex, int ResponseTypeIndex, bool IsOneWay = false) { }
+        public bool IsOneWay { get; init; }
+        public long MethodId { get; init; }
+        public string Name { get; init; }
+        public int RequestTypeIndex { get; init; }
+        public int ResponseTypeIndex { get; init; }
+        public ulong SignatureHash { get; init; }
+    }
+    public readonly struct SchemaTypeDescriptor : System.IEquatable<SharpLink.Abstractions.SchemaTypeDescriptor>
+    {
+        public SchemaTypeDescriptor(string Name, SharpLink.Abstractions.SchemaTypeKind Kind, bool IsPortable = true, int ElementTypeIndex = -1, System.Collections.Generic.IReadOnlyList<SharpLink.Abstractions.SchemaFieldDescriptor>? Fields = null) { }
+        public int ElementTypeIndex { get; init; }
+        public System.Collections.Generic.IReadOnlyList<SharpLink.Abstractions.SchemaFieldDescriptor>? Fields { get; init; }
+        public bool IsPortable { get; init; }
+        public SharpLink.Abstractions.SchemaTypeKind Kind { get; init; }
+        public string Name { get; init; }
+    }
+    public enum SchemaTypeKind : byte
+    {
+        Unknown = 0,
+        Bool = 1,
+        Int32 = 2,
+        Int64 = 3,
+        Float64 = 4,
+        String = 5,
+        Bytes = 6,
+        Struct = 7,
+        Array = 8,
+        Nullable = 9,
+    }
     public sealed class SharpLinkAnonymousPipeAddress : SharpLink.Abstractions.SharpLinkTransportAddress, System.IEquatable<SharpLink.Abstractions.SharpLinkAnonymousPipeAddress>
     {
         public SharpLinkAnonymousPipeAddress(string inHandle, string outHandle) { }
@@ -1124,6 +1176,21 @@ namespace SharpLink.Abstractions
         public int MinimumPayloadBytes { get; init; }
         public int MinimumSavingsBytes { get; init; }
         public double MinimumSavingsRatio { get; init; }
+    }
+    public sealed class SharpLinkContractSchema : System.IEquatable<SharpLink.Abstractions.SharpLinkContractSchema>
+    {
+        public SharpLinkContractSchema(string ContractName, string Version, long ContractId, System.Collections.Generic.IReadOnlyList<SharpLink.Abstractions.SchemaTypeDescriptor> Types, System.Collections.Generic.IReadOnlyList<SharpLink.Abstractions.SchemaMethodDescriptor> Methods) { }
+        public long ContractId { get; init; }
+        public string ContractName { get; init; }
+        public System.Collections.Generic.IReadOnlyList<SharpLink.Abstractions.SchemaMethodDescriptor> Methods { get; init; }
+        public System.Collections.Generic.IReadOnlyList<SharpLink.Abstractions.SchemaTypeDescriptor> Types { get; init; }
+        public string Version { get; init; }
+    }
+    [System.AttributeUsage(System.AttributeTargets.Interface, AllowMultiple=false, Inherited=false)]
+    public sealed class SharpLinkDiscoverableAttribute : System.Attribute
+    {
+        public SharpLinkDiscoverableAttribute() { }
+        public string? Version { get; init; }
     }
     public sealed class SharpLinkEndpoint
     {
@@ -1485,6 +1552,14 @@ namespace SharpLink.Abstractions
         public SharpLink.Abstractions.SharpLinkRetryPolicyKind Kind { get; init; }
         public int MaxAttempts { get; init; }
         public System.TimeSpan MaxBackoff { get; init; }
+    }
+    public sealed class SharpLinkSchemaValidationOptions
+    {
+        public SharpLinkSchemaValidationOptions() { }
+        public int MaxMethods { get; init; }
+        public int MaxNestingDepth { get; init; }
+        public int MaxSchemaBytes { get; init; }
+        public int MaxTypes { get; init; }
     }
     public sealed class SharpLinkServerDesiredSessionConfiguration : System.IEquatable<SharpLink.Abstractions.SharpLinkServerDesiredSessionConfiguration>
     {
