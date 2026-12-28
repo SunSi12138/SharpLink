@@ -101,16 +101,15 @@ internal static class Program
         }
     }
 
-    private sealed class ObservedFactory(int sessions) : IClientTransportFactory
+    private sealed class ObservedFactory(int sessions, IClientTransportFactory factory) : IClientTransportFactory
     {
         private int _attempts;
         private int _disposed;
-        internal readonly List<IClientTransportFactory> Factories = [];
         internal readonly System.Collections.Concurrent.ConcurrentQueue<(string Id, string? Suite)> Connected = new();
 
         internal bool NoRedials => _attempts == sessions;
-        internal int PhysicalConnections => Factories[0] is QuicClientTransportFactory
-            ? Factories.Cast<QuicClientTransportFactory>().Sum(factory => factory.ConnectionsOpened)
+        internal int PhysicalConnections => factory is QuicClientTransportFactory quic
+            ? quic.ConnectionsOpened
             : Connected.Count;
 
         public async ValueTask<ITransportConnection> ConnectAsync(CancellationToken cancellationToken = default)
@@ -118,7 +117,6 @@ internal static class Program
             var attempt = Interlocked.Increment(ref _attempts);
             if (attempt > sessions)
                 throw new InvalidOperationException("Unexpected redial in a fixed probe pool.");
-            var factory = Factories.Count == 1 ? Factories[0] : Factories[attempt - 1];
             var session = await factory.ConnectAsync(cancellationToken);
             try
             {
@@ -137,7 +135,7 @@ internal static class Program
         {
             // The client owns the wrapper after Build. The caller also covers partial setup.
             if (Interlocked.Exchange(ref _disposed, 1) == 0)
-                await Task.WhenAll(Factories.Select(async factory => await factory.DisposeAsync()));
+                await factory.DisposeAsync();
         }
     }
 
@@ -160,12 +158,10 @@ internal static class Program
             builder.UseAuthenticator(credential.Client());
         else if (!IPAddress.IsLoopback(endpoint.Address))
             throw new InvalidOperationException("Missing non-loopback client authentication.");
-        await using var factory = new ObservedFactory(sessions);
-        var factoryCount = transport == "quic-split" ? sessions : 1;
-        for (var i = 0; i < factoryCount; i++)
-            factory.Factories.Add(transport == "tcp"
-                ? new SocketClientTransportFactory(endpoint, tlsOptions: TestCertificates.ClientTls(root))
-                : new QuicClientTransportFactory(endpoint, "localhost", root, ProbeWindow.Selected?.Create()));
+        await using var factory = new ObservedFactory(sessions, transport == "tcp"
+            ? new SocketClientTransportFactory(endpoint, tlsOptions: TestCertificates.ClientTls(root))
+            : new QuicClientTransportFactory(endpoint, "localhost", root, ProbeWindow.Selected?.Create(),
+                physicalConnections: transport == "quic-split" ? sessions : 1));
         await using var client = builder.UseTransport(factory)
             .UseRequestTimeout(TimeSpan.FromSeconds(15))
             .UseConnectionPool(pool => pool.MinConnections = pool.MaxConnections = sessions).Build();

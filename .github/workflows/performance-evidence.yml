@@ -6,7 +6,7 @@ on:
       mode:
         description: Select a performance or transport workload
         type: choice
-        options: [smoke, allocation, tcp-mixed, tls13, quic, quic-controls, quic-windows]
+        options: [smoke, allocation, tcp-mixed, tls13, quic, quic-controls, quic-windows, quic-compare]
         default: smoke
         required: true
       repetitions:
@@ -14,7 +14,7 @@ on:
         required: true
         default: '1'
       source_sha:
-        description: Optional allocation source or paired TLS baseline (full first-parent commit on dev or main)
+        description: Allocation source, paired TLS baseline or required quic-compare baseline (full first-parent commit on dev or main)
         type: string
 
 permissions:
@@ -42,7 +42,7 @@ jobs:
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
           if [[ -n "$SOURCE_SHA" ]]; then
-            [[ "$MODE" == allocation || "$MODE" == tls13 ]]
+            [[ "$MODE" == allocation || "$MODE" == tls13 || "$MODE" == quic-compare ]]
             [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
             git rev-list --first-parent refs/remotes/origin/dev refs/remotes/origin/main | grep -Fx "$SOURCE_SHA"
           fi
@@ -59,6 +59,10 @@ jobs:
           elif [[ "$MODE" == tls13 && -n "$SOURCE_SHA" ]]; then
             [[ "$SHARPLINK_MATRIX_REPETITIONS" =~ ^[2-5]$ && "$SOURCE_SHA" != "$GITHUB_SHA" ]]
             echo "TLS_BASELINE_SHA=$SOURCE_SHA" >> "$GITHUB_ENV"
+            SOURCE_SHA=
+          elif [[ "$MODE" == quic-compare ]]; then
+            [[ -n "$SOURCE_SHA" && "$SOURCE_SHA" != "$GITHUB_SHA" && "$SHARPLINK_MATRIX_REPETITIONS" =~ ^[246]$ ]]
+            echo "QUIC_BASELINE_SHA=$SOURCE_SHA" >> "$GITHUB_ENV"
             SOURCE_SHA=
           elif [[ "$MODE" == quic-controls || "$MODE" == quic-windows ]]; then
             [[ -z "$SOURCE_SHA" && "$SHARPLINK_MATRIX_REPETITIONS" =~ ^[1-6]$ ]]
@@ -154,7 +158,7 @@ jobs:
             sha256sum "$dll" >> "$SHARPLINK_MATRIX_OUTPUT/benchmark.sha256"
             dotnet "$dll" smoke | tee "$SHARPLINK_MATRIX_OUTPUT/smoke-$tfm.log"
           done
-          if [[ "$MODE" == quic-controls || "$MODE" == quic-windows ]]; then
+          if [[ "$MODE" == quic-controls || "$MODE" == quic-windows || "$MODE" == quic-compare ]]; then
             runner=(python3 -B "$project/run-netem.py"
                 --dll "$GITHUB_WORKSPACE/$project/bin/Release/net10.0/SharpLink.Transport.Quic.Tests.dll"
                 --mode p99 --sessions 3 --rounds "$SHARPLINK_MATRIX_REPETITIONS")
@@ -170,6 +174,28 @@ jobs:
                 exit "$rc"
               fi
             }
+            if [[ "$MODE" == quic-compare ]]; then
+              base="$RUNNER_TEMP/quic-baseline"
+              git worktree add --detach "$base" "$QUIC_BASELINE_SHA"
+              (
+                cd "$base"
+                test "$(git rev-parse HEAD)" = "$QUIC_BASELINE_SHA"
+                git rev-parse HEAD 'HEAD^{tree}' > "$SHARPLINK_MATRIX_OUTPUT/baseline-source.txt"
+                dotnet build "$project" -f net10.0 -c Release --nologo
+                dll="$project/bin/Release/net10.0/SharpLink.Transport.Quic.Tests.dll"
+                sha256sum "$dll" > "$SHARPLINK_MATRIX_OUTPUT/baseline.sha256"
+                dotnet "$dll" smoke | tee "$SHARPLINK_MATRIX_OUTPUT/baseline-smoke.log"
+              )
+              runner+=(--scenario builds --baseline-dll "$base/$project/bin/Release/net10.0/SharpLink.Transport.Quic.Tests.dll")
+              for concurrency in 16 64; do
+                run_control --concurrency "$concurrency" --output "$SHARPLINK_MATRIX_OUTPUT/builds-$concurrency"
+              done
+              run_control --clean-link --concurrency 4 --count 6000 --warmup 600 \
+                --output "$SHARPLINK_MATRIX_OUTPUT/builds-clean-4"
+              run_control --clean-link --measure-pressure --concurrency 64 --count 12000 --warmup 1500 \
+                --output "$SHARPLINK_MATRIX_OUTPUT/builds-pressure-64"
+              exit "$failed"
+            fi
             if [[ "$MODE" == quic-windows ]]; then
               for concurrency in 16 64; do
                 run_control --scenario windows --concurrency "$concurrency" \

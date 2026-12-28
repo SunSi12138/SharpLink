@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.IO.Pipelines;
+using System.Runtime.CompilerServices;
 
 namespace SharpLink.Transport.Quic;
 
@@ -74,22 +75,32 @@ public sealed class QuicSessionConnection : ITransportConnection
 
     // A returned ReadResult still owns pooled memory until the parser calls AdvanceTo.
     // Shutdown can race either a pending read or dispatch of a frame from that result.
-    private sealed class SessionReader(PipeReader inner) : PipeReader
+    internal sealed class SessionReader(PipeReader inner) : PipeReader
     {
-        private readonly SemaphoreSlim _lease = new(1, 1);
+        private const int Idle = 0;
+        private const int Reading = 1;
+        private const int Closed = 2;
+
+        private int _state;
         private readonly Lock _gate = new();
         private Task? _completion;
+        private TaskCompletionSource? _drained;
 
         private void Acquire()
         {
-            lock (_gate)
-            {
-                ObjectDisposedException.ThrowIf(_completion is not null, this);
-                if (!_lease.Wait(0))
-                    throw new InvalidOperationException("A read is still outstanding.");
-            }
+            var previous = Interlocked.CompareExchange(ref _state, Reading, Idle);
+            ObjectDisposedException.ThrowIf(previous == Closed, this);
+            if (previous != Idle)
+                throw new InvalidOperationException("A read is still outstanding.");
         }
 
+        private void Release()
+        {
+            if (Interlocked.CompareExchange(ref _state, Idle, Reading) == Closed)
+                _drained!.SetResult();
+        }
+
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
         public override async ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
         {
             Acquire();
@@ -99,7 +110,7 @@ public sealed class QuicSessionConnection : ITransportConnection
             }
             catch
             {
-                _lease.Release();
+                Release();
                 throw;
             }
         }
@@ -115,7 +126,7 @@ public sealed class QuicSessionConnection : ITransportConnection
             finally
             {
                 if (!held)
-                    _lease.Release();
+                    Release();
             }
         }
 
@@ -129,7 +140,7 @@ public sealed class QuicSessionConnection : ITransportConnection
             }
             finally
             {
-                _lease.Release();
+                Release();
             }
         }
 
@@ -144,19 +155,34 @@ public sealed class QuicSessionConnection : ITransportConnection
 
         private async Task FinishAsync(Exception? exception)
         {
+            // Close admission before yielding. If a read may still own the lease, publish
+            // its waiter before the exchange so Release either wins or sees the waiter.
+            Task? wait = null;
+            if (Interlocked.CompareExchange(ref _state, Closed, Idle) == Reading)
+            {
+                _drained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                if (Interlocked.Exchange(ref _state, Closed) == Reading)
+                    wait = _drained.Task;
+            }
+
             await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
-            inner.CancelPendingRead();
-            await _lease.WaitAsync().ConfigureAwait(false);
+            if (wait is not null)
+            {
+                inner.CancelPendingRead();
+                await wait.ConfigureAwait(false);
+            }
             await inner.CompleteAsync(exception).ConfigureAwait(false);
         }
     }
 
     // Only FlushAsync submits data to QUIC. Never resubmit an uncertain write during cleanup.
     // The single producer owns the managed buffer throughout submission, even if stop races it.
-    private sealed class SessionWriter(QuicStream stream) : PipeWriter
+    internal sealed class SessionWriter(Stream stream) : PipeWriter
     {
+        private static readonly Action<object?> CancelWrite = static state => ((CancellationTokenSource)state!).Cancel();
         private readonly ArrayBufferWriter<byte> _bytes = new();
         private readonly CancellationTokenSource _stop = new();
+        private CancellationTokenSource? _idleWrite;
         private int _completed;
 
         public override bool CanGetUnflushedBytes => true;
@@ -175,16 +201,28 @@ public sealed class QuicSessionConnection : ITransportConnection
         public override void Complete(Exception? exception = null)
         {
             if (Interlocked.Exchange(ref _completed, 1) == 0)
+            {
+                Interlocked.Exchange(ref _idleWrite, null)?.Dispose();
                 _stop.Cancel();
+            }
         }
 
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
         public override async ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default)
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _completed) != 0, this);
-            using var flush = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stop.Token);
+            var flush = Interlocked.Exchange(ref _idleWrite, null) ?? new CancellationTokenSource();
+            var succeeded = false;
             try
             {
-                await stream.WriteAsync(_bytes.WrittenMemory, flush.Token).ConfigureAwait(false);
+                // Only the transport sees this token. Consume the write once and detach
+                // both cancellation callbacks before making its source available again.
+                using (_stop.Token.UnsafeRegister(CancelWrite, flush))
+                using (cancellationToken.UnsafeRegister(CancelWrite, flush))
+                {
+                    await stream.WriteAsync(_bytes.WrittenMemory, flush.Token).ConfigureAwait(false);
+                }
+                succeeded = true;
                 return new FlushResult(isCanceled: false, isCompleted: false);
             }
             catch (OperationCanceledException) when (_stop.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
@@ -194,6 +232,17 @@ public sealed class QuicSessionConnection : ITransportConnection
             finally
             {
                 _bytes.ResetWrittenCount();
+                // The write has completed and neither input can still cancel the source.
+                // Drop any remaining transport registrations. Never reset a caller's source.
+                if (!succeeded || !flush.TryReset())
+                    flush.Dispose();
+                else
+                {
+                    // Complete may have drained the slot while the producer owned it.
+                    Interlocked.Exchange(ref _idleWrite, flush);
+                    if (Volatile.Read(ref _completed) != 0)
+                        Interlocked.Exchange(ref _idleWrite, null)?.Dispose();
+                }
             }
         }
     }

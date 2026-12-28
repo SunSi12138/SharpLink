@@ -83,6 +83,26 @@ class EvidenceTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 runner["controls"](rows, order, scenario)
 
+    def test_paired_builds_preserve_topology_and_reverse_order(self):
+        order = runner["run_order"]("builds", 4)
+        rows = []
+        for n, arms in enumerate(order, 1):
+            if n % 2 == 0:
+                self.assertEqual(arms, order[n - 2][::-1])
+            for arm in arms:
+                scale = 2 if arm.endswith(":head") else 1
+                rows.append(dict(arm=arm, round=n, cipherSuite="AES", throughput=3 * scale,
+                                 cpu={"totalUsPerRpc": 4 / scale, "allocatedBytesPerRpc": 128 / scale},
+                                 metrics={k: {"p99Us": 10 / scale} for k in runner["KINDS"]}))
+        result = runner["controls"](rows, order, "builds")
+        self.assertEqual(set(result), {"quic:head/quic:base", "quic-split:head/quic-split:base"})
+        for item in result.values():
+            self.assertEqual(item["median"]["allocated"], 0.5)
+            self.assertEqual(item["median"]["throughput"], 2)
+        rows[1]["cipherSuite"] = "changed"
+        with self.assertRaises(RuntimeError):
+            runner["controls"](rows, order, "builds")
+
     def test_receive_pressure_is_not_a_clean_link(self):
         check = runner["check_offload_link"]
         data = dict(UdpInErrors=1, UdpRcvbufErrors=1, UdpSndbufErrors=0)

@@ -1,11 +1,15 @@
 namespace SharpLink.Transport.Quic.Tests;
 
-internal static class Smoke
+internal static partial class Smoke
 {
     internal static async Task RunAsync(CancellationToken token)
     {
+        await SessionAdapterSmoke.VerifyReaderAsync(token);
+        await SessionAdapterSmoke.VerifyWriterAsync();
         using var certs = new TestCertificates();
         await VerifyStreamsAsync(certs, token);
+        await VerifyPhysicalPoolAsync(certs, token);
+        await VerifyRetirementAsync(certs, token);
         await VerifyDisconnectAsync(certs, false, token);
         await VerifyDisconnectAsync(certs, true, token);
         await VerifyWorkloadAsync("quic", certs, token);
