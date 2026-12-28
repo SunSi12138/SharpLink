@@ -766,7 +766,8 @@ public sealed partial class SharpClientBuilder
                         ? Math.Min(Environment.ProcessorCount, 4)
                         : 1)
             }.CloneValidated();
-        return new ClientConnectionPoolPlan(snapshot.MinConnections, snapshot.MaxConnections);
+        return new ClientConnectionPoolPlan(
+            snapshot.MinConnections, snapshot.MaxConnections, snapshot.MaxConcurrentInitialConnections);
     }
 
     private ClientRetryPlan? CreateRetryPlan()

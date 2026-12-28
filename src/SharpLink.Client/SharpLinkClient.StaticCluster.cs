@@ -337,9 +337,8 @@ internal sealed partial class SharpLinkClient
                 if (Interlocked.Decrement(ref _initialConnectCoordinatorCount) == 0 &&
                     Volatile.Read(ref _stopping) == 0 && !_client._shutdownCts.IsCancellationRequested)
                 {
-                    // A sibling can release its initial reservation while this coordinator is still
-                    // active. Its observer intentionally defers reconciliation, so perform the
-                    // hand-off reconciliation once the final coordinator exits.
+                    // Observers defer reconciliation while a coordinator is active.
+                    // The last one must account for reservations released by its siblings.
                     EnsureMinimumReadyEndpoints();
                 }
             }
@@ -436,6 +435,7 @@ internal sealed partial class SharpLinkClient
                 endpoint.ConnectingCount++;
             }
 
+            var ownsDialReservation = true;
             RpcSession? session = null;
             ITransportConnection? transport = null;
             ClientConnection? connection = null;
@@ -484,6 +484,9 @@ internal sealed partial class SharpLinkClient
                     if (Volatile.Read(ref _stopping) != 0 || _client._shutdownCts.IsCancellationRequested)
                         throw CreateConnectionClosedException("Client stopped while connecting.");
                     endpoint.Connections.Add(createdConnection);
+                    // Transfer the dial slot before publication can reenter budget checks.
+                    endpoint.ConnectingCount--;
+                    ownsDialReservation = false;
                     PublishReadySnapshotLocked();
                     try
                     {
@@ -521,8 +524,9 @@ internal sealed partial class SharpLinkClient
             }
             finally
             {
-                lock (_gate)
-                    endpoint.ConnectingCount--;
+                if (ownsDialReservation)
+                    lock (_gate)
+                        endpoint.ConnectingCount--;
             }
             if (connectFailure is not null)
                 await RethrowAfterFailedConnectionCleanupAsync(connectFailure, transport, connection, session)

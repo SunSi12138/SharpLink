@@ -70,6 +70,12 @@ internal sealed partial class SharpLinkClient
         set => WriteClientTestHook(9, value);
     }
 
+    internal Action<Task>? _beforeInitialRefreshWaitTestHook
+    {
+        get => ReadClientTestHook<Action<Task>>(10);
+        set => WriteClientTestHook(10, value);
+    }
+
     private T? ReadClientTestHook<T>(int index) where T : Delegate
     {
         var slots = Volatile.Read(ref _clientTestHookSlots);
@@ -83,7 +89,7 @@ internal sealed partial class SharpLinkClient
         {
             if (callback is null)
                 return;
-            var allocated = new Delegate?[10];
+            var allocated = new Delegate?[11];
             slots = Interlocked.CompareExchange(ref _clientTestHookSlots, allocated, null) ?? allocated;
         }
         Volatile.Write(ref slots[index], callback);
@@ -183,6 +189,14 @@ internal sealed partial class SharpLinkClient
     {
         try
         {
+            // A replacement cannot escape an initial batch's rollback. The scan below
+            // drops requests for any source removed while the batch was settling.
+            if (PendingInitialBatch is { } initial)
+            {
+                _beforeInitialRefreshWaitTestHook?.Invoke(initial);
+                await initial.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            }
+
             while (!_shutdownCts.IsCancellationRequested)
             {
                 ClientConnection? source = null;

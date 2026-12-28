@@ -9,9 +9,9 @@ internal readonly record struct ProbeCpu(double UserMs, double SystemMs, double 
     internal readonly record struct StartPoint(TimeSpan User, TimeSpan System, long Timestamp,
         long Allocated, ProbeQuicCounters? Quic)
     {
-        internal ProbeCpu Finish()
+        internal ProbeCpu Finish(long? finished = null)
         {
-            var elapsed = Stopwatch.GetElapsedTime(Timestamp);
+            var elapsed = Stopwatch.GetElapsedTime(Timestamp, finished ?? Stopwatch.GetTimestamp());
             var allocated = GC.GetTotalAllocatedBytes(precise: true) - Allocated;
             using var process = Process.GetCurrentProcess();
             return new ProbeCpu((process.UserProcessorTime - User).TotalMilliseconds,

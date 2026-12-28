@@ -60,23 +60,34 @@ internal sealed class ProbeClients(ProbeMapping? mapping) : IAsyncDisposable
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
-    internal void Build(IClientTransportFactory factory, int sessions, ProbeCredential? credential, ProbeTlsLog? trace)
+    internal void Build(IClientTransportFactory factory, int sessions, ProbeCredential? credential, ProbeTlsLog? trace,
+        int? initialConcurrency = null, SharpLinkPerformanceProfile? batching = null)
     {
         _size = mapping is null ? sessions : 1;
         for (var i = 0; i < sessions / _size; i++)
         {
             var builder = SharpClientBuilder.Create();
+            if (batching is { } profile)
+                ProbeBatching.Configure(builder, profile);
             if (trace is not null)
                 builder.UseLoggerFactory(trace);
             if (credential is not null)
                 builder.UseAuthenticator(credential.Client());
             var client = builder.UseTransport(mapping is null ? factory : new BorrowedTransport(factory))
                 .UseRequestTimeout(TimeSpan.FromSeconds(15))
-                .UseConnectionPool(pool => pool.MinConnections = pool.MaxConnections = _size).Build();
+                .UseConnectionPool(pool =>
+                {
+                    pool.MinConnections = pool.MaxConnections = _size;
+                    if (initialConcurrency is { } limit)
+                        pool.MaxConcurrentInitialConnections = limit;
+                }).Build();
             _clients.Add(client);
             _proxies.Add(client.CreateProxy<IProbeService>(new RpcProxyOptions { BalancePreparedEndpoints = true }));
         }
     }
+
+    internal ProbeBatching CaptureBatching(SharpLinkPerformanceProfile profile)
+        => ProbeBatching.Capture(_clients.Single(), profile);
 
     internal int ReadyCount => _clients.Sum(c => c.GetReadinessSnapshot().ReadyConnections);
 

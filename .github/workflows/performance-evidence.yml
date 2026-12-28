@@ -6,15 +6,15 @@ on:
       mode:
         description: Select a performance or transport workload
         type: choice
-        options: [smoke, allocation, tcp-mixed, tls13, tls13-bulk, quic, quic-controls, quic-windows, quic-compare, quic-mapping, quic-fanout, quic-workers, quic-cohort, quic-shards, quic-density]
+        options: [smoke, allocation, tcp-mixed, tls13, tls13-bulk, quic, quic-controls, quic-windows, quic-compare, quic-mapping, quic-fanout, quic-workers, quic-cohort, quic-dedicated, quic-shards, quic-density, quic-initial, quic-batching]
         default: smoke
         required: true
       repetitions:
-        description: Independent repetitions (1 for allocation, 2 to 5 for paired TLS (2 or 4 for bulk), 8 for QUIC density, 4 or 8 for QUIC shards, 1 to 6 for other QUIC controls, 1 to 5 otherwise)
+        description: Repetitions (allocation 1, paired TLS 2–5, bulk 2/4, QUIC density/initial/batching 8, shards 4/8, compare/cohort 2/4/6, dedicated 2/4/6/8, mapping/fanout/workers 1/6, controls/windows 1–6, otherwise 1–5)
         required: true
         default: '1'
       source_sha:
-        description: Allocation source, paired TLS baseline or required quic-compare or quic-cohort baseline (full first-parent commit on dev or main)
+        description: Allocation source, paired TLS baseline or required quic-compare, quic-cohort or quic-dedicated baseline (full first-parent commit on dev or main)
         type: string
 
 permissions:
@@ -42,7 +42,7 @@ jobs:
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
           if [[ -n "$SOURCE_SHA" ]]; then
-            [[ "$MODE" == allocation || "$MODE" == tls13 || "$MODE" == tls13-bulk || "$MODE" == quic-compare || "$MODE" == quic-cohort ]]
+            [[ "$MODE" == allocation || "$MODE" == tls13 || "$MODE" == tls13-bulk || "$MODE" == quic-compare || "$MODE" == quic-cohort || "$MODE" == quic-dedicated ]]
             [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
             git rev-list --first-parent refs/remotes/origin/dev refs/remotes/origin/main | grep -Fx "$SOURCE_SHA"
           fi
@@ -61,11 +61,13 @@ jobs:
             [[ "$SHARPLINK_MATRIX_REPETITIONS" =~ ^[2-5]$ && "$SOURCE_SHA" != "$GITHUB_SHA" ]]
             echo "TLS_BASELINE_SHA=$SOURCE_SHA" >> "$GITHUB_ENV"
             SOURCE_SHA=
-          elif [[ "$MODE" == quic-compare || "$MODE" == quic-cohort ]]; then
-            [[ -n "$SOURCE_SHA" && "$SOURCE_SHA" != "$GITHUB_SHA" && "$SHARPLINK_MATRIX_REPETITIONS" =~ ^[246]$ ]]
+          elif [[ "$MODE" == quic-compare || "$MODE" == quic-cohort || "$MODE" == quic-dedicated ]]; then
+            [[ -n "$SOURCE_SHA" && "$SOURCE_SHA" != "$GITHUB_SHA" ]]
+            [[ "$SHARPLINK_MATRIX_REPETITIONS" =~ ^[246]$ ||
+               ( "$MODE" == quic-dedicated && "$SHARPLINK_MATRIX_REPETITIONS" == 8 ) ]]
             echo "QUIC_BASELINE_SHA=$SOURCE_SHA" >> "$GITHUB_ENV"
             SOURCE_SHA=
-          elif [[ "$MODE" == quic-density ]]; then
+          elif [[ "$MODE" == quic-density || "$MODE" == quic-initial || "$MODE" == quic-batching ]]; then
             [[ -z "$SOURCE_SHA" && "$SHARPLINK_MATRIX_REPETITIONS" == 8 ]]
           elif [[ "$MODE" == quic-shards ]]; then
             [[ -z "$SOURCE_SHA" && "$SHARPLINK_MATRIX_REPETITIONS" =~ ^[48]$ ]]
@@ -176,7 +178,7 @@ jobs:
             sha256sum "$dll" >> "$SHARPLINK_MATRIX_OUTPUT/benchmark.sha256"
             dotnet "$dll" smoke | tee "$SHARPLINK_MATRIX_OUTPUT/smoke-$tfm.log"
           done
-          if [[ "$MODE" == quic-controls || "$MODE" == quic-windows || "$MODE" == quic-compare || "$MODE" == quic-cohort || "$MODE" == quic-shards || "$MODE" == quic-density || "$MODE" == quic-mapping || "$MODE" == quic-fanout || "$MODE" == quic-workers ]]; then
+          if [[ "$MODE" == quic-controls || "$MODE" == quic-windows || "$MODE" == quic-compare || "$MODE" == quic-cohort || "$MODE" == quic-dedicated || "$MODE" == quic-shards || "$MODE" == quic-density || "$MODE" == quic-initial || "$MODE" == quic-batching || "$MODE" == quic-mapping || "$MODE" == quic-fanout || "$MODE" == quic-workers ]]; then
             runner=(python3 -B "$project/run-netem.py"
                 --dll "$GITHUB_WORKSPACE/$project/bin/Release/net10.0/SharpLink.Transport.Quic.Tests.dll"
                 --mode p99 --rounds "$SHARPLINK_MATRIX_REPETITIONS")
@@ -192,6 +194,16 @@ jobs:
                 exit "$rc"
               fi
             }
+            if [[ "$MODE" == quic-batching ]]; then
+              run_control --scenario batching --sessions 8 --concurrency 64 --count 3000 --warmup 30 \
+                --delay-ms 20 --loss-pct 0 --output "$SHARPLINK_MATRIX_OUTPUT/batching-64"
+              exit "$failed"
+            fi
+            if [[ "$MODE" == quic-initial ]]; then
+              run_control --scenario initial --concurrency 64 --warmup 0 \
+                --output "$SHARPLINK_MATRIX_OUTPUT/initial-64"
+              exit "$failed"
+            fi
             if [[ "$MODE" == quic-shards || "$MODE" == quic-density ]]; then
               scenario=${MODE#quic-}
               for concurrency in 16 64; do
@@ -207,7 +219,7 @@ jobs:
               done
               exit "$failed"
             fi
-            if [[ "$MODE" == quic-compare || "$MODE" == quic-cohort ]]; then
+            if [[ "$MODE" == quic-compare || "$MODE" == quic-cohort || "$MODE" == quic-dedicated ]]; then
               base="$RUNNER_TEMP/quic-baseline"
               git worktree add --detach "$base" "$QUIC_BASELINE_SHA"
               (
@@ -220,6 +232,13 @@ jobs:
                 dotnet "$dll" smoke | tee "$SHARPLINK_MATRIX_OUTPUT/baseline-smoke.log"
               )
               runner+=(--baseline-dll "$base/$project/bin/Release/net10.0/SharpLink.Transport.Quic.Tests.dll")
+              if [[ "$MODE" == quic-dedicated ]]; then
+                for concurrency in 16 64; do
+                  run_control --scenario dedicated --sessions 8 --concurrency "$concurrency" \
+                    --warmup 30 --count 3000 --output "$SHARPLINK_MATRIX_OUTPUT/dedicated-$concurrency"
+                done
+                exit "$failed"
+              fi
               if [[ "$MODE" == quic-cohort ]]; then
                 for concurrency in 16 64; do
                   for sessions in 3 "$concurrency"; do

@@ -6,6 +6,7 @@ from io import StringIO
 import json
 from pathlib import Path
 import runpy
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -171,7 +172,7 @@ class EvidenceTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(SystemExit):
                 parse(*change)
 
-    def test_density_tcp_requires_tls_receipts_and_measured_coverage(self):
+    def test_density_and_initial_tcp_require_tls_receipts_and_measured_coverage(self):
         args = SimpleNamespace(scenario="density", mode="p99", concurrency=16, sessions=8, parents=8, count=3000, warmup=0)
         ids = [f"{i:032x}" for i in range(1, 9)]
         remote = [f"{i:032x}" for i in range(11, 19)]
@@ -209,6 +210,21 @@ class EvidenceTests(unittest.TestCase):
                 with self.subTest(field=next(iter(change))), self.assertRaises(RuntimeError):
                     validate(data | change)
 
+        args.scenario, args.concurrency, args.initial = "initial", 64, 8
+        report["clockHz"] = 10**6
+        report["calls"][0]["started"] = 1050012
+        startup = dict(maxConcurrentInitialConnections=8, readyBeforeDial=[0] * 8,
+                       connectStarted=10, connectedAt=1000010, preparedAt=1050010, firstCallFinished=1050013,
+                       measuredStarted=1100000, measuredFinished=2100000)
+        data.update(concurrency=64, initial=startup, started=[1100000] * 3000,
+                    finished=[1100010] * 3000, clockHz=10**6)
+        with patch.object(Path, "read_text", return_value=json.dumps(report)), patch.object(Path, "write_text"):
+            self.assertEqual(validate(data)["peakInitialConnections"], 8)
+            for change in (dict(initial=None), dict(streamsOpened=8), dict(physicalConnections=1),
+                           dict(cipherSuites=suites[:-1]), dict(serverSessionIds=remote[::-1] * 375)):
+                with self.subTest(field=next(iter(change))), self.assertRaises(RuntimeError):
+                    validate(data | change)
+
     def test_density_quic_verifies_both_sides_of_every_parent(self):
         def ids(start, sizes):
             return [f"{p:032x}/{4 * i}" for p, size in enumerate(sizes, start) for i in range(size)]
@@ -225,6 +241,15 @@ class EvidenceTests(unittest.TestCase):
                           callsPerServerSession=hits)
             validate = runner["validate_topology"]
             validate(sample, args, "quic")
+            if n == 64:
+                args.scenario, args.initial = "initial", 8
+                validate(sample, args, "quic")
+                args.parents = 1
+                with self.assertRaises(RuntimeError):
+                    validate(sample | dict(physicalConnections=1), args, "quic")
+                validate(sample | dict(physicalConnections=1, sessionIds=ids(1, [64]),
+                                       callsPerServerSession=dict(zip(ids(11, [64]), hits.values()))), args, "quic")
+                args.scenario, args.parents = "density", 8
             wrong = hits.copy()
             wrong[f"{11:032x}/32"] = wrong.pop(remote[0])
             for change in (dict(dialAttempts=n + 1), dict(streamsOpened=n - 1), dict(physicalConnections=7),
@@ -270,6 +295,105 @@ class EvidenceTests(unittest.TestCase):
             for wrong, plan in ((rows[:-1], order), (rows[16:], order[:4]), (rows[::-1], order)):
                 with self.assertRaises(RuntimeError):
                     controls(wrong, plan, "density")
+
+    def test_initial_cli_and_client_only_settings(self):
+        def parse(*extra):
+            argv = ["probe", "--scenario", "initial", "--mode", "p99", "--dll", __file__, "--output", "unused"]
+            with patch("sys.argv", argv + list(extra)), redirect_stderr(StringIO()):
+                return runner["options"]()
+
+        args = parse()
+        self.assertEqual((args.rounds, args.concurrency, args.sessions, args.count, args.warmup,
+                          args.delay_ms, args.loss_pct), (8, 64, 8, 3000, 0, 20, 0.1))
+        for change in (("--mode", "smoke"), ("--rounds", "4"), ("--concurrency", "16"), ("--sessions", "64"),
+                       ("--count", "300"), ("--warmup", "1"), ("--delay-ms", "10"), ("--loss-pct", "0.2"),
+                       ("--baseline-dll", __file__), ("--clean-link",), ("--measure-pressure",)):
+            with self.subTest(change=change), self.assertRaises(SystemExit):
+                parse(*change)
+        settings = runner["probe_settings"]
+        options = runner["initial_options"]
+        for transport, sessions, parents in (("quic", 64, 8), ("quic", 64, 1), ("quic", 8, 8), ("tcp", 8, 8)):
+            for limit in (1, 8):
+                arm = options(args, f"{transport}:{sessions}:{parents}:{limit}")
+                self.assertEqual((arm.dll, arm.sessions, arm.parents, arm.initial), (args.dll, sessions, parents, limit))
+                server = ("SHARPLINK_QUIC_COUNTERS=1",) if transport == "quic" else ()
+                client = server + (f"SHARPLINK_QUIC_INITIAL={limit}",)
+                if transport == "quic":
+                    client += (f"SHARPLINK_QUIC_PARENTS={parents}",)
+                self.assertEqual(settings(arm, "server", transport, None), server)
+                self.assertEqual(settings(arm, "client", transport, None), client)
+                with self.assertRaises(RuntimeError):
+                    settings(arm, "client", transport, "baseline")
+        for bad in ("quic:8:1:8", "quic:16:8:8", "quic:64:3:8", "quic:64:8:4", "tcp:8:1:8",
+                    "tcp:64:8:1", "quic-split:8:8:8"):
+            with self.subTest(arm=bad), self.assertRaises(RuntimeError):
+                options(args, bad)
+
+    def test_initial_authenticated_batches_and_disjoint_clocks(self):
+        check = runner["validate_initial"]
+        args = SimpleNamespace(initial=8, sessions=64)
+        ready = [i // 8 * 8 for i in range(64)]
+        startup = dict(maxConcurrentInitialConnections=8, readyBeforeDial=ready, connectStarted=10,
+                       connectedAt=90, preparedAt=110, firstCallFinished=120, measuredStarted=130,
+                       measuredFinished=1130)
+        data = dict(initial=startup, clockHz=10**6, connectUs=80, prepareUs=20, firstCallUs=10,
+                    elapsedSeconds=0.001, started=[130, 140], finished=[1000, 1130])
+        server = dict(clockHz=10**6, calls=[dict(id=-1, started=115)])
+        self.assertEqual(check(data, server, args), dict(maxConcurrentInitialConnections=8, peakInitialConnections=8))
+        partial = [i // 8 * 8 + (i % 8) // 2 for i in range(64)]
+        result = check(data | dict(initial=startup | dict(readyBeforeDial=partial)), server, args)
+        self.assertEqual(result["peakInitialConnections"], 5)
+        serial = startup | dict(maxConcurrentInitialConnections=1, readyBeforeDial=list(range(64)))
+        self.assertEqual(check(data | dict(initial=serial), server, SimpleNamespace(initial=1, sessions=64)),
+                         dict(maxConcurrentInitialConnections=1, peakInitialConnections=1))
+        for invalid in (ready[:-1], list(range(64)), [0] * 64, [1] + ready[1:], [False] + ready[1:],
+                        ready[:8] + [7] + ready[9:], [0, 1] + ready[2:]):
+            with self.assertRaises(RuntimeError):
+                check(data | dict(initial=startup | dict(readyBeforeDial=invalid)), server, args)
+        for change in (dict(initial=None), dict(initial=serial), dict(connectUs=100), dict(prepareUs=30),
+                       dict(firstCallUs=float("nan")), dict(elapsedSeconds=0.0011), dict(started=[120]),
+                       dict(finished=[1131]), dict(initial=startup | dict(measuredStarted=119))):
+            with self.assertRaises(RuntimeError):
+                check(data | change, server, args)
+        with self.assertRaises(RuntimeError):
+            check(data, server | dict(calls=[dict(id=-1, started=105)]), args)
+
+    def test_initial_pairs_stay_adjacent_and_do_not_mix_topologies_or_timings(self):
+        order = runner["run_order"]("initial", 8, 64)
+        topologies = ("quic:64:8", "quic:64:1", "quic:8:8", "tcp:8:8")
+        for column in zip(*order, strict=True):
+            self.assertCountEqual(column, [f"{t}:{n}" for t in topologies for n in (1, 8)])
+        rows = []
+        for n, arms in enumerate(order, 1):
+            self.assertCountEqual([a.rsplit(":", 1)[0] for a in arms[::2]], topologies)
+            for a, b in zip(arms[::2], arms[1::2], strict=True):
+                self.assertEqual(a.rsplit(":", 1)[0], b.rsplit(":", 1)[0])
+            for arm in arms:
+                transport, sessions, parents, limit = arm.split(":")
+                scale = int(limit)
+                rows.append(dict(arm=arm, round=n, transport=transport, pool=dict(sessions=int(sessions)),
+                                 concurrency=64, physicalConnections=int(parents), cipherSuite="AES", probeSha256="same",
+                                 maxConcurrentInitialConnections=scale, peakInitialConnections=scale,
+                                 throughput=n, connectUs=80 * n / scale, prepareUs=scale * n, firstCallUs=2 * n,
+                                 cpu=dict(totalUsPerRpc=5, allocatedBytesPerRpc=128),
+                                 metrics={k: dict(p99Us=16) for k in runner["KINDS"]}))
+        controls = runner["controls"]
+        result = controls(rows, order, "initial")
+        self.assertEqual(set(result), {f"{t}:8/{t}:1" for t in topologies})
+        ratios = dict(connect=0.125, preparation=8, firstCall=1, throughput=1, cpu=1, allocated=1,
+                      unaryP99=1, namedP99=1, duplexP99=1)
+        for pair in result.values():
+            self.assertEqual(pair, dict(ratios=[ratios] * 8, median=ratios))
+        for change in (dict(cipherSuite="other"), dict(probeSha256="other"), dict(connectUs=0),
+                       dict(firstCallUs=float("inf")), dict(prepareUs=-1), dict(pool=dict(sessions=8)),
+                       dict(physicalConnections=1), dict(transport="tcp"), dict(concurrency=16),
+                       dict(maxConcurrentInitialConnections=8), dict(peakInitialConnections=2)):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                controls([rows[0] | change] + rows[1:], order, "initial")
+        for invalid, plan in ((rows[:-1], order), (rows[:32], order[:4]), (rows[::-1], order),
+                              (rows[:32] * 2, order[:4] * 2)):
+            with self.assertRaises(RuntimeError):
+                controls(invalid, plan, "initial")
 
     def test_cpu_and_protocol_counters(self):
         sample = dict(userMs=6, systemMs=4, elapsedMs=15)
@@ -404,7 +528,7 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             runner["controls"](rows, order, "builds")
 
-    def test_cohort_comparison_preserves_the_single_connection_and_separates_prepare(self):
+    def test_pool_build_comparisons_preserve_topology_and_separate_prepare(self):
         order = runner["run_order"]("cohort", 4)
         self.assertEqual(order, [["quic:base", "quic:head"], ["quic:head", "quic:base"]] * 2)
         rows = []
@@ -418,9 +542,55 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(set(result), {"quic:head/quic:base"})
         self.assertEqual(result["quic:head/quic:base"]["median"]["preparation"], 0.25)
         self.assertEqual(result["quic:head/quic:base"]["median"]["throughput"], 1)
+        dedicated = [r | dict(arm=r["arm"].replace("quic:", "quic-split:"), probeSha256=r["arm"]) for r in rows]
+        plan = runner["run_order"]("dedicated", 4)
+        compare = runner["controls"]
+        self.assertEqual(compare(dedicated, plan, "dedicated")["quic-split:head/quic-split:base"],
+                         result["quic:head/quic:base"])
+        with self.assertRaises(RuntimeError):
+            compare(dedicated, plan[::-1], "dedicated")
+        dedicated[-1]["probeSha256"] = "changed"
+        with self.assertRaises(RuntimeError):
+            compare(dedicated, plan, "dedicated")
         rows[-1]["prepareUs"] = 0
         with self.assertRaises(RuntimeError):
             runner["controls"](rows, order, "cohort")
+
+    def test_dedicated_requires_independent_builds_and_eight_split_connections(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name) / Path(__file__).name
+        base.touch()
+        argv = ["probe", "--scenario", "dedicated", "--mode", "p99", "--dll", __file__, "--output", "unused"]
+
+        def parse(*extra):
+            with patch("sys.argv", argv + list(extra)), redirect_stderr(StringIO()):
+                return runner["options"]()
+
+        with self.assertRaises(SystemExit):
+            parse()
+        argv += ["--baseline-dll", str(base)]
+        for change in (("--baseline-dll", __file__), ("--mode", "smoke"), ("--rounds", "3"), ("--rounds", "10"),
+                       ("--sessions", "7"), ("--concurrency", "32"), ("--count", "3003"), ("--warmup", "0"),
+                       ("--delay-ms", "1"), ("--loss-pct", "0.2"), ("--clean-link",), ("--measure-pressure",)):
+            with self.subTest(change=change), self.assertRaises(SystemExit):
+                parse(*change)
+        for n in (2, 4, 6, 8):
+            args = parse("--rounds", str(n), "--concurrency", "64")
+            self.assertEqual(runner["run_order"]("dedicated", args.rounds),
+                             [["quic-split:base", "quic-split:head"], ["quic-split:head", "quic-split:base"]] * (n // 2))
+        args = parse()
+        ids = [f"{i:032x}/0" for i in range(16)]
+        data = dict(transport="quic-split", count=3000, sessions=8, concurrency=16, warmup=30, workload="mixed",
+                    errors=0, topologyValid=True, authenticated=True, physicalConnections=8, dialAttempts=8,
+                    streamsOpened=8, workers=None, mapping=None, initial=None, sessionIds=ids[:8],
+                    callsPerServerSession=dict.fromkeys(ids[8:], 375))
+        check = runner["validate_topology"]
+        check(data, args, "quic-split")
+        for bad in (dict(sessionIds=ids[:7] + ["0" * 32 + "/4"]), dict(physicalConnections=1),
+                    dict(dialAttempts=9), dict(streamsOpened=7), dict(workers=[0]), dict(initial={})):
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                check(data | bad, args, "quic-split")
 
     def test_netem_loss_cannot_explain_local_udp_errors(self):
         check = runner["check_udp_errors"]
@@ -503,6 +673,126 @@ class EvidenceTests(unittest.TestCase):
             bad["calls"][index][field] = value
             with self.subTest(index=index, field=field), self.assertRaises(RuntimeError):
                 validate(bad, data, args)
+
+
+class BatchingTests(unittest.TestCase):
+    batch = runner["batching"]
+
+    def parse(self, *extra):
+        argv = ["probe", "--scenario", "batching", "--mode", "p99", "--dll", __file__, "--output", "unused"]
+        with patch("sys.argv", argv + list(extra)), redirect_stderr(StringIO()):
+            return runner["options"]()
+
+    def test_workload_and_client_only_arguments(self):
+        args = self.parse()
+        self.assertEqual((args.rounds, args.count, args.warmup, args.sessions, args.concurrency,
+                          args.delay_ms, args.loss_pct, args.seed), (8, 3000, 30, 8, 64, 20, 0, None))
+        for change in (("--mode", "smoke"), ("--rounds", "4"), ("--count", "3003"), ("--warmup", "0"),
+                       ("--sessions", "16"), ("--concurrency", "16"), ("--delay-ms", "1"), ("--loss-pct", "0.1"),
+                       ("--seed", "7331"), ("--clean-link",), ("--measure-pressure",), ("--baseline-dll", __file__),
+                       ("--scenario", "initial", "--loss-pct", "0"), ("--scenario", "paired", "--loss-pct", "0")):
+            with self.subTest(change=change), self.assertRaises(SystemExit):
+                self.parse(*change)
+        settings, command = runner["probe_settings"], runner["probe_arguments"]
+        base = self.parse("--scenario", "density", "--concurrency", "64")
+        self.assertEqual((base.loss_pct, base.seed, base.warmup), (0.1, 7331, 0))
+        self.assertEqual(command(base, "client", "quic", 1, "ca"),
+                         ("client", "quic", runner["SERVER"], "1", "ca", "8", "64", "3000", "mixed", "0"))
+        counters = ("SHARPLINK_QUIC_COUNTERS=1",)
+        for arm in self.batch.ARMS:
+            opt = self.batch.arm_options(args, arm)
+            self.assertEqual(settings(opt, "server", "quic", None), counters)
+            self.assertEqual(settings(opt, "client", "quic", None),
+                             counters + ("SHARPLINK_QUIC_INITIAL=1", "SHARPLINK_QUIC_PARENTS=8"))
+            self.assertEqual(command(opt, "server", "quic", 0, "ca"), command(base, "server", "quic", 0, "ca"))
+            self.assertEqual(command(opt, "client", "quic", 1, "ca"),
+                             ("client-batching", "quic", runner["SERVER"], "1", "ca", "8", "64", "3000",
+                              "mixed", "30", arm.split(":")[1]))
+            for transport, window in (("tcp", None), ("quic-split", None), ("quic", "stream")):
+                with self.assertRaises(RuntimeError):
+                    settings(opt, "client", transport, window)
+        for arm in ("quic:lowlatency:off", "quic:balanced", "quic:throughput:1"):
+            with self.assertRaises(RuntimeError):
+                self.batch.arm_options(args, arm)
+
+    def test_delay_only_and_verified_offloads(self):
+        configure = runner["configure"]
+        with patch.dict(configure.__globals__, ns_command=lambda *args: args, run=lambda *args: "",
+                        save=lambda *args: None):
+            settings = configure(["c", "s"], self.parse(), 3, Path("."))
+        self.assertEqual(settings, dict.fromkeys(("c", "s"), ["limit", "10000", "delay", "20ms"]))
+        line = "qdisc netem 8001: root refcnt 2 limit 10000 delay 20ms"
+        self.batch.check_delay(line + " \n Sent 1234 bytes 10 pkt (dropped 0, overlimits 0 requeues 0)")
+        self.batch.check_delay(line.replace("20ms", "20.0ms"))
+        for bad in (line.replace("20ms", "2ms"), line + " loss 0.1%", line + " 1ms", line.replace("10000", "100")):
+            with self.assertRaises(RuntimeError):
+                self.batch.check_delay(bad)
+        flags = ("tcp-segmentation-offload: on\ngeneric-segmentation-offload: on\n"
+                 "generic-receive-offload: on\ntx-udp-segmentation: on\ntx-udp-segmentation: off")
+        with self.assertRaises(RuntimeError):
+            runner["verify_offloads"](flags, "rpc0", True)
+
+    @staticmethod
+    def row(n, arm):
+        _, profile, mode = arm.split(":")
+        scale = (2 if profile == "throughput" else 1) * (4 if mode == "on" else 1)
+        overflow = int((n == 1 and arm == "quic:balanced:off") or arm == "quic:throughput:on")
+        config = dict(maxSendQueueBytes=8 << 20, minConnectionsPerEndpoint=8, maxConnectionsPerEndpoint=8,
+                      authenticationConfigured=True, requestTimeout=dict(timeout="00:00:15"))
+        flush = dict(generation=0, flushSizeThreshold=(16 if profile == "balanced" else 64) << 10,
+                     maxLatency="00:00:00")
+        policy = dict(profile=profile.title(), configuration=config, flush=flush)
+        side = dict(userMs=100 * scale, systemMs=20 * scale,
+                    quic=dict(sendCalls=40 * scale, sentDatagrams=50, receivedDatagrams=10, receiveEvents=5))
+        net = dict(packets=100 * scale, dropped=0, linkTx=dict(packets=20, errors=0, dropped=0),
+                   protocol=dict(UdpOutDatagrams=10 * scale, UdpInErrors=overflow,
+                                 UdpRcvbufErrors=overflow, UdpSndbufErrors=0))
+        return dict(arm=arm, round=n, transport="quic", pool=dict(sessions=8), concurrency=64, physicalConnections=8,
+                    streamsOpened=8, dialAttempts=8, cipherSuite="AES", probeSha256="same", runtime="10",
+                    maxConcurrentInitialConnections=1, peakInitialConnections=1, batching=policy, offloads=mode,
+                    throughput=n * scale, connectUs=8, prepareUs=4, firstCallUs=2, receiveBufferOverflows=2 * overflow,
+                    cpu=dict(totalUsPerRpc=80 * scale, allocatedBytesPerRpc=128, client=side, server=side),
+                    network=dict(clientToServer=net, serverToClient=net),
+                    metrics={k: dict(p99Us=16 / scale) for k in runner["KINDS"]})
+
+    def test_balanced_order_paired_costs_and_overflow_subset(self):
+        order = runner["run_order"]("batching", 8, 64)
+        for block in (order[:4], order[4:]):
+            for column in zip(*block, strict=True):
+                self.assertCountEqual(column, self.batch.ARMS)
+            self.assertCountEqual([(a, b) for row in block for a, b in zip(row, row[1:])],
+                                  [(a, b) for a in self.batch.ARMS for b in self.batch.ARMS if a != b])
+        rows = [self.row(n, arm) for n, arms in enumerate(order, 1) for arm in arms]
+        controls = runner["controls"]
+        results = controls(rows, order, "batching")
+        self.assertEqual(len(results), 4)
+        for pair, result in results.items():
+            scale = 2 if pair.startswith("quic:throughput") and "/quic:balanced" in pair else 4
+            self.assertEqual(len(result["ratios"]), 8)
+            for key in ("cpu", "clientCpuUsPerRpc", "serverSendCalls", "clientQdiscPackets", "serverUdpOutDatagrams"):
+                self.assertEqual(result["median"][key], scale)
+            self.assertEqual(result["median"]["duplexP99"], 1 / scale)
+            clean = result["zeroOverflowPairs"]
+            if "quic:throughput:on" in pair:
+                self.assertEqual(clean, dict(rounds=[], ratios=[], median=None))
+            else:
+                self.assertEqual(clean["rounds"], list(range(2, 9)))
+                self.assertEqual(clean["ratios"], result["ratios"][1:])
+        for change in (dict(runtime="11"), dict(cipherSuite="other"), dict(probeSha256="other"),
+                       dict(physicalConnections=1), dict(peakInitialConnections=8), dict(receiveBufferOverflows=0),
+                       dict(offloads="on"), dict(transport="tcp"), dict(concurrency=16), dict(batching=None)):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                controls([rows[0] | change] + rows[1:], order, "batching")
+        for section, key, value in (("flush", "generation", 1), ("flush", "maxLatency", "00:00:00.001"),
+                                    ("flush", "flushSizeThreshold", 65536), ("configuration", "maxSendQueueBytes", 32 << 20),
+                                    ("configuration", "minConnectionsPerEndpoint", 1), ("configuration", "retry", {})):
+            invalid = deepcopy(rows[0])
+            invalid["batching"][section][key] = value
+            with self.subTest(key=key), self.assertRaises(RuntimeError):
+                controls([invalid] + rows[1:], order, "batching")
+        for subset, plan in ((rows[:-1], order), (rows[::-1], order), (rows[:16], order[:4])):
+            with self.assertRaises(RuntimeError):
+                controls(subset, plan, "batching")
 
 
 if __name__ == "__main__":
