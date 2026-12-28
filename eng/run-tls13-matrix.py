@@ -10,6 +10,10 @@ and passes the supplied labels to the benchmark. Verify the source of each build
 python3 eng/run-tls13-matrix.py --dll "$candidate_dll" --commit "$candidate_sha" \\
     --baseline-dll "$baseline_dll" --baseline-commit "$baseline_sha" --output results --repeat 4
 
+Select one request size per output directory. Omit --payload-kib or use 0 for Add
+(including older schema 2 DLLs). Use 4, 16 or 64 for a Memory<byte> request and
+an Int32 reply. Both builds in a pair must support the selected request size.
+
 Each pair runs baseline first on odd repetitions and candidate first on even repetitions.
 Use at least two repetitions. Even counts give each version equal turns running first.
 The baseline/ and candidate/ directories retain single-version evidence. Root summary.json
@@ -37,6 +41,7 @@ from uuid import UUID
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_VERSION = 2
+ADD_SHAPE = "prepared-generated-unary-int32-int32-to-int32"
 DEFAULT_CONCURRENCY = (1, 8, 32)
 ALL_CONCURRENCY = (1, 8, 16, 32, 64)
 PROFILES = {"balanced": "Balanced", "low-latency": "LowLatency"}
@@ -123,7 +128,7 @@ def timing_metrics(data, operations, workers):
     return metrics
 
 
-def write_metrics(data, operations, workers, profile):
+def write_metrics(data, operations, workers, profile, payload_kib=0):
     def sample(key):
         entry = data[key]
         count, size, small = entry["calls"], entry["bytes"], entry["atMost256Bytes"]
@@ -137,6 +142,12 @@ def write_metrics(data, operations, workers, profile):
     client, sent, small_client = sample("clientSslStreamWriteAsync")
     server, received, small_server = sample("serverSslStreamWriteAsync")
     require(sent + received == batch_bytes, "Pump bytes disagree with SslStream plaintext bytes")
+    # Bound the average framing and small arguments/reply without assuming a codec header size.
+    # Each request must carry the full payload plus framing, even when writes are batched or split.
+    minimum = 15 * operations  # ProtocolV2Constants.HeaderBytes, one frame per direction per RPC.
+    overhead = sent - payload_kib * 1024 * operations
+    require(minimum <= overhead <= 256 * operations, "Unexpected client plaintext bytes for request size")
+    require(minimum <= received <= 256 * operations, "Unexpected server plaintext bytes for Int32 reply")
     # This generated unary has one request and one response and each worker awaits its reply.
     # A nonempty pump batch can carry at most one frame per worker in the same direction.
     max_frames = 1 if profile == "low-latency" else workers
@@ -157,7 +168,7 @@ def write_metrics(data, operations, workers, profile):
 def validate(report, run, manifest, sessions):
     operations = manifest["operations"]
     expected = dict(schemaVersion=SCHEMA_VERSION, commit=manifest["commit"], configuration="Release",
-                    transport="tcp-loopback-same-process", shape="prepared-generated-unary-int32-int32-to-int32",
+                    transport="tcp-loopback-same-process", shape=manifest.get("shape", ADD_SHAPE),
                     tlsProtocol="Tls13", mutualAuthentication=run["auth"] == "mtls", sameSessionDrained=True,
                     mode=run["mode"], runtimeProfile=PROFILES[run["profile"]], concurrency=run["concurrency"],
                     warmupOperations=4096, operations=operations)
@@ -180,7 +191,8 @@ def validate(report, run, manifest, sessions):
         metrics = timing_metrics(report["timing"], operations, run["concurrency"])
     else:
         require(report["timing"] is None, "Write diagnostics must not emit timings")
-        metrics = write_metrics(report["writes"], operations, run["concurrency"], run["profile"])
+        metrics = write_metrics(report["writes"], operations, run["concurrency"], run["profile"],
+                                manifest.get("payloadKiB", 0))
     return environment, dict(**run, physicalSession=session, cipher=report["cipher"], metrics=metrics)
 
 
@@ -211,6 +223,8 @@ def markdown(summary, manifest):
         f"Each process warms up with 4,096 RPCs and measures {manifest['operations']:,} more.",
         "",
     ]
+    if "payloadKiB" in manifest:
+        lines.extend([f"Request `Memory<byte>` ({manifest['payloadKiB']} KiB), reply `Int32`.", ""])
     if not summary["passed"]:
         lines.extend(["**Incomplete matrix.**", "", summary["error"]])
     else:
@@ -249,12 +263,19 @@ def observe(output, log, run, manifest, sessions):
     raw = output / "raw" / f"{name}.json"
     command = ["dotnet", manifest["benchmarkDll"], "--tls13-rpc", run["auth"], str(run["concurrency"]),
                str(manifest["operations"]), run["mode"], run["profile"], str(raw)]
+    if "payloadKiB" in manifest:
+        command.append(str(manifest["payloadKiB"]))
     with log.open("xb") as stream:
         subprocess.run(command, cwd=ROOT, check=True, timeout=450, stdout=stream, stderr=subprocess.STDOUT,
                        env={**os.environ, "SHARPLINK_BENCHMARK_SHA": manifest["commit"]})
-    environment, row = validate(read_json(raw), run, manifest, sessions)
+    report = read_json(raw)
+    environment, row = validate(report, run, manifest, sessions)
     row.update(raw=f"raw/{name}.json", sha256=sha256(raw))
-    return environment, row
+    writes = report["writes"]
+    # Keep the integer totals for exact comparisons without changing the schema 2 Add metrics.
+    plaintext = None if writes is None else (writes["clientSslStreamWriteAsync"]["bytes"],
+                                              writes["serverSslStreamWriteAsync"]["bytes"])
+    return environment, row, plaintext
 
 
 def check_matrix(output, manifest, rows):
@@ -284,6 +305,8 @@ def compare(run, observations):
 
 def paired_markdown(summary):
     lines = ["# Paired TLS 1.3 loopback RPC", ""]
+    if "payloadKiB" in summary:
+        lines.extend([f"Request `Memory<byte>` ({summary['payloadKiB']} KiB), reply `Int32`.", ""])
     for version, commit in summary["commits"].items():
         lines.append(f"- [{version}]({version}/summary.md) `{commit}`")
     if not summary["passed"]:
@@ -316,16 +339,21 @@ def run_matrix(args, manifests):
     paired = len(manifests) == 2
     outputs = {v: args.output / v if paired else args.output for v in manifests}
     runs = manifests["candidate"]["plan"]
+    workload = {}
+    if args.payload_kib:
+        workload = dict(payloadKiB=args.payload_kib,
+                        shape=f"prepared-generated-unary-memory-byte-{args.payload_kib}kib-to-int32")
     summaries = {}
     hashes = {}
     for version, manifest in manifests.items():
+        manifest.update(workload)
         output = outputs[version]
         (output / "raw").mkdir(parents=True)
         (output / "logs").mkdir()
         write_json(output / "manifest.json", manifest)
         hashes[output] = sha256(output / "manifest.json")
         summaries[version] = dict(schemaVersion=SCHEMA_VERSION, passed=False, commit=manifest["commit"],
-                                  runs=[], medians=[])
+                                  runs=[], medians=[], **workload)
 
     # Keep each mode and workload adjacent across versions. Reverse order on even repetitions.
     versions = tuple(manifests)
@@ -333,11 +361,11 @@ def run_matrix(args, manifests):
     if paired:
         commits = {v: m["commit"] for v, m in manifests.items()}
         write_json(args.output / "manifest.json", dict(
-            schemaVersion=1, commits=commits, manifestSha256={v: hashes[outputs[v]] for v in manifests},
+            schemaVersion=1, commits=commits, **workload, manifestSha256={v: hashes[outputs[v]] for v in manifests},
             plan=[dict(name=run["name"], order=order) for run, order in schedule]))
         hashes[args.output] = sha256(args.output / "manifest.json")
         comparison = dict(schemaVersion=1, passed=False, performanceDecision="not-assessed", commits=commits,
-                          repeat=args.repeat, operations=args.operations, pairs=[], medianDeltas=[])
+                          repeat=args.repeat, operations=args.operations, pairs=[], medianDeltas=[], **workload)
 
     sessions = set()
     current = "setup"
@@ -346,11 +374,13 @@ def run_matrix(args, manifests):
     try:
         for run, order in schedule:
             observations = {}
+            pair_bytes = {}
             for version in order:
                 current = f"{version}/{run['name']}" if paired else run["name"]
                 log = outputs[version] / "logs" / f"{run['name']}.log"
                 print(f"[{len(sessions) + 1}/{total}] {current}", flush=True)
-                environment, row = observe(outputs[version], log, run, manifests[version], sessions)
+                environment, row, pair_bytes[version] = observe(
+                    outputs[version], log, run, manifests[version], sessions)
                 summary = summaries[version]
                 require(summary.setdefault("runtime", environment) == environment, "Runtime identity changed")
                 summary["runs"].append(row)
@@ -358,6 +388,8 @@ def run_matrix(args, manifests):
             if paired:
                 require(summaries["baseline"]["runtime"] == summaries["candidate"]["runtime"],
                         "Different runtime identities in pair")
+                require(pair_bytes["baseline"] == pair_bytes["candidate"],
+                        "Different client or server plaintext byte totals in pair")
                 comparison["pairs"].append(compare(run, observations))
 
         current = "matrix"
@@ -396,11 +428,16 @@ def main():
     parser.add_argument("--concurrency", nargs="+", type=int, choices=ALL_CONCURRENCY,
                         help="Unique worker counts (single 1 8 32, paired 1 8 16 32 64)")
     parser.add_argument("--operations", type=int, help="RPCs per measurement (default 16384, smoke 512)")
+    parser.add_argument("--payload-kib", choices=("0", "4", "16", "64"), action="append",
+                        help="One request size per output directory (default 0 for Add)")
     parser.add_argument("--smoke", action="store_true", help="Shorter defaults, same matrix and checks")
     parser.add_argument("--commit", help="Benchmark source revision (single run defaults to checkout HEAD)")
     parser.add_argument("--baseline-dll", type=Path, help="Built Release baseline for paired runs")
     parser.add_argument("--baseline-commit", help="Full git SHA for --baseline-dll")
     args = parser.parse_args()
+    if args.payload_kib and len(args.payload_kib) > 1:
+        parser.error("Use --payload-kib once per output directory")
+    args.payload_kib = int(args.payload_kib[0]) if args.payload_kib else 0
     paired = args.baseline_dll is not None
     if paired != (args.baseline_commit is not None) or (paired and args.commit is None):
         parser.error("Paired runs require --baseline-dll, --baseline-commit and --commit")

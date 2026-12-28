@@ -83,6 +83,120 @@ class EvidenceTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 runner["controls"](rows, order, scenario)
 
+    def test_worker_mapping_requires_nonoverlap_and_checks_every_route(self):
+        order = runner["run_order"]("workers", 6)
+        self.assertEqual(len(set(map(tuple, order))), 6)
+        validate = runner["validate_mapping"]
+        for policy in ("cyclic", "owned"):
+            args = SimpleNamespace(scenario="workers", policy=policy, sessions=2, count=4)
+            sample = dict(mapping=dict(policy=policy, rotation=0), workers=[0, 1, 1, 0],
+                          serverSessionIds=["a/0", "a/4"] + (["a/4", "a/0"] if policy == "owned" else ["a/0", "a/4"]),
+                          started=[1, 2, 3, 5], finished=[4, 3, 6, 8])
+            validate(sample, args)
+            for bad in (dict(workers=[0] * 4), dict(started=[1, 2, 2, 5]), dict(serverSessionIds=["a/0"] * 4)):
+                with self.assertRaises(RuntimeError):
+                    validate(sample | bad, args)
+
+    def test_fanout_order_and_client_intervals(self):
+        order = runner["run_order"]("fanout", 6)
+        self.assertEqual(len(set(map(tuple, order))), 6)
+        for i in range(0, 6, 2):
+            self.assertEqual(order[i], order[i + 1][::-1])
+            self.assertEqual(set(order[i]), {"quic:single", "quic:pool", "quic:wide"})
+        load = runner["pool_load"]
+        raw = dict(serverSessionIds=["a", "b", "a", "a"], started=[5, 1, 3, 7], finished=[7, 2, 6, 8],
+                   sessions=2, concurrency=2)
+        self.assertEqual(load(raw), dict(sessions=2, peakCallsPerSession=2, overlappingStarts=1))
+        for change in (dict(sessions=3), dict(concurrency=1), dict(finished=[7, 2, 6, 7])):
+            with self.assertRaises(RuntimeError):
+                load(raw | change)
+
+    def test_stream_io_validates_session_and_time(self):
+        check = runner["validate_io"]
+        interval = dict(started=10, finished=12, bytes=50, beforeBytes=0)
+        bucket = dict(count=3, ticks=6, longest=[interval, interval, interval])
+        stream = dict(sessionId="a", opened=5, lastAdvance=15, lastFlush=18,
+                      consumedBytes=50, flushedBytes=80, readWait=bucket,
+                      readHeld=bucket, readGap=bucket, flushWait=bucket, flushGap=bucket)
+        check([stream], ["a"])
+        with self.assertRaises(RuntimeError):
+            check([stream], ["b"])
+        for change in (dict(flushGap=bucket | {"ticks": 3}), dict(opened=11),
+                       dict(readHeld=bucket | {"longest": [interval]}),
+                       dict(readGap=bucket | {"count": 2, "longest": [interval] * 2})):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                check([stream | change], ["a"])
+
+    def test_class_isolation_and_striping_rotate_streams(self):
+        validate = runner["validate_mapping"]
+        orders = runner["run_order"]("mapping", 6)
+        self.assertEqual(orders[1], orders[0][::-1])
+        self.assertEqual(len(set(map(tuple, orders))), 6)
+        for rotation in range(3):
+            for policy, slots in [("striped", [0, 1, 2, 1, 2, 0, 2, 0, 1]),
+                                  ("isolated", [0, 1, 2] * 3)]:
+                args = SimpleNamespace(scenario="mapping", policy=policy, rotation=rotation)
+                ids = [f"p/{4 * ((s + rotation) % 3)}" for s in slots]
+                sample = dict(mapping=dict(policy=policy, rotation=rotation),
+                              transport="quic", serverSessionIds=ids)
+                validate(sample, args)
+                with self.assertRaises(RuntimeError):
+                    validate(sample | dict(serverSessionIds=ids[1:] + ids[:1]), args)
+                order = ["a/0", "b/0", "c/0"]
+                split = sample | dict(transport="quic-split",
+                                      serverSessionIds=[order[(s + rotation) % 3] for s in slots])
+                validate(split, args, order)
+                with self.assertRaises(RuntimeError):
+                    validate(split, args, order[1:] + order[:1])
+                with self.assertRaises(RuntimeError):
+                    validate(sample | dict(transport="quic-split", serverSessionIds=["p/0"] * 9), args)
+
+    def test_paired_builds_preserve_topology_and_reverse_order(self):
+        order = runner["run_order"]("builds", 4)
+        rows = []
+        for n, arms in enumerate(order, 1):
+            if n % 2 == 0:
+                self.assertEqual(arms, order[n - 2][::-1])
+            for arm in arms:
+                scale = 2 if arm.endswith(":head") else 1
+                rows.append(dict(arm=arm, round=n, cipherSuite="AES", throughput=3 * scale,
+                                 cpu={"totalUsPerRpc": 4 / scale, "allocatedBytesPerRpc": 128 / scale},
+                                 metrics={k: {"p99Us": 10 / scale} for k in runner["KINDS"]}))
+        result = runner["controls"](rows, order, "builds")
+        self.assertEqual(set(result), {"quic:head/quic:base", "quic-split:head/quic-split:base"})
+        for item in result.values():
+            self.assertEqual(item["median"]["allocated"], 0.5)
+            self.assertEqual(item["median"]["throughput"], 2)
+        rows[1]["cipherSuite"] = "changed"
+        with self.assertRaises(RuntimeError):
+            runner["controls"](rows, order, "builds")
+
+    def test_cohort_comparison_preserves_the_single_connection_and_separates_prepare(self):
+        order = runner["run_order"]("cohort", 4)
+        self.assertEqual(order, [["quic:base", "quic:head"], ["quic:head", "quic:base"]] * 2)
+        rows = []
+        for n, arms in enumerate(order, 1):
+            for arm in arms:
+                rows.append(dict(arm=arm, round=n, cipherSuite="AES", throughput=400,
+                                 prepareUs=300 if arm.endswith(":head") else 1200,
+                                 cpu={"totalUsPerRpc": 4, "allocatedBytesPerRpc": 1024},
+                                 metrics={k: {"p99Us": 15} for k in runner["KINDS"]}))
+        result = runner["controls"](rows, order, "cohort")
+        self.assertEqual(set(result), {"quic:head/quic:base"})
+        self.assertEqual(result["quic:head/quic:base"]["median"]["preparation"], 0.25)
+        self.assertEqual(result["quic:head/quic:base"]["median"]["throughput"], 1)
+        rows[-1]["prepareUs"] = 0
+        with self.assertRaises(RuntimeError):
+            runner["controls"](rows, order, "cohort")
+
+    def test_netem_loss_cannot_explain_local_udp_errors(self):
+        check = runner["check_udp_errors"]
+        data = dict(UdpInErrors=3, UdpRcvbufErrors=3, UdpSndbufErrors=0)
+        self.assertEqual(check(data), 3)
+        for field in data:
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                check(data | {field: data[field] + 1})
+
     def test_receive_pressure_is_not_a_clean_link(self):
         check = runner["check_offload_link"]
         data = dict(UdpInErrors=1, UdpRcvbufErrors=1, UdpSndbufErrors=0)
@@ -118,7 +232,8 @@ class EvidenceTests(unittest.TestCase):
         check = runner["validate_timeline"]
         client = dict(clockHz=10**9, started=[1, 3], finished=[1100, 2000], failures=[None, "callerDeadline"],
                       latencyUs=[1.0, None], errors=1)
-        server = dict(clockHz=10**9, calls=[dict(started=5, finished=100)])
+        server = dict(clockHz=10**9, calls=[dict(id=0, started=5, finished=1200),
+                                          dict(id=1, started=2100, finished=2200)])
         check(client, server, 2)
         for broken in (dict(started=[1]), dict(finished=[0, 100]), dict(clockHz=1),
                        dict(failures=[None, None]), dict(errors=0), dict(latencyUs=[1.0, 2.0]),
@@ -126,7 +241,9 @@ class EvidenceTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 check(client | broken, server, 2)
         with self.assertRaises(RuntimeError):
-            check(client, server | dict(calls=[dict(started=100, finished=99)]), 2)
+            check(client, server | dict(calls=[dict(id=0, started=100, finished=99)]), 2)
+        with self.assertRaises(RuntimeError):
+            check(client | dict(started=[11, 3], finished=[1110, 2000]), server, 2)
 
     def test_independent_receipts(self):
         validate = runner["validate_server"]
@@ -143,6 +260,7 @@ class EvidenceTests(unittest.TestCase):
                           receipt(-3, "named", "a", 8, 8), receipt(2, "duplex", "a", 8, 0, 8),
                           receipt(0, "unary", "a"), receipt(1, "named", "b", 8, 8)])
         self.assertEqual(validate(report, data, args)["measuredPerSession"], data["callsPerServerSession"])
+        self.assertEqual(validate(report, data, args)["warmupPerSession"], {"a": 2})
         for field in ("duplicates", "late", "activeAtStop", "active", "incomplete", "forced"):
             with self.subTest(field=field), self.assertRaises(RuntimeError):
                 validate(report | {field: 1}, data, args)

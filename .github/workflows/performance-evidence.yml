@@ -6,15 +6,15 @@ on:
       mode:
         description: Select a performance or transport workload
         type: choice
-        options: [smoke, allocation, tcp-mixed, tls13, quic, quic-controls, quic-windows]
+        options: [smoke, allocation, tcp-mixed, tls13, tls13-bulk, quic, quic-controls, quic-windows, quic-compare, quic-mapping, quic-fanout, quic-workers, quic-cohort]
         default: smoke
         required: true
       repetitions:
-        description: Independent repetitions (1 for allocation, 2 to 5 for paired TLS, 1 to 6 for QUIC controls, 1 to 5 otherwise)
+        description: Independent repetitions (1 for allocation, 2 to 5 for paired TLS (2 or 4 for bulk), 1 to 6 for QUIC controls, 1 to 5 otherwise)
         required: true
         default: '1'
       source_sha:
-        description: Optional allocation source or paired TLS baseline (full first-parent commit on dev or main)
+        description: Allocation source, paired TLS baseline or required quic-compare or quic-cohort baseline (full first-parent commit on dev or main)
         type: string
 
 permissions:
@@ -42,7 +42,7 @@ jobs:
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
           if [[ -n "$SOURCE_SHA" ]]; then
-            [[ "$MODE" == allocation || "$MODE" == tls13 ]]
+            [[ "$MODE" == allocation || "$MODE" == tls13 || "$MODE" == tls13-bulk || "$MODE" == quic-compare || "$MODE" == quic-cohort ]]
             [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
             git rev-list --first-parent refs/remotes/origin/dev refs/remotes/origin/main | grep -Fx "$SOURCE_SHA"
           fi
@@ -56,13 +56,20 @@ jobs:
             if [[ -n "$SOURCE_SHA" ]]; then
               git switch --detach "$SOURCE_SHA"
             fi
-          elif [[ "$MODE" == tls13 && -n "$SOURCE_SHA" ]]; then
+          elif [[ ( "$MODE" == tls13 || "$MODE" == tls13-bulk ) && -n "$SOURCE_SHA" ]]; then
+            [[ "$MODE" != tls13-bulk || "$SHARPLINK_MATRIX_REPETITIONS" =~ ^[24]$ ]]
             [[ "$SHARPLINK_MATRIX_REPETITIONS" =~ ^[2-5]$ && "$SOURCE_SHA" != "$GITHUB_SHA" ]]
             echo "TLS_BASELINE_SHA=$SOURCE_SHA" >> "$GITHUB_ENV"
             SOURCE_SHA=
+          elif [[ "$MODE" == quic-compare || "$MODE" == quic-cohort ]]; then
+            [[ -n "$SOURCE_SHA" && "$SOURCE_SHA" != "$GITHUB_SHA" && "$SHARPLINK_MATRIX_REPETITIONS" =~ ^[246]$ ]]
+            echo "QUIC_BASELINE_SHA=$SOURCE_SHA" >> "$GITHUB_ENV"
+            SOURCE_SHA=
+          elif [[ "$MODE" == quic-mapping || "$MODE" == quic-fanout || "$MODE" == quic-workers ]]; then
+            [[ -z "$SOURCE_SHA" && "$SHARPLINK_MATRIX_REPETITIONS" =~ ^(1|6)$ ]]
           elif [[ "$MODE" == quic-controls || "$MODE" == quic-windows ]]; then
             [[ -z "$SOURCE_SHA" && "$SHARPLINK_MATRIX_REPETITIONS" =~ ^[1-6]$ ]]
-          elif [[ "$MODE" == tcp-mixed || "$MODE" == tls13 || "$MODE" == quic ]]; then
+          elif [[ "$MODE" == tcp-mixed || "$MODE" == tls13 || "$MODE" == tls13-bulk || "$MODE" == quic ]]; then
             [[ -z "$SOURCE_SHA" && "$SHARPLINK_MATRIX_REPETITIONS" =~ ^[1-5]$ ]]
           else
             [[ "$MODE" == smoke && -z "$SOURCE_SHA" ]]
@@ -112,7 +119,9 @@ jobs:
           done
 
       - name: Exercise TLS 1.3 and mutual TLS
-        if: inputs.mode == 'tls13'
+        if: inputs.mode == 'tls13' || inputs.mode == 'tls13-bulk'
+        env:
+          MODE: ${{ inputs.mode }}
         shell: bash
         run: |
           dotnet build test/SharpLink.IntegrationTests -c Release --nologo
@@ -131,6 +140,15 @@ jobs:
             )
             comparison=(--baseline-commit "$TLS_BASELINE_SHA"
               --baseline-dll "$base/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll")
+          fi
+          if [[ "$MODE" == tls13-bulk ]]; then
+            for kib in 4 16 64; do
+              python3 -B eng/run-tls13-matrix.py "${comparison[@]}" \
+                --dll test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll \
+                --output "$SHARPLINK_MATRIX_OUTPUT/tls-$kib" --commit "$GITHUB_SHA" \
+                --repeat "$SHARPLINK_MATRIX_REPETITIONS" --payload-kib "$kib" --operations 8192 --concurrency 1 16
+            done
+            exit 0
           fi
           python3 -B eng/run-tls13-matrix.py "${comparison[@]}" \
             --dll test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll \
@@ -154,10 +172,10 @@ jobs:
             sha256sum "$dll" >> "$SHARPLINK_MATRIX_OUTPUT/benchmark.sha256"
             dotnet "$dll" smoke | tee "$SHARPLINK_MATRIX_OUTPUT/smoke-$tfm.log"
           done
-          if [[ "$MODE" == quic-controls || "$MODE" == quic-windows ]]; then
+          if [[ "$MODE" == quic-controls || "$MODE" == quic-windows || "$MODE" == quic-compare || "$MODE" == quic-cohort || "$MODE" == quic-mapping || "$MODE" == quic-fanout || "$MODE" == quic-workers ]]; then
             runner=(python3 -B "$project/run-netem.py"
                 --dll "$GITHUB_WORKSPACE/$project/bin/Release/net10.0/SharpLink.Transport.Quic.Tests.dll"
-                --mode p99 --sessions 3 --rounds "$SHARPLINK_MATRIX_REPETITIONS")
+                --mode p99 --rounds "$SHARPLINK_MATRIX_REPETITIONS")
             failed=0
             run_control() {
               # Exit 85 preserves independent controls after measured RPC failures.
@@ -170,6 +188,60 @@ jobs:
                 exit "$rc"
               fi
             }
+            if [[ "$MODE" == quic-workers ]]; then
+              for concurrency in 16 64; do
+                run_control --scenario workers --sessions "$concurrency" --concurrency "$concurrency" \
+                  --warmup "$((3 * concurrency))" --output "$SHARPLINK_MATRIX_OUTPUT/workers-$concurrency"
+              done
+              exit "$failed"
+            fi
+            if [[ "$MODE" == quic-compare || "$MODE" == quic-cohort ]]; then
+              base="$RUNNER_TEMP/quic-baseline"
+              git worktree add --detach "$base" "$QUIC_BASELINE_SHA"
+              (
+                cd "$base"
+                test "$(git rev-parse HEAD)" = "$QUIC_BASELINE_SHA"
+                git rev-parse HEAD 'HEAD^{tree}' > "$SHARPLINK_MATRIX_OUTPUT/baseline-source.txt"
+                dotnet build "$project" -f net10.0 -c Release --nologo
+                dll="$project/bin/Release/net10.0/SharpLink.Transport.Quic.Tests.dll"
+                sha256sum "$dll" > "$SHARPLINK_MATRIX_OUTPUT/baseline.sha256"
+                dotnet "$dll" smoke | tee "$SHARPLINK_MATRIX_OUTPUT/baseline-smoke.log"
+              )
+              runner+=(--baseline-dll "$base/$project/bin/Release/net10.0/SharpLink.Transport.Quic.Tests.dll")
+              if [[ "$MODE" == quic-cohort ]]; then
+                for concurrency in 16 64; do
+                  for sessions in 3 "$concurrency"; do
+                    run_control --scenario cohort --sessions "$sessions" --concurrency "$concurrency" \
+                      --warmup 0 --output "$SHARPLINK_MATRIX_OUTPUT/cohort-$sessions-$concurrency"
+                  done
+                done
+                exit "$failed"
+              fi
+              runner+=(--scenario builds --sessions 3)
+              for concurrency in 16 64; do
+                run_control --concurrency "$concurrency" --output "$SHARPLINK_MATRIX_OUTPUT/builds-$concurrency"
+              done
+              run_control --clean-link --concurrency 4 --count 6000 --warmup 600 \
+                --output "$SHARPLINK_MATRIX_OUTPUT/builds-clean-4"
+              run_control --clean-link --measure-pressure --concurrency 64 --count 12000 --warmup 1500 \
+                --output "$SHARPLINK_MATRIX_OUTPUT/builds-pressure-64"
+              exit "$failed"
+            fi
+            runner+=(--sessions 3)
+            if [[ "$MODE" == quic-fanout ]]; then
+              for concurrency in 16 64; do
+                run_control --scenario fanout --concurrency "$concurrency" --warmup "$((3 * concurrency))" \
+                  --output "$SHARPLINK_MATRIX_OUTPUT/fanout-$concurrency"
+              done
+              exit "$failed"
+            fi
+            if [[ "$MODE" == quic-mapping ]]; then
+              for concurrency in 16 64; do
+                run_control --scenario mapping --concurrency "$concurrency" \
+                  --output "$SHARPLINK_MATRIX_OUTPUT/mapping-$concurrency"
+              done
+              exit "$failed"
+            fi
             if [[ "$MODE" == quic-windows ]]; then
               for concurrency in 16 64; do
                 run_control --scenario windows --concurrency "$concurrency" \

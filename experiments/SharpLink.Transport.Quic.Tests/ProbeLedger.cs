@@ -23,6 +23,7 @@ internal sealed class ProbeLedger(int? measuredCount)
     internal sealed record Report(int Started, int Duplicates, int Late, int ActiveAtStop,
         int Active, int Incomplete, long Forced, Receipt[] Calls, ProbeCpu Cpu)
     {
+        public ProbeIo.Report[]? Io { get; init; }
         public long ClockHz => Stopwatch.Frequency;
         public ProbeWindow? Window => ProbeWindow.Selected;
 

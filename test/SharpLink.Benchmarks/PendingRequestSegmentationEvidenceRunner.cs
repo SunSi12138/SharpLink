@@ -14,7 +14,7 @@ namespace SharpLink.Benchmarks;
 /// <summary>
 /// Reproducible storage/deadline evidence runner for issue #252. The historical class/CLI name is
 /// retained so recorded evidence commands remain runnable. The implementation label records
-/// whether this checkout uses eager-flat, lazy-flat or inline-then-flat storage.
+/// whether this checkout uses eager-flat, lazy-flat, inline-then-flat or inline-then-paged storage.
 /// </summary>
 internal static class PendingRequestSegmentationEvidenceRunner
 {
@@ -313,6 +313,9 @@ internal static class PendingRequestSegmentationEvidenceRunner
 
     private static void ChurnOneFullIdCycle(PendingRequestTable table)
     {
+        // Keep a real request live throughout the cycle. Serial churn from
+        // construction would exercise only the inline cell and never promote.
+        var held = table.Rent<int>(out var heldId);
         for (var index = 0; index < Capacity; index++)
         {
             var operation = table.Rent<int>(out var id);
@@ -321,6 +324,10 @@ internal static class PendingRequestSegmentationEvidenceRunner
                 throw new InvalidOperationException("Full-cycle churn could not dispatch its pending request.");
             _ = operation.AsValueTask().GetAwaiter().GetResult();
         }
+        var heldPayload = CompletionPayload;
+        if (!table.Dispatch(heldId, ref heldPayload))
+            throw new InvalidOperationException("Full-cycle churn lost its original inline request.");
+        _ = held.AsValueTask().GetAwaiter().GetResult();
     }
 
     private static Action<PendingRequestTable> GetDeadlineScanDelegate()
@@ -411,7 +418,8 @@ internal static class PendingRequestSegmentationEvidenceRunner
     }
 
     private static string GetImplementation(PendingRequestTable table)
-        => GetOptionalProperty<int>(table, "DeadlineSlotSpan").HasValue ? "inline-then-flat"
+        => GetOptionalProperty<int>(table, "AttachedSlotCount").HasValue ? "inline-then-paged"
+            : GetOptionalProperty<int>(table, "DeadlineSlotSpan").HasValue ? "inline-then-flat"
             : GetOptionalBoolean(table, "SlotsMaterialized").HasValue ? "lazy-flat" : "eager-flat";
 
     private static int GetDeadlineSlotSpan(PendingRequestTable table)

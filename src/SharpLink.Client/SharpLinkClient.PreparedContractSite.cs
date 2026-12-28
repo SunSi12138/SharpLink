@@ -474,21 +474,24 @@ internal sealed partial class SharpLinkClient
         private async Task<PreparedBindingSite> PrepareCohortAsync(ClientConnection[] peers, RpcDeadline deadline, CancellationToken ct)
         {
             var routes = new PreparedRoute[peers.Length];
-            var installed = new List<(ClientConnection Peer, PreparedRoute Route)>();
+            var missing = new List<int>();
+            var batchFixedPool = _client._cluster is null && peers.Length > 1;
             try
             {
                 for (var i = 0; i < peers.Length; i++)
                 {
                     ct.ThrowIfCancellationRequested();
-                    var peer = peers[i];
-                    var route = FindExistingRoute(peer);
-                    if (route is null)
+                    if (FindExistingRoute(peers[i]) is { } existing)
                     {
-                        route = await PreparePhysicalAsync(peer, null, deadline, ct).ConfigureAwait(false);
-                        installed.Add((peer, route));
+                        routes[i] = existing;
+                        continue;
                     }
-                    routes[i] = route;
+                    missing.Add(i);
+                    if (!batchFixedPool)
+                        routes[i] = await PreparePhysicalAsync(peers[i], null, deadline, ct).ConfigureAwait(false);
                 }
+                if (batchFixedPool && missing.Count > 0)
+                    await PrepareFixedPoolAsync(peers, routes, missing, deadline, ct).ConfigureAwait(false);
                 EnsureLocalReady();
                 ct.ThrowIfCancellationRequested();
                 if (deadline.IsExpired(_client._runtimeContext.TimeProvider))
@@ -502,9 +505,45 @@ internal sealed partial class SharpLinkClient
             {
                 // Do not replace the published cohort with a partial one or release a route
                 // reused from a previously published pinned/cohort preparation.
-                foreach (var (peer, route) in installed)
-                    await ReleaseFailedPreparationAsync(peer.Session, route.Ack).ConfigureAwait(false);
+                foreach (var i in missing)
+                    if (routes[i] is { } route)
+                        await ReleaseFailedPreparationAsync(peers[i].Session, route.Ack).ConfigureAwait(false);
                 throw;
+            }
+        }
+
+        private async ValueTask PrepareFixedPoolAsync(ClientConnection[] peers, PreparedRoute[] routes,
+            List<int> missing, RpcDeadline deadline, CancellationToken ct)
+        {
+            const int maxParallelBindings = 8;
+            if (missing.Count == 1)
+            {
+                var i = missing[0];
+                routes[i] = await PreparePhysicalAsync(peers[i], null, deadline, ct).ConfigureAwait(false);
+                return;
+            }
+
+            var batch = new Task<PreparedRoute>[Math.Min(maxParallelBindings, missing.Count)];
+            for (var start = 0; start < missing.Count; start += batch.Length)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (deadline.IsExpired(_client._runtimeContext.TimeProvider))
+                    throw CreateDeadlineExceededException();
+
+                var count = Math.Min(batch.Length, missing.Count - start);
+                for (var j = 0; j < count; j++)
+                    batch[j] = PreparePhysicalAsync(peers[missing[start + j]], null, deadline, ct).AsTask();
+
+                // Drain every started Bind before rollback. Canceling a sibling mid-send
+                // would retire its Session. Keep the first failure in snapshot order.
+                Exception? failure = null;
+                for (var j = 0; j < count; j++)
+                {
+                    try { routes[missing[start + j]] = await batch[j].ConfigureAwait(false); }
+                    catch (Exception error) { failure ??= error; }
+                }
+                if (failure is not null)
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
             }
         }
 

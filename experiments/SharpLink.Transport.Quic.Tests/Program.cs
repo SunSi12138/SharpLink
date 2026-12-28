@@ -19,6 +19,7 @@ internal static class Program
         if (args is ["smoke"])
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+            await ProbeIoSmoke.RunAsync(timeout.Token).WaitAsync(timeout.Token);
             await Smoke.RunAsync(timeout.Token).WaitAsync(timeout.Token);
             Console.WriteLine("QUIC_SMOKE_PASS");
             return 0;
@@ -44,7 +45,8 @@ internal static class Program
             if (server.Ledger is { } ledger)
             {
                 var report = await ledger.StopAsync(server.Runtime, CancellationToken.None);
-                Console.WriteLine(JsonSerializer.Serialize(report, JsonSerializerOptions.Web));
+                var result = report with { Io = server.Io?.Snapshot() };
+                Console.WriteLine(JsonSerializer.Serialize(result, JsonSerializerOptions.Web));
                 var countValid = measuredCount is null || report.Calls.Count(call => call.Id >= 0) == measuredCount;
                 return report.Drained && countValid ? 0 : 1;
             }
@@ -58,12 +60,14 @@ internal static class Program
             using var root = X509CertificateLoader.LoadCertificateFromFile(args[4]);
             using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(30));
             return await RunClientAsync(args[1], endpoint, root, int.Parse(args[5]), int.Parse(args[6]),
-                int.Parse(args[7]), args[8], args.Length == 10 ? int.Parse(args[9]) : 12, credential, timeout.Token);
+                int.Parse(args[7]), args[8], args.Length == 10 ? int.Parse(args[9]) : 12, credential, timeout.Token,
+                ProbeMapping.Read());
         }
         throw new ArgumentException("Unexpected arguments (see README).");
     }
 
-    internal sealed record ServerHandle(ISharpLinkServer Runtime, EndPoint Endpoint, ProbeLedger? Ledger) : IAsyncDisposable
+    internal sealed record ServerHandle(ISharpLinkServer Runtime, EndPoint Endpoint, ProbeLedger? Ledger, ProbeIo? Io)
+        : IAsyncDisposable
     {
         public ValueTask DisposeAsync() => Runtime.DisposeAsync();
     }
@@ -78,9 +82,13 @@ internal static class Program
             builder.UseAuthenticator(credential.Server()).RequireAuthentication();
         else if (!IPAddress.IsLoopback(endpoint.Address))
             throw new InvalidOperationException("Missing non-loopback server authentication.");
+        var io = CreateIoObserver();
         if (transport is "quic" or "quic-split")
-            builder.UseTransport(await QuicServerTransportListener.ListenAsync(
-                endpoint, certificate, token, ProbeWindow.Selected?.Create()));
+        {
+            var listener = await QuicServerTransportListener.ListenAsync(
+                endpoint, certificate, token, ProbeWindow.Selected?.Create());
+            builder.UseTransport(io?.Wrap(listener) ?? listener);
+        }
         else
             builder.UseTcp(endpoint.Port, new SslServerAuthenticationOptions
             {
@@ -92,7 +100,7 @@ internal static class Program
         try
         {
             await server.StartAsync(token);
-            return new ServerHandle(server, local, ledger);
+            return new ServerHandle(server, local, ledger, io);
         }
         catch
         {
@@ -101,16 +109,19 @@ internal static class Program
         }
     }
 
-    private sealed class ObservedFactory(int sessions) : IClientTransportFactory
+    private static ProbeIo? CreateIoObserver()
+        => Environment.GetEnvironmentVariable("SHARPLINK_QUIC_IO") == "1" ? new ProbeIo() : null;
+
+    private sealed class ObservedFactory(int sessions, IClientTransportFactory factory, ProbeIo? io)
+        : IClientTransportFactory
     {
         private int _attempts;
         private int _disposed;
-        internal readonly List<IClientTransportFactory> Factories = [];
         internal readonly System.Collections.Concurrent.ConcurrentQueue<(string Id, string? Suite)> Connected = new();
 
         internal bool NoRedials => _attempts == sessions;
-        internal int PhysicalConnections => Factories[0] is QuicClientTransportFactory
-            ? Factories.Cast<QuicClientTransportFactory>().Sum(factory => factory.ConnectionsOpened)
+        internal int PhysicalConnections => factory is QuicClientTransportFactory quic
+            ? quic.ConnectionsOpened
             : Connected.Count;
 
         public async ValueTask<ITransportConnection> ConnectAsync(CancellationToken cancellationToken = default)
@@ -118,13 +129,12 @@ internal static class Program
             var attempt = Interlocked.Increment(ref _attempts);
             if (attempt > sessions)
                 throw new InvalidOperationException("Unexpected redial in a fixed probe pool.");
-            var factory = Factories.Count == 1 ? Factories[0] : Factories[attempt - 1];
             var session = await factory.ConnectAsync(cancellationToken);
             try
             {
                 var suite = session is QuicSessionConnection q ? q.NegotiatedCipherSuite.ToString() : null;
                 Connected.Enqueue((session.Id, suite));
-                return session;
+                return io?.Wrap(session) ?? session;
             }
             catch
             {
@@ -137,14 +147,21 @@ internal static class Program
         {
             // The client owns the wrapper after Build. The caller also covers partial setup.
             if (Interlocked.Exchange(ref _disposed, 1) == 0)
-                await Task.WhenAll(Factories.Select(async factory => await factory.DisposeAsync()));
+                await factory.DisposeAsync();
         }
     }
 
     internal static async Task<int> RunClientAsync(string transport, IPEndPoint endpoint, X509Certificate2 root,
         int sessions, int concurrency, int count, string workload, int warmup,
-        ProbeCredential? credential, CancellationToken token)
+        ProbeCredential? credential, CancellationToken token, ProbeMapping? mapping = null)
     {
+        if (mapping?.UsesWorkers == true)
+        {
+            if (sessions != concurrency || workload != "mixed" || transport != "quic" || count % 3 != 0)
+                throw new ArgumentException("The worker control needs one session per worker on one QUIC connection.");
+        }
+        else if (mapping is not null && (sessions != 3 || workload != "mixed" || transport == "tcp" || count % 3 != 0))
+            throw new ArgumentException("The stream mapping control requires three QUIC sessions and mixed calls.");
         if (sessions is < 1 or > 64 || concurrency < sessions || concurrency > 1024 || count < sessions || count > 1_000_000 ||
             warmup is < 0 or > 1_000_000 || workload is not ("unary" or "named" or "duplex" or "mixed"))
             throw new ArgumentException("Invalid workload or bounds (see README).");
@@ -153,41 +170,30 @@ internal static class Program
             throw new ArgumentException("quic-split supports at most 16 sessions.");
 
         using var trace = new ProbeTlsLog();
-        var builder = SharpClientBuilder.Create();
-        if (transport == "tcp")
-            builder.UseLoggerFactory(trace);
-        if (credential is not null)
-            builder.UseAuthenticator(credential.Client());
-        else if (!IPAddress.IsLoopback(endpoint.Address))
+        if (credential is null && !IPAddress.IsLoopback(endpoint.Address))
             throw new InvalidOperationException("Missing non-loopback client authentication.");
-        await using var factory = new ObservedFactory(sessions);
-        var factoryCount = transport == "quic-split" ? sessions : 1;
-        for (var i = 0; i < factoryCount; i++)
-            factory.Factories.Add(transport == "tcp"
-                ? new SocketClientTransportFactory(endpoint, tlsOptions: TestCertificates.ClientTls(root))
-                : new QuicClientTransportFactory(endpoint, "localhost", root, ProbeWindow.Selected?.Create()));
-        await using var client = builder.UseTransport(factory)
-            .UseRequestTimeout(TimeSpan.FromSeconds(15))
-            .UseConnectionPool(pool => pool.MinConnections = pool.MaxConnections = sessions).Build();
-        var proxy = client.CreateProxy<IProbeService>(new RpcProxyOptions { BalancePreparedEndpoints = true });
+        var io = CreateIoObserver();
+        await using var factory = new ObservedFactory(sessions, transport == "tcp"
+            ? new SocketClientTransportFactory(endpoint, tlsOptions: TestCertificates.ClientTls(root))
+            : new QuicClientTransportFactory(endpoint, "localhost", root, ProbeWindow.Selected?.Create(),
+                physicalConnections: transport == "quic-split" ? sessions : 1), io);
+        await using var clients = new ProbeClients(mapping);
+        clients.Build(factory, sessions, credential, transport == "tcp" ? trace : null);
         var timer = Stopwatch.StartNew();
-        await client.ConnectAsync(token);
-        var ready = await client.WaitForReadinessAsync(1, token);
+        await clients.ConnectAsync(token);
         var connectUs = timer.Elapsed.TotalMicroseconds;
-        if (ready.ReadyConnections != sessions)
-            throw new InvalidDataException("Incomplete fixed session pool.");
         timer.Restart();
-        await proxy.PrepareAsync(TimeSpan.FromSeconds(15), token);
+        await clients.PrepareAsync(token);
         var prepareUs = timer.Elapsed.TotalMicroseconds;
         timer.Restart();
         var authenticated = credential is not null;
-        var firstSession = await Payload.InvokeAsync(proxy.Service, "unary", -1, authenticated, token);
+        var firstSession = await Payload.InvokeAsync(clients.Select(0), "unary", -1, authenticated, token);
         var firstCallUs = timer.Elapsed.TotalMicroseconds;
 
         string[] kinds = workload == "mixed" ? ["unary", "named", "duplex"] : [workload];
         var setupSessions = new HashSet<string> { firstSession };
         for (var i = 0; i < warmup; i++)
-            setupSessions.Add(await Payload.InvokeAsync(proxy.Service, kinds[i % kinds.Length], -2 - i, authenticated, token));
+            setupSessions.Add(await Payload.InvokeAsync(clients.Select(i), kinds[i % kinds.Length], -2 - i, authenticated, token));
 
         var operations = Enumerable.Range(0, count).Select(i => kinds[i % kinds.Length]).ToArray();
         var latencyUs = new double?[count];
@@ -199,7 +205,8 @@ internal static class Program
         var failures = new string?[count];
         var errors = 0;
         var next = -1;
-        async Task WorkerAsync()
+        var workers = mapping?.UsesWorkers == true ? new int[count] : null;
+        async Task WorkerAsync(int worker)
         {
             while (true)
             {
@@ -209,10 +216,13 @@ internal static class Program
                 token.ThrowIfCancellationRequested();
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
                 deadline.CancelAfter(TimeSpan.FromSeconds(15));
+                if (workers is not null)
+                    workers[id] = worker;
                 var start = started[id] = Stopwatch.GetTimestamp();
                 try
                 {
-                    serverSessionIds[id] = await Payload.InvokeAsync(proxy.Service, operations[id], id,
+                    serverSessionIds[id] = await Payload.InvokeAsync(
+                        clients.Select(mapping?.Policy == "owned" ? worker : id), operations[id], id,
                         authenticated, deadline.Token);
                     var end = finished[id] = Stopwatch.GetTimestamp();
                     latencyUs[id] = Stopwatch.GetElapsedTime(start, end).TotalMicroseconds;
@@ -229,11 +239,11 @@ internal static class Program
         }
 
         var cpuStart = ProbeCpu.Start();
-        await Task.WhenAll(Enumerable.Range(0, concurrency).Select(_ => WorkerAsync()));
+        await Task.WhenAll(Enumerable.Range(0, concurrency).Select(WorkerAsync));
         var cpu = cpuStart.Finish();
         var elapsedSeconds = cpu.ElapsedMs / 1000;
-        var finalReady = client.GetReadinessSnapshot().ReadyConnections;
-        await client.StopAsync(token);
+        var finalReady = clients.ReadyCount;
+        await clients.StopAsync(token);
         var sample = latencyUs.OfType<double>().Order().ToArray();
         double? Percentile(double p) => sample.Length == 0 ? null : sample[(int)Math.Ceiling(p * sample.Length) - 1];
         var connected = factory.Connected.ToArray();
@@ -247,6 +257,7 @@ internal static class Program
             sessionIds.Distinct().Count() == sessions && physicalConnections == (transport == "quic" ? 1 : sessions) &&
             callsPerServerSession.Count == sessions && callsPerServerSession.Values.Sum() == sample.Length &&
             setupSessions.IsSubsetOf(callsPerServerSession.Keys) &&
+            (mapping is null || mapping.Verify(transport, sessionIds, serverSessionIds, workers)) &&
             (transport switch
             {
                 "tcp" => true,
@@ -261,7 +272,7 @@ internal static class Program
             connectUs, prepareUs, firstCallUs, elapsedSeconds, throughput = sample.Length / elapsedSeconds,
             p50Us = Percentile(0.5), p95Us = Percentile(0.95), p99Us = Percentile(0.99), latencyUs, operations,
             serverSessionIds, cipherSuites, cpu, window = ProbeWindow.Selected,
-            clockHz = Stopwatch.Frequency, started, finished, failures
+            clockHz = Stopwatch.Frequency, started, finished, failures, mapping, workers, io = io?.Snapshot()
         }, JsonSerializerOptions.Web));
         return errors == 0 && topologyValid && sample.Length == count && cipherSuites.Length == sessions ? 0 : 1;
     }

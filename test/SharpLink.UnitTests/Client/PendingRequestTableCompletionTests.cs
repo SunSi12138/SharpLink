@@ -6,7 +6,7 @@ using SharpLink.UnitTests.Runtime;
 
 namespace SharpLink.UnitTests.Client;
 
-public sealed class PendingRequestTableCompletionTests
+public sealed partial class PendingRequestTableCompletionTests
 {
     [Test]
     public async Task PublishedUnaryCancellationShouldSendCancelWhenPostThrowsAfterConsumption()

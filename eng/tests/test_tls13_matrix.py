@@ -63,11 +63,13 @@ class Tls13PairedTests(unittest.TestCase):
         self.paired = self.single + ["--baseline-dll", self.inputs["baseline"],
                                      "--baseline-commit", "a" * 40, "--commit", "b" * 40]
 
-    def invoke(self, args, change=None):
+    def invoke(self, args, change=None, at_call=2):
         self.calls = []
 
         def synthesize(command, *, env, **kwargs):
-            _, dll, _, auth, workers, operations, mode, profile, path = command
+            _, dll, _, auth, workers, operations, mode, profile, path, *payload = command
+            size = args[args.index("--payload-kib") + 1] if "--payload-kib" in args else "0"
+            self.assertEqual(payload, [] if size == "0" else [size])
             raw = Path(path)
             version = raw.parent.parent.name if "--baseline-dll" in args else "candidate"
             self.assertEqual(self.inputs[version], dll)
@@ -82,6 +84,8 @@ class Tls13PairedTests(unittest.TestCase):
                           physicalSession=str(UUID(int=len(self.calls))), framework=".NET synthetic",
                           operatingSystem="synthetic", architecture="synthetic", processors=2,
                           timing=None, writes=None)
+            if payload:
+                report["shape"] = f"prepared-generated-unary-memory-byte-{size}kib-to-int32"
             if mode == "timing":
                 ticks = 1 if candidate else 2
                 allocated = 10 if candidate else 12
@@ -95,15 +99,19 @@ class Tls13PairedTests(unittest.TestCase):
                     processAllocatedBytes=allocated * count, processAllocatedBytesPerRpc=allocated)
             else:
                 calls = count // 2 if candidate and profile == "balanced" and int(workers) > 1 else count
-                side = dict(calls=calls, bytes=32 * count, atMost256Bytes=calls)
-                report["writes"] = dict(pumpBatches={k: 2 * v for k, v in side.items()},
-                                        clientSslStreamWriteAsync=side, serverSslStreamWriteAsync=side)
-            if change and len(self.calls) == 2:
+                client = dict(calls=calls, bytes=(int(size) * 1024 + 32) * count,
+                              atMost256Bytes=0 if payload else calls)
+                server = dict(calls=calls, bytes=32 * count, atMost256Bytes=calls)
+                report["writes"] = dict(pumpBatches={k: client[k] + server[k] for k in client},
+                                        clientSslStreamWriteAsync=client, serverSslStreamWriteAsync=server)
+            if change and len(self.calls) == at_call:
                 change(report, raw)
             matrix["write_json"](raw, report)
 
         self.output = self.root / f"out-{len(list(self.root.iterdir()))}"
         with patch.object(sys, "argv", ["matrix", "--output", str(self.output)] + args), \
+                patch("platform.platform", return_value="synthetic"), \
+                patch("subprocess.Popen", side_effect=AssertionError("Unexpected external command")), \
                 patch("subprocess.check_output", return_value="b" * 40), \
                 patch("subprocess.run", side_effect=synthesize), patch("builtins.print"):
             return matrix["main"]()
@@ -114,6 +122,88 @@ class Tls13PairedTests(unittest.TestCase):
         self.assertEqual(manifest["concurrency"], [1, 8, 32])
         self.assertEqual(manifest["repeat"], 1)
         self.assertEqual(len(matrix["read_json"](self.output / "summary.json")["runs"]), 24)
+
+    def test_zero_payload_preserves_add_command_and_evidence(self):
+        self.assertEqual(self.invoke(self.paired + ["--payload-kib", "0", "--concurrency", "1"]), 0)
+        for directory in (self.output, self.output / "baseline", self.output / "candidate"):
+            for name in ("manifest.json", "summary.json"):
+                data = matrix["read_json"](directory / name)
+                self.assertNotIn("payloadKiB", data)
+                self.assertNotIn("shape", data)
+                self.assertEqual(data["schemaVersion"], 1 if directory == self.output else 2)
+
+    def test_one_payload_per_single_or_paired_matrix(self):
+        for size in (4, 16, 64):
+            with self.subTest(size=size):
+                paired = size == 16
+                args = self.paired if paired else self.single
+                self.assertEqual(self.invoke(args + ["--payload-kib", str(size), "--concurrency", "8"]), 0)
+                directories = [self.output]
+                if paired:
+                    directories.extend([self.output / "baseline", self.output / "candidate"])
+                for directory in directories:
+                    for name in ("manifest.json", "summary.json"):
+                        data = matrix["read_json"](directory / name)
+                        self.assertEqual(data["payloadKiB"], size)
+                        self.assertEqual(data["shape"], f"prepared-generated-unary-memory-byte-{size}kib-to-int32")
+                    self.assertIn(f"{size} KiB", (directory / "summary.md").read_text(encoding="utf-8"))
+                self.assertEqual(len(self.calls), 32 if paired else 8)
+                if paired:
+                    self.assertEqual([v for _, v in self.calls], ["baseline", "candidate"] * 8 +
+                                     ["candidate", "baseline"] * 8)
+
+    def test_mismatched_shape_or_reversed_commit_rejected(self):
+        args = self.paired + ["--concurrency", "1", "--payload-kib", "16"]
+        for at_call, field, value in (
+            (2, "shape", "prepared-generated-unary-int32-int32-to-int32"),
+            (10, "shape", "prepared-generated-unary-memory-byte-4kib-to-int32"),
+            (17, "commit", "a" * 40),  # Even repetition must start with the candidate.
+            (18, "commit", "b" * 40),
+        ):
+            with self.subTest(at_call=at_call):
+                self.assertEqual(self.invoke(args, lambda report, raw: report.update({field: value}), at_call), 1)
+                summary = matrix["read_json"](self.output / "summary.json")
+                self.assertIn(f"Expected {field}", summary["error"])
+                self.assertFalse(summary["passed"])
+
+    def test_pair_requires_exact_directional_totals_in_both_orders(self):
+        def change(report, raw):
+            report["writes"]["clientSslStreamWriteAsync"]["bytes"] += 1
+            report["writes"]["serverSslStreamWriteAsync"]["bytes"] -= 1
+
+        for at_call in (10, 26):
+            with self.subTest(at_call=at_call):
+                args = self.paired + ["--concurrency", "1", "--payload-kib", "4"]
+                self.assertEqual(self.invoke(args, change, at_call), 1)
+                summary = matrix["read_json"](self.output / "summary.json")
+                self.assertIn("plaintext byte totals in pair", summary["error"])
+                self.assertFalse(summary["passed"])
+
+    def test_reject_wrong_request_or_reply_bytes_with_consistent_pump_total(self):
+        def change(report, raw):
+            writes = report["writes"]
+            for key, size in (("clientSslStreamWriteAsync", request), ("serverSslStreamWriteAsync", reply)):
+                writes[key]["bytes"] = size * report["operations"]
+                writes[key]["atMost256Bytes"] = writes[key]["calls"] if size <= 256 else 0
+            writes["pumpBatches"]["bytes"] = (request + reply) * report["operations"]
+            writes["pumpBatches"]["atMost256Bytes"] = sum(
+                writes[k]["atMost256Bytes"] for k in ("clientSslStreamWriteAsync", "serverSslStreamWriteAsync"))
+
+        for request, reply, side in ((32, 32, "client"), (4096, 32, "client"), (16416, 32, "client"),
+                                     (4128, 4, "server"), (4128, 4128, "server"), (32, 4128, "client")):
+            with self.subTest(request=request, reply=reply):
+                args = self.single + ["--concurrency", "1", "--payload-kib", "4"]
+                self.assertEqual(self.invoke(args, change, at_call=5), 1)
+                summary = matrix["read_json"](self.output / "summary.json")
+                self.assertIn(f"Unexpected {side} plaintext bytes", summary["error"])
+                self.assertFalse(summary["passed"])
+
+    def test_invalid_payload_fails_before_execution(self):
+        for values in ([], ["-1"], ["1"], ["8"], ["4.0"], ["04"], ["4", "16"], ["4", "--payload-kib", "16"]):
+            with self.subTest(values=values), patch("sys.stderr"), self.assertRaises(SystemExit):
+                self.invoke(self.single + ["--payload-kib"] + values)
+            self.assertFalse(self.calls)
+            self.assertFalse(self.output.exists())
 
     def test_adjacent_order_and_candidate_minus_baseline(self):
         self.assertEqual(self.invoke(self.paired), 0)
