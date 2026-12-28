@@ -43,8 +43,8 @@ def options():
     parser.add_argument("--dll", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--mode", choices=("smoke", "p99"), required=True)
-    parser.add_argument("--scenario", choices=("paired", "connections", "offloads", "windows", "builds", "mapping", "fanout", "workers"), default="paired",
-                        help="Compare transports, topology, virtual offloads, receive windows, QUIC builds, session mapping, pool size or worker assignment")
+    parser.add_argument("--scenario", choices=("paired", "connections", "offloads", "windows", "builds", "mapping", "fanout", "workers", "cohort"), default="paired",
+                        help="Compare transports, topology, virtual offloads, receive windows, QUIC builds, session mapping, pool size, worker assignment or prepared pools across builds")
     parser.add_argument("--baseline-dll", type=Path, help="Reference probe from a compatible build")
     parser.add_argument("--clean-link", action="store_true", help="Compare builds without netem delay or loss")
     parser.add_argument("--measure-pressure", action="store_true",
@@ -77,12 +77,14 @@ def options():
         parser.error("fanout needs 2-16 intermediate sessions, fewer than concurrency (at most 64 and count)")
     if args.scenario == "mapping" and args.sessions != 3:
         parser.error("session mapping requires exactly three sessions")
-    builds = args.scenario == "builds"
-    if builds != (args.baseline_dll is not None) or (args.clean_link and not builds):
-        parser.error("--scenario builds requires --baseline-dll and alone accepts --clean-link")
+    if args.scenario == "cohort" and not (2 <= args.sessions <= 64 and args.rounds % 2 == 0):
+        parser.error("cohort needs 2-64 sessions and an even number of rounds")
+    builds = args.scenario in ("builds", "cohort")
+    if builds != (args.baseline_dll is not None) or (args.clean_link and args.scenario != "builds"):
+        parser.error("builds and cohort require --baseline-dll. Only builds accepts --clean-link")
     if args.measure_pressure and not (args.scenario == "offloads" or args.clean_link):
         parser.error("--measure-pressure requires an unshaped link")
-    if args.scenario not in ("paired", "workers") and not 2 <= args.sessions <= 16:
+    if args.scenario not in ("paired", "workers", "cohort") and not 2 <= args.sessions <= 16:
         parser.error("connection controls require 2-16 sessions")
     if args.scenario == "offloads" or args.clean_link:
         if (args.delay_ms, args.loss_pct, args.seed) != (20, 0.1, 7331):
@@ -551,7 +553,7 @@ def validate(data, args, transport, folder, window):
         validate_mapping(data, args, [record["sessionId"] for record in report["io"]])
     else:
         require(data.get("io") is None and report.get("io") is None, "unexpected I/O observer")
-        if args.scenario == "builds":
+        if args.scenario in ("builds", "cohort"):
             require(data.get("mapping") is None, "mixed routing in build comparison")
         else:
             validate_mapping(data, args)
@@ -619,7 +621,7 @@ def measure(dotnet, args, number, arm):
     if args.scenario == "fanout":
         args = copy(args)
         args.sessions = {"single": 1, "pool": args.sessions, "wide": args.concurrency}[mode]
-    if args.scenario == "builds" and mode == "base":
+    if args.scenario in ("builds", "cohort") and mode == "base":
         args = copy(args)
         args.dll = args.baseline_dll
     folder = args.output / f"round-{number:02d}-{arm.replace(':', '-')}"
@@ -652,12 +654,12 @@ def measure(dotnet, args, number, arm):
             stats["linkTx"] = tx
             delta[direction] = stats
     result = validate(data, args, transport, folder, window) | dict(round=number, arm=arm, network=delta)
-    if args.scenario in ("fanout", "workers"):
+    if args.scenario in ("fanout", "workers", "cohort"):
         result["pool"] = pool_load(data)
         if mode == "owned":
             require(result["pool"]["peakCallsPerSession"] == 1, "worker failed to isolate concurrent calls")
     result["receiveBufferOverflows"] = sum(v["protocol"]["UdpRcvbufErrors"] for v in delta.values())
-    if args.scenario == "builds":
+    if args.scenario in ("builds", "cohort"):
         result["probeSha256"] = digest(args.dll)
     save(folder / "result.json", result)
     print(json.dumps(result), flush=True)
@@ -678,6 +680,9 @@ def run_order(scenario, rounds):
             arms = [f"{kind}:{policy}" for kind in ("quic", "quic-split") for policy in order]
             plan.append(arms[::-1] if i % 2 else arms)
         return plan
+    if scenario == "cohort":
+        pair = ["quic:base", "quic:head"]
+        return [pair[::-1] if i % 2 else pair[:] for i in range(rounds)]
     if scenario == "builds":
         # Balance order within each adjacent pair and which topology goes first.
         policies = ("base", "head")
@@ -710,6 +715,8 @@ def controls(rows, plan, scenario):
     elif scenario == "mapping":
         comparisons = [(f"{arm}:{top}", f"{arm}:{bottom}") for arm in ("quic", "quic-split")
                        for top, bottom in (("isolated", "striped"), ("striped", "balanced"))]
+    elif scenario == "cohort":
+        comparisons = [("quic:head", "quic:base")]
     elif scenario == "builds":
         comparisons = [(arm + ":head", arm + ":base") for arm in ("quic", "quic-split")]
     elif scenario == "workers":
@@ -735,7 +742,10 @@ def controls(rows, plan, scenario):
                 require(a["cipherSuite"] == b["cipherSuite"], "cipher changed within controlled comparison")
             ratios = dict(throughput=a["throughput"] / b["throughput"],
                           cpu=a["cpu"]["totalUsPerRpc"] / b["cpu"]["totalUsPerRpc"])
-            if scenario == "builds":
+            if scenario == "cohort":
+                require(min(a["prepareUs"], b["prepareUs"]) > 0, "incomplete pool preparation time")
+                ratios["preparation"] = a["prepareUs"] / b["prepareUs"]
+            if scenario in ("builds", "cohort"):
                 ratios["allocated"] = a["cpu"]["allocatedBytesPerRpc"] / b["cpu"]["allocatedBytesPerRpc"]
             for kind in KINDS:
                 ratios[kind + "P99"] = a["metrics"][kind]["p99Us"] / b["metrics"][kind]["p99Us"]
@@ -778,7 +788,7 @@ def main():
     plan = run_order(args.scenario, args.rounds)
     params = {key: value for key, value in vars(args).items() if key not in ("output", "dll", "baseline_dll")}
     save(args.output / "manifest.json", dict(
-        schema=10, parameters=params, order=plan, load="closed-loop-mixed", latencyUnit="us",
+        schema=11, parameters=params, order=plan, load="closed-loop-mixed", latencyUnit="us",
         utcStart=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), runnerUid=os.getuid(),
         kernel=platform.release(), architecture=platform.machine(), python=platform.python_version(),
         workflowSha=os.environ.get("GITHUB_SHA"), scriptSha256=digest(Path(__file__)),
