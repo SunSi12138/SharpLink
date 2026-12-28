@@ -90,7 +90,6 @@ partial class PendingRequestTable
                 // already given up on.
                 if (!ReferenceEquals(Interlocked.CompareExchange(ref slot, null, current), current))
                     return false;
-                current.WaitUntilRegistered();
                 expiredCall = current;
             }
             else
