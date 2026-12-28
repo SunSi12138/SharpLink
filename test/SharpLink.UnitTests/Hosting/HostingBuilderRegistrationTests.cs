@@ -73,7 +73,7 @@ public sealed class HostingBuilderRegistrationTests
             "repeated Client setup must not register another hosted service");
 
         await using var provider = services.BuildServiceProvider();
-        Ensure(ReferenceEquals(provider.GetRequiredService<SharpClientBuilder>(), first),
+        Ensure(ReferenceEquals(provider.GetRequiredService<SharpLinkClientBuilder>(), first),
             "DI must resolve the Builder receiving the second configuration callback");
         Ensure(HealthCheckCount(provider, "sharplink_remote") == 1,
             "repeated Client setup must not register two health checks with one name");
@@ -129,8 +129,8 @@ public sealed class HostingBuilderRegistrationTests
             "a factory-registered Server Builder cannot silently receive configuration on a throwaway instance");
 
         var clientServices = new ServiceCollection();
-        clientServices.AddSingleton<SharpClientBuilder>(
-            static _ => SharpClientBuilder.Create());
+        clientServices.AddSingleton<SharpLinkClientBuilder>(
+            static _ => SharpLinkClientBuilder.Create());
         var clientCallbackCalled = false;
         var clientError = Capture(() => clientServices.AddSharpLinkClient(_ => clientCallbackCalled = true));
 
@@ -173,8 +173,8 @@ public sealed class HostingBuilderRegistrationTests
     public void MultiplePreexistingUnkeyedBuildersMustFailInsteadOfChoosingOneArbitrarily()
     {
         var services = new ServiceCollection();
-        services.AddSingleton(SharpClientBuilder.Create());
-        services.AddSingleton(SharpClientBuilder.Create());
+        services.AddSingleton(SharpLinkClientBuilder.Create());
+        services.AddSingleton(SharpLinkClientBuilder.Create());
 
         var callbackCalled = false;
         var error = Capture(() => services.AddSharpLinkClient(_ => callbackCalled = true));

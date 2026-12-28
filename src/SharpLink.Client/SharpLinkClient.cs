@@ -57,7 +57,7 @@ internal sealed partial class SharpLinkClient :
     private readonly Func<CancellationToken, ValueTask>? _beforeReadyPublicationTestHook;
 
     /// <summary>
-    /// Initializes a Client from the explicit composition materialized by <see cref="SharpClientBuilder"/>.
+    /// Initializes a Client from the explicit composition materialized by <see cref="SharpLinkClientBuilder"/>.
     /// It intentionally performs no catalog discovery, option clone/default, topology selection, endpoint
     /// factory call, or RuntimeContext materialization. The already-tagged topology is bound here so the
     /// Client is fully valid when construction completes.

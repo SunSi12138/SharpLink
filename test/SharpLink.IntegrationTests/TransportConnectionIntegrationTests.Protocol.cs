@@ -124,7 +124,7 @@ public partial class TransportConnectionIntegrationTests
             Ensure(Volatile.Read(ref authCalls) == 0 && PreparedTcpDispatchProbe.InvocationCount == 0,
                 "an incompatible offer must close before authentication or dispatch");
 
-            await using var client = SharpClientBuilder.Create()
+            await using var client = SharpLinkClientBuilder.Create()
                 .UseRequestTimeout(TimeSpan.FromSeconds(2))
                 .UseTcp(IPAddress.Loopback.ToString(), port)
                 .UseAuthenticator(CreateClientAuthenticator(authToken))
@@ -296,7 +296,7 @@ public partial class TransportConnectionIntegrationTests
     public async Task ClientMalformedHandshakeShouldReleaseItsReadBeforeCompletingTheReader()
     {
         var connection = new CompletionJoiningTransportConnection();
-        var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseTransport(new SingleConnectionClientFactory(connection))
             .Build();
 
@@ -355,7 +355,7 @@ public partial class TransportConnectionIntegrationTests
             {
             }
         }, CancellationToken.None);
-        var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), port)
 
             .UseProtocol(static options => options.HandshakeTimeout = TimeSpan.FromMilliseconds(120))
@@ -397,7 +397,7 @@ public partial class TransportConnectionIntegrationTests
             {
             }
         }, CancellationToken.None);
-        var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), port)
 
             .UseProtocol(static options => options.HandshakeTimeout = TimeSpan.FromSeconds(5))
@@ -484,7 +484,7 @@ public partial class TransportConnectionIntegrationTests
         }
 
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), port)
             .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(500))
             .Build();
@@ -596,7 +596,7 @@ public partial class TransportConnectionIntegrationTests
         var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
         await using var server = serverBuilder.Build();
         await server.StartAsync(ct);
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), port)
             .Build();
         await client.ConnectAsync(ct);

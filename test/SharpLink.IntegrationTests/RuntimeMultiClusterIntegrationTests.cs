@@ -199,7 +199,7 @@ public sealed class RuntimeMultiClusterIntegrationTests
         var initial = new ObserveEndpointSelection("static-a");
         var updated = new ObserveEndpointSelection("static-b");
         var admission = new ObservePreparedEndpointAdmission();
-        await using var client = SharpClientBuilder.Create().UseRequestTimeout(TimeSpan.FromSeconds(4))
+        await using var client = SharpLinkClientBuilder.Create().UseRequestTimeout(TimeSpan.FromSeconds(4))
             .UseEndpoints([Endpoint("static-a", first.Port), Endpoint("static-b", second.Port)], SharpLinkTransportFactories.Sockets())
             .UseEndpointSelector(initial).UseEndpointAdmission(admission)
             .UseCluster(options =>
@@ -237,7 +237,7 @@ public sealed class RuntimeMultiClusterIntegrationTests
         var ct = budget.Token;
         var observer = new ObserveFixedPoolCalls();
         await using var server = await ServerScope.StartAsync("fixed-pool", useSharedMemory, interceptor: observer);
-        var builder = SharpClientBuilder.Create().UseRequestTimeout(TimeSpan.FromSeconds(4)).UseConnectionPool(pool =>
+        var builder = SharpLinkClientBuilder.Create().UseRequestTimeout(TimeSpan.FromSeconds(4)).UseConnectionPool(pool =>
         {
             pool.MinConnections = expandOnDemand ? 1 : 2;
             pool.MaxConnections = 2;
@@ -316,7 +316,7 @@ public sealed class RuntimeMultiClusterIntegrationTests
         var b = Endpoint("resolver-second", second.Port);
         var resolver = new ControllableResolver(new SharpLinkEndpointSnapshot(1, [a]));
         var admission = new ObservePreparedEndpointAdmission();
-        await using var client = SharpClientBuilder.Create().UseRequestTimeout(TimeSpan.FromSeconds(4))
+        await using var client = SharpLinkClientBuilder.Create().UseRequestTimeout(TimeSpan.FromSeconds(4))
             .UseEndpointResolver(resolver, SharpLinkTransportFactories.Sockets())
             .UseEndpointAdmission(admission)
             .UseLoadBalancing(SharpLinkLoadBalancingStrategy.RoundRobin)
@@ -381,7 +381,7 @@ public sealed class RuntimeMultiClusterIntegrationTests
         var a = Endpoint("resolver-first", first.Port);
         var b = Endpoint("resolver-second", pendingDeployment.Port);
         var resolver = new ControllableResolver(new SharpLinkEndpointSnapshot(1, [a]));
-        await using var client = SharpClientBuilder.Create().UseRequestTimeout(TimeSpan.FromSeconds(4))
+        await using var client = SharpLinkClientBuilder.Create().UseRequestTimeout(TimeSpan.FromSeconds(4))
             .UseEndpointResolver(resolver, SharpLinkTransportFactories.Sockets())
             .UseCluster(options =>
             {
@@ -577,7 +577,7 @@ public sealed class RuntimeMultiClusterIntegrationTests
             .Sum(connection => connection.PreparedBindings.Snapshot().Open);
         private string? MemoryName { get; }
 
-        internal void ConfigureClient(SharpClientBuilder client)
+        internal void ConfigureClient(SharpLinkClientBuilder client)
         {
             if (MemoryName is { } name)
                 client.UseSharedMemory(name);

@@ -431,7 +431,7 @@ public partial class IntegrationBehaviorTests
                 }
             }, CancellationToken.None);
 
-            var clientBuilder = SharpClientBuilder.Create().DisableRequestTimeout()
+            var clientBuilder = SharpLinkClientBuilder.Create().DisableRequestTimeout()
                 .UseHeartbeat(TimeSpan.FromMilliseconds(250), TimeSpan.FromSeconds(5));
             if (useSharedMemory)
                 clientBuilder.UseSharedMemory(sharedMemoryName);

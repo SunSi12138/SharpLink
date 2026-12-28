@@ -181,7 +181,7 @@ public class ExceptionMapperInterceptorBoundaryTests
             var server = serverBuilder.Build();
             var serverTask = Task.Run(() => server.RunUntilStoppedAsync(cts.Token).AsTask(), CancellationToken.None);
 
-            var client = SharpClientBuilder.Create()
+            var client = SharpLinkClientBuilder.Create()
                 .DisableRequestTimeout()
                 .UseTcp(IPAddress.Loopback.ToString(), port)
                 .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(2))

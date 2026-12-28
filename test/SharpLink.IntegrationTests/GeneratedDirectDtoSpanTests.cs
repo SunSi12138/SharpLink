@@ -19,7 +19,7 @@ public sealed class GeneratedDirectDtoSpanTests
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         await using var server = builder.Build();
         await server.StartAsync(timeout.Token);
-        await using var client = SharpClientBuilder.Create()
+        await using var client = SharpLinkClientBuilder.Create()
             .UseTcp(IPAddress.Loopback.ToString(), port)
             .UseRequestTimeout()
             .Build();

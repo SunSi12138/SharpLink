@@ -94,7 +94,7 @@ Client 先创建本地代理句柄；连接 Ready 后，为该契约准备连接
 
 ```csharp
 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-await using var client = SharpClientBuilder.Create()
+await using var client = SharpLinkClientBuilder.Create()
     .UseRequestTimeout(TimeSpan.FromSeconds(5))
     .UseTcp("127.0.0.1", 50051)
     .Build();

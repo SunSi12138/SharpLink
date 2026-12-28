@@ -58,7 +58,7 @@ public sealed class EndpointSelectionRuntimeTests
         var counter = new ConnectCounter();
         var resolver = new FixedResolver(
             new SharpLinkEndpointSnapshot(1, [Endpoint("dynamic-a", 6201), Endpoint("dynamic-b", 6202)]));
-        await using var client = SharpClientBuilder.Create()
+        await using var client = SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
             .UseEndpointResolver(resolver, _ => new CountingTransportFactory(counter))
             .Build();
@@ -81,11 +81,11 @@ public sealed class EndpointSelectionRuntimeTests
     [Test]
     public async Task FixedAndSingleEndpointFastPathsShouldRejectRuntimeSelectionPolicy()
     {
-        await using var fixedClient = SharpClientBuilder.Create()
+        await using var fixedClient = SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
             .UseTransport(new NeverUsedTransportFactory())
             .Build();
-        await using var singleStaticClient = SharpClientBuilder.Create()
+        await using var singleStaticClient = SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
             .UseEndpoint(Endpoint("single", 6251), _ => new NeverUsedTransportFactory())
             .Build();
@@ -214,7 +214,7 @@ public sealed class EndpointSelectionRuntimeTests
     }
 
     private static ISharpLinkClient CreateStaticClient()
-        => SharpClientBuilder.Create()
+        => SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
             .UseEndpoints(
                 [Endpoint("static-a", 6101), Endpoint("static-b", 6102)],

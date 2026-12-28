@@ -89,7 +89,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         ISharpLinkClient BuildClient(string tenant)
         {
             var payload = System.Text.Encoding.UTF8.GetBytes(tenant);
-            var client = SharpClientBuilder.Create().UseRequestTimeout(TimeSpan.FromSeconds(5))
+            var client = SharpLinkClientBuilder.Create().UseRequestTimeout(TimeSpan.FromSeconds(5))
                 .UseAuthenticator(SharpLinkAuthenticator.CreateClient(_ => ValueTask.FromResult<ReadOnlyMemory<byte>>(payload)));
             return (memory is null ? client.UseTcp(IPAddress.Loopback.ToString(), port) : client.UseSharedMemory(memory)).Build();
         }

@@ -18,7 +18,7 @@ public sealed partial class GlobalUnaryInterceptorTests
             .UseAuthenticator(SharpLinkAuthenticator.CreateServer(static (_, _) => ValueTask.FromResult(
                 SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext("global-unary")))))
             .ReplaceService<IGlobalUnaryProbe>(service).AddUnaryInterceptor(serverStage);
-        var clientBuilder = SharpClientBuilder.Create().DisableRequestTimeout()
+        var clientBuilder = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseAuthenticator(SharpLinkAuthenticator.CreateClient(static _ => ValueTask.FromResult<ReadOnlyMemory<byte>>(new byte[] { 1 })))
             .AddUnaryInterceptor(clientStage);
         ConnectTransports(serverBuilder, clientBuilder, sharedMemory);
@@ -57,7 +57,7 @@ public sealed partial class GlobalUnaryInterceptorTests
         var hold = new HoldBeforeNext();
         var service = new GlobalUnaryProbe();
         var serverBuilder = SharpLinkServerBuilder.Create().ReplaceService<IGlobalUnaryProbe>(service);
-        var clientBuilder = SharpClientBuilder.Create().AddUnaryInterceptor(hold);
+        var clientBuilder = SharpLinkClientBuilder.Create().AddUnaryInterceptor(hold);
         if (useDeadline)
             clientBuilder.UseRequestTimeout(TimeSpan.FromMilliseconds(200));
         else
@@ -111,7 +111,7 @@ public sealed partial class GlobalUnaryInterceptorTests
         var service = new GlobalUnaryProbe { FirstReply = source.Start };
         var serverBuilder = SharpLinkServerBuilder.Create()
             .ReplaceService<IGlobalUnaryProbe>(service).AddUnaryInterceptor(new TransparentUnary());
-        var clientBuilder = SharpClientBuilder.Create().DisableRequestTimeout().AddUnaryInterceptor(capture);
+        var clientBuilder = SharpLinkClientBuilder.Create().DisableRequestTimeout().AddUnaryInterceptor(capture);
         ConnectTransports(serverBuilder, clientBuilder, sharedMemory: false);
         await using var server = serverBuilder.Build();
         await using var client = clientBuilder.Build();
@@ -163,7 +163,7 @@ public sealed partial class GlobalUnaryInterceptorTests
         var stage = new ShortCircuitThenHold();
         var service = new GlobalUnaryProbe();
         var sb = SharpLinkServerBuilder.Create().ReplaceService<IGlobalUnaryProbe>(service);
-        var cb = SharpClientBuilder.Create().DisableRequestTimeout().AddUnaryInterceptor(stage);
+        var cb = SharpLinkClientBuilder.Create().DisableRequestTimeout().AddUnaryInterceptor(stage);
         ConnectTransports(sb, cb, sharedMemory: true);
         await using var server = sb.Build();
         await using var client = cb.Build();
@@ -203,7 +203,7 @@ public sealed partial class GlobalUnaryInterceptorTests
         var source = new PendingReply();
         var service = new GlobalUnaryProbe { FirstReply = source.Start };
         var sb = SharpLinkServerBuilder.Create().ReplaceService<IGlobalUnaryProbe>(service);
-        var cb = SharpClientBuilder.Create().DisableRequestTimeout().AddUnaryInterceptor(new AbandonFirstContinuation());
+        var cb = SharpLinkClientBuilder.Create().DisableRequestTimeout().AddUnaryInterceptor(new AbandonFirstContinuation());
         ConnectTransports(sb, cb, sharedMemory: true);
         await using var server = sb.Build();
         await using var client = cb.Build();
@@ -276,7 +276,7 @@ public sealed partial class GlobalUnaryInterceptorTests
         }
     }
 
-    private static void ConnectTransports(SharpLinkServerBuilder server, SharpClientBuilder client, bool sharedMemory)
+    private static void ConnectTransports(SharpLinkServerBuilder server, SharpLinkClientBuilder client, bool sharedMemory)
     {
         if (sharedMemory)
         {

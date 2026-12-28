@@ -98,7 +98,7 @@ public class AnonymousPipeTransportConnectionIntegrationTests
             var allocator = (IAnonymousPipeAllocator)serverBuilder.Transport!;
             using var offer = await allocator.AllocateAsync(cts.Token);
 
-            var client = SharpClientBuilder.Create().DisableRequestTimeout()
+            var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
                 .UseTransport(offer.CreateLocalClientTransportFactory())
 
                 .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(500))

@@ -169,7 +169,7 @@ internal static class RpcAdmissionCompressionFeatureRunner
         var sb = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
             .UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20));
         var port = ((IPEndPoint)sb.Transport!.LocalEndPoint!).Port;
-        var cb = SharpClientBuilder.Create().UseTcp(IPAddress.Loopback.ToString(), port)
+        var cb = SharpLinkClientBuilder.Create().UseTcp(IPAddress.Loopback.ToString(), port)
             .UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20))
             .DisableRequestTimeout();
         if (service is not null)

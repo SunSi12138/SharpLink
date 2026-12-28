@@ -77,7 +77,7 @@ internal sealed class ExtensionFaultHarness : IAsyncDisposable
             }
         }, CancellationToken.None);
 
-        var clientBuilder = SharpClientBuilder.Create()
+        var clientBuilder = SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
             .UseHeartbeat(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(10))
             .UseEndpoint(

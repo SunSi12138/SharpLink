@@ -30,7 +30,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var previousManifest = GetDynamicModule(harness.Client, previous.ContractAssembly).Manifest;
         var previousHash = previousManifest.RpcAssemblyHash;
         var previousId = previousManifest.Contracts.Single(c => c.ContractType == previous.ContractType).ContractId;
-        await using var control = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var control = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), harness.Port).Build();
         await control.ConnectAsync();
         var controlHandle = control.CreateProxy<IManifestReadinessControl>();
@@ -100,7 +100,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         };
         await using var harness = await DynamicHarness.CreateAsync(control: controlService);
         current = harness;
-        await using var control = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var control = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), harness.Port).Build();
         await control.ConnectAsync();
         var controlHandle = control.CreateProxy<IManifestReadinessControl>();

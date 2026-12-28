@@ -77,7 +77,7 @@ public sealed class ManifestSourceIsolationTests
         var serverListener = new TrackingServerListener();
         try
         {
-            await using var client = SharpClientBuilder.Create()
+            await using var client = SharpLinkClientBuilder.Create()
                 .UseGeneratedManifestSource(clientSource)
                 .DisableRequestTimeout()
                 .UseTransport(clientTransport)
@@ -95,7 +95,7 @@ public sealed class ManifestSourceIsolationTests
             Ensure(serverStubFactoryCount == 1,
                 "the Server service plan must materialize once from the same snapshot as its Runtime Codec");
 
-            var planBuilder = SharpClientBuilder.Create()
+            var planBuilder = SharpLinkClientBuilder.Create()
                 .DisableRequestTimeout()
                 .UseTransport(new TrackingClientTransport());
             var plan = planBuilder.CompileForMultiCluster([clientManifest]);
@@ -201,12 +201,12 @@ public sealed class ManifestSourceIsolationTests
         var sourceB = new CountingManifestSource(
             [ContractManifest.For<IContractB>(8_302, static channel => new ContractBProxy(channel))]);
 
-        await using var clientA = SharpClientBuilder.Create()
+        await using var clientA = SharpLinkClientBuilder.Create()
             .UseGeneratedManifestSource(sourceA)
             .DisableRequestTimeout()
             .UseTransport(new TrackingClientTransport())
             .Build();
-        await using var clientB = SharpClientBuilder.Create()
+        await using var clientB = SharpLinkClientBuilder.Create()
             .UseGeneratedManifestSource(sourceB)
             .DisableRequestTimeout()
             .UseTransport(new TrackingClientTransport())
@@ -221,7 +221,7 @@ public sealed class ManifestSourceIsolationTests
             ContractManifest.For<IContractA>(8_302, static channel => new ContractAProxy(channel)),
             ContractManifest.For<IContractB>(8_302, static channel => new ContractBProxy(channel))
         ]);
-        var failure = Capture(() => SharpClientBuilder.Create()
+        var failure = Capture(() => SharpLinkClientBuilder.Create()
             .UseGeneratedManifestSource(conflictingSource)
             .DisableRequestTimeout()
             .UseTransport(conflictingTransport)
@@ -273,7 +273,7 @@ public sealed class ManifestSourceIsolationTests
         var serverSource = new CountingManifestSource(
             static () => throw new InvalidOperationException("server source must not run"));
 
-        var clientFailure = Capture(() => SharpClientBuilder.Create()
+        var clientFailure = Capture(() => SharpLinkClientBuilder.Create()
             .UseGeneratedManifestSource(clientSource)
             .DisableRequestTimeout()
             .Build());
@@ -303,7 +303,7 @@ public sealed class ManifestSourceIsolationTests
             .Select(static _ => new TrackingServerListener())
             .ToArray();
         var clients = await Task.WhenAll(clientTransports.Select(transport => Task.Run(() =>
-            SharpClientBuilder.Create()
+            SharpLinkClientBuilder.Create()
                 .UseGeneratedManifestSource(source)
                 .DisableRequestTimeout()
                 .UseTransport(transport)

@@ -147,7 +147,7 @@ public sealed class SharpLinkClientSessionRefreshTests
             "dynamic replacement must retain exact current endpoint-generation ownership");
     }
 
-    private static void ConfigureTwoEndpointCluster(SharpClientBuilder builder)
+    private static void ConfigureTwoEndpointCluster(SharpLinkClientBuilder builder)
         => builder.UseCluster(options =>
         {
             options.MinReadyEndpoints = 2;

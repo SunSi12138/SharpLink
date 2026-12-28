@@ -22,52 +22,10 @@ namespace SharpLink.Client
     }
     public interface ISharpLinkMultiClusterMutationControl
     {
-        System.Threading.Tasks.ValueTask<SharpLink.Client.SharpLinkClusterAddResult> AddClusterAsync(SharpLink.Abstractions.SharpLinkClusterKey cluster, SharpLink.Client.SharpClientBuilder builder, bool allowDynamicContracts, System.Threading.CancellationToken cancellationToken);
-        void ConfigureChildBuilder(SharpLink.Client.SharpClientBuilder builder);
+        System.Threading.Tasks.ValueTask<SharpLink.Client.SharpLinkClusterAddResult> AddClusterAsync(SharpLink.Abstractions.SharpLinkClusterKey cluster, SharpLink.Client.SharpLinkClientBuilder builder, bool allowDynamicContracts, System.Threading.CancellationToken cancellationToken);
+        void ConfigureChildBuilder(SharpLink.Client.SharpLinkClientBuilder builder);
         System.Threading.Tasks.ValueTask<SharpLink.Client.SharpLinkClusterRemovalResult> RemoveClusterAsync(SharpLink.Abstractions.SharpLinkClusterKey cluster, System.TimeSpan gracefulTimeout, System.Threading.CancellationToken cancellationToken);
-        System.Threading.Tasks.ValueTask<SharpLink.Client.SharpLinkClusterReplacementResult> ReplaceClusterAsync(SharpLink.Abstractions.SharpLinkClusterKey cluster, SharpLink.Client.SharpClientBuilder builder, System.TimeSpan gracefulTimeout, System.Threading.CancellationToken cancellationToken);
-    }
-    public sealed class SharpClientBuilder
-    {
-        public SharpClientBuilder() { }
-        public SharpLink.Client.SharpClientBuilder AddInterceptor(SharpLink.Abstractions.ISharpLinkClientInterceptor interceptor) { }
-        public SharpLink.Client.SharpClientBuilder AddRequestInterceptor(SharpLink.Abstractions.ISharpLinkRequestInterceptor interceptor) { }
-        public SharpLink.Client.SharpClientBuilder AddResponseInterceptor(SharpLink.Abstractions.ISharpLinkResponseInterceptor interceptor) { }
-        public SharpLink.Client.SharpClientBuilder AddTypedInterceptor(SharpLink.Abstractions.ISharpLinkInterceptor interceptor) { }
-        public SharpLink.Client.SharpClientBuilder AddTypedInterceptorRegistration(SharpLink.Abstractions.SharpLinkInterceptorRegistration registration) { }
-        public SharpLink.Client.SharpClientBuilder AddUnaryInterceptor(SharpLink.Abstractions.ISharpLinkUnaryInterceptor interceptor) { }
-        public SharpLink.Abstractions.ISharpLinkClient Build() { }
-        public SharpLink.Client.SharpClientBuilder DisableRequestTimeout() { }
-        public SharpLink.Client.SharpClientBuilder UseAuthenticator(SharpLink.Abstractions.ISharpLinkClientAuthenticator authenticator) { }
-        public SharpLink.Client.SharpClientBuilder UseBufferWriterPool(System.Action<SharpLink.Runtime.BufferWriterPoolOptions> configure) { }
-        public SharpLink.Client.SharpClientBuilder UseCircuitBreaker(System.Action<SharpLink.Client.SharpLinkCircuitBreakerOptions> configure) { }
-        public SharpLink.Client.SharpClientBuilder UseCluster(System.Action<SharpLink.Client.SharpLinkClusterOptions> configure) { }
-        public SharpLink.Client.SharpClientBuilder UseConnectionPool(System.Action<SharpLink.Client.SharpLinkConnectionPoolOptions> configure) { }
-        public SharpLink.Client.SharpClientBuilder UseDnsEndpoints(string host, int port, SharpLink.Abstractions.SharpLinkEndpointTransportFactory transportFactory, System.Action<SharpLink.Client.SharpLinkDnsResolverOptions>? configure = null) { }
-        public SharpLink.Client.SharpClientBuilder UseEndpoint(SharpLink.Abstractions.SharpLinkEndpoint endpoint, SharpLink.Abstractions.SharpLinkEndpointTransportFactory transportFactory) { }
-        public SharpLink.Client.SharpClientBuilder UseEndpointAdmission(SharpLink.Abstractions.ISharpLinkEndpointAdmissionPolicy policy) { }
-        public SharpLink.Client.SharpClientBuilder UseEndpointResolver(SharpLink.Abstractions.ISharpLinkEndpointResolver resolver, SharpLink.Abstractions.SharpLinkEndpointTransportFactory transportFactory) { }
-        public SharpLink.Client.SharpClientBuilder UseEndpointSelector(SharpLink.Abstractions.ISharpLinkEndpointSelector selector) { }
-        public SharpLink.Client.SharpClientBuilder UseEndpoints(System.Collections.Generic.IEnumerable<SharpLink.Abstractions.SharpLinkEndpoint> endpoints, SharpLink.Abstractions.SharpLinkEndpointTransportFactory transportFactory) { }
-        public SharpLink.Client.SharpClientBuilder UseHeartbeat(System.TimeSpan interval, System.TimeSpan timeout) { }
-        public SharpLink.Client.SharpClientBuilder UseHeartbeatInterval(System.TimeSpan interval) { }
-        public SharpLink.Client.SharpClientBuilder UseHeartbeatTimeout(System.TimeSpan timeout) { }
-        public SharpLink.Client.SharpClientBuilder UseLoadBalancing(SharpLink.Client.SharpLinkLoadBalancingStrategy strategy) { }
-        public SharpLink.Client.SharpClientBuilder UseLoggerFactory(Microsoft.Extensions.Logging.ILoggerFactory loggerFactory) { }
-        public SharpLink.Client.SharpClientBuilder UseProtocol(System.Action<SharpLink.Runtime.SharpLinkProtocolOptions> configure) { }
-        public SharpLink.Client.SharpClientBuilder UseReconnectPolicy(SharpLink.Abstractions.SharpLinkReconnectPolicy policy) { }
-        public SharpLink.Client.SharpClientBuilder UseRequestCompressionPolicy(SharpLink.Abstractions.SharpLinkCompressionSendPolicy policy) { }
-        public SharpLink.Client.SharpClientBuilder UseRequestTimeout() { }
-        public SharpLink.Client.SharpClientBuilder UseRequestTimeout(System.TimeSpan timeout) { }
-        public SharpLink.Client.SharpClientBuilder UseRetry() { }
-        public SharpLink.Client.SharpClientBuilder UseRetry(SharpLink.Abstractions.ISharpLinkRetryPolicy policy) { }
-        public SharpLink.Client.SharpClientBuilder UseRetry(System.Action<SharpLink.Client.SharpLinkRetryOptions> configure) { }
-        public SharpLink.Client.SharpClientBuilder UseRpcSessionFlush(int flushSizeThreshold, System.TimeSpan maxLatency) { }
-        public SharpLink.Client.SharpClientBuilder UseRuntime(System.Action<SharpLink.Runtime.SharpLinkRuntimeOptions> configure) { }
-        public SharpLink.Client.SharpClientBuilder UseStateStoreConcurrency(System.Action<SharpLink.Runtime.RuntimeConcurrencyOptions> configure) { }
-        public SharpLink.Client.SharpClientBuilder UseTimeProvider(System.TimeProvider timeProvider) { }
-        public SharpLink.Client.SharpClientBuilder UseTransport(SharpLink.Abstractions.IClientTransportFactory transport) { }
-        public static SharpLink.Client.SharpClientBuilder Create() { }
+        System.Threading.Tasks.ValueTask<SharpLink.Client.SharpLinkClusterReplacementResult> ReplaceClusterAsync(SharpLink.Abstractions.SharpLinkClusterKey cluster, SharpLink.Client.SharpLinkClientBuilder builder, System.TimeSpan gracefulTimeout, System.Threading.CancellationToken cancellationToken);
     }
     public sealed class SharpLinkCircuitBreakerOptions : SharpLink.Abstractions.ISharpLinkCircuitBreakerOptions
     {
@@ -77,6 +35,48 @@ namespace SharpLink.Client
         public int HalfOpenMaxCalls { get; set; }
         public int MinimumThroughput { get; set; }
         public System.TimeSpan SamplingDuration { get; set; }
+    }
+    public sealed class SharpLinkClientBuilder
+    {
+        public SharpLinkClientBuilder() { }
+        public SharpLink.Client.SharpLinkClientBuilder AddInterceptor(SharpLink.Abstractions.ISharpLinkClientInterceptor interceptor) { }
+        public SharpLink.Client.SharpLinkClientBuilder AddRequestInterceptor(SharpLink.Abstractions.ISharpLinkRequestInterceptor interceptor) { }
+        public SharpLink.Client.SharpLinkClientBuilder AddResponseInterceptor(SharpLink.Abstractions.ISharpLinkResponseInterceptor interceptor) { }
+        public SharpLink.Client.SharpLinkClientBuilder AddTypedInterceptor(SharpLink.Abstractions.ISharpLinkInterceptor interceptor) { }
+        public SharpLink.Client.SharpLinkClientBuilder AddTypedInterceptorRegistration(SharpLink.Abstractions.SharpLinkInterceptorRegistration registration) { }
+        public SharpLink.Client.SharpLinkClientBuilder AddUnaryInterceptor(SharpLink.Abstractions.ISharpLinkUnaryInterceptor interceptor) { }
+        public SharpLink.Abstractions.ISharpLinkClient Build() { }
+        public SharpLink.Client.SharpLinkClientBuilder DisableRequestTimeout() { }
+        public SharpLink.Client.SharpLinkClientBuilder UseAuthenticator(SharpLink.Abstractions.ISharpLinkClientAuthenticator authenticator) { }
+        public SharpLink.Client.SharpLinkClientBuilder UseBufferWriterPool(System.Action<SharpLink.Runtime.BufferWriterPoolOptions> configure) { }
+        public SharpLink.Client.SharpLinkClientBuilder UseCircuitBreaker(System.Action<SharpLink.Client.SharpLinkCircuitBreakerOptions> configure) { }
+        public SharpLink.Client.SharpLinkClientBuilder UseCluster(System.Action<SharpLink.Client.SharpLinkClusterOptions> configure) { }
+        public SharpLink.Client.SharpLinkClientBuilder UseConnectionPool(System.Action<SharpLink.Client.SharpLinkConnectionPoolOptions> configure) { }
+        public SharpLink.Client.SharpLinkClientBuilder UseDnsEndpoints(string host, int port, SharpLink.Abstractions.SharpLinkEndpointTransportFactory transportFactory, System.Action<SharpLink.Client.SharpLinkDnsResolverOptions>? configure = null) { }
+        public SharpLink.Client.SharpLinkClientBuilder UseEndpoint(SharpLink.Abstractions.SharpLinkEndpoint endpoint, SharpLink.Abstractions.SharpLinkEndpointTransportFactory transportFactory) { }
+        public SharpLink.Client.SharpLinkClientBuilder UseEndpointAdmission(SharpLink.Abstractions.ISharpLinkEndpointAdmissionPolicy policy) { }
+        public SharpLink.Client.SharpLinkClientBuilder UseEndpointResolver(SharpLink.Abstractions.ISharpLinkEndpointResolver resolver, SharpLink.Abstractions.SharpLinkEndpointTransportFactory transportFactory) { }
+        public SharpLink.Client.SharpLinkClientBuilder UseEndpointSelector(SharpLink.Abstractions.ISharpLinkEndpointSelector selector) { }
+        public SharpLink.Client.SharpLinkClientBuilder UseEndpoints(System.Collections.Generic.IEnumerable<SharpLink.Abstractions.SharpLinkEndpoint> endpoints, SharpLink.Abstractions.SharpLinkEndpointTransportFactory transportFactory) { }
+        public SharpLink.Client.SharpLinkClientBuilder UseHeartbeat(System.TimeSpan interval, System.TimeSpan timeout) { }
+        public SharpLink.Client.SharpLinkClientBuilder UseHeartbeatInterval(System.TimeSpan interval) { }
+        public SharpLink.Client.SharpLinkClientBuilder UseHeartbeatTimeout(System.TimeSpan timeout) { }
+        public SharpLink.Client.SharpLinkClientBuilder UseLoadBalancing(SharpLink.Client.SharpLinkLoadBalancingStrategy strategy) { }
+        public SharpLink.Client.SharpLinkClientBuilder UseLoggerFactory(Microsoft.Extensions.Logging.ILoggerFactory loggerFactory) { }
+        public SharpLink.Client.SharpLinkClientBuilder UseProtocol(System.Action<SharpLink.Runtime.SharpLinkProtocolOptions> configure) { }
+        public SharpLink.Client.SharpLinkClientBuilder UseReconnectPolicy(SharpLink.Abstractions.SharpLinkReconnectPolicy policy) { }
+        public SharpLink.Client.SharpLinkClientBuilder UseRequestCompressionPolicy(SharpLink.Abstractions.SharpLinkCompressionSendPolicy policy) { }
+        public SharpLink.Client.SharpLinkClientBuilder UseRequestTimeout() { }
+        public SharpLink.Client.SharpLinkClientBuilder UseRequestTimeout(System.TimeSpan timeout) { }
+        public SharpLink.Client.SharpLinkClientBuilder UseRetry() { }
+        public SharpLink.Client.SharpLinkClientBuilder UseRetry(SharpLink.Abstractions.ISharpLinkRetryPolicy policy) { }
+        public SharpLink.Client.SharpLinkClientBuilder UseRetry(System.Action<SharpLink.Client.SharpLinkRetryOptions> configure) { }
+        public SharpLink.Client.SharpLinkClientBuilder UseRpcSessionFlush(int flushSizeThreshold, System.TimeSpan maxLatency) { }
+        public SharpLink.Client.SharpLinkClientBuilder UseRuntime(System.Action<SharpLink.Runtime.SharpLinkRuntimeOptions> configure) { }
+        public SharpLink.Client.SharpLinkClientBuilder UseStateStoreConcurrency(System.Action<SharpLink.Runtime.RuntimeConcurrencyOptions> configure) { }
+        public SharpLink.Client.SharpLinkClientBuilder UseTimeProvider(System.TimeProvider timeProvider) { }
+        public SharpLink.Client.SharpLinkClientBuilder UseTransport(SharpLink.Abstractions.IClientTransportFactory transport) { }
+        public static SharpLink.Client.SharpLinkClientBuilder Create() { }
     }
     public static class SharpLinkClientDiagnosticsExtensions
     {
@@ -311,8 +311,8 @@ namespace SharpLink.Client
     public sealed class SharpLinkMultiClusterClientBuilder
     {
         public SharpLinkMultiClusterClientBuilder() { }
-        public SharpLink.Client.SharpLinkMultiClusterClientBuilder AddCluster(SharpLink.Abstractions.SharpLinkClusterKey cluster, System.Action<SharpLink.Client.SharpClientBuilder> configure) { }
-        public SharpLink.Client.SharpLinkMultiClusterClientBuilder AddCluster(SharpLink.Abstractions.SharpLinkClusterKey cluster, System.Action<SharpLink.Client.SharpClientBuilder> configure, System.Action<SharpLink.Client.SharpLinkMultiClusterSlotOptions>? configureSlot) { }
+        public SharpLink.Client.SharpLinkMultiClusterClientBuilder AddCluster(SharpLink.Abstractions.SharpLinkClusterKey cluster, System.Action<SharpLink.Client.SharpLinkClientBuilder> configure) { }
+        public SharpLink.Client.SharpLinkMultiClusterClientBuilder AddCluster(SharpLink.Abstractions.SharpLinkClusterKey cluster, System.Action<SharpLink.Client.SharpLinkClientBuilder> configure, System.Action<SharpLink.Client.SharpLinkMultiClusterSlotOptions>? configureSlot) { }
         public SharpLink.Abstractions.ISharpLinkMultiClusterClient Build() { }
         public SharpLink.Client.SharpLinkMultiClusterClientBuilder Configure(System.Action<SharpLink.Client.SharpLinkMultiClusterOptions> configure) { }
         public SharpLink.Client.SharpLinkMultiClusterClientBuilder DisableRequestTimeout() { }
@@ -323,9 +323,9 @@ namespace SharpLink.Client
     }
     public static class SharpLinkMultiClusterClientExtensions
     {
-        public static System.Threading.Tasks.ValueTask<SharpLink.Client.SharpLinkClusterAddResult> AddClusterAsync(this SharpLink.Abstractions.ISharpLinkMultiClusterClient client, SharpLink.Abstractions.SharpLinkClusterKey cluster, System.Action<SharpLink.Client.SharpClientBuilder> configure, System.Action<SharpLink.Client.SharpLinkMultiClusterSlotOptions>? configureSlot = null, System.Threading.CancellationToken cancellationToken = default) { }
+        public static System.Threading.Tasks.ValueTask<SharpLink.Client.SharpLinkClusterAddResult> AddClusterAsync(this SharpLink.Abstractions.ISharpLinkMultiClusterClient client, SharpLink.Abstractions.SharpLinkClusterKey cluster, System.Action<SharpLink.Client.SharpLinkClientBuilder> configure, System.Action<SharpLink.Client.SharpLinkMultiClusterSlotOptions>? configureSlot = null, System.Threading.CancellationToken cancellationToken = default) { }
         public static System.Threading.Tasks.ValueTask<SharpLink.Client.SharpLinkClusterRemovalResult> RemoveClusterAsync(this SharpLink.Abstractions.ISharpLinkMultiClusterClient client, SharpLink.Abstractions.SharpLinkClusterKey cluster, System.TimeSpan gracefulTimeout, System.Threading.CancellationToken cancellationToken = default) { }
-        public static System.Threading.Tasks.ValueTask<SharpLink.Client.SharpLinkClusterReplacementResult> ReplaceClusterAsync(this SharpLink.Abstractions.ISharpLinkMultiClusterClient client, SharpLink.Abstractions.SharpLinkClusterKey cluster, System.Action<SharpLink.Client.SharpClientBuilder> configure, System.TimeSpan gracefulTimeout, System.Threading.CancellationToken cancellationToken = default) { }
+        public static System.Threading.Tasks.ValueTask<SharpLink.Client.SharpLinkClusterReplacementResult> ReplaceClusterAsync(this SharpLink.Abstractions.ISharpLinkMultiClusterClient client, SharpLink.Abstractions.SharpLinkClusterKey cluster, System.Action<SharpLink.Client.SharpLinkClientBuilder> configure, System.TimeSpan gracefulTimeout, System.Threading.CancellationToken cancellationToken = default) { }
     }
     public sealed class SharpLinkMultiClusterOptions
     {
@@ -514,14 +514,14 @@ namespace SharpLink.Client
     }
     public static class TransportExtensions
     {
-        extension(SharpLink.Client.SharpClientBuilder builder)
+        extension(SharpLink.Client.SharpLinkClientBuilder builder)
         {
-            public SharpLink.Client.SharpClientBuilder UseNamedPipe(string name, System.Action<SharpLink.Runtime.NamedPipeTransportOptions>? configure = null) { }
-            public SharpLink.Client.SharpClientBuilder UseTcp(string ip, int port) { }
-            public SharpLink.Client.SharpClientBuilder UseTcp(string ip, int port, System.Net.Security.SslClientAuthenticationOptions tlsOptions, System.TimeSpan? tlsHandshakeTimeout = default) { }
-            public SharpLink.Client.SharpClientBuilder UseUds(string socketPath) { }
-            public SharpLink.Client.SharpClientBuilder UseAnonymousPipe(string inHandle, string outHandle) { }
-            public SharpLink.Client.SharpClientBuilder UseSharedMemory(string name, System.Action<SharpLink.Runtime.SharedMemoryTransportOptions>? configure = null) { }
+            public SharpLink.Client.SharpLinkClientBuilder UseNamedPipe(string name, System.Action<SharpLink.Runtime.NamedPipeTransportOptions>? configure = null) { }
+            public SharpLink.Client.SharpLinkClientBuilder UseTcp(string ip, int port) { }
+            public SharpLink.Client.SharpLinkClientBuilder UseTcp(string ip, int port, System.Net.Security.SslClientAuthenticationOptions tlsOptions, System.TimeSpan? tlsHandshakeTimeout = default) { }
+            public SharpLink.Client.SharpLinkClientBuilder UseUds(string socketPath) { }
+            public SharpLink.Client.SharpLinkClientBuilder UseAnonymousPipe(string inHandle, string outHandle) { }
+            public SharpLink.Client.SharpLinkClientBuilder UseSharedMemory(string name, System.Action<SharpLink.Runtime.SharedMemoryTransportOptions>? configure = null) { }
         }
     }
 }

@@ -352,7 +352,7 @@ internal sealed partial class SharpLinkClient
             SharpLinkEndpoint[] endpoints;
             try
             {
-                endpoints = SharpClientBuilder.CreateEndpointSnapshot(snapshot.Endpoints, allowEmpty: true);
+                endpoints = SharpLinkClientBuilder.CreateEndpointSnapshot(snapshot.Endpoints, allowEmpty: true);
                 if (endpoints.Length > _options.MaxEndpoints)
                     throw new ArgumentException("The endpoint resolver snapshot exceeds MaxEndpoints.", nameof(snapshot));
             }
@@ -385,7 +385,7 @@ internal sealed partial class SharpLinkClient
                     var endpoint = endpoints[index];
                     if (previous.TryGetValue(endpoint.Id, out var existing) && SameGeneration(existing.Configuration.Endpoint, endpoint))
                         continue;
-                    var factory = SharpClientBuilder.CreateRuntimeTransportFactory(endpoint, _transportFactory, _client._runtimeContext);
+                    var factory = SharpLinkClientBuilder.CreateRuntimeTransportFactory(endpoint, _transportFactory, _client._runtimeContext);
                     created.Add(
                         endpoint.Id,
                         _current.CreateState(new StaticEndpointConfiguration(endpoint, factory)));

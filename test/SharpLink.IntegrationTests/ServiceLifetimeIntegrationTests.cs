@@ -251,7 +251,7 @@ public sealed partial class ServiceLifetimeIntegrationTests
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         await using var server = (SharpLinkServer)builder.Build();
         var serverTask = server.RunUntilStoppedAsync(shutdown.Token).AsTask();
-        await using var client = SharpClientBuilder.Create()
+        await using var client = SharpLinkClientBuilder.Create()
             .UseTimeProvider(clientClock)
             .UseRequestTimeout(timeout)
             .UseTcp(IPAddress.Loopback.ToString(), port)
@@ -469,7 +469,7 @@ public sealed partial class ServiceLifetimeIntegrationTests
 
     private static ISharpLinkClient CreateClient(int port, bool timed = false)
     {
-        var builder = SharpClientBuilder.Create()
+        var builder = SharpLinkClientBuilder.Create()
             .UseTcp(IPAddress.Loopback.ToString(), port)
             .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(2));
         return (timed ? builder.UseRequestTimeout() : builder.DisableRequestTimeout()).Build();

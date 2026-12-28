@@ -198,7 +198,7 @@ public sealed class SharpLinkMultiClusterMutationTests : SharpLinkMultiClusterCl
 
         var prepared = SharpLinkMultiClusterClientBuilder.PrepareReplacementCluster(
             existingSlot,
-            SharpClientBuilder.Create()
+            SharpLinkClientBuilder.Create()
                 .DisableRequestTimeout()
                 .UseTransport(replacementTransport));
 

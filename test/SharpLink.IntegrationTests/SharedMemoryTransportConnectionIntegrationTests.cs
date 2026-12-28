@@ -742,7 +742,7 @@ public partial class SharedMemoryTransportConnectionIntegrationTests
     private static ISharpLinkClient CreateAuthenticatedSharedMemoryClient(string name, string token)
     {
         var payload = Encoding.UTF8.GetBytes(token);
-        return SharpClientBuilder.Create().DisableRequestTimeout()
+        return SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseSharedMemory(name)
 
             .UseAuthenticator(SharpLinkAuthenticator.CreateClient(
@@ -866,7 +866,7 @@ public partial class SharedMemoryTransportConnectionIntegrationTests
             var cts = new CancellationTokenSource();
             var pendingCallStarted = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
             var server = BuildServer(name, new ConnectionBehaviorService { SlowUnaryStarted = pendingCallStarted });
-            var client = SharpClientBuilder.Create().DisableRequestTimeout()
+            var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
                 .UseSharedMemory(name, options =>
                 {
                     options.CapacityPerDirectionBytes = 64 * 1024;

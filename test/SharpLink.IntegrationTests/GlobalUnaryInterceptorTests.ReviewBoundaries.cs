@@ -16,7 +16,7 @@ public sealed partial class GlobalUnaryInterceptorTests
             static _ => throw new InvalidOperationException("a string response policy must not run")));
         var clientMessages = new ExactResponse<int>(static x => x + 1);
         var serverMessages = new ExactResponse<int>(static x => x * 2);
-        var cb = SharpClientBuilder.Create().DisableRequestTimeout()
+        var cb = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .AddTypedInterceptorRegistration(wrongRequest).AddTypedInterceptorRegistration(wrongResponse)
             .AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.ResponseMessages(clientMessages));
         var sb = SharpLinkServerBuilder.Create().ReplaceService<IProjectionProbe>(new ProjectionProbe())
@@ -62,7 +62,7 @@ public sealed partial class GlobalUnaryInterceptorTests
                 return ValueTask.FromResult(SharpLinkAuthenticationResult.Authenticate(authenticated));
             }))
             .AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.ResponseMessages(items));
-        var cb = SharpClientBuilder.Create().DisableRequestTimeout().UseAuthenticator(SharpLinkAuthenticator.CreateClient(
+        var cb = SharpLinkClientBuilder.Create().DisableRequestTimeout().UseAuthenticator(SharpLinkAuthenticator.CreateClient(
             static _ => ValueTask.FromResult<ReadOnlyMemory<byte>>(new byte[] { 1 })));
         ConnectTransports(sb, cb, sharedMemory: false);
         await using var server = sb.Build();

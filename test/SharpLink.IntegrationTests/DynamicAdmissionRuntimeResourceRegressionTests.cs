@@ -374,7 +374,7 @@ public sealed class DynamicAdmissionRuntimeResourceRegressionTests
             int port,
             Action<SharpLinkRuntimeOptions>? runtimeConfigure)
         {
-            var builder = SharpClientBuilder.Create().DisableRequestTimeout()
+            var builder = SharpLinkClientBuilder.Create().DisableRequestTimeout()
                 .UseHeartbeat(TimeSpan.FromMilliseconds(250), TimeSpan.FromSeconds(5));
             if (runtimeConfigure is not null)
                 builder.UseRuntime(runtimeConfigure);

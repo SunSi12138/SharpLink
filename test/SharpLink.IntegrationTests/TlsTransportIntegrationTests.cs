@@ -248,7 +248,7 @@ public class TlsTransportIntegrationTests
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
         using var acceptCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var acceptTask = listener.AcceptSocketAsync(acceptCts.Token).AsTask();
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseTcp(
                 IPAddress.Loopback.ToString(),
                 port,
@@ -278,7 +278,7 @@ public class TlsTransportIntegrationTests
         await using var first = await StartServerAsync(0, CreateServerOptions(certificate));
         await using var second = await StartServerAsync(0, CreateServerOptions(certificate));
         var tlsOptions = CreateClientOptions(string.Empty);
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(2))
             .UseEndpoints(
                 [
@@ -310,7 +310,7 @@ public class TlsTransportIntegrationTests
     }
 
     private static ISharpLinkClient CreateClient(int port, SslClientAuthenticationOptions options)
-        => SharpClientBuilder.Create().DisableRequestTimeout()
+        => SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), port, options, TimeSpan.FromSeconds(2))
             .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(2))
             .Build();

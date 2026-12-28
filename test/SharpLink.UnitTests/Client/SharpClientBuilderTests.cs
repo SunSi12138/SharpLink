@@ -6,7 +6,7 @@ using SharpLink.UnitTests.Runtime;
 
 namespace SharpLink.UnitTests.Client;
 
-public class SharpClientBuilderTests
+public class SharpLinkClientBuilderTests
 {
     [Test]
     public async Task StaticClientSnapshotShouldRejectIncompatibleManifestVersions()
@@ -23,7 +23,7 @@ public class SharpClientBuilderTests
     [Test]
     public async Task BuildShouldRequireExplicitRequestTimeoutPolicy()
     {
-        var builder = SharpClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+        var builder = SharpLinkClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .UseTransport(new NoopTransport());
 
         try
@@ -43,7 +43,7 @@ public class SharpClientBuilderTests
     [Test]
     public async Task BuildShouldUseThirtySecondRecommendedRequestTimeout()
     {
-        var client = SharpClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+        var client = SharpLinkClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .UseTransport(new NoopTransport())
             .UseRequestTimeout()
             .Build();
@@ -55,7 +55,7 @@ public class SharpClientBuilderTests
     [Test]
     public async Task UseRequestTimeoutShouldRejectNonPositiveValues()
     {
-        var builder = SharpClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty);
+        var builder = SharpLinkClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty);
         await EnsureThrows<ArgumentOutOfRangeException>(() =>
         {
             builder.UseRequestTimeout(TimeSpan.Zero);
@@ -66,7 +66,7 @@ public class SharpClientBuilderTests
     [Test]
     public async Task BuildShouldCarryConfiguredRequestTimeout()
     {
-        var builder = SharpClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+        var builder = SharpLinkClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .UseTransport(new NoopTransport())
             .UseRequestTimeout(TimeSpan.FromSeconds(2));
 
@@ -80,7 +80,7 @@ public class SharpClientBuilderTests
     public async Task BuildShouldForwardTheApplicationOwnedTimeProvider()
     {
         var timeProvider = new ManualTimeProvider();
-        var client = SharpClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+        var client = SharpLinkClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .UseTimeProvider(timeProvider)
             .UseTransport(new NoopTransport())
             .DisableRequestTimeout()
@@ -97,7 +97,7 @@ public class SharpClientBuilderTests
     [Test]
     public async Task BuildShouldClearRequestTimeoutAfterDisable()
     {
-        var builder = SharpClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+        var builder = SharpLinkClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .UseTransport(new NoopTransport())
             .UseRequestTimeout(TimeSpan.FromSeconds(2))
             .DisableRequestTimeout();
@@ -111,7 +111,7 @@ public class SharpClientBuilderTests
     [Test]
     public async Task UseRpcSessionFlushShouldRejectInvalidValues()
     {
-        var builder = SharpClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty);
+        var builder = SharpLinkClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty);
         await EnsureThrows<ArgumentOutOfRangeException>(() =>
         {
             builder.UseRpcSessionFlush(0, TimeSpan.FromMilliseconds(1));
@@ -128,7 +128,7 @@ public class SharpClientBuilderTests
     [Test]
     public async Task BuildShouldCarryRpcSessionFlushWithoutMutatingTransport()
     {
-        var builder = SharpClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+        var builder = SharpLinkClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .UseTransport(new NoopTransport())
             .DisableRequestTimeout()
             .UseRpcSessionFlush(8192, TimeSpan.FromMilliseconds(2));
@@ -143,7 +143,7 @@ public class SharpClientBuilderTests
     [Test]
     public async Task BuildShouldRejectInvalidProtocolLimits()
     {
-        var builder = SharpClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+        var builder = SharpLinkClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .UseTransport(new NoopTransport())
             .DisableRequestTimeout()
             .UseProtocol(static options =>
@@ -159,7 +159,7 @@ public class SharpClientBuilderTests
     [Test]
     public async Task BuildShouldRejectPendingRequestCapacityThatIsNotPowerOfTwo()
     {
-        var builder = SharpClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+        var builder = SharpLinkClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .UseTransport(new NoopTransport())
             .DisableRequestTimeout()
             .UseProtocol(static options => options.MaxPendingRequestsPerConnection = 1000);
@@ -174,7 +174,7 @@ public class SharpClientBuilderTests
     [Test]
     public async Task BuildShouldFreezeProtocolLimitSnapshot()
     {
-        var builder = SharpClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+        var builder = SharpLinkClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .UseTransport(new NoopTransport())
             .DisableRequestTimeout()
             .UseProtocol(static options => options.MaxFramePayloadBytes = 2048);
@@ -198,7 +198,7 @@ public class SharpClientBuilderTests
     [Test]
     public async Task BuildShouldAllowDefaultSessionFlush()
     {
-        var builder = SharpClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+        var builder = SharpLinkClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .UseTransport(new NoopTransport())
             .DisableRequestTimeout();
 
@@ -210,7 +210,7 @@ public class SharpClientBuilderTests
     [Test]
     public async Task ConnectionPoolShouldDefaultToOneAndFreezeExplicitBounds()
     {
-        var defaultBuilder = SharpClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+        var defaultBuilder = SharpLinkClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .UseTransport(new NoopTransport())
             .DisableRequestTimeout();
         var defaultClient = defaultBuilder.Build();
@@ -218,7 +218,7 @@ public class SharpClientBuilderTests
             "balanced default pool");
 
         SharpLinkConnectionPoolOptions? configuredDraft = null;
-        var configuredBuilder = SharpClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+        var configuredBuilder = SharpLinkClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .UseTransport(new NoopTransport())
             .DisableRequestTimeout()
             .UseConnectionPool(options =>
@@ -244,7 +244,7 @@ public class SharpClientBuilderTests
     [Test]
     public async Task ThroughputProfileShouldUseBoundedMultiConnectionDefault()
     {
-        var client = SharpClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+        var client = SharpLinkClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .UseTransport(new NoopTransport())
             .DisableRequestTimeout()
             .UseRuntime(options => options.PerformanceProfile = SharpLinkPerformanceProfile.Throughput)
@@ -258,7 +258,7 @@ public class SharpClientBuilderTests
     [Test]
     public async Task BuildShouldRejectInvalidConnectionPoolBounds()
     {
-        var builder = SharpClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+        var builder = SharpLinkClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .UseTransport(new NoopTransport())
             .DisableRequestTimeout()
             .UseConnectionPool(options =>
@@ -277,7 +277,7 @@ public class SharpClientBuilderTests
     public async Task DirectTransportShouldBeTransferredByOnlyOneBuild()
     {
         var transport = new TrackingTransport();
-        var builder = SharpClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+        var builder = SharpLinkClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .UseTransport(transport)
             .DisableRequestTimeout();
         var first = builder.Build();
@@ -296,7 +296,7 @@ public class SharpClientBuilderTests
     public async Task EndpointResolverShouldBeTransferredByOnlyOneBuild()
     {
         var resolver = new TrackingResolver();
-        var builder = SharpClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+        var builder = SharpLinkClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .UseEndpointResolver(resolver, static _ => new NoopTransport())
             .DisableRequestTimeout();
         var first = builder.Build();

@@ -230,7 +230,7 @@ public sealed class Api3BinaryFixtureIntegrationTests
             var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
             var server = serverBuilder.Build();
             var serverTask = server.RunUntilStoppedAsync(cancellation.Token).AsTask();
-            var client = SharpClientBuilder.Create().DisableRequestTimeout()
+            var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
                 .UseTcp(IPAddress.Loopback.ToString(), port)
                 .Build();
             await client.ConnectAsync();

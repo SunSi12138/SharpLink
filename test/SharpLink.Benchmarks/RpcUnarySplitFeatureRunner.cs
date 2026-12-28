@@ -130,7 +130,7 @@ internal static partial class RpcUnarySplitFeatureRunner
             ReceiveInt(input) != cell.Count)
             throw new InvalidOperationException("Unexpected split Unary peer or profile.");
         var hook = new Hook(false);
-        var cb = SharpClientBuilder.Create().UseTcp(IPAddress.Loopback.ToString(), port)
+        var cb = SharpLinkClientBuilder.Create().UseTcp(IPAddress.Loopback.ToString(), port)
             .UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20));
         if (cell.Recovered)
         {

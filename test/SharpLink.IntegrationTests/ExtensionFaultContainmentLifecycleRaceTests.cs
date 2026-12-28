@@ -372,7 +372,7 @@ public sealed class ExtensionFaultContainmentLifecycleRaceTests
                 }
             }, CancellationToken.None);
 
-            var client = SharpClientBuilder.Create()
+            var client = SharpLinkClientBuilder.Create()
                 .UseTcp(IPAddress.Loopback.ToString(), port)
                 .UseHeartbeat(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(10))
                 .DisableRequestTimeout()

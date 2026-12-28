@@ -65,7 +65,7 @@ internal sealed class ProbeClients(ProbeMapping? mapping) : IAsyncDisposable
         _size = mapping is null ? sessions : 1;
         for (var i = 0; i < sessions / _size; i++)
         {
-            var builder = SharpClientBuilder.Create();
+            var builder = SharpLinkClientBuilder.Create();
             if (trace is not null)
                 builder.UseLoggerFactory(trace);
             if (credential is not null)

@@ -72,7 +72,7 @@
     },
     {
       "domain": "source",
-      "path": "src/SharpLink.Client/SharpClientBuilder.cs",
+      "path": "src/SharpLink.Client/SharpLinkClientBuilder.cs",
       "maxLoc": 1060,
       "reason": "Issue #282 adds the explicit request-timeout policy API and the reviewed order-independent MultiCluster inheritance helper; existing builder decomposition debt remains tracked by issue #350."
     },

@@ -23,7 +23,7 @@ public sealed class DynamicCompressionPolicyBuildAndReconnectTests
     {
         await using var server = await CompressionServerScope.StartAsync(responsePolicy: DisabledPolicy);
         var clientProvider = new CountingCompressionProvider(new TestCompressionProvider());
-        await using var client = SharpClientBuilder.Create()
+        await using var client = SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
             .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(5))
             .UseTcp(IPAddress.Loopback.ToString(), server.Port)
@@ -65,7 +65,7 @@ public sealed class DynamicCompressionPolicyBuildAndReconnectTests
         try
         {
             var clientProvider = new CountingCompressionProvider(new TestCompressionProvider());
-            await using var client = SharpClientBuilder.Create()
+            await using var client = SharpLinkClientBuilder.Create()
                 .DisableRequestTimeout()
                 .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(1))
                 .UseTcp(IPAddress.Loopback.ToString(), first.Port)

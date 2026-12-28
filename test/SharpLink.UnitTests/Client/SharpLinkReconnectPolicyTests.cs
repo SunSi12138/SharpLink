@@ -8,7 +8,7 @@ public sealed class SharpLinkReconnectPolicyTests
     [Test]
     public async Task LegacyDefaultsShouldRemainTopologyCompatible()
     {
-        await using var fixedClient = SharpClientBuilder.Create()
+        await using var fixedClient = SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
             .UseTransport(new NeverUsedTransportFactory())
             .Build();
@@ -22,7 +22,7 @@ public sealed class SharpLinkReconnectPolicyTests
             stableResetMilliseconds: 30_000,
             "fixed legacy reconnect policy");
 
-        await using var singleStaticClient = SharpClientBuilder.Create()
+        await using var singleStaticClient = SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
             .UseEndpoint(Endpoint("single", 5101), _ => new NeverUsedTransportFactory())
             .Build();
@@ -36,7 +36,7 @@ public sealed class SharpLinkReconnectPolicyTests
             30_000,
             "single-static legacy reconnect policy");
 
-        await using var staticClient = SharpClientBuilder.Create()
+        await using var staticClient = SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
             .UseEndpoints(
                 [Endpoint("static-a", 5102), Endpoint("static-b", 5103)],
@@ -52,7 +52,7 @@ public sealed class SharpLinkReconnectPolicyTests
             0,
             "multi-static legacy reconnect policy");
 
-        await using var dynamicClient = SharpClientBuilder.Create()
+        await using var dynamicClient = SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
             .UseEndpointResolver(
                 new FixedResolver(new SharpLinkEndpointSnapshot(1, [Endpoint("dynamic", 5104)])),
@@ -76,7 +76,7 @@ public sealed class SharpLinkReconnectPolicyTests
 
         var fixedTime = new ManualTimeProvider();
         var fixedCounter = new ConnectCounter();
-        await using var fixedClient = SharpClientBuilder.Create()
+        await using var fixedClient = SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
             .UseTimeProvider(fixedTime)
             .UseTransport(new CountingTransportFactory(fixedCounter))
@@ -85,7 +85,7 @@ public sealed class SharpLinkReconnectPolicyTests
 
         var staticTime = new ManualTimeProvider();
         var staticCounter = new ConnectCounter();
-        await using var staticClient = SharpClientBuilder.Create()
+        await using var staticClient = SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
             .UseTimeProvider(staticTime)
             .UseEndpoints(
@@ -96,7 +96,7 @@ public sealed class SharpLinkReconnectPolicyTests
 
         var dynamicTime = new ManualTimeProvider();
         var dynamicCounter = new ConnectCounter();
-        await using var dynamicClient = SharpClientBuilder.Create()
+        await using var dynamicClient = SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
             .UseTimeProvider(dynamicTime)
             .UseEndpointResolver(
@@ -132,19 +132,19 @@ public sealed class SharpLinkReconnectPolicyTests
             jitterMaximum: 1.1d,
             stableResetMilliseconds: 412);
 
-        await using var fixedClient = SharpClientBuilder.Create()
+        await using var fixedClient = SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
             .UseReconnectPolicy(policy)
             .UseTransport(new NeverUsedTransportFactory())
             .Build();
-        await using var staticClient = SharpClientBuilder.Create()
+        await using var staticClient = SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
             .UseReconnectPolicy(policy)
             .UseEndpoints(
                 [Endpoint("static-a", 5201), Endpoint("static-b", 5202)],
                 _ => new NeverUsedTransportFactory())
             .Build();
-        await using var dynamicClient = SharpClientBuilder.Create()
+        await using var dynamicClient = SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
             .UseReconnectPolicy(policy)
             .UseEndpointResolver(
@@ -160,7 +160,7 @@ public sealed class SharpLinkReconnectPolicyTests
     [Test]
     public async Task RuntimeReconnectUpdateShouldRemainIndependentFromRetryGeneration()
     {
-        await using var client = SharpClientBuilder.Create()
+        await using var client = SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
             .UseRetry(options =>
             {
@@ -202,7 +202,7 @@ public sealed class SharpLinkReconnectPolicyTests
             new SharpLinkEndpointSnapshot(1, [Endpoint("dynamic", 5301)]));
         var original = Policy(10_000, 10_000, 1d, 1d, 1d, 0);
         var updated = Policy(1_000, 1_000, 1d, 1d, 1d, 0);
-        var client = SharpClientBuilder.Create()
+        var client = SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
             .UseTimeProvider(time)
             .UseReconnectPolicy(original)
@@ -246,7 +246,7 @@ public sealed class SharpLinkReconnectPolicyTests
     {
         var time = new ManualTimeProvider();
         var factory = new FailThenBlockTransportFactory();
-        var client = SharpClientBuilder.Create()
+        var client = SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
             .UseTimeProvider(time)
             .UseReconnectPolicy(Policy(1_000, 4_000, 2d, 1d, 1d, 0))

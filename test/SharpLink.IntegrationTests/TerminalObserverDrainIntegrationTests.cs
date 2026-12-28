@@ -21,7 +21,7 @@ public sealed class TerminalObserverDrainIntegrationTests
         using var serverCancellation = new CancellationTokenSource();
         var serverRun = server.RunUntilStoppedAsync(serverCancellation.Token).AsTask();
         var transport = new FaultingTransport(new SocketClientTransportFactory(new IPEndPoint(IPAddress.Loopback, port)));
-        var client = SharpClientBuilder.Create().UseRequestTimeout(TimeSpan.FromHours(1))
+        var client = SharpLinkClientBuilder.Create().UseRequestTimeout(TimeSpan.FromHours(1))
             .UseTimeProvider(clock).UseTransport(transport).Build();
         // The server run has already captured a different ExecutionContext. Only this
         // client's pump/queued cleanup may claim the process-wide measurement gate.

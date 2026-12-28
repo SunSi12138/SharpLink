@@ -27,7 +27,7 @@ public sealed class DynamicClusterRuntimeCharacterizationTests
         TrackingTransportFactory? firstFactory = null;
         TrackingTransportFactory? replacementFactory = null;
         var factoryCreates = 0;
-        var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseEndpointResolver(
                 resolver,
                 endpoint =>
@@ -93,7 +93,7 @@ public sealed class DynamicClusterRuntimeCharacterizationTests
         TrackingTransportFactory? firstFactory = null;
         TrackingTransportFactory? replacementFactory = null;
         var factoryCreates = 0;
-        var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(500))
             .UseEndpointResolver(
                 resolver,
@@ -168,7 +168,7 @@ public sealed class DynamicClusterRuntimeCharacterizationTests
         var resolver = new ControllableResolver(
             new SharpLinkEndpointSnapshot(1, [Endpoint("failing", 1, "red")]));
         var factory = new FailThenBlockReconnectFactory();
-        var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseEndpointResolver(resolver, _ => factory)
             .Build();
 

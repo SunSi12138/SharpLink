@@ -288,7 +288,7 @@ public sealed class DynamicEndpointResolverTests
     public async Task DynamicBuilderShouldOwnResolverAndRejectFixedTransportConflict()
     {
         var resolver = new TrackingResolver();
-        await using (var client = SharpClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+        await using (var client = SharpLinkClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
                          .DisableRequestTimeout()
                          .UseEndpointResolver(resolver, _ => new TrackingFactory())
                          .Build())
@@ -298,7 +298,7 @@ public sealed class DynamicEndpointResolverTests
 
         await EnsureThrows<InvalidOperationException>(() =>
         {
-            _ = SharpClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+            _ = SharpLinkClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
                 .DisableRequestTimeout()
                 .UseTransport(new TrackingFactory())
                 .UseEndpointResolver(new TrackingResolver(), _ => new TrackingFactory())
@@ -311,7 +311,7 @@ public sealed class DynamicEndpointResolverTests
     public async Task DynamicBuilderShouldCapMinReadyByMaxEndpoints()
     {
         var resolver = new TrackingResolver();
-        await using var client = SharpClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+        await using var client = SharpLinkClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .DisableRequestTimeout()
             .UseEndpointResolver(resolver, _ => new TrackingFactory())
             .UseCluster(options =>
@@ -335,7 +335,7 @@ public sealed class DynamicEndpointResolverTests
                 Address = new SharpLinkAnonymousPipeAddress("in-handle", "out-handle")
             }
         ]));
-        await using var client = SharpClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+        await using var client = SharpLinkClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .DisableRequestTimeout()
             .UseEndpointResolver(resolver, _ => new AnonymousPipeClientTransportFactory("in-handle", "out-handle"))
             .Build();
@@ -359,7 +359,7 @@ public sealed class DynamicEndpointResolverTests
     public async Task RetriedResolverFailureShouldNotBeAnUnhandledBackgroundError()
     {
         var loggerFactory = new CaptureLoggerFactory();
-        await using var client = SharpClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+        await using var client = SharpLinkClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .DisableRequestTimeout()
             .UseLoggerFactory(loggerFactory)
             .UseEndpointResolver(new FailingWatchResolver(), _ => new TrackingFactory())

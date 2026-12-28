@@ -116,7 +116,7 @@ partial class PendingRequestTable
         // within this table only. The full ID checks reject any other ring index.
         // A missing page can return an unrelated live inline call. Reject an
         // ID mismatch before taking its gate, then recheck under the gate.
-        var index = (int)(id & _indexMask);
+        var index = SlotIndexForId(id);
         var cells = Volatile.Read(ref pages[index >> PageShift].Cells);
         if (cells is null)
             return ref _inlineSlot;
@@ -149,7 +149,7 @@ partial class PendingRequestTable
         // From that point the inline ID is fixed and its slot can only become
         // empty. Concurrent registrars can all publish the same settled route.
         if (Volatile.Read(ref _inlineSlot) is not null)
-            return (int)(Volatile.Read(ref _inlineRequestId) & _indexMask);
+            return SlotIndexForId(Volatile.Read(ref _inlineRequestId));
 
         Volatile.Write(ref _slots, pages);
         return -1;

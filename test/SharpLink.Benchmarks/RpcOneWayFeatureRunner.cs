@@ -101,7 +101,7 @@ internal static class RpcOneWayFeatureRunner
             .UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20));
         sb.ReplaceService<IRpcOneWayFeatureProbe>(service);
         var port = ((IPEndPoint)sb.Transport!.LocalEndPoint!).Port;
-        var cb = SharpClientBuilder.Create().UseTcp(IPAddress.Loopback.ToString(), port)
+        var cb = SharpLinkClientBuilder.Create().UseTcp(IPAddress.Loopback.ToString(), port)
             .UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20));
         cb.DisableRequestTimeout();
 

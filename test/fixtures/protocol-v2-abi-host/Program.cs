@@ -10,7 +10,7 @@ if (args.Length != 3)
     throw new ArgumentException("Expected a generated assembly path, generator version and host package version.");
 
 var expectedHost = new Version(args[2] + ".0");
-if (typeof(SharpClientBuilder).Assembly.GetName().Version != expectedHost ||
+if (typeof(SharpLinkClientBuilder).Assembly.GetName().Version != expectedHost ||
     typeof(SharpLinkGeneratedAssemblyManifestAttribute).Assembly.GetName().Version != expectedHost)
 {
     throw new InvalidOperationException("Wrong SharpLink host assembly version.");
@@ -19,7 +19,7 @@ if (typeof(SharpClientBuilder).Assembly.GetName().Version != expectedHost ||
 var loader = new AssemblyLoadContext("published", isCollectible: true);
 try
 {
-    await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+    await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
         .UseTcp(IPAddress.Loopback.ToString(), 1).Build();
     var assembly = loader.LoadFromAssemblyPath(Path.GetFullPath(args[0]));
     var legacy = args[1] == "2.0.3";

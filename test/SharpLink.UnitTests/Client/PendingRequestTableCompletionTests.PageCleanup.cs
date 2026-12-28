@@ -29,6 +29,46 @@ public sealed partial class PendingRequestTableCompletionTests
             throw new InvalidOperationException("Page interruption stranded a result, observer, page or permit.");
         if (!table.Dispatch(warmId, ref payload) || await warm.AsValueTask() != 42 || table.ActiveCount != 0)
             throw new InvalidOperationException("The other page did not remain independently usable.");
+
+        await VerifyPeerRequestIdParityDomainsAsync();
+    }
+
+    private static async Task VerifyPeerRequestIdParityDomainsAsync()
+    {
+        var codecs = new SharpLinkRuntimeContextBuilder().Build();
+        try
+        {
+            foreach (var parity in new[] { PendingRequestIdParity.Odd, PendingRequestIdParity.Even })
+            {
+                var owner = new RecordingOwner();
+                using var table = new PendingRequestTable(16, codecs.Codecs, owner, TimeProvider.System, parity);
+                var ids = new long[16];
+                var ops = new RpcRequestOperation<int>[16];
+                for (var i = 0; i < 16; i++)
+                {
+                    ops[i] = table.Rent<int>(out ids[i]);
+                    var isOdd = (ids[i] & 1L) != 0;
+                    var expectedOdd = parity == PendingRequestIdParity.Odd;
+                    if (ids[i] == 0 || isOdd != expectedOdd)
+                        throw new InvalidOperationException($"Unexpected parity id={ids[i]} for {parity}.");
+                }
+                if (table.ActiveCount != 16 || table.Count != 16)
+                    throw new InvalidOperationException("Parity domain failed to utilize 100% of table slots.");
+
+                var payload = new ReadOnlySequence<byte>(new byte[] { 7, 0, 0, 0 });
+                for (var i = 0; i < 16; i++)
+                {
+                    if (!table.Dispatch(ids[i], ref payload) || await ops[i].AsValueTask() != 7)
+                        throw new InvalidOperationException($"Dispatch failed for parity id={ids[i]}.");
+                }
+                if (table.ActiveCount != 0)
+                    throw new InvalidOperationException("Parity table did not drain to zero.");
+            }
+        }
+        finally
+        {
+            codecs.Dispose();
+        }
     }
 
     [Test]

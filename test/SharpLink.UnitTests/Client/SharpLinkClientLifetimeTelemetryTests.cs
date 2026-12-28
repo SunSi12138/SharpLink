@@ -450,7 +450,7 @@ public class SharpLinkClientLifetimeTelemetryTests
     }
 
     private static async Task<string?> CaptureLifetimeSourceAsync(
-        Action<SharpClientBuilder> configure,
+        Action<SharpLinkClientBuilder> configure,
         RpcMethodDescriptor method,
         Func<SharpLinkParentDeadline>? createParent = null)
     {

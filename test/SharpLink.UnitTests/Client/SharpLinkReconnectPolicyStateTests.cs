@@ -222,7 +222,7 @@ public sealed class SharpLinkReconnectPolicyStateTests
     public async Task StableResetWindowShouldEvaluatePreservedHistoryAgainstTheLatestThreshold()
     {
         var time = new ManualTimeProvider();
-        await using var client = SharpClientBuilder.Create()
+        await using var client = SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
             .UseTimeProvider(time)
             .UseReconnectPolicy(Policy(1_000, 8_000, 2d, 1d, 1d, 10_000))
@@ -299,7 +299,7 @@ public sealed class SharpLinkReconnectPolicyStateTests
     public async Task RapidUpdatesBeforeConnectivityShouldPublishOnlyTheLatestPolicyAndStopShouldSealPublication()
     {
         var time = new ManualTimeProvider();
-        var client = SharpClientBuilder.Create()
+        var client = SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
             .UseTimeProvider(time)
             .UseTransport(new NeverUsedTransportFactory())
@@ -341,7 +341,7 @@ public sealed class SharpLinkReconnectPolicyStateTests
         IClientTransportFactory factory,
         SharpLinkReconnectPolicy policy,
         int port)
-        => SharpClientBuilder.Create()
+        => SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
             .UseTimeProvider(time)
             .UseReconnectPolicy(policy)

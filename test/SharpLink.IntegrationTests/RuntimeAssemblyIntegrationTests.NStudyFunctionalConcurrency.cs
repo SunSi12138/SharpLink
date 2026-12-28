@@ -20,7 +20,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         else
             builder.UseSharedMemory(memoryName);
         var port = memoryName is null ? ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port : 0;
-        var clientBuilder = SharpClientBuilder.Create().DisableRequestTimeout();
+        var clientBuilder = SharpLinkClientBuilder.Create().DisableRequestTimeout();
         if (memoryName is null)
             clientBuilder.UseTcp(IPAddress.Loopback.ToString(), port);
         else

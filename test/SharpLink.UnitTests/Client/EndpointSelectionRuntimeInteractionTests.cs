@@ -137,7 +137,7 @@ public sealed class EndpointSelectionRuntimeInteractionTests
         }
     }
 
-    private static void ConfigureThreeEndpointCluster(SharpClientBuilder builder)
+    private static void ConfigureThreeEndpointCluster(SharpLinkClientBuilder builder)
         => builder.UseCluster(options =>
         {
             options.MinReadyEndpoints = 3;

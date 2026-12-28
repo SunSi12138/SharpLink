@@ -24,7 +24,7 @@ public sealed partial class GlobalUnaryInterceptorTests
             .AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.RequestMessages(new ExactRequest<int>(static x => x + 100)))
             .AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.ResponseMessages(new ExactResponse<int>(static x => x + 1)))
             .AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.ResponseMessages(new ExactResponse<int>(static x => x * 2)));
-        var cb = SharpClientBuilder.Create().DisableRequestTimeout()
+        var cb = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .AddTypedInterceptor(clientCalls)
             .AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.Request(new ExactRequest<int>(static x => x + 1)))
             .AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.Response(new ExactResponse<int>(static x => x + 10000)))
@@ -90,7 +90,7 @@ public sealed partial class GlobalUnaryInterceptorTests
         var source = new PendingReply();
         var service = new TypedShapeProbe { FirstEcho = source.Start };
         var sb = SharpLinkServerBuilder.Create().ReplaceService<ITypedShapeProbe>(service);
-        var cb = SharpClientBuilder.Create().DisableRequestTimeout();
+        var cb = SharpLinkClientBuilder.Create().DisableRequestTimeout();
         ConnectTransports(sb, cb, sharedMemory);
         await using var server = sb.Build();
         await using var client = cb.Build();
@@ -157,7 +157,7 @@ public sealed partial class GlobalUnaryInterceptorTests
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var business = new TypedShapeProbe { HoldSecondDownload = true };
         var sb = SharpLinkServerBuilder.Create().ReplaceService<ITypedShapeProbe>(business);
-        var cb = SharpClientBuilder.Create().DisableRequestTimeout();
+        var cb = SharpLinkClientBuilder.Create().DisableRequestTimeout();
         ConnectTransports(sb, cb, sharedMemory);
         await using var server = sb.Build();
         await using var client = cb.Build();
@@ -197,7 +197,7 @@ public sealed partial class GlobalUnaryInterceptorTests
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var business = new TypedShapeProbe();
         var sb = SharpLinkServerBuilder.Create().ReplaceService<ITypedShapeProbe>(business);
-        var cb = SharpClientBuilder.Create().DisableRequestTimeout()
+        var cb = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.RequestMessages(new ExactRequest<int>(static x => x + 1)));
         ConnectTransports(sb, cb, sharedMemory);
         await using var server = sb.Build();

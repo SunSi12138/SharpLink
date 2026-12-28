@@ -1,12 +1,12 @@
 namespace SharpLink.Client;
 
-public partial class SharpClientBuilder
+public partial class SharpLinkClientBuilder
 {
     private SharpLinkCompressionSendPolicy _requestCompressionPolicy = new();
     private Func<CancellationToken, ValueTask>? _beforeReadyPublicationTestHook;
 
     /// <summary>Configures instance-scoped runtime capability and behavior.</summary>
-    public SharpClientBuilder UseRuntime(Action<SharpLinkRuntimeOptions> configure)
+    public SharpLinkClientBuilder UseRuntime(Action<SharpLinkRuntimeOptions> configure)
     {
         Configure(() =>
         {
@@ -17,7 +17,7 @@ public partial class SharpClientBuilder
     }
 
     /// <summary>Configures the initial Client Request compression send policy.</summary>
-    public SharpClientBuilder UseRequestCompressionPolicy(SharpLinkCompressionSendPolicy policy)
+    public SharpLinkClientBuilder UseRequestCompressionPolicy(SharpLinkCompressionSendPolicy policy)
     {
         Configure(() =>
         {
@@ -28,7 +28,7 @@ public partial class SharpClientBuilder
         return this;
     }
 
-    internal SharpClientBuilder UseBeforeReadyPublicationTestHook(Func<CancellationToken, ValueTask> hook)
+    internal SharpLinkClientBuilder UseBeforeReadyPublicationTestHook(Func<CancellationToken, ValueTask> hook)
     {
         Configure(() => _beforeReadyPublicationTestHook = hook ?? throw new ArgumentNullException(nameof(hook)));
         return this;

@@ -10,7 +10,7 @@ public sealed partial class GlobalUnaryInterceptorTests
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = guard.Token;
         var sb = SharpLinkServerBuilder.Create().ReplaceService<ITypedShapeProbe>(new TypedShapeProbe());
-        var cb = SharpClientBuilder.Create().DisableRequestTimeout();
+        var cb = SharpLinkClientBuilder.Create().DisableRequestTimeout();
         if (interceptItems)
             cb.AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.RequestMessages(
                 new ExactRequest<int>(static item => item)));

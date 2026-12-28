@@ -5,7 +5,7 @@ namespace SharpLink.Runtime;
 /// </summary>
 /// <example>
 /// <code>
-/// var client = SharpClientBuilder.Create()
+/// var client = SharpLinkClientBuilder.Create()
 ///     .UseProtocol(options =&gt; options.MaxFramePayloadBytes = 8 * 1024 * 1024);
 /// </code>
 /// </example>

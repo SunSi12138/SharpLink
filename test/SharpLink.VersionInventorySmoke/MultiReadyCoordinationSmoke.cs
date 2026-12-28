@@ -39,7 +39,7 @@ internal static partial class CoordinationSmoke
                 ? new SharpLinkTcpAddress(IPAddress.Loopback.ToString(), ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port)
                 : new SharpLinkSharedMemoryAddress(memory)
         };
-        var clientBuilder = SharpClientBuilder.Create().UseRequestTimeout()
+        var clientBuilder = SharpLinkClientBuilder.Create().UseRequestTimeout()
             .UseConnectionPool(pool => { pool.MinConnections = 2; pool.MaxConnections = 2; })
             .UseAuthenticator(SharpLinkAuthenticator.CreateClient(_ => ValueTask.FromResult(proof)))
             .UseEndpoint(endpoint, static entry => entry.Address switch
