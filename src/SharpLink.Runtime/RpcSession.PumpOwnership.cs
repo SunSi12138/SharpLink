@@ -53,8 +53,7 @@ internal sealed partial class RpcSession
                 RuntimeContext.TimeProvider,
                 _lifetimeToken,
                 ReturnBuffer,
-                this,
-                _transport as IVectoredWriteTransport);
+                this);
             if (_transport is StreamTransportConnection { Output: WindowsNamedPipeWriter pipe })
                 pipe.BindSendPump(_lifetimeToken, pump.Execution);
             Volatile.Write(ref _pump, pump);

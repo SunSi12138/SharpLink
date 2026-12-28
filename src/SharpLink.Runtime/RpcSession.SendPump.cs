@@ -63,14 +63,12 @@ internal sealed partial class RpcSession
             TimeProvider timeProvider,
             CancellationToken sessionCancellation,
             Action<IRpcByteBufferWriter> returnBuffer,
-            RpcSession session,
-            IVectoredWriteTransport? vectoredTransport = null)
+            RpcSession session)
         {
             ArgumentNullException.ThrowIfNull(output);
             ArgumentNullException.ThrowIfNull(flushPolicyState);
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxQueuedBytes);
             _output = output;
-            _vectoredTransport = vectoredTransport;
             _flushPolicyState = flushPolicyState;
             _maxQueuedBytes = maxQueuedBytes;
             _normalQueueLimit = maxQueuedBytes - ComputeProgressReserveBytes(maxQueuedBytes);
@@ -78,6 +76,7 @@ internal sealed partial class RpcSession
             _sessionCancellation = sessionCancellation;
             _returnBuffer = returnBuffer ?? throw new ArgumentNullException(nameof(returnBuffer));
             _session = session ?? throw new ArgumentNullException(nameof(session));
+            _vectoredTransport = session._transport as IVectoredWriteTransport;
             _flushPolicyChanged = _wakeup.Signal;
             _flushPolicyState.RegisterChanged(_flushPolicyChanged);
 
