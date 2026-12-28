@@ -7,7 +7,8 @@ import json
 import re
 
 
-QUANTA = {"quic:default": 0, "quic:q64": 64 << 10, "quic:q256": 256 << 10, "quic-split:default": 0}
+QUANTA = {"quic:default": 0, "quic:q64": 64 << 10, "quic:backlog": 64 << 10, "quic-split:default": 0}
+SIBLING_MS = {arm: (2 if arm == "quic:backlog" else 0) for arm in QUANTA}
 ARMS = tuple(QUANTA)
 COMPARISONS = [(arm, reference) for arm in ARMS[:3] for reference in (ARMS[0], ARMS[-1]) if arm != reference]
 WORKLOAD = dict(mode="p99", rounds=8, sessions=3, count=3000, warmup=30, delay_ms=20, loss_pct=0.1)
@@ -31,18 +32,35 @@ def quantum(args, transport, window=None):
     return QUANTA[args.arm]
 
 
-def check_updates(streams, expected):
-    total = 0
+def check_updates(streams, expected, wait, begin, end, hz):
+    total = measured = checked = 0
     for stream in streams:
         configured, updates = stream["quantum"], stream["priorityUpdates"]
         flushed, count = stream["flushedBytes"], stream["flushWait"]["count"]
-        if (any(type(n) is not int for n in (configured, updates, flushed, count)) or configured != expected
-                or not 0 <= updates <= (min(count, flushed // expected) if expected else 0)):
+        delay, checks = stream["siblingWaitMs"], stream["priorityChecks"]
+        if (any(type(n) is not int for n in (configured, updates, flushed, count, delay, stream["priorityFailures"]))
+                or configured != expected or delay != wait or stream["priorityFailures"] != 0
+                or not isinstance(checks, list) or not 0 <= updates <= len(checks) <= 4096
+                or len(checks) > (min(count - 1, flushed // expected) if expected else 0)):
             raise RuntimeError("incorrect stream priority or update count")
+        previous, applied = stream["opened"], 0
+        for check in checks:
+            t, age, changed = check["at"], check["siblingTicks"], check["updated"]
+            if (type(t) is not int or type(age) is not int or type(changed) is not bool
+                    or not previous <= t <= stream["lastFlush"] or age < 0 or age > t
+                    or (not wait and age) or changed != (age * 1000 >= wait * hz)):
+                raise RuntimeError("invalid priority decision")
+            previous = t
+            applied += changed
+            if begin <= t <= end:
+                checked += 1
+                measured += changed
+        if updates != applied:
+            raise RuntimeError("priority setters disagree with observations")
         total += updates
-    if expected and not total:
-        raise RuntimeError("no priority updates on this peer")
-    return total
+    if expected and not checked:
+        raise RuntimeError("no priority checks during the measured calls on this peer")
+    return total, measured, checked
 
 
 def admission(data, report, quantiles):
@@ -85,8 +103,14 @@ def observations(data, report, args, quantiles):
     if (not re.fullmatch(r"11\.0\.\d+(?:\.\d+)?", data["runtime"]) or report["runtime"] != data["runtime"]
             or type(report["clockHz"]) is not int or data["clockHz"] != report["clockHz"]):
         raise RuntimeError("priority requires the same .NET 11 runtime and clock on both peers")
-    updates = {name: check_updates(peer["io"], expected) for name, peer in (("client", data), ("server", report))}
-    return dict(quantum=expected, priorityUpdates=updates, **admission(data, report, quantiles))
+    begin, end = min(data["started"]), max(data["finished"])
+    updates, measured, checks = {}, {}, {}
+    wait = SIBLING_MS[args.arm]
+    for name, peer in (("client", data), ("server", report)):
+        updates[name], measured[name], checks[name] = check_updates(
+            peer["io"], expected, wait, begin, end, data["clockHz"])
+    return dict(quantum=expected, siblingWaitMs=wait, priorityUpdates=updates, measuredPriorityUpdates=measured,
+                measuredPriorityChecks=checks, **admission(data, report, quantiles))
 
 
 def check_link(tx, protocol):
@@ -101,13 +125,19 @@ def check_results(rows):
     for row in rows:
         arm, transport = row["arm"], row["transport"]
         if (arm not in QUANTA or transport != arm.split(":")[0] or row["quantum"] != QUANTA[arm]
+                or type(row["siblingWaitMs"]) is not int or row["siblingWaitMs"] != SIBLING_MS[arm]
                 or not re.fullmatch(r"11\.0\.\d+(?:\.\d+)?", row["runtime"])
                 or row["physicalConnections"] != (1 if transport == "quic" else 3)
                 or row["pool"]["sessions"] != 3 or row["streamsOpened"] != 3 or row["dialAttempts"] != 3):
             raise RuntimeError("priority result does not match its arm")
         for side in ("client", "server"):
             updates = row["priorityUpdates"][side]
-            if type(updates) is not int or (updates <= 0 if QUANTA[arm] else updates != 0):
+            measured = row["measuredPriorityUpdates"][side]
+            checked = row["measuredPriorityChecks"][side]
+            if (any(type(n) is not int for n in (updates, measured, checked))
+                    or not 0 <= measured <= min(updates, checked)
+                    or (checked <= 0 if QUANTA[arm] else checked != 0 or updates != 0)
+                    or (not SIBLING_MS[arm] and checked != measured)):
                 raise RuntimeError("missing or unexpected priority updates")
         overflows = dropped = 0
         for direction in ("serverToClient", "clientToServer"):

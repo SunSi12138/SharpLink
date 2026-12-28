@@ -364,7 +364,8 @@ def probe_settings(args, role, transport, window):
         if role == "client" and transport == "quic":
             settings += (f"SHARPLINK_QUIC_PARENTS={args.parents}",)
     if args.scenario == "priority":
-        settings += ("SHARPLINK_QUIC_IO=1", f"SHARPLINK_QUIC_QUANTUM={priority.quantum(args, transport, window)}")
+        settings += ("SHARPLINK_QUIC_IO=1", f"SHARPLINK_QUIC_QUANTUM={priority.quantum(args, transport, window)}",
+                     f"SHARPLINK_QUIC_SIBLING_MS={priority.SIBLING_MS[args.arm]}")
     if args.scenario == "mapping":
         settings += ("SHARPLINK_QUIC_IO=1",)
         if role == "client" and args.policy != "balanced":
@@ -1123,7 +1124,7 @@ def main():
     plan = run_order(args.scenario, args.rounds, args.concurrency)
     params = {key: value for key, value in vars(args).items() if key not in ("output", "dll", "baseline_dll")}
     save(args.output / "manifest.json", dict(
-        schema={"priority": 16, "batching": 13}.get(args.scenario, 12), parameters=params, order=plan,
+        schema={"priority": 17, "batching": 13}.get(args.scenario, 12), parameters=params, order=plan,
         load="closed-loop-mixed", latencyUnit="us",
         utcStart=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), runnerUid=os.getuid(),
         kernel=platform.release(), architecture=platform.machine(), python=platform.python_version(),

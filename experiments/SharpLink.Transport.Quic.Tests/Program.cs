@@ -116,18 +116,19 @@ internal static class Program
     {
         var observe = Environment.GetEnvironmentVariable("SHARPLINK_QUIC_IO") == "1";
         var quantum = Environment.GetEnvironmentVariable("SHARPLINK_QUIC_QUANTUM");
-        if (quantum is null)
+        var wait = Environment.GetEnvironmentVariable("SHARPLINK_QUIC_SIBLING_MS");
+        if (quantum is null && wait is null)
             return observe ? new ProbeIo() : null;
 #if NET11_0_OR_GREATER
         if (!observe || transport == "tcp" || (transport == "quic-split" && quantum != "0"))
             throw new ArgumentException("Priority controls require observed QUIC sessions and a shared candidate.");
-        return new ProbeIo(quantum switch
+        return (quantum, wait) switch
         {
-            "0" => 0,
-            "65536" => 64 * 1024,
-            "262144" => 256 * 1024,
-            _ => throw new ArgumentException("Unknown QUIC scheduling quantum.")
-        });
+            ("0", "0") => new ProbeIo(),
+            ("65536", "0") => new ProbeIo(64 * 1024),
+            ("65536", "2") => new ProbeIo(64 * 1024, siblingWaitMs: 2),
+            _ => throw new ArgumentException("Unknown QUIC scheduling parameters.")
+        };
 #else
         throw new PlatformNotSupportedException("QUIC priority controls require .NET 11.");
 #endif

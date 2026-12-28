@@ -83,6 +83,16 @@ internal static class ProbeIoSmoke
             new IPEndPoint(IPAddress.Loopback, 0), certs.Server, token);
         await using var factory = new QuicClientTransportFactory(
             (IPEndPoint)listener.LocalEndPoint!, "localhost", certs.Root);
+        var pending = new ProbeIo.SiblingWrites();
+        pending.Set(0, 7);
+        pending.Set(1, 9);
+        pending.Set(2, 20);
+        if (pending.Oldest(0, 13) != 4 || pending.Oldest(1, 13) != 6)
+            throw new InvalidDataException("Pending sibling age included the writer itself.");
+        pending.Set(1, 0);
+        if (pending.Oldest(0, 13) != 0)
+            throw new InvalidDataException("Cleared or newer writes affected the observed delay.");
+
         var io = new ProbeIo(quantum);
         var a = (QuicSessionConnection)await factory.ConnectAsync(token);
         await using var first = io.Wrap(a);
@@ -114,10 +124,34 @@ internal static class ProbeIoSmoke
         sibling.Input.AdvanceTo(other.Buffer.End);
         if (a.SendPriority != QuicStream.DefaultPriority || b.SendPriority != QuicStream.DefaultPriority)
             throw new InvalidDataException("Priority was not restored.");
+        // A final write that reaches the boundary cannot count an update.
+        await SendAsync(second, payload.AsMemory(0, quantum - 1));
+        var rest = await sibling.Input.ReadAtLeastAsync(quantum - 1, token);
+        sibling.Input.AdvanceTo(rest.Buffer.End);
+        second.Output.GetSpan(1)[0] = 77;
+        second.Output.Advance(1);
+        using (var cancelled = new CancellationTokenSource())
+        {
+            cancelled.Cancel();
+            try
+            {
+                await second.Output.FlushAsync(cancelled.Token);
+                throw new InvalidDataException("A cancelled flush should not rotate stream priority.");
+            }
+            catch (OperationCanceledException) when (cancelled.IsCancellationRequested)
+            {
+            }
+        }
+        second.Output.CancelPendingFlush();
+        if (b.TryRotateSendPriority())
+            throw new InvalidDataException("A stopped writer rotated stream priority.");
         await first.DisposeAsync();
         await second.DisposeAsync();
+        if (a.TryRotateSendPriority() || b.TryRotateSendPriority())
+            throw new InvalidDataException("Closed stream priority was changed.");
         var reports = io.Snapshot();
-        if (reports is not [{ Quantum: quantum, PriorityUpdates: 2 }, { Quantum: quantum, PriorityUpdates: 0 }])
+        if (reports is not [{ Quantum: quantum, PriorityUpdates: 2, PriorityChecks.Length: 2, PriorityFailures: 0 },
+            { Quantum: quantum, PriorityUpdates: 0, PriorityChecks.Length: 0, PriorityFailures: 0 }])
             throw new InvalidDataException("Expected exactly one update per crossed write boundary.");
 
         async Task SendAsync(ITransportConnection session, ReadOnlyMemory<byte> data)

@@ -39,10 +39,22 @@ public sealed class QuicSessionConnection : ITransportConnection
 
 #if NET11_0_OR_GREATER
     // Only the opt-in measurement adapter uses the per-stream scheduling hint.
-    internal byte SendPriority
+    internal byte SendPriority => _stream.Priority;
+
+    internal bool TryRotateSendPriority()
     {
-        get => _stream.Priority;
-        set => _stream.Priority = value;
+        // Serialize both changes with stream disposal. A stop already observed
+        // here must leave the normal writer cancellation path in charge.
+        lock (_disposeGate)
+        {
+            if (_shutdown is not null || ((SessionWriter)Output).Stopping)
+                return false;
+            if (_stream.Priority != QuicStream.DefaultPriority)
+                throw new InvalidOperationException("Unexpected initial QUIC stream priority.");
+            _stream.Priority = QuicStream.DefaultPriority - 1;
+            _stream.Priority = QuicStream.DefaultPriority;
+            return true;
+        }
     }
 #endif
 
@@ -193,6 +205,9 @@ public sealed class QuicSessionConnection : ITransportConnection
         private readonly CancellationTokenSource _stop = new();
         private CancellationTokenSource? _idleWrite;
         private int _completed;
+#if NET11_0_OR_GREATER
+        internal bool Stopping => _stop.IsCancellationRequested || Volatile.Read(ref _completed) != 0;
+#endif
 
         public override bool CanGetUnflushedBytes => true;
         public override long UnflushedBytes => _bytes.WrittenCount;
