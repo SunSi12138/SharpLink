@@ -21,8 +21,13 @@ import sys
 import tempfile
 import time
 
+import quic_batching as batching
+
 
 KINDS = ("unary", "named", "duplex")
+POOL_TRANSPORTS = {"cohort": "quic", "dedicated": "quic-split"}
+BUILD_SCENARIOS = ("builds", *POOL_TRANSPORTS)
+DEDICATED_ROUNDS = (2, 4, 6, 8)
 SHARD_PARENTS = {"quic:split": 3, "quic:shared": 1, "quic:three": 3, "quic:eight": 8}
 DENSITY_SESSIONS = {16: (8, 12, 16), 64: (8, 16, 64)}
 INITIAL_TOPOLOGIES = ("quic:64:8", "quic:64:1", "quic:8:8", "tcp:8:8")
@@ -47,11 +52,12 @@ def options():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--mode", choices=("smoke", "p99"), required=True)
     parser.add_argument("--scenario", choices=("paired", "connections", "offloads", "windows", "builds", "mapping",
-                                              "fanout", "workers", "cohort", "shards", "density", "initial"),
+                                              "fanout", "workers", *POOL_TRANSPORTS, "shards", "density", "initial",
+                                              "batching"),
                         default="paired",
                         help="Compare transports, topology, virtual offloads, receive windows, QUIC builds, session "
                              "mapping, pool size, worker assignment, prepared pools across builds, QUIC parent counts, "
-                             "sessions per physical connection or initial connection concurrency")
+                             "session density, initial connections or client batching and offloads")
     parser.add_argument("--baseline-dll", type=Path, help="Reference probe from a compatible build")
     parser.add_argument("--clean-link", action="store_true", help="Compare builds without netem delay or loss")
     parser.add_argument("--measure-pressure", action="store_true",
@@ -62,28 +68,37 @@ def options():
     parser.add_argument("--sessions", type=int)
     parser.add_argument("--concurrency", type=int)
     parser.add_argument("--delay-ms", type=int, default=20, help="Per direction")
-    parser.add_argument("--loss-pct", type=float, default=0.1, help="Per direction, in percent")
-    parser.add_argument("--seed", type=int, default=7331, help="Paired netem seed, requires kernel and tc support")
+    parser.add_argument("--loss-pct", type=float, help="Per direction, in percent")
+    parser.add_argument("--seed", type=int, help="Paired netem seed, requires kernel and tc support")
     parser.add_argument("--timeout-seconds", type=int, default=180, help="Per client process")
     args = parser.parse_args()
     smoke = args.mode == "smoke"
     defaults = dict(rounds=1 if smoke else 3, count=24 if smoke else 3000,
-                    warmup=3 if smoke else 30, concurrency=6 if smoke else 16, sessions=3)
+                    warmup=3 if smoke else 30, concurrency=6 if smoke else 16, sessions=3, loss_pct=0.1, seed=7331)
+    if args.scenario == "dedicated":
+        defaults.update(rounds=4, sessions=8)
     if args.scenario == "shards":
         defaults.update(rounds=4, warmup=0)
     if args.scenario in ("density", "initial"):
         defaults.update(rounds=8, warmup=0, sessions=8)
     if args.scenario == "initial":
         defaults.update(concurrency=64)
+    if args.scenario == "batching":
+        defaults.update(batching.WORKLOAD)
     for key, value in defaults.items():
         if getattr(args, key) is None:
             setattr(args, key, value)
+    if args.scenario == "batching":
+        if any(getattr(args, k) != v for k, v in batching.WORKLOAD.items()):
+            parser.error("batching requires p99, 8 rounds, 8 sessions, concurrency 64, 3000 calls, 30 warmups "
+                         "and 20 ms per direction with no injected loss or seed")
+    elif not (0.01 <= args.loss_pct <= 1 and 1 <= args.seed <= 2**31 - 50):
+        parser.error("invalid netem loss or seed")
     if not (1 <= args.rounds <= 20 and 1 <= args.sessions <= args.concurrency <= 1024
             and args.sessions <= 64 and args.sessions <= args.count <= 1_000_000
             and args.count >= (3 if smoke else 300) and args.count % 3 == 0
             and 0 <= args.warmup <= 10_000 and 1 <= args.delay_ms <= 250
-            and 0.01 <= args.loss_pct <= 1 and 10 <= args.timeout_seconds <= 1800
-            and 1 <= args.seed <= 2**31 - 50):
+            and 10 <= args.timeout_seconds <= 1800):
         parser.error("invalid bounds, see README.md")
     if args.scenario == "workers" and not 2 <= args.sessions == args.concurrency <= 64:
         parser.error("workers requires 2-64 sessions and as many concurrent callers")
@@ -93,6 +108,12 @@ def options():
         parser.error("session mapping requires exactly three sessions")
     if args.scenario == "cohort" and not (2 <= args.sessions <= 64 and args.rounds % 2 == 0):
         parser.error("cohort needs 2-64 sessions and an even number of rounds")
+    if args.scenario == "dedicated" and not (args.mode == "p99" and args.rounds in DEDICATED_ROUNDS
+                                             and args.sessions == 8 and args.concurrency in (16, 64)
+                                             and args.count == 3000 and args.warmup == 30
+                                             and (args.delay_ms, args.loss_pct) == (20, 0.1)):
+        parser.error("dedicated requires p99, 2/4/6/8 rounds, 8 sessions, concurrency 16 or 64, 3000 calls, "
+                     "30 warmups and 20 ms / 0.1% per direction")
     if args.scenario == "shards" and not (args.mode == "p99" and args.rounds in (4, 8) and args.sessions == 3
                                           and args.concurrency in (16, 64) and args.count == 3000 and args.warmup == 0):
         parser.error("shards requires p99, 4 or 8 rounds, 3 sessions, concurrency 16 or 64, 3000 calls and no warmup")
@@ -105,9 +126,9 @@ def options():
                                            and (args.delay_ms, args.loss_pct) == (20, 0.1)):
         parser.error("initial requires p99, 8 rounds, 8 base sessions, concurrency 64, 3000 calls, no warmup "
                      "and 20 ms / 0.1% per direction")
-    builds = args.scenario in ("builds", "cohort")
+    builds = args.scenario in BUILD_SCENARIOS
     if builds != (args.baseline_dll is not None) or (args.clean_link and args.scenario != "builds"):
-        parser.error("builds and cohort require --baseline-dll. Only builds accepts --clean-link")
+        parser.error("builds, cohort and dedicated require --baseline-dll. Only builds accepts --clean-link")
     if args.measure_pressure and not (args.scenario == "offloads" or args.clean_link):
         parser.error("--measure-pressure requires an unshaped link")
     if args.scenario not in ("paired", "workers", "cohort") and not 2 <= args.sessions <= 16:
@@ -207,8 +228,8 @@ def verify_offloads(flags, name, enabled=False):
     state = "on" if enabled else "off"
     for feature in ("tcp-segmentation-offload", "generic-segmentation-offload", "generic-receive-offload",
                     "tx-udp-segmentation"):
-        require(re.search(rf"^\s*{feature}: {state}(?: \[fixed\])?$", flags, re.MULTILINE),
-                f"{feature} not verified {state} in {name}")
+        readings = re.findall(rf"^[ \t]*{feature}: (on|off)(?: \[fixed\])?$", flags, re.MULTILINE)
+        require(readings == [state], f"{feature} not verified {state} in {name}")
 
 
 def configure(names, args, number, folder):
@@ -218,6 +239,8 @@ def configure(names, args, number, folder):
         if args.seed is not None:
             params += ["delay", f"{args.delay_ms}ms", "loss", "random", f"{args.loss_pct:g}%"]
             params += ["seed", str(args.seed + 2 * (number - 1) + index)]
+        elif args.scenario == "batching":
+            params += ["delay", "20ms"]
         run(*ns_command(name, "tc", "qdisc", "add", "dev", "rpc0", "root", "netem", *params))
         config[name] = params
     save(folder / "netem.json", config)
@@ -244,10 +267,12 @@ def counters(config, folder, phase):
         match = re.search(r"Sent (\d+) bytes (\d+) pkt \(dropped (\d+),", text)
         require(text.startswith("qdisc netem ") and match, f"missing netem counters on {name}: {text}")
         shaped = "seed" in params
-        require(("delay " in text) == shaped and ("loss " in text) == shaped,
+        require(("delay " in text) == ("delay" in params) and ("loss " in text) == shaped,
                 f"wrong network profile on {name}: {text}")
         if shaped:
             require(re.search(r"\bseed " + params[-1] + r"\b", text), f"unexpected netem seed on {name}: {text}")
+        elif "delay" in params:
+            batching.check_delay(text)
         size, packets, dropped = map(int, match.groups())
         link, = json.loads(ip("-n", name, "-j", "-s", "link", "show", "dev", "rpc0"))
         require(link["ifname"] == "rpc0", f"unexpected link in {name}")
@@ -316,8 +341,10 @@ def probe_settings(args, role, transport, window):
         settings += (f"SHARPLINK_QUIC_WINDOW={window}",)
     if args.scenario == "workers" and role == "client" and args.policy != "balanced":
         settings += (f"SHARPLINK_QUIC_MAPPING={args.policy}/0",)
-    if args.scenario in ("shards", "density", "initial"):
-        if args.scenario == "initial":
+    if args.scenario in ("shards", "density", "initial", "batching"):
+        if args.scenario in ("initial", "batching"):
+            if args.scenario == "batching":
+                batching.check_arm(args, transport, window)
             initial_arm(transport, args.sessions, args.parents, args.initial)
             require(not window and args.concurrency == 64, "wrong initial control")
             if role == "client":
@@ -337,6 +364,15 @@ def probe_settings(args, role, transport, window):
     return settings
 
 
+def probe_arguments(args, role, transport, port, ca):
+    batch_client = role == "client" and args.scenario == "batching"
+    command = ("client-batching" if batch_client else role, transport, SERVER, str(port), str(ca))
+    if role == "server":
+        return command + (str(args.count),)
+    command += (str(args.sessions), str(args.concurrency), str(args.count), "mixed", str(args.warmup))
+    return command + (args.profile,) if batch_client else command
+
+
 @contextlib.contextmanager
 def probe(name, dotnet, args, role, transport, folder, ca, port, credential, window):
     # Only trusted system tools run elevated. Drop all groups and capabilities before
@@ -348,11 +384,7 @@ def probe(name, dotnet, args, role, transport, folder, ca, port, credential, win
                          "LANG=C.UTF-8", "DOTNET_NOLOGO=1", "DOTNET_CLI_TELEMETRY_OPTOUT=1",
                          f"DOTNET_ROOT={dotnet.parent}", *settings, system("timeout"), "--kill-after=5s",
                          f"{args.timeout_seconds + (60 if role == 'server' else 0)}s",
-                         str(dotnet), str(args.dll), role, transport, SERVER, str(port), str(ca))
-    if role == "client":
-        command += (str(args.sessions), str(args.concurrency), str(args.count), "mixed", str(args.warmup))
-    else:
-        command += (str(args.count),)
+                         str(dotnet), str(args.dll), *probe_arguments(args, role, transport, port, ca))
     with (folder / f"{role}.stdout").open("wb") as out, (folder / f"{role}.stderr").open("wb") as err:
         proc = subprocess.Popen(command, stdin=subprocess.PIPE, bufsize=0, stdout=out, stderr=err,
                                 cwd=ca.parent, start_new_session=True)
@@ -594,16 +626,21 @@ def validate_mapping(data, args, accepted=None):
 
 
 def validate_topology(data, args, transport):
-    parents = (args.parents if args.scenario in ("shards", "density", "initial")
+    parents = (args.parents if args.scenario in ("shards", "density", "initial", "batching")
                else (1 if transport == "quic" else args.sessions))
     expected = dict(transport=transport, count=args.count, sessions=args.sessions, concurrency=args.concurrency,
                     warmup=args.warmup, workload="mixed", errors=0, topologyValid=True, authenticated=True,
                     physicalConnections=parents)
+    if args.scenario == "dedicated":
+        require(transport == "quic-split" and args.sessions == 8, "wrong dedicated topology")
+        expected.update(dialAttempts=8, streamsOpened=8, mapping=None, workers=None, initial=None)
     if args.scenario == "shards":
         require(transport == "quic", "shards requires QUIC")
         expected.update(dialAttempts=args.sessions, streamsOpened=args.sessions, workers=None)
-    if args.scenario in ("density", "initial"):
-        if args.scenario == "initial":
+    if args.scenario in ("density", "initial", "batching"):
+        if args.scenario == "batching":
+            batching.check_arm(args, transport)
+        elif args.scenario == "initial":
             initial_arm(transport, args.sessions, args.parents, args.initial)
         else:
             check_density_arm(args, transport)
@@ -652,6 +689,10 @@ def validate_initial(data, report, args):
     require(ticks[4] <= min(data["started"]) and max(data["finished"]) <= ticks[5] and
             math.isclose(data["elapsedSeconds"], (ticks[5] - ticks[4]) / hz, rel_tol=0, abs_tol=1.1e-7),
             "wrong mixed measurement interval")
+    if getattr(args, "scenario", None) == "batching":
+        warmups = [c["started"] for c in report["calls"] if c["id"] < -1]
+        require(len(warmups) == args.warmup and all(ticks[3] <= t < ticks[4] for t in warmups),
+                "warmup dispatch outside setup interval")
     return dict(maxConcurrentInitialConnections=args.initial, peakInitialConnections=peak)
 
 
@@ -682,15 +723,21 @@ def validate(data, args, transport, folder, window):
         validate_mapping(data, args, [record["sessionId"] for record in report["io"]])
     else:
         require(data.get("io") is None and report.get("io") is None, "unexpected I/O observer")
-        if args.scenario in ("builds", "cohort"):
+        if args.scenario in BUILD_SCENARIOS:
             require(data.get("mapping") is None, "mixed routing in build comparison")
         else:
             validate_mapping(data, args)
     cpu = cpu_cost(data["cpu"], server["cpu"], args.count)
-    if args.scenario in ("density", "initial"):
+    if args.scenario in ("density", "initial", "batching"):
         require(math.isclose(data["elapsedSeconds"], cpu["client"]["elapsedMs"] / 1000),
                 "throughput interval differs from client measurement window")
-    initial = validate_initial(data, report, args) if args.scenario == "initial" else {}
+    initial = validate_initial(data, report, args) if args.scenario in ("initial", "batching") else {}
+    policy = (data.get("initial") or {}).get("batching")
+    if args.scenario == "batching":
+        batching.check_policy(policy, args.profile)
+        initial.update(batching=policy, offloads=args.offloads)
+    else:
+        require(policy is None, "unexpected batching control")
     validate_counters(cpu, transport, args.count)
     expected = None
     if window:
@@ -765,11 +812,14 @@ def measure(dotnet, args, number, arm):
         args = shard_options(args, arm)
     if args.scenario == "initial":
         args = initial_options(args, arm)
+    if args.scenario == "batching":
+        args = batching.arm_options(args, arm)
+        mode = args.offloads
     if args.scenario == "density":
         args = copy(args)
         args.parents = 8
         args.sessions = density_arms(args.concurrency)[arm]
-    if args.scenario in ("builds", "cohort") and mode == "base":
+    if args.scenario in BUILD_SCENARIOS and mode == "base":
         args = copy(args)
         args.dll = args.baseline_dll
     folder = args.output / f"round-{number:02d}-{arm.replace(':', '-')}"
@@ -782,6 +832,11 @@ def measure(dotnet, args, number, arm):
             data = run_pair(names, dotnet, args, transport, folder, window)
         finally:
             after = counters(config, folder, "after")
+            if args.scenario == "batching":
+                observed = {name: run(*ns_command(name, "ethtool", "-k", "rpc0")) for name in names}
+                save(folder / "offloads-after.json", observed)
+                for name, flags in observed.items():
+                    verify_offloads(flags, name, args.offloads == "on")
         delta = {}
         for name, direction in zip(names, ("serverToClient", "clientToServer")):
             stats = {k: after[name][k] - before[name][k] for k in ("bytes", "packets", "dropped")}
@@ -791,7 +846,9 @@ def measure(dotnet, args, number, arm):
             require(min(protocol.values()) >= 0, f"inconsistent protocol counters on {name}")
             stats["protocol"] = protocol
             if args.seed is None:
-                check_offload_link(stats["dropped"], protocol, args.measure_pressure)
+                check_offload_link(stats["dropped"], protocol, args.measure_pressure or args.scenario == "batching")
+                if args.scenario == "batching":
+                    require(protocol["UdpOutDatagrams"] > 0, f"missing UDP traffic on {name}")
             else:
                 check_udp_errors(protocol)
                 require(args.mode == "smoke" or stats["dropped"] > 0, f"no observed drops on {name}")
@@ -802,14 +859,14 @@ def measure(dotnet, args, number, arm):
             stats["linkTx"] = tx
             delta[direction] = stats
     result = validate(data, args, transport, folder, window) | dict(round=number, arm=arm, network=delta)
-    if args.scenario in ("fanout", "workers", "cohort", "shards", "density", "initial"):
+    if args.scenario in ("fanout", "workers", *POOL_TRANSPORTS, "shards", "density", "initial", "batching"):
         result["pool"] = pool_load(data)
         if mode == "owned":
             require(result["pool"]["peakCallsPerSession"] == 1, "worker failed to isolate concurrent calls")
     result["receiveBufferOverflows"] = sum(v["protocol"]["UdpRcvbufErrors"] for v in delta.values())
-    if args.scenario in ("builds", "cohort", "shards", "density", "initial"):
+    if args.scenario in (*BUILD_SCENARIOS, "shards", "density", "initial", "batching"):
         result["probeSha256"] = digest(args.dll)
-    if args.scenario in ("density", "initial"):
+    if args.scenario in ("density", "initial", "batching"):
         result.update(concurrency=data["concurrency"], dialAttempts=data["dialAttempts"],
                       streamsOpened=data["streamsOpened"])
     save(folder / "result.json", result)
@@ -821,11 +878,14 @@ def run_order(scenario, rounds, concurrency=None):
     if scenario == "paired":
         return [["tcp", "quic"] if i % 2 == 0 else ["quic", "tcp"] for i in range(rounds)]
 
-    if scenario in ("shards", "density", "initial"):
+    if scenario in ("shards", "density", "initial", "batching"):
         # A balanced Latin square. Each arm occupies every position and
         # immediately precedes every other arm once per four-round block.
         require(rounds == 8 or (scenario == "shards" and rounds == 4), "incomplete topology control")
-        if scenario == "initial":
+        if scenario == "batching":
+            require(concurrency == 64, "wrong batching concurrency")
+            arms = batching.ARMS
+        elif scenario == "initial":
             require(concurrency == 64, "wrong initial concurrency")
             arms = INITIAL_TOPOLOGIES
         else:
@@ -849,8 +909,8 @@ def run_order(scenario, rounds, concurrency=None):
             arms = [f"{kind}:{policy}" for kind in ("quic", "quic-split") for policy in order]
             plan.append(arms[::-1] if i % 2 else arms)
         return plan
-    if scenario == "cohort":
-        pair = ["quic:base", "quic:head"]
+    if scenario in POOL_TRANSPORTS:
+        pair = [f"{POOL_TRANSPORTS[scenario]}:{build}" for build in ("base", "head")]
         return [pair[::-1] if i % 2 else pair[:] for i in range(rounds)]
     if scenario == "builds":
         # Balance order within each adjacent pair and which topology goes first.
@@ -893,13 +953,23 @@ def controls(rows, plan, scenario):
     elif scenario == "mapping":
         comparisons = [(f"{arm}:{top}", f"{arm}:{bottom}") for arm in ("quic", "quic-split")
                        for top, bottom in (("isolated", "striped"), ("striped", "balanced"))]
-    elif scenario == "cohort":
-        comparisons = [("quic:head", "quic:base")]
+    elif scenario in POOL_TRANSPORTS:
+        transport = POOL_TRANSPORTS[scenario]
+        comparisons = [(f"{transport}:head", f"{transport}:base")]
+        if scenario == "dedicated":
+            require(len(plan) in DEDICATED_ROUNDS and plan == run_order(scenario, len(plan)),
+                    "unbalanced dedicated order")
+            for arm in plan[0]:
+                require(len({r["probeSha256"] for r in rows if r["arm"] == arm}) == 1, "probe changed across rounds")
     elif scenario == "shards":
         require(plan == run_order("shards", len(plan)), "unbalanced shard order")
         require(len({row["probeSha256"] for row in rows}) == 1, "probe changed during shard comparison")
         comparisons = [("quic:three", "quic:split"), ("quic:three", "quic:shared"),
                        ("quic:eight", "quic:three"), ("quic:eight", "quic:split")]
+    elif scenario == "batching":
+        require(plan == run_order("batching", len(plan), 64), "unbalanced batching order")
+        batching.check_results(rows)
+        comparisons = batching.COMPARISONS
     elif scenario == "initial":
         require(plan == run_order("initial", len(plan), 64), "unbalanced initial order")
         require(len({row["probeSha256"] for row in rows}) == 1, "probe changed during initial comparison")
@@ -936,6 +1006,7 @@ def controls(rows, plan, scenario):
         comparisons = [(arm + ":on", arm + ":off") for arm in ("tcp", "quic", "quic-split")]
     offset = 0
     results = {f"{a}/{b}": [] for a, b in comparisons}
+    clean_rounds = {name: [] for name in results}
     for n, order in enumerate(plan, 1):
         group = rows[offset:offset + len(order)]
         offset += len(order)
@@ -948,18 +1019,32 @@ def controls(rows, plan, scenario):
                 require(a["cipherSuite"] == b["cipherSuite"], "cipher changed within controlled comparison")
             ratios = dict(throughput=ratio(a["throughput"], b["throughput"]),
                           cpu=ratio(a["cpu"]["totalUsPerRpc"], b["cpu"]["totalUsPerRpc"]))
-            if scenario in ("density", "initial"):
+            if scenario in ("density", "initial", "batching"):
                 ratios["connect"] = ratio(a["connectUs"], b["connectUs"])
                 ratios["firstCall"] = ratio(a["firstCallUs"], b["firstCallUs"])
-            if scenario in ("cohort", "shards", "density", "initial"):
+            if scenario in (*POOL_TRANSPORTS, "shards", "density", "initial", "batching"):
                 ratios["preparation"] = ratio(a["prepareUs"], b["prepareUs"])
-            if scenario in ("builds", "cohort", "shards", "density", "initial"):
+            if scenario in (*BUILD_SCENARIOS, "shards", "density", "initial", "batching"):
                 ratios["allocated"] = ratio(a["cpu"]["allocatedBytesPerRpc"], b["cpu"]["allocatedBytesPerRpc"])
+            if scenario == "batching":
+                denominator = batching.cost_metrics(b)
+                ratios.update({k: ratio(v, denominator[k]) for k, v in batching.cost_metrics(a).items()})
+                if a["receiveBufferOverflows"] == b["receiveBufferOverflows"] == 0:
+                    clean_rounds[f"{top}/{bottom}"].append(n)
             for kind in KINDS:
                 ratios[kind + "P99"] = ratio(a["metrics"][kind]["p99Us"], b["metrics"][kind]["p99Us"])
             results[f"{top}/{bottom}"].append(ratios)
-    return {name: dict(ratios=group, median={k: statistics.median(r[k] for r in group) for k in group[0]})
-            for name, group in results.items()}
+
+    def summarize(group):
+        median = {k: statistics.median(r[k] for r in group) for k in group[0]} if group else None
+        return dict(ratios=group, median=median)
+
+    summaries = {name: summarize(group) for name, group in results.items()}
+    if scenario == "batching":
+        for name, rounds in clean_rounds.items():
+            clean = summarize([results[name][n - 1] for n in rounds])
+            summaries[name]["zeroOverflowPairs"] = dict(rounds=rounds, **clean)
+    return summaries
 
 
 def compare(rows):
@@ -996,10 +1081,12 @@ def main():
     plan = run_order(args.scenario, args.rounds, args.concurrency)
     params = {key: value for key, value in vars(args).items() if key not in ("output", "dll", "baseline_dll")}
     save(args.output / "manifest.json", dict(
-        schema=12, parameters=params, order=plan, load="closed-loop-mixed", latencyUnit="us",
+        schema=13 if args.scenario == "batching" else 12, parameters=params, order=plan,
+        load="closed-loop-mixed", latencyUnit="us",
         utcStart=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), runnerUid=os.getuid(),
         kernel=platform.release(), architecture=platform.machine(), python=platform.python_version(),
         workflowSha=os.environ.get("GITHUB_SHA"), scriptSha256=digest(Path(__file__)),
+        **({"batchingSha256": digest(Path(batching.__file__))} if args.scenario == "batching" else {}),
         binaries={p.name: digest(p) for p in sorted(args.dll.parent.glob("SharpLink*.dll"))},
         baselineBinaries=({p.name: digest(p) for p in sorted(args.baseline_dll.parent.glob("SharpLink*.dll"))}
                           if args.baseline_dll else None),
@@ -1033,7 +1120,7 @@ def main():
                 report.update(compare(report["rounds"]))
             else:
                 report["comparisons"] = controls(report["rounds"], plan, args.scenario)
-                if args.scenario in ("density", "initial"):
+                if args.scenario in ("density", "initial", "batching"):
                     report["cipherSuite"] = report["rounds"][0]["cipherSuite"]
         report["receiveBufferOverflows"] = {r["arm"] + "/" + str(r["round"]): r["receiveBufferOverflows"]
                                             for r in report["rounds"] if r["receiveBufferOverflows"]}

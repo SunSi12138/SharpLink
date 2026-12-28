@@ -54,15 +54,17 @@ internal static class Program
             await terminal;
             return 0;
         }
-        if (args[0] == "client" && args.Length is 9 or 10)
+        if ((args[0] == "client" && args.Length is 9 or 10) ||
+            (args[0] == "client-batching" && args.Length == 11))
         {
             using var credential = ProbeCredential.ReadForEndpoint(endpoint);
             using var root = X509CertificateLoader.LoadCertificateFromFile(args[4]);
             using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(30));
             return await RunClientAsync(args[1], endpoint, root, int.Parse(args[5]), int.Parse(args[6]),
-                int.Parse(args[7]), args[8], args.Length == 10 ? int.Parse(args[9]) : 12, credential, timeout.Token,
+                int.Parse(args[7]), args[8], args.Length >= 10 ? int.Parse(args[9]) : 12, credential, timeout.Token,
                 ProbeMapping.Read(), Environment.GetEnvironmentVariable("SHARPLINK_QUIC_PARENTS"),
-                Environment.GetEnvironmentVariable("SHARPLINK_QUIC_INITIAL"));
+                Environment.GetEnvironmentVariable("SHARPLINK_QUIC_INITIAL"),
+                args.Length == 11 ? ProbeBatching.Parse(args[10]) : null);
         }
         throw new ArgumentException("Unexpected arguments (see README).");
     }
@@ -158,7 +160,7 @@ internal static class Program
     internal static async Task<int> RunClientAsync(string transport, IPEndPoint endpoint, X509Certificate2 root,
         int sessions, int concurrency, int count, string workload, int warmup,
         ProbeCredential? credential, CancellationToken token, ProbeMapping? mapping = null, string? parents = null,
-        string? initial = null)
+        string? initial = null, SharpLinkPerformanceProfile? batching = null)
     {
         if (mapping?.UsesWorkers == true)
         {
@@ -186,10 +188,13 @@ internal static class Program
             "8" => 8,
             _ => throw new ArgumentException("Unknown initial connection concurrency.")
         };
+        if (batching is not null && (transport, sessions, parents, initialConcurrency) != ("quic", 8, "8", 1))
+            throw new ArgumentException("Batching requires eight QUIC sessions and parents with serial dials.");
         if (parents is not null || initialConcurrency is not null)
         {
             if (mapping is not null || io is not null || ProbeWindow.Selected is not null ||
-                workload != "mixed" || count != 3000 || warmup != 0 || concurrency is not (16 or 64))
+                workload != "mixed" || count != 3000 || warmup != (batching is null ? 0 : 30) ||
+                concurrency is not (16 or 64))
                 throw new ArgumentException("Connection controls require a balanced mixed workload.");
             if (initialConcurrency is not null && (credential is null || concurrency != 64))
                 throw new ArgumentException("Initial controls require authentication and concurrency 64.");
@@ -208,7 +213,7 @@ internal static class Program
             : new QuicClientTransportFactory(endpoint, "localhost", root, ProbeWindow.Selected?.Create(),
                 physicalConnections: expectedConnections), io);
         await using var clients = new ProbeClients(mapping);
-        clients.Build(factory, sessions, credential, transport == "tcp" ? trace : null, initialConcurrency);
+        clients.Build(factory, sessions, credential, transport == "tcp" ? trace : null, initialConcurrency, batching);
         // Readiness is published per session after the authenticated SharpLink handshake.
         // A transport open alone can complete synchronously on a shared QUIC connection.
         var readyBeforeDial = initialConcurrency is null ? null : new int[sessions];
@@ -280,6 +285,7 @@ internal static class Program
         var cpu = cpuStart.Finish(measuredFinished);
         var elapsedSeconds = cpu.ElapsedMs / 1000;
         var finalReady = clients.ReadyCount;
+        var policy = batching is { } profile ? clients.CaptureBatching(profile) : null;
         await clients.StopAsync(token);
         var sample = latencyUs.OfType<double>().Order().ToArray();
         double? Percentile(double p) => sample.Length == 0 ? null : sample[(int)Math.Ceiling(p * sample.Length) - 1];
@@ -305,12 +311,9 @@ internal static class Program
             transport, runtime = Environment.Version.ToString(), pid = Environment.ProcessId, sessions, authenticated,
             physicalConnections, dialAttempts, streamsOpened, sessionIds, callsPerServerSession, topologyValid,
             concurrency, workload, warmup, count, errors,
-            initial = initialConcurrency is null ? null : new
-            {
-                maxConcurrentInitialConnections = initialConcurrency, readyBeforeDial,
-                connectStarted, connectedAt, preparedAt, firstCallFinished, measuredStarted = cpuStart.Timestamp,
-                measuredFinished
-            },
+            initial = initialConcurrency is null ? null : new ProbeInitial(initialConcurrency, readyBeforeDial,
+                connectStarted, connectedAt, preparedAt, firstCallFinished, cpuStart.Timestamp, measuredFinished)
+                { Batching = policy },
             connectUs, prepareUs, firstCallUs, elapsedSeconds, throughput = sample.Length / elapsedSeconds,
             p50Us = Percentile(0.5), p95Us = Percentile(0.95), p99Us = Percentile(0.99), latencyUs, operations,
             serverSessionIds, cipherSuites, cpu, window = ProbeWindow.Selected,
