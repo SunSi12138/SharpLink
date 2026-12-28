@@ -340,8 +340,26 @@ class EvidenceTests(unittest.TestCase):
                     elapsedSeconds=0.001, started=[130, 140], finished=[1000, 1130])
         server = dict(clockHz=10**6, calls=[dict(id=-1, started=115)])
         self.assertEqual(check(data, server, args), dict(maxConcurrentInitialConnections=8, peakInitialConnections=8))
-        self.assertEqual(check(data | dict(initial=startup | dict(openings=[0, 1])), server, args),
-                         check(data, server, args))
+        trial = SimpleNamespace(initial=8, sessions=64, parents=8, scenario="initial", dll="a", baseline_dll="b")
+        entry = dict(caller=1, processor=3, dispatched=True, started=10, finished=50)
+        entries = [entry] * 5 + [entry | dict(started=50, finished=90)] * 3
+
+        def physical(values, config=trial, name="quic"):
+            return check(data | dict(transport=name, initial=startup | dict(openings=values)), server, config)
+
+        self.assertEqual(physical(entries)["peakPhysicalOpens"], 5)
+        self.assertNotIn("peakPhysicalOpens", physical(None, SimpleNamespace(**(vars(trial) | dict(dll="b")))))
+        for invalid in (None, entries[:-1], entries + [entry], [None] + entries[1:]):
+            with self.assertRaises(RuntimeError):
+                physical(invalid)
+        for change in (dict(dispatched=1), dict(processor=False), dict(caller=-1), dict(started=9),
+                       dict(finished=91), dict(finished=10), dict(started=60), dict(started=10.0)):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                physical([entry | change] + entries[1:])
+        with self.assertRaises(RuntimeError):
+            physical(entries, name="tcp")
+        with self.assertRaises(RuntimeError):
+            runner["opening_overlap"](entries, 8, [10, 90], 4)
         partial = [i // 8 * 8 + (i % 8) // 2 for i in range(64)]
         result = check(data | dict(initial=startup | dict(readyBeforeDial=partial)), server, args)
         self.assertEqual(result["peakInitialConnections"], 5)
@@ -443,6 +461,37 @@ class EvidenceTests(unittest.TestCase):
                        dict(physicalConnections=1), dict(peakInitialConnections=1), dict(pool=dict(sessions=64))):
             with self.subTest(change=change), self.assertRaises(RuntimeError):
                 controls([rows[0] | change] + rows[1:], plan, "openings")
+
+    def test_build_matches_manifest_and_arm_even_when_probe_is_identical(self):
+        hashes, check = runner["binary_hashes"], runner["check_build"]
+        with TemporaryDirectory() as tmp:
+            builds = {}
+            for role in ("head", "base"):
+                folder = Path(tmp) / role
+                folder.mkdir()
+                probe = folder / "SharpLink.Transport.Quic.Tests.dll"
+                probe.write_bytes(b"probe")
+                with self.assertRaises(RuntimeError):
+                    hashes(probe)
+                (folder / "SharpLink.Transport.Quic.dll").write_text(role)
+                builds[role] = (probe, hashes(probe))
+            for arm in ("quic-split:base", "quic:64:8:8:base"):
+                check(builds, arm, probe)
+                with self.assertRaises(RuntimeError):
+                    check(builds, arm.replace(":base", ":head"), probe)
+                with self.assertRaises(RuntimeError):
+                    check(builds, arm, builds["head"][0])
+            for name in ("SharpLink.Transport.Quic.dll", "SharpLink.dll", probe.name):
+                file = folder / name
+                previous = file.read_bytes() if file.exists() else None
+                file.write_bytes(b"changed")
+                with self.assertRaises(RuntimeError):
+                    check(builds, "quic:64:8:8:base", probe)
+                if previous is None:
+                    file.unlink()
+                else:
+                    file.write_bytes(previous)
+                check(builds, "quic-split:base", probe)
 
     def test_cpu_and_protocol_counters(self):
         sample = dict(userMs=6, systemMs=4, elapsedMs=15)

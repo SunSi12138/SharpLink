@@ -4,6 +4,10 @@ internal static partial class Smoke
 {
     private static async Task VerifyPhysicalPoolAsync(TestCertificates certs, CancellationToken token)
     {
+        await VerifyOverlappingOpeningsAsync(certs, token);
+        await VerifyQueuedHandshakeCancellationAsync(certs, stopFactory: false, token);
+        await VerifyQueuedHandshakeCancellationAsync(certs, stopFactory: true, token);
+
         await using var listener = await QuicServerTransportListener.ListenAsync(
             new IPEndPoint(IPAddress.Loopback, 0), certs.Server, token);
         var endpoint = (IPEndPoint)listener.LocalEndPoint;
@@ -166,10 +170,13 @@ internal static partial class Smoke
         if (await fresh.ReadAsync(buffer, token) != 1 || buffer[0] != 3)
             throw new InvalidDataException("Replacement session did not survive factory stop.");
 
-        await VerifyDelayedCancellationAsync(stopFactory: true);
-        await VerifyDelayedCancellationAsync(stopFactory: false);
+        foreach (var stopFactory in new[] { false, true })
+        {
+            await VerifyDelayedCancellationAsync(stopFactory, queued: false);
+            await VerifyDelayedCancellationAsync(stopFactory, queued: true);
+        }
 
-        async Task VerifyDelayedCancellationAsync(bool stopFactory)
+        async Task VerifyDelayedCancellationAsync(bool stopFactory, bool queued)
         {
             await using var pool = new QuicClientTransportFactory(listener.LocalEndPoint, "localhost", certs.Root);
             var next = listener.AcceptConnectionAsync(token);
@@ -180,48 +187,70 @@ internal static partial class Smoke
             if (await onlyStream.ReadAsync(buffer, token) != 1 || buffer[0] != 5)
                 throw new InvalidDataException("The stream limit was not occupied.");
 
+            // The holder owns the slot while waiting for stream credit. Cancelling
+            // just the holder gives the queued dial the slot but no stream credit.
+            using var holder = CancellationTokenSource.CreateLinkedTokenSource(token);
+            var blocked = queued ? pool.ConnectAsync(holder.Token).AsTask() : null;
             using var caller = CancellationTokenSource.CreateLinkedTokenSource(token);
             var waiting = pool.ConnectAsync(caller.Token).AsTask();
-            if (waiting.IsCompleted)
-                throw new InvalidDataException("The second open should be waiting for stream credit.");
+            if (waiting.IsCompleted || blocked is { IsCompleted: true })
+                throw new InvalidDataException("Expected a blocked stream open.");
 
-            // The most recent registration runs first. Replenish stream credit
-            // while the callback to the linked dial source has not run yet.
-            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            using var release = new ManualResetEventSlim();
-            using var registration = (stopFactory ? pool.Stopping : caller.Token).Register(() =>
+            await DuringDelayedCancellationAsync(pool, caller, stopFactory, token, async () =>
             {
-                entered.TrySetResult();
-                if (!release.Wait(TimeSpan.FromSeconds(8)))
-                    throw new TimeoutException("Cancellation was never released.");
-            });
-            var stopping = stopFactory ? pool.DisposeAsync().AsTask() : caller.CancelAsync();
-            try
-            {
-                await entered.Task.WaitAsync(token);
-                await Task.WhenAll(onlyStream.DisposeAsync().AsTask(), session.DisposeAsync().AsTask()).WaitAsync(token);
+                if (blocked is not null)
+                {
+                    holder.Cancel();
+                    await ExpectCancelledAsync(new(blocked.WaitAsync(TimeSpan.FromSeconds(5), token)));
+                }
+                else
+                {
+                    // Replenish credit for an open already inside the native API.
+                    await Task.WhenAll(onlyStream.DisposeAsync().AsTask(), session.DisposeAsync().AsTask()).WaitAsync(token);
+                }
                 await ExpectCancelledAsync(new(waiting.WaitAsync(TimeSpan.FromSeconds(5), token)));
                 token.ThrowIfCancellationRequested();
                 if (pool.StreamsOpened != 1)
                     throw new InvalidDataException("A canceled attempt was published.");
-            }
-            finally
-            {
-                release.Set();
-                await stopping.WaitAsync(token);
-            }
+            });
         }
+    }
 
-        static async Task ExpectCancelledAsync(ValueTask<ITransportConnection> attempt)
+    private static async Task DuringDelayedCancellationAsync(QuicClientTransportFactory pool,
+        CancellationTokenSource caller, bool stopFactory, CancellationToken token, Func<Task> verify)
+    {
+        // The most recent registration runs first. Keep the linked source live
+        // while the slot owner exits and the original source is already cancelled.
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        using var registration = (stopFactory ? pool.Stopping : caller.Token).Register(() =>
         {
-            try
-            {
-                await using var unexpected = await attempt;
-                throw new InvalidDataException("Cancelled stream open succeeded.");
-            }
-            catch (OperationCanceledException)
-            {
-            }
+            entered.TrySetResult();
+            if (!release.Wait(TimeSpan.FromSeconds(8)))
+                throw new TimeoutException("Cancellation was never released.");
+        });
+        var stopping = stopFactory ? pool.DisposeAsync().AsTask() : caller.CancelAsync();
+        try
+        {
+            await entered.Task.WaitAsync(token);
+            await verify();
+        }
+        finally
+        {
+            release.Set();
+            await stopping.WaitAsync(token);
+        }
+    }
+
+    private static async Task ExpectCancelledAsync(ValueTask<ITransportConnection> attempt)
+    {
+        try
+        {
+            await using var unexpected = await attempt;
+            throw new InvalidDataException("Cancelled open succeeded.");
+        }
+        catch (OperationCanceledException)
+        {
         }
     }
 }

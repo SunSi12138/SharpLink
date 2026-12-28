@@ -669,6 +669,20 @@ def validate_topology(data, args, transport):
                 "invalid TCP session ID")
 
 
+def opening_overlap(openings, parents, ticks, limit):
+    require(isinstance(openings, list) and len(openings) == parents, "wrong physical opening count")
+    for entry in openings:
+        require(isinstance(entry, dict) and type(entry.get("dispatched")) is bool and
+                all(type(entry.get(k)) is int and entry[k] >= 0
+                    for k in ("caller", "processor", "started", "finished")) and
+                ticks[0] <= entry["started"] < entry["finished"] <= ticks[1], "invalid physical opening")
+    # Half-open intervals around ConnectAsync. A queued dial or a processor change is not an open.
+    peak = max(sum(other["started"] <= entry["started"] < other["finished"] for other in openings)
+               for entry in openings)
+    require(peak <= limit, "more simultaneous physical opens than in-flight dials")
+    return peak
+
+
 def validate_initial(data, report, args):
     startup = data.get("initial")
     require(isinstance(startup, dict) and type(startup["maxConcurrentInitialConnections"]) is int
@@ -700,7 +714,15 @@ def validate_initial(data, report, args):
         warmups = [c["started"] for c in report["calls"] if c["id"] < -1]
         require(len(warmups) == args.warmup and all(ticks[3] <= t < ticks[4] for t in warmups),
                 "warmup dispatch outside setup interval")
-    return dict(maxConcurrentInitialConnections=args.initial, peakInitialConnections=peak)
+    result = dict(maxConcurrentInitialConnections=args.initial, peakInitialConnections=peak)
+    openings = startup.get("openings")
+    if data.get("transport") == "quic" and args.scenario == "initial":
+        # Only the baseline may predate the optional physical opening diagnostic.
+        if openings is not None or args.dll != args.baseline_dll:
+            result["peakPhysicalOpens"] = opening_overlap(openings, args.parents, ticks, peak)
+    else:
+        require(openings is None, "unexpected physical openings")
+    return result
 
 
 def validate(data, args, transport, folder, window):
@@ -805,7 +827,19 @@ def shard_options(args, arm):
     return result
 
 
-def measure(dotnet, args, number, arm):
+def binary_hashes(dll):
+    hashes = {p.name: digest(p) for p in sorted(dll.parent.glob("SharpLink*.dll"))}
+    require(dll.name in hashes and "SharpLink.Transport.Quic.dll" in hashes, "missing probe or QUIC transport")
+    return hashes
+
+
+def check_build(builds, arm, dll):
+    build = arm.rsplit(":", 1)[-1]
+    require(build in builds and dll == builds[build][0] and binary_hashes(dll) == builds[build][1],
+            f"wrong build or binary changed for {arm}")
+
+
+def measure(dotnet, args, number, arm, builds):
     transport, _, mode = arm.partition(":")
     window = mode if args.scenario == "windows" else None
     if args.scenario in ("mapping", "workers"):
@@ -829,6 +863,8 @@ def measure(dotnet, args, number, arm):
     if args.scenario in BUILD_SCENARIOS and mode == "base":
         args = copy(args)
         args.dll = args.baseline_dll
+    if builds:
+        check_build(builds, arm, args.dll)
     folder = args.output / f"round-{number:02d}-{arm.replace(':', '-')}"
     folder.mkdir()
     print(f"Starting {folder.name}", flush=True)
@@ -865,7 +901,11 @@ def measure(dotnet, args, number, arm):
                     f"no egress traffic or unexpected link loss on {name}: {tx}")
             stats["linkTx"] = tx
             delta[direction] = stats
+    if builds:
+        check_build(builds, arm, args.dll)
     result = validate(data, args, transport, folder, window) | dict(round=number, arm=arm, network=delta)
+    if builds:
+        result["transportSha256"] = builds[arm.rsplit(":", 1)[-1]][1]["SharpLink.Transport.Quic.dll"]
     if args.scenario in ("fanout", "workers", *POOL_TRANSPORTS, "shards", "density", "initial", "batching"):
         result["pool"] = pool_load(data)
         if mode == "owned":
@@ -1100,6 +1140,9 @@ def main():
     args.output.mkdir(mode=0o700, parents=True, exist_ok=False)
     plan = run_order(args.scenario, args.rounds, args.concurrency)
     params = {key: value for key, value in vars(args).items() if key not in ("output", "dll", "baseline_dll")}
+    binaries = binary_hashes(args.dll)
+    baseline = binary_hashes(args.baseline_dll) if args.baseline_dll else None
+    builds = {"head": (args.dll, binaries), "base": (args.baseline_dll, baseline)} if baseline else {}
     save(args.output / "manifest.json", dict(
         schema=13 if args.scenario == "batching" else 12, parameters=params, order=plan,
         load="closed-loop-mixed", latencyUnit="us",
@@ -1107,9 +1150,8 @@ def main():
         kernel=platform.release(), architecture=platform.machine(), python=platform.python_version(),
         workflowSha=os.environ.get("GITHUB_SHA"), scriptSha256=digest(Path(__file__)),
         **({"batchingSha256": digest(Path(batching.__file__))} if args.scenario == "batching" else {}),
-        binaries={p.name: digest(p) for p in sorted(args.dll.parent.glob("SharpLink*.dll"))},
-        baselineBinaries=({p.name: digest(p) for p in sorted(args.baseline_dll.parent.glob("SharpLink*.dll"))}
-                          if args.baseline_dll else None),
+        binaries=binaries, baselineBinaries=baseline,
+        **({"identicalBinaries": binaries == baseline} if builds else {}),
         dotnet=str(dotnet), runtimes=run(str(dotnet), "--list-runtimes"), cpuCount=os.cpu_count(),
         msquic=(run(system("dpkg-query"), "-W", "-f=${Version}", "libmsquic")
                 if Path("/var/lib/dpkg/info/libmsquic.list").exists() else None),
@@ -1123,7 +1165,7 @@ def main():
             for arm in order:
                 check_signal()
                 try:
-                    row = measure(dotnet, args, number, arm)
+                    row = measure(dotnet, args, number, arm, builds)
                 except FailedCalls as exc:
                     # Complete the other independent controls, but never score a partial set.
                     print(str(exc), file=sys.stderr, flush=True)

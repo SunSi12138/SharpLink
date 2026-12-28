@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 namespace SharpLink.Transport.Quic;
 
 /// <summary>One bidirectional stream per session on a bounded pool of TLS-authenticated QUIC connections.</summary>
@@ -26,7 +28,7 @@ public sealed class QuicClientTransportFactory : IClientTransportFactory
 
     // Snapshot the caller and opening CPUs after all dials complete. These are
     // processor samples, not MsQuic worker IDs or affinity guarantees.
-    internal readonly record struct Opening(int Caller, int Processor, bool Dispatched);
+    internal readonly record struct Opening(int Caller, int Processor, bool Dispatched, long Started, long Finished);
     internal Opening?[] Openings => _slots.Select(slot => slot.LastOpening).ToArray();
 
     public int ConnectionsOpened => Volatile.Read(ref _connections);
@@ -112,31 +114,27 @@ public sealed class QuicClientTransportFactory : IClientTransportFactory
                     var caller = Thread.GetCurrentProcessorId();
                     var dispatch = _slots.Length > 1 && Volatile.Read(ref _dialing) > 1;
                     if (dispatch)
-                    {
                         await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
-                        Stopping.ThrowIfCancellationRequested();
-                        cancellationToken.ThrowIfCancellationRequested();
-                        token.ThrowIfCancellationRequested();
-                    }
-                    slot.LastOpening = new Opening(caller, Thread.GetCurrentProcessorId(), dispatch);
-                    current = new SharedConnection(await QuicConnection.ConnectAsync(slot.Options, token)
-                        .ConfigureAwait(false));
+                    ThrowIfCancelled(cancellationToken, token);
+                    var processor = Thread.GetCurrentProcessorId();
+                    var started = Stopwatch.GetTimestamp();
+                    var connection = await QuicConnection.ConnectAsync(slot.Options, token).ConfigureAwait(false);
+                    var finished = Stopwatch.GetTimestamp();
+                    slot.LastOpening = new Opening(caller, processor, dispatch, started, finished);
+                    current = new SharedConnection(connection);
                     lock (_admission)
                         slot.Current = current;
                     Interlocked.Increment(ref _connections);
                 }
                 QuicTransport.Verify(current.Connection);
+                ThrowIfCancelled(cancellationToken, token);
                 var stream = await current.Connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, token)
                     .ConfigureAwait(false);
                 try
                 {
                     lock (_admission)
                     {
-                        // CancelAsync publishes cancellation before it runs linked callbacks.
-                        // Observe both original sources under the shutdown admission lock.
-                        Stopping.ThrowIfCancellationRequested();
-                        cancellationToken.ThrowIfCancellationRequested();
-                        token.ThrowIfCancellationRequested();
+                        ThrowIfCancelled(cancellationToken, token);
                         var session = current.Attach(stream);
                         slot.Pending--;
                         attached = true;
@@ -172,6 +170,15 @@ public sealed class QuicClientTransportFactory : IClientTransportFactory
                     _drained?.TrySetResult();
             }
         }
+    }
+
+    // CancelAsync publishes cancellation before linked callbacks run. Check both sources
+    // before each native open and again under the admission lock before handing off a stream.
+    private void ThrowIfCancelled(CancellationToken caller, CancellationToken attempt)
+    {
+        Stopping.ThrowIfCancellationRequested();
+        caller.ThrowIfCancellationRequested();
+        attempt.ThrowIfCancellationRequested();
     }
 
     private async ValueTask RetireAsync(Slot slot)
