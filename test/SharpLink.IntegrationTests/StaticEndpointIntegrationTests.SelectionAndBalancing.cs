@@ -124,17 +124,37 @@ public sealed partial class StaticEndpointIntegrationTests
         var proxy = await PrepareBalancedProxyAsync(client, autoPrepare);
         Ensure(first.OpenBindings == 1 && second.OpenBindings == 1,
             "initial readiness and preparation give exactly one prepared Session per endpoint");
+        var implementation = (SharpLinkClient)client;
+        var expanded = new TaskCompletionSource<SharpLinkSupportTopologySnapshot>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        // Observe the budget inside Ready publication, before the dial's finally block runs.
+        implementation.BeforeResponseCompressionReadyReconciliationTestHook = () =>
+        {
+            if (implementation.ReadyConnectionCount == 4)
+                expanded.TrySetResult(client.GetDiagnosticSnapshot().Topology);
+        };
         var service = proxy.Service;
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        first.Service.ContinueSlowUnary = release.Task;
+        second.Service.ContinueSlowUnary = release.Task;
         var calls = new Task<int>[32];
-        for (var index = 0; index < calls.Length; index++)
-            calls[index] = service.SlowAsync(100, CancellationToken.None).AsTask();
+        try
+        {
+            for (var index = 0; index < calls.Length; index++)
+                calls[index] = service.SlowAsync(100, CancellationToken.None).AsTask();
+            var topology = await expanded.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Ensure(topology.TotalConnections == 4 && topology.Endpoints.Count == 2 &&
+                   topology.Endpoints.All(static endpoint => endpoint is { ReadyConnections: 2, ConnectingConnections: 0 }),
+                "each published connection must consume exactly one endpoint and global budget slot");
+        }
+        finally
+        {
+            implementation.BeforeResponseCompressionReadyReconciliationTestHook = null;
+            release.TrySetResult();
+        }
         Ensure((await Task.WhenAll(calls)).All(static result => result == 100),
             "overlapping calls finish on the prepared Sessions");
 
-        var implementation = (SharpLinkClient)client;
-        await WaitUntilAsync(
-            () => client.GetReadinessSnapshot().ReadyConnections == 4,
-            TimeSpan.FromSeconds(10));
         Ensure(implementation.ReadyConnectionCount == 4,
             $"cluster should fill only the configured global budget; observed {implementation.ReadyConnectionCount}");
         EnsureReadiness(
@@ -148,9 +168,11 @@ public sealed partial class StaticEndpointIntegrationTests
             "expanded connection pool readiness");
         if (autoPrepare)
         {
-            await WaitUntilAsync(() => first.OpenBindings == 2 && second.OpenBindings == 2 &&
-                implementation.ContractPrepareWaitersForDiagnostics == 0, TimeSpan.FromSeconds(5));
-            Ensure(await service.PingAsync(23) == 24, "background preparation covers both expanded pools");
+            bool BothPoolsPrepared() => first.OpenBindings == 2 && second.OpenBindings == 2 &&
+                implementation.ContractPrepareWaitersForDiagnostics == 0;
+            await WaitUntilAsync(BothPoolsPrepared, TimeSpan.FromSeconds(5));
+            Ensure(BothPoolsPrepared() && await service.PingAsync(23) == 24,
+                "background preparation covers both expanded pools");
             return;
         }
         Ensure(await service.PingAsync(23) == 24 && first.OpenBindings == 1 && second.OpenBindings == 1,
