@@ -283,9 +283,9 @@ class PublishedApiEvidenceTests(unittest.TestCase):
 
 
 class MinorReleaseGateTests(unittest.TestCase):
-    version = "3.2.0"
-    baseline = "3.1.0"
-    published_commit = "de394a5bc5ab996c6d53462eb5f6a56d641cd5c5"
+    version = "3.3.0"
+    baseline = "3.2.0"
+    published_commit = "c549dbce3131400aa7c4e2de63ee7b5656efea59"
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -301,15 +301,27 @@ class MinorReleaseGateTests(unittest.TestCase):
         self.download_identity = self.baseline, self.published_commit
         for package in COMPARE.PACKAGES:
             (self.root / f"{package}.{self.version}.nupkg").write_bytes(package_bytes(package, self.version))
+        self.addition = "public class Added {}\n"
+        self.inventory = self.root / "eng/public-api"
+        for version in ("3.0.0", self.version):
+            directory = self.inventory / version
+            directory.mkdir(parents=True)
+            (directory / "SharpLink.Sdk.forwarders.txt").touch()
+            for package in COMPARE.PACKAGES:
+                content = "public class Api {}\n"
+                if version == self.version and package == "SharpLink.Runtime":
+                    content += self.addition
+                (directory / f"{package}.api.txt").write_text(content, encoding="utf-8")
         self.drift = {}
+        self.published_drift = {}
         self.identity_override = {}
         self.metadata_override = {}
         self.runtimes = []
 
     def download(self, url, timeout):
         package = next(name for name in COMPARE.PUBLISHED_PACKAGES if f"/{name.lower()}/" in url)
-        self.assertEqual(url, f"https://api.nuget.org/v3-flatcontainer/{package.lower()}/3.1.0/"
-                              f"{package.lower()}.3.1.0.nupkg")
+        self.assertEqual(url, f"https://api.nuget.org/v3-flatcontainer/{package.lower()}/3.2.0/"
+                              f"{package.lower()}.3.2.0.nupkg")
         response = io.BytesIO(package_bytes(package, *self.download_identity))
         response.url = url
         return response
@@ -347,7 +359,11 @@ class MinorReleaseGateTests(unittest.TestCase):
                 filename = f"{package}.{suffix}"
                 content = "public class Api {}\n" if suffix == "api.txt" else ""
                 if destination.name == "candidate":
+                    if filename == "SharpLink.Runtime.api.txt":
+                        content += self.addition
                     content += self.drift.get((tfm, filename), "")
+                else:
+                    content += self.published_drift.get((tfm, filename), "")
                 (destination / filename).write_text(content, encoding="utf-8")
             row = dict(identity, TargetFramework=f".NETCoreApp,Version=v{tfm[3:]}",
                        Forwarders=content.splitlines(), Sha256=COMPARE.sha256(path.read_bytes()))
@@ -373,12 +389,14 @@ class MinorReleaseGateTests(unittest.TestCase):
         self.assertEqual(report["candidate_version"], self.version)
         self.assertEqual(report["published_source_commit"], self.published_commit)
         self.assertEqual(report["candidate_source_commit"], COMMIT)
-        self.assertEqual(report["changed_inventories"], {"net10.0": [], "net11.0": []})
+        self.assertEqual(report["changed_inventories"], {tfm: ["SharpLink.Runtime.api.txt"]
+                                                        for tfm in ("net10.0", "net11.0")})
+        self.assertEqual(report["unreviewed_inventories"], {"net10.0": [], "net11.0": []})
         summary = (self.output / "README.md").read_text(encoding="utf-8")
-        self.assertIn("Checked assembly versions 3.1.0.0 → 3.2.0.0.", summary)
+        self.assertIn("Checked assembly versions 3.2.0.0 → 3.3.0.0.", summary)
         for target in ("net10.0", "net11.0"):
             detail = (self.output / target / "README.md").read_text(encoding="utf-8")
-            self.assertIn(f"Published 3.1.0 → candidate 3.2.0 ({target})", detail)
+            self.assertIn(f"Published 3.2.0 → candidate 3.3.0 ({target})", detail)
             self.assertEqual(len(list((self.output / target / "diffs").glob("*.diff"))), 16)
             for label, version, commit in (("published", self.baseline, self.published_commit),
                                            ("candidate", self.version, COMMIT)):
@@ -393,9 +411,10 @@ class MinorReleaseGateTests(unittest.TestCase):
         with patch.object(COMPARE, "ROOT", self.root):
             for suffix in ("", "-rc.1"):
                 self.assertEqual(COMPARE.release_boundary("3.0.0" + suffix), ("2.0.3", None))
-                with self.assertRaisesRegex(ValueError, "reviewed candidate"):
-                    COMPARE.release_boundary("3.1.0" + suffix)
-                self.assertEqual(COMPARE.release_boundary("3.2.0" + suffix), (self.baseline, self.published_commit))
+                for stale in ("3.1.0", "3.2.0"):
+                    with self.assertRaisesRegex(ValueError, "reviewed candidate"):
+                        COMPARE.release_boundary(stale + suffix)
+                self.assertEqual(COMPARE.release_boundary("3.3.0" + suffix), (self.baseline, self.published_commit))
             self.ledger.write_text(self.ledger.read_text(encoding="utf-8").replace(self.version, self.baseline),
                                    encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "reviewed candidate"):
@@ -404,7 +423,7 @@ class MinorReleaseGateTests(unittest.TestCase):
     def test_reject_old_baseline_even_with_its_original_commit(self):
         self.ledger.write_text(json.dumps({"release": self.version, "publishedBaseline": {
             "version": "3.0.0", "commit": "9b081c916e062c252767a556a8eda52b38ed8913"}}), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "published 3.1.0 source commit"):
+        with self.assertRaisesRegex(ValueError, "published 3.2.0 source commit"):
             self.compare()
         self.assertFalse(self.runtimes)
         self.assertFalse(self.output.exists())
@@ -440,9 +459,38 @@ class MinorReleaseGateTests(unittest.TestCase):
                 self.assertIn("+added line", diff.read_text(encoding="utf-8"))
                 self.assertEqual(len(list(self.output.glob("*/diffs/*.diff"))), 32)
 
+    def test_missing_reviewed_addition_is_not_a_clean_comparison(self):
+        self.addition = ""
+        with self.assertRaisesRegex(ValueError, "API or forwarder drift"):
+            self.compare()
+        report = json.loads((self.output / "provenance.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["changed_inventories"], {"net10.0": [], "net11.0": []})
+        self.assertEqual(report["unreviewed_inventories"], {tfm: ["SharpLink.Runtime.api.txt"]
+                                                           for tfm in ("net10.0", "net11.0")})
+
+    def test_identical_unreviewed_drift_in_both_packages_is_rejected(self):
+        key = ("net10.0", "SharpLink.Client.api.txt")
+        self.published_drift[key] = self.drift[key] = "unexpected\n"
+        with self.assertRaisesRegex(ValueError, "SharpLink.Client.api.txt"):
+            self.compare()
+
+    def test_reviewed_inventory_cannot_authorize_removals_or_forwarder_changes(self):
+        filename = "SharpLink.Runtime.api.txt"
+        (self.inventory / "3.0.0" / filename).write_text("public class Api {}\nremoved\n", encoding="utf-8")
+        forwarders = "SharpLink.Sdk.forwarders.txt"
+        (self.inventory / self.version / forwarders).write_text("added\n", encoding="utf-8")
+        for tfm in ("net10.0", "net11.0"):
+            self.published_drift[(tfm, filename)] = "removed\n"
+            self.drift[(tfm, forwarders)] = "added\n"
+        with self.assertRaisesRegex(ValueError, "API or forwarder drift"):
+            self.compare()
+        report = json.loads((self.output / "provenance.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["unreviewed_inventories"], {tfm: [filename, forwarders]
+                                                           for tfm in ("net10.0", "net11.0")})
+
     def test_reject_stale_assembly_or_wrong_target_without_publishing_evidence(self):
-        for identity, metadata in (({"Version": "3.0.0.0"}, {}), ({"Version": "3.2.0.0"}, {}),
-                                   ({"InformationalVersion": f"3.1.0+{COMMIT}"}, {}),
+        for identity, metadata in (({"Version": "3.0.0.0"}, {}), ({"Version": "3.3.0.0"}, {}),
+                                   ({"InformationalVersion": f"3.2.0+{COMMIT}"}, {}),
                                    ({"FullName": "Unexpected"}, {}), ({}, {"Sha256": "0" * 64}),
                                    ({}, {"TargetFramework": ".NETCoreApp,Version=v10.0"})):
             with self.subTest(identity=identity, metadata=metadata):
@@ -457,7 +505,7 @@ class MinorReleaseGateTests(unittest.TestCase):
             self.compare()
         self.ledger.write_text(self.ledger.read_text(encoding="utf-8").replace(self.published_commit, COMMIT),
                                encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "published 3.1.0 source commit"):
+        with self.assertRaisesRegex(ValueError, "published 3.2.0 source commit"):
             self.compare()
         self.assertFalse(self.runtimes)
 

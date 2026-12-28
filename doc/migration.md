@@ -1,5 +1,13 @@
 # 迁移到 SharpLink 3.x
 
+## 从 3.2.0 升级到 3.3.0
+
+同一进程内的 SharpLink 包一起更新至 3.3.0，再重新编译契约、代理和服务。3.3.0 保留现有公开调用方式，继续使用 Protocol v2 minor/floor 5/5、生成 API 5 和 `sharplink-3.0-api5-prepared-contract-v1`。使用相同契约和兼容协商选项的 3.0.0、3.1.0、3.2.0 对端可以分批升级。
+
+- 客户端按需分配等待响应的槽页，空闲时回收多余页。`MaxPendingRequestsPerConnection` 的默认值仍是 65,536。
+- 重新编译的 DTO 编解码器使用 3.3.0 的快照池 API。同一运行时上下文的默认预算为 1 MiB，设置 `MaxPooledDtoSnapshotBytes = 0` 可关闭复用。旧程序集沿用原有快照逻辑。[容量与保留策略](resource-capacity-and-retention.md) 说明了预算的计量范围。
+- 现有 `CreateProxy`、`PrepareAsync` 调用可保留。要让新连接在初次准备成功后自动参与选路，请同时开启 `BalancePreparedEndpoints` 和 `AutoPrepareNewConnections`。单端点固定池可以将 `MaxConcurrentInitialConnections` 从默认的 1 调至 2–64。并行握手可能增加瞬时负载，按部署环境调节。[连接池和恢复](resilience.md) 提供了示例。
+
 ## 从 3.1.0 升级到 3.2.0
 
 同一应用内的 SharpLink 包请一起更新到 3.2.0。重新构建契约、代理和服务，使用新的生成代码。已有 `CreateProxy` 和 `PrepareAsync` 调用可以保留。契约清单的生成器版本和清单指纹会更新，协议仍为 Protocol v2 minor/floor 5/5，生成代码仍使用 API 5 和 `sharplink-3.0-api5-prepared-contract-v1`。
