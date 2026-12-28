@@ -13,7 +13,11 @@ public sealed class ProtocolV3BindingWireTests
         var firstLength = writer.WrittenCount;
         ContractBindingWire.WriteAck(writer, ack with
         {
-            Contract = 99, Status = ContractBindStatus.Missing, BindingId = 0, Target = default, Routes = null
+            Contract = 99,
+            Status = ContractBindStatus.Missing,
+            BindingId = 0,
+            Target = default,
+            Routes = null
         });
         for (var at = 0; at <= writer.WrittenCount; at++)
         {

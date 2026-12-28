@@ -4,7 +4,7 @@ namespace SharpLink.Interop.JsonRpc;
 
 public sealed partial class JsonRpcBridgeDispatcher
 {
-    private sealed partial class Session
+    internal sealed partial class Session
     {
         private async ValueTask<byte[]?> BatchAsync(JsonElement root, CancellationToken token, bool controlsOnly)
         {

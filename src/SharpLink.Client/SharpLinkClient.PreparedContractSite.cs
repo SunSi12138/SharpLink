@@ -584,7 +584,8 @@ internal sealed partial class SharpLinkClient
                 var signatures = observation is null
                     ? _client.ValidateRemoteContractOnConnection(_registration, session) : null;
                 var ack = await session.PrepareContractBindingAsync(new ContractBind(contract, _hash,
-                    observation?.Target ?? default) { Methods = signatures }, ct, localModule: _registration.Module,
+                    observation?.Target ?? default)
+                { Methods = signatures }, ct, localModule: _registration.Module,
                     logger: _client._logger, queuePreparation: true).ConfigureAwait(false);
                 if (ack.Status == ContractBindStatus.Full)
                     throw CreatePreparedBindingCapacityError();

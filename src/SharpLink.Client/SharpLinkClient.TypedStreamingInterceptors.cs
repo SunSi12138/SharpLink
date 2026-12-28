@@ -81,7 +81,8 @@ internal sealed partial class SharpLinkClient
     private SharpLinkUnaryCallContext CreateTypedStreamingContext(RpcMethodDescriptor method,
         ResolvedCallControl control, CancellationToken cancellationToken)
         => new(method, new SharpLinkCallContextValue(null, null, control.Metadata, control.Deadline,
-            _runtimeContext.TimeProvider), cancellationToken) { DeadlineSink = control.LogicalCall };
+            _runtimeContext.TimeProvider), cancellationToken)
+        { DeadlineSink = control.LogicalCall };
 
     private TStreams InterceptClientInput<TStreams>(TStreams streams, RpcMethodDescriptor method, ResolvedCallControl control,
         CancellationToken cancellationToken) where TStreams : struct, IRpcClientStreamWriter

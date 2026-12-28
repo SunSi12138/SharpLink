@@ -8,10 +8,16 @@ receive loop continues to process stream frames. The previous terminal-call gate
 skipped those frames before receive accounting. The sender had spent credit, but
 the receiver neither debited nor refunded it, so the sender could stall forever.
 
-The deterministic regression holds the mapper, publishes one 64-byte stream
-window, and fences the same connection with a normal-priority HealthCheck. Credit
-must return while the mapper is still held. The existing two-second drain test
-keeps its original timeout and assertions.
+The regression blocks the mapper and publishes one 64-byte window in 16
+`BulkStream` frames. Under [Protocol v3](protocol-v3.md), a `HealthCheck` on the
+higher-priority `Control` lane could overtake queued data. The test first awaits
+`session.FlushSendQueueAsync()` across all lanes, then calls
+`client.CheckHealthAsync()` on the same physical connection. The inline response
+confirms that the server read loop has parsed the preceding frames.
+
+The test waits separately for the `WindowUpdate` to restore all 64 bytes of
+connection credit while the mapper and item 17 are still blocked. The existing
+two-second drain test keeps its original timeout and assertions.
 
 ## Credit before serialization
 
@@ -40,8 +46,8 @@ and the [original ordering decision](https://github.com/SunSi12138/SharpLink/blo
   decoded owner in a finally block.
 - Stream completion removes only the exact captured route entry. Replacements
   under the same request/stream identifiers cannot be completed accidentally.
-- A stale pooled call-state lease retries current ownership with a fixed bound;
-  losing an old generation is not interpreted as the new call being terminal.
+- A stale pooled call-state lease retries current ownership with a fixed bound.
+  A generation change alone does not establish that the new call is terminal.
 - Every OneWay success/failure path establishes discard before publishing call
   completion or entering an exception mapper. Existing final cleanup remains.
 

@@ -1,10 +1,10 @@
 # 服务端接入控制
 
-SharpLink 有两层彼此独立的接入保护：连接在进入 Ready 前先经过 connection admission；完成握手后，RPC 调用再经过 call admission。两层都使用固定、可观测的有界资源，不用用户输入创建无界状态。
+SharpLink 4.0 在握手前限制连接数量，握手完成后再按 RPC 调用申请许可。两层分别配置。下面的示例使用 `SharpLink.Server` 和 `SharpLink.Abstractions`。
 
 ## 连接与握手边界
 
-`SharpLinkConnectionAdmissionOptions` 保护 accepted/live connection 与 pre-auth handshake。默认最多保留 1024 个 live connection，同时最多允许 64 个连接处于 TLS / Protocol v2 / authentication handshake。handshake slot 在连接 Ready 时立即释放，connection slot 一直保留到该连接的 terminal cleanup。
+`SharpLinkConnectionAdmissionOptions` 默认最多保留 1,024 条已接收且尚未清理的连接，其中最多 64 条可同时进行 TLS 协商、[Protocol v3 握手](protocol-v3.md)和应用认证。握手成功进入 Ready 或握手失败时释放握手名额。连接名额一直保留到连接完成清理。握手并发、[握手超时与载荷限制](security.md#握手和元数据限制)分别生效。
 
 ```csharp
 var server = SharpLinkServerBuilder.Create()
@@ -23,7 +23,9 @@ var server = SharpLinkServerBuilder.Create()
 
 ## RPC 调用接入
 
-接入控制在请求完整校验后、服务实例创建和业务执行前申请资源。拒绝使用结构化 `ResourceExhausted`，不会关闭健康连接。
+接入控制在业务执行前申请资源。超过限制时，有响应的调用收到 `ResourceExhausted`，OneWay 不增加业务回执。正常的容量拒绝不会关闭健康连接。
+
+[双向 RPC](peer-rpc.md) 复用物理连接。监听端的 `UseAdmissionControl` 管理正向请求。要限制反向请求，在拨号端调用 `clientBuilder.UsePeerAdmissionControl(options => options.Global.UseConcurrency(16))`。该扩展由 `SharpLink.Server` 包提供，位于 `SharpLink.Client` 命名空间。每条物理连接分别创建反向服务，因此示例中的 16 是每条连接的限额。
 
 ## 限制层级
 
@@ -48,7 +50,7 @@ serverBuilder.UseAdmissionControl(options =>
 
 ## 运行时启用、更新和停用
 
-Server 包提供三个运行时控制入口：
+下例假设构建器尚未启用调用接入控制，依次展示启用、替换和停用三个运行时入口。
 
 ```csharp
 ISharpLinkServer server = serverBuilder.Build();
@@ -181,4 +183,4 @@ Partition selector 必须同步、快速、低基数，返回稳定字符串或 
 
 permit 覆盖实际服务执行、异步 continuation 和 terminal cleanup。同步抛错、取消、响应队列失败或 Server Stop 都必须释放 permit。相关指标：active permits、queued calls、rejected calls、queue duration、active partitions。运行时 partition 诊断还可验证 live namespace、entry 与 entry runtime generation 在旧用户 drain 后回到有界状态。
 
-`demo/AdmissionControl` 使用全局并发 1，证明一个调用执行时三个并发请求都收到 `ResourceExhausted`，随后已接入调用正常完成。
+[AdmissionControl 示例](../demo/AdmissionControl/Program.cs) 使用全局并发 1，证明一个调用执行时三个并发请求都收到 `ResourceExhausted`，随后已接入调用正常完成。

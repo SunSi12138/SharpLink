@@ -46,7 +46,7 @@ public sealed class SendPumpMultiLaneTests
             Ensure(!fence.IsCompleted && data.ReturnCount == 0 && end.ReturnCount == 0 &&
                 session.QueuedSendBytes == data.WrittenCount + end.WrittenCount,
                 "the final vector must retain both owners and the flush fence");
-            Ensure(transport.Borrowed.Span is [ { IsEmpty: false }, { IsEmpty: false } ],
+            Ensure(transport.Borrowed.Span is [{ IsEmpty: false }, { IsEmpty: false }],
                 "the descriptors must remain readable through the physical flush");
             transport.HeldResult.SetResult(default);
             await fence.WaitAsync(Limit);
@@ -239,7 +239,7 @@ public sealed class SendPumpMultiLaneTests
         }
 
         internal void AssertDescriptorsCleared()
-            => Ensure(Borrowed.Span is [ { IsEmpty: true }, { IsEmpty: true } ],
+            => Ensure(Borrowed.Span is [{ IsEmpty: true }, { IsEmpty: true }],
                 "the reusable vector must not retain returned frame buffers");
 
         internal void Release()

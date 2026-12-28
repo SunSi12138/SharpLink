@@ -547,7 +547,8 @@ public partial class SharpLinkServerInvocationTests
                 ? new(new RpcMethodDescriptor(InterfaceHash, methodId,
                     oneWay ? RpcMethodKind.OneWay : RpcMethodKind.Unary, false, hasInput, false, null,
                     ClientStreamCount: hasInput ? 1 : 0)
-                { SupportsCancellation = true }, Execute) { SupportsUnaryInterception = true }
+                { SupportsCancellation = true }, Execute)
+                { SupportsUnaryInterception = true }
                 : default;
             return methodId == 1;
         }

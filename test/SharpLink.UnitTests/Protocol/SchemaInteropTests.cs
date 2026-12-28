@@ -58,8 +58,12 @@ public class SchemaInteropTests
         var codec = SharpPackRpcCodec.Create<SharpGoldenPayload>(new());
         Check(codec, 6, new SharpGoldenPayload
         {
-            Id = 42, Name = "SharpLink-中文", Optional = 7, Values = [1, 2, 3],
-            Tags = new() { ["lang"] = "中文" }, Child = new() { Value = "nested" }
+            Id = 42,
+            Name = "SharpLink-中文",
+            Optional = 7,
+            Values = [1, 2, 3],
+            Tags = new() { ["lang"] = "中文" },
+            Child = new() { Value = "nested" }
         }, """{"Name":"SharpLink-中文","Tags":{"lang":"中文"},"Child":{"Value":"nested"},"Id":42,"Optional":7,"Values":[1,2,3]}"""u8);
         Check(codec, 6, new SharpGoldenPayload { Values = [], Tags = [], Child = new() },
             """{"Id":0,"Name":null,"Optional":null,"Values":[],"Tags":{},"Child":{"Value":null}}"""u8);

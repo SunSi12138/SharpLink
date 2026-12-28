@@ -145,9 +145,13 @@ gateway.RegisterProxy(proxy);
 
 默认每条消息或整个批次上限为 1 MiB，深度 32，批次最多 32 项。每个双向会话默认最多有 64 个并发请求、8 条活动流和 32 个待完成回调，每条流的窗口为 16。未设置 `ConfigureAdmission` 时，分派器允许 256 个并发调用。自定义时可使用 [SharpLink 准入策略](admission-control.md)，网关独立计数。
 
+`MaxJsonPayloadBytes` 按 UTF-8 字节数限制输入、普通输出和整个批次的 JSON 内容。为保证小额度下仍能报告失败，单独发送的错误响应（含批次级错误）有独立的 16 KiB 上限，`$/stream/complete` 的上限取配置值和 16 KiB 中的较大值。批次内各项错误仍计入批次总量。
+
+请将代理和客户端接收单个 HTTP 响应体或重组后 WebSocket 文本消息的上限至少设为 `Math.Max(MaxJsonPayloadBytes, 16384)` 字节。若传输层还计入分帧开销，请另留相应空间。例如配置为 4 KiB 时，接收方应允许 16 KiB 的 JSON 内容。按整行计数的 NDJSON 读取器还需为网关写入的换行符预留 1 字节，共 16,385 字节。
+
 `RequestTimeout` 默认两分钟，包含准入和流信用等待。HTTP 头 `X-SharpLink-Timeout-Ms` 或消息中的 `"_meta":{"timeoutMs":1500}` 可缩短预算。HTTP 头或 `_meta` 中的 `X-SharpLink-Meta-Trace` 等字符串条目会转换成小写键 `trace`。避免重复设置同一键。元数据和凭据各自默认上限为 8 KiB。身份只来自认证器。超时或取消会结束等待，仍在执行的异步方法会继续持有准入许可，直到实际完成。
 
-先检查 HTTP 状态或 WebSocket 升级结果，再解析 JSON-RPC 响应。HTTP 401 常见于认证失败，403 常见于授权或来源拒绝。HTTP 200 仍可能包含方法错误。
+先检查 HTTP 状态或 WebSocket 升级结果，再解析 JSON-RPC 响应。HTTP 401 常见于认证失败，403 常见于授权或来源拒绝。HTTP 200 仍可能包含方法错误。例如认证通过后，若凭据在准入排队期间先于请求期限失效，网关会释放队列名额并返回 `-32006`（`AuthenticationExpired`），该请求不会进入业务方法。
 
 ```json
 {"jsonrpc":"2.0","id":9,"error":{"code":-32004,"message":"ResourceExhausted","data":{"code":"ResourceExhausted","detailCode":3}}}

@@ -4,7 +4,7 @@ namespace SharpLink.Interop.JsonRpc;
 
 public sealed partial class JsonRpcBridgeDispatcher
 {
-    private sealed partial class Session(
+    internal sealed partial class Session(
         JsonRpcBridgeDispatcher owner,
         string connectionId,
         SharpLinkAuthenticationContext? authentication,
@@ -225,7 +225,7 @@ public sealed partial class JsonRpcBridgeDispatcher
             CancellationToken transport)
         {
             var streamId = $"st:{Interlocked.Increment(ref _streamSequence)}";
-            var stream = new OutputStream(call, streamId, Options, route, SendAsync, _inputEnded);
+            var stream = new OutputStream(call, streamId, Options, route, this, _inputEnded);
             try
             {
                 call.Credit = stream.Credit;
@@ -237,13 +237,14 @@ public sealed partial class JsonRpcBridgeDispatcher
                     writer.WriteString("streamId", streamId);
                     writer.WriteEndObject();
                 });
-                await SendCoreAsync(ack, call.Token, () =>
+                await SendAsync(default, call.Token, () =>
                 {
                     // Transfer ownership immediately before publishing the acknowledgement.
                     // A racing cancelRequest that already read the old entry must not cancel the stream.
                     call.AcknowledgeStream();
                     _active.TryRemove(new KeyValuePair<string, Call>(key, call));
                     Interlocked.Decrement(ref _running);
+                    return ack;
                 }).ConfigureAwait(false);
                 SharpLinkException? failure = null;
                 try
@@ -263,7 +264,7 @@ public sealed partial class JsonRpcBridgeDispatcher
         }
     }
 
-    private sealed class Call : IDisposable
+    internal sealed class Call : IDisposable
     {
         private readonly CancellationTokenSource _deadline;
         private readonly CancellationTokenSource _source;
@@ -317,7 +318,11 @@ public sealed partial class JsonRpcBridgeDispatcher
 
         internal SharpLinkException Map(Exception e, bool detailed)
         {
-            var deadline = _deadline.IsCancellationRequested || Context.LocalRpcDeadline.IsExpired(TimeProvider.System);
+            // Admission uses its own timer for the same deadline. Its rejection can arrive
+            // before the call timer fires. Keep a service's own DeadlineExceeded distinct.
+            var admissionDeadline = Lease is null && e is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded };
+            var deadline = admissionDeadline || _deadline.IsCancellationRequested ||
+                Context.LocalRpcDeadline.IsExpired(TimeProvider.System);
             if (e is OperationCanceledException or SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded }
                 && (_expiresFirst && deadline || Context.Authentication?.IsExpired() == true))
                 return new SharpLinkException(SharpLinkErrorCode.AuthenticationExpired, "Authentication expired.");
@@ -355,8 +360,8 @@ public sealed partial class JsonRpcBridgeDispatcher
         }
     }
 
-    private sealed class OutputStream(Call call, string id, JsonRpcBridgeOptions options, Route route,
-        Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask> send, CancellationToken inputEnded)
+    internal sealed class OutputStream(Call call, string id, JsonRpcBridgeOptions options, Route route,
+        Session session, CancellationToken inputEnded)
     {
         private long _sequence;
         internal Call Call => call;
@@ -371,7 +376,7 @@ public sealed partial class JsonRpcBridgeDispatcher
             await Credit.WaitAsync(wait.Token).ConfigureAwait(false);
         }
 
-        internal async ValueTask SendItemAsync(ReadOnlyMemory<byte> item, CancellationToken token)
+        internal ValueTask SendItemAsync(ReadOnlyMemory<byte> item, CancellationToken token)
         {
             var message = Message(Limit, default, writer =>
             {
@@ -384,12 +389,13 @@ public sealed partial class JsonRpcBridgeDispatcher
                     item.Span, route.Schema, route.Method.ResponseTypeIndex, writer);
                 writer.WriteEndObject();
             });
-            await send(message, token).ConfigureAwait(false);
-            _sequence++;
+            return session.SendAsync(message, token, item: this);
         }
 
+        internal void CommitItem() => _sequence++;
+
         internal ValueTask CompleteAsync(SharpLinkException? failure, CancellationToken token)
-            => send(Message(Math.Max(16384, Limit), default, writer =>
+            => session.SendAsync(default, token, () => Message(Math.Max(ErrorCapacity, Limit), default, writer =>
             {
                 writer.WriteString("method", "$/stream/complete");
                 writer.WriteStartObject("params");
@@ -397,6 +403,6 @@ public sealed partial class JsonRpcBridgeDispatcher
                 writer.WriteNumber("count", _sequence);
                 if (failure is not null) WriteError(writer, failure);
                 writer.WriteEndObject();
-            }), token);
+            }));
     }
 }

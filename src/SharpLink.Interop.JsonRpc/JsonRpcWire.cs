@@ -34,6 +34,9 @@ internal sealed class BoundedWriter(int limit) : IRpcByteBufferWriter
 
 internal static class JsonRpcWire
 {
+    // Keep terminal errors deliverable even when the configured payload limit is very small.
+    internal const int ErrorCapacity = 16 * 1024;
+
     internal static SharpLinkException Limit() => new(SharpLinkErrorCode.ResourceExhausted, "JSON-RPC limit exceeded.");
 
     internal static SharpLinkException Invalid() => new(SharpLinkErrorCode.InvalidArgument, "Invalid parameters.");
@@ -85,7 +88,7 @@ internal static class JsonRpcWire
     }
 
     internal static byte[] Error(JsonElement id, SharpLinkException failure, int? jsonCode = null)
-        => Message(16384, id, writer =>
+        => Message(ErrorCapacity, id, writer =>
         {
             if (id.ValueKind == JsonValueKind.Undefined) writer.WriteNull("id");
             WriteError(writer, failure, jsonCode);

@@ -125,7 +125,8 @@ public sealed class PeerCallbackLifetimeTests
         await using var client = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", port).UseRequestTimeout()
             .AddService<IConnectionBehaviorService>(new ConnectionBehaviorService
             {
-                SlowUnaryStarted = started, ContinueSlowUnary = release.Task
+                SlowUnaryStarted = started,
+                ContinueSlowUnary = release.Task
             }).Build();
         await client.ConnectAsync(ct);
         var peer = await ready.Task.WaitAsync(ct);

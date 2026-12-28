@@ -25,7 +25,8 @@ public readonly struct SharpLinkUnaryCallContext
 
     internal SharpLinkUnaryCallContext WithMetadata(SharpLinkMetadata? metadata)
         => new(Method, new SharpLinkCallContextValue(null, null, metadata is { Count: > 0 } ? metadata : null,
-            Call.Deadline, Call.Clock), CancellationToken) { DeadlineSink = DeadlineSink };
+            Call.Deadline, Call.Clock), CancellationToken)
+        { DeadlineSink = DeadlineSink };
 
     /// <summary>The generated method descriptor.</summary>
     public RpcMethodDescriptor Method { get; }

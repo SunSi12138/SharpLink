@@ -19,10 +19,10 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
     private long _invocationSequence;
     private int _disposed;
 
-    private delegate ValueTask<ReadOnlyMemory<byte>> Invoke(
+    internal delegate ValueTask<ReadOnlyMemory<byte>> Invoke(
         Call call, ReadOnlyMemory<byte> arguments, OutputStream? stream);
 
-    private sealed record Route(SharpLinkContractSchema Schema, SchemaMethodDescriptor Method, Invoke Execute)
+    internal sealed record Route(SharpLinkContractSchema Schema, SchemaMethodDescriptor Method, Invoke Execute)
     {
         internal RpcMethodKind Kind => Method.IsOneWay || Method.Kind == SchemaMethodKind.OneWay
             ? RpcMethodKind.OneWay

@@ -84,7 +84,8 @@ internal sealed partial class SharpLinkClient
 
         var clock = _runtimeContext.TimeProvider;
         var context = new SharpLinkUnaryCallContext(method,
-            new SharpLinkCallContextValue(null, null, control.Metadata, control.Deadline, clock), cancellationToken) { DeadlineSink = control.LogicalCall };
+            new SharpLinkCallContextValue(null, null, control.Metadata, control.Deadline, clock), cancellationToken)
+        { DeadlineSink = control.LogicalCall };
         var terminal = new UnaryTerminal<TRequest, TResponse>(
             this, method, requestCodec, responseCodec, control, cancellationToken, metricIdentity);
         ValueTask<TResponse> physical;

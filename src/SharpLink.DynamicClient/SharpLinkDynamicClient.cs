@@ -44,7 +44,7 @@ public sealed partial class SharpLinkDynamicClient
             var invocation = Describe(schema, method);
             descriptors[i] = new(method.Name, TypeName(method.RequestTypeIndex), TypeName(method.ResponseTypeIndex),
                 method.SignatureHash.ToString("x16", System.Globalization.CultureInfo.InvariantCulture), invocation)
-                { SignatureHash = method.SignatureHash };
+            { SignatureHash = method.SignatureHash };
             methods[i] = new(method, invocation, new ValueCodec(schema, method.ResponseTypeIndex, method.ResponseNullable));
         }
         _methods = methods.ToFrozenDictionary(static method => method.Schema.Name, StringComparer.Ordinal);

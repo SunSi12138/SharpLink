@@ -8,7 +8,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 LINUX_UNIT_COUNT = 3083
-LINUX_INTEGRATION_COUNT = 1005
+LINUX_INTEGRATION_COUNT = 1007
 RUNNERS = (
     ("send-credit-lease-race", LINUX_UNIT_COUNT + 8, 8),
     ("generated-stream-snapshot-regression", LINUX_UNIT_COUNT, 2),

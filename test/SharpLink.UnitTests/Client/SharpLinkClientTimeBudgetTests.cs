@@ -465,14 +465,12 @@ public class SharpLinkClientTimeBudgetTests
         using var stall = new ManualResetEventSlim(initialState: false);
         var emissionEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var frames = new List<TestSentFrame>();
+        var controlFrames = new List<TestSentFrame>();
         var invocationAccepted = false;
         var stallReleased = false;
         var sendQueueFlushed = false;
         var markerObserved = false;
 
-        // HealthCheck is a normal-queue frame, like Request and Cancel. Unlike Pong,
-        // its unique RequestId is a FIFO observation barrier across those frames,
-        // even when the send pump interleaves higher-priority protocol progress.
         const long observationMarker = 0x326f6e6577617931L;
         transport.Connection.RunOnNextOutputBufferRequest(() =>
         {
@@ -505,14 +503,13 @@ public class SharpLinkClientTimeBudgetTests
             stall.Set();
             stallReleased = true;
 
-            // The normal-queue marker follows the Request and any Cancel queued by
-            // an incorrect default deadline. Flush commits output to the pipe;
-            // observing this exact HealthCheck proves normal-queue predecessors
-            // were observed too, even if progress Pong/Ping frames interleave.
-            connection.Session.SendHealthCheck(observationMarker);
+            // HealthCheck uses the control lane and can overtake the Request and
+            // its ordered Cancel. First await the all-lane physical flush, then
+            // delimit the asynchronous transport reader with a unique wire ID.
             await connection.Session.FlushSendQueueAsync()
                 .AsTask().WaitAsync(TimeSpan.FromSeconds(5));
             sendQueueFlushed = true;
+            connection.Session.SendHealthCheck(observationMarker);
             await ReadThroughHealthCheckMarkerAsync(transport, observationMarker, frames);
             markerObserved = true;
             var requests = frames.FindAll(static frame =>
@@ -524,40 +521,37 @@ public class SharpLinkClientTimeBudgetTests
             Ensure(HasNoCancel(frames),
                 "the client default must not turn an untimed OneWay into a deadline that cancels");
 
-            // Negative control for the observer itself. Inject a synthetic Cancel on
-            // the normal queue, add a progress-queue Pong as an interleaving adversary,
-            // then a second normal-queue HealthCheck delimiter. Pong may be observed
-            // before OR after HealthCheck: only Cancel/HealthCheck are FIFO ordered.
+            // Use the same two barriers for the negative control. The injected
+            // Cancel and the competing control-lane Pong may arrive in either
+            // order, but both must precede the second marker.
             const long controlMarker = observationMarker + 1;
             connection.Session.SendCancelAsync(
                 unchecked((long)requests[0].Header.RequestId),
                 ProtocolV2CancelReason.Unspecified);
             await connection.Session.SendPongWithBackpressureAsync(observationMarker)
                 .AsTask().WaitAsync(TimeSpan.FromSeconds(5));
-            connection.Session.SendHealthCheck(controlMarker);
             await connection.Session.FlushSendQueueAsync()
                 .AsTask().WaitAsync(TimeSpan.FromSeconds(5));
-
-            var controlFrames = new List<TestSentFrame>();
+            connection.Session.SendHealthCheck(controlMarker);
             await ReadThroughHealthCheckMarkerAsync(transport, controlMarker, controlFrames);
-            Ensure(controlFrames.Exists(frame =>
-                    frame.Header.Type == ProtocolV2FrameType.Cancel &&
-                    frame.Header.RequestId == requests[0].Header.RequestId),
-                "normal-queue observation must detect the injected Cancel before its HealthCheck");
+            var cancels = controlFrames.FindAll(static frame => frame.Header.Type == ProtocolV2FrameType.Cancel);
+            Ensure(cancels.Count == 1 && cancels[0].Header.RequestId == requests[0].Header.RequestId,
+                "the observer must see exactly the injected Cancel before the second HealthCheck");
+            Ensure(controlFrames.Exists(static frame => frame.Header.Type == ProtocolV2FrameType.Pong &&
+                    frame.Payload.Length == sizeof(long) &&
+                    BinaryPrimitives.ReadInt64LittleEndian(frame.Payload) == observationMarker),
+                "the competing Pong must also precede the second HealthCheck");
             Ensure(!HasNoCancel(controlFrames),
                 "the very same no-Cancel assertion must reject a deliberately queued Cancel");
         }
         catch (Exception failure)
         {
-            var observed = new List<string>(frames.Count);
-            foreach (var frame in frames)
-                observed.Add($"{frame.Header.Type}#{frame.Header.RequestId}");
             throw new Exception(
                 "untimed OneWay emission observation failed: " +
                 $"emissionEntered={emissionEntered.Task.IsCompletedSuccessfully}, " +
                 $"invocationAccepted={invocationAccepted}, stallReleased={stallReleased}, " +
                 $"sendQueueFlushed={sendQueueFlushed}, markerObserved={markerObserved}, " +
-                $"frames=[{string.Join(", ", observed)}]",
+                $"frames=[{DescribeFrames(frames)}], controlFrames=[{DescribeFrames(controlFrames)}]",
                 failure);
         }
         finally
@@ -569,9 +563,8 @@ public class SharpLinkClientTimeBudgetTests
     }
 
     /// <summary>
-    /// Waits until an exact normal-queue delimiter is parsed by the transport
-    /// observer. Progress frames may interleave; only a HealthCheck in the same
-    /// normal queue can close observation of the preceding Request/Cancel set.
+    /// Collects every wire frame up to the exact HealthCheck sent after the
+    /// physical flush. The pipe reader can still be catching up with that flush.
     /// </summary>
     private static async Task ReadThroughHealthCheckMarkerAsync(
         TestClientTransportFactory transport,
@@ -590,13 +583,12 @@ public class SharpLinkClientTimeBudgetTests
                 return;
         }
 
-        var observed = new List<string>(frames.Count);
-        foreach (var frame in frames)
-            observed.Add($"{frame.Header.Type}#{frame.Header.RequestId}");
         throw new Exception(
-            $"normal-queue HealthCheck marker {markerRequestId} not observed; " +
-            $"frames=[{string.Join(", ", observed)}]");
+            $"Missing post-flush HealthCheck marker {markerRequestId}, frames=[{DescribeFrames(frames)}]");
     }
+
+    private static string DescribeFrames(List<TestSentFrame> frames)
+        => string.Join(", ", frames.ConvertAll(static frame => $"{frame.Header.Type}#{frame.Header.RequestId}"));
 
     private static bool HasNoCancel(List<TestSentFrame> frames)
         => frames.TrueForAll(static frame =>

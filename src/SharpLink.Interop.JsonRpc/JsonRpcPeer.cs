@@ -46,7 +46,7 @@ public sealed class JsonRpcPeer
 
 public sealed partial class JsonRpcBridgeDispatcher
 {
-    private sealed partial class Session
+    internal sealed partial class Session
     {
         private readonly ConcurrentDictionary<string, TaskCompletionSource<JsonElement>> _pending = new(StringComparer.Ordinal);
         private readonly SemaphoreSlim _sendGate = new(1, 1);
@@ -55,17 +55,15 @@ public sealed partial class JsonRpcBridgeDispatcher
         private CancellationTokenSource? _lifetime;
         private CancellationToken _inputEnded;
 
-        private ValueTask SendAsync(ReadOnlyMemory<byte> data, CancellationToken token)
-            => SendCoreAsync(data, token, null);
-
-        private async ValueTask SendCoreAsync(ReadOnlyMemory<byte> data, CancellationToken token, Action? publish)
+        internal async ValueTask SendAsync(ReadOnlyMemory<byte> data, CancellationToken token,
+            Func<ReadOnlyMemory<byte>>? publish = null, OutputStream? item = null)
         {
             await _sendGate.WaitAsync(token).ConfigureAwait(false);
             try
             {
                 token.ThrowIfCancellationRequested();
                 _closed.ThrowIfCancellationRequested();
-                publish?.Invoke();
+                if (publish is not null) data = publish();
                 // A single request may not interrupt a partially written frame. A stalled
                 // transport, on the other hand, must terminate the whole session.
                 using var write = CancellationTokenSource.CreateLinkedTokenSource(_closed);
@@ -77,6 +75,9 @@ public sealed partial class JsonRpcBridgeDispatcher
                         await lifetime.CancelAsync().ConfigureAwait(false);
                     throw;
                 }
+                // A cancelled call can start its terminal send while an item is still being
+                // flushed. Commit the count before the next frame can observe it.
+                item?.CommitItem();
             }
             finally { _sendGate.Release(); }
         }

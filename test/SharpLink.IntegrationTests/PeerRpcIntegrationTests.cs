@@ -147,11 +147,13 @@ public sealed class PeerRpcIntegrationTests
         var release = Completion<bool>();
         var hub = new ConnectionBehaviorService
         {
-            SlowUnaryStarted = Completion<string>(), ContinueSlowUnary = release.Task
+            SlowUnaryStarted = Completion<string>(),
+            ContinueSlowUnary = release.Task
         };
         var device = new ConnectionBehaviorService
         {
-            SlowUnaryStarted = Completion<string>(), ContinueSlowUnary = release.Task
+            SlowUnaryStarted = Completion<string>(),
+            ContinueSlowUnary = release.Task
         };
         var builder = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
             .AddService<IConnectionBehaviorService>(hub)

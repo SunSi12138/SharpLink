@@ -2,9 +2,11 @@
 
 ## 静态多集群路由
 
-多集群 Client 是一个 coordinator，内部拥有多个相互隔离的普通 Client slot。契约程序集通过 assembly attribute 路由：
+多集群协调器为每个集群维护一个独立的子客户端。应用侧导入 `SharpLink.Client` 和 `SharpLink.Abstractions`。在拥有契约的程序集中声明静态路由。
 
 ```csharp
+using SharpLink.Sdk;
+
 [assembly: SharpLinkClusterContractAssembly("orders", typeof(IOrdersService))]
 ```
 
@@ -18,9 +20,9 @@ var client = SharpLinkMultiClusterClientBuilder.Create()
 
 Coordinator 也必须显式选择 child Client 的 request-timeout policy。`UseRequestTimeout()` 使用推荐的 30 秒 Unary fallback，`UseRequestTimeout(timeout)` 使用自定义 fallback，`DisableRequestTimeout()` 明确关闭 fallback；slot 配置委托仍可为该 child 显式覆盖 coordinator policy。运行时 Add/Replace 同样继承当前 coordinator policy，除非对应 child 配置覆盖它。
 
-路由粒度是“拥有契约的程序集”，不是单个接口。一个契约程序集只能静态归属一个 cluster；需要不同目的地时拆分契约程序集。`demo/MultiCluster` 用两个独立契约项目证明 orders/payments 路由。
+静态路由按契约所在程序集确定。每个契约程序集只能归属一个集群，集群名区分大小写。需要不同目的地时拆分契约程序集，参见[多集群示例](../demo/MultiCluster/Program.cs)。
 
-默认最多 16 个 slot、总配置连接预算 64、并发 Connect slot 4；可配置上限分别为 256、16384、64。没有静态路由的 slot 必须显式 `AllowDynamicContracts`。
+默认最多 16 个集群，总配置连接预算为 64，所有子客户端合计最多同时发起 4 次物理拨号。可配置上限分别为 256、16,384、64。`MaxConcurrentClusterConnects` 限制传输工厂的并发建连尝试，首次连接、重连、扩池和替换候选共享配额。已建立的连接不占用拨号名额。没有静态路由的集群必须显式设置 `AllowDynamicContracts = true`。
 
 ## 生命周期隔离
 
@@ -31,10 +33,10 @@ Coordinator 的 canonical lifecycle 是 `StartAsync / WaitForReadyAsync / WaitFo
 ## 运行时 slot 生命周期
 
 Client 包为 `ISharpLinkMultiClusterClient` 提供完整 slot mutation 扩展。配置委托仍然是普通
-`SharpClientBuilder`，因此 TCP、UDS、NamedPipe、SharedMemory、自定义 transport、静态 endpoints、
+`SharpLinkClientBuilder`，因此 TCP、UDS、NamedPipe、SharedMemory、自定义 transport、静态 endpoints、
 DNS/dynamic resolver、连接池、负载均衡、认证、重试和拦截器均按普通子客户端规则冻结。
 
-Add、Replace、Remove 分别返回自己的 immutable structured result；预期的 control-plane/domain rejection 通过稳定的 `SharpLinkClusterMutationFailureCode` 表达，不要求调用方解析异常文本：
+以下示例假设协调器已通过 `StartAsync` 启动。Add、Replace 和 Remove 分别返回结构化结果，请用 `Succeeded` 和 `FailureCode` 判断是否继续。
 
 ```csharp
 SharpLinkClusterAddResult add = await client.AddClusterAsync(
@@ -52,19 +54,11 @@ SharpLinkClusterAddResult add = await client.AddClusterAsync(
 
 if (!add.Succeeded)
 {
-    switch (add.FailureCode)
-    {
-        case SharpLinkClusterMutationFailureCode.AlreadyExists:
-        case SharpLinkClusterMutationFailureCode.Busy:
-        case SharpLinkClusterMutationFailureCode.LifecycleClosed:
-        case SharpLinkClusterMutationFailureCode.RouteConflict:
-        case SharpLinkClusterMutationFailureCode.CapacityExceeded:
-            // 预期 control-plane rejection；Message 只用于诊断，不应作为分支条件。
-            break;
-    }
+    Console.Error.WriteLine(add.FailureCode);
+    return;
 }
 
-// Add 成功只表示本地 publication 已提交；需要立即 RPC 时显式等待该 slot Ready。
+// 本地路由已发布。要立即发起 RPC，先等这个子客户端就绪。
 await client.WaitForReadyAsync("search", cancellationToken);
 
 SharpLinkClusterReplacementResult replacement = await client.ReplaceClusterAsync(
@@ -76,21 +70,20 @@ SharpLinkClusterReplacementResult replacement = await client.ReplaceClusterAsync
     TimeSpan.FromSeconds(30),
     cancellationToken);
 
-if (!replacement.Succeeded &&
-    replacement.FailureCode == SharpLinkClusterMutationFailureCode.CandidateUnavailable)
+if (!replacement.Succeeded)
 {
-    // replacement 未发布，旧 cluster 仍然是 authoritative generation。
+    Console.Error.WriteLine(replacement.FailureCode);
+    return;
 }
-else if (replacement.Published && replacement.ForcedStop)
-{
-    // 新 generation 已提交；旧 child 的 coordinator-owned cleanup 仍在继续。
-}
+if (replacement.Published && replacement.ForcedStop)
+    Console.WriteLine("新集群已发布，旧客户端仍在清理。");
 
+// 仅在决定撤销此路由时执行。
 SharpLinkClusterRemovalResult removal = await client.RemoveClusterAsync(
     "search", TimeSpan.FromSeconds(30), cancellationToken);
 ```
 
-`SharpLinkClusterMutationFailureCode` 当前公开的稳定 expected rejection 为：
+运行时更改集群时，`SharpLinkClusterMutationFailureCode` 可区分以下拒绝原因。
 
 | Code | 含义 |
 | --- | --- |
@@ -100,6 +93,7 @@ SharpLinkClusterRemovalResult removal = await client.RemoveClusterAsync(
 | `LifecycleClosed` | coordinator 已进入 Draining/Stopped/Faulted，或在 publication 前开始关闭 |
 | `RouteConflict` | Add 的 contract route 与已发布 route 冲突 |
 | `CapacityExceeded` | cluster 数、稳态连接预算或 bounded transition budget 超限 |
+| `UnsupportedByImplementation` | 客户端实现没有提供 `SharpLink.Client.ISharpLinkMultiClusterMutationControl` 能力 |
 | `CandidateUnavailable` | Replace candidate 在 publication 前无法达到远端可用边界；旧 generation 保持 authoritative |
 
 `None` 只表示没有 expected rejection。`Message` 是人类可读诊断，不是稳定的程序分支 contract。
@@ -123,25 +117,22 @@ Remove 的 `Succeeded = true` 表示 slot/route 已从 public snapshot 撤销；
 
 调用方 cancellation 在 Add publication / Replace swap / Remove unpublish 之前仍以 `OperationCanceledException` 传播并保持原 authoritative snapshot；提交后的 cancellation 只取消调用方对 cleanup 的等待，已提交的 mutation 不会回滚，cleanup 继续由 coordinator 跟踪。
 
-### Proxy 与 endpoint 语义
+### 代理与端点更新
 
-- Add 后 `CreateProxy<T>()` 选择当前 slot；发起调用前先等待 `WaitForReadyAsync(cluster)`，再在句柄上 `PrepareAsync`。
-- Replace 后新建代理会选择新 child，但仍需准备；原代理留在旧 child，并在旧 child 开始停止后拒绝新调用。
-- Remove 后无法为已撤销的路由新建代理；原代理最终观察到 child 已停止。
-- 不自动重绑定旧 Proxy，因此 RPC 热路径没有 coordinator 查询或额外的 slot indirection。
-- `UseCluster(...)` 只配置一个 child 内部的多 endpoint pool，不代表 coordinator slot。
-- DNS/dynamic resolver 自身的 endpoint 更新不需要 Replace；冻结的静态 endpoint、transport、pool 或负载均衡配置变化使用 `ReplaceClusterAsync`。
+- 添加集群后，`client.CreateProxy<T>()` 选择当前子客户端。需要立即访问服务时，先等待 `WaitForReadyAsync(cluster, cancellationToken)`。普通代理首次远程调用可按需绑定，也可用 `proxy.PrepareAsync(...)` 提前校验。调用入口是 `proxy.Service`。
+- 替换集群后，请重新创建代理。原代理继续指向旧客户端，不会自动迁移。旧客户端开始停止后将拒绝新请求。移除集群后，已撤销的路由不能再用于创建代理。
+- `UseCluster(...)` 配置一个子客户端内部的多个端点。DNS 或动态解析器更新端点时无需替换整个子客户端。要替换固定传输或静态端点列表，可以使用 `ReplaceClusterAsync`。
 
 ## 动态程序集注册
 
 动态模块由 generated Manifest 描述 contract、service、Codec 和 cluster route。注册流程先验证版本、依赖闭包、contract id、schema/wire identity 和路由所有权，再原子发布 snapshot。
 
-替换不是覆盖字典：新一代先完整验证并发布，旧一代进入排空；已获准执行的调用继续使用旧服务和 Codec。已有客户端绑定不会自动改指向新一代。保留本地契约时，可以重新准备代理，或用[原生版本协调](coordinated-version-change.md)在同一物理连接恢复获准路由。若客户端也替换了契约程序集，须用新代类型创建并准备新代理。注销等待活动调用、流和 adapter scope 释放；超时单独报告。
+替换时先验证并发布新一代，旧一代进入排空。已获准执行的调用继续使用旧服务和 Codec。已有客户端绑定不会自动改指向新一代。保留本地契约时，可以重新准备代理，或用[原生版本协调](coordinated-version-change.md)在同一物理连接恢复获准路由。若客户端也替换了契约程序集，须用新代类型重新创建代理。注销等待活动调用、流和 adapter scope 释放；超时单独报告。
 
 ## 远端 wire contract 可见性
 
 本地 `RegisterAssembly` / `ReplaceAssemblyAsync` 成功不代表另一条已 Ready 连接已收到新的 ContractManifest。
-调用方用公开 generated Manifest 的 `Contracts[].ContractId` 和 `RpcAssemblyHash` 建立显式屏障：
+调用方可以从生成的 Manifest 取得 `Contracts[].ContractId` 和 `RpcAssemblyHash`，显式等待远端契约可见，再预热代理。Manifest 描述符位于 `SharpLink.Abstractions.Generated`，`WaitForRemoteContractAsync` 扩展位于 `SharpLink.Abstractions`。
 
 ```csharp
 await client.WaitForRemoteContractAsync(contractId, expectedHash, cancellationToken);
@@ -158,14 +149,13 @@ await proxy.PrepareAsync(TimeSpan.FromSeconds(5), cancellationToken);
 
 多集群可调用 `clusters.WaitForRemoteContractAsync(cluster, contractId, expectedHash, cancellationToken)`，只等待目标 slot。
 每条连接独立按 manifest generation 排序，不能比较不同连接的 generation。屏障成功只证明当前已看到匹配的 ID/hash，
-不保证实现代次仍在，也不会建立绑定。`CreateProxy` 在本地同步执行；只有 `PrepareAsync` 让契约在选定连接上可调用。
-重连、注销或替换后，旧绑定可能失效；应为当前兼容契约重新准备。
+不会锁定实现版本，也不会建立绑定。`CreateProxy` 在本地同步执行。缺少可用路由时，普通代理可按需绑定。若设置了 `RpcProxyOptions.RequireExplicitPreparation = true`，请在路由失效后重新调用 `PrepareAsync`。详见[选择契约绑定时机](resilience.md#选择契约绑定时机)。
 
 ## 应用自定义的跨端 generation 清单
 
 单端的 `ISharpLinkAssemblyRegistry` 不负责驱动另一个 endpoint 升级。已有连接上的 prepared route 换代使用 [Core 版本协调](coordinated-version-change.md)。如果还需要交换应用自定义的部署清单，可在应用里定义独立的 [部署清单 RPC](generation-control.md)。
 
-任一端收到 peer 的新 snapshot 后，都只在本地比较 local/peer generation，再由自己的 provider 决定是否 stage/validate/activate/drain。远端没有 Stage/Activate RPC，也不能直接改变本端状态。该扩展不改变 Protocol v2，也不传输 artifact bytes；JIT 可在本地映射到 collectible ALC + assembly registry，NativeAOT 则由本地 provider 返回 process replacement required。
+任一端收到 peer 的新 snapshot 后，都只在本地比较 local/peer generation，再由自己的 provider 决定是否 stage/validate/activate/drain。远端没有 Stage/Activate RPC，也不能直接改变本端状态。应用清单使用 [Protocol v3](protocol-v3.md) 上的普通 RPC，不传输程序集文件。JIT 可在本地映射到 collectible ALC + assembly registry，NativeAOT 则由本地 provider 返回 process replacement required。
 
 ## AssemblyLoadContext 所有权
 
@@ -185,10 +175,8 @@ NativeAOT 不支持运行时加载未知插件，动态模块只适用于 JIT �
 
 运行时 slot 的 unit 与真实 TCP 证据位于 `test/SharpLink.UnitTests/Client/SharpLinkMultiCluster*Tests.cs` 和 `RuntimeMultiClusterIntegrationTests`，覆盖 Created/Running 状态、Add publication 与 readiness 解耦、structured expected rejection、Replace ready-before-swap、publication-vs-cleanup 结果、取消/Stop race、预算、Proxy 一次绑定、Add/Replace/Remove 和删除后的资源释放结果。
 
-## 3.0 Generated ABI 和发布门禁
+## 生成代码与部署兼容性
 
-所有契约、服务和插件须用同一套 3.0 SDK 重新生成 API 5，并携带精确 identity `sharplink-3.0-api5-prepared-contract-v1`。
-locator 在 manifest materialization 之前 fail fast；Catalog 是 generated bootstrap，
-应用只通过 `ISharpLinkAssemblyRegistry` 注册、替换和注销。
-`ReferencesReleased` 描述框架引用释放，不保证应用自身 Assembly/Type/proxy 引用已清空，
-因此 ALC 卸载仍需调用方释放引用并验证回收。部署和兼容性要求见[迁移到 3.0](migration.md)。
+4.0 要求 Generated API 6，精确 ABI 标识为 `sharplink-4.0-api6-route64-schema-v1`。请用匹配的 4.0 SDK 重新生成契约、服务和插件。在构造 Manifest 前，运行时会校验生成代码的版本和标识。手写生成器接口、Manifest 或 Stub 时导入 `SharpLink.Abstractions.Generated`。业务代码用 `SharpLink.Abstractions.ISharpLinkAssemblyRegistry` 注册、替换和注销动态程序集。
+
+`ReferencesReleased` 仅表示框架持有的引用已释放。卸载 ALC 前还要释放应用自身持有的程序集、类型和代理引用。部署和兼容性要求见[迁移到 4.0](migration.md)。

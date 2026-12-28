@@ -31,9 +31,14 @@ public sealed class JsonGateway : IJsonGateway
 {
     internal readonly TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal int Observed;
+    internal int AddCalls;
     internal TaskCompletionSource<string>? HeldLabel;
 
-    public ValueTask<int> AddAsync(int left, int right) => ValueTask.FromResult(left + right);
+    public ValueTask<int> AddAsync(int left, int right)
+    {
+        Interlocked.Increment(ref AddCalls);
+        return ValueTask.FromResult(left + right);
+    }
 
     public ValueTask<string> LabelAsync(string value, int number, SharpLinkCallContextValue context = default)
     {
@@ -116,6 +121,87 @@ public sealed class JsonRpcGatewayTests
         Check(Error(await CallAsync(gateway, """
             {"jsonrpc":"2.0","id":3,"method":"IJsonGateway.WaitAsync","_meta":{"timeoutMs":20}}
             """)) == -32002);
+    }
+
+    [Test]
+    public async Task AuthenticationExpiringInAdmissionQueueMustReleaseTheSlotWithoutInvokingTheService()
+    {
+        await CheckAdmissionDeadlineBeforeTimerAsync();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var service = new JsonGateway();
+        await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions
+        {
+            Authenticator = SharpLinkAuthenticator.CreateServer(static (_, _) => ValueTask.FromResult(
+                SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext(
+                    "alice", expiresAt: DateTimeOffset.UtcNow.AddSeconds(1))))),
+            ConfigureAdmission = static options =>
+            {
+                options.Global.UseConcurrency(1);
+                options.MaxQueuedCalls = 1;
+                options.MaxQueuedBytes = 1024;
+                options.MaxQueueDelay = TimeSpan.FromSeconds(10);
+            }
+        });
+        gateway.RegisterService<IJsonGateway>(service);
+        using var body = new MemoryStream(Encoding.UTF8.GetBytes(Add));
+        using var output = new MemoryStream();
+        var http = new DefaultHttpContext { RequestAborted = guard.Token };
+        http.Connection.LocalIpAddress = IPAddress.Loopback;
+        http.Connection.RemoteIpAddress = IPAddress.Loopback;
+        http.Request.Method = "POST";
+        http.Request.Body = body;
+        http.Response.Body = output;
+
+        var holder = gateway.HandleMessageAsync(Encoding.UTF8.GetBytes(Wait), guard.Token).AsTask();
+        Task<byte[]?> successor;
+        try
+        {
+            await service.Started.Task.WaitAsync(guard.Token);
+            var queued = gateway.HandleHttpAsync(http);
+            // A full queue proves the authenticated call reached admission before expiry.
+            var rejected = await CallAsync(gateway, Add);
+            Check(Error(rejected) == -32004);
+            Check(rejected.GetProperty("error").GetProperty("data").GetProperty("detailCode").GetInt32()
+                == SharpLinkErrorDetails.ResourceExhausted.AdmissionQueue);
+
+            await queued.WaitAsync(guard.Token);
+            Check(http.Response.StatusCode == StatusCodes.Status200OK);
+            var expired = Parse(output.ToArray());
+            Check(expired.GetProperty("id").GetInt32() == 1 && Error(expired) == -32006);
+            Check(expired.GetProperty("error").GetProperty("data").GetProperty("code").ValueEquals("AuthenticationExpired"));
+            Check(service.AddCalls == 0);
+
+            // Reuse the queue slot while the original holder still owns the only permit.
+            successor = gateway.HandleMessageAsync(Encoding.UTF8.GetBytes(Add), guard.Token).AsTask();
+            Check(!successor.IsCompleted);
+        }
+        finally { await gateway.HandleMessageAsync(Encoding.UTF8.GetBytes(Cancel)); }
+        Check(Error(Parse((await holder.WaitAsync(guard.Token))!)) == -32001);
+        Check(Parse((await successor.WaitAsync(guard.Token))!).GetProperty("result").GetInt32() == 42);
+        Check(service.AddCalls == 1);
+    }
+
+    private static async Task CheckAdmissionDeadlineBeforeTimerAsync()
+    {
+        // Model the queue's timer winning before either the call timer or UTC clock reports expiry.
+        var budget = TimeSpan.FromHours(1);
+        var identity = new SharpLinkAuthenticationContext("alice", expiresAt: DateTimeOffset.UtcNow + budget);
+        var snapshot = new SharpLinkCallContextSnapshot("peer", identity,
+            RpcDeadline.Create(budget, TimeProvider.System), TimeProvider.System);
+        var failure = new SharpLinkException(SharpLinkErrorCode.DeadlineExceeded, "Deadline exceeded.");
+        await using var admission = SharpLinkAdmissionController.CreateDisabled();
+        using (var call = new JsonRpcBridgeDispatcher.Call(snapshot, budget, default, expiresFirst: true))
+        {
+            Check(call.Map(failure, false).Code == SharpLinkErrorCode.AuthenticationExpired);
+            var request = new SharpLinkAdmissionContext(1, 1, RpcMethodKind.Unary, "peer", identity, null);
+            var acquired = await admission.AcquireAsync(request, 0, false, CancellationToken.None);
+            call.Lease = acquired.Lease;
+            Check(acquired.IsAcquired && acquired.Lease is not null);
+            Check(call.Map(failure, false).Code == SharpLinkErrorCode.DeadlineExceeded);
+            Check(!call.Token.IsCancellationRequested && !identity.IsExpired() &&
+                !snapshot.LocalRpcDeadline.IsExpired(TimeProvider.System));
+        }
+        Check(admission.ActivePermits == 0);
     }
 
     [Test]
@@ -435,6 +521,125 @@ public sealed class JsonRpcGatewayTests
         var replies = lines.Where(line => line.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.Number)
             .ToDictionary(line => line.GetProperty("id").GetInt32());
         Check(Error(replies[8]) == -32001 && replies[1].GetProperty("result").GetInt32() == 42);
+    }
+
+    [Test]
+    public async Task CancellationDuringItemFlushMustCountTheCommittedItem()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await CheckTerminalQueuedBehindItemAsync(guard.Token);
+        using var output = new PausedItemOutput();
+        using var input = new CancelDuringFlushInput(output);
+        await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions
+        {
+            StreamWindow = 1,
+            ConfigureAdmission = static options => options.Global.UseConcurrency(1)
+        });
+        gateway.RegisterService<IJsonGateway>(new JsonGateway());
+        await gateway.RunStdioAsync(input, output, cancellationToken: guard.Token);
+
+        var lines = Encoding.UTF8.GetString(output.ToArray()).Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => Parse(Encoding.UTF8.GetBytes(line))).ToArray();
+        Check(lines.Length == 3);
+        var streamId = lines[0].GetProperty("result").GetProperty("streamId").GetString();
+        Check(lines[1].GetProperty("method").ValueEquals("$/stream/item"));
+        var item = lines[1].GetProperty("params");
+        Check(item.GetProperty("streamId").GetString() == streamId && item.GetProperty("seq").GetInt32() == 0);
+        Check(lines[2].GetProperty("method").ValueEquals("$/stream/complete"));
+        var terminal = lines[2].GetProperty("params");
+        Check(terminal.GetProperty("streamId").GetString() == streamId && Error(terminal) == -32001);
+        Check(terminal.GetProperty("count").GetInt32() == 1);
+        await CheckAdmissionReleasedAsync(gateway, guard.Token);
+    }
+
+    private static async Task CheckTerminalQueuedBehindItemAsync(CancellationToken token)
+    {
+        var options = new JsonRpcBridgeOptions { StreamWindow = 1 };
+        await using var gateway = new JsonRpcBridgeDispatcher(options);
+        var schema = SharpLinkSchemaCodec.Decode(SharpLinkGeneratedSchemas.Get<IJsonGateway>());
+        var method = schema.Methods.Single(candidate => candidate.Name == nameof(IJsonGateway.RangeAsync));
+        var route = new JsonRpcBridgeDispatcher.Route(schema, method,
+            static (_, _, _) => throw new InvalidOperationException("The test drives the output stream directly."));
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var frames = new List<JsonElement>();
+        var session = new JsonRpcBridgeDispatcher.Session(gateway, "peer", null, send: (message, ct) =>
+        {
+            frames.Add(Parse(message));
+            return frames.Count == 1 ? new ValueTask(resume.Task.WaitAsync(ct)) : ValueTask.CompletedTask;
+        });
+
+        await session.RunAsync(DriveWritesAsync, token);
+        Check(frames.Count == 2 && frames[0].GetProperty("method").ValueEquals("$/stream/item"));
+        Check(frames[1].GetProperty("method").ValueEquals("$/stream/complete"));
+        var terminal = frames[1].GetProperty("params");
+        Check(terminal.GetProperty("count").GetInt32() == 1 && Error(terminal) == -32001);
+
+        async ValueTask<byte[]?> DriveWritesAsync(CancellationToken transport)
+        {
+            using var call = new JsonRpcBridgeDispatcher.Call(new SharpLinkCallContextSnapshot("peer", null),
+                options.RequestTimeout, transport, expiresFirst: false);
+            var stream = new JsonRpcBridgeDispatcher.OutputStream(call, "st:1", options, route, session, transport);
+            call.Credit = stream.Credit;
+            await stream.WaitForCreditAsync(call.Token);
+            var item = stream.SendItemAsync(new byte[sizeof(int)], call.Token).AsTask();
+            Task terminalSend;
+            try
+            {
+                Check(frames.Count == 1 && !item.IsCompleted);
+                call.Cancel();
+                // CompleteAsync runs synchronously up to the occupied send gate. The item
+                // cannot finish until after the terminal send has reached that wait.
+                var error = new SharpLinkException(SharpLinkErrorCode.Cancelled, "Cancelled.");
+                terminalSend = stream.CompleteAsync(error, transport).AsTask();
+                Check(!terminalSend.IsCompleted && frames.Count == 1);
+            }
+            finally { resume.TrySetResult(); }
+            await Task.WhenAll(item, terminalSend).WaitAsync(transport);
+            return null;
+        }
+    }
+
+    private sealed class PausedItemOutput : MemoryStream
+    {
+        internal readonly TaskCompletionSource ItemWritten = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource Resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _flushes;
+
+        public override Task FlushAsync(CancellationToken cancellationToken)
+        {
+            if (++_flushes != 2) return Task.CompletedTask;
+            ItemWritten.SetResult();
+            return Resume.Task.WaitAsync(cancellationToken);
+        }
+    }
+
+    private sealed class CancelDuringFlushInput(PausedItemOutput output) : MemoryStream
+    {
+        private int _reads;
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (buffer.IsEmpty) return 0;
+            string frame;
+            switch (++_reads)
+            {
+                case 1:
+                    // One item finishes normally at EOF without ever needing another credit.
+                    frame = """{"jsonrpc":"2.0","id":7,"method":"IJsonGateway.RangeAsync","params":[1]}""";
+                    break;
+                case 2:
+                    await output.ItemWritten.Task.WaitAsync(cancellationToken);
+                    var ack = Encoding.UTF8.GetString(output.ToArray()).Split('\n')[0];
+                    var id = Parse(Encoding.UTF8.GetBytes(ack)).GetProperty("result").GetProperty("streamId").GetString();
+                    frame = $$$"""{"jsonrpc":"2.0","method":"$/stream/cancel","params":{"streamId":"{{{id}}}"}}""";
+                    break;
+                default:
+                    // The session reads again only after dispatching the cancellation.
+                    output.Resume.TrySetResult();
+                    return 0;
+            }
+            return Encoding.UTF8.GetBytes(frame + "\n", buffer.Span);
+        }
     }
 
     [Test]

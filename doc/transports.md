@@ -1,17 +1,17 @@
 # 传输与部署
 
-SharpLink 的协议、错误、心跳和生命周期位于 transport 之上。内置 transport 共享同一 `ITransportConnection` 契约，但地址、所有权和平台限制不同。
+SharpLink 4.0 的内置传输共用 `SharpLink.Abstractions.ITransportConnection` 和 [Protocol v3](protocol-v3.md)。连接两端都要使用 v3，握手不会回退到旧协议。传输只负责交付有序字节，帧解析、心跳和 RPC 生命周期由框架处理。
 
 ## TCP 与 TLS
 
-仅本机开发：
+以下示例使用 `SharpLink.Server` 的 `SharpLinkServerBuilder` 和 `SharpLink.Client` 的 `SharpLinkClientBuilder`。在本机开发时可使用回环地址。
 
 ```csharp
 serverBuilder.UseTcp(19090);
 clientBuilder.UseTcp("127.0.0.1", 19090);
 ```
 
-跨主机部署应选择明确的监听地址、受信证书和应用认证器。使用默认强制 TLS 加密选项：
+跨主机部署应选择明确的监听地址、受信证书和应用认证器。下面的 TLS 选项来自 `System.Net.Security`，`listenAddress` 为 `System.Net.IPAddress`，`serverIp` 为 IP 地址字符串。
 
 ```csharp
 var serverTlsOptions = new SslServerAuthenticationOptions
@@ -32,29 +32,26 @@ clientBuilder
     .UseAuthenticator(clientAuthenticator);
 ```
 
-`UseTcp(port)` 默认绑定 `IPAddress.Loopback`。显式指定地址（或使用 `ListenOn(IPAddress)`）与启用 TLS/应用认证是不同的决定。非 loopback 内置 TCP 的两个 Build 门禁相互独立：缺少强制 TLS 加密时才需要 `AllowUnencrypted()`；缺少必需应用认证时才需要 `AllowUnauthenticated()`。生产部署不要默认选择这些例外。
+`UseTcp(port)` 默认绑定 `IPAddress.Loopback`。服务端直接传 `IPAddress`，也可以使用 `UseTcp(port).ListenOn(IPAddress.Parse(ip))`。客户端的 `UseTcp(string ip, int port)` 及其 TLS 重载接收 IP 地址字符串。需要按 DNS 名解析时，请使用 [`UseDnsEndpoints`](resilience.md#动态解析器与-dns)。
 
-3.0 移除了 Server 两个旧的字符串地址重载：`UseTcp(port, stringIp, backlog)` 与
-`UseTcp(port, tlsOptions, stringIp, backlog, tlsHandshakeTimeout)`。需显式解析字符串，
-改用 `UseTcp(port, IPAddress.Parse(ip), backlog)` 或
-`UseTcp(port, tlsOptions, IPAddress.Parse(ip), backlog, tlsHandshakeTimeout)`；
-也可使用 `UseTcp(port).ListenOn(IPAddress.Parse(ip))`。建议持有 `IPAddress`
-时直接传值，避免无意义的 `ToString()` / `Parse()` 往返。Client 端
-`UseTcp(string ip, int port)` 及其 TLS 重载**保持不变**（当前要求 IP 字符串）。
+非回环地址上的内置 TCP 监听器在 `Build()` 时分别检查强制 TLS 加密和必需应用认证。缺少强制加密时需要显式调用 `AllowUnencrypted()`，缺少必需应用认证时需要显式调用 `AllowUnauthenticated()`。跨主机部署请优先采用上面的配置。启用 [Peer RPC](peer-rpc.md) 时正反两个方向共享同一条 TLS 连接，应用身份分别认证。另见[安全配置](security.md)。
 
-TLS 先于 SharpLink 握手完成，拥有独立超时（默认 10 秒）。Client 默认使用 .NET 证书校验。直接 TCP TLS 的选项需要指定 `TargetHost`；多 endpoint TLS factory 保留显式 `TargetHost`，未指定时才取 endpoint `Authority`，TCP 再回退到地址 `Host`。
+TLS 先于 SharpLink 握手完成，拥有独立超时（默认 10 秒）。Client 默认使用 .NET 证书校验。直接 TCP TLS 的选项需要指定 `TargetHost`。多 endpoint TLS factory 保留显式 `TargetHost`，未指定时才取 endpoint `Authority`，TCP 再回退到地址 `Host`。
 
 ## Unix-domain socket
 
-UDS 适合同机 Unix 进程。路径生命周期属于部署者；异常退出可能留下 socket 文件，重启脚本应只清理自己拥有且确认无监听者的路径。运行前检查 `Socket.OSSupportsUnixDomainSockets`。
+UDS 适合同机 Unix 进程。路径生命周期属于部署者。异常退出可能留下 socket 文件，重启脚本应只清理自己拥有且确认无监听者的路径。运行前检查 `Socket.OSSupportsUnixDomainSockets`。
 
 ## NamedPipe
 
-NamedPipe 适合同机 IPC。Windows 地址包含 server name 和 pipe name；其他受支持平台使用 .NET NamedPipe 实现。逻辑 pipe name 禁止路径语法，避免把名称误当文件路径。
+NamedPipe 适合同机 IPC。Windows 地址包含 server name 和 pipe name。其他受支持平台使用 .NET NamedPipe 实现。逻辑 pipe name 禁止路径语法，避免把名称误当文件路径。
 
 ## AnonymousPipe
 
-Server 通过 `IAnonymousPipeAllocator.AllocateAsync` 创建一次性 offer，再把两个句柄安全传给子进程。句柄是凭据：不要记录、复用或放入异常文本。子进程继承后，父进程调用 `CompleteHandleTransfer` 关闭本地 client-handle 副本；同进程客户端必须调用 `offer.CreateLocalClientTransportFactory()` 并将工厂传给 `UseTransport`，以共用安全句柄所有权；不要把两个句柄字符串交给同进程客户端，否则双方可能重复关闭同一个底层句柄。local factory 消费 offer 后，`CompleteHandleTransfer` / offer Dispose 不关闭连接句柄，连接释放负责清理。
+服务端通过 `SharpLink.Runtime` 中的 `IAnonymousPipeAllocator.AllocateAsync` 创建一次性 offer。句柄是凭据，请勿记录、复用或放入异常文本。
+
+- 跨进程时，安全地把两个句柄传给子进程。子进程继承后，父进程调用 `CompleteHandleTransfer()` 关闭本地的客户端句柄副本。
+- 同进程时，调用 `clientBuilder.UseTransport(offer.CreateLocalClientTransportFactory())`。工厂接管句柄后由连接清理，释放 offer 不会关闭这些句柄。传递两个句柄字符串可能导致双方重复关闭同一个底层句柄。
 
 AnonymousPipe 不支持自动重连或多 endpoint 池。每个新连接都需要新 offer。
 
@@ -62,19 +59,34 @@ AnonymousPipe 不支持自动重连或多 endpoint 池。每个新连接都需�
 
 SharedMemory 是显式选择的同用户、同机器传输，数据走两个有界 ring，控制通道负责握手和通知。它不是跨机器协议，也不是持久化队列。名称映射和控制端点必须由同一安全主体访问。
 
-每方向容量必须是 64 KiB 到 256 MiB 的 2 次幂；默认按 Profile 为 LowLatency 1 MiB、Balanced 8 MiB、Throughput 32 MiB。无法直接写入 ring 的帧通过有界 spill/staging 路径处理，仍受 send queue 和 protocol frame 上限约束。
+每方向容量必须是 64 KiB 到 256 MiB 的 2 次幂。默认按 Profile 为 LowLatency 1 MiB、Balanced 8 MiB、Throughput 32 MiB。无法直接写入 ring 的帧通过有界 spill/staging 路径处理，仍受 send queue 和 protocol frame 上限约束。
 
 ## 自定义 transport
 
-稳定扩展面是 `IClientTransportFactory`、`IServerTransportListener` 和
-`ITransportConnection`，不是直接构造 `RpcSession`。每次 Connect/Accept 返回一个独立拥有
-的连接，并把所有权转移给 Client/Server；成功返回后，factory/listener 不得再释放该连接。
-连接失败发生在返回前时，创建者负责逆序清理已物化的资源。
+在 `SharpLink.Abstractions` 中实现 `IClientTransportFactory` 或 `IServerTransportListener`。每次 `ConnectAsync` 或 `AcceptAsync` 都要返回一个独立的 `ITransportConnection`。连接成功返回后，所有权转移给客户端或服务端，创建者不得再次释放它。返回前失败时，由创建者逆序清理已经取得的资源。使用双向调用时，请给每条活跃连接分配稳定且唯一的 `Id`，供监听端按会话精确寻址。
+
+### 可选写入能力
+
+实现普通 `Input` 和 `Output` 即可接入。需要优化批量写入的传输可选用同一命名空间下的两个接口。
+
+- `IVectoredWriteTransport.WriteVectoredAsync` 按顺序接收多个帧缓冲，允许直接提交分段数据。
+- `IMultiLaneTransport.WriteLaneAsync` 和 `WriteLaneVectoredAsync` 接收单帧或连续同优先级的帧。两种能力都提供时，发送端优先使用 `IMultiLaneTransport`。
+
+发送端串行提交，接收端的单个 `Input` 必须按提交顺序交付，即使优先级发生变化也要保持顺序。若底层有多条独立流，必须先实现跨流保序才能声明该能力。同一 RPC 流的 `StreamData` 和 `StreamComplete` 都走 `BulkStream` 队列，结束帧不能越过数据帧。提交完成后不得保留借用的缓冲，写入失败或取消时不要自行重发整批数据。接口约定见[传输能力定义](../src/SharpLink.Abstractions/TransportCapabilities.cs)。
+
+### 最小连接实现
 
 下面是最小的 stream-backed 连接形状。真实实现还应按项目策略保留并聚合多个 cleanup
 异常，但无论某一步是否失败，都必须继续释放其余资源。
 
 ```csharp
+using System.IO;
+using System.IO.Pipelines;
+using System.Net;
+using System.Threading;
+using System.Threading.Tasks;
+using SharpLink.Abstractions;
+
 sealed class CustomTransportConnection : ITransportConnection
 {
     private readonly Stream _stream;
@@ -122,14 +134,14 @@ sealed class CustomTransportConnection : ITransportConnection
 }
 ```
 
-Session 是 transport 的唯一直接 owner：`Fault`、shutdown 和 `DisposeAsync` 可以竞争，但
+会话直接持有传输连接。`Fault`、shutdown 和 `DisposeAsync` 可以竞争，但
 transport 的 `DisposeAsync` 只会启动一次，所有显式 Session disposal 等待者观察同一个
-结果。EOF 或物理错误应由 transport 完成/fault Input/Output 暴露；不要再维护第二个
+结果。EOF 或物理错误应由 transport 完成/fault Input/Output 暴露。不要再维护第二个
 `isConnected` 回调。不要让多个 Client/Server 隐式共享一个可释放 factory/listener。
 
 内置流式 transport（包括 TLS）和 AnonymousPipe 在发送泵已停止且所有输出操作实际结束后，
 若该泵故障赢得 Session 的终止状态，清理会丢弃尚未成功完成的输出缓冲，不会通过 disposal
-再次发送它们。写入失败前可能已有部分字节到达对端，因此调用结果仍可能未知；这不是自动重试。
+再次发送它们。写入失败前可能已有部分字节到达对端，因此调用结果仍可能未知。这不是自动重试。
 正常 `DisposeAsync`、graceful drain 和自定义 transport 保留原有完成契约。先发生的 shutdown
 或其他来源故障仍决定 Session 的终止原因。
 
@@ -143,8 +155,8 @@ transport 的 `DisposeAsync` 只会启动一次，所有显式 Session disposal 
 
 ## 可运行矩阵
 
-`demo/TransportMatrix` 在一个进程内依次完成 TCP、NamedPipe、UDS（平台支持时）、SharedMemory 和 AnonymousPipe 请求。跨进程所有权见 `demo/SeparatedServer`/`SeparatedClient`；TLS、断连和平台异常场景由 IntegrationTests 覆盖。
+[TransportMatrix 示例](../demo/TransportMatrix/Program.cs) 在一个进程内依次完成 TCP、NamedPipe、UDS（平台支持时）、SharedMemory 和 AnonymousPipe 请求。跨进程所有权见 `demo/SeparatedServer`/`SeparatedClient`。TLS、断连和平台异常场景由 IntegrationTests 覆盖。
 
 ## NativeAOT
 
-发布前对实际应用入口执行 NativeAOT，而不只编译类库。契约、DTO、Adapter 与动态模块必须保持生成器可发现；NativeAOT 不支持运行时加载未知插件程序集，动态模块模式适用于 JIT 部署。
+发布前对实际应用入口执行 NativeAOT，而不只编译类库。契约、DTO、Adapter 与动态模块必须保持生成器可发现。NativeAOT 不支持运行时加载未知插件程序集，动态模块模式适用于 JIT 部署。

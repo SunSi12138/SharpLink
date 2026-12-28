@@ -8,7 +8,8 @@ public static class SharpLinkSchemaCodec
     // Only decoder-owned tables have immutable backing storage, including every nested field list.
     // This lets repeated invocations use the original validated depth and type limits.
     internal sealed class ValidatedTypeTable(SchemaTypeDescriptor[] types)
-        : System.Collections.ObjectModel.ReadOnlyCollection<SchemaTypeDescriptor>(types) { }
+        : System.Collections.ObjectModel.ReadOnlyCollection<SchemaTypeDescriptor>(types)
+    { }
 
     /// <summary>Validates the schema and emits its canonical UTF-8 form, including all non-default annotations.</summary>
     public static byte[] Encode(SharpLinkContractSchema schema, SharpLinkSchemaValidationOptions? options = null)

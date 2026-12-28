@@ -5,7 +5,12 @@ namespace SharpLink.Interop.JsonRpc;
 /// <summary>Limits and authorization policy for a JSON-RPC gateway.</summary>
 public sealed class JsonRpcBridgeOptions
 {
-    /// <summary>Maximum size of a message or batch in bytes, including framing inside the JSON document.</summary>
+    /// <summary>Maximum UTF-8 size of an incoming JSON message, a normal outgoing message or a batch, in bytes.</summary>
+    /// <remarks>
+    /// Standalone errors have a separate 16 KiB budget. Stream completion messages use the larger of
+    /// this limit and 16 KiB. Allow at least <c>Math.Max(MaxJsonPayloadBytes, 16384)</c> bytes per
+    /// outgoing JSON document in transport and client limits, plus any framing such as an NDJSON newline.
+    /// </remarks>
     public int MaxJsonPayloadBytes { get; init; } = 1024 * 1024;
 
     /// <summary>Maximum JSON nesting depth.</summary>
