@@ -22,6 +22,7 @@ import tempfile
 import time
 
 import quic_batching as batching
+import quic_fairness as fairness
 
 
 KINDS = ("unary", "named", "duplex")
@@ -49,11 +50,11 @@ def options():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--mode", choices=("smoke", "p99"), required=True)
     parser.add_argument("--scenario", choices=("paired", "connections", "offloads", "windows", "builds", "mapping",
-                                              "fanout", "workers", "cohort", "shards", "density", "initial", "batching"),
+                                              "fanout", "workers", "cohort", "shards", "density", "initial", "batching", "fairness"),
                         default="paired",
                         help="Compare transports, topology, virtual offloads, receive windows, QUIC builds, session "
                              "mapping, pool size, worker assignment, prepared pools across builds, QUIC parent counts, "
-                             "session density, initial connections or client batching and offloads")
+                             "session density, initial connections, batching and offloads or fair admission")
     parser.add_argument("--baseline-dll", type=Path, help="Reference probe from a compatible build")
     parser.add_argument("--clean-link", action="store_true", help="Compare builds without netem delay or loss")
     parser.add_argument("--measure-pressure", action="store_true",
@@ -79,6 +80,8 @@ def options():
         defaults.update(concurrency=64)
     if args.scenario == "batching":
         defaults.update(batching.WORKLOAD)
+    if args.scenario == "fairness":
+        defaults.update(fairness.WORKLOAD)
     for key, value in defaults.items():
         if getattr(args, key) is None:
             setattr(args, key, value)
@@ -113,6 +116,9 @@ def options():
                                            and args.concurrency == 64 and args.count == 3000 and args.warmup == 0
                                            and (args.delay_ms, args.loss_pct) == (20, 0.1)):
         parser.error("initial requires p99, 8 rounds, 8 base sessions, concurrency 64, 3000 calls, no warmup "
+                     "and 20 ms / 0.1% per direction")
+    if args.scenario == "fairness" and any(getattr(args, k) != v for k, v in fairness.WORKLOAD.items()):
+        parser.error("fairness requires p99, 8 rounds, 3 sessions, concurrency 64, 3000 calls, 30 warmups "
                      "and 20 ms / 0.1% per direction")
     builds = args.scenario in ("builds", "cohort")
     if builds != (args.baseline_dll is not None) or (args.clean_link and args.scenario != "builds"):
@@ -327,6 +333,8 @@ def probe_settings(args, role, transport, window):
     if window:
         require(transport == "quic" and window in WINDOWS, "invalid receive window arm")
         settings += (f"SHARPLINK_QUIC_WINDOW={window}",)
+    if args.scenario == "fairness":
+        fairness.check_arm(args, transport, window)
     if args.scenario == "workers" and role == "client" and args.policy != "balanced":
         settings += (f"SHARPLINK_QUIC_MAPPING={args.policy}/0",)
     if args.scenario in ("shards", "density", "initial", "batching"):
@@ -358,6 +366,8 @@ def probe_arguments(args, role, transport, port, ca):
     if role == "server":
         return command + (str(args.count),)
     command += (str(args.sessions), str(args.concurrency), str(args.count), "mixed", str(args.warmup))
+    if args.scenario == "fairness":
+        return ("client-fairness", *command[1:], args.policy)
     return command + (args.profile,) if batch_client else command
 
 
@@ -619,6 +629,9 @@ def validate_topology(data, args, transport):
     expected = dict(transport=transport, count=args.count, sessions=args.sessions, concurrency=args.concurrency,
                     warmup=args.warmup, workload="mixed", errors=0, topologyValid=True, authenticated=True,
                     physicalConnections=parents)
+    if args.scenario == "fairness":
+        fairness.check_arm(args, transport)
+        expected.update(dialAttempts=3, streamsOpened=3, mapping=None, workers=None, initial=None)
     if args.scenario == "shards":
         require(transport == "quic", "shards requires QUIC")
         expected.update(dialAttempts=args.sessions, streamsOpened=args.sessions, workers=None)
@@ -713,10 +726,14 @@ def validate(data, args, transport, folder, window):
         else:
             validate_mapping(data, args)
     cpu = cpu_cost(data["cpu"], server["cpu"], args.count)
-    if args.scenario in ("density", "initial", "batching"):
+    if args.scenario in ("density", "initial", "batching", "fairness"):
         require(math.isclose(data["elapsedSeconds"], cpu["client"]["elapsedMs"] / 1000),
                 "throughput interval differs from client measurement window")
     initial = validate_initial(data, report, args) if args.scenario in ("initial", "batching") else {}
+    if args.scenario == "fairness":
+        initial["fairness"] = fairness.validate(data, report, args, quantiles)
+    else:
+        require(data.get("fairness") is None, "unexpected admission control")
     policy = (data.get("initial") or {}).get("batching")
     if args.scenario == "batching":
         batching.check_policy(policy, args.profile)
@@ -786,7 +803,7 @@ def shard_options(args, arm):
 def measure(dotnet, args, number, arm):
     transport, _, mode = arm.partition(":")
     window = mode if args.scenario == "windows" else None
-    if args.scenario in ("mapping", "workers"):
+    if args.scenario in ("mapping", "workers", "fairness"):
         args = copy(args)
         args.policy = mode
         args.rotation = (number - 1) % 3
@@ -843,15 +860,17 @@ def measure(dotnet, args, number, arm):
                     f"no egress traffic or unexpected link loss on {name}: {tx}")
             stats["linkTx"] = tx
             delta[direction] = stats
+    if args.scenario == "fairness":
+        fairness.check_network(delta)
     result = validate(data, args, transport, folder, window) | dict(round=number, arm=arm, network=delta)
-    if args.scenario in ("fanout", "workers", "cohort", "shards", "density", "initial", "batching"):
+    if args.scenario in ("fanout", "workers", "cohort", "shards", "density", "initial", "batching", "fairness"):
         result["pool"] = pool_load(data)
         if mode == "owned":
             require(result["pool"]["peakCallsPerSession"] == 1, "worker failed to isolate concurrent calls")
     result["receiveBufferOverflows"] = sum(v["protocol"]["UdpRcvbufErrors"] for v in delta.values())
-    if args.scenario in ("builds", "cohort", "shards", "density", "initial", "batching"):
+    if args.scenario in ("builds", "cohort", "shards", "density", "initial", "batching", "fairness"):
         result["probeSha256"] = digest(args.dll)
-    if args.scenario in ("density", "initial", "batching"):
+    if args.scenario in ("density", "initial", "batching", "fairness"):
         result.update(concurrency=data["concurrency"], dialAttempts=data["dialAttempts"],
                       streamsOpened=data["streamsOpened"])
     save(folder / "result.json", result)
@@ -863,11 +882,14 @@ def run_order(scenario, rounds, concurrency=None):
     if scenario == "paired":
         return [["tcp", "quic"] if i % 2 == 0 else ["quic", "tcp"] for i in range(rounds)]
 
-    if scenario in ("shards", "density", "initial", "batching"):
+    if scenario in ("shards", "density", "initial", "batching", "fairness"):
         # A balanced Latin square. Each arm occupies every position and
         # immediately precedes every other arm once per four-round block.
         require(rounds == 8 or (scenario == "shards" and rounds == 4), "incomplete topology control")
-        if scenario == "batching":
+        if scenario == "fairness":
+            require(concurrency == 64, "wrong fairness concurrency")
+            arms = fairness.ARMS
+        elif scenario == "batching":
             require(concurrency == 64, "wrong batching concurrency")
             arms = batching.ARMS
         elif scenario == "initial":
@@ -877,6 +899,8 @@ def run_order(scenario, rounds, concurrency=None):
             arms = list(SHARD_PARENTS if scenario == "shards" else density_arms(concurrency))
         plan = [[arms[(start + step) % 4] for step in (0, 1, 3, 2)]
                 for start in (0, 2, 1, 3) * (rounds // 4)]
+        if scenario == "fairness":
+            return plan[:4] + [order[::-1] for order in plan[:4]]
         if scenario == "initial":
             # Keep each topology's pair adjacent. Invert every pair in the
             # second block so each of the eight arms occupies every slot once.
@@ -945,6 +969,10 @@ def controls(rows, plan, scenario):
         require(len({row["probeSha256"] for row in rows}) == 1, "probe changed during shard comparison")
         comparisons = [("quic:three", "quic:split"), ("quic:three", "quic:shared"),
                        ("quic:eight", "quic:three"), ("quic:eight", "quic:split")]
+    elif scenario == "fairness":
+        require(plan == run_order("fairness", len(plan), 64), "unbalanced fairness order")
+        fairness.check_results(rows)
+        comparisons = fairness.COMPARISONS
     elif scenario == "batching":
         require(plan == run_order("batching", len(plan), 64), "unbalanced batching order")
         batching.check_results(rows)
@@ -1003,8 +1031,11 @@ def controls(rows, plan, scenario):
                 ratios["firstCall"] = ratio(a["firstCallUs"], b["firstCallUs"])
             if scenario in ("cohort", "shards", "density", "initial", "batching"):
                 ratios["preparation"] = ratio(a["prepareUs"], b["prepareUs"])
-            if scenario in ("builds", "cohort", "shards", "density", "initial", "batching"):
+            if scenario in ("builds", "cohort", "shards", "density", "initial", "batching", "fairness"):
                 ratios["allocated"] = ratio(a["cpu"]["allocatedBytesPerRpc"], b["cpu"]["allocatedBytesPerRpc"])
+            if scenario == "fairness":
+                ratios["maxBeforeService"] = ratio(a["fairness"]["maxBeforeServiceUs"],
+                                                   b["fairness"]["maxBeforeServiceUs"])
             if scenario == "batching":
                 denominator = batching.cost_metrics(b)
                 ratios.update({k: ratio(v, denominator[k]) for k, v in batching.cost_metrics(a).items()})
@@ -1060,12 +1091,13 @@ def main():
     plan = run_order(args.scenario, args.rounds, args.concurrency)
     params = {key: value for key, value in vars(args).items() if key not in ("output", "dll", "baseline_dll")}
     save(args.output / "manifest.json", dict(
-        schema=13 if args.scenario == "batching" else 12, parameters=params, order=plan,
+        schema={"batching": 13, "fairness": 14}.get(args.scenario, 12), parameters=params, order=plan,
         load="closed-loop-mixed", latencyUnit="us",
         utcStart=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), runnerUid=os.getuid(),
         kernel=platform.release(), architecture=platform.machine(), python=platform.python_version(),
         workflowSha=os.environ.get("GITHUB_SHA"), scriptSha256=digest(Path(__file__)),
         **({"batchingSha256": digest(Path(batching.__file__))} if args.scenario == "batching" else {}),
+        **({"fairnessSha256": digest(Path(fairness.__file__))} if args.scenario == "fairness" else {}),
         binaries={p.name: digest(p) for p in sorted(args.dll.parent.glob("SharpLink*.dll"))},
         baselineBinaries=({p.name: digest(p) for p in sorted(args.baseline_dll.parent.glob("SharpLink*.dll"))}
                           if args.baseline_dll else None),
@@ -1099,7 +1131,7 @@ def main():
                 report.update(compare(report["rounds"]))
             else:
                 report["comparisons"] = controls(report["rounds"], plan, args.scenario)
-                if args.scenario in ("density", "initial", "batching"):
+                if args.scenario in ("density", "initial", "batching", "fairness"):
                     report["cipherSuite"] = report["rounds"][0]["cipherSuite"]
         report["receiveBufferOverflows"] = {r["arm"] + "/" + str(r["round"]): r["receiveBufferOverflows"]
                                             for r in report["rounds"] if r["receiveBufferOverflows"]}

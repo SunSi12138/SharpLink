@@ -748,5 +748,157 @@ class BatchingTests(unittest.TestCase):
                 controls(subset, plan, "batching")
 
 
+class FairnessTests(unittest.TestCase):
+    def test_fixed_fairness_workload_and_probe_commands(self):
+        def parse(*extra):
+            argv = ["probe", "--scenario", "fairness", "--mode", "p99", "--dll", __file__, "--output", "unused"]
+            with patch("sys.argv", argv + list(extra)), redirect_stderr(StringIO()):
+                return runner["options"]()
+
+        args = parse()
+        self.assertEqual((args.rounds, args.count, args.warmup, args.sessions, args.concurrency,
+                          args.delay_ms, args.loss_pct, args.seed), (8, 3000, 30, 3, 64, 20, 0.1, 7331))
+        for change in (("--mode", "smoke"), ("--rounds", "4"), ("--sessions", "8"), ("--concurrency", "16"),
+                       ("--warmup", "0"), ("--count", "3003"), ("--loss-pct", "0.01"), ("--delay-ms", "15"),
+                       ("--clean-link",), ("--measure-pressure",), ("--baseline-dll", __file__)):
+            with self.subTest(change=change), self.assertRaises(SystemExit):
+                parse(*change)
+        for arm in runner["fairness"].ARMS:
+            transport, args.policy = arm.split(":")
+            for role in ("client", "server"):
+                self.assertEqual(runner["probe_settings"](args, role, transport, None), ("SHARPLINK_QUIC_COUNTERS=1",))
+                command = runner["probe_arguments"](args, role, transport, 42, "ca")
+                self.assertEqual(command[0], "server" if role == "server" else "client-fairness")
+                self.assertEqual(command[-1], "3000" if role == "server" else args.policy)
+        args.policy = "drain"
+        for transport, window in (("tcp", None), ("quic-split", None), ("quic", "stream")):
+            with self.assertRaises(RuntimeError):
+                runner["probe_settings"](args, "client", transport, window)
+
+    @staticmethod
+    def trace(policy, inputs):
+        # Fill all three lanes. The final head can enter lane zero only after
+        # one completion (rolling) or the entire first batch (drain).
+        last = len(inputs) * 3
+        count = last + 1
+        events = []
+        trace = dict(policy=policy, byteLimit=256 << 10, callLimit=8, measuredStarted=1,
+                     measuredFinished=1001, invoked=[100] * last + [500], events=events)
+        data = dict(count=count, concurrency=64, fairness=trace, errors=0, failures=[None] * count,
+                    operations=[kind for kind in inputs for _ in range(3)] + ["named"],
+                    clockHz=1000, elapsedSeconds=1, started=[5] * count, finished=[200] * last + [700],
+                    sessionIds=["a/0", "a/4", "a/8"], serverSessionIds=[f"b/{i % 3 * 4}" for i in range(count)])
+
+        def add(i, action, at, gen=1):
+            events.append(dict(id=i, action=action, at=at, lane=i % 3 if gen else -1, generation=gen))
+
+        for i in range(last):
+            add(i, "queue", 10 + 2 * i, 0)
+            add(i, "admit", 11 + 2 * i)
+        add(last, "queue", 90, 0)
+        gen = 1 if policy == "rolling" else 2
+        for i in range(last):
+            add(i, "release", 250 + i)
+            if i == (0 if policy == "rolling" else last - 3):
+                add(last, "admit", 250 + i, gen)
+        add(last, "release", 750, gen)
+        return data
+
+    def test_independent_replay_of_byte_call_and_generation_limits(self):
+        validate = runner["fairness"].validate
+        for inputs in (["unary"] * 8, ["named"] * 4, ["named"] * 3 + ["duplex"]):
+            for policy in ("drain", "rolling"):
+                data = self.trace(policy, inputs)
+                args = SimpleNamespace(policy=policy, count=data["count"])
+                calls = [dict(id=i, started=t + i) for i, t in enumerate(data["fairness"]["invoked"])]
+                result = validate(data, dict(calls=calls), args, runner["quantiles"])
+                self.assertEqual(result["generations"], [1 if policy == "rolling" else 2, 1, 1])
+                self.assertEqual(result["peakPermitsPerSession"], len(inputs))
+                self.assertGreater(result["maxQueueUs"], 0)
+                self.assertGreater(result["maxOtherDispatches"], 0)
+                data["fairness"]["policy"] = args.policy = "rolling" if policy == "drain" else "drain"
+                with self.assertRaises(RuntimeError):
+                    validate(data, dict(calls=calls), args, runner["quantiles"])
+
+    def test_reject_malformed_fairness_events_and_late_calls(self):
+        good = self.trace("drain", ["named"] * 4)
+        args = SimpleNamespace(policy="drain", count=13)
+        report = dict(calls=[dict(id=i, started=t + 1) for i, t in enumerate(good["fairness"]["invoked"])])
+        for index, change in [(0, dict(at=0)), (1, dict(lane=2)), (1, dict(generation=True)),
+                              (1, dict(id=2)), (2, dict(id=0)), (-1, dict(at=699)), (-1, dict(action="fail"))]:
+            bad = deepcopy(good)
+            bad["fairness"]["events"][index].update(change)
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                runner["fairness"].validate(bad, report, args, runner["quantiles"])
+        for field, value in [("byteLimit", 257 << 10), ("callLimit", 9), ("invoked", [1] * 13),
+                             ("events", good["fairness"]["events"][:-1])]:
+            bad = good | dict(fairness=good["fairness"] | {field: value})
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                runner["fairness"].validate(bad, report, args, runner["quantiles"])
+        for change in (dict(serverSessionIds=["b/0"] * 13), dict(errors=1), dict(failures=["error"] * 13),
+                       dict(clockHz=10, elapsedSeconds=100), dict(sessionIds=["a/4", "a/0", "a/8"])):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                runner["fairness"].validate(good | change, report, args, runner["quantiles"])
+
+    def test_dynamic_references_have_no_gate_and_require_three_dials(self):
+        fairness = runner["fairness"]
+        args = SimpleNamespace(scenario="fairness", policy="balanced", **fairness.WORKLOAD)
+        data = self.trace("drain", ["named"] * 4)
+        data["fairness"].update(policy="balanced", events=[], byteLimit=0, callLimit=0)
+        report = dict(calls=[dict(id=i, started=t + 1) for i, t in enumerate(data["fairness"]["invoked"])])
+        result = fairness.validate(data, report, SimpleNamespace(policy="balanced", count=13), runner["quantiles"])
+        self.assertEqual(result["maxQueueUs"], 0)
+        data["fairness"]["events"].append({})
+        with self.assertRaises(RuntimeError):
+            fairness.replay(data, "balanced")
+        for transport in ("quic", "quic-split"):
+            shared = transport == "quic"
+            ids = ["a" * 32 + f"/{4 * i}" for i in range(3)] if shared else [c * 32 + "/0" for c in "abc"]
+            sample = dict(transport=transport, sessions=3, count=3000, concurrency=64, warmup=30, workload="mixed",
+                          errors=0, topologyValid=True, authenticated=True, physicalConnections=1 if shared else 3,
+                          sessionIds=ids, callsPerServerSession=dict.fromkeys(ids, 1000), dialAttempts=3,
+                          streamsOpened=3, workers=None, mapping=None, initial=None)
+            runner["validate_topology"](sample, args, transport)
+            for change in (dict(dialAttempts=4), dict(streamsOpened=4), dict(mapping={}), dict(authenticated=False)):
+                with self.assertRaises(RuntimeError):
+                    runner["validate_topology"](sample | change, args, transport)
+
+    def test_fairness_plan_results_and_udp(self):
+        plan = runner["run_order"]("fairness", 8, 64)
+        arms = runner["fairness"].ARMS
+        self.assertEqual(plan[4:], [row[::-1] for row in plan[:4]])
+        for position in zip(*plan[:4], strict=True):
+            self.assertCountEqual(position, arms)
+        self.assertCountEqual([(a, b) for row in plan[:4] for a, b in zip(row, row[1:])],
+                              [(a, b) for a in arms for b in arms if a != b])
+        net = dict(dropped=1, linkTx=dict(dropped=0, errors=0),
+                   protocol=dict(UdpOutDatagrams=20, UdpSndbufErrors=0, UdpRcvbufErrors=0, UdpInErrors=0))
+        rows = []
+        for n, order in enumerate(plan, 1):
+            for arm in order:
+                transport, policy = arm.split(":")
+                rows.append(dict(arm=arm, round=n, transport=transport, runtime="10", cipherSuite="AES",
+                                 probeSha256="same", concurrency=64, pool=dict(sessions=3), streamsOpened=3,
+                                 dialAttempts=3, physicalConnections=1 if transport == "quic" else 3,
+                                 authenticated=True, topologyValid=True, receiveBufferOverflows=0, errors=0,
+                                 fairness=dict(policy=policy, maxBeforeServiceUs=2 if policy == "drain" else 4),
+                                 throughput=100, cpu=dict(totalUsPerRpc=4, allocatedBytesPerRpc=200),
+                                 metrics={k: dict(p99Us=10) for k in runner["KINDS"]},
+                                 network=dict(serverToClient=net, clientToServer=net)))
+        controls = runner["controls"]
+        result = controls(rows, plan, "fairness")["quic:drain/quic:rolling"]
+        self.assertEqual(len(result["ratios"]), 8)
+        self.assertEqual(result["median"]["maxBeforeService"], 0.5)
+        for change in (dict(physicalConnections=3), dict(streamsOpened=4), dict(probeSha256="other"),
+                       dict(runtime="11"), dict(cipherSuite="other"), dict(errors=1), dict(topologyValid=False),
+                       dict(fairness=dict(policy="balanced"))):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                controls([rows[0] | change] + rows[1:], plan, "fairness")
+        for field in net["protocol"]:
+            bad = net | dict(protocol=net["protocol"] | {field: 0 if field == "UdpOutDatagrams" else 1})
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                runner["fairness"].check_network(dict(serverToClient=net, clientToServer=bad))
+
+
 if __name__ == "__main__":
     unittest.main()

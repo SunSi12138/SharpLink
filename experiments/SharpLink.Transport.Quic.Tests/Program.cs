@@ -55,7 +55,7 @@ internal static class Program
             return 0;
         }
         if ((args[0] == "client" && args.Length is 9 or 10) ||
-            (args[0] == "client-batching" && args.Length == 11))
+            (args[0] is ("client-batching" or "client-fairness") && args.Length == 11))
         {
             using var credential = ProbeCredential.ReadForEndpoint(endpoint);
             using var root = X509CertificateLoader.LoadCertificateFromFile(args[4]);
@@ -64,7 +64,8 @@ internal static class Program
                 int.Parse(args[7]), args[8], args.Length >= 10 ? int.Parse(args[9]) : 12, credential, timeout.Token,
                 ProbeMapping.Read(), Environment.GetEnvironmentVariable("SHARPLINK_QUIC_PARENTS"),
                 Environment.GetEnvironmentVariable("SHARPLINK_QUIC_INITIAL"),
-                args.Length == 11 ? ProbeBatching.Parse(args[10]) : null);
+                args[0] == "client-batching" ? ProbeBatching.Parse(args[10]) : null,
+                args[0] == "client-fairness" ? args[10] : null);
         }
         throw new ArgumentException("Unexpected arguments (see README).");
     }
@@ -160,7 +161,7 @@ internal static class Program
     internal static async Task<int> RunClientAsync(string transport, IPEndPoint endpoint, X509Certificate2 root,
         int sessions, int concurrency, int count, string workload, int warmup,
         ProbeCredential? credential, CancellationToken token, ProbeMapping? mapping = null, string? parents = null,
-        string? initial = null, SharpLinkPerformanceProfile? batching = null)
+        string? initial = null, SharpLinkPerformanceProfile? batching = null, string? fairnessPolicy = null)
     {
         if (mapping?.UsesWorkers == true)
         {
@@ -180,6 +181,13 @@ internal static class Program
         if (credential is null && !IPAddress.IsLoopback(endpoint.Address))
             throw new InvalidOperationException("Missing non-loopback client authentication.");
         var io = CreateIoObserver();
+        var fairness = fairnessPolicy is null ? null :
+            new ProbeFairness(fairnessPolicy, transport, sessions, concurrency, count, warmup);
+        if (fairness is not null && (credential is null || mapping is not null || io is not null ||
+            ProbeWindow.Selected is not null || parents is not null || initial is not null ||
+            batching is not null || workload != "mixed"))
+            throw new ArgumentException("Fairness requires authenticated mixed calls without other controls.");
+        var controlled = fairness?.Controlled == true;
         var expectedConnections = transport == "quic" ? 1 : sessions;
         int? initialConcurrency = initial switch
         {
@@ -212,7 +220,7 @@ internal static class Program
             ? new SocketClientTransportFactory(endpoint, tlsOptions: TestCertificates.ClientTls(root))
             : new QuicClientTransportFactory(endpoint, "localhost", root, ProbeWindow.Selected?.Create(),
                 physicalConnections: expectedConnections), io);
-        await using var clients = new ProbeClients(mapping);
+        await using var clients = new ProbeClients(mapping, controlled);
         clients.Build(factory, sessions, credential, transport == "tcp" ? trace : null, initialConcurrency, batching);
         // Readiness is published per session after the authenticated SharpLink handshake.
         // A transport open alone can complete synchronously on a shared QUIC connection.
@@ -260,12 +268,25 @@ internal static class Program
                 if (workers is not null)
                     workers[id] = worker;
                 var start = started[id] = Stopwatch.GetTimestamp();
+                var lane = -1;
                 try
                 {
-                    serverSessionIds[id] = await Payload.InvokeAsync(
-                        clients.Select(mapping?.Policy == "owned" ? worker : id), operations[id], id,
-                        authenticated, deadline.Token);
+                    if (controlled)
+                        lane = await fairness!.EnterAsync(id, deadline.Token);
+                    if (fairness is not null)
+                    {
+                        deadline.Token.ThrowIfCancellationRequested();
+                        fairness.Invoked[id] = Stopwatch.GetTimestamp();
+                        if (fairness.Invoked[id] - start >= 15 * Stopwatch.Frequency)
+                            throw new TimeoutException("Deadline elapsed before invocation.");
+                    }
+                    var service = controlled ? clients.SelectLane(lane) :
+                        clients.Select(mapping?.Policy == "owned" ? worker : id);
+                    var sessionId = await Payload.InvokeAsync(service, operations[id], id, authenticated, deadline.Token);
                     var end = finished[id] = Stopwatch.GetTimestamp();
+                    if (fairness is not null && (deadline.IsCancellationRequested || end - start >= 15 * Stopwatch.Frequency))
+                        throw new TimeoutException("Deadline elapsed before the response was verified.");
+                    serverSessionIds[id] = sessionId;
                     latencyUs[id] = Stopwatch.GetElapsedTime(start, end).TotalMicroseconds;
                 }
                 catch (Exception ex) when (!token.IsCancellationRequested)
@@ -275,6 +296,11 @@ internal static class Program
                         ? "callerDeadline" : ex.GetType().Name;
                     if (Interlocked.Increment(ref errors) <= 3)
                         Console.Error.WriteLine($"Operation {id} ({operations[id]}) failed: {ex}");
+                }
+                finally
+                {
+                    if (lane >= 0)
+                        fairness!.Complete(id, lane, latencyUs[id].HasValue);
                 }
             }
         }
@@ -317,7 +343,8 @@ internal static class Program
             connectUs, prepareUs, firstCallUs, elapsedSeconds, throughput = sample.Length / elapsedSeconds,
             p50Us = Percentile(0.5), p95Us = Percentile(0.95), p99Us = Percentile(0.99), latencyUs, operations,
             serverSessionIds, cipherSuites, cpu, window = ProbeWindow.Selected,
-            clockHz = Stopwatch.Frequency, started, finished, failures, mapping, workers, io = io?.Snapshot()
+            clockHz = Stopwatch.Frequency, started, finished, failures, mapping, workers, io = io?.Snapshot(),
+            fairness = fairness?.Snapshot(cpuStart.Timestamp, measuredFinished)
         }, JsonSerializerOptions.Web));
         return errors == 0 && topologyValid && sample.Length == count && cipherSuites.Length == sessions ? 0 : 1;
     }
