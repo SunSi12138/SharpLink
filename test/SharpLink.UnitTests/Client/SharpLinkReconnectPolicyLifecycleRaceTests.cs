@@ -231,17 +231,13 @@ public sealed class SharpLinkReconnectPolicyLifecycleRaceTests
             });
         var implementation = (SharpLinkClient)client;
         var reconciliationAttempt = 0;
-        var timerCountAtLastRollback = 0;
         var thirdReconciliationEntered = new TaskCompletionSource(
             TaskCreationOptions.RunContinuationsAsynchronously);
         implementation.BeforeResponseCompressionReadyReconciliationTestHook = () =>
         {
             var attempt = Interlocked.Increment(ref reconciliationAttempt);
             if (attempt <= 2)
-            {
-                Volatile.Write(ref timerCountAtLastRollback, time.CreatedTimerCount);
                 throw new IOException($"forced Ready reconciliation rollback {attempt}");
-            }
             thirdReconciliationEntered.TrySetResult();
         };
 
@@ -252,8 +248,7 @@ public sealed class SharpLinkReconnectPolicyLifecycleRaceTests
                 "the first Ready reconciliation failure must surface as an unavailable initial connection");
             Ensure(transport.ConnectCount == 1 && client.ReadyConnectionCount == 0,
                 "failed initial Ready publication must leave the dynamic endpoint with no Ready connection");
-            var firstRollbackTimerBaseline = Volatile.Read(ref timerCountAtLastRollback);
-            await time.WaitForCreatedTimerCountAsync(firstRollbackTimerBaseline + 1);
+            await time.WaitForPendingTimerAsync(TimeSpan.FromSeconds(1)).WaitAsync(TimeSpan.FromSeconds(3));
 
             time.Advance(TimeSpan.FromSeconds(1));
             await transport.WaitForConnectCountAsync(2);
@@ -265,8 +260,7 @@ public sealed class SharpLinkReconnectPolicyLifecycleRaceTests
                 () => $"second Ready reconciliation did not roll back its candidate; ready={client.ReadyConnectionCount}, attempts={Volatile.Read(ref reconciliationAttempt)}");
             Ensure(transport.ConnectCount == 2,
                 "the second Ready reconciliation failure must come from exactly one reconnect attempt");
-            var secondRollbackTimerBaseline = Volatile.Read(ref timerCountAtLastRollback);
-            await time.WaitForCreatedTimerCountAsync(secondRollbackTimerBaseline + 1);
+            await time.WaitForPendingTimerAsync(TimeSpan.FromSeconds(2)).WaitAsync(TimeSpan.FromSeconds(3));
 
             time.Advance(TimeSpan.FromSeconds(2));
             await transport.WaitForConnectCountAsync(3);
@@ -281,12 +275,13 @@ public sealed class SharpLinkReconnectPolicyLifecycleRaceTests
             // five-second stable window. The real continuously-Ready period only began at t=3.
             time.Advance(TimeSpan.FromSeconds(2));
             var recovered = await transport.WaitForConnectionAsync(2);
-            var beforeDisconnect = time.CreatedTimerCount;
             await InjectGoAwayAsync(recovered);
             await WaitUntilAsync(
                 () => client.ReadyConnectionCount == 0,
                 () => $"GoAway did not remove the successfully published dynamic connection; ready={client.ReadyConnectionCount}");
-            await time.WaitForCreatedTimerCountAsync(beforeDisconnect + 1);
+            // Ready is visible before the heartbeat starts. A new heartbeat timer is
+            // insufficient evidence that the reconnect delay has been armed.
+            await time.WaitForPendingTimerAsync(TimeSpan.FromSeconds(2)).WaitAsync(TimeSpan.FromSeconds(3));
 
             time.Advance(TimeSpan.FromMilliseconds(1_999));
             await YieldAsync();
