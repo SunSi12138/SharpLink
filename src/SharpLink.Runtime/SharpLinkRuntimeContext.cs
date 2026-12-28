@@ -30,7 +30,7 @@ public sealed class SharpLinkRuntimeContext : IRpcRuntimeContext, IRpcContractCo
         TimeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
         _options = options.CloneValidated();
         Concurrency = concurrency.CloneValidated();
-        Codecs = new RpcCodecProvider();
+        Codecs = new RpcCodecProvider(_options.MaxPooledDtoSnapshotBytes);
         var generatedRegistrations = new Dictionary<Type, RpcGeneratedCodecRegistration>();
         var prepared = new List<RpcGeneratedManifestRegistration>(generatedManifests.Count);
         try

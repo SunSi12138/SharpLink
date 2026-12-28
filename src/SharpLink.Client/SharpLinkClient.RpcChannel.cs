@@ -152,6 +152,11 @@ internal sealed partial class SharpLinkClient
                 return;
             }
 
+            // A disconnect or a resize can request recovery while an initial batch still owns
+            // the missing slots. Recheck demand once the batch has published or rolled back.
+            if (PendingInitialBatch is { } initial)
+                await initial.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+
             while (!_shutdownCts.IsCancellationRequested &&
                    ReadyConnectionCount < _connectionPoolOptions.MinConnections)
             {
@@ -435,6 +440,7 @@ internal sealed partial class SharpLinkClient
         {
             if (_shutdownCts.IsCancellationRequested ||
                 ReadyConnectionCount >= _connectionPoolOptions.MaxConnections ||
+                PendingInitialBatch is not null ||
                 _expansionTask is { IsCompleted: false })
             {
                 return;

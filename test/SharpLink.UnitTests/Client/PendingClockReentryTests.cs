@@ -114,6 +114,95 @@ public sealed class PendingClockReentryTests
     }
 
     [Test]
+    public async Task ClockCancellationCannotTransferAResponseToAReboundPage()
+    {
+        var clock = new ReentrantClock();
+        using var table = PendingRequestTableTestFixture.Create(1024, timeProvider: clock);
+        using var cancellation = new CancellationTokenSource();
+        var inline = table.Rent<int>(out var inlineId);
+        var first = table.Rent(Int32Codec.Instance, PendingCallKind.Unary,
+            RpcDeadline.Create(TimeSpan.FromHours(1), clock), cancellation.Token, out var id);
+        var payload = new ReadOnlySequence<byte>(new byte[sizeof(int)]);
+        // Keep the inline call live so its return cannot occupy the local pool's
+        // fast slot before the cancellation below returns the original paged call.
+        var page = PendingRequestTableTestFixture.CapturePage(table, 0);
+        var original = page?.GetValue(2);
+        RpcRequestOperation<int>? next = null;
+        long nextId = 0;
+        clock.OnSample = () =>
+        {
+            cancellation.Cancel();
+            for (var skip = 0; skip < 255; skip++)
+                table.AllocateRequestId();
+            next = table.Rent<int>(out nextId);
+        };
+
+        if (table.Dispatch(id, ref payload) || next is null || nextId != id + 256 || !table.Contains(nextId))
+            throw new InvalidOperationException("The old response reached the new request at the same offset");
+        if (page is null || original is null || !ReferenceEquals(page, PendingRequestTableTestFixture.CapturePage(table, 1)) ||
+            !ReferenceEquals(original, page.GetValue(2)))
+            throw new InvalidOperationException("Expected both the physical array and call to be reused");
+        await ExpectCancellation(first, cancellation.Token);
+        if (!table.Dispatch(inlineId, ref payload))
+            throw new InvalidOperationException("Failed to retire the inline call");
+        _ = await inline.AsValueTask();
+        if (!table.Dispatch(nextId, ref payload) || await next.AsValueTask() != 0 || table.ActiveCount != 0)
+            throw new InvalidOperationException("The new call must still own its own response");
+    }
+
+    [Test]
+    public async Task DetachedProducerLookupsShouldNotWaitForTheInlineCall()
+    {
+        var clock = new ReentrantClock();
+        using var table = PendingRequestTableTestFixture.Create(512, timeProvider: clock);
+        var inline = table.Rent(Int32Codec.Instance, PendingCallKind.Unary,
+            RpcDeadline.Create(TimeSpan.FromHours(1), clock), default, out var inlineId);
+        using var cancellation = new CancellationTokenSource();
+        var stream = table.Rent(Int32Codec.Instance, PendingCallKind.ClientStreaming,
+            default, cancellation.Token, out var id);
+        var producer = table.RetainInputProducer(id) ?? throw new InvalidOperationException("Missing producer");
+        try
+        {
+            cancellation.Cancel();
+            await ExpectCancellation(stream, cancellation.Token);
+            for (var skip = 0; skip < 253; skip++)
+                table.AllocateRequestId();
+            var next = table.Rent<int>(out var nextId);
+            if (nextId != 256 || PendingRequestTableTestFixture.CapturePage(table, 0) is not null)
+                throw new InvalidOperationException("Expected the cancelled upload page to be detached.");
+
+            // Dispatch holds the inline completion gate during the clock sample.
+            // A producer exiting on another thread must be able to finish first.
+            Exception? failure = null;
+            var worker = new Thread(() =>
+            {
+                try
+                {
+                    if (!table.GetProducerCancellationToken(id).IsCancellationRequested ||
+                        table.RetainInputProducer(id) is not null || table.TryStartInputProducer(id, producer))
+                        throw new InvalidOperationException("An expired producer lookup matched a live call.");
+                }
+                catch (Exception error) { failure = error; }
+            })
+            { IsBackground = true };
+            var finishedUnderGate = false;
+            var timeout = TimeSpan.FromSeconds(5);
+            clock.OnSample = () =>
+            {
+                worker.Start();
+                finishedUnderGate = worker.Join(timeout);
+            };
+            var payload = new ReadOnlySequence<byte>(new byte[sizeof(int)]);
+            if (!table.Dispatch(inlineId, ref payload) || !worker.Join(timeout) || !finishedUnderGate || failure is not null)
+                throw new InvalidOperationException("The detached upload waited for the inline request.", failure);
+            _ = await inline.AsValueTask();
+            if (!table.Dispatch(nextId, ref payload) || await next.AsValueTask() != 0 || table.ActiveCount != 0)
+                throw new InvalidOperationException("The replacement page must complete independently.");
+        }
+        finally { table.ReleaseInputProducer(producer); }
+    }
+
+    [Test]
     public void StreamDataCannotSurviveClockCancellation()
     {
         var clock = new ReentrantClock();

@@ -15,6 +15,11 @@ public static class Program
             return;
         }
 #endif
+        if (args is ["--tls13-rpc", ..])
+        {
+            await Tls13RpcRunner.RunAsync(args[1..]);
+            return;
+        }
         if (args is ["--activity-tag-allocation"])
         {
             ActivityTagAllocationProbe.Run();
@@ -38,6 +43,11 @@ public static class Program
         if (args.Length > 0 && string.Equals(args[0], "--rpc-feature-admission-compression", StringComparison.Ordinal))
         {
             await RpcAdmissionCompressionFeatureRunner.RunAsync(args[1..]);
+            return;
+        }
+        if (args is ["--rpc-tcp-mixed", ..])
+        {
+            await RpcTcpMixedRunner.RunAsync(args[1..]);
             return;
         }
         if (args is ["--rpc-feature-unary-split", ..])

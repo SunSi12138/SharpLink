@@ -251,7 +251,7 @@ partial class PendingRequestTable
         private PendingRequestTable? _table;
         private CancellationTokenRegistration _cancellationRegistration;
         private IPendingCallCompletionObserver? _completionObserver;
-        private int _registered;
+        private bool _registered;
         private bool _requestPublished;
 
         public Lock CompletionGate { get; } = new();
@@ -259,6 +259,7 @@ partial class PendingRequestTable
         private long _generation;
         private long _id;
         public long Id => _id;
+        public int PageIndex { get; set; } = -1;
         public PendingCallKind Kind { get; private set; }
         public IRpcOperation? Operation { get; private set; }
         public IStreamDispatcher? Dispatcher { get; private set; }
@@ -313,7 +314,6 @@ partial class PendingRequestTable
             var home = Environment.CurrentManagedThreadId & ShardMask;
             var call = TakeRetained(home) ?? new PendingCall();
             call._table = table;
-            Volatile.Write(ref call._registered, 0);
             call._requestPublished = false;
             // A reader that sees a new ID must also see its generation.
             Volatile.Write(ref call._generation, unchecked(call._generation + 1));
@@ -346,7 +346,11 @@ partial class PendingRequestTable
             return call;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool DisposeCancellationRegistration(ref List<Exception>? failures)
+            => _cancellationRegistration == default || DisposeLiveRegistration(ref failures);
+
+        private bool DisposeLiveRegistration(ref List<Exception>? failures)
         {
             try
             {
@@ -362,15 +366,22 @@ partial class PendingRequestTable
             }
         }
 
-        public bool IsRegistered => Volatile.Read(ref _registered) != 0;
+        public bool IsRegistered => Volatile.Read(ref _registered);
 
-        public void MarkRegistered() => Volatile.Write(ref _registered, 1);
+        public void MarkRegistered() => Volatile.Write(ref _registered, true);
 
-        public void WaitUntilRegistered()
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public void WaitForRegistration(ref List<Exception>? failures)
         {
             var spinner = new SpinWait();
+            ThreadInterruptedException? interrupted = null;
             while (!IsRegistered)
-                spinner.SpinOnce();
+            {
+                try { spinner.SpinOnce(); }
+                catch (ThreadInterruptedException error) { interrupted ??= error; }
+            }
+            if (interrupted is not null)
+                (failures ??= []).Add(interrupted);
         }
 
         public Exception? CancelProducer(PendingCallCompletionReason reason)
@@ -396,6 +407,7 @@ partial class PendingRequestTable
             var observer = _completionObserver as IPendingCallObserverLifetime;
             _table = null;
             Volatile.Write(ref _id, 0);
+            PageIndex = -1;
             Kind = default;
             Operation = null;
             Dispatcher = null;
@@ -404,7 +416,7 @@ partial class PendingRequestTable
             _completionObserver = null;
             InputProducer = null;
             _cancellationRegistration = default;
-            Volatile.Write(ref _registered, 0);
+            Volatile.Write(ref _registered, false);
             observer?.ReleasePendingCall();
             if (!reusable)
                 return;

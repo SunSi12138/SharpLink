@@ -2,11 +2,47 @@ using System.Net.Security;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using SharpLink.Testing;
 
 namespace SharpLink.IntegrationTests;
 
 public class TlsTransportIntegrationTests
 {
+    [Test]
+    public async Task Tls13ShouldVerifyBothPeerIdentitiesBeforeServingRpc()
+    {
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsWindowsVersionAtLeast(10, 0, 20348))
+            return;
+
+        using var certificates = new Tls13TestCertificates();
+        await using var server = await StartServerAsync(0, certificates.ServerOptions(mutual: true));
+        await using var client = CreateClient(server.Port, certificates.ClientOptions(certificates.Client));
+        await client.ConnectAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        var service = await client.PrepareTestServiceAsync<ITlsIntegrationService>();
+        await VerifyRpcShapesAsync(service).WaitAsync(TimeSpan.FromSeconds(10));
+        var selector = ((SharpLinkClient)client).GetVersionConnections().Single();
+        Ensure(selector.TryGetConnection(out var connection) &&
+            connection.Session.CaptureSupportSnapshot().TlsProtocol == nameof(SslProtocols.Tls13),
+            "expected an active TLS 1.3 session");
+
+        var wrongHost = certificates.ClientOptions(certificates.Client);
+        wrongHost.TargetHost = "wrong.example";
+        await AssertRejectedAsync(wrongHost, "wrong server identity");
+        using var unrelated = new Tls13TestCertificates();
+        await AssertRejectedAsync(unrelated.ClientOptions(certificates.Client), "untrusted server CA");
+        await AssertRejectedAsync(certificates.ClientOptions(null), "missing client certificate");
+        using var other = certificates.IssueOtherClient();
+        await AssertRejectedAsync(certificates.ClientOptions(other), "wrong client from the same CA");
+        Ensure(await service.AddAsync(19, 23).AsTask().WaitAsync(TimeSpan.FromSeconds(5)) == 42,
+            "the authenticated connection must stay healthy");
+
+        async Task AssertRejectedAsync(SslClientAuthenticationOptions options, string name)
+        {
+            await using var rejected = CreateClient(server.Port, options);
+            await EnsureTlsFailure(() => rejected.ConnectAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5)), name);
+        }
+    }
+
     [Test]
     [NotInParallel]
     public async Task RuntimeMultiClusterAddAndReplaceShouldPreserveTlsAndAuthenticationConfiguration()

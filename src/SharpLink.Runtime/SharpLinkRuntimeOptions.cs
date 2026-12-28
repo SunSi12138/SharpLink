@@ -199,6 +199,14 @@ public sealed class SharpLinkFlowControlOptions
 /// </example>
 public sealed class SharpLinkRuntimeOptions
 {
+    internal const int DefaultMaxPooledDtoSnapshotBytes = 1024 * 1024;
+
+    /// <summary>
+    /// Estimated byte budget shared by generated exact-size DTO snapshot pools in this context.
+    /// Defaults to 1 MiB. Zero disables retention. In-flight snapshots are outside this budget.
+    /// </summary>
+    public int MaxPooledDtoSnapshotBytes { get; set; } = DefaultMaxPooledDtoSnapshotBytes;
+
     /// <summary>Gets or sets the selected performance profile.</summary>
     public SharpLinkPerformanceProfile PerformanceProfile { get; set; } = SharpLinkPerformanceProfile.Balanced;
 
@@ -216,7 +224,12 @@ public sealed class SharpLinkRuntimeOptions
         if (!Enum.IsDefined(PerformanceProfile))
             throw new ArgumentOutOfRangeException(nameof(PerformanceProfile));
 
-        var clone = new SharpLinkRuntimeOptions { PerformanceProfile = PerformanceProfile };
+        ArgumentOutOfRangeException.ThrowIfNegative(MaxPooledDtoSnapshotBytes);
+        var clone = new SharpLinkRuntimeOptions
+        {
+            PerformanceProfile = PerformanceProfile,
+            MaxPooledDtoSnapshotBytes = MaxPooledDtoSnapshotBytes
+        };
         CopyProtocol(Protocol.CloneValidated(), clone.Protocol);
         CopyFlowControl(ApplyProfileDefaults(FlowControl.CloneValidated(), PerformanceProfile), clone.FlowControl);
         CopyCompression(Compression.CloneValidated(), clone.Compression);

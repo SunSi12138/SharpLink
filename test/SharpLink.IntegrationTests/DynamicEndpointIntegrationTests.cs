@@ -960,12 +960,13 @@ public sealed partial class DynamicEndpointIntegrationTests
             await Task.WhenAny(_runTask, Task.Delay(1000));
         }
 
-        public static Task<TcpServerScope> StartAsync(string endpointId)
+        public static Task<TcpServerScope> StartAsync(string endpointId, TimeProvider? clock = null)
         {
-            var builder = SharpLinkServerBuilder.Create()
-                .UseTcp(0, IPAddress.Loopback)
-
-                .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(500));
+            var builder = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback);
+            if (clock is null)
+                builder.UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(500));
+            else
+                builder.UseTimeProvider(clock);
             var streamStarted = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
             builder.ReplaceService<IConnectionBehaviorService>(
                 new ConnectionBehaviorService { EndpointId = endpointId, SlowCallStarted = streamStarted });

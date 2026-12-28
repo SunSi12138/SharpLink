@@ -288,13 +288,17 @@ internal sealed class ClientBuildPlan
     }
 }
 
-internal readonly record struct ClientConnectionPoolPlan(int MinConnections, int MaxConnections)
+internal readonly record struct ClientConnectionPoolPlan(
+    int MinConnections,
+    int MaxConnections,
+    int MaxConcurrentInitialConnections)
 {
     internal SharpLinkConnectionPoolOptions CreateOptions()
         => new()
         {
             MinConnections = MinConnections,
-            MaxConnections = MaxConnections
+            MaxConnections = MaxConnections,
+            MaxConcurrentInitialConnections = MaxConcurrentInitialConnections
         };
 }
 

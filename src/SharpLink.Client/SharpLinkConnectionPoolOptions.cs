@@ -20,6 +20,14 @@ public sealed class SharpLinkConnectionPoolOptions
     private const int MinConnectionsDefault = 1;
     private const int MaxConnectionsDefault = 1;
 
+    /// <summary>Maximum simultaneous connection attempts during initial pool setup. Defaults to one.</summary>
+    /// <remarks>
+    /// Applies only to a single endpoint. Each batch includes transport setup and the RPC handshake.
+    /// Values from 1 to 64 are supported. With a value above one, transport factories and credential
+    /// providers must support concurrent calls. Does not change expansion or reconnect concurrency.
+    /// </remarks>
+    public int MaxConcurrentInitialConnections { get; set; } = 1;
+
     /// <summary>Gets or sets the number of connections established by <c>ConnectAsync</c>.</summary>
     public int MinConnections
     {
@@ -44,6 +52,8 @@ public sealed class SharpLinkConnectionPoolOptions
             throw new ArgumentOutOfRangeException(nameof(MinConnections));
         if (maxConnections is < 1 or > MaximumConnections)
             throw new ArgumentOutOfRangeException(nameof(MaxConnections));
+        if (MaxConcurrentInitialConnections is < 1 or > MaximumConnections)
+            throw new ArgumentOutOfRangeException(nameof(MaxConcurrentInitialConnections));
         if (maxConnections < minConnections)
         {
             throw new ArgumentException(
@@ -56,7 +66,10 @@ public sealed class SharpLinkConnectionPoolOptions
     {
         Validate();
         var sizing = Volatile.Read(ref _sizing);
-        var clone = new SharpLinkConnectionPoolOptions();
+        var clone = new SharpLinkConnectionPoolOptions
+        {
+            MaxConcurrentInitialConnections = MaxConcurrentInitialConnections
+        };
         clone.PublishRuntimeSizing(UnpackMin(sizing), UnpackMax(sizing));
         return clone;
     }

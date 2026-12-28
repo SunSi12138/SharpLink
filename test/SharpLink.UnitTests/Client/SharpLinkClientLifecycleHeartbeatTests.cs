@@ -16,6 +16,50 @@ namespace SharpLink.UnitTests.Client;
 public sealed class SharpLinkClientLifecycleHeartbeatTests
 {
     [Test]
+    public async Task TwoIdleHeartbeatsShouldReleaseSparePendingStorageWithoutNewTraffic()
+    {
+        var provider = new ManualTimeProvider();
+        var transport = new TestClientTransportFactory();
+        await using var client = ClientBuilderTestHelper.Build(transport, builder =>
+        {
+            builder.UseTimeProvider(provider);
+            builder.UseHeartbeat(TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(30));
+        });
+        await client.ConnectAsync();
+        var connection = GetOnlyReadyConnection(client);
+        var table = connection.PendingCalls;
+        async Task WaitForPing(int nextTick)
+        {
+            _ = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Ping);
+            await YieldUntilAsync(() => provider.EarliestTimerTimestamp == TimeSpan.FromSeconds(nextTick).Ticks,
+                "heartbeat did not finish and rearm");
+        }
+        async Task Finish(long id, RpcRequestOperation<int> operation)
+        {
+            var response = new ReadOnlySequence<byte>(new byte[] { 42, 0, 0, 0 });
+            Ensure(table.Dispatch(id, ref response) && await operation.AsValueTask() == 42,
+                "could not retire the pending request");
+        }
+
+        await WaitForPing(5);
+        var first = table.Rent<int>(out var firstId);
+        var second = table.Rent<int>(out var secondId);
+        for (var i = 0; i < 256; i++)
+            table.AllocateRequestId();
+        var third = table.Rent<int>(out var thirdId);
+        await Finish(firstId, first);
+        await Finish(secondId, second);
+        await Finish(thirdId, third);
+        provider.Advance(TimeSpan.FromSeconds(5));
+        await WaitForPing(10);
+        Ensure(PendingRequestTableTestFixture.CaptureSpare(table) is not null, "first sample dropped the spare");
+        provider.Advance(TimeSpan.FromSeconds(5));
+        await WaitForPing(15);
+        Ensure(PendingRequestTableTestFixture.CaptureSpare(table) is null && table.AttachedSlotCount == 256 &&
+            connection.CanAcceptCalls, "quiet heartbeat failed to trim only the detached reserve");
+    }
+
+    [Test]
     public async Task FutureWallClockActivityShouldNotSuppressHeartbeatTimeout()
     {
         var provider = new ManualTimeProvider();

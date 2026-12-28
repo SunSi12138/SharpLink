@@ -147,7 +147,7 @@ internal sealed partial class SharpLinkClient
                 if (!IsStillLocalVersionRegistration(change.Contract, registration))
                     throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "The prepared local contract changed before activation.");
                 var binding = await session.PrepareContractBindingAsync(new(change.Contract, change.Hash, change.Target),
-                    ct, resuming: change).ConfigureAwait(false);
+                    ct, resuming: change, logger: _logger).ConfigureAwait(false);
                 if (binding.Status == ContractBindStatus.Full)
                     throw CreatePreparedBindingCapacityError();
                 if (binding.Status != ContractBindStatus.Bound || binding.Target != change.Target ||

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gate both TFMs against NuGet 3.1.0. Retain review-only 2.0.3 evidence for 3.0.0 candidates."""
+"""Gate both TFMs against NuGet 3.2.0. Retain review-only 2.0.3 evidence for 3.0.0 candidates."""
 
 import argparse
 from datetime import datetime, timezone
@@ -29,7 +29,8 @@ PUBLISHED_PACKAGES = (
 )
 PUBLISHED_VERSION = "2.0.3"  # Historical review only.
 HISTORICAL_CANDIDATE = "3.0.0"
-BASELINE = "3.1.0"
+BASELINE = "3.2.0"
+REVIEWED_CANDIDATE = "3.3.0"
 NUGET_SOURCE = "https://api.nuget.org/v3-flatcontainer"
 
 
@@ -125,7 +126,7 @@ def write_differences(output, current_version, target=None):
     changed = []
     if target is not None:
         lines = [f"# Published {BASELINE} → candidate {current_version} ({target})", "",
-                 "Any public/protected API or ExportedType forwarder difference fails the release check.", "",
+                 "Only the reviewed API additions are allowed. All ExportedType forwarders must be unchanged.", "",
                  "See [provenance.json](../provenance.json) for hashes and assembly identities.", ""]
     else:
         lines = ["# Published 2.0.3 → candidate " + current_version + " API evidence", "",
@@ -169,6 +170,27 @@ def write_differences(output, current_version, target=None):
     return changed
 
 
+def unreviewed_changes(output, frozen, candidate):
+    # The signed 3.2.0 API is identical to the frozen 3.0.0 inventory. Match both
+    # endpoints independently so even identical drift in both packages fails.
+    unexpected = []
+    for package in sorted(PACKAGES):
+        for suffix in ("api.txt", "forwarders.txt"):
+            name = f"{package}.{suffix}"
+            old = (output / "published" / name).read_text(encoding="utf-8")
+            new = (output / "candidate" / name).read_text(encoding="utf-8")
+            # Only the SDK has a reviewed forwarding inventory. All others are empty.
+            if old != frozen.get(name, "") or new != candidate.get(name, ""):
+                unexpected.append(name)
+            elif old != new:
+                # Every published line must remain in order, even if the reviewed
+                # candidate inventory itself is edited to remove an API.
+                remaining = iter(new.splitlines(keepends=True))
+                if suffix == "forwarders.txt" or not all(line in remaining for line in old.splitlines(keepends=True)):
+                    unexpected.append(name)
+    return unexpected
+
+
 def download_published(staging, version):
     paths = {}
     for package in PUBLISHED_PACKAGES:
@@ -189,7 +211,7 @@ def release_boundary(current_version):
         return PUBLISHED_VERSION, None
     ledger = json.loads((ROOT / "eng/release-versions.json").read_text(encoding="utf-8"))
     baseline = ledger["publishedBaseline"]
-    if (candidate != ledger["release"] or candidate == BASELINE or baseline["version"] != BASELINE
+    if (candidate != ledger["release"] or candidate != REVIEWED_CANDIDATE or baseline["version"] != BASELINE
             or baseline["commit"] != pairs["PUBLISHED"][BASELINE]):
         raise ValueError(f"Expected the reviewed candidate and published {BASELINE} source commit")
     if sorted(PACKAGES) != sorted(PUBLISHED_PACKAGES) or CANDIDATE_FRAMEWORKS != ("net10.0", "net11.0"):
@@ -264,12 +286,17 @@ def compare(packages, output, current_version, current_commit, tool):
 
         if strict:
             changes = {tfm: write_differences(report / tfm, current_version, tfm) for tfm in CANDIDATE_FRAMEWORKS}
-            provenance.update(published_source_commit=published_commit, changed_inventories=changes)
+            frozen = reviewed["read_inventory"](ROOT / "eng/public-api/3.0.0")
+            candidate = reviewed["read_inventory"](ROOT / "eng/public-api" / REVIEWED_CANDIDATE)
+            unexpected = {tfm: unreviewed_changes(report / tfm, frozen, candidate) for tfm in CANDIDATE_FRAMEWORKS}
+            provenance.update(published_source_commit=published_commit, changed_inventories=changes,
+                              unreviewed_inventories=unexpected)
             lines = [f"# Published {published_version} → candidate {current_version}", "",
                      f"Checked assembly versions {published_version}.0 → {current_version.split('-', 1)[0]}.0.",
                      "See [provenance.json](provenance.json) for package and assembly identities.", ""]
             for tfm, files in changes.items():
-                lines.append(f"- [{tfm}]({tfm}/README.md) — {len(files)} changed API or forwarder inventories")
+                lines.append(f"- [{tfm}]({tfm}/README.md) — {len(files)} changed API or forwarder inventories, "
+                             f"{len(unexpected[tfm])} unreviewed inventories")
             (report / "README.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
         else:
             write_differences(report, current_version)
@@ -277,8 +304,8 @@ def compare(packages, output, current_version, current_commit, tool):
         (report / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
         report.rename(output)
     if strict:
-        if any(changes.values()):
-            raise ValueError(f"Published API or forwarder drift: {changes}. Inspect {output}")
+        if any(unexpected.values()):
+            raise ValueError(f"Published API or forwarder drift: {unexpected}. Inspect {output}")
         print(f"Verified eight signed {published_version} package APIs and forwarders against {current_version} on both targets.")
     else:
         print(f"Recorded historical {published_version} API and forwarder inventories in {output}. Differences require human review.")

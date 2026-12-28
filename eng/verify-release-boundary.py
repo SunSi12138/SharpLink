@@ -128,7 +128,8 @@ def verify(args):
             (work / name).write_text("<Project/>", encoding="utf-8")
         shutil.copyfile(ROOT / "global.json", work / "global.json")
         published = argparse.Namespace(
-            baseline=work / "baseline", baseline_hashes=HASHES / "3.1.0.sha256",
+            baseline=work / "baseline", baseline_hashes=HASHES / "3.2.0.sha256",
+            previous=work / "previous", previous_hashes=HASHES / "3.1.0.sha256",
             compatible=work / "compatible", compatible_hashes=HASHES / "3.0.0.sha256",
             legacy=work / "legacy", legacy_hashes=HASHES / "2.0.3.sha256")
         inputs = pairs["published_inputs"](published, ledger)
@@ -141,6 +142,7 @@ def verify(args):
         command = [sys.executable, "-B", GATE, "--candidate", packages, "--candidate-hashes", hashes,
                    "--commit", args.commit, "--dependencies", feed,
                    "--baseline", published.baseline, "--baseline-hashes", published.baseline_hashes,
+                   "--previous", published.previous, "--previous-hashes", published.previous_hashes,
                    "--compatible", published.compatible, "--compatible-hashes", published.compatible_hashes,
                    "--legacy", published.legacy, "--legacy-hashes", published.legacy_hashes]
         if args.unsigned_candidate:

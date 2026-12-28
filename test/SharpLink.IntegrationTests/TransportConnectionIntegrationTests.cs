@@ -650,6 +650,7 @@ public sealed class ConnectionBehaviorService : IConnectionBehaviorService
     public string EndpointId { get; set; } = "default";
     public TaskCompletionSource<string>? SlowCallStarted { get; set; }
     public TaskCompletionSource<string>? SlowUnaryStarted { get; set; }
+    internal Task? ContinueSlowUnary { get; set; }
     internal Task? ContinueSlowRange { get; init; }
 
     public ValueTask<int> PingAsync(int value) => ValueTask.FromResult(value + 1);
@@ -665,7 +666,10 @@ public sealed class ConnectionBehaviorService : IConnectionBehaviorService
     {
         SlowCallStarted?.TrySetResult(EndpointId);
         SlowUnaryStarted?.TrySetResult(EndpointId);
-        await Task.Delay(delayMs, cancellationToken);
+        if (ContinueSlowUnary is { } continuation)
+            await continuation.WaitAsync(cancellationToken);
+        else
+            await Task.Delay(delayMs, cancellationToken);
         return delayMs;
     }
 

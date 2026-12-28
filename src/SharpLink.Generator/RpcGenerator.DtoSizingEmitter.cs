@@ -11,7 +11,7 @@ public partial class RpcGenerator
     {
         AppendDtoSnapshotType(sb, model, complexIndexes);
 
-        sb.AppendLine("    private void ReleaseCapturedChildren(__SizedSnapshot snapshot)");
+        sb.AppendLine("    private void ReleaseCapturedChildren(ref __SnapshotFields snapshot)");
         sb.AppendLine("    {");
         sb.AppendLine("        global::System.Runtime.ExceptionServices.ExceptionDispatchInfo? __firstCleanupError = null;");
         for (var memberIndex = 0; memberIndex < model.Members.Length; memberIndex++)
@@ -55,7 +55,8 @@ public partial class RpcGenerator
             sb.AppendLine("        }");
         }
 
-        sb.AppendLine("        var __snapshot = RentSnapshot();");
+        sb.AppendLine("        var __shell = RentSnapshot();");
+        sb.AppendLine("        ref var __snapshot = ref __shell.Fields;");
         sb.AppendLine("        var __snapshotCleanupStarted = false;");
         sb.AppendLine("        try");
         sb.AppendLine("        {");
@@ -99,7 +100,7 @@ public partial class RpcGenerator
                         sb.AppendLine("            size = 0;");
                         sb.AppendLine("            snapshot = null;");
                         sb.AppendLine("            __snapshotCleanupStarted = true;");
-                        sb.AppendLine("            ReleaseSnapshot(__snapshot);");
+                        sb.AppendLine("            ReleaseSnapshot(__shell);");
                         sb.AppendLine("            return false;");
                         sb.AppendLine("        }");
                         break;
@@ -141,14 +142,14 @@ public partial class RpcGenerator
             }
         }
         sb.AppendLine("        }");
-        sb.AppendLine("        snapshot = __snapshot;");
+        sb.AppendLine("        snapshot = __shell;");
         sb.AppendLine("        return true;");
         sb.AppendLine("        }");
         sb.AppendLine("        catch");
         sb.AppendLine("        {");
         sb.AppendLine("            if (!__snapshotCleanupStarted)");
         sb.AppendLine("            {");
-        sb.AppendLine("                try { ReleaseSnapshot(__snapshot); }");
+        sb.AppendLine("                try { ReleaseSnapshot(__shell); }");
         sb.AppendLine("                catch { /* The capture exception takes precedence. */ }");
         sb.AppendLine("            }");
         sb.AppendLine("            throw;");
@@ -233,6 +234,11 @@ public partial class RpcGenerator
     {
         sb.AppendLine("    private sealed class __SizedSnapshot : IRpcSizedCodecSnapshot");
         sb.AppendLine("    {");
+        sb.AppendLine("        public __SnapshotFields Fields = default;");
+        sb.AppendLine("    }");
+        sb.AppendLine();
+        sb.AppendLine("    private struct __SnapshotFields");
+        sb.AppendLine("    {");
         for (var memberIndex = 0; memberIndex < model.Members.Length; memberIndex++)
         {
             var member = model.Members[memberIndex];
@@ -249,38 +255,12 @@ public partial class RpcGenerator
                     sb.AppendLine($"        public {member.TypeName} __nullable_{memberIndex};");
                     break;
                 case GeneratedMemberKind.Complex:
-                    sb.AppendLine($"        public {member.TypeName} __complex_{memberIndex} = default!;");
+                    sb.AppendLine($"        public {member.TypeName} __complex_{memberIndex};");
                     sb.AppendLine($"        public int __nestedSize_{complexIndexes[member.Name]};");
                     sb.AppendLine($"        public IRpcSizedCodecSnapshot? __nestedSnapshot_{complexIndexes[member.Name]};");
                     break;
             }
         }
-        sb.AppendLine();
-        sb.AppendLine("        public void Clear()");
-        sb.AppendLine("        {");
-        for (var memberIndex = 0; memberIndex < model.Members.Length; memberIndex++)
-        {
-            var member = model.Members[memberIndex];
-            switch (member.Kind)
-            {
-                case GeneratedMemberKind.String:
-                    sb.AppendLine($"            __string_{memberIndex} = null;");
-                    sb.AppendLine($"            __stringByteCount_{memberIndex} = 0;");
-                    break;
-                case GeneratedMemberKind.Fixed:
-                    sb.AppendLine($"            __fixed_{memberIndex} = default;");
-                    break;
-                case GeneratedMemberKind.NullableFixed:
-                    sb.AppendLine($"            __nullable_{memberIndex} = default;");
-                    break;
-                case GeneratedMemberKind.Complex:
-                    sb.AppendLine($"            __complex_{memberIndex} = default!;");
-                    sb.AppendLine($"            __nestedSize_{complexIndexes[member.Name]} = 0;");
-                    sb.AppendLine($"            __nestedSnapshot_{complexIndexes[member.Name]} = null;");
-                    break;
-            }
-        }
-        sb.AppendLine("        }");
         sb.AppendLine("    }");
         sb.AppendLine();
     }
@@ -302,8 +282,9 @@ public partial class RpcGenerator
             sb.AppendLine("            return;");
             sb.AppendLine("        }");
         }
-        sb.AppendLine("        if (snapshot is not __SizedSnapshot __snapshot)");
+        sb.AppendLine("        if (snapshot is not __SizedSnapshot __shell)");
         sb.AppendLine("            throw new ArgumentException(\"Snapshot does not belong to this codec.\", nameof(snapshot));");
+        sb.AppendLine("        ref var __snapshot = ref __shell.Fields;");
         if (hasComplex)
         {
             sb.AppendLine("        var rpcWriter = buffer as IRpcByteBufferWriter ?? throw new InvalidOperationException(\"Generated DTO Codecs require the SharpLink packet writer.\");");
@@ -368,7 +349,7 @@ public partial class RpcGenerator
         sb.AppendLine("            return;");
         sb.AppendLine("        try");
         sb.AppendLine("        {");
-        sb.AppendLine("            ReleaseCapturedChildren(__snapshot);");
+        sb.AppendLine("            ReleaseCapturedChildren(ref __snapshot.Fields);");
         sb.AppendLine("        }");
         sb.AppendLine("        finally");
         sb.AppendLine("        {");
