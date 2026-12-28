@@ -298,12 +298,20 @@ internal sealed partial class SharpLinkClient
                 if (!candidate.CanAcceptCalls || !prepared.HasReadyRoute(candidate, i))
                     continue;
                 var load = (long)candidate.ActiveCallCount + candidate.CallAdmissionReservationCount;
+                if (load == 0 && ready.Length > 1)
+                {
+                    if (candidate.TryReserveIdleCallAdmission())
+                        return candidate;
+                    // Another caller may have claimed it since the load sample.
+                    // Keep it eligible as a fallback while looking for a free peer.
+                    if (!candidate.CanAcceptCalls)
+                        continue;
+                    load = (long)candidate.ActiveCallCount + candidate.CallAdmissionReservationCount;
+                }
                 if (load < leastLoad)
                 {
                     selected = candidate;
                     leastLoad = load;
-                    if (load == 0)
-                        break;
                 }
             }
             if (selected is null)

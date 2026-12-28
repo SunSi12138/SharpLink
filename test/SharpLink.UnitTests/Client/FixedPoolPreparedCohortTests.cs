@@ -55,6 +55,37 @@ public sealed class FixedPoolPreparedCohortTests
     }
 
     [Test]
+    public async Task IdleReservationShouldRecheckBothAnAdmissionRaceAndAnActiveCall()
+    {
+        var transport = new SequenceClientTransportFactory();
+        await using var client = ClientBuilderTestHelper.Build(transport);
+        await client.ConnectAsync();
+        var peer = GetOnlyReadyConnection(client);
+        var reservations = 0;
+        client._callAdmissionReservedTestHook = _ => reservations++;
+        try
+        {
+            Ensure(peer.TryReserveIdleCallAdmission(), "reserve an idle peer");
+            try
+            {
+                Ensure(!peer.TryReserveIdleCallAdmission(), "another caller has reserved this peer");
+                Ensure(peer.CallAdmissionReservationCount == 1, "losing a race must not disturb the winner");
+            }
+            finally { peer.ReleaseCallAdmissionReservation(); }
+
+            Ensure(peer.TryBeginUntrackedCall(), "occupy the peer before the reservation");
+            try
+            {
+                Ensure(!peer.TryReserveIdleCallAdmission(), "recheck a caller that has become active");
+                Ensure(peer.CallAdmissionReservationCount == 0, "return the unsuccessful reservation");
+            }
+            finally { peer.EndUntrackedCall(); }
+            Ensure(reservations == 1, "only the winning reservation reached the caller");
+        }
+        finally { client._callAdmissionReservedTestHook = null; }
+    }
+
+    [Test]
     public async Task ReconnectedSessionAtSameIndexShouldRequireItsOwnPreparation()
     {
         var transport = new SequenceClientTransportFactory();

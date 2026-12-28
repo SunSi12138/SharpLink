@@ -131,6 +131,22 @@ internal sealed partial class ClientConnection :
     // A caller prepared for a physical Session may not follow a refresh redirect.
     internal bool TryReserveExactCallAdmission() => TryReserveOwnCallAdmission(notifyTestHook: true);
 
+    internal bool TryReserveIdleCallAdmission()
+    {
+        // The pool has already observed an idle prepared peer. Race other
+        // pickers here, then check for a reservation transferred to PendingCalls.
+        if (Interlocked.CompareExchange(ref _callAdmissionReservations, 1, 0) != 0)
+            return false;
+        if (!CanAcceptCalls || ActiveCallCount != 0)
+        {
+            ReleaseCallAdmissionReservation();
+            return false;
+        }
+
+        _client.NotifyCallAdmissionReservedForTest(this);
+        return true;
+    }
+
     internal bool TryReserveSessionRefreshCommit()
     {
         _client.NotifyBeforeSessionRefreshEligibilityCommitForTest(this);
