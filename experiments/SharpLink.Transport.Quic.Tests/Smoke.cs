@@ -9,6 +9,8 @@ internal static partial class Smoke
         using var certs = new TestCertificates();
         await VerifyStreamsAsync(certs, token);
         await VerifyPhysicalPoolAsync(certs, token);
+        await VerifyListenerCapacityAsync(certs, token);
+        await VerifyFullQueueShutdownAsync(certs, token);
         await VerifyRetirementAsync(certs, token);
         await VerifyDisconnectAsync(certs, false, token);
         await VerifyDisconnectAsync(certs, true, token);
@@ -77,13 +79,12 @@ internal static partial class Smoke
         throw new InvalidDataException("The server accepted an incorrect application credential.");
     }
 
-    private static async Task VerifyDisconnectAsync(TestCertificates certs, bool releaseLastOwner, CancellationToken token)
+    private static ValueTask<QuicConnection> ConnectPeerAsync(QuicServerTransportListener listener,
+        TestCertificates certs, CancellationToken token)
     {
-        await using var listener = await QuicServerTransportListener.ListenAsync(
-            new IPEndPoint(IPAddress.Loopback, 0), certs.Server, token);
         var tls = TestCertificates.ClientTls(certs.Root);
         tls.ApplicationProtocols = [new SslApplicationProtocol("sharplink-v2-exp1")];
-        await using var peer = await QuicConnection.ConnectAsync(new QuicClientConnectionOptions
+        return QuicConnection.ConnectAsync(new QuicClientConnectionOptions
         {
             RemoteEndPoint = listener.LocalEndPoint,
             DefaultStreamErrorCode = 1,
@@ -91,6 +92,29 @@ internal static partial class Smoke
             MaxInboundBidirectionalStreams = 1,
             ClientAuthenticationOptions = tls
         }, token);
+    }
+
+    private static async Task ExpectServerCloseAsync(Task<QuicStream> close, CancellationToken token)
+    {
+        QuicStream unexpected;
+        try
+        {
+            unexpected = await close.WaitAsync(TimeSpan.FromSeconds(5), token);
+        }
+        catch (QuicException ex) when (ex.QuicError == QuicError.ConnectionAborted &&
+            ex.ApplicationErrorCode == 0)
+        {
+            return;
+        }
+        await unexpected.DisposeAsync();
+        throw new InvalidDataException("Unexpected server-initiated stream.");
+    }
+
+    private static async Task VerifyDisconnectAsync(TestCertificates certs, bool releaseLastOwner, CancellationToken token)
+    {
+        await using var listener = await QuicServerTransportListener.ListenAsync(
+            new IPEndPoint(IPAddress.Loopback, 0), certs.Server, token);
+        await using var peer = await ConnectPeerAsync(listener, certs, token);
         await using var first = await peer.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, token);
         await first.WriteAsync(new byte[] { 1 }, token);
         await using var remoteFirst = await listener.AcceptAsync(token);
@@ -112,18 +136,8 @@ internal static partial class Smoke
             if (await second.ReadAsync(buffer, token) != 1 || buffer[0] != 3 || close.IsCompleted)
                 throw new InvalidDataException("Connection closed before the last session ended.");
             await remoteSecond.DisposeAsync();
-            QuicStream unexpected;
-            try
-            {
-                unexpected = await close.WaitAsync(TimeSpan.FromSeconds(5), token);
-            }
-            catch (QuicException ex) when (ex.QuicError == QuicError.ConnectionAborted &&
-                ex.ApplicationErrorCode == 0)
-            {
-                return;
-            }
-            await unexpected.DisposeAsync();
-            throw new InvalidDataException("Unexpected server-initiated stream.");
+            await ExpectServerCloseAsync(close, token);
+            return;
         }
 
         async Task ObserveCloseAsync(ITransportConnection session)

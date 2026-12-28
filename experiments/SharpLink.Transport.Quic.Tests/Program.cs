@@ -174,7 +174,7 @@ internal static class Program
         if (sessions is < 1 or > 64 || concurrency < sessions || concurrency > 1024 || count < sessions || count > 1_000_000 ||
             warmup is < 0 or > 1_000_000 || workload is not ("unary" or "named" or "duplex" or "mixed"))
             throw new ArgumentException("Invalid workload or bounds (see README).");
-        // QuicServerTransportListener dedicates one of its 16 workers to each physical connection.
+        // This probe uses one client pool and the default listener capacity, both limited to 16 connections.
         if (transport == "quic-split" && sessions > 16)
             throw new ArgumentException("quic-split supports at most 16 sessions.");
 
