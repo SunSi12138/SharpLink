@@ -155,7 +155,12 @@ internal static class Program
         int sessions, int concurrency, int count, string workload, int warmup,
         ProbeCredential? credential, CancellationToken token, ProbeMapping? mapping = null)
     {
-        if (mapping is not null && (sessions != 3 || workload != "mixed" || transport == "tcp" || count % 3 != 0))
+        if (mapping?.UsesWorkers == true)
+        {
+            if (sessions != concurrency || workload != "mixed" || transport != "quic" || count % 3 != 0)
+                throw new ArgumentException("The worker control needs one session per worker on one QUIC connection.");
+        }
+        else if (mapping is not null && (sessions != 3 || workload != "mixed" || transport == "tcp" || count % 3 != 0))
             throw new ArgumentException("The stream mapping control requires three QUIC sessions and mixed calls.");
         if (sessions is < 1 or > 64 || concurrency < sessions || concurrency > 1024 || count < sessions || count > 1_000_000 ||
             warmup is < 0 or > 1_000_000 || workload is not ("unary" or "named" or "duplex" or "mixed"))
@@ -200,7 +205,8 @@ internal static class Program
         var failures = new string?[count];
         var errors = 0;
         var next = -1;
-        async Task WorkerAsync()
+        var workers = mapping?.UsesWorkers == true ? new int[count] : null;
+        async Task WorkerAsync(int worker)
         {
             while (true)
             {
@@ -210,10 +216,13 @@ internal static class Program
                 token.ThrowIfCancellationRequested();
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
                 deadline.CancelAfter(TimeSpan.FromSeconds(15));
+                if (workers is not null)
+                    workers[id] = worker;
                 var start = started[id] = Stopwatch.GetTimestamp();
                 try
                 {
-                    serverSessionIds[id] = await Payload.InvokeAsync(clients.Select(id), operations[id], id,
+                    serverSessionIds[id] = await Payload.InvokeAsync(
+                        clients.Select(mapping?.Policy == "owned" ? worker : id), operations[id], id,
                         authenticated, deadline.Token);
                     var end = finished[id] = Stopwatch.GetTimestamp();
                     latencyUs[id] = Stopwatch.GetElapsedTime(start, end).TotalMicroseconds;
@@ -230,7 +239,7 @@ internal static class Program
         }
 
         var cpuStart = ProbeCpu.Start();
-        await Task.WhenAll(Enumerable.Range(0, concurrency).Select(_ => WorkerAsync()));
+        await Task.WhenAll(Enumerable.Range(0, concurrency).Select(WorkerAsync));
         var cpu = cpuStart.Finish();
         var elapsedSeconds = cpu.ElapsedMs / 1000;
         var finalReady = clients.ReadyCount;
@@ -248,7 +257,7 @@ internal static class Program
             sessionIds.Distinct().Count() == sessions && physicalConnections == (transport == "quic" ? 1 : sessions) &&
             callsPerServerSession.Count == sessions && callsPerServerSession.Values.Sum() == sample.Length &&
             setupSessions.IsSubsetOf(callsPerServerSession.Keys) &&
-            (mapping is null || mapping.Verify(transport, sessionIds, serverSessionIds)) &&
+            (mapping is null || mapping.Verify(transport, sessionIds, serverSessionIds, workers)) &&
             (transport switch
             {
                 "tcp" => true,
@@ -263,7 +272,7 @@ internal static class Program
             connectUs, prepareUs, firstCallUs, elapsedSeconds, throughput = sample.Length / elapsedSeconds,
             p50Us = Percentile(0.5), p95Us = Percentile(0.95), p99Us = Percentile(0.99), latencyUs, operations,
             serverSessionIds, cipherSuites, cpu, window = ProbeWindow.Selected,
-            clockHz = Stopwatch.Frequency, started, finished, failures, mapping, io = io?.Snapshot()
+            clockHz = Stopwatch.Frequency, started, finished, failures, mapping, workers, io = io?.Snapshot()
         }, JsonSerializerOptions.Web));
         return errors == 0 && topologyValid && sample.Length == count && cipherSuites.Length == sessions ? 0 : 1;
     }

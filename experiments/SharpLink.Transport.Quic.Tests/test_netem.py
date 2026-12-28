@@ -83,6 +83,20 @@ class EvidenceTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 runner["controls"](rows, order, scenario)
 
+    def test_worker_mapping_requires_nonoverlap_and_checks_every_route(self):
+        order = runner["run_order"]("workers", 6)
+        self.assertEqual(len(set(map(tuple, order))), 6)
+        validate = runner["validate_mapping"]
+        for policy in ("cyclic", "owned"):
+            args = SimpleNamespace(scenario="workers", policy=policy, sessions=2, count=4)
+            sample = dict(mapping=dict(policy=policy, rotation=0), workers=[0, 1, 1, 0],
+                          serverSessionIds=["a/0", "a/4"] + (["a/4", "a/0"] if policy == "owned" else ["a/0", "a/4"]),
+                          started=[1, 2, 3, 5], finished=[4, 3, 6, 8])
+            validate(sample, args)
+            for bad in (dict(workers=[0] * 4), dict(started=[1, 2, 2, 5]), dict(serverSessionIds=["a/0"] * 4)):
+                with self.assertRaises(RuntimeError):
+                    validate(sample | bad, args)
+
     def test_fanout_order_and_client_intervals(self):
         order = runner["run_order"]("fanout", 6)
         self.assertEqual(len(set(map(tuple, order))), 6)

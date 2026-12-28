@@ -43,8 +43,8 @@ def options():
     parser.add_argument("--dll", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--mode", choices=("smoke", "p99"), required=True)
-    parser.add_argument("--scenario", choices=("paired", "connections", "offloads", "windows", "builds", "mapping", "fanout"), default="paired",
-                        help="Compare transports, topology, virtual offloads, receive windows, QUIC builds, session mapping or pool size")
+    parser.add_argument("--scenario", choices=("paired", "connections", "offloads", "windows", "builds", "mapping", "fanout", "workers"), default="paired",
+                        help="Compare transports, topology, virtual offloads, receive windows, QUIC builds, session mapping, pool size or worker assignment")
     parser.add_argument("--baseline-dll", type=Path, help="Reference probe from a compatible build")
     parser.add_argument("--clean-link", action="store_true", help="Compare builds without netem delay or loss")
     parser.add_argument("--measure-pressure", action="store_true",
@@ -71,6 +71,8 @@ def options():
             and 0.01 <= args.loss_pct <= 1 and 10 <= args.timeout_seconds <= 1800
             and 1 <= args.seed <= 2**31 - 50):
         parser.error("invalid bounds, see README.md")
+    if args.scenario == "workers" and not 2 <= args.sessions == args.concurrency <= 64:
+        parser.error("workers requires 2-64 sessions and as many concurrent callers")
     if args.scenario == "fanout" and not 2 <= args.sessions < args.concurrency <= min(64, args.count):
         parser.error("fanout needs 2-16 intermediate sessions, fewer than concurrency (at most 64 and count)")
     if args.scenario == "mapping" and args.sessions != 3:
@@ -80,7 +82,7 @@ def options():
         parser.error("--scenario builds requires --baseline-dll and alone accepts --clean-link")
     if args.measure_pressure and not (args.scenario == "offloads" or args.clean_link):
         parser.error("--measure-pressure requires an unshaped link")
-    if args.scenario != "paired" and not 2 <= args.sessions <= 16:
+    if args.scenario not in ("paired", "workers") and not 2 <= args.sessions <= 16:
         parser.error("connection controls require 2-16 sessions")
     if args.scenario == "offloads" or args.clean_link:
         if (args.delay_ms, args.loss_pct, args.seed) != (20, 0.1, 7331):
@@ -262,6 +264,8 @@ def probe(name, dotnet, args, role, transport, folder, ca, port, credential, win
     if window:
         require(transport == "quic" and window in WINDOWS, "invalid receive window arm")
         settings += (f"SHARPLINK_QUIC_WINDOW={window}",)
+    if args.scenario == "workers" and role == "client" and args.policy != "balanced":
+        settings += (f"SHARPLINK_QUIC_MAPPING={args.policy}/0",)
     if args.scenario == "mapping":
         settings += ("SHARPLINK_QUIC_IO=1",)
         if role == "client" and args.policy != "balanced":
@@ -466,6 +470,18 @@ def validate_io(records, sessions):
 
 def validate_mapping(data, args):
     mapping = data["mapping"]
+    if args.scenario == "workers" and args.policy != "balanced":
+        require(mapping == dict(policy=args.policy, rotation=0), "unexpected worker policy")
+        workers = data["workers"]
+        require(len(workers) == args.count and all(type(w) is int for w in workers)
+                and set(workers) == set(range(args.sessions)), "incomplete worker assignments")
+        last = [0] * args.sessions
+        for i, w in enumerate(workers):
+            lane = w if args.policy == "owned" else i % args.sessions
+            require(data["serverSessionIds"][i].endswith(f"/{4 * lane}"), f"wrong worker route at {i}")
+            require(last[w] <= data["started"][i] < data["finished"][i], "overlapping calls from one worker")
+            last[w] = data["finished"][i]
+        return
     if args.scenario != "mapping" or args.policy == "balanced":
         require(mapping is None, "unexpected session assignment")
         return
@@ -569,7 +585,7 @@ def pool_load(data):
 def measure(dotnet, args, number, arm):
     transport, _, mode = arm.partition(":")
     window = mode if args.scenario == "windows" else None
-    if args.scenario == "mapping":
+    if args.scenario in ("mapping", "workers"):
         args = copy(args)
         args.policy = mode
         args.rotation = (number - 1) % 3
@@ -608,8 +624,10 @@ def measure(dotnet, args, number, arm):
             stats["linkTx"] = tx
             delta[direction] = stats
     result = validate(data, args, transport, folder, window) | dict(round=number, arm=arm, network=delta)
-    if args.scenario == "fanout":
+    if args.scenario in ("fanout", "workers"):
         result["pool"] = pool_load(data)
+        if mode == "owned":
+            require(result["pool"]["peakCallsPerSession"] == 1, "worker failed to isolate concurrent calls")
     result["receiveBufferOverflows"] = sum(v["protocol"]["UdpRcvbufErrors"] for v in delta.values())
     if args.scenario == "builds":
         result["probeSha256"] = digest(args.dll)
@@ -645,6 +663,8 @@ def run_order(scenario, rounds):
         choices = [f"quic:{k}" for k in WINDOWS] if scenario == "windows" else ["tcp", "quic", "quic-split"]
         if scenario == "fanout":
             choices = ["quic:single", "quic:pool", "quic:wide"]
+        if scenario == "workers":
+            choices = ["quic:balanced", "quic:cyclic", "quic:owned"]
         start = (i // 2) % 3
         order = choices[start:] + choices[:start]
         if i % 2:
@@ -664,6 +684,8 @@ def controls(rows, plan, scenario):
                        for top, bottom in (("isolated", "striped"), ("striped", "balanced"))]
     elif scenario == "builds":
         comparisons = [(arm + ":head", arm + ":base") for arm in ("quic", "quic-split")]
+    elif scenario == "workers":
+        comparisons = [("quic:owned", "quic:cyclic"), ("quic:owned", "quic:balanced"), ("quic:cyclic", "quic:balanced")]
     elif scenario == "fanout":
         comparisons = [("quic:wide", "quic:pool"), ("quic:pool", "quic:single"), ("quic:wide", "quic:single")]
     elif scenario == "windows":
@@ -728,7 +750,7 @@ def main():
     plan = run_order(args.scenario, args.rounds)
     params = {key: value for key, value in vars(args).items() if key not in ("output", "dll", "baseline_dll")}
     save(args.output / "manifest.json", dict(
-        schema=8, parameters=params, order=plan, load="closed-loop-mixed", latencyUnit="us",
+        schema=9, parameters=params, order=plan, load="closed-loop-mixed", latencyUnit="us",
         utcStart=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), runnerUid=os.getuid(),
         kernel=platform.release(), architecture=platform.machine(), python=platform.python_version(),
         workflowSha=os.environ.get("GITHUB_SHA"), scriptSha256=digest(Path(__file__)),

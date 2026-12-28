@@ -3,7 +3,7 @@ using SharpLink.Sdk;
 
 namespace SharpLink.Transport.Quic.Tests;
 
-// The controlled arms use three clients with one prepared session each. The
+// The controlled arms use one client per prepared session. The
 // standard probe still uses one load-balanced client with the requested pool.
 internal sealed record ProbeMapping(string Policy, int Rotation)
 {
@@ -11,19 +11,23 @@ internal sealed record ProbeMapping(string Policy, int Rotation)
     {
         null => null,
         ["striped" or "isolated", "0" or "1" or "2"] parts => new(parts[0], int.Parse(parts[1])),
+        ["cyclic" or "owned", "0"] parts => new(parts[0], 0),
         _ => throw new ArgumentException("Unknown session assignment.")
     };
 
+    internal bool UsesWorkers => Policy is "cyclic" or "owned";
+
     // Each successive triplet contains the same three call shapes. Rotate the
     // striped assignment within each triplet and the starting lane between rounds.
-    internal int Index(int id) => (Rotation + id + (Policy == "striped" ? id / 3 : 0)) % 3;
+    internal int Index(int id, int sessions)
+        => UsesWorkers ? id % sessions : (Rotation + id + (Policy == "striped" ? id / 3 : 0)) % 3;
 
-    internal bool Verify(string transport, string[] local, string?[] remote)
+    internal bool Verify(string transport, string[] local, string?[] remote, int[]? workers)
     {
-        string?[] routes = new string?[3];
+        string?[] routes = new string?[local.Length];
         for (var id = 0; id < remote.Length; id++)
         {
-            var lane = Index(id);
+            var lane = Index(Policy == "owned" ? workers![id] : id, local.Length);
             if (remote[id] is not { } session)
                 continue;
             if (routes[lane] is null)
@@ -37,7 +41,7 @@ internal sealed record ProbeMapping(string Policy, int Rotation)
                 return false;
             }
         }
-        return !routes.Contains(null) && routes.Distinct().Count() == 3;
+        return !routes.Contains(null) && routes.Distinct().Count() == local.Length;
     }
 }
 
@@ -95,7 +99,7 @@ internal sealed class ProbeClients(ProbeMapping? mapping) : IAsyncDisposable
             await proxy.PrepareAsync(TimeSpan.FromSeconds(15), token);
     }
 
-    internal IProbeService Select(int id) => _proxies[mapping?.Index(id) ?? 0].Service;
+    internal IProbeService Select(int id) => _proxies[mapping?.Index(id, _proxies.Count) ?? 0].Service;
 
     internal Task StopAsync(CancellationToken token) => Task.WhenAll(_clients.Select(async c => await c.StopAsync(token)));
 
