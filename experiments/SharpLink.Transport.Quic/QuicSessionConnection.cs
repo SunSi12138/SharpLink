@@ -175,10 +175,12 @@ public sealed class QuicSessionConnection : ITransportConnection
 
     // Only FlushAsync submits data to QUIC. Never resubmit an uncertain write during cleanup.
     // The single producer owns the managed buffer throughout submission, even if stop races it.
-    private sealed class SessionWriter(QuicStream stream) : PipeWriter
+    internal sealed class SessionWriter(Stream stream) : PipeWriter
     {
+        private static readonly Action<object?> CancelWrite = static state => ((CancellationTokenSource)state!).Cancel();
         private readonly ArrayBufferWriter<byte> _bytes = new();
         private readonly CancellationTokenSource _stop = new();
+        private CancellationTokenSource? _idleWrite;
         private int _completed;
 
         public override bool CanGetUnflushedBytes => true;
@@ -197,16 +199,27 @@ public sealed class QuicSessionConnection : ITransportConnection
         public override void Complete(Exception? exception = null)
         {
             if (Interlocked.Exchange(ref _completed, 1) == 0)
+            {
+                Interlocked.Exchange(ref _idleWrite, null)?.Dispose();
                 _stop.Cancel();
+            }
         }
 
         public override async ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default)
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _completed) != 0, this);
-            using var flush = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stop.Token);
+            var flush = Interlocked.Exchange(ref _idleWrite, null) ?? new CancellationTokenSource();
+            var succeeded = false;
             try
             {
-                await stream.WriteAsync(_bytes.WrittenMemory, flush.Token).ConfigureAwait(false);
+                // Only the transport sees this token. Consume the write once and detach
+                // both cancellation callbacks before making its source available again.
+                using (_stop.Token.UnsafeRegister(CancelWrite, flush))
+                using (cancellationToken.UnsafeRegister(CancelWrite, flush))
+                {
+                    await stream.WriteAsync(_bytes.WrittenMemory, flush.Token).ConfigureAwait(false);
+                }
+                succeeded = true;
                 return new FlushResult(isCanceled: false, isCompleted: false);
             }
             catch (OperationCanceledException) when (_stop.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
@@ -216,6 +229,15 @@ public sealed class QuicSessionConnection : ITransportConnection
             finally
             {
                 _bytes.ResetWrittenCount();
+                if (!succeeded || flush.IsCancellationRequested)
+                    flush.Dispose();
+                else
+                {
+                    // Complete may have drained the slot while the producer owned it.
+                    Interlocked.Exchange(ref _idleWrite, flush);
+                    if (Volatile.Read(ref _completed) != 0)
+                        Interlocked.Exchange(ref _idleWrite, null)?.Dispose();
+                }
             }
         }
     }

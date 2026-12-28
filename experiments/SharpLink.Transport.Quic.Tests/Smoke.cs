@@ -5,6 +5,7 @@ internal static partial class Smoke
     internal static async Task RunAsync(CancellationToken token)
     {
         await SessionAdapterSmoke.VerifyReaderAsync(token);
+        await SessionAdapterSmoke.VerifyWriterAsync();
         using var certs = new TestCertificates();
         await VerifyStreamsAsync(certs, token);
         await VerifyPhysicalPoolAsync(certs, token);
