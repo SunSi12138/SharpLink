@@ -6,11 +6,11 @@ on:
       mode:
         description: Select a performance or transport workload
         type: choice
-        options: [smoke, allocation, tcp-mixed, tls13, quic, quic-controls, quic-windows, quic-compare, quic-mapping, quic-fanout, quic-workers, quic-cohort]
+        options: [smoke, allocation, tcp-mixed, tls13, tls13-bulk, quic, quic-controls, quic-windows, quic-compare, quic-mapping, quic-fanout, quic-workers, quic-cohort]
         default: smoke
         required: true
       repetitions:
-        description: Independent repetitions (1 for allocation, 2 to 5 for paired TLS, 1 to 6 for QUIC controls, 1 to 5 otherwise)
+        description: Independent repetitions (1 for allocation, 2 to 5 for paired TLS (2 or 4 for bulk), 1 to 6 for QUIC controls, 1 to 5 otherwise)
         required: true
         default: '1'
       source_sha:
@@ -42,7 +42,7 @@ jobs:
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
           if [[ -n "$SOURCE_SHA" ]]; then
-            [[ "$MODE" == allocation || "$MODE" == tls13 || "$MODE" == quic-compare || "$MODE" == quic-cohort ]]
+            [[ "$MODE" == allocation || "$MODE" == tls13 || "$MODE" == tls13-bulk || "$MODE" == quic-compare || "$MODE" == quic-cohort ]]
             [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
             git rev-list --first-parent refs/remotes/origin/dev refs/remotes/origin/main | grep -Fx "$SOURCE_SHA"
           fi
@@ -56,7 +56,8 @@ jobs:
             if [[ -n "$SOURCE_SHA" ]]; then
               git switch --detach "$SOURCE_SHA"
             fi
-          elif [[ "$MODE" == tls13 && -n "$SOURCE_SHA" ]]; then
+          elif [[ ( "$MODE" == tls13 || "$MODE" == tls13-bulk ) && -n "$SOURCE_SHA" ]]; then
+            [[ "$MODE" != tls13-bulk || "$SHARPLINK_MATRIX_REPETITIONS" =~ ^[24]$ ]]
             [[ "$SHARPLINK_MATRIX_REPETITIONS" =~ ^[2-5]$ && "$SOURCE_SHA" != "$GITHUB_SHA" ]]
             echo "TLS_BASELINE_SHA=$SOURCE_SHA" >> "$GITHUB_ENV"
             SOURCE_SHA=
@@ -68,7 +69,7 @@ jobs:
             [[ -z "$SOURCE_SHA" && "$SHARPLINK_MATRIX_REPETITIONS" =~ ^(1|6)$ ]]
           elif [[ "$MODE" == quic-controls || "$MODE" == quic-windows ]]; then
             [[ -z "$SOURCE_SHA" && "$SHARPLINK_MATRIX_REPETITIONS" =~ ^[1-6]$ ]]
-          elif [[ "$MODE" == tcp-mixed || "$MODE" == tls13 || "$MODE" == quic ]]; then
+          elif [[ "$MODE" == tcp-mixed || "$MODE" == tls13 || "$MODE" == tls13-bulk || "$MODE" == quic ]]; then
             [[ -z "$SOURCE_SHA" && "$SHARPLINK_MATRIX_REPETITIONS" =~ ^[1-5]$ ]]
           else
             [[ "$MODE" == smoke && -z "$SOURCE_SHA" ]]
@@ -118,7 +119,9 @@ jobs:
           done
 
       - name: Exercise TLS 1.3 and mutual TLS
-        if: inputs.mode == 'tls13'
+        if: inputs.mode == 'tls13' || inputs.mode == 'tls13-bulk'
+        env:
+          MODE: ${{ inputs.mode }}
         shell: bash
         run: |
           dotnet build test/SharpLink.IntegrationTests -c Release --nologo
@@ -137,6 +140,15 @@ jobs:
             )
             comparison=(--baseline-commit "$TLS_BASELINE_SHA"
               --baseline-dll "$base/test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll")
+          fi
+          if [[ "$MODE" == tls13-bulk ]]; then
+            for kib in 4 16 64; do
+              python3 -B eng/run-tls13-matrix.py "${comparison[@]}" \
+                --dll test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll \
+                --output "$SHARPLINK_MATRIX_OUTPUT/tls-$kib" --commit "$GITHUB_SHA" \
+                --repeat "$SHARPLINK_MATRIX_REPETITIONS" --payload-kib "$kib" --operations 8192 --concurrency 1 16
+            done
+            exit 0
           fi
           python3 -B eng/run-tls13-matrix.py "${comparison[@]}" \
             --dll test/SharpLink.Benchmarks/bin/Release/net10.0/SharpLink.Benchmarks.dll \

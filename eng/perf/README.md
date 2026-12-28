@@ -109,7 +109,10 @@ python3 eng/feature-matrix.py --mode performance --output artifacts/perf/feature
 | --- | --- | --- |
 | `tcp-mixed` | [单连接和四连接混跑](../../test/SharpLink.Benchmarks/RpcTcpMixed.md)，并发 16、32、64 | 每一轮覆盖 18 组，每组预热 2 秒、测量 10 秒。按 Unary 和流分别统计。 |
 | `tls13` | TLS 1.3 和双向认证，在并发 1、8、16、32、64 下比较 Balanced 与 LowLatency | 计时进程测量延迟、吞吐、CPU 与进程托管分配。独立诊断进程记录发送批次和 SslStream 写入次数。系统调用、TLS 记录和网络包需要单独跟踪。 |
+| `tls13-bulk` | 同样的认证和运行配置，在并发 1、16 下发送 4、16、64 KiB 的 `Memory<byte>`，返回 `Int32` | 每个进程预热 4,096 次、测量 8,192 次。两种配置的批量请求客户端发送队列上限均为 8 MiB，可容纳 64 个 64 KiB 请求及帧头。分别校验载荷长度、首尾标记、服务调用数和双向明文字节量。 |
 | `quic` | [独立 QUIC 实验](../../experiments/SharpLink.Transport.Quic.Tests/README.md)与 TCP + TLS 1.3 | 先在 .NET 10 和 11 上检查互操作和断连隔离。然后在相同延迟和丢包配置下，分别比较单会话和三会话的混跑 P99。建议使用偶数轮交替执行顺序。 |
+
+为 `tls13` 或 `tls13-bulk` 指定 `source_sha` 时，工作流会交替两个版本的执行顺序，核对每组的请求及响应明文总字节数。基线须在 `dev` 或 `main` 第一父链上并支持相应的基准。`tls13` 配对可选 2 至 5 轮，`tls13-bulk` 配对可选 2 或 4 轮。单独测一个尺寸可在 `eng/run-tls13-matrix.py` 命令上加 `--payload-kib 16`，每个尺寸使用独立输出目录。
 
 TLS 计时进程在预热和分配采样数组后开始统计，到本轮 RPC 逻辑完成为止。每调用分配量包含客户端、服务端、运行时和测试任务的托管分配，不含握手、结束后的排空检查与原生内存。
 
