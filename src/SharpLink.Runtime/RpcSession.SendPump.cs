@@ -76,6 +76,7 @@ internal sealed partial class RpcSession
             _sessionCancellation = sessionCancellation;
             _returnBuffer = returnBuffer ?? throw new ArgumentNullException(nameof(returnBuffer));
             _session = session ?? throw new ArgumentNullException(nameof(session));
+            _vectoredTransport = session._transport as IVectoredWriteTransport;
             _flushPolicyChanged = _wakeup.Signal;
             _flushPolicyState.RegisterChanged(_flushPolicyChanged);
 
@@ -567,8 +568,7 @@ internal sealed partial class RpcSession
             if (pending.Count == 0)
                 return;
 
-            WritePendingBatch(pending);
-            var flush = _output.FlushAsync(_sessionCancellation);
+            var flush = WriteAndFlushPendingBatch(pending);
             var result = await flush.ConfigureAwait(false);
             if (result.IsCanceled || result.IsCompleted)
                 throw CreateTransportClosedException();
