@@ -418,8 +418,8 @@ def wait_ready(proc, folder):
     raise TimeoutError("no READY from server in 30 seconds")
 
 
-class FailedCalls(RuntimeError):
-    """The client reported RPC failures. No subset of the arm can be scored."""
+class FailedArm(RuntimeError):
+    """Record the arm failure and finish the remaining independent controls without scoring."""
 
 
 def validate_timeline(data, server, count):
@@ -471,7 +471,7 @@ def run_pair(names, dotnet, args, transport, folder, window):
     report = json.loads((folder / "server.stdout").read_text().splitlines()[-1])
     validate_timeline(data, report, args.count)
     if client.returncode == 1 and data["errors"] > 0:
-        raise FailedCalls(f'{folder.name}: {data["errors"]} failed calls, see client.stderr')
+        raise FailedArm(f'{folder.name}: {data["errors"]} failed calls, see client.stderr')
     require(client.returncode == server.returncode == 0, "client or server rejected the run")
     return data
 
@@ -800,6 +800,13 @@ def shard_options(args, arm):
     return result
 
 
+def check_fairness_network(folder, delta):
+    overflow = sum(check_udp_errors(stats["protocol"]) for stats in delta.values())
+    if overflow:
+        raise FailedArm(f"{folder.name}: {overflow} UDP receive buffer overflows")
+    fairness.check_network(delta)
+
+
 def measure(dotnet, args, number, arm):
     transport, _, mode = arm.partition(":")
     window = mode if args.scenario == "windows" else None
@@ -861,7 +868,7 @@ def measure(dotnet, args, number, arm):
             stats["linkTx"] = tx
             delta[direction] = stats
     if args.scenario == "fairness":
-        fairness.check_network(delta)
+        check_fairness_network(folder, delta)
     result = validate(data, args, transport, folder, window) | dict(round=number, arm=arm, network=delta)
     if args.scenario in ("fanout", "workers", "cohort", "shards", "density", "initial", "batching", "fairness"):
         result["pool"] = pool_load(data)
@@ -1115,7 +1122,7 @@ def main():
                 check_signal()
                 try:
                     row = measure(dotnet, args, number, arm)
-                except FailedCalls as exc:
+                except FailedArm as exc:
                     # Complete the other independent controls, but never score a partial set.
                     print(str(exc), file=sys.stderr, flush=True)
                     report["failedArms"].append(dict(round=number, arm=arm, reason=str(exc)))
@@ -1124,7 +1131,7 @@ def main():
                 save(summary, report)
         check_signal()
         if report["failedArms"]:
-            raise FailedCalls("RPC failures in one or more arms, comparisons withheld")
+            raise FailedArm("One or more arms failed, comparisons withheld")
         require(len({row["runtime"] for row in report["rounds"]}) == 1, "runtime changed during experiment")
         if args.mode == "p99":
             if args.scenario == "paired":
@@ -1147,6 +1154,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except FailedCalls as error:
+    except FailedArm as error:
         print(error, file=sys.stderr)
         sys.exit(85)

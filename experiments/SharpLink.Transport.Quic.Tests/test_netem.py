@@ -924,6 +924,15 @@ class FairnessTests(unittest.TestCase):
             bad = net | dict(protocol=net["protocol"] | {field: 0 if field == "UdpOutDatagrams" else 1})
             with self.subTest(field=field), self.assertRaises(RuntimeError):
                 runner["fairness"].check_network(dict(serverToClient=net, clientToServer=bad))
+        check = runner["check_fairness_network"]
+        folder = Path("round-02-quic-split-balanced")
+        check(folder, dict(serverToClient=net, clientToServer=net))
+        full = net | dict(protocol=net["protocol"] | dict(UdpInErrors=63, UdpRcvbufErrors=63))
+        with self.assertRaisesRegex(runner["FailedArm"], "63 UDP receive buffer overflows"):
+            check(folder, dict(serverToClient=net, clientToServer=full))
+        wrong = full | dict(protocol=full["protocol"] | dict(UdpInErrors=64))
+        with self.assertRaisesRegex(RuntimeError, "unexplained receive loss"):
+            check(folder, dict(serverToClient=net, clientToServer=wrong))
 
 
 if __name__ == "__main__":

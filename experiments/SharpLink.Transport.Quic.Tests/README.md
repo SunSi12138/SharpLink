@@ -203,6 +203,8 @@ python3 -B "$project/run-netem.py" --dll "$dll" --mode p99 --scenario fairness \
 
 15 秒期限和端到端延迟均从排队前开始。排队到期不发请求。已准入请求失败时关闭该轮该组的窗口，未再放行的请求标为 `admissionClosed`，不重试或将超时当成成功。任一 RPC 错误都使整组比较无效。双端须满足认证、拓扑、逐项收据及计量校验，双向均须有 netem 丢包，设备丢弃及 UDP 发送、接收和缓冲错误须为零。
 
+若出现 RPC 失败或 UDP 接收缓冲溢出，脚本记录失败轮次并继续采集其余独立对照。整次运行仍会失败，且不生成任何配对分数。
+
 `raw.json` 中的 `fairness.events` 按锁内顺序记录窗口组的入队、准入和完成事件，含操作 ID、单调时钟、从 0 开始的准入序号 `sequence`（未获准时为 −1）及事件后的窗口起点 `oldest`。脚本用活跃序号集合独立重放，核对 FIFO、窗口跨度、完整回复后才释放、可放行时立即放行。四组都记录代理调用前的 `fairness.invoked` 和实际服务端会话，动态选路不预设流号。
 
 每轮 `fairness` 分列准入等待 `queueUs`、代理调用至服务入口 `beforeServiceUs`、含排队的入服等待 `startToServiceUs` 和各自最大值。`maxOtherDispatches` 是单次代理调用等待入服时其他会话进入服务的最多次数。窗口组另报峰值跨度 `peakSpan`、峰值未完成数 `peakActive`、峰值等待数 `peakWaiting` 和遇到满窗口的请求总数 `blockedAdmissions`。对照两组参照及两个窗口之间的同轮比值时，应同时查看端到端 P99、吞吐、CPU 和分配。全局窗口会让慢请求影响其他会话，不能据此直接推断底层 QUIC 的包调度方式。
