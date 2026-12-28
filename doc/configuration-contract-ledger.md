@@ -74,7 +74,7 @@
 | 归属 | 范围 |
 | --- | --- |
 | 配置入口 | Client Builder：`UseCluster`、`UseConnectionPool`、`UseDnsEndpoints`、`UseEndpoint`、`UseEndpointResolver`、`UseEndpointSelector`、`UseEndpoints`、`UseLoadBalancing`；MultiCluster Builder：`AddCluster` ×2、`Configure` |
-| Options/Policy 实例属性 | `SharpLinkDnsResolverOptions`（全部 5 项）；`SharpLinkConnectionPoolOptions`（全部 2 项）；`SharpLinkClusterOptions`（全部 5 项）；`SharpLinkMultiClusterOptions`（全部 3 项）；`SharpLinkMultiClusterSlotOptions`（全部 1 项） |
+| Options/Policy 实例属性 | `SharpLinkDnsResolverOptions`（全部 5 项）；`SharpLinkConnectionPoolOptions`（全部 3 项）；`SharpLinkClusterOptions`（全部 5 项）；`SharpLinkMultiClusterOptions`（全部 3 项）；`SharpLinkMultiClusterSlotOptions`（全部 1 项） |
 | 在线能力接口 | `ISharpLinkClientConnectionPoolSizingControl`、`ISharpLinkClientEndpointSelectionControl`、`ISharpLinkMultiClusterMutationControl` |
 
 - 保留固定池与静态／动态 cluster 的独立入口。固定池默认和 Throughput 的例外见 [调优表](limits-and-tuning.md#连接与-topology)，显式 `UseConnectionPool` 优先。不要把初始 `MinConnections=1` 当成最大连接数。实际 `Try...` 缩容、已有调用排空和 topology 各有所有者，见 [池 sizing](control-plane-results.md#live-client-connection-pool-sizing)、[选择策略](client-endpoint-selection-policy.md)。

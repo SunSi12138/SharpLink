@@ -28,13 +28,13 @@ python3 "$project/run-netem.py" --dll "$dll" --mode p99 --output artifacts/quic-
 | `--sessions` | 3 | 3 | 1–64 个固定 SharpLink 会话，TCP 使用相同数量的 TLS 连接，默认 QUIC 复用一个父连接，独占对照使用等量物理连接 |
 | `--concurrency` | 6 | 16 | 并发和测量总数均须至少等于会话数，并发上限 1024 |
 | `--delay-ms` | 20 | 20 | 两端各自出口增加 1–250 毫秒固定延迟，默认额外 RTT 约 40 毫秒 |
-| `--loss-pct` | 0.1 | 0.1 | 每方向独立随机丢包百分比，0.01–1 |
+| `--loss-pct` | 0.1 | 0.1 | 每方向独立随机丢包百分比，0.01–1。仅 `batching` 固定为 0 并禁用种子 |
 | `--timeout-seconds` | 180 | 180 | 每个客户端 10–1800 秒 |
 | `--seed` | 7331 | 7331 | 取值 1–2147483598。轮次 r 的两个方向分别使用 seed + 2(r−1) 和 seed + 2(r−1) + 1，同轮两种传输复用方向种子。内核与 tc 必须支持设置并读回 netem seed |
 
 ## 区分连接共享、CPU 和链路卸载
 
-默认 `--scenario paired` 保留弱网对照。`workers` 和 `cohort` 支持 2–64 个会话，其余控制场景的 `--sessions` 取值为 2–16。`mapping` 和 `shards` 固定为 3，`density` 固定为 8，`fanout` 仅用它指定中间组。在 `connections` 中，三种传输共用相同的连接池上限、准备策略、认证与业务负载。建议 `--rounds 6`，每两轮反向，六轮覆盖三种传输的全部顺序。
+默认 `--scenario paired` 保留弱网对照。`workers` 和 `cohort` 支持 2–64 个会话，其余控制场景的 `--sessions` 取值为 2–16。`mapping` 和 `shards` 固定为 3，`dedicated`、`density`、`initial` 和 `batching` 固定为 8，`fanout` 仅用它指定中间组。在 `connections` 中，三种传输共用相同的连接池上限、准备策略、认证与业务负载。建议 `--rounds 6`，每两轮反向，六轮覆盖三种传输的全部顺序。
 
 - `--scenario connections` 在逐包弱网下比较 TCP+TLS、多个会话共享一条 QUIC、每个会话独占一条 QUIC。对独占组，客户端和服务端均须观测到每会话不同的父连接，首个双向流号均为 0。比较两组 QUIC 可评估共享连接、流调度和拥塞控制的合并影响。
 - `--scenario windows` 使用同一条 QUIC 父连接。在两端同时配置初始接收窗口，依次对照 16 MiB 连接与 64 KiB 双向流、只把双向流放大到 1 MiB、只把连接放大到 64 MiB。每轮轮换顺序。GitHub 工作流 `quic-windows` 固定 3 个会话并分别测并发 16、64。初始大小及随后发生的自动调节是两个概念。改变初始值的对照不能直接证明发生了流控阻塞。
@@ -62,7 +62,7 @@ python3 "$project/run-netem.py" --dll "$dll" --mode p99 --output artifacts/quic-
 ## 结果与边界
 
 - 可在仓库根目录执行 `python3 -B experiments/SharpLink.Transport.Quic.Tests/test_netem.py` 离线检查结果校验逻辑。
-- `manifest.json`（schema 11）保留生效参数、传输顺序、系统与工具版本、脚本和程序集 SHA-256。丢包种子在运行前后均从队列读回核对。即使使用相同种子，TCP 和 QUIC 的分包也可能不同。
+- `manifest.json`（`batching` 为 schema 13，另含 `quic_batching.py` 摘要，其余为 schema 12）保留生效参数、传输顺序、系统与工具版本、脚本和程序集 SHA-256。丢包种子在运行前后均从队列读回核对。即使使用相同种子，TCP 和 QUIC 的分包也可能不同。
 - `summary.json` 包含各次运行统计。仅 `status=passed` 且退出码为 0 时有效。任一 RPC 错误、超时、平台不支持、拓扑不符、实测未覆盖全部会话或环境配置失败都会中止，保留已写入的证据。失败轮次可查 `round-*/client.stderr`、`server.stderr` 和 stdout。
 - 每个 `round-*` 子目录包含探针原始 JSON、按类型分开的操作序号与延迟、建连及首调时间、每个服务端会话成功数、网络配置与计数器、清理记录。逐项验证操作顺序和样本总数。共享 QUIC 组额外核对两端各一个父连接且流 ID 集合完全相同。
 - 服务端在 `server.stdout` 最后一行独立记录首调（ID −1）、预热（从 −2 递减）和测量（从 0 递增）的完成记录。两种传输都在处理方法中登记 ID、方法、会话和实际消息条数。登记开销计入延迟，报告序列化在关停后执行。脚本逐项核验全部 ID、方法和流长度，并把测量阶段的每条记录与客户端 `serverSessionIds` 及会话合计交叉核对。
@@ -87,6 +87,12 @@ python3 "$project/run-netem.py" --dll "$dll" --mode p99 --output artifacts/quic-
 `quic-cohort` 工作流采用与 `quic-compare` 相同的基线规则，运行 `--scenario cohort`。每组使用一个客户端、一条物理 QUIC 连接和相同的动态选路。对照并发 16、64，每档准备 3 个会话或与并发数相同的会话。两个构建各执行一次首调，均跳过额外的串行预热，避免预热覆盖的会话数量不同。正式样本包含首次使用流式方法的成本。
 
 单独报告 `prepareUs` 和同轮准备时间比值 `preparation`。准备阶段不计入业务吞吐和延迟。根据 `pool` 中的会话使用情况判断调用是否集中在少量流上。每轮反转执行顺序，固定协议参数与丢包种子。
+
+### 对照两次构建的独占 QUIC 连接
+
+选择 `quic-dedicated`，将 `source_sha` 设为与候选不同的 `dev` 或 `main` 第一父链完整提交 SHA，`repetitions` 设为 2、4、6 或 8。每档并发（16、64）独立交替执行基线和候选，奇数轮基线先行，偶数轮候选先行。同轮两次构建复用方向种子，双向各延迟 20 ms、丢包 0.1%。
+
+直接调用脚本时使用 `--mode p99 --scenario dedicated --baseline-dll <基线探针> --rounds 4 --concurrency 16`，另用新目录测并发 64。两版普通客户端均须沿用连接池默认的串行建连（`MaxConcurrentInitialConnections=1`）。一个动态选路客户端使用 `quic-split`，两端分别核验 8 个会话各占一条物理连接，流号均为 0。完成首调和 30 次串行预热后测量 3000 次混合调用。每档的 `summary.json` 以 `quic-split:head/quic-split:base` 汇总同轮比值。
 
 ### 隔离会话内的排队
 
@@ -144,6 +150,36 @@ done
 ```
 
 `quic:8/tcp:8` 对齐连接数和会话数，其余比值两两比较同档 QUIC 会话数。每档要求所有轮次使用相同的 TLS 1.3 套件。TCP 两端各有八个独立会话，QUIC 两端按父连接逐条校验流号。服务端计量收据必须覆盖全部会话。`connectUs`（含握手）、`prepareUs` 和 `firstCallUs` 的同轮比值分别为 `connect`、`preparation` 和 `firstCall`，这三段均不计入吞吐。
+
+### 固定拓扑，比较初始建连并行度
+
+手动选择 `quic-initial`，将 `repetitions` 设为 8，留空 `source_sha`。每轮在同一构建上依次运行四对新进程，每对只改变单个固定连接池的 `MaxConcurrentInitialConnections`，分别设为 1 和 8。探针仅向客户端传递 `SHARPLINK_QUIC_INITIAL`。每个客户端使用一个动态负载均衡代理，固定并发 64，双向各延迟 20 ms、各丢包 0.1%。
+
+```bash
+python3 "$project/run-netem.py" --dll "$dll" --mode p99 --scenario initial \
+    --output artifacts/quic-initial-64
+```
+
+组名依次列出传输、会话数、物理连接数、初始建连并行上限。四种拓扑为 `quic:64:8`、`quic:64:1`、`quic:8:8` 和 `tcp:8:8`。每轮内同一拓扑的两组相邻，复用相同的方向种子。每四轮轮换拓扑顺序，后四轮对调每对的先后，八组在每个位置各运行一次。要求所有运行使用同一探针、运行时和 TLS 1.3 套件，核验双端会话、物理连接及各 QUIC 父连接的流号。
+
+主指标 `connectUs` 从客户端调用建连开始，到所有会话完成传输和 SharpLink 认证握手并核验就绪为止，包含首次执行相关代码的成本。客户端构造、证书生成和进程启动在计时前完成。`raw.json` 中的 `initial.readyBeforeDial` 记录每次进入传输工厂时已经就绪的会话数。下一批开始前上一批必须全部就绪。用累计拨号数减去当时就绪数得到在途建连数，峰值记为 `peakInitialConnections`。串行组须为 1，八并行组须在 2–8 之间，允许同批较快的握手提前完成。
+
+脚本用单调时钟复核建连、准备、一次 Unary 首调和混跑的独立区间。首调后直接测量 3000 次混合调用，各方法 1000 次，计量调用必须覆盖全部会话。每对比值均为同轮八并行组除以串行组，`connect`、`preparation`、`firstCall` 分开报告。吞吐、两端 CPU、分配及各方法 P99 只使用混跑窗口，包含首次使用流式方法的成本。
+
+### 对照客户端自然合批与虚拟接口卸载
+
+手动选择 `quic-batching`，设 `repetitions=8`，留空 `source_sha`。每轮交叉比较客户端 Balanced（16 KiB）和 Throughput（64 KiB）两种合批阈值，以及两端 veth 的 TSO、GSO、GRO 和 UDP 分段全部关闭或全部开启。四组每四轮在每个位置各出现一次，每组也各紧接其他三组一次。
+
+```bash
+python3 -B "$project/run-netem.py" --dll "$dll" --mode p99 --scenario batching \
+    --output artifacts/quic-batching-64
+```
+
+四组均使用同一构建和服务端设置。单个客户端串行建好 8 条 QUIC 连接，每条承载 1 个会话。一次 Unary 首调和 30 次串行预热后，以并发 64 动态选路，三类 RPC 各测 1000 次。客户端显式固定发送队列 8 MiB 和连接池上下限 8，队列排空即提交，无定时等待。计量结束后回读的 `raw.json` 中，`initial.batching` 记录实际配置档、刷新策略及诊断配置。验证阈值、零等待、初始代次及各组诊断配置一致性。
+
+两个方向各延迟 20 ms，不注入随机丢包。前后均核对队列参数和卸载开关。比值为同一开关下 Throughput / Balanced，或同一配置档下开启 / 关闭。每端 CPU 和 MsQuic 计数覆盖混跑窗口，队列、设备和 UDP 计数包含建连、预热及关停。卸载可改变计数粒度，不能据此推断线上包数或实际合批次数。
+
+队列和设备丢弃、UDP 发送错误及无法由接收缓冲溢出解释的 UDP 接收错误均导致失败。每对的 `ratios` 和 `median` 保留全部八轮，包括发生接收缓冲溢出的轮次。`zeroOverflowPairs` 单列双方均未溢出的轮号、比值及中位数，没有合格轮次时中位数为 null。该子集可能失去顺序平衡，解读时须同时查看全量结果和 `receiveBufferOverflows`。
 
 ### 对照每条流同时只承载一次调用的效果
 
