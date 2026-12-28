@@ -22,6 +22,7 @@ import tempfile
 import time
 
 import quic_batching as batching
+import quic_priority as priority
 
 
 KINDS = ("unary", "named", "duplex")
@@ -53,11 +54,11 @@ def options():
     parser.add_argument("--mode", choices=("smoke", "p99"), required=True)
     parser.add_argument("--scenario", choices=("paired", "connections", "offloads", "windows", "builds", "mapping",
                                               "fanout", "workers", *POOL_TRANSPORTS, "shards", "density", "initial",
-                                              "batching"),
+                                              "batching", "priority"),
                         default="paired",
                         help="Compare transports, topology, virtual offloads, receive windows, QUIC builds, session "
                              "mapping, pool size, worker assignment, prepared pools across builds, QUIC parent counts, "
-                             "session density, initial connections or client batching and offloads")
+                             "session density, initial connections, client batching and offloads or QUIC stream priority")
     parser.add_argument("--baseline-dll", type=Path, help="Reference probe from a compatible build")
     parser.add_argument("--clean-link", action="store_true", help="Compare builds without netem delay or loss")
     parser.add_argument("--measure-pressure", action="store_true",
@@ -85,6 +86,8 @@ def options():
         defaults.update(concurrency=64)
     if args.scenario == "batching":
         defaults.update(batching.WORKLOAD)
+    if args.scenario == "priority":
+        defaults.update(priority.WORKLOAD)
     for key, value in defaults.items():
         if getattr(args, key) is None:
             setattr(args, key, value)
@@ -100,6 +103,9 @@ def options():
             and 0 <= args.warmup <= 10_000 and 1 <= args.delay_ms <= 250
             and 10 <= args.timeout_seconds <= 1800):
         parser.error("invalid bounds, see README.md")
+    if args.scenario == "priority" and not priority.valid_workload(args):
+        parser.error("priority requires p99, 8 rounds, 3 sessions, concurrency 16 or 64, 3000 calls, "
+                     "30 warmups and 20 ms / 0.1% per direction")
     if args.scenario == "workers" and not 2 <= args.sessions == args.concurrency <= 64:
         parser.error("workers requires 2-64 sessions and as many concurrent callers")
     if args.scenario == "fanout" and not 2 <= args.sessions < args.concurrency <= min(64, args.count):
@@ -357,6 +363,8 @@ def probe_settings(args, role, transport, window):
                     "invalid shard configuration")
         if role == "client" and transport == "quic":
             settings += (f"SHARPLINK_QUIC_PARENTS={args.parents}",)
+    if args.scenario == "priority":
+        settings += ("SHARPLINK_QUIC_IO=1", f"SHARPLINK_QUIC_QUANTUM={priority.quantum(args, transport, window)}")
     if args.scenario == "mapping":
         settings += ("SHARPLINK_QUIC_IO=1",)
         if role == "client" and args.policy != "balanced":
@@ -421,7 +429,7 @@ def wait_ready(proc, folder):
 
 
 class FailedCalls(RuntimeError):
-    """The client reported RPC failures. No subset of the arm can be scored."""
+    """A measurement failed. Preserve independent controls and withhold incomplete comparisons."""
 
 
 def validate_timeline(data, server, count):
@@ -631,6 +639,9 @@ def validate_topology(data, args, transport):
     expected = dict(transport=transport, count=args.count, sessions=args.sessions, concurrency=args.concurrency,
                     warmup=args.warmup, workload="mixed", errors=0, topologyValid=True, authenticated=True,
                     physicalConnections=parents)
+    if args.scenario == "priority":
+        priority.quantum(args, transport)
+        expected.update(dialAttempts=3, streamsOpened=3, mapping=None, workers=None, initial=None)
     if args.scenario == "dedicated":
         require(transport == "quic-split" and args.sessions == 8, "wrong dedicated topology")
         expected.update(dialAttempts=8, streamsOpened=8, mapping=None, workers=None, initial=None)
@@ -717,7 +728,7 @@ def validate(data, args, transport, folder, window):
             math.isclose(data["throughput"], args.count / data["elapsedSeconds"]), "invalid measured throughput")
     report = json.loads((folder / "server.stdout").read_text().splitlines()[-1])
     server = validate_server(report, data, args)
-    if args.scenario == "mapping":
+    if args.scenario in ("mapping", "priority"):
         validate_io(data["io"], ids)
         validate_io(report["io"], hits)
         validate_mapping(data, args, [record["sessionId"] for record in report["io"]])
@@ -728,10 +739,12 @@ def validate(data, args, transport, folder, window):
         else:
             validate_mapping(data, args)
     cpu = cpu_cost(data["cpu"], server["cpu"], args.count)
-    if args.scenario in ("density", "initial", "batching"):
+    if args.scenario in ("density", "initial", "batching", "priority"):
         require(math.isclose(data["elapsedSeconds"], cpu["client"]["elapsedMs"] / 1000),
                 "throughput interval differs from client measurement window")
     initial = validate_initial(data, report, args) if args.scenario in ("initial", "batching") else {}
+    if args.scenario == "priority":
+        initial.update(priority.observations(data, report, args, quantiles))
     policy = (data.get("initial") or {}).get("batching")
     if args.scenario == "batching":
         batching.check_policy(policy, args.profile)
@@ -812,6 +825,8 @@ def measure(dotnet, args, number, arm):
         args = shard_options(args, arm)
     if args.scenario == "initial":
         args = initial_options(args, arm)
+    if args.scenario == "priority":
+        args = priority.arm_options(args, arm)
     if args.scenario == "batching":
         args = batching.arm_options(args, arm)
         mode = args.offloads
@@ -854,19 +869,24 @@ def measure(dotnet, args, number, arm):
                 require(args.mode == "smoke" or stats["dropped"] > 0, f"no observed drops on {name}")
             tx = {k: after[name]["linkTx"][k] - before[name]["linkTx"][k]
                   for k in ("bytes", "packets", "dropped", "errors")}
-            require(tx["bytes"] > 0 and tx["packets"] > 0 and tx["dropped"] == tx["errors"] == 0,
-                    f"no egress traffic or unexpected link loss on {name}: {tx}")
+            if args.scenario == "priority":
+                priority.check_link(tx, protocol)
+            else:
+                require(tx["bytes"] > 0 and tx["packets"] > 0 and tx["dropped"] == tx["errors"] == 0,
+                        f"no egress traffic or unexpected link loss on {name}: {tx}")
             stats["linkTx"] = tx
             delta[direction] = stats
     result = validate(data, args, transport, folder, window) | dict(round=number, arm=arm, network=delta)
-    if args.scenario in ("fanout", "workers", *POOL_TRANSPORTS, "shards", "density", "initial", "batching"):
+    if args.scenario == "priority":
+        result["deviceDrops"] = sum(v["linkTx"]["dropped"] for v in delta.values())
+    if args.scenario in ("fanout", "workers", *POOL_TRANSPORTS, "shards", "density", "initial", "batching", "priority"):
         result["pool"] = pool_load(data)
         if mode == "owned":
             require(result["pool"]["peakCallsPerSession"] == 1, "worker failed to isolate concurrent calls")
     result["receiveBufferOverflows"] = sum(v["protocol"]["UdpRcvbufErrors"] for v in delta.values())
-    if args.scenario in (*BUILD_SCENARIOS, "shards", "density", "initial", "batching"):
+    if args.scenario in (*BUILD_SCENARIOS, "shards", "density", "initial", "batching", "priority"):
         result["probeSha256"] = digest(args.dll)
-    if args.scenario in ("density", "initial", "batching"):
+    if args.scenario in ("density", "initial", "batching", "priority"):
         result.update(concurrency=data["concurrency"], dialAttempts=data["dialAttempts"],
                       streamsOpened=data["streamsOpened"])
     save(folder / "result.json", result)
@@ -878,11 +898,14 @@ def run_order(scenario, rounds, concurrency=None):
     if scenario == "paired":
         return [["tcp", "quic"] if i % 2 == 0 else ["quic", "tcp"] for i in range(rounds)]
 
-    if scenario in ("shards", "density", "initial", "batching"):
+    if scenario in ("shards", "density", "initial", "batching", "priority"):
         # A balanced Latin square. Each arm occupies every position and
         # immediately precedes every other arm once per four-round block.
         require(rounds == 8 or (scenario == "shards" and rounds == 4), "incomplete topology control")
-        if scenario == "batching":
+        if scenario == "priority":
+            require(concurrency in (16, 64), "wrong priority concurrency")
+            arms = priority.ARMS
+        elif scenario == "batching":
             require(concurrency == 64, "wrong batching concurrency")
             arms = batching.ARMS
         elif scenario == "initial":
@@ -966,6 +989,10 @@ def controls(rows, plan, scenario):
         require(len({row["probeSha256"] for row in rows}) == 1, "probe changed during shard comparison")
         comparisons = [("quic:three", "quic:split"), ("quic:three", "quic:shared"),
                        ("quic:eight", "quic:three"), ("quic:eight", "quic:split")]
+    elif scenario == "priority":
+        require(rows and plan == run_order("priority", len(plan), rows[0]["concurrency"]), "unbalanced priority order")
+        priority.check_results(rows)
+        comparisons = priority.COMPARISONS
     elif scenario == "batching":
         require(plan == run_order("batching", len(plan), 64), "unbalanced batching order")
         batching.check_results(rows)
@@ -1024,8 +1051,15 @@ def controls(rows, plan, scenario):
                 ratios["firstCall"] = ratio(a["firstCallUs"], b["firstCallUs"])
             if scenario in (*POOL_TRANSPORTS, "shards", "density", "initial", "batching"):
                 ratios["preparation"] = ratio(a["prepareUs"], b["prepareUs"])
-            if scenario in (*BUILD_SCENARIOS, "shards", "density", "initial", "batching"):
+            if scenario in (*BUILD_SCENARIOS, "shards", "density", "initial", "batching", "priority"):
                 ratios["allocated"] = ratio(a["cpu"]["allocatedBytesPerRpc"], b["cpu"]["allocatedBytesPerRpc"])
+            if scenario == "priority":
+                denominator = priority.timing_metrics(b)
+                ratios.update({k: ratio(v, denominator[k]) for k, v in priority.timing_metrics(a).items()})
+                others = b["admission"]["maxOtherStreamStarts"]
+                ratios["maxOtherStreamStarts"] = a["admission"]["maxOtherStreamStarts"] / others if others else None
+                if not any(map(priority.under_pressure, (a, b))):
+                    clean_rounds[f"{top}/{bottom}"].append(n)
             if scenario == "batching":
                 denominator = batching.cost_metrics(b)
                 ratios.update({k: ratio(v, denominator[k]) for k, v in batching.cost_metrics(a).items()})
@@ -1036,14 +1070,22 @@ def controls(rows, plan, scenario):
             results[f"{top}/{bottom}"].append(ratios)
 
     def summarize(group):
-        median = {k: statistics.median(r[k] for r in group) for k in group[0]} if group else None
+        def middle(values):
+            return statistics.median(values) if None not in values else None
+        median = {k: middle([r[k] for r in group]) for k in group[0]} if group else None
         return dict(ratios=group, median=median)
 
     summaries = {name: summarize(group) for name, group in results.items()}
-    if scenario == "batching":
+    if scenario in ("batching", "priority"):
         for name, rounds in clean_rounds.items():
             clean = summarize([results[name][n - 1] for n in rounds])
-            summaries[name]["zeroOverflowPairs"] = dict(rounds=rounds, **clean)
+            if scenario == "priority":
+                pressure = [n for n in range(1, len(plan) + 1) if n not in rounds]
+                pressured = summarize([results[name][n - 1] for n in pressure])
+                summaries[name]["pressurePairs"] = dict(rounds=pressure, **pressured)
+                summaries[name]["zeroPressurePairs"] = dict(rounds=rounds, **clean)
+            else:
+                summaries[name]["zeroOverflowPairs"] = dict(rounds=rounds, **clean)
     return summaries
 
 
@@ -1081,12 +1123,13 @@ def main():
     plan = run_order(args.scenario, args.rounds, args.concurrency)
     params = {key: value for key, value in vars(args).items() if key not in ("output", "dll", "baseline_dll")}
     save(args.output / "manifest.json", dict(
-        schema=13 if args.scenario == "batching" else 12, parameters=params, order=plan,
+        schema={"priority": 16, "batching": 13}.get(args.scenario, 12), parameters=params, order=plan,
         load="closed-loop-mixed", latencyUnit="us",
         utcStart=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), runnerUid=os.getuid(),
         kernel=platform.release(), architecture=platform.machine(), python=platform.python_version(),
         workflowSha=os.environ.get("GITHUB_SHA"), scriptSha256=digest(Path(__file__)),
         **({"batchingSha256": digest(Path(batching.__file__))} if args.scenario == "batching" else {}),
+        **({"prioritySha256": digest(Path(priority.__file__))} if args.scenario == "priority" else {}),
         binaries={p.name: digest(p) for p in sorted(args.dll.parent.glob("SharpLink*.dll"))},
         baselineBinaries=({p.name: digest(p) for p in sorted(args.baseline_dll.parent.glob("SharpLink*.dll"))}
                           if args.baseline_dll else None),
@@ -1104,7 +1147,11 @@ def main():
                 check_signal()
                 try:
                     row = measure(dotnet, args, number, arm)
-                except FailedCalls as exc:
+                except Exception as exc:
+                    if not isinstance(exc, FailedCalls):
+                        folder = args.output / f"round-{number:02d}-{arm.replace(':', '-')}"
+                        if args.scenario != "priority" or not priority.can_continue(folder, exc):
+                            raise
                     # Complete the other independent controls, but never score a partial set.
                     print(str(exc), file=sys.stderr, flush=True)
                     report["failedArms"].append(dict(round=number, arm=arm, reason=str(exc)))
@@ -1112,6 +1159,10 @@ def main():
                     report["rounds"].append(row)
                 save(summary, report)
         check_signal()
+        if args.scenario == "priority":
+            report["pressureArms"] = priority.pressure_arms(report["rounds"])
+            if report["failedArms"]:
+                raise FailedCalls("priority measurements incomplete, comparisons withheld")
         if report["failedArms"]:
             raise FailedCalls("RPC failures in one or more arms, comparisons withheld")
         require(len({row["runtime"] for row in report["rounds"]}) == 1, "runtime changed during experiment")
@@ -1120,13 +1171,17 @@ def main():
                 report.update(compare(report["rounds"]))
             else:
                 report["comparisons"] = controls(report["rounds"], plan, args.scenario)
-                if args.scenario in ("density", "initial", "batching"):
+                if args.scenario in ("density", "initial", "batching", "priority"):
                     report["cipherSuite"] = report["rounds"][0]["cipherSuite"]
         report["receiveBufferOverflows"] = {r["arm"] + "/" + str(r["round"]): r["receiveBufferOverflows"]
                                             for r in report["rounds"] if r["receiveBufferOverflows"]}
         report["status"] = "passed"
     except Exception as exc:
         report.update(status="failed", failure=str(exc))
+        if (args.scenario == "priority" and len(report["rounds"]) == sum(map(len, plan))
+                and isinstance(exc, (RuntimeError, ValueError, LookupError, TypeError, ArithmeticError))):
+            report.pop("comparisons", None)
+            raise FailedCalls("priority comparison rejected, see summary.json") from exc
         raise
     finally:
         save(summary, report)

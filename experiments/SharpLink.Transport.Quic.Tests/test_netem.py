@@ -675,6 +675,127 @@ class EvidenceTests(unittest.TestCase):
                 validate(bad, data, args)
 
 
+class PriorityTests(unittest.TestCase):
+    priority = runner["priority"]
+
+    def parse(self, *extra):
+        argv = ["probe", "--scenario", "priority", "--mode", "p99", "--dll", __file__, "--output", "unused"]
+        with patch("sys.argv", argv + list(extra)), redirect_stderr(StringIO()):
+            return runner["options"]()
+
+    def test_fixed_workload_and_symmetric_settings(self):
+        args = self.parse()
+        self.assertEqual((args.rounds, args.concurrency, args.sessions, args.count, args.warmup,
+                          args.delay_ms, args.loss_pct, args.seed), (8, 16, 3, 3000, 30, 20, 0.1, 7331))
+        for change in (("--mode", "smoke"), ("--rounds", "4"), ("--concurrency", "32"), ("--sessions", "8"),
+                       ("--count", "3003"), ("--warmup", "0"), ("--delay-ms", "1"), ("--loss-pct", "0"),
+                       ("--loss-pct", "0.2"), ("--baseline-dll", __file__), ("--clean-link",), ("--measure-pressure",)):
+            with self.subTest(change=change), self.assertRaises(SystemExit):
+                self.parse(*change)
+        settings = runner["probe_settings"]
+        for arm, quantum in zip(self.priority.ARMS, (0, 65536, 262144, 0), strict=True):
+            opt = self.priority.arm_options(self.parse("--concurrency", "64"), arm)
+            transport = arm.split(":")[0]
+            for role in ("server", "client"):
+                self.assertEqual(settings(opt, role, transport, None), ("SHARPLINK_QUIC_COUNTERS=1",
+                                 "SHARPLINK_QUIC_IO=1", f"SHARPLINK_QUIC_QUANTUM={quantum}"))
+            self.assertEqual(runner["probe_arguments"](opt, "client", transport, 1, "ca"),
+                             ("client", transport, runner["SERVER"], "1", "ca", "3", "64", "3000", "mixed", "30"))
+            with self.assertRaises(RuntimeError):
+                settings(opt, "client", "tcp", None)
+        with self.assertRaises(RuntimeError):
+            self.priority.arm_options(args, "quic-split:q64")
+        self.assertEqual(settings(SimpleNamespace(scenario="mapping", policy="balanced"), "client", "quic", None),
+                         ("SHARPLINK_QUIC_COUNTERS=1", "SHARPLINK_QUIC_IO=1"))
+
+    def test_priority_receipts_and_other_stream_starts_during_wait(self):
+        stream = dict(quantum=65536, priorityUpdates=1, flushedBytes=65536, flushWait=dict(count=2))
+        data = dict(count=6, transport="quic", runtime="11.0.0", clockHz=10**6, io=[stream],
+                    started=[10, 9, 12, 20, 26, 29], finished=[31, 14, 52, 32, 35, 32], latencyUs=[21, 5, 40, 12, 9, 3])
+        calls = [dict(id=i, sessionId="abacbc"[i], method=runner["KINDS"][i % 3], started=t)
+                 for i, t in enumerate([30, 10, 14, 25, 29, 30])]
+        report = dict(clockHz=10**6, runtime="11.0.0", io=[stream],
+                      calls=calls[::-1] + [dict(id=-1, sessionId="b", started=15)])
+        args = self.priority.arm_options(self.parse(), "quic:q64")
+        check = self.priority.observations
+        result = check(data, report, args, runner["quantiles"])
+        waits = result["admission"]
+        self.assertEqual((waits["p50Us"], waits["maxUs"], waits["worstId"], waits["maxOtherStreamStarts"],
+                          waits["otherStreamStartsAtWorst"]), (2, 20, 0, 3, 3))
+        self.assertEqual(result["endToEnd"]["worstId"], 2)
+        self.assertEqual(result["priorityUpdates"], dict(client=1, server=1))
+        for change in (dict(quantum=0), dict(priorityUpdates=0), dict(priorityUpdates=True), dict(priorityUpdates=2),
+                       dict(priorityUpdates=3, flushedBytes=10**6), dict(priorityUpdates=-1)):
+            for side in ("client", "server"):
+                bad = dict(io=[stream | change])
+                with self.subTest(change=change, side=side), self.assertRaises(RuntimeError):
+                    check(data | bad if side == "client" else data, report | bad if side == "server" else report,
+                          args, runner["quantiles"])
+        for change in (dict(runtime="10.0.1"), dict(calls=calls[1:]), dict(calls=[calls[0] | dict(started=32)] + calls[1:])):
+            with self.assertRaises(RuntimeError):
+                check(data, report | change, args, runner["quantiles"])
+        with self.assertRaises(RuntimeError):
+            self.priority.check_updates([stream | dict(quantum=0)], 0)
+
+    def test_balanced_priority_comparisons_separate_pressure(self):
+        plan = runner["run_order"]("priority", 8, 16)
+        for block in (plan[:4], plan[4:]):
+            for column in zip(*block, strict=True):
+                self.assertCountEqual(column, self.priority.ARMS)
+            self.assertCountEqual([(a, b) for row in block for a, b in zip(row, row[1:])],
+                                  [(a, b) for a in self.priority.ARMS for b in self.priority.ARMS if a != b])
+        rows = []
+        for n, order in enumerate(plan, 1):
+            for arm in order:
+                quantum = self.priority.QUANTA[arm]
+                value = (2 if quantum else 1) * n
+                timing = dict(p50Us=value, p95Us=value, p99Us=value, maxUs=value)
+                methods = dict.fromkeys(runner["KINDS"], timing)
+                updates = int(bool(quantum))
+                overflow, dropped = int(n == 1 and quantum > 0), int(n == 3 and arm == "quic-split:default")
+                net = dict(dropped=4, linkTx=dict(bytes=1000, packets=100, dropped=dropped, errors=0),
+                           protocol=dict(UdpOutDatagrams=80, UdpInErrors=overflow,
+                                         UdpRcvbufErrors=overflow, UdpSndbufErrors=0))
+                rows.append(dict(arm=arm, round=n, runtime="11.0.0", cipherSuite="AES", probeSha256="same",
+                                 transport=arm.split(":")[0], physicalConnections=3 if arm.startswith("quic-split") else 1,
+                                 pool=dict(sessions=3), dialAttempts=3, streamsOpened=3, concurrency=16, throughput=n,
+                                 cpu=dict(totalUsPerRpc=7, allocatedBytesPerRpc=128), metrics=methods,
+                                 admission=timing | dict(byMethod=methods, maxOtherStreamStarts=value),
+                                 endToEnd=timing, quantum=quantum,
+                                 priorityUpdates=dict(client=updates, server=updates), receiveBufferOverflows=2 * overflow,
+                                 deviceDrops=2 * dropped, network=dict(serverToClient=net, clientToServer=net)))
+        controls = runner["controls"]
+        comparisons = controls(rows, plan, "priority")
+        self.assertEqual(len(comparisons), 5)
+        pair = comparisons["quic:q64/quic-split:default"]
+        self.assertEqual(pair["pressurePairs"]["rounds"], [1, 3])
+        self.assertEqual(pair["zeroPressurePairs"]["rounds"], [2, 4, 5, 6, 7, 8])
+        for key in ("admissionMax", "endToEndMax", "unaryAdmissionP95", "namedP50", "duplexP99", "maxOtherStreamStarts"):
+            self.assertEqual(pair["median"][key], 2)
+        self.assertEqual(len(self.priority.pressure_arms(rows)), 3)
+        rows[0]["admission"]["maxOtherStreamStarts"] = 0
+        self.assertIsNone(controls(rows, plan, "priority")["quic:q64/quic:default"]["median"]["maxOtherStreamStarts"])
+        for change in (dict(probeSha256="other"), dict(deviceDrops=1), dict(quantum=1), dict(physicalConnections=3)):
+            with self.assertRaises(RuntimeError):
+                controls([rows[0] | change] + rows[1:], plan, "priority")
+        for bad in (rows[:-1], rows[::-1]):
+            with self.assertRaises(RuntimeError):
+                controls(bad, plan, "priority")
+
+    def test_continue_only_after_cleanup(self):
+        check = self.priority.can_continue
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for name in ("qdisc-before.json", "qdisc-after.json"):
+                (folder / name).touch()
+            self.assertFalse(check(folder, KeyError("calls")))
+            runner["save"](folder / "cleanup.json", dict(errors=[]))
+            self.assertTrue(check(folder, KeyError("calls")))
+            self.assertFalse(check(folder, InterruptedError()))
+            runner["save"](folder / "cleanup.json", dict(errors=["namespace"]))
+            self.assertFalse(check(folder, RuntimeError("failed")))
+
+
 class BatchingTests(unittest.TestCase):
     batch = runner["batching"]
 

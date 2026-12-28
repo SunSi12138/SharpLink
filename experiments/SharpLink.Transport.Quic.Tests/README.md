@@ -34,7 +34,7 @@ python3 "$project/run-netem.py" --dll "$dll" --mode p99 --output artifacts/quic-
 
 ## 区分连接共享、CPU 和链路卸载
 
-默认 `--scenario paired` 保留弱网对照。`workers` 和 `cohort` 支持 2–64 个会话，其余控制场景的 `--sessions` 取值为 2–16。`mapping` 和 `shards` 固定为 3，`dedicated`、`density`、`initial` 和 `batching` 固定为 8，`fanout` 仅用它指定中间组。在 `connections` 中，三种传输共用相同的连接池上限、准备策略、认证与业务负载。建议 `--rounds 6`，每两轮反向，六轮覆盖三种传输的全部顺序。
+默认 `--scenario paired` 保留弱网对照。`workers` 和 `cohort` 支持 2–64 个会话，其余控制场景的 `--sessions` 取值为 2–16。`mapping`、`priority` 和 `shards` 固定为 3，`dedicated`、`density`、`initial` 和 `batching` 固定为 8，`fanout` 仅用它指定中间组。在 `connections` 中，三种传输共用相同的连接池上限、准备策略、认证与业务负载。建议 `--rounds 6`，每两轮反向，六轮覆盖三种传输的全部顺序。
 
 - `--scenario connections` 在逐包弱网下比较 TCP+TLS、多个会话共享一条 QUIC、每个会话独占一条 QUIC。对独占组，客户端和服务端均须观测到每会话不同的父连接，首个双向流号均为 0。比较两组 QUIC 可评估共享连接、流调度和拥塞控制的合并影响。
 - `--scenario windows` 使用同一条 QUIC 父连接。在两端同时配置初始接收窗口，依次对照 16 MiB 连接与 64 KiB 双向流、只把双向流放大到 1 MiB、只把连接放大到 64 MiB。每轮轮换顺序。GitHub 工作流 `quic-windows` 固定 3 个会话并分别测并发 16、64。初始大小及随后发生的自动调节是两个概念。改变初始值的对照不能直接证明发生了流控阻塞。
@@ -54,7 +54,7 @@ python3 "$project/run-netem.py" --dll "$dll" --mode p99 --output artifacts/quic-
 ## 网络边界与清理
 
 - 每次只创建两个随机命名的网络命名空间。在服务端空间内创建一对 veth，另一端直接放入客户端空间。仅为各自的 `lo` 和 `rpc0` 配置状态，地址为 `192.0.2.1/30` 和 `192.0.2.2/30`，MTU 1500。没有主机侧网卡、默认路由、桥接、防火墙或 sysctl 修改。
-- 弱网模式仅在两个临时 veth 上关闭并逐项核验 TSO、GSO、GRO 和 `tx-udp-segmentation`，安装相同参数的出口 netem，队列上限 10,000 个包。每次保存运行前后双向 `tc -s` 队列统计和 `ip -j -s link` 的出口计数器，汇总中的 `linkTx` 单独列出每方向的字节、包、丢弃与错误增量。两方向都需要链路发送量大于零且没有设备丢弃或错误。弱网正式模式两个方向都要有丢包计数增量。计数覆盖建连到排空，包含控制流量和队列丢弃。短 smoke 只要求双向确有流量且配置生效。
+- 弱网模式仅在两个临时 veth 上关闭并逐项核验 TSO、GSO、GRO 和 `tx-udp-segmentation`，安装相同参数的出口 netem，队列上限 10,000 个包。每次保存运行前后双向 `tc -s` 队列统计和 `ip -j -s link` 的出口计数器，汇总中的 `linkTx` 单独列出每方向的字节、包、丢弃与错误增量。两方向都要求发送量大于零且设备错误为零。仅 `priority` 允许设备丢弃并单列压力组。弱网正式模式两个方向都要有丢包计数增量。计数覆盖建连到排空，包含控制流量和队列丢弃。短 smoke 只要求双向确有流量且配置生效。
 - 在进入命名空间后，`setpriv` 清空附加组、移除能力边界、启用 `no_new_privs`、恢复 runner 的 UID/GID，再以精简环境启动两个 .NET 进程。测试 CA 的公有证书仅写入单独的私有临时目录，私钥留在服务端进程中。请只归档 `--output` 指定的目录。
 - 两组均在 TLS 1.3 上启用 SharpLink 应用认证。脚本为每轮的每对进程独立生成 32 字节随机凭据，经各自的匿名 stdin 管道发送。凭据与网络种子独立，不经过命令行、环境变量、文件或结果。客户端在每个会话握手中提交凭据，服务端启用 `RequireAuthentication` 并做固定时间比较。每个回复都核验认证身份，脚本要求结果中的 `authenticated` 为真。
 - 中断、超时或错误时，先停止子进程，再逆序删除本次成功创建的命名空间。强制中止只向反复核对过命名空间归属的进程发送信号。清理错误导致整轮失败。SIGKILL 或机器断电不能靠进程内清理处理，因此限定一次性 runner。
@@ -62,7 +62,7 @@ python3 "$project/run-netem.py" --dll "$dll" --mode p99 --output artifacts/quic-
 ## 结果与边界
 
 - 可在仓库根目录执行 `python3 -B experiments/SharpLink.Transport.Quic.Tests/test_netem.py` 离线检查结果校验逻辑。
-- `manifest.json`（`batching` 为 schema 13，另含 `quic_batching.py` 摘要，其余为 schema 12）保留生效参数、传输顺序、系统与工具版本、脚本和程序集 SHA-256。丢包种子在运行前后均从队列读回核对。即使使用相同种子，TCP 和 QUIC 的分包也可能不同。
+- `manifest.json`（`priority` 为 schema 16，`batching` 为 schema 13，分别含对应 Python 模块的摘要，其余为 schema 12）保留生效参数、传输顺序、系统与工具版本、脚本和程序集 SHA-256。丢包种子在运行前后均从队列读回核对。即使使用相同种子，TCP 和 QUIC 的分包也可能不同。
 - `summary.json` 包含各次运行统计。仅 `status=passed` 且退出码为 0 时有效。任一 RPC 错误、超时、平台不支持、拓扑不符、实测未覆盖全部会话或环境配置失败都会中止，保留已写入的证据。失败轮次可查 `round-*/client.stderr`、`server.stderr` 和 stdout。
 - 每个 `round-*` 子目录包含探针原始 JSON、按类型分开的操作序号与延迟、建连及首调时间、每个服务端会话成功数、网络配置与计数器、清理记录。逐项验证操作顺序和样本总数。共享 QUIC 组额外核对两端各一个父连接且流 ID 集合完全相同。
 - 服务端在 `server.stdout` 最后一行独立记录首调（ID −1）、预热（从 −2 递减）和测量（从 0 递增）的完成记录。两种传输都在处理方法中登记 ID、方法、会话和实际消息条数。登记开销计入延迟，报告序列化在关停后执行。脚本逐项核验全部 ID、方法和流长度，并把测量阶段的每条记录与客户端 `serverSessionIds` 及会话合计交叉核对。
@@ -74,7 +74,7 @@ python3 "$project/run-netem.py" --dll "$dll" --mode p99 --output artifacts/quic-
 
 同机网络命名空间共享单调时钟。客户端通过调用编号记录 `started`、`finished`、`failures`，服务端在方法入口及完成时记录同名时间戳。两端用 `clockHz` 换算。用成功或失败的调用编号关联服务端会话，可区分进入方法前、执行业务和业务完成后等待的时间。跨机器测量不能直接相减。
 
-每个调用保持 15 秒期限。失败调用不填入延迟样本。遇到有完整时间线的 RPC 失败，脚本保留原始记录、完成其余独立对照并以 85 退出，该组不计算比值。工作流仍报告失败。配置、进程异常退出、数据校验或资源回收错误会立即中止。
+每个调用保持 15 秒期限。失败调用不填入延迟样本。遇到有完整时间线的 RPC 失败，脚本保留原始记录、完成其余独立对照并以 85 退出，该组不计算比值。工作流仍报告失败。配置或资源回收错误会立即中止。进程异常退出或数据校验失败时，仅 `priority` 在确认清理成功后继续其余独立组。
 
 ### 在同一运行器比较两次构建
 
@@ -100,7 +100,27 @@ python3 "$project/run-netem.py" --dll "$dll" --mode p99 --output artifacts/quic-
 
 比较 `isolated` 与 `striped` 时，两组都使用固定映射。`striped` 与 `balanced` 的差异同时包含客户端实例数和分配策略。对照可评估同一有序字节流上混合短调用与长流的代价。按方法隔离会改变各会话的字节负载，仍有同类调用共享同一条流。
 
-仅该场景会在两个端点记录每条流的读取等待、读取缓冲借用、读间隔、刷新等待和刷新间隔。每类保留流整个生命周期中最长的八个观测、累计耗时与字节进度，包括准备和预热阶段。借助同机单调时钟和本端会话标识符关联业务时间线，分析正式调用时需要先筛选相交的区间。短暂停顿可能未被保留。写入返回只表示本地提交成功，读端按 `AdvanceTo` 消费的字节累计，两端的进度差可能包含应用缓冲，不能据此推算在途数据包或拥塞窗口。观测器不采集载荷，三个组内均有额外开销。
+该场景和 `priority` 会在两个端点记录每条流的读取等待、读取缓冲借用、读间隔、刷新等待和刷新间隔。每类保留流整个生命周期中最长的八个观测、累计耗时与字节进度，包括准备和预热阶段。借助同机单调时钟和本端会话标识符关联业务时间线，分析正式调用时需要先筛选相交的区间。短暂停顿可能未被保留。写入返回只表示本地提交成功，读端按 `AdvanceTo` 消费的字节累计，两端的进度差可能包含应用缓冲，不能据此推算在途数据包或拥塞窗口。观测器不采集载荷，三个组内均有额外开销。
+
+### .NET 11 的 QUIC 流发送优先级
+
+选择 `quic-priority`，设 `repetitions=8`，留空 `source_sha`。两个并发档分别输出到 `priority-16` 和 `priority-64`。单独运行时，两端均使用同一个 `net11.0` 探针，脚本核验实际运行时、探针摘要和 TLS 套件一致。
+
+```bash
+for concurrency in 16 64; do
+    python3 -B "$project/run-netem.py" --mode p99 --scenario priority \
+        --dll "$project/bin/Release/net11.0/SharpLink.Transport.Quic.Tests.dll" \
+        --concurrency "$concurrency" --output "artifacts/priority-$concurrency"
+done
+```
+
+单客户端用 3 个会话动态选路。双向各延迟 20 ms、各丢包 0.1%。首调后串行预热 30 次，再混跑 3000 次。每轮四组共用方向种子，按四轮平衡拉丁方运行两遍。共享连接的三组为 `quic:default`、`quic:q64`、`quic:q256`。独占组 `quic-split:default` 使用三条物理连接。两端均设 `SHARPLINK_QUIC_IO=1` 和 `SHARPLINK_QUIC_QUANTUM`。默认值 0 表示维持优先级。两个候选分别在累计成功刷新的字节数跨过 65536 或 262144 字节的整数倍后，于下一次非空刷新前临时调低并立即恢复优先级。一次刷新跨过多个阈值也只调整一对。
+
+每条流的 `io[].quantum` 和 `io[].priorityUpdates` 从两端各自核验。默认组更新次数须为零，候选组两端的总次数须各自大于零，每流不得超过刷新次数或累计刷新字节数除以阈值的整数部分。更新次数包含预热和关停，不能直接证明调度顺序发生变化。
+
+`admission` 从客户端发起调用计到服务端进入方法，`endToEnd` 计至客户端收到回复。二者均含 P50、P95、P99、`maxUs` 和对应的 `worstId`。分方法分位数见 `admission.byMethod` 和 `metrics`。每次等待按左闭右开区间统计其他流进入服务方法的测量调用数，排除同流、首调和预热。`admission.maxOtherStreamStarts` 为该计数的最大值，`maxOtherStreamStartsId` 为对应调用，`otherStreamStartsAtWorst` 为最长等待期间的计数。
+
+同轮比值以两个候选分别除以共享和独占默认组，另列共享默认组除以独占默认组。其他流调用数的分母为零时，该轮的对应比值及所在汇总的该项中位数为 null。`pressureArms` 标明 UDP 接收溢出或设备发送丢弃，两种计数与 netem 丢包分开。每对均有全量结果，另列 `pressurePairs` 和 `zeroPressurePairs`。子集可能失去顺序平衡。设备错误、UDP 发送错误或无法解释的接收错误均使该组失败。缺失收据或测量失败时，保留已采集的记录，确认网络快照和清理完成后继续其余组，该并发档不计算比值并以 85 退出。
 
 ### 同一物理连接上的会话数
 
