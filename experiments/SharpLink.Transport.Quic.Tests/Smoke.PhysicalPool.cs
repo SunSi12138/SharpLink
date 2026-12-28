@@ -163,6 +163,52 @@ internal static partial class Smoke
         if (await fresh.ReadAsync(buffer, token) != 1 || buffer[0] != 3)
             throw new InvalidDataException("Replacement session did not survive factory stop.");
 
+        await VerifyDelayedCancellationAsync(stopFactory: true);
+        await VerifyDelayedCancellationAsync(stopFactory: false);
+
+        async Task VerifyDelayedCancellationAsync(bool stopFactory)
+        {
+            await using var pool = new QuicClientTransportFactory(listener.LocalEndPoint, "localhost", certs.Root);
+            var next = listener.AcceptConnectionAsync(token);
+            await using var session = (QuicSessionConnection)await pool.ConnectAsync(token);
+            await using var connection = await next;
+            await SendAsync(session, 5, token);
+            await using var onlyStream = await connection.AcceptInboundStreamAsync(token);
+            if (await onlyStream.ReadAsync(buffer, token) != 1 || buffer[0] != 5)
+                throw new InvalidDataException("The stream limit was not occupied.");
+
+            using var caller = CancellationTokenSource.CreateLinkedTokenSource(token);
+            var waiting = pool.ConnectAsync(caller.Token).AsTask();
+            if (waiting.IsCompleted)
+                throw new InvalidDataException("The second open should be waiting for stream credit.");
+
+            // The most recent registration runs first. Replenish stream credit
+            // while the callback to the linked dial source has not run yet.
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var release = new ManualResetEventSlim();
+            using var registration = (stopFactory ? pool.Stopping : caller.Token).Register(() =>
+            {
+                entered.TrySetResult();
+                if (!release.Wait(TimeSpan.FromSeconds(8)))
+                    throw new TimeoutException("Cancellation was never released.");
+            });
+            var stopping = stopFactory ? pool.DisposeAsync().AsTask() : caller.CancelAsync();
+            try
+            {
+                await entered.Task.WaitAsync(token);
+                await Task.WhenAll(onlyStream.DisposeAsync().AsTask(), session.DisposeAsync().AsTask()).WaitAsync(token);
+                await ExpectCancelledAsync(new(waiting.WaitAsync(TimeSpan.FromSeconds(5), token)));
+                token.ThrowIfCancellationRequested();
+                if (pool.StreamsOpened != 1)
+                    throw new InvalidDataException("A canceled attempt was published.");
+            }
+            finally
+            {
+                release.Set();
+                await stopping.WaitAsync(token);
+            }
+        }
+
         static async Task ExpectCancelledAsync(ValueTask<ITransportConnection> attempt)
         {
             try

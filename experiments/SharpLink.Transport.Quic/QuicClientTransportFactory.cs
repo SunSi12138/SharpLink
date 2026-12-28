@@ -21,6 +21,8 @@ public sealed class QuicClientTransportFactory : IClientTransportFactory
     private int _connections;
     private int _streams;
 
+    internal CancellationToken Stopping => _stop.Token;
+
     public int ConnectionsOpened => Volatile.Read(ref _connections);
     public int StreamsOpened => Volatile.Read(ref _streams);
 
@@ -88,7 +90,7 @@ public sealed class QuicClientTransportFactory : IClientTransportFactory
         var attached = false;
         try
         {
-            using var attempt = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stop.Token);
+            using var attempt = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, Stopping);
             attempt.CancelAfter(QuicTransport.HandshakeTimeout);
             var token = attempt.Token;
             await slot.Gate.WaitAsync(token).ConfigureAwait(false);
@@ -111,6 +113,10 @@ public sealed class QuicClientTransportFactory : IClientTransportFactory
                 {
                     lock (_admission)
                     {
+                        // CancelAsync publishes cancellation before it runs linked callbacks.
+                        // Observe both original sources under the shutdown admission lock.
+                        Stopping.ThrowIfCancellationRequested();
+                        cancellationToken.ThrowIfCancellationRequested();
                         token.ThrowIfCancellationRequested();
                         var session = current.Attach(stream);
                         slot.Pending--;
