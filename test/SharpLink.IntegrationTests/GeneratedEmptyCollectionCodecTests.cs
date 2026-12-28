@@ -175,14 +175,14 @@ public sealed class GeneratedEmptyCollectionCodecTests
 
     private static T? MeasureEmptyDecode<T>(IRpcCodec<T> codec, ReadOnlySequence<byte> sequence)
     {
-        const int warmup = 4096;
         const int iterations = 8192;
-        for (var index = 0; index < warmup; index++)
-            DecodeSink<T>.Value = codec.Deserialize(sequence);
+        // Warm the same generic call site and loop that will be measured.
+        // Separate loops can first tier up in the allocation window.
+        DecodeBatch(codec, sequence, iterations);
+        DecodeBatch(codec, sequence, iterations);
 
         var before = GC.GetAllocatedBytesForCurrentThread();
-        for (var index = 0; index < iterations; index++)
-            DecodeSink<T>.Value = codec.Deserialize(sequence);
+        DecodeBatch(codec, sequence, iterations);
         var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
         var result = DecodeSink<T>.Value;
         DecodeSink<T>.Value = default;
@@ -190,6 +190,13 @@ public sealed class GeneratedEmptyCollectionCodecTests
         Ensure(allocated == 0, $"generated empty {typeof(T)} decode allocated {allocated} bytes in {iterations} iterations");
         Console.WriteLine($"GENERATED_EMPTY_COLLECTION type={typeof(T)} allocated={allocated} iterations={iterations}");
         return result;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void DecodeBatch<T>(IRpcCodec<T> codec, ReadOnlySequence<byte> sequence, int iterations)
+    {
+        for (var index = 0; index < iterations; index++)
+            DecodeSink<T>.Value = codec.Deserialize(sequence);
     }
 
     private static ReadOnlySequence<byte> Segmented(byte[] bytes)
