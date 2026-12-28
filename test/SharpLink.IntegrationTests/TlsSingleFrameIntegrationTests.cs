@@ -9,10 +9,10 @@ public sealed class TlsSingleFrameIntegrationTests
 
     [Test]
     [Arguments("success", 16)]
-    [Arguments("success", 4096)]
-    [Arguments("failure", 16)]
-    [Arguments("cancel", 16)]
-    public async Task SingleFrameBorrowsItsWriterUntilTheTlsWriteEnds(string outcome, int payloadBytes)
+    [Arguments("success", 4096 - ProtocolV2Constants.HeaderBytes)]
+    [Arguments("failure", 16384)]
+    [Arguments("cancel", 65536)]
+    public async Task SingleFrameKeepsItsWriterUntilTheTlsWriteEnds(string outcome, int payloadBytes)
     {
         if (!OperatingSystem.IsLinux() && !OperatingSystem.IsWindowsVersionAtLeast(10, 0, 20348))
             return;
@@ -56,8 +56,8 @@ public sealed class TlsSingleFrameIntegrationTests
         {
             var (memory, writeToken) = await stream.Entered.Task.WaitAsync(token);
             // Equals checks the backing object, offset and length of the plaintext.
-            if (!memory.Equals(original))
-                throw new InvalidOperationException("SslStream received a copy of the pooled frame.");
+            if (!memory.Span.SequenceEqual(expected) || memory.Equals(original) != (expected.Length >= 4096))
+                throw new InvalidOperationException("SslStream received unexpected data or buffer ownership.");
             if (outcome == "cancel")
             {
                 stopping = session.DisposeAsync().AsTask();
