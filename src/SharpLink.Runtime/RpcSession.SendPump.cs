@@ -567,8 +567,21 @@ internal sealed partial class RpcSession
             if (pending.Count == 0)
                 return;
 
-            WritePendingBatch(pending);
-            var flush = _output.FlushAsync(_sessionCancellation);
+            ValueTask<FlushResult> flush;
+            // The built-in TLS connection uses a stream-backed PipeWriter. With
+            // one array-backed frame it can submit the existing plaintext in a
+            // single write. Keep the owner and credit until that write completes.
+            if (_session._transport is TlsStreamTransportConnection && pending.Count == 1 &&
+                pending[0].Length > 0 && pending[0].Owner is PooledByteBufferWriter)
+            {
+                SharpLinkTelemetry.RecordSentBytes(pending[0].Length);
+                flush = _output.WriteAsync(pending[0].Memory, _sessionCancellation);
+            }
+            else
+            {
+                WritePendingBatch(pending);
+                flush = _output.FlushAsync(_sessionCancellation);
+            }
             var result = await flush.ConfigureAwait(false);
             if (result.IsCanceled || result.IsCompleted)
                 throw CreateTransportClosedException();
