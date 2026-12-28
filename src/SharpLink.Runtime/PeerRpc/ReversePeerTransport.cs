@@ -14,7 +14,7 @@ internal sealed partial class ReversePeerTransport : ITransportConnection, IVect
     private readonly Pipe _inbox;
     private readonly Lock _gate = new();
     private bool _closed;
-    private Task? _pendingFlush;
+    private ValueTask<FlushResult>? _pendingFlush;
 
     internal ReversePeerTransport(RpcSession physical)
     {
@@ -117,24 +117,38 @@ internal sealed partial class ReversePeerTransport : ITransportConnection, IVect
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_closed, this);
+            if (_pendingFlush is { } pending)
+            {
+                // Never wait on the physical reader or write over a pending flush.
+                // Clear ownership before GetResult, which can itself throw.
+                if (!pending.IsCompleted)
+                    throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Reverse peer inbox is full.");
+                _pendingFlush = null;
+                CheckFlush(pending.GetAwaiter().GetResult());
+            }
+
             var writer = _inbox.Writer;
             writer.Write(header);
             foreach (var segment in buffer.Slice(size, length))
                 writer.Write(segment.Span);
             var flush = writer.FlushAsync();
-            // Never suspend the physical reader on application admission. A peer that
-            // exceeds the bounded inbox after exhausting stream credit must reconnect.
-            if (!flush.IsCompleted)
-            {
-                _pendingFlush = flush.AsTask();
-                throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Reverse peer inbox is full.");
-            }
-            if (flush.GetAwaiter().GetResult().IsCompleted)
-                throw new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "Reverse peer was closed.");
+            // Pipe already published this complete frame to the reverse reader.
+            // Crossing the pause threshold only blocks the next reverse write.
+            // Forward responses and credits can still pass on the physical input.
+            if (flush.IsCompleted)
+                CheckFlush(flush.GetAwaiter().GetResult());
+            else
+                _pendingFlush = flush;
         }
         Physical.MarkActive();
         buffer = buffer.Slice(size + length);
         return true;
+    }
+
+    private static void CheckFlush(FlushResult result)
+    {
+        if (result.IsCanceled || result.IsCompleted)
+            throw new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "Reverse peer was closed.");
     }
 
     private static SharpLinkException Invalid(string message)
@@ -142,18 +156,29 @@ internal sealed partial class ReversePeerTransport : ITransportConnection, IVect
 
     public async ValueTask DisposeAsync()
     {
+        ValueTask<FlushResult>? pending;
         lock (_gate)
         {
             if (_closed)
                 return;
             _closed = true;
+            pending = _pendingFlush;
+            _pendingFlush = null;
         }
         try
         {
-            await _inbox.Reader.CompleteAsync().ConfigureAwait(false);
-            if (_pendingFlush is not null)
-                await _pendingFlush.ConfigureAwait(false);
-            await _inbox.Writer.CompleteAsync().ConfigureAwait(false);
+            try
+            {
+                // Closing the reader releases a writer paused on its high watermark.
+                // The resulting completed flag is expected during local shutdown.
+                await _inbox.Reader.CompleteAsync().ConfigureAwait(false);
+                if (pending is { } flush)
+                    await flush.ConfigureAwait(false);
+            }
+            finally
+            {
+                await _inbox.Writer.CompleteAsync().ConfigureAwait(false);
+            }
         }
         finally
         {

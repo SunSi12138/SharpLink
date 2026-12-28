@@ -64,7 +64,7 @@ if (!result.Succeeded)
 
 ### Live replacement of the original interceptor chain
 
-4.0 的 `ISharpLinkClientInterceptorReplacementControl` 和 `ISharpLinkServerInterceptorReplacementControl` 位于 `SharpLink.Abstractions`。对应的 `TryReplaceInterceptors(IEnumerable<ISharpLinkInterceptor>)` 扩展接收整条新链，逐项按 `Around` 注册。发布成功会覆盖该实例上所有旧注册，包括请求、响应、逐消息及已停用的项。空序列清空整链。要保留其他项，请按 ID 编辑注册表。
+4.0 的 `ISharpLinkClientInterceptorReplacementControl` 和 `ISharpLinkServerInterceptorReplacementControl` 位于 `SharpLink.Abstractions.Capabilities`。对应的 `TryReplaceInterceptors(IEnumerable<ISharpLinkInterceptor>)` 扩展接收整条新链，逐项按 `Around` 注册。发布成功会覆盖该实例上所有旧注册，包括请求、响应、逐消息及已停用的项。空序列清空整链。要保留其他项，请按 ID 编辑注册表。
 
 空引用是参数错误。缺少替换能力时返回 `UnsupportedByImplementation`，不会枚举序列。内建实现先在生命周期锁外枚举、校验并复制候选。空元素或枚举异常会中止本次替换。发布时遇到生命周期封口返回 `LifecycleClosed`。Client 首次显式连接失败且仍处于 `Created` 时拒绝替换，已经 `Running` 后的瞬态重连故障不单独导致拒绝。已捕获的调用继续使用旧链，旧对象由应用负责释放。
 

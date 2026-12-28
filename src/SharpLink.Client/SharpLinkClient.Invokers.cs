@@ -123,7 +123,7 @@ internal sealed partial class SharpLinkClient
         ResolvedCallControl control,
         CancellationToken cancellationToken)
     {
-        if (control.SiteForDispatch.AutoBind is not null)
+        if (control.SiteForDispatch.AutoBind is { } site && !site.TryResolveOutputSite(ref control))
             return new OnDemandOutput<TRequest, TResponse, RpcNoClientStreams>(this,
                 method, request, requestCodec, responseCodec, default, control, cancellationToken);
         var owner = control.OutputLifetime;
@@ -194,7 +194,7 @@ internal sealed partial class SharpLinkClient
         CancellationToken cancellationToken)
         where TStreams : struct, IRpcClientStreamWriter
     {
-        if (control.SiteForDispatch.AutoBind is not null)
+        if (control.SiteForDispatch.AutoBind is { } site && !site.TryResolveOutputSite(ref control))
             return new OnDemandOutput<TRequest, TResponse, TStreams>(this,
                 method, request, requestCodec, responseCodec, streams, control, cancellationToken);
         var owner = control.OutputLifetime;

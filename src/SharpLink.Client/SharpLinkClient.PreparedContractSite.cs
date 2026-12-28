@@ -480,12 +480,19 @@ internal sealed partial class SharpLinkClient
             finally { FinishPreparation(operation, ready, failure); }
         }
 
+        private bool UsesSchemaGrant => _registration.Descriptor.ContractType == typeof(DiscoveredContract);
+
         private PreparedRoute? FindExistingRoute(ClientConnection connection)
         {
             var existing = Volatile.Read(ref _preparation.Ready)?.Find(connection) ??
                 Volatile.Read(ref _preparation.BalancedReady)?.Find(connection);
             if (existing is not null)
                 return existing;
+            // A session can outlive the last schema view. Reuse only the full
+            // schema grant of that owner. A handshake may cover fewer methods.
+            if (UsesSchemaGrant)
+                return connection.Session.FindSchemaRoute(_registration.Descriptor.ContractId, _hash) is { } schema
+                    ? new PreparedRoute(connection, schema, schema.Acknowledgement) : null;
             return connection.Session.TryCaptureHandshakeRoute(_registration.Descriptor.ContractId, _hash, out var route)
                 ? new PreparedRoute(connection, route, route.Acknowledgement) : null;
         }
@@ -586,7 +593,7 @@ internal sealed partial class SharpLinkClient
                 var ack = await session.PrepareContractBindingAsync(new ContractBind(contract, _hash,
                     observation?.Target ?? default)
                 { Methods = signatures }, ct, localModule: _registration.Module,
-                    logger: _client._logger, queuePreparation: true).ConfigureAwait(false);
+                    logger: _client._logger, queuePreparation: true, schema: UsesSchemaGrant).ConfigureAwait(false);
                 if (ack.Status == ContractBindStatus.Full)
                     throw CreatePreparedBindingCapacityError();
                 if (ack.Status == ContractBindStatus.Incompatible)
@@ -601,7 +608,7 @@ internal sealed partial class SharpLinkClient
                 if (deadline.IsExpired(_client._runtimeContext.TimeProvider))
                     throw CreateDeadlineExceededException();
                 EnsureLocalReady();
-                var route = session.CapturePreparedRoute(contract);
+                var route = session.CapturePreparedRoute(contract, UsesSchemaGrant);
                 if (route.Token != bound.BindingId || route.Target != bound.Target || route.Hash != _hash ||
                     !route.IsOpenOn(session) || !_client.IsPreparationConnectionCurrent(connection))
                     throw PreparedBindingSite.Unavailable();
@@ -617,14 +624,18 @@ internal sealed partial class SharpLinkClient
         private async ValueTask ReleaseFailedPreparationAsync(RpcSession session, ContractBindAck bound)
         {
             var contract = _registration.Descriptor.ContractId;
-            if (bound.BindingId == 0 || !session.HasPreparedBinding(contract, bound.BindingId))
+            if (bound.BindingId == 0 || !session.HasPreparedBinding(contract, bound.BindingId, UsesSchemaGrant))
                 return;
             // Once a grant is installed its cleanup belongs to the Session, not to the
             // already-failed caller. Release has its own send deadline.
-            try { await session.ReleasePreparedBindingAsync(contract, session.LifetimeToken, bound.BindingId).ConfigureAwait(false); }
+            try
+            {
+                await session.ReleasePreparedBindingAsync(contract, session.LifetimeToken, bound.BindingId, UsesSchemaGrant)
+                    .ConfigureAwait(false);
+            }
             catch (Exception cleanup) when (cleanup is not OutOfMemoryException and not StackOverflowException)
             {
-                if (session.HasPreparedBinding(contract, bound.BindingId))
+                if (session.HasPreparedBinding(contract, bound.BindingId, UsesSchemaGrant))
                     session.NotifyDisconnected(cleanup);
             }
         }
@@ -707,6 +718,11 @@ internal sealed partial class SharpLinkClient
         {
             if (method.ContractId != _registration.Descriptor.ContractId || method.Kind != kind)
                 throw new InvalidOperationException("The method does not use this private contract receiver.");
+            // A deferred output may outlive the current connection before its first read.
+            // Automatic proxies carry the receiver to the transport boundary. Explicit
+            // preparation still captures the exact site (including an unprepared one).
+            if (kind is (RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming) && _coldSite.AutoBind is not null)
+                return _coldSite;
             var prepared = ReadPrepared();
             if (prepared is null)
                 return _coldSite;

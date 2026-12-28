@@ -142,6 +142,45 @@ public sealed class VectoredSendTests
         await Assert.That(Interlocked.Read(ref bytes)).IsEqualTo((long)ProtocolV3Constants.HeaderBytes + 1);
     }
 
+    [Test]
+    public async Task SmallBatchKeepsOriginalSegmentsAndExcludesMarkerOnCustomVectoredTransport()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var context = new SharpLinkRuntimeContextBuilder().UseTimeProvider(new ManualTimeProvider())
+            .Build(includeGeneratedAssemblyCatalog: false);
+        var policy = new RpcSessionFlushOptions(1024 * 1024, TimeSpan.FromSeconds(30));
+        var transport = new SuspendedTransport();
+        await using var session = new RpcSession(transport, RpcSessionTestFixture.ServerOptions(context, policy));
+        RpcSessionTestFixture.CompleteHandshake(session);
+        var first = SendPumpPooledFlushTests.CreateFrame(progress: false, requestId: 1);
+        var second = SendPumpPooledFlushTests.CreateFrame(progress: false, requestId: 2);
+        var firstMemory = first.WrittenMemory;
+        var secondMemory = second.WrittenMemory;
+
+        session.SendPacket(first);
+        session.SendPacket(second);
+        var receipt = session.FlushSendQueueAsync(timeout.Token).AsTask();
+        try
+        {
+            await Task.WhenAny(transport.Entered.Task, receipt).WaitAsync(timeout.Token);
+            await Assert.That(transport.Entered.Task.IsCompletedSuccessfully).IsTrue();
+            await Assert.That(receipt.IsCompleted).IsFalse();
+            await Assert.That(transport.Borrowed.Length).IsEqualTo(2);
+            await Assert.That(transport.Borrowed.Span[0].Equals(firstMemory)).IsTrue();
+            await Assert.That(transport.Borrowed.Span[1].Equals(secondMemory)).IsTrue();
+            await Assert.That((first.ReturnCount, second.ReturnCount)).IsEqualTo((0, 0));
+            await Assert.That(session.QueuedSendBytes).IsEqualTo((long)firstMemory.Length + secondMemory.Length);
+        }
+        finally
+        {
+            transport.Result.TrySetResult(new FlushResult(false, false));
+        }
+
+        await receipt.WaitAsync(timeout.Token);
+        await Assert.That((first.ReturnCount, second.ReturnCount)).IsEqualTo((1, 1));
+        await Assert.That(session.QueuedSendBytes).IsEqualTo(0L);
+    }
+
     private sealed class SuspendedTransport : ITransportConnection, IVectoredWriteTransport
     {
         private readonly Pipe _input = new();

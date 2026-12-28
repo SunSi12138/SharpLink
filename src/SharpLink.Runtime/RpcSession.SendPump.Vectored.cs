@@ -16,10 +16,39 @@ internal sealed partial class RpcSession
             if (_useTransportLanes)
                 return WriteLaneBatch(pending);
             if (_vectoredTransport is not null)
+            {
+                if (pending.Count > 1 && _vectoredTransport is SocketTransportConnection &&
+                    TryCopySmallSocketBatch(pending))
+                    return _output.FlushAsync(_sessionCancellation);
                 return WriteVectoredBatchAsync(pending);
+            }
 
             WritePendingBatch(pending);
             return _output.FlushAsync(_sessionCancellation);
+        }
+
+        // One contiguous write avoids pinning many tiny buffers and splitting a
+        // single flush into several native scatter/gather calls. Never delay a send
+        // to fill the batch. Keep single frames and large payloads on the direct path.
+        private bool TryCopySmallSocketBatch(List<OwnedFrame> pending)
+        {
+            const int maxCopyBytes = 16 * 1024;
+            var count = pending.Count - (pending[^1].Length == 0 ? 1 : 0);
+            if (count < 2)
+                return false;
+
+            var length = 0;
+            for (var i = 0; i < count; i++)
+            {
+                var bytes = pending[i].Length;
+                if (bytes > maxCopyBytes - length)
+                    return false;
+                length += bytes;
+            }
+
+            CopyPendingBatch(pending, length);
+            SharpLinkTelemetry.RecordSentBytes(length);
+            return true;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

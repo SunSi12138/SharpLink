@@ -11,6 +11,8 @@ public static class SharpLinkClientCanaryExtensions
     /// <summary>
     /// Binds a newer compatible generation alongside the current binding, retaining the primary.
     /// Returns false if no newer generation is available or the candidate is rejected.
+    /// Cancellation before publication abandons the candidate. A pending reply is consumed and
+    /// any late grant released under the session deadline, which can briefly keep binding control busy.
     /// </summary>
     public static ValueTask<bool> PrepareCanaryAsync(this ISharpLinkClient client, long contractId,
         ISharpLinkGenerationRouter router, CancellationToken cancellationToken = default,
@@ -22,7 +24,8 @@ public static class SharpLinkClientCanaryExtensions
 
     /// <summary>
     /// Enables best-effort background binding on catalog changes for this prepared contract.
-    /// Pass null to stop watching. A change does not unload or register any client assemblies.
+    /// Replacing or stopping the watch revokes pending attempts from that watch.
+    /// Pass null to stop watching. This leaves an already bound candidate in place.
     /// </summary>
     public static void WatchCanary(this ISharpLinkClient client, long contractId,
         ISharpLinkGenerationRouter? router, SharpLinkVersionConnection? connection = null)
@@ -66,7 +69,7 @@ internal sealed partial class SharpLinkClient
     }
 
     private ValueTask<bool> BindGenerationAsync(RpcSession session, ObservedVersionTarget observed,
-        ISharpLinkGenerationRouter router, CancellationToken ct, PreparedGeneration? watch = null)
+        ISharpLinkGenerationRouter router, CancellationToken ct, CanaryWatch? watch = null)
     {
         var primary = session.CapturePreparedRoute(observed.Contract);
         foreach (var registration in _assemblyRegistry.CaptureProxySnapshot().Values)
@@ -85,7 +88,7 @@ internal sealed partial class SharpLinkClient
     internal void WatchGeneration(SharpLinkVersionConnection? selector, long contractId, ISharpLinkGenerationRouter? router)
     {
         var connection = GenerationConnection(selector);
-        connection.Session.CapturePreparedRoute(contractId).Generation.Watch(router);
+        connection.Session.SetGenerationWatch(contractId, router);
         lock (_poolGate)
         {
             if (!_catalogWorkerStarted && !_poolStopping && Volatile.Read(ref _stopStarted) == 0 && router is not null)
@@ -131,15 +134,13 @@ internal sealed partial class SharpLinkClient
             try
             {
                 var snapshot = await QueryRemoteVersionInventoryOnAsync(connection, ct).ConfigureAwait(false);
-                foreach (var (contract, generation) in watches)
+                foreach (var (contract, watch) in watches)
                 {
-                    if (generation.Watcher is not { } router)
-                        continue;
                     foreach (var entry in snapshot.Entries)
                     {
                         if (entry.Contract != contract)
                             continue;
-                        await BindGenerationAsync(session, snapshot.Select(contract), router, ct, generation)
+                        await BindGenerationAsync(session, snapshot.Select(contract), watch.Router, ct, watch)
                             .ConfigureAwait(false);
                         break;
                     }

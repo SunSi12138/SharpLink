@@ -19,10 +19,6 @@ internal sealed partial class SharpLinkClient
         // the other's live receipt. Keep only the route state shared, never the method table.
         internal static ContractPreparation Acquire(SharpLinkClient client, long id, RpcHash128 hash)
         {
-            foreach (var local in client._proxies.Capture().Values)
-                if (local.Module is null && local.Descriptor.ContractId == id && local.AssemblyFingerprint == hash)
-                    return local.ContractPreparationState.Get();
-
             var sites = Clients.GetValue(client, static _ => new DiscoveredContract())._sites;
             lock (sites)
             {
@@ -39,6 +35,65 @@ internal sealed partial class SharpLinkClient
         }
     }
 
+    // A generated proxy may bind its method subset on a different assembly revision. Its
+    // receipt echoes the client's hash, so neither a handshake receipt nor an already
+    // published site proves which owner this physical session actually advertised.
+    private sealed class SchemaContractSite : PreparedContractSite, IRpcContractChannel
+    {
+        private readonly SharpLinkClient _owner;
+        private readonly ClientProxyRegistration _schema;
+        private readonly PreparedContractSite _binding;
+        private readonly ContractPreparation _shared;
+
+        // Leave the dispatcher's own pin empty. Every remote dispatch (including the first
+        // read of a stream) checks the exact pin returned by the shared binding operation.
+        // Nothing is added to the generated proxy's prepared-call path.
+        internal SchemaContractSite(SharpLinkClient client, ClientProxyRegistration schema,
+            ClientProxyRegistration negotiator, ContractPreparation shared)
+            : base(client, schema, null, new ContractPreparation(), requireExplicitPreparation: false)
+        {
+            _owner = client;
+            _schema = schema;
+            _shared = shared;
+            _binding = new PreparedContractSite(client, negotiator, null, shared);
+        }
+
+        async ValueTask IRpcContractChannel.PrepareAsync(TimeSpan timeout, CancellationToken cancellationToken)
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(timeout, SharpLinkTimer.MaximumDelay);
+            cancellationToken.ThrowIfCancellationRequested();
+            var deadline = RpcDeadline.Create(timeout, _owner._runtimeContext.TimeProvider);
+            _ = await BindForCallAsync(deadline, cancellationToken).ConfigureAwait(false);
+        }
+
+        internal override async ValueTask<PreparedBindingSite> BindForCallAsync(
+            RpcDeadline deadline, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (deadline.IsExpired(_owner._runtimeContext.TimeProvider))
+                throw CreateDeadlineExceededException();
+            if (Volatile.Read(ref _shared.Ready) is { } ready &&
+                ready.TryGetReadyPinnedConnection(out var pinned) && _owner.IsPreparationConnectionCurrent(pinned))
+            {
+                _owner.ValidateRemoteContractOnConnection(_schema, pinned.Session);
+                return ready;
+            }
+
+            // Reject a known mismatch on the sole ready peer before negotiating a subset.
+            // Check the selected connection after the wait as well: another waiter or
+            // a reconnect may have supplied a different physical session.
+            var peers = _owner.CaptureReadyPreparationConnections();
+            if (peers.Length == 1 && peers[0].CanAcceptCalls)
+                _owner.ValidateRemoteContractOnConnection(_schema, peers[0].Session);
+            var site = await _binding.BindForCallAsync(deadline, cancellationToken).ConfigureAwait(false);
+            if (!site.TryGetReadyPinnedConnection(out var connection))
+                throw PreparedBindingSite.Unavailable();
+            _owner.ValidateRemoteContractOnConnection(_schema, connection.Session);
+            return site;
+        }
+    }
+
     internal IRpcContractChannel CreateSchemaChannel(string name, long contractId, RpcHash128 assemblyHash,
         IReadOnlyList<SharpLinkGeneratedMethodDescriptor> methods)
     {
@@ -51,7 +106,12 @@ internal sealed partial class SharpLinkClient
             static (_, _) => throw new NotSupportedException("The discovered contract has no local proxy."),
             static _ => throw new NotSupportedException("The discovered contract has no local stub."));
         var registration = new ClientProxyRegistration(descriptor, null, RuntimeContext.Codecs, assemblyHash);
-        return new PreparedContractSite(this, registration, null, DiscoveredContract.Acquire(this, contractId, assemblyHash),
-            requireExplicitPreparation: false);
+        // When a static proxy is present it owns the shared negotiation. A schema
+        // mismatch must only fail the dynamic waiter, never a compatible typed waiter.
+        foreach (var local in _proxies.Capture().Values)
+            if (local.Module is null && local.Descriptor.ContractId == contractId && local.AssemblyFingerprint == assemblyHash)
+                return new SchemaContractSite(this, registration, local, local.ContractPreparationState.Get());
+        return new SchemaContractSite(this, registration, registration,
+            DiscoveredContract.Acquire(this, contractId, assemblyHash));
     }
 }

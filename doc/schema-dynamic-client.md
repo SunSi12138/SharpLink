@@ -74,7 +74,7 @@ await server.StartAsync(ct);
 await server.WaitForShutdownAsync();
 ```
 
-- `Allow<IInventory>()` 绑定精确的已注册类型。`Allow(contractId)` 跟随同一 ID 的当前注册代次，动态替换服务前要复核公开范围。
+- `Allow<IInventory>()` 只匹配注册时指定的类型。它允许该类型随加载上下文卸载。同名、同 ID 的新类型不会继承这项许可。`Allow(contractId)` 跟随同一 ID 的当前注册代次，动态替换服务前要复核公开范围。
 - `Authorize` 和至少一个允许项都是必需的。授权函数在每次查询时同步运行，应快速返回。认证成功但没有身份上下文时无法查询。读取 Schema 的权限和执行业务方法的权限分别检查。
 - 只返回当前接受调用且具有生成描述的服务。服务端 `MaxSchemaBytes` 默认及最高为 256 KiB，`MaxContracts` 默认及最高为 512。列表超限时整个查询失败。已知目标 ID 时仍可单独查询该契约。
 
@@ -107,6 +107,10 @@ Console.WriteLine(value.RootElement.GetProperty("Limit").GetInt32()); // 15
 `BuildSchemaOnlyClient()` 跳过进程中的生成清单，适合不带本地契约的工具。它不会创建强类型代理。需要混用本地代理时用普通 `Build()`。动态视图要求内置的原生 SharpLink 客户端，且不会接管客户端的生命周期。
 
 `CreateAsync(client, "IInventory", ct)` 先列目录，再按 ID 取文档。短名必须能唯一匹配，遇到重名就用命名空间限定的完整名称。已知非零契约 ID 时，`CreateAsync(client, contractId, ct)` 直接获取文档。首个调用会按需绑定，也可先执行 `await inventory.PrepareAsync(TimeSpan.FromSeconds(5), ct)`，在接收业务流量前发现绑定错误。
+
+动态视图会在实际调用的连接上核对契约程序集指纹。重新连接后，如果服务器公布的指纹与缓存文档不一致，请重新获取文档。旧版强类型代理即使仍能调用兼容方法，也不能替代这项核对。
+
+同一条连接可以同时使用旧版生成代理和新版动态视图。如果旧代理只绑定了新版契约的一部分方法，动态视图会单独取得完整绑定。两份绑定都计入会话的绑定和方法路由上限。替换或卸载服务后，旧绑定按各自的生命周期退役。
 
 ### 只读查询和多连接
 

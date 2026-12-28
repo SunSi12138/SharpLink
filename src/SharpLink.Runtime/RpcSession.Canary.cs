@@ -1,5 +1,11 @@
 namespace SharpLink.Runtime;
 
+// Each registration is distinct, even when a stopped watch is restarted with the same router.
+internal sealed class CanaryWatch(ISharpLinkGenerationRouter router)
+{
+    internal ISharpLinkGenerationRouter Router { get; } = router;
+}
+
 // Sites hold weak references to this stable handle. Promotion changes the
 // binding visible to existing proxies without pinning any old session.
 internal sealed class PreparedGeneration(PreparedContractRoute primary)
@@ -9,9 +15,8 @@ internal sealed class PreparedGeneration(PreparedContractRoute primary)
 
     private volatile Selection _selection = new(primary, null, null);
 
-    private ISharpLinkGenerationRouter? _watcher;
-    internal ISharpLinkGenerationRouter? Watcher => Volatile.Read(ref _watcher);
-    internal void Watch(ISharpLinkGenerationRouter? router) => Volatile.Write(ref _watcher, router);
+    // Watch changes and candidate publication share the session binding gate.
+    internal CanaryWatch? Watcher { get; set; }
 
     internal PreparedContractRoute Primary => _selection.Primary;
     internal PreparedContractRoute? Candidate => _selection.Candidate;
@@ -53,30 +58,60 @@ internal sealed partial class PreparedContractRoute
 
 internal sealed partial class RpcSession
 {
-    internal List<(long Contract, PreparedGeneration Generation)>? GetGenerationWatches()
+    internal void SetGenerationWatch(long contract, ISharpLinkGenerationRouter? router)
     {
-        List<(long, PreparedGeneration)>? watches = null;
+        lock (_preparedBindingGate)
+        {
+            var primary = CapturePreparedRouteLocked(contract);
+            primary.Generation.Watcher = router is null ? null : new CanaryWatch(router);
+        }
+    }
+
+    internal List<(long Contract, CanaryWatch Watch)>? GetGenerationWatches()
+    {
+        List<(long, CanaryWatch)>? watches = null;
         lock (_preparedBindingGate)
         {
             foreach (var (contract, route) in _preparedBindings)
-                if (route.Generation.Watcher is not null && route.Candidate is null)
-                    (watches ??= []).Add((contract, route.Generation));
+                if (route.Generation.Watcher is { } watch && route.Candidate is null)
+                    (watches ??= []).Add((contract, watch));
         }
         return watches;
     }
 
+    // The session owns the exchange. The caller and watch can revoke only its publication.
+    internal sealed class CanaryBind(PreparedContractRoute primary, ISharpLinkGenerationRouter router,
+        CanaryWatch? watch, CancellationToken caller)
+    {
+        internal PreparedContractRoute Primary { get; } = primary;
+        internal CancellationToken Caller { get; } = caller;
+        internal bool Published { get; private set; }
+
+        // Called under _preparedBindingGate, also held when checking the outcome after cancellation.
+        internal bool TryPublish(PreparedContractRoute? current, PreparedContractRoute candidate)
+        {
+            if (!ReferenceEquals(current, Primary) ||
+                (watch is not null && !ReferenceEquals(watch, Primary.Generation.Watcher)) ||
+                Caller.IsCancellationRequested)
+                return false;
+            Primary.Generation.Stage(candidate, router);
+            Published = true;
+            return true;
+        }
+    }
+
     internal async ValueTask<bool> PrepareCanaryAsync(ObservedVersionTarget observed,
         ISharpLinkGenerationRouter router, CancellationToken ct, PreparedContractRoute primary,
-        HandshakeMethod[] signatures, PreparedGeneration? watch = null)
+        HandshakeMethod[] signatures, CanaryWatch? watch = null)
     {
         lock (_preparedBindingGate)
         {
+            ct.ThrowIfCancellationRequested();
             if (_versionSessionAuthority != observed.Authority ||
                 !_preparedBindings.TryGetValue(observed.Contract, out var current) || !ReferenceEquals(current, primary) ||
                 !primary.IsOpenOn(this) || observed.Target.Publication <= primary.Target.Publication)
                 return false;
-            if (watch is not null && (!ReferenceEquals(primary.Generation, watch) ||
-                !ReferenceEquals(watch.Watcher, router) || primary.Candidate is not null))
+            if (watch is not null && (!ReferenceEquals(primary.Generation.Watcher, watch) || primary.Candidate is not null))
                 return false;
             if (primary.Candidate is { } existing)
             {
@@ -93,9 +128,35 @@ internal sealed partial class RpcSession
             ContractBindingWire.AckBytes + signatures.Length * ContractBindingWire.MethodRouteBytes > NegotiatedMaxFramePayloadBytes)
             return false;
         var bind = new ContractBind(observed.Contract, primary.Hash, observed.Target) { Methods = signatures };
-        var ack = await PrepareContractBindingAsync(bind, ct, generationRouter: router, generationSource: primary)
-            .ConfigureAwait(false);
-        return ack.Status == ContractBindStatus.Bound;
+        var candidate = new CanaryBind(primary, router, watch, ct);
+        // Once the slot is acquired, only the session lifetime and its bounded Bind timer
+        // can interrupt the exchange. A cancelled waiter need not wait for a late grant.
+        var exchange = PrepareContractBindingAsync(bind, CancellationToken.None, canary: candidate);
+        try
+        {
+            var ack = await exchange.WaitAsync(ct).ConfigureAwait(false);
+            if (ack.Status == ContractBindStatus.Bound)
+                return true;
+            ct.ThrowIfCancellationRequested();
+            return false;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            lock (_preparedBindingGate)
+            {
+                // If publication won, cancellation cannot undo a visible routing decision.
+                if (candidate.Published)
+                    return true;
+            }
+            _ = ObserveCancelledCanaryAsync(exchange);
+            throw;
+        }
+    }
+
+    private static async Task ObserveCancelledCanaryAsync(Task exchange)
+    {
+        // The exchange itself reports transport failures and settles binding control.
+        await exchange.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
     }
 
     internal async ValueTask<bool> FinishCanaryAsync(long contract, bool promote, CancellationToken ct)
@@ -116,7 +177,7 @@ internal sealed partial class RpcSession
             _preparedBindingReleasePending = true;
             var keep = promote ? candidate : primary;
             retiring = promote ? primary : candidate;
-            primary.Generation.Watch(null);
+            primary.Generation.Watcher = null;
             primary.Generation.Keep(keep);
             _preparedBindings[contract] = keep;
             drained = retiring.Retire();

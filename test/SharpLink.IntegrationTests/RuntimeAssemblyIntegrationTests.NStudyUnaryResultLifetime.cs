@@ -61,6 +61,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var payload = FeedType(assembly, "DrainPayload");
             Ensure(payload.IsCollectible && harness.Client.RegisterAssembly(assembly).Succeeded,
                 "a separate collectible client registers the actual result type");
+            await WaitForRemoteContractManifestAsync(harness.Client, contract);
             var proxy = CreatePreparedGeneratedProxy(harness.Client, contract);
             await proxy.PrepareAsync(ct);
             if (forwarder is not null)

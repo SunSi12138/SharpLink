@@ -86,6 +86,16 @@ internal sealed partial class SharpLinkServer
                 requestId, cancellationToken);
         var isStaticSingleton = registration.TryGetStaticSingleton(
             connection.GeneratedBridge, requestId, out var singleton, context);
+        // Peer services are explicit, instance-backed registrations. Their synchronous
+        // user code must not pin the reverse reader while the physical reader keeps
+        // forwarding frames. Admission, cancellation and execution ownership are live.
+        if (isStaticSingleton && methodDescriptor.Kind == RpcMethodKind.Unary && session.ReverseTransport is not null)
+            return InvokeReverseUnaryAsync(execute, singleton, connection, requestId, arguments, output,
+                cancellationToken, context, new InvocationMethod(methodDescriptor,
+                    registration.GetPreparedMethodMetricIdentity(facts.ExecutorSlot), interceptors, facts.UsesCallContextValue),
+                new RpcGeneratedEntryDeadline(new SharpLinkCallContextValue(session.Id, authentication, metadata,
+                    deadline, _runtimeContext.TimeProvider)));
+
         // The static payload path can enter its selected executor directly. It
         // must still hand synchronous failures to the owner of the reply writer.
         if (isStaticSingleton && methodDescriptor.Kind == RpcMethodKind.Unary &&

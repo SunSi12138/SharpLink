@@ -49,7 +49,18 @@ internal sealed partial class SharpLinkClient
     {
         private readonly PreparedBindingSite _coldSite;
 
-        internal async ValueTask<PreparedBindingSite> BindForCallAsync(RpcDeadline deadline, CancellationToken cancellationToken)
+        // Called once when a server stream or duplex call reaches the transport.
+        // Keep the original logical budget and interceptor snapshot. After dispatch
+        // the pending call and its streams remain owned by the selected connection.
+        internal bool TryResolveOutputSite(ref ResolvedCallControl control)
+        {
+            if (ReadPrepared() is not { } ready || !ready.HasLiveRoute())
+                return false;
+            control = control with { PreparedSite = ready };
+            return true;
+        }
+
+        internal virtual async ValueTask<PreparedBindingSite> BindForCallAsync(RpcDeadline deadline, CancellationToken cancellationToken)
         {
             // Prepare owns the single in-flight operation. The waiter keeps this call's
             // absolute deadline, while the operation has a separate session budget.

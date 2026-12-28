@@ -82,6 +82,10 @@ await foreach (var value in sensor.ReadAsync(cancellationToken, call.ParentDeadl
 
 反向调用支持单次响应、OneWay、输入流、输出流、双工流和多个具名输入流。用 `await foreach` 消费输出流，手动取得枚举器时应在提前退出时释放它。长时间运行的服务需要主动观察取消令牌。OneWay 没有业务完成确认。可在拨号端通过 `UsePeerAdmissionControl` 限制每条连接上的反向入站调用。双向调用仍然共享物理带宽和连接故障，避免让两个处理器持有同一把业务锁互相等待。
 
+反向 Unary 通过准入检查后，会先保留调用参数，再由工作线程执行处理器。参数副本占用拨号端的 `MaxDecodedBytesInFlightPerServer` 预算。预算不足时，调用方收到带 `ServerDecodedBytes` 详情的 `ResourceExhausted`。处理器完成、取消或抛错后，运行时归还这部分容量。
+
+反向接收缓冲有独立的容量限制。触及暂停阈值的完整帧仍会交给反向接收端，正向响应和流控帧可以继续通过。如果反向缓冲尚未恢复就又收到完整反向帧，运行时会关闭共享连接。发送大参数时，应限制并发反调数，并结合[容量选项](limits-and-tuning.md)评估突发流量。
+
 ## 排空与迁移
 
 需要保留响应时，先停止发起新请求，再按下表选择关闭方式。排空中的会话不会再被活跃会话查询选中。已经开始的流不会迁移到另一条连接。

@@ -27,6 +27,10 @@ internal sealed partial class RpcSession
 
     private readonly Lock _preparedBindingGate = new();
     private readonly Dictionary<long, PreparedContractRoute> _preparedBindings = [];
+    // An older generated proxy may own only a compatible subset. An independent
+    // schema grant must not retire that subset or borrow its incomplete method
+    // table. At most one such grant per contract, under the same session quotas.
+    private Dictionary<long, PreparedContractRoute>? _schemaBindings;
     private uint[]? _preparedBindingRetiredThrough;
     private bool _preparedBindingReleasePending;
     private PendingContractBind? _pendingContractBind;
@@ -38,7 +42,7 @@ internal sealed partial class RpcSession
 
     internal int PreparedBindingCount
     {
-        get { lock (_preparedBindingGate) return _preparedBindings.Count; }
+        get { lock (_preparedBindingGate) return _preparedBindings.Count + (_schemaBindings?.Count ?? 0); }
     }
 
     internal ulong ContractBindOperationForDiagnostics
@@ -46,24 +50,37 @@ internal sealed partial class RpcSession
         get { lock (_preparedBindingGate) return _lastContractBindOperation; }
     }
 
-    internal bool HasPreparedBinding(long contractId, long bindingId)
+    private Dictionary<long, PreparedContractRoute>? BindingTableLocked(bool schema)
+        => schema ? _schemaBindings : _preparedBindings;
+
+    internal bool HasPreparedBinding(long contractId, long bindingId, bool schema = false)
     {
         lock (_preparedBindingGate)
-            return _preparedBindings.TryGetValue(contractId, out var route) && route.Token == bindingId;
+            return BindingTableLocked(schema) is { } table && table.TryGetValue(contractId, out var route) &&
+                route.Token == bindingId;
     }
 
-    internal PreparedContractRoute CapturePreparedRoute(long contractId)
+    internal PreparedContractRoute CapturePreparedRoute(long contractId, bool schema = false)
     {
         lock (_preparedBindingGate)
-            return _preparedBindings.TryGetValue(contractId, out var route) ? route :
-                throw new SharpLinkException(SharpLinkErrorCode.Unavailable,
-                    "No prepared private binding on the selected physical Session.");
+            return CapturePreparedRouteLocked(contractId, schema);
+    }
+
+    private PreparedContractRoute CapturePreparedRouteLocked(long contractId, bool schema = false)
+        => BindingTableLocked(schema) is { } table && table.TryGetValue(contractId, out var route) ? route :
+            throw new SharpLinkException(SharpLinkErrorCode.Unavailable,
+                "No prepared private binding on the selected physical Session.");
+
+    internal PreparedContractRoute? FindSchemaRoute(long contract, RpcHash128 hash)
+    {
+        lock (_preparedBindingGate)
+            return _schemaBindings is { } table && table.TryGetValue(contract, out var route) &&
+                route.Hash == hash && route.IsOpenOn(this) ? route : null;
     }
 
     internal async Task<ContractBindAck> PrepareContractBindingAsync(ContractBind bind, CancellationToken cancellationToken,
         VersionCoordinationChange? resuming = null, SharpLinkDynamicModule? localModule = null, ILogger? logger = null,
-        ISharpLinkGenerationRouter? generationRouter = null, PreparedContractRoute? generationSource = null,
-        bool queuePreparation = false)
+        bool queuePreparation = false, CanaryBind? canary = null, bool schema = false)
     {
         EnsureContractBindingReady(RpcSessionRole.Client);
         cancellationToken.ThrowIfCancellationRequested();
@@ -84,7 +101,7 @@ internal sealed partial class RpcSession
                 ct.ThrowIfCancellationRequested();
                 if (!queuePreparation || _pendingContractBind is not { QueuePreparation: true })
                 {
-                    operation = BeginContractBindLocked(pending, resuming, localModule, generationRouter, generationSource);
+                    operation = BeginContractBindLocked(pending, resuming, localModule, canary, schema);
                     break;
                 }
                 settled = (_bindingControlSettled ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
@@ -121,15 +138,13 @@ internal sealed partial class RpcSession
                         RetirePreparedRoutes();
                     }
                     var next = new PreparedContractRoute(this, ack);
-                    if (generationRouter is not null)
+                    if (canary is not null)
                     {
-                        if (_preparedBindings.TryGetValue(ack.Contract, out var source) &&
-                            ReferenceEquals(source, generationSource))
-                            source.Generation.Stage(next, generationRouter);
-                        else
+                        _preparedBindings.TryGetValue(ack.Contract, out var source);
+                        if (!canary.TryPublish(source, next))
                         {
-                            // Invalidation overtook the candidate reply. Release
-                            // just this orphan grant, preserving any newer route.
+                            // The primary, caller or watcher changed while the reply was
+                            // in flight. Release only this grant before freeing the slot.
                             prior = next;
                             drained = next.Retire();
                             ack = ack with { Status = ContractBindStatus.Superseded, BindingId = 0, Target = default };
@@ -137,9 +152,10 @@ internal sealed partial class RpcSession
                     }
                     else
                     {
-                        if (_preparedBindings.TryGetValue(ack.Contract, out prior))
+                        var bindings = schema ? (_schemaBindings ??= []) : _preparedBindings;
+                        if (bindings.TryGetValue(ack.Contract, out prior))
                             drained = prior.Retire();
-                        _preparedBindings[ack.Contract] = next;
+                        bindings[ack.Contract] = next;
                     }
                 }
             }
@@ -168,9 +184,9 @@ internal sealed partial class RpcSession
     }
 
     private ulong BeginContractBindLocked(PendingContractBind pending, VersionCoordinationChange? resuming,
-        SharpLinkDynamicModule? localModule, ISharpLinkGenerationRouter? generationRouter,
-        PreparedContractRoute? generationSource)
+        SharpLinkDynamicModule? localModule, CanaryBind? canary, bool schema)
     {
+        canary?.Caller.ThrowIfCancellationRequested();
         var bind = pending.Bind;
         // A same-hash local replacement can prepare its own route while the old
         // caller creates its timer. Check inside the Session admission gate so
@@ -194,17 +210,20 @@ internal sealed partial class RpcSession
         }
         if (_pendingContractBind is not null || _preparedBindingReleasePending)
             throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "A private Bind is already pending.");
-        _preparedBindings.TryGetValue(bind.Contract, out var current);
-        if (current?.Candidate is not null ||
-            generationRouter is not null && (current is null || !ReferenceEquals(current, generationSource)))
-            throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "The current generation changed or already has a candidate.");
+        if (!schema)
+        {
+            _preparedBindings.TryGetValue(bind.Contract, out var current);
+            if (current?.Candidate is not null ||
+                canary is not null && !ReferenceEquals(current, canary.Primary))
+                throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "The current generation changed or already has a candidate.");
+        }
         var operation = checked(++_lastContractBindOperation);
         _pendingContractBind = pending;
         return operation;
     }
 
     internal async Task<bool> ReleasePreparedBindingAsync(long contract, CancellationToken cancellationToken,
-        long? exactBindingId = null)
+        long? exactBindingId = null, bool schema = false)
     {
         EnsureContractBindingReady(RpcSessionRole.Client);
         cancellationToken.ThrowIfCancellationRequested();
@@ -222,13 +241,15 @@ internal sealed partial class RpcSession
             lock (_preparedBindingGate)
             {
                 budget.Token.ThrowIfCancellationRequested();
+                if (BindingTableLocked(schema) is not { } bindings)
+                    return false;
                 // Reconciliation may only detach the route installed by its own operation.
                 if (exactBindingId is { } expected &&
-                    (!_preparedBindings.TryGetValue(contract, out var current) || current.Token != expected))
+                    (!bindings.TryGetValue(contract, out var current) || current.Token != expected))
                     return false;
                 if (!_versionSourceFrozen && _pendingContractBind is null && !_preparedBindingReleasePending)
                 {
-                    if (!_preparedBindings.Remove(contract, out route!))
+                    if (!bindings.Remove(contract, out route!))
                         return false;
                     candidate = route.Candidate;
                     drained = route.Retire();
@@ -350,6 +371,26 @@ internal sealed partial class RpcSession
         // append gate never joins old calls or blocks the receive loop.
         foreach (var (contract, route) in _preparedBindings)
             ReconcileGenerationLocked(contract, route);
+        if (_schemaBindings is not { } bindings)
+            return;
+        foreach (var (contract, route) in bindings)
+            if (IsPreparedBindingRetired(route.Token))
+            {
+                _ = route.Retire();
+                bindings.Remove(contract);
+            }
+    }
+
+    private void CloseSchemaBindings()
+    {
+        lock (_preparedBindingGate)
+        {
+            if (_schemaBindings is not { } bindings)
+                return;
+            foreach (var route in bindings.Values)
+                _ = route.Retire();
+            _schemaBindings = null;
+        }
     }
 
     private bool IsPreparedBindingRetired(long token) =>

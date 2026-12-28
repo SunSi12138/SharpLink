@@ -597,6 +597,7 @@ internal sealed partial class RpcSession
         finally
         {
             TransitionProtocolPhaseToTerminal();
+            CloseSchemaBindings();
             DisposeSessionCancellation();
             ClearFlushCompletionPool();
             if (cleanupException is null)

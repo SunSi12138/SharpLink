@@ -1,9 +1,11 @@
+using System.Runtime.CompilerServices;
+
 namespace SharpLink.Server;
 
 /// <summary>Explicit publication and authorization policy for the native schema inventory.</summary>
 public sealed class SharpLinkSchemaIntrospectionOptions
 {
-    private readonly HashSet<Type> _types = [];
+    private readonly HashSet<SchemaContractKey> _types = [];
     private readonly HashSet<long> _ids = [];
 
     /// <summary>Required synchronous authorization check on the authenticated connection identity.</summary>
@@ -17,7 +19,9 @@ public sealed class SharpLinkSchemaIntrospectionOptions
     public int MaxContracts { get; set; } = ContractBindingWire.MaxSchemaContracts;
 
     /// <summary>Publishes a generated schema only for this exact registered contract type.</summary>
-    public void Allow<TContract>() where TContract : class, IService => _types.Add(typeof(TContract));
+    /// <remarks>Unloading the contract does not authorize another type with the same name or ID.</remarks>
+    public void Allow<TContract>() where TContract : class, IService
+        => _types.Add(SchemaContractKey.For(typeof(TContract)));
 
     /// <summary>Publishes the currently registered generation of a contract, including dynamic replacements.</summary>
     public void Allow(long contractId)
@@ -40,8 +44,24 @@ public sealed class SharpLinkSchemaIntrospectionOptions
     }
 }
 
+// Both the builder and the live server retain the frozen policy. Keep only opaque
+// tokens there. The weak table compares Type instances by reference, and a token
+// never points back to its Type, assembly or collectible load context.
+internal sealed class SchemaContractKey
+{
+    private static readonly ConditionalWeakTable<Type, SchemaContractKey> Keys = new();
+
+    private SchemaContractKey() { }
+
+    internal static SchemaContractKey For(Type contract)
+        => Keys.GetValue(contract, static _ => new SchemaContractKey());
+
+    internal static bool Matches(Type contract, FrozenSet<SchemaContractKey> allowed)
+        => Keys.TryGetValue(contract, out var key) && allowed.Contains(key);
+}
+
 internal sealed record SchemaPublication(Func<SharpLinkAuthenticationContext, bool> Authorize,
-    FrozenSet<Type> Types, FrozenSet<long> Ids, int MaxSchemaBytes, int MaxContracts);
+    FrozenSet<SchemaContractKey> Types, FrozenSet<long> Ids, int MaxSchemaBytes, int MaxContracts);
 
 public sealed partial class SharpLinkServerBuilder
 {
@@ -120,7 +140,7 @@ internal sealed partial class SharpLinkServer
             foreach (var (id, service) in Volatile.Read(ref _services))
             {
                 if ((contractId == 0 || id == contractId) && service.AcceptsCalls &&
-                    (policy.Types.Contains(service.ContractType) || policy.Ids.Contains(id)))
+                    (policy.Ids.Contains(id) || SchemaContractKey.Matches(service.ContractType, policy.Types)))
                     selected.Add(service);
             }
         }

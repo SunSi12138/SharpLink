@@ -81,6 +81,69 @@ public sealed partial class DynamicEndpointIntegrationTests
 
     [Test]
     [NotInParallel]
+    [Arguments(false, false)]
+    [Arguments(false, true)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public async Task DeferredOutputSelectsTheReplacementSessionOnFirstRead(bool duplex, bool prewarm)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        await using var server = await TcpServerScope.StartAsync("first");
+        var builder = SharpLinkClientBuilder.Create().DisableRequestTimeout().DisableImplicitContractBinding()
+            .UseTcp("127.0.0.1", server.Port).UseReconnectPolicy(RefillPolicy)
+            .UseConnectionPool(pool => pool.MinConnections = pool.MaxConnections = 1);
+        if (prewarm)
+            builder.RequireContract<ICompressionService>();
+        await using var client = builder.Build();
+        var service = client.GetProxy<ICompressionService>();
+        var strict = client.CreateProxy<ICompressionService>(new RpcProxyOptions { RequireExplicitPreparation = true });
+        await client.ConnectAsync(ct);
+        Ensure(await service.EchoBytesAsync([7]).AsTask().WaitAsync(ct) is [7], "warm the original pinned site");
+        Ensure(client.GetVersionConnections().Single().TryGetConnection(out var original), "original session");
+        var inputs = 0;
+        await using var automaticReader = Output(service).GetAsyncEnumerator(ct);
+        await using var strictReader = Output(strict.Service).GetAsyncEnumerator(ct);
+
+        // Neither stream has started. Force retirement synchronously and wait for a
+        // different physical connection before either enumerator is allowed to read.
+        original.Session.NotifyDisconnected();
+        await client.WaitForReadinessAsync(1, ct);
+        Ensure(client.GetVersionConnections().Single().TryGetConnection(out var replacement) &&
+               !ReferenceEquals(original.Session, replacement.Session), "a replacement session is ready");
+        var session = replacement.Session;
+        Ensure(session.PreparedBindingCount == (prewarm ? 1 : 0) && session.ContractBindOperationForDiagnostics == 0,
+            "only the required contract can receive a handshake grant");
+        try
+        {
+            await strictReader.MoveNextAsync().AsTask().WaitAsync(ct);
+            throw new InvalidOperationException("The explicit receiver followed a reconnect without preparation.");
+        }
+        catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.Unavailable) { }
+        if (prewarm)
+            Ensure(await service.EchoBytesAsync([8]).AsTask().WaitAsync(ct) is [8], "reuse the new handshake grant");
+        Ensure(session.ContractBindOperationForDiagnostics == 0 && inputs == 0,
+            "no implicit bind or input production before the automatic reader starts");
+        Ensure(await automaticReader.MoveNextAsync().AsTask().WaitAsync(ct) && automaticReader.Current is [42],
+            "first read dispatches on the replacement");
+        Ensure(!await automaticReader.MoveNextAsync().AsTask().WaitAsync(ct), "normal completion");
+        Ensure(session.ContractBindOperationForDiagnostics == (prewarm ? 0UL : 1UL) &&
+               session.PreparedBindingCount == 1 && inputs == (duplex ? 1 : 0),
+            "the replacement reuses an existing site or binds once and starts only its own producer");
+
+        IAsyncEnumerable<byte[]> Output(ICompressionService receiver)
+            => duplex ? receiver.DuplexBytesAsync(Input()) : receiver.DownloadBytesAsync(1, 1);
+
+        async IAsyncEnumerable<byte[]> Input()
+        {
+            Interlocked.Increment(ref inputs);
+            await Task.Yield();
+            yield return [42];
+        }
+    }
+
+    [Test]
+    [NotInParallel]
     public async Task ConcurrentFirstCallsShareOneBindAndKeepTheirOwnDeadlines()
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(12));

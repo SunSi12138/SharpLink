@@ -104,7 +104,10 @@ internal sealed partial class SharpLinkServer
             await client.ConnectAsync(ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
             if (connection.LifecycleState != ServerConnectionLifecycleState.Ready)
+            {
+                await PreserveForwardDrainAsync(connection, ct).ConfigureAwait(false);
                 return;
+            }
 
             var peer = new ListenerPeer(connection, (SharpLinkClient)client);
             connection.PeerSession = peer;
@@ -113,7 +116,8 @@ internal sealed partial class SharpLinkServer
                 try { options.Registry.Register(peer); }
                 catch (InvalidOperationException) when (peer.State != PeerSessionState.Active)
                 {
-                    // Shutdown can mark the physical connection draining after the readiness check.
+                    // Shutdown can also win between the readiness check and registration.
+                    await PreserveForwardDrainAsync(connection, ct).ConfigureAwait(false);
                     return;
                 }
 
@@ -150,6 +154,15 @@ internal sealed partial class SharpLinkServer
             await reverse.DisposeAsync().ConfigureAwait(false);
         }
     }
+
+    // Disposing the reverse client closes its physical transport too. If Stop won
+    // the handshake race, keep the logical client alive without publishing a peer.
+    // The physical owner cancels lifetime after flushing accepted replies, on
+    // disconnect or at the end of the shutdown grace period.
+    private static Task PreserveForwardDrainAsync(ServerConnectionState connection, CancellationToken lifetime)
+        => connection.LifecycleState == ServerConnectionLifecycleState.Draining
+            ? Task.Delay(Timeout.InfiniteTimeSpan, lifetime)
+            : Task.CompletedTask;
 
     private static async Task InvokeConnectedAsync(
         Func<IPeerSession, ValueTask> connected, IPeerSession peer, CancellationToken ct)
