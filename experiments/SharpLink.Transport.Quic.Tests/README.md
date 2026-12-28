@@ -34,7 +34,7 @@ python3 "$project/run-netem.py" --dll "$dll" --mode p99 --output artifacts/quic-
 
 ## 区分连接共享、CPU 和链路卸载
 
-默认 `--scenario paired` 保留弱网对照。`workers` 和 `cohort` 支持 2–64 个会话，其余控制场景的 `--sessions` 取值为 2–16。`mapping` 固定为 3，`fanout` 仅用它指定中间组。三种传输共用相同的连接池上限、准备策略、认证与业务负载。建议 `--rounds 6`，每两轮反向，六轮覆盖三种传输的全部顺序。
+默认 `--scenario paired` 保留弱网对照。`workers` 和 `cohort` 支持 2–64 个会话，其余控制场景的 `--sessions` 取值为 2–16。`mapping` 和 `shards` 固定为 3，`fanout` 仅用它指定中间组。在 `connections` 中，三种传输共用相同的连接池上限、准备策略、认证与业务负载。建议 `--rounds 6`，每两轮反向，六轮覆盖三种传输的全部顺序。
 
 - `--scenario connections` 在逐包弱网下比较 TCP+TLS、多个会话共享一条 QUIC、每个会话独占一条 QUIC。对独占组，客户端和服务端均须观测到每会话不同的父连接，首个双向流号均为 0。比较两组 QUIC 可评估共享连接、流调度和拥塞控制的合并影响。
 - `--scenario windows` 使用同一条 QUIC 父连接。在两端同时配置初始接收窗口，依次对照 16 MiB 连接与 64 KiB 双向流、只把双向流放大到 1 MiB、只把连接放大到 64 MiB。每轮轮换顺序。GitHub 工作流 `quic-windows` 固定 3 个会话并分别测并发 16、64。初始大小及随后发生的自动调节是两个概念。改变初始值的对照不能直接证明发生了流控阻塞。
@@ -103,6 +103,27 @@ python3 "$project/run-netem.py" --dll "$dll" --mode p99 --output artifacts/quic-
 按服务端实际会话编号对客户端调用区间分组。`pool.peakCallsPerSession` 为单会话同时在途调用的最大值，`pool.overlappingStarts` 记录开始时该会话还有其他调用的次数。这些区间包括客户端本地处理和排队。会话数等于并发数也不保证每个调用独占一条流。连接和 Prepare 时间单独记录，吞吐与延迟仅覆盖预热后阶段。
 
 串行预热可能反复命中同一会话。`server.warmupPerSession` 记录各会话实际收到的预热调用，排除首调，没有命中的会话不列出。弱网对照也会核对两端 UDP 错误。发送失败或无法由接收缓冲溢出解释的接收错误会使当组失败。解读结果时需将 `receiveBufferOverflows` 与注入的丢包分开。
+
+### 在多个物理 QUIC 连接间分配会话
+
+`--scenario shards` 用同一份探针、一个客户端和一个启用动态负载均衡的代理，对照四种会话池。每次运行固定并发数 `c` 为 16 或 64。使用 `--mode p99`，每组先准备全部会话并执行一次首调，随后直接测量 3000 次混合调用，每种方法各 1000 次。该场景默认运行 4 轮，也可指定 8 轮。每四轮中，每组在各位置各出现一次，每种有序的相邻组合各出现一次。
+
+| `arm` | 会话数 | 物理连接数 |
+|---|---:|---:|
+| `quic:split` | 3 | 3 |
+| `quic:shared` | c | 1 |
+| `quic:three` | c | 3 |
+| `quic:eight` | c | 8 |
+
+```bash
+python3 "$project/run-netem.py" --dll "$dll" --mode p99 --scenario shards \
+    --rounds 4 --sessions 3 --concurrency 16 --count 3000 --warmup 0 \
+    --output artifacts/quic-shards-c16
+```
+
+四组的 `transport` 均为 `quic`。`--sessions 3` 指定 `split` 的会话数，其他三组由并发数决定。脚本仅向客户端传入 `SHARPLINK_QUIC_PARENTS`，限定为表中的组合。未设置时沿用原有传输规则。用 `physicalConnections`、`dialAttempts` 和 `streamsOpened` 核对物理连接数、会话拨号次数和开流数，禁止重拨。两端独立生成父连接 GUID，按各自 GUID 分组。若会话数除以连接数得到商 q、余数 r，则恰有 r 组承载 q+1 条流，其余组承载 q 条流。每组流号必须从 0 起以 4 递增且无缺漏或重复。计量调用须覆盖全部会话，服务端按调用编号复核会话和方法。
+
+`summary.json` 的 `comparisons` 提供同轮比值 `ratios` 及各轮比值的中位数 `median`。`quic:three/quic:split` 固定三条物理连接，观察增加会话的影响。`quic:three/quic:shared` 和 `quic:eight/quic:three` 固定会话数，比较物理连接数。`quic:eight/quic:split` 同时改变两者。指标包括吞吐 `throughput`、两端每次 RPC 合计 CPU 时间 `cpu` 与托管分配字节数 `allocated`、独立准备时间 `preparation` 及 `unaryP99`、`namedP99`、`duplexP99`。各组还保留 `pool` 中的会话数与在途调用重叠情况。
 
 ### 对照每条流同时只承载一次调用的效果
 

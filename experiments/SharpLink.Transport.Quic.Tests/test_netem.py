@@ -1,10 +1,13 @@
 """Offline checks for the paired probe. These tests never create a network namespace."""
 
+from contextlib import redirect_stderr
 from copy import deepcopy
+from io import StringIO
 from pathlib import Path
 import runpy
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 
 runner = runpy.run_path(str(Path(__file__).with_name("run-netem.py")))
@@ -37,6 +40,104 @@ class EvidenceTests(unittest.TestCase):
                           ("quic-split", shared), ("quic-split", split[:2] + [split[0]])):
             with self.subTest(mode=mode, ids=ids), self.assertRaises(RuntimeError):
                 check(ids, ids, mode, 3)
+
+    def test_shard_workload_and_single_dll(self):
+        def parse(*extra):
+            argv = ["probe", "--scenario", "shards", "--mode", "p99", "--dll", __file__, "--output", "unused"]
+            with patch("sys.argv", argv + list(extra)), redirect_stderr(StringIO()):
+                return runner["options"]()
+
+        default = parse()
+        self.assertEqual((default.rounds, default.count, default.warmup, default.sessions, default.concurrency),
+                         (4, 3000, 0, 3, 16))
+        for args in (default, parse("--rounds", "8", "--concurrency", "64")):
+            for mode, parents in (("split", 3), ("shared", 1), ("three", 3), ("eight", 8)):
+                arm = runner["shard_options"](args, "quic:" + mode)
+                self.assertEqual((arm.dll, arm.concurrency, arm.parents), (args.dll, args.concurrency, parents))
+                self.assertEqual(arm.sessions, 3 if mode == "split" else args.concurrency)
+                self.assertEqual(args.sessions, 3)
+        for change in (("--mode", "smoke"), ("--rounds", "6"), ("--sessions", "8"), ("--concurrency", "32"),
+                       ("--count", "3003"), ("--warmup", "1"), ("--baseline-dll", __file__),
+                       ("--clean-link",), ("--measure-pressure",)):
+            with self.subTest(change=change), self.assertRaises(SystemExit):
+                parse(*change)
+
+    def test_shard_settings_only_reach_the_balanced_client(self):
+        settings = runner["probe_settings"]
+        counters = ("SHARPLINK_QUIC_COUNTERS=1",)
+        self.assertEqual(settings(SimpleNamespace(scenario="paired"), "client", "quic", None), counters)
+        for n in (1, 3, 8):
+            args = SimpleNamespace(scenario="shards", parents=n)
+            self.assertEqual(settings(args, "server", "quic", None), counters)
+            self.assertEqual(settings(args, "client", "quic", None), counters + (f"SHARPLINK_QUIC_PARENTS={n}",))
+        for n, transport, window in ((2, "quic", None), (3, "quic-split", None), (3, "quic", "baseline")):
+            with self.assertRaises(RuntimeError):
+                settings(SimpleNamespace(scenario="shards", parents=n), "client", transport, window)
+
+    def test_shard_topology_checks_each_parent_on_each_side(self):
+        def ids(start, sizes):
+            return [f"{p:032x}/{4 * i}" for p, size in enumerate(sizes, start) for i in range(size)]
+
+        validate = runner["validate_streams"]
+        for sizes in ([1] * 3, [16], [5, 6, 5], [21, 21, 22], [2] * 8, [8] * 8):
+            validate(ids(1, sizes), ids(20, sizes[::-1])[::-1], "quic", sum(sizes), len(sizes))
+        good = ids(1, [6, 5, 5])
+        # Swap stream numbers without changing the flattened multiset or parent sizes.
+        swapped = good[:]
+        swapped[5] = f"{1:032x}/16"
+        swapped[10] = f"{2:032x}/20"
+        for bad in (swapped, ids(1, [6, 6, 4]), ids(1, [8, 8]), good[:-1], good[:-1] + [f"{3:032x}/24"],
+                    good[:-1] + ["broken/16"], good[:-1] + [f"{3:032x}/016"]):
+            for pair in ((bad, good), (good, bad)):
+                with self.assertRaises(RuntimeError):
+                    validate(*pair, "quic", 16, 3)
+
+        args = SimpleNamespace(scenario="shards", parents=3, sessions=16, concurrency=16, count=3000, warmup=0)
+        hits = dict.fromkeys(ids(10, [5, 5, 6]), 187)
+        hits[next(iter(hits))] += 8
+        sample = dict(transport="quic", sessions=16, concurrency=16, count=3000, warmup=0, workload="mixed",
+                      topologyValid=True, authenticated=True, errors=0, workers=None, physicalConnections=3,
+                      dialAttempts=16, streamsOpened=16, sessionIds=good, callsPerServerSession=hits)
+        runner["validate_topology"](sample, args, "quic")
+        for change in (dict(dialAttempts=17), dict(streamsOpened=17), dict(physicalConnections=1),
+                       dict(transport="quic-split"), dict(workers=[0]), dict(sessionIds=good[:-1]),
+                       dict(callsPerServerSession=hits | {next(iter(hits)): 0})):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                runner["validate_topology"](sample | change, args, "quic")
+
+    def test_shard_order_and_paired_ratios(self):
+        scales = {"quic:split": 1, "quic:shared": 2, "quic:three": 4, "quic:eight": 8}
+        order = runner["run_order"]("shards", 4)
+        self.assertEqual(runner["run_order"]("shards", 8), order * 2)
+        for column in zip(*order, strict=True):
+            self.assertCountEqual(column, scales.keys())
+        self.assertCountEqual([(a, b) for row in order for a, b in zip(row, row[1:])],
+                              [(a, b) for a in scales for b in scales if a != b])
+        rows = []
+        for n, arms in enumerate(order, 1):
+            for arm in arms:
+                scale = scales[arm] * n
+                rows.append(dict(arm=arm, round=n, cipherSuite="AES", probeSha256="same", throughput=scale,
+                                 prepareUs=100 * scale, cpu=dict(totalUsPerRpc=4 / scale, allocatedBytesPerRpc=scale),
+                                 metrics={k: dict(p99Us=16 / scale) for k in runner["KINDS"]}))
+        controls = runner["controls"]
+        result = controls(rows, order, "shards")
+        expected = {"quic:three/quic:split": 4, "quic:three/quic:shared": 2,
+                    "quic:eight/quic:three": 2, "quic:eight/quic:split": 8}
+        self.assertEqual(set(result), set(expected))
+        for pair, r in expected.items():
+            ratios = dict(throughput=r, preparation=r, cpu=1 / r, allocated=r,
+                          unaryP99=1 / r, namedP99=1 / r, duplexP99=1 / r)
+            self.assertEqual(result[pair], dict(ratios=[ratios] * 4, median=ratios))
+        for change in (dict(probeSha256="other"), dict(cipherSuite="other"), dict(prepareUs=0),
+                       dict(throughput=float("nan")), dict(cpu=rows[0]["cpu"] | dict(totalUsPerRpc=-1)),
+                       dict(cpu=rows[0]["cpu"] | dict(allocatedBytesPerRpc=0)),
+                       dict(metrics=rows[0]["metrics"] | dict(duplex=dict(p99Us=float("inf"))))):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                controls([rows[0] | change] + rows[1:], order, "shards")
+        for invalid in (rows[:-1], rows[::-1]):
+            with self.assertRaises(RuntimeError):
+                controls(invalid, order, "shards")
 
     def test_cpu_and_protocol_counters(self):
         sample = dict(userMs=6, systemMs=4, elapsedMs=15)
