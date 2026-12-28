@@ -35,6 +35,8 @@ await proxy.PrepareAsync(TimeSpan.FromSeconds(15));
 
 ## 运行验证
 
+可在 GitHub Actions 的 Performance Matrix Smoke 手动选择 `quic-loopback`，重复次数为 1，留空 `source_sha`。Windows 和 Linux 分别运行 .NET 10 与 11 的回环验证。Windows 上的测试证书使用由系统管理生命周期的临时私钥容器。自签测试根仅用于本次客户端的自定义信任链，无需导入系统信任存储。
+
 需要仓库锁定的 .NET 11 SDK、对应目标运行时、支持 TLS 1.3 的平台和 MsQuic。Linux 需要可加载的 `libmsquic`，双进程场景还需放行对应 UDP 或 TCP 端口。QUIC 不可用时探针打印 `UNSUPPORTED` 并返回 77，不会改跑 TCP。以下命令从仓库根目录运行，使用默认输出目录。
 
 ```bash
