@@ -28,7 +28,7 @@ on:
       - 'eng/verify-public-api.py'
       - 'eng/verify-public-api.sh'
       - 'eng/SharpLink.PublicApi/**'
-      - 'eng/public-api/3.0.0/**'
+      - 'eng/public-api/**'
       - 'eng/tests/test_verify_public_api.py'
       - 'eng/run-project-reference-trim-smoke.sh'
       - 'eng/run-shared-memory-aot-process-smoke.sh'

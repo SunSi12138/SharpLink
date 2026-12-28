@@ -19,19 +19,19 @@ public partial class RpcGenerator
 
         sb.AppendLine($"internal sealed class {model.CodecName} : IRpcCodec<{model.TypeName}>, IRpcSizedCodec<{model.TypeName}>");
         sb.AppendLine("{");
-        sb.AppendLine("    private readonly global::System.Collections.Concurrent.ConcurrentBag<__SizedSnapshot> __snapshotPool = new();");
+        sb.AppendLine("    private readonly RpcGeneratedSnapshotPool? __snapshotPool;");
         sb.AppendLine();
         sb.AppendLine("    private __SizedSnapshot RentSnapshot()");
         sb.AppendLine("    {");
-        sb.AppendLine("        if (__snapshotPool.TryTake(out var pooled))");
+        sb.AppendLine("        if (__snapshotPool?.TryRent() is __SizedSnapshot pooled)");
         sb.AppendLine("            return pooled;");
         sb.AppendLine("        return new __SizedSnapshot();");
         sb.AppendLine("    }");
         sb.AppendLine();
         sb.AppendLine("    private void ReturnSnapshot(__SizedSnapshot snapshot)");
         sb.AppendLine("    {");
-        sb.AppendLine("        snapshot.Clear();");
-        sb.AppendLine("        __snapshotPool.Add(snapshot);");
+        sb.AppendLine("        snapshot.Fields = default;");
+        sb.AppendLine("        __snapshotPool?.Return(snapshot);");
         sb.AppendLine("    }");
         sb.AppendLine();
         for (var index = 0; index < complexMembers.Length; index++)
@@ -47,6 +47,7 @@ public partial class RpcGenerator
         sb.AppendLine($"    internal {model.CodecName}(IRpcCodecProvider provider)");
         sb.AppendLine("    {");
         sb.AppendLine("        ArgumentNullException.ThrowIfNull(provider);");
+        sb.AppendLine("        __snapshotPool = RpcGeneratedSnapshotPool.Create(provider, global::System.Runtime.CompilerServices.Unsafe.SizeOf<__SnapshotFields>());");
         for (var index = 0; index < complexMembers.Length; index++)
         {
             var member = complexMembers[index];

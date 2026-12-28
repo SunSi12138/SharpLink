@@ -1,0 +1,236 @@
+using System.ComponentModel;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+
+namespace SharpLink.Abstractions;
+
+internal interface IRpcSnapshotPoolProvider
+{
+    RpcSnapshotPoolScope? SnapshotPools { get; }
+}
+
+// A manifest owns its list. Only the numeric budget is shared with other manifests,
+// so a surviving context cannot keep a retired assembly alive through this graph.
+internal sealed class RpcSnapshotPoolScope : IDisposable
+{
+    private sealed class Budget(int bytes)
+    {
+        internal int Remaining = bytes;
+    }
+
+    private readonly Budget _budget;
+    private Assembly? _ownerAssembly;
+    private object? _head; // null, a pool, or this scope once closed
+
+    internal RpcSnapshotPoolScope(int bytes) => _budget = new Budget(bytes);
+    private RpcSnapshotPoolScope(Budget budget, Assembly ownerAssembly)
+    {
+        _budget = budget;
+        _ownerAssembly = ownerAssembly;
+    }
+
+    internal RpcSnapshotPoolScope CreateChild(Assembly ownerAssembly) => new(_budget, ownerAssembly);
+
+    // A public factory can be invoked with the root provider or an unrelated manifest.
+    // Generated shells are non-generic. A collectible constructed type could depend
+    // on another loader through its type arguments even when its assembly matches.
+    internal bool CanRetain(Type shellType)
+        => !shellType.IsCollectible ||
+            (!shellType.IsConstructedGenericType &&
+             ReferenceEquals(shellType.Assembly, Volatile.Read(ref _ownerAssembly)));
+
+    internal int Remaining => ReferenceEquals(Volatile.Read(ref _head), this)
+        ? 0
+        : Volatile.Read(ref _budget.Remaining);
+
+    internal int Reserve(long slotBytes)
+    {
+        while (true)
+        {
+            var remaining = Remaining;
+            var capacity = (int)Math.Min(RpcGeneratedSnapshotPool.MaxSlots,
+                (remaining - RpcGeneratedSnapshotPool.PoolBytes) / slotBytes);
+            if (capacity <= 0)
+                return 0;
+            var after = remaining - (int)(RpcGeneratedSnapshotPool.PoolBytes + capacity * slotBytes);
+            if (Interlocked.CompareExchange(ref _budget.Remaining, after, remaining) == remaining)
+                return capacity;
+        }
+    }
+
+    internal void Refund(int capacity, long slotBytes)
+        => Interlocked.Add(ref _budget.Remaining, (int)(RpcGeneratedSnapshotPool.PoolBytes + capacity * slotBytes));
+
+    internal bool Register(RpcGeneratedSnapshotPool pool)
+    {
+        while (true)
+        {
+            var head = Volatile.Read(ref _head);
+            if (ReferenceEquals(head, this))
+                return false;
+            pool.Next = (RpcGeneratedSnapshotPool?)head;
+            if (ReferenceEquals(Interlocked.CompareExchange(ref _head, pool, head), head))
+                return true;
+        }
+    }
+
+    public void Dispose()
+    {
+        var pool = Interlocked.Exchange(ref _head, this) as RpcGeneratedSnapshotPool;
+        Volatile.Write(ref _ownerAssembly, null);
+        while (pool is not null)
+        {
+            var next = pool.Next;
+            pool.Retire();
+            pool = next;
+        }
+    }
+}
+
+/// <summary>Storage used by generated exact-size DTO codecs for cleared snapshots.</summary>
+[EditorBrowsable(EditorBrowsableState.Never)]
+public sealed class RpcGeneratedSnapshotPool
+{
+    // Keep each writable reference away from the array length and 64 bytes
+    // from its neighbours. Account for the whole element, including padding.
+    [StructLayout(LayoutKind.Explicit, Size = 64)]
+    private struct Slot
+    {
+        [FieldOffset(56)] internal IRpcSizedCodecSnapshot? Value;
+    }
+
+    internal const int MaxSlots = 8;
+    // Conservative managed accounting for the pool, list link and array header.
+    internal const int PoolBytes = 128;
+    private readonly long _slotBytes;
+    private readonly RpcSnapshotPoolScope _scope;
+    internal RpcGeneratedSnapshotPool? Next;
+    private Type? _shellType;
+    private Slot[]? _slots;
+
+    private RpcGeneratedSnapshotPool(RpcSnapshotPoolScope scope, int fieldBytes)
+    {
+        _scope = scope;
+        _slotBytes = Unsafe.SizeOf<Slot>() + 32 + ((fieldBytes + 15L) & ~15L);
+    }
+
+    /// <summary>Creates a codec-local handle when the provider supports snapshot retention.</summary>
+    public static RpcGeneratedSnapshotPool? Create(IRpcCodecProvider provider, int fieldBytes)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(fieldBytes);
+        return provider is IRpcSnapshotPoolProvider { SnapshotPools: { } scope }
+            ? new RpcGeneratedSnapshotPool(scope, fieldBytes)
+            : null;
+    }
+
+    /// <summary>Detaches one cleared shell, or returns null on a miss.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public IRpcSizedCodecSnapshot? TryRent()
+    {
+        var slots = Volatile.Read(ref _slots);
+        if (slots is not { Length: > 0 })
+            return null;
+        var home = Home(slots.Length);
+        return Interlocked.Exchange(ref slots[home].Value, null) ?? RentOther(slots, home);
+    }
+
+    /// <summary>
+    /// Offers one cleared shell. Each pool accepts a single concrete type.
+    /// Excess, mismatched and foreign collectible shells are dropped.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void Return(IRpcSizedCodecSnapshot snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        var shellType = snapshot.GetType();
+        var slots = Volatile.Read(ref _slots) ?? Activate(shellType);
+        if (slots.Length == 0 || !ReferenceEquals(shellType, _shellType))
+            return;
+        var home = Home(slots.Length);
+        if (Interlocked.CompareExchange(ref slots[home].Value, snapshot, null) is not null)
+            ReturnOther(slots, home, snapshot);
+    }
+
+    // A preference, not ownership. Even with a partial budget, a collision or
+    // a cross-thread hand-off, every slot remains reachable by every caller.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int Home(int length)
+    {
+        var id = Environment.CurrentManagedThreadId;
+        return length == MaxSlots ? id & (MaxSlots - 1) : id % length;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static IRpcSizedCodecSnapshot? RentOther(Slot[] slots, int home)
+    {
+        var i = home;
+        for (var remaining = slots.Length - 1; remaining > 0; remaining--)
+        {
+            if (++i == slots.Length)
+                i = 0;
+            if (Volatile.Read(ref slots[i].Value) is not null &&
+                Interlocked.Exchange(ref slots[i].Value, null) is { } snapshot)
+                return snapshot;
+        }
+        return null;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ReturnOther(Slot[] slots, int home, IRpcSizedCodecSnapshot snapshot)
+    {
+        var i = home;
+        for (var remaining = slots.Length - 1; remaining > 0; remaining--)
+        {
+            if (++i == slots.Length)
+                i = 0;
+            if (Volatile.Read(ref slots[i].Value) is null &&
+                Interlocked.CompareExchange(ref slots[i].Value, snapshot, null) is null)
+                return;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private Slot[] Activate(Type shellType)
+    {
+        // Only first use touches the shared counter. While activation is in progress,
+        // concurrent returns may drop a shell instead of waiting for the allocator.
+        var empty = Array.Empty<Slot>();
+        if (_scope.Remaining < PoolBytes + _slotBytes || !_scope.CanRetain(shellType))
+            return empty;
+        if (Interlocked.CompareExchange(ref _slots, empty, null) is { } existing)
+            return existing;
+
+        var capacity = _scope.Reserve(_slotBytes);
+        if (capacity == 0)
+        {
+            Volatile.Write(ref _slots, null);
+            return empty;
+        }
+        Slot[] slots;
+        try
+        {
+            slots = new Slot[capacity];
+        }
+        catch
+        {
+            _scope.Refund(capacity, _slotBytes);
+            Volatile.Write(ref _slots, null);
+            throw;
+        }
+        _shellType = shellType;
+        Volatile.Write(ref _slots, slots);
+        if (_scope.Register(this))
+            return slots;
+        Retire();
+        return empty;
+    }
+
+    internal void Retire()
+    {
+        // Late offers can only reach a detached array held by an in-flight caller.
+        var slots = Interlocked.Exchange(ref _slots, Array.Empty<Slot>())!;
+        _shellType = null;
+        Next = null;
+        _scope.Refund(slots.Length, _slotBytes);
+    }
+}

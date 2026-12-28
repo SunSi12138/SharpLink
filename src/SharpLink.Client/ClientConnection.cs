@@ -498,7 +498,7 @@ internal sealed partial class ClientConnection :
         }
     }
 
-    void IPendingCallOwner.OnPendingCallRegistered()
+    void IPendingCallOwner.OnPendingCallRegistrationSucceeded()
     {
         ReleaseCallAdmissionReservation();
     }

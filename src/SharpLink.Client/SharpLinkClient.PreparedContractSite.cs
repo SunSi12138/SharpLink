@@ -9,7 +9,8 @@ internal sealed partial class SharpLinkClient
         var metadata = ValidatePreparedFactory(options);
         var registration = _assemblyRegistry.ResolvePreparedLocalRegistration(typeof(T));
         var site = new PreparedContractSite<T>(this, registration, metadata, registration.ContractPreparationState.Get(),
-            balancePreparedEndpoints: options?.BalancePreparedEndpoints == true);
+            balancePreparedEndpoints: options?.BalancePreparedEndpoints == true,
+            autoPrepareNewConnections: options?.AutoPrepareNewConnections == true);
         return new(site.Service, site);
     }
 
@@ -32,11 +33,14 @@ internal sealed partial class SharpLinkClient
         var metadata = ValidatePreparedFactory(options);
         var registration = _assemblyRegistry.ResolvePreparedLocalContract(local);
         return new PreparedContractSite(this, registration, metadata, registration.ContractPreparationState.Get(),
-            balancePreparedEndpoints: options?.BalancePreparedEndpoints == true);
+            balancePreparedEndpoints: options?.BalancePreparedEndpoints == true,
+            autoPrepareNewConnections: options?.AutoPrepareNewConnections == true);
     }
 
     private SharpLinkMetadata? ValidatePreparedFactory(RpcProxyOptions? options)
     {
+        if (options is { AutoPrepareNewConnections: true, BalancePreparedEndpoints: false })
+            throw new ArgumentException("AutoPrepareNewConnections requires BalancePreparedEndpoints.", nameof(options));
         var metadata = options?.Metadata;
         if (metadata is { Count: > 0 } && ProtocolV2PayloadCodec.GetMetadataPayloadLength(metadata) > _protocolOptions.MaxMetadataBytes)
             throw new ArgumentOutOfRangeException(nameof(options), "Proxy metadata exceeds the client size limit.");
@@ -59,135 +63,13 @@ internal sealed partial class SharpLinkClient
         return new PreparedContractSite<T>(this, registration, metadata, new());
     }
 
-    internal sealed class PreparedBindingSite
-    {
-        // An interceptor may complete a local call without a prepared route. Remote dispatch may not.
-        internal static PreparedBindingSite Unprepared { get; } = new();
-
-        private readonly PreparedRoute? _single;
-        private readonly PreparedRoute[]? _cohort;
-
-        private PreparedBindingSite() { }
-
-        internal PreparedBindingSite(PreparedRoute single) => _single = single;
-        internal PreparedBindingSite(PreparedRoute[] cohort) => _cohort = cohort;
-
-        internal bool IsBalanced => _cohort is not null;
-        internal ContractBindAck Ack => _single?.Ack ?? (_cohort is { Length: > 0 } cohort
-            ? cohort[0].Ack : throw Unavailable());
-
-        internal bool TryGetConnection(out ClientConnection connection)
-        {
-            connection = null!;
-            return _single?.TryGetConnection(out connection) == true;
-        }
-
-        internal bool TryGetReadyPinnedConnection(out ClientConnection connection)
-        {
-            connection = null!;
-            return _single?.TryGetReadyConnection(out connection) == true;
-        }
-
-        internal PreparedRoute? Find(ClientConnection connection) => Find(connection, out _);
-
-        private PreparedRoute? Find(ClientConnection connection, out PreparedContractRoute? route)
-        {
-            if (_cohort is null)
-            {
-                route = _single?.ReadReadyRouteOn(connection);
-                return route is not null ? _single : null;
-            }
-            foreach (var member in _cohort)
-                if ((route = member.ReadReadyRouteOn(connection)) is not null)
-                    return member;
-            route = null;
-            return null;
-        }
-
-        internal PreparedContractRoute RequireRoute(ClientConnection connection)
-        {
-            // Reuse the route from the readiness check, not a second weak lookup.
-            _ = Find(connection, out var route);
-            return route ?? throw Unavailable();
-        }
-
-        internal bool ContainsReceipt(ClientConnection connection, ContractBindAck receipt)
-            => _cohort is null ? _single?.MatchesReceipt(connection, receipt) == true
-                : FindCohortReceipt(connection, receipt) >= 0;
-
-        internal PreparedBindingSite? ResumeReceipt(
-            ClientConnection connection, ContractBindAck receipt, PreparedRoute replacement)
-        {
-            if (_cohort is null)
-                return _single?.MatchesReceipt(connection, receipt) == true ? new(replacement) : null;
-
-            var index = FindCohortReceipt(connection, receipt);
-            if (index < 0)
-                return null;
-            var cohort = (PreparedRoute[])_cohort.Clone();
-            cohort[index] = replacement;
-            return new(cohort);
-        }
-
-        internal PreparedBindingSite AppendApprovedMember(PreparedRoute route)
-            => new([.. _cohort!, route]);
-
-        internal void CopyCohortReceiptsTo(List<PreparedRoute> destination)
-            => destination.AddRange(_cohort!);
-
-        private int FindCohortReceipt(ClientConnection connection, ContractBindAck receipt)
-        {
-            var cohort = _cohort!;
-            for (var i = 0; i < cohort.Length; i++)
-                if (cohort[i].MatchesReceipt(connection, receipt))
-                    return i;
-            return -1;
-        }
-
-        internal bool CanSelectFrom(ClientConnection[] connections)
-        {
-            foreach (var connection in connections)
-                if (connection.CanAcceptCalls && Find(connection) is not null)
-                    return true;
-            return false;
-        }
-
-        internal static SharpLinkException Unavailable()
-            => new(SharpLinkErrorCode.Unavailable, "The private RPC site needs a current prepared Session.");
-    }
-
-    internal sealed class PreparedRoute(ClientConnection connection, PreparedContractRoute route, ContractBindAck ack)
-    {
-        // A prepared site is not an owner of a retired physical Session.
-        private readonly WeakReference<ClientConnection> _connection = new(connection);
-        private readonly WeakReference<PreparedContractRoute> _route = new(route);
-        internal ContractBindAck Ack { get; } = ack;
-
-        internal bool TryGetConnection(out ClientConnection connection) => _connection.TryGetTarget(out connection!);
-        internal bool TryGetReadyConnection(out ClientConnection connection)
-            => TryGetConnection(out connection) && ReadOpenRouteOn(connection) is not null;
-
-        // During coordinated resume the old business gate is already closed.
-        // Match the exact earlier publication even though it is no longer callable.
-        internal bool MatchesReceipt(ClientConnection connection, ContractBindAck receipt)
-            => Ack == receipt && _connection.TryGetTarget(out var original) && ReferenceEquals(original, connection);
-        internal PreparedContractRoute? ReadReadyRouteOn(ClientConnection connection)
-            => _connection.TryGetTarget(out var original) && ReferenceEquals(original, connection)
-                ? ReadOpenRouteOn(connection) : null;
-
-        internal bool IsReadyOn(ClientConnection connection) => ReadReadyRouteOn(connection) is not null;
-
-        private PreparedContractRoute? ReadOpenRouteOn(ClientConnection connection)
-            => _route.TryGetTarget(out var route) && route.IsOpenOn(connection.Session) ? route : null;
-
-    }
-
     internal readonly record struct PreparedClientMethodFacts(RpcMethodDescriptor Descriptor, RpcMetricIdentity MetricIdentity);
 
     internal sealed class ContractPreparationCell
     {
         private ContractPreparation? _state;
         private FrozenDictionary<long, PreparedClientMethodFacts>? _methods;
+        internal AutomaticPreparation? Automatic;
 
         internal ContractPreparation Get() => LazyInitializer.EnsureInitialized(ref _state);
 
@@ -311,11 +193,15 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    internal sealed class PrepareOperation(ClientConnection? connection, ObservedVersionTarget? observation, ClientConnection[]? cohort)
+    internal sealed class PrepareOperation(ClientConnection? connection, ObservedVersionTarget? observation,
+        ClientConnection[]? cohort, object? manifest)
     {
         internal ClientConnection? FixedConnection { get; } = connection;
         internal ObservedVersionTarget? Observation { get; } = observation;
         internal ClientConnection[]? Cohort { get; } = cohort;
+        internal bool MatchesSnapshot(ClientConnection[] peers, object snapshot) =>
+            ReferenceEquals(manifest, snapshot) && Cohort is { } members && members.Length == peers.Length &&
+            Array.TrueForAll(peers, peer => Array.IndexOf(members, peer) >= 0);
         internal TaskCompletionSource<PreparedBindingSite> Completion { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
@@ -328,11 +214,13 @@ internal sealed partial class SharpLinkClient
         private readonly SharpLinkMetadata? _metadata;
         private readonly ContractPreparation _preparation;
         private readonly bool _balancePreparedEndpoints;
+        private readonly bool _autoPrepareNewConnections;
         private readonly FrozenDictionary<long, PreparedClientMethodFacts> _methods;
         private readonly StaticOneWayPath _plainOneWayPath;
 
         internal PreparedContractSite(SharpLinkClient client, ClientProxyRegistration registration,
-            SharpLinkMetadata? metadata, ContractPreparation preparation, bool balancePreparedEndpoints = false)
+            SharpLinkMetadata? metadata, ContractPreparation preparation, bool balancePreparedEndpoints = false,
+            bool autoPrepareNewConnections = false)
         {
             _client = client;
             _registration = registration;
@@ -340,6 +228,7 @@ internal sealed partial class SharpLinkClient
             _metadata = metadata;
             _preparation = preparation;
             _balancePreparedEndpoints = balancePreparedEndpoints;
+            _autoPrepareNewConnections = autoPrepareNewConnections;
             _methods = registration.ContractPreparationState.GetMethods(registration.Descriptor);
             _plainOneWayPath = this is IGeneratedProxySite ? StaticOneWayPath.GeneratedPlain : StaticOneWayPath.None;
         }
@@ -352,26 +241,33 @@ internal sealed partial class SharpLinkClient
             => PrepareAsync(timeout, cancellationToken, null);
 
         async ValueTask IRpcContractChannel.PrepareAsync(TimeSpan timeout, CancellationToken cancellationToken)
-            => _ = await PrepareAsync(timeout, cancellationToken).ConfigureAwait(false);
+        {
+            _ = await PrepareAsync(timeout, cancellationToken).ConfigureAwait(false);
+            if (_autoPrepareNewConnections)
+                _client.EnableAutomaticPreparation(_registration);
+        }
 
         internal ValueTask<ContractBindAck> PrepareExactAsync(ObservedVersionTarget observed, TimeSpan timeout,
             CancellationToken cancellationToken)
             => PrepareAsync(timeout, cancellationToken, observed);
 
+        internal ValueTask<ContractBindAck> PrepareAutomaticAsync(ClientConnection[] cohort, object manifest,
+            CancellationToken cancellationToken)
+            => PrepareAsync(RpcSession.ContractBindingTimeout, cancellationToken, null, cohort, manifest);
+
         private ValueTask<ContractBindAck> PrepareAsync(TimeSpan timeout, CancellationToken cancellationToken,
-            ObservedVersionTarget? observed)
+            ObservedVersionTarget? observed, ClientConnection[]? cohort = null, object? automaticManifest = null)
         {
             ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
             ArgumentOutOfRangeException.ThrowIfGreaterThan(timeout, SharpLinkTimer.MaximumDelay);
             cancellationToken.ThrowIfCancellationRequested();
             var deadline = RpcDeadline.Create(timeout, _client._runtimeContext.TimeProvider);
             EnsureLocalReady();
-            ClientConnection[]? cohort = null;
             if (_balancePreparedEndpoints)
             {
                 if (observed is not null)
                     throw new NotSupportedException("An exact observed registration names one physical Session, not a cohort.");
-                cohort = _client.CaptureReadyPreparationConnections();
+                cohort ??= _client.CaptureReadyPreparationConnections();
                 if (cohort.Length == 0)
                     throw PreparedBindingSite.Unavailable();
                 if (cohort.Length > ContractPreparation.MaximumCohortSize)
@@ -387,60 +283,89 @@ internal sealed partial class SharpLinkClient
             if (ReadPrepared() is { } current && CanReuse(current, connection, observed, cohort))
                 return ValueTask.FromResult(ConfirmWaiter(current, cohort, deadline, cancellationToken));
 
-            return AwaitPreparationAsync(connection, deadline, cancellationToken, observed, cohort);
+            return AwaitPreparationAsync(connection, deadline, cancellationToken, observed, cohort, automaticManifest);
         }
 
         private async ValueTask<ContractBindAck> AwaitPreparationAsync(ClientConnection? connection, RpcDeadline deadline,
-            CancellationToken cancellationToken, ObservedVersionTarget? observed, ClientConnection[]? cohort)
+            CancellationToken cancellationToken, ObservedVersionTarget? observed, ClientConnection[]? cohort, object? automaticManifest)
         {
             _client.ReserveContractPrepareWaiter();
             try
             {
-                PrepareOperation operation;
-                var start = false;
-                PreparedBindingSite? alreadyReady = null;
-                lock (_preparation.Gate)
-                {
-                    if (ReadPrepared() is { } current && CanReuse(current, connection, observed, cohort))
-                    {
-                        alreadyReady = current;
-                        operation = null!;
-                    }
-                    else if (_preparation.Coordinating)
-                    {
-                        throw PreparedBindingSite.Unavailable();
-                    }
-                    else if (_preparation.InFlight is { } pending)
-                    {
-                        if (!ReferenceEquals(pending.FixedConnection, connection) || pending.Observation != observed ||
-                            (pending.Cohort is null) != (cohort is null))
-                            throw PreparedBindingSite.Unavailable();
-                        operation = pending;
-                    }
-                    else
-                    {
-                        operation = _preparation.InFlight = new PrepareOperation(connection, observed, cohort);
-                        start = true;
-                    }
-                }
-                if (alreadyReady is not null)
-                    return ConfirmWaiter(alreadyReady, cohort, deadline, cancellationToken);
-
-                if (start)
-                    StartPreparation(operation);
-                cancellationToken.ThrowIfCancellationRequested();
                 var clock = _client._runtimeContext.TimeProvider;
-                var remaining = deadline.GetRemaining(clock);
-                if (remaining <= TimeSpan.Zero)
-                    throw CreateDeadlineExceededException();
-                PreparedBindingSite prepared;
-                try
+                while (true)
                 {
-                    prepared = await operation.Completion.Task.WaitAsync(remaining, clock, cancellationToken)
-                        .ConfigureAwait(false);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (deadline.IsExpired(clock))
+                        throw CreateDeadlineExceededException();
+                    EnsureLocalReady();
+                    PrepareOperation operation;
+                    var start = false;
+                    PreparedBindingSite? alreadyReady = null;
+                    lock (_preparation.Gate)
+                    {
+                        if (ReadPrepared() is { } current && CanReuse(current, connection, observed, cohort))
+                        {
+                            alreadyReady = current;
+                            operation = null!;
+                        }
+                        else if (_preparation.Coordinating)
+                        {
+                            throw PreparedBindingSite.Unavailable();
+                        }
+                        else if (_preparation.InFlight is { } pending)
+                        {
+                            if (!ReferenceEquals(pending.FixedConnection, connection) || pending.Observation != observed ||
+                                (pending.Cohort is null) != (cohort is null))
+                                throw PreparedBindingSite.Unavailable();
+                            operation = pending;
+                        }
+                        else
+                        {
+                            operation = _preparation.InFlight = new PrepareOperation(connection, observed, cohort,
+                                cohort is null ? null : Volatile.Read(ref _client._remoteContractManifestSnapshot));
+                            start = true;
+                        }
+                    }
+                    if (alreadyReady is not null)
+                        return ConfirmWaiter(alreadyReady, cohort, deadline, cancellationToken);
+
+                    if (start)
+                        StartPreparation(operation);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    PreparedBindingSite prepared;
+                    try
+                    {
+                        // Each join uses the original absolute deadline. Timer creation
+                        // and the transition to a larger cohort consume the same budget.
+                        var completion = operation.Completion.Task;
+                        if (!await SharpLinkTimer.WaitAsync(completion, deadline, clock, cancellationToken)
+                                .ConfigureAwait(false))
+                            throw CreateDeadlineExceededException();
+                        prepared = await completion.ConfigureAwait(false);
+                    }
+                    catch (TimeoutException) { throw CreateDeadlineExceededException(); }
+                    catch (SharpLinkException error) when (!start && automaticManifest is not null &&
+                        error.Code == SharpLinkErrorCode.FailedPrecondition &&
+                        !operation.MatchesSnapshot(cohort!, automaticManifest))
+                    {
+                        // A joined operation may still be rolling back a rejection from an
+                        // earlier manifest or a removed peer. Validate our own snapshot
+                        // before deferring it indefinitely. Explicit callers keep the error.
+                        continue;
+                    }
+                    // Another caller can capture a larger cohort while this operation is
+                    // binding. Join its work, then acquire any missing peers under the
+                    // original waiter reservation, cancellation token and deadline.
+                    if (cohort is not null && !ReferenceEquals(cohort, operation.Cohort) &&
+                        Array.Exists(cohort, peer => Array.IndexOf(operation.Cohort!, peer) < 0))
+                    {
+                        if (!Array.TrueForAll(cohort, _client.IsPreparationConnectionCurrent))
+                            throw PreparedBindingSite.Unavailable();
+                        continue;
+                    }
+                    return ConfirmWaiter(prepared, cohort, deadline, cancellationToken);
                 }
-                catch (TimeoutException) { throw CreateDeadlineExceededException(); }
-                return ConfirmWaiter(prepared, cohort, deadline, cancellationToken);
             }
             finally { _client.ReturnContractPrepareWaiter(); }
         }
@@ -506,12 +431,16 @@ internal sealed partial class SharpLinkClient
         {
             PreparedBindingSite? ready = null;
             Exception? failure = null;
-            var clock = _client._runtimeContext.TimeProvider;
-            var deadline = RpcDeadline.Create(RpcSession.ContractBindingTimeout, clock);
-            using var timer = new CancellationTokenSource(RpcSession.ContractBindingTimeout, clock);
+            CancellationToken timerToken = default;
             try
             {
-                using var budget = CancellationTokenSource.CreateLinkedTokenSource(timer.Token, _client._shutdownCts.Token);
+                // A custom clock may throw even before the first await. Stop owns
+                // this operation already and must always see its completion.
+                var clock = _client._runtimeContext.TimeProvider;
+                var deadline = RpcDeadline.Create(RpcSession.ContractBindingTimeout, clock);
+                using var timer = new RpcSession.ContractBindingTimer(clock, _client._logger);
+                timerToken = timer.Token;
+                using var budget = CancellationTokenSource.CreateLinkedTokenSource(timerToken, _client._shutdownCts.Token);
                 var ct = budget.Token;
                 EnsureLocalReady();
                 if (operation.Cohort is { } cohort)
@@ -526,7 +455,7 @@ internal sealed partial class SharpLinkClient
                     ready = new PreparedBindingSite(route);
                 }
             }
-            catch (OperationCanceledException) when (timer.IsCancellationRequested)
+            catch (OperationCanceledException) when (timerToken.IsCancellationRequested)
             {
                 failure = CreateDeadlineExceededException();
             }
@@ -545,21 +474,24 @@ internal sealed partial class SharpLinkClient
         private async Task<PreparedBindingSite> PrepareCohortAsync(ClientConnection[] peers, RpcDeadline deadline, CancellationToken ct)
         {
             var routes = new PreparedRoute[peers.Length];
-            var installed = new List<(ClientConnection Peer, PreparedRoute Route)>();
+            var missing = new List<int>();
+            var batchFixedPool = _client._cluster is null && peers.Length > 1;
             try
             {
                 for (var i = 0; i < peers.Length; i++)
                 {
                     ct.ThrowIfCancellationRequested();
-                    var peer = peers[i];
-                    var route = FindExistingRoute(peer);
-                    if (route is null)
+                    if (FindExistingRoute(peers[i]) is { } existing)
                     {
-                        route = await PreparePhysicalAsync(peer, null, deadline, ct).ConfigureAwait(false);
-                        installed.Add((peer, route));
+                        routes[i] = existing;
+                        continue;
                     }
-                    routes[i] = route;
+                    missing.Add(i);
+                    if (!batchFixedPool)
+                        routes[i] = await PreparePhysicalAsync(peers[i], null, deadline, ct).ConfigureAwait(false);
                 }
+                if (batchFixedPool && missing.Count > 0)
+                    await PrepareFixedPoolAsync(peers, routes, missing, deadline, ct).ConfigureAwait(false);
                 EnsureLocalReady();
                 ct.ThrowIfCancellationRequested();
                 if (deadline.IsExpired(_client._runtimeContext.TimeProvider))
@@ -573,9 +505,45 @@ internal sealed partial class SharpLinkClient
             {
                 // Do not replace the published cohort with a partial one or release a route
                 // reused from a previously published pinned/cohort preparation.
-                foreach (var (peer, route) in installed)
-                    await ReleaseFailedPreparationAsync(peer.Session, route.Ack).ConfigureAwait(false);
+                foreach (var i in missing)
+                    if (routes[i] is { } route)
+                        await ReleaseFailedPreparationAsync(peers[i].Session, route.Ack).ConfigureAwait(false);
                 throw;
+            }
+        }
+
+        private async ValueTask PrepareFixedPoolAsync(ClientConnection[] peers, PreparedRoute[] routes,
+            List<int> missing, RpcDeadline deadline, CancellationToken ct)
+        {
+            const int maxParallelBindings = 8;
+            if (missing.Count == 1)
+            {
+                var i = missing[0];
+                routes[i] = await PreparePhysicalAsync(peers[i], null, deadline, ct).ConfigureAwait(false);
+                return;
+            }
+
+            var batch = new Task<PreparedRoute>[Math.Min(maxParallelBindings, missing.Count)];
+            for (var start = 0; start < missing.Count; start += batch.Length)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (deadline.IsExpired(_client._runtimeContext.TimeProvider))
+                    throw CreateDeadlineExceededException();
+
+                var count = Math.Min(batch.Length, missing.Count - start);
+                for (var j = 0; j < count; j++)
+                    batch[j] = PreparePhysicalAsync(peers[missing[start + j]], null, deadline, ct).AsTask();
+
+                // Drain every started Bind before rollback. Canceling a sibling mid-send
+                // would retire its Session. Keep the first failure in snapshot order.
+                Exception? failure = null;
+                for (var j = 0; j < count; j++)
+                {
+                    try { routes[missing[start + j]] = await batch[j].ConfigureAwait(false); }
+                    catch (Exception error) { failure ??= error; }
+                }
+                if (failure is not null)
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
             }
         }
 
@@ -597,7 +565,8 @@ internal sealed partial class SharpLinkClient
                 if (observation is null)
                     _client.ValidateRemoteContractOnConnection(_registration, session);
                 var ack = await session.PrepareContractBindingAsync(new ContractBind(contract, _hash,
-                    observation?.Target ?? default), ct).ConfigureAwait(false);
+                    observation?.Target ?? default), ct, localModule: _registration.Module, logger: _client._logger)
+                    .ConfigureAwait(false);
                 if (ack.Status == ContractBindStatus.Full)
                     throw CreatePreparedBindingCapacityError();
                 if (ack.Status != ContractBindStatus.Bound)
@@ -773,8 +742,9 @@ internal sealed partial class SharpLinkClient
     internal sealed class PreparedContractSite<T> : PreparedContractSite, IGeneratedProxySite where T : IService
     {
         internal PreparedContractSite(SharpLinkClient client, ClientProxyRegistration registration,
-            SharpLinkMetadata? metadata, ContractPreparation preparation, bool balancePreparedEndpoints = false)
-            : base(client, registration, metadata, preparation, balancePreparedEndpoints)
+            SharpLinkMetadata? metadata, ContractPreparation preparation, bool balancePreparedEndpoints = false,
+            bool autoPrepareNewConnections = false)
+            : base(client, registration, metadata, preparation, balancePreparedEndpoints, autoPrepareNewConnections)
             => Service = (T)registration.Descriptor.ProxyFactory(this, registration.Codecs);
 
         internal T Service { get; }

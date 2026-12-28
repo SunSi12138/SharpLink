@@ -119,7 +119,7 @@ if ! unzip -p "$ARTIFACT_DIR/SharpLink.Hosting.$EXPECTED_VERSION.nupkg" SharpLin
   exit 1
 fi
 
-# Full public/protected signatures are checked by verify-public-api.sh against eng/public-api/3.0.0.
+# verify-public-api.sh checks full public/protected signatures against the reviewed API inventory.
 # Keep this independent packed XML documentation check for the documented Runtime configuration.
 for tfm in net10.0 net11.0; do
   unzip -p "$ARTIFACT_DIR/SharpLink.Runtime.$EXPECTED_VERSION.nupkg" "lib/$tfm/SharpLink.Runtime.xml" |

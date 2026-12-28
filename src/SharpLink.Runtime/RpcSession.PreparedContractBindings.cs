@@ -1,8 +1,30 @@
+using Microsoft.Extensions.Logging;
+
 namespace SharpLink.Runtime;
 
 internal sealed partial class RpcSession
 {
     internal static readonly TimeSpan ContractBindingTimeout = TimeSpan.FromSeconds(5);
+
+    // A custom ITimer can throw during disposal after a Session has installed a
+    // grant. Preserve the Bind or Prepare outcome so its owner can publish or
+    // roll back the exact receipt, even when reporting the cleanup fault fails.
+    internal readonly struct ContractBindingTimer(TimeProvider clock, ILogger? logger) : IDisposable
+    {
+        private readonly CancellationTokenSource _source = new(ContractBindingTimeout, clock);
+        internal CancellationToken Token => _source.Token;
+
+        public void Dispose()
+        {
+            try { _source.Dispose(); }
+            catch (Exception error) when (logger is not null && error is not OutOfMemoryException and not StackOverflowException)
+            {
+                try { logger.LogError(error, "SharpLink contract binding timer disposal failed."); }
+                catch (Exception) { /* Diagnostics cannot replace the operation outcome. */ }
+            }
+        }
+    }
+
     private readonly Lock _preparedBindingGate = new();
     private readonly Dictionary<long, PreparedContractRoute> _preparedBindings = [];
     private uint[]? _preparedBindingRetiredThrough;
@@ -39,14 +61,24 @@ internal sealed partial class RpcSession
     }
 
     internal async Task<ContractBindAck> PrepareContractBindingAsync(ContractBind bind, CancellationToken cancellationToken,
-        VersionCoordinationChange? resuming = null)
+        VersionCoordinationChange? resuming = null, SharpLinkDynamicModule? localModule = null, ILogger? logger = null)
     {
         EnsureContractBindingReady(RpcSessionRole.Client);
         cancellationToken.ThrowIfCancellationRequested();
+        // A user-supplied clock can fail to create the timer. Acquire no binding
+        // control until the cancellation budget is fully constructed.
+        using var timer = new ContractBindingTimer(RuntimeContext.TimeProvider, logger);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(LifetimeToken, timer.Token, cancellationToken);
+        var ct = timeout.Token;
         var pending = new PendingContractBind(bind);
         ulong operation;
         lock (_preparedBindingGate)
         {
+            // A same-hash local replacement can prepare its own route while the old
+            // caller creates its timer. Check inside the Session admission gate so
+            // the old Bind cannot displace a grant published by that replacement.
+            if (localModule is { State: not SharpLinkDynamicModuleState.Running })
+                throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "The local contract registration retired.");
             if (resuming is { } change)
             {
                 if (!_versionSourceFrozen || _versionCandidate != change || bind.Contract != change.Contract ||
@@ -68,9 +100,6 @@ internal sealed partial class RpcSession
             _pendingContractBind = pending;
         }
 
-        using var timer = new CancellationTokenSource(ContractBindingTimeout, RuntimeContext.TimeProvider);
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(LifetimeToken, timer.Token, cancellationToken);
-        var ct = timeout.Token;
         try
         {
             await SendContractBindAsync(operation, bind, ct).ConfigureAwait(false);

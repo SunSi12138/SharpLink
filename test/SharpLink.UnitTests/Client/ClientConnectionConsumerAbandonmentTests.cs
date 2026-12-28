@@ -260,21 +260,15 @@ public class ClientConnectionConsumerAbandonmentTests
                 PendingCallCompletionReason.UserCancellation),
             "user cancellation must start the asynchronous drain path");
         await dispatcher.CompleteCalled.Task.WaitAsync(RaceCoordinationTimeout);
+        Ensure(!dispatcher.DrainFailureRaised.Task.IsCompleted && dispatcher.DispatchesDrainedCount == 0,
+            "neither finalization nor lease return may run while the dispatch is outstanding");
         Ensure(client.GetReadinessSnapshot().ClusterState == SharpLinkClusterState.Ready &&
                client.ReadyConnectionCount == 1 &&
                connection.State == ClientConnectionState.Ready,
             "the owner must remain published until the outstanding dispatch actually drains");
 
         dispatcher.ReleaseDispatch();
-        try
-        {
-            await dispatch.WaitAsync(RaceCoordinationTimeout);
-        }
-        catch (Exception exception) when (ReferenceEquals(exception, drainFailure))
-        {
-            // The drain continuation can detach before the lease's Release returns,
-            // surfacing this same injected callback failure on the dispatch as well.
-        }
+        await dispatch.WaitAsync(RaceCoordinationTimeout);
         await dispatcher.DrainFailureRaised.Task.WaitAsync(RaceCoordinationTimeout);
         var disconnected = await WaitForReadinessSnapshotAsync(
             client,
@@ -294,6 +288,8 @@ public class ClientConnectionConsumerAbandonmentTests
             "async fatal cleanup must close and remove the owner before another call can select it");
 
         await client.StopAsync().AsTask().WaitAsync(RaceCoordinationTimeout);
+        Ensure(dispatcher.DispatchesDrainedCount == 1,
+            "the failed finalization must still notify the drained lease exactly once");
         Ensure(connection.ActiveCallCount == 0 &&
                client.FrameworkTaskSnapshotForDiagnostics.ActiveTasks == 0,
             "Stop must deterministically join the async cleanup and release its active call");
@@ -448,11 +444,14 @@ public class ClientConnectionConsumerAbandonmentTests
     }
 
     private sealed class AsyncDrainThrowingDispatcher(Exception failure) :
-        IStreamDispatcher,
+        IStreamConsumptionAwareDispatcher,
         IStreamDispatchLease
     {
         private readonly TaskCompletionSource _dispatchRelease =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _dispatchesDrainedCount;
+
+        internal int DispatchesDrainedCount => Volatile.Read(ref _dispatchesDrainedCount);
 
         internal TaskCompletionSource DispatchEntered { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -465,6 +464,9 @@ public class ClientConnectionConsumerAbandonmentTests
 
         public ValueTask DispatchAsync(ReadOnlySequence<byte> payload)
             => DispatchAcquiredAsync(payload, checked((int)payload.Length));
+
+        public ValueTask DispatchAsync(ReadOnlySequence<byte> payload, int encodedByteCount)
+            => DispatchAcquiredAsync(payload, encodedByteCount);
 
         public void Complete(bool isError, string? errorMessage)
         {
@@ -495,7 +497,17 @@ public class ClientConnectionConsumerAbandonmentTests
         }
 
         public void OnDispatchesDrained()
+            => Interlocked.Increment(ref _dispatchesDrainedCount);
+
+        public void SetBytesConsumedCallback(
+            Action<long, ushort, int>? callback,
+            long requestId,
+            ushort streamId)
         {
+            // Only drain finalization clears this callback here. Either Detach or
+            // the last dispatch's Release can win the single OnDispatchesDrained call.
+            if (callback is not null)
+                return;
             DrainFailureRaised.TrySetResult();
             throw failure;
         }

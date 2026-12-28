@@ -7,9 +7,9 @@
 - NuGet 包版本由 `VersionPrefix` 和可选的 `VersionSuffix` 组成。稳定版不设置后缀；预发布版本可使用例如 `rc7` 的后缀。
 - `AssemblyVersion` 与 `FileVersion` 始终使用四段纯数字；预发布后缀只进入包版本和 `InformationalVersion`。
 - 冻结前更新 `CHANGELOG.md`、包引用示例和迁移说明。公开 API、Protocol v2、生成代码、契约 Manifest 或默认行为的变化必须明确标注兼容性。
-- 3.2.0 的包验证基线是已发布的 3.1.0。逐项核对 `eng/release-versions.json` 和 NuGet.org 的八个 3.1.0 签名包。3.1.0 的公开 API 与类型转发清单和 3.0.0 相同，继续使用冻结的 `eng/public-api/3.0.0`。对 net10.0 和 net11.0 分别比较候选包与 3.1.0 实包。
-- 3.0.0、3.1.0 和 3.2.0 的 Generated ABI 均为 API 5，标识为 `sharplink-3.0-api5-prepared-contract-v1`。协议为 Protocol v2 minor/floor 5/5。ABI 和协议分别验收。契约 hash、minor、required capability 和 ABI identity 不匹配时仍须拒绝。
-- `eng/verify-protocol-v2-cross-version.sh` 负责本批双进程互操作。[实包边界验收](../test/fixtures/protocol-v2-cross-version/README.md) 还要用 `eng/verify-release-boundary.py` 分别检查 3.2.0 与 3.1.0、3.0.0 的双向调用，核对各版本的自测结果，使用独立宿主加载旧生成物，并确认客户端和服务端都拒绝与 2.0.3 混连。发布前使用冻结构建的包和原始哈希清单。NuGet 仓库签名会改变包字节，发布后必须用签名下载和独立清单复核。
+- 3.3.0 的包验证基线是已发布的 3.2.0。核对 `eng/release-versions.json` 和 NuGet.org 的八个 3.2.0 签名包。分别核验 net10.0 与 net11.0。3.2.0 实包的公开 API 和转发清单须匹配冻结的 `eng/public-api/3.0.0`，3.3.0 候选包须匹配已审核的 `eng/public-api/3.3.0`。逐项确认新增 API，禁止删除旧成员或改变类型转发。
+- 3.0.0、3.1.0、3.2.0 和 3.3.0 的 Generated ABI 均为 API 5，标识为 `sharplink-3.0-api5-prepared-contract-v1`。协议为 Protocol v2 minor/floor 5/5。ABI 和协议分别验收。契约 hash、minor、required capability 和 ABI identity 不匹配时仍须拒绝。
+- `eng/verify-protocol-v2-cross-version.sh` 负责本批双进程互操作。[实包边界验收](../test/fixtures/protocol-v2-cross-version/README.md) 还要用 `eng/verify-release-boundary.py` 分别检查 3.3.0 与 3.2.0、3.1.0、3.0.0 的双向调用，核对各版本的自测结果，使用独立宿主加载旧生成物，并确认客户端和服务端都拒绝与 2.0.3 混连。发布前使用冻结构建的包和原始哈希清单。NuGet 仓库签名会改变包字节，发布后必须用签名下载和独立清单复核。
 - Release Gate 的 `pack` 任务还使用同批 NuGet 包，在 Linux JIT 的两个独立进程之间执行一次真实热换代。新旧服务实现分开构建；同一物理连接上，原代理恢复后调用新实现，已开始的请求由旧实现完成。应用释放 R1 后，检查其程序集及可收集加载上下文已经回收，新实现和无关 RPC 仍可调用。运行证据在 `packaged-coordination` 工件中；此项是功能门禁，不计入换代延迟或 NativeAOT 动态加载验收。
 
 ## 复核同批构建出处
@@ -34,13 +34,13 @@ python3 eng/verify-public-api.py "$packages" --audit-hashes "$origin/packages.sh
 4. 使用空 NuGet 缓存执行 `SharpLink.PackageSmoke`，避免项目引用或开发机缓存掩盖缺包。
 5. 在支持的平台执行独立进程 SharedMemory NativeAOT smoke；其余平台由 Release Gate 矩阵完成。
    - 发布门禁还直接运行以实际包发布的 NativeAOT 消费者：三个桌面平台验证 TCP，Linux 加验 SharedMemory。两端清单必须与同一条认证连接的本地注册一致；静态代理须在正常拒绝动态注册后继续可用。运行记录保留在各平台的 `packaged-trim` 工件中。
-6. 3.2.0 正式长稳只在 GitHub Actions 托管 Linux 上运行。对同一冻结 SHA 手动运行 [Nightly Regression](../.github/workflows/nightly.yml)，同时设置 `release_soak: true` 和 `release_soak_1h: true`，核对三份工件中的提交和实际时长：
+6. 3.3.0 正式长稳只在 GitHub Actions 托管 Linux 上运行。对同一冻结 SHA 手动运行 [Nightly Regression](../.github/workflows/nightly.yml)，同时设置 `release_soak: true` 和 `release_soak_1h: true`，核对三份工件中的提交和实际时长：
    - TCP 和 SharedMemory 并行各跑 60 分钟，每 2 分钟记录检查点。核对 `release-soak-60m-<transport>-<sha>` 中 `release-60m-<transport>.json` 的 `Commit`、`DurationSeconds`（3600）、`ActualElapsedSeconds`、`IsFinal`、`Status` 和 `ExitCode`；检查滚动重启、恢复和资源归零，不能以中途检查点代替最终报告。
    - 并行的 `generated-abi-dynamic-module-soak` 以 3600 秒为目标，每轮完整执行。核对 `summary.txt` 中的 `commit`、`duration_seconds`（至少 3600）及 `rounds`（至少一轮）。
    - Nightly 还会启动常规性能烟测和分配趋势，单独报告，另行记录针对性对照。[Release Gate](../.github/workflows/release-gate.yml) 的 120 秒 SharedMemory 烟测也不能抵销这两项长稳。
 
-   两个开关默认均关闭。只打开 `release_soak` 时仍为 10 分钟（ABI 600 秒），不替代 3.2.0 正式长稳；只打开 `release_soak_1h` 不生效，仍与日常定时任务一样运行两小时常规长稳。发布前等待三项全部通过；非注入错误、崩溃、恢复超时或资源泄漏须先处理。2.0.0 的异步验收例外不沿用。
-7. 3.2.0 沿用 3.1.0 的验证范围。单独记录针对性性能对照，保留基线与候选提交、机器和运行时信息、原始报告及重跑原因。覆盖重试、Admission、流式、基础传输和并发延迟。区分产品分配与进程总分配、并发度与物理核数。完整性能矩阵独立运行，不作为 3.2.0 发版条件。现有分配门禁照常执行。
+   两个开关默认均关闭。只打开 `release_soak` 时仍为 10 分钟（ABI 600 秒），不替代 3.3.0 正式长稳；只打开 `release_soak_1h` 不生效，仍与日常定时任务一样运行两小时常规长稳。发布前等待三项全部通过；非注入错误、崩溃、恢复超时或资源泄漏须先处理。2.0.0 的异步验收例外不沿用。
+7. 3.3.0 沿用 3.2.0 的验证范围。单独记录针对性性能对照，保留基线与候选提交、机器和运行时信息、原始报告及重跑原因。覆盖重试、Admission、流式、基础传输和并发延迟。区分产品分配与进程总分配、并发度与物理核数。完整性能矩阵独立运行，不作为 3.3.0 发版条件。现有分配门禁照常执行。
 8. 执行传递依赖漏洞和弃用扫描；高危漏洞或运行时可达的中危漏洞必须在发布前解决。
 
 ### 独立的完整性能矩阵

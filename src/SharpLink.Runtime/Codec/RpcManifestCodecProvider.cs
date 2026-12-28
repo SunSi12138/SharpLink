@@ -72,12 +72,14 @@ public static class RpcGeneratedCodecResolver
     }
 }
 
-internal sealed class RpcManifestCodecProvider : IRpcCodecProvider, IRpcGeneratedUnsafeBlitCodecProvider
+internal sealed class RpcManifestCodecProvider : IRpcCodecProvider, IRpcGeneratedUnsafeBlitCodecProvider, IRpcSnapshotPoolProvider
 {
     private readonly RpcGeneratedManifestRegistration _owner;
     private readonly RpcCodecProvider? _runtimeProvider;
     private readonly RpcGeneratedCodecResolutionScope _scope;
     private readonly ConcurrentDictionary<Type, IRpcCodec> _resolved = new();
+
+    public RpcSnapshotPoolScope? SnapshotPools => _owner.SnapshotPools;
 
     internal RpcManifestCodecProvider(
         RpcGeneratedManifestRegistration owner,

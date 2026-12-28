@@ -36,7 +36,10 @@ internal readonly record struct PendingCallCompletion(
 
 internal interface IPendingCallOwner
 {
-    void OnPendingCallRegistered();
+    // Registration accounting precedes any terminal callback. Selection ownership
+    // transfers only if the registration can actually return to the caller.
+    void OnPendingCallRegistered() { }
+    void OnPendingCallRegistrationSucceeded() { }
     StreamLocalAbortResult OnDuplexLocalAbort(
         IStreamLocalAbortDispatcher dispatcher, long generation, Exception? exception)
         => StreamLocalAbortResult.None;
@@ -86,8 +89,8 @@ internal interface IPendingCallObserverLifetime
 /// Stores all pending calls for one physical connection in a bounded power-of-two table.
 /// </summary>
 /// <remarks>
-/// A connection starts with an inline slot. Overlap may publish a flat table without
-/// moving the original call; once that call leaves, the flat table is the only route.
+/// A connection starts with an inline slot. Overlap may publish a page directory without
+/// moving the original call. Once it leaves, every call uses the directory.
 /// A slot contains the complete request ID. Completion removes
 /// the slot with one compare/exchange,
 /// so response, cancellation, deadline and disconnect races converge on one terminal path. The
@@ -100,8 +103,8 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
     private readonly object _slotsInitializationGate = new();
     // The two references can only point to the same array. _slots is published
     // after the inline cell is empty and can no longer accept new calls.
-    private PendingCall?[]? _slots;
-    private PendingCall?[]? _transitionSlots;
+    private PageEntry[]? _slots;
+    private PageEntry[]? _transitionSlots;
     private PendingCall? _inlineSlot;
     private long _inlineRequestId;
     private readonly IRpcCodecProvider _codecProvider;
@@ -375,7 +378,6 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
                 var exchanged = Interlocked.CompareExchange(ref slot, null, current);
                 if (!ReferenceEquals(exchanged, current))
                     continue;
-                current.WaitUntilRegistered();
             }
 
             var reason = deadlineExpired
@@ -525,7 +527,6 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
             var exchanged = Interlocked.CompareExchange(ref slot, null, current);
             if (!ReferenceEquals(exchanged, current))
                 return false;
-            current.WaitUntilRegistered();
             expiredCall = current;
         }
 
@@ -563,7 +564,7 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
     public CancellationToken GetProducerCancellationToken(long id)
     {
         ref var slot = ref ReadSlot(id);
-        if (Volatile.Read(ref slot) is { } call)
+        if (Volatile.Read(ref slot) is { } call && call.Id == id)
         {
             lock (call.CompletionGate)
             {
@@ -629,7 +630,16 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
         if (slots is not null)
         {
             for (var index = 0; index < slots.Length; index++)
-                FailPendingSlot(ref slots[index], exception, ref failures);
+            {
+                if (!TryPinForScan(ref _pagePins[index]))
+                    continue;
+                try
+                {
+                    foreach (ref var cell in slots[index].Cells!.AsSpan())
+                        FailPendingSlot(ref cell, exception, ref failures);
+                }
+                finally { ReleasePageDuringDrain(index, ref failures); }
+            }
         }
         ThrowTerminalCleanupFailures(failures);
     }
@@ -669,6 +679,7 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
         }
         finally
         {
+            DropPageCache(ref failures);
             if (Volatile.Read(ref _waiterCount) == 0)
                 DisposeSlotAvailable();
             else
@@ -736,11 +747,10 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
 
         try
         {
-            var slots = Volatile.Read(ref _slots);
-            var reservedIndex = -1;
+            var slots = Volatile.Read(ref _transitionSlots);
             if (slots is null)
             {
-                if (Volatile.Read(ref _transitionSlots) is null && Volatile.Read(ref _inlineSlot) is null)
+                if (Volatile.Read(ref _inlineSlot) is null)
                 {
                     id = NextRequestId();
                     operation.Initialize(id, responseCodec, hasResponsePayload, responseNullable);
@@ -750,57 +760,35 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
                     {
                         published = true;
                         OnRegistered(call, id, deadline, cancellationToken);
-                        CompleteRegistrationIfDisposed(id);
                         return true;
                     }
                     call.ReturnUnused();
                 }
-                slots = PrepareFlatSlots(out reservedIndex);
+                slots = PreparePages();
             }
 
-            while (true)
-            {
-                for (var attempt = 0; attempt < slots.Length; attempt++)
-                {
-                    id = NextRequestId();
-                    var index = (int)(id & _indexMask);
-                    if (Volatile.Read(ref slots[index]) is not null ||
-                        index == reservedIndex && Volatile.Read(ref _inlineSlot) is not null)
-                        continue;
-
-                    operation.Initialize(id, responseCodec, hasResponsePayload, responseNullable);
-                    var call = PendingCall.Rent(
-                        this,
-                        id,
-                        kind,
-                        operation,
-                        dispatcher,
-                        deadline,
-                        cancellationToken,
-                        completionObserver);
-                    if (Interlocked.CompareExchange(ref slots[index], call, null) is null)
-                    {
-                        published = true;
-                        OnRegistered(call, id, deadline, cancellationToken);
-                        CompleteRegistrationIfDisposed(id);
-                        return true;
-                    }
-
-                    call.ReturnUnused();
-                }
-
-                // A capacity reservation guarantees that some physical slot is free. Concurrent
-                // registrars can consume the request IDs that map to that slot, so retry another
-                // bounded round instead of reporting false resource exhaustion.
-                Thread.Yield();
-            }
+            var installed = InstallPagedCall(slots, kind, operation, dispatcher, deadline, cancellationToken,
+                responseCodec, hasResponsePayload, responseNullable, completionObserver, out id);
+            published = true;
+            OnRegistered(installed, id, deadline, cancellationToken);
+            return true;
         }
         catch
         {
             if (!published)
                 ReleaseCapacity();
+            else
+                _ = ConsumeFailedRegistrationAsync(operation);
             throw;
         }
+    }
+
+    // A published operation belongs to the terminal winner, even if a clock callback
+    // completed it before registration threw. No caller will receive its single read.
+    private static async Task ConsumeFailedRegistrationAsync<T>(RpcRequestOperation<T> operation)
+    {
+        try { _ = await operation.AsValueTask().ConfigureAwait(false); }
+        catch { /* Preserve the registration failure. */ }
     }
 
     private bool TryRegister(
@@ -821,11 +809,10 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
         var published = false;
         try
         {
-            var slots = Volatile.Read(ref _slots);
-            var reservedIndex = -1;
+            var slots = Volatile.Read(ref _transitionSlots);
             if (slots is null)
             {
-                if (Volatile.Read(ref _transitionSlots) is null && Volatile.Read(ref _inlineSlot) is null)
+                if (Volatile.Read(ref _inlineSlot) is null)
                 {
                     id = NextRequestId();
                     var call = PendingCall.Rent(this, id, kind, operation, dispatcher, deadline,
@@ -834,49 +821,18 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
                     {
                         published = true;
                         OnRegistered(call, id, deadline, cancellationToken);
-                        CompleteRegistrationIfDisposed(id);
                         return true;
                     }
                     call.ReturnUnused();
                 }
-                slots = PrepareFlatSlots(out reservedIndex);
+                slots = PreparePages();
             }
 
-            while (true)
-            {
-                for (var attempt = 0; attempt < slots.Length; attempt++)
-                {
-                    id = NextRequestId();
-                    var index = (int)(id & _indexMask);
-                    if (Volatile.Read(ref slots[index]) is not null ||
-                        index == reservedIndex && Volatile.Read(ref _inlineSlot) is not null)
-                        continue;
-
-                    var call = PendingCall.Rent(
-                        this,
-                        id,
-                        kind,
-                        operation,
-                        dispatcher,
-                        deadline,
-                        cancellationToken,
-                        completionObserver);
-                    if (Interlocked.CompareExchange(ref slots[index], call, null) is null)
-                    {
-                        published = true;
-                        OnRegistered(call, id, deadline, cancellationToken);
-                        CompleteRegistrationIfDisposed(id);
-                        return true;
-                    }
-
-                    call.ReturnUnused();
-                }
-
-                // A capacity reservation guarantees that some physical slot is free. Concurrent
-                // registrars can consume the request IDs that map to that slot, so retry another
-                // bounded round instead of reporting false resource exhaustion.
-                Thread.Yield();
-            }
+            var installed = InstallPagedCall(slots, kind, operation, dispatcher, deadline, cancellationToken,
+                completionObserver, out id);
+            published = true;
+            OnRegistered(installed, id, deadline, cancellationToken);
+            return true;
         }
         catch
         {
@@ -886,6 +842,7 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private bool TryAcquireCapacity()
     {
         var active = Interlocked.Increment(ref _activeSlots);
@@ -896,7 +853,7 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
         return false;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private void RefundRejectedCapacity()
     {
         var remaining = Interlocked.Decrement(ref _activeSlots);
@@ -910,6 +867,7 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
             _owner.OnPendingCallCapacityIdle();
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private void OnRegistered(
         PendingCall call,
         long id,
@@ -922,29 +880,49 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
         // wait for this thread to mark the call registered. From here on even
         // the listener may have returned 'call' to the pool and reused it.
         SharpLinkTelemetry.AddPendingRequests(1);
-        if (deadline.HasValue)
-            _deadlineScheduler.Observe(deadline);
-        if (cancellationToken.IsCancellationRequested)
+        try
         {
-            BeforePostRegistrationCancelForTests?.Invoke(id);
-            TryComplete(id, PendingCallCompletionReason.UserCancellation);
+            if (deadline.HasValue)
+                _deadlineScheduler.Observe(deadline);
+            if (cancellationToken.IsCancellationRequested)
+            {
+                BeforePostRegistrationCancelForTests?.Invoke(id);
+                TryComplete(id, PendingCallCompletionReason.UserCancellation);
+            }
+            // Disposal may have finished scanning before this slot was published.
+            // Its terminal clock sample needs the same fallback as cancellation.
+            if (Volatile.Read(ref _disposed) != 0)
+                TryComplete(id, PendingCallCompletionReason.ConnectionClosed);
         }
-    }
+        catch (Exception failure)
+        {
+            AbortRegistration(id, failure);
+            throw;
+        }
 
-    private void CompleteRegistrationIfDisposed(long id)
-    {
-        if (Volatile.Read(ref _disposed) != 0)
-            TryComplete(id, PendingCallCompletionReason.ConnectionClosed);
+        // Until registration returns, the invoking code releases its own selection
+        // reservation on failure. Transferring it earlier can consume a second caller's.
+        _owner.OnPendingCallRegistrationSucceeded();
     }
 
     // Caller has checked the slot and ID under CompletionGate. The gate is
     // reentrant: an application clock can synchronously cancel the call and
     // rent the same pooled object into this slot before GetTimestamp returns.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private bool TrySampleDeadline(ref PendingCall? slot, PendingCall current, long id, out bool expired)
     {
-        var deadline = current.Deadline;
-        expired = deadline.IsExpired(_timeProvider);
-        return !deadline.HasValue || ReferenceEquals(_timeProvider, TimeProvider.System) ||
+        if (current.Deadline.HasValue)
+            return TrySampleLiveDeadline(ref slot, current, id, out expired);
+
+        expired = false;
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool TrySampleLiveDeadline(ref PendingCall? slot, PendingCall current, long id, out bool expired)
+    {
+        expired = current.Deadline.IsExpired(_timeProvider);
+        return ReferenceEquals(_timeProvider, TimeProvider.System) ||
             ReferenceEquals(Volatile.Read(ref slot), current) && current.Id == id;
     }
 
@@ -1000,7 +978,6 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
                 if (!ReferenceEquals(exchanged, current))
                     continue;
 
-                current.WaitUntilRegistered();
                 call = current;
                 return true;
             }
@@ -1133,7 +1110,20 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
         if (slots is not null)
         {
             for (var index = 0; index < slots.Length; index++)
-                ScanSlotDeadline(ref slots[index], ref clockFailure);
+            {
+                if (!TryPinForScan(ref _pagePins[index]))
+                    continue;
+                try
+                {
+                    foreach (ref var cell in slots[index].Cells!.AsSpan())
+                        ScanSlotDeadline(ref cell, ref clockFailure);
+                }
+                finally
+                {
+                    try { ReleasePage(index); }
+                    catch (ThreadInterruptedException error) { ReportDeadlineCleanupFailure(error); }
+                }
+            }
         }
 
         // Preserve the first provider failure after giving the other slots their wake-up.
@@ -1149,7 +1139,7 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
             return;
 
         // The authoritative deadline, full ID and removal are still checked
-        // together, even if dense storage was published after this read.
+        // together, even if the directory was published after this read.
         var expectedId = call.Id;
         var deadline = call.Deadline;
         if (deadline.HasValue)
@@ -1198,10 +1188,13 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
         if (failures is null)
             return;
         foreach (var failure in failures)
-        {
-            try { _owner.OnDeadlineCompletionFailed(failure); }
-            catch { /* A diagnostic sink cannot interrupt the timer. */ }
-        }
+            ReportDeadlineCleanupFailure(failure);
+    }
+
+    private void ReportDeadlineCleanupFailure(Exception failure)
+    {
+        try { _owner.OnDeadlineCompletionFailed(failure); }
+        catch { /* A diagnostic sink cannot interrupt the timer. */ }
     }
 
     private static SharpLinkException CreateResourceExhaustedException()

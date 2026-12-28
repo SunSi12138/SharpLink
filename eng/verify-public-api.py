@@ -227,7 +227,8 @@ def main():
     parser.add_argument("packages", type=Path)
     release = json.loads((root / "eng/release-versions.json").read_text(encoding="utf-8"))["release"]
     parser.add_argument("--version", default=release)
-    parser.add_argument("--baseline", type=Path, default=root / "eng/public-api/3.0.0")
+    reviewed = root / "eng/public-api/3.3.0"
+    parser.add_argument("--baseline", type=Path, default=reviewed)
     parser.add_argument("--output", type=Path, default=root / "artifacts/public-api/current")
     parser.add_argument("--update", action="store_true", help="Write a shared candidate baseline if both targets agree")
     parser.add_argument("--audit-hashes", type=Path, help="Trusted package/symbol SHA256SUMS; pass --commit and fresh --output")
@@ -240,8 +241,9 @@ def main():
             parser.error("Capture must use the current checkout and cannot update or audit")
         archive_build(root, options.packages, options.version, options.commit, options.archive_build)
         return
-    if options.update and options.baseline.resolve() == (root / "eng/public-api/3.0.0").resolve():
-        parser.error("The published 3.0.0 baseline is frozen. Choose a new --baseline for review.")
+    if options.update and options.baseline.resolve() in {reviewed.resolve(), (root / "eng/public-api/3.0.0").resolve()}:
+        parser.error("The published 3.0.0 baseline is frozen. To change the reviewed 3.3.0 surface, "
+                     "write a new --baseline elsewhere and review its diff.")
     if options.audit_hashes or options.commit is not None or options.build_root != root:
         if options.update or not options.audit_hashes or not re.fullmatch("[0-9a-f]{40}", options.commit or ""):
             parser.error("Audit requires --audit-hashes, --commit, fresh --output and no --update")

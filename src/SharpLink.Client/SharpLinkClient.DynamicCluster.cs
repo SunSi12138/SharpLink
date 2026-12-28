@@ -683,6 +683,7 @@ internal sealed partial class SharpLinkClient
                 endpoint.ConnectingCount++;
             }
 
+            var ownsDialReservation = true;
             RpcSession? session = null;
             ITransportConnection? transport = null;
             ClientConnection? connection = null;
@@ -735,6 +736,9 @@ internal sealed partial class SharpLinkClient
                         throw CreateConnectionClosedException("Endpoint generation retired while connecting.");
                     }
                     _connections.Add(endpoint, createdConnection);
+                    // Transfer the dial slot before publication can reenter budget checks.
+                    endpoint.ConnectingCount--;
+                    ownsDialReservation = false;
                     PublishReadySnapshotLocked();
                     try
                     {
@@ -774,7 +778,8 @@ internal sealed partial class SharpLinkClient
             {
                 lock (_gate)
                 {
-                    endpoint.ConnectingCount--;
+                    if (ownsDialReservation)
+                        endpoint.ConnectingCount--;
                     if (endpoint.Retiring && _connections.CanRelease(endpoint))
                         ScheduleRetiredStateReleaseLocked(endpoint);
                 }

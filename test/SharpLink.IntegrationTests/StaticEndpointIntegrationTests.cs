@@ -130,11 +130,20 @@ public sealed partial class StaticEndpointIntegrationTests
 
     [Test]
     [NotInParallel]
-    public async Task DisconnectedEndpointShouldReconnectWithoutInterruptingAnotherEndpoint()
+    public Task DisconnectedEndpointShouldReconnectWithoutInterruptingAnotherEndpoint()
+        => VerifyReconnectPreparationAsync(autoPrepare: false);
+
+    [Test]
+    [NotInParallel]
+    public Task AutoPrepareShouldRetryAReconnectedSessionWithoutBlockingHealthyCalls()
+        => VerifyReconnectPreparationAsync(autoPrepare: true);
+
+    private static async Task VerifyReconnectPreparationAsync(bool autoPrepare)
     {
         await using var first = await TcpServerScope.StartAsync("first");
         await using var second = await TcpServerScope.StartAsync("second");
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        var clock = new FailingPreparationClock();
+        await using var client = SharpClientBuilder.Create().DisableRequestTimeout().UseTimeProvider(clock)
 
             .UseEndpoints(
                 [Endpoint("first", first.Port), Endpoint("second", second.Port)],
@@ -158,7 +167,7 @@ public sealed partial class StaticEndpointIntegrationTests
             targetReadyEndpoints: 2,
             meetsTarget: true,
             "both preferred-endpoint candidates readiness");
-        var proxy = await PrepareBalancedProxyAsync(client);
+        var proxy = await PrepareBalancedProxyAsync(client, autoPrepare);
         var service = proxy.Service;
         Ensure(await service.GetEndpointIdAsync() == "first", "initial preferred endpoint");
 
@@ -178,6 +187,25 @@ public sealed partial class StaticEndpointIntegrationTests
             "one-endpoint loss readiness");
         Ensure(await service.GetEndpointIdAsync() == "second", "healthy endpoint remains available during reconnect");
 
+        var implementation = (SharpLinkClient)client;
+        var site = implementation.GetAutomaticSiteForTesting<IConnectionBehaviorService>();
+        Ensure((site is not null) == autoPrepare, "only a successful opt-in enables automatic preparation");
+        var attempts = 0;
+        var staged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var publish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (site is not null)
+        {
+            site.BeforePublishingPreparationForTests = (_, token) =>
+            {
+                if (Interlocked.Increment(ref attempts) == 1)
+                {
+                    clock.FailTimer(1);
+                    throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "transient binding failure");
+                }
+                staged.TrySetResult();
+                return new(publish.Task.WaitAsync(token));
+            };
+        }
         await using var replacement = await TcpServerScope.StartAsync("first-reconnected", port);
         EnsureReadiness(
             await client.WaitForReadinessAsync(2).AsTask().WaitAsync(TimeSpan.FromSeconds(3)),
@@ -188,6 +216,26 @@ public sealed partial class StaticEndpointIntegrationTests
             targetReadyEndpoints: 2,
             meetsTarget: true,
             "reconnected endpoint readiness");
+        if (autoPrepare)
+        {
+            await staged.Task.WaitAsync(TimeSpan.FromSeconds(4));
+            Ensure(replacement.OpenBindings == 1 && second.OpenBindings == 1 &&
+                await service.GetEndpointIdAsync() == "second", "a staged grant cannot receive calls");
+            using var impatient = new CancellationTokenSource();
+            var joined = proxy.PrepareAsync(TimeSpan.FromSeconds(3), impatient.Token).AsTask();
+            Ensure(!joined.IsCompleted && implementation.ContractPrepareWaitersForDiagnostics == 2,
+                "an explicit Prepare joins the background operation");
+            impatient.Cancel();
+            try { await joined; }
+            catch (OperationCanceledException) when (impatient.IsCancellationRequested) { }
+            Ensure(joined.IsCanceled && implementation.ContractPrepareWaitersForDiagnostics == 1,
+                "caller cancellation leaves the automatic waiter active");
+            publish.TrySetResult();
+            await WaitUntilAsync(() => implementation.ContractPrepareWaitersForDiagnostics == 0, TimeSpan.FromSeconds(3));
+            Ensure(clock.Failed && attempts == 2 && await service.GetEndpointIdAsync() == "first-reconnected",
+                "automatic preparation recovers from both a temporary binding error and a failing clock");
+            return;
+        }
         Ensure(replacement.OpenBindings == 0 && await service.GetEndpointIdAsync() == "second",
             "transport readiness must not make the replacement Session eligible");
         await proxy.PrepareAsync(TimeSpan.FromSeconds(4));
@@ -611,9 +659,14 @@ public sealed partial class StaticEndpointIntegrationTests
         await stopTask.WaitAsync(TimeSpan.FromSeconds(2));
     }
 
-    private static async ValueTask<RpcProxy<IConnectionBehaviorService>> PrepareBalancedProxyAsync(ISharpLinkClient client)
+    private static async ValueTask<RpcProxy<IConnectionBehaviorService>> PrepareBalancedProxyAsync(
+        ISharpLinkClient client, bool autoPrepare = false)
     {
-        var proxy = client.CreateProxy<IConnectionBehaviorService>(new RpcProxyOptions { BalancePreparedEndpoints = true });
+        var proxy = client.CreateProxy<IConnectionBehaviorService>(new RpcProxyOptions
+        {
+            BalancePreparedEndpoints = true,
+            AutoPrepareNewConnections = autoPrepare
+        });
         await proxy.PrepareAsync(TimeSpan.FromSeconds(4));
         return proxy;
     }
