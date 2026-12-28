@@ -18,7 +18,9 @@ public sealed class QuicClientTransportFactory : IClientTransportFactory
     /// <param name="endpoint">The UDP peer.</param>
     /// <param name="targetHost">Expected certificate name and TLS SNI.</param>
     /// <param name="privateRoot">Optional exclusive private trust anchor. Keep alive until the factory closes.</param>
-    public QuicClientTransportFactory(IPEndPoint endpoint, string targetHost, X509Certificate2? privateRoot = null)
+    /// <param name="initialWindows">Optional receive limits for controlled flow-control measurements.</param>
+    public QuicClientTransportFactory(IPEndPoint endpoint, string targetHost, X509Certificate2? privateRoot = null,
+        QuicReceiveWindowSizes? initialWindows = null)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
         ArgumentOutOfRangeException.ThrowIfZero(endpoint.Port);
@@ -31,6 +33,7 @@ public sealed class QuicClientTransportFactory : IClientTransportFactory
             RemoteEndPoint = new IPEndPoint(endpoint.Address, endpoint.Port),
             DefaultCloseErrorCode = 0,
             DefaultStreamErrorCode = QuicTransport.StreamError,
+            InitialReceiveWindowSizes = initialWindows ?? new(),
             MaxInboundBidirectionalStreams = 0,
             MaxInboundUnidirectionalStreams = 0,
             HandshakeTimeout = QuicTransport.HandshakeTimeout,
