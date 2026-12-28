@@ -9,6 +9,9 @@ import { fileURLToPath } from 'node:url';
 const runner = fileURLToPath(new URL('./run-ios.mjs', import.meta.url));
 const selected = '00000000-0000-0000-0000-000000000001';
 const other = '00000000-0000-0000-0000-000000000002';
+const containerCommand = `simctl get_app_container ${selected} com.sharplink.codeccompat.ios data\n`;
+const launchCommand = `simctl launch --terminate-running-process ${selected} com.sharplink.codeccompat.ios`;
+const terminateCommand = `simctl terminate ${selected} com.sharplink.codeccompat.ios`;
 const produce = ['produce', 'corpus', 'revision', '11', 'net11.0-ios/iossimulator-arm64'];
 const verify = ['verify', 'corpus', 'out/report.json', ...produce.slice(2)];
 const identity = {
@@ -110,8 +113,8 @@ test('boot, install and both probes stay on the exported UDID without a post-boo
     assert.equal(inventory, 'simctl list devices available -j');
     assert.equal(boot, `simctl bootstatus ${selected} -b`);
     assert.equal(install, `simctl install ${selected} Codec.app`);
-    for (const command of commands) assert.ok(command.includes(selected), command);
-    assert.equal(commands.filter(command => command.startsWith('simctl launch ')).length, 2);
+    const probe = [containerCommand.trim(), launchCommand, terminateCommand];
+    assert.deepEqual(commands, [...probe, ...probe]);
 });
 
 test('bootstatus failure cannot publish a target', t => {
@@ -164,8 +167,6 @@ test('install failure remains fatal and is never retried', t => {
     assert.equal(read('commands'), `simctl install ${selected} Codec.app\n`);
 });
 
-const containerCommand = `simctl get_app_container ${selected} com.sharplink.codeccompat.ios data\n`;
-
 for (const args of [produce, verify]) {
     test(`${args[0]} retries only the timed-out container read on the pinned simulator`, t => {
         const { run, read } = fixture(t);
@@ -213,7 +214,16 @@ test('hung launch fails with a timestamp and the original timeout, without retry
     assert.equal(result.status, 1);
     assert.match(result.stderr, /\[\d{4}-.*Z\] \[iOS\] Starting xcrun simctl launch/);
     assert.match(result.stderr, /Finished simctl launch .*signal=SIGKILL error=ETIMEDOUT/);
-    assert.equal(read('commands').match(/simctl launch/g).length, 1);
+    assert.deepEqual(read('commands').trim().split('\n'), [containerCommand.trim(), launchCommand, terminateCommand]);
+});
+
+test('a missing result still triggers cleanup before retry and after the last attempt', t => {
+    const { run, read } = fixture(t);
+    const result = run(produce, { SHARPLINK_IOS_PROBE_ATTEMPTS: '2', SHARPLINK_IOS_PROBE_TIMEOUT_MS: '20' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /Retrying iOS simulator probe.*after timeout/);
+    const lifecycle = read('commands').trim().split('\n').filter(command => /^simctl (launch|terminate) /.test(command));
+    assert.deepEqual(lifecycle, [launchCommand, terminateCommand, launchCommand, terminateCommand]);
 });
 
 test('a stale result cannot hide a missing probe result and diagnostics stay on the selected simulator', t => {

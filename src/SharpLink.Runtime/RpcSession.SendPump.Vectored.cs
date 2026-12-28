@@ -4,6 +4,45 @@ namespace SharpLink.Runtime;
 
 internal sealed partial class RpcSession
 {
+    // A trailing flush receipt never consumes a gather slot. A nonnegative
+    // tail index leaves the last wire frame in its original owner.
+    internal static int SocketBatchCopyLength(ReadOnlySpan<OwnedFrame> batch, bool plainTcp, out int tailIndex)
+    {
+        const int limit = 16 * 1024;
+        tailIndex = -1;
+        if (!batch.IsEmpty && batch[^1].Length == 0)
+            batch = batch[..^1];
+        if (batch.Length < 2)
+            return 0;
+
+        var length = 0;
+        for (var i = 0; i < batch.Length; i++)
+        {
+            var bytes = batch[i].Length;
+            if (bytes <= 0)
+                return 0;
+            if (bytes > limit - length)
+            {
+                if (!plainTcp || batch.Length <= SocketTransportConnection.MaxGatherSegments ||
+                    i != batch.Length - 1 || bytes > 2 * limit - length)
+                    return 0;
+
+                // Preserve the existing direct-send behavior of custom memory
+                // managers, including their cancellation and access failures.
+                foreach (ref readonly var frame in batch)
+                {
+                    if (frame.Memory.Length != frame.Length ||
+                        MemoryMarshal.TryGetMemoryManager<byte, MemoryManager<byte>>(frame.Memory, out _))
+                        return 0;
+                }
+                tailIndex = i;
+                return length;
+            }
+            length += bytes;
+        }
+        return length;
+    }
+
     private sealed partial class SendPump
     {
         private readonly bool _useTransportLanes;
@@ -17,9 +56,18 @@ internal sealed partial class RpcSession
                 return WriteLaneBatch(pending);
             if (_vectoredTransport is not null)
             {
-                if (pending.Count > 1 && _vectoredTransport is SocketTransportConnection &&
-                    TryCopySmallSocketBatch(pending))
-                    return _output.FlushAsync(_sessionCancellation);
+                if (pending.Count > 1 && _vectoredTransport is SocketTransportConnection socket)
+                {
+                    var length = SocketBatchCopyLength(CollectionsMarshal.AsSpan(pending), socket.IsPlainTcp, out var tail);
+                    if (tail >= 0)
+                        return WriteSocketPrefixAsync(pending, length, tail);
+                    if (length != 0)
+                    {
+                        CopyPendingBatch(pending, length);
+                        SharpLinkTelemetry.RecordSentBytes(length);
+                        return _output.FlushAsync(_sessionCancellation);
+                    }
+                }
                 return WriteVectoredBatchAsync(pending);
             }
 
@@ -27,28 +75,34 @@ internal sealed partial class RpcSession
             return _output.FlushAsync(_sessionCancellation);
         }
 
-        // One contiguous write avoids pinning many tiny buffers and splitting a
-        // single flush into several native scatter/gather calls. Never delay a send
-        // to fill the batch. Keep single frames and large payloads on the direct path.
-        private bool TryCopySmallSocketBatch(List<OwnedFrame> pending)
+        // Crossing the copy limit with the last frame can turn one flush into
+        // many native gathers. Keep a single direct socket operation and hold
+        // the scratch bytes through all partial sends, including cancellation.
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        private async ValueTask<FlushResult> WriteSocketPrefixAsync(List<OwnedFrame> pending, int length, int tail)
         {
-            const int maxCopyBytes = 16 * 1024;
-            var count = pending.Count - (pending[^1].Length == 0 ? 1 : 0);
-            if (count < 2)
-                return false;
-
-            var length = 0;
-            for (var i = 0; i < count; i++)
+            var segments = _vectoredSegments ??= new ReadOnlyMemory<byte>[2];
+            var prefix = ArrayPool<byte>.Shared.Rent(length);
+            try
             {
-                var bytes = pending[i].Length;
-                if (bytes > maxCopyBytes - length)
-                    return false;
-                length += bytes;
+                var offset = 0;
+                for (var i = 0; i < tail; i++)
+                {
+                    var frame = pending[i];
+                    frame.Memory.Span.CopyTo(prefix.AsSpan(offset));
+                    offset += frame.Length;
+                }
+                segments[0] = prefix.AsMemory(0, length);
+                segments[1] = pending[tail].Memory;
+                SharpLinkTelemetry.RecordSentBytes(length + segments[1].Length);
+                return await _vectoredTransport!.WriteVectoredAsync(
+                    segments.AsMemory(0, 2), _sessionCancellation).ConfigureAwait(false);
             }
-
-            CopyPendingBatch(pending, length);
-            SharpLinkTelemetry.RecordSentBytes(length);
-            return true;
+            finally
+            {
+                segments.AsSpan(0, 2).Clear();
+                ArrayPool<byte>.Shared.Return(prefix);
+            }
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

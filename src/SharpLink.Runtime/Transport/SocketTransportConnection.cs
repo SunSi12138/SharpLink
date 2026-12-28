@@ -5,6 +5,9 @@ namespace SharpLink.Runtime;
 internal sealed class SocketTransportConnection(Socket socket, NetworkStream stream)
     : StreamTransportConnection(stream, socket.LocalEndPoint, socket.RemoteEndPoint), IVectoredWriteTransport
 {
+    // Stay within the portable minimum vector length on supported sockets.
+    internal const int MaxGatherSegments = 16;
+
     private GatherSend? _idle;
     private int _writing;
     private int _closed;
@@ -111,9 +114,7 @@ internal sealed class SocketTransportConnection(Socket socket, NetworkStream str
 
     private sealed class GatherSend : SocketAsyncEventArgs, IValueTaskSource<int>
     {
-        // Stay within the portable minimum vector length on supported sockets.
-        private const int MaxSegments = 16;
-        private readonly List<ArraySegment<byte>> _buffers = new(MaxSegments);
+        private readonly List<ArraySegment<byte>> _buffers = new(MaxGatherSegments);
         private ManualResetValueTaskSourceCore<int> _completion = new() { RunContinuationsAsynchronously = true };
 
         internal GatherSend() : base(unsafeSuppressExecutionContextFlow: true) { }
@@ -126,7 +127,7 @@ internal sealed class SocketTransportConnection(Socket socket, NetworkStream str
             var total = first.Count;
             foreach (var memory in rest.Span)
             {
-                if (_buffers.Count == MaxSegments || memory.Length > int.MaxValue - total ||
+                if (_buffers.Count == MaxGatherSegments || memory.Length > int.MaxValue - total ||
                     !MemoryMarshal.TryGetArray(memory, out var segment))
                     break;
                 if (!memory.IsEmpty)

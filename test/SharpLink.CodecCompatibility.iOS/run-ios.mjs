@@ -258,8 +258,9 @@ async function runIos(mode, producerRoot, outputPath, commit, sdkVersion, target
     let resultText;
     try {
         for (let attempt = 1; attempt <= maxProbeAttempts; attempt++) {
-            terminate();
+            // Launch already replaces a running process. Stop a timed-out probe before the retry delay.
             if (attempt > 1) {
+                terminate();
                 trace(`Retrying iOS simulator probe (${attempt}/${maxProbeAttempts}) after timeout.`);
                 await delay(3_000);
             }
