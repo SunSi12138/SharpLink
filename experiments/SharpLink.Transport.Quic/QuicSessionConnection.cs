@@ -74,20 +74,29 @@ public sealed class QuicSessionConnection : ITransportConnection
 
     // A returned ReadResult still owns pooled memory until the parser calls AdvanceTo.
     // Shutdown can race either a pending read or dispatch of a frame from that result.
-    private sealed class SessionReader(PipeReader inner) : PipeReader
+    internal sealed class SessionReader(PipeReader inner) : PipeReader
     {
-        private readonly SemaphoreSlim _lease = new(1, 1);
+        private const int Idle = 0;
+        private const int Reading = 1;
+        private const int Closed = 2;
+
+        private int _state;
         private readonly Lock _gate = new();
         private Task? _completion;
+        private TaskCompletionSource? _drained;
 
         private void Acquire()
         {
-            lock (_gate)
-            {
-                ObjectDisposedException.ThrowIf(_completion is not null, this);
-                if (!_lease.Wait(0))
-                    throw new InvalidOperationException("A read is still outstanding.");
-            }
+            var previous = Interlocked.CompareExchange(ref _state, Reading, Idle);
+            ObjectDisposedException.ThrowIf(previous == Closed, this);
+            if (previous != Idle)
+                throw new InvalidOperationException("A read is still outstanding.");
+        }
+
+        private void Release()
+        {
+            if (Interlocked.CompareExchange(ref _state, Idle, Reading) == Closed)
+                _drained!.SetResult();
         }
 
         public override async ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
@@ -99,7 +108,7 @@ public sealed class QuicSessionConnection : ITransportConnection
             }
             catch
             {
-                _lease.Release();
+                Release();
                 throw;
             }
         }
@@ -115,7 +124,7 @@ public sealed class QuicSessionConnection : ITransportConnection
             finally
             {
                 if (!held)
-                    _lease.Release();
+                    Release();
             }
         }
 
@@ -129,7 +138,7 @@ public sealed class QuicSessionConnection : ITransportConnection
             }
             finally
             {
-                _lease.Release();
+                Release();
             }
         }
 
@@ -144,9 +153,22 @@ public sealed class QuicSessionConnection : ITransportConnection
 
         private async Task FinishAsync(Exception? exception)
         {
+            // Close admission before yielding. If a read may still own the lease, publish
+            // its waiter before the exchange so Release either wins or sees the waiter.
+            Task? wait = null;
+            if (Interlocked.CompareExchange(ref _state, Closed, Idle) == Reading)
+            {
+                _drained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                if (Interlocked.Exchange(ref _state, Closed) == Reading)
+                    wait = _drained.Task;
+            }
+
             await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
-            inner.CancelPendingRead();
-            await _lease.WaitAsync().ConfigureAwait(false);
+            if (wait is not null)
+            {
+                inner.CancelPendingRead();
+                await wait.ConfigureAwait(false);
+            }
             await inner.CompleteAsync(exception).ConfigureAwait(false);
         }
     }
