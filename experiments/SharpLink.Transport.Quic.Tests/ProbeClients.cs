@@ -61,12 +61,14 @@ internal sealed class ProbeClients(ProbeMapping? mapping) : IAsyncDisposable
     }
 
     internal void Build(IClientTransportFactory factory, int sessions, ProbeCredential? credential, ProbeTlsLog? trace,
-        int? initialConcurrency = null)
+        int? initialConcurrency = null, SharpLinkPerformanceProfile? batching = null)
     {
         _size = mapping is null ? sessions : 1;
         for (var i = 0; i < sessions / _size; i++)
         {
             var builder = SharpClientBuilder.Create();
+            if (batching is { } profile)
+                ProbeBatching.Configure(builder, profile);
             if (trace is not null)
                 builder.UseLoggerFactory(trace);
             if (credential is not null)
@@ -83,6 +85,9 @@ internal sealed class ProbeClients(ProbeMapping? mapping) : IAsyncDisposable
             _proxies.Add(client.CreateProxy<IProbeService>(new RpcProxyOptions { BalancePreparedEndpoints = true }));
         }
     }
+
+    internal ProbeBatching CaptureBatching(SharpLinkPerformanceProfile profile)
+        => ProbeBatching.Capture(_clients.Single(), profile);
 
     internal int ReadyCount => _clients.Sum(c => c.GetReadinessSnapshot().ReadyConnections);
 
