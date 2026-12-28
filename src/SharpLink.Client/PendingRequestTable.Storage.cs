@@ -368,15 +368,44 @@ partial class PendingRequestTable
             DetachPage(pageIndex);
     }
 
+    // A completely quiet connection never opens another page to age its reserve.
+    // Sample only on existing heartbeats. The sequence advances even if every
+    // call between samples has finished. Zero is not a request ID.
+    internal long TrimIdlePageReserve(long previousIdleId)
+    {
+        if ((Volatile.Read(ref _sparePage) is null && Volatile.Read(ref _burstPages) is null) ||
+            ActiveCount != 0)
+            return 0;
+
+        var id = Volatile.Read(ref _nextId);
+        if (id == 0 || previousIdleId != id || !Monitor.TryEnter(_slotsInitializationGate))
+            return id;
+        try
+        {
+            // Only discard detached arrays. Keep the warm page, pins, and directory
+            // intact, even if a caller starts as the heartbeat finishes.
+            if (ActiveCount == 0 && Volatile.Read(ref _nextId) == id)
+                ClearPageReserveUnderGate();
+        }
+        finally { Monitor.Exit(_slotsInitializationGate); }
+        return 0;
+    }
+
+    private void ClearPageReserveUnderGate()
+    {
+        _sparePage = null;
+        _burstPages = null;
+        _burstCount = 0;
+        _lowDemandOpenings = 0;
+    }
+
     private void DropPageCache(ref List<Exception>? failures)
     {
         var interrupted = EnterPageCleanupGate();
         try
         {
             ReleaseWarmPage();
-            _sparePage = null;
-            _burstPages = null;
-            _burstCount = 0;
+            ClearPageReserveUnderGate();
         }
         finally { Monitor.Exit(_slotsInitializationGate); }
         if (interrupted is not null)

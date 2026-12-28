@@ -260,6 +260,42 @@ public class PendingRequestTableStorageTests
     }
 
     [Test]
+    public async Task QuietSamplesShouldDropOnlyDetachedPagesAndRestartAfterActivity()
+    {
+        using var table = PendingRequestTableTestFixture.Create();
+        Ensure(table.TrimIdlePageReserve(0) == 0 && !table.SlotsMaterialized, "sampling allocated a directory");
+        var ids = new long[768];
+        var operations = new RpcRequestOperation<int>[ids.Length];
+        for (var i = 0; i < ids.Length; i++)
+            operations[i] = table.Rent<int>(out ids[i]);
+        for (var i = 0; i < ids.Length; i++)
+            await FinishResponseAsync(table, ids[i], operations[i]);
+        var spare = PendingRequestTableTestFixture.CaptureSpare(table);
+        var burst = PendingRequestTableTestFixture.CaptureBurstCache(table);
+        Ensure(spare is not null && burst is not null, "missing burst reserve");
+        var first = table.TrimIdlePageReserve(0);
+        var operation = table.Rent<int>(out var id);
+        Ensure(table.TrimIdlePageReserve(id) == 0 && table.Contains(id), "sample counted a busy table as idle");
+        await FinishResponseAsync(table, id, operation);
+        var second = table.TrimIdlePageReserve(first);
+        Ensure(second == id && first != second &&
+            ReferenceEquals(spare, PendingRequestTableTestFixture.CaptureSpare(table)) &&
+            ReferenceEquals(burst, PendingRequestTableTestFixture.CaptureBurstCache(table)),
+            "intervening calls must restart the idle interval");
+        var warm = PendingRequestTableTestFixture.CapturePage(table, (int)(id / 256));
+        Ensure(table.TrimIdlePageReserve(second) == 0 && PendingRequestTableTestFixture.CaptureSpare(table) is null &&
+            PendingRequestTableTestFixture.CaptureBurstCache(table) is null, "quiet reserve was retained");
+        Ensure(warm is not null && ReferenceEquals(warm, PendingRequestTableTestFixture.CapturePage(table, (int)(id / 256))),
+            "trim replaced the warm page");
+        var next = table.Rent<int>(out var nextId);
+        for (var i = 0; i < 256; i++)
+            table.AllocateRequestId();
+        var across = table.Rent<int>(out var acrossId);
+        await FinishResponseAsync(table, acrossId, across);
+        await FinishResponseAsync(table, nextId, next);
+    }
+
+    [Test]
     public async Task DeadlineAndShutdownShouldReachNonAdjacentPages()
     {
         var clock = new ManualTimeProvider();

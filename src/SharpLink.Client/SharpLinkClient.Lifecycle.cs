@@ -676,6 +676,7 @@ internal sealed partial class SharpLinkClient
         var timeProvider = _runtimeContext.TimeProvider;
         using var sessionScope = BeginSessionLogScope(_logger, session.Id);
         var lastPingTimestamp = timeProvider.GetTimestamp();
+        long previousIdleId = 0;
         var sendImmediately = true;
 
         while (!ct.IsCancellationRequested)
@@ -711,6 +712,7 @@ internal sealed partial class SharpLinkClient
 
             await session.SendPingWithBackpressureAsync(ct).ConfigureAwait(false);
             lastPingTimestamp = timeProvider.GetTimestamp();
+            previousIdleId = connection.PendingCalls.TrimIdlePageReserve(previousIdleId);
             sendImmediately = false;
         }
     }
