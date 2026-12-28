@@ -18,6 +18,7 @@ using SharpLink.Testing;
 namespace SharpLink.Benchmarks;
 
 // Example: --tls13-rpc mtls 8 16384 writes balanced writes.json
+// Append 4, 16 or 64 for a Memory<byte> request in KiB. Omit or use 0 for Add.
 // Repeat with "timing" and a fresh file for process CPU, managed allocations and RPC latency.
 // LowLatency is a per-frame control. Compare revisions within the same profile and mode.
 // A run owns one prepared generated RPC connection. Only UseTcp produces timings.
@@ -27,25 +28,38 @@ internal static class Tls13RpcRunner
 
     internal static async Task RunAsync(string[] args)
     {
-        if (args.Length != 6 || args[0] is not ("tls" or "mtls") ||
+        if (args.Length is not (6 or 7) || args[0] is not ("tls" or "mtls") ||
             !int.TryParse(args[1], NumberStyles.None, CultureInfo.InvariantCulture, out var workers) ||
             workers is not (1 or 8 or 16 or 32 or 64) ||
             !int.TryParse(args[2], NumberStyles.None, CultureInfo.InvariantCulture, out var operations) ||
             operations is < 128 or > 1_000_000 || operations % workers != 0 ||
-            args[3] is not ("timing" or "writes") || args[4] is not ("balanced" or "low-latency"))
+            args[3] is not ("timing" or "writes") || args[4] is not ("balanced" or "low-latency") ||
+            (args.Length == 7 && args[6] is not ("0" or "4" or "16" or "64")))
             throw new ArgumentException("Usage: --tls13-rpc <tls|mtls> <1|8|16|32|64> <operations divisible by concurrency> " +
-                "<timing|writes> <balanced|low-latency> <output-json>");
+                "<timing|writes> <balanced|low-latency> <output-json> [0|4|16|64]");
         RequireRelease();
+        var payloadKiB = args.Length == 7 ? int.Parse(args[6], CultureInfo.InvariantCulture) : 0;
         var mutual = args[0] == "mtls";
         var profile = args[4] == "balanced" ? SharpLinkPerformanceProfile.Balanced : SharpLinkPerformanceProfile.LowLatency;
         using var certificates = new Tls13TestCertificates();
         var serverOptions = certificates.ServerOptions(mutual);
         var clientOptions = certificates.ClientOptions(mutual ? certificates.Client : null);
-        var service = new RpcAllocationBaselineService(workers, suspend: false);
         var serverBuilder = SharpLinkServerBuilder.Create()
             .UseRuntime(options => options.PerformanceProfile = profile)
             .UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20));
-        serverBuilder.ReplaceService<IRpcAllocationBaseline>(service);
+        Func<int> getCalls;
+        if (payloadKiB == 0)
+        {
+            var service = new RpcAllocationBaselineService(workers, suspend: false);
+            serverBuilder.ReplaceService<IRpcAllocationBaseline>(service);
+            getCalls = () => service.GetCounts().Calls;
+        }
+        else
+        {
+            var service = new BulkService(payloadKiB * 1024);
+            serverBuilder.ReplaceService<IBenchmarkRpc>(service);
+            getCalls = () => service.Calls;
+        }
         var clientBuilder = SharpClientBuilder.Create()
             .UseRuntime(options => options.PerformanceProfile = profile)
             .UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20))
@@ -65,13 +79,30 @@ internal static class Tls13RpcRunner
 
         await using var server = (SharpLinkServer)serverBuilder.Build();
         await using var client = (SharpLinkClient)clientBuilder.Build();
-        IRpcAllocationBaseline rpc;
+        RunWorker runWorker;
         using (var startup = new CancellationTokenSource(TimeSpan.FromSeconds(20)))
         {
             await server.StartAsync(startup.Token).ConfigureAwait(false);
             await client.ConnectAsync(startup.Token).ConfigureAwait(false);
-            rpc = await BenchmarkEnvironment.PrepareServiceAsync<IRpcAllocationBaseline>(client, startup.Token)
-                .ConfigureAwait(false);
+            if (payloadKiB == 0)
+            {
+                var rpc = await BenchmarkEnvironment.PrepareServiceAsync<IRpcAllocationBaseline>(client, startup.Token)
+                    .ConfigureAwait(false);
+                runWorker = (worker, count, latency) => RunWorkerAsync(rpc, worker, count, latency);
+            }
+            else
+            {
+                var rpc = await BenchmarkEnvironment.PrepareServiceAsync<IBenchmarkRpc>(client, startup.Token)
+                    .ConfigureAwait(false);
+                var payloads = new byte[workers][];
+                for (var worker = 0; worker < workers; worker++)
+                {
+                    var payload = new byte[payloadKiB * 1024];
+                    payload[0] = (byte)(worker + 1);
+                    payloads[worker] = payload;
+                }
+                runWorker = (worker, count, latency) => RunBulkWorkerAsync(rpc, payloads[worker], worker, count, latency);
+            }
         }
 
         var selector = client.GetVersionConnections().Single();
@@ -81,10 +112,10 @@ internal static class Tls13RpcRunner
             selector.ObservedSession is not { } session || session.PhysicalSessionId != peer.VersionSessionIdentity)
             throw new InvalidOperationException("Prepared peers do not share one physical session.");
         var cipher = CheckSecurity(connection.Session, peer.Session, certificates, mutual);
-        await RunWindowAsync(rpc, workers, Warmup, probe is null ? new long[Warmup] : null).ConfigureAwait(false);
+        await RunWindowAsync(runWorker, workers, Warmup, probe is null ? new long[Warmup] : null).ConfigureAwait(false);
         RequireDrain(client, server, connection, peer, registry);
-        var before = service.GetCounts();
-        if (before.Calls != Warmup)
+        var before = getCalls();
+        if (before != Warmup)
             throw new InvalidOperationException("Unexpected number of warmup calls.");
 
         object? timing = null;
@@ -98,7 +129,7 @@ internal static class Tls13RpcRunner
             // completion. Keep the CPU queries, drain checks and sample processing outside.
             var allocatedStart = GC.GetTotalAllocatedBytes(precise: true);
             var start = Stopwatch.GetTimestamp();
-            await RunWindowAsync(rpc, workers, operations, samples).ConfigureAwait(false);
+            await RunWindowAsync(runWorker, workers, operations, samples).ConfigureAwait(false);
             var elapsed = Stopwatch.GetTimestamp() - start;
             var allocatedEnd = GC.GetTotalAllocatedBytes(precise: true);
             var cpu = process.TotalProcessorTime.Ticks - cpuStart;
@@ -130,12 +161,12 @@ internal static class Tls13RpcRunner
         else
         {
             probe.Start();
-            await RunWindowAsync(rpc, workers, operations, null).ConfigureAwait(false);
+            await RunWindowAsync(runWorker, workers, operations, null).ConfigureAwait(false);
             RequireDrain(client, server, connection, peer, registry);
             writes = probe.Capture();
         }
-        var completed = service.GetCounts().Since(before);
-        if (completed.Calls != operations)
+        var completed = getCalls() - before;
+        if (completed != operations)
             throw new InvalidOperationException("Unexpected number of service calls.");
 
         using var output = new FileStream(args[5], FileMode.CreateNew, FileAccess.Write, FileShare.Read);
@@ -149,7 +180,9 @@ internal static class Tls13RpcRunner
             processors = Environment.ProcessorCount,
             configuration = "Release",
             transport = "tcp-loopback-same-process",
-            shape = "prepared-generated-unary-int32-int32-to-int32",
+            shape = payloadKiB == 0
+                ? "prepared-generated-unary-int32-int32-to-int32"
+                : $"prepared-generated-unary-memory-byte-{payloadKiB}kib-to-int32",
             tlsProtocol = nameof(SslProtocols.Tls13),
             mutualAuthentication = mutual,
             cipher,
@@ -159,7 +192,7 @@ internal static class Tls13RpcRunner
             runtimeProfile = profile.ToString(),
             concurrency = workers,
             warmupOperations = Warmup,
-            operations = completed.Calls,
+            operations = completed,
             timing,
             writes
         }, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
@@ -172,11 +205,13 @@ internal static class Tls13RpcRunner
 #endif
     }
 
-    private static Task RunWindowAsync(IRpcAllocationBaseline rpc, int workers, int operations, long[]? latency)
+    private delegate Task RunWorker(int worker, int count, long[]? latency);
+
+    private static Task RunWindowAsync(RunWorker runWorker, int workers, int operations, long[]? latency)
     {
         var tasks = new Task[workers];
         for (var worker = 0; worker < workers; worker++)
-            tasks[worker] = RunWorkerAsync(rpc, worker, operations / workers, latency);
+            tasks[worker] = runWorker(worker, operations / workers, latency);
         return Task.WhenAll(tasks).WaitAsync(TimeSpan.FromMinutes(3));
     }
 
@@ -191,6 +226,38 @@ internal static class Tls13RpcRunner
                 latency[i] = Stopwatch.GetTimestamp() - start;
             if (value != worker + i)
                 throw new InvalidOperationException("Incorrect unary response.");
+        }
+    }
+
+    private static async Task RunBulkWorkerAsync(IBenchmarkRpc rpc, byte[] payload, int worker, int count, long[]? latency)
+    {
+        var end = (worker + 1) * count;
+        for (var i = worker * count; i < end; i++)
+        {
+            // Each worker owns one buffer and changes its last byte only after the previous reply.
+            var sequence = (byte)(1 + i % 255);
+            payload[^1] = sequence;
+            var start = latency is null ? 0 : Stopwatch.GetTimestamp();
+            var value = await rpc.SumMemoryAsync(payload).ConfigureAwait(false);
+            if (latency is not null)
+                latency[i] = Stopwatch.GetTimestamp() - start;
+            if (value != ((worker + 1) << 8 | sequence))
+                throw new InvalidOperationException("Incorrect bulk request markers.");
+        }
+    }
+
+    // Reuse the generated Memory<byte> contract but keep the handler cost independent of size.
+    private sealed class BulkService(int payloadBytes) : BenchmarkRpcService, IBenchmarkRpc
+    {
+        private int _calls;
+        internal int Calls => Volatile.Read(ref _calls);
+
+        ValueTask<int> IBenchmarkRpc.SumMemoryAsync(Memory<byte> values)
+        {
+            if (values.Length != payloadBytes)
+                throw new InvalidOperationException("Incorrect bulk request length.");
+            Interlocked.Increment(ref _calls);
+            return new(values.Span[0] << 8 | values.Span[^1]);
         }
     }
 
