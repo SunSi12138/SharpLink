@@ -81,6 +81,9 @@ internal sealed partial class RpcSession
 
             _progressQueue = CreateFrameQueue();
             _normalQueue = CreateFrameQueue();
+            _collectTlsTail = session._transport is TlsStreamTransportConnection &&
+                session.RuntimeContext.PerformanceProfile == SharpLinkPerformanceProfile.Balanced &&
+                !flushPolicyState.Capture().ExplicitBatchWindowEnabled;
             _pumpLifetime = RunAsync(namedPipe);
         }
 
@@ -409,7 +412,9 @@ internal sealed partial class RpcSession
                             continue;
                     }
 
-                    await (pipeFlush is null ? FlushAndReleaseAsync(pending) : pipeFlush.Begin()).ConfigureAwait(false);
+                    await (pipeFlush is null
+                        ? FlushAndReleaseAsync(pending, _collectTlsTail)
+                        : pipeFlush.Begin()).ConfigureAwait(false);
                     bytesAccumulated = 0;
                     batchStartTimestamp = 0;
                 }
@@ -514,7 +519,7 @@ internal sealed partial class RpcSession
         /// span per arriving frame; the frames have already been serialized with their wire
         /// TimeBudget, so this copy inspects no deadline.
         /// </summary>
-        private void WritePendingBatch(List<OwnedFrame> pending)
+        private void WritePendingBatch(List<OwnedFrame> pending, bool collectTlsTail = false)
         {
             var length = 0;
             for (var index = 0; index < pending.Count; index++)
@@ -525,7 +530,7 @@ internal sealed partial class RpcSession
             if (_output is SharedMemoryPipeWriter shared)
                 CopySharedMemoryBatch(shared, pending, length);
             else
-                CopyPendingBatch(pending, length);
+                length = CopyPendingBatch(pending, length, collectTlsTail);
             SharpLinkTelemetry.RecordSentBytes(length);
         }
 
@@ -544,7 +549,7 @@ internal sealed partial class RpcSession
             }
         }
 
-        private void CopyPendingBatch(List<OwnedFrame> pending, int length)
+        private int CopyPendingBatch(List<OwnedFrame> pending, int length, bool collectTlsTail = false)
         {
             var destination = _output.GetSpan(length);
             var offset = 0;
@@ -556,18 +561,21 @@ internal sealed partial class RpcSession
                 frame.Memory.Span.CopyTo(destination[offset..]);
                 offset += frame.Length;
             }
+            if (collectTlsTail && offset <= SmallTlsBatchBytes && HasNormalFrames())
+                offset = CopyReadyTlsTail(pending, destination, offset);
             _output.Advance(offset);
+            return offset;
         }
 
         // Every caller directly awaits once; ownership stays with pending until the
         // transport await finishes or the pump's terminal drain releases the batch.
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-        private async ValueTask FlushAndReleaseAsync(List<OwnedFrame> pending)
+        private async ValueTask FlushAndReleaseAsync(List<OwnedFrame> pending, bool collectTlsTail = false)
         {
             if (pending.Count == 0)
                 return;
 
-            WritePendingBatch(pending);
+            WritePendingBatch(pending, collectTlsTail);
             var flush = _output.FlushAsync(_sessionCancellation);
             var result = await flush.ConfigureAwait(false);
             if (result.IsCanceled || result.IsCompleted)
