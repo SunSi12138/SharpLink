@@ -85,7 +85,7 @@ internal static class Program
             builder.UseAuthenticator(credential.Server()).RequireAuthentication();
         else if (!IPAddress.IsLoopback(endpoint.Address))
             throw new InvalidOperationException("Missing non-loopback server authentication.");
-        var io = CreateIoObserver();
+        var io = CreateIoObserver(transport);
         if (transport is "quic" or "quic-split")
         {
             var listener = await QuicServerTransportListener.ListenAsync(
@@ -112,8 +112,26 @@ internal static class Program
         }
     }
 
-    private static ProbeIo? CreateIoObserver()
-        => Environment.GetEnvironmentVariable("SHARPLINK_QUIC_IO") == "1" ? new ProbeIo() : null;
+    private static ProbeIo? CreateIoObserver(string transport)
+    {
+        var observe = Environment.GetEnvironmentVariable("SHARPLINK_QUIC_IO") == "1";
+        var quantum = Environment.GetEnvironmentVariable("SHARPLINK_QUIC_QUANTUM");
+        if (quantum is null)
+            return observe ? new ProbeIo() : null;
+#if NET11_0_OR_GREATER
+        if (!observe || transport == "tcp" || (transport == "quic-split" && quantum != "0"))
+            throw new ArgumentException("Priority controls require observed QUIC sessions and a shared candidate.");
+        return new ProbeIo(quantum switch
+        {
+            "0" => 0,
+            "65536" => 64 * 1024,
+            "262144" => 256 * 1024,
+            _ => throw new ArgumentException("Unknown QUIC scheduling quantum.")
+        });
+#else
+        throw new PlatformNotSupportedException("QUIC priority controls require .NET 11.");
+#endif
+    }
 
     private sealed class ObservedFactory(int sessions, IClientTransportFactory factory, ProbeIo? io)
         : IClientTransportFactory
@@ -179,7 +197,7 @@ internal static class Program
         using var trace = new ProbeTlsLog();
         if (credential is null && !IPAddress.IsLoopback(endpoint.Address))
             throw new InvalidOperationException("Missing non-loopback client authentication.");
-        var io = CreateIoObserver();
+        var io = CreateIoObserver(transport);
         var expectedConnections = transport == "quic" ? 1 : sessions;
         int? initialConcurrency = initial switch
         {

@@ -37,6 +37,15 @@ public sealed class QuicSessionConnection : ITransportConnection
     public SslApplicationProtocol NegotiatedProtocol => _parent.Connection.NegotiatedApplicationProtocol;
     public TlsCipherSuite NegotiatedCipherSuite => _parent.Connection.NegotiatedCipherSuite;
 
+#if NET11_0_OR_GREATER
+    // Only the opt-in measurement adapter uses the per-stream scheduling hint.
+    internal byte SendPriority
+    {
+        get => _stream.Priority;
+        set => _stream.Priority = value;
+    }
+#endif
+
     /// <summary>Reset only this session. The owner must still dispose it.</summary>
     public void Abort() => _stream.Abort(QuicAbortDirection.Both, QuicTransport.StreamError);
 

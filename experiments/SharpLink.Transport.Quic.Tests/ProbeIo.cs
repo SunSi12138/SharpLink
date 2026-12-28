@@ -7,7 +7,7 @@ namespace SharpLink.Transport.Quic.Tests;
 
 // One instance per measured peer. Each direction has a single owner. Snapshot only
 // after shutdown, so the hot path needs no locks or publication of borrowed memory.
-internal sealed class ProbeIo
+internal sealed class ProbeIo(int quantum = 0)
 {
     internal readonly record struct Sample(long Started, long Finished, long BeforeBytes, long Bytes, string Outcome)
     {
@@ -18,7 +18,7 @@ internal sealed class ProbeIo
 
     internal sealed record Report(string SessionId, long Opened, long Closing, long LastAdvance, long LastFlush,
         long ConsumedBytes, long FlushedBytes, Series ReadWait, Series ReadHeld, Series ReadGap,
-        Series FlushWait, Series FlushGap);
+        Series FlushWait, Series FlushGap, int Quantum, long PriorityUpdates);
 
     private sealed class Intervals
     {
@@ -45,8 +45,10 @@ internal sealed class ProbeIo
         internal Series Snapshot() => new(_count, _ticks, _top[..(int)Math.Min(_count, _top.Length)]);
     }
 
-    private sealed class StreamStats(string id)
+    private sealed class StreamStats(string id, int quantumBytes)
     {
+        internal readonly int Quantum = quantumBytes;
+        internal long PriorityUpdates { get; set; }
         internal readonly long Opened = Stopwatch.GetTimestamp();
         internal long Closing;
         internal long LastAdvance, ConsumedBytes;
@@ -56,7 +58,7 @@ internal sealed class ProbeIo
 
         internal Report Snapshot() => new(id, Opened, Closing, LastAdvance, LastFlush,
             ConsumedBytes, FlushedBytes, ReadWait.Snapshot(), ReadHeld.Snapshot(), ReadGap.Snapshot(),
-            FlushWait.Snapshot(), FlushGap.Snapshot());
+            FlushWait.Snapshot(), FlushGap.Snapshot(), Quantum, PriorityUpdates);
     }
 
     private readonly List<StreamStats> _streams = [];
@@ -71,7 +73,7 @@ internal sealed class ProbeIo
         {
             if (_streams.Count >= 64)
                 throw new InvalidDataException("Exceeded the fixed probe session limit.");
-            var stats = new StreamStats(quic.Id);
+            var stats = new StreamStats(quic.Id, quantum);
             _streams.Add(stats);
             return new Connection(quic, stats);
         }
@@ -105,7 +107,7 @@ internal sealed class ProbeIo
         public EndPoint LocalEndPoint => inner.LocalEndPoint;
         public EndPoint RemoteEndPoint => inner.RemoteEndPoint;
         public PipeReader Input { get; } = new Reader(inner.Input, stats);
-        public PipeWriter Output { get; } = new Writer(inner.Output, stats);
+        public PipeWriter Output { get; } = new Writer(inner, stats);
 
         public ValueTask DisposeAsync()
         {
@@ -188,8 +190,29 @@ internal sealed class ProbeIo
         }
     }
 
-    private sealed class Writer(PipeWriter inner, StreamStats stats) : PipeWriter
+    private sealed class Writer(QuicSessionConnection session, StreamStats stats) : PipeWriter
     {
+        private readonly PipeWriter inner = session.Output;
+#if NET11_0_OR_GREATER
+        private long _next = stats.Quantum;
+
+        // Once a quantum of locally completed writes has accumulated, give
+        // equal-priority peers a chance before submitting more data. MsQuic may
+        // requeue a pending stream on a priority change. Actual progress is
+        // measured at the receiver, never inferred from setting the property.
+        private void Rotate()
+        {
+            var saved = session.SendPriority;
+            if (saved != QuicStream.DefaultPriority)
+                throw new InvalidOperationException("Unexpected initial QUIC stream priority.");
+            session.SendPriority = QuicStream.DefaultPriority - 1;
+            session.SendPriority = saved;
+            stats.PriorityUpdates++;
+            // A single large write can cross several quanta. Only rotate once.
+            _next = stats.FlushedBytes - stats.FlushedBytes % stats.Quantum + stats.Quantum;
+        }
+#endif
+
         public override bool CanGetUnflushedBytes => inner.CanGetUnflushedBytes;
         public override long UnflushedBytes => inner.UnflushedBytes;
         public override Memory<byte> GetMemory(int sizeHint = 0) => inner.GetMemory(sizeHint);
@@ -207,6 +230,13 @@ internal sealed class ProbeIo
             var started = Stopwatch.GetTimestamp();
             try
             {
+#if NET11_0_OR_GREATER
+                if (stats.Quantum != 0 && bytes > 0 && stats.FlushedBytes >= _next)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    Rotate();
+                }
+#endif
                 var result = await inner.FlushAsync(cancellationToken).ConfigureAwait(false);
                 outcome = result.IsCanceled ? "canceled" : "ok";
                 return result;

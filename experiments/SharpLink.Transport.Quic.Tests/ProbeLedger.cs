@@ -24,6 +24,7 @@ internal sealed class ProbeLedger(int? measuredCount)
         int Active, int Incomplete, long Forced, Receipt[] Calls, ProbeCpu Cpu)
     {
         public ProbeIo.Report[]? Io { get; init; }
+        public string Runtime => Environment.Version.ToString();
         public long ClockHz => Stopwatch.Frequency;
         public ProbeWindow? Window => ProbeWindow.Selected;
 
