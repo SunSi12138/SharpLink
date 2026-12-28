@@ -611,6 +611,77 @@ namespace SharpLink.Abstractions
         public uint Credit { get; init; }
         public ushort StreamId { get; init; }
     }
+    public readonly struct ProtocolV3BoundContractResult : System.IEquatable<SharpLink.Abstractions.ProtocolV3BoundContractResult>
+    {
+        public ProtocolV3BoundContractResult(long ContractId, ulong Generation, SharpLink.Abstractions.SharpLinkErrorCode? FailureCode, System.ReadOnlyMemory<SharpLink.Abstractions.RpcRouteId> RouteIds) { }
+        public long ContractId { get; init; }
+        public SharpLink.Abstractions.SharpLinkErrorCode? FailureCode { get; init; }
+        public ulong Generation { get; init; }
+        public bool IsSuccess { get; }
+        public System.ReadOnlyMemory<SharpLink.Abstractions.RpcRouteId> RouteIds { get; init; }
+    }
+    [System.Flags]
+    public enum ProtocolV3Capabilities : ulong
+    {
+        None = 0ul,
+        Metadata = 1ul,
+        ResponseMetadata = 2ul,
+        Compression = 4ul,
+        FlowControl = 8ul,
+        HealthCheck = 16ul,
+        CancellationReason = 32ul,
+        PeerRpc = 64ul,
+        PortableWireProfile = 128ul,
+        DotNetExtensions = 256ul,
+        SchemaIntrospection = 512ul,
+        DualGenerationCanary = 1024ul,
+    }
+    public static class ProtocolV3Constants
+    {
+        public const int DefaultMaxHandshakeBindEntries = 256;
+        public const int HeaderBytes = 16;
+        public const byte Magic = 138;
+        public const ushort MajorVersion = 3;
+        public const ushort MinorVersion = 0;
+        public const int RequestPrefixBytes = 8;
+    }
+    public readonly struct ProtocolV3DesiredContractBind : System.IEquatable<SharpLink.Abstractions.ProtocolV3DesiredContractBind>
+    {
+        public ProtocolV3DesiredContractBind(long ContractId, System.ReadOnlyMemory<ulong> MethodSignatureHashes, bool Required = false) { }
+        public long ContractId { get; init; }
+        public System.ReadOnlyMemory<ulong> MethodSignatureHashes { get; init; }
+        public bool Required { get; init; }
+    }
+    public readonly struct ProtocolV3FrameHeader : System.IEquatable<SharpLink.Abstractions.ProtocolV3FrameHeader>
+    {
+        public ProtocolV3FrameHeader(SharpLink.Abstractions.ProtocolV2FrameType Type, SharpLink.Abstractions.ProtocolV2FrameFlags Flags, SharpLink.Abstractions.RpcFramePriority Priority, ulong RequestId) { }
+        public SharpLink.Abstractions.ProtocolV2FrameFlags Flags { get; init; }
+        public SharpLink.Abstractions.RpcFramePriority Priority { get; init; }
+        public ulong RequestId { get; init; }
+        public SharpLink.Abstractions.ProtocolV2FrameType Type { get; init; }
+    }
+    public readonly struct ProtocolV3HandshakeRequest : System.IEquatable<SharpLink.Abstractions.ProtocolV3HandshakeRequest>
+    {
+        public ProtocolV3HandshakeRequest(ushort MinorVersion, SharpLink.Abstractions.ProtocolV3Capabilities SupportedCapabilities, SharpLink.Abstractions.ProtocolV3Capabilities RequiredCapabilities, int MaxFramePayloadBytes, int StreamReceiveWindowBytes, int ConnectionReceiveWindowBytes, System.ReadOnlyMemory<byte> AuthenticationPayload, System.ReadOnlyMemory<SharpLink.Abstractions.ProtocolV3DesiredContractBind> DesiredContracts = default) { }
+        public System.ReadOnlyMemory<byte> AuthenticationPayload { get; init; }
+        public int ConnectionReceiveWindowBytes { get; init; }
+        public System.ReadOnlyMemory<SharpLink.Abstractions.ProtocolV3DesiredContractBind> DesiredContracts { get; init; }
+        public int MaxFramePayloadBytes { get; init; }
+        public ushort MinorVersion { get; init; }
+        public SharpLink.Abstractions.ProtocolV3Capabilities RequiredCapabilities { get; init; }
+        public int StreamReceiveWindowBytes { get; init; }
+        public SharpLink.Abstractions.ProtocolV3Capabilities SupportedCapabilities { get; init; }
+    }
+    public readonly struct ProtocolV3HandshakeResponse : System.IEquatable<SharpLink.Abstractions.ProtocolV3HandshakeResponse>
+    {
+        public ProtocolV3HandshakeResponse(ushort MinorVersion, SharpLink.Abstractions.ProtocolV3Capabilities NegotiatedCapabilities, int MaxFramePayloadBytes, int StreamReceiveWindowBytes, int ConnectionReceiveWindowBytes, System.ReadOnlyMemory<SharpLink.Abstractions.ProtocolV3BoundContractResult> BoundContracts = default) { }
+        public System.ReadOnlyMemory<SharpLink.Abstractions.ProtocolV3BoundContractResult> BoundContracts { get; init; }
+        public int ConnectionReceiveWindowBytes { get; init; }
+        public int MaxFramePayloadBytes { get; init; }
+        public ushort MinorVersion { get; init; }
+        public SharpLink.Abstractions.ProtocolV3Capabilities NegotiatedCapabilities { get; init; }
+        public int StreamReceiveWindowBytes { get; init; }
+    }
     public readonly struct RpcEmptyRequest { }
     public sealed class RpcEmptyRequestCodec : SharpLink.Abstractions.IRpcCodec, SharpLink.Abstractions.IRpcCodec<SharpLink.Abstractions.RpcEmptyRequest>
     {
