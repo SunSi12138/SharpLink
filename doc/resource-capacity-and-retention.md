@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 每个 RuntimeContext 的 [writer 池](../src/SharpLink.Runtime/BufferWriterPoolOptions.cs)，`UseBufferWriterPool` | `InitialCapacity=1 KiB`，空闲最多 512 个 writer，每个最多保留 64 KiB backing array；三个配置值都须为正，配置的空闲 backing 上限最多 64 MiB。 | 默认 **32 MiB 是空闲数组容量上限，不是预分配**。不含活跃 writer、对象壳或还回 `ArrayPool<byte>.Shared` 后由共享池持有的数组。 |
 | 每个状态映射的 [分条配置](../src/SharpLink.Runtime/RuntimeConcurrencyOptions.cs)，`UseStateStoreConcurrency` | 默认 32 条、请求每条初始容量 8；同一个配置可被多个映射采用。初始容量 0 合法，只是不预留字典条目；锁和字典仍存在。 | 这是初始化与并发形态，不是请求、流或进程内存上限。字典实际槽数也不是简单的 32 × 8。 |
-| 每个物理 Client 连接的 [PendingRequests](../src/SharpLink.Runtime/SharpLinkProtocolOptions.cs)，`UseProtocol` | `MaxPendingRequestsPerConnection` 默认 65,536，正的 2 次幂、最多 1,048,576；物理连接构造时捕获，始终是逻辑并发上限。 | 空闲或一直串行的连接不建扁平表；首次重叠建表的成本见下文。不包含活动请求对象、payload 或全局操作池。 |
+| 每个物理 Client 连接的 [PendingRequests](../src/SharpLink.Runtime/SharpLinkProtocolOptions.cs)，`UseProtocol` | `MaxPendingRequestsPerConnection` 默认 65,536，正的 2 次幂、最多 1,048,576；物理连接构造时捕获，始终是逻辑并发上限。 | 首次重叠前只用内联槽，之后按需分页。不包含活动请求对象、payload 或全局操作池。 |
 | 每个 Session 或流的[协议容量](../src/SharpLink.Runtime/SharpLinkRuntimeOptions.cs)，`UseProtocol` / `UseRuntime` | `MaxConcurrentStreamsPerConnection` 默认 1,024；接收窗口默认 1 MiB/流、16 MiB/连接，正数且连接窗口不小于流窗口。| 流数与 credit 不是等量数组或缓冲预分配。帧、metadata、错误消息大小是报文边界，也不是内存池设置。 |
 | 每个 Session 的[本机发送预算](../src/SharpLink.Runtime/SharpLinkRuntimeOptions.cs)，`UseRuntime` | `MaxSendQueueBytes` 默认按 LowLatency / Balanced / Throughput 取 1 / 8 / 32 MiB，显式值优先；`MaxPreCreditSerializedBytes` 固定默认 4 MiB，不随 profile 或协商窗口变化。两个值都须为正。 | 发送队列额度指已取得额度的编码帧，不包括所有仍在等额度的 writer；pre-credit 预算只管自己的 serialized item owner 和有界等待队列，不是协议 credit。 |
 | Server 的连接／握手与活跃调用，[连接准入](../src/SharpLink.Server/Admission/SharpLinkConnectionAdmissionOptions.cs) / [FlowControl](../src/SharpLink.Runtime/SharpLinkRuntimeOptions.cs) | 默认 1,024 连接、64 握手（未显式设置时约束至连接上限）；显式握手值 0 表示无独立上限。默认 1,024 活跃调用/连接、65,536/Server，须同时满足两层。 | 这些是获取许可的 target，不是对象预分配。用 `TryUpdateConnectionAdmission` 或 `TryUpdateCallCapacity` 更新相应 target；降低不抢回已取得的资源。 |
@@ -30,11 +30,19 @@
 
 归还前先释放子快照，再清空全部字段。池满、并发激活、额度不足或所有者已退出时可以直接丢弃空壳。快照仍能按需创建，精确尺寸写入和 getter 单次取值语义保持不变。预算只约束激活池的预留估算值，另计在途快照、未激活的 codec 句柄及上下文管理对象。实际堆占用和 RSS 需独立测量。下文 3.0 的 Bag 观测仅适用于当时的生成代码。
 
-## 两条已测的驻留边界
+## 3.3 PendingRequests 按需分页（M02）
+
+[每条物理连接的请求表](../src/SharpLink.Client/PendingRequestTable.Storage.cs)在首次重叠时才建立页目录，原请求留在内联槽。新请求按完整 ID 的低位定位，每页最多 256 个引用槽。容量小于 256 时只开一张等于容量的页。默认容量下目录有 256 项，每项包括一个数组引用、一个占用计数和一个待归还计数，分别存入三个等长数组。按 x64 每项 8 + 4 + 4 B 估算，目录载荷为 4 KiB，每张页的引用载荷为 2 KiB。请求分散时会涉及更多页，满载仍可能触及全部 65,536 个槽，并另有目录和数组头开销。
+
+登记、在途调用和全表扫描会临时占用页。热页可累积至多 255 次调用归还，在换页或关闭时批量扣减。计数达到上限或有争用时直接扣减。普通连接排空后最多保留一张已挂载热页和一张备用空页，供后续 ID 跨页时复用。按默认容量估算，目录和页载荷合计最多约 8 KiB。
+
+为复用反复出现的 1,024 请求突发，容量大于 512 且开页时已预留的请求数超过 256 的连接会额外缓存最多六张空页，默认容量下目录和页载荷合计最多约 20 KiB。连续 16 次开页时预留数均不超过 256 就释放额外缓存。完全无流量时保留该有界缓存，不启动计时器。关闭时释放所有缓存页，目录随请求表退出。上述估算不含表对象、数组头、缓存索引、活动请求和操作池，实际托管堆和 RSS 需单独测量。
+
+## 历史版本的两条已测驻留边界
 
 | 项目 | 已验证 | 还不能据此决定 |
 | --- | --- | --- |
-| M02：物理连接的 PendingRequests 扁平表 | [隔离 Linux x64/.NET 10.0.15 实测](https://github.com/SunSi12138/SharpLink/issues/1103#issuecomment-7610444317)：预热后恰两请求重叠，发起线程第二次登记分配 **524,312 B**；同一张已晋升表再次重叠的对照为 **0 B**。其中 65,536 × 8 = 524,288 B 是引用载荷。排空/消费后槽已清空但数组不缩；Dispose 后仍持表则仍保留，释放所有强根后 table+array 的弱引用可回收。 | 不是每 RPC 或所有连接的固定成本。先量实际连接**有多少曾晋升、晋升后全空持续多久**。如需分段/回落，要同时保原并发和完整请求 ID 校验；长期 ID 环绕会扫过段，不能只测首次建小页。 |
+| M02：旧版物理连接的 PendingRequests 扁平表 | [隔离 Linux x64/.NET 10.0.15 实测](https://github.com/SunSi12138/SharpLink/issues/1103#issuecomment-7610444317)：预热后恰两请求重叠，发起线程第二次登记分配 **524,312 B**；同一张已晋升表再次重叠的对照为 **0 B**。其中 65,536 × 8 = 524,288 B 是引用载荷。排空/消费后槽已清空但数组不缩；Dispose 后仍持表则仍保留，释放所有强根后 table+array 的弱引用可回收。 | 不是每 RPC 或所有连接的固定成本。先量实际连接**有多少曾晋升、晋升后全空持续多久**。分页版本需在首次重叠、长期 ID 回绕和突发排空后分别核对保留量。 |
 | M01：生成 DTO 快照池 | [同版本隔离实测](https://github.com/SunSi12138/SharpLink/issues/1103#issuecomment-7610487409)：4 份并发嵌套捕获归还后，一个父 codec 和一个实际子 codec 各保留 **4 个已清空壳**，12/12 个业务对象弱引用回收，8/8 个壳仍由池持有。子池须独立计量；父壳不会把归还的子壳或 DTO 数据继续挂住。 | 两个小池的空壳计数不是对象字节、RSS 或安全 cap。后续测各 codec 壳、Bag/Backing 高水位和未归还快照；不要用快照条目乘业务 payload。 |
 
 内部操作、dispatcher、取消状态、deadline、SHM staging/spill 和 BCL 泛型状态机仍按 [#1103 的对应项](https://github.com/SunSi12138/SharpLink/issues/1103)记录。按具体 owner、封闭泛型类型及运行时区分；不把源码槽数当成实测对象数，不把共享池的 bytes 重复归给 SharpLink owner。

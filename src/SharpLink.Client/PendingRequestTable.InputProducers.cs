@@ -47,7 +47,7 @@ internal sealed partial class PendingRequestTable
     internal PendingInputProducer? RetainInputProducer(long id)
     {
         ref var slot = ref ReadSlot(id);
-        if (Volatile.Read(ref slot) is not { } call)
+        if (Volatile.Read(ref slot) is not { } call || call.Id != id)
             return null;
         lock (call.CompletionGate)
         {
@@ -76,7 +76,7 @@ internal sealed partial class PendingRequestTable
     internal bool TryStartInputProducer(long id, PendingInputProducer admission, int pooledSizedCreditInputCount = 0)
     {
         ref var slot = ref ReadSlot(id);
-        if (Volatile.Read(ref slot) is not { } call)
+        if (Volatile.Read(ref slot) is not { } call || call.Id != id)
             return false;
         lock (call.CompletionGate)
         {

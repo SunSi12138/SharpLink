@@ -74,7 +74,6 @@ internal sealed partial class PendingRequestTable
                 }
                 if (!ReferenceEquals(Interlocked.CompareExchange(ref slot, null, current), current))
                     continue;
-                current.WaitUntilRegistered();
                 call = current;
                 if (clockFailure is not null) (failures ??= []).Add(clockFailure);
                 // Unknown expiry is not evidence of a timeout. Keep the caller's transport
@@ -97,6 +96,15 @@ internal sealed partial class PendingRequestTable
     private void DrainTakenCall(PendingCall call, PendingCallCompletionReason reason, Exception? exception,
         ref ReadOnlySequence<byte> payload, ref List<Exception>? failures, IBuiltinWireRetryObserver? retry = null)
     {
+        // Once the slot is claimed, no other terminal path can rescue it.
+        // Wait outside the completion gate and defer interruptions until the
+        // result, observer, page and capacity have all been returned.
+        if (!call.IsRegistered)
+            call.WaitForRegistration(ref failures);
+        // Every terminal winner has already cleared the slot. Release its
+        // storage before callbacks can reenter, independently of capacity.
+        if (call.PageIndex >= 0)
+            ReleaseCallPage(call.PageIndex, ref failures);
         var reusable = call.DisposeCancellationRegistration(ref failures);
         var localAbort = StreamLocalAbortResult.None;
         // A producer's cancellation callback can dispose its own response reader.
