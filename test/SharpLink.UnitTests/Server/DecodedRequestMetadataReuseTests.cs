@@ -16,7 +16,7 @@ public sealed class DecodedRequestMetadataReuseTests
         await using var session = CreateSession(ProtocolV2Capabilities.Metadata);
         // Retains the independent corpus from the performance study. Every second
         // parse below compares the original parser with the production ReadDecoded.
-        Ensure(Validate(session) == 2924, "the full differential corpus must run");
+        Ensure(Validate(session) == 2722, "the full differential corpus must run");
     }
 
     [Test]
@@ -182,7 +182,7 @@ public sealed class DecodedRequestMetadataReuseTests
         try
         {
             var envelope = action();
-            return $"{envelope.InterfaceHash}:{envelope.MethodHash}:{envelope.RpcDeadline.Timestamp}:" +
+            return $"{envelope.RouteId.RawValue}:{envelope.RpcDeadline.Timestamp}:" +
                    string.Join(";", envelope.Metadata?.Select(entry => $"{entry.Key}={entry.Value}") ?? []) +
                    ":" + Convert.ToHexString(envelope.Arguments.ToArray());
         }
@@ -195,10 +195,9 @@ public sealed class DecodedRequestMetadataReuseTests
     private static byte[] Build(int entries, bool timed, int argumentBytes)
     {
         var writer = new ArrayBufferWriter<byte>();
-        var prefix = writer.GetSpan(16);
-        BinaryPrimitives.WriteInt64LittleEndian(prefix, 123);
-        BinaryPrimitives.WriteInt64LittleEndian(prefix[8..], 456);
-        writer.Advance(16);
+        var prefix = writer.GetSpan(8);
+        BinaryPrimitives.WriteUInt64LittleEndian(prefix, RpcRouteId.Pack(123, 456).RawValue);
+        writer.Advance(8);
         if (timed)
         {
             prefix = writer.GetSpan(8);
@@ -215,7 +214,8 @@ public sealed class DecodedRequestMetadataReuseTests
                 .ToArray();
             var metadataWriter = new ArrayBufferWriter<byte>();
             ProtocolV2PayloadCodec.WriteMetadata(metadataWriter, new SharpLinkMetadata(pairs));
-            ProtocolV2PayloadCodec.WriteVarUInt32(writer, (uint)metadataWriter.WrittenCount);
+            BinaryPrimitives.WriteInt32LittleEndian(writer.GetSpan(sizeof(int)), metadataWriter.WrittenCount);
+            writer.Advance(sizeof(int));
             writer.Write(metadataWriter.WrittenSpan);
         }
 

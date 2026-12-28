@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -20,9 +21,11 @@ import xml.etree.ElementTree as ET
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKAGES = tuple("SharpLink." + name for name in (
-    "Abstractions", "Client", "Compression.Zstd", "Hosting",
-    "Runtime", "Sdk", "Serializer.SharpPack", "Server"))
+_inventory = runpy.run_path(str(Path(__file__).with_name("package_inventory.py")))
+PACKAGES = _inventory["PACKAGES"]
+LEGACY_PACKAGES = _inventory["LEGACY_PACKAGES"]
+packages_for_version = _inventory["packages_for_version"]
+consumer_config = _inventory["consumer_config"]
 CONSUMERS = (("PackageTrimSmoke", "full", False),
              ("PackagePartialTrimSmoke", "partial", False),
              ("PackageAotSmoke", "full", True))
@@ -53,20 +56,21 @@ def native_rid(system=None, machine=None):
 
 
 def package_manifest(directory, version, commit):
-    expected = {f"{name}.{version}.{ext}" for name in PACKAGES for ext in ("nupkg", "snupkg")}
+    packages = packages_for_version(version)
+    expected = {f"{name}.{version}.{ext}" for name in packages for ext in ("nupkg", "snupkg")}
     actual = {p.name for p in directory.iterdir() if p.suffix in (".nupkg", ".snupkg")}
     if actual != expected:
         raise ValueError(f"Package closure mismatch: missing={sorted(expected - actual)}, extra={sorted(actual - expected)}")
     result = {}
-    for name in PACKAGES:
+    for name in packages:
         nupkg, snupkg = (directory / f"{name}.{version}.{ext}" for ext in ("nupkg", "snupkg"))
         _identities.verify_pair(nupkg, snupkg, name, version, commit)
         with ZipFile(nupkg) as archive:
             root = ET.fromstring(archive.read(f"{name}.nuspec"))
         for dependency in root.findall("./{*}metadata/{*}dependencies//{*}dependency"):
             dep_id = dependency.get("id", "")
-            if dep_id.startswith("SharpLink.") and (
-                    dep_id not in PACKAGES or dependency.get("version") not in (version, f"[{version}]")):
+            if dep_id.casefold().startswith("sharplink.") and (
+                    dep_id not in packages or dependency.get("version") not in (version, f"[{version}]")):
                 raise ValueError(f"{name}: dependency outside candidate closure: {dependency.attrib}")
         for path in (nupkg, snupkg):
             result[path.name] = {"sha256": digest(path).hex(),
@@ -91,7 +95,7 @@ def verify_assets(assets, cache, manifest, version):
         if library["type"] != "package":
             raise ValueError(f"Non-package consumer dependency: {identity}")
         name, resolved_version = identity.split("/")
-        if not name.startswith("SharpLink."):
+        if not name.casefold().startswith("sharplink."):
             continue
         filename = f"{name}.{resolved_version}.nupkg"
         if resolved_version != version or filename not in manifest:
@@ -159,11 +163,7 @@ def main():
         # Work is separate from uploaded evidence: never upload package caches or stale binaries.
         work = Path(tempfile.mkdtemp(prefix="packaged-consumers-", dir=ROOT / "artifacts"))
         evidence["workDirectory"] = str(work)
-        # Reuse the checked-in source mapping but bind its local feed to this candidate.
-        config = ET.parse(ROOT / "test/SharpLink.PackageSmoke/NuGet.config")
-        for source in config.findall("./packageSources/add"):
-            if source.get("key") == "SharpLink package smoke feed":
-                source.set("value", str(args.package_directory.resolve()))
+        config = consumer_config(args.package_directory)
         config.write(work / "NuGet.config", encoding="utf-8", xml_declaration=True)
         for consumer, mode, aot in CONSUMERS:
             name = "SharpLink." + consumer

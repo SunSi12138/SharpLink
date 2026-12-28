@@ -50,7 +50,7 @@ internal sealed partial class SharpLinkServer
                     }
                     generation = _registryGeneration;
                     currentServices = Volatile.Read(ref _services);
-                    currentModules = [.. _dynamicModules.Values];
+                    currentModules = [.. _dynamicModules.Values.Where(module => !_detachedModuleServices.TryGetValue(module, out _))];
                 }
 
                 codecRegistration = _runtimeContext.PrepareGeneratedManifest(manifest!);
@@ -176,7 +176,7 @@ internal sealed partial class SharpLinkServer
 
     private async ValueTask<SharpLinkAssemblyReplacementResult> ReplaceAssemblyCoreAsync(
         Assembly oldAssembly, Assembly newAssembly, TimeSpan gracefulTimeout, CancellationToken cancellationToken,
-        ServerVersionPreparation? coordinated = null)
+        ServerVersionPreparation? coordinated = null, bool stageCanary = false)
     {
         if (ReferenceEquals(oldAssembly, newAssembly))
         {
@@ -220,7 +220,7 @@ internal sealed partial class SharpLinkServer
                             newAssembly));
                     }
                     if (!_dynamicModules.TryGetValue(oldAssembly, out oldModule) ||
-                        oldModule.State != SharpLinkDynamicModuleState.Running ||
+                        oldModule.State != SharpLinkDynamicModuleState.Running || _canaries.ContainsKey(oldModule) ||
                         _unregisterOperations.ContainsKey(oldAssembly))
                     {
                         return SharpLinkAssemblyReplacementResult.Failure(CreateError(
@@ -249,7 +249,7 @@ internal sealed partial class SharpLinkServer
 
                     generation = _registryGeneration;
                     currentModules = _dynamicModules.Values
-                        .Where(module => !ReferenceEquals(module, oldModule))
+                        .Where(module => !ReferenceEquals(module, oldModule) && !_detachedModuleServices.TryGetValue(module, out _))
                         .ToArray();
                     var currentServices = Volatile.Read(ref _services);
                     detachedServices = currentServices.Values
@@ -259,7 +259,7 @@ internal sealed partial class SharpLinkServer
                         .Where(pair => !ReferenceEquals(pair.Value.Module, oldModule))
                         .ToDictionary(static pair => pair.Key, static pair => pair.Value)
                         .ToFrozenDictionary();
-                    retainedCodecs = CreateCodecSnapshotWithout(oldModule);
+                    retainedCodecs = stageCanary ? _runtimeContext.CreateGeneratedCodecSnapshot() : CreateCodecSnapshotWithout(oldModule);
                 }
 
                 codecRegistration = _runtimeContext.PrepareGeneratedManifest(manifest!);
@@ -273,6 +273,12 @@ internal sealed partial class SharpLinkServer
                 }
                 candidateServices = candidate.Services;
                 retainedCandidateServices = retainedServices;
+                if (stageCanary && !ValidateCanary(detachedServices, newModule, candidate.Services))
+                {
+                    rollbackError = CreateError(SharpLinkAssemblyRegistrationErrorCode.MethodConflict,
+                        "A canary must preserve every existing service and method signature.", newAssembly);
+                    return SharpLinkAssemblyReplacementResult.Failure(rollbackError);
+                }
 
                 if (coordinated is not null)
                 {
@@ -320,7 +326,7 @@ internal sealed partial class SharpLinkServer
                         var dependencyError = ValidateDependencies(
                             manifest!,
                             _dynamicModules.Values
-                                .Where(module => !ReferenceEquals(module, oldModule))
+                                .Where(module => !ReferenceEquals(module, oldModule) && !_detachedModuleServices.TryGetValue(module, out _))
                                 .ToArray());
                         if (dependencyError is not null)
                         {
@@ -343,6 +349,12 @@ internal sealed partial class SharpLinkServer
                         }
                         else
                         {
+                            if (stageCanary)
+                            {
+                                PublishCanaryLocked(oldModule, newModule, detachedServices, candidate.Services, nextNPublication);
+                                published = true;
+                                return SharpLinkAssemblyReplacementResult.Published(default);
+                            }
                             drainCompletion = new TaskCompletionSource<SharpLinkAssemblyUnregisterResult>(
                                 TaskCreationOptions.RunContinuationsAsynchronously);
                             drainOperation = drainCompletion.Task;

@@ -61,6 +61,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var payload = FeedType(assembly, "DrainPayload");
             Ensure(payload.IsCollectible && harness.Client.RegisterAssembly(assembly).Succeeded,
                 "a separate collectible client registers the actual result type");
+            await WaitForRemoteContractManifestAsync(harness.Client, contract);
             var proxy = CreatePreparedGeneratedProxy(harness.Client, contract);
             await proxy.PrepareAsync(ct);
             if (forwarder is not null)
@@ -96,30 +97,31 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         return (int)typeof(T).GetProperty("Value")!.GetValue(value)!;
     }
 
-    private sealed class UnaryResultHold : ISharpLinkServerInterceptor
+    private sealed class UnaryResultHold : ISharpLinkInterceptor
     {
         internal readonly TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public async ValueTask InvokeAsync(SharpLinkServerInvocationContext context, SharpLinkServerInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             Entered.TrySetResult();
             await Release.Task.WaitAsync(context.CancellationToken);
-            await next(context);
+            return await next.InvokeAsync(request);
         }
     }
 
-    private sealed class UnaryResultForwarder : ISharpLinkClientInterceptor
+    private sealed class UnaryResultForwarder : ISharpLinkInterceptor
     {
         private int _visits;
 
         internal int Visits => Volatile.Read(ref _visits);
 
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context, SharpLinkClientInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             Interlocked.Increment(ref _visits);
-            return next(context);
+            return next.InvokeAsync(request);
         }
     }
 }

@@ -1,0 +1,245 @@
+namespace SharpLink.Client;
+
+public sealed partial class SharpLinkClientBuilder
+{
+    private readonly Dictionary<Type, bool> _declaredContracts = [];
+    private bool _implicitContractBindingDisabled;
+
+    /// <summary>
+    /// Omits implicit static contracts from every handshake. Explicitly registered and required
+    /// contracts still bind before readiness. Other contracts can bind on their first call.
+    /// </summary>
+    public SharpLinkClientBuilder DisableImplicitContractBinding()
+    {
+        Configure(() => _implicitContractBindingDisabled = true);
+        return this;
+    }
+
+    /// <summary>
+    /// Requests this generated contract on every connection. A missing optional service
+    /// does not prevent connection. Explicit declarations replace automatic discovery.
+    /// </summary>
+    public SharpLinkClientBuilder RegisterContract<TContract>() where TContract : IService
+    {
+        Configure(() => _declaredContracts.TryAdd(typeof(TContract), false));
+        return this;
+    }
+
+    /// <summary>
+    /// Requires this generated contract on every physical connection before it becomes ready.
+    /// Missing or incompatible services fail the connection with FailedPrecondition.
+    /// </summary>
+    public SharpLinkClientBuilder RequireContract<TContract>() where TContract : IService
+    {
+        Configure(() => _declaredContracts[typeof(TContract)] = true);
+        return this;
+    }
+}
+
+internal sealed partial class SharpLinkClient
+{
+    private readonly bool _implicitHandshakeBindings;
+    private HandshakeBinding[] _handshakeBindings;
+
+    // A strict handle opts its own registration out of future implicit offers.
+    // Never retract a grant shared with another handle or weaken an explicit
+    // builder declaration. Each dial retains its snapshot through overflow.
+    private void ExcludeImplicitContract(ClientProxyRegistration registration)
+    {
+        if (!_implicitHandshakeBindings || registration.Module is not null)
+            return;
+        var id = registration.Descriptor.ContractId;
+        lock (_stateGate)
+        {
+            var current = _handshakeBindings;
+            for (var i = 0; i < current.Length; i++)
+            {
+                if (current[i].Bind.Contract != id)
+                    continue;
+                var next = new HandshakeBinding[current.Length - 1];
+                current.AsSpan(0, i).CopyTo(next);
+                current.AsSpan(i + 1).CopyTo(next.AsSpan(i));
+                Volatile.Write(ref _handshakeBindings, next);
+                return;
+            }
+        }
+    }
+
+    private static HandshakeBinding[] BuildHandshakeBindings(ClientRuntimeComposition composition)
+    {
+        var declarations = composition.DeclaredContracts;
+        var proxies = composition.StaticProxies;
+        if (declarations.Length == 0 && !composition.ImplicitContractBindingDisabled)
+        {
+            declarations = proxies.Values
+                .Where(static registration => !registration.AssemblyFingerprint.IsEmpty)
+                .OrderBy(static registration => registration.Descriptor.ContractId)
+                .Select(static registration => new KeyValuePair<Type, bool>(registration.Descriptor.ContractType, false))
+                .ToArray();
+        }
+
+        // Reserve the first slots for required contracts. Repeated declarations
+        // coalesce at the builder, and an optional declaration cannot weaken one.
+        var bindings = new HandshakeBinding[declarations.Length];
+        var index = 0;
+        foreach (var (contract, required) in declarations.OrderByDescending(static declaration => declaration.Value))
+        {
+            if (!proxies.TryGetValue(contract, out var registration) || registration.AssemblyFingerprint.IsEmpty)
+                throw new InvalidOperationException($"No generated contract with a wire identity is registered for '{contract}'.");
+            var descriptor = registration.Descriptor;
+            var methods = new HandshakeMethod[descriptor.Methods.Count];
+            for (var i = 0; i < methods.Length; i++)
+            {
+                var method = descriptor.Methods[i];
+                methods[i] = new(method.MethodId, method.SignatureHash);
+            }
+            bindings[index++] = new(new(descriptor.ContractId, registration.AssemblyFingerprint, default), methods, required);
+        }
+        return bindings;
+    }
+
+    private HandshakeOffer CreateHandshakeOffer(RpcSession session, in ProtocolV2HandshakeRequest request,
+        HandshakeBinding[] declarations)
+    {
+        var maximum = _protocolOptions.MaxHandshakeBindEntries;
+        // The remote ceiling is unknown until the response. Only piggyback a
+        // prefix whose request AND successful reply fit the smallest legal
+        // frame. Leave the original credentials and advertised limit intact.
+        // A larger base handshake needs a peer that accepts it, and carries
+        // no extension. Remaining contracts bind under the negotiated limit.
+        const int bootstrapLimit = SharpLinkProtocolOptions.MinMaxFramePayloadBytes;
+        var available = bootstrapLimit - ProtocolV2PayloadCodec.GetRequestBytes(request) -
+            HandshakeOffer.PrefixBytes;
+        var responseBytes = bootstrapLimit - ProtocolV2PayloadCodec.GetResponseBytes(null) -
+            SharpLinkCompressionProfile.MaxAsciiBytes - sizeof(ushort);
+        var remainingMethods = maximum;
+        var count = 0;
+        foreach (var item in declarations)
+        {
+            if (count == maximum || item.Methods.Length > remainingMethods ||
+                item.RequestBytes > available || item.ResponseBytes > responseBytes)
+                break;
+            available -= item.RequestBytes;
+            responseBytes -= item.ResponseBytes;
+            remainingMethods -= item.Methods.Length;
+            count++;
+        }
+        var exposed = session.GetPeerContractSummary();
+        var exposedCount = Math.Min(exposed.Length, Math.Min(maximum - count,
+            Math.Max(available, 0) / ContractBindingWire.BindBytes));
+        return new(declarations.AsMemory(0, count), exposed.AsMemory(0, exposedCount));
+    }
+
+    private static void VerifyHandshakeResults(ReadOnlySpan<HandshakeBinding> desired,
+        ReadOnlySpan<ContractBindAck> bindings)
+    {
+        if (bindings.IsEmpty)
+        {
+            // A peer with no piggyback support may still serve optional calls via Bind.
+            foreach (var item in desired)
+                if (item.Required)
+                    throw item.RequiredFailure(ContractBindStatus.Unavailable);
+            return;
+        }
+        if (bindings.Length != desired.Length)
+            throw CreateProtocolViolationException("Handshake binding count does not match the offer.");
+        for (var i = 0; i < desired.Length; i++)
+            desired[i].Verify(bindings[i]);
+    }
+
+    private async Task BindOverflowAsync(RpcSession session, ProtocolV2ContractManifest manifest,
+        HandshakeBinding[] declarations, int start, CancellationToken ct)
+    {
+        // This session is negotiated, but not in the ready pool. Only this
+        // continuation owns its reader. Bind serially through normal session
+        // control so subsequent operations share the correct operation counter.
+        for (var i = start; i < declarations.Length; i++)
+        {
+            var item = declarations[i];
+            if (!item.Required && !manifest.Contracts.ContainsKey(item.Bind.Contract))
+                continue;
+            // The response is larger than the corresponding Bind. Reject an
+            // impossible required declaration before sending either frame.
+            if (item.Methods.Length > ContractBindingWire.MaxMethodRoutes ||
+                item.ResponseBytes > session.NegotiatedMaxFramePayloadBytes)
+            {
+                if (item.Required)
+                    throw item.RequiredFailure(ContractBindStatus.Full);
+                continue;
+            }
+            using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct, session.LifetimeToken);
+            var pending = session.PrepareContractBindingAsync(item.Bind with { Methods = item.Methods },
+                budget.Token, logger: _logger);
+            if (!pending.IsCompleted)
+            {
+                try
+                {
+                    await ReadOverflowReplyAsync(session, budget.Token).ConfigureAwait(false);
+                }
+                catch
+                {
+                    await budget.CancelAsync().ConfigureAwait(false);
+                    await ((Task)pending).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                    throw;
+                }
+            }
+            var ack = await pending.ConfigureAwait(false);
+            item.Verify(ack);
+            if (ack.Status == ContractBindStatus.Bound)
+                session.MarkHandshakeBinding(ack);
+        }
+        foreach (var item in declarations)
+        {
+            if (!item.Required)
+                break;
+            if (!session.TryCaptureHandshakeRoute(item.Bind.Contract, item.Bind.Hash, out _))
+                throw item.RequiredFailure(ContractBindStatus.Superseded);
+        }
+    }
+
+    private async Task ReadOverflowReplyAsync(RpcSession session, CancellationToken ct)
+    {
+        var reader = session.Input;
+        while (true)
+        {
+            var read = await reader.ReadAsync(ct).ConfigureAwait(false);
+            var buffer = read.Buffer;
+            var received = false;
+            try
+            {
+                while (session.TryReadInboundFrame(ref buffer, _protocolOptions, out var header, out var payload))
+                {
+                    SharpLinkTelemetry.RecordReceivedBytes(ProtocolV3Constants.HeaderBytes + payload.Length);
+                    session.EnsureInboundFrameAllowed(header.Type);
+                    switch (header.Type)
+                    {
+                        case ContractBindingWire.BindAck:
+                            session.OnContractBindAck(header.RequestId, payload);
+                            received = true;
+                            return;
+                        case ContractBindingWire.Invalidated:
+                            session.OnPreparedBindingInvalidated(payload);
+                            break;
+                        case ProtocolV2FrameType.ContractManifest:
+                            PublishRemoteContractManifest(session, ProtocolV2ContractManifestCodec.Read(payload, _protocolOptions));
+                            break;
+                        case ProtocolV2FrameType.Ping:
+                            await session.SendPongWithBackpressureAsync(ReadMonotonicTimestamp(payload), ct)
+                                .ConfigureAwait(false);
+                            break;
+                        case ProtocolV2FrameType.GoAway:
+                            throw CreateConnectionClosedException("Server is draining during handshake binding.");
+                        default:
+                            throw CreateProtocolViolationException("Unexpected frame while awaiting a handshake overflow Bind.");
+                    }
+                }
+                if (read.IsCompleted || read.IsCanceled)
+                    throw CreateConnectionClosedException("Connection closed during handshake binding.");
+            }
+            finally
+            {
+                reader.AdvanceTo(buffer.Start, received ? buffer.Start : buffer.End);
+            }
+        }
+    }
+}

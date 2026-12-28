@@ -266,7 +266,7 @@ public partial class ClientStreamProducerDeadlineTests
     [Test]
     public async Task InterceptedMissingInputStillStopsSiblingsAndNotifiesThePeerOnce()
     {
-        var registration = SharpLinkInterceptorRegistration.RequestMessages(new IncrementInput());
+        var registration = SharpLinkInterceptorRegistration.RequestMessages<int>(new IncrementInput().OnRequest);
         var chain = new RpcGeneratedUnaryInterceptors([registration.Stage]);
         var valid = chain.InterceptRequestMessages(Values(41), default, payloadNullable: false);
         await using (var reader = valid.GetAsyncEnumerator())
@@ -277,7 +277,7 @@ public partial class ClientStreamProducerDeadlineTests
         await VerifyPublishedDisposalTerminalAsync(PendingCallCompletionReason.InvalidClientInput, second);
     }
 
-    private sealed class IncrementInput : ISharpLinkRequestInterceptor<int>
+    private sealed class IncrementInput
     {
         public int OnRequest(int request, SharpLinkUnaryCallContext context) => request + 1;
     }
@@ -607,13 +607,12 @@ public partial class ClientStreamProducerDeadlineTests
             using (writer.BeginPacketScope(ProtocolV2FrameType.Request, flags, unchecked((ulong)requestId)))
             {
                 // The controlled peer does not dispatch this request; use a
-                // syntactically complete nonzero route/method prefix.
-                var size = ProtocolV2Constants.RequestPrefixBytes + (deadline.HasValue ? sizeof(long) : 0);
+                // syntactically complete nonzero method route.
+                var size = ProtocolV3Constants.RequestPrefixBytes + (deadline.HasValue ? sizeof(long) : 0);
                 var prefix = writer.GetSpan(size);
-                BinaryPrimitives.WriteInt64LittleEndian(prefix, 1);
-                BinaryPrimitives.WriteInt64LittleEndian(prefix[sizeof(long)..], 1);
+                BinaryPrimitives.WriteUInt64LittleEndian(prefix, RpcRouteId.Pack(1, 1).RawValue);
                 if (deadline.HasValue)
-                    BinaryPrimitives.WriteInt64LittleEndian(prefix[ProtocolV2Constants.RequestPrefixBytes..],
+                    BinaryPrimitives.WriteInt64LittleEndian(prefix[ProtocolV3Constants.RequestPrefixBytes..],
                         deadline.GetRemaining(clock).Ticks);
                 writer.Advance(size);
             }

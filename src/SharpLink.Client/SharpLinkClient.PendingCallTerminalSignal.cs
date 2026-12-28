@@ -3,7 +3,7 @@ namespace SharpLink.Client;
 internal sealed partial class SharpLinkClient
 {
     /// <summary>
-    /// Bridges the terminal result already selected by <see cref="PendingRequestTable"/> to a
+    /// Bridges the terminal result already selected by <see cref="OutboundPendingTable"/> to a
     /// framework wait that only needs a lifetime signal. It never selects or rewrites the terminal
     /// reason itself.
     /// </summary>
@@ -52,7 +52,7 @@ internal sealed partial class SharpLinkClient
             }
             catch
             {
-                // PendingRequestTable already chose the terminal result. A callback attached to this
+                // OutboundPendingTable already chose the terminal result. A callback attached to this
                 // framework-only signal must never interrupt or replace that authoritative terminal.
             }
             finally

@@ -27,7 +27,8 @@ public sealed class DynamicClusterRuntimeCharacterizationTests
         TrackingTransportFactory? firstFactory = null;
         TrackingTransportFactory? replacementFactory = null;
         var factoryCreates = 0;
-        var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
+            .DisableImplicitContractBinding()
             .UseEndpointResolver(
                 resolver,
                 endpoint =>
@@ -45,7 +46,11 @@ public sealed class DynamicClusterRuntimeCharacterizationTests
         try
         {
             await client.ConnectAsync();
-            var proxy = client.CreateProxy<IConnectionBehaviorService>(new RpcProxyOptions { BalancePreparedEndpoints = true });
+            var proxy = client.CreateProxy<IConnectionBehaviorService>(new RpcProxyOptions
+            {
+                BalancePreparedEndpoints = true,
+                RequireExplicitPreparation = true
+            });
             await proxy.PrepareAsync(TimeSpan.FromSeconds(4));
             var service = proxy.Service;
             selector.PauseNext();
@@ -93,7 +98,8 @@ public sealed class DynamicClusterRuntimeCharacterizationTests
         TrackingTransportFactory? firstFactory = null;
         TrackingTransportFactory? replacementFactory = null;
         var factoryCreates = 0;
-        var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
+            .DisableImplicitContractBinding()
             .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(500))
             .UseEndpointResolver(
                 resolver,
@@ -111,7 +117,11 @@ public sealed class DynamicClusterRuntimeCharacterizationTests
         try
         {
             await client.ConnectAsync();
-            var proxy = client.CreateProxy<IConnectionBehaviorService>(new RpcProxyOptions { BalancePreparedEndpoints = true });
+            var proxy = client.CreateProxy<IConnectionBehaviorService>(new RpcProxyOptions
+            {
+                BalancePreparedEndpoints = true,
+                RequireExplicitPreparation = true
+            });
             await proxy.PrepareAsync(TimeSpan.FromSeconds(4));
             var service = proxy.Service;
             await using (var stream = service.SlowRangeAsync(3, 0, CancellationToken.None).GetAsyncEnumerator())
@@ -168,7 +178,7 @@ public sealed class DynamicClusterRuntimeCharacterizationTests
         var resolver = new ControllableResolver(
             new SharpLinkEndpointSnapshot(1, [Endpoint("failing", 1, "red")]));
         var factory = new FailThenBlockReconnectFactory();
-        var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseEndpointResolver(resolver, _ => factory)
             .Build();
 

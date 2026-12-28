@@ -11,7 +11,8 @@ public sealed partial class StaticEndpointIntegrationTests
     {
         await using var server = await TcpServerScope.StartAsync();
         var clock = new FailingPreparationClock();
-        var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
+            .DisableImplicitContractBinding()
             .UseTcp("127.0.0.1", server.Port).UseTimeProvider(clock).Build();
         var timeout = TimeSpan.FromSeconds(3);
         try
@@ -48,7 +49,8 @@ public sealed partial class StaticEndpointIntegrationTests
         var fault = new InvalidOperationException("Injected binding timer disposal failure");
         var clock = new FailingPreparationClock();
         using var diagnostics = new PreparationTimerLog(fault);
-        var client = SharpClientBuilder.Create().DisableRequestTimeout().UseLoggerFactory(diagnostics)
+        var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
+            .DisableImplicitContractBinding().UseLoggerFactory(diagnostics)
             .UseTcp("127.0.0.1", server.Port).UseTimeProvider(clock).Build();
         var timeout = TimeSpan.FromSeconds(3);
         try

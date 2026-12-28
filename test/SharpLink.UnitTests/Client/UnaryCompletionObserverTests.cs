@@ -96,7 +96,7 @@ public sealed class UnaryCompletionObserverTests
         }
     }
 
-    private sealed class ResponseProbe : ISharpLinkResponseInterceptor
+    private sealed class ResponseProbe : ISharpLinkInterceptor
     {
         internal int Calls;
         public T OnResponse<T>(T response, SharpLinkUnaryCallContext context)
@@ -119,7 +119,7 @@ public sealed class UnaryCompletionObserverTests
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static void ThrowOriginal(Exception error) => throw error;
 
-    private sealed class ThrowingResponse(Exception error) : ISharpLinkResponseInterceptor
+    private sealed class ThrowingResponse(Exception error) : ISharpLinkInterceptor
     {
         public T OnResponse<T>(T response, SharpLinkUnaryCallContext context)
         {
@@ -154,7 +154,7 @@ public sealed class UnaryCompletionObserverTests
             });
             var trigger = new InlineSource<int>();
             var response = ClientResponseOnlyObserver<int>.Attach(
-                new(new ThrowingResponse(error)), trigger.Task, default, ExecutionContext.Capture());
+                UnaryInterceptorStage.Response(new ThrowingResponse(error)), trigger.Task, default, ExecutionContext.Capture());
             ambient.Value = "observer";
             Interlocked.Increment(ref LogicalCalls(client));
             var result = UnaryCompletionObserver<int>.Observe(response, default, client);
@@ -191,7 +191,7 @@ public sealed class UnaryCompletionObserverTests
 
         var trigger = new InlineSource<LeaseResult>();
         var pending = ClientResponseOnlyObserver<LeaseResult>.Attach(
-            new(new ThrowingResponse(error)), trigger.Task, default, ExecutionContext.Capture());
+            UnaryInterceptorStage.Response(new ThrowingResponse(error)), trigger.Task, default, ExecutionContext.Capture());
         ExpectInvalid(() => pending.GetAwaiter().GetResult());
         trigger.SetResult(new(13));
         Ensure(pending.IsCanceled && !pending.IsFaulted, "pending hook cancellation is canceled");
@@ -206,7 +206,7 @@ public sealed class UnaryCompletionObserverTests
 
         var next = new InlineSource<LeaseResult>();
         var success = ClientResponseOnlyObserver<LeaseResult>.Attach(
-            new(new ResponseProbe()), next.Task, default, ExecutionContext.Capture());
+            UnaryInterceptorStage.Response(new ResponseProbe()), next.Task, default, ExecutionContext.Capture());
         next.SetResult(new(19));
         Ensure(success.IsCompletedSuccessfully && (await success).Value == 19, "a fresh lease must deliver its real response");
 
@@ -245,7 +245,7 @@ public sealed class UnaryCompletionObserverTests
             var terminalContext = ExecutionContext.Capture();
             terminal.Value = false;
             var physical = ClientResponseOnlyObserver<int>.Attach(
-                new(hook), first, default, terminalContext);
+                UnaryInterceptorStage.Response(hook), first, default, terminalContext);
             var direct = UnaryInterceptorDeadlineRace.Rent(physical, default).StartDirectAsync(null, caller.Token);
             Interlocked.Increment(ref LogicalCalls(client));
             var result = UnaryCompletionObserver<int>.Observe(direct, default, client);
@@ -470,7 +470,7 @@ public sealed class UnaryCompletionObserverTests
             var error = new InvalidOperationException("physical hook");
             var physical = scenario == "fault-then-expire"
                 ? ClientResponseOnlyObserver<int>.Attach(
-                    new(new ThrowingResponse(error)), source.Task, default, ExecutionContext.Capture())
+                    UnaryInterceptorStage.Response(new ThrowingResponse(error)), source.Task, default, ExecutionContext.Capture())
                 : source.Task;
             var sink = new DeadlineSink();
             var receipt = pool.RentTyped(physical, RpcDeadline.Create(TimeSpan.FromSeconds(1), clock));
@@ -742,7 +742,7 @@ public sealed class UnaryCompletionObserverTests
         // deadline check. A custom clock or a sampled attempt would disable the wire relay.
         var method = ClientInvokerTestHelper.SIdempotentUnaryMethod;
         var control = client.ResolveCallControlForInvocation(
-            method, null, true, client.CaptureInterceptorGenerationForInvocation()) with
+            method, null, true) with
         { PreparedSite = site, TelemetryDetailMode = SharpLinkTelemetryDetailMode.Basic };
         var logical = control.LogicalCall ?? throw new Exception("expected a shared interceptor deadline");
         var attempt = new SharpLinkClient.FirstUnaryAttempt<RpcEmptyRequest, int>(
@@ -863,7 +863,7 @@ public sealed class UnaryCompletionObserverTests
         // attempt, while Detailed exercises its listener check after the counter callback.
         var method = ClientInvokerTestHelper.SIdempotentUnaryMethod;
         var control = client.ResolveCallControlForInvocation(
-            method, null, true, client.CaptureInterceptorGenerationForInvocation()) with
+            method, null, true) with
         { PreparedSite = site, TelemetryDetailMode = detail };
         var codec = client.RuntimeContext.Codecs.GetCodec<int>();
         Interlocked.Increment(ref LogicalCalls(client));

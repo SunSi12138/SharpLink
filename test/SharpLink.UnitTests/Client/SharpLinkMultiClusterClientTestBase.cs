@@ -79,7 +79,7 @@ public abstract class SharpLinkMultiClusterClientTestBase
     protected static ValueTask<SharpLinkClusterAddResult> AddClusterWithFixedDiscoveryAsync(
         ISharpLinkMultiClusterClient client,
         SharpLinkClusterKey cluster,
-        Action<SharpClientBuilder> configure,
+        Action<SharpLinkClientBuilder> configure,
         Action<SharpLinkMultiClusterSlotOptions>? configureSlot = null,
         CancellationToken cancellationToken = default,
         IReadOnlyList<ISharpLinkGeneratedAssemblyManifest>? manifests = null,

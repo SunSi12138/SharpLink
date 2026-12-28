@@ -212,7 +212,7 @@ public partial class TransportConnectionIntegrationTests
         var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
         var server = serverBuilder.Build();
         var serverTask = Task.Run(() => server.RunUntilStoppedAsync(cts.Token).AsTask(), CancellationToken.None);
-        var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), port)
 
             .UseProtocol(options => options.MaxFramePayloadBytes = clientLimit)
@@ -221,6 +221,16 @@ public partial class TransportConnectionIntegrationTests
         try
         {
             await client.ConnectAsync(cts.Token);
+            Ensure(client.GetVersionConnections().Single().TryGetConnection(out var connection),
+                "the default static manifest fits the bootstrap and finishes binding");
+            var session = connection.Session;
+            var peer = ServerRegistryTestAccessor.ActiveConnections((SharpLinkServer)server).Values.Single();
+            var limit = Math.Min(clientLimit, serverLimit);
+            Ensure(session.NegotiatedMaxFramePayloadBytes == limit &&
+                   peer.Session.NegotiatedMaxFramePayloadBytes == limit, "both sides enforce the smaller limit");
+            var operations = session.ContractBindOperationForDiagnostics;
+            Ensure(operations > 0 && session.PreparedBindingCount > 0,
+                "the large static manifest overflows into Bind before readiness");
             var service = await PrepareServiceAsync(client, cts.Token);
             await EnsureThrowsSharpLink(
                 service.EchoAsync(new string('x', 2_048)).AsTask(),
@@ -233,6 +243,8 @@ public partial class TransportConnectionIntegrationTests
                 "oversized response",
                 SharpLinkErrorCode.ResourceExhausted);
             Ensure(await service.PingAsync(2) == 3, "connection remains healthy after response rejection");
+            Ensure(session.ContractBindOperationForDiagnostics == operations,
+                "preparation and dispatch reuse the existing handshake grant");
         }
         finally
         {
@@ -245,7 +257,7 @@ public partial class TransportConnectionIntegrationTests
 
     private static ISharpLinkClient BuildClientForEndpoint(TransportEndpoint endpoint)
     {
-        var builder = SharpClientBuilder.Create().DisableRequestTimeout()
+        var builder = SharpLinkClientBuilder.Create().DisableRequestTimeout()
 
             .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(500));
 
@@ -329,7 +341,7 @@ public partial class TransportConnectionIntegrationTests
 
                 .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(500));
 
-            var clientBuilder = SharpClientBuilder.Create().DisableRequestTimeout()
+            var clientBuilder = SharpLinkClientBuilder.Create().DisableRequestTimeout()
 
                 .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(500));
 

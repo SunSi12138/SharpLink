@@ -8,8 +8,8 @@ internal static class __SharpLinkContractManifest
     internal const string Json = @"{
   ""format"": ""SharpLink.Contracts"",
   ""version"": 2,
-  ""generatorVersion"": ""3.3.0"",
-  ""schemaFingerprint"": ""6fbe90bd7323b7f189d3978eca7022ce96383128fbe31ccc1d320087e8dd5d3e"",
+  ""generatorVersion"": ""4.0.0"",
+  ""schemaFingerprint"": ""faa18b3d51910095751b9c2dcfaa2642095f44568d5d1f09509244607259afbf"",
   ""contracts"": [
     {
       ""name"": ""IFixtureService"",

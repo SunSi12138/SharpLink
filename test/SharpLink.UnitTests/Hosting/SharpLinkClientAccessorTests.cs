@@ -155,7 +155,7 @@ public class SharpLinkClientAccessorTests
     {
         var accessor = new SharpLinkClientAccessor();
         await using var service = new SharpLinkClientHostedService(
-            SharpClientBuilder.Create()
+            SharpLinkClientBuilder.Create()
                 .UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
                 .UseTransport(new ThrowingLifecycleTransportFactory())
                 .DisableRequestTimeout(),
@@ -184,7 +184,7 @@ public class SharpLinkClientAccessorTests
         var second = new GatedConnectTransportFactory();
         var accessor = new SharpLinkClientAccessor();
         await using var service = new SharpLinkClientHostedService(
-            SharpClientBuilder.Create()
+            SharpLinkClientBuilder.Create()
                 .DisableRequestTimeout()
                 .UseEndpoints(
                 [
@@ -241,7 +241,7 @@ public class SharpLinkClientAccessorTests
     {
         var accessor = new SharpLinkClientAccessor();
         var service = new SharpLinkClientHostedService(
-            SharpClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty),
+            SharpLinkClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty),
             accessor,
             NullLoggerFactory.Instance);
         var client = new DisposalTrackingClient();
@@ -267,7 +267,7 @@ public class SharpLinkClientAccessorTests
     public async Task ConcurrentHostedStopCallersShouldAwaitTheSameClientCleanup()
     {
         var service = new SharpLinkClientHostedService(
-            SharpClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty).UseTransport(new ThrowingLifecycleTransportFactory()),
+            SharpLinkClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty).UseTransport(new ThrowingLifecycleTransportFactory()),
             new SharpLinkClientAccessor(),
             NullLoggerFactory.Instance);
         var client = new BlockingStopClient();
@@ -290,7 +290,7 @@ public class SharpLinkClientAccessorTests
     public async Task CancelledHostedStopShouldStillDisposeTransferredClient()
     {
         var service = new SharpLinkClientHostedService(
-            SharpClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty).UseTransport(new ThrowingLifecycleTransportFactory()),
+            SharpLinkClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty).UseTransport(new ThrowingLifecycleTransportFactory()),
             new SharpLinkClientAccessor(),
             NullLoggerFactory.Instance);
         var client = new CancellationSensitiveClient();

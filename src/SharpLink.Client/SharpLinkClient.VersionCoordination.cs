@@ -130,9 +130,8 @@ internal sealed partial class SharpLinkClient
                 }
                 if (reserved is null)
                     return await RefuseAsync(change, WireVersionDeclineReason.SourceUnavailable).ConfigureAwait(false);
-                if (!session.TryFreezeVersionSource(change, out var drained))
+                if (!await session.FreezeVersionSourceAsync(change, ct).ConfigureAwait(false))
                     return await RefuseAsync(change, WireVersionDeclineReason.SourceUnavailable).ConfigureAwait(false);
-                await drained.WaitAsync(ct).ConfigureAwait(false);
                 await session.SendVersionCoordinationAsync(new(VersionCoordinationPhase.Ready, change, module.VersionRegistration),
                     ct).ConfigureAwait(false);
                 var activated = await session.ReadVersionCoordinationAsync(change, VersionCoordinationPhase.Activated,

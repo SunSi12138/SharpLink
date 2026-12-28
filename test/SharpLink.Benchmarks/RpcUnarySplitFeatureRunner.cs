@@ -67,7 +67,7 @@ internal static partial class RpcUnarySplitFeatureRunner
         }
     }
 
-    private sealed class Hook(bool server) : ISharpLinkResponseInterceptor<int>
+    private sealed class Hook(bool server)
     {
         private int _hits;
         internal int Hits => Volatile.Read(ref _hits);
@@ -130,7 +130,7 @@ internal static partial class RpcUnarySplitFeatureRunner
             ReceiveInt(input) != cell.Count)
             throw new InvalidOperationException("Unexpected split Unary peer or profile.");
         var hook = new Hook(false);
-        var cb = SharpClientBuilder.Create().UseTcp(IPAddress.Loopback.ToString(), port)
+        var cb = SharpLinkClientBuilder.Create().UseTcp(IPAddress.Loopback.ToString(), port)
             .UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20));
         if (cell.Recovered)
         {
@@ -142,7 +142,7 @@ internal static partial class RpcUnarySplitFeatureRunner
                 options.MaxBackoff = TimeSpan.Zero;
                 options.JitterRatio = 0;
             });
-            cb.AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.Response<int>(hook));
+            cb.AddInterceptor(SharpLinkInterceptorRegistration.Response<int>(hook.OnResponse));
         }
         else
             cb.DisableRequestTimeout();
@@ -361,8 +361,8 @@ internal static partial class RpcUnarySplitFeatureRunner
             sb.UseLoggerFactory(factory);
         sb.ReplaceService<IRpcUnaryFeatureProbe>(service);
         if (cell.Recovered)
-            sb.AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.Response<int>(scopes is null
-                ? hook : new RpcSplitScopeEvidence.Response(hook, scopes, cell.Canary, ReuseKey)));
+            sb.AddInterceptor(SharpLinkInterceptorRegistration.Response<int>(scopes is null
+                ? hook.OnResponse : new RpcSplitScopeEvidence.Response(hook.OnResponse, scopes, cell.Canary, ReuseKey).OnResponse));
         var port = ((IPEndPoint)sb.Transport!.LocalEndPoint!).Port;
         await using var server = (SharpLinkServer)sb.Build();
         await server.StartAsync().ConfigureAwait(false);

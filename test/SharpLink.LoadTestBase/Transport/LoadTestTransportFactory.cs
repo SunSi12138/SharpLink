@@ -68,7 +68,7 @@ public static class LoadTestTransportFactory
         int? sharedMemorySpinCount = null,
         Action<SharpLinkRuntimeOptions>? configureRuntime = null)
     {
-        var builder = SharpClientBuilder.Create()
+        var builder = SharpLinkClientBuilder.Create()
 
             .UseRuntime(options =>
             {
@@ -163,7 +163,7 @@ public static class LoadTestTransportFactory
         var serverAnonymous = serverBuilder.Build();
 
         using var offer = await anonymousPipeAllocator.AllocateAsync();
-        var clientAnonymous = SharpClientBuilder.Create()
+        var clientAnonymous = SharpLinkClientBuilder.Create()
             .UseTransport(offer.CreateLocalClientTransportFactory())
 
             .UseRuntime(options =>

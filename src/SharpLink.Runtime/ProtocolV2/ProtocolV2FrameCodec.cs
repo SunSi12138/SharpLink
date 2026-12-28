@@ -2,8 +2,8 @@ using System.Diagnostics;
 
 namespace SharpLink.Runtime;
 
-/// <summary>Parses bounded SharpLink Protocol v2 frames.</summary>
-public static class ProtocolV2FrameParser
+/// <summary>Parses bounded SharpLink Protocol v3 frames.</summary>
+internal static class ProtocolV2FrameParser
 {
     private const ProtocolV2FrameFlags KnownFlags =
         ProtocolV2FrameFlags.Error |
@@ -16,7 +16,7 @@ public static class ProtocolV2FrameParser
         ProtocolV2FrameFlags.HasReturn;
 
     /// <summary>Attempts to consume one complete frame from a sequence.</summary>
-    public static bool TryReadFrame(
+    internal static bool TryReadFrame(
         ref ReadOnlySequence<byte> buffer,
         SharpLinkProtocolOptions limits,
         out ProtocolV2FrameHeader header,
@@ -59,37 +59,9 @@ public static class ProtocolV2FrameParser
         Debug.Assert(maxFramePayloadBytes <= limits.MaxFramePayloadBytes);
         header = default;
         payload = default;
-        var available = buffer.Length - ProtocolV2Constants.HeaderBytes;
-        if (available < 0)
+        if (!ProtocolV3FrameParser.TryReadHeader(buffer, out var wire, out var payloadLength))
             return false;
-
-        byte magic, typeRaw, flagsRaw;
-        int payloadLength;
-        long requestIdBits;
-        var first = buffer.FirstSpan;
-        if (first.Length >= ProtocolV2Constants.HeaderBytes)
-        {
-            // Only the fixed header must be contiguous; payload may cross segments.
-            magic = first[0];
-            payloadLength = BinaryPrimitives.ReadInt32LittleEndian(first[1..5]);
-            typeRaw = first[5];
-            flagsRaw = first[6];
-            requestIdBits = BinaryPrimitives.ReadInt64LittleEndian(first[7..15]);
-        }
-        else
-        {
-            var reader = new SequenceReader<byte>(buffer);
-            if (!reader.TryRead(out magic) ||
-                !reader.TryReadLittleEndian(out payloadLength) ||
-                !reader.TryRead(out typeRaw) || !reader.TryRead(out flagsRaw) ||
-                !reader.TryReadLittleEndian(out requestIdBits))
-            {
-                return false;
-            }
-        }
-
-        if (magic != ProtocolV2Constants.Magic)
-            throw Violation(ProtocolViolationReason.InvalidMagic, CreateInvalidMagicMessage(buffer, magic));
+        var available = buffer.Length - ProtocolV3Constants.HeaderBytes;
         if (payloadLength < 0)
             throw Violation("Frame payload length cannot be negative.");
         if (payloadLength > maxFramePayloadBytes)
@@ -99,28 +71,28 @@ public static class ProtocolV2FrameParser
                 $"Frame payload length {payloadLength} exceeds the {limitKind} maximum of {maxFramePayloadBytes} bytes.");
         }
 
-        var type = (ProtocolV2FrameType)typeRaw;
-        var flags = (ProtocolV2FrameFlags)flagsRaw;
-        var requestId = unchecked((ulong)requestIdBits);
+        var type = wire.Type;
+        var flags = wire.Flags;
+        var requestId = wire.RequestId;
         if (requestId != 0 && IsPlainDataFrame(type, flags, payloadLength))
         {
             if (available < payloadLength)
                 return false;
-            payload = buffer.Slice(ProtocolV2Constants.HeaderBytes, payloadLength);
+            payload = buffer.Slice(ProtocolV3Constants.HeaderBytes, payloadLength);
         }
         else
         {
             // Header errors precede a short read. Payload shape errors must wait
             // for the declared bytes, even for a malformed fixed-length prefix.
-            type = ParseType(typeRaw);
-            flags = ParseFlags(flagsRaw);
+            type = ParseType((byte)type);
+            flags = ParseFlags((byte)flags);
             ValidateHeader(type, flags, requestId);
             if (ContractBindingWire.IsBindingFrame(type))
                 ContractBindingWire.ValidateLength(type, payloadLength);
             if (available < payloadLength)
                 return false;
 
-            payload = buffer.Slice(ProtocolV2Constants.HeaderBytes, payloadLength);
+            payload = buffer.Slice(ProtocolV3Constants.HeaderBytes, payloadLength);
             ValidatePayloadShape(type, flags, payload, limits);
         }
 
@@ -128,7 +100,7 @@ public static class ProtocolV2FrameParser
         // Single-segment batches need only an offset. Reuse the position already
         // located by Slice for a segmented read to avoid walking its segments again.
         buffer = buffer.IsSingleSegment
-            ? buffer.Slice(ProtocolV2Constants.HeaderBytes + payloadLength)
+            ? buffer.Slice(ProtocolV3Constants.HeaderBytes + payloadLength)
             : buffer.Slice(payload.End);
         return true;
     }
@@ -139,7 +111,7 @@ public static class ProtocolV2FrameParser
         if (type == ProtocolV2FrameType.Request)
         {
             if (flags == ProtocolV2FrameFlags.HasReturn)
-                return payloadLength >= ProtocolV2Constants.RequestPrefixBytes;
+                return payloadLength >= ProtocolV3Constants.RequestPrefixBytes;
 
             const ProtocolV2FrameFlags optional =
                 ProtocolV2FrameFlags.HasTimeBudget | ProtocolV2FrameFlags.Cancellable;
@@ -183,14 +155,14 @@ public static class ProtocolV2FrameParser
         (byte)ContractBindingWire.InventoryReply => ContractBindingWire.InventoryReply,
         (byte)ContractBindingWire.TargetDeclaration => ContractBindingWire.TargetDeclaration,
         (byte)ContractBindingWire.TargetDeclarationReply => ContractBindingWire.TargetDeclarationReply,
-        _ => throw Violation($"Unknown Protocol v2 frame type {value}.")
+        _ => throw Violation($"Unknown Protocol v3 frame type {value}.")
     };
 
     private static ProtocolV2FrameFlags ParseFlags(byte value)
     {
         var flags = (ProtocolV2FrameFlags)value;
         if ((flags & ~KnownFlags) != 0)
-            throw Violation($"Unknown Protocol v2 frame flag bits 0x{value:X2}.");
+            throw Violation($"Unknown Protocol v3 frame flag bits 0x{value:X2}.");
         return flags;
     }
 
@@ -230,12 +202,14 @@ public static class ProtocolV2FrameParser
                                              ProtocolV2FrameFlags.Compressed |
                                              ProtocolV2FrameFlags.Cancellable |
                                              ProtocolV2FrameFlags.OneWay,
-            ProtocolV2FrameType.Response => ProtocolV2FrameFlags.Error |
+            ProtocolV2FrameType.Response => ProtocolV2FrameFlags.HasMetadata |
+                                            ProtocolV2FrameFlags.Error |
                                             ProtocolV2FrameFlags.Truncated |
                                             ProtocolV2FrameFlags.Compressed,
             ProtocolV2FrameType.Cancel => ProtocolV2FrameFlags.None,
             ProtocolV2FrameType.StreamData => ProtocolV2FrameFlags.Compressed,
-            ProtocolV2FrameType.StreamComplete => ProtocolV2FrameFlags.Error | ProtocolV2FrameFlags.Truncated,
+            ProtocolV2FrameType.StreamComplete => ProtocolV2FrameFlags.HasMetadata |
+                                                  ProtocolV2FrameFlags.Error | ProtocolV2FrameFlags.Truncated,
             ProtocolV2FrameType.WindowUpdate => ProtocolV2FrameFlags.None,
             ProtocolV2FrameType.GoAway => ProtocolV2FrameFlags.Error | ProtocolV2FrameFlags.Truncated,
             ProtocolV2FrameType.HealthCheck => ProtocolV2FrameFlags.None,
@@ -274,9 +248,7 @@ public static class ProtocolV2FrameParser
         switch (type)
         {
             case ProtocolV2FrameType.HandshakeRequest:
-                if (payload.Length < 41 || payload.Length >
-                    45L + limits.MaxMetadataBytes +
-                    SharpLinkCompressionOptions.MaxProviders * (1 + SharpLinkCompressionProfile.MaxAsciiBytes))
+                if (payload.Length < 41)
                     throw Violation("HandshakeRequest payload has an invalid bounded length.");
                 break;
             case ProtocolV2FrameType.HandshakeResponse:
@@ -284,7 +256,7 @@ public static class ProtocolV2FrameParser
                     ProtocolV2PayloadCodec.ValidateErrorPayload(payload, limits.MaxErrorMessageBytes);
                 else
                 {
-                    if (payload.Length < 23 || payload.Length > 87)
+                    if (payload.Length < 23)
                         throw Violation("HandshakeResponse payload has an invalid length.");
                 }
                 break;
@@ -301,6 +273,7 @@ public static class ProtocolV2FrameParser
                 ValidateRequestPayload(payload.Slice(1), flags, limits.MaxMetadataBytes);
                 break;
             case ProtocolV2FrameType.Response:
+                SkipMetadata(ref payload, flags, limits.MaxMetadataBytes);
                 if ((flags & ProtocolV2FrameFlags.Error) != 0)
                     ProtocolV2PayloadCodec.ValidateErrorPayload(payload, limits.MaxErrorMessageBytes);
                 break;
@@ -313,18 +286,14 @@ public static class ProtocolV2FrameParser
                     throw Violation("StreamData payload is missing its UInt16 stream ID.");
                 break;
             case ProtocolV2FrameType.StreamComplete:
-                if ((flags & ProtocolV2FrameFlags.Error) == 0)
-                {
-                    if (payload.Length != sizeof(ushort))
-                        throw Violation("Successful StreamComplete payload must contain only its UInt16 stream ID.");
-                }
-                else
-                {
-                    if (payload.Length < sizeof(ushort) + 3)
-                        throw Violation("Error StreamComplete payload is incomplete.");
-                    ProtocolV2PayloadCodec.ValidateErrorPayload(
-                        payload.Slice(sizeof(ushort)), limits.MaxErrorMessageBytes);
-                }
+                if (payload.Length < sizeof(ushort))
+                    throw Violation("StreamComplete stream ID is truncated.");
+                payload = payload.Slice(sizeof(ushort));
+                SkipMetadata(ref payload, flags, limits.MaxMetadataBytes);
+                if ((flags & ProtocolV2FrameFlags.Error) != 0)
+                    ProtocolV2PayloadCodec.ValidateErrorPayload(payload, limits.MaxErrorMessageBytes);
+                else if (!payload.IsEmpty)
+                    throw Violation("Successful StreamComplete has trailing bytes.");
                 break;
             case ProtocolV2FrameType.WindowUpdate:
                 if (payload.Length != sizeof(ushort) + sizeof(uint))
@@ -383,7 +352,7 @@ public static class ProtocolV2FrameParser
     }
 
     private static int RequestPrefixBytes(ProtocolV2FrameFlags flags)
-        => ProtocolV2Constants.RequestPrefixBytes +
+        => ProtocolV3Constants.RequestPrefixBytes +
             ((flags & ProtocolV2FrameFlags.HasTimeBudget) != 0 ? sizeof(long) : 0);
 
     private static void ValidateRequestPayload(
@@ -391,7 +360,7 @@ public static class ProtocolV2FrameParser
         ProtocolV2FrameFlags flags,
         int maxMetadataBytes)
     {
-        if (payload.Length < ProtocolV2Constants.RequestPrefixBytes)
+        if (payload.Length < ProtocolV3Constants.RequestPrefixBytes)
             throw Violation("Request payload is shorter than its routing prefix.");
         var prefixBytes = RequestPrefixBytes(flags);
         if (payload.Length < prefixBytes)
@@ -399,16 +368,20 @@ public static class ProtocolV2FrameParser
         if ((flags & ProtocolV2FrameFlags.HasMetadata) == 0)
             return;
 
-        // Fixed routing and time-budget fields need availability checks only.
-        // Construct a reader only when a variable-length metadata field is present.
+        payload = payload.Slice(prefixBytes);
+        SkipMetadata(ref payload, flags, maxMetadataBytes);
+    }
+
+    private static void SkipMetadata(ref ReadOnlySequence<byte> payload, ProtocolV2FrameFlags flags,
+        int maxMetadataBytes)
+    {
+        if ((flags & ProtocolV2FrameFlags.HasMetadata) == 0)
+            return;
         var reader = new SequenceReader<byte>(payload);
-        reader.Advance(prefixBytes);
-        if (!ProtocolV2PayloadCodec.TryReadVarUInt32(ref reader, out var metadataLength))
-            throw Violation("Request metadata length is truncated or invalid.");
-        if (metadataLength > maxMetadataBytes)
-            throw Violation($"Request metadata exceeds its {maxMetadataBytes}-byte limit.");
-        if (reader.Remaining < metadataLength)
-            throw Violation("Request metadata payload is truncated.");
+        if (!reader.TryReadLittleEndian(out int length) || length < 0 || length > maxMetadataBytes ||
+            length > reader.Remaining)
+            throw Violation("Metadata length is invalid, truncated or exceeds the configured limit.");
+        payload = payload.Slice(sizeof(int) + length);
     }
 
     internal static SharpLinkException Violation(string message)
@@ -417,35 +390,13 @@ public static class ProtocolV2FrameParser
     internal static SharpLinkException Violation(ProtocolViolationReason reason, string message)
         => new SharpLinkProtocolViolationException(reason, message);
 
-    private static string CreateInvalidMagicMessage(ReadOnlySequence<byte> buffer, byte actualMagic)
-    {
-        // Security: hostile input must never be echoed into this terminal diagnostic. Only the
-        // fixed-cardinality magic byte and the buffer length are reported; no prefix, payload,
-        // hex, or hash of the network bytes is captured. Debug builds additionally trace a
-        // bounded hex prefix to the debugger output so a long-running failure report can still
-        // distinguish a bad writer from parser misalignment without touching the exception
-        // message or any production log.
-        var message = $"Invalid Protocol v2 frame magic 0x{actualMagic:X2}; remaining={buffer.Length}.";
-        DebugTraceInvalidMagicPrefix(buffer, actualMagic);
-        return message;
-    }
-
-    [Conditional("DEBUG")]
-    private static void DebugTraceInvalidMagicPrefix(ReadOnlySequence<byte> buffer, byte actualMagic)
-    {
-        var prefixLength = (int)Math.Min(buffer.Length, 32);
-        Span<byte> prefix = stackalloc byte[prefixLength];
-        buffer.Slice(0, prefixLength).CopyTo(prefix);
-        Debug.WriteLine(
-            $"Invalid Protocol v2 frame magic 0x{actualMagic:X2} prefix={Convert.ToHexString(prefix)}.");
-    }
 }
 
-/// <summary>Writes SharpLink Protocol v2 frame headers and payload lengths.</summary>
+/// <summary>Writes SharpLink Protocol v3 frame headers and payload lengths.</summary>
 internal static class ProtocolV2FrameWriter
 {
     /// <summary>Begins a frame and returns a token that must be ended after writing its payload.</summary>
-    public static ProtocolV2FrameToken BeginFrame(
+    internal static ProtocolV2FrameToken BeginFrame(
         IRpcByteBufferWriter writer,
         ProtocolV2FrameType type,
         ProtocolV2FrameFlags flags,
@@ -453,29 +404,25 @@ internal static class ProtocolV2FrameWriter
     {
         ArgumentNullException.ThrowIfNull(writer);
         var start = writer.WrittenCount;
-        var span = writer.GetSpan(ProtocolV2Constants.HeaderBytes)[..ProtocolV2Constants.HeaderBytes];
-        span.Clear();
-        span[0] = ProtocolV2Constants.Magic;
-        span[5] = (byte)type;
-        span[6] = (byte)flags;
-        BinaryPrimitives.WriteUInt64LittleEndian(span[7..15], requestId);
-        writer.Advance(ProtocolV2Constants.HeaderBytes);
+        ProtocolV3FrameWriter.WriteHeader(writer.GetSpan(ProtocolV3Constants.HeaderBytes), type, flags,
+            RpcFramePriorityClassifier.Classify(type), 0, requestId);
+        writer.Advance(ProtocolV3Constants.HeaderBytes);
         return new ProtocolV2FrameToken(start);
     }
 
     /// <summary>Finishes a frame by backfilling its bounded Int32 payload length.</summary>
-    public static void EndFrame(IRpcByteBufferWriter writer, ProtocolV2FrameToken token)
+    internal static void EndFrame(IRpcByteBufferWriter writer, ProtocolV2FrameToken token)
     {
         ArgumentNullException.ThrowIfNull(writer);
-        var length = writer.WrittenCount - token.StartOffset - ProtocolV2Constants.HeaderBytes;
+        var length = writer.WrittenCount - token.StartOffset - ProtocolV3Constants.HeaderBytes;
         if (length < 0)
             throw new ArgumentException("Frame token does not belong to this writer.", nameof(token));
         var span = writer.WrittenSpan;
-        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(token.StartOffset + 1, sizeof(int)), length);
+        BinaryPrimitives.WriteInt32LittleEndian(span.Slice(token.StartOffset + 4, sizeof(int)), length);
     }
 
     /// <summary>Writes a frame with no payload.</summary>
-    public static void WriteEmptyFrame(
+    internal static void WriteEmptyFrame(
         IRpcByteBufferWriter writer,
         ProtocolV2FrameType type,
         ProtocolV2FrameFlags flags,
@@ -486,5 +433,5 @@ internal static class ProtocolV2FrameWriter
     }
 }
 
-/// <summary>Identifies a Protocol v2 frame header awaiting payload length backfill.</summary>
+/// <summary>Identifies a Protocol v3 frame header awaiting payload length backfill.</summary>
 internal readonly record struct ProtocolV2FrameToken(int StartOffset);

@@ -14,29 +14,11 @@ public static class SharpLinkClientRpcSessionFlushExtensions
                 "This ISharpLinkClient implementation does not expose runtime RPC session flush configuration.");
     }
 
-    /// <summary>Publishes a live RPC session flush policy, throwing if publication is rejected.</summary>
-    /// <remarks>
-    /// Compatibility adapter. New callers should use <see cref="TryUpdateRpcSessionFlushPolicy"/>
-    /// to handle expected runtime rejection or opt in through <see cref="ISharpLinkRpcSessionFlushControl"/>.
-    /// </remarks>
-    public static void UpdateRpcSessionFlushPolicy(
-        this ISharpLinkClient client,
-        int flushSizeThreshold,
-        TimeSpan maxLatency)
-    {
-        var result = TryUpdateRpcSessionFlushPolicy(client, flushSizeThreshold, maxLatency);
-        if (result.Succeeded)
-            return;
-        if (result.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation)
-            throw new NotSupportedException(result.Message);
-        throw new InvalidOperationException(result.Message ?? "RPC session flush configuration was rejected.");
-    }
-
     /// <summary>
     /// Attempts to atomically publish the RPC session flush policy, returning a structured result for
     /// expected lifecycle or implementation-support rejection.
     /// </summary>
-    public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateRpcSessionFlushPolicy(
+    public static SharpLinkRuntimeConfigurationUpdateResult UpdateRpcSessionFlushPolicy(
         this ISharpLinkClient client,
         int flushSizeThreshold,
         TimeSpan maxLatency)
@@ -44,7 +26,7 @@ public static class SharpLinkClientRpcSessionFlushExtensions
         ArgumentNullException.ThrowIfNull(client);
         RpcSessionFlushOptions.Validate(flushSizeThreshold, maxLatency);
         return client is ISharpLinkRpcSessionFlushControl runtime
-            ? runtime.TryUpdateRpcSessionFlushPolicy(flushSizeThreshold, maxLatency)
+            ? runtime.UpdateRpcSessionFlushPolicy(flushSizeThreshold, maxLatency)
             : SharpLinkRuntimeConfigurationUpdateResult.Failure(
                 SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation,
                 "This ISharpLinkClient implementation does not support structured runtime RPC session flush configuration.");
@@ -62,7 +44,7 @@ internal sealed partial class SharpLinkClient : ISharpLinkRpcSessionFlushControl
             current.MaxLatency);
     }
 
-    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkRpcSessionFlushControl.TryUpdateRpcSessionFlushPolicy(
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkRpcSessionFlushControl.UpdateRpcSessionFlushPolicy(
         int flushSizeThreshold,
         TimeSpan maxLatency)
     {

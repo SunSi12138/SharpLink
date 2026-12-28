@@ -252,16 +252,16 @@ internal sealed class FeatureBenchmarkCase : IAsyncDisposable
         }
     }
 
-    private static SharpClientBuilder CreateFixedClient(int port)
-        => SharpClientBuilder.Create()
+    private static SharpLinkClientBuilder CreateFixedClient(int port)
+        => SharpLinkClientBuilder.Create()
             .UseHeartbeat(SHeartbeatInterval, SHeartbeatTimeout)
             .UseTcp(IPAddress.Loopback.ToString(), port);
 
-    private static SharpClientBuilder CreateClient(
+    private static SharpLinkClientBuilder CreateClient(
         int port,
         ClientFeatureScenario scenario)
     {
-        SharpClientBuilder builder;
+        SharpLinkClientBuilder builder;
         switch (scenario)
         {
             case ClientFeatureScenario.StaticTwoEndpoints:
@@ -320,8 +320,8 @@ internal sealed class FeatureBenchmarkCase : IAsyncDisposable
         return builder;
     }
 
-    private static SharpClientBuilder CreateStaticClient(int port, int endpointCount)
-        => SharpClientBuilder.Create()
+    private static SharpLinkClientBuilder CreateStaticClient(int port, int endpointCount)
+        => SharpLinkClientBuilder.Create()
             .UseHeartbeat(SHeartbeatInterval, SHeartbeatTimeout)
             .UseEndpoints(CreateEndpoints(port, endpointCount), SharpLinkTransportFactories.Sockets())
             .UseCluster(options =>
@@ -332,8 +332,8 @@ internal sealed class FeatureBenchmarkCase : IAsyncDisposable
                 options.MaxRetiringConnections = endpointCount;
             });
 
-    private static SharpClientBuilder CreateDynamicClient(int port, int endpointCount)
-        => SharpClientBuilder.Create()
+    private static SharpLinkClientBuilder CreateDynamicClient(int port, int endpointCount)
+        => SharpLinkClientBuilder.Create()
             .UseHeartbeat(SHeartbeatInterval, SHeartbeatTimeout)
             .UseEndpointResolver(
                 new StableEndpointResolver(CreateEndpoints(port, endpointCount)),
@@ -404,76 +404,74 @@ internal sealed class FeatureBenchmarkCase : IAsyncDisposable
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
-    private sealed class PassThroughClientInterceptor : ISharpLinkClientInterceptor
+    private sealed class PassThroughClientInterceptor : ISharpLinkInterceptor
     {
         internal static PassThroughClientInterceptor Instance { get; } = new();
 
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
-            => next(context);
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+            => next.InvokeAsync(request);
     }
 
-    private sealed class ShortCircuitClientInterceptor : ISharpLinkClientInterceptor
+    private sealed class ShortCircuitClientInterceptor : ISharpLinkInterceptor
     {
         internal static ShortCircuitClientInterceptor Instance { get; } = new();
 
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
-            => ValueTask.FromResult(new SharpLinkClientInvocationResult(30));
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+        {
+            if (typeof(TResponse) != typeof(int)) throw new InvalidOperationException("Expected int response.");
+            var value = 30;
+            return ValueTask.FromResult(Unsafe.As<int, TResponse>(ref value));
+        }
     }
 
-    private sealed class AsyncBeforeNextClientInterceptor : ISharpLinkClientInterceptor
+    private sealed class AsyncBeforeNextClientInterceptor : ISharpLinkInterceptor
     {
         internal static AsyncBeforeNextClientInterceptor Instance { get; } = new();
 
-        public async ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             await Task.Yield();
-            return await next(context).ConfigureAwait(false);
+            return await next.InvokeAsync(request).ConfigureAwait(false);
         }
     }
 
-    private sealed class AsyncAfterNextClientInterceptor : ISharpLinkClientInterceptor
+    private sealed class AsyncAfterNextClientInterceptor : ISharpLinkInterceptor
     {
         internal static AsyncAfterNextClientInterceptor Instance { get; } = new();
 
-        public async ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
-            var result = await next(context).ConfigureAwait(false);
+            var result = await next.InvokeAsync(request).ConfigureAwait(false);
             await Task.Yield();
             return result;
         }
     }
 
-    private sealed class AsyncBeforeAndAfterClientInterceptor : ISharpLinkClientInterceptor
+    private sealed class AsyncBeforeAndAfterClientInterceptor : ISharpLinkInterceptor
     {
         internal static AsyncBeforeAndAfterClientInterceptor Instance { get; } = new();
 
-        public async ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             await Task.Yield();
-            var result = await next(context).ConfigureAwait(false);
+            var result = await next.InvokeAsync(request).ConfigureAwait(false);
             await Task.Yield();
             return result;
         }
     }
 
-    private sealed class PassThroughServerInterceptor : ISharpLinkServerInterceptor
+    private sealed class PassThroughServerInterceptor : ISharpLinkInterceptor
     {
         internal static PassThroughServerInterceptor Instance { get; } = new();
 
-        public ValueTask InvokeAsync(
-            SharpLinkServerInvocationContext context,
-            SharpLinkServerInvocationDelegate next)
-            => next(context);
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+            => next.InvokeAsync(request);
     }
 
     private sealed class AlwaysAcceptAdmissionPolicy : ISharpLinkEndpointAdmissionPolicy

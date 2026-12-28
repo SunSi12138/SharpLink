@@ -44,7 +44,7 @@ public sealed class DynamicCompressionPolicyIntegrationTests
                 return new ValueTask(releaseHooks.Task.WaitAsync(cancellationToken));
             }
 
-            var builder = SharpClientBuilder.Create()
+            var builder = SharpLinkClientBuilder.Create()
                 .DisableRequestTimeout()
                 .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(5))
                 .UseRuntime(options => options.Compression.Providers.Add(clientProvider))
@@ -58,7 +58,7 @@ public sealed class DynamicCompressionPolicyIntegrationTests
 
             using var alreadyCancelled = new CancellationTokenSource();
             alreadyCancelled.Cancel();
-            var preference = client.TrySetResponseCompressionPreferenceAsync(false, alreadyCancelled.Token);
+            var preference = client.SetResponseCompressionPreferenceAsync(false, alreadyCancelled.Token);
             Ensure(preference.IsCompletedSuccessfully && (await preference).Succeeded,
                 $"{topology}: a cancelled waiter still publishes, and an empty Ready cohort completes synchronously");
             releaseHooks.TrySetResult();
@@ -96,7 +96,7 @@ public sealed class DynamicCompressionPolicyIntegrationTests
     {
         await using var server = await CompressionServerScope.StartAsync();
         var clientProvider = new CountingCompressionProvider(new TestCompressionProvider());
-        await using var client = SharpClientBuilder.Create()
+        await using var client = SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), server.Port)
             .UseRuntime(options => options.Compression.Providers.Add(clientProvider))
@@ -108,12 +108,12 @@ public sealed class DynamicCompressionPolicyIntegrationTests
         await AssertAllRpcShapesAsync(service, clientProvider, server.Provider,
             expectRequestCompression: true, expectResponseCompression: true, "initial enabled");
 
-        Ensure(client.TryUpdateRequestCompressionPolicy(DisabledPolicy).Succeeded,
+        Ensure(client.UpdateRequestCompressionPolicy(DisabledPolicy).Succeeded,
             "typed local client request policy publication must succeed");
         var invalidRequestPolicy = false;
         try
         {
-            ((ISharpLinkClientRequestCompressionControl)client).TryUpdateRequestCompressionPolicy(
+            ((ISharpLinkClientRequestCompressionControl)client).UpdateRequestCompressionPolicy(
                 new SharpLinkCompressionSendPolicy { MinimumSavingsRatio = double.NaN });
         }
         catch (ArgumentOutOfRangeException)
@@ -124,20 +124,20 @@ public sealed class DynamicCompressionPolicyIntegrationTests
         await AssertAllRpcShapesAsync(service, clientProvider, server.Provider,
             expectRequestCompression: false, expectResponseCompression: true, "request disabled");
 
-        client.UpdateRequestCompressionPolicy(EnabledPolicy);
+        client.UpdateRequestCompressionPolicy(EnabledPolicy).RequirePublished();
         var control = (ISharpLinkClientResponseCompressionPreferenceControl)client;
-        Ensure((await control.TrySetResponseCompressionPreferenceAsync(false)).Succeeded,
+        Ensure((await control.SetResponseCompressionPreferenceAsync(false)).Succeeded,
             "optional remote preference must converge before successful completion");
         await AssertAllRpcShapesAsync(service, clientProvider, server.Provider,
             expectRequestCompression: true, expectResponseCompression: false, "remote response preference disabled");
 
-        await client.SetResponseCompressionPreferenceAsync(true);
-        Ensure(server.Server.TryUpdateResponseCompressionPolicy(DisabledPolicy).Succeeded,
+        (await client.SetResponseCompressionPreferenceAsync(true)).RequirePublished();
+        Ensure(server.Server.UpdateResponseCompressionPolicy(DisabledPolicy).Succeeded,
             "typed local server response policy publication must succeed");
         var invalidPolicyRejected = false;
         try
         {
-            ((ISharpLinkServerResponseCompressionControl)server.Server).TryUpdateResponseCompressionPolicy(
+            ((ISharpLinkServerResponseCompressionControl)server.Server).UpdateResponseCompressionPolicy(
                 new SharpLinkCompressionSendPolicy { MinimumSavingsRatio = double.NaN });
         }
         catch (ArgumentOutOfRangeException)
@@ -148,18 +148,18 @@ public sealed class DynamicCompressionPolicyIntegrationTests
         await AssertAllRpcShapesAsync(service, clientProvider, server.Provider,
             expectRequestCompression: true, expectResponseCompression: false, "server response policy disabled");
 
-        server.Server.UpdateResponseCompressionPolicy(EnabledPolicy);
+        server.Server.UpdateResponseCompressionPolicy(EnabledPolicy).RequirePublished();
         await AssertAllRpcShapesAsync(service, clientProvider, server.Provider,
             expectRequestCompression: true, expectResponseCompression: true, "re-enabled");
         await client.StopAsync();
-        Ensure((await client.TrySetResponseCompressionPreferenceAsync(false)).FailureCode ==
+        Ensure((await client.SetResponseCompressionPreferenceAsync(false)).FailureCode ==
                SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
             "stopped client rejects remote preference without publishing");
-        Ensure(client.TryUpdateRequestCompressionPolicy(DisabledPolicy).FailureCode ==
+        Ensure(client.UpdateRequestCompressionPolicy(DisabledPolicy).FailureCode ==
                SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
             "stopped client rejects an otherwise valid request policy");
         await server.Server.StopAsync(TimeSpan.Zero);
-        Ensure(server.Server.TryUpdateResponseCompressionPolicy(DisabledPolicy).FailureCode ==
+        Ensure(server.Server.UpdateResponseCompressionPolicy(DisabledPolicy).FailureCode ==
                SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
             "stopped server rejects otherwise valid compression policy");
     }
@@ -176,7 +176,7 @@ public sealed class DynamicCompressionPolicyIntegrationTests
         try
         {
             var clientProvider = new CountingCompressionProvider(new TestCompressionProvider());
-            await using var client = SharpClientBuilder.Create()
+            await using var client = SharpLinkClientBuilder.Create()
                 .DisableRequestTimeout()
                 .UseRuntime(options => options.Compression.Providers.Add(clientProvider))
                 .UseRequestCompressionPolicy(EnabledPolicy)
@@ -194,7 +194,7 @@ public sealed class DynamicCompressionPolicyIntegrationTests
             await client.ConnectAsync();
             await client.WaitForReadinessAsync(2).AsTask().WaitAsync(TimeSpan.FromSeconds(3));
 
-            await client.SetResponseCompressionPreferenceAsync(false).AsTask().WaitAsync(TimeSpan.FromSeconds(3));
+            (await client.SetResponseCompressionPreferenceAsync(false).AsTask().WaitAsync(TimeSpan.FromSeconds(3))).RequirePublished();
             var payload = Enumerable.Repeat((byte)0x33, 8192).ToArray();
             var proxy = client.CreateProxy<ICompressionService>(new RpcProxyOptions { BalancePreparedEndpoints = true });
             await proxy.PrepareAsync(TimeSpan.FromSeconds(5));
@@ -215,7 +215,7 @@ public sealed class DynamicCompressionPolicyIntegrationTests
     }
 
     private static void ConfigureTopology(
-        SharpClientBuilder builder,
+        SharpLinkClientBuilder builder,
         string topology,
         IReadOnlyList<CompressionServerScope> servers)
     {

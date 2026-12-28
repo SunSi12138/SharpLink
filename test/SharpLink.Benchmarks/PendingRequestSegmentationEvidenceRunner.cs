@@ -69,7 +69,7 @@ internal static class PendingRequestSegmentationEvidenceRunner
         ValidateConnections(connections);
 
         WarmUp();
-        var tables = new PendingRequestTable[connections];
+        var tables = new OutboundPendingTable[connections];
         var operations = new RpcRequestOperation<int>[checked(connections * active)];
         ForceFullGc();
         var before = GC.GetTotalMemory(forceFullCollection: true);
@@ -91,7 +91,7 @@ internal static class PendingRequestSegmentationEvidenceRunner
         ValidateConnections(connections);
 
         WarmUp();
-        var tables = new PendingRequestTable[connections];
+        var tables = new OutboundPendingTable[connections];
         var operations = new RpcRequestOperation<int>[checked(connections * active)];
         ForceFullGc();
         var before = GC.GetTotalMemory(forceFullCollection: true);
@@ -109,7 +109,7 @@ internal static class PendingRequestSegmentationEvidenceRunner
         var connections = GetInt32(args, "--connections", 1000);
         ValidateConnections(connections);
         WarmUp();
-        var tables = new PendingRequestTable[connections];
+        var tables = new OutboundPendingTable[connections];
         ForceFullGc();
         var allocationBefore = GC.GetAllocatedBytesForCurrentThread();
         var started = Stopwatch.GetTimestamp();
@@ -247,7 +247,7 @@ internal static class PendingRequestSegmentationEvidenceRunner
             throw new ArgumentOutOfRangeException(nameof(args), "Heap-hold duration must be positive.");
 
         WarmUp();
-        var tables = new PendingRequestTable[connections];
+        var tables = new OutboundPendingTable[connections];
         var operations = new RpcRequestOperation<int>[checked(connections * active)];
         PopulateTables(tables, operations, active, churn);
         ForceFullGc();
@@ -271,7 +271,7 @@ internal static class PendingRequestSegmentationEvidenceRunner
     }
 
     private static void PopulateTables(
-        PendingRequestTable[] tables,
+        OutboundPendingTable[] tables,
         RpcRequestOperation<int>[] operations,
         int active,
         bool churn)
@@ -290,7 +290,7 @@ internal static class PendingRequestSegmentationEvidenceRunner
 
     private static void WriteMemoryResult(
         string mode,
-        PendingRequestTable[] tables,
+        OutboundPendingTable[] tables,
         int active,
         int connections,
         long retainedBytes,
@@ -311,7 +311,7 @@ internal static class PendingRequestSegmentationEvidenceRunner
         Console.WriteLine(JsonSerializer.Serialize(result));
     }
 
-    private static void ChurnOneFullIdCycle(PendingRequestTable table)
+    private static void ChurnOneFullIdCycle(OutboundPendingTable table)
     {
         // Keep a real request live throughout the cycle. Serial churn from
         // construction would exercise only the inline cell and never promote.
@@ -330,16 +330,16 @@ internal static class PendingRequestSegmentationEvidenceRunner
         _ = held.AsValueTask().GetAwaiter().GetResult();
     }
 
-    private static Action<PendingRequestTable> GetDeadlineScanDelegate()
+    private static Action<OutboundPendingTable> GetDeadlineScanDelegate()
     {
-        var method = typeof(PendingRequestTable).GetMethod(
+        var method = typeof(OutboundPendingTable).GetMethod(
             "ScanExpiredDeadlines",
             BindingFlags.Instance | BindingFlags.NonPublic)
-            ?? throw new MissingMethodException(typeof(PendingRequestTable).FullName, "ScanExpiredDeadlines");
-        return (Action<PendingRequestTable>)method.CreateDelegate(typeof(Action<PendingRequestTable>));
+            ?? throw new MissingMethodException(typeof(OutboundPendingTable).FullName, "ScanExpiredDeadlines");
+        return (Action<OutboundPendingTable>)method.CreateDelegate(typeof(Action<OutboundPendingTable>));
     }
 
-    private static async Task ObserveOneDeadlineAsync(PendingRequestTable table, int milliseconds)
+    private static async Task ObserveOneDeadlineAsync(OutboundPendingTable table, int milliseconds)
     {
         var deadline = RpcDeadline.Create(TimeSpan.FromMilliseconds(milliseconds), TimeProvider.System);
         var operation = table.Rent(
@@ -372,7 +372,7 @@ internal static class PendingRequestSegmentationEvidenceRunner
         ObserveFailures([operation]);
     }
 
-    private static PendingRequestTable CreateTable(TimeProvider timeProvider, int capacity = Capacity)
+    private static OutboundPendingTable CreateTable(TimeProvider timeProvider, int capacity = Capacity)
         => new(
             capacity,
             Int32CodecProvider.Instance,
@@ -380,7 +380,7 @@ internal static class PendingRequestSegmentationEvidenceRunner
             timeProvider);
 
     private static void Cleanup(
-        PendingRequestTable[] tables,
+        OutboundPendingTable[] tables,
         RpcRequestOperation<int>[] operations)
     {
         foreach (var table in tables)
@@ -417,12 +417,12 @@ internal static class PendingRequestSegmentationEvidenceRunner
             throw new ArgumentOutOfRangeException(nameof(connections));
     }
 
-    private static string GetImplementation(PendingRequestTable table)
+    private static string GetImplementation(OutboundPendingTable table)
         => GetOptionalProperty<int>(table, "AttachedSlotCount").HasValue ? "inline-then-paged"
             : GetOptionalProperty<int>(table, "DeadlineSlotSpan").HasValue ? "inline-then-flat"
             : GetOptionalBoolean(table, "SlotsMaterialized").HasValue ? "lazy-flat" : "eager-flat";
 
-    private static int GetDeadlineSlotSpan(PendingRequestTable table)
+    private static int GetDeadlineSlotSpan(OutboundPendingTable table)
         => GetOptionalProperty<int>(table, "DeadlineSlotSpan")
             ?? (GetOptionalBoolean(table, "SlotsMaterialized") is false ? 0 : Capacity);
 

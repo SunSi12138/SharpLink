@@ -84,7 +84,7 @@ internal sealed class TestTransportConnection : ITransportConnection
         negotiatedCapabilities |= ProtocolV2Capabilities.ContractManifest;
         var responsePayload = new PooledByteBufferWriter();
         ProtocolV2PayloadCodec.WriteHandshakeResponse(responsePayload, new ProtocolV2HandshakeResponse(
-            ProtocolV2Constants.MinorVersion,
+            ProtocolV3Constants.MinorVersion,
             negotiatedCapabilities,
             4 * 1024 * 1024,
             1024 * 1024,
@@ -139,6 +139,21 @@ internal sealed class TestTransportConnection : ITransportConnection
         return InjectFrameAsync(ProtocolV2FrameType.StreamData, ProtocolV2FrameFlags.None, requestId, payload);
     }
 
+    // Synthetic descriptors used by the client fixtures. Distinct generations
+    // make a retry sent with another physical connection's route observable.
+    private static readonly long[] FixtureMethods =
+    [
+        1, 2, 3, 4, 31, 32,
+        287, 288, 289, 290, 291, 292, 293, 294, 295, 296, 297,
+        301, 302, 303, 305, 306, 307, 308, 309, 310, 311, 312, 313,
+        320, 321, 322, 323, 324, 326,
+        901, 902, 903, 904, 905, 906, 907, 908, 909, 933, 934,
+        2801, 2872, 2873
+    ];
+
+    internal static RpcRouteId FixtureRoute(int bindingSlot, long methodId)
+        => RpcRouteId.Pack(checked((uint)methodId), checked((ulong)bindingSlot + 1));
+
     internal async Task<SharpLinkClient.PreparedBindingSite> PrepareInvocationRouteAsync(
         ClientConnection connection, long contractId)
         => new(await BindInvocationRouteAsync(connection, contractId));
@@ -156,14 +171,16 @@ internal sealed class TestTransportConnection : ITransportConnection
 
         var ack = new ContractBindAck(ContractBindStatus.Bound, contractId, request.Hash,
             new VersionSessionAuthority(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()),
-            ContractBindingWire.BindingId(bindingSlot, 1), new VersionTarget(Guid.NewGuid(), 1));
+            ContractBindingWire.BindingId(bindingSlot, 1), new VersionTarget(Guid.NewGuid(), 1),
+            Array.ConvertAll(FixtureMethods, method => new RpcMethodRoute(method, FixtureRoute(bindingSlot, method))));
         using var payload = new PooledByteBufferWriter();
         ContractBindingWire.WriteAck(payload, ack);
         await InjectFrameAsync(ContractBindingWire.BindAck, ProtocolV2FrameFlags.None, sent.Header.RequestId,
             payload.WrittenMemory, guard.Token);
         var confirmed = await preparing;
         var route = session.CapturePreparedRoute(contractId);
-        if (confirmed != ack || route.Token != ack.BindingId)
+        if (confirmed != (ack with { Routes = confirmed.Routes }) ||
+            !confirmed.Routes.AsSpan().SequenceEqual(ack.Routes) || route.Token != ack.BindingId)
             throw new InvalidOperationException("The fixture did not establish its ordinary bound route.");
         await session.FlushSendQueueAsync(guard.Token);
         return new SharpLinkClient.PreparedRoute(connection, route, confirmed);

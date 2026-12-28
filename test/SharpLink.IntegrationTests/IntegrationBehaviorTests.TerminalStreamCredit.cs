@@ -69,19 +69,21 @@ public partial class IntegrationBehaviorTests
                 "gated malformed OneWay permit owner");
             await windowPublished.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-            // All 16 StreamData frames have been published, and item 17 remains gated.
-            // HealthCheck uses the same normal-priority FIFO and is answered inline by the
-            // server read loop, so its response fences parsing of those 64 payload bytes.
+            // HealthCheck runs on Control and could overtake the 16 published BulkStream
+            // frames. Flush every lane before placing the probe on the same connection.
+            await session.FlushSendQueueAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            // The server read loop now has to parse all 64 bytes before answering inline.
             var health = await client.CheckHealthAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
             Ensure(health.Outcome == SharpLinkHealthProbeOutcome.Success,
                 "health probe fences the discarded stream frames");
             Ensure(ReferenceEquals(session, GetSingleCreditTestSession(client)),
                 "stream data and health fence must stay on the original connection");
 
-            // WindowUpdate has its own send-pump priority queue. Allow its delivery after
-            // the parsing fence, but keep the completed call and item 17 gated throughout.
+            // The probe fences parsing. Allow WindowUpdate to arrive independently while
+            // the mapper and item 17 remain gated.
             var credit = await WaitForConnectionCreditAsync(session, windowBytes);
             Ensure(!mapper.GateTimedOut, "the exception mapper must remain blocked through the credit assertion");
+            Ensure(!failedOneWay.IsCompleted, "the producer must still be waiting to publish item 17");
             Ensure(credit == windowBytes,
                 $"discarded terminal-call stream bytes must preserve connection credit: expected {windowBytes}, actual {credit}");
             creditPreserved = true;

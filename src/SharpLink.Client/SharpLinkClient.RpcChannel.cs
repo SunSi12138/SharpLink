@@ -21,13 +21,20 @@ internal sealed partial class SharpLinkClient
         SharpLinkProtocolOptions limits)
     {
         var streamId = TryReadStreamId(ref payload);
+        SharpLinkMetadata? trailers = null;
+        if ((flags & ProtocolV2FrameFlags.HasMetadata) != 0)
+        {
+            if (streamId != 0)
+                throw CreateProtocolViolationException("Response trailers require the output stream.");
+            trailers = ProtocolV3FrameParser.ReadOptionalMetadata(ref payload, flags, limits.MaxMetadataBytes);
+        }
         if ((flags & ProtocolV2FrameFlags.Error) == 0)
         {
             if (streamId == 0)
             {
                 connection.PendingCalls.TryComplete(
                     requestId,
-                    PendingCallCompletionReason.RemoteStreamComplete);
+                    PendingCallCompletionReason.RemoteStreamComplete, trailers: trailers);
             }
             else
                 connection.Session.StreamManager.CompleteStream(requestId, streamId, exception: null);
@@ -43,7 +50,7 @@ internal sealed partial class SharpLinkClient
             connection.PendingCalls.TryComplete(
                 requestId,
                 PendingCallCompletionReason.RemoteStreamComplete,
-                exception);
+                exception, trailers);
         }
         else
             connection.Session.StreamManager.CompleteStream(requestId, streamId, exception);
@@ -359,6 +366,9 @@ internal sealed partial class SharpLinkClient
             {
                 if (failure is not null)
                     connection.Fail(failure);
+                else if (connection.State == ClientConnectionState.Draining &&
+                         connection.Session.PeerTransport is { } reverse)
+                    await reverse.RetireAsync(_shutdownCts.Token).ConfigureAwait(false);
             }
             catch (Exception exception)
             {
@@ -377,6 +387,17 @@ internal sealed partial class SharpLinkClient
 
     private void MarkConnectionDraining(ClientConnection connection)
     {
+        if (connection.Session.ReverseTransport is { } reverse)
+        {
+            // This client is pinned to the listener's physical session. Its owner
+            // drains registered calls and replies on the forward direction. Never
+            // reconnect the reverse client or block its response reader here.
+            reverse.NotifyGoAway();
+            return;
+        }
+        // A locally retired dialer is already Draining. Signal the return GoAway
+        // before the state check so its cleanup can complete in that case too.
+        connection.Session.PeerTransport?.NotifyGoAway();
         if (!connection.MarkDraining())
             return;
         ReportGoAwayToCircuitBreaker(connection);
@@ -425,6 +446,9 @@ internal sealed partial class SharpLinkClient
         }
         if (connection.State != ClientConnectionState.Draining ||
             connection.ActiveCallCount != 0 ||
+            // The physical listener still owns the forward direction. Its GoAway
+            // fence must finish before the reverse client can retire this transport.
+            connection.Session.TransportRole == PeerTransportRole.Listener ||
             !TryStartConnectionCleanup(connection, "DrainingConnectionCleanup"))
         {
             return;

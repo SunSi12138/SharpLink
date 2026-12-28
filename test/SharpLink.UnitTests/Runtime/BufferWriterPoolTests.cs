@@ -133,6 +133,115 @@ public class BufferWriterPoolTests
     }
 
     [Test]
+    [Arguments(128, 512)]
+    [Arguments(512, 1)]
+    public void RepeatedLargeWritesCanSkipOneGrowthBucket(int capacityKiB, int hint)
+    {
+        using var pool = CreatePool(options => options.MaxPooledWriters = 1);
+        int capacity = capacityKiB * 1024;
+        int demand = 2 * capacity + 1;
+        ReturnWrite(pool, demand);
+        ReturnWrite(pool, demand);
+
+        var writer = pool.Rent(4 * capacity);
+        writer.GetSpan(capacity)[..capacity].Fill(0x35);
+        writer.Advance(capacity);
+        var tail = writer.GetMemory(hint);
+        int target = capacity * (Environment.Is64BitProcess ? 4 : 2);
+        Ensure(writer.Capacity == target && tail.Length == target - capacity, "unexpected growth bucket");
+        Ensure(writer.WrittenCount == capacity && writer.WrittenSpan.IndexOfAnyExcept((byte)0x35) < 0,
+            "growth changed the written prefix");
+        tail.Span[..hint].Fill(0x67);
+        writer.Advance(hint);
+        Ensure(writer.WrittenSpan[capacity] == 0x67, "tail did not follow the preserved prefix");
+        pool.Return(writer);
+
+        var next = pool.Rent();
+        Ensure(next.WrittenCount == 0 && next.Capacity <= BufferWriterPoolOptions.MaximumRetainedCapacityBytes,
+            "an oversized array remained in the writer pool");
+        pool.Return(next);
+    }
+
+    [Test]
+    [Arguments(32, 1)]
+    [Arguments(64, 1)]
+    [Arguments(128, 513)]
+    [Arguments(1024, 1)]
+    public void SmallBuffersBulkCopiesAndOversizedBuffersUseNormalGrowth(int capacityKiB, int hint)
+    {
+        using var pool = CreatePool(options => options.MaxPooledWriters = 1);
+        int capacity = capacityKiB * 1024;
+        ReturnWrite(pool, Math.Max(1024 * 1024 + 1, 2 * capacity + 1));
+        ReturnWrite(pool, Math.Max(1024 * 1024 + 1, 2 * capacity + 1));
+        CheckNormalGrowth(pool, capacity, hint);
+    }
+
+    [Test]
+    public void GrowthHintNeedsTwoConsecutiveWritesBeyondTheNextBucket()
+    {
+        using var pool = CreatePool(options => options.MaxPooledWriters = 1);
+        const int capacity = 128 * 1024;
+        const int demand = 2 * capacity + 1;
+        ReturnWrite(pool, demand);
+        CheckNormalGrowth(pool, capacity, 1);
+        ReturnWrite(pool, demand);
+        ReturnWrite(pool, 2 * capacity);
+        CheckNormalGrowth(pool, capacity, 1);
+        ReturnWrite(pool, demand);
+        ReturnWrite(pool, demand);
+        ReturnWrite(pool, 8);
+        CheckNormalGrowth(pool, capacity, 1);
+
+        ReturnWrite(pool, demand);
+        var scratch = pool.Rent();
+        _ = scratch.GetSpan(demand);
+        scratch.Advance(0);
+        pool.Return(scratch);
+        CheckNormalGrowth(pool, capacity, 1);
+    }
+
+    [Test]
+    public void GrowthHistoryCannotOverrideTheCurrentLeaseLimit()
+    {
+        using var pool = CreatePool(options => options.MaxPooledWriters = 1);
+        const int capacity = 128 * 1024;
+        ReturnWrite(pool, 4 * capacity);
+        ReturnWrite(pool, 4 * capacity);
+        var writer = pool.Rent(capacity + 1);
+        writer.GetSpan(capacity)[..capacity].Clear();
+        writer.Advance(capacity);
+        Ensure(writer.GetSpan(1).Length == 1 && writer.Capacity == 2 * capacity,
+            "previous writes overrode the current lease limit");
+        writer.Advance(0);
+        var last = writer.GetMemory(1);
+        Ensure(last.Length == 1, "memory exposed space beyond the lease");
+        last.Span[0] = 0x25;
+        writer.Advance(1);
+        Ensure(AssertThrows<SharpLinkException>(() => writer.GetSpan(1)).Code == SharpLinkErrorCode.ResourceExhausted,
+            "growth past the lease limit must report resource exhaustion");
+        AssertThrows<SharpLinkException>(() => writer.Advance(1));
+        pool.Return(writer);
+    }
+
+    private static void CheckNormalGrowth(SharpLinkBufferWriterPool pool, int capacity, int hint)
+    {
+        var writer = pool.Rent();
+        writer.GetSpan(capacity)[..capacity].Clear();
+        writer.Advance(capacity);
+        _ = writer.GetSpan(hint);
+        Ensure(writer.Capacity == 2 * capacity, "unexpected extra capacity for ordinary growth");
+        pool.Return(writer);
+    }
+
+    private static void ReturnWrite(SharpLinkBufferWriterPool pool, int count)
+    {
+        var writer = pool.Rent();
+        writer.GetSpan(count)[..count].Clear();
+        writer.Advance(count);
+        pool.Return(writer);
+    }
+
+    [Test]
     public void BoundedLeaseShouldRejectGrowthAndRemainReusable()
     {
         var pool = CreatePool(options => options.InitialCapacity = 16);

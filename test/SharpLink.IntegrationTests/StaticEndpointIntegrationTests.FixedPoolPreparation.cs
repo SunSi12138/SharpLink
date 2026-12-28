@@ -8,7 +8,8 @@ public sealed partial class StaticEndpointIntegrationTests
         const int batchSize = 8;
         const int poolSize = 1 + batchSize + 1; // A pin, a full batch and one more unprepared Session.
         await using var server = await TcpServerScope.StartAsync();
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
+            .DisableImplicitContractBinding()
             .UseTcp("127.0.0.1", server.Port)
             .UseConnectionPool(pool => pool.MinConnections = pool.MaxConnections = poolSize)
             .Build();

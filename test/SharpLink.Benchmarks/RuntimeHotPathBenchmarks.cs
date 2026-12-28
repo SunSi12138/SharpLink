@@ -24,7 +24,7 @@ public class RuntimeHotPathBenchmarks
     private readonly SharpLinkCallContextSnapshot _callContext =
         new("benchmark", null, default, TimeProvider.System);
     private SharpLinkRuntimeContext _context = null!;
-    private PendingRequestTable _pending = null!;
+    private OutboundPendingTable _pending = null!;
     private byte[] _responsePayload = null!;
     private ReadOnlySequence<byte> _requestFrame;
     private ReadOnlySequence<byte> _metadataFrame;
@@ -34,7 +34,7 @@ public class RuntimeHotPathBenchmarks
     public void Setup()
     {
         _context = new SharpLinkRuntimeContextBuilder().Build();
-        _pending = new PendingRequestTable(
+        _pending = new OutboundPendingTable(
             65_536,
             _context.Codecs,
             BenchmarkPendingCallOwner.Instance,
@@ -65,7 +65,8 @@ public class RuntimeHotPathBenchmarks
             ProtocolV2FrameType.Request,
             ProtocolV2FrameFlags.None,
             1);
-        _frameWriter.Advance(ProtocolV2Constants.RequestPrefixBytes);
+        BinaryPrimitives.WriteUInt64LittleEndian(_frameWriter.GetSpan(8), RpcRouteId.Pack(11, 22).RawValue);
+        _frameWriter.Advance(ProtocolV3Constants.RequestPrefixBytes);
         ProtocolV2FrameWriter.EndFrame(_frameWriter, token);
         return _frameWriter.WrittenCount;
     }
@@ -80,15 +81,15 @@ public class RuntimeHotPathBenchmarks
     }
 
     [Benchmark]
-    public ProtocolV2FrameHeader ParseContiguousRequest()
+    public (byte Type, byte Flags, ulong RequestId) ParseContiguousRequest()
         => Parse(_requestFrame);
 
     [Benchmark]
-    public ProtocolV2FrameHeader ParseContiguousMetadataRequest()
+    public (byte Type, byte Flags, ulong RequestId) ParseContiguousMetadataRequest()
         => Parse(_metadataFrame);
 
     [Benchmark]
-    public ProtocolV2FrameHeader ParseSegmentedMetadataRequest()
+    public (byte Type, byte Flags, ulong RequestId) ParseSegmentedMetadataRequest()
         => Parse(_segmentedMetadataFrame);
 
     [Benchmark(Baseline = true)]
@@ -99,11 +100,11 @@ public class RuntimeHotPathBenchmarks
     [Benchmark]
     public SharpLinkCallContextValue ProjectCallContext() => _callContext.Call;
 
-    private ProtocolV2FrameHeader Parse(ReadOnlySequence<byte> frame)
+    private (byte Type, byte Flags, ulong RequestId) Parse(ReadOnlySequence<byte> frame)
     {
         if (!ProtocolV2FrameParser.TryReadFrame(ref frame, _limits, out var header, out _))
             throw new InvalidOperationException("Benchmark frame was incomplete.");
-        return header;
+        return ((byte)header.Type, (byte)header.Flags, header.RequestId);
     }
 
     private static byte[] CreateRequestFrame(bool includeMetadata)
@@ -113,17 +114,17 @@ public class RuntimeHotPathBenchmarks
             ? ProtocolV2FrameFlags.HasMetadata
             : ProtocolV2FrameFlags.None;
         var token = ProtocolV2FrameWriter.BeginFrame(writer, ProtocolV2FrameType.Request, flags, 1);
-        var prefix = writer.GetSpan(ProtocolV2Constants.RequestPrefixBytes);
-        BinaryPrimitives.WriteInt64LittleEndian(prefix, 11);
-        BinaryPrimitives.WriteInt64LittleEndian(prefix[8..], 22);
-        writer.Advance(ProtocolV2Constants.RequestPrefixBytes);
+        var prefix = writer.GetSpan(ProtocolV3Constants.RequestPrefixBytes);
+        BinaryPrimitives.WriteUInt64LittleEndian(prefix, RpcRouteId.Pack(11, 22).RawValue);
+        writer.Advance(ProtocolV3Constants.RequestPrefixBytes);
         if (includeMetadata)
         {
             var metadata = new SharpLinkMetadata(
                 new KeyValuePair<string, string>("trace-id", "0123456789abcdef"),
                 new KeyValuePair<string, string>("tenant", "benchmark"));
             var length = ProtocolV2PayloadCodec.GetMetadataPayloadLength(metadata);
-            ProtocolV2PayloadCodec.WriteVarUInt32(writer, checked((uint)length));
+            BinaryPrimitives.WriteInt32LittleEndian(writer.GetSpan(sizeof(int)), length);
+            writer.Advance(sizeof(int));
             ProtocolV2PayloadCodec.WriteMetadata(writer, metadata);
         }
         ProtocolV2FrameWriter.EndFrame(writer, token);
@@ -182,13 +183,12 @@ public class ServerRequestEnvelopeBenchmarks
             new BenchmarkTransport("request-envelope"),
             new RpcSessionCreationOptions(RpcSessionRole.Server, _context));
         _flags = ProtocolV2FrameFlags.HasReturn;
-        var bytes = new byte[ProtocolV2Constants.RequestPrefixBytes + (Timed ? sizeof(long) : 0) + sizeof(int)];
-        BinaryPrimitives.WriteInt64LittleEndian(bytes, 11);
-        BinaryPrimitives.WriteInt64LittleEndian(bytes.AsSpan(sizeof(long)), 22);
+        var bytes = new byte[ProtocolV3Constants.RequestPrefixBytes + (Timed ? sizeof(long) : 0) + sizeof(int)];
+        BinaryPrimitives.WriteUInt64LittleEndian(bytes, RpcRouteId.Pack(11, 22).RawValue);
         if (Timed)
         {
             _flags |= ProtocolV2FrameFlags.HasTimeBudget | ProtocolV2FrameFlags.Cancellable;
-            BinaryPrimitives.WriteInt64LittleEndian(bytes.AsSpan(ProtocolV2Constants.RequestPrefixBytes),
+            BinaryPrimitives.WriteInt64LittleEndian(bytes.AsSpan(ProtocolV3Constants.RequestPrefixBytes),
                 TimeSpan.TicksPerSecond);
         }
         BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(bytes.Length - sizeof(int)), 42);
@@ -213,7 +213,7 @@ public class ServerRequestEnvelopeBenchmarks
     {
         var envelope = ServerRequestEnvelopeReader.Read(
             _session, payload, _flags, SharpLinkProtocolOptions.DefaultMaxMetadataBytes, TimeProvider.System);
-        return envelope.InterfaceHash ^ envelope.MethodHash ^ envelope.Arguments.Length ^ (envelope.RpcDeadline.HasValue ? 1L : 0L);
+        return unchecked((long)envelope.RouteId.RawValue) ^ envelope.Arguments.Length ^ (envelope.RpcDeadline.HasValue ? 1L : 0L);
     }
 }
 

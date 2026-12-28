@@ -20,7 +20,7 @@ internal static class Issue805HostLoggerBoundaryChecks
     {
         foreach (var builder in new[]
         {
-            typeof(SharpClientBuilder),
+            typeof(SharpLinkClientBuilder),
             typeof(SharpLinkServerBuilder),
             typeof(SharpLinkMultiClusterClientBuilder)
         })
@@ -38,11 +38,11 @@ internal static class Issue805HostLoggerBoundaryChecks
         using var host = new MarkerLoggerFactory();
         using var user = new MarkerLoggerFactory();
 
-        var clientFirst = SharpClientBuilder.Create().UseLoggerFactory(user);
+        var clientFirst = SharpLinkClientBuilder.Create().UseLoggerFactory(user);
         clientFirst.UseLoggerFactoryIfUnset(host);
         EnsureLogger(clientFirst, user);
 
-        var clientAfter = SharpClientBuilder.Create();
+        var clientAfter = SharpLinkClientBuilder.Create();
         clientAfter.UseLoggerFactoryIfUnset(host);
         clientAfter.UseLoggerFactory(user);
         EnsureLogger(clientAfter, user);
@@ -65,8 +65,8 @@ internal static class Issue805HostLoggerBoundaryChecks
 
         foreach (var coordinatorFirst in new[] { true, false })
         {
-            SharpClientBuilder first = null!;
-            SharpClientBuilder second = null!;
+            SharpLinkClientBuilder first = null!;
+            SharpLinkClientBuilder second = null!;
             var multi = SharpLinkMultiClusterClientBuilder.Create()
                 .UseGeneratedDiscoverySources(
                     new FixedGeneratedManifestSource([]),
@@ -103,7 +103,7 @@ internal static class Issue805HostLoggerBoundaryChecks
             EnsureLogger(second, childLogger);
         }
 
-        SharpClientBuilder fallbackChild = null!;
+        SharpLinkClientBuilder fallbackChild = null!;
         var fallback = SharpLinkMultiClusterClientBuilder.Create()
             .UseGeneratedDiscoverySources(
                 new FixedGeneratedManifestSource([]),

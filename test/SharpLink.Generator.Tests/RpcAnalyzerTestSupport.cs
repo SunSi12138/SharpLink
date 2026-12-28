@@ -311,7 +311,7 @@ namespace SharpLink.Abstractions
             """
 using System;
 
-namespace SharpLink.Abstractions
+namespace SharpLink.Abstractions.Generated
 {
     public interface ISharpLinkGeneratedAssemblyManifest { }
 
@@ -347,9 +347,9 @@ namespace SharpLink.Abstractions
         => CreateMetadataReference(
             assemblyName,
             $$"""
-using SharpLink.Abstractions;
+using SharpLink.Abstractions.Generated;
 
-[assembly: SharpLinkGeneratedAssemblyManifestAttribute(typeof(SharpLink.Generated.{{manifestTypeName}}), 5, 2, "3.0.0-test", "sharplink-3.0-api5-prepared-contract-v1")]
+[assembly: SharpLinkGeneratedAssemblyManifestAttribute(typeof(SharpLink.Generated.{{manifestTypeName}}), 6, 3, "4.0.0-test", "sharplink-4.0-api6-route64-schema-v1")]
 
 namespace SharpLink.Generated
 {
@@ -371,7 +371,7 @@ namespace {{assemblyName}}
         => CreateMetadataReference(
             "LegacyServices",
             """
-using SharpLink.Abstractions;
+using SharpLink.Abstractions.Generated;
 
 [assembly: SharpLinkGeneratedAssemblyManifestAttribute(typeof(SharpLink.Generated.LegacyManifest))]
 
@@ -389,9 +389,9 @@ namespace SharpLink.Generated
         => CreateMetadataReference(
             "MalformedServices",
             """
-using SharpLink.Abstractions;
+using SharpLink.Abstractions.Generated;
 
-[assembly: SharpLinkGeneratedAssemblyManifestAttribute(typeof(SharpLink.Generated.MalformedManifest), 5, 2, "3.0.0-test")]
+[assembly: SharpLinkGeneratedAssemblyManifestAttribute(typeof(SharpLink.Generated.MalformedManifest), 6, 3, "4.0.0-test")]
 
 namespace SharpLink.Generated
 {

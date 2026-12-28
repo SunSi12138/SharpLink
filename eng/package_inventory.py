@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""List regular SharpLink packages in publish order and check their packed assets."""
+
+import argparse
+from pathlib import Path
+import xml.etree.ElementTree as ET
+from zipfile import ZipFile
+
+
+# Only direct product dependencies belong here. The SDK embeds its private generator.
+DEPENDENCIES = {
+    "SharpLink.Abstractions": (),
+    "SharpLink.Runtime": ("SharpLink.Abstractions",),
+    "SharpLink.Sdk": ("SharpLink.Abstractions",),
+    "SharpLink.Serializer.SharpPack": ("SharpLink.Abstractions",),
+    "SharpLink.Client": ("SharpLink.Abstractions", "SharpLink.Runtime"),
+    "SharpLink.Compression.Zstd": ("SharpLink.Runtime",),
+    "SharpLink.Server": ("SharpLink.Abstractions", "SharpLink.Client", "SharpLink.Runtime"),
+    "SharpLink.Hosting": ("SharpLink.Abstractions", "SharpLink.Client", "SharpLink.Runtime", "SharpLink.Server"),
+    "SharpLink.Schema": ("SharpLink.Abstractions",),
+    "SharpLink.DynamicClient": ("SharpLink.Client", "SharpLink.Schema"),
+    "SharpLink.Interop.JsonRpc": ("SharpLink.Schema", "SharpLink.Server"),
+}
+PACKAGES = tuple(DEPENDENCIES)
+LEGACY_PACKAGES = PACKAGES[:8]
+TARGETS = ("net10.0", "net11.0")
+
+
+def packages_for_version(version):
+    return LEGACY_PACKAGES if int(version.split(".", 1)[0]) < 4 else PACKAGES
+
+
+def dependency_groups(metadata, name, section):
+    groups = metadata.findall(f"./{{*}}{section}/{{*}}group")
+    targets = [group.get("targetFramework", "") for group in groups]
+    if sorted(targets) != sorted(TARGETS):
+        raise ValueError(f"{name}: expected {section} groups for {TARGETS}, got {targets}")
+    return groups
+
+
+def verify_dependencies(metadata, name, version):
+    expected = DEPENDENCIES[name]
+    if name == "SharpLink.Server" and packages_for_version(version) == LEGACY_PACKAGES:
+        expected = ("SharpLink.Abstractions", "SharpLink.Runtime")
+
+    if metadata.findall("./{*}dependencies/{*}dependency"):
+        raise ValueError(f"{name}: unexpected ungrouped dependency")
+    for group in dependency_groups(metadata, name, "dependencies"):
+        target = group.get("targetFramework")
+        actual = []
+        for dependency in group.findall("./{*}dependency"):
+            product = dependency.get("id", "")
+            if product.casefold().startswith("sharplink."):
+                if dependency.get("version") not in (version, f"[{version}]"):
+                    raise ValueError(f"{name}/{target}: wrong dependency version for {product}")
+                actual.append(product)
+        if sorted(actual) != sorted(expected):
+            raise ValueError(f"{name}/{target}: expected dependencies {expected}, got {actual}")
+
+    if name == "SharpLink.Interop.JsonRpc":
+        for group in dependency_groups(metadata, name, "frameworkReferences"):
+            frameworks = [item.get("name") for item in group.findall("./{*}frameworkReference")]
+            if frameworks != ["Microsoft.AspNetCore.App"]:
+                raise ValueError(f"{name}/{group.get('targetFramework')}: expected Microsoft.AspNetCore.App")
+
+
+def verify_assets(name, entries, symbols):
+    extensions = (".pdb",) if symbols else (".dll", ".xml")
+    expected = [f"lib/{tfm}/{name}{extension}" for tfm in TARGETS for extension in extensions]
+    actual = [item for item in entries if item.casefold().endswith((".dll", ".pdb", ".xml"))
+              and item.casefold().startswith(("lib/", "ref/", "runtimes/"))]
+    if sorted(actual) != sorted(expected):
+        raise ValueError(f"{name}: expected {expected}, got {actual}")
+
+
+def verify_contents(directory, version):
+    for name in packages_for_version(version):
+        with ZipFile(directory / f"{name}.{version}.nupkg") as package:
+            verify_assets(name, package.namelist(), symbols=False)
+            metadata = ET.fromstring(package.read(f"{name}.nuspec")).find("./{*}metadata")
+            if metadata is None:
+                raise ValueError(f"{name}: missing nuspec metadata")
+            verify_dependencies(metadata, name, version)
+        with ZipFile(directory / f"{name}.{version}.snupkg") as symbols:
+            verify_assets(name, symbols.namelist(), symbols=True)
+
+
+def consumer_config(feed):
+    # Keep SharpLink.* pinned to this batch even when the same version is public.
+    template = Path(__file__).resolve().parents[1] / "test/SharpLink.PackageSmoke/NuGet.config"
+    config = ET.parse(template)
+    key = "SharpLink package smoke feed"
+    local = config.findall(f"./packageSources/add[@key='{key}']")
+    rules = config.findall(f"./packageSourceMapping/packageSource[@key='{key}']/package")
+    if len(local) != 1 or [rule.get("pattern") for rule in rules] != ["SharpLink.*"]:
+        raise ValueError("Expected the local SharpLink package source mapping")
+    local[0].set("value", str(feed.resolve(strict=True)))
+    return config
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", help="Select a release line (default: current)")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--verify", type=Path, help="Check archives from this directory")
+    actions.add_argument("--consumer-config", type=Path, nargs=2, metavar=("FEED", "CONFIG"),
+                         help="Write a NuGet.config bound to this feed")
+    options = parser.parse_args()
+    if options.verify:
+        if not options.version:
+            parser.error("--verify requires --version")
+        verify_contents(options.verify, options.version)
+    elif options.consumer_config:
+        feed, output = options.consumer_config
+        consumer_config(feed).write(output, encoding="utf-8", xml_declaration=True)
+    else:
+        packages = packages_for_version(options.version) if options.version else PACKAGES
+        print(*packages, sep="\n")
+
+
+if __name__ == "__main__":
+    main()

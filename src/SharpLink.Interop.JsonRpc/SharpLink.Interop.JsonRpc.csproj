@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Optional JSON-RPC 2.0 HTTP, WebSocket and NDJSON gateway for SharpLink generated services.</Description>
+    <IsAotCompatible>true</IsAotCompatible>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <ProjectReference Include="../SharpLink.Server/SharpLink.Server.csproj" />
+    <ProjectReference Include="../SharpLink.Schema/SharpLink.Schema.csproj" />
+  </ItemGroup>
+</Project>

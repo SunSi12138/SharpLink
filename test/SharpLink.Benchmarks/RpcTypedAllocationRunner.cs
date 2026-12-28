@@ -52,7 +52,7 @@ internal static class RpcTypedAllocationRunner
         internal int Expected(int key) => (key + (Server ? 17 : 0)) * (Client ? 3 : 1);
     }
 
-    private sealed class Hook(bool serverSide, bool deadline) : ISharpLinkResponseInterceptor<int>
+    private sealed class Hook(bool serverSide, bool deadline)
     {
         internal int Hits;
 
@@ -137,7 +137,7 @@ internal static class RpcTypedAllocationRunner
         using var input = process.StandardOutput.BaseStream;
         using var output = process.StandardInput.BaseStream;
         var diagnostics = process.StandardError.ReadToEndAsync();
-        var cb = SharpClientBuilder.Create().UseTcp(IPAddress.Loopback.ToString(), checked((int)ReceiveInt(input)))
+        var cb = SharpLinkClientBuilder.Create().UseTcp(IPAddress.Loopback.ToString(), checked((int)ReceiveInt(input)))
             .UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20));
         if (cell.Deadline)
             cb.UseRequestTimeout(TimeSpan.FromSeconds(cell.Terminal ? 1 : 5));
@@ -145,7 +145,7 @@ internal static class RpcTypedAllocationRunner
             cb.DisableRequestTimeout();
         var hook = new Hook(false, cell.Deadline);
         if (cell.Client)
-            cb.AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.Response<int>(hook));
+            cb.AddInterceptor(SharpLinkInterceptorRegistration.Response<int>(hook.OnResponse));
 
         await using var client = (SharpLinkClient)cb.Build();
         await client.ConnectAsync(guard.Token).ConfigureAwait(false);
@@ -184,8 +184,10 @@ internal static class RpcTypedAllocationRunner
         var windows = new List<Sample>(counts.Length);
         var observeSource = cell.Token || cell.Terminal;
         var key = 0;
-        for (var id = 0; id < counts.Length; id++)
+        var resampled = false;
+        while (windows.Count < counts.Length)
         {
+            var id = windows.Count;
             guard.Token.ThrowIfCancellationRequested();
             guard.CancelAfter(PeerWatchdog);
             var count = Math.Max(counts[id], 0);
@@ -212,8 +214,10 @@ internal static class RpcTypedAllocationRunner
                     pending++;
                 if (!held)
                 {
-                    if (await call.ConfigureAwait(false) != cell.Expected(key))
-                        throw new InvalidOperationException("Typed result mismatch.");
+                    var result = await call.ConfigureAwait(false);
+                    if (result != cell.Expected(key))
+                        throw new InvalidOperationException(
+                            $"Typed result mismatch: profile={profile} window={id} key={key} result={result} expected={cell.Expected(key)}.");
                     continue;
                 }
 
@@ -245,16 +249,36 @@ internal static class RpcTypedAllocationRunner
                 throw new InvalidOperationException("Unexpected typed peer window.");
             var attempts = ReceiveInt(input);
             var serverHits = ReceiveInt(input);
-            var serverHeld = ReceiveInt(input) == 1;
+            var registered = ReceiveInt(input);
             var consumed = ReceiveInt(input);
             var remote = new Side(ReceiveInt(input), ReceiveInt(input), ReceiveInt(input));
-            if (attempts != count || pending != count || serverHeld != held || consumed != (held ? 1 : 0) ||
-                hook.Hits - hits != (cell.Client && !held ? count : 0) ||
-                (!held && serverHits != (cell.Server ? count : 0)))
-                throw new InvalidOperationException("Typed calls, pending operations or hook totals differ.");
+            var clientHits = hook.Hits - hits;
+            var expectedClientHits = cell.Client && !held ? count : 0;
+            var expectedServerHits = cell.Server ? count : 0;
+            var expectedHeld = held ? 1 : 0;
             var kind = id == 0 ? "warmup" : counts[id] < 0 ? "injected-tail" : count == 0 ? "control" : cell.Outcome;
-            windows.Add(new Sample(id, kind, count, pending, attempts, hook.Hits - hits, serverHits, serverHeld, consumed,
-                new Side(start, logical, end), remote, source));
+            var sample = new Sample(id, kind, count, pending, attempts, clientHits, serverHits, registered == 1, consumed,
+                new Side(start, logical, end), remote, source);
+            var countsMatch = attempts == count && registered == expectedHeld && consumed == expectedHeld &&
+                clientHits == expectedClientHits && (held ? serverHits >= 0 && serverHits <= count : serverHits == expectedServerHits);
+            // The TCP response can win the race with the caller's first IsCompleted read.
+            // Keep the rejected evidence in runner.log and issue a whole new window with
+            // fresh keys on the same drained session. Never replay an individual RPC.
+            if (countsMatch && !resampled && !cell.Terminal && pending > 0 && pending < count &&
+                IsOrdered(sample.Client) && IsOrdered(sample.Server) &&
+                (cell.Token ? source is { Count: 1, AllocatedBytes: > 0 } : source is null))
+            {
+                Console.Error.WriteLine(
+                    $"Resampling one typed window: profile={profile} completedBeforeObservation={count - pending} original={sample}");
+                resampled = true;
+                continue;
+            }
+            if (!countsMatch || pending != count)
+                throw new InvalidOperationException(
+                    $"Typed calls, pending operations or hook totals differ. profile={profile} window={id} calls={count} " +
+                    $"attempts={attempts} pending={pending} registered={registered} consumed={consumed} expectedHeld={expectedHeld} " +
+                    $"clientHits={clientHits}/{expectedClientHits} serverHits={serverHits}/{expectedServerHits} held={held}.");
+            windows.Add(sample);
         }
 
         // With both hooks off, no response interceptor can attest the configured deadline.
@@ -317,6 +341,10 @@ internal static class RpcTypedAllocationRunner
         }, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }).ConfigureAwait(false);
     }
 
+    private static bool IsOrdered(Side side)
+        => side.StartAllocatedBytes >= 0 && side.StartAllocatedBytes <= side.LogicalAllocatedBytes &&
+            side.LogicalAllocatedBytes <= side.DrainedAllocatedBytes;
+
     private static async Task ServeAsync(Cell cell)
     {
         using var input = Console.OpenStandardInput();
@@ -330,7 +358,7 @@ internal static class RpcTypedAllocationRunner
         else
             sb.ReplaceService<IRpcUnaryFeatureProbe>(service);
         if (cell.Server)
-            sb.AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.Response<int>(hook));
+            sb.AddInterceptor(SharpLinkInterceptorRegistration.Response<int>(hook.OnResponse));
         var port = ((IPEndPoint)sb.Transport!.LocalEndPoint!).Port;
         await using var server = (SharpLinkServer)sb.Build();
         await server.StartAsync().ConfigureAwait(false);
@@ -350,10 +378,19 @@ internal static class RpcTypedAllocationRunner
             connection.PreparedBindings.Snapshot().Users == 0 && session.QueuedSendBytes == 0 &&
             session.HasPendingSendPumpIdleWait;
         var counts = cell.Counts;
-        for (var id = 0; id < counts.Length; id++)
+        var resampledCalls = 0;
+        var nextId = 0;
+        while (nextId < counts.Length)
         {
-            if (input.ReadByte() != (int)Command.Begin || ReceiveInt(input) != id)
+            if (input.ReadByte() != (int)Command.Begin)
                 throw new InvalidOperationException("Unexpected typed Begin.");
+            var id = checked((int)ReceiveInt(input));
+            if (id == nextId)
+                nextId++;
+            else if (!cell.Terminal && resampledCalls == 0 && id >= 0 && id == nextId - 1 && counts[id] > 0)
+                resampledCalls = counts[id];
+            else
+                throw new InvalidOperationException($"Unexpected typed window {id}, expected {nextId}.");
             WaitUntil(drained);
             var count = Math.Max(0, counts[id]);
             var before = service.Attempts;
@@ -422,7 +459,7 @@ internal static class RpcTypedAllocationRunner
             Ack(output);
         }
         if (input.ReadByte() != (int)Command.Stop ||
-            service.Attempts != (cell.VerifyDeadline ? 3 : 2) + counts.Where(n => n > 0).Sum())
+            service.Attempts != (cell.VerifyDeadline ? 3 : 2) + counts.Where(n => n > 0).Sum() + resampledCalls)
             throw new InvalidOperationException("Missing post-window Session reuse or unexpected extra attempt.");
         WaitUntil(drained);
         await server.StopAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);

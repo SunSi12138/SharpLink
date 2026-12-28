@@ -15,6 +15,16 @@ on:
       - '.github/actions/package-smoke/**'
       - '.github/actions/setup-dotnet/**'
       - '.github/actions/verify-packages/**'
+      - '.github/actions/verify-cli/**'
+      - '.github/actions/interop-smoke/**'
+      - 'eng/package_inventory.py'
+      - 'eng/verify-cli-package.py'
+      - 'eng/tests/test_verify_cli_package.py'
+      - 'src/SharpLink.Cli/**'
+      - 'src/SharpLink.DynamicClient/**'
+      - 'src/SharpLink.Schema/**'
+      - 'src/SharpLink.Interop.JsonRpc/**'
+      - 'test/SharpLink.DynamicClient.AotSmoke/**'
       - '.github/workflows/pr-package-smoke.yml'
       - 'eng/run-packaged-trim-smoke.py'
       - 'eng/tests/test_packaged_trim_smoke.py'
@@ -70,6 +80,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  interop-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-dotnet
+      - uses: ./.github/actions/interop-smoke
+
   package-smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -109,6 +127,10 @@ jobs:
 
       - name: Verify NuGet package contracts
         uses: ./.github/actions/verify-packages
+
+      - name: Verify tool package and regenerated contracts
+        id: cli
+        uses: ./.github/actions/verify-cli
 
       - name: Verify reviewed public API
         shell: bash

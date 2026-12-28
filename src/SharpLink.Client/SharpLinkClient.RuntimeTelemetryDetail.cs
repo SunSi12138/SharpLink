@@ -10,7 +10,7 @@ internal sealed partial class SharpLinkClient : ISharpLinkTelemetryDetailControl
         return new SharpLinkTelemetryDetailPolicySnapshot(current.Generation, current.Mode);
     }
 
-    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkTelemetryDetailControl.TryUpdateTelemetryDetailPolicy(
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkTelemetryDetailControl.UpdateTelemetryDetailPolicy(
         SharpLinkTelemetryDetailMode mode)
     {
         SharpLinkTelemetryDetailExtensions.Validate(mode);

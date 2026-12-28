@@ -45,7 +45,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 "real independent client and server contracts and original service register");
             await server.StartAsync(ct);
             await client.ConnectAsync(ct);
-            var b = client.CreateProxy<IShutdownCleanupProbe>();
+            var b = client.CreateProxy<IShutdownCleanupProbe>(new RpcProxyOptions { RequireExplicitPreparation = true });
             await b.PrepareAsync(bound, ct);
             cl.Capture(client);
             await cl.Proxy.Prepare(bound, ct);

@@ -13,16 +13,18 @@ if [[ "${SHARPLINK_ALLOW_DIRTY_PACKAGE_VERIFY:-false}" != "true" ]] &&
   exit 1
 fi
 
-PACKAGES=(
-  SharpLink.Abstractions
-  SharpLink.Client
-  SharpLink.Compression.Zstd
-  SharpLink.Hosting
-  SharpLink.Runtime
-  SharpLink.Sdk
-  SharpLink.Serializer.SharpPack
-  SharpLink.Server
-)
+if [[ -z "$EXPECTED_VERSION" ]]; then
+  candidates=("$ARTIFACT_DIR/SharpLink.Abstractions."*.nupkg)
+  if [[ ${#candidates[@]} -ne 1 || ! -f "${candidates[0]}" ]]; then
+    echo "Expected exactly one SharpLink.Abstractions nupkg in $ARTIFACT_DIR." >&2
+    exit 1
+  fi
+  EXPECTED_VERSION="${candidates[0]#"$ARTIFACT_DIR/SharpLink.Abstractions."}"
+  EXPECTED_VERSION="${EXPECTED_VERSION%.nupkg}"
+fi
+package_ids="$(python3 -B "$ROOT/eng/package_inventory.py" --version "$EXPECTED_VERSION")"
+PACKAGES=()
+while IFS= read -r package_id; do PACKAGES+=("$package_id"); done <<< "$package_ids"
 
 # Reject obsolete and stray packages as well as missing expected packages.
 shopt -s nullglob dotglob
@@ -47,23 +49,10 @@ for package_id in "${PACKAGES[@]}"; do
 
   nupkg="${nupkg_candidates[0]}"
   snupkg="${snupkg_candidates[0]}"
-  version="${nupkg#"$ARTIFACT_DIR/$package_id."}"
-  version="${version%.nupkg}"
-  if [[ -z "$EXPECTED_VERSION" ]]; then
-    EXPECTED_VERSION="$version"
-  elif [[ "$version" != "$EXPECTED_VERSION" ]]; then
-    echo "$package_id has version $version; expected $EXPECTED_VERSION." >&2
-    exit 1
-  fi
-
-  for tfm in net10.0 net11.0; do
-    unzip -Z1 "$nupkg" | grep -Fx "lib/$tfm/$package_id.dll" >/dev/null
-    unzip -Z1 "$nupkg" | grep -Fx "lib/$tfm/$package_id.xml" >/dev/null
-    unzip -Z1 "$snupkg" | grep -Fx "lib/$tfm/$package_id.pdb" >/dev/null
-  done
   unzip -Z1 "$nupkg" | grep -Fx "sharplink-icon.png" >/dev/null
   python3 "$ROOT/eng/verify-package-identities.py" "$nupkg" "$snupkg" "$package_id" "$EXPECTED_VERSION" "$EXPECTED_COMMIT"
 done
+python3 -B "$ROOT/eng/package_inventory.py" --verify "$ARTIFACT_DIR" --version "$EXPECTED_VERSION"
 
 python3 - "$ARTIFACT_DIR/SharpLink.Sdk.$EXPECTED_VERSION.nupkg" \
   "$ROOT/src/SharpLink.Generator/SharpLink.Generator.AnalyzerDependencies.props" <<'PYTHON'

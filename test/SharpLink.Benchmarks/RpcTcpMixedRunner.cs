@@ -133,7 +133,7 @@ internal static partial class RpcTcpMixedRunner
         if (ReceiveInt(input) != peer.Id)
             throw new InvalidOperationException("Unexpected TCP server process.");
 
-        await using var client = (SharpLinkClient)SharpClientBuilder.Create()
+        await using var client = (SharpLinkClient)SharpLinkClientBuilder.Create()
             .UseTcp(IPAddress.Loopback.ToString(), port)
             .UseHeartbeat(TimeSpan.FromHours(3), TimeSpan.FromHours(6))
             .UseConnectionPool(pool => pool.MinConnections = pool.MaxConnections = cell.Connections)

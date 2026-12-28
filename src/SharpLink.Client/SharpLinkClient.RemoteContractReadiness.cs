@@ -38,7 +38,7 @@ internal sealed partial class SharpLinkClient
 
     private async ValueTask WaitForRemoteContractCoreAsync(
         long contractId,
-        RpcHash128 rpcAssemblyHash,
+        RpcHash128? rpcAssemblyHash,
         RpcHash128? previousRpcAssemblyHash,
         CancellationToken cancellationToken)
     {
@@ -66,7 +66,7 @@ internal sealed partial class SharpLinkClient
                     missing = true;
                     continue;
                 }
-                if (remoteHash != rpcAssemblyHash)
+                if (rpcAssemblyHash is { } expected && remoteHash != expected)
                 {
                     if (remoteHash == previousRpcAssemblyHash)
                     {
@@ -76,7 +76,7 @@ internal sealed partial class SharpLinkClient
                     throw new SharpLinkException(
                         SharpLinkErrorCode.FailedPrecondition,
                         $"RPC assembly compatibility mismatch for contract {contractId}. " +
-                        $"Local RpcAssemblyHash='{rpcAssemblyHash}', remote RpcAssemblyHash='{remoteHash}', " +
+                        $"Local RpcAssemblyHash='{expected}', remote RpcAssemblyHash='{remoteHash}', " +
                         $"session='{binding.Session.Id}', remote manifest generation={binding.Manifest.Generation}.");
                 }
             }

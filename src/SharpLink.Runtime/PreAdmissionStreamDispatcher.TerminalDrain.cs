@@ -12,7 +12,7 @@ internal sealed partial class PreAdmissionStreamDispatcher
         get
         {
             lock (_gate)
-                return _discarding;
+                return IsDrainingLocked || _retireRequested && !_activating;
         }
     }
 }

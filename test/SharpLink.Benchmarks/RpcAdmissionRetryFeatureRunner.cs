@@ -126,7 +126,7 @@ internal static class RpcAdmissionRetryFeatureRunner
             });
         var port = ((IPEndPoint)sb.Transport!.LocalEndPoint!).Port;
         await using var server = (SharpLinkServer)sb.Build();
-        await using var client = (SharpLinkClient)SharpClientBuilder.Create()
+        await using var client = (SharpLinkClient)SharpLinkClientBuilder.Create()
             .UseTcp(IPAddress.Loopback.ToString(), port)
             .UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20))
             .UseRequestTimeout(FeatureAdmissionRetryService.Budget)
@@ -329,7 +329,7 @@ internal static class RpcAdmissionRetryFeatureRunner
 
         void PublishTimeout(TimeSpan timeout)
         {
-            if (!client.TryUpdateRequestTimeout(timeout).Succeeded || client.GetRequestTimeoutPolicySnapshot().Timeout != timeout)
+            if (!client.UpdateRequestTimeout(timeout).Succeeded || client.GetRequestTimeoutPolicySnapshot().Timeout != timeout)
                 throw new InvalidOperationException("Product timeout policy did not change.");
         }
 

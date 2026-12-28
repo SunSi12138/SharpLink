@@ -14,7 +14,8 @@ public sealed partial class DynamicEndpointIntegrationTests
             [Endpoint("first", first.Port, "blue"), Endpoint("second", second.Port, "green")]));
         var counter = new RuntimeSelectionConnectCounter();
         var sockets = SharpLinkTransportFactories.Sockets();
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
+            .DisableImplicitContractBinding()
             .UseHeartbeatInterval(TimeSpan.FromMilliseconds(100))
             .UseEndpointResolver(
                 resolver,
@@ -36,7 +37,7 @@ public sealed partial class DynamicEndpointIntegrationTests
         var service = proxy.Service;
         Ensure(await service.GetEndpointIdAsync() == "first", "initial dynamic selector should route to first");
 
-        client.UpdateEndpointSelector(new IdSelector("second"));
+        client.UpdateEndpointSelector(new IdSelector("second")).RequirePublished();
         Ensure(await service.GetEndpointIdAsync() == "second",
             "a live dynamic client should route its next physical attempt with the new selector");
         Ensure(counter.Count == 2,
@@ -57,9 +58,9 @@ public sealed partial class DynamicEndpointIntegrationTests
         {
             for (var iteration = 0; iteration < 256; iteration++)
             {
-                client.UpdateEndpointSelector(new IdSelector((iteration & 1) == 0 ? "first" : "third"));
+                client.UpdateEndpointSelector(new IdSelector((iteration & 1) == 0 ? "first" : "third")).RequirePublished();
             }
-            client.UpdateEndpointSelector(new IdSelector("third"));
+            client.UpdateEndpointSelector(new IdSelector("third")).RequirePublished();
         });
         await Task.WhenAll(topologyUpdate, policyUpdates);
 

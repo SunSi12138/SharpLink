@@ -1,5 +1,3 @@
-using System.Runtime.CompilerServices;
-
 namespace SharpLink.Client;
 
 internal sealed partial class SharpLinkClient : ISharpLinkClientConnectionPoolSizingControl
@@ -13,7 +11,7 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientConnectionPoolSi
         {
             if (_cluster is not null)
             {
-                var options = GetClusterOptions(_cluster);
+                var options = _cluster.Options;
                 return new SharpLinkConnectionPoolSizingSnapshot(
                     _connectionPoolSizingGeneration,
                     SharpLinkConnectionPoolSizingKind.EndpointCluster,
@@ -31,17 +29,17 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientConnectionPoolSi
         }
     }
 
-    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientConnectionPoolSizingControl.TryUpdateFixedConnectionPoolSizing(
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientConnectionPoolSizingControl.UpdateFixedConnectionPoolSizing(
         int minConnections,
         int maxConnections)
-        => TryUpdateFixedConnectionPoolSizingCore(minConnections, maxConnections);
+        => UpdateFixedConnectionPoolSizingCore(minConnections, maxConnections);
 
-    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientConnectionPoolSizingControl.TryUpdateClusterConnectionPoolSizing(
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientConnectionPoolSizingControl.UpdateClusterConnectionPoolSizing(
         int maxConnections,
         int maxConnectionsPerEndpoint)
-        => TryUpdateClusterConnectionPoolSizingCore(maxConnections, maxConnectionsPerEndpoint);
+        => UpdateClusterConnectionPoolSizingCore(maxConnections, maxConnectionsPerEndpoint);
 
-    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateFixedConnectionPoolSizingCore(
+    private SharpLinkRuntimeConfigurationUpdateResult UpdateFixedConnectionPoolSizingCore(
         int minConnections,
         int maxConnections)
     {
@@ -54,7 +52,7 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientConnectionPoolSi
             if (_cluster is not null)
             {
                 return ModeConflict(
-                    "The active Client uses an endpoint cluster. Use TryUpdateClusterConnectionPoolSizing instead.");
+                    "The active Client uses an endpoint cluster. Use UpdateClusterConnectionPoolSizing instead.");
             }
             if (_connectionPoolOptions.MinConnections == minConnections &&
                 _connectionPoolOptions.MaxConnections == maxConnections)
@@ -72,7 +70,7 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientConnectionPoolSi
         return SharpLinkRuntimeConfigurationUpdateResult.Success();
     }
 
-    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateClusterConnectionPoolSizingCore(
+    private SharpLinkRuntimeConfigurationUpdateResult UpdateClusterConnectionPoolSizingCore(
         int maxConnections,
         int maxConnectionsPerEndpoint)
     {
@@ -85,7 +83,7 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientConnectionPoolSi
             if (_cluster is null)
             {
                 return ModeConflict(
-                    "The active Client uses a fixed endpoint pool. Use TryUpdateFixedConnectionPoolSizing instead.");
+                    "The active Client uses a fixed endpoint pool. Use UpdateFixedConnectionPoolSizing instead.");
             }
             if (maxConnections < _maximumReadinessWaitThreshold)
             {
@@ -94,7 +92,7 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientConnectionPoolSi
                     nameof(maxConnections));
             }
 
-            var options = GetClusterOptions(_cluster);
+            var options = _cluster.Options;
             if (options.MaxConnections == maxConnections &&
                 options.MaxConnectionsPerEndpoint == maxConnectionsPerEndpoint)
             {
@@ -201,10 +199,10 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientConnectionPoolSi
 
     private bool ReconcileClusterPoolSizing(IEndpointClusterRuntime cluster)
     {
-        var options = GetClusterOptions(cluster);
+        var options = cluster.Options;
         var ready = cluster.CaptureReadyConnections();
         if (ready.Length == 0)
-            return HasInFlightClusterConnections(cluster);
+            return cluster.HasInFlightConnections();
 
         var remaining = new List<ClientConnection>(ready);
         var groups = remaining
@@ -221,7 +219,7 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientConnectionPoolSi
             var surplus = group.Length - options.MaxConnectionsPerEndpoint;
             for (var index = 0; surplus > 0 && index < group.Length; index++)
             {
-                if (!TryBeginResizeRetirement(cluster, group[index], options.MaxRetiringConnections))
+                if (!cluster.TryBeginResizeRetirement(group[index]))
                     continue;
                 remaining.Remove(group[index]);
                 surplus--;
@@ -247,7 +245,7 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientConnectionPoolSi
                 var count = endpointCounts[key];
                 if (count == 1 && readyEndpointCount <= _maximumReadinessWaitThreshold)
                     continue;
-                if (!TryBeginResizeRetirement(cluster, candidate, options.MaxRetiringConnections))
+                if (!cluster.TryBeginResizeRetirement(candidate))
                     continue;
 
                 endpointCounts[key] = count - 1;
@@ -264,92 +262,6 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientConnectionPoolSi
             .Any(group => group.Count() > options.MaxConnectionsPerEndpoint);
         return after.Length > options.MaxConnections ||
                perEndpointExceeded ||
-               HasInFlightClusterConnections(cluster);
+               cluster.HasInFlightConnections();
     }
-
-    private static bool TryBeginResizeRetirement(
-        IEndpointClusterRuntime cluster,
-        ClientConnection connection,
-        int maxRetiringConnections)
-    {
-        if (!connection.CanAcceptCalls)
-            return false;
-
-        // Serialize the capacity check and the normal cluster retirement transition under the
-        // cluster's own gate. MarkConnectionDraining is deliberately re-entered while that gate is
-        // held so its existing retiring collection becomes the single reservation domain for both
-        // resize and GoAway/topology retirement. No second resize-owned retiring set exists.
-        var gate = GetClusterGate(cluster);
-        lock (gate)
-        {
-            if (!connection.CanAcceptCalls)
-                return false;
-            if (connection.ActiveCallCount != 0 &&
-                GetClusterRetiringConnectionCountLocked(cluster) >= maxRetiringConnections)
-            {
-                return false;
-            }
-
-            cluster.MarkConnectionDraining(connection);
-            return connection.State != ClientConnectionState.Ready;
-        }
-    }
-
-    private static int GetClusterRetiringConnectionCountLocked(IEndpointClusterRuntime cluster)
-        => cluster switch
-        {
-            StaticClusterRuntime staticCluster => GetStaticClusterRetiringConnections(staticCluster).Count,
-            DynamicClusterRuntime dynamicCluster => GetDynamicClusterConnections(dynamicCluster).RetiringConnectionCount,
-            _ => 0
-        };
-
-    private static Lock GetClusterGate(IEndpointClusterRuntime cluster)
-        => cluster switch
-        {
-            StaticClusterRuntime staticCluster => GetStaticClusterGate(staticCluster),
-            DynamicClusterRuntime dynamicCluster => GetDynamicClusterGate(dynamicCluster),
-            _ => throw new UnreachableException()
-        };
-
-    private static bool HasInFlightClusterConnections(IEndpointClusterRuntime cluster)
-        => cluster switch
-        {
-            StaticClusterRuntime staticCluster => GetStaticClusterEndpoints(staticCluster)
-                .Any(static endpoint => endpoint.ConnectingCount != 0),
-            DynamicClusterRuntime dynamicCluster => GetDynamicClusterTopology(dynamicCluster).States
-                .Any(static endpoint => endpoint.ConnectingCount != 0),
-            _ => false
-        };
-
-    private static SharpLinkClusterOptions GetClusterOptions(IEndpointClusterRuntime cluster)
-        => cluster switch
-        {
-            StaticClusterRuntime staticCluster => GetStaticClusterOptions(staticCluster),
-            DynamicClusterRuntime dynamicCluster => GetDynamicClusterOptions(dynamicCluster),
-            _ => throw new UnreachableException()
-        };
-
-    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_options")]
-    private static extern ref SharpLinkClusterOptions GetStaticClusterOptions(StaticClusterRuntime cluster);
-
-    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_options")]
-    private static extern ref SharpLinkClusterOptions GetDynamicClusterOptions(DynamicClusterRuntime cluster);
-
-    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_gate")]
-    private static extern ref Lock GetStaticClusterGate(StaticClusterRuntime cluster);
-
-    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_gate")]
-    private static extern ref Lock GetDynamicClusterGate(DynamicClusterRuntime cluster);
-
-    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_retiringConnections")]
-    private static extern ref HashSet<ClientConnection> GetStaticClusterRetiringConnections(StaticClusterRuntime cluster);
-
-    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_connections")]
-    private static extern ref DynamicClusterConnectionState GetDynamicClusterConnections(DynamicClusterRuntime cluster);
-
-    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_endpoints")]
-    private static extern ref StaticClientRuntimeEndpointState[] GetStaticClusterEndpoints(StaticClusterRuntime cluster);
-
-    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_current")]
-    private static extern ref DynamicClusterTopologyState GetDynamicClusterTopology(DynamicClusterRuntime cluster);
 }

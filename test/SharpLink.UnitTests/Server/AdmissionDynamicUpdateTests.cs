@@ -17,7 +17,7 @@ public sealed class AdmissionDynamicUpdateTests
     {
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
-        publicServer.EnableAdmissionControl(options => ConfigureQueue(options, 1, 2, 1024));
+        publicServer.EnableAdmissionControl(options => ConfigureQueue(options, 1, 2, 1024)).RequirePublished();
         var source = Current(server);
         var state = source.Controller.GlobalConcurrencyStateForTests!;
         var kernel = source.Kernel;
@@ -30,7 +30,7 @@ public sealed class AdmissionDynamicUpdateTests
             () => kernel.QueuedCalls == 2 && state.WaitingCount == 2,
             "both requests must own an outer queue reservation before entering the concurrency waiter");
 
-        publicServer.UpdateAdmissionControl(options => ConfigureQueue(options, 2, 2, 1024));
+        publicServer.UpdateAdmissionControl(options => ConfigureQueue(options, 2, 2, 1024)).RequirePublished();
         var replacement = Current(server);
         Ensure(ReferenceEquals(state, replacement.Controller.GlobalConcurrencyStateForTests),
             "concurrency resize must preserve logical-scope state identity");
@@ -57,7 +57,7 @@ public sealed class AdmissionDynamicUpdateTests
     {
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
-        publicServer.EnableAdmissionControl(options => ConfigureQueue(options, 3, 2, 1024));
+        publicServer.EnableAdmissionControl(options => ConfigureQueue(options, 3, 2, 1024)).RequirePublished();
         var source = Current(server);
         var state = source.Controller.GlobalConcurrencyStateForTests!;
         var context = CreateContext();
@@ -68,7 +68,7 @@ public sealed class AdmissionDynamicUpdateTests
         var queued = source.Controller.AcquireAsync(context, 1, true, CancellationToken.None).AsTask();
         await WaitUntilAsync(() => state.WaitingCount == 1, "fourth request must be queued before shrink");
 
-        publicServer.UpdateAdmissionControl(options => ConfigureQueue(options, 1, 2, 1024));
+        publicServer.UpdateAdmissionControl(options => ConfigureQueue(options, 1, 2, 1024)).RequirePublished();
         var replacement = Current(server);
         Ensure(ReferenceEquals(state, replacement.Controller.GlobalConcurrencyStateForTests) &&
                state.PermitLimit == 1 && state.ActiveCount == 3,
@@ -101,13 +101,13 @@ public sealed class AdmissionDynamicUpdateTests
     {
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
-        publicServer.EnableAdmissionControl(options => ConfigureComposite(options, 8, 2, 1));
+        publicServer.EnableAdmissionControl(options => ConfigureComposite(options, 8, 2, 1)).RequirePublished();
         var source = Current(server);
         var global = source.Controller.GlobalConcurrencyStateForTests!;
         var contract = source.Controller.ContractConcurrencyStateForTests(101)!;
         var method = source.Controller.MethodConcurrencyStateForTests(101, 202)!;
 
-        publicServer.UpdateAdmissionControl(options => ConfigureComposite(options, 9, 3, 2));
+        publicServer.UpdateAdmissionControl(options => ConfigureComposite(options, 9, 3, 2)).RequirePublished();
         var resized = Current(server);
         Ensure(ReferenceEquals(global, resized.Controller.GlobalConcurrencyStateForTests) &&
                ReferenceEquals(contract, resized.Controller.ContractConcurrencyStateForTests(101)) &&
@@ -117,7 +117,7 @@ public sealed class AdmissionDynamicUpdateTests
             "all three mutable concurrency targets must commit together");
 
         Ensure(resized.TryAcquireUse(), "test must retain the pre-removal generation");
-        publicServer.UpdateAdmissionControl(options => options.Global.UseConcurrency(9));
+        publicServer.UpdateAdmissionControl(options => options.Global.UseConcurrency(9)).RequirePublished();
         var removed = Current(server);
         Ensure(removed.Controller.ContractConcurrencyStateForTests(101) is null &&
                removed.Controller.MethodConcurrencyStateForTests(101, 202) is null,
@@ -130,7 +130,7 @@ public sealed class AdmissionDynamicUpdateTests
         Ensure(resized.IsReclaimed && source.Kernel.ConcurrencyStateCount == 1,
             "removed component states must reclaim after the final old-generation use ends");
 
-        publicServer.UpdateAdmissionControl(options => ConfigureComposite(options, 9, 4, 2));
+        publicServer.UpdateAdmissionControl(options => ConfigureComposite(options, 9, 4, 2)).RequirePublished();
         var added = Current(server);
         var newContract = added.Controller.ContractConcurrencyStateForTests(101)!;
         var newMethod = added.Controller.MethodConcurrencyStateForTests(101, 202)!;
@@ -155,7 +155,7 @@ public sealed class AdmissionDynamicUpdateTests
     {
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
-        publicServer.EnableAdmissionControl(options => ConfigureRate(options, kind, concurrency: 1));
+        publicServer.EnableAdmissionControl(options => ConfigureRate(options, kind, concurrency: 1)).RequirePublished();
         var source = Current(server);
         var rate = source.Controller.GlobalRateStateForTests!;
         var context = CreateContext();
@@ -164,7 +164,7 @@ public sealed class AdmissionDynamicUpdateTests
         Ensure(consumed.IsAcquired, "first request must consume the single rate permit");
         consumed.Lease!.Dispose();
 
-        publicServer.UpdateAdmissionControl(options => ConfigureRate(options, kind, concurrency: 2));
+        publicServer.UpdateAdmissionControl(options => ConfigureRate(options, kind, concurrency: 2)).RequirePublished();
         var replacement = Current(server);
         Ensure(ReferenceEquals(rate, replacement.Controller.GlobalRateStateForTests),
             $"{kind}: unchanged rate state must be reused exactly");
@@ -191,7 +191,7 @@ public sealed class AdmissionDynamicUpdateTests
                 rate.ReplenishmentPeriod = TimeSpan.FromHours(1);
             });
             options.AddContract(101, rule => rule.UseConcurrency(1));
-        });
+        }).RequirePublished();
         var source = Current(server);
         var rate = source.Controller.GlobalRateStateForTests!;
         var contract = source.Controller.ContractConcurrencyStateForTests(101)!;
@@ -214,7 +214,7 @@ public sealed class AdmissionDynamicUpdateTests
                 value.ReplenishmentPeriod = TimeSpan.FromHours(1);
             });
             options.AddContract(101, rule => rule.UseConcurrency(2));
-        });
+        }).RequirePublished();
         var replacement = Current(server);
         Ensure(ReferenceEquals(rate, replacement.Controller.GlobalRateStateForTests),
             "queue/concurrency update must preserve the rate state holding the queued request's lease");
@@ -235,7 +235,7 @@ public sealed class AdmissionDynamicUpdateTests
     {
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
-        publicServer.EnableAdmissionControl(options => ConfigureQueue(options, 1, 3, 20));
+        publicServer.EnableAdmissionControl(options => ConfigureQueue(options, 1, 3, 20)).RequirePublished();
         var source = Current(server);
         var kernel = source.Kernel;
         var state = source.Controller.GlobalConcurrencyStateForTests!;
@@ -245,7 +245,7 @@ public sealed class AdmissionDynamicUpdateTests
         await WaitUntilAsync(() => kernel.QueuedCalls == 1 && kernel.QueuedBytes == 12,
             "first request must be resident before queue-bound shrink");
 
-        publicServer.UpdateAdmissionControl(options => ConfigureQueue(options, 1, 3, 8));
+        publicServer.UpdateAdmissionControl(options => ConfigureQueue(options, 1, 3, 8)).RequirePublished();
         Ensure(kernel.QueuedCalls == 1 && kernel.QueuedBytes == 12 && !first.IsCompleted,
             "byte shrink must not evict or cancel an existing queued request");
         var byteRejected = await Current(server).Controller.AcquireAsync(
@@ -253,12 +253,12 @@ public sealed class AdmissionDynamicUpdateTests
         Ensure(!byteRejected.IsAcquired && byteRejected.Reason == "queue_bytes",
             "new N+1 request must apply the smaller byte bound against shared current residency");
 
-        publicServer.UpdateAdmissionControl(options => ConfigureQueue(options, 1, 3, 30));
+        publicServer.UpdateAdmissionControl(options => ConfigureQueue(options, 1, 3, 30)).RequirePublished();
         var second = Current(server).Controller.AcquireAsync(context, 8, true, CancellationToken.None).AsTask();
         await WaitUntilAsync(() => kernel.QueuedCalls == 2 && kernel.QueuedBytes == 20,
             "byte increase must admit new residency without recreating the queue domain");
 
-        publicServer.UpdateAdmissionControl(options => ConfigureQueue(options, 1, 1, 30));
+        publicServer.UpdateAdmissionControl(options => ConfigureQueue(options, 1, 1, 30)).RequirePublished();
         Ensure(kernel.QueuedCalls == 2 && !first.IsCompleted && !second.IsCompleted,
             "count shrink must preserve both already queued requests");
         var countRejected = await Current(server).Controller.AcquireAsync(
@@ -266,7 +266,7 @@ public sealed class AdmissionDynamicUpdateTests
         Ensure(!countRejected.IsAcquired && countRejected.Reason == "queue_count",
             "new N+1 request must apply the smaller count bound against shared current residency");
 
-        publicServer.UpdateAdmissionControl(options => ConfigureQueue(options, 1, 3, 30));
+        publicServer.UpdateAdmissionControl(options => ConfigureQueue(options, 1, 3, 30)).RequirePublished();
         var third = Current(server).Controller.AcquireAsync(context, 5, true, CancellationToken.None).AsTask();
         await WaitUntilAsync(() => kernel.QueuedCalls == 3 && kernel.QueuedBytes == 25,
             "count increase must admit another request into the same shared queue accounting domain");
@@ -291,7 +291,7 @@ public sealed class AdmissionDynamicUpdateTests
         await using var server = CreateServer(time);
         var publicServer = (ISharpLinkServer)server;
         publicServer.EnableAdmissionControl(options =>
-            ConfigureQueue(options, 1, 2, 1024, TimeSpan.FromMinutes(1)));
+            ConfigureQueue(options, 1, 2, 1024, TimeSpan.FromMinutes(1))).RequirePublished();
         var source = Current(server);
         var context = CreateContext();
         var holder = await source.Controller.AcquireAsync(context, 1, true, CancellationToken.None);
@@ -302,7 +302,7 @@ public sealed class AdmissionDynamicUpdateTests
             "old request must enter queue before delay update");
 
         publicServer.UpdateAdmissionControl(options =>
-            ConfigureQueue(options, 1, 2, 1024, TimeSpan.FromMilliseconds(50)));
+            ConfigureQueue(options, 1, 2, 1024, TimeSpan.FromMilliseconds(50))).RequirePublished();
         var replacement = Current(server);
         Ensure(source.Controller.MaxQueueDelayForTests == TimeSpan.FromMinutes(1) &&
                replacement.Controller.MaxQueueDelayForTests == TimeSpan.FromMilliseconds(50),
@@ -335,7 +335,7 @@ public sealed class AdmissionDynamicUpdateTests
         {
             ConfigureQueue(options, 1, 3, 1024);
             options.QueueOneWayCalls = true;
-        });
+        }).RequirePublished();
         var source = Current(server);
         var oneWay = CreateContext(RpcMethodKind.OneWay);
         var unary = CreateContext(RpcMethodKind.Unary);
@@ -345,7 +345,7 @@ public sealed class AdmissionDynamicUpdateTests
         await WaitUntilAsync(() => source.Kernel.QueuedCalls == 1,
             "old OneWay request must already be queued under the true snapshot");
 
-        publicServer.UpdateAdmissionControl(options => ConfigureQueue(options, 1, 3, 1024));
+        publicServer.UpdateAdmissionControl(options => ConfigureQueue(options, 1, 3, 1024)).RequirePublished();
         var disabledQueue = Current(server);
         Ensure(!disabledQueue.Controller.QueueOneWayCalls && source.Controller.QueueOneWayCalls,
             "QueueOneWayCalls must be immutable per captured program generation");
@@ -369,7 +369,7 @@ public sealed class AdmissionDynamicUpdateTests
         {
             ConfigureQueue(options, 1, 3, 1024);
             options.QueueOneWayCalls = true;
-        });
+        }).RequirePublished();
         var enabledQueue = Current(server);
         var blocker = await enabledQueue.Controller.AcquireAsync(unary, 1, true, CancellationToken.None);
         var newQueued = enabledQueue.Controller.AcquireAsync(
@@ -387,7 +387,7 @@ public sealed class AdmissionDynamicUpdateTests
     {
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
-        publicServer.EnableAdmissionControl(options => ConfigurePartition(options, globalConcurrency: 2));
+        publicServer.EnableAdmissionControl(options => ConfigurePartition(options, globalConcurrency: 2)).RequirePublished();
         var source = Current(server);
         var pool = source.Controller.PartitionStateForTests!;
         var context = CreateContext();
@@ -399,7 +399,7 @@ public sealed class AdmissionDynamicUpdateTests
         {
             ConfigurePartition(options, globalConcurrency: 3);
             ConfigureQueueBounds(options, 2, 1024, TimeSpan.FromSeconds(5));
-        });
+        }).RequirePublished();
         var replacement = Current(server);
         Ensure(ReferenceEquals(pool, replacement.Controller.PartitionStateForTests) && pool.Count == 1,
             "non-partition concurrency/queue update must reuse the exact partition pool and live entries");
@@ -423,7 +423,7 @@ public sealed class AdmissionDynamicUpdateTests
                     rate.ReplenishmentPeriod = TimeSpan.FromHours(1);
                 });
             });
-        });
+        }).RequirePublished();
         var partitionUpdated = Current(server);
         Ensure(!ReferenceEquals(before, partitionUpdated) &&
                ReferenceEquals(pool, partitionUpdated.Controller.PartitionStateForTests) &&
@@ -442,7 +442,7 @@ public sealed class AdmissionDynamicUpdateTests
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
         publicServer.EnableAdmissionControl(options => ConfigureRate(
-            options, RateKind.TokenBucket, concurrency: 10, rateLimit: 1));
+            options, RateKind.TokenBucket, concurrency: 10, rateLimit: 1)).RequirePublished();
         var source = Current(server);
         var state = source.Controller.GlobalConcurrencyStateForTests!;
         var context = CreateContext();
@@ -452,7 +452,7 @@ public sealed class AdmissionDynamicUpdateTests
         consumed.Lease!.Dispose();
 
         publicServer.UpdateAdmissionControl(options => ConfigureRate(
-            options, RateKind.TokenBucket, concurrency: 5, rateLimit: 2));
+            options, RateKind.TokenBucket, concurrency: 5, rateLimit: 2)).RequirePublished();
         var parameterUpdated = Current(server);
         Ensure(!ReferenceEquals(source, parameterUpdated) &&
                ReferenceEquals(state, parameterUpdated.Controller.GlobalConcurrencyStateForTests) &&
@@ -469,7 +469,7 @@ public sealed class AdmissionDynamicUpdateTests
             "rate parameter update must not expose a fresh full quota");
 
         publicServer.UpdateAdmissionControl(options => ConfigureRate(
-            options, RateKind.FixedWindow, concurrency: 5, rateLimit: 1));
+            options, RateKind.FixedWindow, concurrency: 5, rateLimit: 1)).RequirePublished();
         var replaced = Current(server);
         var replacementAttempt = await replaced.Controller.AcquireAsync(
             context, 1, false, CancellationToken.None);
@@ -483,14 +483,14 @@ public sealed class AdmissionDynamicUpdateTests
         Ensure(ReferenceEquals(state, replaced.Controller.GlobalConcurrencyStateForTests) && state.PermitLimit == 5,
             "algorithm generation boundary must not replace the stable concurrency state");
 
-        publicServer.UpdateAdmissionControl(options => options.Global.UseConcurrency(5));
+        publicServer.UpdateAdmissionControl(options => options.Global.UseConcurrency(5)).RequirePublished();
         var removed = Current(server);
         Ensure(removed.Controller.GlobalRateStateForTests is null &&
                ReferenceEquals(state, removed.Controller.GlobalConcurrencyStateForTests),
             "rate removal must publish without replacing the unchanged concurrency state");
 
         publicServer.UpdateAdmissionControl(options => ConfigureRate(
-            options, RateKind.TokenBucket, concurrency: 5, rateLimit: 1));
+            options, RateKind.TokenBucket, concurrency: 5, rateLimit: 1)).RequirePublished();
         var readded = Current(server);
         Ensure(readded.Controller.GlobalRateStateForTests is not null &&
                ReferenceEquals(state, readded.Controller.GlobalConcurrencyStateForTests),
@@ -500,7 +500,7 @@ public sealed class AdmissionDynamicUpdateTests
         {
             ConfigureRate(options, RateKind.TokenBucket, concurrency: 5, rateLimit: 1);
             options.UsePartition(TenantSelector, partition => partition.UseConcurrency(1));
-        });
+        }).RequirePublished();
         var partitionAdded = Current(server);
         Ensure(partitionAdded.Controller.PartitionStateForTests is not null &&
                ReferenceEquals(state, partitionAdded.Controller.GlobalConcurrencyStateForTests),
@@ -513,7 +513,7 @@ public sealed class AdmissionDynamicUpdateTests
     {
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
-        publicServer.EnableAdmissionControl(options => ConfigureQueue(options, 10, 10, 4096));
+        publicServer.EnableAdmissionControl(options => ConfigureQueue(options, 10, 10, 4096)).RequirePublished();
         var source = Current(server);
         var state = source.Controller.GlobalConcurrencyStateForTests!;
         var kernel = source.Kernel;
@@ -531,19 +531,19 @@ public sealed class AdmissionDynamicUpdateTests
                     throw new TimeoutException("losing update barrier timed out");
             };
 
-            var loserTask = Task.Run(() => CaptureFailure(() => publicServer.UpdateAdmissionControl(
-                options => ConfigureQueue(options, 5, 5, 4096))));
+            var loserTask = Task.Run(() => publicServer.UpdateAdmissionControl(
+                options => ConfigureQueue(options, 5, 5, 4096)));
             Ensure(loserAtWriter.Wait(TimeSpan.FromSeconds(5)),
                 "candidate A must reach the deterministic pre-writer barrier");
 
-            var winnerFailure = CaptureFailure(() => publicServer.UpdateAdmissionControl(
-                options => ConfigureQueue(options, 20, 20, 4096)));
-            Ensure(winnerFailure is null && state.PermitLimit == 20,
+            var winnerResult = publicServer.UpdateAdmissionControl(
+                options => ConfigureQueue(options, 20, 20, 4096));
+            Ensure(winnerResult.Succeeded && state.PermitLimit == 20,
                 "candidate B must win and commit target 20 while A remains speculative");
             releaseLoser.Set();
             var loserFailure = await loserTask.WaitAsync(TimeSpan.FromSeconds(5));
 
-            Ensure(loserFailure is InvalidOperationException && state.PermitLimit == 20,
+            Ensure(loserFailure.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.PublicationConflict && state.PermitLimit == 20,
                 "stale candidate A must fail expected-source validation and must never commit target 5");
             Ensure(Current(server).Controller.MaxQueuedCallsForTests == 20 &&
                    kernel.LiveProgramCount == 1 && kernel.RetiredProgramCount == 0 &&
@@ -563,7 +563,7 @@ public sealed class AdmissionDynamicUpdateTests
     {
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
-        publicServer.EnableAdmissionControl(options => ConfigureQueue(options, 10, 10, 4096));
+        publicServer.EnableAdmissionControl(options => ConfigureQueue(options, 10, 10, 4096)).RequirePublished();
         var source = Current(server);
         var oldState = source.Controller.GlobalConcurrencyStateForTests!;
         using var updateAtWriter = new ManualResetEventSlim();
@@ -580,12 +580,12 @@ public sealed class AdmissionDynamicUpdateTests
                     throw new TimeoutException("disable/reenable update barrier timed out");
             };
 
-            var updateTask = Task.Run(() => CaptureFailure(() => publicServer.UpdateAdmissionControl(
-                options => ConfigureQueue(options, 5, 5, 4096))));
+            var updateTask = Task.Run(() => publicServer.UpdateAdmissionControl(
+                options => ConfigureQueue(options, 5, 5, 4096)));
             Ensure(updateAtWriter.Wait(TimeSpan.FromSeconds(5)),
                 "update must finish candidate construction before the disabled-boundary writers run");
-            publicServer.DisableAdmissionControl();
-            publicServer.EnableAdmissionControl(options => ConfigureQueue(options, 30, 30, 4096));
+            publicServer.DisableAdmissionControl().RequirePublished();
+            publicServer.EnableAdmissionControl(options => ConfigureQueue(options, 30, 30, 4096)).RequirePublished();
             var replacement = Current(server);
             var replacementState = replacement.Controller.GlobalConcurrencyStateForTests!;
             Ensure(!ReferenceEquals(oldState, replacementState) && replacementState.PermitLimit == 30,
@@ -593,7 +593,7 @@ public sealed class AdmissionDynamicUpdateTests
 
             releaseUpdate.Set();
             var failure = await updateTask.WaitAsync(TimeSpan.FromSeconds(5));
-            Ensure(failure is InvalidOperationException && oldState.PermitLimit == 10 &&
+            Ensure(failure.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.PublicationConflict && oldState.PermitLimit == 10 &&
                    ReferenceEquals(replacement, Current(server)) && replacementState.PermitLimit == 30,
                 "stale update must neither commit target 5 nor overwrite the reenabled generation");
             Ensure(replacement.Kernel.LiveProgramCount == 1 && replacement.Kernel.ConcurrencyStateCount == 1,
@@ -612,7 +612,7 @@ public sealed class AdmissionDynamicUpdateTests
     {
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
-        publicServer.EnableAdmissionControl(options => ConfigureQueue(options, 10, 10, 4096));
+        publicServer.EnableAdmissionControl(options => ConfigureQueue(options, 10, 10, 4096)).RequirePublished();
         var source = Current(server);
         var state = source.Controller.GlobalConcurrencyStateForTests!;
         var kernel = source.Kernel;
@@ -630,8 +630,8 @@ public sealed class AdmissionDynamicUpdateTests
                     throw new TimeoutException("Stop update barrier timed out");
             };
 
-            var updateTask = Task.Run(() => CaptureFailure(() => publicServer.UpdateAdmissionControl(
-                options => ConfigureQueue(options, 5, 5, 4096))));
+            var updateTask = Task.Run(() => publicServer.UpdateAdmissionControl(
+                options => ConfigureQueue(options, 5, 5, 4096)));
             Ensure(updateAtWriter.Wait(TimeSpan.FromSeconds(5)),
                 "update must reach deterministic pre-writer barrier");
             var stopTask = server.StopAsync(TimeSpan.Zero).AsTask();
@@ -641,7 +641,7 @@ public sealed class AdmissionDynamicUpdateTests
             releaseUpdate.Set();
 
             var failure = await updateTask.WaitAsync(TimeSpan.FromSeconds(5));
-            Ensure(failure is InvalidOperationException,
+            Ensure(failure.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
                 "update linearized after Stop seal must reject predictably");
             await stopTask.WaitAsync(TimeSpan.FromSeconds(5));
             Ensure(kernel.LiveProgramCount == 0 && kernel.RetiredProgramCount == 0 &&
@@ -662,14 +662,14 @@ public sealed class AdmissionDynamicUpdateTests
     {
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
-        publicServer.EnableAdmissionControl(options => ConfigureQueue(options, 1, 2, 1024));
+        publicServer.EnableAdmissionControl(options => ConfigureQueue(options, 1, 2, 1024)).RequirePublished();
         var source = Current(server);
         Ensure(source.TryAcquireUse(), "test must hold the exact old generation as an active Request would");
         var oldLease = await source.Controller.AcquireAsync(
             CreateContext(), 1, true, CancellationToken.None);
         Ensure(oldLease.IsAcquired, "old generation request must hold its permit before update");
 
-        publicServer.UpdateAdmissionControl(options => ConfigureQueue(options, 2, 3, 2048));
+        publicServer.UpdateAdmissionControl(options => ConfigureQueue(options, 2, 3, 2048)).RequirePublished();
         Ensure(source.IsRetired && !source.IsReclaimed && source.ActiveUses == 1,
             "published N+1 must retire but not reclaim an actively captured N");
         oldLease.Lease!.Dispose();
@@ -683,7 +683,7 @@ public sealed class AdmissionDynamicUpdateTests
             var permitLimit = index % 2 == 0 ? 1 : 2;
             var queuedCalls = 2 + index % 3;
             publicServer.UpdateAdmissionControl(options =>
-                ConfigureQueue(options, permitLimit, queuedCalls, 2048 + index));
+                ConfigureQueue(options, permitLimit, queuedCalls, 2048 + index)).RequirePublished();
             var current = Current(server);
             Ensure(ReferenceEquals(stableState, current.Controller.GlobalConcurrencyStateForTests),
                 "repeated resize must retain one stable concurrency component");
@@ -802,19 +802,6 @@ public sealed class AdmissionDynamicUpdateTests
                 rate.ReplenishmentPeriod = TimeSpan.FromHours(1);
             });
         });
-    }
-
-    private static Exception? CaptureFailure(Action action)
-    {
-        try
-        {
-            action();
-            return null;
-        }
-        catch (Exception exception)
-        {
-            return exception;
-        }
     }
 
     private static async Task<Exception?> CaptureAsyncFailure(Task task)

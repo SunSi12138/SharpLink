@@ -14,7 +14,7 @@ using SharpLink.UnitTests.Runtime;
 namespace SharpLink.UnitTests.Server;
 
 /// <summary>
-/// Security regression tests: hostile Protocol v2 input and extension-authenticator
+/// Security regression tests: hostile Protocol v3 input and extension-authenticator
 /// failures must produce bounded, payload-free, exception-free logs while telemetry
 /// keeps counting every real event. The class is NotInParallel because the MeterListener
 /// used below observes process-wide instruments.
@@ -351,9 +351,9 @@ public class SharpLinkServerSecurityLoggingTests
 
     private static void WriteInvalidMagicFrame(PipeWriter output, ReadOnlySpan<byte> suffix)
     {
-        var bytes = new byte[ProtocolV2Constants.HeaderBytes + suffix.Length];
-        bytes[0] = 0x5A; // invalid Protocol v2 magic
-        suffix.CopyTo(bytes.AsSpan(ProtocolV2Constants.HeaderBytes));
+        var bytes = new byte[ProtocolV3Constants.HeaderBytes + suffix.Length];
+        bytes[0] = 0x5A; // invalid Protocol v3 magic
+        suffix.CopyTo(bytes.AsSpan(ProtocolV3Constants.HeaderBytes));
         output.Write(bytes);
         output.FlushAsync().AsTask().GetAwaiter().GetResult();
     }
@@ -377,7 +377,7 @@ public class SharpLinkServerSecurityLoggingTests
         var token = ProtocolV2FrameWriter.BeginFrame(
             writer, ProtocolV2FrameType.HandshakeRequest, ProtocolV2FrameFlags.None, 0);
         var request = new ProtocolV2HandshakeRequest(
-            ProtocolV2Constants.MinorVersion,
+            ProtocolV3Constants.MinorVersion,
             ProtocolV2Capabilities.None,
             ProtocolV2Capabilities.None,
             limits.MaxFramePayloadBytes,

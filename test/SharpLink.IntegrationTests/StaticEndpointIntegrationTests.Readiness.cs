@@ -5,7 +5,7 @@ public sealed partial class StaticEndpointIntegrationTests
     [Test]
     public async Task StaticReadinessCreatedSnapshotsShouldReflectConfiguredEndpointCounts()
     {
-        await using var twoEndpointClient = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var twoEndpointClient = SharpLinkClientBuilder.Create().DisableRequestTimeout()
 
             .UseEndpoints(
                 [Endpoint("first", 1), Endpoint("second", 2)],
@@ -17,7 +17,7 @@ public sealed partial class StaticEndpointIntegrationTests
                 options.MaxConnectionsPerEndpoint = 1;
             })
             .Build();
-        await using var threeEndpointClient = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var threeEndpointClient = SharpLinkClientBuilder.Create().DisableRequestTimeout()
 
             .UseEndpoints(
                 [Endpoint("first", 1), Endpoint("second", 2), Endpoint("third", 3)],
@@ -58,7 +58,7 @@ public sealed partial class StaticEndpointIntegrationTests
         await using var second = await TcpServerScope.StartAsync("second");
         var sockets = SharpLinkTransportFactories.Sockets();
         var gatedSecond = new GatedConnectFactory(sockets(Endpoint("second", second.Port)));
-        var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
 
             .UseEndpoints(
                 [Endpoint("first", first.Port), Endpoint("second", second.Port)],
@@ -126,7 +126,7 @@ public sealed partial class StaticEndpointIntegrationTests
         await using var third = await TcpServerScope.StartAsync("third");
         var sockets = SharpLinkTransportFactories.Sockets();
         var gatedThird = new GatedConnectFactory(sockets(Endpoint("third", third.Port)));
-        var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
 
             .UseEndpoints(
                 [
@@ -187,7 +187,7 @@ public sealed partial class StaticEndpointIntegrationTests
         await using var second = await TcpServerScope.StartAsync("second");
         var surplus = new FailingConnectFactory();
         var sockets = SharpLinkTransportFactories.Sockets();
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
 
             .UseEndpoints(
                 [

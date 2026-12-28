@@ -145,7 +145,7 @@ internal static class RpcUnaryFeatureRunner
         sb.ReplaceService<IRpcUnaryFeatureProbe>(service);
         var port = ((IPEndPoint)sb.Transport!.LocalEndPoint!).Port;
 
-        var cb = SharpClientBuilder.Create().UseTcp(IPAddress.Loopback.ToString(), port)
+        var cb = SharpLinkClientBuilder.Create().UseTcp(IPAddress.Loopback.ToString(), port)
             .UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20));
         if (deadline)
             cb.UseRequestTimeout(TimeSpan.FromSeconds(5));
@@ -153,8 +153,8 @@ internal static class RpcUnaryFeatureRunner
             cb.DisableRequestTimeout();
         if (serverHook is not null && clientHook is not null)
         {
-            sb.AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.Response<int>(serverHook));
-            cb.AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.Response<int>(clientHook));
+            sb.AddInterceptor(SharpLinkInterceptorRegistration.Response<int>(serverHook.OnResponse));
+            cb.AddInterceptor(SharpLinkInterceptorRegistration.Response<int>(clientHook.OnResponse));
         }
         if (retry)
         {
@@ -403,7 +403,7 @@ internal static class RpcUnaryFeatureRunner
         }
     }
 
-    private sealed class TypedResponse(bool serverSide, bool countHits) : ISharpLinkResponseInterceptor<int>
+    private sealed class TypedResponse(bool serverSide, bool countHits)
     {
         private int _canaryHits;
         private int _hits;

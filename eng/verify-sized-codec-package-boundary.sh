@@ -19,17 +19,19 @@ cat > "$project" <<EOF
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="SharpLink.Sdk" Version="$version" />
-    <PackageReference Include="SharpLink.Runtime" Version="$version" />
+    <PackageReference Include="SharpLink.Sdk" Version="[$version]" />
+    <PackageReference Include="SharpLink.Runtime" Version="[$version]" />
   </ItemGroup>
 </Project>
 EOF
-cp "$smoke/SizedCodecPackageProbe.cs" "$work/"
+# The standalone consumer needs the same ABI 6 imports as the packaged smoke project.
+cp "$smoke/GlobalUsings.cs" "$smoke/SizedCodecPackageProbe.cs" "$work/"
 printf 'SharpLink.PackageSmoke.SizedCodecPackageProbe.Run();\n' > "$work/Program.cs"
 dotnet restore "$project" --configfile "$smoke/NuGet.config"
 
 for tfm in net10.0 net11.0; do
-    dotnet run --project "$project" -c Release -f "$tfm" --no-restore
+    dotnet run --project "$project" -c Release -f "$tfm" --no-restore | tee "$work/positive-$tfm.log"
+    grep -Fx 'SIZED_CODEC_PACKAGE_PASS size+snapshot+round-trip' "$work/positive-$tfm.log" >/dev/null
 
     cat > "$work/RemovedSizingSwitch.cs" <<'EOF'
 internal static class RemovedSizingSwitch
@@ -39,6 +41,9 @@ internal static class RemovedSizingSwitch
         _ = global::SharpLink.Abstractions.RpcGeneratedCodecSizing.IsSuppressed;
         global::SharpLink.Abstractions.RpcGeneratedCodecSizing.Enter();
         global::SharpLink.Abstractions.RpcGeneratedCodecSizing.Exit();
+        _ = global::SharpLink.Abstractions.Generated.RpcGeneratedCodecSizing.IsSuppressed;
+        global::SharpLink.Abstractions.Generated.RpcGeneratedCodecSizing.Enter();
+        global::SharpLink.Abstractions.Generated.RpcGeneratedCodecSizing.Exit();
     }
 }
 EOF
@@ -60,9 +65,9 @@ for line in errors:
     if match is None:
         sys.exit(log)
     locations.add(int(match[1]))
-if locations != {5, 6, 7}:
+if locations != {5, 6, 7, 8, 9, 10}:
     sys.exit(log)
 PY
     rm "$work/RemovedSizingSwitch.cs"
-    echo "$tfm SIZING_SWITCH_REMOVAL_PASS CS0234 x3"
+    echo "$tfm SIZING_SWITCH_REMOVAL_PASS CS0234 x6"
 done

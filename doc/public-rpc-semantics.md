@@ -1,6 +1,6 @@
 # Public RPC semantics
 
-本文是 SharpLink 公开 RPC 行为的 **code-review contract**。目标不是重复 API 参考，而是固定最容易被实现细节悄悄改变的边界。若实现、测试与本文出现冲突，应先判断公开语义是否真的要变化；语义变化必须在同一 PR 中更新测试和本文。
+本文是 SharpLink 4.0 公开 RPC 行为的 **code-review contract**。目标不是重复 API 参考，而是固定最容易被实现细节悄悄改变的边界。若实现、测试与本文出现冲突，应先判断公开语义是否真的要变化；语义变化必须在同一 PR 中更新测试和本文。
 
 ## Review quick reference
 
@@ -9,9 +9,9 @@
 | Deadline | 在逻辑调用创建时冻结为单调时钟 deadline；同一个 deadline 约束后续调用阶段和所有 retry，不会在重试、重选 endpoint 或 stream 启动后重新计时。此前的 `ConnectAsync`、transport dial、handshake、readiness wait 不属于这个 RPC deadline。 |
 | `ConnectAsync` | 启动或加入 client 自己的连接生命周期；它不是“所有 endpoint 已 Ready”的屏障。需要 N 个 Ready endpoint 时使用 `WaitForReadinessAsync(N)`。 |
 | `[OneWay]` | 成功只承诺本地发送边界成功，不承诺远端 handler 已执行，更不承诺业务成功。需要确认远端执行结果时使用 request/response RPC。 |
-| Retry | 只可能发生在已准备的 `[Idempotent]` Unary。每次 retry 是新的物理 attempt，只能在该逻辑调用捕获的已准备连接中选择，并共享原 deadline。timeout/disconnect 不证明 Server 未执行过请求。 |
-| Multi-cluster replace | 已取得的代理仍属于旧 child。要调用新 child，在切换后重新 `CreateProxy<T>()` 并 `PrepareAsync`，再通过 `Service` 调用。 |
-| Server module / endpoint update | 已开始的调用不换代、不换连接。版本协调不迁移已准备的代理。重连或扩池后默认须显式重新准备，负载均衡代理可选择[自动准备新连接](resilience.md#自动准备新连接)。 |
+| Retry | 只有 `[Idempotent]` Unary 可重试。按需绑定发生在尝试循环之前。每次 retry 是新的物理 attempt，只能在该逻辑调用捕获的已准备连接中选择，并共享原 deadline。timeout/disconnect 不证明 Server 未执行过请求。 |
+| Multi-cluster replace | 已取得的代理仍属于旧 child。要调用新 child，在切换后重新 `CreateProxy<T>()`，再通过 `Service` 调用。显式准备模式下先确认路由可用。 |
+| Server module / endpoint update | 已发出的请求和流不会迁移。默认代理缺少可用路由时按需绑定。扩大已有负载均衡集合可再次准备，或选择[自动准备新连接](resilience.md#自动准备新连接)。 |
 
 ## 1. Deadline、timeout 与 cancellation
 
@@ -32,7 +32,7 @@ Timeout 来源按以下规则组合：
 
 只要某阶段属于同一个逻辑调用，它就不会获得新的 timeout 窗口。当前实现用同一个 logical deadline 约束：
 
-- client interceptor 继续执行之前的 progress check；
+- 客户端拦截器继续执行前的检查，以及到达远端调用路径后等待按需绑定的时间；
 - endpoint selection / endpoint admission 以及 admission 返回的 retry-after 等待；
 - 选择等待型 pending-slot API 时的 slot wait；
 - deadline-bearing request 的本地 emission/flush 等待；
@@ -59,6 +59,8 @@ RPC deadline 只在 RPC logical call 创建时出现。因此下面这些**此�
 它们有各自的生命周期与取消边界：`ConnectAsync` 的 caller token 只取消当前 caller 的等待，共享的 client-owned connection attempt 可以继续；`WaitForReadinessAsync` 的 token 取消 readiness wait；SharpLink RPC handshake 由独立的 `SharpLinkProtocolOptions.HandshakeTimeout` 约束，启用 TLS 的 transport 还可能有独立的 TLS handshake timeout。transport dial 服从 transport/client lifecycle 的取消机制，而不是某个尚未创建的 RPC deadline。
 
 应用当然可以用同一个外部 `CancellationToken` 或更高层 orchestrator 同时限制“启动 + readiness + RPC”的总时间，但那是应用级 budget，不会把 SharpLink 的 RPC deadline 改造成 connect timeout。
+
+连接就绪前为满足声明执行的补充 Bind 属于协议握手时限。调用前主动执行的 `WaitForContractsReadyAsync`、`PrepareAsync` 有各自传入的等待时限。相反，**由 RPC 本身触发的按需绑定占用该调用剩余时间**。多个调用共享准备操作时，某个等待者取消或到期不会给其他调用重置期限，也不会单独取消底层共享操作。
 
 ### 1.4 TimeBudget 采样、入队与 emission
 
@@ -89,6 +91,13 @@ SendPump 按已接收的帧原样发送，不在 transport emission 重采样或
 
 因此 code review 中不要把 `await ConnectAsync()` 改写成“所有 endpoints 已可接流量”，也不要把 readiness wait 当成永久稳定性保证。
 
+### 契约可用性与双向权限
+
+- `RequireContract<T>()` 使契约绑定成为每条物理连接进入 Ready 的条件。认证通过后，必需契约缺失或不兼容会导致 `FailedPrecondition`。可选的 `RegisterContract<T>()` 允许远端暂缺该服务。需要主动等待一组契约时，使用 `WaitForContractsReadyAsync(contracts, timeout, token)`。
+- 握手只捎带满足[条数和双向字节预算](limits-and-tuning.md#握手绑定预算)的声明前缀。其余前向声明在协商后、Ready 前按需串行 Bind。握手中取得的授权只在对应物理会话和方向有效。
+- [Peer RPC](rfc/4.0/RFC-002-peer-rpc.md) 要求两端协商。监听端启用 `EnablePeerRpc()`，拨号端通过服务端包的 `AddService<TContract>(instance)` 主动公开回调。反向调用使用独立的认证、服务清单、路由、准入与拦截设置。正向 Ready 不证明反向服务已经可用。
+- 监听端从 `server.Peers` 查找 `IPeerSession` 后用 `peer.GetProxy<T>()` 发起调用。按 `SessionId` 指向一条物理连接，按 `PeerId` 在同一认证主体的活跃连接中选择。断线后重新查找，旧代理不会自动迁移。
+
 ## 3. `[OneWay]` 成功到底承诺什么
 
 OneWay 没有 response frame，因此不存在“远端业务成功”这一客户端可观察结果。
@@ -113,33 +122,36 @@ OneWay 没有 response frame，因此不存在“远端业务成功”这一客�
 
 ## 4. 准备、换代与重连
 
-先用 `CreateProxy<T>()` 获取本地代理，连接就绪后执行有时限的 `PrepareAsync`，再通过 `proxy.Service` 调用。默认准备一条物理连接上的契约路由；设置 `RpcProxyOptions.BalancePreparedEndpoints` 后，可在已准备的连接组内选路。每次逻辑调用在开始时捕获其路由或连接组；之后的准备只影响后续新调用。
+内建客户端的 `GetProxy<T>()` 相当于 `CreateProxy<T>().Service`。代理创建只捕获本地注册和选项。调用优先复用已有路由，缺少可用路由时，默认在真正需要远端派发时绑定。流式输出可延迟到第一次读取。拦截器直接短路不会启动该调用的远端绑定或请求流生产者。按需绑定需要可用连接，不代替连接启动流程。
 
-在同一物理连接上准备多个契约时，逐个等待 `PrepareAsync`。连接一次只接受一项绑定控制操作；不同契约并行准备时，后到的操作可能收到 `ResourceExhausted`。这不限制已经准备好的契约并行发起业务调用。
-
-每条物理连接最多占用 64 个准备绑定槽，正在排空的绑定也占槽。仅在客户端卸载契约不会立即归还远端绑定：协调换代可能仍需用原绑定识别来源。表满时，`PrepareAsync` 返回 `ResourceExhausted`，明细为 `SharpLinkErrorDetails.ResourceExhausted.PreparedBindingCapacity`；已有可用绑定不受影响。若服务端退役的绑定正在排空，等排空后再准备；若连接积累了仍未退役的绑定，在新的物理连接上重新准备所需契约。
+- 需要预热时，对 `CreateProxy<T>()` 的结果调用有时限的 `PrepareAsync`。默认选择一条物理连接，`BalancePreparedEndpoints` 选择一组已准备连接。相同本地注册和选择模式可以共享准备结果，代理的请求元数据仍各自独立。
+- `RequireExplicitPreparation = true` 禁止该代理自行补做绑定。远端调用缺少可用路由时以 `Unavailable` 失败。这个选项会将该注册从后续隐式握手声明中排除，已有共享授权和显式声明仍保留。它与要求连接就绪前必须绑定的 `RequireContract<T>()` 作用不同。
+- 同一准备操作的并发调用可以共享绑定。普通代理的不同准备操作在同一会话上串行使用 Bind 控制槽。当前内建客户端最多允许 64 个等待准备的调用，一个均衡集合最多含 64 条连接。超出限制可返回 `ResourceExhausted`，已准备的方法仍可并发调用。
+- 每个服务方向的会话绑定表上限为 1,024 个槽，方法路由表上限为 65,536。排空中的绑定仍占槽。仅在客户端卸载契约不会立即归还远端绑定，协调换代可能仍需识别来源。表满时正常准备报告 `ResourceExhausted` 和 `SharpLinkErrorDetails.ResourceExhausted.PreparedBindingCapacity`，已有可用绑定不受影响。可在退役绑定排空后重新准备，或使用新的物理连接。
 
 ### 4.1 Multi-cluster child replacement
 
 Coordinator 的 `ReplaceClusterAsync` 先把 candidate child connect/validate 到可发布状态，再原子切换 slot，最后排空旧 child。
 
-- 切换之后，重新 `CreateProxy<T>()` 以选中新 child，在新代理上 `PrepareAsync`，再调用 `Service`。
+- 切换之后，重新 `CreateProxy<T>()` 以选中新 child，在新代理上调用 `Service`，也可事先用 `PrepareAsync` 预热。
 - 切换之前已取得的代理仍绑定旧 child。已开始的调用按旧 child 的排空和取消规则完成或失败；旧 child 停止后，旧代理的新调用会被拒绝，不转发到新 child。
 
 ### 4.2 Server-side dynamic service/module generation replacement
 
-服务端发布新代不会把客户端已有的绑定改指向新代。
+服务端发布新代后，旧路由仍只标识原目标。客户端使用新代需要该物理会话上的新授权。
 
 - `ReplaceAssemblyCoordinatedAsync` 替换整个程序集注册组。参与者须包含该组仍有打开绑定的所有支持协调的连接，即使它只绑定了同组另一个服务。已激活连接可在原连接准备同组其他代理；发布后未激活的跟随连接必须先换为新的物理连接，才能准备该组的新代。独立注册组不受影响。
 - 已取得执行租约的调用保持原注册、服务和 Codec，直到物理退出；旧代完成排空后才可回收。
 - 旧路由退役后，通过它发出的新调用不会被转到新代。本地契约注册未变时，可在满足上述连接条件后用同一代理执行 `PrepareAsync`；如果重建了客户端，需在新客户端创建代理。客户端 `Resumed` 才表示已恢复调用，服务端 `ActivationSent` 不等于这一步已完成。
 - 在准入队列里等待只保留原 registration 的身份，不等于持有执行租约，也不会阻止旧模块卸载。排队时若原注册退役，有响应的调用以 `Unavailable` 拒绝；OneWay 不执行 handler，并按原请求形态排空。即使两代契约相同，也不混用旧调用的取消令牌和新代的服务或 Codec。
 
-如果替换的是 **客户端可卸载契约程序集**，旧代理、类型和 Codec 仍属于旧 AssemblyLoadContext。用新一代的契约类型创建并准备新代理，并释放对旧对象的强引用，才能让旧 ALC 回收。双端操作见[在现有连接上协调服务换代](coordinated-version-change.md)；换代中断后的恢复步骤见 [3.0 迁移](rpc-channel-3.0-migration.md#换代中断后先查清单再重试)。
+如果替换的是 **客户端可卸载契约程序集**，旧代理、类型和 Codec 仍属于旧 AssemblyLoadContext。用新一代的契约类型创建并准备新代理，并释放对旧对象的强引用，才能让旧 ALC 回收。双端操作见[在现有连接上协调服务换代](coordinated-version-change.md)；历史恢复示例见 [3.0 迁移](rpc-channel-3.0-migration.md#换代中断后先查清单再重试)。
+
+同连接灰度通过 `StageCanaryAsync` 和客户端逐连接的 `PrepareCanaryAsync` 单独建立候选路由。两代并存时，改变选择权重或调用 `RollbackToPrimary()` 只影响之后的选择。选择参加灰度时，也允许主代撤回后由本地已绑定的候选代接管。已经发出的调用和流仍归原路由。方法签名兼容性、回滚和退出边界见 [RFC-003](rfc/4.0/RFC-003-dynamic-capabilities-v2-and-schema-introspection.md)。
 
 ### 4.3 Dynamic endpoint topology / selection policy
 
-连接 Ready 不等于该契约已准备。resolver 更新、扩池或重连得到的新连接默认须经显式 `PrepareAsync` 才能用于调用。若同时启用 `BalancePreparedEndpoints` 和 `AutoPrepareNewConnections`，首次显式准备成功后，客户端会为该本地契约注册[自动准备新连接](resilience.md#自动准备新连接)。后台准备只在整组校验成功后发布结果。显式准备加入已有准备任务后，仍需在原截止时间内覆盖本次快照中的所有连接才能成功。准备期间或失败后，已有健康路由仍可调用。没有可用路由时，调用以 `Unavailable` 失败。
+解析器更新、扩池或重连后，新连接可以在握手时获得授权。缺少可用路由时默认代理可按需绑定。扩充已有健康的均衡集合还需再次准备。若同时启用 `BalancePreparedEndpoints` 和 `AutoPrepareNewConnections`，首次准备成功后，客户端会为该本地契约注册[自动准备新连接](resilience.md#自动准备新连接)。后台准备只在整组校验成功后发布结果。显式准备加入已有准备任务后，仍需在原截止时间内覆盖本次快照中的所有连接才能成功。准备期间或失败后，已有健康路由仍可调用。
 
 版本协调只能在同一物理会话恢复已有代理的获准路由，不会迁移固定绑定或扩充连接组。选择策略只在该调用的已准备候选内生效，已经选中的 attempt 不会中途换连接。
 
@@ -154,7 +166,7 @@ OneWay、ClientStreaming、ServerStreaming、DuplexStreaming 都不 retry。自�
 
 默认 retryable error 是 `Unavailable` 和 `ConnectionClosed`。`MaxAttempts` 是**总 attempts 数，包含首次**。
 
-每个 logical call 在开始时捕获 retry-policy generation 与已准备路由，并共享同一个 logical deadline。每次 retry：
+每次逻辑调用开始时捕获重试策略、期限和拦截器快照。已有路由时同时捕获选择范围。需要按需绑定时在进入重试循环前取得该范围，绑定失败不计作一次业务尝试。客户端整次调用拦截器不随物理尝试重复进入。每次 retry：
 
 - 可在捕获的已准备连接组内重新选路；单连接绑定不能通过 retry 扩成连接组，已失效的路由也不会由 retry 重新绑定；
 - 使用原 logical call 的剩余 deadline；
@@ -176,6 +188,7 @@ OneWay、ClientStreaming、ServerStreaming、DuplexStreaming 都不 retry。自�
 
 同一个顶层 `SharpLinkErrorCode.ResourceExhausted` 可以来自不同层。公开的 `SharpLinkErrorDetails.ResourceExhausted.*` 提供稳定 machine-readable detail code。例如：
 
+- 准备绑定表容量不足时检查 `PreparedBindingCapacity`；
 - client-local `PendingRequestCapacity`：pending table 已满；
 - client-local `SendQueueCapacity`：session send queue 已满；
 - server-side `ServerCallCapacity` / `PerConnectionCallCapacity` / `AdmissionQueue` / `AdmissionRate` 等：远端容量或 admission rejection。
@@ -203,6 +216,8 @@ Client `StopAsync` 是不同语义：它停止 reconnect、拒绝新调用、失
 | Semantic | Evidence |
 | --- | --- |
 | logical deadline 不重置、stream deadline | `test/SharpLink.UnitTests/Client/SharpLinkClientLogicalDeadlineTests.cs`, `ClientStreamProducerDeadlineTests.cs` |
+| 握手捎带与首次调用绑定 | [声明和认证预算](../test/SharpLink.IntegrationTests/ProtocolV3HandshakeBindingTests.cs)、[并发等待、输出流和预热](../test/SharpLink.IntegrationTests/DynamicEndpointIntegrationTests.OnDemandBinding.cs) |
+| 反向身份、重入及双向排空 | [Peer RPC 集成](../test/SharpLink.IntegrationTests/PeerRpcIntegrationTests.cs) |
 | TimeBudget 在构帧时采样、入队前拒绝已到期 Request、入队后 deadline 结束本地等待而不撤回帧 | `SharpLinkClientTimeBudgetTests.cs`, `SharpLinkClientDeadlinePublicationTests.cs`, `SharpLinkClientTimedUnaryEmissionTests.cs`, `SharpLinkClientOneWayTimeBudgetTests.cs` |
 | timeout/cancellation | `SharpLinkClientCallOptionsTests.cs`, `SharpLinkClientTimeoutTests.cs`, `SharpLinkClientCancellationTests.cs` |
 | connect / readiness snapshot / wait | `SharpLinkClientLifecycleStartStopTests.cs`, `SharpLinkClientReadinessStateTests.cs`, `SharpLinkClientReadinessWaitTests.cs`, `SharpLinkClientReadinessPublicationTests.cs` |

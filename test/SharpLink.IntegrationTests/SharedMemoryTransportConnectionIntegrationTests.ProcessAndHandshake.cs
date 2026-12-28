@@ -402,8 +402,10 @@ public partial class SharedMemoryTransportConnectionIntegrationTests
             var secondService = await secondClient.PrepareTestServiceAsync<IConnectionBehaviorService>();
             var peers = ServerRegistryTestAccessor.ActiveConnections((SharpLinkServer)server).Values.ToArray();
             Ensure(peers.Length == 2 && peers.Select(static peer => peer.VersionSessionIdentity).Distinct().Count() == 2 &&
-                   peers.All(static peer => peer.PreparedBindings.Snapshot() == (1, 0, 0)),
-                "each authenticated shared-memory connection must own its own binding");
+                   peers.All(static peer => peer.PreparedBindings.Snapshot() is { Retiring: 0, Users: 0 }),
+                "both authenticated sessions own independent, idle bindings");
+            VerifyBehaviorGrant(firstClient, peers.Single(peer => peer.AuthenticationContext?.Subject == "connection-a"));
+            VerifyBehaviorGrant(secondClient, peers.Single(peer => peer.AuthenticationContext?.Subject == "connection-b"));
             var calls = new Task<string>[200];
             for (var index = 0; index < calls.Length; index += 2)
             {

@@ -30,7 +30,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             options.MaxQueuedCalls = 1;
             options.MaxQueuedBytes = 64 * 1024;
             options.MaxQueueDelay = TimeSpan.FromSeconds(30);
-        });
+        }).RequirePublished();
         var admission = server.CurrentAdmissionProgramForTests!;
         var holder = await admission.Controller.AcquireAsync(
             new SharpLinkAdmissionContext(101, 202, RpcMethodKind.Unary, "test-holder", null, null),

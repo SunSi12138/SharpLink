@@ -553,10 +553,6 @@ internal abstract class UnaryInterceptorDeadlineRace : IDisposable, IValueTaskSo
         internal UnaryInterceptorDeadlineScheduler? Scheduler { get; } = scheduler;
         private readonly UnaryInterceptorDeadlineRace?[] _items = new UnaryInterceptorDeadlineRace?[Capacity];
 
-        internal Receipt<SharpLinkClientInvocationResult> Rent(
-            ValueTask<SharpLinkClientInvocationResult> invocation, RpcDeadline deadline)
-            => RentTyped(invocation, deadline);
-
         internal Receipt<T> RentTyped<T>(ValueTask<T> invocation, RpcDeadline deadline)
         {
             var home = Environment.CurrentManagedThreadId & (Capacity - 1);

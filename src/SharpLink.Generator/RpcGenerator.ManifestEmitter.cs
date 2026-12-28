@@ -2,9 +2,9 @@ namespace SharpLink.Generator;
 
 public partial class RpcGenerator
 {
-    private const int GeneratedManifestApi = 5;
-    private const int GeneratedProtocolVersion = 2;
-    private const string GeneratedAbiIdentity = "sharplink-3.0-api5-prepared-contract-v1";
+    private const int GeneratedManifestApi = 6;
+    private const int GeneratedProtocolVersion = 3;
+    private const string GeneratedAbiIdentity = "sharplink-4.0-api6-route64-schema-v1";
     private static string GenerateAssemblyManifest(
         ImmutableArray<RpcInterfaceModel?> interfaces,
         ImmutableArray<RpcServiceModel?> services,
@@ -48,6 +48,7 @@ public partial class RpcGenerator
         sb.AppendLine("using System.Reflection;");
         sb.AppendLine("using System.Runtime.CompilerServices;");
         sb.AppendLine("using SharpLink.Abstractions;");
+        sb.AppendLine("using SharpLink.Abstractions.Generated;");
         sb.AppendLine("using SharpLink.Sdk;");
         sb.AppendLine();
         foreach (var codec in codecs.OrderBy(static codec => codec.TypeName, StringComparer.Ordinal))
@@ -93,7 +94,7 @@ public partial class RpcGenerator
             // Thread-static builder caches must never involve a collectible generated type.
             sb.AppendLine($"    private static readonly bool __collectibleAckOwner = typeof({manifestTypeName}).IsCollectible;");
             sb.AppendLine("    private static global::System.Threading.Tasks.ValueTask __AwaitUnaryAcknowledgement(global::System.Threading.Tasks.ValueTask<byte> pending)");
-            sb.AppendLine("        => __collectibleAckOwner ? global::SharpLink.Abstractions.RpcInvocationExtensions.AsVoid(pending) : __AwaitPooledUnaryAcknowledgement(pending);");
+            sb.AppendLine("        => __collectibleAckOwner ? global::SharpLink.Abstractions.Generated.RpcInvocationExtensions.AsVoid(pending) : __AwaitPooledUnaryAcknowledgement(pending);");
             sb.AppendLine("    [global::System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(global::System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder))]");
             sb.AppendLine("    private static async global::System.Threading.Tasks.ValueTask __AwaitPooledUnaryAcknowledgement(global::System.Threading.Tasks.ValueTask<byte> pending)");
             sb.AppendLine("        => _ = await pending.ConfigureAwait(false);");
@@ -131,7 +132,7 @@ public partial class RpcGenerator
         }
         AppendContractArtifactFactories(sb, contracts);
         AppendIdentifiedCodecFactory(sb);
-        AppendContractManifestArray(sb, contracts);
+        AppendContractManifestArray(sb, contracts, rpcIdentity);
         AppendServiceManifestArray(sb, serviceModels);
         AppendCodecManifestArray(sb, codecs);
         AppendContractCodecManifestArray(sb, contractCodecs);
@@ -223,12 +224,17 @@ public partial class RpcGenerator
         sb.AppendLine();
     }
 
-    private static void AppendContractManifestArray(StringBuilder sb, RpcInterfaceModel[] contracts)
+    private static void AppendContractManifestArray(
+        StringBuilder sb, RpcInterfaceModel[] contracts, RpcAssemblyIdentityModel identity)
     {
         sb.AppendLine("    private static readonly SharpLinkGeneratedContractDescriptor[] __contracts = new SharpLinkGeneratedContractDescriptor[]");
         sb.AppendLine("    {");
-        foreach (var contract in contracts)
+        // Both projections are sorted by ContractId, then MethodId (see BuildRpcAssemblyIdentity).
+        for (var index = 0; index < contracts.Length; index++)
         {
+            var contract = contracts[index];
+            var methods = identity.Contracts[index].Methods;
+            var methodIndex = 0;
             sb.AppendLine("        new SharpLinkGeneratedContractDescriptor(");
             sb.AppendLine($"            typeof({contract.FullName}),");
             sb.AppendLine($"            \"{EscapeString(RemoveGlobalPrefix(contract.FullName))}\",");
@@ -243,7 +249,8 @@ public partial class RpcGenerator
                 sb.AppendLine($"                    \"{EscapeString(method.RequestSchema)}\",");
                 sb.AppendLine($"                    \"{EscapeString(method.ResponseSchema)}\",");
                 sb.AppendLine($"                    \"{method.Fingerprint}\",");
-                sb.AppendLine($"                    {GetMethodDescriptorExpression(contract, method)}),");
+                var signatureHash = methods[methodIndex++].MethodHash.High.ToString(InvariantCulture);
+                sb.AppendLine($"                    {GetMethodDescriptorExpression(contract, method)}) {{ SignatureHash = {signatureHash}UL }},");
             }
             sb.AppendLine("            }),");
             sb.AppendLine($"            static (channel, codecs) => __CreateProxy_{GetContractArtifactIdentity(contract)}(channel, codecs),");

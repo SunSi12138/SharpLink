@@ -13,7 +13,7 @@ public sealed class SharpLinkMultiClusterMutationControlTests : SharpLinkMultiCl
         using var preCancelled = new CancellationTokenSource();
         preCancelled.Cancel();
         var callbacks = 0;
-        Action<SharpClientBuilder> configure = _ => callbacks++;
+        Action<SharpLinkClientBuilder> configure = _ => callbacks++;
         Action<SharpLinkMultiClusterSlotOptions> configureSlot = _ => callbacks++;
 
         Ensure((await client.AddClusterAsync("orders", configure, configureSlot)) is
@@ -205,17 +205,17 @@ public sealed class SharpLinkMultiClusterMutationControlTests : SharpLinkMultiCl
         internal int DefaultsCalls { get; private set; }
         internal int AddCalls { get; private set; }
         internal bool AllowsDynamicContracts { get; private set; }
-        internal Action<SharpClientBuilder>? ApplyDefaults { get; set; }
+        internal Action<SharpLinkClientBuilder>? ApplyDefaults { get; set; }
         internal Func<ValueTask<SharpLinkClusterReplacementResult>>? Replace { get; set; }
 
-        public void ConfigureChildBuilder(SharpClientBuilder builder)
+        public void ConfigureChildBuilder(SharpLinkClientBuilder builder)
         {
             DefaultsCalls++;
             ApplyDefaults?.Invoke(builder);
         }
 
         public ValueTask<SharpLinkClusterAddResult> AddClusterAsync(
-            SharpLinkClusterKey cluster, SharpClientBuilder builder, bool allowDynamicContracts,
+            SharpLinkClusterKey cluster, SharpLinkClientBuilder builder, bool allowDynamicContracts,
             CancellationToken cancellationToken)
         {
             AddCalls++;
@@ -227,7 +227,7 @@ public sealed class SharpLinkMultiClusterMutationControlTests : SharpLinkMultiCl
         }
 
         public ValueTask<SharpLinkClusterReplacementResult> ReplaceClusterAsync(SharpLinkClusterKey cluster,
-            SharpClientBuilder builder, TimeSpan gracefulTimeout, CancellationToken cancellationToken)
+            SharpLinkClientBuilder builder, TimeSpan gracefulTimeout, CancellationToken cancellationToken)
             => Replace!();
 
         public ValueTask<SharpLinkClusterRemovalResult> RemoveClusterAsync(

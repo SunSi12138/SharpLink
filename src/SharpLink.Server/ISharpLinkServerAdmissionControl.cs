@@ -9,13 +9,13 @@ namespace SharpLink.Server;
 public interface ISharpLinkServerAdmissionControl
 {
     /// <summary>Attempts to configure and enable a complete admission policy.</summary>
-    SharpLinkRuntimeConfigurationUpdateResult TryEnableAdmissionControl(
+    SharpLinkRuntimeConfigurationUpdateResult EnableAdmissionControl(
         Action<SharpLinkAdmissionControlOptions> configure);
 
     /// <summary>Attempts to replace the enabled admission policy without modifying its source on rejection.</summary>
-    SharpLinkRuntimeConfigurationUpdateResult TryUpdateAdmissionControl(
+    SharpLinkRuntimeConfigurationUpdateResult UpdateAdmissionControl(
         Action<SharpLinkAdmissionControlOptions> configure);
 
     /// <summary>Attempts to disable admission for future captures. Already disabled is a success.</summary>
-    SharpLinkRuntimeConfigurationUpdateResult TryDisableAdmissionControl();
+    SharpLinkRuntimeConfigurationUpdateResult DisableAdmissionControl();
 }

@@ -17,7 +17,7 @@ public sealed class AdmissionDynamicPartitionUpdateTests
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
         publicServer.EnableAdmissionControl(options =>
-            ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 2, permitLimit: 1));
+            ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 2, permitLimit: 1)).RequirePublished();
         var source = Current(server);
         var pool = source.Controller.PartitionStateForTests!;
 
@@ -27,7 +27,7 @@ public sealed class AdmissionDynamicPartitionUpdateTests
             "two pre-shrink entries must be live before the target changes");
 
         publicServer.UpdateAdmissionControl(options =>
-            ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 1, permitLimit: 1));
+            ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 1, permitLimit: 1)).RequirePublished();
         var replacement = Current(server);
         Ensure(ReferenceEquals(pool, replacement.Controller.PartitionStateForTests),
             "same-selector MaxPartitions shrink must retain one authoritative namespace pool");
@@ -49,7 +49,7 @@ public sealed class AdmissionDynamicPartitionUpdateTests
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
         publicServer.EnableAdmissionControl(options =>
-            ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 1, permitLimit: 1));
+            ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 1, permitLimit: 1)).RequirePublished();
         var source = Current(server);
         var pool = source.Controller.PartitionStateForTests!;
 
@@ -59,7 +59,7 @@ public sealed class AdmissionDynamicPartitionUpdateTests
         Ensure(pool.Count == 1, "long idle timeout must retain the first entry");
 
         publicServer.UpdateAdmissionControl(options =>
-            ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 2, permitLimit: 1));
+            ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 2, permitLimit: 1)).RequirePublished();
         var replacement = Current(server);
         Ensure(ReferenceEquals(pool, replacement.Controller.PartitionStateForTests),
             "same-selector grow must not create a second pool");
@@ -82,7 +82,7 @@ public sealed class AdmissionDynamicPartitionUpdateTests
         {
             ConfigureQueue(options);
             ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 8, permitLimit: 1);
-        });
+        }).RequirePublished();
         var source = Current(server);
         var pool = source.Controller.PartitionStateForTests!;
         var context = Context("tenant-a");
@@ -96,7 +96,7 @@ public sealed class AdmissionDynamicPartitionUpdateTests
         {
             ConfigureQueue(options);
             ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 8, permitLimit: 2);
-        });
+        }).RequirePublished();
         Ensure(ReferenceEquals(pool, Current(server).Controller.PartitionStateForTests),
             "partition concurrency resize must preserve the namespace and existing entry");
 
@@ -116,7 +116,7 @@ public sealed class AdmissionDynamicPartitionUpdateTests
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
         publicServer.EnableAdmissionControl(options =>
-            ConfigurePartitionTokenBucket(options, ConnectionSelector, tokenLimit: 1, tokensPerPeriod: 1));
+            ConfigurePartitionTokenBucket(options, ConnectionSelector, tokenLimit: 1, tokensPerPeriod: 1)).RequirePublished();
         var source = Current(server);
         var pool = source.Controller.PartitionStateForTests!;
         var context = Context("tenant-a");
@@ -126,7 +126,7 @@ public sealed class AdmissionDynamicPartitionUpdateTests
         consumed.Lease!.Dispose();
 
         publicServer.UpdateAdmissionControl(options =>
-            ConfigurePartitionTokenBucket(options, ConnectionSelector, tokenLimit: 2, tokensPerPeriod: 2));
+            ConfigurePartitionTokenBucket(options, ConnectionSelector, tokenLimit: 2, tokensPerPeriod: 2)).RequirePublished();
         var replacement = Current(server);
         Ensure(ReferenceEquals(pool, replacement.Controller.PartitionStateForTests),
             "rate parameter update must keep the same partition namespace and key state");
@@ -149,7 +149,7 @@ public sealed class AdmissionDynamicPartitionUpdateTests
         {
             ConfigureQueue(options);
             ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 8, permitLimit: 1);
-        });
+        }).RequirePublished();
         var source = Current(server);
         Ensure(source.TryAcquireUse(), "test must retain the old captured program generation");
         var oldPool = source.Controller.PartitionStateForTests!;
@@ -164,7 +164,7 @@ public sealed class AdmissionDynamicPartitionUpdateTests
         {
             ConfigureQueue(options);
             ConfigurePartitionConcurrency(options, ReplacementSelector, maxPartitions: 8, permitLimit: 1);
-        });
+        }).RequirePublished();
         var replacement = Current(server);
         var newPool = replacement.Controller.PartitionStateForTests!;
         Ensure(!ReferenceEquals(oldPool, newPool),
@@ -191,7 +191,7 @@ public sealed class AdmissionDynamicPartitionUpdateTests
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
         publicServer.EnableAdmissionControl(options =>
-            ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 2, permitLimit: 1));
+            ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 2, permitLimit: 1)).RequirePublished();
         var source = Current(server);
         var first = await source.Controller.AcquireAsync(Context("tenant-a"), 1, false, CancellationToken.None);
         Ensure(first.IsAcquired, "source namespace must contain one live key before competing updates");
@@ -211,16 +211,16 @@ public sealed class AdmissionDynamicPartitionUpdateTests
 
         try
         {
-            var losingTask = Task.Run(() => CaptureFailure(() => publicServer.UpdateAdmissionControl(options =>
-                ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 1, permitLimit: 1))));
+            var losingTask = Task.Run(() => publicServer.UpdateAdmissionControl(options =>
+                ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 1, permitLimit: 1)));
             Ensure(losingBuilt.Wait(TimeSpan.FromSeconds(5)),
                 "losing candidate must finish preparation before the winning update publishes");
 
             publicServer.UpdateAdmissionControl(options =>
-                ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 3, permitLimit: 1));
+                ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 3, permitLimit: 1)).RequirePublished();
             releaseLosing.Set();
             var failure = await losingTask.WaitAsync(TimeSpan.FromSeconds(5));
-            Ensure(failure is InvalidOperationException,
+            Ensure(failure.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.PublicationConflict,
                 "stale exact-source update must fail after another update wins publication");
 
             var current = Current(server);
@@ -246,7 +246,7 @@ public sealed class AdmissionDynamicPartitionUpdateTests
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
         publicServer.EnableAdmissionControl(options =>
-            ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 8, permitLimit: 1));
+            ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 8, permitLimit: 1)).RequirePublished();
         var source = Current(server);
         Ensure(source.TryAcquireUse(), "test must retain the old selector program");
         var oldLease = await source.Controller.AcquireAsync(
@@ -254,7 +254,7 @@ public sealed class AdmissionDynamicPartitionUpdateTests
         Ensure(oldLease.IsAcquired, "old selector entry must be active before replacement");
 
         publicServer.UpdateAdmissionControl(options =>
-            ConfigurePartitionConcurrency(options, ReplacementSelector, maxPartitions: 8, permitLimit: 1));
+            ConfigurePartitionConcurrency(options, ReplacementSelector, maxPartitions: 8, permitLimit: 1)).RequirePublished();
         var kernel = source.Kernel;
         Ensure(kernel.PartitionStateCount == 2 && source.IsRetired && !source.IsReclaimed,
             "old and new selector generations may overlap while an old Request remains captured");
@@ -406,19 +406,6 @@ public sealed class AdmissionDynamicPartitionUpdateTests
         options.MaxQueuedCalls = 8;
         options.MaxQueuedBytes = 4096;
         options.MaxQueueDelay = TimeSpan.FromMinutes(1);
-    }
-
-    private static Exception? CaptureFailure(Action action)
-    {
-        try
-        {
-            action();
-            return null;
-        }
-        catch (Exception exception)
-        {
-            return exception;
-        }
     }
 
     private static async Task WaitUntilAsync(Func<bool> condition, string scenario)

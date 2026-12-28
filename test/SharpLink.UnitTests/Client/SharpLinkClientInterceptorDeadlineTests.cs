@@ -101,7 +101,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
         probeInvocation.Value = false;
         var sent = await transport.Connection.WaitForSentFrame(ProtocolV2FrameType.Request);
         var budgetTicks = BinaryPrimitives.ReadInt64LittleEndian(
-            sent.Payload.AsSpan(ProtocolV2Constants.RequestPrefixBytes, sizeof(long)));
+            sent.Payload.AsSpan(ProtocolV3Constants.RequestPrefixBytes, sizeof(long)));
         Ensure(Volatile.Read(ref advanced) == 1,
             "the targeted logical call must start client telemetry");
         Ensure(budgetTicks == TimeSpan.FromSeconds(2).Ticks,
@@ -177,7 +177,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
         var invocation = InvokeUnary(client, prepared).AsTask();
         var sent = await transport.Connection.WaitForSentFrame(ProtocolV2FrameType.Request);
         var budgetTicks = BinaryPrimitives.ReadInt64LittleEndian(
-            sent.Payload.AsSpan(ProtocolV2Constants.RequestPrefixBytes, sizeof(long)));
+            sent.Payload.AsSpan(ProtocolV3Constants.RequestPrefixBytes, sizeof(long)));
         Ensure(budgetTicks == TimeSpan.FromSeconds(2).Ticks,
             "the terminal invoker must reuse the pre-interceptor RpcDeadline");
 
@@ -286,7 +286,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
                 var clock = new ManualTimeProvider();
                 var interceptor = new PendingShortCircuitInterceptor(sourceBacked);
                 using var cancellation = new CancellationTokenSource();
-                using var race = new UnaryInterceptorDeadlineRace.Receipt<SharpLinkClientInvocationResult>(
+                using var race = new UnaryInterceptorDeadlineRace.Receipt<int>(
                     interceptor.CreateInvocation(), RpcDeadline.Create(TimeSpan.FromSeconds(5), clock), clock);
                 var ready = race.WaitForReadyAsync().AsTask();
                 Ensure(!ready.IsCompleted, "the direct owner is waiting for the source or timer");
@@ -356,14 +356,21 @@ public partial class SharpLinkClientInterceptorDeadlineTests
         }
     }
 
-    private sealed class PendingShortCircuitInterceptor(bool sourceBacked) :
-        ISharpLinkClientInterceptor, IValueTaskSource<SharpLinkClientInvocationResult>
+    private static ValueTask<TResponse> ExactResult<T, TResponse>(ValueTask<T> value)
     {
-        private readonly TaskCompletionSource<SharpLinkClientInvocationResult> _task =
+        if (typeof(T) != typeof(TResponse))
+            throw new InvalidCastException("Unexpected response shape.");
+        return Unsafe.As<ValueTask<T>, ValueTask<TResponse>>(ref value);
+    }
+
+    private sealed class PendingShortCircuitInterceptor(bool sourceBacked) :
+        ISharpLinkInterceptor, IValueTaskSource<int>
+    {
+        private readonly TaskCompletionSource<int> _task =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _consumed =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private ManualResetValueTaskSourceCore<SharpLinkClientInvocationResult> _source =
+        private ManualResetValueTaskSourceCore<int> _source =
             new() { RunContinuationsAsynchronously = true };
         private int _calls;
         private int _consumptions;
@@ -374,21 +381,21 @@ public partial class SharpLinkClientInterceptorDeadlineTests
         internal bool IsPublished => Volatile.Read(ref _published) != 0;
         internal Task Consumed => _consumed.Task;
 
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context, SharpLinkClientInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             Interlocked.Increment(ref _calls);
-            return CreateInvocation();
+            return ExactResult<int, TResponse>(CreateInvocation());
         }
 
-        internal ValueTask<SharpLinkClientInvocationResult> CreateInvocation()
+        internal ValueTask<int> CreateInvocation()
             => sourceBacked ? new(this, _source.Version) : new(_task.Task);
 
         internal void Publish(int outcome, Exception fault, CancellationToken token, int value = 73)
         {
             if (Interlocked.Exchange(ref _published, 1) != 0)
                 throw new InvalidOperationException("source already published");
-            var result = new SharpLinkClientInvocationResult(value);
+            var result = value;
             if (sourceBacked)
             {
                 if (outcome == 0) _source.SetResult(result);
@@ -399,7 +406,7 @@ public partial class SharpLinkClientInterceptorDeadlineTests
             else _task.SetCanceled(token);
         }
 
-        public SharpLinkClientInvocationResult GetResult(short token)
+        public int GetResult(short token)
         {
             if (Interlocked.Increment(ref _consumptions) != 1)
                 throw new InvalidOperationException("source consumed twice");
@@ -441,12 +448,11 @@ public partial class SharpLinkClientInterceptorDeadlineTests
         }
     }
 
-    private sealed class BlockingStreamShortCircuitInterceptor : ISharpLinkClientInterceptor
+    private sealed class BlockingStreamShortCircuitInterceptor : ISharpLinkInterceptor
     {
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
-            => ValueTask.FromResult(new SharpLinkClientInvocationResult(BlockForever()));
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+            => ValueTask.FromResult(BlockForever() is TResponse stream ? stream : throw new InvalidCastException());
 
         private static async IAsyncEnumerable<int> BlockForever(
             [EnumeratorCancellation] CancellationToken cancellationToken = default)
@@ -457,26 +463,24 @@ public partial class SharpLinkClientInterceptorDeadlineTests
     }
 
     private sealed class AdvancingShortCircuitInterceptor(ManualTimeProvider clock)
-        : ISharpLinkClientInterceptor
+        : ISharpLinkInterceptor
     {
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             clock.Advance(TimeSpan.FromSeconds(6));
-            return ValueTask.FromResult(new SharpLinkClientInvocationResult(42));
+            return ExactResult<int, TResponse>(ValueTask.FromResult(42));
         }
     }
 
     private sealed class AdvanceThenNextInterceptor(ManualTimeProvider clock)
-        : ISharpLinkClientInterceptor
+        : ISharpLinkInterceptor
     {
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             clock.Advance(TimeSpan.FromSeconds(3));
-            return next(context);
+            return next.InvokeAsync(request);
         }
     }
 

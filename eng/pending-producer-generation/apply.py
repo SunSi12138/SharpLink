@@ -16,10 +16,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True, help="Disposable SharpLink checkout")
     root = parser.parse_args().root.resolve()
-    client = root / "src/SharpLink.Client"
-    table = client / "PendingRequestTable.cs"
-    pool = client / "PendingRequestTable.Pools.cs"
-    producers = client / "PendingRequestTable.InputProducers.cs"
+    pending = root / "src/SharpLink.Runtime/Pending"
+    table = pending / "OutboundPendingTable.cs"
+    pool = pending / "OutboundPendingTable.Pools.cs"
+    producers = pending / "OutboundPendingTable.InputProducers.cs"
     tests = root / "test/SharpLink.UnitTests/Runtime/PendingProducerGenerationProbe.cs"
     body, calls, inputs = (file.read_text() for file in (table, pool, producers))
     if tests.exists() or "PauseProducerProbe" in body:

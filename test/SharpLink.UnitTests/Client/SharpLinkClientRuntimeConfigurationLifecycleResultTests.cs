@@ -35,7 +35,7 @@ public sealed class SharpLinkClientRuntimeConfigurationLifecycleResultTests
                 "connection failure should make readiness unavailable independently of lifecycle");
 
             var before = client.GetRequestTimeoutPolicySnapshot();
-            var result = client.TryUpdateRequestTimeout(TimeSpan.FromSeconds(3));
+            var result = client.UpdateRequestTimeout(TimeSpan.FromSeconds(3));
 
             Ensure(result.Succeeded &&
                    result.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.None,
@@ -47,64 +47,64 @@ public sealed class SharpLinkClientRuntimeConfigurationLifecycleResultTests
                 "accepted publication should advance exactly one complete request-timeout generation");
 
             var timeoutControl = (ISharpLinkClientRequestTimeoutControl)client;
-            var secondTimeout = timeoutControl.TryUpdateRequestTimeout(TimeSpan.FromSeconds(4));
+            var secondTimeout = timeoutControl.UpdateRequestTimeout(TimeSpan.FromSeconds(4));
             var updatedTimeout = client.GetRequestTimeoutPolicySnapshot();
             Ensure(secondTimeout.Succeeded && updatedTimeout.Generation == after.Generation + 1 &&
                    updatedTimeout.Timeout == TimeSpan.FromSeconds(4),
                 "facade and explicit capability publish and observe the same generation during transient connectivity fault");
-            Ensure(timeoutControl.TryDisableRequestTimeout().Succeeded,
+            Ensure(timeoutControl.DisableRequestTimeout().Succeeded,
                 "disabling through the optional capability uses that same open lifecycle");
             var disabled = timeoutControl.GetRequestTimeoutPolicySnapshot();
             Ensure(disabled.Generation == updatedTimeout.Generation + 1 && !disabled.Enabled &&
-                   client.TryDisableRequestTimeout().Succeeded &&
+                   client.DisableRequestTimeout().Succeeded &&
                    timeoutControl.GetRequestTimeoutPolicySnapshot() == disabled,
                 "explicit and facade disable see one generation and a second disable is a no-op");
 
             Ensure(client is ISharpLinkRpcSessionFlushControl, "built-in client exposes optional flush control");
             var flush = (ISharpLinkRpcSessionFlushControl)client;
             var oldFlush = flush.GetRpcSessionFlushPolicySnapshot();
-            client.UpdateRpcSessionFlushPolicy(4096, TimeSpan.FromMilliseconds(2));
+            client.UpdateRpcSessionFlushPolicy(4096, TimeSpan.FromMilliseconds(2)).RequirePublished();
             var firstFlush = flush.GetRpcSessionFlushPolicySnapshot();
             Ensure(firstFlush.Generation == oldFlush.Generation + 1 &&
                    firstFlush.FlushSizeThreshold == 4096 && firstFlush.MaxLatency == TimeSpan.FromMilliseconds(2),
-                "legacy forwarding uses the canonical Running-lifecycle rule even with transient connectivity Faulted");
-            var nextFlush = flush.TryUpdateRpcSessionFlushPolicy(8192, TimeSpan.FromMilliseconds(3));
+                "the extension uses the canonical Running-lifecycle rule even with transient connectivity Faulted");
+            var nextFlush = flush.UpdateRpcSessionFlushPolicy(8192, TimeSpan.FromMilliseconds(3));
             Ensure(nextFlush.Succeeded && flush.GetRpcSessionFlushPolicySnapshot().Generation == firstFlush.Generation + 1,
-                "explicit capability publication uses the same generation and lifecycle as the adapter");
+                "explicit capability publication uses the same generation and lifecycle as the extension");
 
             var compression = (ISharpLinkClientRequestCompressionControl)client;
-            client.UpdateRequestCompressionPolicy(new SharpLinkCompressionSendPolicy { Enabled = false });
-            Ensure(compression.TryUpdateRequestCompressionPolicy(
+            client.UpdateRequestCompressionPolicy(new SharpLinkCompressionSendPolicy { Enabled = false }).RequirePublished();
+            Ensure(compression.UpdateRequestCompressionPolicy(
                     new SharpLinkCompressionSendPolicy { Enabled = true }).Succeeded,
-                "legacy and typed request compression share the open lifecycle during transient connectivity Faulted");
+                "extension and capability request compression share the open lifecycle during transient connectivity Faulted");
 
-            Ensure(client.TryUpdateReconnectPolicy(typedPolicy).Succeeded &&
+            Ensure(client.UpdateReconnectPolicy(typedPolicy).Succeeded &&
                    ReferenceEquals(reconnect.GetReconnectPolicy(), typedPolicy),
                 "typed reconnect publication accepts an open lifecycle during transient connectivity Faulted");
-            Ensure(reconnect.TryUpdateReconnectPolicy(laterPolicy).Succeeded &&
+            Ensure(reconnect.UpdateReconnectPolicy(laterPolicy).Succeeded &&
                    ReferenceEquals(client.GetReconnectPolicy(), laterPolicy),
                 "facade and explicit reconnect capability observe the same open lifecycle and last published policy");
 
             var heartbeat = (ISharpLinkClientHeartbeatControl)client;
-            Ensure(heartbeat.TryUpdateHeartbeat(TimeSpan.FromSeconds(8), TimeSpan.FromSeconds(20)).Succeeded,
+            Ensure(heartbeat.UpdateHeartbeat(TimeSpan.FromSeconds(8), TimeSpan.FromSeconds(20)).Succeeded,
                 "typed heartbeat publication accepts an open lifecycle during transient connectivity Faulted");
-            client.TryUpdateHeartbeatTimeout(TimeSpan.FromSeconds(25)).RequirePublished();
+            client.UpdateHeartbeatTimeout(TimeSpan.FromSeconds(25)).RequirePublished();
             var heartbeatPolicy = heartbeat.GetHeartbeatConfigurationSnapshot();
             Ensure(heartbeatPolicy.Interval == TimeSpan.FromSeconds(8) &&
                    heartbeatPolicy.Timeout == TimeSpan.FromSeconds(25),
                 "heartbeat partial publication uses the same open lifecycle and preserves the other value");
 
             var retry = (ISharpLinkClientRetryControl)client;
-            client.TryUpdateRetryPolicy(new SharpLinkRetryOptions { MaxAttempts = 2 }).RequirePublished();
+            client.UpdateRetryPolicy(new SharpLinkRetryOptions { MaxAttempts = 2 }).RequirePublished();
             Ensure(retry.GetRetryPolicySnapshot().Kind == SharpLinkRetryPolicyKind.BuiltIn &&
-                   retry.TryDisableRetry().Succeeded &&
+                   retry.DisableRetry().Succeeded &&
                    retry.GetRetryPolicySnapshot().Kind == SharpLinkRetryPolicyKind.Disabled,
                 "facade and explicit retry capability accept an open lifecycle during transient connectivity Faulted");
 
             var breaker = (ISharpLinkClientCircuitBreakerControl)client;
-            client.TryUpdateCircuitBreaker(new SharpLinkCircuitBreakerOptions()).RequirePublished();
+            client.UpdateCircuitBreaker(new SharpLinkCircuitBreakerOptions()).RequirePublished();
             Ensure(breaker.GetCircuitBreakerPolicySnapshot().Enabled &&
-                   breaker.TryDisableCircuitBreaker().Succeeded &&
+                   breaker.DisableCircuitBreaker().Succeeded &&
                    !breaker.GetCircuitBreakerPolicySnapshot().Enabled,
                 "facade and explicit endpoint circuit controls use true lifecycle, not physical Faulted");
 
@@ -117,13 +117,13 @@ public sealed class SharpLinkClientRuntimeConfigurationLifecycleResultTests
             abandonedWait.Cancel();
             var remotePreference = client.SetResponseCompressionPreferenceAsync(false, abandonedWait.Token);
             Ensure(remotePreference.IsCompletedSuccessfully,
-                "legacy remote preference accepts transient physical Faulted, and an empty wait can succeed synchronously");
-            await remotePreference;
+                "remote preference publication accepts transient physical Faulted, and an empty wait can succeed synchronously");
+            (await remotePreference).RequirePublished();
 
             var pool = (ISharpLinkClientConnectionPoolSizingControl)client;
             var sizing = pool.GetConnectionPoolSizingSnapshot();
-            client.UpdateFixedConnectionPoolSizing(sizing.MinConnections, sizing.MaxConnections);
-            Ensure(pool.TryUpdateFixedConnectionPoolSizing(sizing.MinConnections, sizing.MaxConnections).Succeeded &&
+            client.UpdateFixedConnectionPoolSizing(sizing.MinConnections, sizing.MaxConnections).RequirePublished();
+            Ensure(pool.UpdateFixedConnectionPoolSizing(sizing.MinConnections, sizing.MaxConnections).Succeeded &&
                    pool.GetConnectionPoolSizingSnapshot() == sizing,
                 "transient physical Faulted does not separately reject equivalent pool sizing");
         }
@@ -133,7 +133,7 @@ public sealed class SharpLinkClientRuntimeConfigurationLifecycleResultTests
         }
 
         await client.StopAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
-        Ensure(reconnect.TryUpdateReconnectPolicy(typedPolicy).FailureCode ==
+        Ensure(reconnect.UpdateReconnectPolicy(typedPolicy).FailureCode ==
                SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
                ReferenceEquals(reconnect.GetReconnectPolicy(), laterPolicy),
             "normal Stop rejects reconnect publication without replacing the last accepted policy");

@@ -20,7 +20,7 @@ public partial class SharpLinkServerInvocationTests
             options.MaxQueuedCalls = 1;
             options.MaxQueuedBytes = 1024;
             options.MaxQueueDelay = TimeSpan.FromSeconds(30);
-        });
+        }).RequirePublished();
         var program = harness.Server.CurrentAdmissionProgramForTests!;
         var controller = program.Controller;
         var limiter = controller.GlobalConcurrencyStateForTests!;
@@ -98,7 +98,7 @@ public partial class SharpLinkServerInvocationTests
                     "remote cancellation must win before expiry");
             clock.AdvanceWithoutRunningTimers(budget);
             return "partition";
-        }, rule => rule.UseConcurrency(1)));
+        }, rule => rule.UseConcurrency(1))).RequirePublished();
         var program = harness.Server.CurrentAdmissionProgramForTests!;
         var timeout = TimeSpan.FromSeconds(5);
         const ProtocolV2FrameFlags flags = ProtocolV2FrameFlags.Cancellable | ProtocolV2FrameFlags.HasTimeBudget;
@@ -135,7 +135,7 @@ public partial class SharpLinkServerInvocationTests
                 clock.AdvanceWithoutRunningTimers(budget);
                 return "partition";
             }, rule => rule.UseConcurrency(1));
-        });
+        }).RequirePublished();
         const ProtocolV2FrameFlags flags = ProtocolV2FrameFlags.Cancellable | ProtocolV2FrameFlags.HasTimeBudget;
         await harness.Dispatch(1, flags, budget).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
         Ensure(stub.Invocations == 0 && dispatcher.Completions == 1 &&

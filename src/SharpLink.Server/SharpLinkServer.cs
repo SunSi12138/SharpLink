@@ -30,7 +30,6 @@ internal sealed partial class SharpLinkServer : ISharpLinkServer
     private readonly int _maxConcurrentCallsPerConnection;
     private readonly int _maxConcurrentCallsPerServer;
     private readonly RpcSessionFlushOptions? _rpcSessionFlushOptions;
-    private ServerInterceptorGeneration _serverInterceptorGeneration;
     public SharpLinkInterceptorRegistry TypedInterceptors { get; }
     private readonly IRpcExceptionMapper _exceptionMapper;
     private readonly ServerServiceCleanup _serviceCleanup;
@@ -79,7 +78,6 @@ internal sealed partial class SharpLinkServer : ISharpLinkServer
         _authentication = composition.Authentication;
         _protocolOptions = composition.ProtocolOptions;
         _rpcSessionFlushOptions = composition.RpcSessionFlushOptions;
-        _serverInterceptorGeneration = ServerInterceptorGeneration.Create(composition.Interceptors);
         TypedInterceptors = new(composition.UnaryInterceptors);
         _exceptionMapper = composition.ExceptionMapper;
         _serviceProvider = composition.ServiceProvider;
@@ -177,54 +175,25 @@ internal sealed partial class SharpLinkServer : ISharpLinkServer
             System.IO.IOException or SocketException or
             SharpLinkException { Code: SharpLinkErrorCode.ConnectionClosed };
 
-    private SharpLinkCallContextSnapshot CreateCallContext(
+    internal SharpLinkCallContextSnapshot? CreateCallContext(
         ServerConnectionState connection,
         RpcMethodDescriptor method,
         long requestId,
         RpcDeadline deadline,
         SharpLinkMetadata? metadata,
-        CancellationToken cancellationToken)
-        => CreateCallContextIfNeeded(connection, method, requestId, deadline, metadata, cancellationToken,
-            canOmit: false)!;
-
-    private SharpLinkCallContextSnapshot? CreateCallContextIfNeeded(
-        ServerConnectionState connection,
-        RpcMethodDescriptor method,
-        long requestId,
-        RpcDeadline deadline,
-        SharpLinkMetadata? metadata,
-        CancellationToken cancellationToken,
-        bool canOmit, bool readsValue = false)
+        out RpcServerInterceptorSnapshot interceptors,
+        bool canOmit = false, bool readsValue = false)
     {
-        var session = connection.Session;
-        var interceptors = Volatile.Read(ref _serverInterceptorGeneration);
-        if (interceptors.Count == 0)
-        {
-            if (canOmit && _exceptionMapper is DefaultRpcExceptionMapper &&
-                (readsValue || metadata is null && connection.AuthenticationContext is null))
-                return null;
-            return connection.GetCallContextSnapshot(deadline, metadata);
-        }
-
-        if (method.Kind != RpcMethodKind.OneWay)
-        {
-            ReservePreInvocationRequestStreams(
-                connection,
-                method.ClientStreamCount,
-                requestId,
-                cancellationToken);
-        }
-
-        return CreateServerInvocationContext(
-            session,
-            method,
-            requestId,
-            connection.AuthenticationContext,
-            deadline,
-            _runtimeContext.TimeProvider,
-            metadata,
-            cancellationToken,
-            interceptors);
+        // Endpoint getters are transport code. Invoke them before transferring setup
+        // ownership to the service or mapper, including when no snapshot is injected.
+        var chain = TypedInterceptors.Capture();
+        interceptors = chain is not null && chain.AppliesTo(in method)
+            ? new(chain, requestId, connection.Session.LocalEndPoint, connection.Session.RemoteEndPoint)
+            : default;
+        if (canOmit && _exceptionMapper is DefaultRpcExceptionMapper &&
+            (readsValue || metadata is null && connection.AuthenticationContext is null))
+            return null;
+        return connection.GetCallContextSnapshot(deadline, metadata);
     }
 
     private static SharpLinkServerInvocationContext CreateServerInvocationContext(
@@ -235,8 +204,7 @@ internal sealed partial class SharpLinkServer : ISharpLinkServer
         RpcDeadline deadline,
         TimeProvider deadlineTimeProvider,
         SharpLinkMetadata? metadata,
-        CancellationToken cancellationToken,
-        ServerInterceptorGeneration? interceptors = null)
+        CancellationToken cancellationToken)
     {
         return new SharpLinkServerInvocationContext(
             method,
@@ -248,8 +216,7 @@ internal sealed partial class SharpLinkServer : ISharpLinkServer
             deadline,
             deadlineTimeProvider,
             metadata,
-            cancellationToken,
-            interceptors);
+            cancellationToken);
     }
 
     internal ServerCallAdmissionResult TryAcquireCall(ServerConnectionState connection)

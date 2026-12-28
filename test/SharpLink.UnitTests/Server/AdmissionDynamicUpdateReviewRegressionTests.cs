@@ -17,7 +17,7 @@ public sealed class AdmissionDynamicUpdateReviewRegressionTests
         {
             options.Global.UseConcurrency(100);
             options.AddContract(101, rule => rule.UseConcurrency(1));
-        });
+        }).RequirePublished();
 
         var source = Current(server);
         var sourceUse = source.TryAcquireUse();
@@ -60,7 +60,7 @@ public sealed class AdmissionDynamicUpdateReviewRegressionTests
             {
                 options.Global.UseConcurrency(1);
                 options.AddContract(101, rule => rule.UseConcurrency(100));
-            });
+            }).RequirePublished();
             Ensure(global.PermitLimit == 1 && contract.PermitLimit == 100,
                 "generation N+1 must be fully published before the Contract barrier opens");
 
@@ -104,7 +104,7 @@ public sealed class AdmissionDynamicUpdateReviewRegressionTests
         publicServer.EnableAdmissionControl(options => ConfigureQueuedScopes(
             options,
             globalConcurrency: 1,
-            contractConcurrency: 2));
+            contractConcurrency: 2)).RequirePublished();
 
         var source = Current(server);
         var kernel = source.Kernel;
@@ -149,7 +149,7 @@ public sealed class AdmissionDynamicUpdateReviewRegressionTests
             var update = Task.Run(() => publicServer.UpdateAdmissionControl(options => ConfigureQueuedScopes(
                 options,
                 globalConcurrency: 2,
-                contractConcurrency: 1)));
+                contractConcurrency: 1)).RequirePublished());
             Ensure(firstResize.Wait(TimeSpan.FromSeconds(5)),
                 "writer must open the epoch and stop after Global resize but before Contract resize");
             Ensure(global.PermitLimit == 2 && contract.PermitLimit == 2,
@@ -202,7 +202,7 @@ public sealed class AdmissionDynamicUpdateReviewRegressionTests
         {
             options.Global.UseConcurrency(8);
             options.AddContract(101, rule => rule.UseConcurrency(1));
-        });
+        }).RequirePublished();
         var original = Current(server);
         var oldContract = original.Controller.ContractConcurrencyStateForTests(101)!;
         var originalUse = original.TryAcquireUse();
@@ -210,12 +210,12 @@ public sealed class AdmissionDynamicUpdateReviewRegressionTests
 
         try
         {
-            publicServer.UpdateAdmissionControl(options => options.Global.UseConcurrency(8));
+            publicServer.UpdateAdmissionControl(options => options.Global.UseConcurrency(8)).RequirePublished();
             publicServer.UpdateAdmissionControl(options =>
             {
                 options.Global.UseConcurrency(8);
                 options.AddContract(101, rule => rule.UseConcurrency(1));
-            });
+            }).RequirePublished();
             var readded = Current(server);
             var newContract = readded.Controller.ContractConcurrencyStateForTests(101)!;
             Ensure(!ReferenceEquals(oldContract, newContract),
@@ -231,12 +231,12 @@ public sealed class AdmissionDynamicUpdateReviewRegressionTests
                 Ensure(holder.IsAcquired && newContract.ActiveCount == 1,
                     "lineage B must own its sole Contract permit before Disable");
 
-                publicServer.DisableAdmissionControl();
+                publicServer.DisableAdmissionControl().RequirePublished();
                 publicServer.EnableAdmissionControl(options =>
                 {
                     options.Global.UseConcurrency(8);
                     options.AddContract(101, rule => rule.UseConcurrency(1));
-                });
+                }).RequirePublished();
                 var reenabled = Current(server);
                 var selected = reenabled.Controller.ContractConcurrencyStateForTests(101)!;
                 Ensure(ReferenceEquals(newContract, selected),

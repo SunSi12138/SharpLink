@@ -2,10 +2,10 @@ namespace SharpLink.Client;
 
 internal sealed partial class SharpLinkClient
 {
-    internal SharpLinkRuntimeConfigurationUpdateResult TryUpdateRequestTimeoutCore(TimeSpan timeout)
+    internal SharpLinkRuntimeConfigurationUpdateResult UpdateRequestTimeoutCore(TimeSpan timeout)
         => TryPublishRequestTimeoutPolicy(ClientRequestTimeoutPolicy.Custom(timeout));
 
-    internal SharpLinkRuntimeConfigurationUpdateResult TryDisableRequestTimeoutCore()
+    internal SharpLinkRuntimeConfigurationUpdateResult DisableRequestTimeoutCore()
         => TryPublishRequestTimeoutPolicy(ClientRequestTimeoutPolicy.Disabled);
 
     private SharpLinkRuntimeConfigurationUpdateResult TryPublishRequestTimeoutPolicy(
@@ -30,13 +30,13 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateRetryPolicyCore(ISharpLinkRetryOptions options)
+    private SharpLinkRuntimeConfigurationUpdateResult UpdateRetryPolicyCore(ISharpLinkRetryOptions options)
     {
         var settings = ClientRetrySettings.CopyValidated(options);
         return TryPublishRetryGeneration(SharpLinkRetryPolicyKind.BuiltIn, settings, policy: null);
     }
 
-    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateRetryPolicyCore(ISharpLinkRetryPolicy policy)
+    private SharpLinkRuntimeConfigurationUpdateResult UpdateRetryPolicyCore(ISharpLinkRetryPolicy policy)
     {
         ArgumentNullException.ThrowIfNull(policy);
         return TryPublishRetryGeneration(
@@ -45,7 +45,7 @@ internal sealed partial class SharpLinkClient
             policy);
     }
 
-    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateRetryPolicyCore(
+    private SharpLinkRuntimeConfigurationUpdateResult UpdateRetryPolicyCore(
         ISharpLinkRetryPolicy policy,
         ISharpLinkRetryOptions limits)
     {
@@ -54,7 +54,7 @@ internal sealed partial class SharpLinkClient
         return TryPublishRetryGeneration(SharpLinkRetryPolicyKind.Custom, settings, policy);
     }
 
-    private SharpLinkRuntimeConfigurationUpdateResult TryDisableRetryCore()
+    private SharpLinkRuntimeConfigurationUpdateResult DisableRetryCore()
         => TryPublishRetryGeneration(SharpLinkRetryPolicyKind.Disabled, default, policy: null);
 
     private SharpLinkRuntimeConfigurationUpdateResult TryPublishRetryGeneration(
@@ -81,7 +81,7 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateHeartbeatCore(
+    private SharpLinkRuntimeConfigurationUpdateResult UpdateHeartbeatCore(
         TimeSpan interval,
         TimeSpan timeout)
     {
@@ -89,13 +89,13 @@ internal sealed partial class SharpLinkClient
         return TryPublishHeartbeatConfiguration(interval, timeout);
     }
 
-    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateHeartbeatIntervalCore(TimeSpan interval)
+    private SharpLinkRuntimeConfigurationUpdateResult UpdateHeartbeatIntervalCore(TimeSpan interval)
     {
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(interval, TimeSpan.Zero);
         return TryPublishHeartbeatConfiguration(interval, timeout: null);
     }
 
-    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateHeartbeatTimeoutCore(TimeSpan timeout)
+    private SharpLinkRuntimeConfigurationUpdateResult UpdateHeartbeatTimeoutCore(TimeSpan timeout)
     {
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
         return TryPublishHeartbeatConfiguration(interval: null, timeout);
@@ -126,7 +126,7 @@ internal sealed partial class SharpLinkClient
         return SharpLinkRuntimeConfigurationUpdateResult.Success();
     }
 
-    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateReconnectPolicyCore(SharpLinkReconnectPolicy policy)
+    private SharpLinkRuntimeConfigurationUpdateResult UpdateReconnectPolicyCore(SharpLinkReconnectPolicy policy)
     {
         ArgumentNullException.ThrowIfNull(policy);
         ReconnectPolicyGeneration? previous;
@@ -153,7 +153,7 @@ internal sealed partial class SharpLinkClient
         return SharpLinkRuntimeConfigurationUpdateResult.Success();
     }
 
-    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateEndpointAdmissionPolicyCore(
+    private SharpLinkRuntimeConfigurationUpdateResult UpdateEndpointAdmissionPolicyCore(
         ISharpLinkEndpointAdmissionPolicy policy)
     {
         ArgumentNullException.ThrowIfNull(policy);
@@ -186,7 +186,7 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private SharpLinkRuntimeConfigurationUpdateResult TryDisableEndpointAdmissionPolicyCore()
+    private SharpLinkRuntimeConfigurationUpdateResult DisableEndpointAdmissionPolicyCore()
     {
         lock (_stateGate)
         {
@@ -210,7 +210,7 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateCircuitBreakerCore(
+    private SharpLinkRuntimeConfigurationUpdateResult UpdateCircuitBreakerCore(
         ISharpLinkCircuitBreakerOptions options)
     {
         var candidate = SharpLinkCircuitBreakerOptions.CopyValidated(options);
@@ -244,7 +244,7 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private SharpLinkRuntimeConfigurationUpdateResult TryDisableCircuitBreakerCore()
+    private SharpLinkRuntimeConfigurationUpdateResult DisableCircuitBreakerCore()
     {
         lock (_stateGate)
         {
@@ -267,7 +267,7 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateRequestCompressionPolicyCore(
+    private SharpLinkRuntimeConfigurationUpdateResult UpdateRequestCompressionPolicyCore(
         SharpLinkCompressionSendPolicy policy)
     {
         CompressionSendPolicySnapshot.Validate(policy);

@@ -7,6 +7,9 @@
             '$(MSBuildProjectName)' == 'SharpLink.Client' or
             '$(MSBuildProjectName)' == 'SharpLink.Compression.Zstd' or
             '$(MSBuildProjectName)' == 'SharpLink.Hosting' or
+            '$(MSBuildProjectName)' == 'SharpLink.Schema' or
+            '$(MSBuildProjectName)' == 'SharpLink.DynamicClient' or
+            '$(MSBuildProjectName)' == 'SharpLink.Interop.JsonRpc' or
             '$(MSBuildProjectName)' == 'SharpLink.Runtime' or
             '$(MSBuildProjectName)' == 'SharpLink.Sdk' or
             '$(MSBuildProjectName)' == 'SharpLink.Serializer.SharpPack' or
@@ -64,7 +67,7 @@
 
     <!-- Nuget包信息 -->
     <PropertyGroup>
-        <VersionPrefix>3.3.0</VersionPrefix>
+        <VersionPrefix>4.0.0</VersionPrefix>
         <!-- After the first release of a major, validate shipping packages against
              its published binary baseline as well as the reviewed API inventory. -->
         <PackageValidationBaselineVersion Condition="'$(PackageValidationBaselineVersion)' == '' and $([MSBuild]::VersionGreaterThan('$(VersionPrefix)', '2.0.0')) and $([MSBuild]::VersionLessThan('$(VersionPrefix)', '3.0.0'))">2.0.0</PackageValidationBaselineVersion>
@@ -108,7 +111,7 @@
         <Description Condition="'$(MSBuildProjectName)' == 'SharpLink.Client'">High-performance SharpLink RPC client with generated proxies, streaming, resilience, and multiple transports.</Description>
         <Description Condition="'$(MSBuildProjectName)' == 'SharpLink.Generator'">Compile-time analyzers and source generators used by SharpLink.Sdk.</Description>
         <Description Condition="'$(MSBuildProjectName)' == 'SharpLink.Hosting'">Microsoft.Extensions.Hosting and dependency-injection integration for SharpLink RPC clients and servers.</Description>
-        <Description Condition="'$(MSBuildProjectName)' == 'SharpLink.Runtime'">Protocol v2 sessions, flow control, codecs, and transport runtime for SharpLink RPC.</Description>
+        <Description Condition="'$(MSBuildProjectName)' == 'SharpLink.Runtime'">Protocol v3 sessions, flow control, codecs, and transport runtime for SharpLink RPC.</Description>
         <Description Condition="'$(MSBuildProjectName)' == 'SharpLink.Sdk'">SharpLink RPC contract attributes, analyzers, and source generators.</Description>
         <Description Condition="'$(MSBuildProjectName)' == 'SharpLink.Serializer.SharpPack'">SharpPack codec adapter for SharpLink RPC contracts.</Description>
         <Description Condition="'$(MSBuildProjectName)' == 'SharpLink.Server'">High-performance SharpLink RPC server with generated dispatch, streaming, admission control, and multiple transports.</Description>

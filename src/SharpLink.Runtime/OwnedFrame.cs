@@ -21,28 +21,35 @@ internal readonly struct OwnedFrame
 {
     private readonly object? _completionState;
 
+    internal OwnedFrame(IRpcByteBufferWriter owner, bool forceFlush, TaskCompletionSource<bool>? flushCompletion,
+        bool isProtocolProgress)
+        : this(owner, forceFlush, flushCompletion,
+            isProtocolProgress ? RpcFramePriority.Control : RpcFramePriority.Request)
+    {
+    }
+
     internal OwnedFrame(
         IRpcByteBufferWriter owner,
         bool forceFlush,
         TaskCompletionSource<bool>? flushCompletion,
-        bool isProtocolProgress,
+        RpcFramePriority priority,
         InputHeadEmission? inputHead = null)
-        : this(owner, forceFlush, (object?)flushCompletion ?? inputHead, isProtocolProgress)
+        : this(owner, forceFlush, (object?)flushCompletion ?? inputHead, priority)
     {
     }
 
     // The sealed pool writer exposes the full frame in its written memory.
-    internal OwnedFrame(PooledByteBufferWriter owner, ReadOnlyMemory<byte> memory, bool isProtocolProgress)
+    internal OwnedFrame(PooledByteBufferWriter owner, ReadOnlyMemory<byte> memory, RpcFramePriority priority)
     {
         Owner = owner;
         Memory = memory;
         Length = memory.Length;
-        IsProtocolProgress = isProtocolProgress;
+        Priority = priority;
     }
 
     internal static OwnedFrame WithFailureObserver(
         IRpcByteBufferWriter owner, bool forceFlush, IRequestEmissionFailureObserver observer,
-        bool isProtocolProgress, ReadOnlySpan<byte> header)
+        RpcFramePriority priority, ReadOnlySpan<byte> header)
     {
         // Only the sealed pool writer guarantees array-backed memory through return.
         // A custom MemoryManager may fail on every access after publication. Capture
@@ -50,20 +57,20 @@ internal readonly struct OwnedFrame
         object completion = owner is PooledByteBufferWriter
             ? observer
             : new RequestFailure(observer, ReadRequestId(header));
-        return new(owner, forceFlush, completion, isProtocolProgress);
+        return new(owner, forceFlush, completion, priority);
     }
 
     internal static OwnedFrame WithDirectCompletion(
-        IRpcByteBufferWriter owner, bool forceFlush, IFrameFlushCompletion completion, bool isProtocolProgress)
-        => new(owner, forceFlush, (object)completion, isProtocolProgress);
+        IRpcByteBufferWriter owner, bool forceFlush, IFrameFlushCompletion completion, RpcFramePriority priority)
+        => new(owner, forceFlush, (object)completion, priority);
 
-    private OwnedFrame(IRpcByteBufferWriter owner, bool forceFlush, object? completion, bool isProtocolProgress)
+    private OwnedFrame(IRpcByteBufferWriter owner, bool forceFlush, object? completion, RpcFramePriority priority)
     {
         Owner = owner;
         Memory = owner.WrittenMemory;
         Length = owner.WrittenCount;
         ForceFlush = forceFlush;
-        IsProtocolProgress = isProtocolProgress;
+        Priority = priority;
 
         _completionState = completion;
     }
@@ -72,12 +79,12 @@ internal readonly struct OwnedFrame
     // owns a receipt, so a rare Cancel waiting on credit can use the existing
     // state slot without enlarging every data frame.
     internal static OwnedFrame WindowUpdate(IRpcByteBufferWriter owner)
-        => new(owner, forceFlush: false, completion: null, isProtocolProgress: true) { IsWindowUpdate = true };
+        => new(owner, forceFlush: false, completion: null, priority: RpcFramePriority.Control) { IsWindowUpdate = true };
 
     internal static OwnedFrame Cancel(IRpcByteBufferWriter owner, long requiredUpdates)
         => new(owner, forceFlush: false, completion: requiredUpdates == 0 ? null : (object)requiredUpdates,
-            isProtocolProgress: false)
-        { RequiresWindowUpdates = requiredUpdates != 0 };
+            priority: RpcFramePriority.Control)
+        { IsOrderedCancel = true };
 
     public IRpcByteBufferWriter Owner { get; }
 
@@ -87,16 +94,15 @@ internal readonly struct OwnedFrame
 
     public bool ForceFlush { get; }
 
-    /// <summary>
-    /// True when the frame carries protocol progress (ping/pong, window
-    /// update, go-away) rather than RPC data. The send pump admits and
-    /// drains progress frames against a small reserved byte headroom and a
-    /// bounded priority burst so stream saturation cannot starve them.
-    /// </summary>
-    public bool IsProtocolProgress { get; }
+    // Reconstituting a forwarded Cancel must preserve its physical flush receipt.
+    // It consumes control capacity but travels behind its request.
+    internal OwnedFrame AsOrderedCancel()
+        => this with { Priority = RpcFramePriority.Control, IsOrderedCancel = true };
 
+    internal RpcFramePriority Priority { get; private init; }
     internal bool IsWindowUpdate { get; private init; }
-    internal bool RequiresWindowUpdates { get; private init; }
+    internal bool IsOrderedCancel { get; private init; }
+    internal bool RequiresWindowUpdates => IsOrderedCancel && _completionState is long;
     internal long RequiredWindowUpdates => (long)_completionState!;
 
     internal InputHeadEmission? InputHead => _completionState as InputHeadEmission;
@@ -133,5 +139,5 @@ internal readonly struct OwnedFrame
     };
 
     private static long ReadRequestId(ReadOnlySpan<byte> header)
-        => BinaryPrimitives.ReadInt64LittleEndian(header.Slice(7, sizeof(long)));
+        => BinaryPrimitives.ReadInt64LittleEndian(header.Slice(ProtocolV3Constants.HeaderBytes - sizeof(long), sizeof(long)));
 }

@@ -1,34 +1,31 @@
 # Generated empty collection decoding
 
-This change removes the fresh zero-length array from generated managed `Array`,
-`Memory` and `ReadOnlyMemory` decoding. It is a narrow follow-up to
-[#1001](https://github.com/SunSi12138/SharpLink/issues/1001).
-
-**Empty results now share canonical backing identity.** Repeated empty array
-decodes can return the same object. Repeated empty `Memory<T>` or
-`ReadOnlyMemory<T>` results can consequently compare equal. Content, wire
-representation, input validation and nonempty owning storage retain their prior
-behavior; fresh identity for an empty result is not preserved by this change.
+SharpLink 4.0 generated managed codecs for `T[]`, `Memory<T>` and
+`ReadOnlyMemory<T>` reuse `Array.Empty<T>()` when decoding an empty collection.
+Repeated empty array decodes can return the same object. Repeated empty memory
+results can consequently compare equal. Nonempty results own fresh storage.
 
 ## Implementation and scope
 
 The [collection emitter](../src/SharpLink.Generator/RpcGenerator.CollectionCodecEmitter.cs)
-selects `Array.Empty<T>()` when the decoded count is zero, and retains `new T[count]`
-for nonempty collections. It still decodes each nonempty element and checks
-`RpcGeneratedCodecWire.EnsureFullyConsumed` before returning the result. There is
-no pool, mutable shared element storage, asynchronous operation or new owner
-lifecycle in this change.
+reads a variable-length unsigned count marker. Zero is reserved for null and
+one represents an empty collection. Larger markers encode the item count plus
+one. The generated reader validates the count against the collection limit and
+remaining payload, decodes each element and calls
+[`RpcGeneratedCodecWire.EnsureFullyConsumed`](../src/SharpLink.Abstractions/RpcGeneratedCodecWire.cs)
+before returning. Generated ABI 6 places this helper in
+`SharpLink.Abstractions.Generated`.
 
-The working source has been synchronized with
-[`dev@4efcf175`](https://github.com/SunSi12138/SharpLink/commit/4efcf175c0f19bf8b8c05316c1b5bee28a30d462),
-which merged [#1007](https://github.com/SunSi12138/SharpLink/pull/1007).
-That PR handles managed `ImmutableArray` backing transfer. This follow-up changes
-only the three array-backed shapes named above and leaves the `ImmutableArray`
-branch from #1007 intact. It does not complete the broader #1001 acceptance list.
+Both memory shapes wrap the decoded array, including the shared zero-length
+array. No pooled storage or leases are involved. `ImmutableArray<T>` has a
+separate branch that returns `ImmutableArray<T>.Empty` for zero elements and
+transfers the fresh backing array via `ImmutableCollectionsMarshal.AsImmutableArray`
+for nonempty results. Built-in codecs, custom codecs and SharpPack adapters
+can have their own representations and ownership rules.
 
 ## Preserved behavior and identity change
 
-| Input or operation | Result after this change |
+| Input or operation | Generated managed codec behavior |
 | --- | --- |
 | Reserved null marker, array | `null`, as before. |
 | Reserved null marker, `Memory<T>` or `ReadOnlyMemory<T>` | `default`, as before. |
@@ -38,7 +35,7 @@ branch from #1007 intact. It does not complete the broader #1001 acceptance list
 | Nonempty decode | A fresh exclusively owned array for each result. |
 | Trailing bytes, truncated input or malformed count | The existing `DataLoss` validation remains. |
 | Serialization and element encoding | Unchanged. |
-| Repeated empty-result identity | Shared; `ReferenceEquals` and memory equality can differ from the previous fresh-array behavior. |
+| Repeated empty-result identity | Shared. `ReferenceEquals` and memory equality can differ from the previous fresh-array behavior. |
 
 Using an empty array for the memory shapes is deliberate. Returning
 `Memory<T>.Empty` or `default` directly would lose the existing distinction between
@@ -49,7 +46,7 @@ value. The tests check that distinction explicitly.
 
 The [integration tests](../test/SharpLink.IntegrationTests/GeneratedEmptyCollectionCodecTests.cs)
 resolve real generated collection codecs from `SharpLinkRuntimeContext` and check
-that the codecs belong to the test assembly. They exercise:
+that the codecs belong to the test assembly. They exercise the following cases.
 
 - Null, empty and default markers, including array-backed empty memory values.
 - Complete-input validation for empty/null markers with trailing bytes, truncated
@@ -61,13 +58,24 @@ that the codecs belong to the test assembly. They exercise:
   the generated managed DTO `GeneratedEmptyCollectionItem`.
 - Warmed allocation measurements of all six shapes below, using
   `GC.GetAllocatedBytesForCurrentThread`. Result references are retained in a
-  generic sink during the loop; setup, reporting and assertions are outside the
+  generic sink during the loop. Setup, reporting and assertions are outside the
   measurement window.
 
 ## Final local validation — 2026-12-01
 
-The final local rerun after synchronizing #1007 used .NET 10.0.15. All of the
-following suites passed, with zero failures or skips:
+These historical results apply only to the original empty-collection change.
+They provide no measurements or validation results for the 4.0 release.
+
+The original follow-up to [#1001](https://github.com/SunSi12138/SharpLink/issues/1001)
+used source synchronized with
+[`dev@4efcf175`](https://github.com/SunSi12138/SharpLink/commit/4efcf175c0f19bf8b8c05316c1b5bee28a30d462),
+which merged [#1007](https://github.com/SunSi12138/SharpLink/pull/1007).
+That PR handled managed `ImmutableArray` backing transfer. The follow-up changed
+only the three array-backed shapes named above and left the `ImmutableArray`
+branch from #1007 intact.
+
+The final local rerun after synchronizing #1007 used .NET 10.0.15. The
+following suites passed with zero failures or skips.
 
 | Validation | Passed / total |
 | --- | ---: |

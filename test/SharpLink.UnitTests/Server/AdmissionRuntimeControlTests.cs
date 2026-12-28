@@ -17,10 +17,10 @@ public sealed class AdmissionRuntimeControlTests
     {
         ISharpLinkServer server = new UnsupportedServer();
 
-        Ensure(CaptureFailure(() => server.EnableAdmissionControl(
-            options => options.Global.UseConcurrency(1))) is NotSupportedException,
+        Ensure(server.EnableAdmissionControl(
+            options => options.Global.UseConcurrency(1)).FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation,
             "unsupported server must reject public enable");
-        Ensure(CaptureFailure(server.DisableAdmissionControl) is NotSupportedException,
+        Ensure(server.DisableAdmissionControl().FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation,
             "unsupported server must reject public disable");
     }
 
@@ -33,13 +33,13 @@ public sealed class AdmissionRuntimeControlTests
 
         var callbackFailure = CaptureFailure(() =>
             ((ISharpLinkServer)server).EnableAdmissionControl(
-                _ => throw new TestConfigurationException()));
+                _ => throw new TestConfigurationException()).RequirePublished());
         Ensure(callbackFailure is TestConfigurationException,
             "configuration callback failure must escape unchanged");
         AssertDisabledAndEmpty(server, kernel, "callback failure");
 
         var validationFailure = CaptureFailure(() =>
-            ((ISharpLinkServer)server).EnableAdmissionControl(_ => { }));
+            ((ISharpLinkServer)server).EnableAdmissionControl(_ => { }).RequirePublished());
         Ensure(validationFailure is InvalidOperationException,
             "invalid empty policy must fail validation before publication");
         AssertDisabledAndEmpty(server, kernel, "validation failure");
@@ -47,7 +47,7 @@ public sealed class AdmissionRuntimeControlTests
         var resolutionFailure = CaptureFailure(() =>
             ((ISharpLinkServer)server).EnableAdmissionControl(options =>
                 options.AddContract<IMissingAdmissionContract>(
-                    rule => rule.UseConcurrency(1))));
+                    rule => rule.UseConcurrency(1))).RequirePublished());
         Ensure(resolutionFailure is InvalidOperationException,
             "missing generated contract must fail candidate resolution");
         AssertDisabledAndEmpty(server, kernel, "resolution failure");
@@ -57,7 +57,7 @@ public sealed class AdmissionRuntimeControlTests
         {
             options.Global.UseConcurrency(1);
             leaked = options.Global.Concurrency;
-        });
+        }).RequirePublished();
         var published = server.CurrentAdmissionProgramForTests!;
         leaked!.PermitLimit = 2;
 
@@ -69,10 +69,9 @@ public sealed class AdmissionRuntimeControlTests
             "post-return option mutation must not alter the published program");
         held.Lease!.Dispose();
 
-        var enabledUpdateFailure = CaptureFailure(() =>
-            ((ISharpLinkServer)server).EnableAdmissionControl(
-                options => options.Global.UseConcurrency(2)));
-        Ensure(enabledUpdateFailure is InvalidOperationException,
+        var enabledUpdateFailure = ((ISharpLinkServer)server).EnableAdmissionControl(
+                options => options.Global.UseConcurrency(2));
+        Ensure(enabledUpdateFailure.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.PublicationConflict,
             "enabled-to-enabled policy update must be rejected");
         Ensure(ReferenceEquals(server.CurrentAdmissionProgramForTests, published),
             "rejected enabled update must leave the current publication unchanged");
@@ -80,7 +79,7 @@ public sealed class AdmissionRuntimeControlTests
                kernel.RuleStateCount == 1,
             "rejected candidate must reclaim without growing generation or state registries");
 
-        ((ISharpLinkServer)server).DisableAdmissionControl();
+        ((ISharpLinkServer)server).DisableAdmissionControl().RequirePublished();
         AssertDisabledAndEmpty(server, kernel, "final disable");
     }
 
@@ -90,7 +89,7 @@ public sealed class AdmissionRuntimeControlTests
     {
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
-        publicServer.EnableAdmissionControl(ConfigureRateAndPartition);
+        publicServer.EnableAdmissionControl(ConfigureRateAndPartition).RequirePublished();
         var original = server.CurrentAdmissionProgramForTests!;
         var kernel = original.Kernel;
         Ensure(original.TryAcquireUse(), "test must retain generation N across public disable");
@@ -101,10 +100,10 @@ public sealed class AdmissionRuntimeControlTests
         Ensure(kernel.RuleStateCount == 1 && kernel.PartitionStateCount == 1,
             "generation N must own one global rule state and one partition namespace");
 
-        publicServer.DisableAdmissionControl();
+        publicServer.DisableAdmissionControl().RequirePublished();
         Ensure(original.IsRetired && !original.IsReclaimed && original.ActiveUses == 1,
             "public disable must retire N without invalidating a captured use");
-        publicServer.EnableAdmissionControl(ConfigureRateAndPartition);
+        publicServer.EnableAdmissionControl(ConfigureRateAndPartition).RequirePublished();
         var replacement = server.CurrentAdmissionProgramForTests!;
 
         Ensure(ReferenceEquals(
@@ -133,7 +132,7 @@ public sealed class AdmissionRuntimeControlTests
         original.ReleaseUse();
         Ensure(original.IsReclaimed && original.ReclaimCount == 1,
             "last old-generation use must reclaim exactly once");
-        publicServer.DisableAdmissionControl();
+        publicServer.DisableAdmissionControl().RequirePublished();
         AssertDisabledAndEmpty(server, kernel, "overlap cleanup");
     }
 
@@ -143,7 +142,7 @@ public sealed class AdmissionRuntimeControlTests
     {
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
-        publicServer.EnableAdmissionControl(ConfigureQueue);
+        publicServer.EnableAdmissionControl(ConfigureQueue).RequirePublished();
         var original = server.CurrentAdmissionProgramForTests!;
         var kernel = original.Kernel;
         Ensure(original.TryAcquireUse() && original.TryAcquireUse(),
@@ -156,8 +155,8 @@ public sealed class AdmissionRuntimeControlTests
         await WaitUntilAsync(() => kernel.QueuedCalls == 1,
             "generation N must reserve one shared queue slot");
 
-        publicServer.DisableAdmissionControl();
-        publicServer.EnableAdmissionControl(ConfigureQueue);
+        publicServer.DisableAdmissionControl().RequirePublished();
+        publicServer.EnableAdmissionControl(ConfigureQueue).RequirePublished();
         var replacement = server.CurrentAdmissionProgramForTests!;
         Ensure(ReferenceEquals(
                 original.Controller.GlobalStateForTests,
@@ -184,7 +183,7 @@ public sealed class AdmissionRuntimeControlTests
         await WaitUntilAsync(
             () => kernel.QueuedCalls == 0 && kernel.QueuedBytes == 0 && kernel.ActivePermits == 0,
             "shared queue and permit accounting must drain without underflow");
-        publicServer.DisableAdmissionControl();
+        publicServer.DisableAdmissionControl().RequirePublished();
         AssertDisabledAndEmpty(server, kernel, "queue overlap cleanup");
     }
 
@@ -209,17 +208,15 @@ public sealed class AdmissionRuntimeControlTests
                     throw new TimeoutException("concurrent enable release timed out");
             };
 
-            var first = Task.Run(() => CaptureFailure(() =>
-                publicServer.EnableAdmissionControl(options => options.Global.UseConcurrency(1))));
-            var second = Task.Run(() => CaptureFailure(() =>
-                publicServer.EnableAdmissionControl(options => options.Global.UseConcurrency(1))));
+            var first = Task.Run(() => publicServer.EnableAdmissionControl(options => options.Global.UseConcurrency(1)));
+            var second = Task.Run(() => publicServer.EnableAdmissionControl(options => options.Global.UseConcurrency(1)));
             Ensure(bothBuilt.Wait(TimeSpan.FromSeconds(5)),
                 "both fully-built candidates must reach the pre-publication seam");
             release.Set();
 
-            var failures = await Task.WhenAll(first, second);
-            Ensure(failures.Count(failure => failure is null) == 1 &&
-                   failures.Count(failure => failure is InvalidOperationException) == 1,
+            var results = await Task.WhenAll(first, second);
+            Ensure(results.Count(result => result.Succeeded) == 1 &&
+                   results.Count(result => result.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.PublicationConflict) == 1,
                 "exactly one concurrent enable must win publication");
             Ensure(server.CurrentAdmissionProgramForTests is not null &&
                    kernel.LiveProgramCount == 1 && kernel.RetiredProgramCount == 0 &&
@@ -232,7 +229,7 @@ public sealed class AdmissionRuntimeControlTests
             release.Set();
         }
 
-        publicServer.DisableAdmissionControl();
+        publicServer.DisableAdmissionControl().RequirePublished();
         AssertDisabledAndEmpty(server, kernel, "concurrent enable cleanup");
     }
 
@@ -243,7 +240,7 @@ public sealed class AdmissionRuntimeControlTests
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
         var kernel = server.AdmissionStateKernelForTests!;
-        publicServer.EnableAdmissionControl(options => options.Global.UseConcurrency(1));
+        publicServer.EnableAdmissionControl(options => options.Global.UseConcurrency(1)).RequirePublished();
         var original = server.CurrentAdmissionProgramForTests!;
         using var candidateBuilt = new ManualResetEventSlim();
         using var release = new ManualResetEventSlim();
@@ -259,15 +256,14 @@ public sealed class AdmissionRuntimeControlTests
                     throw new TimeoutException("enable-vs-disable release timed out");
             };
 
-            var enable = Task.Run(() => CaptureFailure(() =>
-                publicServer.EnableAdmissionControl(options => options.Global.UseConcurrency(1))));
+            var enable = Task.Run(() => publicServer.EnableAdmissionControl(options => options.Global.UseConcurrency(1)));
             Ensure(candidateBuilt.Wait(TimeSpan.FromSeconds(5)),
                 "enable candidate must be fully built before the competing disable wins");
-            publicServer.DisableAdmissionControl();
+            publicServer.DisableAdmissionControl().RequirePublished();
             Ensure(server.CurrentAdmissionProgramForTests is null,
                 "disable must be visible before the blocked enable is released");
             release.Set();
-            Ensure(await enable is null,
+            Ensure((await enable).Succeeded,
                 "enable that linearizes after disable must succeed as a re-enable");
             Ensure(server.CurrentAdmissionProgramForTests is not null &&
                    original.IsRetired && original.IsReclaimed &&
@@ -281,7 +277,7 @@ public sealed class AdmissionRuntimeControlTests
             release.Set();
         }
 
-        publicServer.DisableAdmissionControl();
+        publicServer.DisableAdmissionControl().RequirePublished();
         AssertDisabledAndEmpty(server, kernel, "enable-vs-disable cleanup");
     }
 
@@ -307,16 +303,16 @@ public sealed class AdmissionRuntimeControlTests
                     "Stop must seal the admission control plane before candidate publication resumes");
             };
 
-            var failure = CaptureFailure(() => publicServer.EnableAdmissionControl(
-                options => options.Global.UseConcurrency(1)));
-            Ensure(failure is InvalidOperationException,
+            var failure = publicServer.EnableAdmissionControl(
+                options => options.Global.UseConcurrency(1));
+            Ensure(failure.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
                 "candidate publication after Stop seal must be rejected");
             Ensure(candidate is not null, "candidate-built seam must observe the complete candidate");
             Ensure(stopTask is not null, "candidate-built seam must start Stop");
             await stopTask!.WaitAsync(TimeSpan.FromSeconds(5));
             Ensure(candidate!.IsRetired && candidate.IsReclaimed && candidate.ReclaimCount == 1,
                 "Stop-racing candidate must retire and reclaim exactly once");
-            Ensure(CaptureFailure(publicServer.DisableAdmissionControl) is InvalidOperationException,
+            Ensure(publicServer.DisableAdmissionControl().FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
                 "disable after lifecycle sealing must deterministically reject without publishing");
             AssertKernelDrained(kernel, "candidate-vs-Stop");
         }
@@ -334,18 +330,18 @@ public sealed class AdmissionRuntimeControlTests
         var publicServer = (ISharpLinkServer)server;
         var kernel = server.AdmissionStateKernelForTests!;
 
-        publicServer.DisableAdmissionControl();
-        publicServer.DisableAdmissionControl();
+        publicServer.DisableAdmissionControl().RequirePublished();
+        publicServer.DisableAdmissionControl().RequirePublished();
         AssertDisabledAndEmpty(server, kernel, "repeated initial disable");
 
         for (var index = 0; index < 64; index++)
         {
-            publicServer.EnableAdmissionControl(options => options.Global.UseConcurrency(2));
+            publicServer.EnableAdmissionControl(options => options.Global.UseConcurrency(2)).RequirePublished();
             Ensure(kernel.LiveProgramCount == 1 && kernel.RetiredProgramCount == 0 &&
                    kernel.RuleStateCount == 1,
                 "each enabled cycle must have exactly one current generation and state entry");
-            publicServer.DisableAdmissionControl();
-            publicServer.DisableAdmissionControl();
+            publicServer.DisableAdmissionControl().RequirePublished();
+            publicServer.DisableAdmissionControl().RequirePublished();
             AssertDisabledAndEmpty(server, kernel, $"cycle {index}");
         }
     }

@@ -1,4 +1,4 @@
-namespace SharpLink.Abstractions;
+namespace SharpLink.Abstractions.Capabilities;
 
 /// <summary>Optional publication and inspection of desired configuration for future accepted sessions.</summary>
 public interface ISharpLinkServerDesiredSessionControl

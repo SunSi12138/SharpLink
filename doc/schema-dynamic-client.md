@@ -1,0 +1,200 @@
+# 在没有本地契约程序集时调用 SharpLink
+
+`SharpLink.DynamicClient` 让 .NET 程序通过已认证的原生连接发现方法，并以 UTF-8 JSON 提供参数、读取结果。客户端在本地转换 JSON，网络上传输 [Protocol v3](protocol-v3.md) 的二进制 RPC 载荷。服务端只公开数据描述，客户端无需下载契约 DLL，也无需运行时编译。
+
+| 目标 | 选择 |
+| --- | --- |
+| 读取、验证或保存契约描述 | `SharpLink.Schema` 和原生客户端的 `ListSchemasAsync`、`GetSchemaAsync` |
+| 运行期按名称调用，支持客户端流与双工流 | 本文的 `SharpLink.DynamicClient` |
+| 在开发或 CI 阶段生成可审查的 C# 源码 | [sharplink pull](cli.md) |
+| 用 Python、浏览器或 Node.js 发送 JSON 消息 | [JSON-RPC 网关](json-rpc.md) |
+
+## 运行完整示例
+
+在仓库根目录运行 [Inventory 示例](../test/SharpLink.DynamicClient.AotSmoke/Program.cs)。它在同一进程内启动命名管道服务和独立客户端，客户端使用空的生成清单。示例覆盖生成的 DTO、按名称提供参数、单向通知、两条输入流、双工流、取消和失效的程序集指纹。
+
+```sh
+dotnet run --project test/SharpLink.DynamicClient.AotSmoke -c Release
+```
+
+预期输出为 `DYNAMIC_CLIENT_AOT_SMOKE_PASS`。要验证 NativeAOT，请安装当前平台的原生链接工具链，再发布并运行生成的可执行文件。
+
+```sh
+dotnet publish test/SharpLink.DynamicClient.AotSmoke -c Release --use-current-runtime \
+  --self-contained true -p:PublishAot=true -o artifacts/dynamic-client
+./artifacts/dynamic-client/SharpLink.DynamicClient.AotSmoke
+```
+
+Windows 上的可执行文件带 `.exe` 后缀。在独立客户端项目中只需安装同版本的动态调用包，它会引入 `SharpLink.Client` 和 `SharpLink.Schema`。
+
+```sh
+dotnet add package SharpLink.DynamicClient --version 4.0.0
+```
+
+## 服务端发布只读 Schema
+
+在引用 `SharpLink.Sdk` 的契约项目中添加 `[SharpLinkDiscoverable]`。以下是示例中的部分方法，完整定义见 [IInventory](../test/SharpLink.DynamicClient.AotSmoke/Program.cs)。
+
+```csharp
+using SharpLink.Abstractions;
+using SharpLink.Sdk;
+
+[RpcContract, SharpLinkDiscoverable(Version = "1")]
+public interface IInventory : IService
+{
+    [NonCancellable]
+    ValueTask<Line> QuoteAsync(Line line, int multiplier);
+
+    ValueTask<int> SumAsync(IAsyncEnumerable<int> left, int offset,
+        IAsyncEnumerable<int> right, CancellationToken cancellationToken);
+}
+
+public sealed record Line(string Name, int[] Quantities, int? Limit);
+```
+
+生成器把契约描述写入本地清单。可通过 `SharpLinkGeneratedSchemas.Get<IInventory>()` 读取 UTF-8 字节。没有可发现描述时，返回的 `ReadOnlySpan<byte>` 为空。添加特性本身不会开启远端查询。
+
+在引用 `SharpLink.Server` 和 `SharpLink.Sdk` 的宿主中注册服务、配置认证，并显式开放可见范围。以下片段假定 `inventory` 是服务实例，`authenticator` 会校验握手凭据并返回包含权限的 `SharpLinkAuthenticationContext`。两端使用相同的本地管道名 `pipeName`。
+
+```csharp
+using SharpLink.Server;
+
+await using var server = SharpLinkServerBuilder.Create()
+    .UseNamedPipe(pipeName)
+    .RequireAuthentication()
+    .UseAuthenticator(authenticator)
+    .AddService<IInventory>(inventory)
+    .EnableSchemaIntrospection(options =>
+    {
+        options.Allow<IInventory>();
+        options.Authorize = identity => identity.HasScope("schema.read");
+    })
+    .Build();
+await server.StartAsync(ct);
+await server.WaitForShutdownAsync();
+```
+
+- `Allow<IInventory>()` 只匹配注册时指定的类型。它允许该类型随加载上下文卸载。同名、同 ID 的新类型不会继承这项许可。`Allow(contractId)` 跟随同一 ID 的当前注册代次，动态替换服务前要复核公开范围。
+- `Authorize` 和至少一个允许项都是必需的。授权函数在每次查询时同步运行，应快速返回。认证成功但没有身份上下文时无法查询。读取 Schema 的权限和执行业务方法的权限分别检查。
+- 只返回当前接受调用且具有生成描述的服务。服务端 `MaxSchemaBytes` 默认及最高为 256 KiB，`MaxContracts` 默认及最高为 512。列表超限时整个查询失败。已知目标 ID 时仍可单独查询该契约。
+
+## 客户端连接和绑定
+
+下面的 `credentials` 是与服务端认证器约定的 `ReadOnlyMemory<byte>`，`ct` 是调用方的取消令牌。把连接保留到所有请求和流结束，最后由创建方释放。
+
+```csharp
+using System.Text.Json;
+using SharpLink.Abstractions;
+using SharpLink.Client;
+using SharpLink.DynamicClient;
+using SharpLink.Schema;
+
+await using var client = SharpLinkClientBuilder.Create()
+    .UseNamedPipe(pipeName)
+    .UseRequestTimeout()
+    .UseAuthenticator(SharpLinkAuthenticator.CreateClient(_ => ValueTask.FromResult(credentials)))
+    .BuildSchemaOnlyClient();
+await client.ConnectAsync(ct);
+
+var inventory = await SharpLinkDynamicClient.CreateAsync(client, "IInventory", ct);
+var reply = await inventory.InvokeAsync("QuoteAsync",
+    """{"multiplier":3,"line":{"Name":"茶","Quantities":[2,3],"Limit":null}}"""u8.ToArray(),
+    cancellationToken: ct);
+using var value = JsonDocument.Parse(reply);
+Console.WriteLine(value.RootElement.GetProperty("Limit").GetInt32()); // 15
+```
+
+`BuildSchemaOnlyClient()` 跳过进程中的生成清单，适合不带本地契约的工具。它不会创建强类型代理。需要混用本地代理时用普通 `Build()`。动态视图要求内置的原生 SharpLink 客户端，且不会接管客户端的生命周期。
+
+`CreateAsync(client, "IInventory", ct)` 先列目录，再按 ID 取文档。短名必须能唯一匹配，遇到重名就用命名空间限定的完整名称。已知非零契约 ID 时，`CreateAsync(client, contractId, ct)` 直接获取文档。首个调用会按需绑定，也可先执行 `await inventory.PrepareAsync(TimeSpan.FromSeconds(5), ct)`，在接收业务流量前发现绑定错误。
+
+动态视图会在实际调用的连接上核对契约程序集指纹。重新连接后，如果服务器公布的指纹与缓存文档不一致，请重新获取文档。旧版强类型代理即使仍能调用兼容方法，也不能替代这项核对。
+
+同一条连接可以同时使用旧版生成代理和新版动态视图。如果旧代理只绑定了新版契约的一部分方法，动态视图会单独取得完整绑定。两份绑定都计入会话的绑定和方法路由上限。替换或卸载服务后，旧绑定按各自的生命周期退役。
+
+同一契约指纹的两代服务并存时，独立动态绑定默认使用主代。该连接上的 `PromoteCanaryAsync` 成功后，已有和新建的动态视图都按晋升目标取得完整绑定，已开始的调用和流仍由旧代完成。`DiscardCanaryAsync` 保留原主代的动态绑定。该选择只对当前物理连接有效，重连后需要重新执行灰度决策。若候选代的契约指纹发生变化，仍须使用与服务端公布的指纹一致的文档。
+
+### 只读查询和多连接
+
+`ListSchemasAsync` 返回的条目包含完整契约名、契约 ID 和程序集指纹。`GetSchemaAsync` 返回 `SharpLinkSchemaDocument`，其中 `Entry` 保留绑定身份，`Utf8Json` 是原始描述。下面的写法适用于仅有一条就绪连接的客户端。
+
+```csharp
+var entries = await client.ListSchemasAsync(ct);
+var entry = entries.Single(item => item.ContractName == "SharpLink.DynamicClient.AotSmoke.IInventory");
+var document = await client.GetSchemaAsync(entry.ContractId, ct);
+if (document.Entry != entry)
+    throw new InvalidOperationException("发现期间服务已更换，请重新查询。");
+
+var schema = SharpLinkSchemaCodec.Decode(document.Utf8Json.Span);
+foreach (var method in schema.Methods)
+    Console.WriteLine($"{method.Name} {method.Kind}");
+var view = SharpLinkDynamicClient.Create(client, document);
+```
+
+连接池中有多条就绪连接时，从 `client.GetVersionConnections()` 选择具体的 `connection`，然后在同一条物理连接上执行 `ListSchemasAsync(connection, ct)` 和 `GetSchemaAsync(connection, entry.ContractId, ct)`。通过上面的 `Create(client, document)` 构建视图。查询选择器只指定读取目录的连接，不会把业务流量固定在该连接。
+
+缓存时保留完整的 `SharpLinkSchemaDocument`。仅保存 JSON 会丢失绑定所需的程序集指纹。`Version` 是契约作者提供的标签。客户端会核对目录与文档的身份，以及绑定时的远端指纹。换代或重连后如果身份不匹配，请重新发现、检查新签名并创建新视图。既有视图不会自动切换到新 Schema。
+
+## 按调用形态选择方法
+
+传给动态视图的是方法短名，例如 `QuoteAsync`。普通参数可以写成按声明顺序排列的数组或按名称索引的对象。只传普通业务参数，排除流、取消令牌和上下文。没有普通参数时省略 `utf8Arguments`，也可以传 `{}` 或 `[]`。
+
+| 调用形态 | 动态 API | 返回给应用的内容 |
+| --- | --- | --- |
+| Unary、无输入流的 OneWay | `InvokeAsync` | 单个 UTF-8 JSON 值 |
+| 服务端流 | `InvokeServerStreamingAsync` | 每项一份独立的 UTF-8 JSON 字节数组 |
+| 单条或多条输入流，返回普通结果或 OneWay | `InvokeClientStreamingAsync` | 单个 UTF-8 JSON 值 |
+| 输入和输出都为流 | `InvokeDuplexStreamingAsync` | 可异步枚举的 UTF-8 JSON 值 |
+
+无业务返回值和 OneWay 都返回 JSON 字面量 `null` 对应的字节。OneWay 只表示本地接受了发送请求。各方法可以另外传入 `metadata` 和 `cancellationToken`。
+
+### 两条命名输入流
+
+输入字典按参数名精确匹配，顺序任意。每条流的每个元素是一份完整的 UTF-8 JSON 值。以下调用使用两条都产生 2 和 3 的流，普通参数只有 `offset`。示例服务用 `5 + (2 + 3) + 3 × (2 + 3)` 得到 25。
+
+```csharp
+static async IAsyncEnumerable<ReadOnlyMemory<byte>> Items()
+{
+    yield return "2"u8.ToArray();
+    await Task.Yield();
+    yield return "3"u8.ToArray();
+}
+
+var streams = new Dictionary<string, IAsyncEnumerable<ReadOnlyMemory<byte>>>
+{
+    ["right"] = Items(),
+    ["left"] = Items()
+};
+var sum = await inventory.InvokeClientStreamingAsync("SumAsync", streams,
+    """{"offset":5}"""u8.ToArray(), cancellationToken: ct);
+using var total = JsonDocument.Parse(sum);
+Console.WriteLine(total.RootElement.GetInt32()); // 25
+```
+
+双工调用也使用相同的字典格式。给示例的 `DoubleAsync` 只提供名为 `left` 的流。不要在等待所有输入发送完毕后才开始消费输出，及时枚举可以让原生流控继续推进。
+
+```csharp
+var input = new Dictionary<string, IAsyncEnumerable<ReadOnlyMemory<byte>>> { ["left"] = Items() };
+await foreach (var bytes in inventory.InvokeDuplexStreamingAsync("DoubleAsync", input, cancellationToken: ct))
+{
+    using var item = JsonDocument.Parse(bytes);
+    Console.WriteLine(item.RootElement.GetInt32()); // 4、6
+}
+```
+
+## 类型、资源边界和排错
+
+`SharpLinkSchemaCodec.Decode` 与 `Encode` 会验证类型引用和布局。手工构造的 `SharpLinkContractSchema` 可用 `SharpLinkSchemaValidator.Validate` 单独检查。`SharpLinkSchemaValidationOptions` 默认限制每份文档 256 KiB、512 个类型、256 个方法和 32 层嵌套，循环引用、未知类型和越界引用会被拒绝。
+
+生成器支持常用标量、枚举、可空值、已知集合、字符串键字典、生成的 DTO 和可验证布局的 SharpPack 对象。具体 JSON 表示取决于 `Schema.Types`，例如枚举使用底层整数，`Bytes` 使用 Base64 字符串。字段名区分大小写。声明同名重载、递归类型、无法描述的自定义 Codec、联合类型或 `UnsafeBlit` 时，检查生成器的 `SHARPLINK067` 诊断。动态调用会进行 JSON 转码并分配结果缓冲区，固定契约的高频调用可以继续使用生成代理。
+
+| 现象 | 检查项 |
+| --- | --- |
+| `Unimplemented` | 查询时检查服务端是否启用自省。调用时检查方法名和大小写 |
+| `AuthenticationRejected`、`AuthenticationExpired`、`AuthorizationDenied` | 检查握手凭据、身份上下文、有效期和查询授权函数 |
+| `NotFound` | 检查契约是否已注册、可发现、在允许列表内且仍接受调用 |
+| `InvalidArgument` | 检查短名是否有歧义、方法形态、缺失字段和流参数名 |
+| `ResourceExhausted` | 检查目录数量、文档大小和调用资源上限 |
+| `Unavailable`、`FailedPrecondition` | 检查连接状态及服务是否在查询或绑定期间换代。重新发现前先判断业务调用能否安全重试 |
+
+更完整的消息流和取消规则见 [调用与流](calls-and-streaming.md)。需要把契约保存为源码并在本地生成代理时，参阅 [CLI 指南](cli.md)。

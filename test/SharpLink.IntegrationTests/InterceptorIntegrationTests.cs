@@ -16,16 +16,16 @@ public partial class InterceptorIntegrationTests
         Ensure(result.Contains("client-interceptor", StringComparison.Ordinal), "client metadata reached service");
         Ensure(clientInterceptor.Method.IsIdempotent, "client descriptor idempotent marker");
         Ensure(clientInterceptor.StatusAfterNext == SharpLinkInvocationStatus.Succeeded, "client status after next");
-        Ensure(serverInterceptor.Context is { RequestId: > 0 }, "server request ID");
-        Ensure(serverInterceptor.Context!.Method.IsIdempotent, "server descriptor idempotent marker");
-        Ensure(serverInterceptor.Context.RemoteEndPoint is not null, "server peer endpoint");
+        Ensure(serverInterceptor.Invocation is { RequestId: > 0 }, "server request ID");
+        Ensure(serverInterceptor.Invocation?.Method.IsIdempotent == true, "server descriptor idempotent marker");
+        Ensure(serverInterceptor.Invocation?.RemoteEndPoint is not null, "server peer endpoint");
         Ensure(serverInterceptor.StatusAfterNext == SharpLinkInvocationStatus.Succeeded, "server status after next");
     }
 
     [Test]
     public async Task ClientInterceptorShouldShortCircuitWithoutAConnection()
     {
-        var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), GetFreePort())
             .AddInterceptor(new ShortCircuitClientInterceptor(777))
             .Build();
@@ -54,15 +54,15 @@ public partial class InterceptorIntegrationTests
         async Task CallBeforePrepareAsync() => _ = await harness.Service.DescribeAsync(17);
         var failure = await CaptureSharpLinkException(CallBeforePrepareAsync());
         Ensure(failure.Code == SharpLinkErrorCode.Unavailable, "an unprepared remote continuation fails");
-        Ensure(clientInterceptor.Context?.ErrorCode == SharpLinkErrorCode.Unavailable,
+        Ensure(clientInterceptor.Observation?.ErrorCode == SharpLinkErrorCode.Unavailable,
             "client interceptor observes the failed continuation");
-        Ensure(serverInterceptor.Context is null && retry.Calls == 0,
+        Ensure(serverInterceptor.Observation is null && retry.Calls == 0,
             "unprepared work is neither admitted remotely nor retried");
 
         await harness.Proxy.PrepareAsync(TimeSpan.FromSeconds(5));
         Ensure((await harness.Service.DescribeAsync(17)).StartsWith("17|", StringComparison.Ordinal),
             "explicit preparation makes the same proxy callable");
-        Ensure(serverInterceptor.Context is not null, "the prepared call reached the server");
+        Ensure(serverInterceptor.Observation is not null, "the prepared call reached the server");
     }
 
     [Test]
@@ -87,9 +87,9 @@ public partial class InterceptorIntegrationTests
             var service = clientHarness.Service;
             var exception = await CaptureSharpLinkException(service.DescribeNumberAsync(1).AsTask());
             Ensure(exception.Code == SharpLinkErrorCode.Cancelled, "client structured cancellation code");
-            Ensure(clientInterceptor.Context?.Status == SharpLinkInvocationStatus.Cancelled,
+            Ensure(clientInterceptor.Observation?.Status == SharpLinkInvocationStatus.Cancelled,
                 "client structured cancellation status");
-            Ensure(ReferenceEquals(clientInterceptor.Context?.Exception, exception),
+            Ensure(ReferenceEquals(clientInterceptor.Observation?.Exception, exception),
                 "client structured cancellation exception identity");
         }
 
@@ -100,9 +100,9 @@ public partial class InterceptorIntegrationTests
             var service = serverHarness.Service;
             var exception = await CaptureSharpLinkException(service.DescribeNumberAsync(1).AsTask());
             Ensure(exception.Code == SharpLinkErrorCode.Cancelled, "server structured cancellation code");
-            Ensure(serverInterceptor.Context?.Status == SharpLinkInvocationStatus.Cancelled,
+            Ensure(serverInterceptor.Observation?.Status == SharpLinkInvocationStatus.Cancelled,
                 "server structured cancellation status");
-            Ensure(serverInterceptor.Context?.ErrorCode == SharpLinkErrorCode.Cancelled,
+            Ensure(serverInterceptor.Observation?.ErrorCode == SharpLinkErrorCode.Cancelled,
                 "server structured cancellation context code");
         }
     }
@@ -126,10 +126,12 @@ public partial class InterceptorIntegrationTests
     }
 
     [Test]
-    public async Task ServerInterceptorShouldRetainMappedStreamFailureAfterNextReturns()
+    public async Task ServerStreamOpeningAndProducerFailureShouldShareTheSameRequest()
     {
         var interceptor = new RecordingServerInterceptor();
-        await using var harness = await InterceptorHarness.CreateAsync(serverInterceptor: interceptor);
+        var mapper = new StreamFailureMapper();
+        await using var harness = await InterceptorHarness.CreateAsync(
+            serverInterceptor: interceptor, exceptionMapper: mapper);
         var stream = harness.Service.FailStreamAsync().GetAsyncEnumerator();
         try
         {
@@ -143,53 +145,47 @@ public partial class InterceptorIntegrationTests
         }
         await interceptor.Completed.WaitAsync(TimeSpan.FromSeconds(2));
 
-        Ensure(interceptor.StatusAfterNext == SharpLinkInvocationStatus.Failed,
-            "a mapped stream failure must not be overwritten with Succeeded after the bridge returns");
-        Ensure(interceptor.Context?.ErrorCode == SharpLinkErrorCode.Internal,
-            "the interceptor context must retain the mapped stream code");
-        Ensure(interceptor.Context?.Exception is InvalidOperationException,
-            "the interceptor context must retain the original service stream exception");
+        Ensure(interceptor.StatusAfterNext == SharpLinkInvocationStatus.Succeeded,
+            "the stream opened successfully before the producer failed");
+        Ensure(mapper.RequestId > 0 && mapper.RequestId == interceptor.Invocation?.RequestId,
+            "the producer failure is mapped for the same intercepted request");
+        Ensure(mapper.Failure is InvalidOperationException { Message: "secret-service-detail" },
+            "the mapper receives the original producer exception");
     }
 
     [Test]
-    public async Task ResponseServerInterceptorMustInvokeItsContinuation()
+    public async Task ResponseServerInterceptorCanShortCircuitWithATypedResult()
     {
-        var interceptor = new MissingNextServerInterceptor();
+        var interceptor = new TrackingShortCircuitInterceptor(777);
         await using var harness = await InterceptorHarness.CreateAsync(serverInterceptor: interceptor);
-        var service = harness.Service;
-
-        var failure = await CaptureSharpLinkException(service.DescribeNumberAsync(1).AsTask());
-
-        Ensure(failure.Code == SharpLinkErrorCode.Internal,
-            "a response interceptor that omits next must fail on the server");
-        Ensure(interceptor.Context?.Status == SharpLinkInvocationStatus.Failed,
-            "missing response continuation status");
-        Ensure(interceptor.Context?.Exception is InvalidOperationException,
-            "missing response continuation exception");
+        Ensure(await harness.Service.FailAsync() == 777,
+            "the short circuit returns a typed result without reaching the failing service");
+        Ensure(interceptor.Observation is { Status: SharpLinkInvocationStatus.Succeeded, Exception: null },
+            "the short circuit completes successfully");
     }
 
     [Test]
     public async Task WrongClientShortCircuitTypeMustRecordFailure()
     {
-        var interceptor = new WrongTypeClientInterceptor();
+        var interceptor = new TrackingShortCircuitInterceptor("not-an-int");
         await using var harness = await InterceptorHarness.CreateAsync(clientInterceptor: interceptor);
         var service = harness.Service;
 
         var failure = await CaptureException(service.DescribeNumberAsync(1).AsTask());
 
         Ensure(failure is InvalidCastException, "wrong short-circuit result type");
-        Ensure(interceptor.Context?.Status == SharpLinkInvocationStatus.Failed,
+        Ensure(interceptor.Observation?.Status == SharpLinkInvocationStatus.Failed,
             "wrong short-circuit context status");
-        Ensure(interceptor.Context?.ErrorCode == SharpLinkErrorCode.Internal,
+        Ensure(interceptor.Observation?.ErrorCode == SharpLinkErrorCode.Internal,
             "wrong short-circuit context code");
-        Ensure(ReferenceEquals(interceptor.Context?.Exception, failure),
+        Ensure(ReferenceEquals(interceptor.Observation?.Exception, failure),
             "wrong short-circuit exception identity");
     }
 
     [Test]
     public async Task ClientShortCircuitValidationMustCoverStreamAndOneWayShapes()
     {
-        var wrongStream = new TrackingShortCircuitClientInterceptor("not-a-stream");
+        var wrongStream = new TrackingShortCircuitInterceptor("not-a-stream");
         await using (var client = CreateDisconnectedClient(wrongStream))
         {
             var stream = client.CreateProxy<IInterceptorTestService>().Service.FailStreamAsync().GetAsyncEnumerator();
@@ -197,7 +193,7 @@ public partial class InterceptorIntegrationTests
             {
                 var failure = await CaptureException(stream.MoveNextAsync().AsTask());
                 Ensure(failure is InvalidCastException, "wrong streaming short-circuit result type");
-                Ensure(wrongStream.Context?.Status == SharpLinkInvocationStatus.Failed,
+                Ensure(wrongStream.Observation?.Status == SharpLinkInvocationStatus.Failed,
                     "wrong streaming short-circuit context status");
             }
             finally
@@ -206,34 +202,34 @@ public partial class InterceptorIntegrationTests
             }
         }
 
-        var wrongOneWay = new TrackingShortCircuitClientInterceptor(42);
+        var wrongOneWay = new TrackingShortCircuitInterceptor(42);
         await using (var client = CreateDisconnectedClient(wrongOneWay))
         {
             var failure = await CaptureException(
                 client.CreateProxy<IInterceptorTestService>().Service.NotifyAsync(1).AsTask());
-            Ensure(failure is InvalidCastException, "non-null OneWay short-circuit result");
-            Ensure(wrongOneWay.Context?.Status == SharpLinkInvocationStatus.Failed,
-                "non-null OneWay short-circuit context status");
+            Ensure(failure is InvalidCastException, "non-marker OneWay short-circuit result");
+            Ensure(wrongOneWay.Observation?.Status == SharpLinkInvocationStatus.Failed,
+                "non-marker OneWay short-circuit context status");
         }
 
-        var validStream = new TrackingShortCircuitClientInterceptor(ShortCircuitValues());
+        var validStream = new TrackingShortCircuitInterceptor(ShortCircuitValues());
         await using (var client = CreateDisconnectedClient(validStream))
         {
             var values = new List<int>();
             await foreach (var value in client.CreateProxy<IInterceptorTestService>().Service.FailStreamAsync())
                 values.Add(value);
             Ensure(values is [42], "valid streaming short circuit");
-            Ensure(validStream.Context?.Status == SharpLinkInvocationStatus.Succeeded,
+            Ensure(validStream.Observation?.Status == SharpLinkInvocationStatus.Succeeded,
                 "valid streaming short-circuit context status");
             Ensure(client.ClusterState == SharpLinkClusterState.Inactive,
                 "valid streaming short circuit should not connect");
         }
 
-        var validOneWay = new TrackingShortCircuitClientInterceptor(null);
+        var validOneWay = new TrackingShortCircuitInterceptor(default(SharpLinkNoResponse));
         await using (var client = CreateDisconnectedClient(validOneWay))
         {
             await client.CreateProxy<IInterceptorTestService>().Service.NotifyAsync(1);
-            Ensure(validOneWay.Context?.Status == SharpLinkInvocationStatus.Succeeded,
+            Ensure(validOneWay.Observation?.Status == SharpLinkInvocationStatus.Succeeded,
                 "valid OneWay short-circuit context status");
             Ensure(client.ClusterState == SharpLinkClusterState.Inactive,
                 "valid OneWay short circuit should not connect");
@@ -243,7 +239,7 @@ public partial class InterceptorIntegrationTests
     [Test]
     public async Task ClientCanShortCircuitInputStreamsWithoutStartingProducers()
     {
-        var upload = new TrackingShortCircuitClientInterceptor(42);
+        var upload = new TrackingShortCircuitInterceptor(42);
         await using (var client = CreateDisconnectedClient(upload))
         {
             var input = new ControlledClientStream(7);
@@ -254,7 +250,7 @@ public partial class InterceptorIntegrationTests
                 "a local client-stream result does not connect or start the producer");
         }
 
-        var duplex = new TrackingShortCircuitClientInterceptor(ShortCircuitValues());
+        var duplex = new TrackingShortCircuitInterceptor(ShortCircuitValues());
         await using (var client = CreateDisconnectedClient(duplex))
         {
             var input = new ControlledClientStream(7);
@@ -355,7 +351,7 @@ public partial class InterceptorIntegrationTests
         var service = harness.Service;
 
         Ensure(await service.DescribeNumberAsync(41) == 42, "async-before-next unary result");
-        Ensure(interceptor.Context?.Status == SharpLinkInvocationStatus.Succeeded,
+        Ensure(interceptor.Observation?.Status == SharpLinkInvocationStatus.Succeeded,
             "async-before-next context status");
     }
 
@@ -367,7 +363,7 @@ public partial class InterceptorIntegrationTests
         var service = harness.Service;
 
         Ensure(await service.DescribeNumberAsync(41) == 42, "async-after-next unary result");
-        Ensure(interceptor.Context?.Status == SharpLinkInvocationStatus.Succeeded,
+        Ensure(interceptor.Observation?.Status == SharpLinkInvocationStatus.Succeeded,
             "async-after-next context status");
     }
 
@@ -380,7 +376,7 @@ public partial class InterceptorIntegrationTests
 
         await service.NotifyAsync(17);
 
-        Ensure(interceptor.Context?.Status == SharpLinkInvocationStatus.Succeeded,
+        Ensure(interceptor.Observation?.Status == SharpLinkInvocationStatus.Succeeded,
             "async one-way context status");
         Ensure(interceptor.Method.Kind == RpcMethodKind.OneWay, "async one-way descriptor shape");
     }
@@ -420,22 +416,23 @@ public partial class InterceptorIntegrationTests
         Ensure(await service.CountOptionalStreamAsync(OptionalNullInput(), CancellationToken.None) == 1,
             "optional Client stream null request item");
 
-        var requiredShortCircuit = new TrackingShortCircuitClientInterceptor(null);
+        var requiredShortCircuit = new TrackingShortCircuitInterceptor(null);
         await using (var client = CreateDisconnectedClient(requiredShortCircuit))
         {
             var failure = await CaptureException(
                 client.CreateProxy<IInterceptorTestService>().Service.RequiredNullAsync().AsTask());
-            Ensure(failure is InvalidCastException, "required Client short-circuit null response");
-            Ensure(requiredShortCircuit.Context?.Status == SharpLinkInvocationStatus.Failed,
+            Ensure(failure is SharpLinkException { Code: SharpLinkErrorCode.Internal },
+                "required Client short-circuit null response");
+            Ensure(requiredShortCircuit.Observation?.Status == SharpLinkInvocationStatus.Failed,
                 "required Client short-circuit null status");
         }
 
-        var optionalShortCircuit = new TrackingShortCircuitClientInterceptor(null);
+        var optionalShortCircuit = new TrackingShortCircuitInterceptor(null);
         await using (var client = CreateDisconnectedClient(optionalShortCircuit))
         {
             Ensure(await client.CreateProxy<IInterceptorTestService>().Service.OptionalNullAsync() is null,
                 "optional Client short-circuit null response");
-            Ensure(optionalShortCircuit.Context?.Status == SharpLinkInvocationStatus.Succeeded,
+            Ensure(optionalShortCircuit.Observation?.Status == SharpLinkInvocationStatus.Succeeded,
                 "optional Client short-circuit null status");
         }
     }
@@ -714,8 +711,8 @@ public partial class InterceptorIntegrationTests
         return port;
     }
 
-    private static ISharpLinkClient CreateDisconnectedClient(ISharpLinkClientInterceptor interceptor)
-        => SharpClientBuilder.Create().DisableRequestTimeout()
+    private static ISharpLinkClient CreateDisconnectedClient(ISharpLinkInterceptor interceptor)
+        => SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), GetFreePort())
             .AddInterceptor(interceptor)
             .Build();
@@ -744,119 +741,101 @@ public partial class InterceptorIntegrationTests
             throw new Exception($"assert failed: {name}");
     }
 
-    private sealed class RecordingClientInterceptor : ISharpLinkClientInterceptor
+    private sealed class RecordingClientInterceptor : ISharpLinkInterceptor
     {
         public RpcMethodDescriptor Method { get; private set; }
         public SharpLinkInvocationStatus StatusAfterNext { get; private set; }
 
-        public async ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             Method = context.Method;
-            context.Metadata = new SharpLinkMetadata(
+            var observation = next.Observe();
+            var metadata = new SharpLinkMetadata(
                 new KeyValuePair<string, string>("source", "client-interceptor"));
-            var result = await next(context);
-            StatusAfterNext = context.Status;
+            var result = await next.InvokeAsync(request, metadata);
+            StatusAfterNext = observation.Status;
             return result;
         }
     }
 
-    private sealed class AsyncBeforeNextBoundaryClientInterceptor : ISharpLinkClientInterceptor
+    private sealed class AsyncBeforeNextBoundaryClientInterceptor : ISharpLinkInterceptor
     {
-        public SharpLinkClientInvocationContext? Context { get; private set; }
+        public SharpLinkInvocationObservation? Observation { get; private set; }
         public RpcMethodDescriptor Method { get; private set; }
 
-        public async ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
-            Context = context;
+            Observation = next.Observe();
             Method = context.Method;
             await Task.Yield();
-            return await next(context).ConfigureAwait(false);
+            return await next.InvokeAsync(request).ConfigureAwait(false);
         }
     }
 
-    private sealed class AsyncAfterNextBoundaryClientInterceptor : ISharpLinkClientInterceptor
+    private sealed class AsyncAfterNextBoundaryClientInterceptor : ISharpLinkInterceptor
     {
-        public SharpLinkClientInvocationContext? Context { get; private set; }
+        public SharpLinkInvocationObservation? Observation { get; private set; }
 
-        public async ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
-            Context = context;
-            var result = await next(context).ConfigureAwait(false);
+            Observation = next.Observe();
+            var result = await next.InvokeAsync(request).ConfigureAwait(false);
             await Task.Yield();
             return result;
         }
     }
 
-    private sealed class AsyncBeforeAndAfterBoundaryClientInterceptor : ISharpLinkClientInterceptor
+    private sealed class AsyncBeforeAndAfterBoundaryClientInterceptor : ISharpLinkInterceptor
     {
-        public SharpLinkClientInvocationContext? Context { get; private set; }
+        public SharpLinkInvocationObservation? Observation { get; private set; }
         public RpcMethodDescriptor Method { get; private set; }
 
-        public async ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
-            Context = context;
+            Observation = next.Observe();
             Method = context.Method;
             await Task.Yield();
-            var result = await next(context).ConfigureAwait(false);
+            var result = await next.InvokeAsync(request).ConfigureAwait(false);
             await Task.Yield();
             return result;
         }
     }
 
-    private sealed class ShortCircuitClientInterceptor(int value) : ISharpLinkClientInterceptor
+    private sealed class ShortCircuitClientInterceptor(int value) : ISharpLinkInterceptor
     {
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
-            => ValueTask.FromResult(new SharpLinkClientInvocationResult(value));
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+            => ValueTask.FromResult((TResponse)(object)value);
     }
 
-    private sealed class CancellingClientInterceptor : ISharpLinkClientInterceptor
+    private sealed class CancellingClientInterceptor : ISharpLinkInterceptor
     {
-        public SharpLinkClientInvocationContext? Context { get; private set; }
+        public SharpLinkInvocationObservation? Observation { get; private set; }
 
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
-            Context = context;
-            return ValueTask.FromException<SharpLinkClientInvocationResult>(new SharpLinkException(
+            Observation = next.Observe();
+            return ValueTask.FromException<TResponse>(new SharpLinkException(
                 SharpLinkErrorCode.Cancelled,
                 "cancelled by client interceptor"));
         }
     }
 
-    private sealed class WrongTypeClientInterceptor : ISharpLinkClientInterceptor
+    private sealed class TrackingShortCircuitInterceptor(object? value) : ISharpLinkInterceptor
     {
-        public SharpLinkClientInvocationContext? Context { get; private set; }
+        public SharpLinkInvocationObservation? Observation { get; private set; }
 
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
-            Context = context;
-            return ValueTask.FromResult(new SharpLinkClientInvocationResult("not-an-int"));
-        }
-    }
-
-    private sealed class TrackingShortCircuitClientInterceptor(object? value) : ISharpLinkClientInterceptor
-    {
-        public SharpLinkClientInvocationContext? Context { get; private set; }
-
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
-        {
-            Context = context;
-            return ValueTask.FromResult(new SharpLinkClientInvocationResult(value));
+            Observation = next.Observe();
+            // Deliberately cast here to exercise wrong-type failures inside a typed interceptor.
+            return ValueTask.FromResult((TResponse)value!);
         }
     }
 
@@ -871,32 +850,34 @@ public partial class InterceptorIntegrationTests
         }
     }
 
-    private sealed class ReturningClientInterceptor : ISharpLinkClientInterceptor
+    private sealed class ReturningClientInterceptor : ISharpLinkInterceptor
     {
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
-            => next(context);
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+            => next.InvokeAsync(request);
     }
 
-    private sealed class RecordingServerInterceptor : ISharpLinkServerInterceptor
+    private sealed class RecordingServerInterceptor : ISharpLinkInterceptor
     {
         private readonly TaskCompletionSource _completed =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public SharpLinkServerInvocationContext? Context { get; private set; }
+        public SharpLinkUnaryCallContext? Invocation { get; private set; }
+        public SharpLinkInvocationObservation? Observation { get; private set; }
         public SharpLinkInvocationStatus StatusAfterNext { get; private set; }
         public Task Completed => _completed.Task;
 
-        public async ValueTask InvokeAsync(
-            SharpLinkServerInvocationContext context,
-            SharpLinkServerInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
-            Context = context;
+            Invocation = context;
+            var observation = next.Observe();
+            Observation = observation;
             try
             {
-                await next(context);
-                StatusAfterNext = context.Status;
+                var result = await next.InvokeAsync(request);
+                StatusAfterNext = observation.Status;
+                return result;
             }
             finally
             {
@@ -905,65 +886,63 @@ public partial class InterceptorIntegrationTests
         }
     }
 
-    private sealed class RejectingServerInterceptor : ISharpLinkServerInterceptor
+    private sealed class RejectingServerInterceptor : ISharpLinkInterceptor
     {
-        public ValueTask InvokeAsync(
-            SharpLinkServerInvocationContext context,
-            SharpLinkServerInvocationDelegate next)
-            => ValueTask.FromException(new SharpLinkException(
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+            => ValueTask.FromException<TResponse>(new SharpLinkException(
                 SharpLinkErrorCode.PermissionDenied,
                 "Rejected by policy."));
     }
 
-    private sealed class CancellingServerInterceptor : ISharpLinkServerInterceptor
+    private sealed class CancellingServerInterceptor : ISharpLinkInterceptor
     {
-        public SharpLinkServerInvocationContext? Context { get; private set; }
+        public SharpLinkInvocationObservation? Observation { get; private set; }
 
-        public ValueTask InvokeAsync(
-            SharpLinkServerInvocationContext context,
-            SharpLinkServerInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
-            Context = context;
-            return ValueTask.FromException(new SharpLinkException(
+            Observation = next.Observe();
+            return ValueTask.FromException<TResponse>(new SharpLinkException(
                 SharpLinkErrorCode.Cancelled,
                 "cancelled by server interceptor"));
         }
     }
 
-    private sealed class FailureObservingServerInterceptor : ISharpLinkServerInterceptor
+    private sealed class FailureObservingServerInterceptor : ISharpLinkInterceptor
     {
         public SharpLinkInvocationStatus StatusAtCatch { get; private set; }
         public SharpLinkErrorCode? ErrorCodeAtCatch { get; private set; }
         public Exception? ExceptionAtCatch { get; private set; }
 
-        public async ValueTask InvokeAsync(
-            SharpLinkServerInvocationContext context,
-            SharpLinkServerInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
+            var observation = next.Observe();
             try
             {
-                await next(context).ConfigureAwait(false);
+                return await next.InvokeAsync(request).ConfigureAwait(false);
             }
             catch
             {
-                StatusAtCatch = context.Status;
-                ErrorCodeAtCatch = context.ErrorCode;
-                ExceptionAtCatch = context.Exception;
+                StatusAtCatch = observation.Status;
+                ErrorCodeAtCatch = observation.ErrorCode;
+                ExceptionAtCatch = observation.Exception;
                 throw;
             }
         }
     }
 
-    private sealed class MissingNextServerInterceptor : ISharpLinkServerInterceptor
+    private sealed class StreamFailureMapper : IRpcExceptionMapper
     {
-        public SharpLinkServerInvocationContext? Context { get; private set; }
+        public long RequestId { get; private set; }
+        public Exception? Failure { get; private set; }
 
-        public ValueTask InvokeAsync(
-            SharpLinkServerInvocationContext context,
-            SharpLinkServerInvocationDelegate next)
+        public SharpLinkException Map(Exception exception, SharpLinkServerInvocationContext context)
         {
-            Context = context;
-            return ValueTask.CompletedTask;
+            RequestId = context.RequestId;
+            Failure = exception;
+            return new SharpLinkException(SharpLinkErrorCode.Internal, "stream failed", exception);
         }
     }
 
@@ -1014,15 +993,14 @@ public partial class InterceptorIntegrationTests
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
-    private sealed class ReturningServerInterceptor : ISharpLinkServerInterceptor
+    private sealed class ReturningServerInterceptor : ISharpLinkInterceptor
     {
-        public ValueTask InvokeAsync(
-            SharpLinkServerInvocationContext context,
-            SharpLinkServerInvocationDelegate next)
-            => next(context);
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+            => next.InvokeAsync(request);
     }
 
-    private sealed class DelayedFirstServerInterceptor : ISharpLinkServerInterceptor
+    private sealed class DelayedFirstServerInterceptor : ISharpLinkInterceptor
     {
         private readonly TaskCompletionSource<bool> _entered =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1034,16 +1012,15 @@ public partial class InterceptorIntegrationTests
 
         public void Release() => _release.TrySetResult(true);
 
-        public async ValueTask InvokeAsync(
-            SharpLinkServerInvocationContext context,
-            SharpLinkServerInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             if (Interlocked.CompareExchange(ref _first, 1, 0) == 0)
             {
                 _entered.TrySetResult(true);
                 await _release.Task.ConfigureAwait(false);
             }
-            await next(context).ConfigureAwait(false);
+            return await next.InvokeAsync(request).ConfigureAwait(false);
         }
     }
 

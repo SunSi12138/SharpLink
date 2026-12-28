@@ -176,7 +176,7 @@ internal static class PreCredit8WayAttributionEvidenceRunner
 
             var encodedBytes = Math.Max(
                 1,
-                writer.WrittenCount - ProtocolV2Constants.HeaderBytes - sizeof(ushort));
+                writer.WrittenCount - ProtocolV3Constants.HeaderBytes - sizeof(ushort));
             await session.AcquireStreamSendCreditAsync(
                 requestId,
                 1,
@@ -304,7 +304,7 @@ internal static class PreCredit8WayAttributionEvidenceRunner
             transport,
             new RpcSessionCreationOptions(RpcSessionRole.Client, context));
         var negotiated = new NegotiatedSessionOptions(
-            ProtocolV2Constants.MinorVersion,
+            ProtocolV3Constants.MinorVersion,
             ProtocolV2Capabilities.FlowControl,
             context.Protocol.MaxFramePayloadBytes,
             WindowBytes,

@@ -58,7 +58,14 @@ internal sealed partial class ClientAssemblyRegistry
         FrozenDictionary<Type, SharpLinkClient.ClientProxyRegistration> candidate)
     {
         if (previous.Manifest.RpcAssemblyHash != replacement.Manifest.RpcAssemblyHash)
+        {
+            // An explicit local replacement is a cut away from that exact
+            // publication. Do not silently rebind to a stale predecessor.
+            foreach (var registration in candidate.Values)
+                if (ReferenceEquals(registration.Module, replacement))
+                    registration.ContractPreparationState.SupersededFingerprint = previous.Manifest.RpcAssemblyHash;
             return;
+        }
         var sources = _proxyLookup.Capture().Values
             .Where(registration => ReferenceEquals(registration.Module, previous))
             .ToDictionary(registration => registration.Descriptor.ContractId);

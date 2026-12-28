@@ -50,14 +50,14 @@ public partial class RpcGenerator
                         => chain.ShouldProjectClientRequest<{{projectedType}}, __Response>(context)
                             ? chain.InvokeAsync<{{projectedType}}, __Response, __UnaryProjection<__Response, __Terminal>>(
                                 new {{projectedType}}({{constructor}}), context, new(terminal))
-                            : terminal.InvokeAsync(request);
+                            : terminal.InvokeAsync(request, context.Call.Metadata);
 
                     private readonly struct __UnaryProjection<__Response, __Terminal>(__Terminal terminal)
                         : IRpcGeneratedUnaryTerminal<{{projectedType}}, __Response>
                         where __Terminal : struct, IRpcGeneratedUnaryTerminal<{{requestType}}, __Response>
                     {
-                        public ValueTask<__Response> InvokeAsync({{projectedType}} __payload)
-                            => terminal.InvokeAsync(new {{requestType}}({{wire}}));
+                        public ValueTask<__Response> InvokeAsync({{projectedType}} __payload, global::SharpLink.Sdk.SharpLinkMetadata? __metadata)
+                            => terminal.InvokeAsync(new {{requestType}}({{wire}}), __metadata);
                     }
                 """);
             return;
@@ -87,8 +87,8 @@ public partial class RpcGenerator
                     : IRpcGeneratedUnaryTerminal<{{type}}, __Response>
                     where __Terminal : struct, IRpcGeneratedUnaryTerminal<{{requestType}}, __Response>
                 {
-                    public ValueTask<__Response> InvokeAsync({{type}} __payload)
-                        => terminal.InvokeAsync(new {{requestType}}(__payload));
+                    public ValueTask<__Response> InvokeAsync({{type}} __payload, global::SharpLink.Sdk.SharpLinkMetadata? __metadata)
+                        => terminal.InvokeAsync(new {{requestType}}(__payload), __metadata);
                 }
             """);
     }
@@ -107,19 +107,25 @@ public partial class RpcGenerator
                 1 => $"arg_{payload[0].Name}",
                 _ => $"new {type}({string.Join(", ", payload.Select(p => $"arg_{p.Name}"))})"
             };
-        var forwarded = method.Parameters.Where(static p => p.IsControl || p.IsStream)
-            .Select(static p => p.IsStream ? $"stream_{p.Name}" : p.IsCancellationToken ? "cancellationToken" : $"arg_{p.Name}");
-        if (method.Parameters.Any(static p => p.IsStream))
-            forwarded = forwarded.Prepend("cancellationToken").Prepend("method");
+        var hasInputs = method.Parameters.Any(static p => p.IsStream);
+        var forwarded = method.Parameters.Where(static p => p.IsControl && !p.IsStream)
+            .Select(static p => p.IsCancellationToken ? "cancellationToken" : $"arg_{p.Name}");
+        if (hasInputs)
+            forwarded = forwarded.Prepend("cancellationToken").Prepend("method").Prepend("this");
         var terminalArguments = string.Join(", ",
             forwarded.Prepend("entryDeadline").Prepend("requestId").Prepend("bridge").Prepend("impl"));
         var response = GetInterceptedResponseType(method);
         var hasChain = method.UnaryRequest is { AutomaticName: null }
             ? $"HasTypedCallInterceptors<{type}, {response}>(in method)"
             : GetMethodKind(method) == "Unary" ? "HasTypedInterceptors" : "HasTypedCallInterceptors(in method)";
-        sb.AppendLine($"                if (entryDeadline.{hasChain} && bridge is global::SharpLink.Abstractions.IRpcGeneratedUnaryServerBridge __unary)");
+        sb.AppendLine($"                if (entryDeadline.{hasChain} && bridge is global::SharpLink.Abstractions.Generated.IRpcGeneratedUnaryServerBridge __unary)");
         sb.AppendLine("                {");
-        sb.AppendLine($"                    var __typedPending = __unary.InvokeUnary<{type}, {response}, __UnaryTerminal_{suffix}>(in method, {value}, cancellationToken, in entryDeadline, new({terminalArguments}));");
+        if (hasInputs)
+        {
+            sb.AppendLine("                    bridge.EnsureUserCodeEntry(requestId, entryDeadline.Snapshot);");
+            sb.AppendLine("                    entryDeadline.ThrowIfExpired();");
+        }
+        sb.AppendLine($"                    var __typedPending = __unary.InvokeUnary<{type}, {response}, __UnaryTerminal_{suffix}>(in method, requestId, {value}, cancellationToken, in entryDeadline, new({terminalArguments}));");
         if (method.IsStreamReturn)
         {
             sb.AppendLine($"                    return entryDeadline.PumpInterceptedOutputAsync(__typedPending, bridge, requestId, {GetStubResponseCodecField(method)}, method, cancellationToken);");
@@ -170,17 +176,19 @@ public partial class RpcGenerator
             sb.AppendLine("    }");
         }
         var response = GetInterceptedResponseType(method);
-        var forwarded = method.Parameters.Where(static p => p.IsControl || p.IsStream)
+        var hasInputs = method.Parameters.Any(static p => p.IsStream);
+        var forwarded = method.Parameters.Where(static p => p.IsControl && !p.IsStream)
             .Select(p => $"{p.DisplayType} __arg_{p.Name}");
-        if (method.Parameters.Any(static p => p.IsStream))
-            forwarded = forwarded.Prepend("CancellationToken __entryCancellation").Prepend("RpcMethodDescriptor __method");
+        if (hasInputs)
+            forwarded = forwarded.Prepend("CancellationToken __entryCancellation").Prepend("RpcMethodDescriptor __method")
+                .Prepend($"__Stub_{GetContractArtifactIdentity(model)} __stub");
         var controls = forwarded.ToArray();
         var controlSignature = controls.Length == 0 ? "" : ", " + string.Join(", ", controls);
         var readsUserMembers = method.UnaryRequest is { AutomaticName: null };
         string PayloadValue(int index) => readsUserMembers ? $"__value_{index}" : GetUnaryPayloadMember(method, payload.Length, index);
         var payloadIndex = 0;
         var arguments = string.Join(", ", method.Parameters.Select(p => p.IsStream
-            ? $"deadline.InterceptRequestMessages(__arg_{p.Name}, in __method, __entryCancellation, {(p.PayloadNullable ? "true" : "false")})"
+            ? $"deadline.InterceptRequestMessages(stream_{p.Name}, in __method, __entryCancellation, {(p.PayloadNullable ? "true" : "false")})"
             : p.IsControl ? $"__arg_{p.Name}" : PayloadValue(payloadIndex++)));
         var validation = new StringBuilder();
         for (var i = 0; i < payload.Length; i++)
@@ -192,6 +200,14 @@ public partial class RpcGenerator
                 validation.AppendLine($"        var {value} = {GetUnaryPayloadMember(method, payload.Length, i)};");
             if (!payload[i].IsValueType && !payload[i].IsNullableReference)
                 validation.AppendLine($"        if ({value} is null) throw new SharpLinkException(SharpLinkErrorCode.InvalidArgument, \"The intercepted request contains a null argument.\");");
+        }
+        if (hasInputs)
+        {
+            AppendStubInboundStreams(validation, method, intercepted: true);
+            // Buffered replay can invoke a codec or observe cancellation. Recheck
+            // immediately before the implementation receives the typed streams.
+            validation.AppendLine("        bridge.EnsureUserCodeEntry(requestId, deadline.Snapshot);");
+            validation.AppendLine("        deadline.ThrowIfExpired();");
         }
         var call = $"impl.{EscapeIdentifier(method.Name)}({arguments})";
         if (method.IsStreamReturn)
@@ -207,7 +223,7 @@ public partial class RpcGenerator
                     IRpcGeneratedServerBridge bridge, long requestId, RpcGeneratedEntryDeadline deadline{{controlSignature}})
                     : IRpcGeneratedUnaryTerminal<{{payloadType}}, {{response}}>
                 {
-                    public ValueTask<{{response}}> InvokeAsync({{payloadType}} __payload)
+                    public ValueTask<{{response}}> InvokeAsync({{payloadType}} __payload, global::SharpLink.Sdk.SharpLinkMetadata? __metadata)
                     {
                         bridge.EnsureUserCodeEntry(requestId);
                         deadline.ThrowIfExpired();

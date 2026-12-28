@@ -27,7 +27,7 @@ internal sealed record ProbeBatching(string Profile, SharpLinkRpcSessionFlushPol
         _ => throw new ArgumentException("Unknown QUIC batching profile.")
     };
 
-    internal static void Configure(SharpClientBuilder builder, SharpLinkPerformanceProfile profile)
+    internal static void Configure(SharpLinkClientBuilder builder, SharpLinkPerformanceProfile profile)
         => builder.UseRuntime(options =>
         {
             options.PerformanceProfile = profile;

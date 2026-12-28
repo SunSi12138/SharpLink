@@ -26,7 +26,7 @@ public sealed class TerminalObserverDrainTests
             options.FlowControl.MaxSendQueueBytes = 1024;
             options.PerformanceProfile = SharpLinkPerformanceProfile.Throughput;
         }).Build();
-        var facade = SharpClientBuilder.Create().UseTransport(new NoConnect()).UseTimeProvider(clock)
+        var facade = SharpLinkClientBuilder.Create().UseTransport(new NoConnect()).UseTimeProvider(clock)
             .UseRequestTimeout(TimeSpan.FromHours(1)).Build();
         var input = new Pipe();
         var output = new GatedOutput();
@@ -199,7 +199,7 @@ public sealed class TerminalObserverDrainTests
         var clock = new ThrowingClock();
         using var context = new SharpLinkRuntimeContextBuilder().UseTimeProvider(clock).Build();
         using var logs = new CancellationLogger();
-        await using var facade = SharpClientBuilder.Create().UseTransport(new NoConnect()).UseLoggerFactory(logs).DisableRequestTimeout().Build();
+        await using var facade = SharpLinkClientBuilder.Create().UseTransport(new NoConnect()).UseLoggerFactory(logs).DisableRequestTimeout().Build();
         var input = new Pipe(); var output = new Pipe();
         var session = RpcSessionTestFixture.CreateSessionOverTestTransport("terminal-multiple-cleanup-faults", input.Reader, output.Writer,
             RpcSessionTestFixture.ClientOptions(context));
@@ -224,7 +224,7 @@ public sealed class TerminalObserverDrainTests
     {
         var clock = new ThrowingClock();
         using var context = new SharpLinkRuntimeContextBuilder().UseTimeProvider(clock).Build();
-        await using var facade = SharpClientBuilder.Create().UseTransport(new NoConnect()).DisableRequestTimeout().Build();
+        await using var facade = SharpLinkClientBuilder.Create().UseTransport(new NoConnect()).DisableRequestTimeout().Build();
         var input = new Pipe(); var output = new Pipe();
         var transport = RpcSessionTestFixture.Transport("direct-terminal-cleanup", input.Reader, output.Writer);
         var session = new RpcSession(transport, RpcSessionTestFixture.ClientOptions(context));
@@ -282,7 +282,7 @@ public sealed class TerminalObserverDrainTests
     public async Task FailAllShouldFinishOperationAfterRealAttemptOutcomeClockFailure()
     {
         var clock = new ThrowingClock(); var policy = new AdmissionPolicy();
-        await using var client = SharpClientBuilder.Create().UseTransport(new NoConnect()).UseTimeProvider(clock)
+        await using var client = SharpLinkClientBuilder.Create().UseTransport(new NoConnect()).UseTimeProvider(clock)
             .UseEndpointAdmission(policy).DisableRequestTimeout().Build();
         var type = typeof(SharpLinkClient).GetNestedType("AttemptOutcomeState", BindingFlags.NonPublic)!;
         var observer = (IPendingCallCompletionObserver)Activator.CreateInstance(type,

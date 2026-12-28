@@ -2,7 +2,7 @@ namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkServer : ISharpLinkServerCallCapacityControl
 {
-    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkServerCallCapacityControl.TryUpdateCallCapacity(
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkServerCallCapacityControl.UpdateCallCapacity(
         int maxConcurrentCallsPerConnection,
         int maxConcurrentCallsPerServer)
     {

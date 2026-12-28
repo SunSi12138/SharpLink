@@ -19,12 +19,12 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientRequestTimeoutCo
             current.Policy.TimeoutOrNull);
     }
 
-    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientRequestTimeoutControl.TryUpdateRequestTimeout(
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientRequestTimeoutControl.UpdateRequestTimeout(
         TimeSpan timeout)
-        => TryUpdateRequestTimeoutCore(timeout);
+        => UpdateRequestTimeoutCore(timeout);
 
-    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientRequestTimeoutControl.TryDisableRequestTimeout()
-        => TryDisableRequestTimeoutCore();
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientRequestTimeoutControl.DisableRequestTimeout()
+        => DisableRequestTimeoutCore();
 
     private ClientRequestTimeoutGeneration CaptureRequestTimeoutGeneration()
     {

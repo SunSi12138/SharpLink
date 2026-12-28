@@ -734,7 +734,7 @@ public sealed class SharpLinkClientDeadlinePublicationTests
 
     private static TimeSpan ReadTimeBudget(TestSentFrame sent)
         => TimeSpan.FromTicks(BinaryPrimitives.ReadInt64LittleEndian(
-            sent.Payload.AsSpan(ProtocolV2Constants.RequestPrefixBytes, sizeof(long))));
+            sent.Payload.AsSpan(ProtocolV3Constants.RequestPrefixBytes, sizeof(long))));
 
     /// <summary>Reads every frame the client writes until the transport stays quiet for one period.</summary>
     private static async Task<List<TestSentFrame>> ReadSentFramesAsync(

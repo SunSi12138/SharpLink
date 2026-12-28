@@ -11,7 +11,7 @@ public class DynamicInterceptorIntegrationTests
         var log = new ConcurrentQueue<string>();
         var a = new RecordingClientInterceptor("A", log);
         var b = new RecordingClientInterceptor("B", log);
-        ISharpLinkClientInterceptor[] source = [a];
+        ISharpLinkInterceptor[] source = [a];
 
         Ensure(harness.Client.TryReplaceInterceptors(source).Succeeded,
             "client optional control must publish a complete copied candidate");
@@ -25,7 +25,7 @@ public class DynamicInterceptorIntegrationTests
         Ensure(log.IsEmpty, "client disabled pipeline must bypass interceptors");
 
         harness.Client.TryReplaceInterceptors([b]).RequirePublished();
-        ISharpLinkClientInterceptor[] invalid = [a, null!];
+        ISharpLinkInterceptor[] invalid = [a, null!];
         Ensure(Capture(() => harness.Client.TryReplaceInterceptors(invalid)) is ArgumentException,
             "client null candidate rejection");
         var enumerationFailure = new InvalidOperationException("injected client interceptor enumeration failure");
@@ -51,7 +51,7 @@ public class DynamicInterceptorIntegrationTests
         var log = new ConcurrentQueue<string>();
         var a = new RecordingServerInterceptor("A", log);
         var b = new RecordingServerInterceptor("B", log);
-        ISharpLinkServerInterceptor[] source = [a];
+        ISharpLinkInterceptor[] source = [a];
 
         Ensure(harness.Server.TryReplaceInterceptors(source).Succeeded,
             "server optional control must publish a complete copied candidate");
@@ -65,7 +65,7 @@ public class DynamicInterceptorIntegrationTests
         Ensure(log.IsEmpty, "server disabled pipeline must bypass interceptors");
 
         harness.Server.TryReplaceInterceptors([b]).RequirePublished();
-        ISharpLinkServerInterceptor[] invalid = [a, null!];
+        ISharpLinkInterceptor[] invalid = [a, null!];
         Ensure(Capture(() => harness.Server.TryReplaceInterceptors(invalid)) is ArgumentException,
             "server null candidate rejection");
         var enumerationFailure = new InvalidOperationException("injected server interceptor enumeration failure");
@@ -388,42 +388,40 @@ public class DynamicInterceptorIntegrationTests
     }
 
     private sealed class RecordingClientInterceptor(string id, ConcurrentQueue<string> log)
-        : ISharpLinkClientInterceptor
+        : ISharpLinkInterceptor
     {
-        public async ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             log.Enqueue($"{id}:before");
-            var result = await next(context).ConfigureAwait(false);
+            var result = await next.InvokeAsync(request).ConfigureAwait(false);
             log.Enqueue($"{id}:after");
             return result;
         }
     }
 
     private sealed class BlockingClientInterceptor(string id, ConcurrentQueue<string> log)
-        : ISharpLinkClientInterceptor
+        : ISharpLinkInterceptor
     {
         private readonly TaskCompletionSource _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Task Entered => _entered.Task;
         public void Release() => _release.TrySetResult();
 
-        public async ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             log.Enqueue($"{id}:before");
             _entered.TrySetResult();
             await _release.Task.ConfigureAwait(false);
-            var result = await next(context).ConfigureAwait(false);
+            var result = await next.InvokeAsync(request).ConfigureAwait(false);
             log.Enqueue($"{id}:after");
             return result;
         }
     }
 
     private sealed class RecordingServerInterceptor(string id, ConcurrentQueue<string> log)
-        : ISharpLinkServerInterceptor
+        : ISharpLinkInterceptor
     {
         private readonly TaskCompletionSource _nextStarted =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -433,16 +431,15 @@ public class DynamicInterceptorIntegrationTests
         public Task NextStarted => _nextStarted.Task;
         public Task Completed => _completed.Task;
 
-        public async ValueTask InvokeAsync(
-            SharpLinkServerInvocationContext context,
-            SharpLinkServerInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             log.Enqueue($"{id}:before");
             try
             {
-                var invocation = next(context);
+                var invocation = next.InvokeAsync(request);
                 _nextStarted.TrySetResult();
-                await invocation.ConfigureAwait(false);
+                return await invocation.ConfigureAwait(false);
             }
             finally
             {
@@ -453,7 +450,7 @@ public class DynamicInterceptorIntegrationTests
     }
 
     private sealed class BlockingServerInterceptor(string id, ConcurrentQueue<string> log)
-        : ISharpLinkServerInterceptor
+        : ISharpLinkInterceptor
     {
         private readonly TaskCompletionSource _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -462,16 +459,15 @@ public class DynamicInterceptorIntegrationTests
         public Task Completed => _completed.Task;
         public void Release() => _release.TrySetResult();
 
-        public async ValueTask InvokeAsync(
-            SharpLinkServerInvocationContext context,
-            SharpLinkServerInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             log.Enqueue($"{id}:before");
             _entered.TrySetResult();
             await _release.Task.ConfigureAwait(false);
             try
             {
-                await next(context).ConfigureAwait(false);
+                return await next.InvokeAsync(request).ConfigureAwait(false);
             }
             finally
             {
@@ -481,39 +477,35 @@ public class DynamicInterceptorIntegrationTests
         }
     }
 
-    private sealed class PassThroughClientInterceptor : ISharpLinkClientInterceptor
+    private sealed class PassThroughClientInterceptor : ISharpLinkInterceptor
     {
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
-            => next(context);
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+            => next.InvokeAsync(request);
     }
 
-    private sealed class PassThroughServerInterceptor : ISharpLinkServerInterceptor
+    private sealed class PassThroughServerInterceptor : ISharpLinkInterceptor
     {
-        public ValueTask InvokeAsync(
-            SharpLinkServerInvocationContext context,
-            SharpLinkServerInvocationDelegate next)
-            => next(context);
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+            => next.InvokeAsync(request);
     }
 
-    private sealed class DisposableClientInterceptor : ISharpLinkClientInterceptor, IDisposable
+    private sealed class DisposableClientInterceptor : ISharpLinkInterceptor, IDisposable
     {
         private int _disposeCount;
         public int DisposeCount => Volatile.Read(ref _disposeCount);
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next) => next(context);
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next) => next.InvokeAsync(request);
         public void Dispose() => Interlocked.Increment(ref _disposeCount);
     }
 
-    private sealed class DisposableServerInterceptor : ISharpLinkServerInterceptor, IDisposable
+    private sealed class DisposableServerInterceptor : ISharpLinkInterceptor, IDisposable
     {
         private int _disposeCount;
         public int DisposeCount => Volatile.Read(ref _disposeCount);
-        public ValueTask InvokeAsync(
-            SharpLinkServerInvocationContext context,
-            SharpLinkServerInvocationDelegate next) => next(context);
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next) => next.InvokeAsync(request);
         public void Dispose() => Interlocked.Increment(ref _disposeCount);
     }
 }

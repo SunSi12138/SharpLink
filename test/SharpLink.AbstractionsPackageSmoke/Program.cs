@@ -1,4 +1,5 @@
 using SharpLink.Abstractions;
+using SharpLink.Abstractions.Generated;
 
 var property = typeof(SharpLinkGeneratedServiceDescriptor).GetProperty(
     nameof(SharpLinkGeneratedServiceDescriptor.Activator));

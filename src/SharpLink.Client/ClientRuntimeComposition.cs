@@ -64,84 +64,22 @@ internal sealed class StaticClientRuntimeTopologyComposition : ClientRuntimeTopo
 /// typed composition so the Client constructor neither enumerates endpoint configuration nor clones
 /// it after construction has started.
 /// </summary>
-internal sealed class StaticClientRuntimeEndpointState
+internal sealed class StaticClientRuntimeEndpointState(StaticEndpointConfiguration configuration, int index)
+    : EndpointStateBase(configuration, generation: 1)
 {
-    private readonly Func<int> _readyConnectionCountProvider;
-    private readonly Func<int> _activeCallCountProvider;
-    private ClientConnection[] _readyConnections = [];
+    internal int Index { get; } = index;
 
-    internal StaticClientRuntimeEndpointState(StaticEndpointConfiguration configuration, int index)
-    {
-        Configuration = configuration ?? throw new ArgumentNullException(nameof(configuration));
-        Index = index;
-        _readyConnectionCountProvider = GetReadyConnectionCount;
-        _activeCallCountProvider = GetActiveCallCount;
-    }
-
-    public StaticEndpointConfiguration Configuration { get; }
-
-    internal int Index { get; }
+    // Static admission candidates have generation one. Their transport and diagnostic keys
+    // retain the fixed-generation and zero-based endpoint-index conventions respectively.
+    public override long ConnectionGeneration => 0;
+    public override long FailureKey => Index;
 
     internal HashSet<ClientConnection> Connections { get; } = [];
 
-    public ClientConnection[] ReadyConnections => Volatile.Read(ref _readyConnections);
-
-    internal Func<int> ReadyConnectionCountProvider => _readyConnectionCountProvider;
-
-    internal Func<int> ActiveCallCountProvider => _activeCallCountProvider;
-
-    internal int ConnectingCount { get; set; }
-
-    internal long ReconnectDelayTicks { get; set; }
-
-    internal long ReadyTimestamp { get; private set; }
-
-    internal bool HasReadyTimestamp { get; private set; }
-
-    internal void MarkReadyTimestamp(long timestamp)
-    {
-        if (HasReadyTimestamp)
-            return;
-        ReadyTimestamp = timestamp;
-        HasReadyTimestamp = true;
-    }
-
-    internal void ClearReadyTimestamp()
-    {
-        ReadyTimestamp = default;
-        HasReadyTimestamp = false;
-    }
-
-    public Task? ReconnectTask { get; set; }
-
-    internal Task? ExpansionTask { get; set; }
-
-    internal int NonRetiringConnectionCount
-    {
-        get
-        {
-            var count = 0;
-            foreach (var connection in Connections)
-                if (connection.State == ClientConnectionState.Ready)
-                    count++;
-            return count;
-        }
-    }
-
-    internal int ActiveCallCount => GetActiveCallCount();
+    internal int NonRetiringConnectionCount => EndpointSelectionKernel.CountNonRetiringConnections(Connections);
 
     internal void PublishReadyConnections()
-    {
-        var ready = new List<ClientConnection>(Connections.Count);
-        foreach (var connection in Connections)
-            if (connection.CanAcceptCalls)
-                ready.Add(connection);
-        Volatile.Write(ref _readyConnections, ready.ToArray());
-    }
-
-    private int GetReadyConnectionCount() => ReadyConnections.Length;
-
-    private int GetActiveCallCount() => EndpointSelectionKernel.CountActiveCalls(ReadyConnections);
+        => PublishReadyConnections(EndpointSelectionKernel.CaptureReadyConnections(Connections));
 }
 
 /// <summary>Represents an already-bound resolver-backed Client topology.</summary>
@@ -172,7 +110,8 @@ internal sealed class DynamicClientRuntimeTopologyComposition(
 internal sealed class ClientRuntimeComposition
 {
     private readonly IReadOnlyList<ISharpLinkGeneratedAssemblyManifest> _staticManifests;
-    private readonly ISharpLinkClientInterceptor[] _interceptors;
+    internal bool ImplicitContractBindingDisabled { get; init; }
+    internal KeyValuePair<Type, bool>[] DeclaredContracts { get; init; } = [];
     internal UnaryInterceptorStage[] UnaryInterceptors { get; init; } = [];
 
     internal ClientRuntimeComposition(
@@ -193,7 +132,6 @@ internal sealed class ClientRuntimeComposition
         SharpLinkProtocolOptions protocolOptions,
         RpcSessionFlushOptions? rpcSessionFlushOptions,
         SharpLinkConnectionPoolOptions connectionPoolOptions,
-        ISharpLinkClientInterceptor[] interceptors,
         SharpLinkRetryOptions? retryOptions,
         ISharpLinkRetryPolicy? retryPolicy,
         ISharpLinkEndpointAdmissionPolicy? endpointAdmissionPolicy,
@@ -228,12 +166,10 @@ internal sealed class ClientRuntimeComposition
             ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(requestTimeout, TimeSpan.Zero);
         ArgumentNullException.ThrowIfNull(protocolOptions);
         ArgumentNullException.ThrowIfNull(connectionPoolOptions);
-        ArgumentNullException.ThrowIfNull(interceptors);
 
         for (var index = 0; index < staticManifests.Count; index++)
             _ = staticManifests[index] ?? throw new ArgumentException("Static manifests cannot contain null.", nameof(staticManifests));
         _staticManifests = staticManifests;
-        _interceptors = [.. interceptors];
         StaticProxies = staticProxies;
         HeartbeatInterval = heartbeatInterval;
         HeartbeatTimeout = heartbeatTimeout;
@@ -301,5 +237,4 @@ internal sealed class ClientRuntimeComposition
 
     internal IReadOnlyList<ISharpLinkGeneratedAssemblyManifest> StaticManifests => _staticManifests;
 
-    internal ISharpLinkClientInterceptor[] Interceptors => _interceptors;
 }

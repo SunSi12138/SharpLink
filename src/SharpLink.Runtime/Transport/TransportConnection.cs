@@ -95,9 +95,12 @@ internal class StreamTransportConnection : ITransportConnection, IQuiescentPumpF
         }
         if (!interrupted)
             cleanupException = await DisposeStreamAsync(cleanupException).ConfigureAwait(false);
+        ReleaseOutputResources();
         if (cleanupException is not null)
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(cleanupException).Throw();
     }
+
+    protected virtual void ReleaseOutputResources() { }
 
     private async ValueTask<Exception?> DisposeStreamAsync(Exception? cleanupException)
     {

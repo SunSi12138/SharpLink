@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gate both TFMs against NuGet 3.2.0. Retain review-only 2.0.3 evidence for 3.0.0 candidates."""
+"""Gate both 4.0 targets against signed NuGet 3.3.0. Retain review-only 2.0.3 evidence for 3.0.0 candidates."""
 
 import argparse
 from datetime import datetime, timezone
@@ -22,20 +22,41 @@ pairs = runpy.run_path(str(ROOT / "eng/verify-package-pairs.py"))
 PACKAGES = reviewed["PACKAGES"]
 CANDIDATE_FRAMEWORKS = tuple(reviewed["FRAMEWORKS"])
 COMPARISON_FRAMEWORK = "net10.0"  # The only shipping target in the published 2.0.3 packages.
-# Both published releases shipped this fixed set, independently of the candidate list.
+# Keep the historical shipping set independent of newly introduced packages.
 PUBLISHED_PACKAGES = (
     "SharpLink.Abstractions", "SharpLink.Runtime", "SharpLink.Client", "SharpLink.Server",
     "SharpLink.Hosting", "SharpLink.Sdk", "SharpLink.Serializer.SharpPack", "SharpLink.Compression.Zstd",
 )
 PUBLISHED_VERSION = "2.0.3"  # Historical review only.
 HISTORICAL_CANDIDATE = "3.0.0"
-BASELINE = "3.2.0"
-REVIEWED_CANDIDATE = "3.3.0"
+BASELINE = "3.3.0"
+REVIEWED_CANDIDATE = "4.0.0"
+NEW_PACKAGES = ("SharpLink.Schema", "SharpLink.DynamicClient", "SharpLink.Interop.JsonRpc")
+HISTORICAL_PACKAGES = reviewed["LEGACY_PACKAGES"]
+
+# Reviewed breaking transitions in doc/migration.md, bound to BOTH complete surfaces.
+# Recreate a pair digest using transition_digest on the frozen and proposed UTF-8 files.
+# Ordinary additions still have to match the candidate inventory exactly.
+MAJOR_TRANSITIONS = {
+    "SharpLink.Abstractions.api.txt": "d44108832f7b4527a7c4c3525ce2a902fb9b880ccee233ae17b18365bb872fa7",
+    "SharpLink.Client.api.txt": "fca2f65b78599b1796a66e352b9ae099d59415b750d7350db18ce6da5ebee1b3",
+    "SharpLink.Hosting.api.txt": "1c4c0a1a6bd80d77b44e61395672fc6793a1177feaeb3ecab73fe4da46ef895f",
+    "SharpLink.Runtime.api.txt": "efe393b29ad6f2cda9f77ca6e2f81cb286fbd0cb26f4a940c557b9fad9179830",
+    "SharpLink.Server.api.txt": "45f1d94e39462af51055e54e092671ba6086a7e713779af481fd63e48171748e",
+}
 NUGET_SOURCE = "https://api.nuget.org/v3-flatcontainer"
 
 
 def sha256(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def transition_digest(previous, current):
+    return sha256((previous + "\0" + current).encode("utf-8"))
+
+
+def candidate_packages(version):
+    return HISTORICAL_PACKAGES if version.split("-", 1)[0] == HISTORICAL_CANDIDATE else PACKAGES
 
 
 def extract_package(path, package, version, assemblies, source, *, frameworks, expected_commit=None, target=None):
@@ -121,12 +142,14 @@ def generate_inventory(assemblies, output, records, version, tool, expected_comm
 
 
 def write_differences(output, current_version, target=None):
+    shipping = candidate_packages(current_version)
+    previous_version = BASELINE if target else PUBLISHED_VERSION
     differences = output / "diffs"
     differences.mkdir()
     changed = []
     if target is not None:
         lines = [f"# Published {BASELINE} → candidate {current_version} ({target})", "",
-                 "Only the reviewed API additions are allowed. All ExportedType forwarders must be unchanged.", "",
+                 "Only reviewed API changes are allowed. All ExportedType forwarders must be unchanged.", "",
                  "See [provenance.json](../provenance.json) for hashes and assembly identities.", ""]
     else:
         lines = ["# Published 2.0.3 → candidate " + current_version + " API evidence", "",
@@ -137,10 +160,10 @@ def write_differences(output, current_version, target=None):
                  "each candidate target against the reviewed 3.0 API and SDK forwarder inventory.", ""]
     lines.extend(["| Assembly | Package status | API removed / added lines | Forwarders removed / added lines |",
                   "| --- | --- | ---: | ---: |"])
-    for package in sorted(set(PUBLISHED_PACKAGES) | set(PACKAGES)):
+    for package in sorted(set(PUBLISHED_PACKAGES) | set(shipping)):
         added_package = package not in PUBLISHED_PACKAGES
-        removed_package = package not in PACKAGES
-        status = "Added package (no 2.0.3 release)" if added_package else "Removed package" if removed_package else "Existing package"
+        removed_package = package not in shipping
+        status = f"Added package (no {previous_version} release)" if added_package else "Removed package" if removed_package else "Existing package"
         counts = []
         for suffix in ("api.txt", "forwarders.txt"):
             name = f"{package}.{suffix}"
@@ -162,7 +185,7 @@ def write_differences(output, current_version, target=None):
                       "Each release's actual inventories are retained beside this report; no historical",
                       "inventory is fabricated for an added package. Its complete API and forwarders",
                       "are retained in candidate/ and represented as additions from /dev/null.", "",
-                      f"Scope: {len(PUBLISHED_PACKAGES)} published and {len(PACKAGES)} candidate net10.0 shipping assemblies.",
+                      f"Scope: {len(PUBLISHED_PACKAGES)} published and {len(shipping)} candidate net10.0 shipping assemblies.",
                       "The SDK's analyzer implementation,",
                       "generated consumer compatibility, behavioral/wire compatibility, symbol classification,",
                       "and human approval of each breaking change remain separate release checks.", ""])
@@ -171,22 +194,21 @@ def write_differences(output, current_version, target=None):
 
 
 def unreviewed_changes(output, frozen, candidate):
-    # The signed 3.2.0 API is identical to the frozen 3.0.0 inventory. Match both
-    # endpoints independently so even identical drift in both packages fails.
     unexpected = []
     for package in sorted(PACKAGES):
         for suffix in ("api.txt", "forwarders.txt"):
             name = f"{package}.{suffix}"
-            old = (output / "published" / name).read_text(encoding="utf-8")
+            # New packages have no historical assembly. Never invent a published file.
+            old = ((output / "published" / name).read_text(encoding="utf-8")
+                   if package in PUBLISHED_PACKAGES else "")
             new = (output / "candidate" / name).read_text(encoding="utf-8")
-            # Only the SDK has a reviewed forwarding inventory. All others are empty.
             if old != frozen.get(name, "") or new != candidate.get(name, ""):
                 unexpected.append(name)
             elif old != new:
-                # Every published line must remain in order, even if the reviewed
-                # candidate inventory itself is edited to remove an API.
                 remaining = iter(new.splitlines(keepends=True))
-                if suffix == "forwarders.txt" or not all(line in remaining for line in old.splitlines(keepends=True)):
+                additive = all(line in remaining for line in old.splitlines(keepends=True))
+                if suffix == "forwarders.txt" or (
+                        not additive and MAJOR_TRANSITIONS.get(name) != transition_digest(old, new)):
                     unexpected.append(name)
     return unexpected
 
@@ -214,8 +236,9 @@ def release_boundary(current_version):
     if (candidate != ledger["release"] or candidate != REVIEWED_CANDIDATE or baseline["version"] != BASELINE
             or baseline["commit"] != pairs["PUBLISHED"][BASELINE]):
         raise ValueError(f"Expected the reviewed candidate and published {BASELINE} source commit")
-    if sorted(PACKAGES) != sorted(PUBLISHED_PACKAGES) or CANDIDATE_FRAMEWORKS != ("net10.0", "net11.0"):
-        raise ValueError("Expected all eight published package IDs and both reviewed targets")
+    if (sorted(PACKAGES) != sorted(PUBLISHED_PACKAGES + NEW_PACKAGES)
+            or CANDIDATE_FRAMEWORKS != ("net10.0", "net11.0")):
+        raise ValueError("Expected eight historical and three new package IDs on both reviewed targets")
     return BASELINE, baseline["commit"]
 
 
@@ -226,7 +249,7 @@ def collect_inventories(label, version, commit, packages, staging, report, tool,
             pairs["verify_signatures"](staging, [path.name for path, _ in paths.values()])
     else:
         paths = {}
-        for package in PACKAGES:
+        for package in candidate_packages(version):
             path = (packages / f"{package}.{version}.nupkg").resolve()
             paths[package] = path, path.as_uri()
     frameworks = (COMPARISON_FRAMEWORK,) if version == PUBLISHED_VERSION else CANDIDATE_FRAMEWORKS
@@ -250,8 +273,8 @@ def collect_inventories(label, version, commit, packages, staging, report, tool,
 
 
 def compare(packages, output, current_version, current_commit, tool):
-    if not re.fullmatch(r"3\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", current_version):
-        raise ValueError("Expected a candidate 3.x NuGet version")
+    if not re.fullmatch(r"[34]\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", current_version):
+        raise ValueError("Expected a reviewed NuGet candidate version")
     if not re.fullmatch(r"[0-9a-f]{40}", current_commit):
         raise ValueError("Expected a full candidate source commit SHA")
     if output.exists():
@@ -259,6 +282,7 @@ def compare(packages, output, current_version, current_commit, tool):
     if not tool.is_file():
         raise ValueError(f"Build eng/SharpLink.PublicApi in Release first: {tool}")
     published_version, published_commit = release_boundary(current_version)
+    shipping = candidate_packages(current_version)
     strict = published_version == BASELINE
     if strict:
         expected = {f"{package}.{current_version}.nupkg" for package in PACKAGES}
@@ -275,9 +299,9 @@ def compare(packages, output, current_version, current_commit, tool):
                       "candidate_version": current_version, "candidate_source_commit": current_commit,
                       "generator": "eng/SharpLink.PublicApi (PublicApiGenerator)",
                       "generator_sha256": sha256(tool.read_bytes()),
-                      "package_sets": {"published": list(PUBLISHED_PACKAGES), "candidate": list(PACKAGES),
-                                       "added": sorted(set(PACKAGES) - set(PUBLISHED_PACKAGES)),
-                                       "removed": sorted(set(PUBLISHED_PACKAGES) - set(PACKAGES))},
+                      "package_sets": {"published": list(PUBLISHED_PACKAGES), "candidate": list(shipping),
+                                       "added": sorted(set(shipping) - set(PUBLISHED_PACKAGES)),
+                                       "removed": sorted(set(PUBLISHED_PACKAGES) - set(shipping))},
                       "packages": {}}
         for label, version, commit in (("candidate", current_version, current_commit),
                                        ("published", published_version, published_commit)):
@@ -286,7 +310,7 @@ def compare(packages, output, current_version, current_commit, tool):
 
         if strict:
             changes = {tfm: write_differences(report / tfm, current_version, tfm) for tfm in CANDIDATE_FRAMEWORKS}
-            frozen = reviewed["read_inventory"](ROOT / "eng/public-api/3.0.0")
+            frozen = reviewed["read_inventory"](ROOT / "eng/public-api" / BASELINE, PUBLISHED_PACKAGES)
             candidate = reviewed["read_inventory"](ROOT / "eng/public-api" / REVIEWED_CANDIDATE)
             unexpected = {tfm: unreviewed_changes(report / tfm, frozen, candidate) for tfm in CANDIDATE_FRAMEWORKS}
             provenance.update(published_source_commit=published_commit, changed_inventories=changes,

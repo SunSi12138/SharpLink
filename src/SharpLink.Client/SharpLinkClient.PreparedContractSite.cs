@@ -10,7 +10,10 @@ internal sealed partial class SharpLinkClient
         var registration = _assemblyRegistry.ResolvePreparedLocalRegistration(typeof(T));
         var site = new PreparedContractSite<T>(this, registration, metadata, registration.ContractPreparationState.Get(),
             balancePreparedEndpoints: options?.BalancePreparedEndpoints == true,
-            autoPrepareNewConnections: options?.AutoPrepareNewConnections == true);
+            autoPrepareNewConnections: options?.AutoPrepareNewConnections == true,
+            requireExplicitPreparation: options?.RequireExplicitPreparation == true);
+        if (options?.RequireExplicitPreparation == true)
+            ExcludeImplicitContract(registration);
         return new(site.Service, site);
     }
 
@@ -32,9 +35,13 @@ internal sealed partial class SharpLinkClient
         ArgumentNullException.ThrowIfNull(local);
         var metadata = ValidatePreparedFactory(options);
         var registration = _assemblyRegistry.ResolvePreparedLocalContract(local);
-        return new PreparedContractSite(this, registration, metadata, registration.ContractPreparationState.Get(),
+        var site = new PreparedContractSite(this, registration, metadata, registration.ContractPreparationState.Get(),
             balancePreparedEndpoints: options?.BalancePreparedEndpoints == true,
-            autoPrepareNewConnections: options?.AutoPrepareNewConnections == true);
+            autoPrepareNewConnections: options?.AutoPrepareNewConnections == true,
+            requireExplicitPreparation: options?.RequireExplicitPreparation == true);
+        if (options?.RequireExplicitPreparation == true)
+            ExcludeImplicitContract(registration);
+        return site;
     }
 
     private SharpLinkMetadata? ValidatePreparedFactory(RpcProxyOptions? options)
@@ -70,6 +77,7 @@ internal sealed partial class SharpLinkClient
         private ContractPreparation? _state;
         private FrozenDictionary<long, PreparedClientMethodFacts>? _methods;
         internal AutomaticPreparation? Automatic;
+        internal RpcHash128? SupersededFingerprint;
 
         internal ContractPreparation Get() => LazyInitializer.EnsureInitialized(ref _state);
 
@@ -220,7 +228,7 @@ internal sealed partial class SharpLinkClient
 
         internal PreparedContractSite(SharpLinkClient client, ClientProxyRegistration registration,
             SharpLinkMetadata? metadata, ContractPreparation preparation, bool balancePreparedEndpoints = false,
-            bool autoPrepareNewConnections = false)
+            bool autoPrepareNewConnections = false, bool requireExplicitPreparation = true)
         {
             _client = client;
             _registration = registration;
@@ -229,6 +237,7 @@ internal sealed partial class SharpLinkClient
             _preparation = preparation;
             _balancePreparedEndpoints = balancePreparedEndpoints;
             _autoPrepareNewConnections = autoPrepareNewConnections;
+            _coldSite = requireExplicitPreparation ? PreparedBindingSite.Unprepared : new PreparedBindingSite(this);
             _methods = registration.ContractPreparationState.GetMethods(registration.Descriptor);
             _plainOneWayPath = this is IGeneratedProxySite ? StaticOneWayPath.GeneratedPlain : StaticOneWayPath.None;
         }
@@ -256,12 +265,13 @@ internal sealed partial class SharpLinkClient
             => PrepareAsync(RpcSession.ContractBindingTimeout, cancellationToken, null, cohort, manifest);
 
         private ValueTask<ContractBindAck> PrepareAsync(TimeSpan timeout, CancellationToken cancellationToken,
-            ObservedVersionTarget? observed, ClientConnection[]? cohort = null, object? automaticManifest = null)
+            ObservedVersionTarget? observed, ClientConnection[]? cohort = null, object? automaticManifest = null,
+            RpcDeadline callDeadline = default)
         {
             ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
             ArgumentOutOfRangeException.ThrowIfGreaterThan(timeout, SharpLinkTimer.MaximumDelay);
             cancellationToken.ThrowIfCancellationRequested();
-            var deadline = RpcDeadline.Create(timeout, _client._runtimeContext.TimeProvider);
+            var deadline = callDeadline.HasValue ? callDeadline : RpcDeadline.Create(timeout, _client._runtimeContext.TimeProvider);
             EnsureLocalReady();
             if (_balancePreparedEndpoints)
             {
@@ -315,8 +325,7 @@ internal sealed partial class SharpLinkClient
                         }
                         else if (_preparation.InFlight is { } pending)
                         {
-                            if (!ReferenceEquals(pending.FixedConnection, connection) || pending.Observation != observed ||
-                                (pending.Cohort is null) != (cohort is null))
+                            if (!ReferenceEquals(pending.FixedConnection, connection) || pending.Observation != observed)
                                 throw PreparedBindingSite.Unavailable();
                             operation = pending;
                         }
@@ -354,6 +363,10 @@ internal sealed partial class SharpLinkClient
                         // before deferring it indefinitely. Explicit callers keep the error.
                         continue;
                     }
+                    // Pinned and balanced callers can share the outstanding physical
+                    // work. Only publish our own selection mode after it completes.
+                    if ((cohort is null) != (operation.Cohort is null))
+                        continue;
                     // Another caller can capture a larger cohort while this operation is
                     // binding. Join its work, then acquire any missing peers under the
                     // original waiter reservation, cancellation token and deadline.
@@ -467,9 +480,22 @@ internal sealed partial class SharpLinkClient
             finally { FinishPreparation(operation, ready, failure); }
         }
 
-        private PreparedRoute? FindExistingRoute(ClientConnection connection) =>
-            Volatile.Read(ref _preparation.Ready)?.Find(connection) ??
-            Volatile.Read(ref _preparation.BalancedReady)?.Find(connection);
+        private bool UsesSchemaGrant => _registration.Descriptor.ContractType == typeof(DiscoveredContract);
+
+        private PreparedRoute? FindExistingRoute(ClientConnection connection)
+        {
+            var existing = Volatile.Read(ref _preparation.Ready)?.Find(connection) ??
+                Volatile.Read(ref _preparation.BalancedReady)?.Find(connection);
+            if (existing is not null)
+                return existing;
+            // A session can outlive the last schema view. Reuse only the full
+            // schema grant of that owner. A handshake may cover fewer methods.
+            if (UsesSchemaGrant)
+                return connection.Session.FindSchemaRoute(_registration.Descriptor.ContractId, _hash) is { } schema
+                    ? new PreparedRoute(connection, schema, schema.Acknowledgement) : null;
+            return connection.Session.TryCaptureHandshakeRoute(_registration.Descriptor.ContractId, _hash, out var route)
+                ? new PreparedRoute(connection, route, route.Acknowledgement) : null;
+        }
 
         private async Task<PreparedBindingSite> PrepareCohortAsync(ClientConnection[] peers, RpcDeadline deadline, CancellationToken ct)
         {
@@ -562,13 +588,17 @@ internal sealed partial class SharpLinkClient
                 if (!_client.IsPreparationConnectionCurrent(connection))
                     throw PreparedBindingSite.Unavailable();
                 // Exact observations bypass only the broadcast manifest, not the peer's registry gate.
-                if (observation is null)
-                    _client.ValidateRemoteContractOnConnection(_registration, session);
+                var signatures = observation is null
+                    ? _client.ValidateRemoteContractOnConnection(_registration, session) : null;
                 var ack = await session.PrepareContractBindingAsync(new ContractBind(contract, _hash,
-                    observation?.Target ?? default), ct, localModule: _registration.Module, logger: _client._logger)
-                    .ConfigureAwait(false);
+                    observation?.Target ?? default)
+                { Methods = signatures }, ct, localModule: _registration.Module,
+                    logger: _client._logger, queuePreparation: true, schema: UsesSchemaGrant).ConfigureAwait(false);
                 if (ack.Status == ContractBindStatus.Full)
                     throw CreatePreparedBindingCapacityError();
+                if (ack.Status == ContractBindStatus.Incompatible)
+                    throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition,
+                        $"Remote contract {contract} does not preserve the requested method signatures.");
                 if (ack.Status != ContractBindStatus.Bound)
                     throw new SharpLinkException(SharpLinkErrorCode.Unavailable, $"Private Bind outcome: {ack.Status}.");
                 bound = ack;
@@ -578,7 +608,7 @@ internal sealed partial class SharpLinkClient
                 if (deadline.IsExpired(_client._runtimeContext.TimeProvider))
                     throw CreateDeadlineExceededException();
                 EnsureLocalReady();
-                var route = session.CapturePreparedRoute(contract);
+                var route = session.CapturePreparedRoute(contract, UsesSchemaGrant);
                 if (route.Token != bound.BindingId || route.Target != bound.Target || route.Hash != _hash ||
                     !route.IsOpenOn(session) || !_client.IsPreparationConnectionCurrent(connection))
                     throw PreparedBindingSite.Unavailable();
@@ -594,14 +624,18 @@ internal sealed partial class SharpLinkClient
         private async ValueTask ReleaseFailedPreparationAsync(RpcSession session, ContractBindAck bound)
         {
             var contract = _registration.Descriptor.ContractId;
-            if (bound.BindingId == 0 || !session.HasPreparedBinding(contract, bound.BindingId))
+            if (bound.BindingId == 0 || !session.HasPreparedBinding(contract, bound.BindingId, UsesSchemaGrant))
                 return;
             // Once a grant is installed its cleanup belongs to the Session, not to the
             // already-failed caller. Release has its own send deadline.
-            try { await session.ReleasePreparedBindingAsync(contract, session.LifetimeToken, bound.BindingId).ConfigureAwait(false); }
+            try
+            {
+                await session.ReleasePreparedBindingAsync(contract, session.LifetimeToken, bound.BindingId, UsesSchemaGrant)
+                    .ConfigureAwait(false);
+            }
             catch (Exception cleanup) when (cleanup is not OutOfMemoryException and not StackOverflowException)
             {
-                if (session.HasPreparedBinding(contract, bound.BindingId))
+                if (session.HasPreparedBinding(contract, bound.BindingId, UsesSchemaGrant))
                     session.NotifyDisconnected(cleanup);
             }
         }
@@ -684,8 +718,15 @@ internal sealed partial class SharpLinkClient
         {
             if (method.ContractId != _registration.Descriptor.ContractId || method.Kind != kind)
                 throw new InvalidOperationException("The method does not use this private contract receiver.");
-            // Capture once even when no binding exists. A later Prepare affects only new calls.
-            return ReadPrepared() ?? PreparedBindingSite.Unprepared;
+            // A deferred output may outlive the current connection before its first read.
+            // Automatic proxies carry the receiver to the transport boundary. Explicit
+            // preparation still captures the exact site (including an unprepared one).
+            if (kind is (RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming) && _coldSite.AutoBind is not null)
+                return _coldSite;
+            var prepared = ReadPrepared();
+            if (prepared is null)
+                return _coldSite;
+            return _coldSite.AutoBind is not null && !prepared.HasLiveRoute() ? _coldSite : prepared;
         }
 
         ValueTask<TResponse> IRpcContractChannel.InvokeClientStreamingAsync<TRequest, TResponse, TStreams>(RpcMethodDescriptor method,
@@ -743,8 +784,8 @@ internal sealed partial class SharpLinkClient
     {
         internal PreparedContractSite(SharpLinkClient client, ClientProxyRegistration registration,
             SharpLinkMetadata? metadata, ContractPreparation preparation, bool balancePreparedEndpoints = false,
-            bool autoPrepareNewConnections = false)
-            : base(client, registration, metadata, preparation, balancePreparedEndpoints, autoPrepareNewConnections)
+            bool autoPrepareNewConnections = false, bool requireExplicitPreparation = true)
+            : base(client, registration, metadata, preparation, balancePreparedEndpoints, autoPrepareNewConnections, requireExplicitPreparation)
             => Service = (T)registration.Descriptor.ProxyFactory(this, registration.Codecs);
 
         internal T Service { get; }

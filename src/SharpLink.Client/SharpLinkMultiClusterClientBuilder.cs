@@ -62,13 +62,13 @@ public sealed class SharpLinkMultiClusterClientBuilder
     /// <summary>Adds a cluster slot that must have at least one static contract route.</summary>
     public SharpLinkMultiClusterClientBuilder AddCluster(
         SharpLinkClusterKey cluster,
-        Action<SharpClientBuilder> configure)
+        Action<SharpLinkClientBuilder> configure)
         => AddCluster(cluster, configure, configureSlot: null);
 
     /// <summary>Adds a cluster slot and configures whether it can accept dynamic-only contracts.</summary>
     public SharpLinkMultiClusterClientBuilder AddCluster(
         SharpLinkClusterKey cluster,
-        Action<SharpClientBuilder> configure,
+        Action<SharpLinkClientBuilder> configure,
         Action<SharpLinkMultiClusterSlotOptions>? configureSlot)
     {
         ValidateCluster(cluster);
@@ -78,7 +78,7 @@ public sealed class SharpLinkMultiClusterClientBuilder
 
         var slotOptions = new SharpLinkMultiClusterSlotOptions();
         configureSlot?.Invoke(slotOptions);
-        var child = SharpClientBuilder.Create();
+        var child = SharpLinkClientBuilder.Create();
         configure(child);
         _clusters.Add(cluster, new ClusterConfiguration(cluster, child, slotOptions.AllowDynamicContracts));
         return this;
@@ -244,7 +244,7 @@ public sealed class SharpLinkMultiClusterClientBuilder
 
     internal static SharpLinkPreparedCluster PrepareRuntimeCluster(
         SharpLinkClusterKey cluster,
-        SharpClientBuilder builder,
+        SharpLinkClientBuilder builder,
         bool allowDynamicContracts,
         IGeneratedManifestSource manifestSource,
         IGeneratedClusterRouteSource routeSource)
@@ -330,7 +330,7 @@ public sealed class SharpLinkMultiClusterClientBuilder
 
     internal static SharpLinkPreparedCluster PrepareReplacementCluster(
         SharpLinkClusterSlot existingSlot,
-        SharpClientBuilder builder)
+        SharpLinkClientBuilder builder)
     {
         ArgumentNullException.ThrowIfNull(existingSlot);
         ArgumentNullException.ThrowIfNull(builder);
@@ -608,7 +608,7 @@ public sealed class SharpLinkMultiClusterClientBuilder
 
     private sealed record ClusterConfiguration(
         SharpLinkClusterKey Key,
-        SharpClientBuilder Builder,
+        SharpLinkClientBuilder Builder,
         bool AllowDynamicContracts);
 
     private sealed class CompiledClusterPlan(

@@ -1,5 +1,5 @@
 using System;
-using SharpLink.Client;
+using SharpLink.Runtime;
 
 namespace SharpLink.Benchmarks;
 

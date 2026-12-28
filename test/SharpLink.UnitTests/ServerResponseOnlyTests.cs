@@ -14,7 +14,7 @@ public sealed class ServerResponseOnlyTests
             ambient.Value = 3;
             throw failure;
         });
-        var chain = new RpcGeneratedUnaryInterceptors([new(response)]);
+        var chain = new RpcGeneratedUnaryInterceptors([UnaryInterceptorStage.Response(response)]);
         ExpectInlineFailure(() =>
         {
             ambient.Value = 2;
@@ -45,7 +45,7 @@ public sealed class ServerResponseOnlyTests
     {
         var source = new CompletingSource();
         var response = new Response();
-        var chain = new RpcGeneratedUnaryInterceptors([new(response)]);
+        var chain = new RpcGeneratedUnaryInterceptors([UnaryInterceptorStage.Response(response)]);
         var result = await Run(chain, new Terminal(() => new ValueTask<int>(source, 0)));
         Check(result == 42 && source.Reads == 1 && response.Hits == 1,
             "completion during launch must consume and transform the terminal once");
@@ -57,7 +57,7 @@ public sealed class ServerResponseOnlyTests
         var ambient = new AsyncLocal<int> { Value = 11 };
         var observedAmbient = 0;
         var response = new Response(() => observedAmbient = ambient.Value);
-        var chain = new RpcGeneratedUnaryInterceptors([new(response)], detachedResults: true);
+        var chain = new RpcGeneratedUnaryInterceptors([UnaryInterceptorStage.Response(response)], detachedResults: true);
         var method = new RpcMethodDescriptor(1, 1, RpcMethodKind.Unary, HasResponsePayload: true,
             HasClientStreams: false, HasMethodTimeout: false, MethodTimeout: null);
 
@@ -101,8 +101,8 @@ public sealed class ServerResponseOnlyTests
             var outer = new Response(CheckEntry);
             var inner = new Response(CheckEntry);
             var chain = count == 1
-                ? new RpcGeneratedUnaryInterceptors([new(outer)], detachedResults)
-                : new RpcGeneratedUnaryInterceptors([new(outer), new(inner)], detachedResults);
+                ? new RpcGeneratedUnaryInterceptors([UnaryInterceptorStage.Response(outer)], detachedResults)
+                : new RpcGeneratedUnaryInterceptors([UnaryInterceptorStage.Response(outer), UnaryInterceptorStage.Response(inner)], detachedResults);
             var inlineSource = new ContextSource(ambient);
             inlineSource.Complete();
             var inline = Run(chain, new Terminal(() => Invoke(new ValueTask<int>(inlineSource, 0))));
@@ -135,7 +135,7 @@ public sealed class ServerResponseOnlyTests
         cancellation.Cancel();
         var failure = new OperationCanceledException("application cancellation", cancellation.Token);
         var response = new Response(() => throw failure);
-        var chain = new RpcGeneratedUnaryInterceptors([new(response)], detachedResults: true);
+        var chain = new RpcGeneratedUnaryInterceptors([UnaryInterceptorStage.Response(response)], detachedResults: true);
         await VerifyFaultAsync(new Terminal(() => throw failure));
         await VerifyFaultAsync(new Terminal(() => ValueTask.FromException<int>(failure)));
         await VerifyFaultAsync(new Terminal(() => ValueTask.FromResult(1)));
@@ -170,7 +170,7 @@ public sealed class ServerResponseOnlyTests
     public async Task DetachedReceiptRejectsPrematureAndStaleConsumption()
     {
         var response = new Response();
-        var chain = new RpcGeneratedUnaryInterceptors([new(response)], detachedResults: true);
+        var chain = new RpcGeneratedUnaryInterceptors([UnaryInterceptorStage.Response(response)], detachedResults: true);
         var first = new TaskCompletionSource<int>();
         var pending = Run(chain, new Terminal(() => new(first.Task)));
         var stale = pending.GetAwaiter();
@@ -199,7 +199,7 @@ public sealed class ServerResponseOnlyTests
         => TaskFaultAssert.ObservedAsync(new InvalidOperationException("abandoned terminal"), static failure =>
         {
             var response = new Response();
-            var chain = new RpcGeneratedUnaryInterceptors([new(response)], detachedResults: true);
+            var chain = new RpcGeneratedUnaryInterceptors([UnaryInterceptorStage.Response(response)], detachedResults: true);
             _ = Run(chain, new Terminal(() => ValueTask.FromException<int>(failure)));
             var pending = new TaskCompletionSource<int>();
             _ = Run(chain, new Terminal(() => new(pending.Task)));
@@ -216,7 +216,7 @@ public sealed class ServerResponseOnlyTests
         var method = new RpcMethodDescriptor(1, 1, RpcMethodKind.Unary, true, false, false, null);
         var call = new SharpLinkCallContextValue(null, null, null, RpcDeadline.Create(TimeSpan.FromMinutes(1), clock), clock);
         var response = new Response(() => throw error);
-        var chain = new RpcGeneratedUnaryInterceptors([new(response)], detachedResults: true);
+        var chain = new RpcGeneratedUnaryInterceptors([UnaryInterceptorStage.Response(response)], detachedResults: true);
         foreach (var failClock in new[] { true, false })
         {
             clock.Fail = false;
@@ -264,10 +264,10 @@ public sealed class ServerResponseOnlyTests
 
     private readonly struct Terminal(Func<ValueTask<int>> invoke) : IRpcGeneratedUnaryTerminal<int, int>
     {
-        public ValueTask<int> InvokeAsync(int request) => invoke();
+        public ValueTask<int> InvokeAsync(int request, SharpLink.Sdk.SharpLinkMetadata? metadata) => invoke();
     }
 
-    private sealed class Response(Action? observe = null) : ISharpLinkResponseInterceptor
+    private sealed class Response(Action? observe = null) : ISharpLinkInterceptor
     {
         internal int Hits { get; private set; }
 

@@ -144,9 +144,9 @@ def write_metrics(data, operations, workers, profile, payload_kib=0):
     require(sent + received == batch_bytes, "Pump bytes disagree with SslStream plaintext bytes")
     # Bound the average framing and small arguments/reply without assuming a codec header size.
     # Each request must carry the full payload plus framing, even when writes are batched or split.
-    minimum = 15 * operations  # ProtocolV2Constants.HeaderBytes, one frame per direction per RPC.
+    minimum = 16 * operations  # ProtocolV3Constants.HeaderBytes, one frame per direction per RPC.
     overhead = sent - payload_kib * 1024 * operations
-    require(minimum <= overhead <= 256 * operations, "Unexpected client plaintext bytes for request size")
+    require(minimum + 8 * operations <= overhead <= 256 * operations, "Unexpected client plaintext bytes for request size")
     require(minimum <= received <= 256 * operations, "Unexpected server plaintext bytes for Int32 reply")
     # This generated unary has one request and one response and each worker awaits its reply.
     # A nonempty pump batch can carry at most one frame per worker in the same direction.

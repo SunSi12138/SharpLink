@@ -1,112 +1,66 @@
 # Server 子系统架构
 
-返回 [架构总览](architecture.md)。生产项目引用的规范边界见 [`project-reference-boundaries.md`](project-reference-boundaries.md)。
+返回[架构总览](architecture.md)。`SharpLink.Server` 负责接入、服务注册、身份验证、准入、执行与排空。它依赖 Abstractions、[Runtime](architecture-runtime.md) 和 [Client](architecture-client.md)。监听端通过 Client 发起反向请求，拨号端通过 Server 提供的扩展承接反向服务。Generic Host 封装留在 Hosting。详见[项目引用边界](project-reference-boundaries.md)。
 
-## 职责
+## 从监听到方法路由
 
-`SharpLink.Server` 拥有 RPC 调用接收侧的实例配置、服务注册和 invocation 生命周期。它把 Runtime 提供的 Session/frame 机制与 Generator 生成的 Stub/Activator 组合成可托管、可认证、可排空的服务端执行边界。
+1. `SharpLinkServerBuilder` 收集监听、服务、认证、准入与中间件配置。`Build` 校验服务所有权，建立实例级注册表和运行时上下文。生成的 Manifest、描述符、Stub 和 Activator 提供静态调用与构造入口。
+2. 服务端启动监听器，为接入的物理连接建立协议状态。双方完成 [Protocol v3](protocol-v3.md) 协商和正向认证，服务端按契约声明逐项返回绑定结果。
+3. 服务端按契约 ID 确定目标注册。指纹不同时，根据调用方声明的方法 ID 和签名哈希检查调用形态及 Codec 身份。候选服务可增加方法，但需满足调用方要求的全部方法。无法验证兼容性时拒绝整项绑定。
+4. 每条成功绑定记录目标版本和方法路由。收到请求时，服务端校验当前会话内的路由槽位和代次，从同一注册取得方法描述、生成 Stub 和服务实例。已复用的槽位不能把旧请求交给新实现。
 
-主要职责包括：
+契约兼容检查不保证任意 DTO 布局变化可读。位置编码的变更要单独核对，详见[契约与 Codec](contracts-and-codecs.md)。
 
-- `SharpLinkServerBuilder` 与服务端实例配置冻结。
-- listener/accepted connection 的服务端编排和 Session 生命周期接入。
-- 服务 Registry、Contract owner、服务替换和服务实例生命周期。
-- `ISharpLinkServerAuthenticator`、`RequireAuthentication()` 与认证上下文建立。
-- 显式 `SharpLinkCallContextValue`、metadata、peer、deadline 和认证上下文的调用侧传播。
-- Server interceptor、异常映射、授权 helper 与服务端 telemetry policy。
-- Unary/OneWay/Streaming invocation 的开始、完成、取消、排空和资源释放。
-- admission control、health/draining 等“是否接收/执行新调用”的服务端策略。
+## 反向服务与会话发布
 
-## 依赖边界
+[Peer RPC](peer-rpc.md) 让两端同时接收调用。双方启用并协商 `PeerBidirectionalRpc` 后，正向会话上才会建立反向逻辑会话。只有一端启用时，仍可继续正向 RPC。
 
-规范生产依赖要求：
+| 配置 | 拨号端 | 监听端 |
+| --- | --- | --- |
+| 服务暴露 | 通过 Server 包在 `SharpLink.Client` 命名空间提供的 `AddService<T>(instance)` 扩展显式注册回调 | 注册正向服务。`EnablePeerRpc()`、`UsePeerAuthenticator(...)` 或 `OnPeerConnected(...)` 可开启反向协商 |
+| 正向认证 | `UseAuthenticator` 创建凭据 | `UseAuthenticator` 配置 `ISharpLinkServerAuthenticator`，可用 `RequireAuthentication()` 要求认证 |
+| 反向认证 | `UsePeerAuthenticator` 验证监听端凭据 | `UsePeerAuthenticator` 提交凭据 |
+| 反向调用 | `UsePeerAdmissionControl` 和 `AddPeerInterceptor` 控制反向入站处理 | 通过 `server.Peers` 找到 `IPeerSession`，用 `peer.GetProxy<T>()` 发起调用 |
 
-```text
-SharpLink.Server -> SharpLink.Runtime
-SharpLink.Server -> SharpLink.Abstractions
+监听端单独调用 `AddService` 不会开启 Peer。监听端使用 `AddService` 或启用 Peer 会关闭自动服务注册。已有服务应通过 `EnableService<T>()`、`ReplaceService<T>(...)` 或 `AddService<T>(...)` 明确暴露。应用负责管理传入的实例及其并发访问。
 
-SharpLink.Server -X-> SharpLink.Client
-SharpLink.Server -X-> SharpLink.Hosting
-```
+监听端完成反向握手后先登记会话，再调用 `OnPeerConnected`。此时拨号端的 `ConnectAsync` 可能早已返回。通知回调应尽快结束，未处理的异常会导致断连。未启用 Peer 时访问 `server.Peers` 会抛出 `NotSupportedException`。
 
-Server 可以使用 Runtime 的 transport/session/frame 机制和 Abstractions 的公共契约，但不能依赖 Client 或 Hosting 的具体实现。
+- 回到当前请求的原连接时，用 `TryGetSessionById(call.SessionId, out var peer)`，先检查 `SessionId` 是否存在。
+- 按设备身份发起新请求时，`TryGetSession(peerId, out var peer)` 在同一身份的活跃连接中轮询。`GetSessions(peerId)` 给出该身份的活跃连接。身份取自正向认证结果的 `Subject`，按大小写精确匹配。匿名会话只能按连接定位。
+- 代理锁定该物理会话。断连后需重新获取会话和代理。嵌套调用按需要显式传递 `ParentDeadline` 和取消令牌。反向调用独立认证，不自动继承正向身份和请求元数据。
 
-服务端需要与 Client 共享的协议机制应由 Runtime/Abstractions 承载，而不是建立 Server↔Client 引用。Generic Host 集成位于 Hosting，Server 本身保持可独立构建和运行。
+## 准入与统一中间件
 
-## 所有权边界
+服务端根据当前准入策略决定执行、排队或拒绝。排队、分区计数和许可都随调用生命周期结算。客户端输入流可在等待期间有界保留原始数据。当中间件放行并进入生成调用入口时，Runtime 激活已有输入路由。取消或拒绝时要回收已接收的数据和信用。详见[接入控制](admission-control.md)。
 
-Server 拥有：
+两端使用 `AddInterceptor` 注册 `ISharpLinkInterceptor` 或 `SharpLinkInterceptorRegistration`。每次调用使用确定的中间件链。
 
-- listener 接入策略和 accepted connection 的服务端生命周期编排。
-- 服务 Registry、服务实例/Scope、替换与排空。
-- 认证结果、调用上下文、服务端 interceptor 和异常映射 policy。
-- invocation cancellation/deadline 的服务端终态和迟到响应抑制策略。
-- admission、health、draining 等服务可用性状态。
+| 行为 | 入口与约束 |
+| --- | --- |
+| 包围或短路 | `InvokeAsync<TRequest, TResponse>` 或 `Around` 系列。每个阶段最多调用一次 `next.InvokeAsync`，并等待或返回下游结果 |
+| 变换请求和成功响应 | `OnRequest`、`OnResponse` 或对应的强类型注册。ACK 和 OneWay 都用 `SharpLinkNoResponse`，只有 ACK 等待远端确认 |
+| 变换流元素 | `RequestMessages`、`ResponseMessages` 逐项处理。在流完成或释放时结束相关资源的使用 |
+| 观察完成 | 调用下游前取得 `next.Observe()`，按结果形态观察响应或流尾 |
 
-Server 不拥有：
+服务方法和中间件按需接收 `SharpLinkCallContextValue` 或快照，无需设置调用级 `AsyncLocal`。`Authentication` 来自接收端认证结果。请求元数据由调用方提供。业务可显式检查租户、权限和凭据有效期。标量或 ACK 用 `SetResponseHeaders`，输出流用 `SetResponseTrailers`。非空值只能写入一次，受 `MaxMetadataBytes` 限制。
 
-- frame codec、SendPump、stream dispatcher、flow-control 和 transport 原语；这些属于 [Runtime](architecture-runtime.md)。
-- endpoint selection、connection pool、reconnect 或 Retry；这些属于 [Client](architecture-client.md)。
-- Stub/Activator 的源码生成和契约静态验证；这些属于 [Generator](architecture-generator.md)。
+服务端先确定取消或期限终止原因，再通知业务代码。`IRpcExceptionMapper` 将业务异常映射为可公开的错误，Runtime 编码和传输结果。详见[中间件](runtime-interceptors.md)、[安全](security.md)与[异常映射](server-exception-mapping.md)。
 
-## 实例与监听生命周期
+## 注册更新与只读发现
 
-服务端实例高层生命周期为：
+`StageCanaryAsync(primary, candidate)` 可在主代继续服务时发布候选代。客户端分别准备两代路由并控制新请求的选择。确认相关连接都已切换后，再通过 `UnregisterAssemblyAsync` 让退出的程序集排空。普通 `ReplaceAssemblyAsync` 会直接开始排空原代。需要参与协调切换时使用 [`JoinVersionChangeAsync`](coordinated-version-change.md)。
 
-1. Builder 收集 transport/listener、service registration、auth、interceptor、admission 和 Runtime Context 相关配置。
-2. Build 验证并冻结配置，形成稳定的服务 Registry 与实例级 policy。
-3. Run/Start 打开 listener，接受物理连接，并为每条连接建立 Runtime Session 与服务端 connection state。
-4. 每次调用根据生成 Descriptor/Stub 与 Registry 建立 invocation state；服务端按方法与中间件需求显式传入值或快照，不安装调用级 `AsyncLocal`。
-5. Streaming 的服务实例/Scope 和调用状态保持到整条流真正终止，而不是只保持到方法返回一个 enumerable/stream handle。
-6. Stop/Draining 停止接收新工作，并按 grace 规则等待已接收调用；listener、Session 和其他 framework/transport teardown 可以在有界停止流程中完成。无法协作终止的 invocation 可以晚于 `StopAsync` 返回，仍被这些调用持有的 service graph、Scope 或旧 generation 必须继续保留，并在最后一个 owner 释放后延迟清理。
+生成器为 `[SharpLinkDiscoverable]` 契约生成静态 Schema。服务端还需注册服务、启用认证，通过 `EnableSchemaIntrospection` 配置授权与白名单。`Allow<TContract>()` 限定类型，`Allow(contractId)` 跟随该 ID 的当前注册代次。客户端通过 `ListSchemasAsync` 和 `GetSchemaAsync` 获取描述数据。方法调用权限另行校验。[JSON-RPC 网关](json-rpc.md)独立控制可发现的路由。
 
-Generic Host 的启动/停止包装见 [`hosting-and-services.md`](hosting-and-services.md)，但 Server 的核心状态机不应依赖 Hosting。
+在线更新准入使用 `UpdateAdmissionControl`。调用方应检查返回结果的 `Succeeded` 与 `FailureCode`，再判断配置是否生效。详见[控制面结果](control-plane-results.md)。
 
-## 服务 Registry 与生成 Artifact
+## 排空与最终释放
 
-Generator 提供 Stub、Descriptor、Activator 和 Manifest；Server 决定这些 Artifact 如何被一个具体 Server 实例采用：
+| 操作 | 影响 |
+| --- | --- |
+| `peer.InitiateGoAwayAsync(...)` | 将会话移出活跃选择，停止接收新工作，等待反向在途调用与待发送数据，发送 GoAway。返回时正向调用可能仍在收尾 |
+| `server.StopAsync(grace, ct)` | 停止接入，两个方向已接收的工作共用宽限期。超时后剩余请求可能被取消或失去响应。`ct` 取消本次等待，已开始的排空继续进行 |
+| `peer.DisposeAsync()` | 断开物理连接，两个方向都受影响。拨号端可能重连 |
 
-- Build 阶段合并可见 registration 并验证一个 Contract 的服务所有权。
-- Stub 提供类型安全的调用入口；Server 负责选择目标服务实例、Scope 和 invocation lifetime。
-- Activator 提供静态构造路径；Server/DI 负责依赖 Scope 的创建和释放。
-- 动态 replace/register/unregister 必须以实例级 generation/ownership 语义发布，旧 generation 在相关调用排空前不能被提前释放。
-
-动态模块的完整语义见 [`dynamic-modules-and-multicluster.md`](dynamic-modules-and-multicluster.md)。
-
-## 认证、调用上下文与异常边界
-
-Server 是网络输入进入业务代码前的策略边界：
-
-- 连接认证在服务调用前建立 session-owned authentication context。
-- 每次调用创建稳定的调用上下文，包含 contract/method、request、peer、metadata、deadline 和认证信息。
-- 业务授权由显式 policy/helper 执行，Runtime 不理解 tenant/scope 等业务概念。
-- `IRpcExceptionMapper` 在服务端边界把业务异常转换为可公开的结构化错误；Runtime 只负责编码和传输已经映射的结果。
-- cancellation/deadline 必须先建立稳定终止原因，再触发业务取消，避免回调观察到竞争中的状态。
-
-安全细节见 [`security.md`](security.md)。
-
-## Admission 与排空边界
-
-Admission control 决定调用是否进入服务执行，因此属于 Server policy，而不是 Runtime transport policy。permit、queue、partition 等状态必须与 invocation 生命周期一致释放；未启用 admission 时，基础服务调用路径不应承担其对象分配和异步等待成本。
-
-Server draining 同样是服务端可用性和所有权语义：它决定是否接受新调用、何时开始退役 service generation，以及哪些 owner 仍必须保留对应 service graph/Scope。`StopAsync` 的有界 framework/transport teardown 不等于所有 service ownership 已经排空；仍被 active invocation 持有的资源必须延迟到最后一个 owner 释放后清理。Runtime Session 的 transport close 只是底层机制，不能替代 Server 的服务排空和 deferred cleanup 规则。
-
-完整 admission 设计见 [`admission-control.md`](admission-control.md)。
-
-## 性能与 NativeAOT 约束
-
-Server 既是网络入口也是服务调用热路径，架构上要求：
-
-- 使用 Generator 生成 Stub/Activator，避免运行时扫描服务方法、动态生成代理或反射式构造作为默认路径。
-- 空 interceptor/admission/telemetry pipeline 应保持直接调用快路径，不为关闭的能力创建 delegate chain、Task 或每调用对象。
-- 调用表、排队、stream spool 和连接级状态必须有界，并在取消/断连/排空的所有终态释放。
-- service registration 和 policy 在 Build/generation 发布边界形成稳定快照，调用热路径不读取可变 Builder。
-- NativeAOT 静态部署依赖生成 Artifact 与可静态分析的 DI/调用路径；动态模块能力不能破坏静态服务路径的可裁剪性。
-
-服务端限制与调优见 [`limits-and-tuning.md`](limits-and-tuning.md)。
-
-## 变更归属判断
-
-通常属于 Server 的变更：listener 编排、服务 Registry、服务生命周期/DI Scope、认证与调用上下文、异常映射、Server interceptor、admission、health/draining。
-
-如果变更只涉及 frame/session/transport/flow-control，应进入 Runtime；如果涉及 endpoint、重连、pending request 或 Retry，应进入 Client。
+服务方法返回输出流时，服务实例、依赖注入作用域和注册代次仍可能被枚举器持有。框架和传输可以在有界停止流程中关闭。未协作终止的调用可能晚于 `StopAsync` 返回，最后一个持有者退出后才能清理相关资源。详见[服务托管](hosting-and-services.md)、[输出流生命周期](output-stream-physical-lifetime.md)和[代次管理](generation-lifecycle.md)。

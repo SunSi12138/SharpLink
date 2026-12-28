@@ -81,6 +81,29 @@ class GuardTests(unittest.TestCase):
 <ProjectReference Include="{include}" Condition="'$(Never)' == 'true'" />
 </ItemGroup></Project>''', encoding='utf-8')
 
+    def test_production_graph_matches_4_0_policy(self):
+        root = SCRIPT.resolve().parents[1]
+        policy = guard.load_policy(root / "doc/project-reference-boundaries.yml")
+        # Inspect every declaration, even when the SDK analyzer is conditioned off.
+        with mock.patch.object(guard, "_validate_mode", wraps=guard._validate_mode) as validate:
+            result = self.run_guard(root)
+        self.assertEqual((), result.violations)
+        self.assertEqual(13, result.project_count)
+        self.assertEqual(23, result.declaration_count)
+        self.assertCountEqual([call.args[0] for call in validate.call_args_list], policy.edges.values())
+        self.assertEqual("analyzer", policy.edges["sdk", "generator"].mode)
+        self.assertEqual("assembly", policy.edges["server", "client"].mode)
+
+    def test_4_0_policy_rejects_reverse_and_optional_dependencies(self):
+        policy = guard.load_policy(SCRIPT.resolve().parents[1] / "doc/project-reference-boundaries.yml")
+        for source, target in (("client", "server"), ("runtime", "schema"),
+                               ("server", "interop_jsonrpc"), ("client", "dynamic_client"),
+                               ("schema", "sdk"), ("dynamic_client", "cli")):
+            with self.subTest(source=source, target=target):
+                self.assertIn(source, policy.projects)
+                self.assertIn(target, policy.projects)
+                self.assertNotIn((source, target), policy.edges)
+
     def test_current_like_graph_passes(self):
         temp, root = self.make_repo()
         with temp:

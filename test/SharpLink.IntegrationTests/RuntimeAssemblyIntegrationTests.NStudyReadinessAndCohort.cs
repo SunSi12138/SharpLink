@@ -283,7 +283,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     private static async Task WithNStudyCoordinationPeersAsync(string transport,
         VersionCoordinationPolicy mode, bool twoPeers, Func<NStudyCoordinationFixture, NStudyTrace, CancellationToken, Task> run,
         Func<IClientTransportFactory, IClientTransportFactory>? decorateTransport = null,
-        Action<SharpClientBuilder>? configureClient = null, Action<SharpLinkServerBuilder>? configureServer = null,
+        Action<SharpLinkClientBuilder>? configureClient = null, Action<SharpLinkServerBuilder>? configureServer = null,
         Func<IServerTransportListener, IServerTransportListener>? decorateServerTransport = null)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(25));

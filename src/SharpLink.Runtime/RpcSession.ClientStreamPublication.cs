@@ -125,7 +125,7 @@ internal sealed partial class RpcSession
                 out var truncated);
             writer.EndPacket(packet);
             if (truncated)
-                writer.WrittenSpan[packet.StartOffset + 6] |= (byte)ProtocolV2FrameFlags.Truncated;
+                writer.WrittenSpan[packet.StartOffset + 2] |= (byte)ProtocolV2FrameFlags.Truncated;
 
             try
             {
@@ -326,7 +326,7 @@ internal sealed partial class RpcSession
             }
         }
 
-        var actualEncodedBytes = writer.WrittenCount - ProtocolV2Constants.HeaderBytes - sizeof(ushort);
+        var actualEncodedBytes = writer.WrittenCount - ProtocolV3Constants.HeaderBytes - sizeof(ushort);
         if (actualEncodedBytes != encodedBytes)
             throw new InvalidOperationException("Client stream item size differed after credit was acquired.");
         if (returnOnCancel && terminalToken.IsCancellationRequested)
@@ -378,7 +378,7 @@ internal sealed partial class RpcSession
 
             var encodedBytes = Math.Max(
                 1,
-                writer.WrittenCount - ProtocolV2Constants.HeaderBytes - sizeof(ushort));
+                writer.WrittenCount - ProtocolV3Constants.HeaderBytes - sizeof(ushort));
             ThrowIfClientStreamPublicationRejected(deadline, timeProvider, terminalToken);
 
             if (!HasStreamFlowControl ||

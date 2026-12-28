@@ -10,18 +10,18 @@ public sealed partial class GlobalUnaryInterceptorTests
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         ProjectionOperands.Reset();
-        var wrongRequest = SharpLinkInterceptorRegistration.Request(new ExactRequest<string>(
-            static _ => throw new InvalidOperationException("a string request policy must not run")));
-        var wrongResponse = SharpLinkInterceptorRegistration.Response(new ExactResponse<string>(
-            static _ => throw new InvalidOperationException("a string response policy must not run")));
+        var wrongRequest = SharpLinkInterceptorRegistration.Request<string>(new ExactRequest<string>(
+            static _ => throw new InvalidOperationException("a string request policy must not run")).OnRequest);
+        var wrongResponse = SharpLinkInterceptorRegistration.Response<string>(new ExactResponse<string>(
+            static _ => throw new InvalidOperationException("a string response policy must not run")).OnResponse);
         var clientMessages = new ExactResponse<int>(static x => x + 1);
         var serverMessages = new ExactResponse<int>(static x => x * 2);
-        var cb = SharpClientBuilder.Create().DisableRequestTimeout()
-            .AddTypedInterceptorRegistration(wrongRequest).AddTypedInterceptorRegistration(wrongResponse)
-            .AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.ResponseMessages(clientMessages));
+        var cb = SharpLinkClientBuilder.Create().DisableRequestTimeout()
+            .AddInterceptor(wrongRequest).AddInterceptor(wrongResponse)
+            .AddInterceptor(SharpLinkInterceptorRegistration.ResponseMessages<int>(clientMessages.OnResponse));
         var sb = SharpLinkServerBuilder.Create().ReplaceService<IProjectionProbe>(new ProjectionProbe())
-            .AddTypedInterceptorRegistration(wrongRequest).AddTypedInterceptorRegistration(wrongResponse)
-            .AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.ResponseMessages(serverMessages));
+            .AddInterceptor(wrongRequest).AddInterceptor(wrongResponse)
+            .AddInterceptor(SharpLinkInterceptorRegistration.ResponseMessages<int>(serverMessages.OnResponse));
         ConnectTransports(sb, cb, sharedMemory);
         await using var server = sb.Build();
         await using var client = cb.Build();
@@ -38,7 +38,7 @@ public sealed partial class GlobalUnaryInterceptorTests
         Check(ProjectionOperands.Created == 0 && ProjectionOperands.MemberReads == 0,
             "neither endpoint constructs or reads a projection for nonmatching policies");
 
-        var match = SharpLinkInterceptorRegistration.Request(new ExactRequest<ProjectionOperands>(static x => x));
+        var match = SharpLinkInterceptorRegistration.Request<ProjectionOperands>(new ExactRequest<ProjectionOperands>(static x => x).OnRequest);
         client.TypedInterceptors.Add(match);
         server.TypedInterceptors.Add(match);
         Check(await proxy.Service.AddAsync(7, 12, guard.Token) == 19 &&
@@ -61,8 +61,8 @@ public sealed partial class GlobalUnaryInterceptorTests
                 identity.TrySetResult(authenticated);
                 return ValueTask.FromResult(SharpLinkAuthenticationResult.Authenticate(authenticated));
             }))
-            .AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.ResponseMessages(items));
-        var cb = SharpClientBuilder.Create().DisableRequestTimeout().UseAuthenticator(SharpLinkAuthenticator.CreateClient(
+            .AddInterceptor(SharpLinkInterceptorRegistration.ResponseMessages<int>(items.OnResponse));
+        var cb = SharpLinkClientBuilder.Create().DisableRequestTimeout().UseAuthenticator(SharpLinkAuthenticator.CreateClient(
             static _ => ValueTask.FromResult<ReadOnlyMemory<byte>>(new byte[] { 1 })));
         ConnectTransports(sb, cb, sharedMemory: false);
         await using var server = sb.Build();

@@ -6,7 +6,7 @@ public class RuntimeInterceptorFaultRaceIntegrationTests
     public async Task ClientReplacementShouldSerializeWithFaultPublication()
     {
         var transport = new GatedFailClientTransportFactory();
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseTransport(transport)
             .Build();
 
@@ -179,19 +179,17 @@ public class RuntimeInterceptorFaultRaceIntegrationTests
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
-    private sealed class PassThroughClientInterceptor : ISharpLinkClientInterceptor
+    private sealed class PassThroughClientInterceptor : ISharpLinkInterceptor
     {
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
-            => next(context);
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+            => next.InvokeAsync(request);
     }
 
-    private sealed class PassThroughServerInterceptor : ISharpLinkServerInterceptor
+    private sealed class PassThroughServerInterceptor : ISharpLinkInterceptor
     {
-        public ValueTask InvokeAsync(
-            SharpLinkServerInvocationContext context,
-            SharpLinkServerInvocationDelegate next)
-            => next(context);
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+            => next.InvokeAsync(request);
     }
 }

@@ -6,16 +6,16 @@
 [![Nightly Regression](https://github.com/SunSi12138/SharpLink/actions/workflows/nightly.yml/badge.svg)](https://github.com/SunSi12138/SharpLink/actions/workflows/nightly.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-SharpLink 是一个面向 .NET 10 和 .NET 11 的高性能 RPC 框架。契约、代理、Stub 和 DTO Codec 由 Source Generator 在编译期生成；运行时支持 Unary/Streaming、TLS、deadline、取消、背压、服务发现、韧性、OpenTelemetry 和优雅排空。
+SharpLink 是面向 .NET 10 和 .NET 11 的 RPC 框架。源生成器在编译时为契约生成代理、服务端 Stub 和 DTO 编解码器。4.0 支持在同一连接上双向发起 RPC，按需绑定契约，也可以用 Schema 客户端或 JSON-RPC 网关接入。
 
 ## 安装与 package map
 
-以下示例使用 SharpLink `3.3.0` 的 `CreateProxy` 和 `PrepareAsync`。契约、客户端和服务端请使用同一版本的 SDK 和运行时。
+以下示例使用 SharpLink `4.0.0`。契约、客户端和服务端请使用同一版本的 SDK 与运行时。**4.0 与 3.x 不能混连。** 升级时请按[迁移指南](doc/migration.md)重新生成代码，并将两个版本分组部署。
 
 - 从 NuGet.org 安装正式包的命令见下方 Quick Start。
-- 在仓库内可以使用项目引用。独立项目测试候选包时，使用同一次构建的本地 NuGet 源，并把 `3.3.0` 换成实际版本。
+- 在仓库内可以使用项目引用。独立项目测试候选包时，使用同一次构建的本地 NuGet 源，并把 `4.0.0` 换成实际版本。
 
-仍在使用 2.0.3？请看 [2.0.3 示例](https://github.com/SunSi12138/SharpLink/blob/v2.0.3/README.md)。升级请看 [3.x 迁移指南](https://github.com/SunSi12138/SharpLink/blob/main/doc/migration.md)。
+维护旧版应用时请参阅 [3.3.0 示例](https://github.com/SunSi12138/SharpLink/blob/v3.3.0/README.md)或 [2.0.3 示例](https://github.com/SunSi12138/SharpLink/blob/v2.0.3/README.md)。
 
 | Project role | Install | Why |
 | --- | --- | --- |
@@ -23,6 +23,9 @@ SharpLink 是一个面向 .NET 10 和 .NET 11 的高性能 RPC 框架。契约�
 | Server | `SharpLink.Server` + `SharpLink.Sdk` | Server runtime，以及当前 Server 编译中的 service/bootstrap 生成 |
 | Client | `SharpLink.Client` + `SharpLink.Sdk` | Client runtime，以及当前 Client 编译中的静态 manifest/bootstrap 生成 |
 | Host/DI（可选） | `SharpLink.Hosting` | `Microsoft.Extensions.Hosting` / DI 集成 |
+| 契约发现与动态调用 | `SharpLink.Schema`、`SharpLink.DynamicClient` | [无需预编译契约即可检查 Schema、绑定和调用](doc/schema-dynamic-client.md) |
+| JSON-RPC | `SharpLink.Interop.JsonRpc` | [ASP.NET Core 网关与 Python、Node.js 客户端](doc/json-rpc.md) |
+| 命令行 | `dotnet tool install --global SharpLink.Cli --version 4.0.0` | [列出契约、调用方法或拉取 C# 接口](doc/cli.md) |
 
 `SharpLink.Sdk` 的 NuGet 包会把 `SharpLink.Generator.dll` 放在 `analyzers/dotnet/cs`，所以通常**不要**再单独安装 `SharpLink.Generator`。SDK 传递依赖 `SharpLink.Abstractions`，**不依赖 `SharpLink.Runtime`**；纯 Contracts 项目不需要为了定义 RPC contract 引入完整 Runtime。
 
@@ -40,15 +43,15 @@ dotnet new classlib -n QuickStart.Contracts -f net10.0
 dotnet new console -n QuickStart.Server -f net10.0
 dotnet new console -n QuickStart.Client -f net10.0
 
-dotnet add QuickStart.Contracts package SharpLink.Sdk --version 3.3.0
+dotnet add QuickStart.Contracts package SharpLink.Sdk --version 4.0.0
 
 dotnet add QuickStart.Server reference QuickStart.Contracts/QuickStart.Contracts.csproj
-dotnet add QuickStart.Server package SharpLink.Sdk --version 3.3.0
-dotnet add QuickStart.Server package SharpLink.Server --version 3.3.0
+dotnet add QuickStart.Server package SharpLink.Sdk --version 4.0.0
+dotnet add QuickStart.Server package SharpLink.Server --version 4.0.0
 
 dotnet add QuickStart.Client reference QuickStart.Contracts/QuickStart.Contracts.csproj
-dotnet add QuickStart.Client package SharpLink.Sdk --version 3.3.0
-dotnet add QuickStart.Client package SharpLink.Client --version 3.3.0
+dotnet add QuickStart.Client package SharpLink.Sdk --version 4.0.0
+dotnet add QuickStart.Client package SharpLink.Client --version 4.0.0
 ```
 
 ### 1. Contracts
@@ -90,23 +93,22 @@ Server 的 canonical lifecycle 是 `StartAsync / WaitForShutdownAsync / StopAsyn
 
 Canonical source: [`samples/QuickStart.Client/Program.cs`](samples/QuickStart.Client/Program.cs)
 
-Client 先创建本地代理句柄；连接 Ready 后，为该契约准备连接，再用 `.Service` 发起一次真实 Unary RPC：
+连接建立后，用 `GetProxy<T>()` 获取契约代理并发起调用。运行时会复用握手期间取得的绑定，缺少绑定时在首次调用前补齐。
 
 ```csharp
 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-await using var client = SharpClientBuilder.Create()
+await using var client = SharpLinkClientBuilder.Create()
     .UseRequestTimeout(TimeSpan.FromSeconds(5))
     .UseTcp("127.0.0.1", 50051)
     .Build();
 
-var proxy = client.CreateProxy<IGreetingService>();
 await client.ConnectAsync(timeout.Token);
-await client.WaitForReadinessAsync(1, timeout.Token);
-await proxy.PrepareAsync(TimeSpan.FromSeconds(5), timeout.Token);
-
-var reply = await proxy.Service.GreetAsync(
+var greetings = client.GetProxy<IGreetingService>();
+var reply = await greetings.GreetAsync(
     new GreetingRequest { Name = "SharpLink" },
     timeout.Token);
+Console.WriteLine($"QUICKSTART_CLIENT_PASS response={reply.Message}");
+await client.StopAsync();
 ```
 
 先在终端 1 启动 Server，再在终端 2 启动 Client：
@@ -131,10 +133,10 @@ Client sample 在退出前显式 `StopAsync()`，并继续由 `await using` 做�
 | 用户问题 | 简短答案 | 进一步阅读 |
 | --- | --- | --- |
 | timeout/deadline 覆盖什么？ | 一个 RPC logical deadline 从调用创建开始，约束 endpoint admission/reselection、deadline-bearing request 的本地 emission 等待、response/stream lifetime、retry 与 backoff；到期不等于撤回已入队字节。generated Unary 的 pending table 满时默认立即本地 `ResourceExhausted`，不会排队等 slot。此前的 `ConnectAsync`、transport dial、handshake、`WaitForReadinessAsync` 和 `PrepareAsync` **不计入这个 RPC deadline**；handshake 有独立 `HandshakeTimeout`。 | [`doc/public-rpc-semantics.md`](doc/public-rpc-semantics.md)、[`doc/calls-and-streaming.md`](doc/calls-and-streaming.md) |
-| Ready 后为什么还要 `PrepareAsync`？ | `ConnectAsync` 完成拓扑的建连条件；`WaitForReadinessAsync(N)` 等待指定数量的节点就绪。`PrepareAsync` 才校验契约并绑定到可调用的连接。 | [`doc/resilience.md`](doc/resilience.md) |
+| 什么时候需要 `PrepareAsync`？ | 普通调用自动绑定。要在对外服务前确认某个契约可调用，可用 `CreateProxy<T>()` 取得句柄并显式准备，或用 `WaitForContractsReadyAsync` 批量预热。 | [就绪与绑定](doc/resilience.md) |
 | `await OneWay` 成功意味着什么？ | 只说明本地发送边界成功：无 deadline 的普通 OneWay 到 SendPump admission；带 deadline 的 OneWay 还观察 transport flush。它不证明 Server 收到、handler 执行或副作用已提交；需要远端成功确认时使用 request/response RPC。 | [`doc/public-rpc-semantics.md`](doc/public-rpc-semantics.md)、[`doc/calls-and-streaming.md`](doc/calls-and-streaming.md) |
 | 运行时 multi-cluster mutation 被拒绝怎么判断？ | `AddClusterAsync` / `ReplaceClusterAsync` / `RemoveClusterAsync` 返回各自的 structured result；对预期 control-plane rejection 按 `SharpLinkClusterMutationFailureCode` 分支，不解析异常文本。Add 成功只表示 publication committed，需要立即 RPC 时再 `WaitForReadyAsync(cluster)`；Replace/Remove 的 cleanup 状态与 publication 成败分开报告。 | [`doc/dynamic-modules-and-multicluster.md`](doc/dynamic-modules-and-multicluster.md) |
-| replacement 后旧 proxy 怎样？ | `ReplaceClusterAsync` 后要在新 child 上 `CreateProxy` 并准备。普通 proxy 的契约绑定失效或连接更换后，需为当前兼容契约重新准备；已开始的调用不会迁到新连接。 | [`doc/public-rpc-semantics.md`](doc/public-rpc-semantics.md)、[`doc/dynamic-modules-and-multicluster.md`](doc/dynamic-modules-and-multicluster.md) |
+| 换连接或换集群后还能用旧代理吗？ | 普通代理可为同一客户端的新连接重新绑定。替换集群子客户端后请重新取得代理。已发出的调用和绑定到特定物理会话的 Peer 代理不会转移。 | [RPC 语义](doc/public-rpc-semantics.md) |
 | timeout/disconnect 后能直接 retry？ | 自动 retry 仅适用于 `[Idempotent]` Unary，并共享原 logical deadline；默认只重试 `Unavailable` / `ConnectionClosed`。timeout 或 disconnect **不证明 Server 没执行过请求**，因此只有业务上可安全重复的操作才应声明幂等并允许重试。 | [`doc/public-rpc-semantics.md`](doc/public-rpc-semantics.md)、[`doc/resilience.md`](doc/resilience.md) |
 
 ## Production-shaped template
@@ -206,7 +208,7 @@ README 只负责把第一次 RPC 跑通。完整语义以这些文档为准：
 - 多集群与动态模块：[`doc/dynamic-modules-and-multicluster.md`](doc/dynamic-modules-and-multicluster.md)
 - 资源限制与调优：[`doc/limits-and-tuning.md`](doc/limits-and-tuning.md)、[容量与驻留](doc/resource-capacity-and-retention.md)
 - 故障排查 / 迁移：[`doc/troubleshooting.md`](doc/troubleshooting.md)、[`doc/migration.md`](https://github.com/SunSi12138/SharpLink/blob/main/doc/migration.md)
-- 架构 / Protocol v2：[`doc/architecture.md`](doc/architecture.md)、[`doc/protocol-v2.md`](doc/protocol-v2.md)
+- [架构](doc/architecture.md)、[Protocol v3](doc/protocol-v3.md)、[同一连接的双向回调](doc/peer-rpc.md)、[4.0 迁移](doc/migration.md)
 
 ## Developer / repository build
 

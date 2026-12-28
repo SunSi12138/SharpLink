@@ -14,7 +14,7 @@ public sealed class AdmissionDynamicUpdateRateRetentionTests
     {
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
-        publicServer.EnableAdmissionControl(options => Configure(options, kind, contractConcurrency: 1, queueCalls: 2));
+        publicServer.EnableAdmissionControl(options => Configure(options, kind, contractConcurrency: 1, queueCalls: 2)).RequirePublished();
         var source = Current(server);
         var rateState = source.Controller.GlobalRateStateForTests!;
         var contractState = source.Controller.ContractConcurrencyStateForTests(101)!;
@@ -32,7 +32,7 @@ public sealed class AdmissionDynamicUpdateRateRetentionTests
             options,
             kind,
             contractConcurrency: 2,
-            queueCalls: 4));
+            queueCalls: 4)).RequirePublished();
         var replacement = Current(server);
         Ensure(ReferenceEquals(rateState, replacement.Controller.GlobalRateStateForTests),
             $"{kind}: update must reuse the exact unchanged rate state");

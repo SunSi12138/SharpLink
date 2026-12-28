@@ -537,7 +537,7 @@ public class SendPumpProgressIsolationTests
             {
                 var frame = new SendPumpPooledFlushTests.CountingFrame();
                 using (frame.BeginPacketScope(ProtocolV2FrameType.Response, ProtocolV2FrameFlags.None, 1))
-                    frame.Write(new byte[normalBytes + 1 - ProtocolV2Constants.HeaderBytes]);
+                    frame.Write(new byte[normalBytes + 1 - ProtocolV3Constants.HeaderBytes]);
 
                 var send = forceFlush ? session.SendPacketAndFlushAsync(frame, token).AsTask()
                     : session.SendPacketWithBackpressureAsync(frame, token).AsTask();
@@ -556,7 +556,7 @@ public class SendPumpProgressIsolationTests
             }
 
             var exact = CreateFrame(session, ProtocolV2FrameType.Response,
-                normalBytes - ProtocolV2Constants.HeaderBytes, 2);
+                normalBytes - ProtocolV3Constants.HeaderBytes, 2);
             await session.SendPacketAndFlushAsync(exact).AsTask().WaitAsync(timeout);
             Ensure(session.QueuedSendBytes == 0 && session.IsConnected,
                 "the exact normal limit must remain usable after rejection");

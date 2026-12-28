@@ -95,12 +95,13 @@ public sealed class RpcSessionNegotiatedInboundFrameLimitTests
         ProtocolV2FrameType type,
         int payloadLength)
     {
-        var frame = new byte[ProtocolV2Constants.HeaderBytes + payloadLength];
-        frame[0] = ProtocolV2Constants.Magic;
-        BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(1, sizeof(int)), payloadLength);
-        frame[5] = (byte)type;
-        frame[6] = (byte)ProtocolV2FrameFlags.None;
-        BinaryPrimitives.WriteUInt64LittleEndian(frame.AsSpan(7, sizeof(ulong)), 1);
+        var frame = new byte[ProtocolV3Constants.HeaderBytes + payloadLength];
+        frame[0] = ProtocolV3Constants.Magic;
+        BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(4, sizeof(int)), payloadLength);
+        frame[1] = (byte)type;
+        frame[2] = (byte)ProtocolV2FrameFlags.None;
+        frame[3] = (byte)RpcFramePriorityClassifier.Classify(type);
+        BinaryPrimitives.WriteUInt64LittleEndian(frame.AsSpan(8, sizeof(ulong)), 1);
         return new ReadOnlySequence<byte>(frame);
     }
 

@@ -18,20 +18,22 @@ public class CompressionFrameTests
         var compressed = Compress(provider, source);
 
         var requestWire = new PooledByteBufferWriter();
-        requestWire.Write(new byte[ProtocolV2Constants.RequestPrefixBytes]);
+        var route = RpcSessionTestFixture.WriteRequestRoute(requestWire);
         WriteOriginalLength(requestWire, source.Length);
         requestWire.Write(compressed);
         var decodedRequest = session.DecodeInboundPayload(
             ProtocolV2FrameType.Request,
             ProtocolV2FrameFlags.Compressed,
-            CreateSegmented(requestWire.WrittenMemory.ToArray(), 19),
+            CreateSegmented(requestWire.WrittenMemory.ToArray(), ProtocolV3Constants.RequestPrefixBytes + 3),
             CancellationToken.None,
             out var requestOwner);
         try
         {
-            Ensure(decodedRequest.Length == ProtocolV2Constants.RequestPrefixBytes + source.Length,
+            Ensure(decodedRequest.Length == ProtocolV3Constants.RequestPrefixBytes + source.Length,
                 "request decoded length");
-            Ensure(decodedRequest.Slice(ProtocolV2Constants.RequestPrefixBytes).ToArray().SequenceEqual(source),
+            Ensure(ProtocolV3FrameParser.TryReadRouteId(ref decodedRequest, out var received) && received == route,
+                "the route must be preserved outside the compressed body");
+            Ensure(decodedRequest.ToArray().SequenceEqual(source),
                 "request business payload");
         }
         finally
@@ -92,7 +94,7 @@ public class CompressionFrameTests
                 compressionBinding: context.Compression.ProviderBindings[0]);
 
             var original = new byte[2048];
-            var frame = context.Buffers.Rent(ProtocolV2Constants.HeaderBytes + original.Length);
+            var frame = context.Buffers.Rent(ProtocolV3Constants.HeaderBytes + original.Length);
             var frameToken = ProtocolV2FrameWriter.BeginFrame(
                 frame,
                 ProtocolV2FrameType.Response,
@@ -262,7 +264,7 @@ public class CompressionFrameTests
             provider,
             maxFramePayloadBytes: SharpLinkProtocolOptions.MinMaxFramePayloadBytes);
         var writer = session.RuntimeContext.Buffers.Rent(
-            ProtocolV2Constants.HeaderBytes + SharpLinkProtocolOptions.MinMaxFramePayloadBytes + 1);
+            ProtocolV3Constants.HeaderBytes + SharpLinkProtocolOptions.MinMaxFramePayloadBytes + 1);
         using (writer.BeginPacketScope(
                    ProtocolV2FrameType.Response,
                    ProtocolV2FrameFlags.None,

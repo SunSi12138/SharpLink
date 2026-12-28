@@ -59,31 +59,32 @@ public sealed class ObservedService : IObservedService
     }
 }
 
-public sealed class ConsoleClientInterceptor : ISharpLinkClientInterceptor
+public sealed class ConsoleClientInterceptor : ISharpLinkInterceptor
 {
     public SharpLinkInvocationStatus LastStatus { get; private set; }
 
-    public async ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-        SharpLinkClientInvocationContext context,
-        SharpLinkClientInvocationDelegate next)
+    public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+        TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
     {
-        context.Metadata = new SharpLinkMetadata(
+        var observation = next.Observe();
+        var metadata = new SharpLinkMetadata(
             new KeyValuePair<string, string>("demo", "interceptor"));
-        var result = await next(context);
-        LastStatus = context.Status;
+        var result = await next.InvokeAsync(request, metadata);
+        LastStatus = observation.Status;
         return result;
     }
 }
 
-public sealed class ConsoleServerInterceptor : ISharpLinkServerInterceptor
+public sealed class ConsoleServerInterceptor : ISharpLinkInterceptor
 {
     public SharpLinkInvocationStatus LastStatus { get; private set; }
 
-    public async ValueTask InvokeAsync(
-        SharpLinkServerInvocationContext context,
-        SharpLinkServerInvocationDelegate next)
+    public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+        TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
     {
-        await next(context);
-        LastStatus = context.Status;
+        var observation = next.Observe();
+        var result = await next.InvokeAsync(request);
+        LastStatus = observation.Status;
+        return result;
     }
 }

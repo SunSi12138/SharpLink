@@ -891,7 +891,7 @@ public sealed class ConnectionAdmissionTests
         var token = ProtocolV2FrameWriter.BeginFrame(
             writer, ProtocolV2FrameType.HandshakeRequest, ProtocolV2FrameFlags.None, 0);
         var request = new ProtocolV2HandshakeRequest(
-            ProtocolV2Constants.MinorVersion,
+            ProtocolV3Constants.MinorVersion,
             ProtocolV2Capabilities.None,
             ProtocolV2Capabilities.None,
             limits.MaxFramePayloadBytes,

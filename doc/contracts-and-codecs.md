@@ -2,15 +2,77 @@
 
 ## 调用形态
 
-Generator 根据签名生成五类调用：Unary、OneWay、ClientStreaming、ServerStreaming、DuplexStreaming。一个方法可以有多个客户端流参数；每个流在请求内有独立 stream id，共享连接级接收窗口。
+4.0 的生成器从接口签名识别调用形态。使用 `SharpLink.Sdk` 定义契约，代理和服务端 Stub 使用同一套方法描述。普通契约无需导入 `SharpLink.Abstractions.Generated`。
 
-- 普通响应：推荐 `ValueTask<T>`，也支持 `Task<T>`。
-- 无返回业务值：推荐 `ValueTask`，也支持 `Task`。见[等待与共享一次调用的结果](calls-and-streaming.md#等待与共享一次调用的结果)。
-- OneWay：标注 `[Oneway]`；本地成功只表示请求已被框架接受，不表示服务端业务完成。
-- 客户端流：一个或多个 `IAsyncEnumerable<T>` 参数。
-- 服务端流：返回 `IAsyncEnumerable<T>`。
+| 形态 | 签名或标记 |
+| --- | --- |
+| Unary | 返回 `ValueTask<T>`、`Task<T>`、`ValueTask` 或 `Task` |
+| OneWay | 使用 `[Oneway]`，本地成功只表示框架已接受请求，业务完成没有回执 |
+| ClientStreaming | 一个或多个 `IAsyncEnumerable<T>` 参数，返回单次结果 |
+| ServerStreaming | 返回 `IAsyncEnumerable<T>`，无客户端输入流 |
+| DuplexStreaming | 同时具有输入流和输出流 |
 
-契约继承会被完整展开。冲突签名、非法泛型、指针/ref-like 类型、无法构造的服务或 DTO 会产生 `SHARPLINKxxx` 编译诊断，而不是运行时失败。
+多个输入流按参数顺序获得独立的流编号，共享连接级接收窗口。等待结果和提前结束枚举的规则见[调用、流式与取消](calls-and-streaming.md)。[Peer RPC](peer-rpc.md) 的反向服务也使用生成契约。
+
+生成器会展开继承的方法。冲突签名、开放泛型、指针或 ref-like 参数以及无法构造的服务或 DTO 会产生编译诊断。
+
+## 绑定和兼容性
+
+普通调用使用 `client.GetProxy<TContract>()`。默认情况下，客户端会在握手时声明可用的静态契约。未提前取得路由时，普通代理可在第一次调用时绑定。需要启动时明确检查依赖的应用可选择以下配置。
+
+- `RegisterContract<TContract>()` 声明可选契约。调用显式声明 API 后，握手按声明列表申请绑定。
+- `RequireContract<TContract>()` 要求每条连接在就绪前绑定成功。缺少服务或签名不兼容时，建连会以 `FailedPrecondition` 失败。
+- `DisableImplicitContractBinding()` 关闭隐式声明，保留显式声明。受握手容量限制而放不下的声明通过后续绑定处理。
+- `client.CreateProxy<TContract>(options)` 返回代理句柄。需要显式准备时可设置 `RpcProxyOptions.RequireExplicitPreparation` 并调用句柄的 `PrepareAsync`。该选项不会撤销同一注册已共享的绑定。
+
+兼容性检查分三步。
+
+1. 本地清单验证生成代码与运行时的 ABI。4.0 使用 API 6 和 Protocol 3，旧程序集需要重新生成并编译。升级方法见[生成器架构](architecture-generator.md)。
+2. 远端绑定校验契约和方法。最终 `CodecHash` 参与方法签名和 `RpcAssemblyHash` 的计算。带方法声明时，服务端逐项核对方法 ID 和签名哈希，因此服务端可增加客户端没有声明的方法。零签名哈希不能绕过程序集指纹校验。不携带方法列表的普通绑定要求服务端接受该指纹。
+3. 绑定成功后，每个方法在当前物理会话上获得 8 字节 `RpcRouteId`。低 24 位为槽位，高 40 位为代次。重连、解绑或代次切换后使用新绑定返回的路由，不能把路由值当成跨会话的契约标识。详见 [Protocol v3](protocol-v3.md)。
+
+## 生成和读取 Schema
+
+为允许发现的接口同时添加 `[RpcContract]` 和 `[SharpLinkDiscoverable]`。以下示例使用 `SharpLink.Sdk`、`SharpLink.Abstractions` 和 `SharpLink.Schema`，其中 `SharpLink.Schema` 用于把 UTF-8 文档解码成可检查的模型。
+
+```csharp
+using System.Threading;
+using System.Threading.Tasks;
+using SharpLink.Abstractions;
+using SharpLink.Schema;
+using SharpLink.Sdk;
+
+[RpcContract, SharpLinkDiscoverable(Version = "1")]
+public interface IProducts : IService
+{
+    ValueTask<string?> FindAsync(int id, CancellationToken cancellationToken);
+}
+
+public static class ProductSchema
+{
+    public static SharpLinkContractSchema Read()
+    {
+        var bytes = SharpLinkGeneratedSchemas.Get<IProducts>();
+        if (bytes.IsEmpty)
+            throw new System.InvalidOperationException("缺少 IProducts 的生成文档。");
+        return SharpLinkSchemaCodec.Decode(bytes);
+    }
+}
+```
+
+`Version` 是应用提供的标签。文档记录方法形态、参数、返回值、字段编号、可空性和编解码布局。未标记或未注册的契约查询结果为空。标记后如有同名重载、递归类型图或无法验证布局的自定义 Codec，生成器会报告 `SHARPLINK067`。默认解码上限包括 256 KiB 文档、512 个类型、256 个方法和 32 层嵌套。
+
+远程发现默认关闭。服务端需先配置认证并注册服务，再显式允许查询。例如，可以在构建服务端之前设置以下规则。
+
+```csharp
+serverBuilder.EnableSchemaIntrospection(options =>
+{
+    options.Allow<IProducts>();
+    options.Authorize = static identity => identity.HasScope("schema.read");
+});
+```
+
+每次查询都校验身份有效期和授权条件。`Allow<TContract>()` 匹配确切类型，`Allow(long contractId)` 跟随该契约当前注册的代次。客户端可用 `ListSchemasAsync` 和 `GetSchemaAsync` 查询。存在多条就绪连接时需提供 `SharpLinkVersionConnection`。读取文档的权限和调用业务方法的权限分别检查。
 
 ## 原生 Codec
 
@@ -20,7 +82,7 @@ Generator 根据签名生成五类调用：Unary、OneWay、ClientStreaming、Se
 
 普通 `T[]`（`byte[]` 除外）、`List<T>`、`Dictionary<K,V>`、Tuple/ValueTuple、DTO/record 和普通 user struct/class 不属于 Framework wire primitive。它们即使默认实现使用 generated/native/blit fast path，也仍然是 configurable payload type。换言之：**fast path != primitive != policy immutability**。
 
-3.0 中，生成的 UnsafeBlit factory 直接携带 ABI requirement，并由所属 manifest 的冻结 Codec graph 验证。缺少生成或显式 Codec 的任意 unmanaged 类型不再自动回退到反射，包括未裁剪 JIT。3.0 已移除独立 RuntimeContext 的 `AddCodec<T>` / `UseCodecResolver`；生成 RPC 的编码策略通过编译期 `RpcCodec`/Adapter 绑定。独立序列化可直接使用应用持有的 `IRpcCodec<T>`。详细迁移见 [3.0 UnsafeBlit migration](unsafe-blit-3.0-migration.md)。
+4.0 延续了 [3.0 引入的 UnsafeBlit 规则](unsafe-blit-3.0-migration.md)。生成工厂携带 ABI 要求，所属清单使用冻结的 Codec 图验证这些要求。缺少生成或显式绑定的 unmanaged 类型即使在未裁剪的 JIT 上也不会自动回退到反射。独立序列化可以直接使用应用持有的 `IRpcCodec<T>`。
 
 UnsafeBlit 仍直接发送 managed representation，包括 padding；它不是 canonical field-wise 编码。机密边界应使用 field-wise/non-raw 自定义 Codec/Adapter，不能把普通 `new`/`default` 当作 padding sanitizer。见 [padding 安全评估](unsafe-blit-padding-security.md) 和 [ABI 兼容性](codec-compatibility.md)。
 
@@ -29,9 +91,10 @@ UnsafeBlit 仍直接发送 managed representation，包括 padding；它不是 c
 DTO 演进规则：
 
 - 字段 id 是 wire identity；发布后不要重用或改变含义。
-- 新增可选字段通常兼容；删除字段前确认所有对端已停止发送。
+- 带标签的原生 DTO 解码器能跳过未知字段。新增可选字段仍可能改变 `CodecHash`，发布前要验证实际方法签名能否绑定。
 - required、nullable、wire type 或嵌套 schema 变化可能不兼容。
-- 当前 Phase 1 identity 模型由最终 Codec graph 上的 fixed-width `CodecHash`、方法/契约 hash 与 `RpcAssemblyHash` 组成；dispatch route ID 只负责路由，不承担 wire compatibility identity。远端 assembly hash 发布与 bind-time exact equality 仍属于 #396 后续阶段。
+- 可空引用注解保留在相应的参数、响应和 DTO 成员上。例如 `Dictionary<string, string?>?` 允许字典本身和其中的值为空。它和 `Dictionary<string, string>` 使用同一个 CLR 类型的 Codec 注册。
+- 使用空集合时按内容判断，不要依赖每次解码都创建新数组。详见[生成的空集合解码](generated-empty-collections.md)。
 
 ### 跨时区传递日期和时间
 
@@ -72,7 +135,7 @@ public sealed class MyTypeCodec : IRpcCodec<MyType>
 
 如果确实需要为 `int`、`string`、enum 等 Framework wire primitive 定义不同 wire representation，应创建 user-defined wrapper struct/class，并为 wrapper 配置 Codec。这样 final graph 仍保持每个 closed `T` 唯一，同时不会把所有 framework primitive 暴露成 configurable policy surface。
 
-3.0 不再提供 Server `UseSerializer(Func<Type, IRpcCodec?>)`。生成式 RPC 的 Codec 必须在编译期通过 `[RpcCodec]` / Adapter/Route 绑定，不再存在 endpoint runtime resolver。
+从早期版本迁移时，将 `UseSerializer`、`AddCodec<T>` 或 `UseCodecResolver` 中的 RPC 编码策略移到契约程序集的编译期声明中。
 
 ## Codec Adapter 与 SharpPack
 
@@ -129,30 +192,37 @@ serverBuilder
     });
 ```
 
-运行中替换本地方向策略不会重新协商 provider，也不会枚举 session；每条后续 outbound business message 在 compression decision point 只读取一次当前 immutable policy snapshot：
+运行中替换本地方向策略不会重新协商 provider，也不会枚举会话。后续业务消息在决定是否压缩时读取当前策略快照。4.0 的更新接口返回 `SharpLinkRuntimeConfigurationUpdateResult`，预期拒绝按 `FailureCode` 处理，参数错误和取消仍可抛出异常。
 
 ```csharp
-client.UpdateRequestCompressionPolicy(new SharpLinkCompressionSendPolicy
+var request = client.UpdateRequestCompressionPolicy(new SharpLinkCompressionSendPolicy
 {
     Enabled = false
 });
 
-server.UpdateResponseCompressionPolicy(new SharpLinkCompressionSendPolicy
+if (!request.Succeeded)
+    Console.Error.WriteLine(request.FailureCode);
+
+var response = server.UpdateResponseCompressionPolicy(new SharpLinkCompressionSendPolicy
 {
     Enabled = false
 });
+if (!response.Succeeded)
+    Console.Error.WriteLine(response.FailureCode);
 ```
 
 `SetResponseCompressionPreferenceAsync` 是远端收敛 API：
 
 ```csharp
-await client.SetResponseCompressionPreferenceAsync(false, cancellationToken);
+var preference = await client.SetResponseCompressionPreferenceAsync(false, cancellationToken);
+if (!preference.Succeeded)
+    Console.Error.WriteLine(preference.FailureCode);
 ```
 
 调用会先发布 Client-instance desired `(Generation, AllowResponseCompression)`，再捕获当时所有 Ready 且实际协商出 Compression binding 的 session 作为固定 cohort，并等待这些 session 的累计 ACK 达到该 generation。等待期间关闭的 session 会确定性退出本次 cohort；之后新建或 reconnect 的 session 从 handshake 继承最新 desired preference，但不会加入已经开始的等待。`cancellationToken` 只取消当前调用方的 convergence wait，不回滚已经发布的 desired state。
 
 只有双方 wire profile 完全匹配才会产生 Compression binding；单边配置或无交集会安全退回原始帧，也不会创建远端 ResponsePreference control state。本地 Request/Response `Enabled = false` 不影响 provider advertisement，也不影响已协商 compressed inbound payload 的解压。
 
-压缩只覆盖业务 payload，协议路由前缀保持可解析。发送端先序列化业务 payload，再按当前方向 policy 判断 `Enabled`、最小 payload、绝对节省和比例节省阈值；所有条件都满足才发送压缩结果。解压输出仍受协商后的最大 frame payload 限制。
+压缩只覆盖业务 payload，8 字节方法路由前缀保持可解析。发送端先序列化业务 payload，再按当前方向 policy 判断 `Enabled`、最小 payload、绝对节省和比例节省阈值；所有条件都满足才发送压缩结果。解压输出仍受协商后的最大 frame payload 限制。
 
 运行证据：`demo/Compression` 使用应用自定义 provider、相同 wire profile 的不同 encode-only tuning 完成双向压缩并统计 provider 调用；Core 本身不携带具体算法。

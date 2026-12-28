@@ -58,10 +58,9 @@ public class ClientStreamLocalReceiveFailureTests
                    ProtocolV2FrameFlags.None,
                    unchecked((ulong)requestId)))
         {
-            var prefix = request.GetSpan(ProtocolV2Constants.RequestPrefixBytes);
-            BinaryPrimitives.WriteInt64LittleEndian(prefix, 1);
-            BinaryPrimitives.WriteInt64LittleEndian(prefix[8..], 1);
-            request.Advance(ProtocolV2Constants.RequestPrefixBytes);
+            var prefix = request.GetSpan(ProtocolV3Constants.RequestPrefixBytes);
+            BinaryPrimitives.WriteUInt64LittleEndian(prefix, RpcRouteId.Pack(1, 1).RawValue);
+            request.Advance(ProtocolV3Constants.RequestPrefixBytes);
         }
         var preparedRequest = session.PrepareOutboundFrame(request, CancellationToken.None);
         if (!connection.PendingCalls.TryPublishRequest(

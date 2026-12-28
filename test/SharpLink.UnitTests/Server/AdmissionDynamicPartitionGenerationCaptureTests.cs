@@ -14,7 +14,7 @@ public sealed class AdmissionDynamicPartitionGenerationCaptureTests
     {
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
-        publicServer.EnableAdmissionControl(options => ConfigurePolicy(options, includeConcurrency: true));
+        publicServer.EnableAdmissionControl(options => ConfigurePolicy(options, includeConcurrency: true)).RequirePublished();
         var source = Current(server);
         Ensure(source.TryAcquireUse(), "test must retain the captured N program across publication");
 
@@ -25,7 +25,7 @@ public sealed class AdmissionDynamicPartitionGenerationCaptureTests
             Ensure(seeded.IsAcquired, "existing key must be materialized under N before update");
             seeded.Lease!.Dispose();
 
-            publicServer.UpdateAdmissionControl(options => ConfigurePolicy(options, includeConcurrency: false));
+            publicServer.UpdateAdmissionControl(options => ConfigurePolicy(options, includeConcurrency: false)).RequirePublished();
             var replacement = Current(server);
             Ensure(ReferenceEquals(source.Controller.PartitionStateForTests, replacement.Controller.PartitionStateForTests),
                 "same selector update must preserve the namespace pool");

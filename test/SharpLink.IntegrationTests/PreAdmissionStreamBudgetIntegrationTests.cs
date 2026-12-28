@@ -383,7 +383,7 @@ public class PreAdmissionStreamBudgetIntegrationTests
         }
 
         private static ISharpLinkClient CreateClient(int port, bool compress = false)
-            => SharpClientBuilder.Create().DisableRequestTimeout()
+            => SharpLinkClientBuilder.Create().DisableRequestTimeout()
                 .UseRuntime(options =>
                 {
                     if (compress)

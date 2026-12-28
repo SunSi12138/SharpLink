@@ -1,6 +1,6 @@
 namespace SharpLink.Runtime;
 
-/// <summary>Validated immutable local policy used by the pure Protocol v2 negotiation mechanism.</summary>
+/// <summary>Validated immutable local policy used by the pure Protocol v3 negotiation mechanism.</summary>
 internal readonly struct ProtocolV2NegotiationPolicy
 {
     private ProtocolV2NegotiationPolicy(
@@ -40,8 +40,7 @@ internal readonly struct ProtocolV2NegotiationPolicy
         IReadOnlyList<SharpLinkCompressionProviderBinding> compressionProviders)
     {
         ArgumentNullException.ThrowIfNull(compressionProviders);
-        if (minorVersion < ProtocolV2Constants.MinimumCompatibleMinorVersion ||
-            minorVersion > ProtocolV2Constants.MinorVersion)
+        if (minorVersion != ProtocolV3Constants.MinorVersion)
         {
             throw new ArgumentOutOfRangeException(nameof(minorVersion));
         }
@@ -122,7 +121,7 @@ internal sealed class ProtocolV2ServerNegotiation
     internal NegotiatedSessionOptions Options { get; }
 }
 
-/// <summary>Pure Protocol v2 offer, intersection, and response-validation rules.</summary>
+/// <summary>Pure Protocol v3 offer, intersection, and response-validation rules.</summary>
 internal static class ProtocolV2Negotiator
 {
     internal const ProtocolV2Capabilities AlwaysImplementedCapabilities =
@@ -240,14 +239,7 @@ internal static class ProtocolV2Negotiator
             response.ConnectionReceiveWindowBytes,
             "HandshakeResponse");
 
-        if (response.MinorVersion < ProtocolV2Constants.MinimumCompatibleMinorVersion)
-        {
-            throw Failure(
-                SharpLinkErrorCode.Unimplemented,
-                $"Server selected incompatible protocol minor version {response.MinorVersion}; " +
-                $"minimum supported is {ProtocolV2Constants.MinimumCompatibleMinorVersion}.");
-        }
-        if (response.MinorVersion > offer.MinorVersion)
+        if (response.MinorVersion > offer.MinorVersion || response.MinorVersion > clientPolicy.MinorVersion)
         {
             throw Failure(
                 SharpLinkErrorCode.Unimplemented,
@@ -306,13 +298,6 @@ internal static class ProtocolV2Negotiator
 
     private static void ValidatePeerOffer(in ProtocolV2HandshakeRequest offer)
     {
-        if (offer.MinorVersion < ProtocolV2Constants.MinimumCompatibleMinorVersion)
-        {
-            throw Failure(
-                SharpLinkErrorCode.Unimplemented,
-                $"Peer protocol minor version {offer.MinorVersion} is incompatible; " +
-                $"minimum supported is {ProtocolV2Constants.MinimumCompatibleMinorVersion}.");
-        }
         ValidatePeerLimits(
             offer.MaxFramePayloadBytes,
             offer.StreamReceiveWindowBytes,
@@ -412,7 +397,7 @@ internal static class ProtocolV2Negotiator
         {
             throw Failure(
                 SharpLinkErrorCode.ProtocolViolation,
-                $"{messageType} frame limit is outside the Protocol v2 range.");
+                $"{messageType} frame limit is outside the Protocol v3 range.");
         }
         if (streamReceiveWindowBytes <= 0 ||
             connectionReceiveWindowBytes <= 0 ||

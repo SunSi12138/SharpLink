@@ -74,6 +74,18 @@ class AbiMixingValidationTests(unittest.TestCase):
             with self.subTest(phase=phase, log=log):
                 self.assertFalse(MOD.is_expected_rejection(phase, log))
 
+    def test_only_generated_sources_missing_the_v6_namespace_are_accepted(self):
+        diagnostic = ("obj/RpcStub.g.cs(4,3): error CS0234: The type or namespace name 'Generated' "
+                      "does not exist in the namespace 'SharpLink.Abstractions'")
+        self.assertTrue(MOD.is_expected_rejection("build", diagnostic))
+        for unrelated in (
+            diagnostic.replace("RpcStub.g.cs", "MixedContract.cs"),
+            diagnostic.replace("SharpLink.Abstractions", "Other.Abstractions"),
+            diagnostic.replace("Generated", "Unknown"),
+            diagnostic.replace("CS0234", "CS0246"),
+        ):
+            self.assertFalse(MOD.is_expected_rejection("build", unrelated))
+
     def test_targeted_diagnostics_are_allowed(self):
         self.assertTrue(MOD.is_expected_rejection(
             "restore",

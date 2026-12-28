@@ -1,4 +1,4 @@
-namespace SharpLink.Abstractions;
+namespace SharpLink.Abstractions.Generated;
 
 /// <summary>
 /// Marks a generated codec that can calculate the exact encoded size of a value.

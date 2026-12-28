@@ -11,7 +11,7 @@ public class ResponseCompressionPreferenceProtocolTests
         var limits = new SharpLinkProtocolOptions();
         using var writer = new PooledByteBufferWriter();
         var request = new ProtocolV2HandshakeRequest(
-            ProtocolV2Constants.MinorVersion,
+            ProtocolV3Constants.MinorVersion,
             ProtocolV2Capabilities.Compression,
             ProtocolV2Capabilities.None,
             SharpLinkProtocolOptions.MinMaxFramePayloadBytes,

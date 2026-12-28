@@ -12,15 +12,15 @@ namespace SharpLink.Benchmarks;
 
 [MemoryDiagnoser]
 [SimpleJob(RunStrategy.Throughput, launchCount: 1, warmupCount: 3, iterationCount: 10)]
-[BenchmarkCategory("PendingRequestTable", "Saturation")]
+[BenchmarkCategory("OutboundPendingTable", "Saturation")]
 public class PendingRequestSaturationBenchmarks
 {
     private static int s_lifecycleState = 0;
     private SharpLinkRuntimeContext _context = null!;
-    private PendingRequestTable _empty = null!;
-    private PendingRequestTable _halfFull = null!;
-    private PendingRequestTable _capacityMinusOne = null!;
-    private PendingRequestTable _full = null!;
+    private OutboundPendingTable _empty = null!;
+    private OutboundPendingTable _halfFull = null!;
+    private OutboundPendingTable _capacityMinusOne = null!;
+    private OutboundPendingTable _full = null!;
     private RpcRequestOperation<int>[] _halfFullOperations = null!;
     private RpcRequestOperation<int>[] _capacityMinusOneOperations = null!;
     private RpcRequestOperation<int>[] _fullOperations = null!;
@@ -82,26 +82,26 @@ public class PendingRequestSaturationBenchmarks
         _context.Dispose();
     }
 
-    private PendingRequestTable CreateTable()
+    private OutboundPendingTable CreateTable()
     {
         // Keep success-path lifecycle accounting equivalent to production on both revisions:
         // dev counts pending calls in ClientConnection and runs its zero-count idle check, while
         // the optimized head reuses the table count and receives that same lifecycle notification.
         // This setup-only reflection never enters a benchmark invocation.
-        var tableOwnsLifecycleCount = typeof(PendingRequestTable).GetProperty(
+        var tableOwnsLifecycleCount = typeof(OutboundPendingTable).GetProperty(
             "ActiveCount",
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic) is not null;
         IPendingCallOwner owner = tableOwnsLifecycleCount
             ? NoopLifecycleOwner.Instance
             : new CountingLifecycleOwner();
-        return new PendingRequestTable(
+        return new OutboundPendingTable(
             Capacity,
             _context.Codecs,
             owner,
             TimeProvider.System);
     }
 
-    private static RpcRequestOperation<int>[] Fill(PendingRequestTable table, int count)
+    private static RpcRequestOperation<int>[] Fill(OutboundPendingTable table, int count)
     {
         var operations = new RpcRequestOperation<int>[count];
         for (var index = 0; index < operations.Length; index++)
@@ -109,7 +109,7 @@ public class PendingRequestSaturationBenchmarks
         return operations;
     }
 
-    private int RegisterAndComplete(PendingRequestTable table)
+    private int RegisterAndComplete(OutboundPendingTable table)
     {
         var operation = table.Rent<int>(out var requestId);
         var payload = new ReadOnlySequence<byte>(_responsePayload);
@@ -119,7 +119,7 @@ public class PendingRequestSaturationBenchmarks
     }
 
     private static void Drain(
-        PendingRequestTable table,
+        OutboundPendingTable table,
         RpcRequestOperation<int>[] operations)
     {
         table.FailAllPendingRequests(new IOException("benchmark cleanup"));

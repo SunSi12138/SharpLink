@@ -6,11 +6,17 @@ public sealed class RpcProxyOptions
     /// <summary>Gets metadata to attach to calls made by this proxy.</summary>
     public SharpLinkMetadata? Metadata { get; init; }
 
+    /// <summary>Rejects a remote call when no prepared route is available instead of binding on demand.</summary>
+    /// <remarks>Defaults to false. A strict proxy skips implicit binding of its contract on future
+    /// connections. Explicit builder declarations still apply. Proxies of the same local registration
+    /// and selection mode share preparation results.</remarks>
+    public bool RequireExplicitPreparation { get; init; }
+
     /// <summary>Prepares the current Ready Sessions of the client and balances calls only among them.</summary>
-    /// <remarks>By default, new Sessions require another explicit Prepare. Leaving this option off pins one Session.</remarks>
+    /// <remarks>Leaving this option off pins one Session. A missing or retired selection binds on demand by default.</remarks>
     public bool BalancePreparedEndpoints { get; init; }
 
-    /// <summary>After a successful explicit Prepare, prepares new Ready connections in the background.</summary>
+    /// <summary>After successful preparation, prepares new Ready connections in the background.</summary>
     /// <remarks>Defaults to false and requires <see cref="BalancePreparedEndpoints"/>. Balanced proxies and
     /// channels share this opt-in for the lifetime of the local contract registration on this client.
     /// Calls continue using the last successfully published routes until preparation succeeds.</remarks>
@@ -21,6 +27,8 @@ public sealed class RpcProxyOptions
 public sealed class RpcProxy<TContract> where TContract : IService
 {
     private readonly IRpcContractChannel _channel;
+
+    internal IRpcContractChannel Channel => _channel;
 
     internal RpcProxy(TContract service, IRpcContractChannel channel)
     {

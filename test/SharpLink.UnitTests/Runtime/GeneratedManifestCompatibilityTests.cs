@@ -10,7 +10,8 @@ public class GeneratedManifestCompatibilityTests
     [Arguments(2)]
     [Arguments(3)]
     [Arguments(4)]
-    [Arguments(6)] // Superseded private prepared ABI; API 5 is the selected 3.0 boundary.
+    [Arguments(5)]
+    [Arguments(7)]
     [Arguments(0)]
     [Arguments(-1)]
     [Arguments(int.MinValue)]

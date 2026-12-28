@@ -70,6 +70,8 @@ internal sealed partial class RpcSession
             if (Volatile.Read(ref _terminal) is { } terminal)
                 throw terminal.Exception;
 
+            if (!allowEmpty && Volatile.Read(ref _responseMetadata) is { } responses)
+                responses.Apply(packet, NegotiatedMaxFramePayloadBytes);
             if (!allowEmpty && TryCompressOutboundPacket(packet, cancellationToken) is { } compressed)
             {
                 // Return can recycle the original before throwing. Transfer cleanup
@@ -158,11 +160,11 @@ internal sealed partial class RpcSession
             if (packet is PooledByteBufferWriter pooled)
             {
                 var memory = pooled.WrittenMemory;
-                frame = new OwnedFrame(pooled, memory, IsProtocolProgressFrame(memory.Span));
+                frame = new OwnedFrame(pooled, memory, GetFramePriority(memory.Span));
             }
             else
             {
-                frame = new OwnedFrame(packet, false, null, IsProtocolProgressFrame(packet.WrittenSpan));
+                frame = new OwnedFrame(packet, false, null, GetFramePriority(packet.WrittenSpan));
             }
         }
         catch (Exception failure)

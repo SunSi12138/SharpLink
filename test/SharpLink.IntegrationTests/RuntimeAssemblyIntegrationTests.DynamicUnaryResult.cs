@@ -33,8 +33,12 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var serverHooks = new CollectiblePayloadHooks();
         await using var harness = await DynamicHarness.CreateAsync(sharedMemory: sharedMemory,
             requestTimeout: intercepted ? TimeSpan.FromSeconds(30) : null,
-            configureClient: typedHooks ? builder => builder.AddRequestInterceptor(clientHooks).AddResponseInterceptor(clientHooks) : null,
-            configureServer: typedHooks ? builder => builder.AddRequestInterceptor(serverHooks).AddResponseInterceptor(serverHooks) : null);
+            configureClient: typedHooks ? builder => builder
+                .AddInterceptor(SharpLinkInterceptorRegistration.Request(clientHooks))
+                .AddInterceptor(SharpLinkInterceptorRegistration.Response(clientHooks)) : null,
+            configureServer: typedHooks ? builder => builder
+                .AddInterceptor(SharpLinkInterceptorRegistration.Request(serverHooks))
+                .AddInterceptor(SharpLinkInterceptorRegistration.Response(serverHooks)) : null);
         var directory = GetProjectOutputDirectory("SharpLink.CodecPublicationDrainProvider");
         var path = Path.Combine(directory, "SharpLink.CodecPublicationDrainProvider.dll");
         var serverContext = new PluginLoadContext("dynamic-unary-result-server", directory);
@@ -62,7 +66,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         finally { serverContext.Unload(); }
     }
 
-    private sealed class CollectiblePayloadHooks : ISharpLinkRequestInterceptor, ISharpLinkResponseInterceptor
+    private sealed class CollectiblePayloadHooks : ISharpLinkInterceptor
     {
         private int _requests;
         private int _responses;
@@ -90,6 +94,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     {
         var clientContext = new PluginLoadContext("dynamic-unary-result-client", directory);
         var hold = new DynamicUnaryResultHold();
+        Guid? holdId = null;
         var interceptor = new QualificationClientInterceptor(observeClient);
         try
         {
@@ -118,7 +123,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 ActivitySource.AddActivityListener(listener);
             if (collectibleResult)
             {
-                harness.Server.TryReplaceInterceptors([hold]).RequirePublished();
+                // Keep the server payload hooks installed while the collectible result is pending.
+                holdId = harness.Server.TypedInterceptors.Add(SharpLinkInterceptorRegistration.Around(hold));
                 var read = (Task<int>)typeof(RuntimeAssemblyIntegrationTests)
                     .GetMethod(nameof(ReadDynamicUnaryEchoAsync), BindingFlags.Static | BindingFlags.NonPublic)!
                     .MakeGenericMethod(payload).Invoke(null, [proxy, contract, Activator.CreateInstance(payload, 37)!, ct])!;
@@ -161,7 +167,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                     if (collectibleResult)
                     {
                         hold.Release.TrySetResult();
-                        harness.Server.TryReplaceInterceptors([]).RequirePublished();
+                        if (holdId is { } id)
+                            Ensure(harness.Server.TypedInterceptors.Remove(id), "the server released the pending interceptor");
                     }
                     else
                     {
@@ -180,33 +187,34 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         return (int)typeof(T).GetProperty("Value")!.GetValue(value)!;
     }
 
-    private sealed class QualificationClientInterceptor(bool awaitNext) : ISharpLinkClientInterceptor
+    private sealed class QualificationClientInterceptor(bool awaitNext) : ISharpLinkInterceptor
     {
         private int _calls;
         internal int Calls => Volatile.Read(ref _calls);
 
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context, SharpLinkClientInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             Interlocked.Increment(ref _calls);
-            return awaitNext ? AwaitOnceAsync(next(context)) : next(context);
+            return awaitNext ? AwaitOnceAsync(next.InvokeAsync(request)) : next.InvokeAsync(request);
         }
 
-        private static async ValueTask<SharpLinkClientInvocationResult> AwaitOnceAsync(
-            ValueTask<SharpLinkClientInvocationResult> result)
+        private static async ValueTask<TResponse> AwaitOnceAsync<TResponse>(
+            ValueTask<TResponse> result)
             => await result.ConfigureAwait(false);
     }
 
-    private sealed class DynamicUnaryResultHold : ISharpLinkServerInterceptor
+    private sealed class DynamicUnaryResultHold : ISharpLinkInterceptor
     {
         internal readonly TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public async ValueTask InvokeAsync(SharpLinkServerInvocationContext context, SharpLinkServerInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             Entered.TrySetResult();
             await Release.Task.WaitAsync(context.CancellationToken);
-            await next(context);
+            return await next.InvokeAsync(request);
         }
     }
 }

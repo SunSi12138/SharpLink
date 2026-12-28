@@ -3,6 +3,10 @@ namespace SharpLink.Abstractions;
 /// <summary>Owns a SharpLink listener, its local runtime, and all sessions accepted from it.</summary>
 public interface ISharpLinkServer : ISharpLinkAssemblyRegistry, IAsyncDisposable
 {
+    /// <summary>Gets the authenticated reverse-call targets when Peer RPC is enabled.</summary>
+    ISharpLinkPeerRegistry Peers
+        => throw new NotSupportedException("Enable Peer RPC on the server builder first.");
+
     /// <summary>Gets the typed interceptor registry for this Server instance.</summary>
     /// <remarks>Use <c>TryGetTypedInterceptors</c> to discover capability before reading the registry.</remarks>
     SharpLinkInterceptorRegistry TypedInterceptors
@@ -50,18 +54,6 @@ public interface ISharpLinkServer : ISharpLinkAssemblyRegistry, IAsyncDisposable
         return ValueTask.FromException<SharpLinkServerDesiredSessionSnapshot>(
             new NotSupportedException(
                 "This ISharpLinkServer implementation does not support desired-session publication."));
-    }
-
-    /// <summary>
-    /// Atomically replaces the server-local Response compression policy. The next Response or
-    /// server-to-client StreamData frame captures the new policy at its compression decision point.
-    /// </summary>
-    /// <param name="policy">The complete replacement policy.</param>
-    void UpdateResponseCompressionPolicy(SharpLinkCompressionSendPolicy policy)
-    {
-        ArgumentNullException.ThrowIfNull(policy);
-        throw new NotSupportedException(
-            "This ISharpLinkServer implementation does not support runtime response compression policy updates.");
     }
 
     /// <summary>

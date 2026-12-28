@@ -28,9 +28,8 @@ public partial class SharpLinkServerInvocationTests
         }
         else
         {
-            var request = new byte[ProtocolV2Constants.RequestPrefixBytes];
-            BinaryPrimitives.WriteInt64LittleEndian(request, long.MaxValue);
-            BinaryPrimitives.WriteInt64LittleEndian(request.AsSpan(sizeof(long)), 1);
+            var request = new byte[ProtocolV3Constants.RequestPrefixBytes];
+            BinaryPrimitives.WriteUInt64LittleEndian(request, RpcRouteId.Pack(1, 2).RawValue);
             await PreparedServerDispatchFixture.DispatchRequestPayload(harness.Server, harness.Connection,
                 7, ProtocolV2FrameFlags.HasReturn, new ReadOnlySequence<byte>(request));
         }

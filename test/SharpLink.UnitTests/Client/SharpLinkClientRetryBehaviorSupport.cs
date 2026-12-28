@@ -71,16 +71,15 @@ internal static class SharpLinkClientRetryBehaviorSupport
         }
     }
 
-    internal sealed class CountingInterceptor : ISharpLinkClientInterceptor
+    internal sealed class CountingInterceptor : ISharpLinkInterceptor
     {
         public int Count { get; private set; }
 
-        public async ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             Count++;
-            return await next(context);
+            return await next.InvokeAsync(request);
         }
     }
 

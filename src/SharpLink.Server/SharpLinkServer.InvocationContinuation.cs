@@ -158,14 +158,15 @@ internal sealed partial class SharpLinkServer
             ? callState!.InvocationToken
             : serverLoopToken;
 
+        RpcServerInterceptorSnapshot interceptors;
         if (!hasReturnPayload)
         {
             SharpLinkCallContextSnapshot? callContext;
             try
             {
-                callContext = CreateCallContextIfNeeded(
+                callContext = CreateCallContext(
                     connection, method, requestId,
-                    request.RpcDeadline, request.Metadata, invokeToken, facts.CanOmitCallContext, facts.UsesCallContextValue);
+                    request.RpcDeadline, request.Metadata, out interceptors, facts.CanOmitCallContext, facts.UsesCallContextValue);
             }
             catch (Exception failure)
             {
@@ -177,13 +178,13 @@ internal sealed partial class SharpLinkServer
             {
                 var invokeTask = InvokeServiceWithResponseHandoffAsync(
                     connection, session, facts, binding, callState, requestId,
-                    request.Arguments, output: null, invokeToken, callContext, out var acknowledgementHandoff,
+                    request.Arguments, output: null, invokeToken, callContext, in interceptors, out var acknowledgementHandoff,
                     allowResponseHandoff: false, request.RpcDeadline, request.Metadata,
                     allowScopedContinuation: handoff.Enabled && method.Kind == RpcMethodKind.Unary &&
-                        callContext is not (null or SharpLinkServerInvocationContext),
+                        callContext is not null,
                     allowRuntimeScopedContinuation: handoff.MayDeferRuntimeScope &&
                         method.Kind == RpcMethodKind.Unary &&
-                        callContext is not (null or SharpLinkServerInvocationContext));
+                        callContext is not null);
                 var scope = acknowledgementHandoff.DeferredServiceScope;
                 if (scope.Context is not null || !invokeTask.IsCompleted)
                 {
@@ -247,11 +248,6 @@ internal sealed partial class SharpLinkServer
                             connection, callContext, request, method, invokeToken, serverLoopToken, requestOwner);
                     invokeTask.GetAwaiter().GetResult();
                 }
-                if (callContext is SharpLinkServerInvocationContext
-                    {
-                        Status: SharpLinkInvocationStatus.Pending
-                    } interceptorContext)
-                    interceptorContext.Status = SharpLinkInvocationStatus.Succeeded;
                 var responseSend = ValueTask.CompletedTask;
                 if (TryClaimCallCompletion(callState, request.RpcDeadline, serverLoopToken))
                 {
@@ -290,9 +286,9 @@ internal sealed partial class SharpLinkServer
             writer = session.RentFrameWriter();
             token = writer.BeginPacket(
                 ProtocolV2FrameType.Response, ProtocolV2FrameFlags.None, unchecked((ulong)requestId));
-            responseCallContext = CreateCallContextIfNeeded(
+            responseCallContext = CreateCallContext(
                 connection, method, requestId,
-                request.RpcDeadline, request.Metadata, invokeToken, facts.CanOmitCallContext, facts.UsesCallContextValue);
+                request.RpcDeadline, request.Metadata, out interceptors, facts.CanOmitCallContext, facts.UsesCallContextValue);
         }
         catch (Exception failure)
         {
@@ -306,13 +302,13 @@ internal sealed partial class SharpLinkServer
         {
             var invokeTask = InvokeServiceWithResponseHandoffAsync(
                 connection, session, facts, binding, callState, requestId,
-                request.Arguments, writer, invokeToken, responseCallContext, out invocationHandoff,
+                request.Arguments, writer, invokeToken, responseCallContext, in interceptors, out invocationHandoff,
                 allowResponseHandoff: true, request.RpcDeadline, request.Metadata,
                 allowScopedContinuation: handoff.Enabled &&
-                    responseCallContext is not (null or SharpLinkServerInvocationContext),
+                    responseCallContext is not null,
                 allowRuntimeScopedContinuation: handoff.MayDeferRuntimeScope &&
                     method.Kind == RpcMethodKind.Unary &&
-                    responseCallContext is not (null or SharpLinkServerInvocationContext));
+                    responseCallContext is not null);
             // Inline execution has no receipt, including when the tracked invocation
             // caught a synchronous failure. Consume any actual source before handing off the frame.
             var syncFailure = invocationHandoff.SynchronousFailure;
@@ -394,11 +390,6 @@ internal sealed partial class SharpLinkServer
                     connection, responseCallContext, request, method, invokeToken, serverLoopToken, requestOwner, writer);
             }
             CompleteDeferredServerMetrics(ref invocationHandoff.DeferredMetrics);
-            if (responseCallContext is SharpLinkServerInvocationContext
-                {
-                    Status: SharpLinkInvocationStatus.Pending
-                } interceptorContext)
-                interceptorContext.Status = SharpLinkInvocationStatus.Succeeded;
             if (!TryClaimCallCompletion(callState, request.RpcDeadline, serverLoopToken))
             {
                 _runtimeContext.Buffers.Return(writer);

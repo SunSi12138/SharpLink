@@ -1,4 +1,4 @@
-namespace SharpLink.Abstractions;
+namespace SharpLink.Abstractions.Generated;
 
 /// <summary>
 /// Provides the Runtime-owned streaming operations required by source-generated server stubs.

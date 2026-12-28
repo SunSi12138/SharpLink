@@ -105,7 +105,7 @@ public sealed class AdmissionDynamicRateLineageAndLifecycleTests
     {
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
-        publicServer.EnableAdmissionControl(options => ConfigureTokenBucket(options, 1));
+        publicServer.EnableAdmissionControl(options => ConfigureTokenBucket(options, 1)).RequirePublished();
         var source = Current(server);
         var consumed = await source.Controller.AcquireAsync(
             CreateContext(), 1, false, CancellationToken.None);
@@ -129,18 +129,16 @@ public sealed class AdmissionDynamicRateLineageAndLifecycleTests
                     throw new TimeoutException("rate losing-writer barrier timed out");
             };
 
-            var loser = Task.Run(() => CaptureFailure(() =>
-                publicServer.UpdateAdmissionControl(options => ConfigureTokenBucket(options, 2))));
+            var loser = Task.Run(() => publicServer.UpdateAdmissionControl(options => ConfigureTokenBucket(options, 2)));
             Ensure(loserAtWriter.Wait(TimeSpan.FromSeconds(5)),
                 "candidate A must finish construction outside the writer lock");
             Ensure(sourceState.TransitionDebtForDiagnostics == 1,
                 "speculative rate candidate construction must not mutate source quota");
 
-            var winnerFailure = CaptureFailure(() =>
-                publicServer.UpdateAdmissionControl(options => ConfigureTokenBucket(options, 3)));
-            Ensure(winnerFailure is null, "candidate B must publish while candidate A remains speculative");
+            var winnerResult = publicServer.UpdateAdmissionControl(options => ConfigureTokenBucket(options, 3));
+            Ensure(winnerResult.Succeeded, "candidate B must publish while candidate A remains speculative");
             releaseLoser.Set();
-            Ensure(await loser.WaitAsync(TimeSpan.FromSeconds(5)) is InvalidOperationException,
+            Ensure((await loser.WaitAsync(TimeSpan.FromSeconds(5))).FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.PublicationConflict,
                 "candidate A must lose exact-source validation rather than auto-rebase");
 
             var winner = Current(server);
@@ -406,19 +404,6 @@ public sealed class AdmissionDynamicRateLineageAndLifecycleTests
             CreateContext(), 1, false, CancellationToken.None);
         decision.Lease?.Dispose();
         Ensure(!decision.IsAcquired && decision.Reason == "rate", scenario);
-    }
-
-    private static Exception? CaptureFailure(Action action)
-    {
-        try
-        {
-            action();
-            return null;
-        }
-        catch (Exception exception)
-        {
-            return exception;
-        }
     }
 
     private static SharpLinkAdmissionContext CreateContext()

@@ -234,7 +234,7 @@ public static class ConnectionAdmissionEvidenceRunner
                         static (_, _, _, _) => true);
                     await stream.AuthenticateAsClientAsync(
                         new SslClientAuthenticationOptions { TargetHost = "localhost" }).ConfigureAwait(false);
-                    // TLS completed; never send the Protocol v2 HandshakeRequest.
+                    // TLS completed; never send the Protocol v3 HandshakeRequest.
                     // The server now holds a full RpcSession + ServerConnectionState in its live set.
                     return new StalledTlsConnection(client, stream);
                 }
@@ -355,7 +355,7 @@ public static class ConnectionAdmissionEvidenceRunner
 
         Task ConnectAuthStallClientAsync()
         {
-            var client = SharpClientBuilder.Create()
+            var client = SharpLinkClientBuilder.Create()
                 .UseTransport(new SocketClientTransportFactory(
                     new IPEndPoint(IPAddress.Loopback, TcpPort),
                     tlsOptions: CreateClientTlsOptions(),
@@ -443,7 +443,7 @@ public static class ConnectionAdmissionEvidenceRunner
 
         Task ConnectReadyClientAsync()
         {
-            var client = SharpClientBuilder.Create()
+            var client = SharpLinkClientBuilder.Create()
                 .UseTcp(IPAddress.Loopback.ToString(), TcpPort)
                 .Build();
             lock (clients)

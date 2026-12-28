@@ -2,13 +2,13 @@ namespace SharpLink.Runtime;
 
 internal sealed partial class PreAdmissionStreamDispatcher
 {
-    private Task? _physicalChildDisposal;
-    private bool _joinPhysicalChildDisposal;
+    private Task? _physicalDisposal;
+    private bool _joinPhysicalDisposal;
 
     internal void RequirePhysicalChildJoin()
     {
         lock (_gate)
-            _joinPhysicalChildDisposal = true;
+            _joinPhysicalDisposal = true;
     }
 
     // Phase one changes admission only. Do not request detach, take buffered items,
@@ -18,8 +18,7 @@ internal sealed partial class PreAdmissionStreamDispatcher
         lock (_gate)
         {
             _localAbandonRequested = true;
-            _discarding = true;
-            _childClosed = true;
+            BeginDrainLocked();
         }
     }
 
@@ -32,9 +31,8 @@ internal sealed partial class PreAdmissionStreamDispatcher
             if (_localAbandonRequested)
                 return false;
             _localAbandonRequested = true;
-            _discarding = true;
-            _childClosed = true;
-            _activeChildDispatches++;
+            BeginDrainLocked();
+            _activeConsumerOperations++;
             return true;
         }
     }
@@ -42,7 +40,7 @@ internal sealed partial class PreAdmissionStreamDispatcher
     internal void FinishRouteAbandon()
     {
         try { CompleteClosedChildAbandon(); }
-        finally { ReleaseChildDispatch(); }
+        finally { ReleaseConsumerOperation(); }
     }
 
     internal void CompleteClosedChildAbandon()
@@ -53,23 +51,22 @@ internal sealed partial class PreAdmissionStreamDispatcher
         Task? detached;
         lock (_gate)
         {
-            detached = (_childDetached && !_childDetachFinalizing) || (!_attachmentInProgress &&
-                _dispatcher is null && !_childDetachFinalizing)
+            detached = _phase == InboundStreamPhase.Closed && !_retiring
                 ? null
-                : (_childDetachedCompletion ??= new TaskCompletionSource(
+                : (_closedCompletion ??= new TaskCompletionSource(
                     TaskCreationOptions.RunContinuationsAsynchronously)).Task;
         }
         if (detached is not null)
             await detached.ConfigureAwait(false);
         Task? disposal;
         lock (_gate)
-            disposal = _physicalChildDisposal;
+            disposal = _physicalDisposal;
         if (disposal is not null)
         {
             await disposal.ConfigureAwait(false);
             lock (_gate)
-                if (ReferenceEquals(_physicalChildDisposal, disposal))
-                    _physicalChildDisposal = null;
+                if (ReferenceEquals(_physicalDisposal, disposal))
+                    _physicalDisposal = null;
         }
     }
 
@@ -79,7 +76,7 @@ internal sealed partial class PreAdmissionStreamDispatcher
         finally
         {
             drained?.TrySetResult();
-            TryFinalizeChildDetach();
+            TryRetireConsumer();
         }
     }
 
@@ -100,91 +97,97 @@ internal sealed partial class PreAdmissionStreamDispatcher
 
     private void RollbackUnboundAttachment()
     {
-        // Another route owns this dispatcher. Never complete, detach, dispose or
-        // replace credit on its behalf. A live mailbox can accept a different child.
-        TaskCompletionSource? detached;
+        // Another route owns the proposed buffer. Leave its generation and
+        // callback untouched, and let a live stream accept another receiver.
         BufferedItem[] discarded = [];
         lock (_gate)
         {
-            _dispatcher = null;
-            _childLease = null;
-            _attachmentInProgress = false;
-            _disposeChildOnDetach = false;
-            if (_childDetachRequested)
-            {
-                _discarding = true;
+            _consumer = null;
+            _bufferGeneration = 0;
+            _activating = false;
+            if (_retireRequested)
                 discarded = TakeBufferedItemsLocked();
-            }
-            detached = _childDetachedCompletion;
-            _childDetachedCompletion = null;
         }
-        try { DiscardBufferedItems(discarded); }
-        finally { detached?.TrySetResult(); }
+        DiscardAndFinalize(discarded);
     }
 
-    private void ReleaseChildDispatch()
+    private void ReleaseConsumerOperation()
     {
-        TaskCompletionSource? dispatchesDrained = null;
+        TaskCompletionSource? drained = null;
+        IStreamDispatcher? terminal = null;
+        Exception? error = null;
         lock (_gate)
         {
-            if (--_activeChildDispatches < 0)
-            {
-                _activeChildDispatches++;
-                throw new InvalidOperationException("Inbound stream mailbox child dispatch count underflowed.");
-            }
-            if (_activeChildDispatches == 0)
-                dispatchesDrained = TakeDispatchesDrainedCompletionLocked();
-        }
-
-        dispatchesDrained?.TrySetResult();
-        TryFinalizeChildDetach();
-    }
-
-    private void TryFinalizeChildDetach()
-    {
-        ChildDetachWork work;
-        lock (_gate)
-        {
-            if (!_childDetachRequested || _childDetached || _childDetachFinalizing ||
-                _attachmentInProgress || _activeChildDispatches != 0 || _dispatcher is null)
-            {
+            if (_activeConsumerOperations == 0)
+                throw new InvalidOperationException("Inbound stream consumer operation count underflowed.");
+            if (--_activeConsumerOperations != 0)
                 return;
-            }
 
-            _childDetachFinalizing = true;
-            work = new ChildDetachWork(
-                _dispatcher,
-                _childLease,
-                _disposeChildOnDetach);
-            _dispatcher = null;
+            // A terminal racing a live decode must follow the admitted item.
+            // Keep the same pin through publication so disposal cannot win the gap.
+            if (_completed && !_activating && TryAcquireCompletionDispatchLocked(out terminal))
+                error = _completion;
+            else
+                drained = TakeDispatchesDrainedCompletionLocked();
         }
 
-        // Local abandonment starts disposal before IsDetached becomes visible. A pooled child
-        // therefore cannot return/re-rent until this mailbox has performed its final operation.
-        var disposal = work.DisposeChild
-            ? BeginAbandonedDispatcherDisposal(work.Dispatcher) : null;
+        if (terminal is not null)
+            CompleteAttachedDispatcher(terminal, error);
+        else
+        {
+            drained?.TrySetResult();
+            TryRetireConsumer();
+        }
+    }
 
-        TaskCompletionSource? detachedCompletion;
+    private void TryRetireConsumer()
+    {
+        IStreamDispatcher? receiver;
+        bool dispose;
         lock (_gate)
         {
-            // Existing unjoined callers retain their prior observation-only lifetime.
-            // Only a captured invocation owns this task beyond child detachment.
-            _physicalChildDisposal = _joinPhysicalChildDisposal ? disposal : null;
-            _childDetached = true;
-            _childLease = null;
-            _disposeChildOnDetach = false;
+            if (!_retireRequested || _phase == InboundStreamPhase.Closed ||
+                _retiring || _activating || _activeConsumerOperations != 0)
+                return;
+
+            // A captured invocation must still be able to join disposal if
+            // session shutdown removed an idle route before invocation exit.
+            if (_joinPhysicalDisposal && !_localAbandonRequested && _consumer is not null)
+                return;
+            BeginDrainLocked();
+            _retiring = true;
+            receiver = _consumer;
+            _consumer = null;
+            dispose = _localAbandonRequested;
         }
 
-        try { work.Lease?.OnDispatchesDrained(); }
+        // Start disposal before publishing Closed. A borrowed buffer cannot
+        // re-enter the pool while any callback still owns the consumer view.
+        var disposal = dispose && receiver is not null
+            ? BeginAbandonedDispatcherDisposal(receiver) : null;
+        lock (_gate)
+        {
+            _physicalDisposal = _joinPhysicalDisposal ? disposal : null;
+            _phase = InboundStreamPhase.Closed;
+        }
+
+        try
+        {
+            if (receiver is IInboundStreamBuffer buffer)
+                buffer.Retire(_bufferGeneration);
+            else if (receiver is IStreamDispatchLease lease)
+                lease.OnDispatchesDrained();
+        }
         finally
         {
+            TaskCompletionSource? detached;
             lock (_gate)
             {
-                _childDetachFinalizing = false;
-                detachedCompletion = _childDetachedCompletion;
-                _childDetachedCompletion = null;
+                _retiring = false;
+                detached = _closedCompletion;
+                _closedCompletion = null;
             }
-            detachedCompletion?.TrySetResult();
+            detached?.TrySetResult();
         }
     }
 

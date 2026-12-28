@@ -1,5 +1,6 @@
 using System.Reflection;
 using SharpLink.Abstractions;
+using SharpLink.Abstractions.Generated;
 using SharpLink.CodecPublicationDrainProvider;
 
 [assembly: SharpLinkGeneratedAssemblyManifest(typeof(SharpLink.CodecPublicationDrainConsumer.DrainConsumerManifest),
