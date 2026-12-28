@@ -26,7 +26,7 @@ PROJECT = "test/SharpLink.UnitTests/SharpLink.UnitTests.csproj"
 TEST = "test/SharpLink.UnitTests/Runtime/SendCreditTerminalAccountingTests.cs"
 FOCUSED_FILTER = "/*/*/SendCreditTerminalAccountingTests/*"
 FOCUSED_COUNT = 1
-FULL_COUNT = 3018  # Linux candidate suite; focused controls unchanged.
+FULL_COUNT = 3021  # Linux candidate suite; focused controls unchanged.
 HISTORICAL_RESTORE_PATCH = {
     "path": "Directory.Packages.props",
     "package": "System.Text.Json",

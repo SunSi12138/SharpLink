@@ -146,7 +146,7 @@ public sealed class SharpLinkZstdCompressionProvider : ISharpLinkCompressionProv
         ArgumentOutOfRangeException.ThrowIfNegative(maxOutputBytes);
         cancellationToken.ThrowIfCancellationRequested();
 
-        ZstdFrameValidator.Validate(input, maxOutputBytes);
+        var contentSize = ZstdFrameValidator.Validate(input, maxOutputBytes);
 
         var context = Methods.ZSTD_createDCtx();
         if (context == null)
@@ -154,7 +154,7 @@ public sealed class SharpLinkZstdCompressionProvider : ISharpLinkCompressionProv
         try
         {
             Methods.ZSTD_DCtx_setParameter(context, ZSTD_dParameter.ZSTD_d_windowLogMax, WindowLog2).EnsureZstdSuccess();
-            DecompressFrame(context, input, output, maxOutputBytes, cancellationToken);
+            DecompressFrame(context, input, output, maxOutputBytes, contentSize, cancellationToken);
         }
         finally
         {
@@ -167,9 +167,18 @@ public sealed class SharpLinkZstdCompressionProvider : ISharpLinkCompressionProv
         ReadOnlySequence<byte> input,
         IBufferWriter<byte> output,
         int maxOutputBytes,
+        int? contentSize,
         CancellationToken cancellationToken)
     {
         var budget = new OutputBudget(output, maxOutputBytes);
+        // A size declaration alone must not trigger a frame-sized rent. Once
+        // a quarter has decoded, growth to the exact length costs at most 4x
+        // the bytes already produced, before the pool rounds to its bucket.
+        // Leave arbitrary writers and unknown or loose bounds incremental.
+        var reserveAfter = output is PooledByteBufferWriter && contentSize == maxOutputBytes &&
+            maxOutputBytes <= SharpLinkProtocolOptions.MaxMaxFramePayloadBytes
+            ? Math.Max(OutputChunkBytes, (maxOutputBytes + 3) / 4)
+            : int.MaxValue;
         Span<byte> overflowProbe = stackalloc byte[1];
         var completed = false;
         foreach (var segment in input)
@@ -180,7 +189,7 @@ public sealed class SharpLinkZstdCompressionProvider : ISharpLinkCompressionProv
                 cancellationToken.ThrowIfCancellationRequested();
                 if (budget.Remaining != 0)
                 {
-                    var destination = budget.GetSpan();
+                    var destination = budget.GetSpan(reserveRemaining: maxOutputBytes - budget.Remaining >= reserveAfter);
                     var status = DecompressChunk(
                         context,
                         source,
@@ -342,11 +351,15 @@ public sealed class SharpLinkZstdCompressionProvider : ISharpLinkCompressionProv
             return true;
         }
 
-        internal Span<byte> GetSpan()
+        internal Span<byte> GetSpan(bool reserveRemaining = false)
         {
             if (_remaining == 0)
                 return Span<byte>.Empty;
             var sizeHint = Math.Min(OutputChunkBytes, _remaining);
+            // Reserve once in the contiguous writer but keep each decode
+            // bounded so cancellation is observed between output chunks.
+            if (reserveRemaining)
+                return _output.GetSpan(_remaining)[..sizeHint];
             var span = _output.GetSpan(sizeHint);
             return span.Length > _remaining ? span[.._remaining] : span;
         }
@@ -367,7 +380,7 @@ internal static class ZstdFrameValidator
     private const int WindowLogAbsoluteMinimum = 10;
     private const int ChecksumBytes = sizeof(uint);
 
-    internal static void Validate(ReadOnlySequence<byte> input, int maxOutputBytes)
+    internal static int? Validate(ReadOnlySequence<byte> input, int maxOutputBytes)
     {
         var reader = new SequenceReader<byte>(input);
         var magic = checked((uint)ReadUnsignedLittleEndian(ref reader, sizeof(uint), "frame magic"));
@@ -403,6 +416,7 @@ internal static class ZstdFrameValidator
             3 => 8,
             _ => throw new InvalidDataException("Zstandard frame content-size descriptor is invalid.")
         };
+        int? declaredSize = null;
         if (frameContentSizeBytes != 0)
         {
             var contentSize = ReadUnsignedLittleEndian(ref reader, frameContentSizeBytes, "frame content size");
@@ -412,6 +426,7 @@ internal static class ZstdFrameValidator
                 throw new InvalidDataException("Zstandard frame content size exceeds the decompressed output limit.");
             if (singleSegment && contentSize > 1UL << SharpLinkZstdCompressionProvider.WindowLog2)
                 throw new InvalidDataException("Zstandard single-segment frame exceeds the SharpLink profile window limit.");
+            declaredSize = checked((int)contentSize);
         }
 
         while (true)
@@ -438,6 +453,7 @@ internal static class ZstdFrameValidator
         Advance(ref reader, ChecksumBytes, "frame checksum");
         if (reader.Remaining != 0)
             throw new InvalidDataException("Zstandard profile forbids trailing bytes and concatenated frames.");
+        return declaredSize;
     }
 
     private static byte ReadByte(ref SequenceReader<byte> reader, string field)
