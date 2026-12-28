@@ -83,6 +83,20 @@ class EvidenceTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 runner["controls"](rows, order, scenario)
 
+    def test_fanout_order_and_client_intervals(self):
+        order = runner["run_order"]("fanout", 6)
+        self.assertEqual(len(set(map(tuple, order))), 6)
+        for i in range(0, 6, 2):
+            self.assertEqual(order[i], order[i + 1][::-1])
+            self.assertEqual(set(order[i]), {"quic:single", "quic:pool", "quic:wide"})
+        load = runner["pool_load"]
+        raw = dict(serverSessionIds=["a", "b", "a", "a"], started=[5, 1, 3, 7], finished=[7, 2, 6, 8],
+                   sessions=2, concurrency=2)
+        self.assertEqual(load(raw), dict(sessions=2, peakCallsPerSession=2, overlappingStarts=1))
+        for change in (dict(sessions=3), dict(concurrency=1), dict(finished=[7, 2, 6, 7])):
+            with self.assertRaises(RuntimeError):
+                load(raw | change)
+
     def test_stream_io_validates_session_and_time(self):
         check = runner["validate_io"]
         interval = dict(started=10, finished=12, bytes=50, beforeBytes=0)

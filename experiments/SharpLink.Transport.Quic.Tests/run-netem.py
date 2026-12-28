@@ -43,8 +43,8 @@ def options():
     parser.add_argument("--dll", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--mode", choices=("smoke", "p99"), required=True)
-    parser.add_argument("--scenario", choices=("paired", "connections", "offloads", "windows", "builds", "mapping"), default="paired",
-                        help="Compare transports, topology, virtual offloads, receive windows, QUIC builds, or session mapping")
+    parser.add_argument("--scenario", choices=("paired", "connections", "offloads", "windows", "builds", "mapping", "fanout"), default="paired",
+                        help="Compare transports, topology, virtual offloads, receive windows, QUIC builds, session mapping or pool size")
     parser.add_argument("--baseline-dll", type=Path, help="Reference probe from a compatible build")
     parser.add_argument("--clean-link", action="store_true", help="Compare builds without netem delay or loss")
     parser.add_argument("--measure-pressure", action="store_true",
@@ -71,6 +71,8 @@ def options():
             and 0.01 <= args.loss_pct <= 1 and 10 <= args.timeout_seconds <= 1800
             and 1 <= args.seed <= 2**31 - 50):
         parser.error("invalid bounds, see README.md")
+    if args.scenario == "fanout" and not 2 <= args.sessions < args.concurrency <= min(64, args.count):
+        parser.error("fanout needs 2-16 intermediate sessions, fewer than concurrency (at most 64 and count)")
     if args.scenario == "mapping" and args.sessions != 3:
         parser.error("session mapping requires exactly three sessions")
     builds = args.scenario == "builds"
@@ -544,6 +546,26 @@ def check_offload_link(dropped, protocol, measure_pressure):
     return overflow
 
 
+def pool_load(data):
+    # Time between client invocation and completion, labeled with the session
+    # observed at the server. These intervals include local RPC work and queues.
+    events = []
+    for session, a, b in zip(data["serverSessionIds"], data["started"], data["finished"], strict=True):
+        require(session and 0 < a < b, "invalid client interval")
+        events.extend(((a, 1, session), (b, -1, session)))
+    busy = Counter()
+    peak = overlaps = total = 0
+    for _, delta, session in sorted(events):  # End an old call before a start at the same tick.
+        if delta == 1 and busy[session]:
+            overlaps += 1
+        busy[session] += delta
+        total += delta
+        peak = max(peak, busy[session])
+        require(0 <= total <= data["concurrency"], "inconsistent measured concurrency")
+    require(total == 0 and not any(busy.values()) and len(busy) == data["sessions"], "incomplete pool coverage")
+    return dict(sessions=data["sessions"], peakCallsPerSession=peak, overlappingStarts=overlaps)
+
+
 def measure(dotnet, args, number, arm):
     transport, _, mode = arm.partition(":")
     window = mode if args.scenario == "windows" else None
@@ -551,6 +573,9 @@ def measure(dotnet, args, number, arm):
         args = copy(args)
         args.policy = mode
         args.rotation = (number - 1) % 3
+    if args.scenario == "fanout":
+        args = copy(args)
+        args.sessions = {"single": 1, "pool": args.sessions, "wide": args.concurrency}[mode]
     if args.scenario == "builds" and mode == "base":
         args = copy(args)
         args.dll = args.baseline_dll
@@ -583,6 +608,8 @@ def measure(dotnet, args, number, arm):
             stats["linkTx"] = tx
             delta[direction] = stats
     result = validate(data, args, transport, folder, window) | dict(round=number, arm=arm, network=delta)
+    if args.scenario == "fanout":
+        result["pool"] = pool_load(data)
     result["receiveBufferOverflows"] = sum(v["protocol"]["UdpRcvbufErrors"] for v in delta.values())
     if args.scenario == "builds":
         result["probeSha256"] = digest(args.dll)
@@ -616,6 +643,8 @@ def run_order(scenario, rounds):
     plan = []
     for i in range(rounds):
         choices = [f"quic:{k}" for k in WINDOWS] if scenario == "windows" else ["tcp", "quic", "quic-split"]
+        if scenario == "fanout":
+            choices = ["quic:single", "quic:pool", "quic:wide"]
         start = (i // 2) % 3
         order = choices[start:] + choices[:start]
         if i % 2:
@@ -635,6 +664,8 @@ def controls(rows, plan, scenario):
                        for top, bottom in (("isolated", "striped"), ("striped", "balanced"))]
     elif scenario == "builds":
         comparisons = [(arm + ":head", arm + ":base") for arm in ("quic", "quic-split")]
+    elif scenario == "fanout":
+        comparisons = [("quic:wide", "quic:pool"), ("quic:pool", "quic:single"), ("quic:wide", "quic:single")]
     elif scenario == "windows":
         comparisons = [("quic:stream", "quic:baseline"), ("quic:connection", "quic:baseline")]
     else:
@@ -697,7 +728,7 @@ def main():
     plan = run_order(args.scenario, args.rounds)
     params = {key: value for key, value in vars(args).items() if key not in ("output", "dll", "baseline_dll")}
     save(args.output / "manifest.json", dict(
-        schema=7, parameters=params, order=plan, load="closed-loop-mixed", latencyUnit="us",
+        schema=8, parameters=params, order=plan, load="closed-loop-mixed", latencyUnit="us",
         utcStart=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), runnerUid=os.getuid(),
         kernel=platform.release(), architecture=platform.machine(), python=platform.python_version(),
         workflowSha=os.environ.get("GITHUB_SHA"), scriptSha256=digest(Path(__file__)),
