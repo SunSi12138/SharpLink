@@ -179,12 +179,12 @@ internal static class Program
         {
             if (transport != "quic" || mapping is not null || io is not null || ProbeWindow.Selected is not null ||
                 workload != "mixed" || count != 3000 || warmup != 0 || concurrency is not (16 or 64))
-                throw new ArgumentException("QUIC parent controls require the balanced mixed shards workload.");
+                throw new ArgumentException("QUIC parent controls require a balanced mixed workload.");
             expectedConnections = parents switch
             {
                 "1" when sessions == concurrency => 1,
                 "3" when sessions == 3 || sessions == concurrency => 3,
-                "8" when sessions == concurrency => 8,
+                "8" when (concurrency, sessions) is (16, 8 or 12 or 16) or (64, 8 or 16 or 64) => 8,
                 _ => throw new ArgumentException("Unsupported QUIC parent and session counts.")
             };
         }
