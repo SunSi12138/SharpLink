@@ -23,6 +23,7 @@ import time
 
 
 KINDS = ("unary", "named", "duplex")
+SHARD_PARENTS = {"quic:split": 3, "quic:shared": 1, "quic:three": 3, "quic:eight": 8}
 SERVER = "192.0.2.1"
 CLIENT = "192.0.2.2"
 SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
@@ -43,8 +44,10 @@ def options():
     parser.add_argument("--dll", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--mode", choices=("smoke", "p99"), required=True)
-    parser.add_argument("--scenario", choices=("paired", "connections", "offloads", "windows", "builds", "mapping", "fanout", "workers", "cohort"), default="paired",
-                        help="Compare transports, topology, virtual offloads, receive windows, QUIC builds, session mapping, pool size, worker assignment or prepared pools across builds")
+    parser.add_argument("--scenario", choices=("paired", "connections", "offloads", "windows", "builds", "mapping",
+                                              "fanout", "workers", "cohort", "shards"), default="paired",
+                        help="Compare transports, topology, virtual offloads, receive windows, QUIC builds, session "
+                             "mapping, pool size, worker assignment, prepared pools across builds or QUIC parent counts")
     parser.add_argument("--baseline-dll", type=Path, help="Reference probe from a compatible build")
     parser.add_argument("--clean-link", action="store_true", help="Compare builds without netem delay or loss")
     parser.add_argument("--measure-pressure", action="store_true",
@@ -60,8 +63,11 @@ def options():
     parser.add_argument("--timeout-seconds", type=int, default=180, help="Per client process")
     args = parser.parse_args()
     smoke = args.mode == "smoke"
-    for key, value in dict(rounds=1 if smoke else 3, count=24 if smoke else 3000,
-                           warmup=3 if smoke else 30, concurrency=6 if smoke else 16).items():
+    defaults = dict(rounds=1 if smoke else 3, count=24 if smoke else 3000,
+                    warmup=3 if smoke else 30, concurrency=6 if smoke else 16)
+    if args.scenario == "shards":
+        defaults.update(rounds=4, warmup=0)
+    for key, value in defaults.items():
         if getattr(args, key) is None:
             setattr(args, key, value)
     if not (1 <= args.rounds <= 20 and 1 <= args.sessions <= args.concurrency <= 1024
@@ -79,6 +85,9 @@ def options():
         parser.error("session mapping requires exactly three sessions")
     if args.scenario == "cohort" and not (2 <= args.sessions <= 64 and args.rounds % 2 == 0):
         parser.error("cohort needs 2-64 sessions and an even number of rounds")
+    if args.scenario == "shards" and not (args.mode == "p99" and args.rounds in (4, 8) and args.sessions == 3
+                                          and args.concurrency in (16, 64) and args.count == 3000 and args.warmup == 0):
+        parser.error("shards requires p99, 4 or 8 rounds, 3 sessions, concurrency 16 or 64, 3000 calls and no warmup")
     builds = args.scenario in ("builds", "cohort")
     if builds != (args.baseline_dll is not None) or (args.clean_link and args.scenario != "builds"):
         parser.error("builds and cohort require --baseline-dll. Only builds accepts --clean-link")
@@ -258,20 +267,30 @@ def wipe(credential):
     credential[:] = bytes(len(credential))
 
 
-@contextlib.contextmanager
-def probe(name, dotnet, args, role, transport, folder, ca, port, credential, window):
-    # Only trusted system tools run elevated. Drop all groups and capabilities before
-    # running dotnet, with no inherited runner environment or service credentials.
+def probe_settings(args, role, transport, window):
     settings = () if transport == "tcp" else ("SHARPLINK_QUIC_COUNTERS=1",)
     if window:
         require(transport == "quic" and window in WINDOWS, "invalid receive window arm")
         settings += (f"SHARPLINK_QUIC_WINDOW={window}",)
     if args.scenario == "workers" and role == "client" and args.policy != "balanced":
         settings += (f"SHARPLINK_QUIC_MAPPING={args.policy}/0",)
+    if args.scenario == "shards":
+        require(transport == "quic" and not window and args.parents in SHARD_PARENTS.values(),
+                "invalid shard configuration")
+        if role == "client":
+            settings += (f"SHARPLINK_QUIC_PARENTS={args.parents}",)
     if args.scenario == "mapping":
         settings += ("SHARPLINK_QUIC_IO=1",)
         if role == "client" and args.policy != "balanced":
             settings += (f"SHARPLINK_QUIC_MAPPING={args.policy}/{args.rotation}",)
+    return settings
+
+
+@contextlib.contextmanager
+def probe(name, dotnet, args, role, transport, folder, ca, port, credential, window):
+    # Only trusted system tools run elevated. Drop all groups and capabilities before
+    # running dotnet, with no inherited runner environment or service credentials.
+    settings = probe_settings(args, role, transport, window)
     command = ns_command(name, "setpriv", f"--reuid={os.getuid()}", f"--regid={os.getgid()}",
                          "--clear-groups", "--bounding-set=-all", "--no-new-privs", "--",
                          system("env"), "-i", f"HOME={Path.home()}", f"PATH={SYSTEM_PATH}",
@@ -417,18 +436,24 @@ def validate_server(report, data, args):
         "measuredPerSession": dict(hits), "warmupPerSession": dict(warm)}
 
 
-def validate_streams(client, server, transport, count):
-    for ids in (client, server):
-        parsed = [re.fullmatch(r"([0-9a-f]{32})/([0-9]+)", item) for item in ids]
-        require(len(parsed) == count and all(parsed), "invalid QUIC session IDs")
-        parents = {item[1] for item in parsed}
-        numbers = sorted(int(item[2]) for item in parsed)
-        if transport == "quic":
-            require(len(parents) == 1 and numbers == [4 * i for i in range(count)],
-                    "expected one parent with distinct client-initiated bidirectional streams")
-        else:
-            require(transport == "quic-split" and len(parents) == count and numbers == [0] * count,
-                    "expected one physical connection per session")
+def validate_streams(client, server, transport, count, parents=None):
+    if parents is None:
+        parents = 1 if transport == "quic" else count
+    require(1 <= parents <= count and (transport == "quic" or (transport == "quic-split" and parents == count)),
+            "invalid QUIC topology")
+    size, extra = divmod(count, parents)
+    expected = [size] * (parents - extra) + [size + 1] * extra
+    # Parent GUIDs cannot be joined across processes. Each side must independently
+    # contain exactly the same balanced distribution of complete stream sequences.
+    for side, ids in (("client", client), ("server", server)):
+        groups = {}
+        for item in ids:
+            match = re.fullmatch(r"([0-9a-f]{32})/(0|[1-9][0-9]*)", item)
+            require(match, f"invalid {side} QUIC session ID")
+            groups.setdefault(match[1], []).append(int(match[2]))
+        require(sorted(map(len, groups.values())) == expected, f"wrong {side} QUIC parent distribution")
+        for streams in groups.values():
+            require(sorted(streams) == list(range(0, 4 * len(streams), 4)), f"incomplete {side} QUIC streams")
 
 
 def cpu_cost(client, server, count):
@@ -517,19 +542,30 @@ def validate_mapping(data, args, accepted=None):
     require(len(set(routes.values())) == 3, "incomplete dedicated session coverage")
 
 
-def validate(data, args, transport, folder, window):
+def validate_topology(data, args, transport):
+    parents = args.parents if args.scenario == "shards" else (1 if transport == "quic" else args.sessions)
     expected = dict(transport=transport, count=args.count, sessions=args.sessions, concurrency=args.concurrency,
                     warmup=args.warmup, workload="mixed", errors=0, topologyValid=True, authenticated=True,
-                    physicalConnections=1 if transport == "quic" else args.sessions)
+                    physicalConnections=parents)
+    if args.scenario == "shards":
+        require(transport == "quic", "shards requires QUIC")
+        expected.update(dialAttempts=args.sessions, streamsOpened=args.sessions, workers=None)
     for name, value in expected.items():
-        require(data[name] == value, f"unexpected {name}={data[name]!r}, expected {value!r}")
+        require(type(data[name]) is type(value) and data[name] == value,
+                f"unexpected {name}={data[name]!r}, expected {value!r}")
     ids = data["sessionIds"]
     hits = data["callsPerServerSession"]
     require(len(ids) == len(set(ids)) == len(hits) == args.sessions and
-            all(isinstance(n, int) and n > 0 for n in hits.values()) and sum(hits.values()) == args.count,
+            all(type(n) is int and n > 0 for n in hits.values()) and sum(hits.values()) == args.count,
             "incomplete measured session coverage")
     if transport != "tcp":
-        validate_streams(ids, hits, transport, args.sessions)
+        validate_streams(ids, hits, transport, args.sessions, parents)
+
+
+def validate(data, args, transport, folder, window):
+    validate_topology(data, args, transport)
+    ids = data["sessionIds"]
+    hits = data["callsPerServerSession"]
     suites = data["cipherSuites"]
     require(len(suites) == args.sessions and len(set(suites)) == 1 and
             suites[0] in ("TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"),
@@ -611,6 +647,13 @@ def pool_load(data):
     return dict(sessions=data["sessions"], peakCallsPerSession=peak, overlappingStarts=overlaps)
 
 
+def shard_options(args, arm):
+    result = copy(args)
+    result.parents = SHARD_PARENTS[arm]
+    result.sessions = args.sessions if arm == "quic:split" else args.concurrency
+    return result
+
+
 def measure(dotnet, args, number, arm):
     transport, _, mode = arm.partition(":")
     window = mode if args.scenario == "windows" else None
@@ -621,6 +664,8 @@ def measure(dotnet, args, number, arm):
     if args.scenario == "fanout":
         args = copy(args)
         args.sessions = {"single": 1, "pool": args.sessions, "wide": args.concurrency}[mode]
+    if args.scenario == "shards":
+        args = shard_options(args, arm)
     if args.scenario in ("builds", "cohort") and mode == "base":
         args = copy(args)
         args.dll = args.baseline_dll
@@ -654,12 +699,12 @@ def measure(dotnet, args, number, arm):
             stats["linkTx"] = tx
             delta[direction] = stats
     result = validate(data, args, transport, folder, window) | dict(round=number, arm=arm, network=delta)
-    if args.scenario in ("fanout", "workers", "cohort"):
+    if args.scenario in ("fanout", "workers", "cohort", "shards"):
         result["pool"] = pool_load(data)
         if mode == "owned":
             require(result["pool"]["peakCallsPerSession"] == 1, "worker failed to isolate concurrent calls")
     result["receiveBufferOverflows"] = sum(v["protocol"]["UdpRcvbufErrors"] for v in delta.values())
-    if args.scenario in ("builds", "cohort"):
+    if args.scenario in ("builds", "cohort", "shards"):
         result["probeSha256"] = digest(args.dll)
     save(folder / "result.json", result)
     print(json.dumps(result), flush=True)
@@ -670,6 +715,13 @@ def run_order(scenario, rounds):
     if scenario == "paired":
         return [["tcp", "quic"] if i % 2 == 0 else ["quic", "tcp"] for i in range(rounds)]
 
+    if scenario == "shards":
+        # A balanced Latin square. Each arm occupies every position and
+        # immediately precedes every other arm once per four-round block.
+        require(rounds in (4, 8), "incomplete shard block")
+        arms = list(SHARD_PARENTS)
+        return [[arms[(start + step) % 4] for step in (0, 1, 3, 2)]
+                for start in (0, 2, 1, 3) * (rounds // 4)]
     if scenario == "mapping":
         # Alternate which physical topology is first. Exercise all six policy orders.
         policies = ["balanced", "striped", "isolated"]
@@ -709,6 +761,14 @@ def run_order(scenario, rounds):
     return plan
 
 
+def ratio(top, bottom):
+    require(all(type(v) in (int, float) and math.isfinite(v) and v > 0 for v in (top, bottom)),
+            "invalid control measurement")
+    value = top / bottom
+    require(0 < value < math.inf, "invalid control ratio")
+    return value
+
+
 def controls(rows, plan, scenario):
     if scenario == "connections":
         comparisons = [("quic", "tcp"), ("quic-split", "tcp"), ("quic-split", "quic")]
@@ -717,6 +777,11 @@ def controls(rows, plan, scenario):
                        for top, bottom in (("isolated", "striped"), ("striped", "balanced"))]
     elif scenario == "cohort":
         comparisons = [("quic:head", "quic:base")]
+    elif scenario == "shards":
+        require(plan == run_order("shards", len(plan)), "unbalanced shard order")
+        require(len({row["probeSha256"] for row in rows}) == 1, "probe changed during shard comparison")
+        comparisons = [("quic:three", "quic:split"), ("quic:three", "quic:shared"),
+                       ("quic:eight", "quic:three"), ("quic:eight", "quic:split")]
     elif scenario == "builds":
         comparisons = [(arm + ":head", arm + ":base") for arm in ("quic", "quic-split")]
     elif scenario == "workers":
@@ -740,15 +805,14 @@ def controls(rows, plan, scenario):
             a, b = by_arm[top], by_arm[bottom]
             if scenario != "connections" or bottom == "quic":
                 require(a["cipherSuite"] == b["cipherSuite"], "cipher changed within controlled comparison")
-            ratios = dict(throughput=a["throughput"] / b["throughput"],
-                          cpu=a["cpu"]["totalUsPerRpc"] / b["cpu"]["totalUsPerRpc"])
-            if scenario == "cohort":
-                require(min(a["prepareUs"], b["prepareUs"]) > 0, "incomplete pool preparation time")
-                ratios["preparation"] = a["prepareUs"] / b["prepareUs"]
-            if scenario in ("builds", "cohort"):
-                ratios["allocated"] = a["cpu"]["allocatedBytesPerRpc"] / b["cpu"]["allocatedBytesPerRpc"]
+            ratios = dict(throughput=ratio(a["throughput"], b["throughput"]),
+                          cpu=ratio(a["cpu"]["totalUsPerRpc"], b["cpu"]["totalUsPerRpc"]))
+            if scenario in ("cohort", "shards"):
+                ratios["preparation"] = ratio(a["prepareUs"], b["prepareUs"])
+            if scenario in ("builds", "cohort", "shards"):
+                ratios["allocated"] = ratio(a["cpu"]["allocatedBytesPerRpc"], b["cpu"]["allocatedBytesPerRpc"])
             for kind in KINDS:
-                ratios[kind + "P99"] = a["metrics"][kind]["p99Us"] / b["metrics"][kind]["p99Us"]
+                ratios[kind + "P99"] = ratio(a["metrics"][kind]["p99Us"], b["metrics"][kind]["p99Us"])
             results[f"{top}/{bottom}"].append(ratios)
     return {name: dict(ratios=group, median={k: statistics.median(r[k] for r in group) for k in group[0]})
             for name, group in results.items()}

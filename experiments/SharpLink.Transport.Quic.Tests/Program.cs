@@ -61,7 +61,7 @@ internal static class Program
             using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(30));
             return await RunClientAsync(args[1], endpoint, root, int.Parse(args[5]), int.Parse(args[6]),
                 int.Parse(args[7]), args[8], args.Length == 10 ? int.Parse(args[9]) : 12, credential, timeout.Token,
-                ProbeMapping.Read());
+                ProbeMapping.Read(), Environment.GetEnvironmentVariable("SHARPLINK_QUIC_PARENTS"));
         }
         throw new ArgumentException("Unexpected arguments (see README).");
     }
@@ -119,7 +119,8 @@ internal static class Program
         private int _disposed;
         internal readonly System.Collections.Concurrent.ConcurrentQueue<(string Id, string? Suite)> Connected = new();
 
-        internal bool NoRedials => _attempts == sessions;
+        internal int DialAttempts => Volatile.Read(ref _attempts);
+        internal int? StreamsOpened => (factory as QuicClientTransportFactory)?.StreamsOpened;
         internal int PhysicalConnections => factory is QuicClientTransportFactory quic
             ? quic.ConnectionsOpened
             : Connected.Count;
@@ -153,7 +154,7 @@ internal static class Program
 
     internal static async Task<int> RunClientAsync(string transport, IPEndPoint endpoint, X509Certificate2 root,
         int sessions, int concurrency, int count, string workload, int warmup,
-        ProbeCredential? credential, CancellationToken token, ProbeMapping? mapping = null)
+        ProbeCredential? credential, CancellationToken token, ProbeMapping? mapping = null, string? parents = null)
     {
         if (mapping?.UsesWorkers == true)
         {
@@ -173,10 +174,24 @@ internal static class Program
         if (credential is null && !IPAddress.IsLoopback(endpoint.Address))
             throw new InvalidOperationException("Missing non-loopback client authentication.");
         var io = CreateIoObserver();
+        var expectedConnections = transport == "quic" ? 1 : sessions;
+        if (parents is not null)
+        {
+            if (transport != "quic" || mapping is not null || io is not null || ProbeWindow.Selected is not null ||
+                workload != "mixed" || count != 3000 || warmup != 0 || concurrency is not (16 or 64))
+                throw new ArgumentException("QUIC parent controls require the balanced mixed shards workload.");
+            expectedConnections = parents switch
+            {
+                "1" when sessions == concurrency => 1,
+                "3" when sessions == 3 || sessions == concurrency => 3,
+                "8" when sessions == concurrency => 8,
+                _ => throw new ArgumentException("Unsupported QUIC parent and session counts.")
+            };
+        }
         await using var factory = new ObservedFactory(sessions, transport == "tcp"
             ? new SocketClientTransportFactory(endpoint, tlsOptions: TestCertificates.ClientTls(root))
             : new QuicClientTransportFactory(endpoint, "localhost", root, ProbeWindow.Selected?.Create(),
-                physicalConnections: transport == "quic-split" ? sessions : 1), io);
+                physicalConnections: expectedConnections), io);
         await using var clients = new ProbeClients(mapping);
         clients.Build(factory, sessions, credential, transport == "tcp" ? trace : null);
         var timer = Stopwatch.StartNew();
@@ -253,22 +268,21 @@ internal static class Program
             : connected.Select(item => item.Suite ?? throw new InvalidDataException("Missing QUIC cipher suite.")).ToArray();
         var callsPerServerSession = serverSessionIds.OfType<string>().CountBy(id => id).ToDictionary();
         var physicalConnections = factory.PhysicalConnections;
-        var topologyValid = factory.NoRedials && finalReady == sessions && sessionIds.Length == sessions &&
-            sessionIds.Distinct().Count() == sessions && physicalConnections == (transport == "quic" ? 1 : sessions) &&
+        var dialAttempts = factory.DialAttempts;
+        var streamsOpened = factory.StreamsOpened;
+        var topologyValid = dialAttempts == sessions && finalReady == sessions && sessionIds.Length == sessions &&
+            sessionIds.Distinct().Count() == sessions && physicalConnections == expectedConnections &&
             callsPerServerSession.Count == sessions && callsPerServerSession.Values.Sum() == sample.Length &&
             setupSessions.IsSubsetOf(callsPerServerSession.Keys) &&
             (mapping is null || mapping.Verify(transport, sessionIds, serverSessionIds, workers)) &&
-            (transport switch
-            {
-                "tcp" => true,
-                "quic" => MatchingStreams(sessionIds, callsPerServerSession.Keys),
-                "quic-split" => SeparateConnections(sessionIds) && SeparateConnections(callsPerServerSession.Keys),
-                _ => false
-            });
+            (transport == "tcp" || (streamsOpened == sessions &&
+                ValidStreams(sessionIds, sessions, expectedConnections) &&
+                ValidStreams(callsPerServerSession.Keys, sessions, expectedConnections)));
         Console.WriteLine(JsonSerializer.Serialize(new
         {
             transport, runtime = Environment.Version.ToString(), pid = Environment.ProcessId, sessions, authenticated,
-            physicalConnections, sessionIds, callsPerServerSession, topologyValid, concurrency, workload, warmup, count, errors,
+            physicalConnections, dialAttempts, streamsOpened, sessionIds, callsPerServerSession, topologyValid,
+            concurrency, workload, warmup, count, errors,
             connectUs, prepareUs, firstCallUs, elapsedSeconds, throughput = sample.Length / elapsedSeconds,
             p50Us = Percentile(0.5), p95Us = Percentile(0.95), p99Us = Percentile(0.99), latencyUs, operations,
             serverSessionIds, cipherSuites, cpu, window = ProbeWindow.Selected,
@@ -277,37 +291,28 @@ internal static class Program
         return errors == 0 && topologyValid && sample.Length == count && cipherSuites.Length == sessions ? 0 : 1;
     }
 
-    private static bool SeparateConnections(IEnumerable<string> ids)
+    // Parent GUIDs are process-local. Check each side independently, including
+    // stream numbering within every group even when several groups have equal size.
+    private static bool ValidStreams(IEnumerable<string> ids, int sessions, int parents)
     {
-        var parents = new HashSet<Guid>();
+        var groups = new Dictionary<Guid, HashSet<int>>();
         foreach (var id in ids)
         {
-            if (id.Length != 34 || !id.EndsWith("/0", StringComparison.Ordinal) ||
-                !Guid.TryParseExact(id.AsSpan(0, 32), "N", out var parent) || !parents.Add(parent))
+            if (id.Length < 34 || id[32] != '/' || !Guid.TryParseExact(id.AsSpan(0, 32), "N", out var parent) ||
+                !int.TryParse(id.AsSpan(33), out var stream) || id != $"{parent:N}/{stream}")
+                return false;
+            if (!groups.TryGetValue(parent, out var streams))
+            {
+                streams = [];
+                groups.Add(parent, streams);
+            }
+            if (!streams.Add(stream))
                 return false;
         }
-        return true;
-    }
-
-    // Parent GUIDs are local to each process; QUIC stream IDs agree across the wire.
-    private static bool MatchingStreams(IEnumerable<string> client, IEnumerable<string> server)
-    {
-        static HashSet<long> Streams(IEnumerable<string> ids)
-        {
-            string? parent = null;
-            var streams = new HashSet<long>();
-            foreach (var id in ids)
-            {
-                var parts = id.Split('/');
-                if (parts.Length != 2 || !Guid.TryParseExact(parts[0], "N", out _) ||
-                    !long.TryParse(parts[1], out var stream) || !streams.Add(stream))
-                    throw new InvalidDataException("Invalid QUIC session identifier.");
-                parent ??= parts[0];
-                if (parent != parts[0])
-                    throw new InvalidDataException("Multiple QUIC connections observed.");
-            }
-            return streams;
-        }
-        return Streams(client).SetEquals(Streams(server));
+        var min = sessions / parents;
+        var max = (sessions + parents - 1) / parents;
+        return groups.Count == parents && groups.Values.All(streams =>
+            streams.Count >= min && streams.Count <= max &&
+            streams.SetEquals(Enumerable.Range(0, streams.Count).Select(i => 4 * i)));
     }
 }
