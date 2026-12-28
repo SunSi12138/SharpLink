@@ -60,7 +60,8 @@ internal sealed class ProbeClients(ProbeMapping? mapping) : IAsyncDisposable
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
-    internal void Build(IClientTransportFactory factory, int sessions, ProbeCredential? credential, ProbeTlsLog? trace)
+    internal void Build(IClientTransportFactory factory, int sessions, ProbeCredential? credential, ProbeTlsLog? trace,
+        int? initialConcurrency = null)
     {
         _size = mapping is null ? sessions : 1;
         for (var i = 0; i < sessions / _size; i++)
@@ -72,7 +73,12 @@ internal sealed class ProbeClients(ProbeMapping? mapping) : IAsyncDisposable
                 builder.UseAuthenticator(credential.Client());
             var client = builder.UseTransport(mapping is null ? factory : new BorrowedTransport(factory))
                 .UseRequestTimeout(TimeSpan.FromSeconds(15))
-                .UseConnectionPool(pool => pool.MinConnections = pool.MaxConnections = _size).Build();
+                .UseConnectionPool(pool =>
+                {
+                    pool.MinConnections = pool.MaxConnections = _size;
+                    if (initialConcurrency is { } limit)
+                        pool.MaxConcurrentInitialConnections = limit;
+                }).Build();
             _clients.Add(client);
             _proxies.Add(client.CreateProxy<IProbeService>(new RpcProxyOptions { BalancePreparedEndpoints = true }));
         }
