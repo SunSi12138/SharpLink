@@ -25,7 +25,7 @@ python3 "$project/run-netem.py" --dll "$dll" --mode p99 --output artifacts/quic-
 | `--rounds` | 1 | 3 | 1–20 轮，每轮各一次 TCP 和 QUIC |
 | `--count` | 24 | 3000 | 每传输每轮的测量 RPC 总数，须为 3 的倍数，正式模式至少 300，最多 1,000,000 |
 | `--warmup` | 3 | 30 | 每次运行另有一次首调，之后串行预热 0–10,000 次 |
-| `--sessions` | 3 | 3 | 1–64 个固定 SharpLink 会话，TCP 使用相同数量的 TLS 连接，QUIC 复用一个父连接 |
+| `--sessions` | 3 | 3 | 1–64 个固定 SharpLink 会话，TCP 使用相同数量的 TLS 连接，默认 QUIC 复用一个父连接，独占对照使用等量物理连接 |
 | `--concurrency` | 6 | 16 | 并发和测量总数均须至少等于会话数，并发上限 1024 |
 | `--delay-ms` | 20 | 20 | 两端各自出口增加 1–250 毫秒固定延迟，默认额外 RTT 约 40 毫秒 |
 | `--loss-pct` | 0.1 | 0.1 | 每方向独立随机丢包百分比，0.01–1 |
