@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.IO.Pipelines;
 using System.Runtime.CompilerServices;
 
@@ -38,7 +37,17 @@ public sealed class QuicSessionConnection : ITransportConnection
     public TlsCipherSuite NegotiatedCipherSuite => _parent.Connection.NegotiatedCipherSuite;
 
     /// <summary>Reset only this session. The owner must still dispose it.</summary>
-    public void Abort() => _stream.Abort(QuicAbortDirection.Both, QuicTransport.StreamError);
+    public void Abort()
+    {
+        try
+        {
+            _stream.Abort(QuicAbortDirection.Both, QuicTransport.StreamError);
+        }
+        finally
+        {
+            Output.Complete();
+        }
+    }
 
     public ValueTask DisposeAsync()
     {
@@ -180,27 +189,97 @@ public sealed class QuicSessionConnection : ITransportConnection
     internal sealed class SessionWriter(Stream stream) : PipeWriter
     {
         private static readonly Action<object?> CancelWrite = static state => ((CancellationTokenSource)state!).Cancel();
-        private readonly ArrayBufferWriter<byte> _bytes = new();
-        private readonly CancellationTokenSource _stop = new();
-        private CancellationTokenSource? _idleWrite;
-        private int _completed;
 
-        public override bool CanGetUnflushedBytes => true;
-        public override long UnflushedBytes => _bytes.WrittenCount;
-        public override void Advance(int bytes) => _bytes.Advance(bytes);
+        // Leave room for a 64 KiB payload plus framing. A large burst must not set
+        // the permanent capacity of every long-lived session.
+        private const int MaxRetainedBytes = 80 * 1024;
 
-        public override Memory<byte> GetMemory(int sizeHint = 0)
+        private sealed class WriteBuffer
         {
-            ObjectDisposedException.ThrowIf(Volatile.Read(ref _completed) != 0, this);
-            return _bytes.GetMemory(sizeHint);
+            private byte[] _regular = [];
+            private byte[] _active = [];
+
+            // Only this session can reuse a burst buffer, and only until the GC collects it.
+            private WeakReference<byte[]>? _large;
+
+            internal int WrittenCount { get; private set; }
+            internal ReadOnlyMemory<byte> Written => _active.AsMemory(0, WrittenCount);
+            internal int Capacity => _active.Length;
+
+            internal Memory<byte> GetMemory(int sizeHint)
+            {
+                ArgumentOutOfRangeException.ThrowIfNegative(sizeHint);
+                sizeHint = Math.Max(1, sizeHint);
+                if (sizeHint > _active.Length - WrittenCount)
+                    Grow(checked(WrittenCount + sizeHint));
+                return _active.AsMemory(WrittenCount);
+            }
+
+            private void Grow(int required)
+            {
+                byte[] next;
+                if (required <= MaxRetainedBytes)
+                {
+                    var capacity = Math.Clamp(_regular.Length * 2, 256, MaxRetainedBytes);
+                    next = _regular = new byte[Math.Max(required, capacity)];
+                }
+                else if (_large is not null && _large.TryGetTarget(out var cached) && cached.Length >= required)
+                {
+                    next = cached;
+                }
+                else
+                {
+                    // The send pump requests one complete batch. Grow geometrically
+                    // only for producers appending to an already large batch.
+                    var capacity = _active.Length > MaxRetainedBytes
+                        ? Math.Max(required, (int)Math.Min(Array.MaxLength, 2L * _active.Length))
+                        : required;
+                    next = new byte[capacity];
+                    if (_large is null)
+                        _large = new WeakReference<byte[]>(next);
+                    else
+                        _large.SetTarget(next);
+                }
+
+                _active.AsSpan(0, WrittenCount).CopyTo(next);
+                _active = next;
+            }
+
+            internal void Advance(int count)
+            {
+                if ((uint)count > (uint)(_active.Length - WrittenCount))
+                    throw new ArgumentOutOfRangeException(nameof(count));
+                WrittenCount += count;
+            }
+
+            internal void Reset()
+            {
+                WrittenCount = 0;
+                _active = _regular;
+            }
         }
 
+        private WriteBuffer? _buffer = new();
+        private readonly CancellationTokenSource _stop = new();
+        private CancellationTokenSource? _idleWrite;
+        private int _pendingBytes;
+
+        private WriteBuffer Buffer =>
+            Volatile.Read(ref _buffer) ?? throw new ObjectDisposedException(nameof(SessionWriter));
+
+        internal int RetainedBufferCapacityForTests => Volatile.Read(ref _buffer)?.Capacity ?? 0;
+        public override bool CanGetUnflushedBytes => true;
+        public override long UnflushedBytes => Volatile.Read(ref _buffer)?.WrittenCount ?? Volatile.Read(ref _pendingBytes);
+        public override void Advance(int bytes) => Buffer.Advance(bytes);
+        public override Memory<byte> GetMemory(int sizeHint = 0) => Buffer.GetMemory(sizeHint);
         public override Span<byte> GetSpan(int sizeHint = 0) => GetMemory(sizeHint).Span;
         public override void CancelPendingFlush() => _stop.Cancel();
 
         public override void Complete(Exception? exception = null)
         {
-            if (Interlocked.Exchange(ref _completed, 1) == 0)
+            // A producer may still be copying into GetSpan, or awaiting the stream.
+            // Detach without mutating the producer's buffer or returning exposed memory to a pool.
+            if (Interlocked.Exchange(ref _buffer, null) is not null)
             {
                 Interlocked.Exchange(ref _idleWrite, null)?.Dispose();
                 _stop.Cancel();
@@ -210,7 +289,9 @@ public sealed class QuicSessionConnection : ITransportConnection
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
         public override async ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default)
         {
-            ObjectDisposedException.ThrowIf(Volatile.Read(ref _completed) != 0, this);
+            var buffer = Buffer;
+            // Complete can detach _buffer while the stream still owns these bytes.
+            Volatile.Write(ref _pendingBytes, buffer.WrittenCount);
             var flush = Interlocked.Exchange(ref _idleWrite, null) ?? new CancellationTokenSource();
             var succeeded = false;
             try
@@ -220,7 +301,7 @@ public sealed class QuicSessionConnection : ITransportConnection
                 using (_stop.Token.UnsafeRegister(CancelWrite, flush))
                 using (cancellationToken.UnsafeRegister(CancelWrite, flush))
                 {
-                    await stream.WriteAsync(_bytes.WrittenMemory, flush.Token).ConfigureAwait(false);
+                    await stream.WriteAsync(buffer.Written, flush.Token).ConfigureAwait(false);
                 }
                 succeeded = true;
                 return new FlushResult(isCanceled: false, isCompleted: false);
@@ -231,7 +312,8 @@ public sealed class QuicSessionConnection : ITransportConnection
             }
             finally
             {
-                _bytes.ResetWrittenCount();
+                buffer.Reset();
+                Volatile.Write(ref _pendingBytes, 0);
                 // The write has completed and neither input can still cancel the source.
                 // Drop any remaining transport registrations. Never reset a caller's source.
                 if (!succeeded || !flush.TryReset())
@@ -240,7 +322,7 @@ public sealed class QuicSessionConnection : ITransportConnection
                 {
                     // Complete may have drained the slot while the producer owned it.
                     Interlocked.Exchange(ref _idleWrite, flush);
-                    if (Volatile.Read(ref _completed) != 0)
+                    if (Volatile.Read(ref _buffer) is null)
                         Interlocked.Exchange(ref _idleWrite, null)?.Dispose();
                 }
             }
