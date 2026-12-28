@@ -337,9 +337,8 @@ internal sealed partial class SharpLinkClient
                 if (Interlocked.Decrement(ref _initialConnectCoordinatorCount) == 0 &&
                     Volatile.Read(ref _stopping) == 0 && !_client._shutdownCts.IsCancellationRequested)
                 {
-                    // A sibling can release its initial reservation while this coordinator is still
-                    // active. Its observer intentionally defers reconciliation, so perform the
-                    // hand-off reconciliation once the final coordinator exits.
+                    // Observers defer reconciliation while a coordinator is active.
+                    // The last one must account for reservations released by its siblings.
                     EnsureMinimumReadyEndpoints();
                 }
             }
@@ -526,10 +525,8 @@ internal sealed partial class SharpLinkClient
             finally
             {
                 if (ownsDialReservation)
-                {
                     lock (_gate)
                         endpoint.ConnectingCount--;
-                }
             }
             if (connectFailure is not null)
                 await RethrowAfterFailedConnectionCleanupAsync(connectFailure, transport, connection, session)
