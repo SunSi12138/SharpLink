@@ -930,6 +930,11 @@ class FairnessTests(unittest.TestCase):
         full = net | dict(protocol=net["protocol"] | dict(UdpInErrors=63, UdpRcvbufErrors=63))
         with self.assertRaisesRegex(runner["FailedArm"], "63 UDP receive buffer overflows"):
             check(folder, dict(serverToClient=net, clientToServer=full))
+        loss = net | dict(linkTx=dict(dropped=20, errors=0))
+        with self.assertRaisesRegex(runner["FailedArm"], "20 link drops"):
+            check(folder, dict(serverToClient=loss, clientToServer=net))
+        with self.assertRaisesRegex(runner["FailedArm"], "63 UDP receive buffer overflows, 20 link drops"):
+            check(folder, dict(serverToClient=loss, clientToServer=full))
         wrong = full | dict(protocol=full["protocol"] | dict(UdpInErrors=64))
         with self.assertRaisesRegex(RuntimeError, "unexplained receive loss"):
             check(folder, dict(serverToClient=net, clientToServer=wrong))

@@ -802,8 +802,9 @@ def shard_options(args, arm):
 
 def check_fairness_network(folder, delta):
     overflow = sum(check_udp_errors(stats["protocol"]) for stats in delta.values())
-    if overflow:
-        raise FailedArm(f"{folder.name}: {overflow} UDP receive buffer overflows")
+    dropped = sum(stats["linkTx"]["dropped"] for stats in delta.values())
+    if overflow or dropped:
+        raise FailedArm(f"{folder.name}: {overflow} UDP receive buffer overflows, {dropped} link drops")
     fairness.check_network(delta)
 
 
@@ -863,7 +864,8 @@ def measure(dotnet, args, number, arm):
                 require(args.mode == "smoke" or stats["dropped"] > 0, f"no observed drops on {name}")
             tx = {k: after[name]["linkTx"][k] - before[name]["linkTx"][k]
                   for k in ("bytes", "packets", "dropped", "errors")}
-            require(tx["bytes"] > 0 and tx["packets"] > 0 and tx["dropped"] == tx["errors"] == 0,
+            require(tx["bytes"] > 0 and tx["packets"] > 0 and tx["errors"] == 0 and
+                    (tx["dropped"] == 0 or (args.scenario == "fairness" and tx["dropped"] > 0)),
                     f"no egress traffic or unexpected link loss on {name}: {tx}")
             stats["linkTx"] = tx
             delta[direction] = stats
