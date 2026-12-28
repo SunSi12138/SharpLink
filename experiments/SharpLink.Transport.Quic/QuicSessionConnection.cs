@@ -34,6 +34,7 @@ public sealed class QuicSessionConnection : ITransportConnection
     public PipeWriter Output { get; }
     public SslProtocols SslProtocol => _parent.Connection.SslProtocol;
     public SslApplicationProtocol NegotiatedProtocol => _parent.Connection.NegotiatedApplicationProtocol;
+    public TlsCipherSuite NegotiatedCipherSuite => _parent.Connection.NegotiatedCipherSuite;
 
     /// <summary>Reset only this session. The owner must still dispose it.</summary>
     public void Abort() => _stream.Abort(QuicAbortDirection.Both, QuicTransport.StreamError);

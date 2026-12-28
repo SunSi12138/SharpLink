@@ -42,6 +42,8 @@ def options():
     parser.add_argument("--dll", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--mode", choices=("smoke", "p99"), required=True)
+    parser.add_argument("--scenario", choices=("paired", "connections", "offloads"), default="paired",
+                        help="Default TCP/QUIC, matched physical connections, or clean-link offload controls")
     parser.add_argument("--rounds", type=int)
     parser.add_argument("--count", type=int, help="Measured calls per transport and round (multiple of 3)")
     parser.add_argument("--warmup", type=int)
@@ -64,6 +66,13 @@ def options():
             and 0.01 <= args.loss_pct <= 1 and 10 <= args.timeout_seconds <= 1800
             and 1 <= args.seed <= 2**31 - 50):
         parser.error("invalid bounds, see README.md")
+    if args.scenario != "paired" and not 2 <= args.sessions <= 16:
+        parser.error("connection controls require 2-16 sessions")
+    if args.scenario == "offloads":
+        if (args.delay_ms, args.loss_pct, args.seed) != (20, 0.1, 7331):
+            parser.error("clean-link controls do not accept netem parameters")
+        args.delay_ms = args.loss_pct = 0
+        args.seed = None
     args.dll = args.dll.resolve(strict=True)
     args.output = args.output.resolve()
     return args
@@ -102,7 +111,7 @@ def on_signal(number, _frame):
 
 
 @contextlib.contextmanager
-def network(folder):
+def network(folder, enabled):
     suffix = secrets.token_hex(8)
     peers = [(f"sl-s-{suffix}", SERVER), (f"sl-c-{suffix}", CLIENT)]
     created = []
@@ -120,10 +129,11 @@ def network(folder):
             ip("-n", name, "link", "set", "lo", "up")
             ip("-n", name, "addr", "add", f"{address}/30", "dev", "rpc0")
             ip("-n", name, "link", "set", "rpc0", "mtu", "1500", "up")
-            run(*ns_command(name, "ethtool", "-K", "rpc0", "tso", "off", "gso", "off", "gro", "off",
-                            "tx-udp-segmentation", "off"))
+            mode = "on" if enabled else "off"
+            run(*ns_command(name, "ethtool", "-K", "rpc0", "tso", mode, "gso", mode, "gro", mode,
+                            "tx-udp-segmentation", mode))
             flags = run(*ns_command(name, "ethtool", "-k", "rpc0"))
-            verify_offloads(flags, name)
+            verify_offloads(flags, name, enabled)
             details[name] = dict(address=address, offloads=flags,
                                  links=json.loads(ip("-n", name, "-j", "addr", "show")))
         save(folder / "network.json", details)
@@ -145,22 +155,38 @@ def network(folder):
         require(not errors, f"namespace cleanup incomplete: {errors}")
 
 
-def verify_offloads(flags, name):
+def verify_offloads(flags, name, enabled=False):
+    state = "on" if enabled else "off"
     for feature in ("tcp-segmentation-offload", "generic-segmentation-offload", "generic-receive-offload",
                     "tx-udp-segmentation"):
-        require(re.search(rf"^\s*{feature}: off(?: \[fixed\])?$", flags, re.MULTILINE),
-                f"{feature} not verified off in {name}")
+        require(re.search(rf"^\s*{feature}: {state}(?: \[fixed\])?$", flags, re.MULTILINE),
+                f"{feature} not verified {state} in {name}")
 
 
 def configure(names, args, number, folder):
     config = {}
     for index, name in enumerate(names):
-        params = ["limit", "10000", "delay", f"{args.delay_ms}ms", "loss", "random", f"{args.loss_pct:g}%"]
-        params += ["seed", str(args.seed + 2 * (number - 1) + index)]
+        params = ["limit", "10000"]
+        if args.scenario != "offloads":
+            params += ["delay", f"{args.delay_ms}ms", "loss", "random", f"{args.loss_pct:g}%"]
+            params += ["seed", str(args.seed + 2 * (number - 1) + index)]
         run(*ns_command(name, "tc", "qdisc", "add", "dev", "rpc0", "root", "netem", *params))
         config[name] = params
     save(folder / "netem.json", config)
     return config
+
+
+def protocol_counters(text):
+    # These are per-namespace Linux counters. UDP has no retransmission
+    # accounting. A netem drop or a UDP datagram is not a QUIC loss event.
+    result = {}
+    for protocol, keys in (("Tcp", ("OutSegs", "RetransSegs")),
+                           ("Udp", ("OutDatagrams", "InErrors", "RcvbufErrors", "SndbufErrors"))):
+        header, values = [row.split()[1:] for row in text.splitlines() if row.startswith(protocol + ":")]
+        fields = dict(zip(header, values, strict=True))
+        for k in keys:
+            result[protocol + k] = int(fields[k])
+    return result
 
 
 def counters(config, folder, phase):
@@ -168,14 +194,18 @@ def counters(config, folder, phase):
     for name, params in config.items():
         text = run(*ns_command(name, "tc", "-s", "qdisc", "show", "dev", "rpc0"))
         match = re.search(r"Sent (\d+) bytes (\d+) pkt \(dropped (\d+),", text)
-        require(text.startswith("qdisc netem ") and "delay " in text and "loss " in text and match,
-                f"missing netem configuration or counters on {name}: {text}")
-        require(re.search(r"\bseed " + params[-1] + r"\b", text), f"unexpected netem seed on {name}: {text}")
+        require(text.startswith("qdisc netem ") and match, f"missing netem counters on {name}: {text}")
+        shaped = "seed" in params
+        require(("delay " in text) == shaped and ("loss " in text) == shaped,
+                f"wrong network profile on {name}: {text}")
+        if shaped:
+            require(re.search(r"\bseed " + params[-1] + r"\b", text), f"unexpected netem seed on {name}: {text}")
         size, packets, dropped = map(int, match.groups())
         link, = json.loads(ip("-n", name, "-j", "-s", "link", "show", "dev", "rpc0"))
         require(link["ifname"] == "rpc0", f"unexpected link in {name}")
         tx = link["stats64"]["tx"]
-        result[name] = dict(bytes=size, packets=packets, dropped=dropped, raw=text, linkTx=tx)
+        protocol = protocol_counters(run(*ns_command(name, "cat", "/proc/net/snmp")))
+        result[name] = dict(bytes=size, packets=packets, dropped=dropped, raw=text, linkTx=tx, protocol=protocol)
     save(folder / f"qdisc-{phase}.json", result)
     return result
 
@@ -219,6 +249,8 @@ def probe(name, dotnet, args, role, transport, folder, ca, port, credential):
                          str(dotnet), str(args.dll), role, transport, SERVER, str(port), str(ca))
     if role == "client":
         command += (str(args.sessions), str(args.concurrency), str(args.count), "mixed", str(args.warmup))
+    else:
+        command += (str(args.count),)
     with (folder / f"{role}.stdout").open("wb") as out, (folder / f"{role}.stderr").open("wb") as err:
         proc = subprocess.Popen(command, stdin=subprocess.PIPE, bufsize=0, stdout=out, stderr=err,
                                 cwd=ca.parent, start_new_session=True)
@@ -314,6 +346,32 @@ def validate_server(report, data, args):
     return {k: v for k, v in report.items() if k != "calls"} | {"measuredPerSession": dict(hits)}
 
 
+def validate_streams(client, server, transport, count):
+    for ids in (client, server):
+        parsed = [re.fullmatch(r"([0-9a-f]{32})/([0-9]+)", item) for item in ids]
+        require(len(parsed) == count and all(parsed), "invalid QUIC session IDs")
+        parents = {item[1] for item in parsed}
+        numbers = sorted(int(item[2]) for item in parsed)
+        if transport == "quic":
+            require(len(parents) == 1 and numbers == [4 * i for i in range(count)],
+                    "expected one parent with distinct client-initiated bidirectional streams")
+        else:
+            require(transport == "quic-split" and len(parents) == count and numbers == [0] * count,
+                    "expected one physical connection per session")
+
+
+def cpu_cost(client, server, count):
+    for row in (client, server):
+        for field in ("elapsedMs", "userMs", "systemMs"):
+            value = row[field]
+            require(type(value) in (int, float) and math.isfinite(value) and value >= 0,
+                    f"invalid CPU measurement {field}")
+        require(row["elapsedMs"] > 0, "empty measurement window")
+    user, system = (1000 * (client[k] + server[k]) / count for k in ("userMs", "systemMs"))
+    return dict(client=client, server=server, userUsPerRpc=user,
+                systemUsPerRpc=system, totalUsPerRpc=user + system)
+
+
 def validate(data, args, transport, folder):
     expected = dict(transport=transport, count=args.count, sessions=args.sessions, concurrency=args.concurrency,
                     warmup=args.warmup, workload="mixed", errors=0, topologyValid=True, authenticated=True,
@@ -325,13 +383,12 @@ def validate(data, args, transport, folder):
     require(len(ids) == len(set(ids)) == len(hits) == args.sessions and
             all(isinstance(n, int) and n > 0 for n in hits.values()) and sum(hits.values()) == args.count,
             "incomplete measured session coverage")
-    if transport == "quic":
-        def streams(sessions):
-            parents, numbers = zip(*(item.split("/") for item in sessions))
-            require(len(set(parents)) == 1 and len(set(numbers)) == args.sessions,
-                    "unexpected QUIC stream topology")
-            return set(numbers)
-        require(streams(ids) == streams(hits), "mismatched QUIC stream IDs")
+    if transport != "tcp":
+        validate_streams(ids, hits, transport, args.sessions)
+    suites = data["cipherSuites"]
+    require(len(suites) == args.sessions and len(set(suites)) == 1 and
+            suites[0] in ("TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"),
+            "incomplete or inconsistent TLS 1.3 cipher negotiation")
 
     values = data["latencyUs"]
     require(len(values) == args.count and data["operations"] == list(KINDS) * (args.count // 3),
@@ -345,6 +402,9 @@ def validate(data, args, transport, folder):
             math.isclose(data["throughput"], args.count / data["elapsedSeconds"]), "invalid measured throughput")
     report = json.loads((folder / "server.stdout").read_text().splitlines()[-1])
     server = validate_server(report, data, args)
+    cpu = cpu_cost(data["cpu"], server["cpu"], args.count)
+    if args.mode == "p99":
+        require(cpu["totalUsPerRpc"] > 0, "CPU timer did not advance")
     metrics = {}
     for offset, kind in enumerate(KINDS):
         subset = values[offset::3]
@@ -352,14 +412,16 @@ def validate(data, args, transport, folder):
         metrics[kind] = quantiles(subset, args.mode == "p99")
     return {key: data[key] for key in ("runtime", "transport", "physicalConnections", "callsPerServerSession",
                                       "elapsedSeconds", "throughput", "connectUs", "prepareUs", "firstCallUs",
-                                      "errors", "authenticated", "topologyValid")} | {"metrics": metrics, "server": server}
+                                      "errors", "authenticated", "topologyValid")} | {
+        "metrics": metrics, "server": server, "cpu": cpu, "cipherSuite": suites[0]}
 
 
-def measure(dotnet, args, number, transport):
-    folder = args.output / f"round-{number:02d}-{transport}"
+def measure(dotnet, args, number, arm):
+    transport, _, mode = arm.partition(":")
+    folder = args.output / f"round-{number:02d}-{arm.replace(':', '-')}"
     folder.mkdir()
     print(f"Starting {folder.name}", flush=True)
-    with network(folder) as names:
+    with network(folder, mode == "on") as names:
         config = configure(names, args, number, folder)
         before = counters(config, folder, "before")
         try:
@@ -371,17 +433,71 @@ def measure(dotnet, args, number, transport):
             stats = {k: after[name][k] - before[name][k] for k in ("bytes", "packets", "dropped")}
             require(stats["packets"] > 0 and stats["bytes"] > 0 and stats["dropped"] >= 0,
                     f"no traffic or inconsistent counters on {name}")
-            require(args.mode == "smoke" or stats["dropped"] > 0, f"no observed drops on {name}")
+            protocol = {k: value - before[name]["protocol"][k] for k, value in after[name]["protocol"].items()}
+            require(min(protocol.values()) >= 0, f"inconsistent protocol counters on {name}")
+            stats["protocol"] = protocol
+            if args.scenario == "offloads":
+                require(stats["dropped"] == protocol["UdpInErrors"] == protocol["UdpSndbufErrors"] == 0,
+                        f"unexpected loss on clean link {name}")
+            else:
+                require(args.mode == "smoke" or stats["dropped"] > 0, f"no observed drops on {name}")
             tx = {k: after[name]["linkTx"][k] - before[name]["linkTx"][k]
                   for k in ("bytes", "packets", "dropped", "errors")}
             require(tx["bytes"] > 0 and tx["packets"] > 0 and tx["dropped"] == tx["errors"] == 0,
                     f"no egress traffic or unexpected link loss on {name}: {tx}")
             stats["linkTx"] = tx
             delta[direction] = stats
-    result = validate(data, args, transport, folder) | dict(round=number, network=delta)
+    result = validate(data, args, transport, folder) | dict(round=number, arm=arm, network=delta)
     save(folder / "result.json", result)
     print(json.dumps(result), flush=True)
     return result
+
+
+def run_order(scenario, rounds):
+    if scenario == "paired":
+        return [["tcp", "quic"] if i % 2 == 0 else ["quic", "tcp"] for i in range(rounds)]
+
+    # Reverse each triplet in the following round. Six rounds exercise
+    # every order and put each transport in each position twice.
+    plan = []
+    for i in range(rounds):
+        choices = ["tcp", "quic", "quic-split"]
+        start = (i // 2) % 3
+        order = choices[start:] + choices[:start]
+        if i % 2:
+            order.reverse()
+        if scenario == "offloads":
+            modes = ("on", "off") if i % 2 else ("off", "on")
+            order = [f"{kind}:{mode}" for kind in order for mode in modes]
+        plan.append(order)
+    return plan
+
+
+def controls(rows, plan, scenario):
+    if scenario == "connections":
+        comparisons = [("quic", "tcp"), ("quic-split", "tcp"), ("quic-split", "quic")]
+    else:
+        comparisons = [(arm + ":on", arm + ":off") for arm in ("tcp", "quic", "quic-split")]
+    require(len(rows) == sum(map(len, plan)), "missing observations")
+    offset = 0
+    results = {f"{a}/{b}": [] for a, b in comparisons}
+    for n, order in enumerate(plan, 1):
+        group = rows[offset:offset + len(order)]
+        offset += len(order)
+        require([r["arm"] for r in group] == order and all(r["round"] == n for r in group),
+                "order changed within control run")
+        by_arm = {r["arm"]: r for r in group}
+        for top, bottom in comparisons:
+            a, b = by_arm[top], by_arm[bottom]
+            if scenario == "offloads" or bottom == "quic":
+                require(a["cipherSuite"] == b["cipherSuite"], "cipher changed within controlled comparison")
+            ratios = dict(throughput=a["throughput"] / b["throughput"],
+                          cpu=a["cpu"]["totalUsPerRpc"] / b["cpu"]["totalUsPerRpc"])
+            for kind in KINDS:
+                ratios[kind + "P99"] = a["metrics"][kind]["p99Us"] / b["metrics"][kind]["p99Us"]
+            results[f"{top}/{bottom}"].append(ratios)
+    return {name: dict(ratios=group, median={k: statistics.median(r[k] for r in group) for k in group[0]})
+            for name, group in results.items()}
 
 
 def compare(rows):
@@ -415,10 +531,10 @@ def main():
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, on_signal)
     args.output.mkdir(mode=0o700, parents=True, exist_ok=False)
-    plan = [["tcp", "quic"] if i % 2 == 0 else ["quic", "tcp"] for i in range(args.rounds)]
+    plan = run_order(args.scenario, args.rounds)
     params = {key: value for key, value in vars(args).items() if key not in ("output", "dll")}
     save(args.output / "manifest.json", dict(
-        schema=2, parameters=params, order=plan, load="closed-loop-mixed", latencyUnit="us",
+        schema=3, parameters=params, order=plan, load="closed-loop-mixed", latencyUnit="us",
         utcStart=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), runnerUid=os.getuid(),
         kernel=platform.release(), architecture=platform.machine(), python=platform.python_version(),
         workflowSha=os.environ.get("GITHUB_SHA"), scriptSha256=digest(Path(__file__)),
@@ -433,15 +549,18 @@ def main():
     save(summary, report)
     try:
         for number, order in enumerate(plan, 1):
-            for transport in order:
+            for arm in order:
                 check_signal()
-                row = measure(dotnet, args, number, transport)
+                row = measure(dotnet, args, number, arm)
                 report["rounds"].append(row)
                 save(summary, report)
         check_signal()
         require(len({row["runtime"] for row in report["rounds"]}) == 1, "runtime changed during experiment")
         if args.mode == "p99":
-            report.update(compare(report["rounds"]))
+            if args.scenario == "paired":
+                report.update(compare(report["rounds"]))
+            else:
+                report["comparisons"] = controls(report["rounds"], plan, args.scenario)
         report["status"] = "passed"
     except Exception as exc:
         report.update(status="failed", failure=str(exc))

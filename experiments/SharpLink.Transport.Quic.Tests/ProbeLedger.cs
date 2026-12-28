@@ -2,8 +2,8 @@ using System.Diagnostics.Metrics;
 
 namespace SharpLink.Transport.Quic.Tests;
 
-// One authenticated server per client run. No request data or credentials are retained.
-internal sealed class ProbeLedger
+// One server per client run. No request data or credentials are retained.
+internal sealed class ProbeLedger(int? measuredCount)
 {
     private readonly Lock _gate = new();
     private readonly HashSet<int> _started = [];
@@ -12,12 +12,15 @@ internal sealed class ProbeLedger
     private int _duplicates;
     private int _late;
     private bool _stopping;
+    private int _measured;
+    private ProbeCpu.StartPoint? _start;
+    private ProbeCpu _cpu;
 
     internal readonly record struct Receipt(int Id, string Method, string SessionId,
         int LeftItems, int RightItems, int OutputItems);
 
     internal sealed record Report(int Started, int Duplicates, int Late, int ActiveAtStop,
-        int Active, int Incomplete, long Forced, Receipt[] Calls)
+        int Active, int Incomplete, long Forced, Receipt[] Calls, ProbeCpu Cpu)
     {
         public bool Drained => Duplicates == 0 && Late == 0 && ActiveAtStop == 0 &&
             Active == 0 && Incomplete == 0 && Forced == 0;
@@ -35,10 +38,22 @@ internal sealed class ProbeLedger
             lock (owner._gate)
             {
                 if (_receipt is { } receipt)
+                {
                     owner._completed.Add(receipt);
+                    if (id >= 0)
+                        owner.MeasuredCallCompleted();
+                }
                 owner._active--;
             }
         }
+    }
+
+    // Both boundaries run under the existing ledger lock. The last completion
+    // may be any operation, regardless of its ID or the order of dispatch.
+    private void MeasuredCallCompleted()
+    {
+        if (++_measured == measuredCount)
+            _cpu = _start!.Value.Finish();
     }
 
     internal Call Begin(int id, string method, SharpLinkCallContextValue context)
@@ -57,6 +72,8 @@ internal sealed class ProbeLedger
             }
             var call = new Call(this, id, method,
                 context.SessionId ?? throw new InvalidDataException("Missing server session."));
+            if (id >= 0)
+                _start ??= ProbeCpu.Start();
             _active++;
             return call;
         }
@@ -69,6 +86,9 @@ internal sealed class ProbeLedger
         {
             _stopping = true;
             activeAtStop = _active;
+            // Legacy servers without a requested count learn the run is over at EOF.
+            if (measuredCount is null && _start is { } start)
+                _cpu = start.Finish();
         }
         // StopAsync may return successfully after forcing outstanding calls to cancel.
         // Observe that counter only after measurement, through terminal cleanup.
@@ -92,6 +112,6 @@ internal sealed class ProbeLedger
             throw new InvalidDataException("Missing unfinished-call counter.");
         lock (_gate)
             return new Report(_started.Count, _duplicates, _late, activeAtStop, _active,
-                _started.Count - _completed.Count, Interlocked.Read(ref forced), _completed.ToArray());
+                _started.Count - _completed.Count, Interlocked.Read(ref forced), _completed.ToArray(), _cpu);
     }
 }

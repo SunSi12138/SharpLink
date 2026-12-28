@@ -42,16 +42,18 @@ dotnet "$probe10" smoke
 dotnet "$probe11" smoke
 ```
 
-`smoke` 用真实 UDP loopback 和内存中临时 CA 签发的 localhost 证书，检查握手、单次 accept 取消、同连接两流同时存在、单流挂起和重置、关闭接入方后已交付流继续读写、最后一个会话释放后对端收到父连接关闭、父连接中止传播、错误根证书和错误主机名。ALPN 先以正确协议握手，再只改变协议名，要求明确的协商失败或 TLS `no_application_protocol` 警报。随后在同一个 SharpLink 监听服务上建立三个会话，以 6 个并发调用方执行 24 次混合 RPC，要求三个会话都实际完成业务请求。成功时输出 `QUIC_SMOKE_PASS`。
+`smoke` 用真实 UDP loopback 和内存中临时 CA 签发的 localhost 证书，检查握手、单次 accept 取消、同连接两流同时存在、单流挂起和重置、关闭接入方后已交付流继续读写、最后一个会话释放后对端收到父连接关闭、父连接中止传播、错误根证书和错误主机名。ALPN 先以正确协议握手，再只改变协议名，要求明确的协商失败或 TLS `no_application_protocol` 警报。随后分别在共享和独占 QUIC 连接下建立三个会话，以 6 个并发调用方执行 24 次混合 RPC，要求三个会话都实际完成业务请求。成功时输出 `QUIC_SMOKE_PASS`。
 
 ## 双进程和跨版本
 
 下方独立命令用于回环互操作。使用非回环地址时，请通过[弱网对照脚本](../SharpLink.Transport.Quic.Tests/README.md)启动两端。两种传输都需要脚本通过独立 stdin 管道提供一次性应用凭据，缺失凭据会阻止启动。单进程 `smoke` 也启用应用认证，先验证错误凭据被明确拒绝，再验证正常 RPC。
 
 ```text
-server <quic|tcp> <bind-ip> <port> <ca.cer>
-client <quic|tcp> <server-ip> <port> <ca.cer> <sessions> <concurrency> <count> <unary|named|duplex|mixed> [warmup]
+server <quic|quic-split|tcp> <bind-ip> <port> <ca.cer> [count]
+client <quic|quic-split|tcp> <server-ip> <port> <ca.cer> <sessions> <concurrency> <count> <unary|named|duplex|mixed> [warmup]
 ```
+
+可选的服务端 `count` 与客户端测量数一致时，探针在最后一次计量操作结束时采集服务端进程 CPU。每个会话独立建连使用 `quic-split`，受监听器并发上限约束，最多 16 个会话。
 
 服务端每次签发新证书，只把公有根证书写入指定的新文件。请使用可信私有目录及可信传递方式，避免根证书被替换。输出 `READY <port>` 后可连接，端口 0 自动选择。保持标准输入开启，收到换行或 EOF 后排空退出。可在 Bash 中用下列方式运行一次 10 客户端到 11 服务端的测试。
 
@@ -69,6 +71,6 @@ wait "$server_pid" && test "$client_status" -eq 0
 分别交换两端运行时，覆盖 10→10、10→11、11→10 和 11→11。两端传输参数同时改为 `tcp` 即使用 TLS 1.3 TCP 对照。两项使用同样的证书校验策略、会话池大小和业务契约。进程退出码非零时整轮无效。
 
 - `sessions` 固定 1–64，`concurrency` 与 `count` 都必须至少为会话数，上限分别为 1024、1,000,000。`warmup` 为 0–1,000,000（默认 12）。代理启用 `BalancePreparedEndpoints`，在显式准备好的会话中优先选择低负载会话。串行调用不保证轮转。先单独执行一次 Unary，再串行预热，最后按固定并发闭环发出 `count` 次 RPC。`mixed` 按 Unary、Named、Duplex 循环。Named 校验两路输入，Duplex 逐条回显。每方向 8 条 4096 字节业务消息，校验操作 ID、方向、顺序、数量与完整内容。回复另含实际处理方法和服务端注入的会话标识，Duplex 的所有回包必须来自同一会话。
-- `sessionIds` 记录客户端建连，`serverSessionIds` 按操作序号记录回复中的会话，`callsPerServerSession` 按实际回复中的 `SharpLinkCallContextValue.SessionId` 统计测量窗口内验证成功的 RPC，排除首调和预热。未命中所有会话即视为拓扑验证失败。启用认证的弱网对照还由服务端独立登记并在关停后核验业务完成记录。QUIC 还要求两端各自只有一个父连接 ID 且双方流 ID 集合完全相等。
+- `sessionIds` 记录客户端建连，`serverSessionIds` 按操作序号记录回复中的会话，`callsPerServerSession` 按实际回复中的 `SharpLinkCallContextValue.SessionId` 统计测量窗口内验证成功的 RPC，排除首调和预热。未命中所有会话即视为拓扑验证失败。启用认证的弱网对照还由服务端独立登记并在关停后核验业务完成记录。共享 QUIC 要求两端各自只有一个父连接 ID 且双方流 ID 集合完全相等。独占 QUIC 逐会话校验不同父连接及首个双向流。
 - 最后一行 JSON 保存 `connectUs`（整个池就绪）、`prepareUs`、`firstCallUs`、`physicalConnections`、`sessionIds`、`topologyValid`、`errors` 和成功吞吐 `throughput`（RPC/s）。`operations` 和 `latencyUs` 按操作序号对齐，失败样本为 null，P50/P95/P99 按成功样本的最近秩计算。混合负载应再按操作类型拆分，另报错误数。任一错误、池连接不足或新增拨号都会使该轮返回失败。
 - 探针不改变网络配置。弱网对照需另行控制和记录双向延迟、抖动、丢包与带宽，保持相同会话数、并发和工作量，交换测试顺序、重复采样。闭环结果不包含固定到达率下的排队等待。没有预设 QUIC 的 P99 优势。

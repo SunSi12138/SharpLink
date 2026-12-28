@@ -20,6 +20,69 @@ class EvidenceTests(unittest.TestCase):
                 verify(flags + extra, "test")
         verify(flags + "\ttx-udp-segmentation: off [fixed]\n", "test")
 
+    def test_enablement_requires_all_four_features(self):
+        flags = ("tcp-segmentation-offload: on\ngeneric-segmentation-offload: on\n"
+                 "generic-receive-offload: on\n\ttx-udp-segmentation: on\n")
+        runner["verify_offloads"](flags, "test", True)
+        with self.assertRaises(RuntimeError):
+            runner["verify_offloads"](flags.replace("on", "off", 1), "test", True)
+
+    def test_shared_and_separate_parents(self):
+        check = runner["validate_streams"]
+        shared = ["a" * 32 + f"/{i}" for i in (8, 0, 4)]
+        split = [c * 32 + "/0" for c in "abc"]
+        check(shared, [v.replace("a", "b") for v in shared], "quic", 3)
+        check(split, [v.replace("a", "d") for v in split], "quic-split", 3)
+        for mode, ids in (("quic", split), ("quic", shared[:2] + ["a" * 32 + "/16"]),
+                          ("quic-split", shared), ("quic-split", split[:2] + [split[0]])):
+            with self.subTest(mode=mode, ids=ids), self.assertRaises(RuntimeError):
+                check(ids, ids, mode, 3)
+
+    def test_cpu_and_protocol_counters(self):
+        sample = dict(userMs=6, systemMs=4, elapsedMs=15)
+        cost = runner["cpu_cost"](sample, sample, 1000)
+        self.assertEqual((cost["totalUsPerRpc"], cost["systemUsPerRpc"]), (20, 8))
+        for invalid in (None, -1, float("inf"), True):
+            with self.assertRaises(RuntimeError):
+                runner["cpu_cost"](sample, sample | {"userMs": invalid}, 1000)
+        proto = runner["protocol_counters"](
+            "Tcp: MaxConn OutSegs RetransSegs\nTcp: -1 500 5\n"
+            "Udp: InErrors SndbufErrors RcvbufErrors OutDatagrams\nUdp: 3 1 2 300\n")
+        self.assertEqual(proto["TcpRetransSegs"], 5)
+        self.assertEqual(proto["UdpOutDatagrams"], 300)
+        self.assertNotIn("UdpRetransSegs", proto)
+
+    def test_balanced_orders_and_ratios(self):
+        plan = runner["run_order"]("connections", 6)
+        self.assertEqual(len(set(map(tuple, plan))), 6)
+        for i in range(0, 6, 2):
+            self.assertEqual(plan[i], plan[i + 1][::-1])
+        for scenario in ("connections", "offloads"):
+            order = runner["run_order"](scenario, 6)
+            rows = []
+            for n, arms in enumerate(order, 1):
+                if scenario == "offloads":
+                    for a, b in zip(arms[::2], arms[1::2], strict=True):
+                        self.assertEqual(a.split(":")[0], b.split(":")[0])
+                        self.assertEqual(a.endswith(":on"), n % 2 == 0)
+                        self.assertNotEqual(a, b)
+                for arm in arms:
+                    scale = 2 if (arm == "quic-split" or arm.endswith(":on")) else 1
+                    rows.append(dict(arm=arm, round=n, cipherSuite="AES", throughput=3 * scale,
+                                     cpu={"totalUsPerRpc": 4 / scale},
+                                     metrics={k: {"p99Us": 10 / scale} for k in runner["KINDS"]}))
+            result = runner["controls"](rows, order, scenario)
+            key = "quic-split/quic" if scenario == "connections" else "quic:on/quic:off"
+            self.assertEqual(result[key]["median"], dict(throughput=2, cpu=0.5, unaryP99=0.5,
+                                                        namedP99=0.5, duplexP99=0.5))
+            with self.assertRaises(RuntimeError):
+                runner["controls"](rows[:-1], order, scenario)
+            with self.assertRaises(RuntimeError):
+                runner["controls"](rows[::-1], order, scenario)
+            rows[1]["cipherSuite"] = "changed"
+            with self.assertRaises(RuntimeError):
+                runner["controls"](rows, order, scenario)
+
     def test_independent_receipts(self):
         validate = runner["validate_server"]
         args = SimpleNamespace(count=3, warmup=2)

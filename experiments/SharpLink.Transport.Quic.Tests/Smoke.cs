@@ -8,19 +8,30 @@ internal static class Smoke
         await VerifyStreamsAsync(certs, token);
         await VerifyDisconnectAsync(certs, false, token);
         await VerifyDisconnectAsync(certs, true, token);
+        await VerifyWorkloadAsync("quic", certs, token);
+        await VerifyWorkloadAsync("quic-split", certs, token);
+    }
+
+    private static async Task VerifyWorkloadAsync(string transport, TestCertificates certs, CancellationToken token)
+    {
         using var credential = ProbeCredential.Random();
-        await using var host = await Program.StartAsync("quic", new IPEndPoint(IPAddress.Loopback, 0),
-            certs.Server, credential, token);
+        await using var host = await Program.StartAsync(transport, new IPEndPoint(IPAddress.Loopback, 0),
+            certs.Server, credential, token, measuredCount: 24);
         var endpoint = (IPEndPoint)host.Endpoint;
-        using var wrong = new TestCertificates();
-        await ExpectCertificateFailureAsync(endpoint, "localhost", wrong.Root, token);
-        await ExpectCertificateFailureAsync(endpoint, "wrong.invalid", certs.Root, token);
-        await ExpectProtocolFailureAsync(endpoint, certs.Root, token);
-        await ExpectCredentialRejectionAsync(endpoint, certs.Root, token);
+        if (transport == "quic")
+        {
+            using var wrong = new TestCertificates();
+            await ExpectCertificateFailureAsync(endpoint, "localhost", wrong.Root, token);
+            await ExpectCertificateFailureAsync(endpoint, "wrong.invalid", certs.Root, token);
+            await ExpectProtocolFailureAsync(endpoint, certs.Root, token);
+            await ExpectCredentialRejectionAsync(endpoint, certs.Root, token);
+        }
         // A rejected peer must not terminate the SharpLink accept loop.
-        if (await Program.RunClientAsync("quic", endpoint, certs.Root, 3, 6, 24, "mixed", 3, credential, token) != 0)
-            throw new InvalidDataException("The multiplexed RPC workload failed.");
+        if (await Program.RunClientAsync(transport, endpoint, certs.Root, 3, 6, 24, "mixed", 3, credential, token) != 0)
+            throw new InvalidDataException($"The {transport} RPC workload failed.");
         var report = await host.Ledger!.StopAsync(host.Runtime, token);
+        if (report.Cpu.ElapsedMs <= 0 || report.Cpu.UserMs < 0 || report.Cpu.SystemMs < 0)
+            throw new InvalidDataException("Invalid server CPU measurement.");
         if (!report.Drained || report.Started != 28 ||
             !report.Calls.Select(call => call.Id).ToHashSet().SetEquals(Enumerable.Range(-4, 28)))
             throw new InvalidDataException("Missing, duplicate or incomplete server operations.");
