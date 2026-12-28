@@ -486,6 +486,7 @@ internal static partial class PendingRequestMatrixEvidenceRunner
             }
         }
 
+        var inspectedSlotsPerScan = table.DeadlineSlotSpan;
         for (var warmup = 0; warmup < 16; warmup++)
             ScanExpiredDeadlines(table);
         var started = Stopwatch.GetTimestamp();
@@ -515,7 +516,7 @@ internal static partial class PendingRequestMatrixEvidenceRunner
             deadlinePercent = deadlines * 100d / active,
             pattern,
             iterations,
-            inspectedSlotsPerScan = capacity,
+            inspectedSlotsPerScan,
             inspectedActiveCallsPerScan = active,
             nanosecondsPerScan = ToNanoseconds(elapsed) / iterations,
             deadlineNeverEarly = true,
