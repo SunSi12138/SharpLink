@@ -27,6 +27,10 @@ dotnet run --project samples/PeerRpc/PeerRpc.csproj
 
 双方都启用后，[Protocol v3](protocol-v3.md) 才会协商反向调用能力。拨号端至少要注册一个反向服务，单独配置验证器或拦截器不会发起协商。只有一端启用时，仍可使用正向 RPC。监听端没有启用 Peer 时，访问 `server.Peers` 会抛出 `NotSupportedException`。
 
+同一客户端或服务端实例内的连接和服务共用该实例的运行时上下文。Peer 两个方向共用物理连接和最终发送队列。反向端点按连接创建独立的运行时上下文，沿用本端的 `TimeProvider` 和流控设置。一个方向的路由授权不能在另一个方向上使用。
+
+传给 `AddService(instance)` 的服务对象归应用所有。同一对象可能同时处理多条连接的回调。请确保它能并发使用，并在相关客户端停止、回调结束后再释放它。
+
 **先确认服务暴露范围。** 监听端使用 `AddService` 或启用 Peer 会关闭自动服务注册。以前依赖自动发现的服务需要逐个调用 `EnableService<T>()`、`ReplaceService<T>(...)` 或 `AddService<T>(...)`。拨号端只暴露显式添加的实例。传入的实例由应用管理，多个并发调用可能共享同一实例。
 
 ## 等待反向服务就绪

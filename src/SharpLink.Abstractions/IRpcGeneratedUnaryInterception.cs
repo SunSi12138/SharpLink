@@ -42,6 +42,7 @@ public sealed partial class RpcGeneratedUnaryInterceptors
     private readonly bool _detachedResults;
     // Hand-written local terminals still receive the original nullable metadata.
     internal bool ObservesTransportResponses { get; init; }
+    internal bool HasSingleResponseTransform => _stages.Length == 1 && _stages[0].IsResponseOnly;
     private readonly ConcurrentDictionary<CallShape, UnaryInterceptorStage[]>? _plans;
     private readonly ConditionalWeakTable<Type, ConditionalWeakTable<Type, UnaryInterceptorStage[]>>? _collectiblePlans;
     private sealed class NoResponse;

@@ -76,6 +76,50 @@ public sealed class SharpLinkClientLogicalCallAllocationTests
             "a captured interceptor pipeline must share the logical deadline state");
         Ensure(interceptedControl.RetryGeneration is not null,
             "the captured retry generation must survive the interceptor path");
+
+        await VerifyTimedResponseRetrySelectionAsync();
+    }
+
+    private static async Task VerifyTimedResponseRetrySelectionAsync()
+    {
+        var response = SharpLinkInterceptorRegistration.Response<int>(static (value, _) => value);
+        void Configure(SharpLinkClientBuilder builder)
+        {
+            builder.UseRetry(options => options.MaxAttempts = 2);
+            builder.AddInterceptor(response);
+        }
+
+        await using var client = ClientBuilderTestHelper.Build(new TestClientTransportFactory(), Configure);
+        var captured = CaptureInterceptorGeneration(client);
+        var around = SharpLinkInterceptorRegistration.AroundResponse<int>(new NoOpInterceptor());
+        client.TypedInterceptors.Replace([around]);
+
+        var control = Resolve(client, RpcMethodKind.Unary, false, captured);
+        Ensure(control.Deadline.HasValue && control.RetryGeneration is { Enabled: true } &&
+            control.TypedInterceptors is not null && control.LogicalCall is null,
+            "a captured response-only retry must check its system deadline without a shared object");
+        Ensure(Resolve(client, RpcMethodKind.Unary, false, CaptureInterceptorGeneration(client)).LogicalCall is not null,
+            "an around interceptor filtered by response type can detach its terminal");
+        client.TypedInterceptors.Add(response);
+        Ensure(Resolve(client, RpcMethodKind.Unary, false, CaptureInterceptorGeneration(client)).LogicalCall is not null,
+            "a response transform must not hide an around interceptor in the same chain");
+
+        await using var custom = ClientBuilderTestHelper.Build(new TestClientTransportFactory(), builder =>
+        {
+            Configure(builder);
+            builder.UseTimeProvider(new ManualTimeProvider());
+        });
+        Ensure(Resolve(custom, RpcMethodKind.Unary, false, CaptureInterceptorGeneration(custom)).LogicalCall is not null,
+            "a custom clock still requires a shared deadline claim for a response transform");
+
+        await using var admitted = ClientBuilderTestHelper.BuildEndpoint(
+            SharpLinkClientRetrySharedSupport.Endpoint("response-only", 5001), new TestClientTransportFactory(), builder =>
+            {
+                Configure(builder);
+                builder.UseEndpointAdmission(new SharpLinkClientRetryDeadlineSupport.CountingAdmissionPolicy());
+            });
+        Ensure(Resolve(admitted, RpcMethodKind.Unary, false, CaptureInterceptorGeneration(admitted)).LogicalCall is not null,
+            "endpoint admission still requires a shared deadline claim for a response transform");
     }
 
     private static SharpLinkClient.ResolvedCallControl Resolve(

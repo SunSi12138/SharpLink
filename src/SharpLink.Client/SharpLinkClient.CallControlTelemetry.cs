@@ -24,14 +24,14 @@ internal sealed partial class SharpLinkClient
                 ref lifetimeSource,
                 allocateSharedLogicalCall: MayObserveSharedLogicalCallAcrossParticipants(method, interceptors),
                 parent: in parent);
-            control = CaptureRetryGenerationForInvocation(method, control);
-            return control with
-            {
-                // A retry may still own a physical attempt when an interceptor stops waiting.
-                LogicalCall = control.LogicalCall ?? (interceptors is not null && control.Deadline.HasValue &&
-                    control.RetryGeneration is { Enabled: true } ? new ClientLogicalCallState() : null),
-                TypedInterceptors = interceptors
-            };
+            control = CaptureRetryGenerationForInvocation(method, control) with { TypedInterceptors = interceptors };
+            // A response transform only runs after the retry loop succeeds. It cannot
+            // detach a live attempt. The waiter and retries check the same system
+            // deadline. Custom clocks, admission and streams already have shared state.
+            if (control.LogicalCall is null && control.HasTimedInterceptedRetry &&
+                !(method.HasResponsePayload && interceptors is { HasSingleResponseTransform: true }))
+                return control with { LogicalCall = new ClientLogicalCallState() };
+            return control;
         }
         catch (SharpLinkException exception)
         {

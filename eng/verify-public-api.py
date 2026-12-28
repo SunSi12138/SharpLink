@@ -41,7 +41,8 @@ FRIENDS = {
     "Server": "Benchmarks ChaosTests Hosting IntegrationTests Interop.JsonRpc UnitTests",
     "DynamicClient": "",
     "Schema": "",
-    "Interop.JsonRpc": "",
+    # JsonRpcGatewayTests drives admission expiry and stream write ordering directly.
+    "Interop.JsonRpc": "IntegrationTests",
 }
 GENERATOR = "analyzers/dotnet/cs/SharpLink.Generator.dll"
 
@@ -123,7 +124,9 @@ def validate_metadata(row, assembly, tfm, version, commit, build_hash, inventory
     grants = LEGACY_FRIENDS if packages_for_version(version) == LEGACY_PACKAGES else FRIENDS
     friends = sorted("SharpLink." + x for x in grants[assembly.removeprefix("SharpLink.")].split())
     if row["Grants"] != friends or row["Forwarders"]:
-        raise ValueError(f"{assembly}/{tfm}: unreviewed friend or forwarder change")
+        raise ValueError(f"{assembly}/{tfm}: unreviewed friend or forwarder change. "
+                         f"Expected friends {friends!r} and no forwarders, "
+                         f"found friends {row['Grants']!r} and forwarders {row['Forwarders']!r}")
 
 
 def read_metadata(emitter, paths):

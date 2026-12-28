@@ -130,9 +130,7 @@ internal sealed partial class SharpLinkClient
 
         private bool TryRetry(Exception exception, out ValueTask<TResponse> retry)
         {
-            if (exception is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded })
-                _ = control.LogicalCall?.TryClaimDeadline();
-            EnsureLogicalCallProgress(control);
+            EnsureRetryProgressAfterFailure(control, exception);
             var generation = control.RetryGeneration!;
             if (generation.Settings.MaxAttempts > 1)
             {

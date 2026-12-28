@@ -129,6 +129,26 @@ class PackedApiGateTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 check(row | change)
 
+    def test_new_libraries_allow_only_the_json_rpc_integration_test_grant_on_both_targets(self):
+        commit, digest = "a" * 40, "b" * 64
+        expected = {"SharpLink.Schema": [], "SharpLink.DynamicClient": [],
+                    "SharpLink.Interop.JsonRpc": ["SharpLink.IntegrationTests"]}
+        self.assertEqual(set(expected), set(PACKAGES) - set(TOOLS["LEGACY_PACKAGES"]))
+        for assembly, friends in expected.items():
+            for tfm in ("net10.0", "net11.0"):
+                with self.subTest(assembly=assembly, tfm=tfm):
+                    row = dict(Name=assembly, Version="4.0.0.0", InformationalVersion=f"4.0.0+{commit}",
+                               ModuleVersionId="5e67b9c7-2c70-4188-8a1d-9911908932e0", Sha256=digest,
+                               TargetFramework=f".NETCoreApp,Version=v{tfm[3:]}", Grants=friends, Forwarders=[])
+                    args = (assembly, tfm, "4.0.0", commit, digest)
+                    validate = TOOLS["validate_metadata"]
+                    validate(row, *args)
+                    wrong = [] if friends else ["SharpLink.IntegrationTests"]
+                    for grants in (wrong, friends + ["SharpLink.UnitTests"]):
+                        with self.assertRaisesRegex(ValueError, "friend"):
+                            validate(row | {"Grants": grants}, *args)
+                    with self.assertRaisesRegex(ValueError, "forwarder"):
+                        validate(row | {"Forwarders": ["Example -> SharpLink.Abstractions"]}, *args)
 
     def test_4_0_friend_changes_are_scoped_to_the_new_line(self):
         commit, digest = "a" * 40, "b" * 64
