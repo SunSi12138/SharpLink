@@ -267,7 +267,7 @@ jobs:
           node test/SharpLink.CodecCompatibility.iOS/run-ios.mjs boot "$GITHUB_ENV" 2>&1 | tee "$IOS_SIMULATOR_LOG"
 
       - name: Install iOS CoreCLR producer
-        timeout-minutes: 3
+        timeout-minutes: 6
         shell: bash
         run: |
           set -o pipefail

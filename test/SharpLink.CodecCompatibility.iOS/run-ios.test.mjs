@@ -1,13 +1,25 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const runner = fileURLToPath(new URL('./run-ios.mjs', import.meta.url));
+const selected = '00000000-0000-0000-0000-000000000001';
+const other = '00000000-0000-0000-0000-000000000002';
 const produce = ['produce', 'corpus', 'revision', '11', 'net11.0-ios/iossimulator-arm64'];
+const verify = ['verify', 'corpus', 'out/report.json', ...produce.slice(2)];
+const identity = {
+    schemaVersion: 1, sharpLinkCommit: 'revision', sdkVersion: '11', targetFramework: produce[4],
+    os: 'ios', executionEnvironment: 'simulator', processArchitecture: 'arm64', runtimeFamily: 'CoreCLR'
+};
+const corpus = {
+    schemaVersion: 1, manifest: { ...identity, cases: [{ id: 'case', wireFile: 'cases/a' }] },
+    caseBytesBase64: { case: 'YQ==' }
+};
+const report = { schemaVersion: 1, consumer: identity, results: [{ blocking: false }] };
 
 // Exercise the real CLI, including spawnSync's signal/timeout handling, without Xcode.
 function fixture(t) {
@@ -18,28 +30,28 @@ set -eu
 echo "$*" >> commands
 case "$2" in
     list)
-        udid=selected
-        state=Booted
-        if [ -f booted ]; then
-            case "$LIST_MODE" in
-                once|always)
-                    if [ "$LIST_MODE" = always ] || [ ! -f timed-out ]; then
-                        : > timed-out
-                        echo "stalled device inventory" >&2
-                        exec sleep 10
-                    fi ;;
-                error) echo "inventory unavailable" >&2; exit 6 ;;
-                invalid) echo 'malformed'; exit 0 ;;
-                missing) udid=other ;;
-                shutdown) state=Shutdown ;;
-            esac
-        fi
-        printf '{"devices":{"iOS-27":[{"isAvailable":true,"name":"iPhone","udid":"%s","state":"%s"}]}}' "$udid" "$state"
+        if [ -f booted ]; then echo "unexpected inventory after boot" >&2; exit 7; fi
+        case "$LIST_MODE" in
+            once|always)
+                if [ "$LIST_MODE" = always ] || [ ! -f timed-out ]; then
+                    : > timed-out
+                    echo "stalled device inventory" >&2
+                    exec sleep 10
+                fi ;;
+            error) echo "inventory unavailable" >&2; exit 6 ;;
+            invalid) echo 'malformed'; exit 0 ;;
+            missing) echo '{"devices":{"iOS-27":[]}}'; exit 0 ;;
+            alias) echo '{"devices":{"iOS-27":[{"isAvailable":true,"name":"iPhone","udid":"booted"}]}}'; exit 0 ;;
+        esac
+        echo '{"devices":{"iOS-27":[
+            {"isAvailable":true,"name":"iPhone","udid":"${selected}","state":"Shutdown"},
+            {"isAvailable":true,"name":"iPhone","udid":"${other}","state":"Booted"}
+        ]}}'
         ;;
     bootstatus)
         if [ -n "$FAIL_BOOT" ]; then echo "boot error" >&2; exit 9; fi
         : > booted ;;
-    install) ;;
+    install) if [ -n "$FAIL_INSTALL" ]; then echo "install error" >&2; exit 4; fi ;;
     get_app_container) echo "$PWD" ;;
     launch)
         if [ -n "$HANG" ]; then exec sleep 10; fi
@@ -57,8 +69,9 @@ esac
         const result = spawnSync(process.execPath, [runner, ...args], {
             cwd, timeout: 5_000, encoding: 'utf8', killSignal: 'SIGKILL',
             env: {
-                ...process.env, PATH: `${cwd}:${process.env.PATH}`, IOS_SIMULATOR_UDID: 'selected',
-                FAIL_BOOT: '', LIST_MODE: '', HANG: '', RESULT: '', ...env
+                ...process.env, PATH: `${cwd}:${process.env.PATH}`, GITHUB_ACTIONS: 'true',
+                IOS_SIMULATOR_UDID: selected, FAIL_BOOT: '', FAIL_INSTALL: '',
+                LIST_MODE: '', HANG: '', RESULT: '', ...env
             }
         });
         assert.ifError(result.error);
@@ -67,40 +80,73 @@ esac
     return { cwd, read, run };
 }
 
-test('waits for boot readiness before exporting the target and installing the app', t => {
+test('boot, install and both probes stay on the exported UDID without a post-boot inventory', t => {
+    const { run, read } = fixture(t);
+    assert.equal(run(['boot', 'env'], { IOS_SIMULATOR_UDID: '' }).status, 0);
+    assert.equal(read('env'), `IOS_SIMULATOR_UDID=${selected}\n`);
+    const env = { IOS_SIMULATOR_UDID: read('env').trim().split('=')[1] };
+    assert.equal(run(['install', 'Codec.app'], env).status, 0);
+    assert.equal(run(produce, { ...env, RESULT: JSON.stringify(corpus) }).status, 0);
+    assert.equal(read('corpus/cases/a'), 'a');
+    assert.equal(run(verify, { ...env, RESULT: JSON.stringify(report) }).status, 0);
+    assert.deepEqual(JSON.parse(read('out/report.json')), report);
+    const [inventory, boot, install, ...commands] = read('commands').trim().split('\n');
+    assert.equal(inventory, 'simctl list devices available -j');
+    assert.equal(boot, `simctl bootstatus ${selected} -b`);
+    assert.equal(install, `simctl install ${selected} Codec.app`);
+    for (const command of commands) assert.ok(command.includes(selected), command);
+    assert.equal(commands.filter(command => command.startsWith('simctl launch ')).length, 2);
+});
+
+test('bootstatus failure cannot publish a target', t => {
     const { run, cwd, read } = fixture(t);
     const failure = run(['boot', 'env'], { FAIL_BOOT: '1' });
     assert.equal(failure.status, 1);
     assert.match(failure.stderr, /exit=9[\s\S]*boot error/);
+    assert.equal(read('commands').match(/simctl bootstatus/g).length, 1);
     assert.ok(!existsSync(path.join(cwd, 'env')));
-    assert.equal(run(['boot', 'env']).status, 0);
-    assert.equal(read('env'), 'IOS_SIMULATOR_UDID=selected\n');
-    assert.equal(run(['install', 'Codec.app']).status, 0);
-    assert.match(read('commands'), /simctl bootstatus selected -b\nsimctl list devices available -j\nsimctl install selected Codec.app/);
 });
 
 for (const mode of ['once', 'always']) {
-    test(`post-boot inventory hangs ${mode}: retry only the read and preserve timeout diagnostics`, t => {
+    test(`discovery hangs ${mode}: retry only the read and preserve timeout diagnostics`, t => {
         const { run, read, cwd } = fixture(t);
         const result = run(['boot', 'env'], { LIST_MODE: mode, SHARPLINK_IOS_SIMCTL_TIMEOUT_MS: '250' });
         assert.equal(result.status, mode === 'once' ? 0 : 1);
         assert.match(result.stderr, /error=ETIMEDOUT[\s\S]*stalled device inventory[\s\S]*Retrying/);
-        assert.equal(read('commands').match(/simctl list devices available -j/g).length, 3);
-        assert.equal(read('commands').match(/simctl bootstatus selected -b/g).length, 1);
-        if (mode === 'once') assert.equal(read('env'), 'IOS_SIMULATOR_UDID=selected\n');
+        assert.equal(read('commands').match(/simctl list devices available -j/g).length, 2);
+        assert.equal(read('commands').includes('bootstatus'), mode === 'once');
+        if (mode === 'once') assert.equal(read('env'), `IOS_SIMULATOR_UDID=${selected}\n`);
         else assert.ok(!existsSync(path.join(cwd, 'env')));
     });
 }
 
-for (const mode of ['error', 'invalid', 'missing', 'shutdown']) {
-    test(`post-boot inventory ${mode} fails immediately without exporting a simulator`, t => {
+for (const mode of ['error', 'invalid', 'missing', 'alias']) {
+    test(`inventory ${mode} fails immediately without exporting a simulator`, t => {
         const { run, read, cwd } = fixture(t);
         const result = run(['boot', 'env'], { LIST_MODE: mode });
         assert.equal(result.status, 1);
-        assert.equal(read('commands').match(/simctl list devices available -j/g).length, 2);
+        assert.equal(read('commands'), 'simctl list devices available -j\n');
         assert.ok(!existsSync(path.join(cwd, 'env')));
     });
 }
+
+test('CI cannot silently select another booted simulator', t => {
+    const { run, cwd } = fixture(t);
+    for (const args of [['install', 'Codec.app'], produce, verify]) {
+        const result = run(args, { IOS_SIMULATOR_UDID: args === produce ? 'booted' : '' });
+        assert.equal(result.status, 1);
+        assert.match(result.stderr, /Expected IOS_SIMULATOR_UDID/);
+    }
+    assert.ok(!existsSync(path.join(cwd, 'commands')));
+});
+
+test('install failure remains fatal and is never retried', t => {
+    const { run, read } = fixture(t);
+    const result = run(['install', 'Codec.app'], { FAIL_INSTALL: '1' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /exit=4[\s\S]*install error/);
+    assert.equal(read('commands'), `simctl install ${selected} Codec.app\n`);
+});
 
 test('hung launch fails with a timestamp and the original timeout, without retrying', t => {
     const { run, read } = fixture(t);
@@ -111,12 +157,14 @@ test('hung launch fails with a timestamp and the original timeout, without retry
     assert.equal(read('commands').match(/simctl launch/g).length, 1);
 });
 
-test('a missing probe result collects diagnostics on the same simulator and fails', t => {
-    const { run, read } = fixture(t);
+test('a stale result cannot hide a missing probe result and diagnostics stay on the selected simulator', t => {
+    const { run, read, cwd } = fixture(t);
+    mkdirSync(path.join(cwd, 'Documents'));
+    writeFileSync(path.join(cwd, 'Documents/sharplink-result.json'), JSON.stringify(corpus));
     const result = run(produce, { SHARPLINK_IOS_PROBE_ATTEMPTS: '1', SHARPLINK_IOS_PROBE_TIMEOUT_MS: '20' });
     assert.equal(result.status, 1);
     assert.match(result.stderr, /simulator log[\s\S]*probe timed out/);
-    assert.match(read('commands'), /simctl spawn selected log show/);
+    assert.ok(read('commands').includes(`simctl spawn ${selected} log show`));
     assert.doesNotMatch(read('commands'), /booted/);
 });
 
@@ -128,19 +176,26 @@ test('a reported probe error fails immediately and cleanup cannot replace it', t
     assert.equal(read('commands').match(/simctl launch/g).length, 1);
 });
 
-test('production writes wire bytes and a blocking verification persists its failure report', t => {
+test('mismatched or empty producer evidence cannot publish a corpus', t => {
+    const { run, cwd } = fixture(t);
+    for (const change of [{ sharpLinkCommit: 'old' }, { processArchitecture: 'x64' }, { cases: [] }]) {
+        const evidence = { ...corpus, manifest: { ...corpus.manifest, ...change } };
+        const result = run(produce, { RESULT: JSON.stringify(evidence) });
+        assert.equal(result.status, 1);
+        assert.match(result.stderr, /Unexpected iOS produce identity|Missing iOS produce evidence/);
+        assert.ok(!existsSync(path.join(cwd, 'corpus')));
+    }
+});
+
+test('verification rejects empty evidence and persists blocking reports', t => {
     const { run, read } = fixture(t);
-    const corpus = {
-        schemaVersion: 1, manifest: { schemaVersion: 1, cases: [{ id: 'case', wireFile: 'cases/a' }] },
-        caseBytesBase64: { case: 'YQ==' }
-    };
     assert.equal(run(produce, { RESULT: JSON.stringify(corpus) }).status, 0);
-    assert.equal(read('corpus/cases/a'), 'a');
-    const report = { schemaVersion: 1, results: [{ blocking: true }] };
-    const result = run(['verify', 'corpus', 'out/report.json', ...produce.slice(2)], {
-        RESULT: JSON.stringify(report)
-    });
+    const empty = run(verify, { RESULT: JSON.stringify({ ...report, results: [] }) });
+    assert.equal(empty.status, 1);
+    assert.match(empty.stderr, /Missing iOS verify evidence/);
+    const blocked = { ...report, results: [{ blocking: true }] };
+    const result = run(verify, { RESULT: JSON.stringify(blocked) });
     assert.equal(result.status, 1);
     assert.match(result.stderr, /launched verify/);
-    assert.deepEqual(JSON.parse(read('out/report.json')), report);
+    assert.deepEqual(JSON.parse(read('out/report.json')), blocked);
 });

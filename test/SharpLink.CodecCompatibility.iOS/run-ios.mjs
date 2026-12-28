@@ -11,6 +11,7 @@ const probeTimeoutMs = Number(process.env.SHARPLINK_IOS_PROBE_TIMEOUT_MS ?? 300_
 const maxProbeAttempts = Number(process.env.SHARPLINK_IOS_PROBE_ATTEMPTS ?? 2);
 const probeTimeoutCode = 'SHARPLINK_IOS_PROBE_TIMEOUT';
 const simulator = process.env.IOS_SIMULATOR_UDID || 'booted';
+const udidPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const commandTimeoutMs = Number(process.env.SHARPLINK_IOS_SIMCTL_TIMEOUT_MS ?? 180_000);
 if (!Number.isSafeInteger(commandTimeoutMs) || commandTimeoutMs < 1 || commandTimeoutMs > 180_000) {
     throw new Error('SHARPLINK_IOS_SIMCTL_TIMEOUT_MS must be between 1 and 180000.');
@@ -128,19 +129,19 @@ function availableDevices(deadline) {
 }
 
 async function bootSimulator(envFile) {
-    // The workflow allows five minutes. Keep 15 s for setup and log collection,
-    // at most a minute for discovery, and at least a minute to confirm readiness.
+    // The workflow allows five minutes. Reserve 15 s for setup and log collection.
     const start = performance.now();
     const deadline = start + 285_000;
     for (const [runtime, candidates] of Object.entries(availableDevices(start + 60_000))) {
         if (!runtime.includes('iOS')) continue;
-        const phone = candidates.find(device => device.isAvailable && device.name?.startsWith('iPhone'));
-        if (!phone?.udid) continue;
+        const phone = candidates.find(device => device.isAvailable && device.name?.startsWith('iPhone')
+            && udidPattern.test(device.udid));
+        if (!phone) continue;
         trace(`Selected ${phone.name} ${phone.udid} on ${runtime} (${phone.state})`);
-        // -b starts the selected simulator if necessary and waits for services to be ready.
-        trace(simctl(['bootstatus', phone.udid, '-b'], { timeout: remainingMs(deadline - 60_000) }).trim());
-        const state = availableDevices(deadline)[runtime]?.find(device => device.udid === phone.udid)?.state;
-        if (state !== 'Booted') throw new Error(`Simulator ${phone.udid} is ${state ?? 'missing'} after bootstatus.`);
+        // bootstatus waits for this device's services. A second global inventory can
+        // hang after startup. Installation and both probes must use this exact UDID.
+        const output = simctl(['bootstatus', phone.udid, '-b'], { timeout: remainingMs(deadline) });
+        trace(`bootstatus succeeded for ${phone.udid}: ${output.trim()}`);
         await fs.appendFile(envFile, `IOS_SIMULATOR_UDID=${phone.udid}\n`);
         return;
     }
@@ -193,6 +194,22 @@ async function waitForResult(resultPath, launchOutput) {
         `iOS simulator probe timed out after ${probeTimeoutMs} ms waiting for container result file.`);
     error.code = probeTimeoutCode;
     throw error;
+}
+
+function validateProbeResult(parsed, mode, commit, sdkVersion, targetFramework) {
+    const identity = mode === 'produce' ? parsed?.manifest : parsed?.consumer;
+    const entries = mode === 'produce' ? identity?.cases : parsed?.results;
+    const architecture = /\/iossimulator-(arm64|x64)$/.exec(targetFramework)?.[1];
+    if (parsed?.schemaVersion !== 1 || identity?.schemaVersion !== 1 ||
+        identity.sharpLinkCommit !== commit || identity.sdkVersion !== sdkVersion ||
+        identity.targetFramework !== targetFramework || identity.os !== 'ios' ||
+        identity.executionEnvironment !== 'simulator' ||
+        (architecture && identity.processArchitecture !== architecture)) {
+        throw new Error(`Unexpected iOS ${mode} identity for ${targetFramework} at ${commit} with SDK ${sdkVersion}.`);
+    }
+    if (!Array.isArray(entries) || entries.length === 0) {
+        throw new Error(`Missing iOS ${mode} evidence.`);
+    }
 }
 
 async function runIos(mode, producerRoot, outputPath, commit, sdkVersion, targetFramework) {
@@ -250,6 +267,7 @@ async function runIos(mode, producerRoot, outputPath, commit, sdkVersion, target
         if (parsed?.portableProbeError) {
             throw new Error(`iOS probe reported a failure: ${parsed.portableProbeError}`);
         }
+        validateProbeResult(parsed, mode, commit, sdkVersion, targetFramework);
         if (mode === 'produce') {
             await writeCorpus(parsed, outputPath);
             trace(`iOS simulator producer wrote ${parsed.manifest?.cases?.length ?? 0} fixtures for ${parsed.manifest?.platformTag}.`);
@@ -267,6 +285,10 @@ async function runIos(mode, producerRoot, outputPath, commit, sdkVersion, target
 
 const [mode, ...args] = process.argv.slice(2);
 try {
+    if (process.env.GITHUB_ACTIONS === 'true' && ['install', 'produce', 'verify'].includes(mode)
+        && !udidPattern.test(simulator)) {
+        throw new Error('Expected IOS_SIMULATOR_UDID from the successful boot step.');
+    }
     if (mode === 'boot' && args.length === 1) {
         await bootSimulator(args[0]);
     } else if (mode === 'install' && args.length === 1) {
