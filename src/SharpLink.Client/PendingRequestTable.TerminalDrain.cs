@@ -2,6 +2,32 @@ namespace SharpLink.Client;
 
 internal sealed partial class PendingRequestTable
 {
+    private void AbortRegistration(long id, Exception failure)
+    {
+        // The provider itself may be failing. Claim only the original request, without
+        // consulting that provider again or touching a reentrant replacement.
+        ref var slot = ref ReadSlot(id);
+        var call = Volatile.Read(ref slot);
+        if (call is null || call.Id != id)
+            return;
+        lock (call.CompletionGate)
+        {
+            if (!ReferenceEquals(Volatile.Read(ref slot), call) || call.Id != id ||
+                !ReferenceEquals(Interlocked.CompareExchange(ref slot, null, call), call))
+                return;
+        }
+
+        List<Exception>? failures = null;
+        CompleteTransportFailureCall(call, PendingCallCompletionReason.SendFailure, failure, ref failures);
+        if (failures is null)
+            return;
+        foreach (var cleanup in failures)
+        {
+            try { _owner.OnDeadlineCompletionFailed(cleanup); }
+            catch { /* Preserve the original registration failure. */ }
+        }
+    }
+
     private void CompleteTransportFailure(long id, PendingCallCompletionReason reason, Exception? exception)
     {
         List<Exception>? failures = null;

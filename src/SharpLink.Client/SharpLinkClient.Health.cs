@@ -19,10 +19,21 @@ internal sealed partial class SharpLinkClient
             return SharpLinkHealthCheckResult.Unsupported;
         }
 
-        var timeProvider = _runtimeContext.TimeProvider;
-        var deadline = _hasRequestTimeout
-            ? RpcDeadline.Create(_requestTimeoutValue, timeProvider)
-            : default;
+        RpcDeadline deadline;
+        try
+        {
+            deadline = _hasRequestTimeout
+                ? RpcDeadline.Create(_requestTimeoutValue, _runtimeContext.TimeProvider)
+                : default;
+        }
+        catch
+        {
+            // Preserve clock errors such as IOException before the probe starts.
+            // Only the transport phase maps IOException to Unavailable.
+            connection.ReleaseCallAdmissionReservation();
+            throw;
+        }
+
         try
         {
             var operation = connection.PendingCalls.Rent(
