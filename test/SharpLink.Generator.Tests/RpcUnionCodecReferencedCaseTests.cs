@@ -23,7 +23,7 @@ namespace SharpLink.Sdk
     }
 }
 
-namespace SharpLink.Abstractions
+namespace SharpLink.Abstractions.Generated
 {
     [AttributeUsage(AttributeTargets.Assembly, AllowMultiple = true)]
     public sealed class SharpLinkGeneratedCodecIdentityAttribute : Attribute
@@ -47,12 +47,12 @@ namespace SharpLink.Abstractions
             support,
             101UL,
             202UL,
-            "sharplink-3.0-api5-prepared-contract-v1");
+            "sharplink-4.0-api6-route64-schema-v1");
         var secondOwner = CreateReferencedUnionCaseOwner(
             support,
             303UL,
             404UL,
-            "sharplink-3.0-api5-prepared-contract-v1");
+            "sharplink-4.0-api6-route64-schema-v1");
         var incompatibleOwner = CreateReferencedUnionCaseOwner(
             support,
             101UL,
@@ -93,11 +93,11 @@ public interface IReferencedCaseContract : SharpLink.Sdk.IService
         => CreateMetadataReference(
             "ReferencedCaseOwner",
             $$"""
-using SharpLink.Abstractions;
+using SharpLink.Abstractions.Generated;
 using SharpLink.Sdk;
 
 [assembly: SharpLinkGeneratedCodecIdentityAttribute(typeof(ReferencedCaseUnion.ValueCase), {{high}}UL, {{low}}UL)]
-[assembly: SharpLinkGeneratedAssemblyManifestAttribute(typeof(ReferencedCaseUnion.Manifest), 5, 2, "2.0.0", "{{abiIdentity}}")] // fixture ABI
+[assembly: SharpLinkGeneratedAssemblyManifestAttribute(typeof(ReferencedCaseUnion.Manifest), 6, 3, "2.0.0", "{{abiIdentity}}")] // fixture ABI
 
 namespace ReferencedCaseUnion
 {

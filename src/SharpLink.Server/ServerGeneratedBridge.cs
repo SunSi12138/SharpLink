@@ -19,18 +19,14 @@ internal sealed class ServerGeneratedBridge(
 {
     private readonly RpcSessionGeneratedServerBridge _protocolBridge = new(session);
 
-    // Older generated stubs query this property after legacy middleware. Once a
-    // chain has existed, these stubs must not skip a captured generation on disable.
-    public bool HasUnaryInterceptors => server.TypedInterceptors.EverEnabled;
-
-    public ValueTask<TResponse> InvokeUnary<TRequest, TResponse, TTerminal>(in RpcMethodDescriptor method, TRequest request,
+    public ValueTask<TResponse> InvokeUnary<TRequest, TResponse, TTerminal>(in RpcMethodDescriptor method, long requestId, TRequest request,
         CancellationToken cancellationToken, in RpcGeneratedEntryDeadline deadline,
         TTerminal terminal)
         where TTerminal : struct, IRpcGeneratedUnaryTerminal<TRequest, TResponse>
     {
         if (deadline.TypedInterceptors is not { } interceptors)
-            return terminal.InvokeAsync(request);
-        var context = new SharpLinkUnaryCallContext(method, deadline.GetCallContextValue(), cancellationToken);
+            return terminal.InvokeAsync(request, deadline.Snapshot?.Metadata);
+        var context = deadline.CreateInterceptorContext(in method, cancellationToken);
         return interceptors.InvokeAsync<TRequest, TResponse, TTerminal>(request, context, terminal);
     }
 
@@ -79,7 +75,7 @@ internal sealed class ServerGeneratedBridge(
         CancellationToken cancellationToken, SharpLinkCallContextSnapshot? callContext = null)
     {
         var input = new UserCodeEntryAsyncEnumerable<T>(this, requestId, callContext,
-            session.CreateGeneratedInboundStream(requestId, streamId, codec, payloadNullable, cancellationToken));
+            session.CreateGeneratedInboundReader(requestId, streamId, codec, payloadNullable, cancellationToken));
         if (TryCaptureCall(requestId, out var callLease) && callLease.TryAcquire())
         {
             try { callLease.State.TrackGeneratedInput(input); }
@@ -198,31 +194,28 @@ internal sealed class ServerGeneratedBridge(
     }
 
     private sealed class UserCodeEntryAsyncEnumerable<T>(
-        ServerGeneratedBridge bridge, long requestId, SharpLinkCallContextSnapshot? callContext, PooledAsyncStreamDispatcher<T> stream)
+        ServerGeneratedBridge bridge, long requestId, SharpLinkCallContextSnapshot? callContext,
+        PooledAsyncStreamDispatcher<T>.Reader reader)
         : ServerGeneratedInputOwner, IAsyncEnumerable<T>, IAsyncEnumerator<T>
     {
-        private readonly long _lease = stream.CapturePhysicalLeaseGeneration();
-        private IAsyncEnumerator<T>? _enumerator;
-        internal override ValueTask CloseAsync() => stream.DisposeCapturedLeaseAsync(_lease);
+        internal override ValueTask CloseAsync() => reader.DisposeAsync();
 
         public IAsyncEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = default)
         {
             bridge.EnsureUserCodeEntry(requestId, callContext);
-            var inner = stream.GetAsyncEnumerator(cancellationToken);
-            return Interlocked.CompareExchange(ref _enumerator, inner, null) is null
-                ? this
-                : new UserCodeEntryAsyncEnumerator<T>(bridge, requestId, callContext, inner);
+            reader.Start(cancellationToken);
+            return this;
         }
 
-        public T Current => _enumerator!.Current;
+        public T Current => reader.Current;
 
         public ValueTask<bool> MoveNextAsync()
         {
             bridge.EnsureUserCodeEntry(requestId, callContext);
-            return _enumerator!.MoveNextAsync();
+            return reader.MoveNextAsync();
         }
 
-        public ValueTask DisposeAsync() => _enumerator!.DisposeAsync();
+        public ValueTask DisposeAsync() => reader.DisposeAsync();
     }
 
     private abstract class OutputInvocationLifetime : IGeneratedOutputPhysicalLifetime
@@ -378,17 +371,5 @@ internal sealed class ServerGeneratedBridge(
         }
 
         public ValueTask DisposeAsync() => _enumerator!.DisposeAsync();
-    }
-
-    private sealed class UserCodeEntryAsyncEnumerator<T>(
-        ServerGeneratedBridge bridge, long requestId, SharpLinkCallContextSnapshot? callContext, IAsyncEnumerator<T> enumerator) : IAsyncEnumerator<T>
-    {
-        public T Current => enumerator.Current;
-        public ValueTask<bool> MoveNextAsync()
-        {
-            bridge.EnsureUserCodeEntry(requestId, callContext);
-            return enumerator.MoveNextAsync();
-        }
-        public ValueTask DisposeAsync() => enumerator.DisposeAsync();
     }
 }

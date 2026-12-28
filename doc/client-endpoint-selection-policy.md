@@ -30,8 +30,13 @@ A running multi-endpoint Client can observe and replace the current generation t
 ```csharp
 var before = client.GetEndpointSelectionPolicySnapshot();
 
-client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.LeastPending);
-client.UpdateEndpointSelector(mySelector);
+var builtIn = client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.LeastPending);
+if (!builtIn.Succeeded)
+    Console.Error.WriteLine(builtIn.FailureCode);
+
+var custom = client.UpdateEndpointSelector(mySelector);
+if (!custom.Succeeded)
+    Console.Error.WriteLine(custom.FailureCode);
 ```
 
 `SharpLinkEndpointSelectionPolicySnapshot` reports the monotonically increasing generation, whether the generation is built-in or custom, and the built-in strategy when applicable. Publishing the already-current built-in strategy or the same custom selector instance is a no-op and does not advance the generation.

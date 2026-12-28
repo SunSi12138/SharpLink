@@ -106,15 +106,14 @@ public class SharpLinkClientTimeBudgetTests
         });
         var owner = (SharpLinkClient)client;
         var method = MethodWithTimeout(TimeSpan.FromSeconds(earlierMethod ? 1 : 60));
-        var interceptors = owner.CaptureInterceptorGenerationForInvocation();
-        var control = owner.ResolveCallControlForInvocation(method, null, true, interceptors, in parent);
+        var control = owner.ResolveCallControlForInvocation(method, null, true, in parent);
         Ensure(control.Deadline.GetRemaining(childClock) == TimeSpan.FromSeconds(earlierMethod ? 1 : 4),
             "the explicit cap must limit the child without overwriting a shorter method cap");
 
         parentClock.Advance(TimeSpan.FromSeconds(5));
         try
         {
-            owner.ResolveCallControlForInvocation(method, null, true, interceptors, in parent);
+            owner.ResolveCallControlForInvocation(method, null, true, in parent);
             throw new InvalidOperationException("expired parent was accepted at logical-call creation");
         }
         catch (SharpLinkException e) when (e.Code == SharpLinkErrorCode.DeadlineExceeded) { }
@@ -654,7 +653,7 @@ public class SharpLinkClientTimeBudgetTests
 
     private static TimeSpan ReadTimeBudget(TestSentFrame sent)
         => TimeSpan.FromTicks(BinaryPrimitives.ReadInt64LittleEndian(
-            sent.Payload.AsSpan(ProtocolV2Constants.RequestPrefixBytes, sizeof(long))));
+            sent.Payload.AsSpan(ProtocolV3Constants.RequestPrefixBytes, sizeof(long))));
 
     private static ClientConnection GetOnlyReadyConnection(SharpLinkClient client)
     {

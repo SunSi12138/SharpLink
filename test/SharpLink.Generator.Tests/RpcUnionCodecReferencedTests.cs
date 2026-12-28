@@ -23,7 +23,7 @@ namespace SharpLink.Sdk
     }
 }
 
-namespace SharpLink.Abstractions
+namespace SharpLink.Abstractions.Generated
 {
     [AttributeUsage(AttributeTargets.Assembly, AllowMultiple = true)]
     public sealed class SharpLinkGeneratedCodecIdentityAttribute : Attribute
@@ -46,16 +46,16 @@ namespace SharpLink.Abstractions
         var owner = CreateMetadataReference(
             "ReferencedUnionOwner",
             """
-using SharpLink.Abstractions;
+using SharpLink.Abstractions.Generated;
 using SharpLink.Sdk;
 
 [assembly: SharpLinkGeneratedCodecIdentityAttribute(typeof(ReferencedUnion.IValue), 11UL, 12UL)]
 [assembly: SharpLinkGeneratedAssemblyManifestAttribute(
     typeof(ReferencedUnion.Manifest),
-    5,
-    2,
+    6,
+    3,
     "2.0.0",
-    "sharplink-3.0-api5-prepared-contract-v1")]
+    "sharplink-4.0-api6-route64-schema-v1")]
 
 namespace ReferencedUnion
 {

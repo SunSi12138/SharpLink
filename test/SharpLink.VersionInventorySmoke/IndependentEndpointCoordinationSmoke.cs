@@ -3,6 +3,7 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using Microsoft.Extensions.DependencyInjection;
 using SharpLink.Abstractions;
+using SharpLink.Abstractions.Versioning;
 using SharpLink.Client;
 using SharpLink.Runtime;
 using SharpLink.Server;
@@ -45,7 +46,7 @@ internal static partial class CoordinationSmoke
         var targetSetup = Listen("target", targetCalls);
         var untouchedSetup = Listen("untouched", untouchedCalls);
         var endpoints = new[] { targetSetup.Endpoint, untouchedSetup.Endpoint };
-        var clientBuilder = SharpClientBuilder.Create().UseRequestTimeout()
+        var clientBuilder = SharpLinkClientBuilder.Create().UseRequestTimeout()
             .UseAuthenticator(SharpLinkAuthenticator.CreateClient(_ => ValueTask.FromResult(proof)))
             .UseEndpointSelector(new PreferredEndpoint("untouched"))
             .UseCluster(options =>
@@ -130,7 +131,7 @@ internal static partial class CoordinationSmoke
         await balanced.Prepare(timeout, ct);
         await CallOnAsync(pinned, untouchedCalls, targetCalls, 1);
         var untouchedPin = untouchedCalls.Last;
-        client.UpdateEndpointSelector(new PreferredEndpoint("target"));
+        Check(client.UpdateEndpointSelector(new PreferredEndpoint("target")).Succeeded, "endpoint selection update must publish");
         await CallOnAsync(balanced, targetCalls, untouchedCalls, 2);
         var oldCall = balanced.Block(ct).AsTask();
         SharpLinkVersionChange change;
@@ -154,7 +155,7 @@ internal static partial class CoordinationSmoke
             await CallOnAsync(pinned, untouchedCalls, targetCalls, 4);
             Check(untouchedCalls.Last == untouchedPin, "the default pin does not migrate to the target");
             await CheckUntouchedInventoryAsync();
-            client.UpdateEndpointSelector(new PreferredEndpoint("untouched"));
+            Check(client.UpdateEndpointSelector(new PreferredEndpoint("untouched")).Succeeded, "endpoint selection update must publish");
             await CallOnAsync(balanced, untouchedCalls, targetCalls, 5);
             Check(untouchedCalls.Last == untouchedPin, "balanced cohort preserves the unchanged endpoint's original receipt");
         }
@@ -189,7 +190,7 @@ internal static partial class CoordinationSmoke
             fresh.PhysicalSessionId != targetSession.PhysicalSessionId && newTarget.Registrations.Contains(change.Candidate),
             "only target refreshes its physical identity; R2 registry publication persists");
         await CheckUntouchedInventoryAsync();
-        client.UpdateEndpointSelector(new PreferredEndpoint("target"));
+        Check(client.UpdateEndpointSelector(new PreferredEndpoint("target")).Succeeded, "endpoint selection update must publish");
         await CallOnAsync(balanced, untouchedCalls, targetCalls, 6);
         await balanced.Prepare(timeout, ct);
         await CallOnAsync(balanced, targetCalls, untouchedCalls, 7);
@@ -247,18 +248,19 @@ internal static partial class CoordinationSmoke
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
-    private sealed class EndpointCallProbe : ISharpLinkServerInterceptor
+    private sealed class EndpointCallProbe : ISharpLinkInterceptor
     {
         private string? _last;
         private int _count;
         internal string? Last => Volatile.Read(ref _last);
         internal int Count => Volatile.Read(ref _count);
 
-        public ValueTask InvokeAsync(SharpLinkServerInvocationContext context, SharpLinkServerInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
-            Volatile.Write(ref _last, context.ConnectionId);
+            Volatile.Write(ref _last, context.Call.SessionId!);
             Interlocked.Increment(ref _count);
-            return next(context);
+            return next.InvokeAsync(request);
         }
     }
 }

@@ -23,7 +23,7 @@ public sealed class ServerBackpressuredRejectionOwnershipTests
             .UseTransport(new IdleListener())
             .Build();
         if (admissionEnabled)
-            ((ISharpLinkServer)server).EnableAdmissionControl(options => options.Global.UseConcurrency(1));
+            ((ISharpLinkServer)server).EnableAdmissionControl(options => options.Global.UseConcurrency(1)).RequirePublished();
         typeof(SharpLinkServer).GetField("_state", BindingFlags.Instance | BindingFlags.NonPublic)!
             .SetValue(server, 2);
         await using var fixture = new BackpressuredSendOwnershipTests.Fixture();
@@ -38,10 +38,9 @@ public sealed class ServerBackpressuredRejectionOwnershipTests
         {
             fixture.Session.SendPacket(fixture.Frame(1, 1000));
             await fixture.Output.FirstFlushEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            var payload = new byte[deadlineExpired ? 24 : 16];
+            var payload = new byte[ProtocolV3Constants.RequestPrefixBytes + (deadlineExpired ? sizeof(long) : 0)];
             // The ordinary two-way call reaches early rejection with no current binding.
-            BinaryPrimitives.WriteInt64LittleEndian(payload, ContractBindingWire.BindingId(0, 1));
-            BinaryPrimitives.WriteInt64LittleEndian(payload.AsSpan(8), 1);
+            BinaryPrimitives.WriteUInt64LittleEndian(payload, RpcRouteId.Pack(1, 1).RawValue);
             var dispatch = PreparedServerDispatchFixture.DispatchRequestPayload(server, connection, 2L,
                 deadlineExpired ? ProtocolV2FrameFlags.HasTimeBudget : ProtocolV2FrameFlags.None, new(payload));
             Ensure(!dispatch.IsCompleted, "the fire-and-forget reader dispatch must still await send capacity");

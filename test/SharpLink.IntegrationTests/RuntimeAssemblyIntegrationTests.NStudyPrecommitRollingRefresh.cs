@@ -44,7 +44,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                client.RegisterAssembly(localLoad.Assembly).Succeeded, "R1 and nominal client assembly really registered");
         await server.StartAsync(ct);
         await client.ConnectAsync(ct);
-        var b = client.CreateProxy<IShutdownCleanupProbe>();
+        var b = client.CreateProxy<IShutdownCleanupProbe>(new RpcProxyOptions { RequireExplicitPreparation = true });
         localLoad.Capture(client);
         await b.PrepareAsync(bound, ct);
         await localLoad.Proxy.Prepare(bound, ct);
@@ -366,7 +366,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     private sealed record CombinedProxy(object Service, RpcLocalContract Local, Func<TimeSpan, CancellationToken, ValueTask> Prepare);
     private static CombinedProxy CreateCombinedProxy<T>(SharpLinkClient client) where T : IService
     {
-        var proxy = client.CreateProxy<T>();
+        var proxy = client.CreateProxy<T>(new RpcProxyOptions { RequireExplicitPreparation = true });
         return new(proxy.Service, client.GetLocalContract<T>(), proxy.PrepareAsync);
     }
 

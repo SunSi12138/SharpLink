@@ -2,24 +2,12 @@ namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkServer
 {
-    private readonly record struct InvocationMethod(RpcMethodDescriptor Descriptor, RpcMetricIdentity MetricIdentity,
-        RpcGeneratedUnaryInterceptors? TypedInterceptors);
-
-    // Capture after the selected service registration admitted execution. Later
-    // policy edits cannot affect the current call even if legacy middleware suspends.
-    private RpcGeneratedUnaryInterceptors? CaptureTypedExecutor(
-        in PreparedMethodFacts facts, ServiceRegistration registration, out RpcGeneratedMethodExecutor execute)
+    internal readonly record struct InvocationMethod(RpcMethodDescriptor Descriptor, RpcMetricIdentity MetricIdentity,
+        RpcServerInterceptorSnapshot Interception, bool UsesCallContextValue)
     {
-        var typed = TypedInterceptors.Capture();
-        if (typed is not null && !typed.AppliesTo(facts.Descriptor))
-            typed = null;
-        execute = typed is not null && !facts.SupportsUnaryInterception
-            ? RejectMissingTypedInterception
-            : registration.GetPreparedExecutor(facts.ExecutorSlot);
-        return typed;
+        internal RpcGeneratedUnaryInterceptors? TypedInterceptors => Interception.Chain;
     }
 
-    // Run inside legacy middleware, so lack of generated support cannot bypass authorization.
     private static ValueTask RejectMissingTypedInterception(object service, IRpcGeneratedServerBridge bridge,
         in RpcMethodDescriptor method, long requestId, ReadOnlySequence<byte> arguments, IBufferWriter<byte>? output,
         CancellationToken cancellationToken, in RpcGeneratedEntryDeadline entryDeadline)

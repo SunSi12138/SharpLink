@@ -1,106 +1,71 @@
 # Runtime 子系统架构
 
-返回 [架构总览](architecture.md)。生产项目引用的规范边界见 [`project-reference-boundaries.md`](project-reference-boundaries.md)。
+返回[架构总览](architecture.md)。`SharpLink.Runtime` 为两个调用方向提供相同的帧、会话、待完成调用、流控和传输机制。它在 SharpLink 生产项目中只引用 `SharpLink.Abstractions`，见[项目引用边界](project-reference-boundaries.md)。[Client](architecture-client.md) 决定端点选择、尝试与重连，[Server](architecture-server.md) 决定服务注册、认证、准入与执行。
 
-## 职责
+## 实例资源与生成入口
 
-`SharpLink.Runtime` 是 Client 和 Server 共享的协议与传输机制层。它负责“如何把已经决定好的 RPC 调用可靠地编码、调度和传输”，但不负责业务侧 endpoint、重试、认证授权或服务生命周期策略。
+`SharpLinkRuntimeContext` 按实例持有 Codec、清单注册快照、缓冲池及相关缓存。构建时校验并冻结基础配置。动态注册以具体注册身份关联运行时状态，旧代次退出后的清理只能释放自己的资源。上层负责发布代次并等待相关租约退出。应用保留所有权的外部实例仍由应用释放。
 
-主要职责包括：
+生成 Proxy、Stub 和 Codec 通过静态入口与闭合泛型执行，契约通道及服务桥位于 `SharpLink.Abstractions.Generated`。构造清单前先校验生成代码身份。静态部署无需在请求路径扫描程序集。动态加载和卸载规则见[动态模块与多集群](dynamic-modules-and-multicluster.md)。
 
-- Protocol v2 帧编解码、握手与 capability 的机制实现。
-- 物理 `RpcSession`、读写循环、SendPump 与连接终态。
-- Request/Stream dispatcher、stream terminal 和 flow-control 机制。
-- Socket、NamedPipe、AnonymousPipe、SharedMemory 等 transport factory/listener/connection 实现。
-- Runtime Context 所属的 Codec Provider、Manifest 注册快照、Buffer Pool 与相关有界缓存。
-- 共享的池化缓冲、并发容器和协议错误映射基础设施。
+Abstractions 提供的 `RpcGeneratedSnapshotPool` 同时限制单池槽位与共享字节预算。各清单持有自己的 DTO 池，共享的是数值预算。这样不会通过跨清单对象缓存延长可卸载程序集的生命周期。池中保留的字节、活跃调用占用和每次调用分配量应分别核算。
 
-Runtime 应保持“机制无业务策略”：Client 和 Server 可以复用同一套 Session/transport/frame 能力，而不把彼此的策略耦合进 Runtime。
+## 会话与双向分派
 
-## 依赖边界
+`RpcSession` 在选定或接入的传输连接上处理 [Protocol v3](protocol-v3.md)。握手建立版本、能力和限制，上层驱动认证与契约授权。v3 的帧头固定为 16 字节。普通 `Request` 的载荷以 8 字节方法路由开头，随后是可选的剩余时间预算、元数据和参数。`OneWayInputRequest` 在路由前还包含输入流数量。
 
-规范生产依赖要求：
+| 标识 | 作用域 | 防止混淆的规则 |
+| --- | --- | --- |
+| 契约绑定回执 | 会话、方向及目标版本 | 记录绑定 ID 和每个获准方法的路由，不能跨连接沿用 |
+| `RpcRouteId` | 会话内的方法槽位 | 低 24 位为槽位，高 40 位为代次，均非零。复用槽位必须检查代次，服务发布版本另行记录 |
+| `requestId` | 本次调用 | 非零，拨号端发起的请求为奇数，监听端发起的为偶数。响应和后续流帧沿用原请求 ID |
+| `streamId` | 本次调用中的一条流 | 输出流为 0，输入从 1 起编号。各具名输入流有自己的队列、信用和终止状态 |
 
-```text
-SharpLink.Runtime
-  -> SharpLink.Abstractions
-```
+协商 [Peer RPC](peer-rpc.md) 后，`ReversePeerTransport` 提供反向逻辑传输。物理连接只有一个读取方。它按请求 ID 奇偶分派请求、响应、取消、流数据、流结束和窗口更新等帧。绑定事务有独立的序号空间，无调用奇偶语义的控制帧使用专门的反向操作码。
 
-Runtime 不得引用 `SharpLink.Client`、`SharpLink.Server` 或 `SharpLink.Hosting`。这意味着：
+反向逻辑会话从有界管道读取完整帧，写入时把已编码帧提交给物理发送泵。它不直接读写套接字，也不会再次压缩整帧。两个方向各自维护认证、路由、待完成调用和流控状态，共享物理带宽、发送资源以及连接故障。
 
-- Runtime 不能通过具体 Client/Server 类型表达状态或回调。
-- Client/Server 所需的共享接口必须放在 Abstractions，或由 Runtime 提供不含上层策略的内部机制。
-- Runtime 不应为了某个 Client/Server 功能增加反向引用；需要上层策略时应通过稳定抽象或参数注入。
-- Serializer 扩展不能通过 Runtime 形成新的生产引用边；Codec Adapter 通过 Abstractions/Manifest 契约接入。
+## 待完成调用与期限
 
-## 所有权边界
+4.0 将 `OutboundPendingTable`、`RpcRequestOperation<T>` 和 `PendingDeadlineScheduler` 放在 Runtime，供两个方向分别实例化。选择会话、决定是否重试仍在调用方。一个响应只能完成原会话内相符的操作。
 
-Runtime 拥有：
+1. 低并发使用内联槽。扩展后按需挂接每页 256 个槽位的存储。索引先将请求 ID 右移一位再取掩码，让奇偶两种序列都能使用完整槽位范围。
+2. 查找操作时仍需比较完整 ID。注册、扫描、到期和完成期间持有页引用，避免并发回收后访问旧存储。
+3. 响应、取消、到期和断连竞争同一个完成状态。迟到响应不能命中新操作。单调时钟驱动期限判断，发出请求时传递剩余预算。
+4. 空页可以脱离目录。热页和有限的备用页用于吸收短时突发。槽位容量与进程实际常驻内存需要分别观察。
 
-- 单条物理连接和 Session 的协议状态。
-- frame 读取、编码、发送顺序和 stream/flow-control bookkeeping。
-- transport connection 的创建、读取、写入和释放机制。
-- Runtime Context 内部的 Codec/Manifest/Buffer 配置与缓存所有权。
-- 协议级终止、资源释放和迟到 frame 的机制处理。
+## 入站流的两个阶段
 
-Runtime 不拥有：
+`StreamManager` 在会话内按 `(requestId, streamId)` 路由。需要等待服务准入的输入流由同一个 `PreAdmissionStreamDispatcher` 持有路由，从保留原始输入过渡到强类型交付。激活不会把会话路由更换成池中的消费对象。
 
-- endpoint discovery、负载均衡、Retry、Circuit Breaker 或 connection-pool policy；这些属于 [Client](architecture-client.md)。
-- 动态 Contract/Proxy 或 Service module generation 的对外发布、替换、注销与 drain policy；这些由 Client/Server 实例拥有，Runtime Context 只承接相应 registration 的运行时状态。
-- 服务 Registry、服务实例生命周期、认证/授权、异常映射 policy 或 admission；这些属于 [Server](architecture-server.md)。
-- 契约发现、源码诊断或生成 Artifact；这些属于 [Generator](architecture-generator.md)。
-- Generic Host 的应用启动/停止 policy；Hosting 只包装 Client/Server 生命周期。
+| 状态 | 数据和资源的处理 |
+| --- | --- |
+| `PreAdmitted` | 原始输入按顺序有界暂存，压缩载荷保留压缩形式。每条暂存队列最多 4096 项，同时受字节预算约束。提前到达的 EOF 排在已接收元素之后 |
+| `Active` | 中间件放行并进入生成调用入口时激活。先重放暂存项，再交付后到数据。切换到活动预算后，已有暂存项仍由原持有者在重放或丢弃时释放 |
+| `Draining` | 已结束或本地消费方退出。停止新的业务交付，等待正在使用缓冲区的操作退出。仍需接收迟到帧的路由保留到相应终止条件满足 |
+| `Closed` | 解除消费方绑定，归还剩余缓冲并完成清理。会话路由条目不跨请求无版本复用 |
 
-## Runtime Context 生命周期
+`PooledAsyncStreamDispatcher<T>` 管理可复用的强类型消费缓冲。读取和释放都要核对租用代次。旧枚举器即使在缓冲区再次租出后到达，也不能读取或释放新调用的数据。取消、拒绝、断连和提前结束均需处理尚未交付的元素。某个具名流读到 EOF 时，其他输入流仍可继续。
 
-Runtime Context 是运行时共享机制的实例级所有权边界：
+### 字节预算与信用
 
-1. Builder/上层组件提供 Codec、Buffer、Manifest 等配置。
-2. Build 阶段验证并冻结配置，避免调用进行中读取进程级可变选项。
-3. 静态 Manifest 快照被导入 Context；动态模块由 Client/Server 通过各自的实例 API 发布、替换或注销 generation，Runtime Context 接收对应 registration identity 并维护其 Codec/Manifest runtime state，而不拥有上层 module publication policy。
-4. Codec/cache 绑定对应的 registration identity；替换/卸载不能让旧 generation 清理误删新 generation 状态。
-5. Context 释放时，Runtime 自己创建并拥有的资源必须随之释放；调用方显式提供且保留所有权的对象不得被越权释放。
+暂存预算衡量实际保留的缓冲。`StreamFlowController` 按压缩前的编码字节结算流与连接两级信用。接收数据时扣减额度，消费或丢弃后归还，按协议发送 `WindowUpdate`。解压、重放和切换准入阶段不能重复扣减或归还同一元素。
 
-动态注册、替换与 collectible ALC 的细节见 [`dynamic-modules-and-multicluster.md`](dynamic-modules-and-multicluster.md)。
+业务消费结束时，传输可能仍有未结清的信用。例如 OneWay 输入流被提前放弃，接收端还可能收到已经发出的数据。原路由负责丢弃并结算迟到帧。相应的终止记录保留到未结额度处理完成。详见[流所有权](call-stream-ownership.md)和[终止后的流信用](terminal-stream-credit.md)。
 
-## Session 生命周期
+## 发送顺序与传输扩展
 
-物理 Session 是 Runtime 的核心状态机边界。高层顺序为：
+| 优先级，从高到低 | 帧及约束 |
+| --- | --- |
+| `Control` | 握手、Ping/Pong、窗口更新、取消、GoAway 等。取消不能越过对应请求 |
+| `UnaryResponse` | 标量响应和确认。发送队列为控制和响应保留容量，便于双向调用继续推进 |
+| `Request` | 普通请求和 OneWay 消息 |
+| `BulkStream` | 同一流的 `StreamData` 与 `StreamComplete` 共用 FIFO。正常结束、错误和流尾元数据都在已发数据之后交付 |
 
-1. 上层选择/接受 transport connection。
-2. Client/Server 使用 Runtime 提供的握手 frame、capability negotiation 和 session-phase 机制，分别驱动各自的握手与认证编排，并建立协商后的 Session 状态。
-3. read loop、SendPump、dispatcher 和 flow-control 机制在 Session 生命周期内协同工作。
-4. Client/Server 把调用或服务分发动作挂接到 Session，但不直接接管 frame bookkeeping。
-5. 任一协议违规、transport 失败或显式停止进入单一终止路径，取消等待者并释放 transport、buffer 和 dispatcher 状态。
+`ITransportConnection` 提供 `PipeReader` 和 `PipeWriter`。发送泵探测 `IVectoredWriteTransport`，支持时按顺序提交分段缓冲并等待刷新，明文 Socket 和反向逻辑传输采用这条路径。普通自定义传输可继续使用管道。
 
-Client/Server 可以给终止附加自己的业务语义，但不能绕过 Runtime 的单一资源清理边界。
+`IMultiLaneTransport` 声明了按优先级写入的可选接口。4.0 通用发送泵在内部队列调度优先级，尚未通过该接口分派，也未按优先级分配独立 QUIC 流。平台与传输限制见[传输说明](transports.md)。
 
-## Streaming 与 flow-control 边界
+## 控制与关闭
 
-Runtime 负责所有 stream 的 wire/mechanism 语义：
-
-- `(requestId, streamId)` 路由和 stream terminal。
-- `StreamData` / `StreamComplete` 等帧的机制处理。
-- stream/connection 两级字节额度、`WindowUpdate` 和协议违规检测。
-- late/unknown stream 数据的机制处置。
-
-Client 决定调用侧何时取消、deadline 到期或 consumer abandoned；Server 决定服务 invocation 何时完成/失败。Runtime 负责把这些上层决定安全地反映到协议与资源状态。
-
-## 性能与 NativeAOT 约束
-
-Runtime 是稳态热路径，架构上要求：
-
-- 配置在 Build/Context 边界冻结，热路径避免读取进程级可变配置。
-- buffer、request/stream state 和 sequence segment 等高频资源优先池化且有界。
-- 没有启用的可选能力不应创建对应后台 worker、delegate graph、反射缓存或每调用对象。
-- 协议/Codec 路径依赖 Generated Artifact 和闭合泛型入口，不以运行时程序集扫描、动态类型构造或动态代码生成为基础。
-- NativeAOT 静态路径只依赖可静态分析的 Runtime/Abstractions 代码；动态模块能力必须作为显式、可隔离的运行模式存在。
-- transport/platform 特性必须在能力边界失败，不允许把平台探测散落到上层 Client/Server policy。
-
-具体传输和平台约束见 [`transports.md`](transports.md)，调优和硬限制见 [`limits-and-tuning.md`](limits-and-tuning.md)。
-
-## 变更归属判断
-
-通常属于 Runtime 的变更：wire frame、Session、SendPump、stream dispatcher、flow-control、transport、Runtime Context、基础 Codec/Manifest runtime 机制。
-
-如果需求涉及 endpoint policy、重试、认证、服务实例、DI scope、接入控制或业务异常映射，优先在 Client/Server 处理。Runtime 只应提供足以实现这些策略的通用机制，不应成为“所有共享代码”的落点。
+心跳、健康探测、刷新和 GoAway 由会话传递，上层决定何时停止选择连接、替换连接或排空调用。正常退役需要考虑两个方向已接收的工作。协议违规、传输失败或显式关闭进入终止清理，唤醒等待者、结束待完成调用、释放传输和相关缓冲。仍在执行的服务代码由 Server 按租约延迟清理。详见[会话刷新](session-refresh.md)、[资源容量](resource-capacity-and-retention.md)与[调优](limits-and-tuning.md)。

@@ -1,27 +1,30 @@
 namespace SharpLink.Runtime;
 
-// Private test grammar. Ordinary requests retain a 16-byte prefix but the
-// first eight bytes are a Session BindingId, never a ContractId fallback.
+// Bind and retirement control retain a contract-level receipt. Only the server-issued
+// per-method route handle travels on ordinary v3 requests.
 internal readonly record struct VersionSessionAuthority(Guid Server, Guid RegistryEpoch, Guid PhysicalSession);
 internal readonly record struct VersionTarget(Guid Registration, long Publication);
-internal readonly record struct ContractBind(long Contract, RpcHash128 Hash, VersionTarget Expected);
+internal readonly partial record struct ContractBind(long Contract, RpcHash128 Hash, VersionTarget Expected);
 internal enum ContractBindStatus : long { Bound, Missing, Incompatible, Superseded, Full, Unavailable }
+internal readonly record struct RpcMethodRoute(long MethodId, RpcRouteId RouteId);
 internal readonly record struct ContractBindAck(
     ContractBindStatus Status, long Contract, RpcHash128 Hash, VersionSessionAuthority Authority,
-    long BindingId, VersionTarget Target);
+    long BindingId, VersionTarget Target, RpcMethodRoute[]? Routes = null);
 
 internal static partial class ContractBindingWire
 {
-    internal const ushort Minor = ProtocolV2Constants.MinorVersion;
+    internal const ushort Minor = ProtocolV3Constants.MinorVersion;
     internal const ProtocolV2FrameType Bind = (ProtocolV2FrameType)244;
     internal const ProtocolV2FrameType BindAck = (ProtocolV2FrameType)245;
     internal const ProtocolV2FrameType Release = (ProtocolV2FrameType)246;
     internal const ProtocolV2FrameType Invalidated = (ProtocolV2FrameType)247;
     internal const ProtocolV2FrameType OneWayInputRequest = (ProtocolV2FrameType)249;
-    internal const int BindingLimit = 64;
+    internal const int BindingLimit = 1024;
     internal const int OneWayInputLimit = 127;
-    private const int BindBytes = 48;
-    private const int AckBytes = 112;
+    internal const int BindBytes = 48;
+    internal const int AckBytes = 116;
+    internal const int MethodRouteBytes = 16;
+    internal const int MaxMethodRoutes = 65_536;
 
     internal static bool IsBindingFrame(ProtocolV2FrameType type) =>
         type is Bind or BindAck or Release or Invalidated or Coordination or InventoryQuery or InventoryReply
@@ -42,11 +45,12 @@ internal static partial class ContractBindingWire
     {
         var valid = type switch
         {
-            Bind => size == BindBytes,
-            BindAck => size == AckBytes,
+            Bind => IsColdBindLength(size),
+            BindAck => size is >= AckBytes and <= AckBytes + MethodRouteBytes * MaxMethodRoutes &&
+                (size - AckBytes) % MethodRouteBytes == 0,
             Coordination => size == CoordinationBytes,
-            InventoryQuery => size is 0 or InventoryAuthorityBytes,
-            InventoryReply => IsInventoryLength(size),
+            InventoryQuery => size is 0 or InventoryAuthorityBytes or SchemaQueryBytes,
+            InventoryReply => IsInventoryLength(size) || IsSchemaReplyLength(size),
             TargetDeclaration => size == TargetDeclarationBytes,
             TargetDeclarationReply => size == TargetDeclarationReplyBytes,
             Invalidated => size is >= sizeof(long) and <= BindingLimit * sizeof(long) &&
@@ -70,15 +74,17 @@ internal static partial class ContractBindingWire
         ValidateLength(Invalidated, checked((int)payload.Length));
         var count = (int)payload.Length / sizeof(long);
         var reader = new SequenceReader<byte>(payload);
-        ulong seen = 0;
+        Span<ulong> seen = stackalloc ulong[BindingLimit / 64];
+        seen.Clear();
         for (var i = 0; i < count; i++)
         {
             if (!reader.TryReadLittleEndian(out long token) || !IsBindingId(token))
                 throw Invalid("Invalid private retirement identity.");
-            var slot = 1UL << SlotIndex(token);
-            if ((seen & slot) != 0)
+            var index = SlotIndex(token);
+            var slot = 1UL << (index & 63);
+            if ((seen[index >> 6] & slot) != 0)
                 throw Invalid("Duplicate slot in private retirement batch.");
-            seen |= slot;
+            seen[index >> 6] |= slot;
             tokens[i] = token;
         }
         return count;
@@ -123,15 +129,19 @@ internal static partial class ContractBindingWire
         WriteContract(bytes, bind.Contract, bind.Hash);
         WriteTarget(bytes[24..], bind.Expected);
         output.Advance(BindBytes);
+        if (bind.Methods is { Length: > 0 } methods)
+            WriteMethodSignatures(output, methods);
     }
 
     internal static ContractBind ReadBind(ReadOnlySequence<byte> input)
     {
+        if (!IsColdBindLength(input.Length))
+            throw Invalid("Invalid Bind signature list length.");
         Span<byte> bytes = stackalloc byte[BindBytes];
-        ReadFixed(input, bytes);
+        ReadFixed(input.Slice(0, BindBytes), bytes);
         var (cid, hash) = ReadContract(bytes);
         var expected = ReadTarget(bytes[24..]);
-        return new(cid, hash, expected);
+        return new(cid, hash, expected) { Methods = ReadMethodSignatures(input.Slice(BindBytes)) };
     }
 
     internal static void WriteAck(IBufferWriter<byte> output, in ContractBindAck ack)
@@ -145,18 +155,59 @@ internal static partial class ContractBindingWire
         _ = ack.Authority.PhysicalSession.TryWriteBytes(bytes[64..80]);
         BinaryPrimitives.WriteInt64LittleEndian(bytes[80..], ack.BindingId);
         WriteTarget(bytes[88..], ack.Target);
+        var routes = ack.Routes.AsSpan();
+        BinaryPrimitives.WriteInt32LittleEndian(bytes[112..], routes.Length);
         output.Advance(AckBytes);
+        foreach (var route in routes)
+        {
+            var entry = output.GetSpan(MethodRouteBytes);
+            BinaryPrimitives.WriteInt64LittleEndian(entry, route.MethodId);
+            BinaryPrimitives.WriteUInt64LittleEndian(entry[8..], route.RouteId.RawValue);
+            output.Advance(MethodRouteBytes);
+        }
     }
 
     internal static ContractBindAck ReadAck(ReadOnlySequence<byte> input)
     {
+        var ack = ReadAck(ref input);
+        if (!input.IsEmpty)
+            throw Invalid("Unexpected trailing bytes after BindAck.");
+        return ack;
+    }
+
+    internal static ContractBindAck ReadAck(ref ReadOnlySequence<byte> input, int maxRoutes = MaxMethodRoutes)
+    {
+        if (input.Length < AckBytes)
+            throw Invalid("Truncated BindAck.");
         Span<byte> bytes = stackalloc byte[AckBytes];
-        ReadFixed(input, bytes);
+        input.Slice(0, AckBytes).CopyTo(bytes);
+        var count = BinaryPrimitives.ReadInt32LittleEndian(bytes[112..]);
+        if (count is < 0 or > MaxMethodRoutes || count > maxRoutes ||
+            input.Length < AckBytes + count * MethodRouteBytes)
+            throw Invalid("Invalid BindAck route count.");
+        var reader = new SequenceReader<byte>(input.Slice(AckBytes));
+        RpcMethodRoute[]? routes = null;
+        if (count > 0)
+        {
+            routes = new RpcMethodRoute[count];
+            var methods = new HashSet<long>();
+            var slots = new HashSet<uint>();
+            for (var i = 0; i < count; i++)
+            {
+                if (!reader.TryReadLittleEndian(out long method) || !reader.TryReadLittleEndian(out long raw))
+                    throw Invalid("Truncated method route.");
+                var route = RpcRouteId.FromRaw(unchecked((ulong)raw));
+                if (!route.IsValid || !methods.Add(method) || !slots.Add(route.SlotIndex))
+                    throw Invalid("Invalid or duplicate method route.");
+                routes[i] = new(method, route);
+            }
+        }
         var (cid, hash) = ReadContract(bytes[8..]);
         var ack = new ContractBindAck((ContractBindStatus)BinaryPrimitives.ReadInt64LittleEndian(bytes),
             cid, hash, new(new Guid(bytes[32..48]), new Guid(bytes[48..64]), new Guid(bytes[64..80])),
-            BinaryPrimitives.ReadInt64LittleEndian(bytes[80..]), ReadTarget(bytes[88..]));
+            BinaryPrimitives.ReadInt64LittleEndian(bytes[80..]), ReadTarget(bytes[88..]), routes);
         ValidateAck(ack);
+        input = reader.UnreadSequence;
         return ack;
     }
 
@@ -169,8 +220,8 @@ internal static partial class ContractBindingWire
             ack.Status is < ContractBindStatus.Bound or > ContractBindStatus.Unavailable)
             throw Invalid("Invalid private Bind acknowledgement identity.");
         if (ack.Status == ContractBindStatus.Bound
-            ? !IsBindingId(ack.BindingId) || ack.Target == default
-            : ack.BindingId != 0 || ack.Target != default)
+            ? !IsBindingId(ack.BindingId) || ack.Target == default || ack.Routes is { Length: > MaxMethodRoutes }
+            : ack.BindingId != 0 || ack.Target != default || ack.Routes is { Length: > 0 })
             throw Invalid("Invalid private Bind acknowledgement result.");
     }
 

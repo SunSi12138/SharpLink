@@ -52,7 +52,7 @@ internal static class RpcTypedAllocationRunner
         internal int Expected(int key) => (key + (Server ? 17 : 0)) * (Client ? 3 : 1);
     }
 
-    private sealed class Hook(bool serverSide, bool deadline) : ISharpLinkResponseInterceptor<int>
+    private sealed class Hook(bool serverSide, bool deadline)
     {
         internal int Hits;
 
@@ -137,7 +137,7 @@ internal static class RpcTypedAllocationRunner
         using var input = process.StandardOutput.BaseStream;
         using var output = process.StandardInput.BaseStream;
         var diagnostics = process.StandardError.ReadToEndAsync();
-        var cb = SharpClientBuilder.Create().UseTcp(IPAddress.Loopback.ToString(), checked((int)ReceiveInt(input)))
+        var cb = SharpLinkClientBuilder.Create().UseTcp(IPAddress.Loopback.ToString(), checked((int)ReceiveInt(input)))
             .UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20));
         if (cell.Deadline)
             cb.UseRequestTimeout(TimeSpan.FromSeconds(cell.Terminal ? 1 : 5));
@@ -145,7 +145,7 @@ internal static class RpcTypedAllocationRunner
             cb.DisableRequestTimeout();
         var hook = new Hook(false, cell.Deadline);
         if (cell.Client)
-            cb.AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.Response<int>(hook));
+            cb.AddInterceptor(SharpLinkInterceptorRegistration.Response<int>(hook.OnResponse));
 
         await using var client = (SharpLinkClient)cb.Build();
         await client.ConnectAsync(guard.Token).ConfigureAwait(false);
@@ -330,7 +330,7 @@ internal static class RpcTypedAllocationRunner
         else
             sb.ReplaceService<IRpcUnaryFeatureProbe>(service);
         if (cell.Server)
-            sb.AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.Response<int>(hook));
+            sb.AddInterceptor(SharpLinkInterceptorRegistration.Response<int>(hook.OnResponse));
         var port = ((IPEndPoint)sb.Transport!.LocalEndPoint!).Port;
         await using var server = (SharpLinkServer)sb.Build();
         await server.StartAsync().ConfigureAwait(false);

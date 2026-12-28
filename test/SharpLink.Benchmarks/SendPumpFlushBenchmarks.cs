@@ -55,7 +55,7 @@ public class SendPumpFlushBenchmarks
                 _output),
             new RpcSessionCreationOptions(RpcSessionRole.Client, _context));
         if (!_session.TryCompleteHandshake(new NegotiatedSessionOptions(
-                ProtocolV2Constants.MinorVersion,
+                ProtocolV3Constants.MinorVersion,
                 ProtocolV2Capabilities.None,
                 _context.Protocol.MaxFramePayloadBytes,
                 _context.FlowControl.StreamReceiveWindowBytes,

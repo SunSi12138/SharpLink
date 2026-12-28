@@ -38,8 +38,7 @@ public sealed class SendPumpStopPublicationTests
         var request = new CountingFrame();
         using (request.BeginPacketScope(ProtocolV2FrameType.Request, ProtocolV2FrameFlags.None, 2))
         {
-            request.GetSpan(ProtocolV2Constants.RequestPrefixBytes)[..ProtocolV2Constants.RequestPrefixBytes].Clear();
-            request.Advance(ProtocolV2Constants.RequestPrefixBytes);
+            RpcSessionTestFixture.WriteRequestRoute(request);
         }
         var observer = new FailureObserver();
         try

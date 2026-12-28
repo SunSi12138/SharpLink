@@ -51,6 +51,7 @@ internal static class RpcSessionProtocolRules
         ProtocolV2Capabilities.CancellationReason |
         ProtocolV2Capabilities.ContractManifest |
         ProtocolV2Capabilities.SessionRefresh |
+        ProtocolV2Capabilities.PeerBidirectionalRpc |
         ContractBindingWire.CoordinationCapability | ContractBindingWire.TargetDeclarationCapability |
         ContractBindingWire.OfferAdmissionCapability | ContractBindingWire.PolicyDeferralCapability;
 

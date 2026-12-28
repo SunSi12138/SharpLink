@@ -23,7 +23,7 @@ public sealed class DynamicAdmissionRuntimeResourceRegressionTests
             options.MaxQueuedCalls = 1;
             options.MaxQueuedBytes = 64 * 1024;
             options.MaxQueueDelay = TimeSpan.FromSeconds(5);
-        });
+        }).RequirePublished();
         var program = harness.Server.CurrentAdmissionProgramForTests
             ?? throw new Exception("runtime enable must publish a program");
         var held = await program.Controller.AcquireAsync(
@@ -50,7 +50,7 @@ public sealed class DynamicAdmissionRuntimeResourceRegressionTests
         finally
         {
             held.Lease?.Dispose();
-            publicServer.DisableAdmissionControl();
+            publicServer.DisableAdmissionControl().RequirePublished();
         }
 
         await WaitUntilAsync(() => program.IsReclaimed,
@@ -82,7 +82,7 @@ public sealed class DynamicAdmissionRuntimeResourceRegressionTests
         try
         {
             await TestService.WaitForBlockingAddStartedAsync().WaitAsync(TimeSpan.FromSeconds(5));
-            publicServer.DisableAdmissionControl();
+            publicServer.DisableAdmissionControl().RequirePublished();
             var decompressionsBeforeRejectedRequest = serverProvider.DecompressCount;
             var payload = Enumerable.Repeat((byte)0x51, 32 * 1024).ToArray();
 
@@ -164,7 +164,7 @@ public sealed class DynamicAdmissionRuntimeResourceRegressionTests
 
             var retainedStreamBytes = harness.Server.PreAdmissionStreamBytesForDiagnostics;
             var retainedAdmissionBytes = original.Kernel.QueuedBytes;
-            publicServer.DisableAdmissionControl();
+            publicServer.DisableAdmissionControl().RequirePublished();
 
             Ensure(original.IsRetired && !original.IsReclaimed,
                 "runtime disable must retire but retain the generation owning queued stream work");
@@ -374,7 +374,7 @@ public sealed class DynamicAdmissionRuntimeResourceRegressionTests
             int port,
             Action<SharpLinkRuntimeOptions>? runtimeConfigure)
         {
-            var builder = SharpClientBuilder.Create().DisableRequestTimeout()
+            var builder = SharpLinkClientBuilder.Create().DisableRequestTimeout()
                 .UseHeartbeat(TimeSpan.FromMilliseconds(250), TimeSpan.FromSeconds(5));
             if (runtimeConfigure is not null)
                 builder.UseRuntime(runtimeConfigure);

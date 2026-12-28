@@ -23,7 +23,7 @@ public sealed class DynamicCompressionPolicyBuildAndReconnectTests
     {
         await using var server = await CompressionServerScope.StartAsync(responsePolicy: DisabledPolicy);
         var clientProvider = new CountingCompressionProvider(new TestCompressionProvider());
-        await using var client = SharpClientBuilder.Create()
+        await using var client = SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
             .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(5))
             .UseTcp(IPAddress.Loopback.ToString(), server.Port)
@@ -42,8 +42,8 @@ public sealed class DynamicCompressionPolicyBuildAndReconnectTests
         Ensure(server.Provider.CompressCount == 0 && clientProvider.DecompressCount == 0,
             "build-time disabled Response policy must bypass the negotiated provider");
 
-        client.UpdateRequestCompressionPolicy(EnabledPolicy);
-        server.Server.UpdateResponseCompressionPolicy(EnabledPolicy);
+        client.UpdateRequestCompressionPolicy(EnabledPolicy).RequirePublished();
+        server.Server.UpdateResponseCompressionPolicy(EnabledPolicy).RequirePublished();
 
         Ensure((await service.EchoBytesAsync(payload)).SequenceEqual(payload),
             "runtime-enabled policies must preserve the RPC result on the same connection");
@@ -65,8 +65,9 @@ public sealed class DynamicCompressionPolicyBuildAndReconnectTests
         try
         {
             var clientProvider = new CountingCompressionProvider(new TestCompressionProvider());
-            await using var client = SharpClientBuilder.Create()
+            await using var client = SharpLinkClientBuilder.Create()
                 .DisableRequestTimeout()
+                .RequireContract<ICompressionService>()
                 .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(1))
                 .UseTcp(IPAddress.Loopback.ToString(), first.Port)
                 .UseRuntime(options => options.Compression.Providers.Add(clientProvider))
@@ -74,7 +75,7 @@ public sealed class DynamicCompressionPolicyBuildAndReconnectTests
                 .Build();
             await client.ConnectAsync();
 
-            await client.SetResponseCompressionPreferenceAsync(false).AsTask().WaitAsync(TimeSpan.FromSeconds(3));
+            (await client.SetResponseCompressionPreferenceAsync(false).AsTask().WaitAsync(TimeSpan.FromSeconds(3))).RequirePublished();
             var payload = Enumerable.Repeat((byte)0x35, 8192).ToArray();
             var proxy = client.CreateProxy<ICompressionService>();
             await proxy.PrepareAsync(TimeSpan.FromSeconds(5));
@@ -98,11 +99,8 @@ public sealed class DynamicCompressionPolicyBuildAndReconnectTests
                 "the fixed client must reconnect to the replacement server");
 
             var peer = ServerRegistryTestAccessor.ActiveConnections((SharpLinkServer)replacement.Server).Values.Single();
-            Ensure(peer.PreparedBindings.Snapshot() == (0, 0, 0),
-                "readiness after reconnect must not implicitly bind the contract");
-            await proxy.PrepareAsync(TimeSpan.FromSeconds(5));
             Ensure(peer.PreparedBindings.Snapshot() == (1, 0, 0),
-                "the original proxy must explicitly bind on the replacement connection");
+                "the replacement session must own the required route when readiness is published");
             var clientDecompressBefore = clientProvider.DecompressCount;
             Ensure((await service.EchoBytesAsync(payload)).SequenceEqual(payload),
                 "the reconnected session must serve the RPC without another preference Set");

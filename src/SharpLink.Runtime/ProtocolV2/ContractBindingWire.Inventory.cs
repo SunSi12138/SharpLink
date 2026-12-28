@@ -83,7 +83,8 @@ internal static partial class ContractBindingWire
     internal static WireVersionInventorySnapshot ReadInventory(ReadOnlySequence<byte> payload)
     {
         var size = checked((int)payload.Length);
-        ValidateLength(InventoryReply, size);
+        if (!IsInventoryLength(size))
+            throw Invalid("Invalid version inventory length.");
         Span<byte> header = stackalloc byte[InventoryHeaderBytes];
         var reader = new SequenceReader<byte>(payload);
         if (!reader.TryCopyTo(header))

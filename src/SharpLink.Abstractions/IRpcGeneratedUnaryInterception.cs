@@ -2,7 +2,7 @@ using System.ComponentModel;
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 
-namespace SharpLink.Abstractions;
+namespace SharpLink.Abstractions.Generated;
 
 /// <summary>Projects a generated Client request to its business argument types.</summary>
 [EditorBrowsable(EditorBrowsableState.Never)]
@@ -18,11 +18,8 @@ public interface IRpcGeneratedUnaryClientRequest<TWire>
 [EditorBrowsable(EditorBrowsableState.Never)]
 public interface IRpcGeneratedUnaryServerBridge
 {
-    /// <summary>Whether this Server has a Unary chain to invoke.</summary>
-    bool HasUnaryInterceptors { get; }
-
     /// <summary>Runs the registered chain and returns its typed result.</summary>
-    ValueTask<TResponse> InvokeUnary<TRequest, TResponse, TTerminal>(in RpcMethodDescriptor method, TRequest request,
+    ValueTask<TResponse> InvokeUnary<TRequest, TResponse, TTerminal>(in RpcMethodDescriptor method, long requestId, TRequest request,
         CancellationToken cancellationToken, in RpcGeneratedEntryDeadline deadline,
         TTerminal terminal)
         where TTerminal : struct, IRpcGeneratedUnaryTerminal<TRequest, TResponse>;
@@ -33,7 +30,7 @@ public interface IRpcGeneratedUnaryServerBridge
 public interface IRpcGeneratedUnaryTerminal<TRequest, TResponse>
 {
     /// <summary>Enters the original RPC operation using the supplied payload.</summary>
-    ValueTask<TResponse> InvokeAsync(TRequest request);
+    ValueTask<TResponse> InvokeAsync(TRequest request, SharpLinkMetadata? metadata);
 }
 
 /// <summary>The immutable, instance-wide typed interceptor configuration passed to generated code.</summary>
@@ -43,13 +40,12 @@ public sealed partial class RpcGeneratedUnaryInterceptors
     private readonly UnaryInterceptorStage[] _stages;
     private readonly UnaryInterceptorStage[] _acknowledgementStages;
     private readonly bool _detachedResults;
+    // Hand-written local terminals still receive the original nullable metadata.
+    internal bool ObservesTransportResponses { get; init; }
     private readonly ConcurrentDictionary<CallShape, UnaryInterceptorStage[]>? _plans;
     private readonly ConditionalWeakTable<Type, ConditionalWeakTable<Type, UnaryInterceptorStage[]>>? _collectiblePlans;
-    private readonly ConditionalWeakTable<Type, ConditionalWeakTable<Type, UnaryInterceptorStage[]>>? _collectibleLegacyPlans;
-    private readonly UnaryInterceptorStage[] _nonUnaryStages;
-    private readonly UnaryInterceptorStage[] _nonUnaryAcknowledgementStages;
     private sealed class NoResponse;
-    private readonly record struct CallShape(Type Request, Type Response, bool IncludeLegacy);
+    private readonly record struct CallShape(Type Request, Type Response);
 
     internal RpcGeneratedUnaryInterceptors(UnaryInterceptorStage[] stages, bool detachedResults = false,
         RpcGeneratedUnaryInterceptors? previous = null)
@@ -57,10 +53,6 @@ public sealed partial class RpcGeneratedUnaryInterceptors
         _stages = Array.Exists(stages, static stage => stage.Messages != default)
             ? Array.FindAll(stages, static stage => stage.Messages == default) : stages;
         _acknowledgementStages = WithoutResponseStages(_stages);
-        _nonUnaryStages = Array.Exists(_stages, static stage => stage.IsLegacyUnary)
-            ? Array.FindAll(_stages, static stage => !stage.IsLegacyUnary) : _stages;
-        _nonUnaryAcknowledgementStages = ReferenceEquals(_nonUnaryStages, _stages)
-            ? _acknowledgementStages : WithoutResponseStages(_nonUnaryStages);
         _requestMessages = MessagePlan.Create(stages, UnaryInterceptorStage.MessageDirection.Request);
         _responseMessages = MessagePlan.Create(stages, UnaryInterceptorStage.MessageDirection.Response);
         _detachedResults = detachedResults;
@@ -68,8 +60,6 @@ public sealed partial class RpcGeneratedUnaryInterceptors
         {
             _plans = new();
             _collectiblePlans = new();
-            if (!ReferenceEquals(_stages, _nonUnaryStages))
-                _collectibleLegacyPlans = new();
             // Rebuild known ordinary plans before publishing. Newly observed and collectible
             // shapes are resolved on first use; collectible Type keys are never held strongly.
             if (previous?._plans is { } plans)
@@ -80,16 +70,9 @@ public sealed partial class RpcGeneratedUnaryInterceptors
         {
             var all = _stages;
             var ack = _acknowledgementStages;
-            var nonUnary = _nonUnaryStages;
-            var nonUnaryAck = _nonUnaryAcknowledgementStages;
             _stages = UnaryInterceptorStage.GroupRequests(all);
             _acknowledgementStages = ReferenceEquals(ack, all)
                 ? _stages : UnaryInterceptorStage.GroupRequests(ack);
-            _nonUnaryStages = ReferenceEquals(nonUnary, all)
-                ? _stages : UnaryInterceptorStage.GroupRequests(nonUnary);
-            _nonUnaryAcknowledgementStages = ReferenceEquals(nonUnaryAck, ack)
-                ? _acknowledgementStages : ReferenceEquals(nonUnaryAck, nonUnary)
-                    ? _nonUnaryStages : UnaryInterceptorStage.GroupRequests(nonUnaryAck);
         }
     }
 
@@ -110,10 +93,10 @@ public sealed partial class RpcGeneratedUnaryInterceptors
                     ? RunClientResponseOnly<TRequest, TResponse, TTerminal>(stages[0], request, context, terminal)
                     : RunServerResponseOnly<TRequest, TResponse, TTerminal>(stages[0], request, context, terminal);
             return UnaryStageLease<TRequest, TResponse, TTerminal>.Run(stages, request,
-                context, terminal, _detachedResults);
+                context, terminal, _detachedResults, ObservesTransportResponses);
         }
         context.EnsureProgress();
-        return terminal.InvokeAsync(request);
+        return terminal.InvokeAsync(request, context.Call.Metadata);
     }
 
     /// <summary>Checks the captured typed route before constructing a user-defined request projection.</summary>
@@ -131,20 +114,19 @@ public sealed partial class RpcGeneratedUnaryInterceptors
 
     private UnaryInterceptorStage[] ChooseCallPlan<TRequest, TResponse>(in RpcMethodDescriptor method)
     {
-        var includeLegacy = method.Kind == RpcMethodKind.Unary && !ReferenceEquals(_stages, _nonUnaryStages);
-        return ChoosePlan(typeof(TRequest), method.HasResponsePayload ? typeof(TResponse) : typeof(NoResponse), includeLegacy);
+        return ChoosePlan(typeof(TRequest), method.HasResponsePayload ? typeof(TResponse) : typeof(NoResponse));
     }
 
-    private UnaryInterceptorStage[] ChoosePlan(Type request, Type response, bool includeLegacy)
+    private UnaryInterceptorStage[] ChoosePlan(Type request, Type response)
     {
         if (_plans is not { } plans)
-            return GetCallStages(response != typeof(NoResponse), includeLegacy);
+            return GetCallStages(response != typeof(NoResponse));
 
-        var shape = new CallShape(request, response, includeLegacy);
+        var shape = new CallShape(request, response);
         if (!request.IsCollectible && !response.IsCollectible)
             return plans.GetOrAdd(shape, static (key, current) => current.BuildPlan(key), this);
 
-        var requests = includeLegacy ? _collectibleLegacyPlans! : _collectiblePlans!;
+        var requests = _collectiblePlans!;
         var responses = requests.GetValue(request, static _ => new());
         return responses.TryGetValue(response, out var cached) ? cached : AddCollectiblePlan(responses, shape);
     }
@@ -156,7 +138,7 @@ public sealed partial class RpcGeneratedUnaryInterceptors
     private UnaryInterceptorStage[] BuildPlan(CallShape shape)
     {
         var hasResponse = shape.Response != typeof(NoResponse);
-        return UnaryInterceptorStage.GroupRequests(Array.FindAll(GetCallStages(hasResponse, shape.IncludeLegacy),
+        return UnaryInterceptorStage.GroupRequests(Array.FindAll(GetCallStages(hasResponse),
             stage => stage.Matches(shape.Request, hasResponse ? shape.Response : null)));
     }
 
@@ -164,13 +146,11 @@ public sealed partial class RpcGeneratedUnaryInterceptors
         => Array.Exists(stages, static stage => stage.IsResponseOnly)
             ? Array.FindAll(stages, static stage => !stage.IsResponseOnly) : stages;
 
-    private UnaryInterceptorStage[] GetCallStages(bool hasResponse, bool includeLegacy)
-        => includeLegacy
-            ? (hasResponse ? _stages : _acknowledgementStages)
-            : (hasResponse ? _nonUnaryStages : _nonUnaryAcknowledgementStages);
+    private UnaryInterceptorStage[] GetCallStages(bool hasResponse)
+        => hasResponse ? _stages : _acknowledgementStages;
 
     internal bool HasCallInterceptors(in RpcMethodDescriptor method)
-        => GetCallStages(method.HasResponsePayload, method.Kind == RpcMethodKind.Unary).Length != 0;
+        => GetCallStages(method.HasResponsePayload).Length != 0;
 
     internal bool AppliesTo(in RpcMethodDescriptor method)
         => HasCallInterceptors(in method) || (method.HasClientStreams && _requestMessages is not null) ||
@@ -181,7 +161,7 @@ public sealed partial class RpcGeneratedUnaryInterceptors
         where TTerminal : struct, IRpcGeneratedUnaryTerminal<TRequest, TResponse>
     {
         await UnaryStageLease<TRequest, SharpLinkNoResponse, NoResponseTerminal<TRequest, TResponse, TTerminal>>
-            .Run(stages, request, context, new(terminal), _detachedResults).ConfigureAwait(false);
+            .Run(stages, request, context, new(terminal), _detachedResults, ObservesTransportResponses).ConfigureAwait(false);
         return default!;
     }
 
@@ -189,9 +169,9 @@ public sealed partial class RpcGeneratedUnaryInterceptors
         : IRpcGeneratedUnaryTerminal<TRequest, SharpLinkNoResponse>
         where TTerminal : struct, IRpcGeneratedUnaryTerminal<TRequest, TResponse>
     {
-        public async ValueTask<SharpLinkNoResponse> InvokeAsync(TRequest request)
+        public async ValueTask<SharpLinkNoResponse> InvokeAsync(TRequest request, SharpLinkMetadata? metadata)
         {
-            await terminal.InvokeAsync(request).ConfigureAwait(false);
+            await terminal.InvokeAsync(request, metadata).ConfigureAwait(false);
             return default;
         }
     }
@@ -225,7 +205,7 @@ public sealed partial class RpcGeneratedUnaryInterceptors
 
                 // Run both the terminal and its synchronous result access inside
                 // their own context. A client hook observes its caller's ambient.
-                var invocation = new ClientTerminalLaunch<TRequest, TResponse, TTerminal>(request, terminal);
+                var invocation = new ClientTerminalLaunch<TRequest, TResponse, TTerminal>(request, terminal, context.Call.Metadata);
                 AsyncValueTaskMethodBuilder<TResponse>.Create().Start(ref invocation);
                 if (!invocation.IsPending)
                 {
@@ -244,7 +224,7 @@ public sealed partial class RpcGeneratedUnaryInterceptors
         public void SetStateMachine(IAsyncStateMachine stateMachine) => throw new InvalidOperationException();
     }
 
-    private struct ClientTerminalLaunch<TRequest, TResponse, TTerminal>(TRequest request, TTerminal terminal)
+    private struct ClientTerminalLaunch<TRequest, TResponse, TTerminal>(TRequest request, TTerminal terminal, SharpLinkMetadata? metadata)
         : IAsyncStateMachine
         where TTerminal : struct, IRpcGeneratedUnaryTerminal<TRequest, TResponse>
     {
@@ -255,7 +235,7 @@ public sealed partial class RpcGeneratedUnaryInterceptors
 
         public void MoveNext()
         {
-            var pending = terminal.InvokeAsync(request);
+            var pending = terminal.InvokeAsync(request, metadata);
             if (pending.IsCompleted)
             {
                 Value = pending.GetAwaiter().GetResult();
@@ -296,7 +276,7 @@ public sealed partial class RpcGeneratedUnaryInterceptors
 
             // Keep synchronous AsyncLocal writes by the handler out of the response hook,
             // including when the handler returns an incomplete operation.
-            var invocation = new TerminalLaunch<TRequest, TResponse, TTerminal>(request, terminal);
+            var invocation = new TerminalLaunch<TRequest, TResponse, TTerminal>(request, terminal, context.Call.Metadata);
             AsyncValueTaskMethodBuilder<TResponse>.Create().Start(ref invocation);
             var pending = invocation.Result;
             if (pending.IsCompleted)
@@ -324,7 +304,7 @@ public sealed partial class RpcGeneratedUnaryInterceptors
         return stage.Transform(result, context);
     }
 
-    private struct TerminalLaunch<TRequest, TResponse, TTerminal>(TRequest request, TTerminal terminal)
+    private struct TerminalLaunch<TRequest, TResponse, TTerminal>(TRequest request, TTerminal terminal, SharpLinkMetadata? metadata)
         : IAsyncStateMachine
         where TTerminal : struct, IRpcGeneratedUnaryTerminal<TRequest, TResponse>
     {
@@ -333,7 +313,7 @@ public sealed partial class RpcGeneratedUnaryInterceptors
         {
             // Both status and result access can run application code. Keep them in the
             // handler's context, observing a single completion decision before consumption.
-            var pending = terminal.InvokeAsync(request);
+            var pending = terminal.InvokeAsync(request, metadata);
             Result = pending.IsCompleted
                 ? new ValueTask<TResponse>(pending.GetAwaiter().GetResult())
                 : AwaitTerminalAsync(pending);

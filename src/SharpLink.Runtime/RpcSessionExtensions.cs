@@ -9,7 +9,8 @@ internal static class RpcSessionExtensions
         internal async ValueTask SendHandshakeRequestAndFlushAsync(
             ProtocolV2HandshakeRequest request,
             SharpLinkProtocolOptions limits,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            HandshakeOffer offer = default)
         {
             var writer = session.RentFrameWriter();
             var ownsWriter = true;
@@ -18,6 +19,7 @@ internal static class RpcSessionExtensions
                 var token = writer.BeginPacket(
                     ProtocolV2FrameType.HandshakeRequest, ProtocolV2FrameFlags.None, 0);
                 ProtocolV2PayloadCodec.WriteHandshakeRequest(writer, request, limits);
+                offer.Write(writer, limits.MaxHandshakeBindEntries);
                 writer.EndPacket(token);
                 ownsWriter = false;
                 await session
@@ -34,7 +36,8 @@ internal static class RpcSessionExtensions
         /// <summary>Sends and flushes a successful server handshake response.</summary>
         internal async ValueTask SendHandshakeResponseAndFlushAsync(
             ProtocolV2HandshakeResponse response,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            ReadOnlyMemory<ContractBindAck> bindings = default)
         {
             var writer = session.RentFrameWriter();
             var ownsWriter = true;
@@ -43,6 +46,7 @@ internal static class RpcSessionExtensions
                 var token = writer.BeginPacket(
                     ProtocolV2FrameType.HandshakeResponse, ProtocolV2FrameFlags.None, 0);
                 ProtocolV2PayloadCodec.WriteHandshakeResponse(writer, response);
+                HandshakeOffer.WriteResults(writer, bindings.Span);
                 writer.EndPacket(token);
                 ownsWriter = false;
                 await session
@@ -290,8 +294,8 @@ internal static class RpcSessionExtensions
         {
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(credit);
             var writer = session.RuntimeContext.Buffers.RentForKnownFrame(
-                checked(ProtocolV2Constants.HeaderBytes + session.NegotiatedMaxFramePayloadBytes),
-                ProtocolV2Constants.HeaderBytes + sizeof(ushort) + sizeof(uint));
+                checked(ProtocolV3Constants.HeaderBytes + session.NegotiatedMaxFramePayloadBytes),
+                ProtocolV3Constants.HeaderBytes + sizeof(ushort) + sizeof(uint));
             var ownsWriter = true;
             try
             {
@@ -424,7 +428,7 @@ internal static class RpcSessionExtensions
     private static void SetTruncatedFlag(IRpcByteBufferWriter writer, PacketToken token)
     {
         var span = writer.WrittenSpan;
-        span[token.StartOffset + 6] |= (byte)ProtocolV2FrameFlags.Truncated;
+        span[token.StartOffset + 2] |= (byte)ProtocolV2FrameFlags.Truncated;
     }
 
     private static int GetResponseErrorMessageLimit(RpcSession session)

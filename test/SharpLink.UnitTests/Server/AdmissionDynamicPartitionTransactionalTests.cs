@@ -14,7 +14,7 @@ public sealed class AdmissionDynamicPartitionTransactionalTests
     {
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
-        publicServer.EnableAdmissionControl(ConfigureSource);
+        publicServer.EnableAdmissionControl(ConfigureSource).RequirePublished();
 
         var source = server.CurrentAdmissionProgramForTests ??
             throw new Exception("assert failed: expected enabled admission publication");
@@ -42,7 +42,7 @@ public sealed class AdmissionDynamicPartitionTransactionalTests
 
         try
         {
-            var failure = CaptureFailure(() => publicServer.UpdateAdmissionControl(ConfigureTarget));
+            var failure = CaptureFailure(() => publicServer.UpdateAdmissionControl(ConfigureTarget).RequirePublished());
             Ensure(failure is InvalidOperationException &&
                    failure.Message == "injected partition preparation failure",
                 "failure injected after target preparation must escape without publication");

@@ -1,4 +1,4 @@
-namespace SharpLink.Abstractions;
+namespace SharpLink.Abstractions.Generated;
 
 /// <summary>Identifies a generated raw Codec factory and its finalized ABI requirement.</summary>
 /// <remarks>The owning manifest registration snapshots this metadata before Codec resolution.</remarks>

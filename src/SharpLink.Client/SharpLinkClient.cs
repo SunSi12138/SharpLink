@@ -49,7 +49,6 @@ internal sealed partial class SharpLinkClient :
     private readonly ILogger _logger;
     private readonly RpcSessionFlushOptions? _rpcSessionFlushOptions;
     private readonly SharpLinkConnectionPoolOptions _connectionPoolOptions;
-    private ClientInterceptorGeneration _clientInterceptorGeneration;
     private readonly SharpLinkRetryOptions? _retryOptions;
     private readonly ISharpLinkRetryPolicy? _retryPolicy;
     private volatile ISharpLinkEndpointAdmissionPolicy? _endpointAdmissionPolicy;
@@ -57,7 +56,7 @@ internal sealed partial class SharpLinkClient :
     private readonly Func<CancellationToken, ValueTask>? _beforeReadyPublicationTestHook;
 
     /// <summary>
-    /// Initializes a Client from the explicit composition materialized by <see cref="SharpClientBuilder"/>.
+    /// Initializes a Client from the explicit composition materialized by <see cref="SharpLinkClientBuilder"/>.
     /// It intentionally performs no catalog discovery, option clone/default, topology selection, endpoint
     /// factory call, or RuntimeContext materialization. The already-tagged topology is bound here so the
     /// Client is fully valid when construction completes.
@@ -77,6 +76,8 @@ internal sealed partial class SharpLinkClient :
         _requestCompressionPolicy = CompressionSendPolicyState.CreateInitial(composition.RequestCompressionPolicy);
         _beforeReadyPublicationTestHook = composition.BeforeReadyPublicationTestHook;
         _proxies = new ClientProxyLookup(composition.StaticProxies);
+        _implicitHandshakeBindings = !composition.ImplicitContractBindingDisabled && composition.DeclaredContracts.Length == 0;
+        _handshakeBindings = BuildHandshakeBindings(composition);
         _heartbeatInterval = composition.HeartbeatInterval;
         _heartbeatTimeout = composition.HeartbeatTimeout;
         _hasRequestTimeout = composition.HasRequestTimeout;
@@ -86,7 +87,6 @@ internal sealed partial class SharpLinkClient :
         _protocolOptions = composition.ProtocolOptions;
         _rpcSessionFlushOptions = composition.RpcSessionFlushOptions;
         _connectionPoolOptions = composition.ConnectionPoolOptions;
-        _clientInterceptorGeneration = ClientInterceptorGeneration.Create(composition.Interceptors);
         TypedInterceptors = new(composition.UnaryInterceptors, detachedResults: true);
         _retryOptions = composition.RetryOptions;
         _retryPolicy = composition.RetryPolicy;

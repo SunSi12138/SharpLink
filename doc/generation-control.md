@@ -1,23 +1,31 @@
 # Application-owned deployment inventories
 
-SharpLink 3.0 does not ship the draft `SharpLink.GenerationControl` package. For coordinated generation changes on prepared connection routes, use [built-in version coordination](coordinated-version-change.md).
+Use an application-owned inventory when peers need to exchange deployment information such as an artifact reference, an approval decision or a rollout state. SharpLink 4.0 already provides narrower operations for several common needs.
 
-If a deployment also exchanges custom inventories, remove the old package reference and define the RPC contract and DTOs in your own contract assembly referencing `SharpLink.Sdk`. Use the same application contract on both peers and rebuild both endpoints; the Core API is not a drop-in replacement for the old inventory RPC. The service, inventory publication, epoch/revision acceptance and reconciliation policy remain application-owned.
+| Need | Operation |
+| --- | --- |
+| Inspect locally installed contracts or services | `GetLocalVersionInventory()` on the client or server. |
+| Inspect the listener's published versions | `await client.QueryPeerVersionInventoryAsync(cancellationToken)` for a single Ready connection. With multiple connections, select one from `client.GetVersionConnections()` and pass it as the first argument. Reading inventory grants no call routes. |
+| Inspect method and DTO shapes | Read the [generated schema](contracts-and-codecs.md#生成和读取-schema) for contracts that opt in to discovery. |
+| Coordinate a replacement and resume prepared routes | Configure [built-in version coordination](coordinated-version-change.md) before connecting and join the change on both sides. |
+| Split requests between two compatible bindings | Use a local routing policy for [same-session canaries](generation-lifecycle.md#same-session-canaries). |
 
-The central rule is:
+SharpLink 4.0 does not ship the draft `SharpLink.GenerationControl` package. To migrate a custom inventory, remove the draft reference and define the RPC contract and DTOs in an application assembly referencing `SharpLink.Sdk`. Rebuild both peers with generated ABI 6 and [Protocol v3](protocol-v3.md). The application owns the service, inventory publication, epoch and revision checks, and reconciliation policy.
 
-> Peer can inform me, but peer cannot mutate me.
+**A peer can declare its state. Only local policy can authorize a deployment change.**
 
 ## Transport direction and peer semantics
 
-SharpLink v2 currently permits RPC requests to be initiated by the Client. A Server-sent `Request` is a protocol violation, so peer synchronization must not assume a Server can call a Client service.
+The simplest arrangement uses ordinary client-initiated RPC. The following names are examples for the application's contract.
 
-An application can therefore map logical peer-to-peer synchronization onto the existing transport direction:
+- `GetInventoryAsync` lets the dialer query the listener's current declared inventory.
+- `SynchronizeAsync(clientInventories, ...)` opens a duplex stream. The dialer sends complete inventories on the request stream and the listener returns its own complete inventories on the response stream.
 
-- `GetInventoryAsync` lets the Client query the Server's current declared inventory.
-- `SynchronizeAsync(clientInventories, ...)` is a Client-initiated duplex stream. The Client sends its own complete inventories/revisions through the request stream; the Server returns its own complete inventories/revisions through the response stream.
+The listener can also query the dialer through [Peer RPC](peer-rpc.md) when both endpoints negotiate reverse calls. Register the inventory instance on the dialer with `AddService<IInventory>(instance)` from the Server package. On the listener, enable Peer RPC with `EnablePeerRpc()` or `OnPeerConnected(...)` and explicitly register any forward services. Configure reverse authentication with `UsePeerAuthenticator(...)` on both sides independently of forward authentication.
 
-Both directions carry declarations only. Neither side receives an RPC that stages, validates, activates, drains, loads, restarts, or otherwise mutates the other endpoint.
+Wait for the listener's peer notification or locate the calling session with `server.Peers.TryGetSessionById(call.SessionId, out var peer)` when a session ID is available. Reverse readiness can follow `client.ConnectAsync`. A proxy obtained from `peer.GetProxy<IInventory>()` belongs to that physical connection. After reconnecting, acquire a new session and proxy.
+
+Choose which side opens each synchronization stream. Keep staging, activation, draining and restart operations outside this inventory contract.
 
 ## Source of truth and reconnects
 
@@ -27,7 +35,7 @@ A synchronization stream should begin by sending the endpoint's current complete
 
 Every inventory also carries an opaque `EndpointEpoch`. `Revision` is comparable only while `EndpointEpoch` is unchanged. An endpoint **must** choose a new epoch whenever its revision sequence can reset or declaration authority changes, including a normal process restart unless the application durably preserves the same ordering sequence. When a receiver observes a different epoch, it must accept that complete inventory as a new ordering domain even if its numeric revision is lower than the last revision seen from the old epoch.
 
-After disconnect, reconnect, notification loss, process restart, or reconnecting to another endpoint instance, the Client opens a new synchronization stream and sends its current complete inventory again; the Server likewise returns its current complete inventory again. `GetInventoryAsync` follows the same rule: historical revisions from another epoch must never be used to reject a response as stale.
+After a disconnect, missed notification, restart or endpoint change, reopen the stream and exchange both complete inventories. Apply the same epoch check to `GetInventoryAsync`. Keep the application epoch independent of physical session IDs, connection-local routes and framework publication counters.
 
 This avoids correctness depending on replaying an event log, assuming revisions survive process replacement, or requiring both sides to switch at the same instant.
 
@@ -41,7 +49,7 @@ Remote metadata is input to local policy. Applications must not treat a peer-pro
 
 Either endpoint may change first.
 
-A normal Server-first flow is:
+In a Server-first deployment the listener publishes its change on the response stream.
 
 ```text
 Server g11 -> g12
@@ -54,7 +62,7 @@ Server g11 -> g12
                                                   +-> Client publishes its new inventory
 ```
 
-A Client-first flow uses the same stream in the opposite data direction:
+In a Client-first deployment the dialer publishes its change on the request stream.
 
 ```text
 Client g11 -> g12
@@ -67,13 +75,13 @@ Client g11 -> g12
                                                  +-> Server publishes its new inventory
 ```
 
-Use a local provider for stage, validate, activate and drain. Keep it outside the RPC interface to separate reconciliation policy from materialization. Use structured outcomes for policy decisions; human-readable messages are diagnostic only.
+Use a local provider for stage, validate, activate and drain. Keep it outside the RPC interface to separate reconciliation policy from materialization. Use structured outcomes for policy decisions. Human-readable messages are diagnostic only.
 
 This application pattern does not choose a global authority, implement version solving, or define an automatic rollout algorithm.
 
 ## Lifecycle
 
-A local provider can report:
+A local provider might report the following application states.
 
 `Absent -> Staged -> Validated -> Ready -> Active -> Draining -> Removed`
 
@@ -83,10 +91,10 @@ A local provider can report:
 
 A JIT provider can map local stage/validate/activate/drain to collectible `AssemblyLoadContext`, `ISharpLinkAssemblyRegistry`, and application-specific artifact verification.
 
-For NativeAOT, unknown managed assemblies are not loaded in-process. A local provider may return `ProcessReplacementRequired`; the application/deployment layer stages a new binary, starts/restarts the process, and uses normal SharpLink drain/stop semantics for the old process.
+For NativeAOT, unknown managed assemblies are not loaded in-process. A local provider may return an application-defined `ProcessReplacementRequired` outcome. The deployment layer stages a new binary, starts/restarts the process, and uses normal SharpLink drain/stop semantics for the old process.
 
 The peer only learns the resulting declared generation state. It does not initiate process replacement.
 
 ## Non-goals
 
-This application pattern does not provide artifact transfer, credentials, signing roots, signature verification infrastructure, version solving, rollout percentages, health policy, automatic rollback, remote code-execution semantics, or Server-initiated RPC.
+This application pattern does not provide artifact transfer, credentials, signing roots, signature verification infrastructure, version solving, health policy or automatic rollback. Applications choose rollout percentages and decide when to change them.

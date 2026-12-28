@@ -9,3 +9,9 @@ public interface IReplacementIdentityProbe : IService
 {
     ValueTask<int> ProbeAsync(int value, CancellationToken cancellationToken);
 }
+
+// Only this revision declares the extra method. The original client requests a subset.
+public partial interface IDynamicPluginService
+{
+    ValueTask<int> AddedAsync(int value, CancellationToken cancellationToken);
+}

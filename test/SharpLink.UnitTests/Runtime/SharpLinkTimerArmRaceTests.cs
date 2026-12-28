@@ -30,10 +30,10 @@ public class SharpLinkTimerArmRaceTests
             "specialized timer is disposed without completing the source");
 
         var directProvider = new AdvancingOnFirstTimerTimeProvider(TimeSpan.FromSeconds(5));
-        var directSource = new TaskCompletionSource<SharpLinkClientInvocationResult>(
+        var directSource = new TaskCompletionSource<int>(
             TaskCreationOptions.RunContinuationsAsynchronously);
         var directDeadline = RpcDeadline.Create(TimeSpan.FromSeconds(5), directProvider);
-        using var race = new UnaryInterceptorDeadlineRace.Receipt<SharpLinkClientInvocationResult>(new(directSource.Task), directDeadline, directProvider);
+        using var race = new UnaryInterceptorDeadlineRace.Receipt<int>(new(directSource.Task), directDeadline, directProvider);
         await race.WaitForReadyAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
         Ensure(!race.TryClaim(out _), "the direct race must recheck absolute expiry after timer creation");
         race.Dispose();
@@ -44,9 +44,9 @@ public class SharpLinkTimerArmRaceTests
         var sharedProvider = new AdvancingOnFirstTimerTimeProvider(TimeSpan.FromSeconds(5));
         using var scheduler = new UnaryInterceptorDeadlineScheduler(sharedProvider, shardCount: 1);
         var pool = new UnaryInterceptorDeadlineRace.RetainedPool(sharedProvider, scheduler);
-        var sharedSource = new TaskCompletionSource<SharpLinkClientInvocationResult>(
+        var sharedSource = new TaskCompletionSource<int>(
             TaskCreationOptions.RunContinuationsAsynchronously);
-        var shared = pool.Rent(new(sharedSource.Task), RpcDeadline.Create(TimeSpan.FromSeconds(5), sharedProvider));
+        var shared = pool.RentTyped<int>(new(sharedSource.Task), RpcDeadline.Create(TimeSpan.FromSeconds(5), sharedProvider));
         await shared.WaitForReadyAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
         Ensure(!shared.TryClaim(out _), "shared timer creation must recheck the frozen deadline");
         shared.Dispose();
@@ -125,10 +125,10 @@ public class SharpLinkTimerArmRaceTests
             "the next wait keeps its own outcome and releases its timer");
 
         var directProvider = new AdvancingOnFirstTimerTimeProvider(TimeSpan.FromSeconds(2));
-        var directSource = new TaskCompletionSource<SharpLinkClientInvocationResult>(
+        var directSource = new TaskCompletionSource<int>(
             TaskCreationOptions.RunContinuationsAsynchronously);
         var directDeadline = RpcDeadline.Create(TimeSpan.FromSeconds(5), directProvider);
-        using var race = new UnaryInterceptorDeadlineRace.Receipt<SharpLinkClientInvocationResult>(new(directSource.Task), directDeadline, directProvider);
+        using var race = new UnaryInterceptorDeadlineRace.Receipt<int>(new(directSource.Task), directDeadline, directProvider);
         var ready = race.WaitForReadyAsync().AsTask();
         directProvider.Advance(TimeSpan.FromSeconds(3));
         await ready.WaitAsync(TimeSpan.FromSeconds(2));
@@ -141,9 +141,9 @@ public class SharpLinkTimerArmRaceTests
         var sharedProvider = new AdvancingOnFirstTimerTimeProvider(TimeSpan.FromSeconds(2));
         using var scheduler = new UnaryInterceptorDeadlineScheduler(sharedProvider, shardCount: 1);
         var pool = new UnaryInterceptorDeadlineRace.RetainedPool(sharedProvider, scheduler);
-        var sharedSource = new TaskCompletionSource<SharpLinkClientInvocationResult>(
+        var sharedSource = new TaskCompletionSource<int>(
             TaskCreationOptions.RunContinuationsAsynchronously);
-        var shared = pool.Rent(new(sharedSource.Task), RpcDeadline.Create(TimeSpan.FromSeconds(5), sharedProvider));
+        var shared = pool.RentTyped<int>(new(sharedSource.Task), RpcDeadline.Create(TimeSpan.FromSeconds(5), sharedProvider));
         var sharedReady = shared.WaitForReadyAsync().AsTask();
         sharedProvider.Advance(TimeSpan.FromSeconds(3));
         await sharedReady.WaitAsync(TimeSpan.FromSeconds(2));

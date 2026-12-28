@@ -1,68 +1,65 @@
 # 拦截器与可观测性
 
-公开名称、3.0 迁移、验证收据与尚未覆盖边界见[可观测性合同台账](observability-contract-ledger.md)。
+SharpLink 4.0 在客户端和服务端共用 `ISharpLinkInterceptor` 与 `AddInterceptor`。每个实例有自己的有序注册表。公开名称、历史迁移与验证范围见[可观测性合同台账](observability-contract-ledger.md)。
 
 ## Client Interceptor
 
-`ISharpLinkClientInterceptor` 在逻辑调用层执行，可通过 `SharpLinkClientInvocationContext.Metadata` 添加或替换 envelope metadata、短路调用或观察结果。每个 `next` 只能调用一次；返回前必须等待它完成，不能启动后丢弃 `ValueTask`。
+客户端在创建逻辑调用时捕获拦截配置。重试发生在整次调用的拦截器内层，不会为每次物理尝试重新进入外层链。本地短路可以直接返回同类型结果，不会启动此次远端绑定或输入生产者。进入远端路径后，默认代理会按需绑定。设置 `RequireExplicitPreparation` 的代理缺少可用路由时返回 `Unavailable`。详见[首次调用](calls-and-streaming.md#获取代理与首次调用)。
 
-在 #999 的准备式代理上，只返回本地结果的 interceptor 不需要 `PrepareAsync`，也不会连接或启动请求流生产者。一旦走到远端调用的 `next`，只使用该调用创建时已准备的绑定：没有绑定就返回 `Unavailable`，不会在请求里补做准备或自动重试。
-
-Client interceptor 开启后请求值可能装箱，结果通过 `SharpLinkClientInvocationResult` 表示。短路结果必须与生成签名匹配，否则调用以 `Internal` 失败。零 interceptor 时走不装箱的生成快路径。
-
-## Server Interceptor
-
-Server interceptor 可做授权、审计、租户策略或异常边界。带响应的方法必须调用 `next` 或抛出 `SharpLinkException`；OneWay 可以明确短路。返回时 context 提供最终 `Status`、`ErrorCode`、`Exception` 和 `Elapsed`。
-
-Interceptor 按注册顺序进入、逆序退出。不要在单例 interceptor 中保存某次调用 context；context 生命周期只覆盖调用。
-
-## 全局强类型拦截器
-
-Client 和 Server 使用同一组接口。只需要改请求或成功响应时，分别用 `AddRequestInterceptor` 或
-`AddResponseInterceptor`；需要等待、短路或同时处理两端时，用 `AddTypedInterceptor`。
-配置对该实例的所有生成式 RPC 生效，不改 RPC 契约，也不逐方法注册。
+通过 `context.Call.Metadata` 读取请求元数据。`next.InvokeAsync(request)` 保留原值，出站调用还可用第二个参数替换或清空元数据。下例在普通标量调用中观察下游结果，只记录状态和响应头数量。
 
 ```csharp
-using System.Runtime.CompilerServices;
 using SharpLink.Abstractions;
 
-// Both builders expose the same three typed registration methods.
-clientBuilder.AddRequestInterceptor(new TrimText())
-    .AddTypedInterceptor(new Forward())
-    .AddResponseInterceptor(new TrimText());
-serverBuilder.AddResponseInterceptor(new TrimText());
+clientBuilder.AddInterceptor(new ObserveCall());
 
-public sealed class Forward : ISharpLinkInterceptor
+public sealed class ObserveCall : ISharpLinkInterceptor
 {
-    public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+    public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
         TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
-        => next.InvokeAsync(request);
-}
-
-public sealed class TrimText : ISharpLinkRequestInterceptor, ISharpLinkResponseInterceptor
-{
-    public TRequest OnRequest<TRequest>(TRequest request, SharpLinkUnaryCallContext context) => Trim(request);
-    public TResponse OnResponse<TResponse>(TResponse response, SharpLinkUnaryCallContext context) => Trim(response);
-
-    private static T Trim<T>(T value)
     {
-        if (typeof(T) == typeof(string))
+        var observation = next.Observe();
+        try
         {
-            ref var text = ref Unsafe.As<T, string?>(ref value);
-            text = text?.Trim();
+            return await next.InvokeAsync(request);
         }
-        return value;
+        finally
+        {
+            Console.WriteLine($"{observation.Status} headers={observation.ResponseHeaders?.Count ?? 0}");
+        }
     }
 }
 ```
+
+在调用 `next.InvokeAsync` **之前**取得 `next.Observe()`。同一链的阶段共享一个可保留的 `SharpLinkInvocationObservation`，首次请求观察时才分配。它记录 `Status`、`ErrorCode`、`Exception` 和从首次请求观察起算的 `Elapsed`。调用方取消等待时，物理执行可能还在退出。输出流返回可枚举对象时，远端调用可能尚未启动，后续消费仍可能失败。要读取 `ResponseTrailers`，应保留观察对象直到[输出流消费结束](calls-and-streaming.md#响应元数据)。
+
+## Server Interceptor
+
+服务端在准入后的调用准备阶段捕获配置。可从 `context.Method` 取方法，从 `context.Call` 取会话、认证和请求元数据，从 `context.RequestId`、`context.LocalEndPoint`、`context.RemoteEndPoint` 取请求和传输信息。鉴权失败时可抛出对端可见的 `SharpLinkException`。需要短路时返回符合方法形态和可空性约束的结果。服务端不能通过 `next` 替换入站请求元数据。
+
+拨号端接受 Peer RPC 时，使用服务端包提供的 `clientBuilder.AddPeerInterceptor(interceptor)` 配置反向服务拦截，出站注册不会自动应用于入站回调。
+
+## 全局强类型拦截器
+
+两端都用 `AddInterceptor(instance)` 注册包围调用的 `InvokeAsync`。只做同步转换时用 `SharpLinkInterceptorRegistration` 选择阶段。以下示例只转换确切的 `string`，其余类型直接通过。
+
+```csharp
+using SharpLink.Abstractions;
+
+var trim = SharpLinkInterceptorRegistration.Request<string?>(static (text, _) => text?.Trim());
+var trimReply = SharpLinkInterceptorRegistration.Response<string?>(static (text, _) => text?.Trim());
+clientBuilder.AddInterceptor(trim).AddInterceptor(new ObserveCall()).AddInterceptor(trimReply);
+serverBuilder.AddInterceptor(trimReply);
+```
+
+需要覆盖所有请求或响应类型时，在 `ISharpLinkInterceptor` 上实现 `OnRequest<TRequest>` 或 `OnResponse<TResponse>`，再用 `Request(instance)` 或 `Response(instance)` 注册对应阶段。直接传入实例只注册 `InvokeAsync`。未重写的接口方法默认透传。
 
 请求 hook 同步返回原请求或同类型替换，框架自动继续。响应 hook 只处理下游正常返回的业务结果，自动返回原值或同类型替换；
 不接收错误、已取消或超过期限的结果，也不接收 ACK 或 OneWay 的完成信号。混合注册时按注册顺序进入、逆序返回。已进入的外层
 响应 hook 可以处理成功的本地短路结果；短路之后的内层不会进入。
 
-只有通用 around 接口有 `next`。由实现者保证本阶段结束前最多调用一次，并返回或等待其结果。
-所有接口使用相同的只读调用上下文，替换 payload 不会改写原方法、metadata、取消令牌或期限。
-`AddUnaryInterceptor` 仍只匹配 Unary/ACK，按注册位置进入同一条链；旧 `AddInterceptor` 的鉴权、审计等仍在外层，拒绝时不进入内层。
+只有包围调用的 `InvokeAsync` 才接收 `next`。本阶段结束前最多调用一次 `next.InvokeAsync`，并返回或等待其结果。
+不要在阶段完成后保存或再次使用 `next`。替换 payload 不会改写原方法、metadata、取消令牌或期限。鉴权和审计也按注册位置进入同一条链，需要覆盖所有短路时请先注册。
 
 单个非流业务参数保留原类型。多个非流业务参数由声明 RPC 的 Contract 程序集生成请求值；Client 和 Server 接收同一个公开只读 struct。
 例如 ICalculator.AddAsync(int x, int y, CancellationToken ct) 的包装是 ICalculator_AddAsync_Int32_Int32，成员是 X、Y。
@@ -96,8 +93,7 @@ RPC 签名、编解码顺序及方法标识不变；不标注的方法不会按�
 要读写值类型，先检查 typeof(TRequest) == typeof(Operands)，再在匹配分支将其按精确类型解释；
 不要把泛型值转换为 object。
 
-已经支持强类型投影、但还没有共享包装的 Contract 可继续调用，拦截器仍看到原有的本地投影。需要共享 CLR 包装时重新生成声明
-Contract，不在消费者重复生成。更早的生成产物继续按原有 ABI 兼容检查处理。新旧对端的包装选择不影响 wire。
+升级到 4.0 时使用匹配的生成器重新生成契约、代理和服务端 Stub。共享请求类型由声明契约的程序集提供，消费者直接引用。请求投影只影响本地调用，线上的编码仍按原业务参数进行。
 
 ### 只匹配某个类型，或在运行时调整链
 
@@ -106,27 +102,22 @@ Contract，不在消费者重复生成。更早的生成产物继续按原有 AB
 分别固定请求、响应或两者。注册仍是全局的：所有使用 `Operands` 的生成方法都复用同一项。
 
 ~~~csharp
-var transform = SharpLinkInterceptorRegistration.Request(new NormalizeOperands());
-serverBuilder.AddTypedInterceptorRegistration(transform);
+var transform = SharpLinkInterceptorRegistration.Request<Operands>(
+    static (request, _) => request with { X = Math.Max(0, request.X) });
+serverBuilder.AddInterceptor(transform);
 
-// 已构建的 Client 或 Server 若提供 typed registry，可找到原注册表并发布配置。
 if (client.TryGetTypedInterceptors(out var registry))
 {
     var id = registry.Add(transform);
     registry.SetEnabled(id, false);
     registry.SetEnabled(id, true);
 }
-
-public sealed class NormalizeOperands : ISharpLinkRequestInterceptor<Operands>
-{
-    public Operands OnRequest(Operands request, SharpLinkUnaryCallContext context)
-        => request with { X = Math.Max(0, request.X) };
-}
 ~~~
 
 `Move`、`Replace(id, …)`、`Remove` 按注册 ID 操作，同一个定义可有多个 ID。
 `GetSnapshot()` 返回包括已停用项的只读顺序；`Replace(registrations)`、`Clear()` 替换整链。
-每端只为一次 RPC 捕获一次快照。修改只影响该端之后受理的新调用，不切换在途回调或同一流后续消息。
+每端只为一次 RPC 捕获一次快照。已捕获快照的调用和同一流后续消息继续使用旧链。
+`TryReplaceInterceptors` 也会替换这份注册表中的全部项，包括同步转换和逐消息注册。只想插入一项时请用 `Add`，详见[运行时替换](runtime-interceptors.md)。
 
 ### 流式调用：区分整次调用与每条消息
 
@@ -139,7 +130,12 @@ public sealed class NormalizeOperands : ISharpLinkRequestInterceptor<Operands>
 - ACK 和 OneWay 不进入整次响应 hook；around 拿到的是 `SharpLinkNoResponse` 完成标记。OneWay 仍仅等待本地完成，
   有流输入时可改写请求项，不会增加远端确认。
 
-未重新生成的流式 stub 不支持这套强类型策略。如果存在适用策略，旧生成产物会提示重新生成，避免静默跳过策略。
+例如只转换输入流中的负整数，普通标量请求不受这条注册影响。
+
+```csharp
+serverBuilder.AddInterceptor(SharpLinkInterceptorRegistration.RequestMessages<int>(
+    static (item, _) => Math.Max(0, item)));
+```
 
 ## 业务异常
 
@@ -152,7 +148,9 @@ Mapper 只存在于 Server invocation layer。生成代码通过每连接的窄 
 
 ## 公开观测合同
 
-SharpLink 3.0 按以下源码声明公开名称，避免应用依据名称猜测计数或标签：
+4.0 的 [Meter 与 Activity 声明](../src/SharpLink.Abstractions/SharpLinkTelemetry.cs)、[日志编号](../src/SharpLink.Abstractions/LogEvents.cs) 和 [Client support snapshot](../src/SharpLink.Client/SharpLinkClientSupportSnapshot.cs) 是当前入口。拦截器中的观察对象按需创建，不依赖 Activity 采样。绑定、准备、物理尝试与逻辑调用各有不同边界。
+
+以下保留 2.0.3 到 3.0 的历史对照。
 
 | 信号 | 从正式 2.0.3 到 3.0 的声明核对 |
 | --- | --- |
@@ -172,6 +170,8 @@ SharpLink 3.0 按以下源码声明公开名称，避免应用依据名称猜测
 
 ### 已有验证和覆盖边界
 
+4.0 的相关用例见[双端逻辑调用](../test/SharpLink.IntegrationTests/TelemetryIntegrationTests.cs)、[混合拦截顺序](../test/SharpLink.IntegrationTests/GlobalUnaryInterceptorTests.Hooks.cs)和[响应元数据](../test/SharpLink.IntegrationTests/ResponseMetadataIntegrationTests.cs)。以下链接记录历史验证范围。
+
 [集成测试](https://github.com/SunSi12138/SharpLink/blob/08be06a537c4d8400bde30e1edec1051d4fb1ae3/test/SharpLink.IntegrationTests/TelemetryIntegrationTests.cs) 覆盖真实 listener、两端逻辑调用、准备阶段不计业务调用、早退取消及部分终态顺序；[detail policy 测试](https://github.com/SunSi12138/SharpLink/blob/08be06a537c4d8400bde30e1edec1051d4fb1ae3/test/SharpLink.UnitTests/Telemetry/SharpLinkRuntimeTelemetryDetailPolicyTests.cs) 覆盖代次、Retry 与服务端请求标签切换。[指标测试](https://github.com/SunSi12138/SharpLink/blob/08be06a537c4d8400bde30e1edec1051d4fb1ae3/test/SharpLink.UnitTests/Abstractions/SharpLinkTelemetryTests.cs) 覆盖部分 topology、admission、共享内存与控制面 tag。
 
 另有实际单一采样器返回 `None` 的隔离 demo，以及 OneWay 客户端本地完成、服务端后续失败的对照；证据及剩余边界见[合同台账](observability-contract-ledger.md#验证收据与仍开放项)。上述定向验证不替代冻结候选的完整场景、平台与基数矩阵。
@@ -189,9 +189,9 @@ ActivitySource：
 
 ### Runtime telemetry detail
 
-Client 和 Server 都可以通过 `TryUpdateTelemetryDetailPolicy(mode)` 原子发布 SharpLink 自己拥有的可选 trace detail；根据结果的 `Succeeded` 或 `FailureCode` 处理发布结果。默认 `Detailed` 保持历史行为；`Basic` 保留逻辑调用 activity、稳定 RPC identity 和全部核心 metrics，但省略现有的诊断性 detail，例如 Server request id、Client lifetime-source enrichment 和 retry-attempt 子 activity。
+Client 和 Server 都可以通过 `UpdateTelemetryDetailPolicy(mode)` 原子发布 SharpLink 自己拥有的可选 trace detail；根据结果的 `Succeeded` 或 `FailureCode` 处理发布结果。默认 `Detailed` 保持历史行为；`Basic` 保留逻辑调用 activity、稳定 RPC identity 和全部核心 metrics，但省略现有的诊断性 detail，例如 Server request id、Client lifetime-source enrichment 和 retry-attempt 子 activity。
 
-运行时发布是可选能力 `ISharpLinkTelemetryDetailControl`。对于未实现该能力的 Client 或 Server，合法的 `TryUpdateTelemetryDetailPolicy(mode)` 返回 `UnsupportedByImplementation`；无效 mode 仍抛出参数异常。旧 `UpdateTelemetryDetailPolicy(mode)` 扩展保留，转发同一发布逻辑并将拒绝转成异常。读取 `GetTelemetryDetailPolicySnapshot()` 时，未实现能力会抛出 `NotSupportedException`，不会提供默认快照。参见[运行时控制面结果](control-plane-results.md#live-telemetry-detail-policy)。
+运行时发布是可选能力 `ISharpLinkTelemetryDetailControl`。对于未实现该能力的 Client 或 Server，合法的 `UpdateTelemetryDetailPolicy(mode)` 返回 `UnsupportedByImplementation`；无效 mode 仍抛出参数异常。读取 `GetTelemetryDetailPolicySnapshot()` 时，未实现能力会抛出 `NotSupportedException`，不会提供默认快照。参见[运行时控制面结果](control-plane-results.md#live-telemetry-detail-policy)。
 
 Client 在逻辑调用创建边界捕获一次 detail generation，因此 interceptor suspension、延迟开始的流式枚举和 retry attempts 不会在同一 logical RPC 中混用不同 generation。Server 在 call telemetry 启动边界捕获当前 generation。更新只影响后续调用/事件；`GetTelemetryDetailPolicySnapshot()` 可读取当前 generation 和 mode。
 

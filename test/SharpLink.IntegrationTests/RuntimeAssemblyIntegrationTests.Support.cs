@@ -388,7 +388,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             bool sharedMemory = false,
             TimeProvider? clientTimeProvider = null,
             TimeSpan? requestTimeout = null,
-            Action<SharpClientBuilder>? configureClient = null,
+            Action<SharpLinkClientBuilder>? configureClient = null,
             Action<SharpLinkServerBuilder>? configureServer = null)
         {
             var serverCancellation = new CancellationTokenSource();
@@ -412,7 +412,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var port = sharedMemory ? 0 : ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
             var server = serverBuilder.Build();
             var serverTask = server.RunUntilStoppedAsync(serverCancellation.Token).AsTask();
-            var clientBuilder = SharpClientBuilder.Create().DisableRequestTimeout()
+            var clientBuilder = SharpLinkClientBuilder.Create().DisableRequestTimeout()
                 .UseHeartbeat(TimeSpan.FromMilliseconds(250), TimeSpan.FromSeconds(5));
             if (clientTimeProvider is not null) clientBuilder.UseTimeProvider(clientTimeProvider);
             if (requestTimeout is not null) clientBuilder.UseRequestTimeout(requestTimeout.Value);

@@ -69,7 +69,7 @@ public class EndpointSelectionRpcBenchmarks
     public async Task Setup()
     {
         _environment = await BenchmarkEnvironment.CreateAsync(
-            createClientBuilder: port => SharpClientBuilder.Create()
+            createClientBuilder: port => SharpLinkClientBuilder.Create()
                 .UseHeartbeat(SHeartbeatInterval, SHeartbeatTimeout)
                 .UseEndpoints(CreateEndpoints(port), SharpLinkTransportFactories.Sockets())
                 .UseLoadBalancing(Strategy)

@@ -44,7 +44,7 @@ internal static class LayoutEvidenceRunner
         var assemblies = new[]
         {
             typeof(SharpLinkServerBuilder).Assembly,
-            typeof(SharpClientBuilder).Assembly
+            typeof(SharpLinkClientBuilder).Assembly
         };
         var methods = new List<MethodLayoutEvidence>();
         foreach (var assembly in assemblies)

@@ -77,7 +77,7 @@ internal sealed class ExtensionFaultHarness : IAsyncDisposable
             }
         }, CancellationToken.None);
 
-        var clientBuilder = SharpClientBuilder.Create()
+        var clientBuilder = SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
             .UseHeartbeat(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(10))
             .UseEndpoint(
@@ -170,8 +170,8 @@ internal sealed class ExtensionFaultHarnessOptions
     internal IExtensionFaultService? ServiceInstance { get; init; }
     internal Func<IServiceProvider, IExtensionFaultService>? ServiceFactory { get; init; }
     internal SharpLinkServiceLifetime ServiceLifetime { get; init; } = SharpLinkServiceLifetime.Call;
-    internal IReadOnlyList<ISharpLinkClientInterceptor> ClientInterceptors { get; init; } = [];
-    internal IReadOnlyList<ISharpLinkServerInterceptor> ServerInterceptors { get; init; } = [];
+    internal IReadOnlyList<ISharpLinkInterceptor> ClientInterceptors { get; init; } = [];
+    internal IReadOnlyList<ISharpLinkInterceptor> ServerInterceptors { get; init; } = [];
     internal ISharpLinkEndpointAdmissionPolicy? EndpointAdmissionPolicy { get; init; }
     internal ISharpLinkRetryPolicy? RetryPolicy { get; init; }
     internal ILoggerFactory? LoggerFactory { get; init; }
@@ -414,58 +414,54 @@ internal static class FaultCodecWire
     }
 }
 
-internal sealed class OneShotClientInterceptorFault(bool afterNext) : ISharpLinkClientInterceptor
+internal sealed class OneShotClientInterceptorFault(bool afterNext) : ISharpLinkInterceptor
 {
     private int _remaining = 1;
-    internal SharpLinkClientInvocationContext? FailedContext { get; private set; }
+    internal SharpLinkInvocationObservation? FailureObservation { get; private set; }
 
-    public async ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-        SharpLinkClientInvocationContext context,
-        SharpLinkClientInvocationDelegate next)
+    public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+        TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
     {
         if (Interlocked.Exchange(ref _remaining, 0) == 0)
-            return await next(context).ConfigureAwait(false);
-        FailedContext = context;
+            return await next.InvokeAsync(request).ConfigureAwait(false);
+        FailureObservation = next.Observe();
         if (afterNext)
-            _ = await next(context).ConfigureAwait(false);
+            _ = await next.InvokeAsync(request).ConfigureAwait(false);
         throw new InvalidOperationException(afterNext
             ? "injected client interceptor failure after next"
             : "injected client interceptor failure before next");
     }
 }
 
-internal sealed class RecordingClientInterceptor : ISharpLinkClientInterceptor
+internal sealed class RecordingClientInterceptor : ISharpLinkInterceptor
 {
-    internal SharpLinkClientInvocationContext? Context { get; private set; }
+    internal SharpLinkInvocationObservation? Observation { get; private set; }
     internal int Calls { get; private set; }
 
-    public async ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-        SharpLinkClientInvocationContext context,
-        SharpLinkClientInvocationDelegate next)
+    public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+        TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
     {
-        Context = context;
+        Observation = next.Observe();
         Calls++;
-        return await next(context).ConfigureAwait(false);
+        return await next.InvokeAsync(request).ConfigureAwait(false);
     }
 }
 
-internal sealed class OneShotServerInterceptorFault(bool afterNext) : ISharpLinkServerInterceptor
+internal sealed class OneShotServerInterceptorFault(bool afterNext) : ISharpLinkInterceptor
 {
     private int _remaining = 1;
-    internal SharpLinkServerInvocationContext? FailedContext { get; private set; }
+    internal SharpLinkInvocationObservation? FailureObservation { get; private set; }
 
-    public async ValueTask InvokeAsync(
-        SharpLinkServerInvocationContext context,
-        SharpLinkServerInvocationDelegate next)
+    public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+        TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
     {
         if (Interlocked.Exchange(ref _remaining, 0) == 0)
         {
-            await next(context).ConfigureAwait(false);
-            return;
+            return await next.InvokeAsync(request).ConfigureAwait(false);
         }
-        FailedContext = context;
+        FailureObservation = next.Observe();
         if (afterNext)
-            await next(context).ConfigureAwait(false);
+            await next.InvokeAsync(request).ConfigureAwait(false);
         throw new SharpLinkException(
             SharpLinkErrorCode.FailedPrecondition,
             afterNext

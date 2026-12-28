@@ -7,8 +7,6 @@ using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.IO.Pipelines;
 using System.Linq;
-using System.Reflection;
-using System.Reflection.Emit;
 using System.Threading;
 
 namespace SharpLink.UnitTests.Server;
@@ -18,7 +16,7 @@ public partial class SharpLinkServerInvocationTests
     [Test]
     public async Task FailedInvocationShouldPreserveLeaseCleanupFailure()
     {
-        await using var server = SharpLinkServerBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+        await using var server = (SharpLinkServer)SharpLinkServerBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .DisableAutomaticServiceRegistration()
             .UseTransport(new IdleListener())
             .Build();
@@ -29,23 +27,15 @@ public partial class SharpLinkServerInvocationTests
             new ThrowingService(),
             new ThrowingScope(),
             disposeService: true);
-        var method = typeof(SharpLinkServer).GetMethod(
-            "InvokeServiceWithLeaseAsync",
-            BindingFlags.Instance | BindingFlags.NonPublic)
-            ?? throw new Exception("cannot find leased invocation path");
         Ensure(new ThrowingStub().TryPrepareMethod(1, out var prepared), "the fixture exposes its executor");
 
-        // This direct lease-cleanup test has no typed interceptor snapshot.
-        var invocationMethod = Activator.CreateInstance(method.GetParameters()[^1].ParameterType,
-            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, binder: null,
-            args: [prepared.Descriptor, new RpcMetricIdentity(prepared.Descriptor), null], culture: null)
-            ?? throw new Exception("cannot construct the registered invocation method");
+        var invocationMethod = new SharpLinkServer.InvocationMethod(
+            prepared.Descriptor, new RpcMetricIdentity(prepared.Descriptor), default, prepared.UsesCallContextValue);
 
         Exception failure;
         try
         {
-            var invocation = (ValueTask)method.Invoke(server,
-            [
+            await server.InvokeServiceWithLeaseAsync(
                 prepared.Execute,
                 lease,
                 session,
@@ -56,16 +46,12 @@ public partial class SharpLinkServerInvocationTests
                 CancellationToken.None,
                 new SharpLinkCallContextSnapshot(session.Id, authentication: null),
                 false,
-                invocationMethod
-            ])!;
-            await invocation;
+                invocationMethod);
             throw new Exception("expected leased invocation failure");
         }
         catch (Exception exception)
         {
-            failure = exception is TargetInvocationException { InnerException: { } inner }
-                ? inner
-                : exception;
+            failure = exception;
         }
 
         Ensure(ContainsMessage(failure, "handler failed"),

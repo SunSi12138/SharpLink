@@ -61,6 +61,8 @@ internal sealed partial class SharpLinkClient
         if (!control.Deadline.HasValue && !cancellationToken.CanBeCanceled)
             return physical;
 
+        if (physical.IsCompletedSuccessfully && !cancellationToken.IsCancellationRequested)
+            return CompleteConfiguredScalar(physical, in control);
         return WaitForConfiguredUnaryAsync(physical.AsTask(), control.Deadline, _runtimeContext.TimeProvider,
             control.LogicalCall, cancellationToken);
     }
@@ -72,16 +74,14 @@ internal sealed partial class SharpLinkClient
     {
         if (requestCodec is IRpcGeneratedUnaryClientRequest<TRequest> projection)
             return projection.InterceptAsync<TResponse, TTerminal>(chain, request, context, terminal);
-        if (typeof(TRequest) == typeof(RpcEmptyRequest))
-            return chain.InvokeAsync<TRequest, TResponse, TTerminal>(request, context, terminal);
-        return ValueTask.FromException<TResponse>(new SharpLinkException(SharpLinkErrorCode.FailedPrecondition,
-            "Regenerate the local Client proxy to enable typed interception."));
+        // A hand-written codec already exposes its strongly typed request directly.
+        return chain.InvokeAsync<TRequest, TResponse, TTerminal>(request, context, terminal);
     }
 
     private SharpLinkUnaryCallContext CreateTypedStreamingContext(RpcMethodDescriptor method,
         ResolvedCallControl control, CancellationToken cancellationToken)
         => new(method, new SharpLinkCallContextValue(null, null, control.Metadata, control.Deadline,
-            _runtimeContext.TimeProvider), cancellationToken);
+            _runtimeContext.TimeProvider), cancellationToken) { DeadlineSink = control.LogicalCall };
 
     private TStreams InterceptClientInput<TStreams>(TStreams streams, RpcMethodDescriptor method, ResolvedCallControl control,
         CancellationToken cancellationToken) where TStreams : struct, IRpcClientStreamWriter
@@ -94,9 +94,12 @@ internal sealed partial class SharpLinkClient
         : IRpcGeneratedUnaryTerminal<TRequest, SharpLinkNoResponse>
         where TStreams : struct, IRpcClientStreamWriter
     {
-        public ValueTask<SharpLinkNoResponse> InvokeAsync(TRequest request)
-            => RpcGeneratedUnaryInterceptors.ReadCompletionAsync(client.InvokeOneWayTransportAsync(method, request, codec,
-                client.InterceptClientInput(streams, method, control, cancellationToken), control, cancellationToken));
+        public ValueTask<SharpLinkNoResponse> InvokeAsync(TRequest request, SharpLinkMetadata? metadata)
+        {
+            var updated = control with { Metadata = metadata };
+            return RpcGeneratedUnaryInterceptors.ReadCompletionAsync(client.InvokeOneWayTransportAsync(method, request, codec,
+                client.InterceptClientInput(streams, method, updated, cancellationToken), updated, cancellationToken));
+        }
     }
 
     private readonly struct TypedUploadTerminal<TRequest, TResponse, TStreams>(SharpLinkClient client, RpcMethodDescriptor method,
@@ -104,8 +107,11 @@ internal sealed partial class SharpLinkClient
         CancellationToken cancellationToken) : IRpcGeneratedUnaryTerminal<TRequest, TResponse>
         where TStreams : struct, IRpcClientStreamWriter
     {
-        public ValueTask<TResponse> InvokeAsync(TRequest request)
-            => client.InvokeClientStreamingTransportAsync(method, request, requestCodec, responseCodec,
-                client.InterceptClientInput(streams, method, control, cancellationToken), control, cancellationToken);
+        public ValueTask<TResponse> InvokeAsync(TRequest request, SharpLinkMetadata? metadata)
+        {
+            var updated = control with { Metadata = metadata };
+            return client.InvokeClientStreamingTransportAsync(method, request, requestCodec, responseCodec,
+                client.InterceptClientInput(streams, method, updated, cancellationToken), updated, cancellationToken);
+        }
     }
 }

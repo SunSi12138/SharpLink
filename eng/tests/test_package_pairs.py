@@ -1,11 +1,12 @@
-"""Guard the independent 2.x/3.x package probe against false provenance or fallback."""
+"""Guard the independent 2.x/3.x/4.x package probe against false provenance or fallback."""
 
 from pathlib import Path
 import runpy
+import struct
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, call, patch
+from unittest.mock import MagicMock, Mock, call, patch
 from zipfile import ZipFile
 
 pairs = runpy.run_path(str(Path(__file__).resolve().parents[1] / "verify-package-pairs.py"))
@@ -53,45 +54,29 @@ class PackagePairTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Restored bytes differ"):
             verify(libraries)
 
-    def test_release_roles_and_legacy_cli(self):
+    def test_no_historical_control_can_be_omitted_or_reassigned(self):
         inputs = pairs["published_inputs"]
-        before = {"version": "3.2.0", "commit": "c549dbce3131400aa7c4e2de63ee7b5656efea59"}
-        ledger = {"publishedBaseline": before, "release": "3.3.0"}
-        args = SimpleNamespace(baseline=self.root, baseline_hashes=self.root / "3.2.0.sha256",
-                               previous=None, previous_hashes=None,
-                               compatible=None, compatible_hashes=None, legacy=None, legacy_hashes=None)
-        baseline = ("3.2.0", self.root, args.baseline_hashes)
-        self.assertEqual(inputs(args, ledger), [baseline])
-        for role in ("previous", "compatible", "legacy"):
-            for suffix in ("", "_hashes"):
-                key = role + suffix
-                with self.subTest(key=key), self.assertRaisesRegex(ValueError, "together"):
-                    inputs(SimpleNamespace(**{**vars(args), key: self.root}), ledger)
-        args.previous = self.root / "previous"
-        args.previous_hashes = self.root / "3.1.0.sha256"
-        args.compatible = self.root / "prior"
-        args.compatible_hashes = self.root / "3.0.0.sha256"
-        args.legacy = self.root / "old"
-        args.legacy_hashes = self.root / "2.0.3.sha256"
-        self.assertEqual(inputs(args, ledger), [
-            baseline, ("3.1.0", args.previous, args.previous_hashes),
-            ("3.0.0", args.compatible, args.compatible_hashes), ("2.0.3", args.legacy, args.legacy_hashes)])
-        for wrong in ({**before, "commit": "a" * 40}, {"version": "3.0.0", "commit": pairs["PUBLISHED"]["3.0.0"]},
-                      {"version": "3.1.0", "commit": "de394a5bc5ab996c6d53462eb5f6a56d641cd5c5"}):
+        before = {"version": "3.3.0", "commit": pairs["PUBLISHED"]["3.3.0"]}
+        ledger = {"publishedBaseline": before, "release": "4.0.0"}
+        args = SimpleNamespace()
+        expected = []
+        for role, version in (("baseline", "3.3.0"), ("v32", "3.2.0"), ("previous", "3.1.0"),
+                              ("compatible", "3.0.0"), ("legacy", "2.0.3")):
+            directory, hashes = self.root / role, self.root / f"{version}.sha256"
+            setattr(args, role, directory)
+            setattr(args, role + "_hashes", hashes)
+            expected.append((version, pairs["PUBLISHED"][version], directory, hashes))
+        self.assertEqual(inputs(args, ledger), expected)
+        for key in vars(args):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "together"):
+                inputs(SimpleNamespace(**{**vars(args), key: None}), ledger)
+        for wrong in ({**before, "commit": "a" * 40}, {**before, "commit": "a" * 39}, {**before, "commit": "0" * 40},
+                      {**before, "commit": pairs["PUBLISHED"]["3.2.0"]}, {**before, "version": "3.2.0"}):
             with self.subTest(baseline=wrong), self.assertRaisesRegex(ValueError, "baseline"):
                 inputs(args, {**ledger, "publishedBaseline": wrong})
-        for wrong in ("2.0.3", "3.0.0", "3.0.1", "3.1.0", "3.2.0", "4.0.0", "3.3.0-rc1", "3.02.0"):
+        for wrong in ("2.0.3", "3.3.0", "4.0.0-rc1", "4.00.0", "4.0.1"):
             with self.subTest(candidate=wrong), self.assertRaisesRegex(ValueError, "candidate"):
                 inputs(args, {**ledger, "release": wrong})
-        (self.root / "SharpLink.Sdk.2.0.3.nupkg").touch()
-        # Combined mode must never silently put the legacy set in the compatible role.
-        self.assertEqual(inputs(args, ledger)[0], baseline)
-        args.legacy = args.legacy_hashes = None
-        self.assertEqual(inputs(args, ledger)[0], baseline)
-        args.previous = args.previous_hashes = None
-        self.assertEqual(inputs(args, ledger)[0], baseline)
-        args.compatible = args.compatible_hashes = None
-        self.assertEqual(inputs(args, ledger), [("2.0.3", self.root, args.baseline_hashes)])
 
     def test_only_the_pinned_five_published_dlls_are_executed(self):
         version = "3.0.0"
@@ -118,54 +103,98 @@ class PackagePairTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "differs"):
             pairs["verify_binaries"](output, self.root, version)
 
-    def test_both_mixed_directions_and_distinct_host(self):
+    def test_all_six_self_pairs_and_distinct_abi_host_precede_mixed_checks(self):
         exercise = pairs["exercise"]
+        published = {v: "fixture-" + v for v in ("3.3.0", "3.2.0", "3.1.0", "3.0.0", "2.0.3")}
         rpc, abi = Mock(), Mock()
         with patch.dict(exercise.__globals__, verify_pair=rpc, verify_abi=abi):
-            exercise("new", "host", {"3.2.0": "baseline", "3.1.0": "previous",
-                                     "3.0.0": "prior", "2.0.3": "old"}, "3.3.0")
-        self.assertEqual(rpc.call_args_list, [
-            call("new", "new", reject=False), call("baseline", "baseline", reject=False),
-            call("baseline", "new", reject=False), call("new", "baseline", reject=False),
-            call("previous", "previous", reject=False),
-            call("previous", "new", reject=False), call("new", "previous", reject=False),
-            call("prior", "prior", reject=False),
-            call("prior", "new", reject=False), call("new", "prior", reject=False),
-            call("old", "old", reject=False), call("old", "new", reject=True), call("new", "old", reject=True)])
-        self.assertEqual(abi.call_args_list, [
-            call("host", "baseline", "3.2.0", "3.3.0"), call("host", "previous", "3.1.0", "3.3.0"),
-            call("host", "prior", "3.0.0", "3.3.0"), call("host", "old", "2.0.3", "3.3.0")])
+            with self.assertRaisesRegex(ValueError, "Incomplete"):
+                exercise("new", "host", {"3.3.0": "baseline"}, "4.0.0")
+            exercise("new", "host", published, "4.0.0")
+        expected = [call("new", "new"), *(call(peer, peer) for peer in published.values())]
+        for peer in published.values():
+            expected.extend([call(peer, "new", rejection="v2-server"), call("new", peer, rejection="v3-server")])
+        self.assertEqual(rpc.call_args_list, expected)
+        self.assertEqual(abi.call_args_list, [call("host", "new", "4.0.0", "4.0.0"),
+                         *(call("host", peer, version, "4.0.0") for version, peer in published.items())])
 
     def test_abi_requires_the_expected_identity_and_explicit_result(self):
-        accepted = f'ABI Registered 3.0.0 {pairs["ABI"]}\n'
-        rejected = f'ABI IncompatibleManifest: API 4/5 {pairs["ABI"]}\n'
-        for version, expected, wrong in (("3.2.0", accepted.replace("3.0.0", "3.2.0"), accepted),
-                                         ("3.1.0", accepted.replace("3.0.0", "3.1.0"), accepted),
-                                         ("3.0.0", accepted, rejected), ("2.0.3", rejected, accepted)):
+        accepted = f'ABI Registered 4.0.0 {pairs["ABI"]}\n'
+        for version in ("4.0.0", "3.3.0", "3.2.0", "3.1.0", "3.0.0", "2.0.3"):
+            old = version == "2.0.3"
+            identity = ("sharplink-2.0-api4-rpcchannel-codec-provider-v1" if old
+                        else "sharplink-3.0-api5-prepared-contract-v1")
+            rejected = (f"ABI IncompatibleManifest: Manifest compatibility mismatch: API {4 if old else 5}/6, "
+                        f"Protocol 2/3, ABI '{identity}'/sharplink-4.0-api6-route64-schema-v1, Generator '{version}'. "
+                        "Action: delete stale generated outputs, then regenerate and rebuild this assembly "
+                        "with the SharpLink SDK version that matches the current Runtime.\n")
+            expected, wrong = (accepted, rejected) if version == "4.0.0" else (rejected, accepted)
             result = SimpleNamespace(returncode=0, stdout=expected)
             with patch.object(pairs["subprocess"], "run", return_value=result), patch("builtins.print"):
-                pairs["verify_abi"]("host", "plugin", version, "3.3.0")
-                for status, text in ((1, expected), (0, wrong), (0, expected.replace(pairs["ABI"], "other"))):
+                pairs["verify_abi"]("host", "plugin", version, "4.0.0")
+                for status, text in ((1, expected), (0, wrong), (0, expected.replace(pairs["ABI"], "other")),
+                                     (0, expected.replace(version, "0.0.0")), (0, expected + "other\n"),
+                                     (0, "ABI IncompatibleManifest: unrelated\n")):
                     result.returncode, result.stdout = status, text
                     with self.subTest(version=version, status=status, text=text), self.assertRaises(ValueError):
-                        pairs["verify_abi"]("host", "plugin", version, "3.3.0")
+                        pairs["verify_abi"]("host", "plugin", version, "4.0.0")
 
-    def test_only_a_handshake_rejection_with_zero_dispatches_counts_as_negative(self):
-        server, client = Mock(), SimpleNamespace(returncode=12, stdout="CONNECT_REJECT Unimplemented\n")
+    def test_only_protocol_specific_rejection_with_zero_dispatches_counts(self):
+        server, client = Mock(), SimpleNamespace(returncode=0, stdout="CONNECT_OK\nCLIENT_PASS\n")
         server.stdout.readline.return_value = "SERVER_READY 12345\n"
         server.poll.return_value = server.returncode = 0
-        server.communicate.return_value = ("SERVER_CALLS 0\nSERVER_PASS\n", None)
+        server.communicate.return_value = ("SERVER_CALLS 5\nSERVER_PASS\n", None)
+        verify = pairs["verify_pair"]
         with patch.object(pairs["subprocess"], "Popen") as start, patch("builtins.print"), \
-                patch.object(pairs["subprocess"], "run", return_value=client):
+                patch.dict(verify.__globals__, run_client=Mock(return_value=client)):
             start.return_value.__enter__.return_value = server
-            pairs["verify_pair"]("peer", "candidate", reject=True)
-            with self.assertRaisesRegex(ValueError, "dispatch count"):
-                pairs["verify_pair"]("peer", "candidate", reject=False)
-            client.stdout = "CONNECT_REJECT Unavailable\n"
-            with self.assertRaisesRegex(ValueError, "explicit connection rejection"):
-                pairs["verify_pair"]("peer", "candidate", reject=True)
-            server.communicate.return_value = ("SERVER_CALLS 5\nSERVER_PASS\n", None)
-            client.returncode, client.stdout = 0, "CONNECT_OK\nCLIENT_PASS\n"
-            pairs["verify_pair"]("candidate", "peer", reject=False)
-            with self.assertRaisesRegex(ValueError, "dispatch count"):
-                pairs["verify_pair"]("candidate", "peer", reject=True)
+            verify("new", "new")
+            for direction, evidence, marker in (
+                ("v2-server", "SERVER_REJECT invalid_magic\n", "ConnectionClosed handshake"),
+                ("v3-server", "", "ProtocolViolation 0x8A"),
+            ):
+                output = evidence + "SERVER_CALLS 0\nSERVER_PASS\n"
+                server.communicate.return_value = (output, None)
+                client.returncode, client.stdout = 12, f"CONNECT_REJECT {marker}\n"
+                verify("server", "client", rejection=direction)
+                for wrong in ("SERVER_CALLS 0\nSERVER_PASS\n" if evidence else "SERVER_FAIL\n",
+                              output.replace("CALLS 0", "CALLS 1"), output.replace("SERVER_PASS", "SERVER_FAIL")):
+                    server.communicate.return_value = (wrong, None)
+                    with self.assertRaisesRegex(ValueError, "dispatch count"):
+                        verify("server", "client", rejection=direction)
+                server.communicate.return_value = (output, None)
+                for code, text in ((1, "CLIENT_FAIL"), (0, "CONNECT_OK"), (12, "CONNECT_REJECT Unavailable"),
+                                   (12, "CONNECT_REJECT ConnectionClosed"), (0, f"CONNECT_REJECT {marker}")):
+                    client.returncode, client.stdout = code, text
+                    with self.assertRaisesRegex(ValueError, "connection rejection"):
+                        verify("server", "client", rejection=direction)
+
+    def test_only_v3_handshake_error_for_unimplemented_is_relayed(self):
+        offer = struct.pack("<BIBBQ", 0x89, 3, 0, 0, 0)
+        message = b"Peer sent Protocol v2 (0x89). Protocol v3 (0x8A) is required."
+        payload = struct.pack("<HHB", 20, 0, len(message)) + message
+        header = struct.pack("<BBBBIQ", 0x8A, 1, 1, 0, len(payload), 0)
+
+        def observe(request, reply, body):
+            listener = Mock()
+            client, server = MagicMock(), MagicMock()
+            listener.accept.return_value = (client, None)
+            client.recv.side_effect = [request, b"abc"]
+            server.recv.side_effect = [reply, body, b""]
+            with patch.object(pairs["socket"], "create_connection") as connect, patch("builtins.print"):
+                connect.return_value.__enter__.return_value = server
+                pairs["observe_v3_rejection"](listener, 12345)
+                server.sendall.assert_called_once_with(offer + b"abc")
+                client.sendall.assert_called_once_with(header + payload)
+
+        observe(offer, header, payload)
+        for request, reply, body in (
+            (b"\x8a" + offer[1:], header, payload),
+            (offer, b"\x89" + header[1:], payload),
+            (offer, header[:2] + b"\0" + header[3:], payload),
+            (offer, header, payload[:-1]),
+            (offer, header, b"\x15" + payload[1:]),
+            (offer, header, payload.replace(b"v2", b"v3")),
+        ):
+            with self.assertRaises(ValueError):
+                observe(request, reply, body)

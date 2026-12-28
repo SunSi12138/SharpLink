@@ -1,0 +1,24 @@
+name: Test SharpLink interoperation
+description: Exercise native peer calls, trimmed schema consumers and authenticated gateways on Linux.
+runs:
+  using: composite
+  steps:
+    - name: Call the client through the same TCP session
+      shell: bash
+      run: dotnet run --project samples/PeerRpc -c Release
+    - name: Publish and exercise the schema-only client with NativeAOT
+      shell: bash
+      run: |
+        set -euo pipefail
+        out="$RUNNER_TEMP/native-dynamic-client"
+        dotnet publish test/SharpLink.DynamicClient.AotSmoke -c Release -r linux-x64 \
+          --self-contained true -p:PublishAot=true -p:ILLinkTreatWarningsAsErrors=true \
+          -p:TrimmerSingleWarn=false -o "$out"
+        "$out/SharpLink.DynamicClient.AotSmoke" | tee "$RUNNER_TEMP/dynamic-client.log"
+        grep -F 'DYNAMIC_CLIENT_AOT_SMOKE_PASS' "$RUNNER_TEMP/dynamic-client.log"
+    - name: Exercise HTTP and WebSocket with Python and Node.js on CoreCLR and NativeAOT
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 -B samples/JsonRpc.Gateway/smoke.py
+        python3 -B samples/JsonRpc.Gateway/smoke.py --aot

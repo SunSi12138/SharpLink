@@ -41,7 +41,7 @@ internal sealed partial class SharpLinkServer
                     DrainRejectedOneWayStreams(session, requestId, declaredClientStreamCount);
                     return ValueTask.CompletedTask;
                 }
-                if (connection.PreparedBindings.IsRetired(request.InterfaceHash))
+                if (connection.PreparedBindings.IsRetired(request.RouteId))
                     return ValueTask.CompletedTask;
                 return TerminateUnresolvableOneWayRequest(session, requestId);
             }
@@ -325,7 +325,7 @@ internal sealed partial class SharpLinkServer
             {
                 callContext = CreateCallContext(
                     connection, descriptor, requestId,
-                    request.RpcDeadline, request.Metadata, invokeToken);
+                    request.RpcDeadline, request.Metadata, out var interceptors)!;
 
                 // #299 deliberately excludes OneWay from generic pre-invocation reservation. Install
                 // the same promoted route here, before interceptors can short-circuit, and retain it
@@ -352,14 +352,10 @@ internal sealed partial class SharpLinkServer
                     request.Arguments,
                     output: null,
                     invokeToken,
-                    callContext);
+                    callContext,
+                    in interceptors);
                 if (TryConsumeCompletedDispatch(invokeTask))
                 {
-                    if (callContext is SharpLinkServerInvocationContext
-                        {
-                            Status: SharpLinkInvocationStatus.Pending
-                        } interceptorContext)
-                        interceptorContext.Status = SharpLinkInvocationStatus.Succeeded;
                     DrainCompletedOneWayStreams(session, requestId, descriptor.ClientStreamCount);
                     TryClaimCallCompletion(callState, request.RpcDeadline, serverLoopToken);
                     return ReleaseInlineDispatchResources(

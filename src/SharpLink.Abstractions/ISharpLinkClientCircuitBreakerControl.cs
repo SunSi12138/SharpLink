@@ -1,4 +1,4 @@
-namespace SharpLink.Abstractions;
+namespace SharpLink.Abstractions.Capabilities;
 
 /// <summary>Optional live control of a client-owned endpoint circuit breaker.</summary>
 public interface ISharpLinkClientCircuitBreakerControl
@@ -7,8 +7,8 @@ public interface ISharpLinkClientCircuitBreakerControl
     SharpLinkCircuitBreakerPolicySnapshot GetCircuitBreakerPolicySnapshot();
 
     /// <summary>Attempts to publish a complete circuit-breaker configuration.</summary>
-    SharpLinkRuntimeConfigurationUpdateResult TryUpdateCircuitBreaker(ISharpLinkCircuitBreakerOptions options);
+    SharpLinkRuntimeConfigurationUpdateResult UpdateCircuitBreaker(ISharpLinkCircuitBreakerOptions options);
 
     /// <summary>Attempts to disable the circuit breaker without altering a custom policy.</summary>
-    SharpLinkRuntimeConfigurationUpdateResult TryDisableCircuitBreaker();
+    SharpLinkRuntimeConfigurationUpdateResult DisableCircuitBreaker();
 }

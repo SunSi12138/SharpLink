@@ -10,7 +10,9 @@ using System.Threading;
 using System.Threading.Tasks;
 using SharpLink.Abstractions;
 using SharpLink.Compression.Zstd;
+using SharpLink.Client;
 using SharpLink.Runtime;
+using SharpLink.Server;
 
 namespace SharpLink.Benchmarks;
 
@@ -207,8 +209,8 @@ public static class CompressionZstdEvidenceRunner
                 transport,
                 options => ConfigureCompression(options, serverCompression),
                 options => ConfigureCompression(options, clientCompression),
-                configureBuiltServer: static server => server.UpdateResponseCompressionPolicy(CompressionEvidencePolicy),
-                configureBuiltClient: static client => client.UpdateRequestCompressionPolicy(CompressionEvidencePolicy)).ConfigureAwait(false);
+                configureBuiltServer: static server => server.UpdateResponseCompressionPolicy(CompressionEvidencePolicy).RequirePublished(),
+                configureBuiltClient: static client => client.UpdateRequestCompressionPolicy(CompressionEvidencePolicy).RequirePublished()).ConfigureAwait(false);
             foreach (var size in sizes)
             {
                 foreach (var pattern in SPatterns)

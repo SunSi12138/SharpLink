@@ -242,7 +242,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
     private static NStudyExactGenerated CreateNStudyExactGeneratedTyped<T>(SharpLinkClient client) where T : IService
     {
-        var proxy = client.CreateProxy<T>();
+        var proxy = client.CreateProxy<T>(new RpcProxyOptions { RequireExplicitPreparation = true });
         // Exact observation is private until there is a public receipt API. It prepares
         // the same registration cell that the public generated receiver reads.
         var channel = (SharpLinkClient.PreparedContractSite)client.CreateContractChannel(client.GetLocalContract<T>());
@@ -253,10 +253,12 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         Func<ObservedVersionTarget, TimeSpan, CancellationToken, ValueTask<ContractBindAck>> PrepareExact);
 
     private static SharpLinkClient NewNStudyClient(IGeneratedManifestSource source, int port, string? memoryName,
-        Action<SharpClientBuilder>? configure = null,
+        Action<SharpLinkClientBuilder>? configure = null,
         Func<IClientTransportFactory, IClientTransportFactory>? decorateTransport = null)
     {
-        var builder = SharpClientBuilder.Create().UseGeneratedManifestSource(source).DisableRequestTimeout()
+        // These scenarios observe the first Bind, including its control gate and unpublished grant.
+        var builder = SharpLinkClientBuilder.Create().UseGeneratedManifestSource(source)
+            .DisableImplicitContractBinding().DisableRequestTimeout()
             .UseAuthenticator(SharpLinkAuthenticator.CreateClient(static _ =>
                 ValueTask.FromResult<ReadOnlyMemory<byte>>(NStudyAuthenticationPayload)));
         if (decorateTransport is not null)

@@ -66,7 +66,7 @@ internal sealed class ServiceRegistrationDefinition
     }
 }
 
-internal sealed class ServiceRegistration : IAsyncDisposable
+internal sealed partial class ServiceRegistration : IAsyncDisposable
 {
     private object? _singleton;
     private readonly bool _ownsSingleton;
@@ -142,15 +142,22 @@ internal sealed class ServiceRegistration : IAsyncDisposable
         _preparedMetricIdentities = metricIdentities;
         _preparedMethods = methods.ToFrozenDictionary();
         RegisteredContractFingerprint = manifest.RpcAssemblyHash;
+        _contractDescriptor = contract;
+        _schemaSource = manifest as ISharpLinkGeneratedSchemaManifest;
     }
+
+    internal FrozenDictionary<long, PreparedMethodFacts> PreparedMethods => _preparedMethods;
+
+    internal PreparedMethodFacts ForDispatch(PreparedMethodFacts facts)
+        => facts.CanOmitCallContext && Volatile.Read(ref _singleton) is null
+            ? facts with { CanOmitCallContext = false } : facts;
 
     internal bool TryGetPreparedMethod(long method, out PreparedMethodFacts facts)
     {
         if (!_preparedMethods.TryGetValue(method, out facts))
             return false;
         // A lazy factory is application code too. Keep its entry guard and snapshot until it publishes the singleton.
-        if (facts.CanOmitCallContext && Volatile.Read(ref _singleton) is null)
-            facts = facts with { CanOmitCallContext = false };
+        facts = ForDispatch(facts);
         return true;
     }
 

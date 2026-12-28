@@ -1,4 +1,4 @@
-namespace SharpLink.Abstractions;
+namespace SharpLink.Abstractions.Generated;
 
 /// <summary>A channel bound to one local RPC contract. Prepare it before the first call.</summary>
 public interface IRpcContractChannel

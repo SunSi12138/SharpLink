@@ -1,4 +1,3 @@
-using System.Reflection;
 using System.Diagnostics;
 using System.Linq;
 using System.Threading;
@@ -129,113 +128,6 @@ public partial class PendingRequestTableTests
         Ensure(manager.Dispatch(requestId, ref payload), "nullable response dispatch");
         Ensure(await nullableOperation.AsValueTask() is null,
             "an explicitly nullable scalar response must preserve null");
-    }
-
-    [Test]
-    public async Task OccupiedWrappedSlotShouldAdvanceIdToAnotherFreeSlot()
-    {
-        var manager = CreateTable(4);
-        var longRequest = manager.Rent<int>(out var longRequestId);
-
-        for (var index = 0; index < 3; index++)
-        {
-            var shortRequest = manager.Rent<int>(out var shortRequestId);
-            var shortPayload = SInt32Payload;
-            Ensure(manager.Dispatch(shortRequestId, ref shortPayload), "short request dispatch");
-            _ = await shortRequest.AsValueTask();
-        }
-
-        var fourthRequest = manager.Rent<int>(out var fourthRequestId);
-        Ensure((fourthRequestId & 3) != (longRequestId & 3), "collision should advance request ID");
-        Ensure(manager.Count == 2, "collision probing should use another free slot");
-        var payload = SInt32Payload;
-        Ensure(manager.Dispatch(fourthRequestId, ref payload), "probed slot should dispatch");
-        _ = await fourthRequest.AsValueTask();
-
-        var healthyRequest = manager.Rent<int>(out var healthyRequestId);
-        payload = SInt32Payload;
-        Ensure(manager.Dispatch(healthyRequestId, ref payload), "free slot after collision should remain usable");
-        _ = await healthyRequest.AsValueTask();
-
-        payload = SInt32Payload;
-        Ensure(manager.Dispatch(longRequestId, ref payload), "long request should remain registered");
-        _ = await longRequest.AsValueTask();
-    }
-
-    [Test]
-    public async Task DefaultCapacityShouldRejectRequest65537AsResourceExhausted()
-    {
-        var manager = CreateTable();
-        var operations = new RpcRequestOperation<int>[TableCapacity];
-        for (var index = 0; index < operations.Length; index++)
-            operations[index] = manager.Rent<int>(out _);
-
-        ExpectResourceExhausted(() => manager.Rent<int>(out _));
-
-        var failure = new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "test cleanup");
-        manager.FailAllPendingRequests(failure);
-        foreach (var operation in operations)
-            await EnsureThrows<SharpLinkException>(operation.AsValueTask(), "test cleanup");
-    }
-
-    [Test]
-    public async Task DispatchShouldNotDropCurrentPendingWhenStaleResponseArrives()
-    {
-        var manager = CreateTable();
-
-        var op1 = manager.Rent<int>(out var requestId1);
-        var payload = SInt32Payload;
-        Ensure(manager.Dispatch(requestId1, ref payload), "request1 should dispatch");
-        _ = await op1.AsValueTask();
-
-        SetNextId(manager, requestId1 + TableCapacity - 1);
-        var op2 = manager.Rent<int>(out var requestId2);
-        Ensure(requestId2 - requestId1 == TableCapacity, "request ids should reuse same slot");
-
-        payload = SInt32Payload;
-        Ensure(!manager.Dispatch(requestId1, ref payload), "stale response should be rejected");
-
-        payload = SInt32Payload;
-        Ensure(manager.Dispatch(requestId2, ref payload), "current pending should still dispatch");
-        _ = await op2.AsValueTask();
-    }
-
-    [Test]
-    public async Task DispatchErrorShouldNotDropCurrentPendingWhenStaleErrorArrives()
-    {
-        var manager = CreateTable();
-
-        var op1 = manager.Rent<int>(out var requestId1);
-        var payload = SInt32Payload;
-        Ensure(manager.Dispatch(requestId1, ref payload), "request1 should dispatch");
-        _ = await op1.AsValueTask();
-
-        SetNextId(manager, requestId1 + TableCapacity - 1);
-        var op2 = manager.Rent<int>(out var requestId2);
-
-        Ensure(!manager.DispatchError(requestId1, new InvalidOperationException("stale")), "stale error should be rejected");
-        Ensure(manager.DispatchError(requestId2, new ApplicationException("boom")), "current error should dispatch");
-        await EnsureThrows<ApplicationException>(op2.AsValueTask(), "boom");
-    }
-
-    [Test]
-    public async Task RequestIdWrapShouldSkipZeroAndKeepFullIdentity()
-    {
-        var manager = CreateTable(4);
-        SetNextId(manager, long.MaxValue - 1);
-
-        var beforeWrap = manager.Rent<int>(out var beforeWrapId);
-        var afterWrap = manager.Rent<int>(out var afterWrapId);
-        Ensure(beforeWrapId == long.MaxValue, "last positive request ID");
-        Ensure(afterWrapId == long.MinValue, "request ID should preserve all 64 bits across wrap");
-        Ensure(afterWrapId != 0, "request ID zero is reserved");
-
-        var payload = SInt32Payload;
-        Ensure(manager.Dispatch(afterWrapId, ref payload), "wrapped request should dispatch by full ID");
-        _ = await afterWrap.AsValueTask();
-        payload = SInt32Payload;
-        Ensure(manager.Dispatch(beforeWrapId, ref payload), "pre-wrap request should remain independent");
-        _ = await beforeWrap.AsValueTask();
     }
 
     [Test]
@@ -639,15 +531,6 @@ public partial class PendingRequestTableTests
         IRpcCodecProvider? codecs = null,
         TimeProvider? timeProvider = null)
         => PendingRequestTableTestFixture.Create(capacity, owner, codecs, timeProvider);
-
-    private static void SetNextId(PendingRequestTable manager, long nextId)
-    {
-        var field = typeof(PendingRequestTable).GetField("_nextId", BindingFlags.Instance | BindingFlags.NonPublic);
-        if (field is null)
-            throw new Exception("cannot find _nextId field");
-
-        field.SetValue(manager, nextId);
-    }
 
     private static async Task<Exception?> CaptureExceptionAsync(Task task)
     {

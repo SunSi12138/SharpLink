@@ -141,7 +141,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                        .Order().SequenceEqual(new[] { "generated-r1", "generated-r1", "manual-post" }),
                 "queued generated and manual calls finally dispatch with their original metadata");
             trace.Record("QueuedGeneratedAndManualCallsDispatchWithOriginalMetadata", a1);
-            server.DisableAdmissionControl();
+            server.DisableAdmissionControl().RequirePublished();
 
             var running = old.UploadManual(oldInput, Metadata("manual-r1-input"), cancel.Token).AsTask();
             await oldInput.Started.WaitAsync(ct);

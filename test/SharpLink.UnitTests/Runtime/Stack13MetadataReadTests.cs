@@ -1,6 +1,5 @@
 using SharpLink.Sdk;
 using System.Linq;
-using System.Buffers.Binary;
 
 namespace SharpLink.UnitTests.Runtime;
 
@@ -24,14 +23,6 @@ public sealed class Stack13MetadataReadTests
             try { _ = ProtocolV2PayloadCodec.ReadMetadata(Split(invalid, split)); throw new Exception("invalid UTF8 accepted"); }
             catch (SharpLinkException exception) { Check(exception.Code == SharpLinkErrorCode.ProtocolViolation, "strict UTF8 protocol error"); }
         }
-    }
-
-    private static byte[] Frame(byte[] payload, ProtocolV2FrameFlags flags)
-    {
-        var a = new byte[15 + payload.Length]; a[0] = ProtocolV2Constants.Magic;
-        BinaryPrimitives.WriteInt32LittleEndian(a.AsSpan(1), payload.Length);
-        a[5] = (byte)ProtocolV2FrameType.Request; a[6] = (byte)flags;
-        BinaryPrimitives.WriteUInt64LittleEndian(a.AsSpan(7), 1); payload.CopyTo(a, 15); return a;
     }
 
     private static ReadOnlySequence<byte> Split(byte[] bytes, int split)

@@ -92,7 +92,7 @@ public sealed class RuntimeMultiClusterIntegrationTests
         await using var client = SharpLinkMultiClusterClientBuilder.Create().DisableRequestTimeout()
             .AddCluster(
                 "bootstrap",
-                first.ConfigureClient,
+                child => first.ConfigureClient(child.DisableImplicitContractBinding()),
                 slot => slot.AllowDynamicContracts = true)
             .Build();
         await client.StartAsync(ct);
@@ -101,6 +101,7 @@ public sealed class RuntimeMultiClusterIntegrationTests
         var added = await client.AddClusterAsync(
             "runtime",
             child => child
+                .DisableImplicitContractBinding()
                 .UseEndpointResolver(resolver, SharpLinkTransportFactories.Sockets())
                 .UseEndpointSelector(selector)
                 .UseEndpointAdmission(admission)
@@ -124,7 +125,7 @@ public sealed class RuntimeMultiClusterIntegrationTests
         var bothReady = await runtimeChild.WaitForReadinessAsync(2, ct);
         Ensure(bothReady is { ActiveEndpoints: 2, ReadyEndpoints: 2, ReadyConnections: 2 },
             $"both resolver endpoints must be published before Prepare: {bothReady}");
-        var proxy = client.CreateProxy<IConnectionBehaviorService>();
+        var proxy = client.CreateProxy<IConnectionBehaviorService>(new RpcProxyOptions { RequireExplicitPreparation = true });
         Ensure(selector.Calls == 0 && admission.Attempts.IsEmpty && first.OpenBindings == 0 && second.OpenBindings == 0,
             "factory and Ready require neither endpoint selection nor Bind nor call admission");
         Record("ResolverStartsTwoLiveUnpreparedEndpoints");
@@ -199,7 +200,8 @@ public sealed class RuntimeMultiClusterIntegrationTests
         var initial = new ObserveEndpointSelection("static-a");
         var updated = new ObserveEndpointSelection("static-b");
         var admission = new ObservePreparedEndpointAdmission();
-        await using var client = SharpClientBuilder.Create().UseRequestTimeout(TimeSpan.FromSeconds(4))
+        await using var client = SharpLinkClientBuilder.Create().DisableImplicitContractBinding()
+            .UseRequestTimeout(TimeSpan.FromSeconds(4))
             .UseEndpoints([Endpoint("static-a", first.Port), Endpoint("static-b", second.Port)], SharpLinkTransportFactories.Sockets())
             .UseEndpointSelector(initial).UseEndpointAdmission(admission)
             .UseCluster(options =>
@@ -216,7 +218,7 @@ public sealed class RuntimeMultiClusterIntegrationTests
         Ensure(initial.Calls == 1 && initial.LastOptions == 2 && first.OpenBindings == 1 && second.OpenBindings == 0 &&
                admission.Attempts.IsEmpty, "the static cluster uses its selector only for the initial Prepare");
 
-        client.UpdateEndpointSelector(updated);
+        client.UpdateEndpointSelector(updated).RequirePublished();
         await proxy.PrepareAsync(TimeSpan.FromSeconds(4), ct);
         Ensure(await proxy.Service.GetEndpointIdAsync() == "static-a", "a policy change does not migrate an already prepared proxy");
         await WaitUntilAsync(() => admission.Reports.Count == 1, ct);
@@ -237,7 +239,8 @@ public sealed class RuntimeMultiClusterIntegrationTests
         var ct = budget.Token;
         var observer = new ObserveFixedPoolCalls();
         await using var server = await ServerScope.StartAsync("fixed-pool", useSharedMemory, interceptor: observer);
-        var builder = SharpClientBuilder.Create().UseRequestTimeout(TimeSpan.FromSeconds(4)).UseConnectionPool(pool =>
+        var builder = SharpLinkClientBuilder.Create().DisableImplicitContractBinding()
+            .UseRequestTimeout(TimeSpan.FromSeconds(4)).UseConnectionPool(pool =>
         {
             pool.MinConnections = expandOnDemand ? 1 : 2;
             pool.MaxConnections = 2;
@@ -316,7 +319,8 @@ public sealed class RuntimeMultiClusterIntegrationTests
         var b = Endpoint("resolver-second", second.Port);
         var resolver = new ControllableResolver(new SharpLinkEndpointSnapshot(1, [a]));
         var admission = new ObservePreparedEndpointAdmission();
-        await using var client = SharpClientBuilder.Create().UseRequestTimeout(TimeSpan.FromSeconds(4))
+        await using var client = SharpLinkClientBuilder.Create().DisableImplicitContractBinding()
+            .UseRequestTimeout(TimeSpan.FromSeconds(4))
             .UseEndpointResolver(resolver, SharpLinkTransportFactories.Sockets())
             .UseEndpointAdmission(admission)
             .UseLoadBalancing(SharpLinkLoadBalancingStrategy.RoundRobin)
@@ -381,7 +385,8 @@ public sealed class RuntimeMultiClusterIntegrationTests
         var a = Endpoint("resolver-first", first.Port);
         var b = Endpoint("resolver-second", pendingDeployment.Port);
         var resolver = new ControllableResolver(new SharpLinkEndpointSnapshot(1, [a]));
-        await using var client = SharpClientBuilder.Create().UseRequestTimeout(TimeSpan.FromSeconds(4))
+        await using var client = SharpLinkClientBuilder.Create().DisableImplicitContractBinding()
+            .UseRequestTimeout(TimeSpan.FromSeconds(4))
             .UseEndpointResolver(resolver, SharpLinkTransportFactories.Sockets())
             .UseCluster(options =>
             {
@@ -390,11 +395,15 @@ public sealed class RuntimeMultiClusterIntegrationTests
                 options.MaxConnectionsPerEndpoint = 1;
             })
             .Build();
-        var cohort = client.CreateProxy<IConnectionBehaviorService>(new RpcProxyOptions { BalancePreparedEndpoints = true });
+        var cohort = client.CreateProxy<IConnectionBehaviorService>(new RpcProxyOptions
+        {
+            BalancePreparedEndpoints = true,
+            RequireExplicitPreparation = true
+        });
         await client.ConnectAsync(ct);
-        var runtime = typeof(SharpLinkClient).GetField("_cluster", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client)!;
-        var ready = (ClientConnection[])runtime.GetType().GetMethod("CaptureReadyConnections")!.Invoke(runtime, null)!;
-        var sessionA = ready.Single().Session;
+        Ensure(client.GetVersionConnections().Single().TryGetConnection(out var original),
+            "the original endpoint owns a ready session");
+        var sessionA = original.Session;
         var initialOperations = sessionA.ContractBindOperationForDiagnostics;
         resolver.Publish(new SharpLinkEndpointSnapshot(2, [a, b]));
         await client.WaitForReadinessAsync(2, ct);
@@ -484,25 +493,27 @@ public sealed class RuntimeMultiClusterIntegrationTests
         }
     }
 
-    private sealed class ObserveFixedPoolCalls : ISharpLinkServerInterceptor
+    private sealed class ObserveFixedPoolCalls : ISharpLinkInterceptor
     {
         internal ConcurrentQueue<string> UnarySessions { get; } = new();
         internal TaskCompletionSource<string> StreamStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource ReleaseStream { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public async ValueTask InvokeAsync(SharpLinkServerInvocationContext context, SharpLinkServerInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
+            var session = context.Call.SessionId ?? throw new InvalidOperationException("Missing server session.");
             if (context.Method.Kind == RpcMethodKind.ServerStreaming)
             {
-                StreamStarted.TrySetResult(context.SessionId);
+                StreamStarted.TrySetResult(session);
                 await ReleaseStream.Task.WaitAsync(context.CancellationToken);
             }
             else
             {
-                UnarySessions.Enqueue(context.SessionId);
+                UnarySessions.Enqueue(session);
             }
 
-            await next(context);
+            return await next.InvokeAsync(request);
         }
     }
 
@@ -577,7 +588,7 @@ public sealed class RuntimeMultiClusterIntegrationTests
             .Sum(connection => connection.PreparedBindings.Snapshot().Open);
         private string? MemoryName { get; }
 
-        internal void ConfigureClient(SharpClientBuilder client)
+        internal void ConfigureClient(SharpLinkClientBuilder client)
         {
             if (MemoryName is { } name)
                 client.UseSharedMemory(name);
@@ -586,7 +597,7 @@ public sealed class RuntimeMultiClusterIntegrationTests
         }
 
         internal static Task<ServerScope> StartAsync(string endpointId, bool sharedMemory = false, bool exposeProbe = true,
-            ISharpLinkServerInterceptor? interceptor = null)
+            ISharpLinkInterceptor? interceptor = null)
         {
             var builder = SharpLinkServerBuilder.Create();
             if (interceptor is not null)

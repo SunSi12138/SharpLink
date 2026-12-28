@@ -160,15 +160,15 @@ public class SendPumpTimeBudgetPublicationTests
             var bounds = new List<long?>();
             while (offset < bytes.Length)
             {
-                var requestId = BinaryPrimitives.ReadInt64LittleEndian(bytes.AsSpan(offset + 7, sizeof(long)));
-                var timed = (((ProtocolV2FrameFlags)bytes[offset + 6]) & ProtocolV2FrameFlags.HasTimeBudget) != 0;
+                var requestId = BinaryPrimitives.ReadInt64LittleEndian(bytes.AsSpan(offset + 8, sizeof(long)));
+                var timed = (((ProtocolV2FrameFlags)bytes[offset + 2]) & ProtocolV2FrameFlags.HasTimeBudget) != 0;
                 requestIds.Add(requestId);
                 bounds.Add(timed
                     ? BinaryPrimitives.ReadInt64LittleEndian(bytes.AsSpan(
-                        offset + ProtocolV2Constants.HeaderBytes + ProtocolV2Constants.RequestPrefixBytes,
+                        offset + ProtocolV3Constants.HeaderBytes + ProtocolV3Constants.RequestPrefixBytes,
                         sizeof(long)))
                     : null);
-                offset += ProtocolV2Constants.HeaderBytes + ProtocolV2Constants.RequestPrefixBytes +
+                offset += ProtocolV3Constants.HeaderBytes + ProtocolV3Constants.RequestPrefixBytes +
                     (timed ? sizeof(long) : 0);
             }
 
@@ -210,7 +210,7 @@ public class SendPumpTimeBudgetPublicationTests
     private static long ReadPublishedBudget(byte[] bytes)
         => BinaryPrimitives.ReadInt64LittleEndian(
             bytes.AsSpan(
-                ProtocolV2Constants.HeaderBytes + ProtocolV2Constants.RequestPrefixBytes,
+                ProtocolV3Constants.HeaderBytes + ProtocolV3Constants.RequestPrefixBytes,
                 sizeof(long)));
 
     private sealed class RecordingFailureObserver : IRequestEmissionFailureObserver
@@ -230,7 +230,7 @@ public class SendPumpTimeBudgetPublicationTests
             ProtocolV2FrameType.Request,
             budget.HasValue ? ProtocolV2FrameFlags.HasTimeBudget : ProtocolV2FrameFlags.None,
             unchecked((ulong)requestId));
-        frame.Advance(ProtocolV2Constants.RequestPrefixBytes);
+        RpcSessionTestFixture.WriteRequestRoute(frame);
         if (budget.HasValue)
         {
             var budgetSpan = frame.GetSpan(sizeof(long));

@@ -73,7 +73,7 @@ public class LegacyApiSurfaceTests
             .IsTrue();
         await Assert.That(typeof(IRpcCodec<int>).IsAssignableFrom(typeof(ExternalCodec)))
             .IsTrue();
-        await Assert.That(typeof(ISharpLinkServerInterceptor).IsAssignableFrom(typeof(ExternalInterceptor)))
+        await Assert.That(typeof(ISharpLinkInterceptor).IsAssignableFrom(typeof(ExternalInterceptor)))
             .IsTrue();
     }
 
@@ -194,11 +194,10 @@ public class LegacyApiSurfaceTests
             => BitConverter.ToInt32(buffer.ToArray());
     }
 
-    private sealed class ExternalInterceptor : ISharpLinkServerInterceptor
+    private sealed class ExternalInterceptor : ISharpLinkInterceptor
     {
-        public ValueTask InvokeAsync(
-            SharpLinkServerInvocationContext context,
-            SharpLinkServerInvocationDelegate next)
-            => next(context);
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+            => next.InvokeAsync(request);
     }
 }

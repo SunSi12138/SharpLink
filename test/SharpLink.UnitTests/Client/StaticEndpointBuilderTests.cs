@@ -460,8 +460,8 @@ public class StaticEndpointBuilderTests
         Ensure(shared.DisposeCount == 1, "rejected shared factory must be disposed exactly once");
     }
 
-    private static SharpClientBuilder CreateClientBuilder()
-        => SharpClientBuilder.Create()
+    private static SharpLinkClientBuilder CreateClientBuilder()
+        => SharpLinkClientBuilder.Create()
             .UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .DisableRequestTimeout();
 

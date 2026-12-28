@@ -26,10 +26,10 @@ public interface ISharpLinkClientEndpointSelectionControl
     bool TryGetEndpointSelectionPolicySnapshot(out SharpLinkEndpointSelectionPolicySnapshot snapshot);
 
     /// <summary>Attempts to publish a built-in strategy for future physical attempts.</summary>
-    SharpLinkRuntimeConfigurationUpdateResult TryUpdateLoadBalancing(SharpLinkLoadBalancingStrategy strategy);
+    SharpLinkRuntimeConfigurationUpdateResult UpdateLoadBalancing(SharpLinkLoadBalancingStrategy strategy);
 
     /// <summary>Attempts to publish an application-owned selector for future physical attempts.</summary>
-    SharpLinkRuntimeConfigurationUpdateResult TryUpdateEndpointSelector(ISharpLinkEndpointSelector selector);
+    SharpLinkRuntimeConfigurationUpdateResult UpdateEndpointSelector(ISharpLinkEndpointSelector selector);
 }
 
 /// <summary>Runtime endpoint-selection configuration for multi-endpoint SharpLink clients.</summary>
@@ -61,39 +61,5 @@ public static class SharpLinkEndpointSelectionRuntimeExtensions
 
         snapshot = default;
         return false;
-    }
-
-    /// <summary>
-    /// Atomically publishes a built-in strategy for future physical attempts without reconnecting
-    /// healthy sessions or changing endpoint topology.
-    /// </summary>
-    /// <param name="client">The running multi-endpoint Client.</param>
-    /// <param name="strategy">The complete built-in selection strategy to publish.</param>
-    public static void UpdateLoadBalancing(
-        this ISharpLinkClient client,
-        SharpLinkLoadBalancingStrategy strategy)
-        => RequireSucceeded(client.TryUpdateLoadBalancing(strategy));
-
-    /// <summary>
-    /// Atomically publishes an application-owned selector for future physical attempts without
-    /// reconnecting healthy sessions or changing endpoint topology.
-    /// </summary>
-    /// <param name="client">The running multi-endpoint Client.</param>
-    /// <param name="selector">The synchronous selector to publish.</param>
-    public static void UpdateEndpointSelector(
-        this ISharpLinkClient client,
-        ISharpLinkEndpointSelector selector)
-        => RequireSucceeded(client.TryUpdateEndpointSelector(selector));
-
-    private static void RequireSucceeded(SharpLinkRuntimeConfigurationUpdateResult result)
-    {
-        if (result.Succeeded)
-            return;
-        if (result.FailureCode is SharpLinkRuntimeConfigurationUpdateFailureCode.ModeConflict or
-            SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation)
-        {
-            throw new NotSupportedException(result.Message ?? "This Client does not support runtime endpoint selection.");
-        }
-        throw new InvalidOperationException(result.Message ?? "Endpoint-selection publication was rejected.");
     }
 }

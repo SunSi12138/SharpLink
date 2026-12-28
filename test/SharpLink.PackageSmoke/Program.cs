@@ -193,7 +193,7 @@ public static class Program
         var server = serverBuilder.Build();
         var serverTask = RunServerAsync(server, cancellationToken);
 
-        var clientBuilder = SharpClientBuilder.Create().DisableRequestTimeout()
+        var clientBuilder = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseRuntime(ConfigureZstd);
         if (useSharedMemory)
             clientBuilder.UseSharedMemory(sharedMemoryName);
@@ -441,7 +441,7 @@ public static class Program
                 Attributes = new Dictionary<string, string> { ["zone"] = "b" }
             }
         };
-        var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseEndpoints(
                 endpoints,
                 SharpLinkTransportFactories.Sockets())
@@ -471,7 +471,7 @@ public static class Program
             if (await staticProxy.Service.AddAsync(20, 22) != 42)
                 throw new InvalidOperationException("Static endpoint package smoke returned an unexpected result.");
 
-            await using var dynamicClient = SharpClientBuilder.Create().DisableRequestTimeout()
+            await using var dynamicClient = SharpLinkClientBuilder.Create().DisableRequestTimeout()
                 .UseEndpointResolver(
                     new DelegateSharpLinkEndpointResolver(
                         _ => ValueTask.FromResult(new SharpLinkEndpointSnapshot(1, endpoints))),
@@ -713,10 +713,10 @@ public static class Program
         AssertPublicSpi<ISharpLinkEndpointSelector, PackageEndpointSelector>(endpointSelector);
         AssertPublicSpi<ISharpLinkRetryPolicy, PackageRetryPolicy>(retryPolicy);
         AssertPublicSpi<ISharpLinkEndpointAdmissionPolicy, PackageEndpointAdmissionPolicy>(admissionPolicy);
-        AssertPublicSpi<ISharpLinkClientInterceptor, PackageClientInterceptor>(clientInterceptor);
-        AssertPublicSpi<ISharpLinkServerInterceptor, PackageInterceptor>(serverInterceptor);
+        AssertPublicSpi<ISharpLinkInterceptor, PackageClientInterceptor>(clientInterceptor);
+        AssertPublicSpi<ISharpLinkInterceptor, PackageInterceptor>(serverInterceptor);
 
-        var directClientBuilder = SharpClientBuilder.Create().DisableRequestTimeout();
+        var directClientBuilder = SharpLinkClientBuilder.Create().DisableRequestTimeout();
         AssertBuilderReturnsSelf(
             directClientBuilder,
             directClientBuilder
@@ -726,16 +726,16 @@ public static class Program
                 .UseEndpointSelector(endpointSelector)
                 .UseRetry(retryPolicy)
                 .UseEndpointAdmission(admissionPolicy),
-            "SharpClientBuilder direct transport and policy SPI configuration");
+            "SharpLinkClientBuilder direct transport and policy SPI configuration");
 
         SharpLinkEndpointTransportFactory endpointTransportFactory =
             static _ => new PackageClientTransportFactory();
         AssertPublicType<SharpLinkEndpointTransportFactory>();
-        var resolverClientBuilder = SharpClientBuilder.Create().DisableRequestTimeout();
+        var resolverClientBuilder = SharpLinkClientBuilder.Create().DisableRequestTimeout();
         AssertBuilderReturnsSelf(
             resolverClientBuilder,
             resolverClientBuilder.UseEndpointResolver(endpointResolver, endpointTransportFactory),
-            "SharpClientBuilder endpoint resolver SPI configuration");
+            "SharpLinkClientBuilder endpoint resolver SPI configuration");
 
         var serverBuilder = SharpLinkServerBuilder.Create();
         AssertBuilderReturnsSelf(
@@ -866,12 +866,11 @@ public static class Program
         }
     }
 
-    private sealed class PackageClientInterceptor : ISharpLinkClientInterceptor
+    private sealed class PackageClientInterceptor : ISharpLinkInterceptor
     {
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
-            => next(context);
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+            => next.InvokeAsync(request);
     }
 
     private sealed class PackageCodec : IRpcCodec<int>
@@ -887,11 +886,10 @@ public static class Program
             => BitConverter.ToInt32(buffer.ToArray());
     }
 
-    private sealed class PackageInterceptor : ISharpLinkServerInterceptor
+    private sealed class PackageInterceptor : ISharpLinkInterceptor
     {
-        public ValueTask InvokeAsync(
-            SharpLinkServerInvocationContext context,
-            SharpLinkServerInvocationDelegate next)
-            => next(context);
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+            => next.InvokeAsync(request);
     }
 }

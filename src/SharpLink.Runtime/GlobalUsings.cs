@@ -23,3 +23,5 @@ global using System.Threading.Tasks.Sources;
 
 global using SharpLink.Abstractions;
 global using SharpLink.Sdk;
+global using SharpLink.Abstractions.Generated;
+global using SharpLink.Abstractions.Versioning;

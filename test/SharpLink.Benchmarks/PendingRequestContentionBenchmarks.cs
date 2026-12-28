@@ -11,7 +11,7 @@ namespace SharpLink.Benchmarks;
 [MemoryDiagnoser]
 [ThreadingDiagnoser]
 [SimpleJob(RunStrategy.Throughput, launchCount: 1, warmupCount: 3, iterationCount: 10)]
-[BenchmarkCategory("PendingRequestTable", "Contention")]
+[BenchmarkCategory("OutboundPendingTable", "Contention")]
 public class PendingRequestContentionBenchmarks
 {
     // Keep the total operation count constant across producer counts so BenchmarkDotNet reports
@@ -19,7 +19,7 @@ public class PendingRequestContentionBenchmarks
     private const int OperationsPerInvocation = 16_384;
     private static int s_lifecycleState = 0;
     private SharpLinkRuntimeContext _context = null!;
-    private PendingRequestTable _pending = null!;
+    private OutboundPendingTable _pending = null!;
     private IPendingCallOwner _owner = null!;
     private Barrier _phase = null!;
     private Thread[] _workers = null!;
@@ -43,13 +43,13 @@ public class PendingRequestContentionBenchmarks
         // draining-idle fast return when that count reaches zero. The optimized head reuses the
         // table count and receives the same lifecycle notification from the table. Detect the
         // revision once during setup; no revision branch runs inside a timed operation.
-        var tableOwnsLifecycleCount = typeof(PendingRequestTable).GetProperty(
+        var tableOwnsLifecycleCount = typeof(OutboundPendingTable).GetProperty(
             "ActiveCount",
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic) is not null;
         _owner = tableOwnsLifecycleCount
             ? NoopLifecycleOwner.Instance
             : new CountingLifecycleOwner();
-        _pending = new PendingRequestTable(
+        _pending = new OutboundPendingTable(
             65_536,
             _context.Codecs,
             _owner,

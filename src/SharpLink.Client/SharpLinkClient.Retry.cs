@@ -37,9 +37,14 @@ internal sealed partial class SharpLinkClient
         ResolvedCallControl control,
         CancellationToken cancellationToken,
         RpcMetricIdentity? metricIdentity = null)
-        => HasEnabledUnaryRetryGeneration(in method, ref control)
+    {
+        if (control.SiteForDispatch.AutoBind is not null)
+            return BindAndInvokeUnaryAsync(method, request, requestCodec, responseCodec, control,
+                cancellationToken, metricIdentity);
+        return HasEnabledUnaryRetryGeneration(in method, ref control)
             ? InvokeSelectedUnaryRetryAsync(method, request, requestCodec, responseCodec, control, metricIdentity, cancellationToken)
             : InvokeUnaryCoreAsync(method, request, requestCodec, responseCodec, control, cancellationToken);
+    }
 
     // Only enabled retry returns an internal pooled loop result that must always
     // be consumed, even if completion won before handoff. Keep this special

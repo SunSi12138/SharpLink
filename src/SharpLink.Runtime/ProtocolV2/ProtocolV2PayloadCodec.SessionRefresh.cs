@@ -1,11 +1,11 @@
 namespace SharpLink.Runtime;
 
-public static partial class ProtocolV2PayloadCodec
+internal static partial class ProtocolV2PayloadCodec
 {
     private const int SessionRefreshRequestedBytes = 16 + sizeof(ulong);
 
     /// <summary>Writes a bounded server-instance-scoped session refresh request.</summary>
-    public static void WriteSessionRefreshRequested(
+    internal static void WriteSessionRefreshRequested(
         IBufferWriter<byte> writer,
         in ProtocolV2SessionRefreshRequested request)
     {
@@ -23,7 +23,7 @@ public static partial class ProtocolV2PayloadCodec
     }
 
     /// <summary>Reads one complete server-instance-scoped session refresh request.</summary>
-    public static ProtocolV2SessionRefreshRequested ReadSessionRefreshRequested(
+    internal static ProtocolV2SessionRefreshRequested ReadSessionRefreshRequested(
         ReadOnlySequence<byte> payload)
     {
         if (payload.Length != SessionRefreshRequestedBytes)

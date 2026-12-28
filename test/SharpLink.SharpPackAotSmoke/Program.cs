@@ -53,7 +53,7 @@ public static class Program
             }
         }, CancellationToken.None);
 
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseEndpointResolver(
                 new DelegateSharpLinkEndpointResolver(
                     _ => ValueTask.FromResult(new SharpLinkEndpointSnapshot(1,

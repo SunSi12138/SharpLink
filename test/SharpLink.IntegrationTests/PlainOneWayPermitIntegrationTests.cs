@@ -22,7 +22,7 @@ public class PlainOneWayPermitIntegrationTests
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         await using var server = (SharpLinkServer)builder.Build();
         await server.StartAsync(timeout.Token);
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), port).Build();
         await client.ConnectAsync(timeout.Token);
         var rpc = await client.PrepareTestServiceAsync<IPlainOneWayPermitProbe>();

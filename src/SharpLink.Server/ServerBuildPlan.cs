@@ -136,7 +136,6 @@ internal readonly record struct ServerServiceRegistrationPlanEntry(
 /// <summary>Immutable Server build input. It has no disposal behavior and is materialized once.</summary>
 internal sealed class ServerBuildPlan
 {
-    private readonly ISharpLinkServerInterceptor[] _interceptors;
     internal UnaryInterceptorStage[] UnaryInterceptors { get; init; } = [];
     private readonly ServerServiceRegistrationPlanEntry[] _services;
     private int _materializationState;
@@ -152,7 +151,6 @@ internal sealed class ServerBuildPlan
         ILoggerFactory loggerFactory,
         ISharpLinkServerAuthenticator? authenticator,
         bool authenticationRequired,
-        ISharpLinkServerInterceptor[] interceptors,
         IRpcExceptionMapper exceptionMapper,
         IServiceProvider? callerServiceProvider,
         SharpLinkAdmissionControlOptions? admissionControlOptions,
@@ -174,7 +172,6 @@ internal sealed class ServerBuildPlan
         LoggerFactory = loggerFactory ?? throw new ArgumentNullException(nameof(loggerFactory));
         Authenticator = authenticator;
         AuthenticationRequired = authenticationRequired;
-        _interceptors = interceptors is { Length: > 0 } ? [.. interceptors] : [];
         ExceptionMapper = exceptionMapper ?? throw new ArgumentNullException(nameof(exceptionMapper));
         CallerServiceProvider = callerServiceProvider;
         AdmissionControlOptions = admissionControlOptions;
@@ -199,8 +196,6 @@ internal sealed class ServerBuildPlan
 
     internal SharpLinkConnectionAdmissionOptions ConnectionAdmissionOptions { get; }
 
-    internal ISharpLinkServerInterceptor[] CreateInterceptorSnapshot()
-        => _interceptors.Length == 0 ? [] : [.. _interceptors];
 
     internal IReadOnlyList<ISharpLinkGeneratedAssemblyManifest> CreateStaticManifestSnapshot()
         => RuntimeContext.GeneratedManifests;

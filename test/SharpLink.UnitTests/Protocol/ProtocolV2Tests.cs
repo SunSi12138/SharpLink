@@ -15,7 +15,10 @@ public partial class ProtocolV2Tests
         var writer = new PooledByteBufferWriter();
         var token = ProtocolV2FrameWriter.BeginFrame(
             writer, ProtocolV2FrameType.Request, ProtocolV2FrameFlags.HasReturn, ulong.MaxValue);
-        writer.Write(new byte[ProtocolV2Constants.RequestPrefixBytes + 3]);
+        var route = RpcRouteId.Pack(7, 42);
+        BinaryPrimitives.WriteUInt64LittleEndian(writer.GetSpan(ProtocolV3Constants.RequestPrefixBytes), route.RawValue);
+        writer.Advance(ProtocolV3Constants.RequestPrefixBytes);
+        writer.Write("rpc"u8);
         ProtocolV2FrameWriter.EndFrame(writer, token);
 
         var sequence = new ReadOnlySequence<byte>(writer.WrittenMemory);
@@ -23,7 +26,9 @@ public partial class ProtocolV2Tests
         Ensure(header.Type == ProtocolV2FrameType.Request, "frame type");
         Ensure(header.Flags == ProtocolV2FrameFlags.HasReturn, "frame flags");
         Ensure(header.RequestId == ulong.MaxValue, "unsigned request ID");
-        Ensure(payload.Length == ProtocolV2Constants.RequestPrefixBytes + 3, "payload length");
+        Ensure(payload.Length == ProtocolV3Constants.RequestPrefixBytes + 3, "payload length");
+        Ensure(ProtocolV3FrameParser.TryReadRouteId(ref payload, out var parsedRoute) && parsedRoute == route &&
+               payload.FirstSpan.SequenceEqual("rpc"u8), "route and request body");
         Ensure(sequence.IsEmpty, "frame consumed");
     }
 
@@ -35,11 +40,11 @@ public partial class ProtocolV2Tests
     }
 
     [Test]
-    public void ZeroThroughFourteenHeaderBytesShouldRemainPartial()
+    public void ZeroThroughFifteenHeaderBytesShouldRemainPartial()
     {
         var writer = new PooledByteBufferWriter();
         ProtocolV2FrameWriter.WriteEmptyFrame(writer, ProtocolV2FrameType.Cancel, ProtocolV2FrameFlags.None, 1);
-        for (var length = 0; length < ProtocolV2Constants.HeaderBytes; length++)
+        for (var length = 0; length < ProtocolV3Constants.HeaderBytes; length++)
         {
             var sequence = new ReadOnlySequence<byte>(writer.WrittenMemory[..length]);
             Ensure(!ProtocolV2FrameParser.TryReadFrame(ref sequence, Limits, out _, out _), $"partial header {length}");
@@ -62,6 +67,9 @@ public partial class ProtocolV2Tests
         var invalidMagic = MutateHeader();
         invalidMagic[0] = 0x88;
         await ExpectProtocolViolation(invalidMagic);
+        var reservedPriority = MutateHeader();
+        reservedPriority[3] = 0x04;
+        await ExpectProtocolViolation(reservedPriority);
         await ExpectProtocolViolation(MutateHeader(length: -1));
         await ExpectProtocolViolation(MutateHeader(length: Limits.MaxFramePayloadBytes + 1));
         await ExpectProtocolViolation(MutateHeader(type: 0xFF));
@@ -74,7 +82,7 @@ public partial class ProtocolV2Tests
         await ExpectProtocolViolation(MutateHeader(int.MaxValue, request, hasReturn));
         await ExpectProtocolViolation(MutateHeader(int.MinValue, request, hasReturn));
         foreach (var invalid in new[] { ProtocolV2FrameFlags.Error, ProtocolV2FrameFlags.Truncated, ProtocolV2FrameFlags.OneWay })
-            await ExpectProtocolViolation(MutateHeader(ProtocolV2Constants.RequestPrefixBytes, request,
+            await ExpectProtocolViolation(MutateHeader(ProtocolV3Constants.RequestPrefixBytes, request,
                 (byte)(ProtocolV2FrameFlags.HasReturn | invalid)));
 
         var controlWithRequestId = CreateFrame(ProtocolV2FrameType.Ping, ProtocolV2FrameFlags.None, 1, new byte[8]);
@@ -83,13 +91,13 @@ public partial class ProtocolV2Tests
             ProtocolV2FrameType.Request,
             ProtocolV2FrameFlags.None,
             0,
-            new byte[ProtocolV2Constants.RequestPrefixBytes]);
+            new byte[ProtocolV3Constants.RequestPrefixBytes]);
         await ExpectProtocolViolation(requestWithZeroId);
         await ExpectProtocolViolation(CreateFrame(
             ProtocolV2FrameType.Request,
             ProtocolV2FrameFlags.None,
             1,
-            new byte[ProtocolV2Constants.RequestPrefixBytes - 1]));
+            new byte[ProtocolV3Constants.RequestPrefixBytes - 1]));
     }
 
     [Test]
@@ -98,11 +106,11 @@ public partial class ProtocolV2Tests
         // An unauthenticated client can place arbitrary bytes behind an invalid magic byte.
         // The terminal diagnostic must not retain any of them, not even hex/base64-encoded.
         const string attackerBytes = "DE AD BE EF SECRET TOKEN";
-        var frame = new byte[ProtocolV2Constants.HeaderBytes + attackerBytes.Length];
+        var frame = new byte[ProtocolV3Constants.HeaderBytes + attackerBytes.Length];
         frame[0] = 0x5A; // invalid magic
         System.Text.Encoding.ASCII.GetBytes(
             attackerBytes,
-            frame.AsSpan(ProtocolV2Constants.HeaderBytes));
+            frame.AsSpan(ProtocolV3Constants.HeaderBytes));
 
         var failure = CaptureException(() =>
         {
@@ -162,10 +170,10 @@ public partial class ProtocolV2Tests
             ProtocolV2FrameType.Request,
             ProtocolV2FrameFlags.None,
             1,
-            new byte[ProtocolV2Constants.RequestPrefixBytes]);
-        var sequence = new ReadOnlySequence<byte>(frame.AsMemory(0, ProtocolV2Constants.HeaderBytes + 7));
+            new byte[ProtocolV3Constants.RequestPrefixBytes]);
+        var sequence = new ReadOnlySequence<byte>(frame.AsMemory(0, ProtocolV3Constants.HeaderBytes + 7));
         Ensure(!ProtocolV2FrameParser.TryReadFrame(ref sequence, Limits, out _, out _), "partial payload");
-        Ensure(sequence.Length == ProtocolV2Constants.HeaderBytes + 7, "partial payload not consumed");
+        Ensure(sequence.Length == ProtocolV3Constants.HeaderBytes + 7, "partial payload not consumed");
     }
 
     [Test]
@@ -173,7 +181,7 @@ public partial class ProtocolV2Tests
     {
         var requestPayload = new PooledByteBufferWriter();
         var request = new ProtocolV2HandshakeRequest(
-            ProtocolV2Constants.MinorVersion,
+            ProtocolV3Constants.MinorVersion,
             ProtocolV2Capabilities.Metadata | ProtocolV2Capabilities.FlowControl,
             ProtocolV2Capabilities.FlowControl,
             4 * 1024 * 1024,
@@ -212,7 +220,7 @@ public partial class ProtocolV2Tests
     public void HandshakeResponseShouldRequireCompressionCapabilityAndProfileTogether()
     {
         var withoutCapability = new ProtocolV2HandshakeResponse(
-            ProtocolV2Constants.MinorVersion,
+            ProtocolV3Constants.MinorVersion,
             ProtocolV2Capabilities.FlowControl,
             4 * 1024 * 1024,
             1024 * 1024,
@@ -274,7 +282,7 @@ public partial class ProtocolV2Tests
     public void HandshakeCapabilitiesShouldRejectInconsistentOrUnknownSets()
     {
         var inconsistent = new ProtocolV2HandshakeRequest(
-            ProtocolV2Constants.MinorVersion,
+            ProtocolV3Constants.MinorVersion,
             ProtocolV2Capabilities.Metadata,
             ProtocolV2Capabilities.FlowControl,
             4 * 1024 * 1024,
@@ -302,7 +310,7 @@ public partial class ProtocolV2Tests
         ProtocolV2PayloadCodec.WriteHandshakeResponse(
             responsePayload,
             new ProtocolV2HandshakeResponse(
-                ProtocolV2Constants.MinorVersion,
+                ProtocolV3Constants.MinorVersion,
                 ProtocolV2Capabilities.None,
                 4 * 1024 * 1024,
                 1024 * 1024,
@@ -343,7 +351,7 @@ public partial class ProtocolV2Tests
         var requestFailure = CaptureException(() => ProtocolV2PayloadCodec.WriteHandshakeRequest(
             writer,
             new ProtocolV2HandshakeRequest(
-                ProtocolV2Constants.MinorVersion,
+                ProtocolV3Constants.MinorVersion,
                 ProtocolV2Capabilities.None,
                 ProtocolV2Capabilities.None,
                 MaxFramePayloadBytes: 1,
@@ -354,7 +362,7 @@ public partial class ProtocolV2Tests
         var responseFailure = CaptureException(() => ProtocolV2PayloadCodec.WriteHandshakeResponse(
             writer,
             new ProtocolV2HandshakeResponse(
-                ProtocolV2Constants.MinorVersion,
+                ProtocolV3Constants.MinorVersion,
                 ProtocolV2Capabilities.None,
                 MaxFramePayloadBytes: 1,
                 StreamReceiveWindowBytes: 1,
@@ -624,7 +632,9 @@ public partial class ProtocolV2Tests
         await ExpectProtocolViolation(() => ProtocolV2PayloadCodec.ReadMetadata(
             new ReadOnlySequence<byte>(new byte[] { 0x80, 0x00 })));
 
-        var requestPayload = new byte[ProtocolV2Constants.RequestPrefixBytes + 2];
+        // The outer v3 length is fixed-width, so a legacy varint cannot frame the metadata.
+        var requestPayload = new byte[ProtocolV3Constants.RequestPrefixBytes + 2];
+        BinaryPrimitives.WriteUInt64LittleEndian(requestPayload, RpcRouteId.Pack(1, 1).RawValue);
         requestPayload[^2] = 0x80;
         requestPayload[^1] = 0x00;
         await ExpectProtocolViolation(CreateFrame(
@@ -638,8 +648,11 @@ public partial class ProtocolV2Tests
     public async Task RequestMetadataMustBeBoundedBeforeSlice()
     {
         var payload = new PooledByteBufferWriter();
-        payload.Write(new byte[ProtocolV2Constants.RequestPrefixBytes]);
-        ProtocolV2PayloadCodec.WriteVarUInt32(payload, checked((uint)Limits.MaxMetadataBytes + 1));
+        RpcSessionTestFixture.WriteRequestRoute(payload);
+        var length = checked(Limits.MaxMetadataBytes + 1);
+        BinaryPrimitives.WriteInt32LittleEndian(payload.GetSpan(sizeof(int)), length);
+        payload.Advance(sizeof(int));
+        payload.Write(new byte[length]);
         var frame = CreateFrame(
             ProtocolV2FrameType.Request,
             ProtocolV2FrameFlags.HasMetadata,
@@ -790,11 +803,11 @@ public partial class ProtocolV2Tests
     {
         var frame = CreateFrame(ProtocolV2FrameType.Cancel, ProtocolV2FrameFlags.None, 1, []);
         if (length is { } payloadLength)
-            BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(1, 4), payloadLength);
+            BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(4, 4), payloadLength);
         if (type is { } frameType)
-            frame[5] = frameType;
+            frame[1] = frameType;
         if (flags is { } frameFlags)
-            frame[6] = frameFlags;
+            frame[2] = frameFlags;
         return frame;
     }
 

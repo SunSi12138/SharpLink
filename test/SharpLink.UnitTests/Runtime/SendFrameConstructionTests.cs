@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.IO.Pipelines;
 using SharpLink.Client;
 using static SharpLink.UnitTests.Runtime.BackpressuredSendOwnershipTests;
 
@@ -86,7 +87,7 @@ public sealed class SendFrameConstructionTests
         var route = new PreparedContractRoute(session, default);
         var pool = session.RuntimeContext.Buffers;
         var writer = SharpLinkClient.RentSmallOneWayWriter(session);
-        using (writer.BeginPlainOneWay(1, 2, 3))
+        using (writer.BeginPlainOneWay(1, RpcRouteId.Pack(2, 3)))
         {
             writer.GetSpan(1)[0] = 42;
             writer.Advance(1);
@@ -108,6 +109,7 @@ public sealed class SendFrameConstructionTests
         Ensure(session.QueuedSendBytes == 0 && pool.CountRetainedCopiesForTests(writer) == 1,
             "flush must refund the charge and return the writer exactly once");
         Ensure(await fixture.ReadRequestIdsAsync() is [1], "only the accepted request should be on the wire");
+        await VerifyV4RouteTablePriorityAndVectoredSendAsync();
     }
 
     [Test]
@@ -313,11 +315,10 @@ public sealed class SendFrameConstructionTests
     {
         var writer = new FailingWriter();
         using var packet = writer.BeginPacketScope(ProtocolV2FrameType.Request, flags, (ulong)id);
-        var span = writer.GetSpan(ProtocolV2Constants.RequestPrefixBytes + payloadBytes);
-        BinaryPrimitives.WriteInt64LittleEndian(span, 1);
-        BinaryPrimitives.WriteInt64LittleEndian(span[8..], 1);
-        span.Slice(ProtocolV2Constants.RequestPrefixBytes, payloadBytes).Clear();
-        writer.Advance(ProtocolV2Constants.RequestPrefixBytes + payloadBytes);
+        var span = writer.GetSpan(ProtocolV3Constants.RequestPrefixBytes + payloadBytes);
+        BinaryPrimitives.WriteUInt64LittleEndian(span, RpcRouteId.Pack(1, 1).RawValue);
+        span.Slice(ProtocolV3Constants.RequestPrefixBytes, payloadBytes).Clear();
+        writer.Advance(ProtocolV3Constants.RequestPrefixBytes + payloadBytes);
         return writer;
     }
 
@@ -378,6 +379,112 @@ public sealed class SendFrameConstructionTests
             if (FailCleanup)
                 throw CleanupFailure;
         }
+    }
+
+    private static async Task VerifyV4RouteTablePriorityAndVectoredSendAsync()
+    {
+        // 1. RpcRouteTable<T>: O(1) lookup, dual-generation coexistence, drain/release, and ABA protection.
+        var table = new RpcRouteTable<string>(maxSlots: 128);
+        var r1 = table.Allocate("handler-v1");
+        var r2 = table.Allocate("handler-v2");
+        Ensure(r1.IsValid && r2.IsValid && r1 != r2 && table.ActiveRouteCount == 2,
+            "dual-generation routes must coexist with distinct generational handles");
+
+        Ensure(table.TryEnterDispatch(r1, out var t1, out var lease1) && t1 == "handler-v1" &&
+               table.GetActiveCallCount(r1) == 1,
+            "active route dispatch must resolve target and hold an active-call lease");
+        Ensure(table.TryEnterDispatch(r2, out var t2, out var lease2) && t2 == "handler-v2" &&
+               table.GetActiveCallCount(r2) == 1,
+            "second generation must dispatch independently while first generation is active");
+
+        Ensure(table.BeginDrain(r1), "draining an active route must succeed");
+        Ensure(!table.TryEnterDispatch(r1, out _, out _),
+            "a draining route must reject new calls immediately");
+        Ensure(!table.TryRelease(r1),
+            "releasing a route with in-flight calls must return false");
+
+        lease1.Dispose();
+        Ensure(table.GetActiveCallCount(r1) == 0 && table.TryRelease(r1) && table.ActiveRouteCount == 1,
+            "once in-flight calls drain, route release must succeed and decrement active count");
+
+        // Slot reuse ABA guard: R3 reuses R1's slot with a strictly newer generation.
+        var r3 = table.Allocate("handler-v3");
+        Ensure(r3.SlotIndex == r1.SlotIndex && r3.Generation > r1.Generation,
+            "freed route slot must be reused with a strictly higher generation");
+        Ensure(!table.TryEnterDispatch(r1, out _, out _),
+            "stale generational handle must be rejected after slot reuse (ABA guard)");
+        Ensure(table.TryEnterDispatch(r3, out var t3, out var lease3) && t3 == "handler-v3",
+            "new generational handle on reused slot must dispatch to new target");
+        lease2.Dispose();
+        lease3.Dispose();
+        table.ClearAll();
+        Ensure(table.ActiveRouteCount == 0 && !table.TryEnterDispatch(r3, out _, out _),
+            "ClearAll must drop all active routes");
+
+        // 2. RpcFramePriorityClassifier: verify lane assignments and Exp 2 same-lane FIFO invariant.
+        Ensure(RpcFramePriorityClassifier.Classify(ProtocolV2FrameType.Ping) == RpcFramePriority.Control &&
+               RpcFramePriorityClassifier.Classify(ProtocolV2FrameType.Cancel) == RpcFramePriority.Control &&
+               RpcFramePriorityClassifier.Classify(ProtocolV2FrameType.GoAway) == RpcFramePriority.Control &&
+               RpcFramePriorityClassifier.Classify(ProtocolV2FrameType.WindowUpdate) == RpcFramePriority.Control &&
+               RpcFramePriorityClassifier.Classify(ProtocolV2FrameType.Response) == RpcFramePriority.UnaryResponse &&
+               RpcFramePriorityClassifier.Classify(ProtocolV2FrameType.Request) == RpcFramePriority.Request &&
+               RpcFramePriorityClassifier.Classify(ProtocolV2FrameType.StreamData) == RpcFramePriority.BulkStream &&
+               RpcFramePriorityClassifier.Classify(ProtocolV2FrameType.StreamComplete) == RpcFramePriority.BulkStream,
+            "frame priority classification must keep StreamComplete in the BulkStream lane with StreamData");
+
+        // 3. SendPump optional IVectoredWriteTransport zero-copy scatter-gather batching.
+        var input = new Pipe();
+        var unusedOutput = new Pipe();
+        var vectored = new VectoredTestTransport(input.Reader, unusedOutput.Writer);
+        using var context = new SharpLinkRuntimeContextBuilder().Build(includeGeneratedAssemblyCatalog: false);
+        await using var session = new RpcSession(vectored, RpcSessionTestFixture.ServerOptions(context));
+        RpcSessionTestFixture.CompleteHandshake(session);
+
+        var writer = session.RuntimeContext.Buffers.Rent();
+        using (writer.BeginPacketScope(ProtocolV2FrameType.Response, ProtocolV2FrameFlags.None, 77))
+        {
+            var span = writer.GetSpan(4);
+            BinaryPrimitives.WriteInt32LittleEndian(span, 0x12345678);
+            writer.Advance(4);
+        }
+        var expectedBytes = writer.WrittenMemory.ToArray();
+        await session.SendPacketAndFlushAsync(writer).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+
+        Ensure(vectored.VectoredCallCount == 1 && vectored.CapturedBytes.SequenceEqual(expectedBytes),
+            "SendPump must write directly through IVectoredWriteTransport when implemented");
+        Ensure(session.QueuedSendBytes == 0 && !unusedOutput.Reader.TryRead(out _),
+            "vectored send must bypass PipeWriter copy and release queued byte charge");
+
+        await input.Writer.CompleteAsync();
+        await unusedOutput.Reader.CompleteAsync();
+        await unusedOutput.Writer.CompleteAsync();
+    }
+
+    private sealed class VectoredTestTransport(PipeReader input, PipeWriter output)
+        : ITransportConnection, IVectoredWriteTransport
+    {
+        private readonly List<byte> _captured = [];
+        internal int VectoredCallCount { get; private set; }
+        internal byte[] CapturedBytes => [.. _captured];
+
+        public string Id => "vectored-test";
+        public PipeReader Input { get; } = input;
+        public PipeWriter Output { get; } = output;
+        public System.Net.EndPoint? LocalEndPoint => null;
+        public System.Net.EndPoint? RemoteEndPoint => null;
+
+        public ValueTask<FlushResult> WriteVectoredAsync(
+            ReadOnlyMemory<ReadOnlyMemory<byte>> segments,
+            CancellationToken cancellationToken = default)
+        {
+            VectoredCallCount++;
+            var span = segments.Span;
+            for (var i = 0; i < span.Length; i++)
+                _captured.AddRange(span[i].ToArray());
+            return ValueTask.FromResult(new FlushResult(isCanceled: false, isCompleted: false));
+        }
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
     private static void Ensure(bool condition, string message)

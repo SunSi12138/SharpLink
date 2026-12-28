@@ -76,7 +76,7 @@ internal sealed partial class SharpLinkServer : ISharpLinkServerAdmissionControl
         return previous;
     }
 
-    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkServerAdmissionControl.TryEnableAdmissionControl(
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkServerAdmissionControl.EnableAdmissionControl(
         Action<SharpLinkAdmissionControlOptions> configure)
     {
         ArgumentNullException.ThrowIfNull(configure);
@@ -96,7 +96,7 @@ internal sealed partial class SharpLinkServer : ISharpLinkServerAdmissionControl
         }
     }
 
-    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkServerAdmissionControl.TryUpdateAdmissionControl(
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkServerAdmissionControl.UpdateAdmissionControl(
         Action<SharpLinkAdmissionControlOptions> configure)
     {
         ArgumentNullException.ThrowIfNull(configure);
@@ -146,7 +146,7 @@ internal sealed partial class SharpLinkServer : ISharpLinkServerAdmissionControl
         }
     }
 
-    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkServerAdmissionControl.TryDisableAdmissionControl()
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkServerAdmissionControl.DisableAdmissionControl()
         => TryPublishAdmissionProgram(null, AdmissionPublicationIntent.Disable, out _);
 
     private AdmissionStateKernel GetAdmissionKernel()

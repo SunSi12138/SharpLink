@@ -1,4 +1,4 @@
-namespace SharpLink.Abstractions;
+namespace SharpLink.Abstractions.Capabilities;
 
 /// <summary>Optional live control of a client's reconnect timing policy.</summary>
 /// <remarks>Does not own initial-connect admission or logical RPC retries.</remarks>
@@ -12,5 +12,5 @@ public interface ISharpLinkClientReconnectControl
     /// An in-flight dial is not canceled. Equal values do not replace the current publication.
     /// Invalid input remains an argument exception, and expected rejection leaves the policy unchanged.
     /// </remarks>
-    SharpLinkRuntimeConfigurationUpdateResult TryUpdateReconnectPolicy(SharpLinkReconnectPolicy policy);
+    SharpLinkRuntimeConfigurationUpdateResult UpdateReconnectPolicy(SharpLinkReconnectPolicy policy);
 }

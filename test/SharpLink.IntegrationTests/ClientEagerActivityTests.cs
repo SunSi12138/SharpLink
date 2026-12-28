@@ -226,7 +226,7 @@ public sealed class ClientEagerActivityTests
         serverBuilder.UseTcp(0, IPAddress.Loopback);
         var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
         await using var server = serverBuilder.Build();
-        await using var client = SharpClientBuilder.Create()
+        await using var client = SharpLinkClientBuilder.Create()
             .UseTcp(IPAddress.Loopback.ToString(), port)
             .DisableRequestTimeout()
             .Build();
@@ -300,12 +300,11 @@ public sealed class ClientEagerActivityTests
         }
     }
 
-    private sealed class SyncSingleItemStreamClient : ISharpLinkClientInterceptor
+    private sealed class SyncSingleItemStreamClient : ISharpLinkInterceptor
     {
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
-            => ValueTask.FromResult(new SharpLinkClientInvocationResult(new SyncSingleItemStream()));
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+            => ValueTask.FromResult((TResponse)(object)new SyncSingleItemStream());
     }
 
     private sealed class SyncSingleItemStream : IAsyncEnumerable<int>, IAsyncEnumerator<int>
@@ -339,7 +338,7 @@ public sealed class ClientEagerActivityTests
         serverBuilder.UseTcp(0, IPAddress.Loopback);
         var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
         await using var server = serverBuilder.Build();
-        await using var client = SharpClientBuilder.Create()
+        await using var client = SharpLinkClientBuilder.Create()
             .UseTcp(IPAddress.Loopback.ToString(), port)
             .UseTimeProvider(clock)
             .DisableRequestTimeout()
@@ -417,20 +416,20 @@ public sealed class ClientEagerActivityTests
         }
     }
 
-    private sealed class HoldClient : ISharpLinkClientInterceptor
+    private sealed class HoldClient : ISharpLinkInterceptor
     {
         internal readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal Activity? AtEntry;
         internal Activity? AtExit;
 
-        public async ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context, SharpLinkClientInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             AtEntry = Activity.Current;
             try
             {
                 await Release.Task.WaitAsync(context.CancellationToken).ConfigureAwait(false);
-                return await next(context).ConfigureAwait(false);
+                return await next.InvokeAsync(request).ConfigureAwait(false);
             }
             finally
             {

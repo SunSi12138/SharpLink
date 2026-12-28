@@ -57,15 +57,15 @@ POSITIVE = """
         _ = SharpLinkServerBuilder.Create().UseTcp(
             0, new SslServerAuthenticationOptions(), IPAddress.Loopback,
             tlsHandshakeTimeout: System.TimeSpan.FromSeconds(2));
-        _ = SharpClientBuilder.Create().UseTcp("127.0.0.1", 19090);
-        _ = SharpClientBuilder.Create().UseTcp(
+        _ = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", 19090);
+        _ = SharpLinkClientBuilder.Create().UseTcp(
             "127.0.0.1", 19090, new SslClientAuthenticationOptions());
-        _ = new SharpClientBuilder().UseRequestTimeout().UseTcp("127.0.0.1", 19090);
+        _ = new SharpLinkClientBuilder().UseRequestTimeout().UseTcp("127.0.0.1", 19090);
         _ = new SharpLinkServerBuilder().UseTcp(0, IPAddress.Loopback);
         _ = (ISharpLinkServerBuilder)SharpLinkServerBuilder.Create();
         using var runtime = new SharpLinkRuntimeContextBuilder().Build();
         _ = runtime.Codecs.GetCodec<int>();
-        _ = SharpClientBuilder.Create().UseLoggerFactory(NullLoggerFactory.Instance);
+        _ = SharpLinkClientBuilder.Create().UseLoggerFactory(NullLoggerFactory.Instance);
         _ = SharpLinkServerBuilder.Create().UseLoggerFactory(NullLoggerFactory.Instance);
         _ = SharpLinkMultiClusterClientBuilder.Create().UseLoggerFactory(NullLoggerFactory.Instance);
         var services = new ServiceCollection();
@@ -73,11 +73,12 @@ POSITIVE = """
         _ = services.AddSharpLinkServer(builder => builder.UseLoggerFactory(NullLoggerFactory.Instance));
         _ = services.AddSharpLinkMultiClusterClient(builder => builder.UseLoggerFactory(NullLoggerFactory.Instance));
 """
-# Compile-only consumers of the 3.0 channel, authorization and generated bridge contracts.
+# Compile-only consumers of the 4.0 channel, authorization and generated bridge contracts.
 EXPLICIT_CONTEXT = """
 namespace ExplicitContextProbe
 {
     using SharpLink.Abstractions;
+    using SharpLink.Abstractions.Generated;
 
     internal static class Consumer
     {
@@ -132,7 +133,7 @@ def verify_static_contract() -> None:
         "3.0 Server TLS API baseline restored legacy API"
     )
     assert "UseTcp(int port, IPAddress address" in server, "Typed Server method disappeared"
-    assert "public SharpClientBuilder UseTcp(string ip, int port)" in client, (
+    assert "public SharpLinkClientBuilder UseTcp(string ip, int port)" in client, (
         "The independent Client string-IP API must remain"
     )
 
@@ -209,7 +210,7 @@ def compile_project(code: str, path: Path, *, declarations: str = "") -> subproc
 
 
 def verify_sealed_builders(folder: Path) -> None:
-    for builder in ("SharpClientBuilder", "SharpLinkServerBuilder"):
+    for builder in ("SharpLinkClientBuilder", "SharpLinkServerBuilder"):
         rejected = compile_project(
             "", folder, declarations=f"\npublic class ExternalSubclass : {builder} {{ }}\n"
         )
@@ -229,7 +230,7 @@ def verify_sealed_builders(folder: Path) -> None:
 
 
 def verify_host_only_logger_fallbacks(folder: Path) -> None:
-    for builder in ("SharpClientBuilder", "SharpLinkServerBuilder", "SharpLinkMultiClusterClientBuilder"):
+    for builder in ("SharpLinkClientBuilder", "SharpLinkServerBuilder", "SharpLinkMultiClusterClientBuilder"):
         rejected = compile_project(
             f"        {builder}.Create().UseLoggerFactoryIfUnset(NullLoggerFactory.Instance);", folder
         )

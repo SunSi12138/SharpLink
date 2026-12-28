@@ -54,7 +54,7 @@ public static class RpcSessionFlushPolicyEvidenceRunner
                         configureServer: server => server.UseRpcSessionFlush(threshold, latency),
                         configureServerRuntime: options => options.PerformanceProfile = profile,
                         configureClientRuntime: options => options.PerformanceProfile = profile,
-                        createClientBuilder: port => SharpClientBuilder.Create()
+                        createClientBuilder: port => SharpLinkClientBuilder.Create()
                             .UseTcp(IPAddress.Loopback.ToString(), port)
                             .UseRpcSessionFlush(threshold, latency))
                         .ConfigureAwait(false);

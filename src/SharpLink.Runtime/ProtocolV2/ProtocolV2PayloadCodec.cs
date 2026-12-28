@@ -3,171 +3,11 @@ using System.Text;
 namespace SharpLink.Runtime;
 
 /// <summary>Encodes and decodes Protocol v2 control and error payloads.</summary>
-public static partial class ProtocolV2PayloadCodec
+internal static partial class ProtocolV2PayloadCodec
 {
     private const ProtocolV2Capabilities RecognizedCapabilities =
         RpcSessionProtocolRules.RecognizedCapabilities;
     private static readonly Encoding SStrictUtf8 = new UTF8Encoding(false, true);
-    private const int HandshakeRequestFixedBytes =
-        sizeof(ushort) + sizeof(ulong) + sizeof(ulong) + sizeof(int) + sizeof(int) + sizeof(int) +
-        sizeof(ulong) + sizeof(byte);
-    private const int HandshakeResponseBytes =
-        sizeof(ushort) + sizeof(ulong) + sizeof(int) + sizeof(int) + sizeof(int);
-
-    /// <summary>Writes a bounded handshake request payload.</summary>
-    public static void WriteHandshakeRequest(
-        IBufferWriter<byte> writer,
-        in ProtocolV2HandshakeRequest request,
-        SharpLinkProtocolOptions limits)
-    {
-        ArgumentNullException.ThrowIfNull(writer);
-        ArgumentNullException.ThrowIfNull(limits);
-        if ((request.RequiredCapabilities & ~request.SupportedCapabilities) != 0)
-        {
-            throw new ArgumentException(
-                "Required handshake capabilities must also be advertised as supported.",
-                nameof(request));
-        }
-        ValidateLocalLimits(request.MaxFramePayloadBytes, request.StreamReceiveWindowBytes,
-            request.ConnectionReceiveWindowBytes);
-        if (request.AuthenticationPayload.Length > limits.MaxMetadataBytes)
-        {
-            throw new ArgumentOutOfRangeException(nameof(request),
-                $"Authentication payload exceeds the {limits.MaxMetadataBytes}-byte handshake limit.");
-        }
-
-        ValidateCompressionProfiles(request.CompressionProfiles.Span);
-
-        WriteUInt16(writer, request.MinorVersion);
-        WriteUInt64(writer, (ulong)request.SupportedCapabilities);
-        WriteUInt64(writer, (ulong)request.RequiredCapabilities);
-        WriteInt32(writer, request.MaxFramePayloadBytes);
-        WriteInt32(writer, request.StreamReceiveWindowBytes);
-        WriteInt32(writer, request.ConnectionReceiveWindowBytes);
-        WriteUInt64(writer, request.ResponseCompressionPreferenceGeneration);
-        WriteByte(writer, request.AllowResponseCompression ? (byte)1 : (byte)0);
-        WriteCompressionProfiles(writer, request.CompressionProfiles.Span);
-        WriteVarUInt32(writer, checked((uint)request.AuthenticationPayload.Length));
-        writer.Write(request.AuthenticationPayload.Span);
-    }
-
-    /// <summary>Reads and validates a complete handshake request payload.</summary>
-    public static ProtocolV2HandshakeRequest ReadHandshakeRequest(
-        ReadOnlySequence<byte> payload,
-        SharpLinkProtocolOptions limits)
-    {
-        ArgumentNullException.ThrowIfNull(limits);
-        if (payload.Length < HandshakeRequestFixedBytes + 2)
-            throw ProtocolV2FrameParser.Violation("HandshakeRequest payload is incomplete.");
-        var reader = new SequenceReader<byte>(payload);
-        if (!reader.TryReadLittleEndian(out short minorBits) ||
-            !reader.TryReadLittleEndian(out long supportedBits) ||
-            !reader.TryReadLittleEndian(out long requiredBits) ||
-            !reader.TryReadLittleEndian(out int maxFrame) ||
-            !reader.TryReadLittleEndian(out int streamWindow) ||
-            !reader.TryReadLittleEndian(out int connectionWindow) ||
-            !reader.TryReadLittleEndian(out long responsePreferenceGenerationBits) ||
-            !reader.TryRead(out var allowResponseCompressionRaw))
-        {
-            throw ProtocolV2FrameParser.Violation("HandshakeRequest payload is truncated.");
-        }
-        if (allowResponseCompressionRaw > 1)
-            throw ProtocolV2FrameParser.Violation("Handshake response-compression preference is invalid.");
-        var compressionProfiles = ReadCompressionProfiles(ref reader);
-        if (!TryReadVarUInt32(ref reader, out var authLength))
-            throw ProtocolV2FrameParser.Violation("Handshake authentication payload length is truncated.");
-        ValidatePeerLimits(maxFrame, streamWindow, connectionWindow);
-        if (authLength > limits.MaxMetadataBytes)
-            throw ProtocolV2FrameParser.Violation($"Authentication payload exceeds {limits.MaxMetadataBytes} bytes.");
-        if (reader.Remaining != authLength)
-            throw ProtocolV2FrameParser.Violation("Handshake authentication payload length does not match the frame.");
-
-        var auth = authLength == 0
-            ? ReadOnlyMemory<byte>.Empty
-            : reader.Sequence.Slice(reader.Position, authLength).ToArray();
-        var supportedCapabilities = (ProtocolV2Capabilities)unchecked((ulong)supportedBits);
-        var requiredCapabilities = (ProtocolV2Capabilities)unchecked((ulong)requiredBits);
-        if ((requiredCapabilities & ~supportedCapabilities) != 0)
-        {
-            throw ProtocolV2FrameParser.Violation(
-                "Required handshake capabilities were not included in the supported capability set.");
-        }
-        return new ProtocolV2HandshakeRequest(
-            unchecked((ushort)minorBits),
-            supportedCapabilities,
-            requiredCapabilities,
-            maxFrame,
-            streamWindow,
-            connectionWindow,
-            auth,
-            compressionProfiles,
-            unchecked((ulong)responsePreferenceGenerationBits),
-            allowResponseCompressionRaw != 0);
-    }
-
-    /// <summary>Writes a negotiated handshake response payload.</summary>
-    public static void WriteHandshakeResponse(
-        IBufferWriter<byte> writer,
-        in ProtocolV2HandshakeResponse response)
-    {
-        ArgumentNullException.ThrowIfNull(writer);
-        ValidateRecognizedCapabilities(response.NegotiatedCapabilities, nameof(response));
-        ValidateOutboundCompressionSelection(response);
-        ValidateLocalLimits(response.MaxFramePayloadBytes, response.StreamReceiveWindowBytes,
-            response.ConnectionReceiveWindowBytes);
-        WriteUInt16(writer, response.MinorVersion);
-        WriteUInt64(writer, (ulong)response.NegotiatedCapabilities);
-        WriteInt32(writer, response.MaxFramePayloadBytes);
-        WriteInt32(writer, response.StreamReceiveWindowBytes);
-        WriteInt32(writer, response.ConnectionReceiveWindowBytes);
-        if (response.CompressionProfile is null)
-        {
-            WriteByte(writer, 0);
-        }
-        else
-        {
-            SharpLinkCompressionProfile.Validate(response.CompressionProfile, nameof(response));
-            WriteByte(writer, checked((byte)response.CompressionProfile.Length));
-            WriteAscii(writer, response.CompressionProfile);
-        }
-    }
-
-    /// <summary>Reads a negotiated handshake response payload.</summary>
-    public static ProtocolV2HandshakeResponse ReadHandshakeResponse(
-        ReadOnlySequence<byte> payload,
-        SharpLinkProtocolOptions limits)
-    {
-        ArgumentNullException.ThrowIfNull(limits);
-        if (payload.Length < HandshakeResponseBytes + 1 ||
-            payload.Length > HandshakeResponseBytes + 1 + SharpLinkCompressionProfile.MaxAsciiBytes)
-            throw ProtocolV2FrameParser.Violation("HandshakeResponse payload has an invalid length.");
-        var reader = new SequenceReader<byte>(payload);
-        if (!reader.TryReadLittleEndian(out short minorBits) ||
-            !reader.TryReadLittleEndian(out long capabilitiesBits) ||
-            !reader.TryReadLittleEndian(out int maxFrame) ||
-            !reader.TryReadLittleEndian(out int streamWindow) ||
-            !reader.TryReadLittleEndian(out int connectionWindow) ||
-            !reader.TryRead(out var profileLength))
-        {
-            throw ProtocolV2FrameParser.Violation("HandshakeResponse payload is truncated.");
-        }
-        if (reader.Remaining != profileLength)
-            throw ProtocolV2FrameParser.Violation("HandshakeResponse compression token length does not match the frame.");
-        var profile = profileLength == 0 ? null : ReadCompressionProfile(ref reader, profileLength);
-        ValidatePeerLimits(maxFrame, streamWindow, connectionWindow);
-        var negotiatedCapabilities = (ProtocolV2Capabilities)unchecked((ulong)capabilitiesBits);
-        if ((negotiatedCapabilities & ~RecognizedCapabilities) != 0)
-            throw ProtocolV2FrameParser.Violation("HandshakeResponse negotiated unknown capabilities.");
-        var response = new ProtocolV2HandshakeResponse(
-            unchecked((ushort)minorBits),
-            negotiatedCapabilities,
-            maxFrame,
-            streamWindow,
-            connectionWindow,
-            profile);
-        ValidateInboundCompressionSelection(response);
-        return response;
-    }
 
     private static void ValidateRecognizedCapabilities(
         ProtocolV2Capabilities capabilities,
@@ -277,7 +117,7 @@ public static partial class ProtocolV2PayloadCodec
     }
 
     /// <summary>Writes a non-zero stream credit update.</summary>
-    public static void WriteWindowUpdate(
+    internal static void WriteWindowUpdate(
         IBufferWriter<byte> writer,
         in ProtocolV2WindowUpdate update)
     {
@@ -291,7 +131,7 @@ public static partial class ProtocolV2PayloadCodec
     }
 
     /// <summary>Reads one complete stream credit update.</summary>
-    public static ProtocolV2WindowUpdate ReadWindowUpdate(ReadOnlySequence<byte> payload)
+    internal static ProtocolV2WindowUpdate ReadWindowUpdate(ReadOnlySequence<byte> payload)
     {
         if (payload.Length != sizeof(ushort) + sizeof(uint))
             throw ProtocolV2FrameParser.Violation("WindowUpdate payload must contain UInt16 stream ID and UInt32 credit.");
@@ -307,7 +147,7 @@ public static partial class ProtocolV2PayloadCodec
     }
 
     /// <summary>Writes one validated cancellation reason byte.</summary>
-    public static void WriteCancelReason(
+    internal static void WriteCancelReason(
         IBufferWriter<byte> writer,
         ProtocolV2CancelReason reason)
     {
@@ -325,7 +165,7 @@ public static partial class ProtocolV2PayloadCodec
     }
 
     /// <summary>Reads one complete cancellation reason payload.</summary>
-    public static ProtocolV2CancelReason ReadCancelReason(ReadOnlySequence<byte> payload)
+    internal static ProtocolV2CancelReason ReadCancelReason(ReadOnlySequence<byte> payload)
     {
         if (payload.Length != 1)
             throw ProtocolV2FrameParser.Violation("Cancel payload must contain exactly one reason byte.");
@@ -338,7 +178,7 @@ public static partial class ProtocolV2PayloadCodec
     }
 
     /// <summary>Writes one fixed-width protocol health response.</summary>
-    public static void WriteHealthResponse(
+    internal static void WriteHealthResponse(
         IBufferWriter<byte> writer,
         SharpLinkHealthStatus status)
     {
@@ -355,7 +195,7 @@ public static partial class ProtocolV2PayloadCodec
     }
 
     /// <summary>Reads one complete fixed-width protocol health response.</summary>
-    public static SharpLinkHealthCheckResult ReadHealthResponse(ReadOnlySequence<byte> payload)
+    internal static SharpLinkHealthCheckResult ReadHealthResponse(ReadOnlySequence<byte> payload)
     {
         if (payload.Length != 1)
             throw ProtocolV2FrameParser.Violation("HealthResponse payload must contain exactly one status byte.");
@@ -368,7 +208,7 @@ public static partial class ProtocolV2PayloadCodec
     }
 
     /// <summary>Writes an error payload without a finer-grained detail code.</summary>
-    public static void WriteError(
+    internal static void WriteError(
         IBufferWriter<byte> writer,
         SharpLinkErrorCode code,
         string? message,
@@ -383,7 +223,7 @@ public static partial class ProtocolV2PayloadCodec
             out truncated);
 
     /// <summary>Writes a binary error payload and reports whether the UTF-8 message was truncated.</summary>
-    public static void WriteError(
+    internal static void WriteError(
         IBufferWriter<byte> writer,
         SharpLinkErrorCode code,
         ushort detailCode,
@@ -416,7 +256,7 @@ public static partial class ProtocolV2PayloadCodec
     }
 
     /// <summary>Reads a complete binary error payload.</summary>
-    public static ProtocolV2Error ReadError(
+    internal static ProtocolV2Error ReadError(
         ReadOnlySequence<byte> payload,
         ProtocolV2FrameFlags flags,
         int maxMessageBytes)

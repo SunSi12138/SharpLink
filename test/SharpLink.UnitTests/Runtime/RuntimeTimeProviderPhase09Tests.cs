@@ -206,7 +206,7 @@ public sealed class RuntimeTimeProviderPhase09Tests
             Type: ProtocolV2FrameType.Ping,
             Flags: ProtocolV2FrameFlags.None,
             RequestId: 0
-        }, "provider migration must preserve the Protocol v2 Ping header");
+        }, "provider migration must preserve the Protocol v3 Ping header");
         Ensure(payload.Length == sizeof(long) &&
                BinaryPrimitives.ReadInt64LittleEndian(payload.ToArray()) == expectedTimestamp,
             "Ping payload must contain the exact owning provider timestamp");

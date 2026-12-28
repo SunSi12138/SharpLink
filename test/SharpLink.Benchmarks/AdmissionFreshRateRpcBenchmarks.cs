@@ -26,14 +26,14 @@ public class AdmissionFreshRateRpcBenchmarks
                     rate.TokenLimit = 1_000_000_000;
                     rate.TokensPerPeriod = 10_000;
                     rate.ReplenishmentPeriod = TimeSpan.FromHours(1);
-                })));
+                })).RequirePublished());
         _fixedWindow = await BenchmarkEnvironment.CreateAsync(
             configureBuiltServer: server => server.EnableAdmissionControl(options =>
                 options.Global.UseFixedWindow(rate =>
                 {
                     rate.PermitLimit = 1_000_000_000;
                     rate.Window = TimeSpan.FromHours(1);
-                })));
+                })).RequirePublished());
         _slidingWindow = await BenchmarkEnvironment.CreateAsync(
             configureBuiltServer: server => server.EnableAdmissionControl(options =>
                 options.Global.UseSlidingWindow(rate =>
@@ -41,7 +41,7 @@ public class AdmissionFreshRateRpcBenchmarks
                     rate.PermitLimit = 1_000_000_000;
                     rate.Window = TimeSpan.FromHours(1);
                     rate.SegmentsPerWindow = 4;
-                })));
+                })).RequirePublished());
     }
 
     [GlobalCleanup]

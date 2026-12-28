@@ -14,22 +14,16 @@ import tempfile
 import zipfile
 
 build_dir = runpy.run_path(str(Path(__file__).with_name("build_layout.py")))["build_dir"]
-PACKAGES = (
-    "SharpLink.Abstractions",
-    "SharpLink.Runtime",
-    "SharpLink.Client",
-    "SharpLink.Server",
-    "SharpLink.Hosting",
-    "SharpLink.Sdk",
-    "SharpLink.Serializer.SharpPack",
-    "SharpLink.Compression.Zstd",
-)
+_inventory = runpy.run_path(str(Path(__file__).with_name("package_inventory.py")))
+PACKAGES = _inventory["PACKAGES"]
+LEGACY_PACKAGES = _inventory["LEGACY_PACKAGES"]
+packages_for_version = _inventory["packages_for_version"]
 FRAMEWORKS = {"net10.0": "10.0.0", "net11.0": "11.0.0"}
 FORWARDERS = "SharpLink.Sdk.forwarders.txt"
 
 
 # Unique assembly-level friend grants on the reviewed 3.0 line, not a source/API rebaseline.
-FRIENDS = {
+LEGACY_FRIENDS = {
     "Abstractions": "Benchmarks Client Runtime Server UnitTests",
     "Client": "Benchmarks Hosting IntegrationTests UnitTests",
     "Compression.Zstd": "",
@@ -39,6 +33,15 @@ FRIENDS = {
     "Serializer.SharpPack": "UnitTests",
     "Server": "Benchmarks ChaosTests Hosting IntegrationTests UnitTests",
     "Generator": "",
+}
+FRIENDS = {
+    **LEGACY_FRIENDS,
+    "Abstractions": "Benchmarks Client IntegrationTests Interop.JsonRpc Runtime Server UnitTests",
+    "Client": "Benchmarks DynamicClient Hosting IntegrationTests Server UnitTests",
+    "Server": "Benchmarks ChaosTests Hosting IntegrationTests Interop.JsonRpc UnitTests",
+    "DynamicClient": "",
+    "Schema": "",
+    "Interop.JsonRpc": "",
 }
 GENERATOR = "analyzers/dotnet/cs/SharpLink.Generator.dll"
 
@@ -71,7 +74,8 @@ def archive_build(root, packages, version, commit, output):
     smoke = runpy.run_path(str(Path(__file__).with_name("run-packaged-trim-smoke.py")))
     manifest = smoke["package_manifest"](packages, version, commit)
     binaries, rows = {}, []
-    for package in PACKAGES:
+    shipping = packages_for_version(version)
+    for package in shipping:
         filename = f"{package}.{version}.nupkg"
         with zipfile.ZipFile(packages / filename) as archive:
             validate_layout(package, archive.namelist())
@@ -87,8 +91,10 @@ def archive_build(root, packages, version, commit, output):
                 binaries[relative.as_posix()] = data
                 rows.append(dict(path=relative.as_posix(), package=filename, asset=asset,
                                  sha256=hashlib.sha256(data).hexdigest()))
-    if len(binaries) != 17 or len(rows) != 17 or len(manifest) != 16:
-        raise ValueError("Expected 17 shipping assemblies and eight package/symbol pairs")
+    # One library per TFM plus the netstandard2.0 generator embedded in the SDK.
+    expected = len(shipping) * len(FRAMEWORKS) + 1
+    if len(binaries) != expected or len(rows) != expected or len(manifest) != 2 * len(shipping):
+        raise ValueError(f"Expected {expected} shipping assemblies and {len(shipping)} package/symbol pairs")
     if smoke["package_manifest"](packages, version, commit) != manifest:
         raise ValueError("The package batch changed during capture")
     provenance = dict(commit=commit, version=version, packages=manifest, assemblies=rows)
@@ -114,7 +120,8 @@ def validate_identity(row, assembly, tfm, version, commit, build_hash, inventory
 
 def validate_metadata(row, assembly, tfm, version, commit, build_hash, inventory=None):
     validate_identity(row, assembly, tfm, version, commit, build_hash, inventory)
-    friends = sorted("SharpLink." + x for x in FRIENDS[assembly.removeprefix("SharpLink.")].split())
+    grants = LEGACY_FRIENDS if packages_for_version(version) == LEGACY_PACKAGES else FRIENDS
+    friends = sorted("SharpLink." + x for x in grants[assembly.removeprefix("SharpLink.")].split())
     if row["Grants"] != friends or row["Forwarders"]:
         raise ValueError(f"{assembly}/{tfm}: unreviewed friend or forwarder change")
 
@@ -125,7 +132,7 @@ def read_metadata(emitter, paths):
 
 def audit_packages(options, emitter, temporary, pairs, manifest):
     entries = []
-    for package in PACKAGES:
+    for package in packages_for_version(options.version):
         path = options.packages / f"{package}.{options.version}.nupkg"
         with zipfile.ZipFile(path) as archive:
             validate_layout(package, archive.namelist())
@@ -156,7 +163,7 @@ def audit_packages(options, emitter, temporary, pairs, manifest):
 
 def extract_assemblies(packages, version, framework, assemblies):
     assemblies.mkdir()
-    for package in PACKAGES:
+    for package in packages_for_version(version):
         with zipfile.ZipFile(packages / f"{package}.{version}.nupkg") as archive:
             expected = f"lib/{framework}/{package}.dll"
             if archive.namelist().count(expected) != 1:
@@ -167,17 +174,20 @@ def extract_assemblies(packages, version, framework, assemblies):
 def emit_inventory(emitter, assemblies, output, framework):
     # Keep one tool binary, but reflect over each group on its own runtime.
     runtimeconfig = assemblies.parent / f"{framework}.runtimeconfig.json"
+    frameworks = ["Microsoft.NETCore.App"]
+    if (assemblies / "SharpLink.Interop.JsonRpc.dll").is_file():
+        frameworks.append("Microsoft.AspNetCore.App")
     runtimeconfig.write_text(json.dumps({"runtimeOptions": {
         "tfm": framework,
-        "framework": {"name": "Microsoft.NETCore.App", "version": FRAMEWORKS[framework]},
+        "frameworks": [{"name": name, "version": FRAMEWORKS[framework]} for name in frameworks],
         "rollForward": "LatestPatch",
     }}), encoding="utf-8")
     subprocess.run(["dotnet", "exec", "--runtimeconfig", str(runtimeconfig),
                     str(emitter), str(assemblies), str(output)], check=True)
 
 
-def read_inventory(directory):
-    expected = {f"{package}.api.txt" for package in PACKAGES}
+def read_inventory(directory, packages=PACKAGES):
+    expected = {f"{package}.api.txt" for package in packages}
     actual = {path.name for path in directory.glob("*.api.txt")}
     if actual != expected:
         raise ValueError(f"{directory}: API inventory mismatch: {sorted(actual ^ expected)}")
@@ -198,14 +208,14 @@ def inventory_diff(expected, actual, source, target):
                                             tofile=f"{target}/{name}")
 
 
-def compare_inventories(inventories, baseline, output, update=False):
+def compare_inventories(inventories, baseline, output, update=False, packages=PACKAGES):
     if update:
         first = next(iter(FRAMEWORKS))
         reference = inventories[first]
         source = f"packed/{first}"
         comparisons = {tfm: inventory for tfm, inventory in inventories.items() if tfm != first}
     else:
-        reference = read_inventory(baseline)
+        reference = read_inventory(baseline, packages)
         source = "reviewed"
         comparisons = inventories
     differences = [line for tfm, inventory in comparisons.items()
@@ -227,7 +237,7 @@ def main():
     parser.add_argument("packages", type=Path)
     release = json.loads((root / "eng/release-versions.json").read_text(encoding="utf-8"))["release"]
     parser.add_argument("--version", default=release)
-    reviewed = root / "eng/public-api/3.3.0"
+    reviewed = root / "eng/public-api/4.0.0"
     parser.add_argument("--baseline", type=Path, default=reviewed)
     parser.add_argument("--output", type=Path, default=root / "artifacts/public-api/current")
     parser.add_argument("--update", action="store_true", help="Write a shared candidate baseline if both targets agree")
@@ -241,8 +251,8 @@ def main():
             parser.error("Capture must use the current checkout and cannot update or audit")
         archive_build(root, options.packages, options.version, options.commit, options.archive_build)
         return
-    if options.update and options.baseline.resolve() in {reviewed.resolve(), (root / "eng/public-api/3.0.0").resolve()}:
-        parser.error("The published 3.0.0 baseline is frozen. To change the reviewed 3.3.0 surface, "
+    if options.update and options.baseline.resolve() in {reviewed.resolve(), (root / "eng/public-api/3.0.0").resolve(), (root / "eng/public-api/3.3.0").resolve()}:
+        parser.error("The published 3.0.0 baseline is frozen. To change the reviewed 4.0.0 surface, "
                      "write a new --baseline elsewhere and review its diff.")
     if options.audit_hashes or options.commit is not None or options.build_root != root:
         if options.update or not options.audit_hashes or not re.fullmatch("[0-9a-f]{40}", options.commit or ""):
@@ -251,6 +261,7 @@ def main():
     (options.output / "public-api.diff").unlink(missing_ok=True)
 
     emitter = build_dir(root, "eng/SharpLink.PublicApi") / "SharpLink.PublicApi.dll"
+    shipping = packages_for_version(options.version)
     inventories = {}
     with tempfile.TemporaryDirectory(prefix="sharplink-public-api-") as directory:
         temporary = Path(directory)
@@ -262,16 +273,16 @@ def main():
             assemblies, output = temporary / framework, options.output / framework
             extract_assemblies(options.packages, options.version, framework, assemblies)
             emit_inventory(emitter, assemblies, output, framework)
-            inventories[framework] = read_inventory(output)
+            inventories[framework] = read_inventory(output, shipping)
 
         if options.audit_hashes:
             report = audit_packages(options, emitter, temporary, pairs, pinned)
 
-    compare_inventories(inventories, options.baseline, options.output, options.update)
+    compare_inventories(inventories, options.baseline, options.output, options.update, shipping)
     if options.audit_hashes:
         (options.output / "package-audit.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     if not options.update:
-        print("Verified eight packed public/protected APIs and SDK forwarders for net10.0 and net11.0.")
+        print(f"Verified {len(shipping)} packed public/protected APIs and SDK forwarders for net10.0 and net11.0.")
 
 
 if __name__ == "__main__":

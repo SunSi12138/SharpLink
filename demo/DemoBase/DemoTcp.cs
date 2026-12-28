@@ -25,9 +25,9 @@ public static class DemoTcp
 
     public static ISharpLinkClient CreateClient(
         int port,
-        Action<SharpClientBuilder>? configure = null)
+        Action<SharpLinkClientBuilder>? configure = null)
     {
-        var builder = SharpClientBuilder.Create()
+        var builder = SharpLinkClientBuilder.Create()
             .UseTcp(IPAddress.Loopback.ToString(), port)
             .UseRequestTimeout()
             ;

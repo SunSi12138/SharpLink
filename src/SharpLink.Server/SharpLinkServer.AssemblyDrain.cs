@@ -25,12 +25,14 @@ internal sealed partial class SharpLinkServer
                 });
             }
             EnsureNoDynamicDependants(module);
+            FinishCanaryLocked(module);
             if (module.TryBeginDraining())
             {
                 invalidationWorkers = SealPreparedBindings(module);
                 // Keep active RPC codecs alive, but invalidate admission candidates now.
                 _registryGeneration++;
                 _runtimeContext.InvalidateGeneratedCodecPublication();
+                ScheduleContractManifestPublish();
             }
             var completion = new TaskCompletionSource<SharpLinkAssemblyUnregisterResult>(
                 TaskCreationOptions.RunContinuationsAsynchronously);
@@ -242,7 +244,10 @@ internal sealed partial class SharpLinkServer
     {
         KeyValuePair<Assembly, SharpLinkDynamicModule>[] modules;
         lock (_registryGate)
+        {
+            _canaries.Clear();
             modules = [.. _dynamicModules];
+        }
 
         var manifests = modules.Select(static pair => pair.Value.Manifest).ToArray();
         var order = SharpLinkGeneratedDependencyBinding.GetDependantsFirstOrder(manifests);

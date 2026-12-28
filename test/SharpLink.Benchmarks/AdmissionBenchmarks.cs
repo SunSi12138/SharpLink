@@ -31,22 +31,22 @@ public class AdmissionRpcBenchmarks
                 options => options.Global.UseConcurrency(1024)));
         _runtimeImmediate = await BenchmarkEnvironment.CreateAsync(
             configureBuiltServer: server => server.EnableAdmissionControl(
-                options => options.Global.UseConcurrency(1024)));
+                options => options.Global.UseConcurrency(1024)).RequirePublished());
         _afterConcurrencyResize = await BenchmarkEnvironment.CreateAsync(
             configureBuiltServer: server =>
             {
-                server.EnableAdmissionControl(options => options.Global.UseConcurrency(1024));
+                server.EnableAdmissionControl(options => options.Global.UseConcurrency(1024)).RequirePublished();
                 for (var index = 0; index < 64; index++)
                 {
                     var permitLimit = (index & 1) == 0 ? 2048 : 1024;
                     server.UpdateAdmissionControl(options =>
-                        options.Global.UseConcurrency(permitLimit));
+                        options.Global.UseConcurrency(permitLimit)).RequirePublished();
                 }
             });
         _afterQueuePolicyUpdates = await BenchmarkEnvironment.CreateAsync(
             configureBuiltServer: server =>
             {
-                server.EnableAdmissionControl(options => ConfigureQueuePolicy(options, 128, 1024 * 1024, 1));
+                server.EnableAdmissionControl(options => ConfigureQueuePolicy(options, 128, 1024 * 1024, 1)).RequirePublished();
                 for (var index = 0; index < 64; index++)
                 {
                     var expanded = (index & 1) == 0;
@@ -54,7 +54,7 @@ public class AdmissionRpcBenchmarks
                         options,
                         expanded ? 256 : 128,
                         expanded ? 2 * 1024 * 1024 : 1024 * 1024,
-                        expanded ? 2 : 1));
+                        expanded ? 2 : 1)).RequirePublished();
                 }
             });
         _afterSameAlgorithmRateUpdates = await BenchmarkEnvironment.CreateAsync(
@@ -64,7 +64,7 @@ public class AdmissionRpcBenchmarks
                     options,
                     tokenLimit: 1_000_000_000,
                     tokensPerPeriod: 10_000,
-                    TimeSpan.FromHours(1)));
+                    TimeSpan.FromHours(1))).RequirePublished();
                 for (var index = 0; index < 64; index++)
                 {
                     var tokenLimit = (index & 1) == 0 ? 999_000_000 : 1_000_000_000;
@@ -73,17 +73,17 @@ public class AdmissionRpcBenchmarks
                         options,
                         tokenLimit,
                         tokensPerPeriod,
-                        TimeSpan.FromHours(1)));
+                        TimeSpan.FromHours(1))).RequirePublished();
                 }
             });
         _afterAlgorithmReplacements = await BenchmarkEnvironment.CreateAsync(
             configureBuiltServer: server =>
             {
-                server.EnableAdmissionControl(options => ConfigureBenchmarkRate(options, BenchmarkRateKind.TokenBucket));
+                server.EnableAdmissionControl(options => ConfigureBenchmarkRate(options, BenchmarkRateKind.TokenBucket)).RequirePublished();
                 for (var index = 0; index < 64; index++)
                 {
                     var kind = (BenchmarkRateKind)((index + 1) % 3);
-                    server.UpdateAdmissionControl(options => ConfigureBenchmarkRate(options, kind));
+                    server.UpdateAdmissionControl(options => ConfigureBenchmarkRate(options, kind)).RequirePublished();
                 }
             });
     }

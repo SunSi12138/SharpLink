@@ -1,4 +1,4 @@
-namespace SharpLink.Abstractions;
+namespace SharpLink.Abstractions.Versioning;
 
 /// <summary>Controls how this endpoint takes part in version changes.</summary>
 public enum SharpLinkVersionCoordinationMode

@@ -2,6 +2,13 @@
     <Project Path="demo\DemoBase\DemoBase.csproj" />
     <Project Path="src/SharpLink.Abstractions/SharpLink.Abstractions.csproj" />
     <Project Path="src/SharpLink.Runtime/SharpLink.Runtime.csproj" />
+    <Project Path="src/SharpLink.Schema/SharpLink.Schema.csproj" />
+    <Project Path="src/SharpLink.Interop.JsonRpc/SharpLink.Interop.JsonRpc.csproj" />
+    <Project Path="src/SharpLink.DynamicClient/SharpLink.DynamicClient.csproj" />
+    <Project Path="src/SharpLink.Cli/SharpLink.Cli.csproj" />
+    <Project Path="test/SharpLink.DynamicClient.AotSmoke/SharpLink.DynamicClient.AotSmoke.csproj" />
+    <Project Path="samples/JsonRpc.Gateway/JsonRpc.Gateway.csproj" />
+    <Project Path="samples/PeerRpc/PeerRpc.csproj" />
     <Project Path="src/SharpLink.Compression.Zstd/SharpLink.Compression.Zstd.csproj" />
     <Project Path="src/SharpLink.Generator/SharpLink.Generator.csproj" />
     <Project Path="demo/HelloWorld/HelloWorld.csproj" />

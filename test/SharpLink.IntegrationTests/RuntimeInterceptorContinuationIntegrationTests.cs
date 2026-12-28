@@ -131,21 +131,20 @@ public class RuntimeInterceptorContinuationIntegrationTests
     }
 
     private sealed class AwaitingClientInterceptor(string id, ConcurrentQueue<string> log)
-        : ISharpLinkClientInterceptor
+        : ISharpLinkInterceptor
     {
         private readonly TaskCompletionSource _completed =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public Task Completed => _completed.Task;
 
-        public async ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             log.Enqueue($"{id}:before");
             try
             {
-                return await next(context).ConfigureAwait(false);
+                return await next.InvokeAsync(request).ConfigureAwait(false);
             }
             finally
             {
@@ -156,7 +155,7 @@ public class RuntimeInterceptorContinuationIntegrationTests
     }
 
     private sealed class GatedNextClientInterceptor(string id, ConcurrentQueue<string> log)
-        : ISharpLinkClientInterceptor
+        : ISharpLinkInterceptor
     {
         private readonly TaskCompletionSource _entered =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -169,16 +168,15 @@ public class RuntimeInterceptorContinuationIntegrationTests
         public Task Completed => _completed.Task;
         public void Release() => _release.TrySetResult();
 
-        public async ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             log.Enqueue($"{id}:before");
             _entered.TrySetResult();
             await _release.Task.ConfigureAwait(false);
             try
             {
-                return await next(context).ConfigureAwait(false);
+                return await next.InvokeAsync(request).ConfigureAwait(false);
             }
             finally
             {
@@ -189,21 +187,20 @@ public class RuntimeInterceptorContinuationIntegrationTests
     }
 
     private sealed class AwaitingServerInterceptor(string id, ConcurrentQueue<string> log)
-        : ISharpLinkServerInterceptor
+        : ISharpLinkInterceptor
     {
         private readonly TaskCompletionSource _completed =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public Task Completed => _completed.Task;
 
-        public async ValueTask InvokeAsync(
-            SharpLinkServerInvocationContext context,
-            SharpLinkServerInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             log.Enqueue($"{id}:before");
             try
             {
-                await next(context).ConfigureAwait(false);
+                return await next.InvokeAsync(request).ConfigureAwait(false);
             }
             finally
             {
@@ -214,7 +211,7 @@ public class RuntimeInterceptorContinuationIntegrationTests
     }
 
     private sealed class GatedNextServerInterceptor(string id, ConcurrentQueue<string> log)
-        : ISharpLinkServerInterceptor
+        : ISharpLinkInterceptor
     {
         private readonly TaskCompletionSource _entered =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -227,16 +224,15 @@ public class RuntimeInterceptorContinuationIntegrationTests
         public Task Completed => _completed.Task;
         public void Release() => _release.TrySetResult();
 
-        public async ValueTask InvokeAsync(
-            SharpLinkServerInvocationContext context,
-            SharpLinkServerInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             log.Enqueue($"{id}:before");
             _entered.TrySetResult();
             await _release.Task.ConfigureAwait(false);
             try
             {
-                await next(context).ConfigureAwait(false);
+                return await next.InvokeAsync(request).ConfigureAwait(false);
             }
             finally
             {

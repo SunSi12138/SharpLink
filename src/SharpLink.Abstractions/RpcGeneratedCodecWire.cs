@@ -2,7 +2,7 @@ using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
 using System.Text;
 
-namespace SharpLink.Abstractions;
+namespace SharpLink.Abstractions.Generated;
 
 /// <summary>Identifies the bounded payload representation of one generated DTO field.</summary>
 public enum RpcGeneratedWireType : byte

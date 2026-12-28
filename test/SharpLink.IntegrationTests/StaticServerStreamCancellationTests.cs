@@ -17,7 +17,7 @@ public sealed class StaticServerStreamCancellationTests
             .ReplaceService<IStaticCancellationService>(implementation);
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         await using var server = builder.Build();
-        await using var client = SharpClientBuilder.Create()
+        await using var client = SharpLinkClientBuilder.Create()
             .UseTcp(IPAddress.Loopback.ToString(), port)
             .UseConnectionPool(options => { options.MinConnections = 1; options.MaxConnections = 1; })
             .DisableRequestTimeout()

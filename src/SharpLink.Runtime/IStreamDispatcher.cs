@@ -25,3 +25,14 @@ internal interface IStreamConsumptionAwareDispatcher : IStreamDispatcher
         long requestId,
         ushort streamId);
 }
+
+// A generated input borrows a typed SPSC buffer for one generation. Its route
+// owns admission, producer pins and receive credit throughout the call. This
+// capability never registers another dispatcher or changes the route identity.
+internal interface IInboundStreamBuffer
+{
+    long Generation { get; }
+    bool TryActivate(PreAdmissionStreamDispatcher stream, long generation);
+    ValueTask AppendAsync(ReadOnlySequence<byte> payload, int encodedByteCount);
+    void Retire(long generation);
+}

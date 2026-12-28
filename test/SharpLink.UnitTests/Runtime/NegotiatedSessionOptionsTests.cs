@@ -30,7 +30,7 @@ public class NegotiatedSessionOptionsTests
             completeHandshake: false);
         var binding = context.Compression.ProviderBindings[0];
         var proposed = new NegotiatedSessionOptions(
-            ProtocolV2Constants.MinorVersion,
+            ProtocolV3Constants.MinorVersion,
             ProtocolV2Capabilities.Metadata |
             ProtocolV2Capabilities.Compression |
             ProtocolV2Capabilities.FlowControl,
@@ -47,7 +47,7 @@ public class NegotiatedSessionOptionsTests
             "a complete negotiated snapshot must become visible with Ready");
         Ensure(published is not null,
             "Ready must never be observable without negotiated options");
-        Ensure(published!.ProtocolMinorVersion == ProtocolV2Constants.MinorVersion &&
+        Ensure(published!.ProtocolMinorVersion == ProtocolV3Constants.MinorVersion &&
                published.Capabilities == proposed.Capabilities &&
                published.MaxFramePayloadBytes == 4096 &&
                published.StreamReceiveWindowBytes == 2048 &&
@@ -147,23 +147,23 @@ public class NegotiatedSessionOptionsTests
             .Build(includeGeneratedAssemblyCatalog: false);
         var invalid = new[]
         {
-            new NegotiatedSessionOptions(checked((ushort)(ProtocolV2Constants.MinorVersion + 1)),
+            new NegotiatedSessionOptions(checked((ushort)(ProtocolV3Constants.MinorVersion + 1)),
                 ProtocolV2Capabilities.None, 4096, 2048, 4096),
-            new NegotiatedSessionOptions(ProtocolV2Constants.MinorVersion,
+            new NegotiatedSessionOptions(ProtocolV3Constants.MinorVersion,
                 (ProtocolV2Capabilities)(1UL << 63), 4096, 2048, 4096),
-            new NegotiatedSessionOptions(ProtocolV2Constants.MinorVersion,
+            new NegotiatedSessionOptions(ProtocolV3Constants.MinorVersion,
                 ProtocolV2Capabilities.None, SharpLinkProtocolOptions.MinMaxFramePayloadBytes - 1, 2048, 4096),
-            new NegotiatedSessionOptions(ProtocolV2Constants.MinorVersion,
+            new NegotiatedSessionOptions(ProtocolV3Constants.MinorVersion,
                 ProtocolV2Capabilities.None, 8193, 2048, 4096),
-            new NegotiatedSessionOptions(ProtocolV2Constants.MinorVersion,
+            new NegotiatedSessionOptions(ProtocolV3Constants.MinorVersion,
                 ProtocolV2Capabilities.FlowControl, 4096, 0, 4096),
-            new NegotiatedSessionOptions(ProtocolV2Constants.MinorVersion,
+            new NegotiatedSessionOptions(ProtocolV3Constants.MinorVersion,
                 ProtocolV2Capabilities.FlowControl, 4096, 4096, 2048),
-            new NegotiatedSessionOptions(ProtocolV2Constants.MinorVersion,
+            new NegotiatedSessionOptions(ProtocolV3Constants.MinorVersion,
                 ProtocolV2Capabilities.FlowControl, 4096, 4097, 8192),
-            new NegotiatedSessionOptions(ProtocolV2Constants.MinorVersion,
+            new NegotiatedSessionOptions(ProtocolV3Constants.MinorVersion,
                 ProtocolV2Capabilities.FlowControl, 4096, 4096, 8193),
-            new NegotiatedSessionOptions(ProtocolV2Constants.MinorVersion,
+            new NegotiatedSessionOptions(ProtocolV3Constants.MinorVersion,
                 ProtocolV2Capabilities.Compression, 4096, 2048, 4096)
         };
 
@@ -268,7 +268,7 @@ public class NegotiatedSessionOptionsTests
             RpcSessionTestFixture.ClientOptions(ownerContext),
             completeHandshake: false);
         var options = new NegotiatedSessionOptions(
-            ProtocolV2Constants.MinorVersion,
+            ProtocolV3Constants.MinorVersion,
             ProtocolV2Capabilities.Compression,
             ownerContext.Protocol.MaxFramePayloadBytes,
             ownerContext.FlowControl.StreamReceiveWindowBytes,
@@ -292,7 +292,7 @@ public class NegotiatedSessionOptionsTests
             RpcSessionTestFixture.ClientOptions(ownerContext),
             completeHandshake: false);
         var mismatch = new NegotiatedSessionOptions(
-            ProtocolV2Constants.MinorVersion,
+            ProtocolV3Constants.MinorVersion,
             ProtocolV2Capabilities.Compression,
             ownerContext.Protocol.MaxFramePayloadBytes,
             ownerContext.FlowControl.StreamReceiveWindowBytes,
@@ -472,7 +472,7 @@ public class NegotiatedSessionOptionsTests
         ProtocolV2Capabilities capabilities,
         int maxFramePayloadBytes)
         => new(
-            ProtocolV2Constants.MinorVersion,
+            ProtocolV3Constants.MinorVersion,
             capabilities,
             maxFramePayloadBytes,
             RpcSessionTestFixture.RuntimeContext.FlowControl.StreamReceiveWindowBytes,

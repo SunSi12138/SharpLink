@@ -61,7 +61,9 @@ internal sealed partial class RpcSession
     }
 
     internal async Task<ContractBindAck> PrepareContractBindingAsync(ContractBind bind, CancellationToken cancellationToken,
-        VersionCoordinationChange? resuming = null, SharpLinkDynamicModule? localModule = null, ILogger? logger = null)
+        VersionCoordinationChange? resuming = null, SharpLinkDynamicModule? localModule = null, ILogger? logger = null,
+        ISharpLinkGenerationRouter? generationRouter = null, PreparedContractRoute? generationSource = null,
+        bool queuePreparation = false)
     {
         EnsureContractBindingReady(RpcSessionRole.Client);
         cancellationToken.ThrowIfCancellationRequested();
@@ -70,40 +72,33 @@ internal sealed partial class RpcSession
         using var timer = new ContractBindingTimer(RuntimeContext.TimeProvider, logger);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(LifetimeToken, timer.Token, cancellationToken);
         var ct = timeout.Token;
-        var pending = new PendingContractBind(bind);
+        var pending = new PendingContractBind(bind, queuePreparation);
         ulong operation;
-        lock (_preparedBindingGate)
+        while (true)
         {
-            // A same-hash local replacement can prepare its own route while the old
-            // caller creates its timer. Check inside the Session admission gate so
-            // the old Bind cannot displace a grant published by that replacement.
-            if (localModule is { State: not SharpLinkDynamicModuleState.Running })
-                throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "The local contract registration retired.");
-            if (resuming is { } change)
+            // Concurrent proxy preparations share one physical Bind slot. A user clock can
+            // pause during timer creation, so queue only after the budget is fully armed.
+            Task settled;
+            lock (_preparedBindingGate)
             {
-                if (!_versionSourceFrozen || _versionCandidate != change || bind.Contract != change.Contract ||
-                    bind.Expected != change.Target || bind.Hash != change.Hash)
-                    throw InvalidContractBindingFrame("A coordinated Bind requires the exact frozen transition.");
+                ct.ThrowIfCancellationRequested();
+                if (!queuePreparation || _pendingContractBind is not { QueuePreparation: true })
+                {
+                    operation = BeginContractBindLocked(pending, resuming, localModule, generationRouter, generationSource);
+                    break;
+                }
+                settled = (_bindingControlSettled ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
             }
-            else if (_versionCandidate is { } candidate && candidate.Contract == bind.Contract)
-            {
-                throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "The contract is awaiting its coordinated activation.");
-            }
-            else if (_versionSourceFrozen)
-            {
-                throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
-                    "Version activation owns the Session's binding control.");
-            }
-            if (_pendingContractBind is not null || _preparedBindingReleasePending)
-                throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "A private Bind is already pending.");
-            operation = checked(++_lastContractBindOperation);
-            _pendingContractBind = pending;
+            // Revalidate local ownership and session control on every wake-up.
+            await settled.WaitAsync(ct).ConfigureAwait(false);
         }
 
         try
         {
             await SendContractBindAsync(operation, bind, ct).ConfigureAwait(false);
             var ack = await pending.Completion.Task.WaitAsync(ct).ConfigureAwait(false);
+            if (bind.Methods is { Length: > 0 } methods)
+                new HandshakeBinding(bind, methods, Required: false).Verify(ack);
             PreparedContractRoute? prior = null;
             Task? drained = null;
             lock (_preparedBindingGate)
@@ -126,9 +121,26 @@ internal sealed partial class RpcSession
                         RetirePreparedRoutes();
                     }
                     var next = new PreparedContractRoute(this, ack);
-                    if (_preparedBindings.TryGetValue(ack.Contract, out prior))
-                        drained = prior.Retire();
-                    _preparedBindings[ack.Contract] = next;
+                    if (generationRouter is not null)
+                    {
+                        if (_preparedBindings.TryGetValue(ack.Contract, out var source) &&
+                            ReferenceEquals(source, generationSource))
+                            source.Generation.Stage(next, generationRouter);
+                        else
+                        {
+                            // Invalidation overtook the candidate reply. Release
+                            // just this orphan grant, preserving any newer route.
+                            prior = next;
+                            drained = next.Retire();
+                            ack = ack with { Status = ContractBindStatus.Superseded, BindingId = 0, Target = default };
+                        }
+                    }
+                    else
+                    {
+                        if (_preparedBindings.TryGetValue(ack.Contract, out prior))
+                            drained = prior.Retire();
+                        _preparedBindings[ack.Contract] = next;
+                    }
                 }
             }
             if (drained is not null)
@@ -155,6 +167,42 @@ internal sealed partial class RpcSession
         }
     }
 
+    private ulong BeginContractBindLocked(PendingContractBind pending, VersionCoordinationChange? resuming,
+        SharpLinkDynamicModule? localModule, ISharpLinkGenerationRouter? generationRouter,
+        PreparedContractRoute? generationSource)
+    {
+        var bind = pending.Bind;
+        // A same-hash local replacement can prepare its own route while the old
+        // caller creates its timer. Check inside the Session admission gate so
+        // the old Bind cannot displace a grant published by that replacement.
+        if (localModule is { State: not SharpLinkDynamicModuleState.Running })
+            throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "The local contract registration retired.");
+        if (resuming is { } change)
+        {
+            if (!_versionSourceFrozen || _versionCandidate != change || bind.Contract != change.Contract ||
+                bind.Expected != change.Target || bind.Hash != change.Hash)
+                throw InvalidContractBindingFrame("A coordinated Bind requires the exact frozen transition.");
+        }
+        else if (_versionCandidate is { } candidate && candidate.Contract == bind.Contract)
+        {
+            throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "The contract is awaiting its coordinated activation.");
+        }
+        else if (_versionSourceFrozen)
+        {
+            throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
+                "Version activation owns the Session's binding control.");
+        }
+        if (_pendingContractBind is not null || _preparedBindingReleasePending)
+            throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "A private Bind is already pending.");
+        _preparedBindings.TryGetValue(bind.Contract, out var current);
+        if (current?.Candidate is not null ||
+            generationRouter is not null && (current is null || !ReferenceEquals(current, generationSource)))
+            throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "The current generation changed or already has a candidate.");
+        var operation = checked(++_lastContractBindOperation);
+        _pendingContractBind = pending;
+        return operation;
+    }
+
     internal async Task<bool> ReleasePreparedBindingAsync(long contract, CancellationToken cancellationToken,
         long? exactBindingId = null)
     {
@@ -166,6 +214,7 @@ internal sealed partial class RpcSession
         using var timer = new CancellationTokenSource(timeout, RuntimeContext.TimeProvider);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(LifetimeToken, timer.Token, cancellationToken);
         PreparedContractRoute route;
+        PreparedContractRoute? candidate;
         Task drained;
         while (true)
         {
@@ -181,7 +230,13 @@ internal sealed partial class RpcSession
                 {
                     if (!_preparedBindings.Remove(contract, out route!))
                         return false;
+                    candidate = route.Candidate;
                     drained = route.Retire();
+                    if (candidate is not null)
+                    {
+                        route.Generation.Keep(route);
+                        drained = Task.WhenAll(drained, candidate.Retire());
+                    }
                     _preparedBindingReleasePending = true;
                     break;
                 }
@@ -199,6 +254,8 @@ internal sealed partial class RpcSession
         {
             await drained.WaitAsync(budget.Token).ConfigureAwait(false);
             await SendContractBindingReleaseAsync(route.Token, budget.Token).ConfigureAwait(false);
+            if (candidate is not null)
+                await SendContractBindingReleaseAsync(candidate.Token, budget.Token).ConfigureAwait(false);
             return true;
         }
         catch (Exception error)
@@ -292,13 +349,7 @@ internal sealed partial class RpcSession
         // Dictionary removal does not invalidate enumeration. Closing the
         // append gate never joins old calls or blocks the receive loop.
         foreach (var (contract, route) in _preparedBindings)
-        {
-            if (IsPreparedBindingRetired(route.Token))
-            {
-                _ = route.Retire();
-                _preparedBindings.Remove(contract);
-            }
-        }
+            ReconcileGenerationLocked(contract, route);
     }
 
     private bool IsPreparedBindingRetired(long token) =>
@@ -372,8 +423,9 @@ internal sealed partial class RpcSession
     internal static SharpLinkException InvalidContractBindingFrame(string reason) =>
         new SharpLinkProtocolViolationException(ProtocolViolationReason.ProtocolState, reason);
 
-    private sealed class PendingContractBind(ContractBind bind)
+    private sealed class PendingContractBind(ContractBind bind, bool queuePreparation)
     {
+        internal bool QueuePreparation { get; } = queuePreparation;
         internal ContractBind Bind { get; } = bind;
         internal TaskCompletionSource<ContractBindAck> Completion { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);

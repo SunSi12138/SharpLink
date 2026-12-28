@@ -9,7 +9,7 @@ internal enum ClientConnectionState : byte
 
 /// <summary>Owns all mutable call state associated with one physical RPC session.</summary>
 internal sealed partial class ClientConnection :
-    IPendingCallOwner,
+    IUnaryWireErrorPassthrough,
     IRpcClientStreamSink,
     IStreamConsumerDeliveryGate,
     IAsyncDisposable
@@ -51,17 +51,18 @@ internal sealed partial class ClientConnection :
         _timeProvider = runtimeContext.TimeProvider;
         _lateResponseLogLimiter = new LateResponseLogLimiter(_timeProvider.TimestampFrequency);
         _consumerAbandonedCallback = OnConsumerAbandonedAsync;
-        PendingCalls = new PendingRequestTable(
+        PendingCalls = new OutboundPendingTable(
             maxPendingCalls,
             runtimeContext.Codecs,
             this,
-            runtimeContext.TimeProvider);
+            runtimeContext.TimeProvider,
+            transportRole: session.TransportRole);
         EndpointId = endpointId;
         EndpointGeneration = endpointGeneration;
     }
 
     public RpcSession Session { get; }
-    public PendingRequestTable PendingCalls { get; }
+    public OutboundPendingTable PendingCalls { get; }
     public string? EndpointId { get; }
     public long EndpointGeneration { get; }
 

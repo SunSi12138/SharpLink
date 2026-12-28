@@ -1,6 +1,8 @@
 using System.Net;
 using System.Runtime.CompilerServices;
 using SharpLink.Abstractions;
+using SharpLink.Abstractions.Generated;
+using SharpLink.Abstractions.Versioning;
 using SharpLink.Client;
 using SharpLink.Sdk;
 using SharpLink.Server;
@@ -28,7 +30,7 @@ internal static class NativeVersionInventoryProbe
                     ? SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext("package-aot"))
                     : SharpLinkAuthenticationResult.Reject())))
             .RequireAuthentication();
-        var clientBuilder = SharpClientBuilder.Create().UseRequestTimeout(TimeSpan.FromSeconds(5))
+        var clientBuilder = SharpLinkClientBuilder.Create().UseRequestTimeout(TimeSpan.FromSeconds(5))
             .UseAuthenticator(SharpLinkAuthenticator.CreateClient(static _ =>
                 ValueTask.FromResult<ReadOnlyMemory<byte>>(s_credential)));
         if (transport == "tcp")

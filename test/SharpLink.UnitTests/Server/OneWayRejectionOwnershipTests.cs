@@ -8,13 +8,14 @@ namespace SharpLink.UnitTests.Server;
 public partial class SharpLinkServerInvocationTests
 {
     [Test]
-    [Arguments(ProtocolV2FrameFlags.None, false)]
-    [Arguments(ProtocolV2FrameFlags.Cancellable, false)]
-    [Arguments(ProtocolV2FrameFlags.Cancellable, true)]
-    [Arguments(ProtocolV2FrameFlags.Compressed, false)]
-    [Arguments(ProtocolV2FrameFlags.Compressed, true)]
-    public async Task OneWayContextFailureReleasesActiveDispatch(ProtocolV2FrameFlags flags, bool queue)
+    [Arguments((int)ProtocolV2FrameFlags.None, false)]
+    [Arguments((int)ProtocolV2FrameFlags.Cancellable, false)]
+    [Arguments((int)ProtocolV2FrameFlags.Cancellable, true)]
+    [Arguments((int)ProtocolV2FrameFlags.Compressed, false)]
+    [Arguments((int)ProtocolV2FrameFlags.Compressed, true)]
+    public async Task OneWayContextFailureReleasesActiveDispatch(int frameFlags, bool queue)
     {
+        var flags = (ProtocolV2FrameFlags)frameFlags;
         var output = new Pipe();
         var failure = new IOException("transport endpoint unavailable");
         var armed = false;
@@ -26,13 +27,13 @@ public partial class SharpLinkServerInvocationTests
         await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024,
             loggerFactory: logs, mapper: mapper, compression: provider,
             interceptedEndpoint: () => armed ? throw failure : null);
-        harness.Server.UpdateCallCapacity(1, 1);
+        harness.Server.UpdateCallCapacity(1, 1).RequirePublished();
         var program = queue || provider is not null ? EnableQueuedOneWayAdmission(harness) : null;
         using var holder = queue ? program!.Controller.GlobalConcurrencyStateForTests!.AttemptAcquire(1) : null;
         var timeout = TimeSpan.FromSeconds(5);
-        var payload = new byte[ProtocolV2Constants.RequestPrefixBytes + (provider is null ? 0 : sizeof(uint) + 1)];
+        var payload = new byte[ProtocolV3Constants.RequestPrefixBytes + (provider is null ? 0 : sizeof(uint) + 1)];
         if (provider is not null)
-            BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(ProtocolV2Constants.RequestPrefixBytes), 64);
+            BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(ProtocolV3Constants.RequestPrefixBytes), 64);
         armed = true;
         try
         {
@@ -88,7 +89,7 @@ public partial class SharpLinkServerInvocationTests
             Ensure(harness.Connection.CallCancellations.TryGetValue(1, out var state), "expected a tracked request");
             state.AttachPayloadOwner(harness.Session.RuntimeContext.Buffers, writer);
             return "test";
-        }, partition => partition.UseConcurrency(1)));
+        }, partition => partition.UseConcurrency(1))).RequirePublished();
         armed = true;
         try { await harness.Dispatch(1, ProtocolV2FrameFlags.OneWay).AsTask().WaitAsync(TimeSpan.FromSeconds(5)); }
         finally { armed = false; }
@@ -168,8 +169,8 @@ public partial class SharpLinkServerInvocationTests
         var controller = program.Controller;
         var limiter = controller.GlobalConcurrencyStateForTests!;
         using var holder = queue ? limiter.AttemptAcquire(1) : null;
-        var payload = new byte[ProtocolV2Constants.RequestPrefixBytes + sizeof(uint) + 1];
-        BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(ProtocolV2Constants.RequestPrefixBytes), 64);
+        var payload = new byte[ProtocolV3Constants.RequestPrefixBytes + sizeof(uint) + 1];
+        BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(ProtocolV3Constants.RequestPrefixBytes), 64);
         const ProtocolV2FrameFlags flags = ProtocolV2FrameFlags.OneWay | ProtocolV2FrameFlags.Cancellable;
         var pending = harness.DispatchPreparedPayload(1, payload, flags | ProtocolV2FrameFlags.Compressed);
         if (queue)
@@ -229,7 +230,7 @@ public partial class SharpLinkServerInvocationTests
         };
         var stub = new AdmissionProbeStub(oneWay: true);
         await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024, loggerFactory: logs);
-        harness.Server.UpdateCallCapacity(1, 1);
+        harness.Server.UpdateCallCapacity(1, 1).RequirePublished();
         var program = EnableQueuedOneWayAdmission(harness);
         var controller = program.Controller;
         var limiter = controller.GlobalConcurrencyStateForTests!;
@@ -285,7 +286,7 @@ public partial class SharpLinkServerInvocationTests
                     "the admission selector must see the tracked request");
                 state.AttachPayloadOwner(harness.Session.RuntimeContext.Buffers, writer);
                 return "test";
-            }, partition => partition.UseConcurrency(1)));
+            }, partition => partition.UseConcurrency(1))).RequirePublished();
         }
         // The fixture supplies only the routing prefix, without the original length.
         await harness.Dispatch(1, ProtocolV2FrameFlags.OneWay | ProtocolV2FrameFlags.Compressed)
@@ -325,7 +326,7 @@ public partial class SharpLinkServerInvocationTests
                 options.UsePartition(_ => throw selectorFailure, rule => rule.UseConcurrency(1));
             else
                 options.Global.UseConcurrency(1);
-        });
+        }).RequirePublished();
         var program = harness.Server.CurrentAdmissionProgramForTests!;
         using var holder = selectorFails ? null : program.Controller.GlobalConcurrencyStateForTests!.AttemptAcquire(1);
         var pending = selectorFails
@@ -356,7 +357,7 @@ public partial class SharpLinkServerInvocationTests
             options.MaxQueuedCalls = 1;
             options.MaxQueuedBytes = 1024;
             options.MaxQueueDelay = TimeSpan.FromSeconds(30);
-        });
+        }).RequirePublished();
         return harness.Server.CurrentAdmissionProgramForTests!;
     }
 }

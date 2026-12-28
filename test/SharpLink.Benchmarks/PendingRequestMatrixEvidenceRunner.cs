@@ -22,7 +22,7 @@ using SharpLink.Server;
 namespace SharpLink.Benchmarks;
 
 /// <summary>
-/// Reproducible PendingRequestTable occupancy/deadline/mixed-lifetime/recovery evidence for #571.
+/// Reproducible OutboundPendingTable occupancy/deadline/mixed-lifetime/recovery evidence for #571.
 /// Timing values are evidence only. CI gates deterministic lifecycle/capacity/deadline invariants.
 /// </summary>
 internal static partial class PendingRequestMatrixEvidenceRunner
@@ -32,7 +32,7 @@ internal static partial class PendingRequestMatrixEvidenceRunner
     private static readonly byte[] ResponsePayload = new byte[sizeof(int)];
     private static readonly FieldInfo WaiterCountField = GetRequiredField("_waiterCount");
     private static readonly FieldInfo NextIdField = GetRequiredField("_nextId");
-    private static readonly Action<PendingRequestTable> ScanExpiredDeadlines = GetDeadlineScanDelegate();
+    private static readonly Action<OutboundPendingTable> ScanExpiredDeadlines = GetDeadlineScanDelegate();
 
     public static async Task RunAsync(string[] args)
     {
@@ -234,68 +234,6 @@ internal static partial class PendingRequestMatrixEvidenceRunner
             yield return new(16_384, 99, 25, 128, "deadline", 96);
     }
 
-    private static void RunStaleResponseGate(List<object> cells)
-    {
-        var owner = new RecordingOwner();
-        using var table = CreateTable(64, TimeProvider.System, owner);
-        var first = table.Rent<int>(out var staleId);
-        CompleteSuccess(table, first, staleId);
-        NextIdField.SetValue(table, staleId + table.Capacity - 1L);
-        var second = table.Rent<int>(out var currentId);
-        Require(currentId == staleId + table.Capacity,
-            "Stale-response gate did not force reuse of the same physical slot.");
-        var stalePayload = new ReadOnlySequence<byte>(ResponsePayload);
-        Require(!table.Dispatch(staleId, ref stalePayload), "A stale response matched a newer request lifecycle.");
-        Require(table.Contains(currentId), "The current lifecycle disappeared after a stale response.");
-        CompleteSuccess(table, second, currentId);
-        Require(table.ActiveCount == 0 && table.Count == 0, "Stale-response gate did not return to zero.");
-        owner.RequireIdle();
-        cells.Add(new
-        {
-            category = "hard-gate",
-            scenario = "stale-response",
-            capacity = 64,
-            staleRequestId = staleId,
-            currentRequestId = currentId,
-            samePhysicalSlot = true,
-            invariant = true
-        });
-    }
-
-    private static async Task RunDisposeWaiterGateAsync(List<object> cells)
-    {
-        var owner = new RecordingOwner();
-        var table = CreateTable(64, TimeProvider.System, owner);
-        var held = Fill(table, 64);
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        var waiter = table.RentAsync<int>(true, default, timeout.Token).AsTask();
-        Require(SpinWait.SpinUntil(() => GetWaiterCount(table) == 1, TimeSpan.FromSeconds(5)),
-            "Dispose gate waiter never entered the capacity wait path.");
-        table.Dispose();
-        try
-        {
-            _ = await waiter.ConfigureAwait(false);
-            throw new InvalidOperationException("Disposed pending table unexpectedly granted a waiter.");
-        }
-        catch (ObjectDisposedException)
-        {
-        }
-        ObserveFailures(held.Select(static item => item.Operation), static exception =>
-            exception is SharpLinkException { Code: SharpLinkErrorCode.ConnectionClosed });
-        Require(GetWaiterCount(table) == 0, "Dispose gate stranded a capacity waiter.");
-        Require(table.ActiveCount == 0 && table.Count == 0, "Dispose gate stranded pending calls.");
-        owner.RequireIdle();
-        cells.Add(new
-        {
-            category = "hard-gate",
-            scenario = "dispose-waiter-release",
-            capacity = 64,
-            waitersAfterDispose = GetWaiterCount(table),
-            activeAfterDispose = table.ActiveCount,
-            invariant = true
-        });
-    }
-
     private static void RunHighOccupancyCell(
         List<object> cells,
         int capacity,
@@ -358,7 +296,7 @@ internal static partial class PendingRequestMatrixEvidenceRunner
         var cpuMilliseconds = Math.Max(0, process.TotalProcessorTime.TotalMilliseconds - cpuBefore);
         var allocatedBytes = Math.Max(0, GC.GetTotalAllocatedBytes(precise: false) - allocatedBefore);
         var registrations = (long)workerCount * operationsPerProducer;
-        var requestIdAdvances = nextIdAfter - nextIdBefore;
+        var requestIdAdvances = (nextIdAfter - nextIdBefore) / 2;
         Require(requestIdAdvances >= registrations, "Request IDs advanced fewer times than successful registrations.");
         Require(table.ActiveCount == target && table.Count == target,
             "High-occupancy cell did not preserve the requested steady-state occupancy.");

@@ -35,7 +35,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             options.MaxQueuedCalls = 1;
             options.MaxQueuedBytes = 64 * 1024;
             options.MaxQueueDelay = TimeSpan.FromSeconds(15);
-        });
+        }).RequirePublished();
         var kernel = server.CurrentAdmissionProgramForTests!.Kernel;
         var oldRoute = session.CapturePreparedRoute(original.Contract);
         var initialBinds = session.ContractBindOperationForDiagnostics;
@@ -68,8 +68,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await ReadNStudyTask(r1, "BlockStarted").WaitAsync(ct);
             queued = InvokeValueTaskAsync<int>(receiver.Service, contract, "UnaryAsync", 11, ct).AsTask();
             await WaitForNStudyAsync(() => kernel.QueuedCalls == 1 &&
-                writer.Flushed.Count(frame => frame.Binding == original.BindingId) == 2, ct);
-            queuedId = writer.Flushed.Last(frame => frame.Binding == original.BindingId).Header.RequestId;
+                writer.Flushed.Count(frame => frame.BelongsTo(original.Routes)) == 2, ct);
+            queuedId = writer.Flushed.Last(frame => frame.BelongsTo(original.Routes)).Header.RequestId;
             Ensure(queuedId != 0 && !queued.IsCompleted && !active.IsCompleted && recorder.Visits(unaryId) == 0 &&
                    NStudyCount(r1, "Created") == 1 && NStudyCount(r2, "Created") == 0 &&
                    server.ReadVersionTarget(r1Assembly, original.Contract) == original.Target,
@@ -94,7 +94,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await WaitForNStudyAsync(() => writer.Flushed.Any(frame =>
                 frame.Control is { Phase: VersionCoordinationPhase.Ready } ready && ready.Change == change), ct);
             var observed = writer.Flushed.ToArray();
-            var oldIndex = Array.FindIndex(observed, frame => frame.Binding == original.BindingId &&
+            var oldIndex = Array.FindIndex(observed, frame => frame.BelongsTo(original.Routes) &&
                 frame.Header.RequestId == queuedId);
             var readyIndex = Array.FindIndex(observed, frame =>
                 frame.Control is { Phase: VersionCoordinationPhase.Ready } ready && ready.Change == change);

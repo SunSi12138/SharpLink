@@ -4,14 +4,13 @@ namespace SharpLink.Server;
 /// <remarks>
 /// Lifecycle, mode, and publication conflicts are returned as structured results. Invalid arguments,
 /// application callbacks, cancellation, internal invariants, and fatal runtime failures remain exceptions.
-/// Existing throwing runtime-control APIs remain available for compatibility.
 /// </remarks>
 public static class SharpLinkServerRuntimeConfigurationExtensions
 {
     /// <summary>Attempts to replace the server interceptor generation.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult TryReplaceInterceptors(
         this ISharpLinkServer server,
-        IEnumerable<ISharpLinkServerInterceptor> interceptors)
+        IEnumerable<ISharpLinkInterceptor> interceptors)
     {
         ArgumentNullException.ThrowIfNull(server);
         ArgumentNullException.ThrowIfNull(interceptors);
@@ -21,19 +20,19 @@ public static class SharpLinkServerRuntimeConfigurationExtensions
     }
 
     /// <summary>Attempts to publish the response-compression send policy.</summary>
-    public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateResponseCompressionPolicy(
+    public static SharpLinkRuntimeConfigurationUpdateResult UpdateResponseCompressionPolicy(
         this ISharpLinkServer server,
         SharpLinkCompressionSendPolicy policy)
     {
         ArgumentNullException.ThrowIfNull(server);
         CompressionSendPolicySnapshot.Validate(policy);
         return server is ISharpLinkServerResponseCompressionControl runtime
-            ? runtime.TryUpdateResponseCompressionPolicy(policy)
-            : Unsupported(nameof(TryUpdateResponseCompressionPolicy));
+            ? runtime.UpdateResponseCompressionPolicy(policy)
+            : Unsupported(nameof(UpdateResponseCompressionPolicy));
     }
 
     /// <summary>Attempts to publish server call-capacity limits.</summary>
-    public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateCallCapacity(
+    public static SharpLinkRuntimeConfigurationUpdateResult UpdateCallCapacity(
         this ISharpLinkServer server,
         int maxConcurrentCallsPerConnection,
         int maxConcurrentCallsPerServer)
@@ -41,67 +40,58 @@ public static class SharpLinkServerRuntimeConfigurationExtensions
         ArgumentNullException.ThrowIfNull(server);
         ServerCallCapacityLimits.Validate(maxConcurrentCallsPerConnection, maxConcurrentCallsPerServer);
         return server is ISharpLinkServerCallCapacityControl runtime
-            ? runtime.TryUpdateCallCapacity(maxConcurrentCallsPerConnection, maxConcurrentCallsPerServer)
-            : Unsupported(nameof(TryUpdateCallCapacity));
+            ? runtime.UpdateCallCapacity(maxConcurrentCallsPerConnection, maxConcurrentCallsPerServer)
+            : Unsupported(nameof(UpdateCallCapacity));
     }
 
     /// <summary>Attempts to publish pre-session connection-admission targets.</summary>
-    public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateConnectionAdmission(
+    public static SharpLinkRuntimeConfigurationUpdateResult UpdateConnectionAdmission(
         this ISharpLinkServer server,
         Action<SharpLinkConnectionAdmissionOptions> configure)
     {
         ArgumentNullException.ThrowIfNull(server);
         ArgumentNullException.ThrowIfNull(configure);
         if (server is not ISharpLinkServerConnectionAdmissionControl runtime)
-            return Unsupported(nameof(TryUpdateConnectionAdmission));
+            return Unsupported(nameof(UpdateConnectionAdmission));
 
         var options = new SharpLinkConnectionAdmissionOptions();
         configure(options);
         var candidate = options.CloneValidated();
-        return runtime.TryUpdateConnectionAdmission(
+        return runtime.UpdateConnectionAdmission(
             candidate.MaxConcurrentConnections, candidate.MaxConcurrentHandshakes);
     }
 
     /// <summary>Attempts to enable admission control.</summary>
-    public static SharpLinkRuntimeConfigurationUpdateResult TryEnableAdmissionControl(
+    public static SharpLinkRuntimeConfigurationUpdateResult EnableAdmissionControl(
         this ISharpLinkServer server,
         Action<SharpLinkAdmissionControlOptions> configure)
     {
         ArgumentNullException.ThrowIfNull(server);
         ArgumentNullException.ThrowIfNull(configure);
         return server is ISharpLinkServerAdmissionControl runtime
-            ? runtime.TryEnableAdmissionControl(configure)
-            : Unsupported(nameof(TryEnableAdmissionControl));
+            ? runtime.EnableAdmissionControl(configure)
+            : Unsupported(nameof(EnableAdmissionControl));
     }
 
     /// <summary>Attempts to replace the enabled admission-control generation.</summary>
-    public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateAdmissionControl(
+    public static SharpLinkRuntimeConfigurationUpdateResult UpdateAdmissionControl(
         this ISharpLinkServer server,
         Action<SharpLinkAdmissionControlOptions> configure)
     {
         ArgumentNullException.ThrowIfNull(server);
         ArgumentNullException.ThrowIfNull(configure);
         return server is ISharpLinkServerAdmissionControl runtime
-            ? runtime.TryUpdateAdmissionControl(configure)
-            : Unsupported(nameof(TryUpdateAdmissionControl));
+            ? runtime.UpdateAdmissionControl(configure)
+            : Unsupported(nameof(UpdateAdmissionControl));
     }
 
     /// <summary>Attempts to disable admission control.</summary>
-    public static SharpLinkRuntimeConfigurationUpdateResult TryDisableAdmissionControl(this ISharpLinkServer server)
+    public static SharpLinkRuntimeConfigurationUpdateResult DisableAdmissionControl(this ISharpLinkServer server)
     {
         ArgumentNullException.ThrowIfNull(server);
         return server is ISharpLinkServerAdmissionControl runtime
-            ? runtime.TryDisableAdmissionControl()
-            : Unsupported(nameof(TryDisableAdmissionControl));
-    }
-
-    /// <summary>Attempts to publish the server telemetry detail policy.</summary>
-    public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateTelemetryDetailPolicy(
-        this ISharpLinkServer server,
-        SharpLinkTelemetryDetailMode mode)
-    {
-        ArgumentNullException.ThrowIfNull(server);
-        return SharpLinkTelemetryDetailExtensions.TryPublishTelemetryDetailPolicy(server, mode);
+            ? runtime.DisableAdmissionControl()
+            : Unsupported(nameof(DisableAdmissionControl));
     }
 
     /// <summary>

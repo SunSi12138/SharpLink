@@ -22,13 +22,18 @@ internal sealed partial class SharpLinkServer
         {
             try
             {
+                if (connection.PeerSession is { } peer)
+                {
+                    await peer.InitiateGoAwayAsync(cancellationToken: connection.ConnectionToken).ConfigureAwait(false);
+                    return;
+                }
                 await connection.Session.SendGoAwayAsync(
                     connection.LastAcceptedRequestId,
                     SharpLinkErrorCode.Unavailable,
                     "Server is draining.").ConfigureAwait(false);
             }
             catch (Exception exception) when (
-                exception is SharpLinkException or System.IO.IOException or ObjectDisposedException)
+                exception is SharpLinkException or System.IO.IOException or ObjectDisposedException or OperationCanceledException)
             {
             }
         }

@@ -65,7 +65,7 @@ internal static partial class Smoke
         CancellationToken token)
     {
         using var wrong = ProbeCredential.Random();
-        await using var client = SharpClientBuilder.Create()
+        await using var client = SharpLinkClientBuilder.Create()
             .UseTransport(new QuicClientTransportFactory(endpoint, "localhost", root))
             .UseAuthenticator(wrong.Client()).DisableRequestTimeout().Build();
         try

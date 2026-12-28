@@ -90,24 +90,7 @@ Console.WriteLine("QUICKSTART_APPLICATION_JSON11_PASS");
 PYTHON
 fi
 
-cat >"$work_dir/NuGet.config" <<EOF
-<?xml version="1.0" encoding="utf-8"?>
-<configuration>
-  <packageSources>
-    <clear />
-    <add key="SharpLink local packages" value="$ARTIFACT_DIR" />
-    <add key="nuget.org" value="https://api.nuget.org/v3/index.json" protocolVersion="3" />
-  </packageSources>
-  <packageSourceMapping>
-    <packageSource key="SharpLink local packages">
-      <package pattern="SharpLink.*" />
-    </packageSource>
-    <packageSource key="nuget.org">
-      <package pattern="*" />
-    </packageSource>
-  </packageSourceMapping>
-</configuration>
-EOF
+python3 -B "$ROOT/eng/package_inventory.py" --consumer-config "$ARTIFACT_DIR" "$work_dir/NuGet.config"
 
 export NUGET_PACKAGES="$work_dir/.nuget-packages"
 package_args=(
@@ -129,6 +112,62 @@ restore_and_build() {
     -v minimal \
     "${package_args[@]}"
 }
+
+# Restore just the two new leaf packages. The consumer must get the matching
+# Schema, Client, Server and ASP.NET Core references transitively on either TFM.
+if [[ -n "$consumer_tfm" && "${package_version%%.*}" -ge 4 ]]; then
+  consumer="$work_dir/InteropConsumer"
+  mkdir "$consumer"
+  cat > "$consumer/InteropConsumer.csproj" <<EOF
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>$consumer_tfm</TargetFramework>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="SharpLink.DynamicClient" Version="[$package_version]" />
+    <PackageReference Include="SharpLink.Interop.JsonRpc" Version="[$package_version]" />
+  </ItemGroup>
+</Project>
+EOF
+  cat > "$consumer/Program.cs" <<'CS'
+using Microsoft.AspNetCore.Http;
+using SharpLink.Client;
+using SharpLink.DynamicClient;
+using SharpLink.Interop.JsonRpc;
+using SharpLink.Schema;
+using SharpLink.Server;
+
+await using var dispatcher = new JsonRpcBridgeDispatcher();
+System.Type[] types = [typeof(HttpContext), typeof(SharpLinkSchemaCodec), typeof(SharpLinkDynamicClient),
+                       typeof(SharpLinkClientBuilder), typeof(SharpLinkServerBuilder)];
+System.Console.WriteLine("INTEROP_CONSUMER_PASS " + string.Join<System.Type>(", ", types));
+CS
+  restore_and_build "$consumer/InteropConsumer.csproj"
+  python3 - "$consumer" "$consumer_tfm" "$ARTIFACT_DIR" "$package_version" <<'PYTHON'
+import json
+from pathlib import Path
+import sys
+from zipfile import ZipFile
+
+project, tfm, feed, version = sys.argv[1:]
+project = Path(project)
+assets = json.loads((project / "obj/project.assets.json").read_text(encoding="utf-8-sig"))["targets"][tfm]
+expected = {f"SharpLink.{name}/{version}" for name in (
+    "Abstractions", "Client", "Runtime", "Server", "DynamicClient", "Interop.JsonRpc", "Schema")}
+actual = {identity for identity in assets if identity.casefold().startswith("sharplink.")}
+if expected != actual:
+    raise SystemExit(f"Wrong interop dependencies: {sorted(actual ^ expected)}")
+for identity in sorted(expected):
+    package = identity.split("/")[0]
+    asset = f"lib/{tfm}/{package}.dll"
+    binary = project / f"bin/Release/{tfm}/{package}.dll"
+    with ZipFile(Path(feed) / f"{package}.{version}.nupkg") as candidate:
+        if asset not in assets[identity]["runtime"] or binary.read_bytes() != candidate.read(asset):
+            raise SystemExit(f"Wrong interop consumer assembly: {identity} ({tfm})")
+PYTHON
+  dotnet "$consumer/bin/Release/$consumer_tfm/InteropConsumer.dll"
+fi
 
 restore_and_build "$work_dir/QuickStart.Contracts/QuickStart.Contracts.csproj"
 restore_and_build "$work_dir/QuickStart.Server/QuickStart.Server.csproj"

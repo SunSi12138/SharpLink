@@ -5,6 +5,10 @@ internal sealed partial class SharpLinkClient
     /// <summary>Provides the cluster-specific portion of client connection routing.</summary>
     private interface IEndpointClusterRuntime
     {
+        SharpLinkClusterOptions Options { get; }
+        void TrackTask(Task task, string suffix);
+        bool HasInFlightConnections();
+        bool TryBeginResizeRetirement(ClientConnection connection);
         int ReadyConnectionCount { get; }
         int PendingCallCount { get; }
         int ActiveCallCount { get; }

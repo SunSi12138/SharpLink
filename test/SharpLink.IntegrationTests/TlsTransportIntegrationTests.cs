@@ -121,16 +121,13 @@ public class TlsTransportIntegrationTests
         await WaitUntilAsync(() =>
             concreteClient.ReadyConnectionCount != 0 &&
             concreteClient.ClusterState == SharpLinkClusterState.Ready);
-        try
-        {
-            _ = await proxy.Service.AddAsync(20, 22);
-            throw new InvalidOperationException("The new TLS session must not inherit the old binding.");
-        }
-        catch (SharpLinkException ex) when (ex.Code == SharpLinkErrorCode.Unavailable)
-        {
-        }
+        Ensure(client.GetVersionConnections().Single().TryGetConnection(out var replacement) &&
+               replacement.Session.PreparedBindingCount == 0, "TLS reconnect starts with a fresh session");
+        Ensure(await proxy.Service.AddAsync(20, 22).AsTask().WaitAsync(TimeSpan.FromSeconds(4)) == 42 &&
+               replacement.Session.PreparedBindingCount == 1, "the first call binds on the new TLS session");
         await proxy.PrepareAsync(TimeSpan.FromSeconds(4));
-        Ensure(await proxy.Service.AddAsync(20, 22) == 42, "TLS reconnect uses a new explicit preparation");
+        Ensure(replacement.Session.ContractBindOperationForDiagnostics == 1,
+            "the explicit preparation reuses the new TLS route");
     }
 
     [Test]
@@ -248,7 +245,7 @@ public class TlsTransportIntegrationTests
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
         using var acceptCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var acceptTask = listener.AcceptSocketAsync(acceptCts.Token).AsTask();
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseTcp(
                 IPAddress.Loopback.ToString(),
                 port,
@@ -278,7 +275,7 @@ public class TlsTransportIntegrationTests
         await using var first = await StartServerAsync(0, CreateServerOptions(certificate));
         await using var second = await StartServerAsync(0, CreateServerOptions(certificate));
         var tlsOptions = CreateClientOptions(string.Empty);
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(2))
             .UseEndpoints(
                 [
@@ -310,7 +307,7 @@ public class TlsTransportIntegrationTests
     }
 
     private static ISharpLinkClient CreateClient(int port, SslClientAuthenticationOptions options)
-        => SharpClientBuilder.Create().DisableRequestTimeout()
+        => SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), port, options, TimeSpan.FromSeconds(2))
             .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(2))
             .Build();

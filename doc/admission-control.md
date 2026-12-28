@@ -53,7 +53,7 @@ Server 包提供三个运行时控制入口：
 ```csharp
 ISharpLinkServer server = serverBuilder.Build();
 
-server.EnableAdmissionControl(options =>
+var enabled = server.EnableAdmissionControl(options =>
 {
     options.Global.UseConcurrency(256);
     options.Global.UseTokenBucket(rate =>
@@ -67,7 +67,13 @@ server.EnableAdmissionControl(options =>
     options.MaxQueueDelay = TimeSpan.FromSeconds(2);
 });
 
-server.UpdateAdmissionControl(options =>
+if (!enabled.Succeeded)
+{
+    Console.Error.WriteLine(enabled.FailureCode);
+    return;
+}
+
+var updated = server.UpdateAdmissionControl(options =>
 {
     // 回调描述完整的 N+1 Admission 配置，而不是增量 patch。
     options.Global.UseConcurrency(128);
@@ -81,10 +87,15 @@ server.UpdateAdmissionControl(options =>
     options.MaxQueueDelay = TimeSpan.FromSeconds(1);
 });
 
-server.DisableAdmissionControl();
+if (!updated.Succeeded)
+    Console.Error.WriteLine(updated.FailureCode);
+
+var disabled = server.DisableAdmissionControl();
+if (!disabled.Succeeded)
+    Console.Error.WriteLine(disabled.FailureCode);
 ```
 
-`EnableAdmissionControl` 只支持 Disabled → Enabled；已启用时再次调用会抛出 `InvalidOperationException`。`UpdateAdmissionControl` 只支持 Enabled → Enabled，并要求回调给出完整候选配置；Admission 已停用时调用也会抛出 `InvalidOperationException`。`DisableAdmissionControl` 执行 Enabled → Disabled，对已经停用的状态重复调用是幂等的。不支持这些入口的自定义 `ISharpLinkServer` 实现会抛出 `NotSupportedException`。
+`EnableAdmissionControl` 只支持 Disabled → Enabled，重复启用返回 `PublicationConflict`。`UpdateAdmissionControl` 需要完整候选配置，停用状态下更新返回 `ModeConflict`。`DisableAdmissionControl` 可重复调用。自定义 `ISharpLinkServer` 未实现相应能力时，调用返回 `UnsupportedByImplementation`。
 
 Enable 和 Update 都会在 publication/lifecycle 锁之外执行用户回调，并完成候选配置的校验、规则解析和运行时状态绑定。Update 还会记住它实际派生自哪个 source generation；进入短 writer 临界区后必须确认该 generation 仍然是 current，才会提交已准备好的 concurrency/rate/partition transition 并原子发布 N+1。若另一个 Update、Disable、Enable 或 Stop 已先改变当前状态，候选会失败并回收，不会自动 rebase，也不会把 losing candidate 的 `MaxPartitions`、`IdleTimeout`、并发目标、rate quota 或 selector namespace 变更留在 live state 中。
 

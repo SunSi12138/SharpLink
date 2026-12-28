@@ -112,7 +112,7 @@ internal sealed partial class RpcSession
                     _versionCandidate = change;
                     // Capture on the ordered reader, before Invalidate can remove a lagging peer's old route.
                     if (_preparedBindings.TryGetValue(change.Contract, out var route) &&
-                        route.Target == change.Original && route.Hash == change.Hash)
+                        route.Candidate is null && route.Target == change.Original && route.Hash == change.Hash)
                         _versionCandidateSource = route;
                 }
             }

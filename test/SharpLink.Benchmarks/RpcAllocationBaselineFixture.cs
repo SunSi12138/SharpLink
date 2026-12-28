@@ -76,7 +76,7 @@ internal sealed class RpcAllocationBaselineFixture : IAsyncDisposable
     {
         var service = new RpcAllocationBaselineService(concurrency, suspendHandler);
         var serverBuilder = SharpLinkServerBuilder.Create();
-        var clientBuilder = SharpClientBuilder.Create();
+        var clientBuilder = SharpLinkClientBuilder.Create();
         var name = $"sl-alloc-{Guid.NewGuid():N}";
         switch (transport)
         {

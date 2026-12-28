@@ -16,6 +16,16 @@ internal sealed partial class RpcSession
             // Once immutable negotiated options are published, every subsequent inbound frame uses the
             // Session limit while local metadata/error safety bounds remain unchanged.
             var negotiated = NegotiatedOptions;
+            if (_peerTransport is { } reverse && reverse.TryForward(ref buffer, out var incomplete))
+            {
+                if (incomplete)
+                {
+                    header = default;
+                    payload = default;
+                    return false;
+                }
+                continue;
+            }
             var read = negotiated is null
                 ? ProtocolV2FrameParser.TryReadFrame(
                     ref buffer,

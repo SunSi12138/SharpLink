@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Reflection;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace SharpLink.IntegrationTests;
@@ -217,32 +216,29 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
     private static SharpLinkMetadata Metadata(string label) => new(new KeyValuePair<string, string>("caller", label));
 
-    private sealed class NStudyUnarySiteObserver(long contract) : ISharpLinkServerInterceptor
+    private sealed class NStudyUnarySiteObserver(long contract) : ISharpLinkInterceptor
     {
-        private static readonly PropertyInfo LocalDeadline = typeof(SharpLinkCallContextSnapshot)
-            .GetProperty("LocalRpcDeadline", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        private static readonly PropertyInfo HasDeadline = LocalDeadline.PropertyType
-            .GetProperty("HasValue", BindingFlags.Instance | BindingFlags.NonPublic)!;
-
         internal ConcurrentQueue<(string? Label, RpcMethodDescriptor Method, string Connection, bool HasDeadline)> Calls { get; } = new();
-        public ValueTask InvokeAsync(SharpLinkServerInvocationContext context, SharpLinkServerInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             if (context.Method.ContractId == contract)
-                Calls.Enqueue((context.Metadata?.Single(item => item.Key == "caller").Value, context.Method,
-                    context.ConnectionId, (bool)HasDeadline.GetValue(LocalDeadline.GetValue(context))!));
-            return next(context);
+                Calls.Enqueue((context.Call.Metadata?.Single(item => item.Key == "caller").Value, context.Method,
+                    context.Call.SessionId ?? throw new InvalidOperationException("Missing server session."),
+                    context.GetRemainingDeadline().HasValue));
+            return next.InvokeAsync(request);
         }
     }
 
-    private sealed class NStudyUnarySiteClientObserver(long contract) : ISharpLinkClientInterceptor
+    private sealed class NStudyUnarySiteClientObserver(long contract) : ISharpLinkInterceptor
     {
         internal int Calls;
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             if (context.Method.ContractId == contract)
                 Interlocked.Increment(ref Calls);
-            return next(context);
+            return next.InvokeAsync(request);
         }
     }
 

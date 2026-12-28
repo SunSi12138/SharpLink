@@ -32,7 +32,7 @@ public sealed class EndpointSelectionRuntimeInteractionTests
         var invocation = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared).AsTask();
         var firstAttempt = await first.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
 
-        client.UpdateEndpointSelector(new FixedIndexSelector(2));
+        client.UpdateEndpointSelector(new FixedIndexSelector(2)).RequirePublished();
         await InjectErrorAsync(first, firstAttempt, SharpLinkErrorCode.Unavailable);
 
         var secondAttempt = await third.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
@@ -72,7 +72,7 @@ public sealed class EndpointSelectionRuntimeInteractionTests
             async () => await ClientInvokerTestHelper.InvokeUnaryAsync(client, prepared).ConfigureAwait(false));
         await admission.Entered;
 
-        client.UpdateEndpointSelector(new FixedIndexSelector(2));
+        client.UpdateEndpointSelector(new FixedIndexSelector(2)).RequirePublished();
         admission.Release();
 
         var admitted = await second.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
@@ -105,17 +105,13 @@ public sealed class EndpointSelectionRuntimeInteractionTests
                 var iteration = 0;
                 while (true)
                 {
-                    try
-                    {
-                        client.UpdateLoadBalancing((iteration++ & 1) == 0
-                            ? SharpLinkLoadBalancingStrategy.Random
-                            : SharpLinkLoadBalancingStrategy.RoundRobin);
-                        Interlocked.Increment(ref successfulPublications);
-                    }
-                    catch (InvalidOperationException)
-                    {
+                    var publication = client.UpdateLoadBalancing((iteration++ & 1) == 0
+                        ? SharpLinkLoadBalancingStrategy.Random
+                        : SharpLinkLoadBalancingStrategy.RoundRobin);
+                    if (publication.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed)
                         return;
-                    }
+                    publication.RequirePublished();
+                    Interlocked.Increment(ref successfulPublications);
                 }
             });
 
@@ -126,8 +122,9 @@ public sealed class EndpointSelectionRuntimeInteractionTests
             await writer.WaitAsync(TimeSpan.FromSeconds(2));
 
             var sealedSnapshot = client.GetEndpointSelectionPolicySnapshot();
-            EnsureThrows<InvalidOperationException>(() =>
-                client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.LeastPending));
+            Ensure(client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.LeastPending).FailureCode ==
+                SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
+                "the runtime must reject publication without changing the current policy");
             Ensure(client.GetEndpointSelectionPolicySnapshot() == sealedSnapshot,
                 "Dispose must seal publication without allowing a post-seal generation to appear");
         }
@@ -137,7 +134,7 @@ public sealed class EndpointSelectionRuntimeInteractionTests
         }
     }
 
-    private static void ConfigureThreeEndpointCluster(SharpClientBuilder builder)
+    private static void ConfigureThreeEndpointCluster(SharpLinkClientBuilder builder)
         => builder.UseCluster(options =>
         {
             options.MinReadyEndpoints = 3;
@@ -178,19 +175,5 @@ public sealed class EndpointSelectionRuntimeInteractionTests
         }
 
         public void Release() => _release.Set();
-    }
-
-    private static void EnsureThrows<TException>(Action action)
-        where TException : Exception
-    {
-        try
-        {
-            action();
-        }
-        catch (TException)
-        {
-            return;
-        }
-        throw new Exception($"expected {typeof(TException).Name}");
     }
 }

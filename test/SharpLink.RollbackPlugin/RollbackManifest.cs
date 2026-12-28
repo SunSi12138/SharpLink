@@ -5,6 +5,7 @@ using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using SharpLink.Abstractions;
+using SharpLink.Abstractions.Generated;
 
 [assembly: SharpLinkGeneratedAssemblyManifest(
     typeof(SharpLink.RollbackPlugin.RollbackManifest),

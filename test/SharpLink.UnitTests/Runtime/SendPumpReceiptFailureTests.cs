@@ -147,11 +147,18 @@ public sealed class SendPumpReceiptFailureTests
             boundary.ReleaseReturn();
             WriteRequest(boundary, 4);
             var following = Observe(session, boundary);
-            var last = CreateFrame(false, 5);
+            // Only another request is a FIFO suffix of the failing owner.
+            // A later response takes the higher-priority lane and is returned
+            // before that boundary, so its receipt must succeed in both cases.
+            var last = new CountingFrame();
+            WriteRequest(last, 5);
             var suffix = Observe(session, last);
+            var response = CreateFrame(false, 6);
+            var priorityReceipt = Observe(session, response);
             gate.Release();
             var followingFailure = await Capture(following);
             var suffixFailure = await Capture(suffix);
+            var responseFailure = await Capture(priorityReceipt);
             var cleanup = await Capture(session.DisposeAsync());
 
             var next = clock.NextLease;
@@ -164,6 +171,8 @@ public sealed class SendPumpReceiptFailureTests
             Ensure(session.QueuedSendBytes == 0 && sentinel.ReturnCount == 1 && timed.ReturnCount == 1 &&
                 boundary.ReturnCount == 1 && last.ReturnCount == 1,
                 "settled owners and queue credits must never be replayed");
+            Ensure(response.ReturnCount == 1 && responseFailure is null,
+                "the higher-priority response must be returned once and keep its successful receipt");
             Ensure(followingFailure is null, "a failed earlier receipt must not suppress a flushed receipt");
             Ensure(failWriter ? suffixFailure is SharpLinkException { Code: SharpLinkErrorCode.ConnectionClosed }
                               : suffixFailure is null,
@@ -186,8 +195,7 @@ public sealed class SendPumpReceiptFailureTests
         ProtocolV2FrameFlags flags = ProtocolV2FrameFlags.OneWay)
     {
         using var packet = owner.BeginPacketScope(ProtocolV2FrameType.Request, flags, id);
-        owner.GetSpan(ProtocolV2Constants.RequestPrefixBytes)[..ProtocolV2Constants.RequestPrefixBytes].Clear();
-        owner.Advance(ProtocolV2Constants.RequestPrefixBytes);
+        RpcSessionTestFixture.WriteRequestRoute(owner);
     }
 
     private static ValueTask Observe(RpcSession session, IRpcByteBufferWriter owner)

@@ -47,7 +47,7 @@ internal sealed class BenchmarkEnvironment : IAsyncDisposable
         Action<SharpLinkServerBuilder>? configureServer = null,
         Action<SharpLinkRuntimeOptions>? configureServerRuntime = null,
         Action<SharpLinkRuntimeOptions>? configureClientRuntime = null,
-        Func<int, SharpClientBuilder>? createClientBuilder = null,
+        Func<int, SharpLinkClientBuilder>? createClientBuilder = null,
         Action<ISharpLinkServer>? configureBuiltServer = null,
         Action<ISharpLinkClient>? configureBuiltClient = null,
         int expectedReadyConnections = 1)
@@ -76,7 +76,7 @@ internal sealed class BenchmarkEnvironment : IAsyncDisposable
             }
         }, shutdown.Token);
 
-        var client = createClientBuilder?.Invoke(port) ?? SharpClientBuilder.Create()
+        var client = createClientBuilder?.Invoke(port) ?? SharpLinkClientBuilder.Create()
             .UseTcp(IPAddress.Loopback.ToString(), port);
         client.DisableRequestTimeout();
         if (configureClientRuntime is not null)
@@ -129,7 +129,7 @@ internal sealed class BenchmarkEnvironment : IAsyncDisposable
             }
         }, CancellationToken.None);
 
-        var clientBuilder = SharpClientBuilder.Create()
+        var clientBuilder = SharpLinkClientBuilder.Create()
             .UseSharedMemory(name)
             .UseHeartbeat(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(10));
         clientBuilder.DisableRequestTimeout();
@@ -164,7 +164,7 @@ internal sealed class BenchmarkEnvironment : IAsyncDisposable
         serverBuilder.ReplaceService<IBenchmarkRpc>(localService);
         var server = serverBuilder.Build();
         var shutdown = new CancellationTokenSource();
-        var clientBuilder = SharpClientBuilder.Create()
+        var clientBuilder = SharpLinkClientBuilder.Create()
             .UseNamedPipe(name)
             .UseHeartbeat(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(10));
         clientBuilder.DisableRequestTimeout();

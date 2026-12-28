@@ -21,7 +21,7 @@ namespace SharpLink.Benchmarks;
 
 /// <summary>
 /// Issue #250 evidence runner for choosing a secure default concurrent-handshake bound.
-/// It compares a fixed candidate set using real SharpLink TLS + Protocol v2 handshakes in
+/// It compares a fixed candidate set using real SharpLink TLS + Protocol v3 handshakes in
 /// one loopback process, then runs a bounded simultaneous-connect burst to quantify rejection.
 /// </summary>
 public static class HandshakeDefaultEvidenceRunner
@@ -265,7 +265,7 @@ public static class HandshakeDefaultEvidenceRunner
 
     private static async Task ConnectOnceAsync()
     {
-        var client = SharpClientBuilder.Create()
+        var client = SharpLinkClientBuilder.Create()
             .UseTransport(new SocketClientTransportFactory(
                 new IPEndPoint(IPAddress.Loopback, TcpPort),
                 tlsOptions: CreateClientTlsOptions(),

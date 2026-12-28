@@ -40,7 +40,7 @@ public sealed class DynamicAdmissionUpdateResourceRegressionTests
                 options.MaxQueuedCalls = 2;
                 options.MaxQueuedBytes = 64 * 1024;
                 options.MaxQueueDelay = TimeSpan.FromSeconds(5);
-            });
+            }).RequirePublished();
             var replacement = harness.Server.CurrentAdmissionProgramForTests
                 ?? throw new Exception("runtime update must publish N+1");
             Ensure(!ReferenceEquals(source, replacement) && source.IsRetired,
@@ -130,7 +130,7 @@ public sealed class DynamicAdmissionUpdateResourceRegressionTests
                 options.MaxQueuedBytes = 32 * 1024;
                 options.MaxQueueDelay = TimeSpan.FromSeconds(5);
                 options.QueueOneWayCalls = true;
-            });
+            }).RequirePublished();
             replacement = harness.Server.CurrentAdmissionProgramForTests
                 ?? throw new Exception("stream update regression requires N+1");
 
@@ -163,7 +163,7 @@ public sealed class DynamicAdmissionUpdateResourceRegressionTests
             Ensure(await recovery.AddAsync(20, 22) == 42,
                 "queued-stream update must leave the connection reusable");
 
-            publicServer.DisableAdmissionControl();
+            publicServer.DisableAdmissionControl().RequirePublished();
             await WaitUntilAsync(() => replacement.IsReclaimed,
                 "N+1 must reclaim after final disable");
             AssertAdmissionKernelEmpty(kernel, "runtime-updated queued stream");
@@ -177,13 +177,9 @@ public sealed class DynamicAdmissionUpdateResourceRegressionTests
                 await ObserveTerminalAsync(queued);
             if (harness.Server.CurrentAdmissionProgramForTests is not null)
             {
-                try
-                {
-                    publicServer.DisableAdmissionControl();
-                }
-                catch (InvalidOperationException)
-                {
-                }
+                var result = publicServer.DisableAdmissionControl();
+                if (result.FailureCode != SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed)
+                    result.RequirePublished();
             }
         }
     }
@@ -367,7 +363,7 @@ public sealed class DynamicAdmissionUpdateResourceRegressionTests
             int port,
             Action<SharpLinkRuntimeOptions>? runtimeConfigure)
         {
-            var builder = SharpClientBuilder.Create().DisableRequestTimeout()
+            var builder = SharpLinkClientBuilder.Create().DisableRequestTimeout()
                 .UseHeartbeat(TimeSpan.FromMilliseconds(250), TimeSpan.FromSeconds(5));
             if (runtimeConfigure is not null)
                 builder.UseRuntime(runtimeConfigure);

@@ -10,7 +10,7 @@ public sealed partial class StaticEndpointIntegrationTests
         await using var second = await TcpServerScope.StartAsync("second");
         var counter = new RuntimeSelectionConnectCounter();
         var sockets = SharpLinkTransportFactories.Sockets();
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseEndpoints(
                 [Endpoint("first", first.Port), Endpoint("second", second.Port)],
                 endpoint => new RuntimeSelectionCountingTransportFactory(sockets(endpoint), counter))
@@ -30,7 +30,7 @@ public sealed partial class StaticEndpointIntegrationTests
         var service = (await PrepareBalancedProxyAsync(client)).Service;
         Ensure(await service.GetEndpointIdAsync() == "first", "initial selector should route to first endpoint");
 
-        client.UpdateEndpointSelector(new PreferEndpointSelector("second"));
+        client.UpdateEndpointSelector(new PreferEndpointSelector("second")).RequirePublished();
         var calls = new Task<string>[64];
         for (var index = 0; index < calls.Length; index++)
             calls[index] = service.GetEndpointIdAsync().AsTask();
@@ -42,7 +42,7 @@ public sealed partial class StaticEndpointIntegrationTests
         Ensure(((SharpLinkClient)client).ReadyConnectionCount == 2,
             "runtime selector publication must not disturb Ready static connections");
 
-        client.UpdateEndpointSelector(new InvalidSelector());
+        client.UpdateEndpointSelector(new InvalidSelector()).RequirePublished();
         var invalid = await EnsureThrowsSharpLink(
             service.GetEndpointIdAsync().AsTask(),
             "runtime invalid static selector");
@@ -51,7 +51,7 @@ public sealed partial class StaticEndpointIntegrationTests
         Ensure(counter.Count == 2,
             "an invalid runtime selector result must fail only the call and must not reconnect topology");
 
-        client.UpdateEndpointSelector(new PreferEndpointSelector("second"));
+        client.UpdateEndpointSelector(new PreferEndpointSelector("second")).RequirePublished();
         Ensure(await service.GetEndpointIdAsync() == "second",
             "a later valid generation should recover routing after an invalid selector generation");
     }

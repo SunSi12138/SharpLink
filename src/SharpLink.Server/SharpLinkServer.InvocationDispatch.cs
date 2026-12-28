@@ -572,11 +572,6 @@ internal sealed partial class SharpLinkServer
         try
         {
             await invokeTask.ConfigureAwait(false);
-            if (callContext is SharpLinkServerInvocationContext
-                {
-                    Status: SharpLinkInvocationStatus.Pending
-                } interceptorContext)
-                interceptorContext.Status = SharpLinkInvocationStatus.Succeeded;
             if (TryClaimCallCompletion(callState))
             {
                 await session.SendPacketWithBackpressureAsync(
@@ -649,11 +644,6 @@ internal sealed partial class SharpLinkServer
         {
             await invokeTask.ConfigureAwait(false);
             callState.CompleteDeferredMetrics();
-            if (callContext is SharpLinkServerInvocationContext
-                {
-                    Status: SharpLinkInvocationStatus.Pending
-                } interceptorContext)
-                interceptorContext.Status = SharpLinkInvocationStatus.Succeeded;
             if (!TryClaimCallCompletion(callState))
             {
                 ownsWriter = false;

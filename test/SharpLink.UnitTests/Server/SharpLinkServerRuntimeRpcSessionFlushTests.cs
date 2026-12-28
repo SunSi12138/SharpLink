@@ -43,7 +43,7 @@ public partial class SharpLinkServerInvocationTests
             TaskScheduler.Default);
 
         Task? stopTask = null;
-        Task? updateTask = null;
+        Task<SharpLinkRuntimeConfigurationUpdateResult>? updateTask = null;
         try
         {
             await registryHeld.Task.WaitAsync(TimeSpan.FromSeconds(2));
@@ -59,7 +59,7 @@ public partial class SharpLinkServerInvocationTests
             updateTask = Task.Run(() =>
             {
                 updateStarted.TrySetResult();
-                server.UpdateRpcSessionFlushPolicy(2048, TimeSpan.FromMilliseconds(2));
+                return server.UpdateRpcSessionFlushPolicy(2048, TimeSpan.FromMilliseconds(2));
             });
             await updateStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
             await Task.Yield();
@@ -75,17 +75,8 @@ public partial class SharpLinkServerInvocationTests
             await registryOwner.WaitAsync(TimeSpan.FromSeconds(2));
         }
 
-        var rejected = false;
-        try
-        {
-            await updateTask!.WaitAsync(TimeSpan.FromSeconds(2));
-        }
-        catch (InvalidOperationException)
-        {
-            rejected = true;
-        }
-
-        Ensure(rejected,
+        var result = await updateTask!.WaitAsync(TimeSpan.FromSeconds(2));
+        Ensure(result.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
             "the update queued behind the stop owner must be rejected after the lifecycle boundary advances");
         Ensure(server.GetRpcSessionFlushPolicySnapshot() == initial,
             "a stop-rejected flush update must leave the generation unchanged");

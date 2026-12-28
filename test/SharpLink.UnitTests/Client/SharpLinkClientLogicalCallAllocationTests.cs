@@ -1,4 +1,3 @@
-using System.Reflection;
 using SharpLink.Client;
 using SharpLink.UnitTests.Runtime;
 
@@ -62,7 +61,7 @@ public sealed class SharpLinkClientLogicalCallAllocationTests
         // allocation decision belongs to the captured generation: a live re-read here could select
         // an intercepted pipeline while the control carries no shared deadline state.
         var capturedBeforeReplacement = CaptureInterceptorGeneration(client);
-        Ensure(capturedBeforeReplacement.Count == 0, "the client starts without interceptors");
+        Ensure(capturedBeforeReplacement.Snapshot is null, "the client starts without interceptors");
         client.TryReplaceInterceptors([new NoOpInterceptor()]).RequirePublished();
 
         var staleControl = Resolve(
@@ -71,7 +70,7 @@ public sealed class SharpLinkClientLogicalCallAllocationTests
             "an interceptor published after the capture belongs to the next logical call");
 
         var live = CaptureInterceptorGeneration(client);
-        Ensure(live.Count == 1, "the replaced generation publishes one interceptor");
+        Ensure(live.Snapshot is not null && ((SharpLinkClient)client).TypedInterceptors.GetSnapshot().Count == 1, "the replaced generation publishes one interceptor");
         var interceptedControl = Resolve(client, RpcMethodKind.Unary, hasClientStreams: false, live);
         Ensure(interceptedControl.LogicalCall is not null,
             "a captured interceptor pipeline must share the logical deadline state");
@@ -83,7 +82,7 @@ public sealed class SharpLinkClientLogicalCallAllocationTests
         SharpLinkClient client,
         RpcMethodKind kind,
         bool hasClientStreams,
-        SharpLinkClient.ClientInterceptorGeneration interceptors)
+        SharpLinkClient.TypedInterceptorSelection interceptors)
     {
         var method = new RpcMethodDescriptor(
             ContractId: 1,
@@ -95,22 +94,18 @@ public sealed class SharpLinkClientLogicalCallAllocationTests
             MethodTimeout: TimeSpan.FromSeconds(5),
             IsIdempotent: kind is RpcMethodKind.Unary);
         return client.ResolveCallControlForInvocation(
-            method, metadata: null, includeClientDefault: false, interceptors);
+            method, metadata: null, includeClientDefault: false, typedSelection: interceptors);
     }
 
-    private static SharpLinkClient.ClientInterceptorGeneration CaptureInterceptorGeneration(
+    private static SharpLinkClient.TypedInterceptorSelection CaptureInterceptorGeneration(
         SharpLinkClient client)
-        => (SharpLinkClient.ClientInterceptorGeneration)(typeof(SharpLinkClient).GetField(
-                "_clientInterceptorGeneration",
-                BindingFlags.Instance | BindingFlags.NonPublic)
-            ?.GetValue(client) ?? throw new Exception("cannot find the interceptor generation field"));
+        => new(client.TypedInterceptors.Capture());
 
-    private sealed class NoOpInterceptor : ISharpLinkClientInterceptor
+    private sealed class NoOpInterceptor : ISharpLinkInterceptor
     {
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
-            => next(context);
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+            => next.InvokeAsync(request);
     }
 
     private static void Ensure(bool condition, string message)

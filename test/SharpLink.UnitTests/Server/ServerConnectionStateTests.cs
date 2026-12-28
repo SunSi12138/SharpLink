@@ -256,7 +256,7 @@ public class ServerConnectionStateTests
 
             Ensure(!borrow.CanPrepareDispatch() && !borrow.TryEnterExecution(isStream: false, out _, out _) &&
                    table.Snapshot() == (ContractBindingWire.BindingLimit - 1, 1, 1) &&
-                   !table.TryInstall(live, out _), "an old physical borrower still occupies one of the 64 slots");
+                   !table.TryInstall(live, out _), "an old physical borrower still occupies one of the binding slots");
             var notices = new long[ContractBindingWire.BindingLimit];
             Ensure(table.TakeInvalidated(notices) == 1 && notices[0] == original && table.TakeInvalidated(notices) == 0,
                 "growth preserves the queued notice for the exact original token");

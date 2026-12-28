@@ -1,0 +1,175 @@
+namespace SharpLink.Runtime;
+
+/// <summary>
+/// A logical reverse direction on one authenticated physical transport. Its reader owns
+/// a bounded inbox, never the socket. Its vectored writer submits complete encoded frames
+/// to the physical send pump. No second reader or writer can race the physical transport.
+/// </summary>
+internal sealed partial class ReversePeerTransport : ITransportConnection, IVectoredWriteTransport
+{
+    // Logical control frames have no RPC request parity (binding transactions also
+    // have their own sequence space). 0x40..0x50 and 0xb4..0xbe are the corresponding
+    // reverse control opcodes. Unknown opcodes remain errors in the ordinary parser.
+    private const byte ControlDirection = 0x40;
+    private readonly Pipe _inbox;
+    private readonly Lock _gate = new();
+    private bool _closed;
+    private Task? _pendingFlush;
+
+    internal ReversePeerTransport(RpcSession physical)
+    {
+        Physical = physical;
+        var high = (long)physical.RuntimeContext.FlowControl.ConnectionReceiveWindowBytes +
+                   physical.RuntimeContext.FlowControl.MaxSendQueueBytes +
+                   physical.NegotiatedMaxFramePayloadBytes;
+        _inbox = new Pipe(new System.IO.Pipelines.PipeOptions(pauseWriterThreshold: high,
+            resumeWriterThreshold: high / 2, useSynchronizationContext: false));
+    }
+
+    internal RpcSession Physical { get; }
+    // The listener snapshots the outer identity before starting the reverse client.
+    // The reverse handshake authenticates the listener independently.
+    internal DateTimeOffset? RequestCredentialExpiresAt { get; set; }
+    internal void ConfigureProtocol(SharpLinkProtocolOptions options)
+    {
+        var limits = Physical.RuntimeContext.Protocol;
+        options.MaxFramePayloadBytes = Physical.NegotiatedMaxFramePayloadBytes;
+        options.HandshakeTimeout = limits.HandshakeTimeout;
+        options.MaxHandshakeBindEntries = limits.MaxHandshakeBindEntries;
+        options.MaxMetadataBytes = limits.MaxMetadataBytes;
+        options.MaxErrorMessageBytes = limits.MaxErrorMessageBytes;
+        options.MaxPendingRequestsPerConnection = limits.MaxPendingRequestsPerConnection;
+        options.MaxConcurrentStreamsPerConnection = limits.MaxConcurrentStreamsPerConnection;
+    }
+
+    public string Id => Physical.Id;
+    public EndPoint? LocalEndPoint => Physical.LocalEndPoint;
+    public EndPoint? RemoteEndPoint => Physical.RemoteEndPoint;
+    public PipeReader Input => _inbox.Reader;
+    // SendPump uses IVectoredWriteTransport exclusively. A fallback must never write
+    // directly to the socket or silently discard data.
+    public PipeWriter Output { get; } = new UnsupportedWriter();
+
+    public async ValueTask<FlushResult> WriteVectoredAsync(
+        ReadOnlyMemory<ReadOnlyMemory<byte>> segments, CancellationToken cancellationToken = default)
+    {
+        for (var i = 0; i < segments.Length; i++)
+            await Physical.ForwardPeerFrameAsync(segments.Span[i], cancellationToken).ConfigureAwait(false);
+        return new FlushResult(isCanceled: false, isCompleted: false);
+    }
+
+    private static bool UsesParity(ProtocolV2FrameType type) => type is
+        ProtocolV2FrameType.Request or ContractBindingWire.OneWayInputRequest or
+        ProtocolV2FrameType.Response or ProtocolV2FrameType.Cancel or
+        ProtocolV2FrameType.StreamData or ProtocolV2FrameType.StreamComplete or
+        ProtocolV2FrameType.WindowUpdate or ProtocolV2FrameType.HealthCheck or
+        ProtocolV2FrameType.HealthResponse;
+
+    internal static void EncodeDirection(Span<byte> frame)
+    {
+        if (!UsesParity((ProtocolV2FrameType)frame[1]))
+            frame[1] ^= ControlDirection;
+        else if ((BinaryPrimitives.ReadUInt64LittleEndian(frame[8..]) & 1) != 0)
+            throw Invalid("Reverse calls require even request IDs.");
+    }
+
+    // Invoked only by the owner of the physical PipeReader. A partial frame is left
+    // untouched so that the reader can ask the transport for the remaining bytes.
+    internal bool TryForward(ref ReadOnlySequence<byte> buffer, out bool incomplete)
+    {
+        incomplete = false;
+        const int size = ProtocolV3Constants.HeaderBytes;
+        if (buffer.Length < size)
+            return false;
+        Span<byte> header = stackalloc byte[size];
+        buffer.Slice(0, size).CopyTo(header);
+        var type = (ProtocolV2FrameType)header[1];
+        if (UsesParity(type))
+        {
+            var id = BinaryPrimitives.ReadUInt64LittleEndian(header[8..]);
+            if (id == 0)
+                throw Invalid("Peer call ID must not be zero.");
+            var reverse = (id & 1) == 0;
+            if (ContractBindingWire.IsRequestFrame(type) &&
+                reverse != (Physical.TransportRole == PeerTransportRole.Dialer))
+                throw Invalid("Request ID has the wrong parity for its transport role.");
+            if (!reverse)
+                return false;
+        }
+        else
+        {
+            if (header[1] is not (>= 0x40 and <= 0x50 or >= 0xb4 and <= 0xbe))
+                return false;
+            header[1] ^= ControlDirection;
+            if (UsesParity((ProtocolV2FrameType)header[1]))
+                throw Invalid("Call frames cannot use reverse control opcodes.");
+        }
+
+        var length = BinaryPrimitives.ReadInt32LittleEndian(header[4..]);
+        if (header[0] != ProtocolV3Constants.Magic || (uint)length > Physical.NegotiatedMaxFramePayloadBytes)
+            throw Invalid("Invalid reverse peer frame header.");
+        if (buffer.Length < size + length)
+        {
+            incomplete = true;
+            return true;
+        }
+
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_closed, this);
+            var writer = _inbox.Writer;
+            writer.Write(header);
+            foreach (var segment in buffer.Slice(size, length))
+                writer.Write(segment.Span);
+            var flush = writer.FlushAsync();
+            // Never suspend the physical reader on application admission. A peer that
+            // exceeds the bounded inbox after exhausting stream credit must reconnect.
+            if (!flush.IsCompleted)
+            {
+                _pendingFlush = flush.AsTask();
+                throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Reverse peer inbox is full.");
+            }
+            if (flush.GetAwaiter().GetResult().IsCompleted)
+                throw new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "Reverse peer was closed.");
+        }
+        Physical.MarkActive();
+        buffer = buffer.Slice(size + length);
+        return true;
+    }
+
+    private static SharpLinkException Invalid(string message)
+        => new SharpLinkProtocolViolationException(ProtocolViolationReason.MalformedFrame, message);
+
+    public async ValueTask DisposeAsync()
+    {
+        lock (_gate)
+        {
+            if (_closed)
+                return;
+            _closed = true;
+        }
+        try
+        {
+            await _inbox.Reader.CompleteAsync().ConfigureAwait(false);
+            if (_pendingFlush is not null)
+                await _pendingFlush.ConfigureAwait(false);
+            await _inbox.Writer.CompleteAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            if (Physical.IsConnected)
+                Physical.NotifyDisconnected();
+        }
+    }
+
+    private sealed class UnsupportedWriter : PipeWriter
+    {
+        public override void Advance(int bytes) => throw new NotSupportedException();
+        public override Memory<byte> GetMemory(int sizeHint = 0) => throw new NotSupportedException();
+        public override Span<byte> GetSpan(int sizeHint = 0) => throw new NotSupportedException();
+        public override ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+        public override void CancelPendingFlush() { }
+        public override void Complete(Exception? exception = null) { }
+    }
+}

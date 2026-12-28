@@ -126,7 +126,7 @@ public sealed class PendingClockReentryTests
         // Keep the inline call live so its return cannot occupy the local pool's
         // fast slot before the cancellation below returns the original paged call.
         var page = PendingRequestTableTestFixture.CapturePage(table, 0);
-        var original = page?.GetValue(2);
+        var original = page?.GetValue(1);
         RpcRequestOperation<int>? next = null;
         long nextId = 0;
         clock.OnSample = () =>
@@ -137,10 +137,10 @@ public sealed class PendingClockReentryTests
             next = table.Rent<int>(out nextId);
         };
 
-        if (table.Dispatch(id, ref payload) || next is null || nextId != id + 256 || !table.Contains(nextId))
+        if (table.Dispatch(id, ref payload) || next is null || nextId != id + 2 * 256 || !table.Contains(nextId))
             throw new InvalidOperationException("The old response reached the new request at the same offset");
         if (page is null || original is null || !ReferenceEquals(page, PendingRequestTableTestFixture.CapturePage(table, 1)) ||
-            !ReferenceEquals(original, page.GetValue(2)))
+            !ReferenceEquals(original, page.GetValue(1)))
             throw new InvalidOperationException("Expected both the physical array and call to be reused");
         await ExpectCancellation(first, cancellation.Token);
         if (!table.Dispatch(inlineId, ref payload))
@@ -165,10 +165,10 @@ public sealed class PendingClockReentryTests
         {
             cancellation.Cancel();
             await ExpectCancellation(stream, cancellation.Token);
-            for (var skip = 0; skip < 253; skip++)
+            for (var skip = 0; skip < 254; skip++)
                 table.AllocateRequestId();
             var next = table.Rent<int>(out var nextId);
-            if (nextId != 256 || PendingRequestTableTestFixture.CapturePage(table, 0) is not null)
+            if ((nextId >> 1) != 256 || PendingRequestTableTestFixture.CapturePage(table, 0) is not null)
                 throw new InvalidOperationException("Expected the cancelled upload page to be detached.");
 
             // Dispatch holds the inline completion gate during the clock sample.
@@ -272,10 +272,9 @@ public sealed class PendingClockReentryTests
         var writer = session.RentFrameWriter();
         using (writer.BeginPacketScope(ProtocolV2FrameType.Request, ProtocolV2FrameFlags.Cancellable, (ulong)id))
         {
-            var prefix = writer.GetSpan(ProtocolV2Constants.RequestPrefixBytes);
-            BinaryPrimitives.WriteInt64LittleEndian(prefix, 1);
-            BinaryPrimitives.WriteInt64LittleEndian(prefix[8..], 1);
-            writer.Advance(ProtocolV2Constants.RequestPrefixBytes);
+            var prefix = writer.GetSpan(ProtocolV3Constants.RequestPrefixBytes);
+            BinaryPrimitives.WriteUInt64LittleEndian(prefix, RpcRouteId.Pack(1, 1).RawValue);
+            writer.Advance(ProtocolV3Constants.RequestPrefixBytes);
         }
         return session.PrepareOutboundFrame(writer, default);
     }

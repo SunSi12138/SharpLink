@@ -14,6 +14,7 @@ public partial class RpcGenerator
         sb.AppendLine("using System.Reflection;");
         sb.AppendLine("using System.Runtime.CompilerServices;");
         sb.AppendLine("using SharpLink.Abstractions;");
+        sb.AppendLine("using SharpLink.Abstractions.Generated;");
         sb.AppendLine();
         sb.AppendLine("namespace SharpLink.Generated;");
         sb.AppendLine();

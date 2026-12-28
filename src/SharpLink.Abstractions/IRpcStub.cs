@@ -1,4 +1,4 @@
-namespace SharpLink.Abstractions;
+namespace SharpLink.Abstractions.Generated;
 
 /// <summary>Provides the prepared execution entries of one generated server contract.</summary>
 public interface IRpcStub

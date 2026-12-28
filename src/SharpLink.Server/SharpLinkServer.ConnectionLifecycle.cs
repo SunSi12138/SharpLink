@@ -12,7 +12,7 @@ internal sealed partial class SharpLinkServer
         ServerConnectionState? connectionState = null;
         try
         {
-            // The handshake slot covers TLS, the Protocol v2 handshake, and application
+            // The handshake slot covers TLS, the Protocol v3 handshake, and application
             // authentication. It is released exactly once: at the Ready transition, or by
             // the terminal cleanup below when the connection fails before Ready.
             if (!_connectionAdmission.TryAcquireHandshake(connectionLease))
@@ -59,6 +59,8 @@ internal sealed partial class SharpLinkServer
                 _runtimeContext.TimeProvider,
                 _maxConcurrentCallsPerConnection,
                 plainRequestPermitAdmission: _callAdmission);
+            if (PeerOptions is not null)
+                session.OfferPeerRpc([]);
             connectionState.MarkSessionLoopStarted();
             connection = null;
             await ReplaceConnectionAsync(connectionState).ConfigureAwait(false);
@@ -120,7 +122,7 @@ internal sealed partial class SharpLinkServer
             SharpLinkAuthenticationResult authResult;
             try
             {
-                authResult = await ProcessHandshakeAsync(session, desiredSession, handshakeCts.Token);
+                authResult = await ProcessHandshakeAsync(connection, desiredSession, handshakeCts.Token);
             }
             catch (OperationCanceledException) when (handshakeTimeoutCts.IsCancellationRequested && !ct.IsCancellationRequested)
             {
@@ -172,12 +174,17 @@ internal sealed partial class SharpLinkServer
                 return;
             }
 
-            // The handshake (TLS + Protocol v2 + authentication) is complete: release the
+            // The handshake (TLS + Protocol v3 + authentication) is complete: release the
             // handshake slot while the connection slot follows the full connection lifetime.
             connectionLease.ReleaseHandshake();
 
+            FlushDeferredInvalidations(connection);
             hasConnected = true;
+            if (PeerOptions is { } peers && session.OpenReverseTransport() is { } reverse)
+                TrackFrameworkTask(RunPeerAsync(connection, peers, reverse), "ReversePeerClient");
             session.NotifyConnected();
+            if (session.ReverseTransport is { } peerTransport)
+                peerTransport.BindRetirement(connection.DrainReverseServerAsync);
             LogClientConnected(_logger);
             await ProcessRequestLoop(connection);
         }

@@ -247,7 +247,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             options.MaxQueuedBytes = 64 * 1024;
             options.MaxQueueDelay = TimeSpan.FromSeconds(30);
             options.QueueOneWayCalls = true;
-        });
+        }).RequirePublished();
         var holder = await server.CurrentAdmissionProgramForTests!.Controller.AcquireAsync(
             new SharpLinkAdmissionContext(101, 202, RpcMethodKind.Unary, "test-holder", null, null),
             1, false, default, CancellationToken.None);

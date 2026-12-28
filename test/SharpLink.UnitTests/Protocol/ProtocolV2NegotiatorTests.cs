@@ -11,7 +11,7 @@ public class ProtocolV2NegotiatorTests
     {
         var providers = Bindings("client-first", "client-second");
         var policy = ProtocolV2NegotiationPolicy.Create(
-            ProtocolV2Constants.MinorVersion,
+            ProtocolV3Constants.MinorVersion,
             ProtocolV2Negotiator.AlwaysImplementedCapabilities | ProtocolV2Capabilities.Compression,
             8192,
             2048,
@@ -24,7 +24,7 @@ public class ProtocolV2NegotiatorTests
             ProtocolV2Capabilities.Metadata | ProtocolV2Capabilities.Compression,
             authentication);
 
-        Ensure(offer.MinorVersion == ProtocolV2Constants.MinorVersion,
+        Ensure(offer.MinorVersion == ProtocolV3Constants.MinorVersion,
             "the implemented policy must advertise the current minor version");
         Ensure(offer.SupportedCapabilities == policy.SupportedCapabilities,
             "the client offer must publish the complete explicit local policy");
@@ -68,7 +68,7 @@ public class ProtocolV2NegotiatorTests
         {
             () => CreatePolicy((ProtocolV2Capabilities)(1UL << 63)),
             () => CreatePolicy(ProtocolV2Capabilities.None,
-                minorVersion: checked((ushort)(ProtocolV2Constants.MinorVersion + 1))),
+                minorVersion: checked((ushort)(ProtocolV3Constants.MinorVersion + 1))),
             () => CreatePolicy(ProtocolV2Capabilities.None,
                 maxFramePayloadBytes: SharpLinkProtocolOptions.MinMaxFramePayloadBytes - 1),
             () => CreatePolicy(ProtocolV2Capabilities.None,
@@ -220,17 +220,17 @@ public class ProtocolV2NegotiatorTests
             {
                 Offer = CreatePolicy(
                     ProtocolV2Capabilities.None,
-                    minorVersion: ProtocolV2Constants.MinorVersion,
+                    minorVersion: ProtocolV3Constants.MinorVersion,
                     maxFramePayloadBytes: 8192,
                     streamReceiveWindowBytes: 4096,
                     connectionReceiveWindowBytes: 8192),
                 Server = CreatePolicy(
                     ProtocolV2Capabilities.None,
-                    minorVersion: ProtocolV2Constants.MinorVersion,
+                    minorVersion: ProtocolV3Constants.MinorVersion,
                     maxFramePayloadBytes: 4096,
                     streamReceiveWindowBytes: 2048,
                     connectionReceiveWindowBytes: 4096),
-                ExpectedMinor = ProtocolV2Constants.MinorVersion,
+                ExpectedMinor = ProtocolV3Constants.MinorVersion,
                 ExpectedFrame = 4096,
                 ExpectedStream = 2048,
                 ExpectedConnection = 4096
@@ -239,17 +239,17 @@ public class ProtocolV2NegotiatorTests
             {
                 Offer = CreatePolicy(
                     ProtocolV2Capabilities.None,
-                    minorVersion: ProtocolV2Constants.MinorVersion,
+                    minorVersion: ProtocolV3Constants.MinorVersion,
                     maxFramePayloadBytes: SharpLinkProtocolOptions.MinMaxFramePayloadBytes,
                     streamReceiveWindowBytes: 1,
                     connectionReceiveWindowBytes: 1),
                 Server = CreatePolicy(
                     ProtocolV2Capabilities.None,
-                    minorVersion: ProtocolV2Constants.MinorVersion,
+                    minorVersion: ProtocolV3Constants.MinorVersion,
                     maxFramePayloadBytes: SharpLinkProtocolOptions.MaxMaxFramePayloadBytes,
                     streamReceiveWindowBytes: int.MaxValue,
                     connectionReceiveWindowBytes: int.MaxValue),
-                ExpectedMinor = ProtocolV2Constants.MinorVersion,
+                ExpectedMinor = ProtocolV3Constants.MinorVersion,
                 ExpectedFrame = SharpLinkProtocolOptions.MinMaxFramePayloadBytes,
                 ExpectedStream = 1,
                 ExpectedConnection = 1
@@ -477,7 +477,7 @@ public class ProtocolV2NegotiatorTests
         var serverProviders = Bindings("server-only", "shared");
         var offeredCapabilities = RpcSessionProtocolRules.RecognizedCapabilities;
         var offer = new ProtocolV2HandshakeRequest(
-            ProtocolV2Constants.MinorVersion,
+            ProtocolV3Constants.MinorVersion,
             offeredCapabilities,
             ProtocolV2Capabilities.Metadata | ProtocolV2Capabilities.FlowControl,
             16384,
@@ -488,7 +488,7 @@ public class ProtocolV2NegotiatorTests
         var serverPolicy = CreatePolicy(
             offeredCapabilities,
             serverProviders,
-            minorVersion: ProtocolV2Constants.MinorVersion,
+            minorVersion: ProtocolV3Constants.MinorVersion,
             maxFramePayloadBytes: 8192,
             streamReceiveWindowBytes: 4096,
             connectionReceiveWindowBytes: 8192);
@@ -568,7 +568,7 @@ public class ProtocolV2NegotiatorTests
         ProtocolV2Capabilities required,
         IReadOnlyList<SharpLinkCompressionProviderBinding> providers)
         => new(
-            ProtocolV2Constants.MinorVersion,
+            ProtocolV3Constants.MinorVersion,
             supported,
             required,
             8192,
@@ -580,7 +580,7 @@ public class ProtocolV2NegotiatorTests
     private static ProtocolV2NegotiationPolicy CreatePolicy(
         ProtocolV2Capabilities supported,
         IReadOnlyList<SharpLinkCompressionProviderBinding>? providers = null,
-        ushort minorVersion = ProtocolV2Constants.MinorVersion,
+        ushort minorVersion = ProtocolV3Constants.MinorVersion,
         int maxFramePayloadBytes = 8192,
         int streamReceiveWindowBytes = 2048,
         int connectionReceiveWindowBytes = 4096)

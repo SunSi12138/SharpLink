@@ -348,7 +348,7 @@ public class SendStreamChunkKnownSizeTests
             Ensure(header.RequestId == expectedRequestId, "every frame must retain the request id");
             payloads.Add(payload.ToArray());
         }
-        Ensure(remaining.IsEmpty, "the output must contain only complete Protocol v2 frames");
+        Ensure(remaining.IsEmpty, "the output must contain only complete Protocol v3 frames");
         output.Reader.AdvanceTo(read.Buffer.End);
         return payloads;
     }

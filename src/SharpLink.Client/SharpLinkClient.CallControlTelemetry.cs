@@ -2,12 +2,6 @@ namespace SharpLink.Client;
 
 internal sealed partial class SharpLinkClient
 {
-    // Every entry point captures the interceptor generation exactly once and uses that same
-    // snapshot for both the shared-state allocation decision and the executed pipeline, so a
-    // runtime interceptor replacement cannot select an intercepted pipeline without shared state.
-    internal ClientInterceptorGeneration CaptureInterceptorGenerationForInvocation()
-        => Volatile.Read(ref _clientInterceptorGeneration);
-
     internal RpcGeneratedUnaryInterceptors? CaptureTypedInterceptors(in RpcMethodDescriptor method)
         => TypedInterceptors.Capture() is { } snapshot && snapshot.AppliesTo(in method) ? snapshot : null;
 
@@ -15,11 +9,10 @@ internal sealed partial class SharpLinkClient
         RpcMethodDescriptor method,
         SharpLinkMetadata? metadata,
         bool includeClientDefault,
-        ClientInterceptorGeneration interceptors,
         in SharpLinkParentDeadline parent = default, RpcMetricIdentity? metricIdentity = null,
         TypedInterceptorSelection typedSelection = default)
     {
-        ArgumentNullException.ThrowIfNull(interceptors);
+        var interceptors = typedSelection.Captured ? typedSelection.Snapshot : CaptureTypedInterceptors(in method);
         var lifetimeSource = ClientCallLifetimeSource.None;
         try
         {
@@ -31,9 +24,13 @@ internal sealed partial class SharpLinkClient
                 ref lifetimeSource,
                 allocateSharedLogicalCall: MayObserveSharedLogicalCallAcrossParticipants(method, interceptors),
                 parent: in parent);
-            return CaptureRetryGenerationForInvocation(method, control) with
+            control = CaptureRetryGenerationForInvocation(method, control);
+            return control with
             {
-                TypedInterceptors = typedSelection.Captured ? typedSelection.Snapshot : CaptureTypedInterceptors(in method)
+                // A retry may still own a physical attempt when an interceptor stops waiting.
+                LogicalCall = control.LogicalCall ?? (interceptors is not null && control.Deadline.HasValue &&
+                    control.RetryGeneration is { Enabled: true } ? new ClientLogicalCallState() : null),
+                TypedInterceptors = interceptors
             };
         }
         catch (SharpLinkException exception)
@@ -56,12 +53,15 @@ internal sealed partial class SharpLinkClient
     // call. The interceptor generation must be the one captured by the calling entry point: an
     // interceptor published after that capture belongs to the next logical call, and re-reading
     // the live generation here could select an intercepted pipeline with no shared state.
-    private static bool MayObserveSharedLogicalCallAcrossParticipants(
+    private bool MayObserveSharedLogicalCallAcrossParticipants(
         RpcMethodDescriptor method,
-        ClientInterceptorGeneration interceptors)
+        RpcGeneratedUnaryInterceptors? interceptors)
         => method.Kind is RpcMethodKind.ClientStreaming
             or RpcMethodKind.ServerStreaming
             or RpcMethodKind.DuplexStreaming
            || method.HasClientStreams
-           || interceptors.Count != 0;
+           // The generated scalar pipeline checks the same monotonic system deadline at
+           // each stage. A custom clock may jump between the wait and the next dispatch.
+           || (interceptors is not null &&
+               (_endpointAdmissionPolicy is not null || !ReferenceEquals(_runtimeContext.TimeProvider, TimeProvider.System)));
 }

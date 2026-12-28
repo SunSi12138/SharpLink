@@ -12,6 +12,9 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using SharpLink.Abstractions;
+#if !SHARPLINK_LEGACY_BUFFERS
+using SharpLink.Abstractions.Generated;
+#endif
 using SharpLink.Runtime;
 
 class Program
@@ -101,7 +104,14 @@ class Program
     static RpcSession Session(SharpLinkRuntimeContext context, PipeWriter writer)
     {
         var session = new RpcSession(new Transport(writer), new RpcSessionCreationOptions(RpcSessionRole.Server, context, new RpcSessionFlushOptions(1, TimeSpan.FromMilliseconds(1))));
-        session.TryCompleteHandshake(new NegotiatedSessionOptions(ProtocolV2Constants.MinorVersion, ProtocolV2Capabilities.None, context.Protocol.MaxFramePayloadBytes, context.FlowControl.StreamReceiveWindowBytes, context.FlowControl.ConnectionReceiveWindowBytes));
+        // The same probe runs against both historical and current runtime snapshots.
+        var policy = ProtocolV2ContractManifestNegotiation.CreateImplementedPolicy(
+            context.Protocol.MaxFramePayloadBytes, context.FlowControl.StreamReceiveWindowBytes,
+            context.FlowControl.ConnectionReceiveWindowBytes, []);
+        if (!session.TryCompleteHandshake(new NegotiatedSessionOptions(policy.MinorVersion,
+            ProtocolV2Capabilities.None, context.Protocol.MaxFramePayloadBytes,
+            context.FlowControl.StreamReceiveWindowBytes, context.FlowControl.ConnectionReceiveWindowBytes)))
+            throw new InvalidOperationException("Unable to complete the probe session handshake.");
         return session;
     }
     static IRpcByteBufferWriter Frame(RpcSession session, int payload = 32, ulong id = 1)
@@ -319,9 +329,14 @@ class GateWriter : SinkWriter
 
 class RecordingGateWriter : GateWriter
 {
+    private readonly SharpLinkProtocolOptions _limits = new();
     public List<int> Ids { get; } = [];
     public override void Advance(int count)
     {
-        int pos = 0; while (pos < count) { Ids.Add(checked((int)System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(bytes.AsSpan(pos + 7)))); pos += ProtocolV2Constants.HeaderBytes + System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(pos + 1)); }
+        var frames = new ReadOnlySequence<byte>(bytes.AsMemory(0, count));
+        while (ProtocolV2FrameParser.TryReadFrame(ref frames, _limits, out var header, out _))
+            Ids.Add(checked((int)header.RequestId));
+        if (!frames.IsEmpty)
+            throw new InvalidOperationException("The recording writer observed an incomplete frame.");
     }
 }

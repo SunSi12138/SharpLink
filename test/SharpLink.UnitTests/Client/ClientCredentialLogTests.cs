@@ -26,7 +26,7 @@ public sealed class ClientCredentialLogTests
             var logger = new Recorder();
             var transport = new SequenceClientTransportFactory();
             var count = 0;
-            void Configure(SharpClientBuilder builder)
+            void Configure(SharpLinkClientBuilder builder)
             {
                 builder.UseTimeProvider(clock);
                 builder.UseLoggerFactory(logger);

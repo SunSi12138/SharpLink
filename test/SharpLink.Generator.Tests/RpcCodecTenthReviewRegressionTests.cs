@@ -220,10 +220,10 @@ public interface IAliasOnlyAdapterContract : IService
                 $$"""
 using System;
 
-[assembly: SharpLink.Abstractions.SharpLinkGeneratedCodecIdentityAttribute(typeof(Referenced.Payload), 0x5555555555555555UL, {{low}}UL)]
-[assembly: SharpLink.Abstractions.SharpLinkGeneratedAssemblyManifestAttribute(typeof(Referenced.Manifest), 5, 2, "3.0.0-test", "sharplink-3.0-api5-prepared-contract-v1")]
+[assembly: SharpLink.Abstractions.Generated.SharpLinkGeneratedCodecIdentityAttribute(typeof(Referenced.Payload), 0x5555555555555555UL, {{low}}UL)]
+[assembly: SharpLink.Abstractions.Generated.SharpLinkGeneratedAssemblyManifestAttribute(typeof(Referenced.Manifest), 6, 3, "4.0.0-test", "sharplink-4.0-api6-route64-schema-v1")]
 
-namespace SharpLink.Abstractions
+namespace SharpLink.Abstractions.Generated
 {
     [AttributeUsage(AttributeTargets.Assembly, AllowMultiple = true)]
     public sealed class SharpLinkGeneratedCodecIdentityAttribute : Attribute
@@ -317,10 +317,10 @@ public interface IReferencedNestedBaselineContract : IService
                 $$"""
 using System;
 
-[assembly: SharpLink.Abstractions.SharpLinkGeneratedCodecIdentityAttribute(typeof(Referenced.Payload), 0x5555555555555555UL, 0x6666666666666666UL)]
-[assembly: SharpLink.Abstractions.SharpLinkGeneratedAssemblyManifestAttribute(typeof(Referenced.Manifest), 5, 2, "3.0.0-test", "{{abiIdentity}}")]
+[assembly: SharpLink.Abstractions.Generated.SharpLinkGeneratedCodecIdentityAttribute(typeof(Referenced.Payload), 0x5555555555555555UL, 0x6666666666666666UL)]
+[assembly: SharpLink.Abstractions.Generated.SharpLinkGeneratedAssemblyManifestAttribute(typeof(Referenced.Manifest), 6, 3, "4.0.0-test", "{{abiIdentity}}")]
 
-namespace SharpLink.Abstractions
+namespace SharpLink.Abstractions.Generated
 {
     [AttributeUsage(AttributeTargets.Assembly, AllowMultiple = true)]
     public sealed class SharpLinkGeneratedCodecIdentityAttribute : Attribute
@@ -371,7 +371,7 @@ public interface IReferencedCodecContract : IService
 
         var current = GeneratedPayloadReference(
             "CurrentGeneratedPayload",
-            "sharplink-3.0-api5-prepared-contract-v1");
+            "sharplink-4.0-api6-route64-schema-v1");
         var currentDiagnostics = RunGenerator(consumer, sdk, current);
         Ensure(
             !currentDiagnostics.Any(static diagnostic =>

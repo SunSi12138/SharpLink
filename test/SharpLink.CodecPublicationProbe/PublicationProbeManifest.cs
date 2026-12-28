@@ -1,5 +1,6 @@
 using System.Reflection;
 using SharpLink.Abstractions;
+using SharpLink.Abstractions.Generated;
 
 [assembly: SharpLinkGeneratedAssemblyManifest(typeof(SharpLink.CodecPublicationProbe.PublicationProbeManifest), SharpLinkGeneratedManifestVersions.Api, SharpLinkGeneratedManifestVersions.Protocol, "publication-regression", SharpLinkGeneratedManifestVersions.AbiIdentity)]
 

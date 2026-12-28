@@ -1,4 +1,4 @@
-namespace SharpLink.Abstractions;
+namespace SharpLink.Abstractions.Generated;
 
 /// <summary>Pairs complete method facts with the generated execution body.</summary>
 public readonly record struct RpcGeneratedPreparedMethod(
@@ -17,6 +17,11 @@ public delegate ValueTask RpcGeneratedMethodExecutor(object service, IRpcGenerat
     in RpcMethodDescriptor method, long requestId, ReadOnlySequence<byte> arguments, IBufferWriter<byte>? output,
     CancellationToken cancellationToken, in RpcGeneratedEntryDeadline entryDeadline = default);
 
+// Transport endpoint access can throw. Keep the immutable facts captured by the
+// dispatch setup owner alongside the exact registration generation it selected.
+internal readonly record struct RpcServerInterceptorSnapshot(RpcGeneratedUnaryInterceptors? Chain,
+    long RequestId, System.Net.EndPoint? LocalEndPoint, System.Net.EndPoint? RemoteEndPoint);
+
 /// <summary>Checks the receiver's frozen deadline at generated user-code entry independent of the calling thread.</summary>
 public readonly struct RpcGeneratedEntryDeadline
 {
@@ -24,19 +29,23 @@ public readonly struct RpcGeneratedEntryDeadline
 
     /// <summary>Explicit call snapshot for snapshot injection and streaming execution, when required.</summary>
     public SharpLinkCallContextSnapshot? Snapshot { get; }
-    internal RpcGeneratedUnaryInterceptors? TypedInterceptors { get; }
+    internal RpcServerInterceptorSnapshot Interception { get; }
+    internal RpcGeneratedUnaryInterceptors? TypedInterceptors => Interception.Chain;
 
     internal RpcGeneratedEntryDeadline(RpcDeadline deadline, TimeProvider clock)
         : this(new SharpLinkCallContextValue(null, null, null, deadline, clock)) { }
 
-    internal RpcGeneratedEntryDeadline(in SharpLinkCallContextValue value, RpcGeneratedUnaryInterceptors? interceptors = null,
+    internal RpcGeneratedEntryDeadline(in SharpLinkCallContextValue value, RpcServerInterceptorSnapshot interceptors = default,
         SharpLinkCallContextSnapshot? snapshot = null)
-        => (_value, TypedInterceptors, Snapshot) = (value, interceptors, snapshot);
+        => (_value, Interception, Snapshot) = (value, interceptors, snapshot);
 
-    internal RpcGeneratedEntryDeadline(SharpLinkCallContextSnapshot snapshot, RpcGeneratedUnaryInterceptors? interceptors)
+    internal RpcGeneratedEntryDeadline(SharpLinkCallContextSnapshot snapshot, RpcServerInterceptorSnapshot interceptors)
         : this(snapshot.Call, interceptors, snapshot) { }
 
-    internal RpcGeneratedEntryDeadline WithTypedInterceptors(RpcGeneratedUnaryInterceptors? interceptors)
+    internal RpcGeneratedEntryDeadline WithResponseWriter(IResponseMetadataWriter writer, long generation)
+        => new(new SharpLinkCallContextValue(in _value, writer, generation), Interception, Snapshot);
+
+    internal RpcGeneratedEntryDeadline WithTypedInterceptors(RpcServerInterceptorSnapshot interceptors)
         => new(in _value, interceptors, Snapshot);
 
     /// <summary>Whether this invocation captured an instance-wide typed interceptor chain.</summary>
@@ -50,19 +59,24 @@ public readonly struct RpcGeneratedEntryDeadline
     public bool HasTypedCallInterceptors<TRequest, TResponse>(in RpcMethodDescriptor method)
         => TypedInterceptors is { } chain && chain.HasCallInterceptors<TRequest, TResponse>(in method);
 
+    internal SharpLinkUnaryCallContext CreateInterceptorContext(in RpcMethodDescriptor method,
+        CancellationToken cancellationToken)
+        => new(method, GetCallContextValue(), cancellationToken, Interception.RequestId,
+            Interception.LocalEndPoint, Interception.RemoteEndPoint);
+
     /// <summary>Applies the captured request-item configuration at the generated handler boundary.</summary>
     public IAsyncEnumerable<T> InterceptRequestMessages<T>(IAsyncEnumerable<T> source, in RpcMethodDescriptor method,
         CancellationToken cancellationToken, bool payloadNullable)
         => TypedInterceptors is { HasRequestMessages: true } chain
             ? chain.InterceptRequestMessages(source,
-                new SharpLinkUnaryCallContext(method, GetCallContextValue(), cancellationToken), payloadNullable)
+                CreateInterceptorContext(in method, cancellationToken), payloadNullable)
             : source;
 
     /// <summary>Applies the captured response-item configuration before the original send pump.</summary>
     public IAsyncEnumerable<T> InterceptResponseMessages<T>(IAsyncEnumerable<T> source, in RpcMethodDescriptor method,
         CancellationToken cancellationToken)
         => TypedInterceptors is { HasResponseMessages: true } chain
-            ? chain.InterceptResponseMessages(source, new SharpLinkUnaryCallContext(method, GetCallContextValue(), cancellationToken))
+            ? chain.InterceptResponseMessages(source, CreateInterceptorContext(in method, cancellationToken))
             : source;
 
     /// <summary>Pumps the intercepted result using the original generated writer and stream owner.</summary>

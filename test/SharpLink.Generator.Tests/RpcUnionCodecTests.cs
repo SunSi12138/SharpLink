@@ -206,6 +206,10 @@ namespace SharpLink.Abstractions
 
     public readonly record struct RpcHash128(ulong High, ulong Low);
 
+}
+
+namespace SharpLink.Abstractions.Generated
+{
     public interface IRpcGeneratedCodecFactory
     {
         Type TargetType { get; }
@@ -216,6 +220,10 @@ namespace SharpLink.Abstractions
         bool IsCompatibleCodec(IRpcCodec codec);
     }
 
+}
+
+namespace SharpLink.Abstractions
+{
     public enum SharpLinkErrorCode
     {
         InvalidArgument,
@@ -227,6 +235,10 @@ namespace SharpLink.Abstractions
         public SharpLinkErrorCode Code { get; } = code;
     }
 
+}
+
+namespace SharpLink.Abstractions.Generated
+{
     public static class RpcGeneratedCodecWire
     {
         public static void EnsureFullyConsumed(in SequenceReader<byte> reader)

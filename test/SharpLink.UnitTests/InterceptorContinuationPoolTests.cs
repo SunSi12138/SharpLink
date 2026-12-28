@@ -10,8 +10,9 @@ public sealed class InterceptorContinuationPoolTests
     public void ClientPipelineShouldUsePublishedGenerationWithoutLegacyContinuationState()
     {
         Ensure(
-            typeof(SharpLinkClient).GetNestedType("ClientInterceptorGeneration", BindingFlags.NonPublic) is not null,
-            "cannot find Client interceptor generation");
+            typeof(SharpLinkClient).GetNestedType("ClientInterceptorGeneration", BindingFlags.NonPublic) is null &&
+            typeof(SharpLinkClient).GetProperty("TypedInterceptors")?.PropertyType == typeof(SharpLinkInterceptorRegistry),
+            "Client must use the shared typed registry");
         Ensure(
             !ContainsNestedType(typeof(SharpLinkClient), "ClientContinuationState"),
             "Client pipeline should not retain the legacy per-RPC continuation state");
@@ -21,8 +22,9 @@ public sealed class InterceptorContinuationPoolTests
     public void ServerPipelineShouldUsePublishedGenerationWithoutLegacyContinuationState()
     {
         Ensure(
-            typeof(SharpLinkServer).GetNestedType("ServerInterceptorGeneration", BindingFlags.NonPublic) is not null,
-            "cannot find Server interceptor generation");
+            typeof(SharpLinkServer).GetNestedType("ServerInterceptorGeneration", BindingFlags.NonPublic) is null &&
+            typeof(SharpLinkServer).GetProperty("TypedInterceptors")?.PropertyType == typeof(SharpLinkInterceptorRegistry),
+            "Server must use the shared typed registry");
         Ensure(
             !ContainsNestedType(typeof(SharpLinkServer), "ServerContinuationState"),
             "Server pipeline should not retain the legacy per-RPC continuation state");

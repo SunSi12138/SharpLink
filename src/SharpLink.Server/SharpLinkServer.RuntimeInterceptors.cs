@@ -8,13 +8,13 @@ internal sealed partial class SharpLinkServer :
     private Action? _replacementStateGateEnteredForTesting = null;
 
     SharpLinkRuntimeConfigurationUpdateResult ISharpLinkServerInterceptorReplacementControl.TryReplaceInterceptors(
-        IEnumerable<ISharpLinkServerInterceptor> interceptors)
+        IEnumerable<ISharpLinkInterceptor> interceptors)
         => TryReplaceInterceptorsCore(interceptors);
 
     private SharpLinkRuntimeConfigurationUpdateResult TryReplaceInterceptorsCore(
-        IEnumerable<ISharpLinkServerInterceptor> interceptors)
+        IEnumerable<ISharpLinkInterceptor> interceptors)
     {
-        var candidate = ServerInterceptorGeneration.Create(CreateInterceptorSnapshot(interceptors));
+        var candidate = CreateInterceptorSnapshot(interceptors);
         lock (_stateGate)
         {
             Volatile.Read(ref _replacementStateGateEnteredForTesting)?.Invoke();
@@ -22,25 +22,16 @@ internal sealed partial class SharpLinkServer :
             if (_lifecycle.HasStopStarted || IsRuntimeConfigurationPublicationClosed(state))
                 return LifecycleClosed($"Server state '{state}' does not accept runtime interceptor replacement.");
 
-            Volatile.Write(ref _serverInterceptorGeneration, candidate);
+            TypedInterceptors.Replace(candidate);
             return SharpLinkRuntimeConfigurationUpdateResult.Success();
         }
     }
 
-    private static ISharpLinkServerInterceptor[] CreateInterceptorSnapshot(
-        IEnumerable<ISharpLinkServerInterceptor> interceptors)
+    private static SharpLinkInterceptorRegistration[] CreateInterceptorSnapshot(
+        IEnumerable<ISharpLinkInterceptor> interceptors)
     {
         ArgumentNullException.ThrowIfNull(interceptors);
-        var candidate = interceptors.ToArray();
-        for (var index = 0; index < candidate.Length; index++)
-        {
-            if (candidate[index] is null)
-            {
-                throw new ArgumentException(
-                    "The interceptor sequence cannot contain null elements.",
-                    nameof(interceptors));
-            }
-        }
-        return candidate.Length == 0 ? Array.Empty<ISharpLinkServerInterceptor>() : candidate;
+        return interceptors.Select(static interceptor => SharpLinkInterceptorRegistration.Around(
+            interceptor ?? throw new ArgumentException("An interceptor cannot be null.", nameof(interceptors)))).ToArray();
     }
 }

@@ -110,7 +110,7 @@ public sealed class SharpLinkClientLifecycleReadinessDrainTests
         var pending = connection.PendingCalls.Rent<int>(out _);
         var payload = new PooledByteBufferWriter();
         ProtocolV2PayloadCodec.WriteHandshakeResponse(payload, new ProtocolV2HandshakeResponse(
-            ProtocolV2Constants.MinorVersion,
+            ProtocolV3Constants.MinorVersion,
             ProtocolV2Capabilities.None,
             context.Protocol.MaxFramePayloadBytes,
             context.FlowControl.StreamReceiveWindowBytes,

@@ -13,16 +13,16 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientHeartbeatControl
             current.Timeout);
     }
 
-    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientHeartbeatControl.TryUpdateHeartbeat(
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientHeartbeatControl.UpdateHeartbeat(
         TimeSpan interval,
         TimeSpan timeout)
-        => TryUpdateHeartbeatCore(interval, timeout);
+        => UpdateHeartbeatCore(interval, timeout);
 
-    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientHeartbeatControl.TryUpdateHeartbeatInterval(TimeSpan interval)
-        => TryUpdateHeartbeatIntervalCore(interval);
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientHeartbeatControl.UpdateHeartbeatInterval(TimeSpan interval)
+        => UpdateHeartbeatIntervalCore(interval);
 
-    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientHeartbeatControl.TryUpdateHeartbeatTimeout(TimeSpan timeout)
-        => TryUpdateHeartbeatTimeoutCore(timeout);
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientHeartbeatControl.UpdateHeartbeatTimeout(TimeSpan timeout)
+        => UpdateHeartbeatTimeoutCore(timeout);
 
     private HeartbeatConfigurationGeneration CaptureHeartbeatConfiguration()
     {

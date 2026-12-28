@@ -10,7 +10,7 @@ internal sealed partial class RpcSession
 
     internal int VersionInventoryReplyCapacity
         => ContractBindingWire.GetInventoryCapacity(Math.Min(
-            NegotiatedMaxFramePayloadBytes, GetOrCreatePump().MaxNormalFrameBytes - ProtocolV2Constants.HeaderBytes));
+            NegotiatedMaxFramePayloadBytes, GetOrCreatePump().MaxNormalFrameBytes - ProtocolV3Constants.HeaderBytes));
 
     internal bool HasVersionSessionAuthority(VersionSessionAuthority authority)
     {
@@ -41,7 +41,7 @@ internal sealed partial class RpcSession
         PendingVersionInventory pending;
         lock (_preparedBindingGate)
         {
-            if (_versionInventory is not null)
+            if (_versionInventory is not null || _schemaQuery is not null)
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "A private inventory query is already pending.");
             pending = new(checked(++_versionInventoryIssued), authority);
             _versionInventory = pending;
@@ -74,6 +74,11 @@ internal sealed partial class RpcSession
         {
             if (operation > _versionInventoryIssued)
                 throw InvalidContractBindingFrame("Inventory reply does not match an issued query.");
+            if (_schemaQuery is { } query && query.Operation == operation)
+            {
+                query.Completion.TrySetResult(ContractBindingWire.ReadSchemaResult(payload, query.ContractId));
+                return;
+            }
             pending = _versionInventory;
             if (pending?.Operation != operation)
                 return;
@@ -114,15 +119,21 @@ internal sealed partial class RpcSession
     internal ValueTask SendVersionInventoryReplyAsync(ulong operation, WireVersionInventorySnapshot snapshot, CancellationToken ct)
     {
         EnsureContractBindingReady(Role);
+        AdvanceInventoryOperation(operation);
+        return SendVersionInventoryFrameAsync(ContractBindingWire.InventoryReply, operation, snapshot, null, ct);
+    }
+
+    private void AdvanceInventoryOperation(ulong operation)
+    {
         // Only the receive loop answers a query; this sequence is independent of outgoing queries.
         if (operation <= _versionInventoryReceived)
             throw InvalidContractBindingFrame("Private inventory query did not advance.");
         _versionInventoryReceived = operation;
-        return SendVersionInventoryFrameAsync(ContractBindingWire.InventoryReply, operation, snapshot, null, ct);
     }
 
     private async ValueTask SendVersionInventoryFrameAsync(ProtocolV2FrameType type, ulong operation,
-        WireVersionInventorySnapshot? snapshot, VersionSessionAuthority? queryAuthority, CancellationToken ct)
+        WireVersionInventorySnapshot? snapshot, VersionSessionAuthority? queryAuthority, CancellationToken ct,
+        long? schemaContract = null, SchemaInventoryResult? schemaResult = null)
     {
         var writer = RentFrameWriter();
         var ownsWriter = true;
@@ -130,7 +141,12 @@ internal sealed partial class RpcSession
         {
             using (writer.BeginPacketScope(type, ProtocolV2FrameFlags.None, operation))
             {
-                if (snapshot is not null)
+                if (schemaContract.HasValue)
+                    ContractBindingWire.WriteSchemaQuery(writer, schemaContract.Value);
+                else if (schemaResult.HasValue)
+                    ContractBindingWire.WriteSchemaResult(writer, schemaResult.Value,
+                        Math.Min(NegotiatedMaxFramePayloadBytes, GetOrCreatePump().MaxNormalFrameBytes - ProtocolV3Constants.HeaderBytes));
+                else if (snapshot is not null)
                     ContractBindingWire.WriteInventory(writer, snapshot);
                 else if (queryAuthority is { } authority)
                     ContractBindingWire.WriteInventoryQueryAuthority(writer, authority);

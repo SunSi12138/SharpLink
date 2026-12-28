@@ -14,7 +14,7 @@ public sealed partial class DynamicPayload
 }
 
 [RpcContract]
-public interface IDynamicPluginService : IService
+public partial interface IDynamicPluginService : IService
 {
     ValueTask<int> UnaryAsync(int value, CancellationToken cancellationToken);
 

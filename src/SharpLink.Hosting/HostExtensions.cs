@@ -27,10 +27,10 @@ public static class HostExtensions
         /// <summary>Adds one hosted SharpLink client and its remote readiness health check.</summary>
         /// <param name="configure">Optionally configures the registered client builder.</param>
         /// <returns>The registered builder for additional configuration.</returns>
-        public SharpClientBuilder AddSharpLinkClient(Action<SharpClientBuilder>? configure = null)
+        public SharpLinkClientBuilder AddSharpLinkClient(Action<SharpLinkClientBuilder>? configure = null)
         {
             var builder = ConfigureRegisteredBuilder(
-                services, SharpClientBuilder.Create, configure);
+                services, SharpLinkClientBuilder.Create, configure);
             services.TryAddSingleton<SharpLinkClientAccessor>();
             services.TryAddSingleton<ISharpLinkClientAccessor>(sp => sp.GetRequiredService<SharpLinkClientAccessor>());
             AddHealthCheckOnce<SharpLinkRemoteHealthCheck>(services, "sharplink_remote");

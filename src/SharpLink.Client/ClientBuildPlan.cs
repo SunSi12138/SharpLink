@@ -167,7 +167,8 @@ internal sealed class ClientRuntimeResources
 /// <summary>Frozen client construction inputs. It owns no cleanup behavior and is materialized once.</summary>
 internal sealed class ClientBuildPlan
 {
-    private readonly ISharpLinkClientInterceptor[] _interceptors;
+    internal bool ImplicitContractBindingDisabled { get; init; }
+    internal KeyValuePair<Type, bool>[] DeclaredContracts { get; init; } = [];
     internal UnaryInterceptorStage[] UnaryInterceptors { get; init; } = [];
     private int _materializationState;
 
@@ -192,7 +193,6 @@ internal sealed class ClientBuildPlan
         ISharpLinkEndpointAdmissionPolicy? endpointAdmissionPolicy,
         ISharpLinkClientAuthenticator? authenticator,
         ILoggerFactory loggerFactory,
-        ISharpLinkClientInterceptor[] interceptors,
         SharpLinkReconnectPolicy reconnectPolicy,
         ISharpLinkReconnectJitter reconnectJitter)
     {
@@ -230,7 +230,6 @@ internal sealed class ClientBuildPlan
         EndpointAdmissionPolicy = endpointAdmissionPolicy;
         Authenticator = authenticator;
         LoggerFactory = loggerFactory ?? throw new ArgumentNullException(nameof(loggerFactory));
-        _interceptors = interceptors is { Length: > 0 } ? [.. interceptors] : [];
         ReconnectPolicy = reconnectPolicy ?? throw new ArgumentNullException(nameof(reconnectPolicy));
         ReconnectJitter = reconnectJitter ?? throw new ArgumentNullException(nameof(reconnectJitter));
     }
@@ -269,8 +268,6 @@ internal sealed class ClientBuildPlan
         _ => throw new UnreachableException()
     };
 
-    internal ISharpLinkClientInterceptor[] CreateInterceptorSnapshot()
-        => _interceptors.Length == 0 ? [] : [.. _interceptors];
 
     internal IReadOnlyList<ISharpLinkGeneratedAssemblyManifest> CreateStaticManifestSnapshot()
         => RuntimeContext.GeneratedManifests;

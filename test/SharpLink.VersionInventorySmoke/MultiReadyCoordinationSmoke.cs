@@ -2,6 +2,7 @@ using System.Net;
 using System.Reflection;
 using Microsoft.Extensions.DependencyInjection;
 using SharpLink.Abstractions;
+using SharpLink.Abstractions.Versioning;
 using SharpLink.Client;
 using SharpLink.Runtime;
 using SharpLink.Server;
@@ -39,7 +40,7 @@ internal static partial class CoordinationSmoke
                 ? new SharpLinkTcpAddress(IPAddress.Loopback.ToString(), ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port)
                 : new SharpLinkSharedMemoryAddress(memory)
         };
-        var clientBuilder = SharpClientBuilder.Create().UseRequestTimeout()
+        var clientBuilder = SharpLinkClientBuilder.Create().UseRequestTimeout()
             .UseConnectionPool(pool => { pool.MinConnections = 2; pool.MaxConnections = 2; })
             .UseAuthenticator(SharpLinkAuthenticator.CreateClient(_ => ValueTask.FromResult(proof)))
             .UseEndpoint(endpoint, static entry => entry.Address switch
@@ -244,15 +245,16 @@ internal static partial class CoordinationSmoke
         catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.Unavailable) { }
     }
 
-    private sealed class ObserveCallConnection : ISharpLinkServerInterceptor
+    private sealed class ObserveCallConnection : ISharpLinkInterceptor
     {
         private string? _last;
         internal string? Last => Volatile.Read(ref _last);
 
-        public ValueTask InvokeAsync(SharpLinkServerInvocationContext context, SharpLinkServerInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
-            Volatile.Write(ref _last, context.ConnectionId);
-            return next(context);
+            Volatile.Write(ref _last, context.Call.SessionId!);
+            return next.InvokeAsync(request);
         }
     }
 }

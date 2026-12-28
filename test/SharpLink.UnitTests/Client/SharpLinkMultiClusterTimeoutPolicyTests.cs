@@ -189,7 +189,7 @@ public sealed class SharpLinkMultiClusterTimeoutPolicyTests
     private static ValueTask<SharpLinkClusterAddResult> AddDynamicClusterAsync(
         ISharpLinkMultiClusterClient client,
         SharpLinkClusterKey cluster,
-        Action<SharpClientBuilder> configure)
+        Action<SharpLinkClientBuilder> configure)
         => client.AddClusterAsync(
             cluster,
             configure,

@@ -134,7 +134,7 @@ public class GeneratedServerPublicationDeadlineTests
             frames.Add((header.Type, header.Flags));
         }
         Ensure(remaining.IsEmpty,
-            "generated publication output must contain only complete Protocol v2 frames");
+            "generated publication output must contain only complete Protocol v3 frames");
         output.Reader.AdvanceTo(read.Buffer.End);
         return frames;
     }

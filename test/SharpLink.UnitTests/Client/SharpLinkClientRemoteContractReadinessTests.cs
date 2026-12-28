@@ -395,8 +395,8 @@ public sealed class SharpLinkClientRemoteContractReadinessTests : SharpLinkMulti
             "a pending scoped observation must terminate with its removed child rather than migrate to a new slot");
     }
 
-    private static SharpClientBuilder CreateBuilder()
-        => SharpClientBuilder.Create()
+    private static SharpLinkClientBuilder CreateBuilder()
+        => SharpLinkClientBuilder.Create()
             .UseGeneratedManifestSource(new FixedGeneratedManifestSource([Manifest.Instance]))
             .DisableRequestTimeout();
 

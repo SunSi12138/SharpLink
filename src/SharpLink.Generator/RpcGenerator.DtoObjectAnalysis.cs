@@ -92,6 +92,15 @@ public partial class RpcGenerator
                 return;
             }
 
+            // The shared implementation is emitted for Box<string> even if the first
+            // use is Box<string?>. Rebind members to the implementation's type arguments
+            // for C# emission only. Keep annotations declared by Box itself (T?, List<T?>).
+            var implementationMembers = named.IsGenericType &&
+                named.WithNullableAnnotation(NullableAnnotation.None).ToDisplayString(FullyQualifiedNullableFormat) !=
+                    named.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat)
+                ? GetSerializableMembers((INamedTypeSymbol)EraseUseSiteAnnotations(named))
+                    .ToDictionary(static item => item.Name, GetMemberType, StringComparer.Ordinal)
+                : null;
             var constructorSet = new HashSet<string>(constructorMembers, StringComparer.Ordinal);
             var generatedMembers = analyzedMembers
                 .OrderBy(static member => member.FieldId)
@@ -112,9 +121,10 @@ public partial class RpcGenerator
                     member.EnumUnderlyingType,
                     member.Symbol.Locations.FirstOrDefault())
                 {
-                    RequiresNullableCodecType = member.Type.IsReferenceType &&
-                        member.Type.GetAttributes().Any(static attribute =>
-                            IsAttribute(attribute, "SharpLink.Sdk", "RpcUnionCaseAttribute"))
+                    DisplayTypeName = (implementationMembers is not null &&
+                        implementationMembers.TryGetValue(member.Symbol.Name, out var canonical)
+                            ? canonical
+                            : member.Type).ToDisplayString(FullyQualifiedNullableFormat)
                 })
                 .ToImmutableArray();
 
@@ -145,6 +155,25 @@ public partial class RpcGenerator
                 "sharplink-native/v1",
                 GetAssemblyDependencies(dependencyTypes),
                 named.Locations.FirstOrDefault());
+        }
+
+        private ITypeSymbol EraseUseSiteAnnotations(ITypeSymbol type)
+        {
+            if (type is IArrayTypeSymbol array)
+                return _compilation.CreateArrayTypeSymbol(EraseUseSiteAnnotations(array.ElementType), array.Rank);
+            if (type is not INamedTypeSymbol { IsGenericType: true } named)
+                return type.WithNullableAnnotation(NullableAnnotation.NotAnnotated);
+
+            var definition = named.ConstructedFrom;
+            if (named.ContainingType is { IsGenericType: true } parent)
+            {
+                var owner = (INamedTypeSymbol)EraseUseSiteAnnotations(parent);
+                definition = owner.GetTypeMembers(named.Name, named.Arity)
+                    .Single(item => SymbolEqualityComparer.Default.Equals(item.OriginalDefinition, named.OriginalDefinition));
+            }
+            var result = named.Arity == 0 ? definition :
+                definition.Construct(named.TypeArguments.Select(EraseUseSiteAnnotations).ToArray());
+            return result.WithNullableAnnotation(NullableAnnotation.NotAnnotated);
         }
 
         private List<ISymbol> GetSerializableMembers(INamedTypeSymbol type)

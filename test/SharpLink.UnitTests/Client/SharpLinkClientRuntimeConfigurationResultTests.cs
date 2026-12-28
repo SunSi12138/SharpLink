@@ -9,7 +9,7 @@ namespace SharpLink.UnitTests.Client;
 public sealed class SharpLinkClientRuntimeConfigurationResultTests
 {
     [Test]
-    public async Task RequestTimeoutTryPathShouldPublishOrRejectWithoutPartialMutation()
+    public async Task RequestTimeoutUpdateShouldPublishOrRejectWithoutPartialMutation()
     {
         var transport = new TestClientTransportFactory();
         await using var client = ClientBuilderTestHelper.Build(transport);
@@ -18,7 +18,7 @@ public sealed class SharpLinkClientRuntimeConfigurationResultTests
         Ensure(initial.Generation == 0 && !initial.Enabled,
             "builder-disabled timeout policy should start at generation zero");
 
-        var published = client.TryUpdateRequestTimeout(TimeSpan.FromSeconds(7));
+        var published = client.UpdateRequestTimeout(TimeSpan.FromSeconds(7));
         Ensure(published.Succeeded &&
                published.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.None,
             "valid runtime timeout update should succeed");
@@ -27,14 +27,14 @@ public sealed class SharpLinkClientRuntimeConfigurationResultTests
                enabled.Timeout == TimeSpan.FromSeconds(7),
             "successful Try update should publish exactly one complete generation");
 
-        var invalid = CaptureException(() => client.TryUpdateRequestTimeout(TimeSpan.Zero));
+        var invalid = CaptureException(() => client.UpdateRequestTimeout(TimeSpan.Zero));
         Ensure(invalid is ArgumentOutOfRangeException,
             "invalid timeout remains a programmer/configuration exception");
         Ensure(client.GetRequestTimeoutPolicySnapshot() == enabled,
             "invalid candidate must not mutate the published generation");
 
         await client.StopAsync();
-        var rejected = client.TryUpdateRequestTimeout(TimeSpan.FromSeconds(9));
+        var rejected = client.UpdateRequestTimeout(TimeSpan.FromSeconds(9));
         Ensure(!rejected.Succeeded &&
                rejected.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
             "post-Stop update should be a structured lifecycle rejection");
@@ -43,7 +43,7 @@ public sealed class SharpLinkClientRuntimeConfigurationResultTests
     }
 
     [Test]
-    public async Task RequestTimeoutTryPathShouldPreserveLogicalCallCaptureBoundary()
+    public async Task RequestTimeoutUpdateShouldPreserveLogicalCallCaptureBoundary()
     {
         var timeProvider = new ManualTimeProvider();
         var transport = new TestClientTransportFactory(ProtocolV2Capabilities.CancellationReason);
@@ -58,7 +58,7 @@ public sealed class SharpLinkClientRuntimeConfigurationResultTests
         var oldGenerationCall = ClientInvokerTestHelper.InvokeUnaryAsync(client, prepared).AsTask();
         _ = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
 
-        var update = client.TryUpdateRequestTimeout(TimeSpan.FromSeconds(1));
+        var update = client.UpdateRequestTimeout(TimeSpan.FromSeconds(1));
         Ensure(update.Succeeded, "structured timeout update should publish");
         var newGenerationCall = ClientInvokerTestHelper.InvokeUnaryAsync(client, prepared).AsTask();
         _ = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
@@ -86,7 +86,7 @@ public sealed class SharpLinkClientRuntimeConfigurationResultTests
             builder => builder.UseEndpointAdmission(new AllowAllAdmissionPolicy()));
 
         var before = client.GetCircuitBreakerPolicySnapshot();
-        var result = client.TryUpdateCircuitBreaker(new SharpLinkCircuitBreakerOptions
+        var result = client.UpdateCircuitBreaker(new SharpLinkCircuitBreakerOptions
         {
             MinimumThroughput = 1,
             FailureRatio = 1,
@@ -108,13 +108,13 @@ public sealed class SharpLinkClientRuntimeConfigurationResultTests
         var transport = new TestClientTransportFactory();
         await using var client = ClientBuilderTestHelper.Build(transport);
 
-        var modeConflict = client.TryUpdateLoadBalancing(SharpLinkLoadBalancingStrategy.Random);
+        var modeConflict = client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.Random);
         Ensure(!modeConflict.Succeeded &&
                modeConflict.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.ModeConflict,
             "running fixed-endpoint client should report topology mode conflict");
 
         await client.StopAsync();
-        var lifecycleClosed = client.TryUpdateLoadBalancing(SharpLinkLoadBalancingStrategy.Random);
+        var lifecycleClosed = client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.Random);
         Ensure(!lifecycleClosed.Succeeded &&
                lifecycleClosed.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
             "after Stop, lifecycle seal should take precedence over topology mode conflict");

@@ -5,7 +5,7 @@ using SharpLink.Sdk;
 namespace SharpLink.DynamicPlugin;
 
 [RpcService]
-public sealed class DynamicPluginService : IDynamicPluginService, IAsyncDisposable
+public sealed partial class DynamicPluginService : IDynamicPluginService, IAsyncDisposable
 {
     private static TaskCompletionSource _blockStarted = NewSignal();
     private static TaskCompletionSource _blockRelease = NewSignal();

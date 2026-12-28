@@ -86,7 +86,7 @@ public class PreCreditStreamingBenchmarks
             transport,
             new RpcSessionCreationOptions(RpcSessionRole.Client, context));
         var options = new NegotiatedSessionOptions(
-            ProtocolV2Constants.MinorVersion,
+            ProtocolV3Constants.MinorVersion,
             ProtocolV2Capabilities.FlowControl,
             context.Protocol.MaxFramePayloadBytes,
             16 * 1024 * 1024,
@@ -138,7 +138,7 @@ internal static class PreCreditStarvationEvidenceRunner
             transport,
             new RpcSessionCreationOptions(RpcSessionRole.Client, context));
         var negotiated = new NegotiatedSessionOptions(
-            ProtocolV2Constants.MinorVersion,
+            ProtocolV3Constants.MinorVersion,
             ProtocolV2Capabilities.FlowControl,
             context.Protocol.MaxFramePayloadBytes,
             1,

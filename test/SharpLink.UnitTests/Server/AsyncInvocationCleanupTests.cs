@@ -19,7 +19,7 @@ public partial class SharpLinkServerInvocationTests
         var source = new PayloadCompletionSource();
         var stub = new SynchronouslyRespondingStub(() => source.Task, hasResponsePayload: hasReturn);
         await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024, loggerFactory: logger);
-        harness.Server.EnableAdmissionControl(options => options.Global.UseConcurrency(1));
+        harness.Server.EnableAdmissionControl(options => options.Global.UseConcurrency(1)).RequirePublished();
         var flags = ProtocolV2FrameFlags.Cancellable;
         if (hasReturn)
             flags |= ProtocolV2FrameFlags.HasReturn;
@@ -124,15 +124,16 @@ public partial class SharpLinkServerInvocationTests
         var source = new PayloadCompletionSource();
         var stub = new SynchronouslyRespondingStub(() => source.Task, hasResponsePayload: hasReturn);
         await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024);
-        harness.Server.EnableAdmissionControl(options => options.Global.UseConcurrency(1));
+        harness.Server.EnableAdmissionControl(options => options.Global.UseConcurrency(1)).RequirePublished();
         var program = harness.Server.CurrentAdmissionProgramForTests!;
         var context = new AdmissionRequestContext(stub.InterfaceHash, 1, RpcMethodKind.Unary, "test", null, null);
-        var decision = await program.Controller.AcquireAsync(context, 16, false, default, default);
-        var bindingId = ContractBindingWire.BindingId(0, 1);
-        var preparation = harness.Connection.PreparedBindings.BorrowDispatch(bindingId, 1, out var binding);
-        var prefix = new byte[ProtocolV2Constants.RequestPrefixBytes];
-        BinaryPrimitives.WriteInt64LittleEndian(prefix, bindingId);
-        BinaryPrimitives.WriteInt64LittleEndian(prefix.AsSpan(sizeof(long)), 1);
+        var decision = await program.Controller.AcquireAsync(context, ProtocolV3Constants.RequestPrefixBytes, false, default, default);
+        // The harness installs its only method in the first slot of a fresh session.
+        var route = RpcRouteId.Pack(1, 1);
+        var preparation = harness.Connection.PreparedBindings.BorrowDispatch(route, out var binding);
+        Ensure(preparation.IsBound && preparation.HasMethod, "the queued method must have a live route");
+        var prefix = new byte[ProtocolV3Constants.RequestPrefixBytes];
+        BinaryPrimitives.WriteUInt64LittleEndian(prefix, route.RawValue);
         var queued = new ReservationWriter(fail: true) { Payload = prefix };
         var payload = new ReservationWriter(fail: true);
         var calls = harness.Connection.CallCancellations;

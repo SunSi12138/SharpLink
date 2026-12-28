@@ -294,35 +294,32 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         Func<bool, CancellationToken, IAsyncEnumerable<int>> Generated,
         Func<bool, SharpLinkMetadata, CancellationToken, IAsyncEnumerable<int>> Manual);
 
-    private sealed class NStudyPreparedOutputServerObserver(long contract) : ISharpLinkServerInterceptor
+    private sealed class NStudyPreparedOutputServerObserver(long contract) : ISharpLinkInterceptor
     {
-        private static readonly PropertyInfo Deadline = typeof(SharpLinkCallContextSnapshot)
-            .GetProperty("LocalRpcDeadline", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        private static readonly MethodInfo GetRemaining = Deadline.PropertyType.GetMethod("GetRemaining",
-            BindingFlags.Instance | BindingFlags.NonPublic, [typeof(TimeProvider)])!;
         internal ConcurrentQueue<(string? Label, RpcMethodDescriptor Method, TimeSpan Remaining)> Calls { get; } = new();
-        public ValueTask InvokeAsync(SharpLinkServerInvocationContext context, SharpLinkServerInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             if (context.Method.ContractId == contract)
-                Calls.Enqueue((context.Metadata?.Single(item => item.Key == "caller").Value, context.Method,
-                    (TimeSpan)GetRemaining.Invoke(Deadline.GetValue(context), [TimeProvider.System])!));
-            return next(context);
+                Calls.Enqueue((context.Call.Metadata?.Single(item => item.Key == "caller").Value, context.Method,
+                    context.GetRemainingDeadline() ?? throw new InvalidOperationException("Missing server deadline.")));
+            return next.InvokeAsync(request);
         }
     }
 
-    private sealed class NStudyPreparedOutputClientObserver(long contract) : ISharpLinkClientInterceptor
+    private sealed class NStudyPreparedOutputClientObserver(long contract) : ISharpLinkInterceptor
     {
         internal int Calls;
         internal CancellationToken LastToken { get; private set; }
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             if (context.Method.ContractId == contract)
             {
                 LastToken = context.CancellationToken;
                 Interlocked.Increment(ref Calls);
             }
-            return next(context);
+            return next.InvokeAsync(request);
         }
     }
 }

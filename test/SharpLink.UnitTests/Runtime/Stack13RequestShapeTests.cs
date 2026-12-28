@@ -11,9 +11,13 @@ public sealed class Stack13RequestShapeTests
     {
         foreach (var timed in new[] { false, true })
         {
+            var minimum = ProtocolV3Constants.RequestPrefixBytes + (timed ? sizeof(long) : 0);
             for (var length = 0; length <= 32; length++)
             {
-                var bytes = Frame(new byte[length], timed ? ProtocolV2FrameFlags.HasTimeBudget : 0);
+                var body = new byte[length];
+                if (length >= ProtocolV3Constants.RequestPrefixBytes)
+                    BinaryPrimitives.WriteUInt64LittleEndian(body, RpcRouteId.Pack(1, 1).RawValue);
+                var bytes = Frame(body, timed ? ProtocolV2FrameFlags.HasTimeBudget : 0);
                 for (var split = 0; split <= bytes.Length; split++)
                 {
                     var buffer = Split(bytes, split);
@@ -21,11 +25,11 @@ public sealed class Stack13RequestShapeTests
                     try
                     {
                         var ok = ProtocolV2FrameParser.TryReadFrame(ref buffer, new(), out _, out var payload);
-                        Check(length >= (timed ? 24 : 16) && ok && payload.Length == length && buffer.IsEmpty, "fixed request valid boundary");
+                        Check(length >= minimum && ok && payload.Length == length && buffer.IsEmpty, "fixed request valid boundary");
                     }
                     catch (SharpLinkException exception)
                     {
-                        Check(length < (timed ? 24 : 16), "unexpected fixed validation error");
+                        Check(length < minimum, "unexpected fixed validation error");
                         Check(exception.Code == SharpLinkErrorCode.ProtocolViolation && buffer.Start.Equals(start), "error without source consumption");
                     }
                 }
@@ -35,10 +39,13 @@ public sealed class Stack13RequestShapeTests
 
     private static byte[] Frame(byte[] payload, ProtocolV2FrameFlags flags)
     {
-        var a = new byte[15 + payload.Length]; a[0] = ProtocolV2Constants.Magic;
-        BinaryPrimitives.WriteInt32LittleEndian(a.AsSpan(1), payload.Length);
-        a[5] = (byte)ProtocolV2FrameType.Request; a[6] = (byte)flags;
-        BinaryPrimitives.WriteUInt64LittleEndian(a.AsSpan(7), 1); payload.CopyTo(a, 15); return a;
+        const ProtocolV2FrameType type = ProtocolV2FrameType.Request;
+        const ulong requestId = 1;
+        var frame = new byte[ProtocolV3Constants.HeaderBytes + payload.Length];
+        ProtocolV3FrameWriter.WriteHeader(frame, type, flags, RpcFramePriorityClassifier.Classify(type),
+            payload.Length, requestId);
+        payload.CopyTo(frame, ProtocolV3Constants.HeaderBytes);
+        return frame;
     }
 
     private static ReadOnlySequence<byte> Split(byte[] bytes, int split)

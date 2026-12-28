@@ -159,7 +159,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                    NStudyCount(oldType, "Notifications") == 13, "only the exact original R1 receives its full input");
             trace.Record("OldOneWayInputAndModuleExitExactlyOnce", a1, a2);
 
-            server.DisableAdmissionControl();
+            server.DisableAdmissionControl().RequirePublished();
             await NotifyBatch().WaitAsync(ct);
             await WaitForNStudyAsync(() => NStudyCount(newType, "NotifiedBatchBytes") == 512 + 2 * itemsPerStream * itemBytes &&
                 flow.SendConnectionCredit == connectionWindow && peer.Session.StreamManager.ActiveStreamCount == 0 &&

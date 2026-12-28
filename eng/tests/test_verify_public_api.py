@@ -43,7 +43,7 @@ class PackedApiGateTests(unittest.TestCase):
             with patch("sys.argv", args), self.assertRaises(FileNotFoundError):
                 main()
             self.assertEqual(extract.call_args.args[1], "3.1.0")
-            for version in (None, "3.0.0", "3.3.0"):
+            for version in (None, "3.0.0", "3.3.0", "4.0.0"):
                 target = ["--baseline", str(script.parent / "public-api" / version)] if version else []
                 with self.subTest(baseline=version), patch("sys.argv", args + ["--update"] + target), \
                         patch("sys.stderr", new_callable=io.StringIO) as error, self.assertRaises(SystemExit):
@@ -51,11 +51,31 @@ class PackedApiGateTests(unittest.TestCase):
                 self.assertIn("published 3.0.0 baseline is frozen", error.getvalue())
             extract.assert_called_once()
 
+    def test_json_rpc_inventory_uses_the_matching_aspnet_runtime(self):
+        assemblies = self.root / "assemblies"
+        assemblies.mkdir()
+        for framework in ("net10.0", "net11.0"):
+            for current in (False, True):
+                with self.subTest(framework=framework, current=current), patch("subprocess.run"):
+                    bridge = assemblies / "SharpLink.Interop.JsonRpc.dll"
+                    if current:
+                        bridge.touch()
+                    else:
+                        bridge.unlink(missing_ok=True)
+                    TOOLS["emit_inventory"]("tool", assemblies, self.output, framework)
+                    config = (self.root / f"{framework}.runtimeconfig.json").read_text(encoding="utf-8")
+                    frameworks = json.loads(config)["runtimeOptions"]["frameworks"]
+                    expected = ["Microsoft.NETCore.App"]
+                    if current:
+                        expected.append("Microsoft.AspNetCore.App")
+                    self.assertEqual(frameworks, [{"name": name, "version": framework[3:] + ".0"}
+                                                  for name in expected])
+
     def test_matching_targets_pass(self):
         self.compare(dict(self.inventory))
 
     def test_net11_only_api_and_forwarder_drift_fail(self):
-        for name in ("SharpLink.Runtime.api.txt", FORWARDERS):
+        for name in ("SharpLink.Runtime.api.txt", "SharpLink.Interop.JsonRpc.api.txt", FORWARDERS):
             with self.subTest(name=name):
                 with self.assertRaisesRegex(ValueError, "Unreviewed public API"):
                     self.compare(self.inventory | {name: "Changed\n"})
@@ -110,7 +130,31 @@ class PackedApiGateTests(unittest.TestCase):
                 check(row | change)
 
 
+    def test_4_0_friend_changes_are_scoped_to_the_new_line(self):
+        commit, digest = "a" * 40, "b" * 64
+        for version, grants in (("3.3.0", TOOLS["LEGACY_FRIENDS"]), ("4.0.0", TOOLS["FRIENDS"])):
+            for name in ("Abstractions", "Client", "Server"):
+                with self.subTest(version=version, assembly=name):
+                    assembly = "SharpLink." + name
+                    friends = sorted("SharpLink." + item for item in grants[name].split())
+                    row = dict(Name=assembly, Version=f"{version}.0", InformationalVersion=f"{version}+{commit}",
+                               ModuleVersionId="5e67b9c7-2c70-4188-8a1d-9911908932e0", Sha256=digest,
+                               TargetFramework=".NETCoreApp,Version=v11.0", Grants=friends, Forwarders=[])
+                    validate = TOOLS["validate_metadata"]
+                    validate(row, assembly, "net11.0", version, commit, digest)
+                    with self.assertRaisesRegex(ValueError, "friend"):
+                        validate(row | {"Grants": friends + friends[:1]}, assembly, "net11.0", version, commit, digest)
+                    other = TOOLS["FRIENDS"] if version == "3.3.0" else TOOLS["LEGACY_FRIENDS"]
+                    row["Grants"] = sorted("SharpLink." + item for item in other[name].split())
+                    with self.assertRaisesRegex(ValueError, "friend"):
+                        validate(row, assembly, "net11.0", version, commit, digest)
+
+
 class BuildArchiveTests(unittest.TestCase):
+    version = "4.0.0"
+    assembly_count = 23
+    package_files = 22
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -120,11 +164,11 @@ class BuildArchiveTests(unittest.TestCase):
         self.output = self.root / "pack-origin.zip"
         self.commit = "a" * 40
         self.files = {}
-        for package in PACKAGES:
-            spec = (f"<package><metadata><id>{package}</id><version>3.0.0</version>"
+        for package in TOOLS["packages_for_version"](self.version):
+            spec = (f"<package><metadata><id>{package}</id><version>{self.version}</version>"
                     f'<repository commit="{self.commit}"/></metadata></package>')
             for suffix in ("nupkg", "snupkg"):
-                with ZipFile(self.packages / f"{package}.3.0.0.{suffix}", "w") as archive:
+                with ZipFile(self.packages / f"{package}.{self.version}.{suffix}", "w") as archive:
                     archive.writestr(f"{package}.nuspec", spec)
                     if suffix == "nupkg":
                         for name, tfm, asset in TOOLS["shipped_assets"](package):
@@ -138,7 +182,7 @@ class BuildArchiveTests(unittest.TestCase):
 
     def capture(self, commit=None):
         with patch("subprocess.check_output", return_value=self.commit + "\n"):
-            TOOLS["archive_build"](self.root, self.packages, "3.0.0", commit or self.commit, self.output)
+            TOOLS["archive_build"](self.root, self.packages, self.version, commit or self.commit, self.output)
 
     def test_original_binary_allowlist_and_replay_pins(self):
         self.capture()
@@ -146,8 +190,8 @@ class BuildArchiveTests(unittest.TestCase):
             self.assertCountEqual(evidence.namelist(), [*self.files, "provenance.json", "packages.sha256"])
             report = json.loads(evidence.read("provenance.json"))
             self.assertEqual(report["commit"], self.commit)
-            self.assertEqual(len(report["assemblies"]), 17)
-            self.assertEqual(len(report["packages"]), 16)
+            self.assertEqual(len(report["assemblies"]), self.assembly_count)
+            self.assertEqual(len(report["packages"]), self.package_files)
             for row in report["assemblies"]:
                 data = evidence.read(row["path"])
                 self.assertEqual(data, self.files[row["path"]])
@@ -171,10 +215,16 @@ class BuildArchiveTests(unittest.TestCase):
     def test_reject_wrong_checkout_or_missing_symbols(self):
         with self.assertRaisesRegex(ValueError, "checkout"):
             self.capture("b" * 40)
-        (self.packages / "SharpLink.Sdk.3.0.0.snupkg").unlink()
+        (self.packages / f"SharpLink.Sdk.{self.version}.snupkg").unlink()
         with self.assertRaisesRegex(ValueError, "closure mismatch"):
             self.capture()
         self.assertFalse(self.output.exists())
+
+
+class LegacyBuildArchiveTests(BuildArchiveTests):
+    version = "3.0.0"
+    assembly_count = 17
+    package_files = 16
 
 
 if __name__ == "__main__":

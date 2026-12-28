@@ -2,7 +2,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
 using System.Runtime.Loader;
 
-namespace SharpLink.Abstractions;
+namespace SharpLink.Abstractions.Generated;
 
 /// <summary>Identifies the single source-generated SharpLink manifest in an assembly.</summary>
 [AttributeUsage(AttributeTargets.Assembly, AllowMultiple = false)]
@@ -78,6 +78,9 @@ public sealed record SharpLinkGeneratedMethodDescriptor(
     string Fingerprint,
     RpcMethodDescriptor Invocation)
 {
+    /// <summary>Gets the high 64 bits of the generated RPC method hash, including final payload codec identities.</summary>
+    public ulong SignatureHash { get; init; }
+
     /// <summary>Gets the generated method identifier from the invocation facts.</summary>
     public long MethodId => Invocation.MethodId;
 
@@ -160,18 +163,14 @@ public interface ISharpLinkGeneratedAssemblyManifest
 /// <summary>Defines generated manifest compatibility constants for the current SharpLink release line.</summary>
 public static class SharpLinkGeneratedManifestVersions
 {
-    /// <summary>
-    /// This study generated API requires a contract-scoped receiver and owner-local UnsafeBlit factories. Regenerate every
-    /// generated assembly with the matching SDK and exact ABI identity; the API number alone
-    /// does not identify compatible development branches.
-    /// </summary>
-    public const int Api = 5;
+    /// <summary>Generated contract ABI with automatic route binding and opt-in schema manifests.</summary>
+    public const int Api = 6;
 
-    /// <summary>Exact discriminator for the #999 study generated receiver ABI.</summary>
-    public const string AbiIdentity = "sharplink-3.0-api5-prepared-contract-v1";
+    /// <summary>Exact generator ABI identity, checked before manifest construction.</summary>
+    public const string AbiIdentity = "sharplink-4.0-api6-route64-schema-v1";
 
-    /// <summary>The unchanged SharpLink wire protocol version.</summary>
-    public const int Protocol = 2;
+    /// <summary>Protocol version of the generated contract.</summary>
+    public const int Protocol = 3;
 }
 
 /// <summary>

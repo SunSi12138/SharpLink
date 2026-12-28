@@ -25,7 +25,7 @@ public class PendingRequestTableSaturationTests
 
         await Assert.That(failure).IsTypeOf<SharpLinkException>();
         await Assert.That(((SharpLinkException)failure!).Code).IsEqualTo(SharpLinkErrorCode.ResourceExhausted);
-        await Assert.That(manager.AllocateRequestId()).IsEqualTo(lastRequestId + 1);
+        await Assert.That(manager.AllocateRequestId()).IsEqualTo(lastRequestId + 2);
 
         manager.FailAllPendingRequests(new IOException("saturation cleanup"));
         await ConsumeFailuresAsync(operations);
@@ -47,7 +47,7 @@ public class PendingRequestTableSaturationTests
         var failure = await CaptureExceptionAsync(waiting);
 
         await Assert.That(failure).IsTypeOf<OperationCanceledException>();
-        await Assert.That(manager.AllocateRequestId()).IsEqualTo(lastRequestId + 1);
+        await Assert.That(manager.AllocateRequestId()).IsEqualTo(lastRequestId + 2);
 
         manager.FailAllPendingRequests(new IOException("waiter saturation cleanup"));
         await ConsumeFailuresAsync(operations);
@@ -70,7 +70,7 @@ public class PendingRequestTableSaturationTests
 
         await Assert.That(failure).IsTypeOf<SharpLinkException>();
         await Assert.That(((SharpLinkException)failure!).Code).IsEqualTo(SharpLinkErrorCode.ResourceExhausted);
-        await Assert.That(manager.AllocateRequestId()).IsEqualTo(lastRequestId + 1);
+        await Assert.That(manager.AllocateRequestId()).IsEqualTo(lastRequestId + 2);
 
         manager.FailAllPendingRequests(new IOException("stream saturation cleanup"));
         await ConsumeFailuresAsync(operations);

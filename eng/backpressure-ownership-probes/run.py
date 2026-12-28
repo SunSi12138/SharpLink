@@ -84,7 +84,10 @@ def main():
         if result["exitCode"] != 0:
             raise RuntimeError(f"{side} runtime build failed; see {target}")
         runtime_dir = build_dir(root, "src/SharpLink.Runtime")
-        result = command(["dotnet", "build", str(HERE / "BackpressureOwnershipProbes.csproj"), *common,
+        # Select the namespace of the writer contracts independently for each snapshot.
+        buffers = root / "src/SharpLink.Abstractions/IRpcGeneratedBuffers.cs"
+        legacy = [] if buffers.exists() else ["-p:DefineConstants=SHARPLINK_LEGACY_BUFFERS"]
+        result = command(["dotnet", "build", str(HERE / "BackpressureOwnershipProbes.csproj"), *common, *legacy,
                           "--artifacts-path", str(target / "build"), "--output", str(target / "bin"),
                           f"-p:RuntimeDir={runtime_dir}"], roots["candidate"], target / "probe-build.log",
                          env={**os.environ, "SharpLinkBuildRoot": ""})

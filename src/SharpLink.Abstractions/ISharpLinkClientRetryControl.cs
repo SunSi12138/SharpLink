@@ -1,4 +1,4 @@
-namespace SharpLink.Abstractions;
+namespace SharpLink.Abstractions.Capabilities;
 
 /// <summary>Optional live control of a client's logical RPC retry policy.</summary>
 /// <remarks>
@@ -10,14 +10,14 @@ public interface ISharpLinkClientRetryControl
     SharpLinkRetryPolicySnapshot GetRetryPolicySnapshot();
 
     /// <summary>Attempts to publish the bounded built-in retry policy.</summary>
-    SharpLinkRuntimeConfigurationUpdateResult TryUpdateRetryPolicy(ISharpLinkRetryOptions options);
+    SharpLinkRuntimeConfigurationUpdateResult UpdateRetryPolicy(ISharpLinkRetryOptions options);
 
     /// <summary>Attempts to publish a custom retry policy with the default attempt limits.</summary>
-    SharpLinkRuntimeConfigurationUpdateResult TryUpdateRetryPolicy(ISharpLinkRetryPolicy policy);
+    SharpLinkRuntimeConfigurationUpdateResult UpdateRetryPolicy(ISharpLinkRetryPolicy policy);
 
     /// <summary>Attempts to publish a custom retry policy with explicit bounded limits.</summary>
-    SharpLinkRuntimeConfigurationUpdateResult TryUpdateRetryPolicy(ISharpLinkRetryPolicy policy, ISharpLinkRetryOptions limits);
+    SharpLinkRuntimeConfigurationUpdateResult UpdateRetryPolicy(ISharpLinkRetryPolicy policy, ISharpLinkRetryOptions limits);
 
     /// <summary>Attempts to disable retries for future eligible logical RPCs.</summary>
-    SharpLinkRuntimeConfigurationUpdateResult TryDisableRetry();
+    SharpLinkRuntimeConfigurationUpdateResult DisableRetry();
 }

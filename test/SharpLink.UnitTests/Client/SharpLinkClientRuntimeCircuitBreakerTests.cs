@@ -197,7 +197,7 @@ public sealed class SharpLinkClientRuntimeCircuitBreakerTests
         var rejection = await EnsureThrows<SharpLinkException>(rejected);
         Ensure(rejection.Code == SharpLinkErrorCode.Unavailable, "open breaker rejection code");
 
-        client.TryDisableCircuitBreaker().RequirePublished();
+        client.DisableCircuitBreaker().RequirePublished();
         var disabled = client.GetCircuitBreakerPolicySnapshot();
         Ensure(!disabled.Enabled, "runtime disable must publish disabled breaker state");
 
@@ -214,7 +214,7 @@ public sealed class SharpLinkClientRuntimeCircuitBreakerTests
             BreakDuration = TimeSpan.FromMinutes(1),
             HalfOpenMaxCalls = 1
         };
-        client.TryUpdateCircuitBreaker(options).RequirePublished();
+        client.UpdateCircuitBreaker(options).RequirePublished();
         options.MinimumThroughput = 100;
         var enabled = client.GetCircuitBreakerPolicySnapshot();
         Ensure(enabled.Enabled && enabled.MinimumThroughput == 1,
@@ -239,17 +239,17 @@ public sealed class SharpLinkClientRuntimeCircuitBreakerTests
         var endpointControl = (ISharpLinkClientEndpointAdmissionControl)client;
         var breakerControl = (ISharpLinkClientCircuitBreakerControl)client;
         var customSnapshot = endpointControl.GetEndpointAdmissionPolicySnapshot();
-        Ensure(client.TryUpdateCircuitBreaker(BreakerOptions(1, 1)).FailureCode ==
+        Ensure(client.UpdateCircuitBreaker(BreakerOptions(1, 1)).FailureCode ==
                SharpLinkRuntimeConfigurationUpdateFailureCode.ModeConflict &&
-               breakerControl.TryDisableCircuitBreaker().FailureCode ==
+               breakerControl.DisableCircuitBreaker().FailureCode ==
                SharpLinkRuntimeConfigurationUpdateFailureCode.ModeConflict &&
                endpointControl.GetEndpointAdmissionPolicySnapshot() == customSnapshot,
             "breaker operations refuse a custom mode without changing the shared generation");
 
-        Ensure(endpointControl.TryDisableEndpointAdmissionPolicy().Succeeded,
+        Ensure(endpointControl.DisableEndpointAdmissionPolicy().Succeeded,
             "a matching typed disable completes the explicit mode switch");
         var settings = new SingleReadBreakerOptions();
-        Ensure(client.TryUpdateCircuitBreaker(settings).Succeeded && settings.AllReadOnce,
+        Ensure(client.UpdateCircuitBreaker(settings).Succeeded && settings.AllReadOnce,
             "the facade must validate and capture each original provider property exactly once");
         var beforeStop = breakerControl.GetCircuitBreakerPolicySnapshot();
         settings.MinimumThroughput = 8;
@@ -257,26 +257,26 @@ public sealed class SharpLinkClientRuntimeCircuitBreakerTests
                client.GetCircuitBreakerPolicySnapshot() == beforeStop &&
                endpointControl.GetEndpointAdmissionPolicySnapshot().Generation == beforeStop.Generation,
             "the consumer cannot mutate the active breaker and both capabilities observe one generation");
-        breakerControl.TryUpdateCircuitBreaker(BreakerOptions(1, 1)).RequirePublished();
+        breakerControl.UpdateCircuitBreaker(BreakerOptions(1, 1)).RequirePublished();
         Ensure(breakerControl.GetCircuitBreakerPolicySnapshot() == beforeStop,
             "the explicit capability shares the facade equal-config no-op");
-        Ensure(endpointControl.TryUpdateEndpointAdmissionPolicy(custom).FailureCode ==
+        Ensure(endpointControl.UpdateEndpointAdmissionPolicy(custom).FailureCode ==
                SharpLinkRuntimeConfigurationUpdateFailureCode.ModeConflict &&
-               client.TryDisableEndpointAdmissionPolicy().FailureCode ==
+               client.DisableEndpointAdmissionPolicy().FailureCode ==
                SharpLinkRuntimeConfigurationUpdateFailureCode.ModeConflict,
             "custom operations must not replace or disable an active breaker");
         var getterFailure = new InvalidOperationException("breaker options source failed");
         var failed = new SingleReadBreakerOptions { Failure = getterFailure };
         Exception? observed = null;
-        try { client.TryUpdateCircuitBreaker(failed); }
+        try { client.UpdateCircuitBreaker(failed); }
         catch (Exception error) { observed = error; }
         Ensure(ReferenceEquals(observed, getterFailure) && client.GetCircuitBreakerPolicySnapshot() == beforeStop,
             "application getter exceptions propagate unmodified without publishing");
 
         await client.StopAsync();
-        Ensure(client.TryUpdateCircuitBreaker(BreakerOptions(2, 0.5)).FailureCode ==
+        Ensure(client.UpdateCircuitBreaker(BreakerOptions(2, 0.5)).FailureCode ==
                SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
-               breakerControl.TryDisableCircuitBreaker().FailureCode ==
+               breakerControl.DisableCircuitBreaker().FailureCode ==
                SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
                client.GetCircuitBreakerPolicySnapshot() == beforeStop,
             "valid operations rejected by Stop must leave the published generation unchanged");

@@ -1,0 +1,402 @@
+using static SharpLink.Interop.JsonRpc.JsonRpcWire;
+
+namespace SharpLink.Interop.JsonRpc;
+
+public sealed partial class JsonRpcBridgeDispatcher
+{
+    private sealed partial class Session(
+        JsonRpcBridgeDispatcher owner,
+        string connectionId,
+        SharpLinkAuthenticationContext? authentication,
+        bool trusted = false,
+        Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask>? send = null,
+        SharpLinkMetadata? metadata = null,
+        TimeSpan? timeout = null)
+    {
+        private readonly ConcurrentDictionary<string, Call> _active = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, OutputStream> _streams = new(StringComparer.Ordinal);
+        private int _running;
+        private int _streamCount;
+        private long _streamSequence;
+
+        internal bool Trusted => trusted;
+        internal SharpLinkAuthenticationContext? Authentication => authentication;
+        private JsonRpcBridgeOptions Options => owner._options;
+        private string NextCallbackId() => owner.AllocateServerCallbackId();
+        private ValueTask WriteAsync(ReadOnlyMemory<byte> bytes, CancellationToken token) => send!(bytes, token);
+
+        internal async ValueTask<byte[]?> DispatchAsync(ReadOnlyMemory<byte> body, CancellationToken cancellationToken,
+            bool controlsOnly = false)
+        {
+            ObjectDisposedException.ThrowIf(owner._disposed != 0, owner);
+            if (body.Length > Options.MaxJsonPayloadBytes) return Error(default, Limit());
+
+            try
+            {
+                using var document = JsonDocument.Parse(body, new JsonDocumentOptions { MaxDepth = Options.MaxJsonDepth });
+                var root = document.RootElement;
+                if (root.ValueKind != JsonValueKind.Array)
+                    return await SingleAsync(root, null, body.Length, cancellationToken, controlsOnly).ConfigureAwait(false);
+
+                return await BatchAsync(root, cancellationToken, controlsOnly).ConfigureAwait(false);
+            }
+            catch (Exception e) when (e is JsonException or InvalidOperationException or DecoderFallbackException)
+            {
+                return InvalidRequest(parse: true);
+            }
+            catch (SharpLinkException e)
+            {
+                return Error(default, Failure(e, Options.EnableDetailedErrors));
+            }
+        }
+
+        private async ValueTask<byte[]?> SingleAsync(JsonElement request, SemaphoreSlim? batch, int bytes, CancellationToken transport,
+            bool controlsOnly)
+        {
+            if (request.ValueKind != JsonValueKind.Object || !Unique(request)
+                || !request.TryGetProperty("jsonrpc", out var version) || version.ValueKind != JsonValueKind.String
+                || !version.ValueEquals("2.0")) return InvalidRequest();
+
+            var hasId = request.TryGetProperty("id", out var id);
+            if (!request.TryGetProperty("method", out var name))
+                return send is not null && TryCompleteCallback(id, request) ? null : InvalidRequest();
+            var key = hasId ? IdKey(id) : null;
+            if (name.ValueKind != JsonValueKind.String || (hasId && key is null)
+                || request.TryGetProperty("result", out _) || request.TryGetProperty("error", out _))
+                return InvalidRequest();
+
+            var method = name.GetString()!;
+            request.TryGetProperty("params", out var parameters);
+            if (!hasId && method.StartsWith("$/", StringComparison.Ordinal))
+            {
+                HandleControl(method, parameters);
+                return null;
+            }
+
+            Call? call = null;
+            var counted = false;
+            try
+            {
+                if (controlsOnly) throw Limit();
+                if (authentication?.IsExpired() == true)
+                    throw new SharpLinkException(SharpLinkErrorCode.AuthenticationExpired, "Authentication expired.");
+                if (Options.Authorize?.Invoke(authentication, method) == false)
+                    throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Access denied.");
+
+                var budget = timeout ?? Options.RequestTimeout;
+                var facts = metadata;
+                if (request.TryGetProperty("_meta", out var meta))
+                    facts = ReadMetadata(meta, facts, ref budget, Options.MaxMetadataBytes);
+                var expiresFirst = false;
+                if (authentication?.ExpiresAt is { } expires)
+                {
+                    var remaining = expires - DateTimeOffset.UtcNow;
+                    if (remaining <= budget)
+                    {
+                        expiresFirst = true;
+                        budget = remaining;
+                    }
+                }
+                if (budget <= TimeSpan.Zero)
+                    throw new SharpLinkException(SharpLinkErrorCode.AuthenticationExpired, "Authentication expired.");
+
+                var snapshot = new SharpLinkCallContextSnapshot(connectionId, authentication,
+                    RpcDeadline.Create(budget, TimeProvider.System), TimeProvider.System, facts);
+                call = new Call(snapshot, budget, transport, expiresFirst);
+                if (key is not null && !_active.TryAdd(key, call))
+                    throw new SharpLinkException(SharpLinkErrorCode.ProtocolViolation, "Duplicate request ID.");
+
+                // Register before waiting so a later control in this batch can cancel a queued call.
+                if (batch is not null)
+                    await batch.WaitAsync(call.Token).ConfigureAwait(false);
+                counted = true;
+                if (Interlocked.Increment(ref _running) > Options.MaxConcurrentRequests) throw Limit();
+                call.Token.ThrowIfCancellationRequested();
+                owner._routes.TryGetValue(method, out var route);
+                call.Lease = await owner.AdmitAsync(route, call, bytes).ConfigureAwait(false);
+                call.Token.ThrowIfCancellationRequested();
+                if (method is "sharplink.schema.get" or "sharplink.schema.list")
+                    return hasId ? owner.Discover(this, method, id, parameters) : null;
+                if (route is null)
+                    throw new SharpLinkException(SharpLinkErrorCode.Unimplemented, "Unknown method.");
+
+                // Publish the cancellation handle before yielding the reader to callback and control frames.
+                if (send is not null)
+                    await Task.Yield();
+                call.Token.ThrowIfCancellationRequested();
+                var arguments = EncodeArguments(route, parameters);
+                using var scope = JsonRpcPeer.Enter(send is null ? null : new JsonRpcPeer(
+                    (callback, data, token) => InvokeCallbackAsync(callback, data, token, call.Token)));
+                if (route.Kind == RpcMethodKind.ServerStreaming)
+                {
+                    if (!hasId) return null;
+                    if (send is null || batch is not null)
+                        throw new SharpLinkException(SharpLinkErrorCode.Unimplemented,
+                            "Streaming requires an individual bidirectional request.");
+                    await RunStreamAsync(key!, id, route, arguments, call, transport).ConfigureAwait(false);
+                    return null;
+                }
+
+                var result = await call.ExecuteAsync(route, arguments, null).ConfigureAwait(false);
+                call.Token.ThrowIfCancellationRequested();
+                if (!hasId) return null;
+                return Message(Options.MaxJsonPayloadBytes, id, writer =>
+                {
+                    writer.WritePropertyName("result");
+                    if (route.Method.ResponseTypeIndex < 0)
+                        writer.WriteNullValue();
+                    else
+                        StreamingJsonSharpPackTranscoder.TranscodeBinaryToJson(
+                            result.Span, route.Schema, route.Method.ResponseTypeIndex, writer);
+                });
+            }
+            catch (Exception e) when (call?.StreamAcknowledged != true)
+            {
+                return hasId ? Error(id, call?.Map(e, Options.EnableDetailedErrors)
+                    ?? Failure(e, Options.EnableDetailedErrors)) : null;
+            }
+            finally
+            {
+                if (key is not null && call is not null)
+                    _active.TryRemove(new KeyValuePair<string, Call>(key, call));
+                call?.Dispose();
+                if (counted)
+                {
+                    if (call?.StreamAcknowledged != true) Interlocked.Decrement(ref _running);
+                    batch?.Release();
+                }
+            }
+        }
+
+        private ReadOnlyMemory<byte> EncodeArguments(Route route, JsonElement parameters)
+        {
+            if (route.Method.RequestTypeIndex < 0)
+            {
+                if (parameters.ValueKind == JsonValueKind.Undefined ||
+                    parameters.ValueKind == JsonValueKind.Array && parameters.GetArrayLength() == 0 ||
+                    parameters.ValueKind == JsonValueKind.Object && !parameters.EnumerateObject().Any())
+                    return default;
+                throw Invalid();
+            }
+            if (parameters.ValueKind == JsonValueKind.Undefined) throw Invalid();
+            using var buffer = new BoundedWriter(Options.MaxJsonPayloadBytes);
+            try
+            {
+                StreamingJsonSharpPackTranscoder.TranscodeJsonToBinary(
+                    Encoding.UTF8.GetBytes(parameters.GetRawText()), route.Schema, route.Method.RequestTypeIndex,
+                    buffer, Options.MaxJsonDepth);
+                return buffer.WrittenMemory;
+            }
+            catch (SharpLinkException e) when (e.Code != SharpLinkErrorCode.ResourceExhausted)
+            {
+                throw Invalid();
+            }
+            catch (Exception e) when (e is JsonException or FormatException or InvalidOperationException or
+                ArgumentException or OverflowException)
+            {
+                throw Invalid();
+            }
+        }
+
+        private void HandleControl(string method, JsonElement parameters)
+        {
+            if (parameters.ValueKind != JsonValueKind.Object || !Unique(parameters)) return;
+            if (method == "$/cancelRequest")
+            {
+                if (parameters.TryGetProperty("id", out var id) && IdKey(id) is { } key
+                    && _active.TryGetValue(key, out var target))
+                    target.CancelRequest();
+                return;
+            }
+            if (!parameters.TryGetProperty("streamId", out var streamId) || streamId.ValueKind != JsonValueKind.String
+                || !_streams.TryGetValue(streamId.GetString()!, out var stream)) return;
+            if (method == "$/stream/cancel")
+                stream.Call.Cancel();
+            else if (method == "$/stream/credit" && parameters.TryGetProperty("credit", out var count)
+                && count.ValueKind == JsonValueKind.Number && count.TryGetInt32(out var credit) && credit > 0)
+            {
+                try { stream.Credit.Release(credit); }
+                catch (SemaphoreFullException) { stream.Call.Cancel(); }
+                catch (ObjectDisposedException) { }
+            }
+        }
+
+        private async Task RunStreamAsync(string key, JsonElement id, Route route, ReadOnlyMemory<byte> request, Call call,
+            CancellationToken transport)
+        {
+            var streamId = $"st:{Interlocked.Increment(ref _streamSequence)}";
+            var stream = new OutputStream(call, streamId, Options, route, SendAsync, _inputEnded);
+            try
+            {
+                call.Credit = stream.Credit;
+                if (Interlocked.Increment(ref _streamCount) > Options.MaxActiveStreams) throw Limit();
+                _streams.TryAdd(streamId, stream);
+                var ack = Message(Options.MaxJsonPayloadBytes, id, writer =>
+                {
+                    writer.WriteStartObject("result");
+                    writer.WriteString("streamId", streamId);
+                    writer.WriteEndObject();
+                });
+                await SendCoreAsync(ack, call.Token, () =>
+                {
+                    // Transfer ownership immediately before publishing the acknowledgement.
+                    // A racing cancelRequest that already read the old entry must not cancel the stream.
+                    call.AcknowledgeStream();
+                    _active.TryRemove(new KeyValuePair<string, Call>(key, call));
+                    Interlocked.Decrement(ref _running);
+                }).ConfigureAwait(false);
+                SharpLinkException? failure = null;
+                try
+                {
+                    call.Token.ThrowIfCancellationRequested();
+                    await call.ExecuteAsync(route, request, stream).ConfigureAwait(false);
+                    call.Token.ThrowIfCancellationRequested();
+                }
+                catch (Exception e) { failure = call.Map(e, Options.EnableDetailedErrors); }
+                await stream.CompleteAsync(failure, transport).ConfigureAwait(false);
+            }
+            finally
+            {
+                _streams.TryRemove(streamId, out _);
+                Interlocked.Decrement(ref _streamCount);
+            }
+        }
+    }
+
+    private sealed class Call : IDisposable
+    {
+        private readonly CancellationTokenSource _deadline;
+        private readonly CancellationTokenSource _source;
+        private readonly bool _expiresFirst;
+        private Task<ReadOnlyMemory<byte>>? _execution;
+        internal AdmissionLease? Lease { private get; set; }
+        internal SemaphoreSlim? Credit { private get; set; }
+        private const int Cancelled = 1;
+        private const int Acknowledged = 2;
+        private int _requestState;
+        internal bool StreamAcknowledged => Volatile.Read(ref _requestState) == Acknowledged;
+        internal SharpLinkCallContextSnapshot Context { get; }
+        internal CancellationToken Token { get; }
+
+        internal Call(SharpLinkCallContextSnapshot context, TimeSpan budget, CancellationToken transport, bool expiresFirst)
+        {
+            Context = context;
+            _expiresFirst = expiresFirst;
+            _deadline = new CancellationTokenSource(budget);
+            _source = CancellationTokenSource.CreateLinkedTokenSource(transport, _deadline.Token);
+            Token = _source.Token;
+        }
+
+        internal ValueTask<ReadOnlyMemory<byte>> ExecuteAsync(Route route, ReadOnlyMemory<byte> arguments, OutputStream? stream)
+        {
+            var pending = route.Execute(this, arguments, stream);
+            if (pending.IsCompletedSuccessfully) return pending;
+            // Convert an IValueTaskSource only once. The transport may have to stop waiting
+            // before the method returns, including methods that declare no CancellationToken.
+            _execution = pending.AsTask();
+            return new ValueTask<ReadOnlyMemory<byte>>(_execution.WaitAsync(Token));
+        }
+
+        internal void CancelRequest()
+        {
+            if (Interlocked.CompareExchange(ref _requestState, Cancelled, 0) == 0) Cancel();
+        }
+
+        internal void AcknowledgeStream()
+        {
+            if (Interlocked.CompareExchange(ref _requestState, Acknowledged, 0) != 0)
+                throw new OperationCanceledException(Token);
+        }
+
+        internal void Cancel()
+        {
+            try { _source.Cancel(); }
+            catch (ObjectDisposedException) { }
+            catch (AggregateException) { }
+        }
+
+        internal SharpLinkException Map(Exception e, bool detailed)
+        {
+            var deadline = _deadline.IsCancellationRequested || Context.LocalRpcDeadline.IsExpired(TimeProvider.System);
+            if (e is OperationCanceledException or SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded }
+                && (_expiresFirst && deadline || Context.Authentication?.IsExpired() == true))
+                return new SharpLinkException(SharpLinkErrorCode.AuthenticationExpired, "Authentication expired.");
+            if (e is OperationCanceledException && deadline)
+                return new SharpLinkException(SharpLinkErrorCode.DeadlineExceeded, "Deadline exceeded.");
+            return Failure(e, detailed);
+        }
+
+        public void Dispose()
+        {
+            if (_execution is { IsCompleted: false } pending)
+            {
+                _ = DrainAsync(pending);
+                return;
+            }
+            // WaitAsync can lose the race to cancellation just as the original task faults.
+            _ = _execution?.Exception;
+            Release();
+        }
+
+        private async Task DrainAsync(Task pending)
+        {
+            try { await pending.ConfigureAwait(false); }
+            catch (Exception) { /* The call already delivered its terminal outcome. */ }
+            finally { Release(); }
+        }
+
+        private void Release()
+        {
+            Credit?.Dispose();
+            _source.Dispose();
+            _deadline.Dispose();
+            // The gateway's runtime context remains alive until all admission leases drain.
+            Lease?.Dispose();
+        }
+    }
+
+    private sealed class OutputStream(Call call, string id, JsonRpcBridgeOptions options, Route route,
+        Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask> send, CancellationToken inputEnded)
+    {
+        private long _sequence;
+        internal Call Call => call;
+        internal int Limit => options.MaxJsonPayloadBytes;
+        internal SemaphoreSlim Credit { get; } = new(options.StreamWindow, options.StreamWindow);
+
+        internal async ValueTask WaitForCreditAsync(CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (Credit.Wait(0)) return;
+            using var wait = CancellationTokenSource.CreateLinkedTokenSource(token, inputEnded);
+            await Credit.WaitAsync(wait.Token).ConfigureAwait(false);
+        }
+
+        internal async ValueTask SendItemAsync(ReadOnlyMemory<byte> item, CancellationToken token)
+        {
+            var message = Message(Limit, default, writer =>
+            {
+                writer.WriteString("method", "$/stream/item");
+                writer.WriteStartObject("params");
+                writer.WriteString("streamId", id);
+                writer.WriteNumber("seq", _sequence);
+                writer.WritePropertyName("data");
+                StreamingJsonSharpPackTranscoder.TranscodeBinaryToJson(
+                    item.Span, route.Schema, route.Method.ResponseTypeIndex, writer);
+                writer.WriteEndObject();
+            });
+            await send(message, token).ConfigureAwait(false);
+            _sequence++;
+        }
+
+        internal ValueTask CompleteAsync(SharpLinkException? failure, CancellationToken token)
+            => send(Message(Math.Max(16384, Limit), default, writer =>
+            {
+                writer.WriteString("method", "$/stream/complete");
+                writer.WriteStartObject("params");
+                writer.WriteString("streamId", id);
+                writer.WriteNumber("count", _sequence);
+                if (failure is not null) WriteError(writer, failure);
+                writer.WriteEndObject();
+            }), token);
+    }
+}

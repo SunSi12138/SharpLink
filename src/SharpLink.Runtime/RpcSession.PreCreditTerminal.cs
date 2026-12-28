@@ -28,7 +28,7 @@ internal sealed partial class RpcSession
                 out var truncated);
             writer.EndPacket(token);
             if (truncated)
-                writer.WrittenSpan[token.StartOffset + 6] |= (byte)ProtocolV2FrameFlags.Truncated;
+                writer.WrittenSpan[token.StartOffset + 2] |= (byte)ProtocolV2FrameFlags.Truncated;
             ownsWriter = false;
             try
             {

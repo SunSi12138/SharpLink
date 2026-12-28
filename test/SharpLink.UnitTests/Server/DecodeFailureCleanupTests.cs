@@ -38,7 +38,7 @@ public partial class SharpLinkServerInvocationTests
             options.MaxQueuedCalls = 1;
             options.MaxQueuedBytes = 1024;
             options.MaxQueueDelay = TimeSpan.FromSeconds(30);
-        });
+        }).RequirePublished();
         var controller = server.CurrentAdmissionProgramForTests!.Controller;
         using var holder = queued ? controller.GlobalConcurrencyStateForTests!.AttemptAcquire(1) : null;
         var dispatcher = new ThrowOnExpirationDispatcher();
@@ -63,8 +63,8 @@ public partial class SharpLinkServerInvocationTests
 
         var timeout = TimeSpan.FromSeconds(5);
         const ProtocolV2FrameFlags flags = ProtocolV2FrameFlags.Compressed | ProtocolV2FrameFlags.Cancellable;
-        var payload = new byte[ProtocolV2Constants.RequestPrefixBytes + sizeof(uint) + 1];
-        BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(ProtocolV2Constants.RequestPrefixBytes),
+        var payload = new byte[ProtocolV3Constants.RequestPrefixBytes + sizeof(uint) + 1];
+        BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(ProtocolV3Constants.RequestPrefixBytes),
             persistent ? 1024 * 1024u : 2048u);
         using (var budget = expected == SharpLinkErrorCode.ResourceExhausted ? HoldDecodedBudget(harness) : null)
         {
@@ -155,8 +155,8 @@ public partial class SharpLinkServerInvocationTests
             };
         }
         harness.Session.StreamManager.Register(1, 1, new TerminalLoopRecordingDispatcher());
-        var payload = new byte[ProtocolV2Constants.RequestPrefixBytes + sizeof(uint) + 1];
-        BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(ProtocolV2Constants.RequestPrefixBytes), 64);
+        var payload = new byte[ProtocolV3Constants.RequestPrefixBytes + sizeof(uint) + 1];
+        BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(ProtocolV3Constants.RequestPrefixBytes), 64);
         var timeout = TimeSpan.FromSeconds(5);
         await harness.DispatchPreparedPayload(1, payload,
             ProtocolV2FrameFlags.Compressed | ProtocolV2FrameFlags.Cancellable).WaitAsync(timeout);

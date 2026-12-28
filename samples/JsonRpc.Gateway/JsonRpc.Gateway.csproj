@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsAotCompatible>true</IsAotCompatible>
+    <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
+    <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
+    <UseSharpLinkPackages Condition="'$(UseSharpLinkPackages)' == ''">true</UseSharpLinkPackages>
+    <SharpLinkPackageVersion Condition="'$(SharpLinkPackageVersion)' == ''">4.0.0</SharpLinkPackageVersion>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(UseSharpLinkPackages)' == 'true'">
+    <PackageReference Include="SharpLink.Sdk" Version="$(SharpLinkPackageVersion)" />
+    <PackageReference Include="SharpLink.Interop.JsonRpc" Version="$(SharpLinkPackageVersion)" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(UseSharpLinkPackages)' != 'true'">
+    <ProjectReference Include="../../src/SharpLink.Sdk/SharpLink.Sdk.csproj" />
+    <ProjectReference Include="../../src/SharpLink.Interop.JsonRpc/SharpLink.Interop.JsonRpc.csproj" />
+    <ProjectReference Include="../../src/SharpLink.Generator/SharpLink.Generator.csproj"
+                      OutputItemType="Analyzer" ReferenceOutputAssembly="false"
+                      GlobalPropertiesToRemove="RuntimeIdentifier;SelfContained;PublishAot;PublishSingleFile" />
+  </ItemGroup>
+</Project>

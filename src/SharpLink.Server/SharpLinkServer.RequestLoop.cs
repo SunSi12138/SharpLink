@@ -112,7 +112,7 @@ internal sealed partial class SharpLinkServer
                            session.TryReadInboundFrame(
                                ref buffer, _protocolOptions, out var header, out var payload))
                     {
-                        SharpLinkTelemetry.RecordReceivedBytes(ProtocolV2Constants.HeaderBytes + payload.Length);
+                        SharpLinkTelemetry.RecordReceivedBytes(ProtocolV3Constants.HeaderBytes + payload.Length);
                         session.MarkActive();
                         session.EnsureInboundFrameAllowed(
                             header.Type,
@@ -301,6 +301,12 @@ internal sealed partial class SharpLinkServer
                                         ContractBindingWire.ReadTargetDeclaration(payload), ct).ConfigureAwait(false);
                                     break;
                                 case ContractBindingWire.InventoryQuery:
+                                    if (payload.Length == ContractBindingWire.SchemaQueryBytes)
+                                    {
+                                        await HandleSchemaQueryAsync(connection, header.RequestId,
+                                            ContractBindingWire.ReadSchemaQuery(payload), ct).ConfigureAwait(false);
+                                        break;
+                                    }
                                     if (!payload.IsEmpty)
                                         throw RpcSession.InvalidContractBindingFrame("A server inventory query does not carry a Session scope.");
                                     await HandleVersionInventoryAsync(connection, header.RequestId, ct).ConfigureAwait(false);
@@ -498,8 +504,7 @@ internal sealed partial class SharpLinkServer
             try
             {
                 var request = ReadRequestEnvelope(connection.Session, payload, flags);
-                var preparation = connection.PreparedBindings.BorrowDispatch(request.InterfaceHash, request.MethodHash,
-                    out bindingUse);
+                var preparation = connection.PreparedBindings.BorrowDispatch(request.RouteId, out bindingUse);
                 var admissionProgram = CaptureAdmissionProgram(requestId);
                 dispatchTask = (flags & ProtocolV2FrameFlags.OneWay) != 0
                     ? DispatchOneWayRpc(
@@ -651,6 +656,8 @@ internal sealed partial class SharpLinkServer
         ReadOnlySequence<byte> payload,
         SharpLinkProtocolOptions limits)
     {
+        if ((flags & ProtocolV2FrameFlags.HasMetadata) != 0)
+            throw ProtocolV2FrameParser.Violation("Client input streams cannot carry response trailers.");
         var streamId = TryReadStreamId(ref payload);
         if ((flags & ProtocolV2FrameFlags.Error) == 0)
         {

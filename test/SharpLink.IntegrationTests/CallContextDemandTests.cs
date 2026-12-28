@@ -19,7 +19,7 @@ public sealed class CallContextDemandTests
             builder.UseExceptionMapper(new ScopeMapper());
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         await using var server = builder.Build();
-        await using var client = SharpClientBuilder.Create().UseTcp("127.0.0.1", port).UseRequestTimeout().Build();
+        await using var client = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", port).UseRequestTimeout().Build();
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         await server.StartAsync(guard.Token);
         await client.ConnectAsync(guard.Token);
@@ -73,14 +73,16 @@ public sealed class CallContextDemandTests
         }
     }
 
-    private sealed class ContextObserver : ISharpLinkServerInterceptor
+    private sealed class ContextObserver : ISharpLinkInterceptor
     {
-        public async ValueTask InvokeAsync(SharpLinkServerInvocationContext context, SharpLinkServerInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             var call = context.Call;
             Require(call.SessionId is not null, "middleware receives server facts");
-            await next(context);
+            var response = await next.InvokeAsync(request);
             Require(call.SessionId == context.Call.SessionId, "middleware retains its invocation after next");
+            return response;
         }
     }
 }
