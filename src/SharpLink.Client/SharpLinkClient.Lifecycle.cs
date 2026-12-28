@@ -54,50 +54,6 @@ internal sealed partial class SharpLinkClient
             : new ValueTask(connectTask);
     }
 
-    private async Task ConnectInitialAsync(CancellationToken cancellationToken, CredentialAttempt? credential, Task? launch)
-    {
-        var connected = new List<ClientConnection>(_connectionPoolOptions.MinConnections);
-        try
-        {
-            if (launch is null)
-            {
-                for (var index = 0; index < _connectionPoolOptions.MinConnections; index++)
-                    if (await ConnectOneAsync(cancellationToken, credential).ConfigureAwait(false) is { } connection)
-                        connected.Add(connection);
-            }
-            else
-            {
-                await launch.ConfigureAwait(false);
-                await ConnectInitialBatchesAsync(connected, cancellationToken, credential).ConfigureAwait(false);
-            }
-            PublishReadyState();
-        }
-        catch (Exception connectException)
-        {
-            List<Exception>? cleanupExceptions = null;
-            for (var index = 0; index < connected.Count; index++)
-            {
-                RemoveReadyConnection(connected[index]);
-                try
-                {
-                    await connected[index].DisposeAsync().ConfigureAwait(false);
-                }
-                catch (Exception cleanupException)
-                {
-                    (cleanupExceptions ??= []).Add(cleanupException);
-                }
-            }
-            if (!_shutdownCts.IsCancellationRequested)
-                TransitionTo(ClientDialPhase.Faulted);
-            if (cleanupExceptions is not null)
-            {
-                cleanupExceptions.Insert(0, connectException);
-                throw new AggregateException(cleanupExceptions);
-            }
-            throw;
-        }
-    }
-
     private async Task<ClientConnection?> ConnectOneAsync(
         CancellationToken cancellationToken,
         CredentialAttempt? credential,
