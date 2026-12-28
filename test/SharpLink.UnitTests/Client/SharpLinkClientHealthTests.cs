@@ -29,6 +29,50 @@ public class SharpLinkClientHealthTests
     }
 
     [Test]
+    public async Task FailedHealthDeadlineCreationShouldReleaseItsReservationAndPreserveTheClockError()
+    {
+        var clock = new ProbeClock();
+        var transport = new TestClientTransportFactory(ProtocolV2Capabilities.HealthCheck);
+        await using var client = ClientBuilderTestHelper.Build(transport, builder =>
+        {
+            builder.UseTimeProvider(clock);
+            builder.UseRequestTimeout(TimeSpan.FromSeconds(5));
+        });
+        await client.ConnectAsync();
+        ClientConnection? selected = null;
+        client._callAdmissionReservedTestHook = connection =>
+        {
+            selected = connection;
+            clock.FailNextSampleOnThread = Environment.CurrentManagedThreadId;
+        };
+        try
+        {
+            var failure = await EnsureThrows<IOException>(client.CheckHealthAsync().AsTask());
+            Ensure(ReferenceEquals(failure, clock.Failure), "clock errors must not become transport outcomes");
+            Ensure(selected is { CallAdmissionReservationCount: 0, PendingCalls.ActiveCount: 0 },
+                "a failed health deadline must leave no reservation or pending call");
+        }
+        finally
+        {
+            client._callAdmissionReservedTestHook = null;
+        }
+    }
+
+    private sealed class ProbeClock : TimeProvider
+    {
+        internal readonly IOException Failure = new("Health deadline clock failed.");
+        internal int FailNextSampleOnThread;
+
+        public override long GetTimestamp()
+        {
+            var thread = Environment.CurrentManagedThreadId;
+            if (Interlocked.CompareExchange(ref FailNextSampleOnThread, 0, thread) == thread)
+                throw Failure;
+            return base.GetTimestamp();
+        }
+    }
+
+    [Test]
     public async Task HealthProbeWithoutReadyConnectionShouldReturnNotReady()
     {
         var transport = new TestClientTransportFactory(ProtocolV2Capabilities.HealthCheck);

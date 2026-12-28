@@ -13,6 +13,41 @@ namespace SharpLink.UnitTests.Client;
 public sealed class SharpLinkClientOneWayLeaseTests
 {
     [Test]
+    public async Task FailedTimerChangeShouldConsumeTheLeaseAndReleaseOnlyItsOwnReservation()
+    {
+        var clock = new RegistrationTimeProvider();
+        var transport = new TestClientTransportFactory();
+        await using var client = ClientBuilderTestHelper.Build(transport, builder => builder.UseTimeProvider(clock));
+        await client.ConnectAsync();
+        var connection = GetConnection(client);
+        var prepared = await transport.Connection.PrepareInvocationRouteAsync(connection, contractId: 1);
+        var producer = new ProducerProbe();
+        OperationProbe? operation = null;
+        var failure = new InvalidOperationException("Registration timer failed after arming.");
+        clock.OnPendingTimerChange = () =>
+        {
+            operation = OperationProbe.Capture(connection);
+            throw failure;
+        };
+
+        Ensure(connection.TryReserveCallAdmission(out _), "hold a second selection reservation");
+        try
+        {
+            var error = await CaptureFailure(Invoke(client, prepared, producer, default));
+            Ensure(ReferenceEquals(error, failure), "the scheduler failure must reach the caller unchanged");
+            Ensure(connection.CallAdmissionReservationCount == 1, "the other reservation must survive");
+            Ensure(operation is not null && operation.ProducerToken.IsCancellationRequested && producer.Calls == 0,
+                "the failed registration must cancel its producer before startup");
+            operation!.AssertReturnedOnce();
+        }
+        finally
+        {
+            connection.ReleaseCallAdmissionReservation();
+        }
+        AssertAdmissionReleased(connection);
+    }
+
+    [Test]
     [Arguments("cancel")]
     [Arguments("deadline")]
     [Arguments("close")]
