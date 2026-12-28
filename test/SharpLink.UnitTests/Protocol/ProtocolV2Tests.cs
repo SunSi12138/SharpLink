@@ -5,7 +5,7 @@ using SharpLink.Sdk;
 
 namespace SharpLink.UnitTests.Protocol;
 
-public class ProtocolV2Tests
+public partial class ProtocolV2Tests
 {
     private static readonly SharpLinkProtocolOptions Limits = new();
 
@@ -804,7 +804,7 @@ public class ProtocolV2Tests
         ulong requestId,
         byte[] payload)
     {
-        var writer = new PooledByteBufferWriter();
+        using var writer = new PooledByteBufferWriter();
         var token = ProtocolV2FrameWriter.BeginFrame(writer, type, flags, requestId);
         writer.Write(payload);
         ProtocolV2FrameWriter.EndFrame(writer, token);
