@@ -83,17 +83,30 @@ internal static class ProbeIoSmoke
             new IPEndPoint(IPAddress.Loopback, 0), certs.Server, token);
         await using var factory = new QuicClientTransportFactory(
             (IPEndPoint)listener.LocalEndPoint!, "localhost", certs.Root);
-        var pending = new ProbeIo.SiblingWrites();
-        pending.Set(0, 7);
-        pending.Set(1, 9);
-        pending.Set(2, 20);
-        if (pending.Oldest(0, 13) != 4 || pending.Oldest(1, 13) != 6)
-            throw new InvalidDataException("Pending sibling age included the writer itself.");
-        pending.Set(1, 0);
-        if (pending.Oldest(0, 13) != 0)
-            throw new InvalidDataException("Cleared or newer writes affected the observed delay.");
+        var activity = new ProbeIo.Activity();
+        var observer = new ProbeIo.Observer(activity, 0);
+        var start = System.Diagnostics.Stopwatch.Frequency * 2;
+        var later = start + System.Diagnostics.Stopwatch.Frequency / 10;
+        const int limit = 512 * 1024;
+        activity.Reading(0, start);
+        activity.Sent(0, start);
+        activity.Reading(1, start);
+        activity.Reading(2, start - 1);
+        activity.Sent(2, start / 4);
+        if (observer.Sample(start, 0).Slot != -1)
+            throw new InvalidDataException("Self or idle stream detected as a delayed peer.");
+        activity.Sent(1, start);
+        if (new ProbeIo.Progress(1, start, start, limit).Delayed(start) || observer.Sample(later, limit - 1).Delayed(later) ||
+            observer.Sample(later, limit) is not { Slot: 1, ByteDelta: limit } sample || !sample.Delayed(later))
+            throw new InvalidDataException("Delay and byte threshold must both be satisfied.");
+        activity.Reading(1, later);
+        if (observer.Sample(later, limit).ByteDelta != 0)
+            throw new InvalidDataException("New read inherited progress from the previous read.");
+        activity.Reading(1, 0);
+        if (observer.Sample(later, limit).Slot != -1)
+            throw new InvalidDataException("Completed read remained visible.");
 
-        var io = new ProbeIo(quantum);
+        var io = new ProbeIo(quantum, "q64");
         var a = (QuicSessionConnection)await factory.ConnectAsync(token);
         await using var first = io.Wrap(a);
         var b = (QuicSessionConnection)await factory.ConnectAsync(token);

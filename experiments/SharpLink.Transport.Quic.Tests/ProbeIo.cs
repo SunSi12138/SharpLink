@@ -7,7 +7,7 @@ namespace SharpLink.Transport.Quic.Tests;
 
 // One instance per measured peer. Each direction has a single owner. Snapshot only
 // after shutdown, so the hot path needs no locks or publication of borrowed memory.
-internal sealed class ProbeIo(int quantum = 0, int siblingWaitMs = 0)
+internal sealed class ProbeIo(int quantum = 0, string strategy = "default")
 {
     internal readonly record struct Sample(long Started, long Finished, long BeforeBytes, long Bytes, string Outcome)
     {
@@ -16,11 +16,20 @@ internal sealed class ProbeIo(int quantum = 0, int siblingWaitMs = 0)
 
     internal sealed record Series(long Count, long Ticks, Sample[] Longest);
 
-    internal readonly record struct Decision(long At, long SiblingTicks, bool Updated);
+    internal readonly record struct Progress(int Slot, long Waiting, long LastWrite, long ByteDelta)
+    {
+        internal bool Active(long now) => Slot >= 0 && Waiting > 0 && LastWrite > 0 && LastWrite <= now &&
+            (Waiting - LastWrite) * 1000 <= 80 * Stopwatch.Frequency && now - LastWrite <= Stopwatch.Frequency;
+
+        internal bool Delayed(long now) => Active(now) && (now - Waiting) * 1000 >= 80 * Stopwatch.Frequency &&
+            ByteDelta >= 512 * 1024;
+    }
+
+    internal readonly record struct Decision(long At, long Flushed, Progress Peer, bool Updated);
 
     internal sealed record Report(string SessionId, long Opened, long Closing, long LastAdvance, long LastFlush,
         long ConsumedBytes, long FlushedBytes, Series ReadWait, Series ReadHeld, Series ReadGap,
-        Series FlushWait, Series FlushGap, int Quantum, int SiblingWaitMs,
+        Series FlushWait, Series FlushGap, int Quantum, string Strategy,
         int PriorityUpdates, Decision[] PriorityChecks, int PriorityFailures);
 
     private sealed class Intervals
@@ -48,30 +57,51 @@ internal sealed class ProbeIo(int quantum = 0, int siblingWaitMs = 0)
         internal Series Snapshot() => new(_count, _ticks, _top[..(int)Math.Min(_count, _top.Length)]);
     }
 
-    // Single producer per entry. Other writers only sample pending writes,
-    // never wait for them or touch the corresponding stream.
-    internal sealed class SiblingWrites
+    // One writer and one reader per slot. These samples are only hints. A
+    // writer never waits for a peer or mutates that peer's native stream.
+    internal sealed class Activity
     {
-        private readonly long[] _pending = new long[64];
+        internal const int Capacity = 3;
+        private readonly long[] _waiting = new long[Capacity];
+        private readonly long[] _sent = new long[Capacity];
 
-        internal void Set(int slot, long since) => Volatile.Write(ref _pending[slot], since);
+        internal void Reading(int slot, long since) => Volatile.Write(ref _waiting[slot], since);
+        internal void Sent(int slot, long when) => Volatile.Write(ref _sent[slot], when);
+        internal long ReadStart(int slot) => Volatile.Read(ref _waiting[slot]);
+        internal long LastWrite(int slot) => Volatile.Read(ref _sent[slot]);
+    }
 
-        internal long Oldest(int owner, long now)
+    internal sealed class Observer(Activity activity, int owner)
+    {
+        private readonly long[] _seen = new long[Activity.Capacity];
+        private readonly long[] _baseline = new long[Activity.Capacity];
+
+        internal Progress Sample(long now, long sent)
         {
-            var earliest = now;
-            for (var i = 0; i < _pending.Length; i++)
+            var result = new Progress(-1, 0, 0, 0);
+            for (var i = 0; i < Activity.Capacity; i++)
             {
                 if (i == owner)
                     continue;
-                var since = Volatile.Read(ref _pending[i]);
-                if (since > 0 && since < earliest)
-                    earliest = since;
+                var start = activity.ReadStart(i);
+                if (start != _seen[i])
+                {
+                    _seen[i] = start;
+                    _baseline[i] = sent;
+                }
+                if (start <= 0 || start > now)
+                    continue;
+                var peer = new Progress(i, start, activity.LastWrite(i), sent - _baseline[i]);
+                if (!peer.Active(now) || start != activity.ReadStart(i))
+                    continue;
+                if (result.Slot < 0 || peer.Waiting < result.Waiting)
+                    result = peer;
             }
-            return now - earliest;
+            return result;
         }
     }
 
-    private sealed class StreamStats(string id, int quantumBytes, int waitMs, SiblingWrites? siblings, int slot)
+    private sealed class StreamStats(string id, int quantumBytes, string policy, Activity? activity, int slot)
     {
         internal readonly int Quantum = quantumBytes;
         // The fixed workload stays below 4096 updates even if one stream
@@ -81,22 +111,24 @@ internal sealed class ProbeIo(int quantum = 0, int siblingWaitMs = 0)
         private int _updates = 0;
         internal int PriorityFailures { get; set; }
 
-        internal void Pending(long since) => siblings?.Set(slot, since);
+        private readonly Observer? _observer = activity is null ? null : new(activity, slot);
+        internal void Reading(long since) => activity?.Reading(slot, since);
+        internal void Sent(long when) => activity?.Sent(slot, when);
 
         internal void Check(QuicSessionConnection session, long now)
         {
 #if NET11_0_OR_GREATER
             if (_checks == _decisions.Length)
                 throw new InvalidDataException("Priority trace capacity exceeded.");
-            var age = siblings?.Oldest(slot, now) ?? 0;
-            var update = age * 1000 >= waitMs * Stopwatch.Frequency;
+            var peer = _observer!.Sample(now, FlushedBytes);
+            var update = policy == "q64" || (policy == "lag" && peer.Delayed(now));
             if (update)
             {
                 if (!session.TryRotateSendPriority())
                     return;
                 _updates++;
             }
-            _decisions[_checks++] = new Decision(now, age, update);
+            _decisions[_checks++] = new Decision(now, FlushedBytes, peer, update);
 #endif
         }
         internal readonly long Opened = Stopwatch.GetTimestamp();
@@ -108,11 +140,11 @@ internal sealed class ProbeIo(int quantum = 0, int siblingWaitMs = 0)
 
         internal Report Snapshot() => new(id, Opened, Closing, LastAdvance, LastFlush,
             ConsumedBytes, FlushedBytes, ReadWait.Snapshot(), ReadHeld.Snapshot(), ReadGap.Snapshot(),
-            FlushWait.Snapshot(), FlushGap.Snapshot(), Quantum, waitMs, _updates, _decisions[.._checks], PriorityFailures);
+            FlushWait.Snapshot(), FlushGap.Snapshot(), Quantum, policy, _updates, _decisions[.._checks], PriorityFailures);
     }
 
     private readonly List<StreamStats> _streams = [];
-    private readonly SiblingWrites? _pending = siblingWaitMs > 0 ? new() : null;
+    private readonly Activity? _activity = quantum > 0 ? new() : null;
     private Guid? _observedConnection;
 
     internal Report[] Snapshot() => _streams.Select(stream => stream.Snapshot()).ToArray();
@@ -125,9 +157,10 @@ internal sealed class ProbeIo(int quantum = 0, int siblingWaitMs = 0)
         {
             if (_streams.Count >= 64)
                 throw new InvalidDataException("Exceeded the fixed probe session limit.");
-            if (_pending is not null && (_observedConnection ??= quic.PhysicalConnectionId) != quic.PhysicalConnectionId)
+            if (_activity is not null && (_streams.Count >= Activity.Capacity ||
+                (_observedConnection ??= quic.PhysicalConnectionId) != quic.PhysicalConnectionId))
                 throw new InvalidDataException("Sibling observation requires one physical connection.");
-            var stats = new StreamStats(quic.Id, quantum, siblingWaitMs, _pending, _streams.Count);
+            var stats = new StreamStats(quic.Id, quantum, strategy, _activity, _streams.Count);
             _streams.Add(stats);
             return new Connection(quic, stats);
         }
@@ -166,6 +199,7 @@ internal sealed class ProbeIo(int quantum = 0, int siblingWaitMs = 0)
         public ValueTask DisposeAsync()
         {
             Interlocked.CompareExchange(ref stats.Closing, Stopwatch.GetTimestamp(), 0);
+            stats.Reading(0);
             return inner.DisposeAsync();
         }
     }
@@ -187,7 +221,16 @@ internal sealed class ProbeIo(int quantum = 0, int siblingWaitMs = 0)
             ReadResult result;
             try
             {
-                result = await inner.ReadAsync(cancellationToken).ConfigureAwait(false);
+                var read = inner.ReadAsync(cancellationToken);
+                stats.Reading(started);
+                try
+                {
+                    result = await read.ConfigureAwait(false);
+                }
+                finally
+                {
+                    stats.Reading(0);
+                }
             }
             catch (Exception ex) when (ex is not InvalidOperationException)
             {
@@ -294,8 +337,6 @@ internal sealed class ProbeIo(int quantum = 0, int siblingWaitMs = 0)
                     Rotate();
                 }
 #endif
-                if (bytes > 0)
-                    stats.Pending(started);
                 var result = await inner.FlushAsync(cancellationToken).ConfigureAwait(false);
                 outcome = result.IsCanceled ? "canceled" : "ok";
                 return result;
@@ -308,7 +349,8 @@ internal sealed class ProbeIo(int quantum = 0, int siblingWaitMs = 0)
             finally
             {
                 var finished = Stopwatch.GetTimestamp();
-                stats.Pending(0);
+                if (outcome == "ok" && bytes > 0)
+                    stats.Sent(finished);
                 var previous = stats.LastFlush == 0 ? stats.Opened : stats.LastFlush;
                 stats.FlushGap.Add(previous, started, stats.FlushedBytes, bytes);
                 stats.FlushWait.Add(started, finished, stats.FlushedBytes, bytes, outcome);

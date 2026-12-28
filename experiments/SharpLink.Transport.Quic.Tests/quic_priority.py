@@ -7,8 +7,8 @@ import json
 import re
 
 
-QUANTA = {"quic:default": 0, "quic:q64": 64 << 10, "quic:backlog": 64 << 10, "quic-split:default": 0}
-SIBLING_MS = {arm: (2 if arm == "quic:backlog" else 0) for arm in QUANTA}
+QUANTA = {"quic:default": 64 << 10, "quic:q64": 64 << 10, "quic:lag": 64 << 10, "quic-split:default": 0}
+STRATEGY = {arm: arm.split(":")[1] for arm in QUANTA}
 ARMS = tuple(QUANTA)
 COMPARISONS = [(arm, reference) for arm in ARMS[:3] for reference in (ARMS[0], ARMS[-1]) if arm != reference]
 WORKLOAD = dict(mode="p99", rounds=8, sessions=3, count=3000, warmup=30, delay_ms=20, loss_pct=0.1)
@@ -32,25 +32,41 @@ def quantum(args, transport, window=None):
     return QUANTA[args.arm]
 
 
-def check_updates(streams, expected, wait, begin, end, hz):
+def delayed(check, owner, streams, hz):
+    peer = check["peer"]
+    slot, since, sent, delta = (peer[k] for k in ("slot", "waiting", "lastWrite", "byteDelta"))
+    at = check["at"]
+    if any(type(n) is not int for n in (slot, since, sent, delta)):
+        raise RuntimeError("invalid observation type")
+    if (slot, since, sent, delta) == (-1, 0, 0, 0):
+        return False
+    if (not 0 <= slot < len(streams) or slot == owner or not 0 < since <= at or not 0 < sent <= at
+            or (since - sent) * 1000 > 80 * hz or at - sent > hz or not 0 <= delta <= check["flushed"]):
+        raise RuntimeError("invalid peer progress")
+    return (at - since) * 1000 >= 80 * hz and delta >= 512 * 1024
+
+
+def check_updates(streams, expected, policy, begin, end, hz):
     total = measured = checked = 0
-    for stream in streams:
+    for owner, stream in enumerate(streams):
         configured, updates = stream["quantum"], stream["priorityUpdates"]
         flushed, count = stream["flushedBytes"], stream["flushWait"]["count"]
-        delay, checks = stream["siblingWaitMs"], stream["priorityChecks"]
-        if (any(type(n) is not int for n in (configured, updates, flushed, count, delay, stream["priorityFailures"]))
-                or configured != expected or delay != wait or stream["priorityFailures"] != 0
+        checks = stream["priorityChecks"]
+        if (any(type(n) is not int for n in (configured, updates, flushed, count, stream["priorityFailures"]))
+                or configured != expected or stream["strategy"] != policy or stream["priorityFailures"] != 0
                 or not isinstance(checks, list) or not 0 <= updates <= len(checks) <= 4096
                 or len(checks) > (min(count - 1, flushed // expected) if expected else 0)):
             raise RuntimeError("incorrect stream priority or update count")
-        previous, applied = stream["opened"], 0
+        previous, boundary, applied = stream["opened"], 0, 0
         for check in checks:
-            t, age, changed = check["at"], check["siblingTicks"], check["updated"]
-            if (type(t) is not int or type(age) is not int or type(changed) is not bool
-                    or not previous <= t <= stream["lastFlush"] or age < 0 or age > t
-                    or (not wait and age) or changed != (age * 1000 >= wait * hz)):
-                raise RuntimeError("invalid priority decision")
-            previous = t
+            t, pos, changed = check["at"], check["flushed"], check["updated"]
+            if (type(t) is not int or type(pos) is not int or type(changed) is not bool
+                    or not previous <= t <= stream["lastFlush"] or pos > flushed or pos // expected <= boundary):
+                raise RuntimeError("invalid priority decision time or byte count")
+            lag = delayed(check, owner, streams, hz)
+            if changed != (policy == "q64" or (policy == "lag" and lag)):
+                raise RuntimeError("priority change inconsistent with peer progress")
+            previous, boundary = t, pos // expected
             applied += changed
             if begin <= t <= end:
                 checked += 1
@@ -105,11 +121,11 @@ def observations(data, report, args, quantiles):
         raise RuntimeError("priority requires the same .NET 11 runtime and clock on both peers")
     begin, end = min(data["started"]), max(data["finished"])
     updates, measured, checks = {}, {}, {}
-    wait = SIBLING_MS[args.arm]
+    policy = STRATEGY[args.arm]
     for name, peer in (("client", data), ("server", report)):
         updates[name], measured[name], checks[name] = check_updates(
-            peer["io"], expected, wait, begin, end, data["clockHz"])
-    return dict(quantum=expected, siblingWaitMs=wait, priorityUpdates=updates, measuredPriorityUpdates=measured,
+            peer["io"], expected, policy, begin, end, data["clockHz"])
+    return dict(quantum=expected, strategy=policy, priorityUpdates=updates, measuredPriorityUpdates=measured,
                 measuredPriorityChecks=checks, **admission(data, report, quantiles))
 
 
@@ -125,7 +141,7 @@ def check_results(rows):
     for row in rows:
         arm, transport = row["arm"], row["transport"]
         if (arm not in QUANTA or transport != arm.split(":")[0] or row["quantum"] != QUANTA[arm]
-                or type(row["siblingWaitMs"]) is not int or row["siblingWaitMs"] != SIBLING_MS[arm]
+                or row["strategy"] != STRATEGY[arm]
                 or not re.fullmatch(r"11\.0\.\d+(?:\.\d+)?", row["runtime"])
                 or row["physicalConnections"] != (1 if transport == "quic" else 3)
                 or row["pool"]["sessions"] != 3 or row["streamsOpened"] != 3 or row["dialAttempts"] != 3):
@@ -137,7 +153,8 @@ def check_results(rows):
             if (any(type(n) is not int for n in (updates, measured, checked))
                     or not 0 <= measured <= min(updates, checked)
                     or (checked <= 0 if QUANTA[arm] else checked != 0 or updates != 0)
-                    or (not SIBLING_MS[arm] and checked != measured)):
+                    or (STRATEGY[arm] == "q64" and checked != measured)
+                    or (STRATEGY[arm] == "default" and updates != 0)):
                 raise RuntimeError("missing or unexpected priority updates")
         overflows = dropped = 0
         for direction in ("serverToClient", "clientToServer"):

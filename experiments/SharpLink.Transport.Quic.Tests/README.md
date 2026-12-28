@@ -62,7 +62,7 @@ python3 "$project/run-netem.py" --dll "$dll" --mode p99 --output artifacts/quic-
 ## 结果与边界
 
 - 可在仓库根目录执行 `python3 -B experiments/SharpLink.Transport.Quic.Tests/test_netem.py` 离线检查结果校验逻辑。
-- `manifest.json`（`priority` 为 schema 17，`batching` 为 schema 13，分别含对应 Python 模块的摘要，其余为 schema 12）保留生效参数、传输顺序、系统与工具版本、脚本和程序集 SHA-256。丢包种子在运行前后均从队列读回核对。即使使用相同种子，TCP 和 QUIC 的分包也可能不同。
+- `manifest.json`（`priority` 为 schema 18，`batching` 为 schema 13，分别含对应 Python 模块的摘要，其余为 schema 12）保留生效参数、传输顺序、系统与工具版本、脚本和程序集 SHA-256。丢包种子在运行前后均从队列读回核对。即使使用相同种子，TCP 和 QUIC 的分包也可能不同。
 - `summary.json` 包含各次运行统计。仅 `status=passed` 且退出码为 0 时有效。任一 RPC 错误、超时、平台不支持、拓扑不符、实测未覆盖全部会话或环境配置失败都会中止，保留已写入的证据。失败轮次可查 `round-*/client.stderr`、`server.stderr` 和 stdout。
 - 每个 `round-*` 子目录包含探针原始 JSON、按类型分开的操作序号与延迟、建连及首调时间、每个服务端会话成功数、网络配置与计数器、清理记录。逐项验证操作顺序和样本总数。共享 QUIC 组额外核对两端各一个父连接且流 ID 集合完全相同。
 - 服务端在 `server.stdout` 最后一行独立记录首调（ID −1）、预热（从 −2 递减）和测量（从 0 递增）的完成记录。两种传输都在处理方法中登记 ID、方法、会话和实际消息条数。登记开销计入延迟，报告序列化在关停后执行。脚本逐项核验全部 ID、方法和流长度，并把测量阶段的每条记录与客户端 `serverSessionIds` 及会话合计交叉核对。
@@ -114,9 +114,9 @@ for concurrency in 16 64; do
 done
 ```
 
-单客户端用 3 个会话动态选路。双向各延迟 20 ms、各丢包 0.1%。首调后串行预热 30 次，再混跑 3000 次。每轮四组共用方向种子，按四轮平衡拉丁方运行两遍。共享连接的三组为 `quic:default`、`quic:q64`、`quic:backlog`。独占组 `quic-split:default` 使用三条物理连接。两端均设 `SHARPLINK_QUIC_IO=1`。默认组维持现有优先级。两种候选均将 `SHARPLINK_QUIC_QUANTUM` 设为 65536，在累计成功刷新的字节数跨过该值的整数倍后，于下一次非空刷新前检查一次。`q64` 每次检查都临时调低并立即恢复优先级。`backlog` 仅在同一物理连接上还有其他流的本地刷新已等待至少 2 ms 时这样做。这个阈值由 `SHARPLINK_QUIC_SIBLING_MS` 指定，其他组为 0。检查不等待其他流，不改变请求的期限。
+单客户端用 3 个会话动态选路。双向各延迟 20 ms、各丢包 0.1%。首调后串行预热 30 次，再混跑 3000 次。每轮四组共用方向种子，按四轮平衡拉丁方运行两遍。共享连接的三组为 `quic:default`、`quic:q64`、`quic:lag`。独占组 `quic-split:default` 使用三条物理连接。两端均设 `SHARPLINK_QUIC_IO=1`，使用 `SHARPLINK_QUIC_STRATEGY` 选择策略。共享组设 `SHARPLINK_QUIC_QUANTUM=65536`。累计成功刷新字节数跨过阈值的整数倍后，在下一次非空刷新前检查一次。三组都观察同连接上其他流的读取。默认组只记录，`q64` 每次都临时调低并立即恢复自身优先级。`lag` 要求另一条流持续等待读取至少 80 ms，自首次观察到该次读取起当前流已成功提交至少 512 KiB。为减少空闲误判，对方在过去一秒内须有成功的非空刷新，且时间不早于等待读取开始前 80 ms。已结束的等待不会继承进度。多个符合条件的流取等待最久的一条。检查不等待其他流，不改变调用期限。
 
-两端分别记录每条流的 `priorityChecks`，每条记录包含单调时钟时间戳、观测到的最长等待时间和是否更新。每流最多保留 4096 条，超出即失败。校验每次判断与阈值相符并单列正式调用期间的检查和更新次数。默认组须为零，候选在正式区间两端都要有检查。若始终没有延迟的同连接写入，`backlog` 可以没有更新。等待时间是应用层采样，不能证明原生调度顺序或网络拥塞状态。
+两端分别记录 `priorityChecks`，每流最多 4096 次，超出即失败。核对时间顺序、字节边界、同连接其他流的槽位、判断条件与实际更新总数，单列正式调用期间的检查和更新。共享组在两个端点都要有检查。独占组不检查，所有默认组须保持零更新。`lag` 未观测到符合条件的读取时可以没有更新。等待时间是应用层采样，不能证明原生调度顺序或网络拥塞状态。
 
 `admission` 从客户端发起调用计到服务端进入方法，`endToEnd` 计至客户端收到回复。二者均含 P50、P95、P99、`maxUs` 和对应的 `worstId`。分方法分位数见 `admission.byMethod` 和 `metrics`。每次等待按左闭右开区间统计其他流进入服务方法的测量调用数，排除同流、首调和预热。`admission.maxOtherStreamStarts` 为该计数的最大值，`maxOtherStreamStartsId` 为对应调用，`otherStreamStartsAtWorst` 为最长等待期间的计数。
 

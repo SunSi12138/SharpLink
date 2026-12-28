@@ -693,13 +693,13 @@ class PriorityTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(SystemExit):
                 self.parse(*change)
         settings = runner["probe_settings"]
-        for arm, quantum in zip(self.priority.ARMS, (0, 65536, 65536, 0), strict=True):
+        for arm, quantum in zip(self.priority.ARMS, (65536, 65536, 65536, 0), strict=True):
             opt = self.priority.arm_options(self.parse("--concurrency", "64"), arm)
             transport = arm.split(":")[0]
             for role in ("server", "client"):
                 self.assertEqual(settings(opt, role, transport, None), ("SHARPLINK_QUIC_COUNTERS=1",
                                  "SHARPLINK_QUIC_IO=1", f"SHARPLINK_QUIC_QUANTUM={quantum}",
-                                 f"SHARPLINK_QUIC_SIBLING_MS={2 if arm == 'quic:backlog' else 0}"))
+                                 f"SHARPLINK_QUIC_STRATEGY={arm.split(':')[1]}"))
             self.assertEqual(runner["probe_arguments"](opt, "client", transport, 1, "ca"),
                              ("client", transport, runner["SERVER"], "1", "ca", "3", "64", "3000", "mixed", "30"))
             with self.assertRaises(RuntimeError):
@@ -710,9 +710,10 @@ class PriorityTests(unittest.TestCase):
                          ("SHARPLINK_QUIC_COUNTERS=1", "SHARPLINK_QUIC_IO=1"))
 
     def test_priority_receipts_and_other_stream_starts_during_wait(self):
+        idle = dict(slot=-1, waiting=0, lastWrite=0, byteDelta=0)
         stream = dict(quantum=65536, priorityUpdates=1, flushedBytes=65537, flushWait=dict(count=2),
-                      priorityChecks=[dict(at=21, siblingTicks=0, updated=True)], priorityFailures=0,
-                      siblingWaitMs=0, opened=1, lastFlush=60)
+                      priorityChecks=[dict(at=21, flushed=65536, peer=idle, updated=True)], priorityFailures=0,
+                      strategy="q64", opened=1, lastFlush=60)
         data = dict(count=6, transport="quic", runtime="11.0.0", clockHz=10**6, io=[stream],
                     started=[10, 9, 12, 20, 26, 29], finished=[31, 14, 52, 32, 35, 32], latencyUs=[21, 5, 40, 12, 9, 3])
         calls = [dict(id=i, sessionId="abacbc"[i], method=runner["KINDS"][i % 3], started=t)
@@ -731,9 +732,9 @@ class PriorityTests(unittest.TestCase):
         for change in (dict(quantum=0), dict(priorityUpdates=0), dict(priorityUpdates=True), dict(priorityUpdates=2),
                        dict(priorityUpdates=3, flushedBytes=10**6), dict(priorityUpdates=-1),
                        dict(flushWait=dict(count=1)), dict(priorityFailures=1), dict(priorityChecks=[]),
-                       dict(priorityChecks=[dict(at=t, siblingTicks=0, updated=True) for t in (22, 14)],
+                       dict(priorityChecks=[dict(at=t, flushed=65536, peer=idle, updated=True) for t in (22, 14)],
                             priorityUpdates=2, flushedBytes=140000, flushWait=dict(count=3)),
-                       *(dict(priorityChecks=[dict(at=t, siblingTicks=0, updated=True)]) for t in (8, 53, 12.0))):
+                       *(dict(priorityChecks=[dict(at=t, flushed=65536, peer=idle, updated=True)]) for t in (8, 53, 12.0))):
             for side in ("client", "server"):
                 bad = dict(io=[stream | change])
                 with self.subTest(change=change, side=side), self.assertRaises(RuntimeError):
@@ -743,15 +744,23 @@ class PriorityTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 check(data, report | change, args, runner["quantiles"])
         with self.assertRaises(RuntimeError):
-            self.priority.check_updates([stream | dict(quantum=0)], 0, 0, 9, 52, 1000)
-        for age, updated in [(0, False), (1, False), (2, True), (3, True)]:
-            event = dict(at=21, siblingTicks=age, updated=updated)
-            sample = stream | dict(siblingWaitMs=2, priorityChecks=[event], priorityUpdates=int(updated))
-            verify = self.priority.check_updates
-            self.assertEqual(verify([sample], 65536, 2, 9, 52, 1000), (int(updated), int(updated), 1))
+            self.priority.check_updates([stream | dict(quantum=0)], 0, "default", 9, 52, 1000)
+
+    def test_progress_requires_both_a_delayed_read_and_sustained_writes(self):
+        peer = dict(slot=1, waiting=100, lastWrite=98, byteDelta=512 * 1024)
+        event = dict(at=180, flushed=600000, peer=peer, updated=True)
+        stream = dict(quantum=65536, priorityUpdates=1, flushedBytes=600001, flushWait=dict(count=2),
+                      priorityChecks=[event], priorityFailures=0, strategy="lag", opened=1, lastFlush=190)
+        other = stream | dict(priorityChecks=[], priorityUpdates=0)
+        check = self.priority.check_updates
+        self.assertEqual(check([stream, other], 65536, "lag", 100, 185, 1000), (1, 1, 1))
+        for mistake in (dict(slot=0), dict(slot=2), dict(lastWrite=19), dict(lastWrite=181),
+                        dict(waiting=101), dict(byteDelta=512 * 1024 - 1), dict(byteDelta=600001)):
+            bad = stream | dict(priorityChecks=[event | dict(peer=peer | mistake)])
             with self.assertRaises(RuntimeError):
-                verify([sample | dict(priorityChecks=[event | dict(updated=not updated)],
-                                      priorityUpdates=int(not updated))], 65536, 2, 9, 52, 1000)
+                check([bad, other], 65536, "lag", 100, 185, 1000)
+        silent = stream | dict(priorityChecks=[event | dict(updated=False)], priorityUpdates=0, strategy="default")
+        self.assertEqual(check([silent, other | dict(strategy="default")], 65536, "default", 100, 185, 1000), (0, 0, 1))
 
     def test_balanced_priority_comparisons_separate_pressure(self):
         plan = runner["run_order"]("priority", 8, 16)
@@ -767,8 +776,8 @@ class PriorityTests(unittest.TestCase):
                 value = (2 if quantum else 1) * n
                 timing = dict(p50Us=value, p95Us=value, p99Us=value, maxUs=value)
                 methods = dict.fromkeys(runner["KINDS"], timing)
-                updates = int(bool(quantum))
-                overflow, dropped = int(n == 1 and quantum > 0), int(n == 3 and arm == "quic-split:default")
+                updates = int(self.priority.STRATEGY[arm] != "default")
+                overflow, dropped = int(n == 1 and updates > 0), int(n == 3 and arm == "quic-split:default")
                 net = dict(dropped=4, linkTx=dict(bytes=1000, packets=100, dropped=dropped, errors=0),
                            protocol=dict(UdpOutDatagrams=80, UdpInErrors=overflow,
                                          UdpRcvbufErrors=overflow, UdpSndbufErrors=0))
@@ -779,9 +788,9 @@ class PriorityTests(unittest.TestCase):
                                  admission=timing | dict(byMethod=methods, maxOtherStreamStarts=value),
                                  endToEnd=timing, quantum=quantum,
                                  priorityUpdates=dict(client=updates, server=updates),
-                                 siblingWaitMs=self.priority.SIBLING_MS[arm],
+                                 strategy=self.priority.STRATEGY[arm],
                                  measuredPriorityUpdates=dict(client=updates, server=updates),
-                                 measuredPriorityChecks=dict(client=updates, server=updates),
+                                 measuredPriorityChecks=dict.fromkeys(("client", "server"), int(bool(quantum))),
                                  receiveBufferOverflows=2 * overflow,
                                  deviceDrops=2 * dropped, network=dict(serverToClient=net, clientToServer=net)))
         controls = runner["controls"]
