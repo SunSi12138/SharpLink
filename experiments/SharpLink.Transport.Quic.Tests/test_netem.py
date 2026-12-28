@@ -3,6 +3,7 @@
 from contextlib import redirect_stderr
 from copy import deepcopy
 from io import StringIO
+import json
 from pathlib import Path
 import runpy
 from types import SimpleNamespace
@@ -138,6 +139,137 @@ class EvidenceTests(unittest.TestCase):
         for invalid in (rows[:-1], rows[::-1]):
             with self.assertRaises(RuntimeError):
                 controls(invalid, order, "shards")
+
+    def test_density_parameters_and_client_settings(self):
+        def parse(*extra):
+            argv = ["probe", "--scenario", "density", "--mode", "p99", "--dll", __file__, "--output", "unused"]
+            with patch("sys.argv", argv + list(extra)), redirect_stderr(StringIO()):
+                return runner["options"]()
+
+        settings = runner["probe_settings"]
+        counters = ("SHARPLINK_QUIC_COUNTERS=1",)
+        for args, sizes in ((parse(), [8, 12, 16]), (parse("--concurrency", "64"), [8, 16, 64])):
+            self.assertEqual((args.rounds, args.count, args.warmup, args.sessions), (8, 3000, 0, 8))
+            self.assertEqual(runner["density_arms"](args.concurrency),
+                             {"tcp:8": 8, **{f"quic:{n}": n for n in sizes}})
+            args.parents = 8
+            for role in ("client", "server"):
+                self.assertEqual(settings(args, role, "tcp", None), ())
+            for sessions in sizes:
+                args.sessions = sessions
+                self.assertEqual(settings(args, "server", "quic", None), counters)
+                self.assertEqual(settings(args, "client", "quic", None), counters + ("SHARPLINK_QUIC_PARENTS=8",))
+            for transport, sessions, parents, window in (("tcp", 16, 8, None), ("quic-split", 8, 8, None),
+                                                         ("quic", 8, 1, None), ("quic", 8, 8, "stream"),
+                                                         ("quic", 64 if args.concurrency == 16 else 12, 8, None)):
+                args.sessions, args.parents = sessions, parents
+                with self.assertRaises(RuntimeError):
+                    settings(args, "client", transport, window)
+        for change in (("--mode", "smoke"), ("--rounds", "4"), ("--sessions", "3"), ("--concurrency", "32"),
+                       ("--count", "3003"), ("--warmup", "1"), ("--baseline-dll", __file__),
+                       ("--clean-link",), ("--measure-pressure",)):
+            with self.subTest(change=change), self.assertRaises(SystemExit):
+                parse(*change)
+
+    def test_density_tcp_requires_tls_receipts_and_measured_coverage(self):
+        args = SimpleNamespace(scenario="density", mode="p99", concurrency=16, sessions=8, parents=8, count=3000, warmup=0)
+        ids = [f"{i:032x}" for i in range(1, 9)]
+        remote = [f"{i:032x}" for i in range(11, 19)]
+        hits = dict.fromkeys(remote, 375)
+        suites = ["TLS_AES_256_GCM_SHA384"] * 8
+        cpu = dict(userMs=12, systemMs=6, elapsedMs=1000, allocatedBytes=500, quic=None)
+        data = dict(runtime="test", transport="tcp", workload="mixed", count=3000, concurrency=16, warmup=0,
+                    sessions=8, physicalConnections=8, dialAttempts=8, streamsOpened=None, workers=None, mapping=None,
+                    authenticated=True, errors=0, topologyValid=True, sessionIds=ids, callsPerServerSession=hits,
+                    serverSessionIds=remote * 375, operations=list(runner["KINDS"]) * 1000, window=None, cpu=cpu,
+                    cipherSuites=suites, elapsedSeconds=1, throughput=3000, connectUs=1000000, firstCallUs=3,
+                    prepareUs=50000, latencyUs=[10] * 3000, p50Us=10, p95Us=10, p99Us=10)
+        report = dict(started=3001, duplicates=0, late=0, activeAtStop=0, active=0, incomplete=0, forced=0,
+                      drained=True, cpu=cpu, window=None, calls=[
+                          dict(id=i, sessionId=remote[i % 8], method="unary" if i < 0 else data["operations"][i],
+                               leftItems=8 if i >= 0 and i % 3 else 0, rightItems=8 if i % 3 == 1 else 0,
+                               outputItems=8 if i >= 0 and i % 3 == 2 else 0) for i in range(-1, 3000)])
+
+        def validate(sample):
+            return runner["validate"](sample, args, "tcp", Path("unused"), None)
+
+        with patch.object(Path, "read_text", return_value=json.dumps(report)), patch.object(Path, "write_text"):
+            result = validate(data)
+            self.assertEqual(result["throughput"], 3000)
+            self.assertEqual(result["server"]["measuredPerSession"], hits)
+            for change in (dict(dialAttempts=9), dict(streamsOpened=0), dict(physicalConnections=7),
+                           dict(workers=[0]), dict(mapping={"policy": "striped"}), dict(authenticated=False),
+                           dict(sessionIds=ids[1:] + [ids[1]]), dict(sessionIds=ids[1:] + [ids[0] + "/0"]),
+                           dict(callsPerServerSession=hits | {remote[0]: 0, remote[1]: 750}),
+                           dict(callsPerServerSession=hits | {remote[0]: 376}),
+                           dict(callsPerServerSession={k + "/0": v for k, v in hits.items()}),
+                           dict(cipherSuites=suites[:-1]), dict(cipherSuites=["TLS_RSA_WITH_AES_128_CBC_SHA"] * 8),
+                           dict(cipherSuites=suites[:-1] + ["TLS_AES_128_GCM_SHA256"]),
+                           dict(throughput=1500, elapsedSeconds=2), dict(serverSessionIds=remote[::-1] * 375)):
+                with self.subTest(field=next(iter(change))), self.assertRaises(RuntimeError):
+                    validate(data | change)
+
+    def test_density_quic_verifies_both_sides_of_every_parent(self):
+        def ids(start, sizes):
+            return [f"{p:032x}/{4 * i}" for p, size in enumerate(sizes, start) for i in range(size)]
+
+        for c, sizes in ((16, [1] * 8), (16, [1, 2] * 4), (64, [2] * 8), (64, [8] * 8)):
+            n = sum(sizes)
+            args = SimpleNamespace(scenario="density", parents=8, sessions=n, concurrency=c, count=3000, warmup=0)
+            local, remote = ids(1, sizes), ids(11, sizes[::-1])
+            hits = dict.fromkeys(remote, 3000 // n)
+            hits[remote[0]] += 3000 % n
+            sample = dict(transport="quic", sessions=n, concurrency=c, count=3000, warmup=0, workload="mixed",
+                          topologyValid=True, authenticated=True, errors=0, workers=None, mapping=None,
+                          physicalConnections=8, dialAttempts=n, streamsOpened=n, sessionIds=local,
+                          callsPerServerSession=hits)
+            validate = runner["validate_topology"]
+            validate(sample, args, "quic")
+            wrong = hits.copy()
+            wrong[f"{11:032x}/32"] = wrong.pop(remote[0])
+            for change in (dict(dialAttempts=n + 1), dict(streamsOpened=n - 1), dict(physicalConnections=7),
+                           dict(sessionIds=local[:-1] + [f"{8:032x}/32"]), dict(callsPerServerSession=wrong),
+                           dict(sessionIds=ids(1, sizes[:-2] + [sizes[-2] - 1, sizes[-1] + 1]))):
+                with self.assertRaises(RuntimeError):
+                    validate(sample | change, args, "quic")
+
+    def test_density_balanced_blocks_and_separate_startup_ratios(self):
+        controls = runner["controls"]
+        for c, middle in ((16, 12), (64, 16)):
+            scales = {"tcp:8": 1, "quic:8": 2, f"quic:{middle}": 4, f"quic:{c}": 8}
+            order = runner["run_order"]("density", 8, c)
+            self.assertEqual(len(order), 8)
+            for block in (order[:4], order[4:]):
+                for column in zip(*block, strict=True):
+                    self.assertCountEqual(column, scales)
+                self.assertCountEqual([(a, b) for row in block for a, b in zip(row, row[1:])],
+                                      [(a, b) for a in scales for b in scales if a != b])
+            rows = []
+            for n, arms in enumerate(order, 1):
+                for arm in arms:
+                    transport, sessions = arm.split(":")
+                    scale = scales[arm] * n
+                    rows.append(dict(arm=arm, round=n, transport=transport, pool=dict(sessions=int(sessions)),
+                                     concurrency=c, physicalConnections=8, cipherSuite="AES", probeSha256="same",
+                                     throughput=scale, connectUs=scale ** 2, prepareUs=1 / scale, firstCallUs=n,
+                                     cpu=dict(totalUsPerRpc=4 / scale, allocatedBytesPerRpc=scale),
+                                     metrics={k: dict(p99Us=16 / scale) for k in runner["KINDS"]}))
+            result = controls(rows, order, "density")
+            expected = {"quic:8/tcp:8": 2, f"quic:{middle}/quic:8": 2,
+                        f"quic:{c}/quic:8": 4, f"quic:{c}/quic:{middle}": 2}
+            self.assertEqual(set(result), set(expected))
+            for pair, r in expected.items():
+                ratios = dict(throughput=r, connect=r ** 2, preparation=1 / r, firstCall=1, cpu=1 / r,
+                              allocated=r, unaryP99=1 / r, namedP99=1 / r, duplexP99=1 / r)
+                self.assertEqual(result[pair], dict(ratios=[ratios] * 8, median=ratios))
+            for change in (dict(cipherSuite="changed"), dict(probeSha256="other"), dict(connectUs=0),
+                           dict(firstCallUs=float("nan")), dict(prepareUs=-1), dict(pool=dict(sessions=16)),
+                           dict(physicalConnections=9), dict(transport="quic"), dict(concurrency=32)):
+                with self.subTest(change=change), self.assertRaises(RuntimeError):
+                    controls([rows[0] | change] + rows[1:], order, "density")
+            for wrong, plan in ((rows[:-1], order), (rows[16:], order[:4]), (rows[::-1], order)):
+                with self.assertRaises(RuntimeError):
+                    controls(wrong, plan, "density")
 
     def test_cpu_and_protocol_counters(self):
         sample = dict(userMs=6, systemMs=4, elapsedMs=15)
