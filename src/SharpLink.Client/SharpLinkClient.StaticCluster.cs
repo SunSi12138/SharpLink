@@ -436,6 +436,7 @@ internal sealed partial class SharpLinkClient
                 endpoint.ConnectingCount++;
             }
 
+            var ownsDialReservation = true;
             RpcSession? session = null;
             ITransportConnection? transport = null;
             ClientConnection? connection = null;
@@ -484,6 +485,9 @@ internal sealed partial class SharpLinkClient
                     if (Volatile.Read(ref _stopping) != 0 || _client._shutdownCts.IsCancellationRequested)
                         throw CreateConnectionClosedException("Client stopped while connecting.");
                     endpoint.Connections.Add(createdConnection);
+                    // Transfer the dial slot before publication can reenter budget checks.
+                    endpoint.ConnectingCount--;
+                    ownsDialReservation = false;
                     PublishReadySnapshotLocked();
                     try
                     {
@@ -521,8 +525,11 @@ internal sealed partial class SharpLinkClient
             }
             finally
             {
-                lock (_gate)
-                    endpoint.ConnectingCount--;
+                if (ownsDialReservation)
+                {
+                    lock (_gate)
+                        endpoint.ConnectingCount--;
+                }
             }
             if (connectFailure is not null)
                 await RethrowAfterFailedConnectionCleanupAsync(connectFailure, transport, connection, session)
