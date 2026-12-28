@@ -719,7 +719,10 @@ def validate_initial(data, report, args):
     if data.get("transport") == "quic" and args.scenario == "initial":
         # Only the baseline may predate the optional physical opening diagnostic.
         if openings is not None or args.dll != args.baseline_dll:
-            result["peakPhysicalOpens"] = opening_overlap(openings, args.parents, ticks, peak)
+            # The first dial for each empty slot opens its connection. Later
+            # batches only add streams and cannot justify a larger overlap.
+            first_peak = max(i + 1 - r for i, r in enumerate(ready[:args.parents]))
+            result["peakPhysicalOpens"] = opening_overlap(openings, args.parents, ticks, first_peak)
     else:
         require(openings is None, "unexpected physical openings")
     return result

@@ -348,6 +348,13 @@ class EvidenceTests(unittest.TestCase):
             return check(data | dict(transport=name, initial=startup | dict(openings=values)), server, config)
 
         self.assertEqual(physical(entries)["peakPhysicalOpens"], 5)
+        # Later stream-only batches cannot explain overlapping physical connections.
+        slow_first = startup | dict(readyBeforeDial=list(range(8)) + ready[8:])
+        with self.assertRaisesRegex(RuntimeError, "more simultaneous physical opens"):
+            check(data | dict(transport="quic", initial=slow_first | dict(openings=entries)), server, trial)
+        sequential = [entry | dict(started=10 + i * 10, finished=20 + i * 10) for i in range(8)]
+        first = check(data | dict(transport="quic", initial=slow_first | dict(openings=sequential)), server, trial)
+        self.assertEqual((first["peakPhysicalOpens"], first["peakInitialConnections"]), (1, 8))
         self.assertNotIn("peakPhysicalOpens", physical(None, SimpleNamespace(**(vars(trial) | dict(dll="b")))))
         for invalid in (None, entries[:-1], entries + [entry], [None] + entries[1:]):
             with self.assertRaises(RuntimeError):
