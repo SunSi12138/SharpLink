@@ -25,6 +25,9 @@ import quic_batching as batching
 
 
 KINDS = ("unary", "named", "duplex")
+POOL_TRANSPORTS = {"cohort": "quic", "dedicated": "quic-split"}
+BUILD_SCENARIOS = ("builds", *POOL_TRANSPORTS)
+DEDICATED_ROUNDS = (2, 4, 6, 8)
 SHARD_PARENTS = {"quic:split": 3, "quic:shared": 1, "quic:three": 3, "quic:eight": 8}
 DENSITY_SESSIONS = {16: (8, 12, 16), 64: (8, 16, 64)}
 INITIAL_TOPOLOGIES = ("quic:64:8", "quic:64:1", "quic:8:8", "tcp:8:8")
@@ -49,7 +52,8 @@ def options():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--mode", choices=("smoke", "p99"), required=True)
     parser.add_argument("--scenario", choices=("paired", "connections", "offloads", "windows", "builds", "mapping",
-                                              "fanout", "workers", "cohort", "shards", "density", "initial", "batching"),
+                                              "fanout", "workers", *POOL_TRANSPORTS, "shards", "density", "initial",
+                                              "batching"),
                         default="paired",
                         help="Compare transports, topology, virtual offloads, receive windows, QUIC builds, session "
                              "mapping, pool size, worker assignment, prepared pools across builds, QUIC parent counts, "
@@ -71,6 +75,8 @@ def options():
     smoke = args.mode == "smoke"
     defaults = dict(rounds=1 if smoke else 3, count=24 if smoke else 3000,
                     warmup=3 if smoke else 30, concurrency=6 if smoke else 16, sessions=3, loss_pct=0.1, seed=7331)
+    if args.scenario == "dedicated":
+        defaults.update(rounds=4, sessions=8)
     if args.scenario == "shards":
         defaults.update(rounds=4, warmup=0)
     if args.scenario in ("density", "initial"):
@@ -102,6 +108,12 @@ def options():
         parser.error("session mapping requires exactly three sessions")
     if args.scenario == "cohort" and not (2 <= args.sessions <= 64 and args.rounds % 2 == 0):
         parser.error("cohort needs 2-64 sessions and an even number of rounds")
+    if args.scenario == "dedicated" and not (args.mode == "p99" and args.rounds in DEDICATED_ROUNDS
+                                             and args.sessions == 8 and args.concurrency in (16, 64)
+                                             and args.count == 3000 and args.warmup == 30
+                                             and (args.delay_ms, args.loss_pct) == (20, 0.1)):
+        parser.error("dedicated requires p99, 2/4/6/8 rounds, 8 sessions, concurrency 16 or 64, 3000 calls, "
+                     "30 warmups and 20 ms / 0.1% per direction")
     if args.scenario == "shards" and not (args.mode == "p99" and args.rounds in (4, 8) and args.sessions == 3
                                           and args.concurrency in (16, 64) and args.count == 3000 and args.warmup == 0):
         parser.error("shards requires p99, 4 or 8 rounds, 3 sessions, concurrency 16 or 64, 3000 calls and no warmup")
@@ -114,9 +126,9 @@ def options():
                                            and (args.delay_ms, args.loss_pct) == (20, 0.1)):
         parser.error("initial requires p99, 8 rounds, 8 base sessions, concurrency 64, 3000 calls, no warmup "
                      "and 20 ms / 0.1% per direction")
-    builds = args.scenario in ("builds", "cohort")
+    builds = args.scenario in BUILD_SCENARIOS
     if builds != (args.baseline_dll is not None) or (args.clean_link and args.scenario != "builds"):
-        parser.error("builds and cohort require --baseline-dll. Only builds accepts --clean-link")
+        parser.error("builds, cohort and dedicated require --baseline-dll. Only builds accepts --clean-link")
     if args.measure_pressure and not (args.scenario == "offloads" or args.clean_link):
         parser.error("--measure-pressure requires an unshaped link")
     if args.scenario not in ("paired", "workers", "cohort") and not 2 <= args.sessions <= 16:
@@ -619,6 +631,9 @@ def validate_topology(data, args, transport):
     expected = dict(transport=transport, count=args.count, sessions=args.sessions, concurrency=args.concurrency,
                     warmup=args.warmup, workload="mixed", errors=0, topologyValid=True, authenticated=True,
                     physicalConnections=parents)
+    if args.scenario == "dedicated":
+        require(transport == "quic-split" and args.sessions == 8, "wrong dedicated topology")
+        expected.update(dialAttempts=8, streamsOpened=8, mapping=None, workers=None, initial=None)
     if args.scenario == "shards":
         require(transport == "quic", "shards requires QUIC")
         expected.update(dialAttempts=args.sessions, streamsOpened=args.sessions, workers=None)
@@ -708,7 +723,7 @@ def validate(data, args, transport, folder, window):
         validate_mapping(data, args, [record["sessionId"] for record in report["io"]])
     else:
         require(data.get("io") is None and report.get("io") is None, "unexpected I/O observer")
-        if args.scenario in ("builds", "cohort"):
+        if args.scenario in BUILD_SCENARIOS:
             require(data.get("mapping") is None, "mixed routing in build comparison")
         else:
             validate_mapping(data, args)
@@ -804,7 +819,7 @@ def measure(dotnet, args, number, arm):
         args = copy(args)
         args.parents = 8
         args.sessions = density_arms(args.concurrency)[arm]
-    if args.scenario in ("builds", "cohort") and mode == "base":
+    if args.scenario in BUILD_SCENARIOS and mode == "base":
         args = copy(args)
         args.dll = args.baseline_dll
     folder = args.output / f"round-{number:02d}-{arm.replace(':', '-')}"
@@ -844,12 +859,12 @@ def measure(dotnet, args, number, arm):
             stats["linkTx"] = tx
             delta[direction] = stats
     result = validate(data, args, transport, folder, window) | dict(round=number, arm=arm, network=delta)
-    if args.scenario in ("fanout", "workers", "cohort", "shards", "density", "initial", "batching"):
+    if args.scenario in ("fanout", "workers", *POOL_TRANSPORTS, "shards", "density", "initial", "batching"):
         result["pool"] = pool_load(data)
         if mode == "owned":
             require(result["pool"]["peakCallsPerSession"] == 1, "worker failed to isolate concurrent calls")
     result["receiveBufferOverflows"] = sum(v["protocol"]["UdpRcvbufErrors"] for v in delta.values())
-    if args.scenario in ("builds", "cohort", "shards", "density", "initial", "batching"):
+    if args.scenario in (*BUILD_SCENARIOS, "shards", "density", "initial", "batching"):
         result["probeSha256"] = digest(args.dll)
     if args.scenario in ("density", "initial", "batching"):
         result.update(concurrency=data["concurrency"], dialAttempts=data["dialAttempts"],
@@ -894,8 +909,8 @@ def run_order(scenario, rounds, concurrency=None):
             arms = [f"{kind}:{policy}" for kind in ("quic", "quic-split") for policy in order]
             plan.append(arms[::-1] if i % 2 else arms)
         return plan
-    if scenario == "cohort":
-        pair = ["quic:base", "quic:head"]
+    if scenario in POOL_TRANSPORTS:
+        pair = [f"{POOL_TRANSPORTS[scenario]}:{build}" for build in ("base", "head")]
         return [pair[::-1] if i % 2 else pair[:] for i in range(rounds)]
     if scenario == "builds":
         # Balance order within each adjacent pair and which topology goes first.
@@ -938,8 +953,14 @@ def controls(rows, plan, scenario):
     elif scenario == "mapping":
         comparisons = [(f"{arm}:{top}", f"{arm}:{bottom}") for arm in ("quic", "quic-split")
                        for top, bottom in (("isolated", "striped"), ("striped", "balanced"))]
-    elif scenario == "cohort":
-        comparisons = [("quic:head", "quic:base")]
+    elif scenario in POOL_TRANSPORTS:
+        transport = POOL_TRANSPORTS[scenario]
+        comparisons = [(f"{transport}:head", f"{transport}:base")]
+        if scenario == "dedicated":
+            require(len(plan) in DEDICATED_ROUNDS and plan == run_order(scenario, len(plan)),
+                    "unbalanced dedicated order")
+            for arm in plan[0]:
+                require(len({r["probeSha256"] for r in rows if r["arm"] == arm}) == 1, "probe changed across rounds")
     elif scenario == "shards":
         require(plan == run_order("shards", len(plan)), "unbalanced shard order")
         require(len({row["probeSha256"] for row in rows}) == 1, "probe changed during shard comparison")
@@ -1001,9 +1022,9 @@ def controls(rows, plan, scenario):
             if scenario in ("density", "initial", "batching"):
                 ratios["connect"] = ratio(a["connectUs"], b["connectUs"])
                 ratios["firstCall"] = ratio(a["firstCallUs"], b["firstCallUs"])
-            if scenario in ("cohort", "shards", "density", "initial", "batching"):
+            if scenario in (*POOL_TRANSPORTS, "shards", "density", "initial", "batching"):
                 ratios["preparation"] = ratio(a["prepareUs"], b["prepareUs"])
-            if scenario in ("builds", "cohort", "shards", "density", "initial", "batching"):
+            if scenario in (*BUILD_SCENARIOS, "shards", "density", "initial", "batching"):
                 ratios["allocated"] = ratio(a["cpu"]["allocatedBytesPerRpc"], b["cpu"]["allocatedBytesPerRpc"])
             if scenario == "batching":
                 denominator = batching.cost_metrics(b)

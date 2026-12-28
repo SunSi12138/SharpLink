@@ -6,6 +6,7 @@ from io import StringIO
 import json
 from pathlib import Path
 import runpy
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -527,7 +528,7 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             runner["controls"](rows, order, "builds")
 
-    def test_cohort_comparison_preserves_the_single_connection_and_separates_prepare(self):
+    def test_pool_build_comparisons_preserve_topology_and_separate_prepare(self):
         order = runner["run_order"]("cohort", 4)
         self.assertEqual(order, [["quic:base", "quic:head"], ["quic:head", "quic:base"]] * 2)
         rows = []
@@ -541,9 +542,55 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(set(result), {"quic:head/quic:base"})
         self.assertEqual(result["quic:head/quic:base"]["median"]["preparation"], 0.25)
         self.assertEqual(result["quic:head/quic:base"]["median"]["throughput"], 1)
+        dedicated = [r | dict(arm=r["arm"].replace("quic:", "quic-split:"), probeSha256=r["arm"]) for r in rows]
+        plan = runner["run_order"]("dedicated", 4)
+        compare = runner["controls"]
+        self.assertEqual(compare(dedicated, plan, "dedicated")["quic-split:head/quic-split:base"],
+                         result["quic:head/quic:base"])
+        with self.assertRaises(RuntimeError):
+            compare(dedicated, plan[::-1], "dedicated")
+        dedicated[-1]["probeSha256"] = "changed"
+        with self.assertRaises(RuntimeError):
+            compare(dedicated, plan, "dedicated")
         rows[-1]["prepareUs"] = 0
         with self.assertRaises(RuntimeError):
             runner["controls"](rows, order, "cohort")
+
+    def test_dedicated_requires_independent_builds_and_eight_split_connections(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name) / Path(__file__).name
+        base.touch()
+        argv = ["probe", "--scenario", "dedicated", "--mode", "p99", "--dll", __file__, "--output", "unused"]
+
+        def parse(*extra):
+            with patch("sys.argv", argv + list(extra)), redirect_stderr(StringIO()):
+                return runner["options"]()
+
+        with self.assertRaises(SystemExit):
+            parse()
+        argv += ["--baseline-dll", str(base)]
+        for change in (("--baseline-dll", __file__), ("--mode", "smoke"), ("--rounds", "3"), ("--rounds", "10"),
+                       ("--sessions", "7"), ("--concurrency", "32"), ("--count", "3003"), ("--warmup", "0"),
+                       ("--delay-ms", "1"), ("--loss-pct", "0.2"), ("--clean-link",), ("--measure-pressure",)):
+            with self.subTest(change=change), self.assertRaises(SystemExit):
+                parse(*change)
+        for n in (2, 4, 6, 8):
+            args = parse("--rounds", str(n), "--concurrency", "64")
+            self.assertEqual(runner["run_order"]("dedicated", args.rounds),
+                             [["quic-split:base", "quic-split:head"], ["quic-split:head", "quic-split:base"]] * (n // 2))
+        args = parse()
+        ids = [f"{i:032x}/0" for i in range(16)]
+        data = dict(transport="quic-split", count=3000, sessions=8, concurrency=16, warmup=30, workload="mixed",
+                    errors=0, topologyValid=True, authenticated=True, physicalConnections=8, dialAttempts=8,
+                    streamsOpened=8, workers=None, mapping=None, initial=None, sessionIds=ids[:8],
+                    callsPerServerSession=dict.fromkeys(ids[8:], 375))
+        check = runner["validate_topology"]
+        check(data, args, "quic-split")
+        for bad in (dict(sessionIds=ids[:7] + ["0" * 32 + "/4"]), dict(physicalConnections=1),
+                    dict(dialAttempts=9), dict(streamsOpened=7), dict(workers=[0]), dict(initial={})):
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                check(data | bad, args, "quic-split")
 
     def test_netem_loss_cannot_explain_local_udp_errors(self):
         check = runner["check_udp_errors"]

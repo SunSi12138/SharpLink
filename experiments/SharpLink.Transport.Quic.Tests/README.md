@@ -34,7 +34,7 @@ python3 "$project/run-netem.py" --dll "$dll" --mode p99 --output artifacts/quic-
 
 ## 区分连接共享、CPU 和链路卸载
 
-默认 `--scenario paired` 保留弱网对照。`workers` 和 `cohort` 支持 2–64 个会话，其余控制场景的 `--sessions` 取值为 2–16。`mapping` 和 `shards` 固定为 3，`density`、`initial` 和 `batching` 固定为 8，`fanout` 仅用它指定中间组。在 `connections` 中，三种传输共用相同的连接池上限、准备策略、认证与业务负载。建议 `--rounds 6`，每两轮反向，六轮覆盖三种传输的全部顺序。
+默认 `--scenario paired` 保留弱网对照。`workers` 和 `cohort` 支持 2–64 个会话，其余控制场景的 `--sessions` 取值为 2–16。`mapping` 和 `shards` 固定为 3，`dedicated`、`density`、`initial` 和 `batching` 固定为 8，`fanout` 仅用它指定中间组。在 `connections` 中，三种传输共用相同的连接池上限、准备策略、认证与业务负载。建议 `--rounds 6`，每两轮反向，六轮覆盖三种传输的全部顺序。
 
 - `--scenario connections` 在逐包弱网下比较 TCP+TLS、多个会话共享一条 QUIC、每个会话独占一条 QUIC。对独占组，客户端和服务端均须观测到每会话不同的父连接，首个双向流号均为 0。比较两组 QUIC 可评估共享连接、流调度和拥塞控制的合并影响。
 - `--scenario windows` 使用同一条 QUIC 父连接。在两端同时配置初始接收窗口，依次对照 16 MiB 连接与 64 KiB 双向流、只把双向流放大到 1 MiB、只把连接放大到 64 MiB。每轮轮换顺序。GitHub 工作流 `quic-windows` 固定 3 个会话并分别测并发 16、64。初始大小及随后发生的自动调节是两个概念。改变初始值的对照不能直接证明发生了流控阻塞。
@@ -87,6 +87,12 @@ python3 "$project/run-netem.py" --dll "$dll" --mode p99 --output artifacts/quic-
 `quic-cohort` 工作流采用与 `quic-compare` 相同的基线规则，运行 `--scenario cohort`。每组使用一个客户端、一条物理 QUIC 连接和相同的动态选路。对照并发 16、64，每档准备 3 个会话或与并发数相同的会话。两个构建各执行一次首调，均跳过额外的串行预热，避免预热覆盖的会话数量不同。正式样本包含首次使用流式方法的成本。
 
 单独报告 `prepareUs` 和同轮准备时间比值 `preparation`。准备阶段不计入业务吞吐和延迟。根据 `pool` 中的会话使用情况判断调用是否集中在少量流上。每轮反转执行顺序，固定协议参数与丢包种子。
+
+### 对照两次构建的独占 QUIC 连接
+
+选择 `quic-dedicated`，将 `source_sha` 设为与候选不同的 `dev` 或 `main` 第一父链完整提交 SHA，`repetitions` 设为 2、4、6 或 8。每档并发（16、64）独立交替执行基线和候选，奇数轮基线先行，偶数轮候选先行。同轮两次构建复用方向种子，双向各延迟 20 ms、丢包 0.1%。
+
+直接调用脚本时使用 `--mode p99 --scenario dedicated --baseline-dll <基线探针> --rounds 4 --concurrency 16`，另用新目录测并发 64。两版普通客户端均须沿用连接池默认的串行建连（`MaxConcurrentInitialConnections=1`）。一个动态选路客户端使用 `quic-split`，两端分别核验 8 个会话各占一条物理连接，流号均为 0。完成首调和 30 次串行预热后测量 3000 次混合调用。每档的 `summary.json` 以 `quic-split:head/quic-split:base` 汇总同轮比值。
 
 ### 隔离会话内的排队
 
