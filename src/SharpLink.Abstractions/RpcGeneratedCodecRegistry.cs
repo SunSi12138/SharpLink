@@ -1,4 +1,4 @@
-namespace SharpLink.Abstractions;
+namespace SharpLink.Abstractions.Generated;
 
 /// <summary>Creates one source-generated Codec for an immutable runtime-context snapshot.</summary>
 public interface IRpcGeneratedCodecFactory

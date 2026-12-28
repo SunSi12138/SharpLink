@@ -919,9 +919,9 @@ public sealed partial class BackpressuredSendOwnershipTests
             var result = new List<long>();
             for (var offset = 0; offset < bytes.Length;)
             {
-                var length = BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(offset + 1));
-                result.Add(BinaryPrimitives.ReadInt64LittleEndian(bytes.AsSpan(offset + 7)));
-                offset += ProtocolV2Constants.HeaderBytes + length;
+                var length = BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(offset + 4));
+                result.Add(BinaryPrimitives.ReadInt64LittleEndian(bytes.AsSpan(offset + 8)));
+                offset += ProtocolV3Constants.HeaderBytes + length;
             }
             _output.Reader.AdvanceTo(read.Buffer.End);
             return result;

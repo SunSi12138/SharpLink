@@ -9,8 +9,8 @@ namespace SharpLink.UnitTests.Client;
 
 internal static class SharpLinkClientLifecycleSharedSupport
 {
-    internal static SharpClientBuilder CreateClientBuilder()
-        => SharpClientBuilder.Create()
+    internal static SharpLinkClientBuilder CreateClientBuilder()
+        => SharpLinkClientBuilder.Create()
             .UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .DisableRequestTimeout();
 

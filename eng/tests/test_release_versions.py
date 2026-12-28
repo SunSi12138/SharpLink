@@ -15,6 +15,16 @@ class ReleaseVersionsTests(unittest.TestCase):
             {"Protocol minor": 5},
         )
 
+    def test_minor_reset_is_limited_to_the_first_revision_of_a_new_wire_major(self):
+        entry = dict(name="Protocol minor", published=5, current=0, policy="major-reset")
+        versions.verify_transition(entry, {}, new_protocol_major=True)
+        floor = {**entry, "name": "Minimum compatible minor"}
+        versions.verify_transition(floor, {"Protocol minor": 0}, new_protocol_major=True)
+        for bad, new_major in ((entry, False), (dict(entry, current=1), True),
+                               (dict(entry, name="Generated ABI"), True), (floor, True)):
+            with self.assertRaises(ValueError):
+                versions.verify_transition(bad, {"Protocol minor": 5}, new_protocol_major=new_major)
+
     def test_published_transitions(self):
         for before, after, policy in ((4, 5, "increment"), (2, 2, "unchanged"),
                                       (None, 1, "initial"), (4, 5, "floor")):

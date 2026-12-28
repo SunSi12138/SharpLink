@@ -29,7 +29,7 @@ public class RuntimePhase00Benchmarks
 {
     private BenchmarkEnvironment _environment = null!;
     private SharpLinkRuntimeContext _context = null!;
-    private PendingRequestTable _pending = null!;
+    private OutboundPendingTable _pending = null!;
     private StreamManager _streams = null!;
     private RpcSession _sendSession = null!;
     private Pipe _sendInput = null!;
@@ -48,7 +48,7 @@ public class RuntimePhase00Benchmarks
         _context = new SharpLinkRuntimeContextBuilder()
             .AddCodec(new BenchmarkValueCodec())
             .Build(includeGeneratedAssemblyCatalog: false);
-        _pending = new PendingRequestTable(
+        _pending = new OutboundPendingTable(
             65_536,
             _context.Codecs,
             BenchmarkPendingCallOwner.Instance,
@@ -62,7 +62,7 @@ public class RuntimePhase00Benchmarks
                 new DiscardingPipeWriter()),
             new RpcSessionCreationOptions(RpcSessionRole.Client, _context));
         if (!_sendSession.TryCompleteHandshake(new NegotiatedSessionOptions(
-                ProtocolV2Constants.MinorVersion,
+                ProtocolV3Constants.MinorVersion,
                 ProtocolV2Capabilities.None,
                 _context.Protocol.MaxFramePayloadBytes,
                 _context.FlowControl.StreamReceiveWindowBytes,

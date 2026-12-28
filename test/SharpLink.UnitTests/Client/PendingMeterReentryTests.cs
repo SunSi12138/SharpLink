@@ -272,10 +272,9 @@ public sealed class PendingMeterReentryTests
         var writer = session.RentFrameWriter();
         using (writer.BeginPacketScope(ProtocolV2FrameType.Request, ProtocolV2FrameFlags.None, (ulong)id))
         {
-            var prefix = writer.GetSpan(ProtocolV2Constants.RequestPrefixBytes);
-            BinaryPrimitives.WriteInt64LittleEndian(prefix, 1);
-            BinaryPrimitives.WriteInt64LittleEndian(prefix[8..], 1);
-            writer.Advance(ProtocolV2Constants.RequestPrefixBytes);
+            var prefix = writer.GetSpan(ProtocolV3Constants.RequestPrefixBytes);
+            BinaryPrimitives.WriteUInt64LittleEndian(prefix, RpcRouteId.Pack(1, 1).RawValue);
+            writer.Advance(ProtocolV3Constants.RequestPrefixBytes);
         }
         return session.PrepareOutboundFrame(writer, default);
     }

@@ -29,6 +29,21 @@ class Tls13MatrixTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 matrix["timing_metrics"]({**timing, **change}, 128, 16)
 
+    def test_plaintext_covers_v3_header_and_request_route(self):
+        def sample(calls, size):
+            return dict(calls=calls, bytes=size, atMost256Bytes=calls)
+
+        def measure(sent, received):
+            return matrix["write_metrics"](dict(pumpBatches=sample(2, sent + received),
+                                                clientSslStreamWriteAsync=sample(1, sent),
+                                                serverSslStreamWriteAsync=sample(1, received)),
+                                           1, 1, "low-latency")
+
+        self.assertEqual(measure(24, 16)["plaintextBytesPerRpc"], 40)
+        for sent, received in ((23, 16), (24, 15)):
+            with self.subTest(sent=sent, received=received), self.assertRaises(ValueError):
+                measure(sent, received)
+
     def test_independent_modes_at_selected_concurrencies(self):
         for workers in (matrix["DEFAULT_CONCURRENCY"], (16, 64), (1, 8, 16, 32, 64)):
             rows = list(matrix["plan"](2, workers))

@@ -241,7 +241,7 @@ public class CompressionPersistentDecodeReviewTests
             var server = serverBuilder.Build();
             var serverTask = RunServerAsync(server, serverCts.Token);
 
-            var clientBuilder = SharpClientBuilder.Create().DisableRequestTimeout()
+            var clientBuilder = SharpLinkClientBuilder.Create().DisableRequestTimeout()
                 .UseHeartbeat(TimeSpan.FromMilliseconds(250), TimeSpan.FromSeconds(5))
                 .UseTcp(IPAddress.Loopback.ToString(), port)
                 .UseRuntime(options => options.Compression.Providers.Add(

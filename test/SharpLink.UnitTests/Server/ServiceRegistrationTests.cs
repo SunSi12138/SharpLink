@@ -207,9 +207,6 @@ public partial class ServiceRegistrationTests
         ServerConnectionState connection,
         long requestId)
     {
-        var method = typeof(SharpLinkServer).GetMethod(
-            "InvokeServiceAsync", BindingFlags.Instance | BindingFlags.NonPublic)
-            ?? throw new MissingMethodException(nameof(SharpLinkServer), "InvokeServiceAsync");
         if (!registration.TryGetPreparedMethod(17, out var facts))
             throw new InvalidOperationException("the registration must have the prepared method facts");
         var table = connection.PreparedBindings;
@@ -223,8 +220,9 @@ public partial class ServiceRegistrationTests
                 using var callState = ServerCallCancellationState.Rent(requestId, default,
                     TimeProvider.System, CancellationToken.None, CancellationToken.None, registration.ModuleCancellation,
                     supportsCooperativeCancellation: false);
-                await (ValueTask)(method.Invoke(server,
-                [
+                var context = server.CreateCallContext(
+                    connection, facts.Descriptor, requestId, default, null, out var interceptors);
+                await server.InvokeServiceAsync(
                     connection,
                     connection.Session,
                     facts,
@@ -234,9 +232,8 @@ public partial class ServiceRegistrationTests
                     ReadOnlySequence<byte>.Empty,
                     null,
                     CancellationToken.None,
-                    new SharpLinkCallContextSnapshot(connection.Session.Id, authentication: null),
-                    default(RpcDeadline), null
-                ]) ?? throw new InvalidOperationException("server invocation did not return a ValueTask"));
+                    context,
+                    in interceptors);
             }
         }
         finally

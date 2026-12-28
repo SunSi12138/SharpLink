@@ -19,7 +19,7 @@ public sealed partial class GeneratedUnaryResultOwnerTests
             .ReplaceService<IGeneratedOwnerShutdownService>(implementation);
         var port = ((IPEndPoint)listener.LocalEndPoint!).Port;
         await using var server = (SharpLinkServer)builder.Build();
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseTcp("127.0.0.1", port).Build();
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         await server.StartAsync(guard.Token);

@@ -39,7 +39,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var change = await vote.Seen.WaitAsync(ct);
 
             await WaitForNStudyAsync(() => session.QueuedSendBytes == 0, ct);
-            probe.Arm(b1.BindingId);
+            probe.Arm(b1);
             var blockingB = b.TouchAsync(1, ct).AsTask();
             await probe.FlushEntered.Task.WaitAsync(ct);
             var heldBytes = session.QueuedSendBytes;
@@ -59,7 +59,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var readyPayload = new ArrayBufferWriter<byte>();
             var module = GetDynamicModule(client, contracts.ContractAssembly);
             ContractBindingWire.WriteCoordination(readyPayload, new(VersionCoordinationPhase.Ready, change, module.VersionRegistration));
-            var readyBytes = ProtocolV2Constants.HeaderBytes + readyPayload.WrittenCount;
+            var readyBytes = ProtocolV3Constants.HeaderBytes + readyPayload.WrittenCount;
             vote.Approve();
             await WaitForNStudyAsync(() => !originalRoute.IsOpenOn(session) &&
                 session.QueuedSendBytes == acceptedBytes + readyBytes, ct);
@@ -73,10 +73,10 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             Ensure(await blockingB.WaitAsync(ct) == 101, "the ordinary earlier B frames leave the real writer");
             var resumed = await reply.WaitAsync(ct) ?? throw new InvalidOperationException("Expected exact activation.");
             var frames = probe.Flushed.ToArray();
-            var oldIndex = Array.FindIndex(frames, frame => frame.Binding == a1.BindingId);
+            var oldIndex = Array.FindIndex(frames, frame => frame.BelongsTo(a1.Routes));
             var readyIndex = Array.FindIndex(frames, frame =>
                 frame.Control is { Phase: VersionCoordinationPhase.Ready } control && control.Change == change);
-            var bIndex = Array.FindIndex(frames, frame => frame.Binding == b1.BindingId);
+            var bIndex = Array.FindIndex(frames, frame => frame.BelongsTo(b1.Routes));
             Ensure(bIndex >= 0 && oldIndex > bIndex && readyIndex > oldIndex &&
                    frames[oldIndex].Header.Flags.HasFlag(ProtocolV2FrameFlags.OneWay) &&
                    peer.LastAcceptedRequestId == unchecked((long)frames[oldIndex].Header.RequestId) &&
@@ -94,7 +94,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.Unavailable) { }
             Ensure(await InvokeValueTaskAsync<int>(a, contract, "UnaryAsync", 5, ct) == 6 &&
                    await b.TouchAsync(2, ct) == 102 &&
-                   probe.Flushed.Count(frame => frame.Binding == a1.BindingId) == 1 &&
+                   probe.Flushed.Count(frame => frame.BelongsTo(a1.Routes)) == 1 &&
                    NStudyCount(newType, "Notifications") == 0 &&
                    session.ContractBindOperationForDiagnostics == priorBinds + 1 && ReferenceEquals(session, NStudyClientSession(client)),
                 "a deferred old call cannot publish after Ready or become R2, while new A and unrelated B still work");
@@ -113,44 +113,52 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         }
     }
 
-    private sealed class NStudyDeferredFenceInvocation : ISharpLinkClientInterceptor
+    private sealed class NStudyDeferredFenceInvocation : ISharpLinkInterceptor
     {
         internal TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal void Release() => _release.TrySetResult();
 
-        public async ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context, SharpLinkClientInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             Entered.TrySetResult();
             await _release.Task;
-            return await next(context);
+            return await next.InvokeAsync(request);
         }
     }
 
     private sealed class NStudyOutboundProbe(Func<NStudyWriterFrame, bool>? holdControl = null)
     {
-        private long _blockingBinding;
+        private RpcMethodRoute[]? _blockingRoutes;
         private int _recording;
         internal bool IsRecording => Volatile.Read(ref _recording) != 0;
-        internal long BlockingBinding => Volatile.Read(ref _blockingBinding);
         internal TaskCompletionSource FlushEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource ContinueFlush { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal ConcurrentQueue<NStudyWriterFrame> Flushed { get; } = new();
-        internal void Arm(long token)
+        internal void Arm(ContractBindAck binding)
         {
-            Volatile.Write(ref _blockingBinding, token);
+            Volatile.Write(ref _blockingRoutes, binding.Routes);
             StartRecording();
         }
 
         internal void StartRecording() => Volatile.Write(ref _recording, 1);
         internal void Release() => ContinueFlush.TrySetResult();
         internal bool ShouldHold(NStudyWriterFrame frame) =>
-            (frame.Binding != 0 && frame.Binding == BlockingBinding) || holdControl?.Invoke(frame) == true;
+            frame.BelongsTo(Volatile.Read(ref _blockingRoutes)) || holdControl?.Invoke(frame) == true;
     }
 
     private readonly record struct NStudyWriterFrame(
-        ProtocolV2FrameHeader Header, long Binding, VersionCoordinationMessage? Control);
+        ProtocolV2FrameHeader Header, RpcRouteId Route, VersionCoordinationMessage? Control)
+    {
+        internal bool BelongsTo(RpcMethodRoute[]? routes)
+        {
+            foreach (var method in routes.AsSpan())
+                if (method.RouteId == Route)
+                    return true;
+            return false;
+        }
+    }
 
     private sealed class NStudyFenceTransportFactory(IClientTransportFactory inner, NStudyOutboundProbe probe)
         : IClientTransportFactory
@@ -201,14 +209,14 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 {
                     Ensure(ProtocolV2FrameParser.TryReadFrame(ref buffer, _limits, out var header, out var payload),
                         "the real send pump supplies complete frames for this fixture");
-                    var binding = 0L;
+                    var route = RpcRouteId.Invalid;
                     VersionCoordinationMessage? control = null;
                     if (header.Type == ProtocolV2FrameType.Request &&
                         !header.Flags.HasFlag(ProtocolV2FrameFlags.Compressed))
-                        binding = BinaryPrimitives.ReadInt64LittleEndian(payload.FirstSpan);
+                        Ensure(ProtocolV3FrameParser.TryReadRouteId(ref payload, out route), "expected a valid request route");
                     else if (header.Type == ContractBindingWire.Coordination)
                         control = ContractBindingWire.ReadCoordination(header.RequestId, payload);
-                    _batch.Add(new(header, binding, control));
+                    _batch.Add(new(header, route, control));
                 }
             }
 

@@ -10,20 +10,12 @@ public interface ISharpLinkInterceptor
     /// the <see cref="IAsyncEnumerable{T}"/> to be consumed, not a signal that enumeration has finished.
     /// </remarks>
     ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
-        TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next);
-}
+        TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+        => next.InvokeAsync(request);
 
-/// <summary>Transforms the request before a generated call continues.</summary>
-public interface ISharpLinkRequestInterceptor
-{
-    /// <summary>Returns the original or a replacement request of the same type. The framework continues the call.</summary>
-    TRequest OnRequest<TRequest>(TRequest request, SharpLinkUnaryCallContext context);
-}
+    /// <summary>Transforms a request when registered with Request or RequestMessages.</summary>
+    TRequest OnRequest<TRequest>(TRequest request, SharpLinkUnaryCallContext context) => request;
 
-/// <summary>Transforms a successful response as a generated call returns.</summary>
-public interface ISharpLinkResponseInterceptor
-{
-    /// <summary>Returns the original or a replacement response of the same type.</summary>
-    /// <remarks>Faults, cancellation, elapsed deadlines, ACK and OneWay do not invoke this hook.</remarks>
-    TResponse OnResponse<TResponse>(TResponse response, SharpLinkUnaryCallContext context);
+    /// <summary>Transforms a successful response when registered with Response or ResponseMessages.</summary>
+    TResponse OnResponse<TResponse>(TResponse response, SharpLinkUnaryCallContext context) => response;
 }

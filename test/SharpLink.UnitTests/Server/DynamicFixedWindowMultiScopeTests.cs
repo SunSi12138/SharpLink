@@ -11,7 +11,7 @@ public sealed class DynamicFixedWindowMultiScopeTests
     {
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
-        publicServer.EnableAdmissionControl(options => ConfigureFixedScopes(options, 3, 3, 3));
+        publicServer.EnableAdmissionControl(options => ConfigureFixedScopes(options, 3, 3, 3)).RequirePublished();
         var source = Current(server);
         Ensure(source.TryAcquireUse(), "test must pin the old immutable program snapshot");
 
@@ -22,7 +22,7 @@ public sealed class DynamicFixedWindowMultiScopeTests
             var sourceContract = Fixed(source.Controller.ContractRateStateForTests(101));
             var sourceMethod = Fixed(source.Controller.MethodRateStateForTests(101, 202));
 
-            publicServer.UpdateAdmissionControl(options => ConfigureFixedScopes(options, 1, 1, 1));
+            publicServer.UpdateAdmissionControl(options => ConfigureFixedScopes(options, 1, 1, 1)).RequirePublished();
             var target = Current(server);
             var targetGlobal = Fixed(target.Controller.GlobalRateStateForTests);
             var targetContract = Fixed(target.Controller.ContractRateStateForTests(101));
@@ -63,7 +63,7 @@ public sealed class DynamicFixedWindowMultiScopeTests
         {
             ConfigureFixedScopes(options, globalLimit: 2, contractLimit: 1, methodLimit: 3);
             ConfigureQueue(options);
-        });
+        }).RequirePublished();
         var source = Current(server);
         Ensure(source.TryAcquireUse(), "queued old-program request must keep its source views alive");
         var kernel = source.Kernel;
@@ -90,7 +90,7 @@ public sealed class DynamicFixedWindowMultiScopeTests
             {
                 ConfigureFixedScopes(options, globalLimit: 1, contractLimit: 2, methodLimit: 1);
                 ConfigureQueue(options);
-            });
+            }).RequirePublished();
             var target = Current(server);
             var targetGlobal = Fixed(target.Controller.GlobalRateStateForTests);
             var targetContract = Fixed(target.Controller.ContractRateStateForTests(101));
@@ -127,7 +127,7 @@ public sealed class DynamicFixedWindowMultiScopeTests
         {
             ConfigureGlobalFixed(options, 1);
             ConfigureQueue(options);
-        });
+        }).RequirePublished();
         var source = Current(server);
         Ensure(source.TryAcquireUse(), "queued old-program request must keep its source view alive");
         using var candidateBuilt = new ManualResetEventSlim();
@@ -160,7 +160,7 @@ public sealed class DynamicFixedWindowMultiScopeTests
             {
                 ConfigureGlobalFixed(options, 3);
                 ConfigureQueue(options);
-            }));
+            }).RequirePublished());
             Ensure(candidateBuilt.Wait(TimeSpan.FromSeconds(5)),
                 "winning target must reach the deterministic post-build/pre-publication barrier");
             Ensure(!queued.IsCompleted && ReferenceEquals(source, Current(server)),

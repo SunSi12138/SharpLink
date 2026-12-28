@@ -30,7 +30,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         DynamicHarness harness, string mode)
     {
         var client = (SharpLinkClient)harness.Client;
-        client.TryUpdateRetryPolicy(new SharpLinkRetryOptions
+        client.UpdateRetryPolicy(new SharpLinkRetryOptions
         {
             MaxAttempts = 2,
             InitialBackoff = TimeSpan.Zero,
@@ -183,30 +183,31 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             "exactly the expected physical attempts, one gated terminal consumption and server drain");
     }
 
-    private sealed class RetryCollectibleServerInterceptor(bool failFirst) : ISharpLinkServerInterceptor
+    private sealed class RetryCollectibleServerInterceptor(bool failFirst) : ISharpLinkInterceptor
     {
         private int _attempts;
         internal int Attempts => Volatile.Read(ref _attempts);
         internal RegisteredServerInterceptorHold Pending { get; } = new();
 
-        public ValueTask InvokeAsync(SharpLinkServerInvocationContext context, SharpLinkServerInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             if (Interlocked.Increment(ref _attempts) == 1 && failFirst)
-                return next(context); // The generated service supplies the retryable error.
-            return Pending.InvokeAsync(context, next);
+                return next.InvokeAsync(request); // The generated service supplies the retryable error.
+            return Pending.InvokeAsync(request, context, next);
         }
     }
 
-    private sealed class RetryCollectibleClientInterceptor : ISharpLinkClientInterceptor
+    private sealed class RetryCollectibleClientInterceptor : ISharpLinkInterceptor
     {
         private int _calls;
         internal int Calls => Volatile.Read(ref _calls);
 
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context, SharpLinkClientInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             Interlocked.Increment(ref _calls);
-            return next(context);
+            return next.InvokeAsync(request);
         }
     }
 }

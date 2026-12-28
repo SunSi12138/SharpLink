@@ -13,7 +13,7 @@ public sealed class DynamicFixedWindowPartitionTests
     {
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
-        publicServer.EnableAdmissionControl(options => Configure(options, 3));
+        publicServer.EnableAdmissionControl(options => Configure(options, 3)).RequirePublished();
         var source = Current(server);
         Ensure(source.TryAcquireUse(), "test must pin the old partition policy snapshot");
 
@@ -22,7 +22,7 @@ public sealed class DynamicFixedWindowPartitionTests
             await ConsumeAsync(source);
             await ConsumeAsync(source);
 
-            publicServer.UpdateAdmissionControl(options => Configure(options, 1));
+            publicServer.UpdateAdmissionControl(options => Configure(options, 1)).RequirePublished();
             var shrunk = Current(server);
             await EnsureRateRejectedAsync(shrunk,
                 "new partition snapshot must see the immediate limit-one target behind consumed=2");
@@ -31,7 +31,7 @@ public sealed class DynamicFixedWindowPartitionTests
             await EnsureRateRejectedAsync(shrunk,
                 "old snapshot's third grant must charge the same partition counter seen by the new snapshot");
 
-            publicServer.UpdateAdmissionControl(options => Configure(options, 4));
+            publicServer.UpdateAdmissionControl(options => Configure(options, 4)).RequirePublished();
             var expanded = Current(server);
             await ConsumeAsync(expanded);
             await EnsureRateRejectedAsync(expanded,
@@ -52,7 +52,7 @@ public sealed class DynamicFixedWindowPartitionTests
         {
             Configure(options, 1);
             ConfigureQueue(options);
-        });
+        }).RequirePublished();
         var source = Current(server);
         Ensure(source.TryAcquireUse(), "test must pin source before the partition entry exists");
 
@@ -62,7 +62,7 @@ public sealed class DynamicFixedWindowPartitionTests
             {
                 Configure(options, 3);
                 ConfigureQueue(options);
-            });
+            }).RequirePublished();
 
             await ConsumeAsync(source, allowQueue: true);
             var rebound = await source.Controller.AcquireAsync(
@@ -87,7 +87,7 @@ public sealed class DynamicFixedWindowPartitionTests
         {
             Configure(options, 1);
             ConfigureQueue(options);
-        });
+        }).RequirePublished();
         var source = Current(server);
         Ensure(source.TryAcquireUse(), "queued old partition request must keep its source snapshot alive");
         using var candidateBuilt = new ManualResetEventSlim();
@@ -115,7 +115,7 @@ public sealed class DynamicFixedWindowPartitionTests
             {
                 Configure(options, 3);
                 ConfigureQueue(options);
-            }));
+            }).RequirePublished());
             Ensure(candidateBuilt.Wait(TimeSpan.FromSeconds(5)),
                 "partition target must reach the post-build/pre-publication barrier");
             Ensure(!queued.IsCompleted && ReferenceEquals(source, Current(server)),

@@ -123,7 +123,7 @@ public sealed class SharpLinkClientLogicalDeadlineTests
         throw new Exception("expected SharpLinkException");
     }
 
-    private sealed class DelayedContinuationInterceptor : ISharpLinkClientInterceptor
+    private sealed class DelayedContinuationInterceptor : ISharpLinkInterceptor
     {
         private readonly TaskCompletionSource _release =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -135,15 +135,14 @@ public sealed class SharpLinkClientLogicalDeadlineTests
 
         internal void Release() => _release.TrySetResult();
 
-        public async ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             Entered.TrySetResult();
             await _release.Task.ConfigureAwait(false);
             try
             {
-                return await next(context).ConfigureAwait(false);
+                return await next.InvokeAsync(request).ConfigureAwait(false);
             }
             catch (Exception exception)
             {
@@ -153,25 +152,23 @@ public sealed class SharpLinkClientLogicalDeadlineTests
         }
     }
 
-    private sealed class CountingInterceptor : ISharpLinkClientInterceptor
+    private sealed class CountingInterceptor : ISharpLinkInterceptor
     {
         internal int InvocationCount;
 
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             Interlocked.Increment(ref InvocationCount);
-            return ValueTask.FromResult(new SharpLinkClientInvocationResult(default(RpcEmptyRequest)));
+            return ValueTask.FromResult(default(TResponse)!);
         }
     }
 
-    private sealed class ShortCircuitStreamInterceptor(CountingStream stream) : ISharpLinkClientInterceptor
+    private sealed class ShortCircuitStreamInterceptor(CountingStream stream) : ISharpLinkInterceptor
     {
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
-            => ValueTask.FromResult(new SharpLinkClientInvocationResult(stream));
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+            => ValueTask.FromResult(stream is TResponse result ? result : throw new InvalidCastException());
     }
 
     private sealed class CountingStream : IAsyncEnumerable<RpcEmptyRequest>, IAsyncEnumerator<RpcEmptyRequest>

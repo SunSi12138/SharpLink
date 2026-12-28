@@ -1,6 +1,8 @@
 # SharpLink Protocol v2
 
-Protocol v2 是当前 SharpLink 的唯一线协议，不提供 Protocol v1 兼容或恢复扫描。任何 magic、长度、类型、标志或载荷结构错误都作为连接级 `ProtocolViolation` 处理并关闭连接。
+> **历史适用范围**　本文记录 SharpLink 3.x 使用的 Protocol v2，基于 3.0 的 minor 5 与 Generated API 5。下文的“当前版本”及验收说明均指该历史版本。SharpLink 4.0 使用 [Protocol v3](protocol-v3.md) 和 Generated API 6，不能与 v2 直接混连。升级步骤见[迁移指南](migration.md)。
+
+SharpLink 3.0 使用 Protocol v2，不提供 Protocol v1 兼容或恢复扫描。任何 magic、长度、类型、标志或载荷结构错误都作为连接级 `ProtocolViolation` 处理并关闭连接。
 
 3.0 的 protocol minor 与最低可接受 minor 均为 5。旧 minor 在握手阶段以 `Unimplemented` 拒绝。当前版本使用 Session-local BindingId 作为 RPC 路由键，输入流不需要逐请求确认，保留 minor 4 引入的相对 TimeBudget。未启用压缩、只有单方启用或 wire profile 无交集时使用未压缩连接。
 

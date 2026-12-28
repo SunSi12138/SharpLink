@@ -76,7 +76,7 @@ The result does not retain an exception graph or require callers to branch on di
 
 A health probe observes the currently published Ready connection snapshot. It does not establish a connection, start a reconnect loop, raise readiness targets, or otherwise make the client Ready. Ordinary RPC endpoint selection and the RPC hot path are unchanged.
 
-Protocol v2 `HealthCheck` / `HealthResponse` wire grammar is unchanged. Only the public query result contract changes.
+SharpLink 4.0 sends `HealthCheck` and `HealthResponse` with Protocol v3 frame headers. Their payloads keep the previous health semantics. During migration, probe the [separate 3.x and 4.0 endpoints](migration.md) with clients of the matching major version.
 
 ## Migration / public API audit
 

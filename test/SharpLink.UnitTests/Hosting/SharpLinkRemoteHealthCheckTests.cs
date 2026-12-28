@@ -40,7 +40,7 @@ public class SharpLinkRemoteHealthCheckTests
     {
         var accessor = new SharpLinkClientAccessor();
         await using var service = new SharpLinkClientHostedService(
-            SharpClientBuilder.Create()
+            SharpLinkClientBuilder.Create()
                 .UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
                 .UseTransport(new FailingConnectTransportFactory())
                 .DisableRequestTimeout(),

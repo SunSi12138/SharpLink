@@ -1,0 +1,146 @@
+namespace SharpLink.Client;
+
+// The Server package supplies the generated service host. Outbound-only applications
+// never load a server assembly or construct a listener, admission controller or registry.
+internal interface IClientPeerHost
+{
+    ContractBind[] Describe(ISharpLinkClient client);
+    Task ServeAsync(ReversePeerTransport transport, CancellationToken cancellationToken);
+}
+
+public sealed partial class SharpLinkClientBuilder
+{
+    private IClientPeerHost? _peerHost;
+
+    internal void InheritPeerFlowControl(SharpLinkFlowControlOptions limits)
+        => Configure(() => _runtimeContextBuilder.Configure(runtime => limits.CopySnapshotTo(runtime.FlowControl)));
+
+    internal void ConfigurePeerHost<THost>(Action<THost> configure)
+        where THost : class, IClientPeerHost, new()
+        => Configure(() => configure((THost)(_peerHost ??= new THost())));
+}
+
+internal sealed partial class SharpLinkClient
+{
+    internal IClientPeerHost? PeerHost { get; set; }
+
+    private void ConfigurePeerSession(RpcSession session, IClientPeerHost host)
+    {
+        var services = host.Describe(this);
+        if (services.Length == 0)
+            return;
+        session.OfferPeerRpc(services);
+    }
+
+    private void StartPeerHost(RpcSession session)
+    {
+        if (PeerHost is { } host && session.OpenReverseTransport() is { } reverse)
+            TrackFrameworkTask(RunPeerHostAsync(host, reverse), "ReversePeerServer");
+    }
+
+    internal async Task DrainPeerCallsAsync(CancellationToken ct)
+    {
+        foreach (var connection in Volatile.Read(ref _readyConnections))
+        {
+            connection.MarkDraining();
+            while (connection.CallAdmissionReservationCount != 0 || connection.ActiveCallCount != 0)
+                await Task.Delay(1, ct).ConfigureAwait(false);
+            await connection.Session.FlushSendQueueAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task RunPeerHostAsync(IClientPeerHost host, ReversePeerTransport reverse)
+    {
+        // Service construction and application code must run off the handshake reader.
+        await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+        var session = reverse.Physical;
+        try
+        {
+            await host.ServeAsync(reverse, session.LifetimeToken).ConfigureAwait(false);
+        }
+        catch (Exception) when (session.LifetimeToken.IsCancellationRequested) { }
+        catch (Exception error)
+        {
+            session.NotifyDisconnected(error);
+            throw;
+        }
+        finally
+        {
+            await reverse.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    internal async ValueTask<ReadOnlyMemory<byte>> InvokePeerRouteAsync(
+        RpcRouteId route, ReadOnlyMemory<byte> payload, CancellationToken ct)
+    {
+        if (!route.IsValid)
+            throw new ArgumentException("Invalid route handle.", nameof(route));
+        ct.ThrowIfCancellationRequested();
+        var deadline = _hasRequestTimeout ? RpcDeadline.Create(_requestTimeoutValue, _runtimeContext.TimeProvider) : default;
+        if (!TryGetHealthProbeConnection(out var connection))
+            throw CreateConnectionClosedException("The peer connection is unavailable.");
+
+        RpcRequestOperation<ReadOnlyMemory<byte>> operation;
+        long id;
+        try
+        {
+            operation = connection.PendingCalls.Rent(PeerBytes.Instance, PendingCallKind.Unary, deadline,
+                ct, out id, hasResponsePayload: true);
+        }
+        catch
+        {
+            connection.ReleaseCallAdmissionReservation();
+            throw;
+        }
+        try
+        {
+            var session = connection.Session;
+            IRpcByteBufferWriter? writer = session.RentFrameWriter();
+            try
+            {
+                var flags = ProtocolV2FrameFlags.HasReturn | ProtocolV2FrameFlags.Cancellable;
+                if (deadline.HasValue)
+                    flags |= ProtocolV2FrameFlags.HasTimeBudget;
+                using (writer.BeginPacketScope(ProtocolV2FrameType.Request, flags, unchecked((ulong)id)))
+                {
+                    BinaryPrimitives.WriteUInt64LittleEndian(writer.GetSpan(sizeof(ulong)), route.RawValue);
+                    writer.Advance(sizeof(ulong));
+                    if (deadline.HasValue)
+                    {
+                        BinaryPrimitives.WriteInt64LittleEndian(writer.GetSpan(sizeof(long)),
+                            deadline.GetRemaining(_runtimeContext.TimeProvider).Ticks);
+                        writer.Advance(sizeof(long));
+                    }
+                    writer.Write(payload.Span);
+                }
+                var frame = writer;
+                writer = null;
+                var prepared = session.PrepareOutboundFrame(frame, ct);
+                if (!connection.PendingCalls.TryPublishRequest(id, session, prepared, false, ct, null,
+                        out _, out var rejection))
+                {
+                    if (rejection is not null)
+                        throw rejection;
+                    _runtimeContext.Buffers.Return(prepared);
+                }
+            }
+            finally
+            {
+                if (writer is not null)
+                    _runtimeContext.Buffers.Return(writer);
+            }
+        }
+        catch (Exception error)
+        {
+            connection.PendingCalls.TryComplete(id, PendingCallCompletionReason.SendFailure, error);
+        }
+        return await operation.AsValueTask().ConfigureAwait(false);
+    }
+
+    private sealed class PeerBytes : IRpcCodec<ReadOnlyMemory<byte>>
+    {
+        internal static PeerBytes Instance { get; } = new();
+        public void Serialize(in ReadOnlyMemory<byte> value, IBufferWriter<byte> buffer) => buffer.Write(value.Span);
+        public ReadOnlyMemory<byte> Deserialize(in ReadOnlySequence<byte> buffer) => buffer.ToArray();
+    }
+}

@@ -112,7 +112,7 @@ internal sealed partial class RpcSession
                     _versionCandidate = change;
                     // Capture on the ordered reader, before Invalidate can remove a lagging peer's old route.
                     if (_preparedBindings.TryGetValue(change.Contract, out var route) &&
-                        route.Target == change.Original && route.Hash == change.Hash)
+                        route.Candidate is null && route.Target == change.Original && route.Hash == change.Hash)
                         _versionCandidateSource = route;
                 }
             }
@@ -213,8 +213,10 @@ internal sealed partial class RpcSession
             return _versionCandidate == change ? _versionCandidateSource : null;
     }
 
-    internal bool TryFreezeVersionSource(VersionCoordinationChange change, out Task drained)
+    internal async ValueTask<bool> FreezeVersionSourceAsync(VersionCoordinationChange change, CancellationToken ct)
     {
+        Task drained;
+        long schemaToken = 0;
         lock (_preparedBindingGate)
         {
             if (_versionCandidate != change || _versionCandidateSource is not { } route ||
@@ -223,17 +225,24 @@ internal sealed partial class RpcSession
                 _versionSourceFrozen)
                 throw InvalidContractBindingFrame("Preparation lost its captured original binding on this Session.");
             if (_pendingContractBind is not null || _preparedBindingReleasePending)
-            {
-                drained = Task.CompletedTask;
                 return false;
-            }
             // From here through resume or decline, the transition owns the Session's
             // binding control. Already-prepared RPCs use their existing routes.
             _versionSourceFrozen = true;
             _preparedBindings.Remove(change.Contract);
             drained = route.Retire();
-            return true;
+            // No independent schema publisher may append an old head after Ready.
+            // Only the generated source resumes through the exact version vote.
+            if (_schemaBindings is { } bindings && bindings.Remove(change.Contract, out var schema))
+            {
+                schemaToken = schema.Token;
+                drained = Task.WhenAll(drained, schema.Retire());
+            }
         }
+        await drained.WaitAsync(ct).ConfigureAwait(false);
+        if (schemaToken != 0)
+            await SendContractBindingReleaseAsync(schemaToken, ct).ConfigureAwait(false);
+        return true;
     }
 
     internal ValueTask ReleaseFrozenVersionSourceAsync(VersionCoordinationChange change, CancellationToken ct)

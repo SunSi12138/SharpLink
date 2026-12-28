@@ -29,9 +29,10 @@ public sealed class Stack13HeaderSpanTests
         const ulong requestId = 17;
         var flags = ProtocolV2FrameFlags.HasReturn | ProtocolV2FrameFlags.HasTimeBudget |
                     ProtocolV2FrameFlags.Cancellable;
-        var requestBody = new byte[28];
-        BinaryPrimitives.WriteInt64LittleEndian(requestBody.AsSpan(16), TimeSpan.FromSeconds(2).Ticks);
-        BinaryPrimitives.WriteInt32LittleEndian(requestBody.AsSpan(24), 42);
+        var requestBody = new byte[ProtocolV3Constants.RequestPrefixBytes + sizeof(long) + sizeof(int)];
+        BinaryPrimitives.WriteUInt64LittleEndian(requestBody, RpcRouteId.Pack(1, 1).RawValue);
+        BinaryPrimitives.WriteInt64LittleEndian(requestBody.AsSpan(ProtocolV3Constants.RequestPrefixBytes), TimeSpan.FromSeconds(2).Ticks);
+        BinaryPrimitives.WriteInt32LittleEndian(requestBody.AsSpan(ProtocolV3Constants.RequestPrefixBytes + sizeof(long)), 42);
         var responseBody = new byte[] { 42, 0, 0, 0 };
         var request = Frame(requestBody, flags, requestId: requestId);
         var response = Frame(responseBody, ProtocolV2FrameFlags.None, ProtocolV2FrameType.Response, requestId);
@@ -58,10 +59,11 @@ public sealed class Stack13HeaderSpanTests
     private static byte[] Frame(byte[] payload, ProtocolV2FrameFlags flags,
         ProtocolV2FrameType type = ProtocolV2FrameType.Request, ulong requestId = 1)
     {
-        var a = new byte[15 + payload.Length]; a[0] = ProtocolV2Constants.Magic;
-        BinaryPrimitives.WriteInt32LittleEndian(a.AsSpan(1), payload.Length);
-        a[5] = (byte)type; a[6] = (byte)flags;
-        BinaryPrimitives.WriteUInt64LittleEndian(a.AsSpan(7), requestId); payload.CopyTo(a, 15); return a;
+        var frame = new byte[ProtocolV3Constants.HeaderBytes + payload.Length];
+        ProtocolV3FrameWriter.WriteHeader(frame, type, flags, RpcFramePriorityClassifier.Classify(type),
+            payload.Length, requestId);
+        payload.CopyTo(frame, ProtocolV3Constants.HeaderBytes);
+        return frame;
     }
 
     private static ReadOnlySequence<byte> Split(byte[] bytes, int split)

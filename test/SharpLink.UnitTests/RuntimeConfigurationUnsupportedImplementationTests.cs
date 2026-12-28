@@ -16,59 +16,59 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
             "opt-out discovers no registry while the old explicit client getter keeps its exception");
 
         Ensure(!client.TryGetEndpointSelectionPolicySnapshot(out var selection) && selection == default &&
-               client.TryUpdateLoadBalancing(SharpLinkLoadBalancingStrategy.RoundRobin).FailureCode ==
+               client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.RoundRobin).FailureCode ==
                    SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
-               CaptureException(() => client.TryUpdateLoadBalancing((SharpLinkLoadBalancingStrategy)int.MaxValue))
+               CaptureException(() => client.UpdateLoadBalancing((SharpLinkLoadBalancingStrategy)int.MaxValue))
                    is ArgumentOutOfRangeException &&
-               CaptureException(() => client.TryUpdateEndpointSelector(null!)) is ArgumentNullException,
+               CaptureException(() => client.UpdateEndpointSelector(null!)) is ArgumentNullException,
             "endpoint selection discovery and validation do not require the built-in client");
 
-        var fixedPool = client.TryUpdateFixedConnectionPoolSizing(1, 2);
-        var clusterPool = client.TryUpdateClusterConnectionPoolSizing(3, 2);
-        var invalidFixed = CaptureException(() => client.TryUpdateFixedConnectionPoolSizing(2, 1));
-        var invalidCluster = CaptureException(() => client.TryUpdateClusterConnectionPoolSizing(1, 2));
+        var fixedPool = client.UpdateFixedConnectionPoolSizing(1, 2);
+        var clusterPool = client.UpdateClusterConnectionPoolSizing(3, 2);
+        var invalidFixed = CaptureException(() => client.UpdateFixedConnectionPoolSizing(2, 1));
+        var invalidCluster = CaptureException(() => client.UpdateClusterConnectionPoolSizing(1, 2));
         Ensure(fixedPool.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
                clusterPool.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
                invalidFixed is ArgumentException && invalidCluster is ArgumentOutOfRangeException,
             "pool sizing validates argument shape before reporting external opt-out");
 
-        var remotePreference = client.TrySetResponseCompressionPreferenceAsync(false, new CancellationToken(true));
+        var remotePreference = client.SetResponseCompressionPreferenceAsync(false, new CancellationToken(true));
         Ensure(remotePreference.IsCompletedSuccessfully &&
                remotePreference.Result.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation,
             "an unsupported remote preference reports its typed code without observing the wait token");
 
-        var replacement = client.TryReplaceInterceptors(UnobservedInterceptors<ISharpLinkClientInterceptor>());
+        var replacement = client.TryReplaceInterceptors(UnobservedInterceptors<ISharpLinkInterceptor>());
         var nullReplacement = CaptureException(() => client.TryReplaceInterceptors(null!));
         Ensure(replacement.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
                nullReplacement is ArgumentNullException,
             "client replacement checks null but does not enumerate for an unsupported implementation");
 
-        var breaker = client.TryUpdateCircuitBreaker(new UnobservedBreakerOptions());
-        var disableBreaker = client.TryDisableCircuitBreaker();
-        var disableAdmission = client.TryDisableEndpointAdmissionPolicy();
-        var nullBreaker = CaptureException(() => client.TryUpdateCircuitBreaker(null!));
-        var nullAdmission = CaptureException(() => client.TryUpdateEndpointAdmissionPolicy(null!));
+        var breaker = client.UpdateCircuitBreaker(new UnobservedBreakerOptions());
+        var disableBreaker = client.DisableCircuitBreaker();
+        var disableAdmission = client.DisableEndpointAdmissionPolicy();
+        var nullBreaker = CaptureException(() => client.UpdateCircuitBreaker(null!));
+        var nullAdmission = CaptureException(() => client.UpdateEndpointAdmissionPolicy(null!));
         Ensure(breaker.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
                disableBreaker.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
                disableAdmission.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
                nullBreaker is ArgumentNullException && nullAdmission is ArgumentNullException,
             "optional endpoint groups validate null and never touch unsupported user getters");
 
-        var retry = client.TryUpdateRetryPolicy(new UnobservedRetryOptions());
-        var disableRetry = client.TryDisableRetry();
-        var nullRetry = CaptureException(() => client.TryUpdateRetryPolicy((ISharpLinkRetryOptions)null!));
+        var retry = client.UpdateRetryPolicy(new UnobservedRetryOptions());
+        var disableRetry = client.DisableRetry();
+        var nullRetry = CaptureException(() => client.UpdateRetryPolicy((ISharpLinkRetryOptions)null!));
         Ensure(retry.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
                disableRetry.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
                nullRetry is ArgumentNullException,
             "retry opt-out checks null but never evaluates an unsupported implementation's options getters");
 
-        var heartbeat = client.TryUpdateHeartbeat(TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(10));
-        var interval = client.TryUpdateHeartbeatInterval(TimeSpan.FromSeconds(5));
-        var timeout = client.TryUpdateHeartbeatTimeout(TimeSpan.FromSeconds(10));
+        var heartbeat = client.UpdateHeartbeat(TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(10));
+        var interval = client.UpdateHeartbeatInterval(TimeSpan.FromSeconds(5));
+        var timeout = client.UpdateHeartbeatTimeout(TimeSpan.FromSeconds(10));
         var invalidHeartbeat = CaptureException(() =>
-            client.TryUpdateHeartbeat(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(5)));
-        var invalidInterval = CaptureException(() => client.TryUpdateHeartbeatInterval(TimeSpan.Zero));
-        var invalidTimeoutArgument = CaptureException(() => client.TryUpdateHeartbeatTimeout(TimeSpan.Zero));
+            client.UpdateHeartbeat(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(5)));
+        var invalidInterval = CaptureException(() => client.UpdateHeartbeatInterval(TimeSpan.Zero));
+        var invalidTimeoutArgument = CaptureException(() => client.UpdateHeartbeatTimeout(TimeSpan.Zero));
         Ensure(heartbeat.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
                interval.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
                timeout.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
@@ -76,18 +76,18 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
                invalidInterval is ArgumentOutOfRangeException && invalidTimeoutArgument is ArgumentOutOfRangeException,
             "heartbeat shape validation precedes capability dispatch without reading a missing snapshot");
 
-        var reconnect = client.TryUpdateReconnectPolicy(new SharpLinkReconnectPolicy(
+        var reconnect = client.UpdateReconnectPolicy(new SharpLinkReconnectPolicy(
             TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(1), 2d, 1d, 1d, TimeSpan.Zero));
-        var nullReconnect = CaptureException(() => client.TryUpdateReconnectPolicy(null!));
+        var nullReconnect = CaptureException(() => client.UpdateReconnectPolicy(null!));
         Ensure(reconnect.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
                nullReconnect is ArgumentNullException,
             "reconnect validates the policy argument before reporting a custom opt-out");
 
-        var result = client.TryUpdateRequestTimeout(TimeSpan.FromSeconds(1));
-        var disable = client.TryDisableRequestTimeout();
-        var invalidTimeout = CaptureException(() => client.TryUpdateRequestTimeout(TimeSpan.Zero));
-        var compression = client.TryUpdateRequestCompressionPolicy(new SharpLinkCompressionSendPolicy());
-        var invalidCompression = CaptureException(() => client.TryUpdateRequestCompressionPolicy(
+        var result = client.UpdateRequestTimeout(TimeSpan.FromSeconds(1));
+        var disable = client.DisableRequestTimeout();
+        var invalidTimeout = CaptureException(() => client.UpdateRequestTimeout(TimeSpan.Zero));
+        var compression = client.UpdateRequestCompressionPolicy(new SharpLinkCompressionSendPolicy());
+        var invalidCompression = CaptureException(() => client.UpdateRequestCompressionPolicy(
             new SharpLinkCompressionSendPolicy { MinimumSavingsRatio = double.NaN }));
         Ensure(compression.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
                invalidCompression is ArgumentOutOfRangeException,
@@ -95,11 +95,11 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
         Ensure(disable.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
                invalidTimeout is ArgumentOutOfRangeException,
             "request-timeout opt-out returns typed rejection only after common parameter validation");
-        var flushResult = client.TryUpdateRpcSessionFlushPolicy(
+        var flushResult = client.UpdateRpcSessionFlushPolicy(
             4096,
             TimeSpan.FromMilliseconds(5));
         var invalidFlush = CaptureException(() =>
-            client.TryUpdateRpcSessionFlushPolicy(0, TimeSpan.FromMilliseconds(1)));
+            client.UpdateRpcSessionFlushPolicy(0, TimeSpan.FromMilliseconds(1)));
 
         Ensure(!result.Succeeded &&
                result.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation,
@@ -119,45 +119,44 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
                CaptureException(() => { _ = server.TypedInterceptors; }) is NotSupportedException,
             "opt-out discovers no registry while the old explicit server getter keeps its exception");
 
-        var replacement = server.TryReplaceInterceptors(UnobservedInterceptors<ISharpLinkServerInterceptor>());
+        var replacement = server.TryReplaceInterceptors(UnobservedInterceptors<ISharpLinkInterceptor>());
         var nullReplacement = CaptureException(() => server.TryReplaceInterceptors(null!));
         Ensure(replacement.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
                nullReplacement is ArgumentNullException,
             "server replacement checks null but does not enumerate for an unsupported implementation");
 
-        var result = server.TryDisableAdmissionControl();
+        var result = server.DisableAdmissionControl();
         var admissionConfigureCalls = 0;
-        var admissionEnable = server.TryEnableAdmissionControl(_ => admissionConfigureCalls++);
-        var admissionUpdate = server.TryUpdateAdmissionControl(_ => admissionConfigureCalls++);
-        var nullAdmissionConfigure = CaptureException(() => server.TryUpdateAdmissionControl(null!));
-        var legacyAdmission = CaptureException(() => server.EnableAdmissionControl(_ => admissionConfigureCalls++));
+        var admissionEnable = server.EnableAdmissionControl(_ => admissionConfigureCalls++);
+        var admissionUpdate = server.UpdateAdmissionControl(_ => admissionConfigureCalls++);
+        var nullAdmissionConfigure = CaptureException(() => server.UpdateAdmissionControl(null!));
         Ensure(admissionEnable.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
                admissionUpdate.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
-               nullAdmissionConfigure is ArgumentNullException && legacyAdmission is NotSupportedException &&
+               nullAdmissionConfigure is ArgumentNullException &&
                admissionConfigureCalls == 0, "unsupported business admission validates null but never runs user code");
 
-        var compression = server.TryUpdateResponseCompressionPolicy(new SharpLinkCompressionSendPolicy());
-        var invalidCompression = CaptureException(() => server.TryUpdateResponseCompressionPolicy(
+        var compression = server.UpdateResponseCompressionPolicy(new SharpLinkCompressionSendPolicy());
+        var invalidCompression = CaptureException(() => server.UpdateResponseCompressionPolicy(
             new SharpLinkCompressionSendPolicy { MinimumSavingsRatio = double.NaN }));
         Ensure(compression.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
                invalidCompression is ArgumentOutOfRangeException,
             "response compression should validate inputs before reporting missing custom support");
         var configured = 0;
-        var connectionAdmission = server.TryUpdateConnectionAdmission(_ => configured++);
+        var connectionAdmission = server.UpdateConnectionAdmission(_ => configured++);
         Ensure(connectionAdmission.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
                configured == 0, "unsupported connection admission does not execute consumer code");
 
-        var capacity = server.TryUpdateCallCapacity(1, 1);
-        var invalidCapacity = CaptureException(() => server.TryUpdateCallCapacity(0, 1));
+        var capacity = server.UpdateCallCapacity(1, 1);
+        var invalidCapacity = CaptureException(() => server.UpdateCallCapacity(0, 1));
         Ensure(capacity.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
                invalidCapacity is ArgumentOutOfRangeException,
             "call capacity validates primitive limits before reporting a custom opt-out");
 
-        var flushResult = server.TryUpdateRpcSessionFlushPolicy(
+        var flushResult = server.UpdateRpcSessionFlushPolicy(
             4096,
             TimeSpan.FromMilliseconds(5));
         var invalidFlush = CaptureException(() =>
-            server.TryUpdateRpcSessionFlushPolicy(0, TimeSpan.FromMilliseconds(1)));
+            server.UpdateRpcSessionFlushPolicy(0, TimeSpan.FromMilliseconds(1)));
 
         Ensure(!result.Succeeded &&
                result.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation,

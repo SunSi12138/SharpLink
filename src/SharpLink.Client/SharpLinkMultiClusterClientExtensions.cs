@@ -23,7 +23,7 @@ public static class SharpLinkMultiClusterClientExtensions
     public static ValueTask<SharpLinkClusterAddResult> AddClusterAsync(
         this ISharpLinkMultiClusterClient client,
         SharpLinkClusterKey cluster,
-        Action<SharpClientBuilder> configure,
+        Action<SharpLinkClientBuilder> configure,
         Action<SharpLinkMultiClusterSlotOptions>? configureSlot = null,
         CancellationToken cancellationToken = default)
         => AddClusterCoreAsync(
@@ -38,7 +38,7 @@ public static class SharpLinkMultiClusterClientExtensions
     internal static ValueTask<SharpLinkClusterAddResult> AddClusterAsync(
         this ISharpLinkMultiClusterClient client,
         SharpLinkClusterKey cluster,
-        Action<SharpClientBuilder> configure,
+        Action<SharpLinkClientBuilder> configure,
         Action<SharpLinkMultiClusterSlotOptions>? configureSlot,
         CancellationToken cancellationToken,
         IGeneratedManifestSource manifestSource,
@@ -52,7 +52,7 @@ public static class SharpLinkMultiClusterClientExtensions
     private static async ValueTask<SharpLinkClusterAddResult> AddClusterCoreAsync(
         ISharpLinkMultiClusterClient client,
         SharpLinkClusterKey cluster,
-        Action<SharpClientBuilder> configure,
+        Action<SharpLinkClientBuilder> configure,
         Action<SharpLinkMultiClusterSlotOptions>? configureSlot,
         CancellationToken cancellationToken,
         IGeneratedManifestSource? manifestSource,
@@ -66,7 +66,7 @@ public static class SharpLinkMultiClusterClientExtensions
             return SharpLinkClusterAddResult.Failure(SharpLinkClusterMutationFailureCode.UnsupportedByImplementation,
                 UnsupportedMutationMessage);
 
-        var builder = SharpClientBuilder.Create();
+        var builder = SharpLinkClientBuilder.Create();
         try
         {
             control.ConfigureChildBuilder(builder);
@@ -104,7 +104,7 @@ public static class SharpLinkMultiClusterClientExtensions
     public static async ValueTask<SharpLinkClusterReplacementResult> ReplaceClusterAsync(
         this ISharpLinkMultiClusterClient client,
         SharpLinkClusterKey cluster,
-        Action<SharpClientBuilder> configure,
+        Action<SharpLinkClientBuilder> configure,
         TimeSpan gracefulTimeout,
         CancellationToken cancellationToken = default)
     {
@@ -117,7 +117,7 @@ public static class SharpLinkMultiClusterClientExtensions
             return SharpLinkClusterReplacementResult.Failure(
                 SharpLinkClusterMutationFailureCode.UnsupportedByImplementation, UnsupportedMutationMessage);
 
-        var builder = SharpClientBuilder.Create();
+        var builder = SharpLinkClientBuilder.Create();
         try
         {
             control.ConfigureChildBuilder(builder);
@@ -171,7 +171,7 @@ public static class SharpLinkMultiClusterClientExtensions
     }
 
     [System.Diagnostics.CodeAnalysis.DoesNotReturn]
-    private static void RethrowAfterBuilderCleanup(Exception exception, SharpClientBuilder builder)
+    private static void RethrowAfterBuilderCleanup(Exception exception, SharpLinkClientBuilder builder)
     {
         try
         {

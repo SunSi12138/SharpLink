@@ -101,7 +101,7 @@ public class OneWayInboundDrainIntegrationTests
             throw new Exception(message);
     }
 
-    private sealed class ShortCircuitOneWayServerInterceptor : ISharpLinkServerInterceptor
+    private sealed class ShortCircuitOneWayServerInterceptor : ISharpLinkInterceptor
     {
         private readonly TaskCompletionSource _entered =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -112,20 +112,19 @@ public class OneWayInboundDrainIntegrationTests
 
         public void Release() => _release.TrySetResult();
 
-        public async ValueTask InvokeAsync(
-            SharpLinkServerInvocationContext context,
-            SharpLinkServerInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             if (context.Method.Kind != RpcMethodKind.OneWay)
             {
-                await next(context).ConfigureAwait(false);
-                return;
+                return await next.InvokeAsync(request).ConfigureAwait(false);
             }
 
             _entered.TrySetResult();
             await _release.Task.ConfigureAwait(false);
             // Deliberately do not invoke next. The server must abandon the inbound stream route
             // and continue returning receive credit until the peer sends StreamComplete.
+            return (TResponse)(object)default(SharpLinkNoResponse);
         }
     }
 
@@ -162,7 +161,7 @@ public class OneWayInboundDrainIntegrationTests
                 () => server.RunUntilStoppedAsync(cts.Token).AsTask(),
                 CancellationToken.None);
 
-            var client = SharpClientBuilder.Create().DisableRequestTimeout()
+            var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
                 .UseTcp(IPAddress.Loopback.ToString(), port)
                 .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(2))
                 .UseRuntime(runtimeConfigure)

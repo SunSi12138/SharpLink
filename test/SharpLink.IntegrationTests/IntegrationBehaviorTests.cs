@@ -333,19 +333,18 @@ public partial class IntegrationBehaviorTests
         }
     }
 
-    private sealed class SequencedTenantMetadataInterceptor : ISharpLinkClientInterceptor
+    private sealed class SequencedTenantMetadataInterceptor : ISharpLinkInterceptor
     {
         private int _invocationCount;
 
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             var invocation = Interlocked.Increment(ref _invocationCount);
             var tenant = invocation <= 2 ? "a" : "b";
-            context.Metadata = new SharpLinkMetadata(
+            var metadata = new SharpLinkMetadata(
                 new KeyValuePair<string, string>("tenant", tenant));
-            return next(context);
+            return next.InvokeAsync(request, metadata);
         }
     }
 
@@ -388,7 +387,7 @@ public partial class IntegrationBehaviorTests
             Action<SharpLinkRuntimeOptions>? serverRuntimeConfigure = null,
             Action<SharpLinkRuntimeOptions>? clientRuntimeConfigure = null,
             Action<SharpLinkServerBuilder>? serverConfigure = null,
-            ISharpLinkClientInterceptor? clientInterceptor = null,
+            ISharpLinkInterceptor? clientInterceptor = null,
             TimeProvider? clientTimeProvider = null)
         {
             var cts = new CancellationTokenSource();
@@ -431,7 +430,7 @@ public partial class IntegrationBehaviorTests
                 }
             }, CancellationToken.None);
 
-            var clientBuilder = SharpClientBuilder.Create().DisableRequestTimeout()
+            var clientBuilder = SharpLinkClientBuilder.Create().DisableRequestTimeout()
                 .UseHeartbeat(TimeSpan.FromMilliseconds(250), TimeSpan.FromSeconds(5));
             if (useSharedMemory)
                 clientBuilder.UseSharedMemory(sharedMemoryName);

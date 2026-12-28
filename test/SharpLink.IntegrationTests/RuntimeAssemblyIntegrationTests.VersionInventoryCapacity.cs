@@ -6,18 +6,25 @@ namespace SharpLink.IntegrationTests;
 
 public sealed partial class RuntimeAssemblyIntegrationTests
 {
+    private const int InventoryBoundaryCount = 596;
+    private const int InventoryBoundaryPayload = 80 + InventoryBoundaryCount * 48;
+    // Inventory frames share the normal lane, leaving one reserve each for unary replies and controls.
+    private const int InventoryBoundaryQueue = InventoryBoundaryPayload + ProtocolV3Constants.HeaderBytes + 2 * 4096;
+
     [Test]
     [NotInParallel]
-    // 596 entries occupy 28,688 payload bytes and 28,703 bytes on the queue.
     [Arguments(32 * 1024, 64 * 1024, false)]
-    [Arguments(28_702 + 4096, 64 * 1024, false)]
-    [Arguments(28_703 + 4096, 64 * 1024, true)]
-    [Arguments(64 * 1024, 28_687, false)]
-    [Arguments(16 * 1024, 28_688, true)]
+    [Arguments(32_799, 64 * 1024, false)]
+    [Arguments(InventoryBoundaryQueue - 1, 64 * 1024, false)]
+    [Arguments(InventoryBoundaryQueue, 64 * 1024, true)]
+    [Arguments(64 * 1024, InventoryBoundaryPayload - 1, false)]
+    [Arguments(64 * 1024, InventoryBoundaryPayload, true)]
+    // Below the reserve threshold an empty queue admits one oversized frame.
+    [Arguments(16 * 1024, InventoryBoundaryPayload, true)]
     public async Task VersionInventoryRepliesRespectQueueAndNegotiatedLimitsInBothDirections(
         int queueBytes, int payloadBytes, bool fits)
     {
-        const int count = 596;
+        const int count = InventoryBoundaryCount;
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = guard.Token;
         Ensure(SharpLinkAssemblyManifestLoader.TryLoad(typeof(IShutdownCleanupProbe).Assembly, out var manifest).Succeeded,

@@ -191,16 +191,17 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         yield return 12;
     }
 
-    private sealed class NStudyFactsInterceptor : ISharpLinkServerInterceptor
+    private sealed class NStudyFactsInterceptor : ISharpLinkInterceptor
     {
         internal ConcurrentDictionary<long, RpcMethodDescriptor> Methods { get; } = new();
         private readonly ConcurrentDictionary<long, int> _visits = new();
         internal int Visits(long method) => _visits.GetValueOrDefault(method);
-        public ValueTask InvokeAsync(SharpLinkServerInvocationContext context, SharpLinkServerInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             Methods[context.Method.MethodId] = context.Method;
             _visits.AddOrUpdate(context.Method.MethodId, 1, static (_, count) => count + 1);
-            return next(context);
+            return next.InvokeAsync(request);
         }
     }
 

@@ -9,7 +9,9 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using SharpLink.Abstractions;
+using SharpLink.Client;
 using SharpLink.Runtime;
+using SharpLink.Server;
 
 namespace SharpLink.Benchmarks;
 
@@ -50,7 +52,7 @@ public static class CompressionDynamicPolicyEvidenceRunner
         CompressionDynamicPolicyMeasurement noProvider;
         await using (var environment = await BenchmarkEnvironment.CreateAsync(
                          configureBuiltServer: static server =>
-                             server.UpdateResponseCompressionPolicy(DisabledPolicy)).ConfigureAwait(false))
+                             server.UpdateResponseCompressionPolicy(DisabledPolicy).RequirePublished()).ConfigureAwait(false))
         {
             noProvider = await MeasureAsync(
                 "no-provider",
@@ -64,8 +66,8 @@ public static class CompressionDynamicPolicyEvidenceRunner
         await using var negotiated = await BenchmarkEnvironment.CreateAsync(
             configureServerRuntime: options => options.Compression.Providers.Add(serverProvider),
             configureClientRuntime: options => options.Compression.Providers.Add(clientProvider),
-            configureBuiltServer: static server => server.UpdateResponseCompressionPolicy(DisabledPolicy),
-            configureBuiltClient: static client => client.UpdateRequestCompressionPolicy(DisabledPolicy))
+            configureBuiltServer: static server => server.UpdateResponseCompressionPolicy(DisabledPolicy).RequirePublished(),
+            configureBuiltClient: static client => client.UpdateRequestCompressionPolicy(DisabledPolicy).RequirePublished())
             .ConfigureAwait(false);
 
         var negotiatedDisabled = await MeasureAsync(
@@ -76,7 +78,7 @@ public static class CompressionDynamicPolicyEvidenceRunner
         Ensure(negotiatedDisabled.CompressionAttemptsPerOperation == 0,
             "a negotiated provider must not be invoked while the local request policy is disabled");
 
-        negotiated.Client.UpdateRequestCompressionPolicy(EnabledPolicy);
+        negotiated.Client.UpdateRequestCompressionPolicy(EnabledPolicy).RequirePublished();
         var enabled = await MeasureAsync(
             "enabled",
             negotiated.Rpc,
@@ -85,7 +87,7 @@ public static class CompressionDynamicPolicyEvidenceRunner
         Ensure(enabled.CompressionAttemptsPerOperation >= 1,
             "the enabled request policy must reach the negotiated provider on every measured request");
 
-        negotiated.Client.UpdateRequestCompressionPolicy(DisabledPolicy);
+        negotiated.Client.UpdateRequestCompressionPolicy(DisabledPolicy).RequirePublished();
         var afterUpdate = await MeasureAsync(
             "after-update-disabled",
             negotiated.Rpc,
@@ -108,7 +110,7 @@ public static class CompressionDynamicPolicyEvidenceRunner
             Notes =
             [
                 "All rows use the same unary byte[] RPC shape over loopback TCP; server Response compression is disabled so the measured policy branch is Client Request compression only.",
-                "The negotiated rows reuse the same live connection. The transition negotiated-disabled -> enabled -> after-update-disabled is performed through ISharpLinkClient.UpdateRequestCompressionPolicy without reconnecting.",
+                "The negotiated rows reuse the same live connection. The transition negotiated-disabled -> enabled -> after-update-disabled is performed through UpdateRequestCompressionPolicy without reconnecting.",
                 "The probe provider advertises a real negotiated wire profile but deliberately rejects every compression candidate after counting the attempt. This isolates policy-gate overhead from codec CPU while still executing the real RpcSession outbound compression gate.",
                 "Allocated bytes and process CPU include the full client/server round trip and benchmark harness. Compare rows rather than interpreting them as the allocation cost of the snapshot read alone.",
                 "Each reported value is the median of five independently measured rounds after warmup and full GC. Provider-attempt counters are semantic guards: no-provider, negotiated-disabled and after-update must stay at zero; enabled must reach the provider."

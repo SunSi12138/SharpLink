@@ -24,13 +24,14 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 return 2;
             }
         };
-        await using var harness = await DynamicHarness.CreateAsync(control: controlService);
+        await using var harness = await DynamicHarness.CreateAsync(control: controlService,
+            configureClient: static builder => builder.DisableImplicitContractBinding());
         current = harness;
         await RegisterAllAsync(harness, previous);
         var previousManifest = GetDynamicModule(harness.Client, previous.ContractAssembly).Manifest;
         var previousHash = previousManifest.RpcAssemblyHash;
         var previousId = previousManifest.Contracts.Single(c => c.ContractType == previous.ContractType).ContractId;
-        await using var control = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var control = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), harness.Port).Build();
         await control.ConnectAsync();
         var controlHandle = control.CreateProxy<IManifestReadinessControl>();
@@ -98,9 +99,10 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 return ValueTask.FromResult(1);
             }
         };
-        await using var harness = await DynamicHarness.CreateAsync(control: controlService);
+        await using var harness = await DynamicHarness.CreateAsync(control: controlService,
+            configureClient: static builder => builder.DisableImplicitContractBinding());
         current = harness;
-        await using var control = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var control = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), harness.Port).Build();
         await control.ConnectAsync();
         var controlHandle = control.CreateProxy<IManifestReadinessControl>();

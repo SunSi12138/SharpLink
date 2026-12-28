@@ -25,7 +25,7 @@ public sealed class DecodedRequestNoMetadataRegressionTests
         var rebound = ServerRequestEnvelopeReader.Read(
             session, new(decoded), flags, 0, clock, original.RpcDeadline);
         Ensure(rebound.Metadata is null, "no metadata snapshot is created");
-        Ensure(rebound.InterfaceHash == original.InterfaceHash && rebound.MethodHash == original.MethodHash,
+        Ensure(rebound.RouteId == original.RouteId,
             "routing must be unchanged");
         Ensure(rebound.RpcDeadline.Equals(original.RpcDeadline), "the first exact deadline must remain");
         Ensure(clock.Reads == reads, "rebind must not reset the deadline from a new timestamp");
@@ -57,7 +57,7 @@ public sealed class DecodedRequestNoMetadataRegressionTests
         }
         for (var split = 0; split <= encoded.Length; split++)
             Check(new(decoded), Split(encoded, split), original);
-        var prefixLength = timed ? 24 : 16;
+        var prefixLength = timed ? 16 : 8;
         for (var offset = 0; offset < prefixLength; offset++)
         {
             decoded[offset] ^= 0xff;
@@ -122,10 +122,9 @@ public sealed class DecodedRequestNoMetadataRegressionTests
 
     private static byte[] Build(bool timed, int arguments)
     {
-        var bytes = new byte[(timed ? 24 : 16) + arguments];
-        BinaryPrimitives.WriteInt64LittleEndian(bytes, 123);
-        BinaryPrimitives.WriteInt64LittleEndian(bytes.AsSpan(8), 456);
-        if (timed) BinaryPrimitives.WriteInt64LittleEndian(bytes.AsSpan(16), TimeSpan.TicksPerSecond);
+        var bytes = new byte[(timed ? 16 : 8) + arguments];
+        BinaryPrimitives.WriteUInt64LittleEndian(bytes, RpcRouteId.Pack(123, 456).RawValue);
+        if (timed) BinaryPrimitives.WriteInt64LittleEndian(bytes.AsSpan(8), TimeSpan.TicksPerSecond);
         return bytes;
     }
 
@@ -134,7 +133,7 @@ public sealed class DecodedRequestNoMetadataRegressionTests
         try
         {
             var e = parse();
-            return $"{e.InterfaceHash}:{e.MethodHash}:{e.RpcDeadline.Timestamp}:" + Convert.ToHexString(e.Arguments.ToArray());
+            return $"{e.RouteId.RawValue}:{e.RpcDeadline.Timestamp}:" + Convert.ToHexString(e.Arguments.ToArray());
         }
         catch (Exception e)
         {

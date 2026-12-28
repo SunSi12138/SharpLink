@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test signed 3.2.0, 3.1.0 and 3.0.0 interoperability and 2.0.3 rejection using isolated local package feeds."""
+"""Verify isolated 4.0 and historical package self-pairs, mixed wire rejection and generated ABI admission."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -9,6 +9,8 @@ from pathlib import Path
 import re
 import runpy
 import shutil
+import socket
+import struct
 import subprocess
 import tempfile
 from xml.sax.saxutils import quoteattr
@@ -17,17 +19,21 @@ from zipfile import ZipFile
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "test/fixtures/protocol-v2-cross-version"
 ABI_HOST = ROOT / "test/fixtures/protocol-v2-abi-host"
-BASELINE = "3.2.0"
-PREVIOUS = "3.1.0"
-COMPATIBLE = "3.0.0"
-LEGACY = "2.0.3"
+BASELINE = "3.3.0"
+ROLES = {"baseline": BASELINE, "v32": "3.2.0", "previous": "3.1.0", "compatible": "3.0.0", "legacy": "2.0.3"}
+# Cross-check the version ledger with the actual release commits before fetching packages.
 PUBLISHED = {
-    LEGACY: "4f9295ffb37ce68985051c11bfd9afc0e23166f3",
-    COMPATIBLE: "9b081c916e062c252767a556a8eda52b38ed8913",
-    BASELINE: "c549dbce3131400aa7c4e2de63ee7b5656efea59",
-    PREVIOUS: "de394a5bc5ab996c6d53462eb5f6a56d641cd5c5",
+    "2.0.3": "4f9295ffb37ce68985051c11bfd9afc0e23166f3",
+    "3.0.0": "9b081c916e062c252767a556a8eda52b38ed8913",
+    "3.1.0": "de394a5bc5ab996c6d53462eb5f6a56d641cd5c5",
+    "3.2.0": "c549dbce3131400aa7c4e2de63ee7b5656efea59",
+    "3.3.0": "a21e0a4ef2da74cc54bdf19fa9ed173e3b34b867",
 }
-ABI = "sharplink-3.0-api5-prepared-contract-v1"
+ABI = "sharplink-4.0-api6-route64-schema-v1"
+OLD_ABI = {
+    "2": (4, "sharplink-2.0-api4-rpcchannel-codec-provider-v1"),
+    "3": (5, "sharplink-3.0-api5-prepared-contract-v1"),
+}
 CORE = ("SharpLink.Abstractions", "SharpLink.Client", "SharpLink.Runtime", "SharpLink.Sdk", "SharpLink.Server")
 # Share the release package inventory, nuspec validation and hashing.
 smoke = runpy.run_path(str(ROOT / "eng/run-packaged-trim-smoke.py"))
@@ -112,8 +118,8 @@ def build(folder, feed, version, manifest, deps, *, host=False):
     props = [f"-p:SharpLinkVersion={version}", f"-p:AssemblyName={assembly}",
              "-p:TreatWarningsAsErrors=true", "-p:DisableImplicitNuGetFallbackFolder=true",
              "-p:UseSharedCompilation=false"]
-    if version == LEGACY:
-        props.append("-p:DefineConstants=SHARPLINK_BASELINE")
+    if version in ROLES.values():
+        props.append(f"-p:DefineConstants=SHARPLINK_{version[0]}")
     subprocess.run([DOTNET, "restore", project, "--configfile", config, "--no-cache", *props],
                    env=env, cwd=folder, check=True, timeout=180)
     assets = json.loads((folder / "obj/project.assets.json").read_text(encoding="utf-8-sig"))
@@ -125,24 +131,78 @@ def build(folder, feed, version, manifest, deps, *, host=False):
     return output / f"{assembly}.dll"
 
 
-def verify_pair(server, client, *, reject):
-    print(f"server={server} client={client} reject={reject}", flush=True)
-    mode = "reject-server" if reject else "server"
+def receive_exact(connection, count):
+    result = bytearray()
+    while len(result) < count:
+        data = connection.recv(count - len(result))
+        require(data, "Truncated handshake")
+        result.extend(data)
+    return bytes(result)
+
+
+def observe_v3_rejection(listener, port):
+    # A v2 parser only reports bad magic. Record the actual v3 response on the
+    # loopback connection so any other v3 packet cannot satisfy this control.
+    client, _ = listener.accept()
+    with client, socket.create_connection(("127.0.0.1", port), timeout=8) as server:
+        client.settimeout(8)
+        header = receive_exact(client, 15)
+        magic, length, kind, flags, request = struct.unpack("<BIBBQ", header)
+        require((magic, kind, flags, request) == (0x89, 0, 0, 0) and 0 < length <= 65536,
+                "Expected a bounded Protocol v2 HandshakeRequest")
+        server.sendall(header + receive_exact(client, length))
+        header = receive_exact(server, 16)
+        magic, kind, flags, priority, length, request = struct.unpack("<BBBBIQ", header)
+        require((magic, kind, flags, priority, request) == (0x8A, 1, 1, 0, 0) and 5 <= length <= 4096,
+                "Expected a Protocol v3 HandshakeResponse with Error")
+        payload = receive_exact(server, length)
+        message = b"Peer sent Protocol v2 (0x89). Protocol v3 (0x8A) is required."
+        # Unimplemented (20), no detail, single-byte varuint message length.
+        require(payload == struct.pack("<HHB", 20, 0, len(message)) + message,
+                "Expected an explicit v2-to-v3 Unimplemented rejection")
+        client.sendall(header + payload)
+        print("WIRE_REJECT v3 HandshakeResponse Unimplemented", flush=True)
+
+
+def run_client(client, port, rejection):
+    def invoke(target):
+        return subprocess.run([DOTNET, client, "client", str(target)], stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, timeout=20, **TEXT)
+
+    if rejection != "v3-server":
+        return invoke(port)
+    with socket.socket() as listener, ThreadPoolExecutor(1) as reader:
+        listener.bind(("127.0.0.1", 0))
+        listener.settimeout(12)
+        listener.listen(1)
+        observation = reader.submit(observe_v3_rejection, listener, port)
+        result = invoke(listener.getsockname()[1])
+        observation.result(timeout=12)
+        return result
+
+
+def verify_pair(server, client, *, rejection=None):
+    require(rejection in (None, "v2-server", "v3-server"), "Unknown rejection direction")
+    print(f"server={server} client={client} rejection={rejection}", flush=True)
+    mode = "reject-server" if rejection else "server"
     with subprocess.Popen([DOTNET, server, mode], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, **TEXT) as process, ThreadPoolExecutor(1) as reader:
         try:
             ready = reader.submit(process.stdout.readline).result(timeout=20)
             match = re.fullmatch(r"SERVER_READY (\d+)\s*", ready)
-            require(match, f"Server did not start: {ready}")
-            peer = subprocess.run([DOTNET, client, "client", match[1]], stdout=subprocess.PIPE,
-                                  timeout=20, **TEXT)
-            output, _ = process.communicate(input="STOP\n" if reject else None, timeout=15)
+            require(match and 0 < int(match[1]) <= 65535, f"Server did not start: {ready}")
+            peer = run_client(client, int(match[1]), rejection)
+            output, _ = process.communicate(input="STOP\n" if rejection else None, timeout=15)
             print(f"client exit={peer.returncode}\n{peer.stdout}server exit={process.returncode}\n{output}")
+            evidence = ["SERVER_REJECT invalid_magic"] if rejection == "v2-server" else []
             require(process.returncode == 0 and output.splitlines() ==
-                    [f"SERVER_CALLS {0 if reject else 5}", "SERVER_PASS"], "Unexpected dispatch count or shutdown")
-            if reject:
-                require(peer.returncode == 12 and peer.stdout.splitlines() == ["CONNECT_REJECT Unimplemented"],
-                        "Expected explicit connection rejection, not timeout, RPC failure or successful connect")
+                    [*evidence, f"SERVER_CALLS {0 if rejection else 5}", "SERVER_PASS"],
+                    "Unexpected server rejection evidence, dispatch count or shutdown")
+            if rejection:
+                expected = ("ConnectionClosed handshake" if rejection == "v2-server"
+                            else "ProtocolViolation 0x8A")
+                require(peer.returncode == 12 and peer.stdout.splitlines() == [f"CONNECT_REJECT {expected}"],
+                        "Expected a version-specific connection rejection")
             else:
                 require(peer.returncode == 0 and peer.stdout.splitlines() == ["CONNECT_OK", "CLIENT_PASS"],
                         "Expected a successful connection and all five RPCs")
@@ -152,42 +212,35 @@ def verify_pair(server, client, *, reject):
 
 
 def verify_abi(host, plugin, version, candidate):
-    abi = subprocess.run([DOTNET, host, plugin, version, candidate], stdout=subprocess.PIPE, timeout=20, **TEXT)
+    abi = subprocess.run([DOTNET, host, plugin, version, candidate], stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, timeout=20, **TEXT)
     print(f"ABI exit={abi.returncode}\n{abi.stdout}")
-    if version == LEGACY:
-        require(abi.returncode == 0 and abi.stdout.startswith("ABI IncompatibleManifest: ") and
-                "API 4/5" in abi.stdout and ABI in abi.stdout,
-                "Expected the candidate to reject the 2.0.3 generated manifest")
+    if version == candidate:
+        expected = f"ABI Registered {candidate} {ABI}"
     else:
-        require(abi.returncode == 0 and abi.stdout.splitlines() == [f"ABI Registered {version} {ABI}"],
-                "Expected the candidate to register the published generated manifest")
+        require(version in ROLES.values(), f"Unknown historical version {version}")
+        api, identity = OLD_ABI[version.split(".")[0]]
+        expected = (f"ABI IncompatibleManifest: Manifest compatibility mismatch: API {api}/6, Protocol 2/3, "
+                    f"ABI '{identity}'/{ABI}, Generator '{version}'. "
+                    "Action: delete stale generated outputs, then regenerate and rebuild this assembly "
+                    "with the SharpLink SDK version that matches the current Runtime.")
+    require(abi.returncode == 0 and abi.stdout.splitlines() == [expected],
+            f"Expected exact generated ABI decision for {version} on {candidate}")
 
 
 def published_inputs(args, ledger):
     before = ledger["publishedBaseline"]
-    version = before["version"]
-    require(version == BASELINE and before["commit"] == PUBLISHED[version],
-            f"Expected the reviewed {BASELINE} baseline and source commit")
-    candidate = ledger["release"]
-    require(re.fullmatch(r"3(?:\.(?:0|[1-9][0-9]*)){2}", candidate) and
-            tuple(map(int, candidate.split("."))) > tuple(map(int, BASELINE.split("."))),
-            "Expected a newer stable 3.x candidate")
-    require(bool(args.previous) == bool(args.previous_hashes),
-            "Supply --previous and --previous-hashes together")
-    require(bool(args.compatible) == bool(args.compatible_hashes),
-            "Supply --compatible and --compatible-hashes together")
-    require(bool(args.legacy) == bool(args.legacy_hashes), "Supply --legacy and --legacy-hashes together")
-    # Only the original two-directory CLI can use the baseline slot for the negative control.
-    if not (args.previous or args.compatible or args.legacy) and (
-            args.baseline / f"SharpLink.Sdk.{LEGACY}.nupkg").is_file():
-        version = LEGACY
-    inputs = [(version, args.baseline, args.baseline_hashes)]
-    if args.previous:
-        inputs.append((PREVIOUS, args.previous, args.previous_hashes))
-    if args.compatible:
-        inputs.append((COMPATIBLE, args.compatible, args.compatible_hashes))
-    if args.legacy:
-        inputs.append((LEGACY, args.legacy, args.legacy_hashes))
+    commit = before["commit"]
+    require(before["version"] == BASELINE and re.fullmatch("[a-f0-9]{40}", commit)
+            and commit == PUBLISHED[BASELINE],
+            f"Expected the signed {BASELINE} baseline and its own published source commit")
+    require(ledger["release"] == "4.0.0", "Expected the stable 4.0.0 candidate")
+    inputs = []
+    for role, version in ROLES.items():
+        directory = getattr(args, role, None)
+        hashes = getattr(args, role + "_hashes", None)
+        require(directory and hashes, f"Supply --{role} and --{role}-hashes together for {version}")
+        inputs.append((version, PUBLISHED[version], directory, hashes))
     return inputs
 
 
@@ -197,25 +250,24 @@ def verify_signatures(directory, inventory):
 
 
 def exercise(current, host, published, candidate):
-    verify_pair(current, current, reject=False)
+    require(set(published) == set(ROLES.values()), "Incomplete historical package matrix")
+    verify_pair(current, current)
+    verify_abi(host, current, candidate, candidate)
+    for peer in published.values():
+        verify_pair(peer, peer)
     for version, peer in published.items():
-        reject = version == LEGACY
-        verify_pair(peer, peer, reject=False)
-        verify_pair(peer, current, reject=reject)
-        verify_pair(current, peer, reject=reject)
+        verify_pair(peer, current, rejection="v2-server")
+        verify_pair(current, peer, rejection="v3-server")
         verify_abi(host, peer, version, candidate)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for option in ("baseline", "baseline-hashes", "candidate", "candidate-hashes", "dependencies"):
+    for option in ("candidate", "candidate-hashes", "dependencies"):
         parser.add_argument("--" + option, type=Path, required=True)
-    parser.add_argument("--previous", type=Path, help="Additional signed 3.1.0 interoperability control")
-    parser.add_argument("--previous-hashes", type=Path, help="Trusted SHA256SUMS for the five 3.1.0 packages")
-    parser.add_argument("--compatible", type=Path, help="Additional signed 3.0.0 interoperability control")
-    parser.add_argument("--compatible-hashes", type=Path, help="Trusted SHA256SUMS for the five 3.0.0 packages")
-    parser.add_argument("--legacy", type=Path, help="Additional signed 2.0.3 negative control")
-    parser.add_argument("--legacy-hashes", type=Path, help="Trusted SHA256SUMS for the five 2.0.3 packages")
+    for role, version in ROLES.items():
+        parser.add_argument("--" + role, type=Path, required=True, help=f"Signed {version} core package feed")
+        parser.add_argument("--" + role + "-hashes", type=Path, required=True, help=f"Trusted {version} hashes")
     parser.add_argument("--commit", required=True, help="Exact 40-hex candidate package source commit")
     parser.add_argument("--unsigned-candidate", action="store_true", help="Precheck only; published packages must be signed")
     args = parser.parse_args()
@@ -231,9 +283,9 @@ def main():
     if not args.unsigned_candidate:
         verify_signatures(args.candidate, new)
     published = {}
-    for version, directory, hashes in inputs:
-        print("Published", version, PUBLISHED[version], flush=True)
-        inventory = baseline_manifest(directory, version, PUBLISHED[version])
+    for version, commit, directory, hashes in inputs:
+        print("Published", version, commit, flush=True)
+        inventory = baseline_manifest(directory, version, commit)
         check_pins(hashes, inventory)
         verify_signatures(directory, inventory)
         published[version] = (directory.resolve(), inventory)
@@ -251,8 +303,7 @@ def main():
         exercise(current, host, peers, candidate)
     print(f"{label}: {candidate} self-pair passed")
     for version in published:
-        result = "rejected" if version == LEGACY else "accepted"
-        print(f"{label}: {version} self-pair passed, both mixed directions and generated ABI {result}")
+        print(f"{label}: {version} self-pair passed, both mixed directions and generated ABI rejected")
 
 
 if __name__ == "__main__":

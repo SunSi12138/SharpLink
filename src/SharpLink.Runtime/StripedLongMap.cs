@@ -218,7 +218,9 @@ internal sealed class StripedLongMap<TValue> where TValue : class
     private int GetStripe(long key)
     {
         var hash = unchecked((int)(key ^ (key >> 32)));
-        hash &= int.MaxValue;
-        return hash & _stripeMask;
+        // A single peer sends only odd or only even request IDs. Mix sequence
+        // bits into the stripe choice so stream routes and cancellation state
+        // use all locks, while the dictionary still compares the complete ID.
+        return (hash ^ (hash >> 1)) & _stripeMask;
     }
 }

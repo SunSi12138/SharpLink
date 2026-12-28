@@ -83,6 +83,7 @@ internal static class SessionAdapterSmoke
     internal static async Task VerifyWriterAsync()
     {
         await VerifyNearbyBatchesAsync();
+        await VectoredWriterSmoke.VerifyAsync();
         await VerifyBurstAsync();
 
         using var stream = new PendingWriteStream();

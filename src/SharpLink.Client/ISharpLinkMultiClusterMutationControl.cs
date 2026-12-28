@@ -11,21 +11,21 @@ namespace SharpLink.Client;
 public interface ISharpLinkMultiClusterMutationControl
 {
     /// <summary>Applies optional coordinator defaults before the caller configures the new child's builder.</summary>
-    void ConfigureChildBuilder(SharpClientBuilder builder)
+    void ConfigureChildBuilder(SharpLinkClientBuilder builder)
     {
     }
 
     /// <summary>Attempts to publish a child configured using the borrowed builder.</summary>
     ValueTask<SharpLinkClusterAddResult> AddClusterAsync(
         SharpLinkClusterKey cluster,
-        SharpClientBuilder builder,
+        SharpLinkClientBuilder builder,
         bool allowDynamicContracts,
         CancellationToken cancellationToken);
 
     /// <summary>Attempts to publish a replacement configured using the borrowed builder, then waits for bounded retirement.</summary>
     ValueTask<SharpLinkClusterReplacementResult> ReplaceClusterAsync(
         SharpLinkClusterKey cluster,
-        SharpClientBuilder builder,
+        SharpLinkClientBuilder builder,
         TimeSpan gracefulTimeout,
         CancellationToken cancellationToken);
 

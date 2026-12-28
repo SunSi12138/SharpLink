@@ -29,7 +29,7 @@ namespace SharpLink.Sdk
         public SharpLinkRpcContractsAttribute(params Type[] types) { }
     }
 }
-namespace SharpLink.Abstractions
+namespace SharpLink.Abstractions.Generated
 {
     [AttributeUsage(AttributeTargets.Assembly)]
     public sealed class SharpLinkGeneratedAssemblyManifestAttribute : Attribute
@@ -63,10 +63,10 @@ namespace Review
 
         static string Service(string id, int result) => $$"""
 using SharpLink.Sdk;
-using SharpLink.Abstractions;
+using SharpLink.Abstractions.Generated;
 using System.Threading.Tasks;
 [assembly: SharpLinkGeneratedAssemblyManifest(typeof(SharpLink.Generated.ServiceManifest),
-    5, 2, "3.0.0", "sharplink-3.0-api5-prepared-contract-v1")]
+    6, 3, "4.0.0", "sharplink-4.0-api6-route64-schema-v1")]
 namespace SharpLink.Generated
 {
     public sealed class ServiceManifest

@@ -1,4 +1,4 @@
-namespace SharpLink.Abstractions;
+namespace SharpLink.Abstractions.Capabilities;
 
 /// <summary>Optional live control of a client's heartbeat scheduling and liveness timeout.</summary>
 public interface ISharpLinkClientHeartbeatControl
@@ -11,11 +11,11 @@ public interface ISharpLinkClientHeartbeatControl
     /// Both values must be positive and the timeout must exceed the interval. Updating the configuration
     /// reschedules existing waits without resetting captured Ping or peer-activity timestamps.
     /// </remarks>
-    SharpLinkRuntimeConfigurationUpdateResult TryUpdateHeartbeat(TimeSpan interval, TimeSpan timeout);
+    SharpLinkRuntimeConfigurationUpdateResult UpdateHeartbeat(TimeSpan interval, TimeSpan timeout);
 
     /// <summary>Attempts to atomically change the interval while retaining the current timeout.</summary>
-    SharpLinkRuntimeConfigurationUpdateResult TryUpdateHeartbeatInterval(TimeSpan interval);
+    SharpLinkRuntimeConfigurationUpdateResult UpdateHeartbeatInterval(TimeSpan interval);
 
     /// <summary>Attempts to atomically change the timeout while retaining the current interval.</summary>
-    SharpLinkRuntimeConfigurationUpdateResult TryUpdateHeartbeatTimeout(TimeSpan timeout);
+    SharpLinkRuntimeConfigurationUpdateResult UpdateHeartbeatTimeout(TimeSpan timeout);
 }

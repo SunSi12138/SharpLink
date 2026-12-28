@@ -1,9 +1,11 @@
 """Negative and positive synthetic ZIP fixtures for package identity checks."""
 
 import importlib.util
+import runpy
 import tempfile
 import unittest
-from pathlib import Path
+import xml.etree.ElementTree as ET
+from pathlib import Path, PureWindowsPath
 from zipfile import ZipFile
 
 MODULE_PATH = Path(__file__).resolve().parents[1] / "verify-package-identities.py"
@@ -11,6 +13,7 @@ SPEC = importlib.util.spec_from_file_location("verify_package_identities", MODUL
 VERIFY = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(VERIFY)
 
+INVENTORY = runpy.run_path(str(MODULE_PATH.with_name("package_inventory.py")))
 ID = "SharpLink.Client"
 VERSION = "3.0.0"
 COMMIT = "a" * 40
@@ -73,6 +76,101 @@ class PackageIdentityTests(unittest.TestCase):
             archive.writestr("readme", "not a package")
         with self.assertRaisesRegex(ValueError, "expected one root"):
             self.check()
+
+
+class PackageInventoryTests(unittest.TestCase):
+    def test_local_only_source_mapping_uses_supplied_feed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            feed = Path(temp) / "local & unpublished"
+            feed.mkdir()
+            config = INVENTORY["consumer_config"](feed)
+            target = Path(temp) / "NuGet.config"
+            config.write(target, encoding="utf-8", xml_declaration=True)
+            parsed = ET.parse(target)
+            sources = {item.get("key"): item.get("value") for item in parsed.findall("./packageSources/add")}
+            mapped = [sources[item.get("key")] for item in parsed.findall("./packageSourceMapping/packageSource")
+                      if item.find("package[@pattern='SharpLink.*']") is not None]
+            self.assertEqual(mapped, [str(feed.resolve())])
+
+    def test_publish_order_covers_direct_project_dependencies(self):
+        packages = INVENTORY["packages_for_version"]("4.0.0-rc.1")
+        legacy = INVENTORY["packages_for_version"]("3.3.0")
+        self.assertCountEqual(legacy, ["SharpLink." + name for name in (
+            "Abstractions", "Runtime", "Sdk", "Client", "Server", "Hosting", "Serializer.SharpPack", "Compression.Zstd")])
+        self.assertCountEqual(packages, [*legacy, "SharpLink.Schema", "SharpLink.DynamicClient", "SharpLink.Interop.JsonRpc"])
+        published = set()
+        for package_id in packages:
+            with self.subTest(package=package_id):
+                project = MODULE_PATH.parents[1] / "src" / package_id / f"{package_id}.csproj"
+                refs = [PureWindowsPath(item.get("Include")).stem
+                        for item in ET.parse(project).findall(".//ProjectReference")
+                        if item.get("ReferenceOutputAssembly") != "false"]
+                self.assertCountEqual(refs, INVENTORY["DEPENDENCIES"][package_id])
+                self.assertTrue(set(refs).issubset(published), refs)
+                published.add(package_id)
+
+    def test_package_smoke_references_all_4_0_libraries_directly_or_transitively(self):
+        project = MODULE_PATH.parents[1] / "test/SharpLink.PackageSmoke/SharpLink.PackageSmoke.csproj"
+        references = {item.get("Include"): item.get("Version")
+                      for item in ET.parse(project).findall(".//PackageReference")
+                      if item.get("Include").startswith("SharpLink.")}
+        self.assertEqual(set(references.values()), {"$(SharpLinkPackageVersion)"})
+        self.assertTrue({"SharpLink.Schema", "SharpLink.DynamicClient", "SharpLink.Interop.JsonRpc"} <= references.keys())
+        closure = set(references)
+        for name in reversed(INVENTORY["PACKAGES"]):
+            if name in closure:
+                closure.update(INVENTORY["DEPENDENCIES"][name])
+        self.assertCountEqual(closure, INVENTORY["PACKAGES"])
+
+    def test_target_specific_library_and_symbol_layout(self):
+        check = INVENTORY["verify_assets"]
+        name = "SharpLink.DynamicClient"
+        for symbols, extensions in ((True, ("pdb",)), (False, ("dll", "xml"))):
+            files = [f"lib/{tfm}/{name}.{ext}" for tfm in ("net10.0", "net11.0") for ext in extensions]
+            check(name, files, symbols)
+            for invalid in (files[:-1], files + files[:1], files + ["ref/net11.0/Extra.dll"]):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    check(name, invalid, symbols)
+
+    def metadata(self, name, version):
+        metadata = ET.Element("metadata")
+        dependencies = ET.SubElement(metadata, "dependencies")
+        references = ET.SubElement(metadata, "frameworkReferences")
+        for tfm in ("net10.0", "net11.0"):
+            group = ET.SubElement(dependencies, "group", targetFramework=tfm)
+            for dependency in INVENTORY["DEPENDENCIES"][name]:
+                if version == "3.3.0" and dependency == "SharpLink.Client":
+                    continue
+                ET.SubElement(group, "dependency", id=dependency, version=version)
+            if name == "SharpLink.Interop.JsonRpc":
+                group = ET.SubElement(references, "group", targetFramework=tfm)
+                ET.SubElement(group, "frameworkReference", name="Microsoft.AspNetCore.App")
+        return metadata
+
+    def test_server_client_dependency_is_new_for_both_4_0_targets(self):
+        check = INVENTORY["verify_dependencies"]
+        name = "SharpLink.Server"
+        check(self.metadata(name, "3.3.0"), name, "3.3.0")
+        metadata = self.metadata(name, "4.0.0")
+        check(metadata, name, "4.0.0")
+        group = metadata.findall("./dependencies/group")[1]
+        group.remove(group.find("dependency[@id='SharpLink.Client']"))
+        with self.assertRaisesRegex(ValueError, "net11.0"):
+            check(metadata, name, "4.0.0")
+
+    def test_json_rpc_needs_framework_and_exact_dependency_closure_for_each_target(self):
+        check = INVENTORY["verify_dependencies"]
+        name = "SharpLink.Interop.JsonRpc"
+        check(self.metadata(name, "4.0.0"), name, "4.0.0")
+        for child, key, value in (
+                ("./dependencies/group", "targetFramework", "net11.0"),
+                (".//dependency", "version", "3.3.0"),
+                (".//dependency", "id", "SharpLink.Cli"),
+                (".//frameworkReference", "name", "Microsoft.NETCore.App")):
+            metadata = self.metadata(name, "4.0.0")
+            metadata.find(child).set(key, value)
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                check(metadata, name, "4.0.0")
 
 
 if __name__ == "__main__":

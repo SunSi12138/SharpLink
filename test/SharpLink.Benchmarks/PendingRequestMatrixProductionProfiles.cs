@@ -77,7 +77,7 @@ internal static partial class PendingRequestMatrixEvidenceRunner
         using var clientTrace = traceAll ? FeatureTelemetryScope.ForClient(ClientFeatureScenario.ClientTraceAll) : null;
         using var serverTrace = traceAll ? FeatureTelemetryScope.ForServer(ServerFeatureScenario.ServerTraceAll) : null;
 
-        var clientBuilder = SharpClientBuilder.Create().DisableRequestTimeout();
+        var clientBuilder = SharpLinkClientBuilder.Create().DisableRequestTimeout();
         if (tls)
         {
             clientBuilder.UseTcp(

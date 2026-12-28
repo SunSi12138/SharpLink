@@ -45,7 +45,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                     options.MaxQueueDelay = TimeSpan.FromSeconds(1);
                 }
             });
-        var clientBuilder = SharpClientBuilder.Create().DisableRequestTimeout();
+        var clientBuilder = SharpLinkClientBuilder.Create().DisableRequestTimeout();
         var sender = new ObservedInputCompression();
         var receiver = new ObservedInputCompression();
         if (compressed)
@@ -324,7 +324,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await WaitForNStudyAsync(() => server.PreAdmissionStreamBytesForDiagnostics == 0 &&
                 kernel.ActivePermits == 0 && serverModule.RemainingStreams == 0 &&
                 oldModule.RemainingStreams == 0 && connection.ActiveCallCount == 0, ct);
-            server.DisableAdmissionControl();
+            server.DisableAdmissionControl().RequirePublished();
 
             var running = original.Manual(activeInput, Metadata("manual-input-r1"), cancel.Token);
             await activeInput.Started.WaitAsync(ct);
@@ -495,12 +495,13 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         }
     }
 
-    private sealed class GatedInputRejection(bool reject = true) : ISharpLinkServerInterceptor
+    private sealed class GatedInputRejection(bool reject = true) : ISharpLinkInterceptor
     {
         internal TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        public async ValueTask InvokeAsync(SharpLinkServerInvocationContext context, SharpLinkServerInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             if (context.Method.Kind is RpcMethodKind.ClientStreaming or RpcMethodKind.DuplexStreaming)
             {
@@ -509,7 +510,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 if (reject)
                     throw new SharpLinkException(SharpLinkErrorCode.PermissionDenied, "Input rejected by policy.");
             }
-            await next(context).ConfigureAwait(false);
+            return await next.InvokeAsync(request).ConfigureAwait(false);
         }
     }
 

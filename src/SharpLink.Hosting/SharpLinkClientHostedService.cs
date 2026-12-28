@@ -1,7 +1,7 @@
 namespace SharpLink.Hosting;
 
 internal sealed class SharpLinkClientHostedService(
-    SharpClientBuilder builder,
+    SharpLinkClientBuilder builder,
     SharpLinkClientAccessor accessor,
     ILoggerFactory loggerFactory) : IHostedService, IAsyncDisposable
 {

@@ -20,7 +20,7 @@ public sealed class AdmissionRuntimeControlRaceTests
                 throw new CandidateConstructionException();
 
             var failure = CaptureFailure(() => publicServer.EnableAdmissionControl(options =>
-                options.Global.UseConcurrency(1)));
+                options.Global.UseConcurrency(1)).RequirePublished());
 
             Ensure(failure is CandidateConstructionException,
                 "deterministic construction fault must escape unchanged");
@@ -44,7 +44,7 @@ public sealed class AdmissionRuntimeControlRaceTests
     {
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
-        publicServer.EnableAdmissionControl(options => options.Global.UseConcurrency(1));
+        publicServer.EnableAdmissionControl(options => options.Global.UseConcurrency(1)).RequirePublished();
         var original = server.CurrentAdmissionProgramForTests
             ?? throw new Exception("test requires an enabled publication");
         var kernel = original.Kernel;
@@ -62,7 +62,7 @@ public sealed class AdmissionRuntimeControlRaceTests
                     throw new TimeoutException("disable-vs-Stop writer release timed out");
             };
 
-            var disableTask = Task.Run(() => CaptureFailure(publicServer.DisableAdmissionControl));
+            var disableTask = Task.Run(() => publicServer.DisableAdmissionControl());
             Ensure(disableAtWriter.Wait(TimeSpan.FromSeconds(5)),
                 "Disable must reach the deterministic pre-writer barrier");
 
@@ -72,7 +72,7 @@ public sealed class AdmissionRuntimeControlRaceTests
             releaseDisable.Set();
 
             var disableFailure = await disableTask.WaitAsync(TimeSpan.FromSeconds(5));
-            Ensure(disableFailure is InvalidOperationException,
+            Ensure(disableFailure.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
                 "Disable linearized after Stop seal must reject deterministically");
             await stopTask.WaitAsync(TimeSpan.FromSeconds(5));
 

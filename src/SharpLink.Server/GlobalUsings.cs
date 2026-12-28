@@ -20,3 +20,6 @@ global using System.Net;
 global using System.Net.Sockets;
 global using System.Net.Security;
 global using System.Security.Authentication;
+global using SharpLink.Abstractions.Capabilities;
+global using SharpLink.Abstractions.Generated;
+global using SharpLink.Abstractions.Versioning;

@@ -4,6 +4,8 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using Microsoft.Extensions.DependencyInjection;
 using SharpLink.Abstractions;
+using SharpLink.Abstractions.Generated;
+using SharpLink.Abstractions.Versioning;
 using SharpLink.Client;
 using SharpLink.Sdk;
 using SharpLink.Server;
@@ -63,7 +65,7 @@ internal static partial class CoordinationSmoke
         else
         {
             var endpoint = await WaitForAsync("server-ready");
-            var builder = SharpClientBuilder.Create().UseRequestTimeout()
+            var builder = SharpLinkClientBuilder.Create().UseRequestTimeout()
                 .UseAuthenticator(SharpLinkAuthenticator.CreateClient(_ => ValueTask.FromResult(credential)));
             await using var client = (sharedMemory
                 ? builder.UseSharedMemory(endpoint)

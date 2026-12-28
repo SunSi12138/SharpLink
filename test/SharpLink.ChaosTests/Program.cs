@@ -105,7 +105,7 @@ public static partial class Program
             port: 0,
             loggerFactory: serverLogs).ConfigureAwait(false);
         var port = server.Port;
-        var clientBuilder = SharpClientBuilder.Create()
+        var clientBuilder = SharpLinkClientBuilder.Create()
             .UseHeartbeat(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(5))
             .UseRequestTimeout(TimeSpan.FromSeconds(2))
             .UseLoggerFactory(clientLogs)

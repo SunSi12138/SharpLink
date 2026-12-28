@@ -147,7 +147,7 @@ public sealed class SharpLinkClientSessionRefreshTests
             "dynamic replacement must retain exact current endpoint-generation ownership");
     }
 
-    private static void ConfigureTwoEndpointCluster(SharpClientBuilder builder)
+    private static void ConfigureTwoEndpointCluster(SharpLinkClientBuilder builder)
         => builder.UseCluster(options =>
         {
             options.MinReadyEndpoints = 2;
@@ -161,8 +161,9 @@ public sealed class SharpLinkClientSessionRefreshTests
     {
         var request = await transport.WaitForSentFrame(ProtocolV2FrameType.Request)
             .WaitAsync(TimeSpan.FromSeconds(2));
-        Ensure(BinaryPrimitives.ReadInt64LittleEndian(request.Payload) == site.Ack.BindingId,
-            "the outbound Request must carry the binding confirmed on its physical connection");
+        var method = Array.Find(site.Ack.Routes!, static entry => entry.MethodId == 2);
+        Ensure(method.RouteId.IsValid && BinaryPrimitives.ReadUInt64LittleEndian(request.Payload) == method.RouteId.RawValue,
+            "the outbound Request must carry the unary route confirmed on its physical connection");
         return request.Header.RequestId;
     }
 

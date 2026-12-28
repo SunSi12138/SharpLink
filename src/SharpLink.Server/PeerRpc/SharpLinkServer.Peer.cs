@@ -1,0 +1,319 @@
+using SharpLink.Client;
+
+namespace SharpLink.Server;
+
+internal sealed class ListenerPeerOptions
+{
+    internal SharpLinkPeerRegistry Registry { get; } = new();
+    internal ISharpLinkClientAuthenticator? Authenticator { get; set; }
+    internal Func<IPeerSession, ValueTask>? Connected { get; set; }
+}
+
+public sealed partial class SharpLinkServerBuilder
+{
+    private ListenerPeerOptions? _peerOptions;
+
+    /// <summary>Exposes a caller-owned singleton and limits this listener to explicit service registrations.</summary>
+    public SharpLinkServerBuilder AddService<TContract>(TContract instance) where TContract : class, IService
+    {
+        ArgumentNullException.ThrowIfNull(instance);
+        return DisableAutomaticServiceRegistration().ReplaceService(instance);
+    }
+
+    /// <summary>
+    /// Negotiates reverse RPC and enables the listener's peer registry. Only explicitly
+    /// registered, replaced or enabled services can be invoked on this listener.
+    /// </summary>
+    public SharpLinkServerBuilder EnablePeerRpc()
+    {
+        Configure(() => ConfigurePeer());
+        return this;
+    }
+
+    /// <summary>Invokes a callback once per fully authenticated and connected peer.</summary>
+    /// <remarks>Disconnecting the peer releases its resources even if the application callback is still running.</remarks>
+    public SharpLinkServerBuilder OnPeerConnected(Func<IPeerSession, ValueTask> callback)
+    {
+        ArgumentNullException.ThrowIfNull(callback);
+        Configure(() => ConfigurePeer().Connected = callback);
+        return this;
+    }
+
+    /// <summary>Invokes a synchronous notification after the peer has been registered.</summary>
+    public SharpLinkServerBuilder OnPeerConnected(Action<IPeerSession> callback)
+    {
+        ArgumentNullException.ThrowIfNull(callback);
+        return OnPeerConnected(peer =>
+        {
+            callback(peer);
+            return ValueTask.CompletedTask;
+        });
+    }
+
+    /// <summary>Supplies this listener's own credentials for the reverse handshake.</summary>
+    public SharpLinkServerBuilder UsePeerAuthenticator(ISharpLinkClientAuthenticator authenticator)
+    {
+        ArgumentNullException.ThrowIfNull(authenticator);
+        Configure(() => ConfigurePeer().Authenticator = authenticator);
+        return this;
+    }
+
+    private ListenerPeerOptions ConfigurePeer()
+    {
+        _automaticServiceRegistration = false;
+        return _peerOptions ??= new ListenerPeerOptions();
+    }
+}
+
+internal sealed partial class ServerConnectionState
+{
+    internal IPeerSession? PeerSession
+    {
+        get => Volatile.Read(ref _peerSession);
+        set => Volatile.Write(ref _peerSession, value);
+    }
+    private IPeerSession? _peerSession;
+}
+
+internal sealed partial class SharpLinkServer
+{
+    internal ListenerPeerOptions? PeerOptions { get; init; }
+    public ISharpLinkPeerRegistry Peers => PeerOptions?.Registry
+        ?? throw new NotSupportedException("Enable Peer RPC on the server builder first.");
+
+    private async Task RunPeerAsync(
+        ServerConnectionState connection, ListenerPeerOptions options, ReversePeerTransport reverse)
+    {
+        await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+        var session = connection.Session;
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(
+            session.LifetimeToken, connection.ConnectionToken);
+        var ct = lifetime.Token;
+        try
+        {
+            reverse.RequestCredentialExpiresAt = connection.AuthenticationContext?.ExpiresAt;
+            var builder = SharpLinkClientBuilder.Create()
+                .UseTransport(new ReverseFactory(reverse))
+                .UseTimeProvider(_runtimeContext.TimeProvider)
+                .UseRequestTimeout()
+                .UseProtocol(reverse.ConfigureProtocol);
+            builder.InheritPeerFlowControl(_runtimeContext.FlowControl);
+            if (options.Authenticator is not null)
+                builder.UseAuthenticator(options.Authenticator);
+            await using var client = builder.Build();
+            await client.ConnectAsync(ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            if (connection.LifecycleState != ServerConnectionLifecycleState.Ready)
+            {
+                await PreserveForwardDrainAsync(connection, ct).ConfigureAwait(false);
+                return;
+            }
+
+            var peer = new ListenerPeer(connection, (SharpLinkClient)client);
+            connection.PeerSession = peer;
+            try
+            {
+                try { options.Registry.Register(peer); }
+                catch (InvalidOperationException) when (peer.State != PeerSessionState.Active)
+                {
+                    // Shutdown can also win between the readiness check and registration.
+                    await PreserveForwardDrainAsync(connection, ct).ConfigureAwait(false);
+                    return;
+                }
+
+                TrackFrameworkTask(RespondToPeerRetirementAsync(reverse, peer, ct), "PeerRetirement");
+                if (options.Connected is { } connected)
+                {
+                    var notification = InvokeConnectedAsync(connected, peer, ct);
+                    try { await notification.WaitAsync(ct).ConfigureAwait(false); }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        // A callback may itself be awaiting StopAsync. Observe any eventual fault
+                        // without making framework shutdown wait for application-owned work.
+                        _ = ObserveDetachedTaskAsync(notification);
+                        return;
+                    }
+                }
+                await Task.Delay(Timeout.InfiniteTimeSpan, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                peer.Detach();
+                options.Registry.Unregister(peer);
+                connection.PeerSession = null;
+            }
+        }
+        catch (Exception) when (ct.IsCancellationRequested) { }
+        catch (Exception error)
+        {
+            session.NotifyDisconnected(error);
+            throw;
+        }
+        finally
+        {
+            await reverse.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    // Disposing the reverse client closes its physical transport too. If Stop won
+    // the handshake race, keep the logical client alive without publishing a peer.
+    // The physical owner cancels lifetime after flushing accepted replies, on
+    // disconnect or at the end of the shutdown grace period.
+    private static Task PreserveForwardDrainAsync(ServerConnectionState connection, CancellationToken lifetime)
+        => connection.LifecycleState == ServerConnectionLifecycleState.Draining
+            ? Task.Delay(Timeout.InfiniteTimeSpan, lifetime)
+            : Task.CompletedTask;
+
+    private static async Task InvokeConnectedAsync(
+        Func<IPeerSession, ValueTask> connected, IPeerSession peer, CancellationToken ct)
+    {
+        // This yield isolates the synchronous prefix of a callback as well as Action handlers.
+        await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+        if (!ct.IsCancellationRequested && peer.State == PeerSessionState.Active)
+            await connected(peer).ConfigureAwait(false);
+    }
+
+    private static async Task ObserveDetachedTaskAsync(Task notification)
+        => await notification.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+
+    private sealed class ReverseFactory(ReversePeerTransport transport) : IClientTransportFactory
+    {
+        private int _claimed;
+
+        public ValueTask<ITransportConnection> ConnectAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (Interlocked.Exchange(ref _claimed, 1) != 0)
+                throw new SharpLinkException(SharpLinkErrorCode.ConnectionClosed,
+                    "A peer proxy cannot reconnect to a different physical session.");
+            return ValueTask.FromResult<ITransportConnection>(transport);
+        }
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private sealed class ListenerPeer(ServerConnectionState connection, SharpLinkClient client) : IRawPeerSession
+    {
+        // A retained callback or a cached handle must not root the connection, generated
+        // service graph or reverse client after the physical session has ended.
+        private sealed record Attachment(ServerConnectionState Connection, SharpLinkClient Client)
+        {
+            internal readonly Lock DrainGate = new();
+            internal Task? Drain;
+        }
+        private Attachment? _attachment = new(connection, client);
+        internal void Detach() => Interlocked.Exchange(ref _attachment, null);
+
+        public string SessionId { get; } = connection.Session.Id;
+        public string? PeerId { get; } = connection.AuthenticationContext?.Subject;
+        public PeerTransportRole TransportRole => PeerTransportRole.Listener;
+        public bool IsBidirectionalEnabled => true;
+        public PeerSessionState State
+        {
+            get
+            {
+                var active = Volatile.Read(ref _attachment);
+                var state = GetState(active);
+                return state == PeerSessionState.Active && IdentityExpired(active!)
+                    ? PeerSessionState.Draining : state;
+            }
+        }
+
+        private static bool IdentityExpired(Attachment active)
+            => active.Connection.AuthenticationContext?.ExpiresAt is { } expires &&
+               expires <= active.Connection.Session.RuntimeContext.TimeProvider.GetUtcNow();
+
+        private static PeerSessionState GetState(Attachment? attachment)
+            => attachment is null || !attachment.Connection.Session.IsConnected ? PeerSessionState.Closed :
+            attachment.Connection.LifecycleState switch
+            {
+                ServerConnectionLifecycleState.Ready => PeerSessionState.Active,
+                ServerConnectionLifecycleState.Draining => PeerSessionState.Draining,
+                ServerConnectionLifecycleState.Handshaking => PeerSessionState.Connecting,
+                _ => PeerSessionState.Closed
+            };
+
+        public TContract GetProxy<TContract>() where TContract : IService
+        {
+            return ((ISharpLinkClient)RequireActive().Client).GetProxy<TContract>();
+        }
+
+        public ValueTask<ReadOnlyMemory<byte>> InvokeRawAsync(
+            RpcRouteId routeId,
+            ReadOnlyMemory<byte> requestPayload,
+            RpcFramePriority priority = RpcFramePriority.Request,
+            CancellationToken cancellationToken = default)
+        {
+            var active = RequireActive();
+            if (priority != RpcFramePriority.Request)
+                throw new ArgumentOutOfRangeException(nameof(priority), "Unary requests use the request lane.");
+            return active.Client.InvokePeerRouteAsync(routeId, requestPayload, cancellationToken);
+        }
+
+        private Attachment RequireActive()
+        {
+            var active = Volatile.Read(ref _attachment);
+            if (active is null || GetState(active) != PeerSessionState.Active)
+                throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "The peer is no longer accepting calls.");
+            if (IdentityExpired(active))
+                throw new SharpLinkException(SharpLinkErrorCode.AuthenticationExpired, "The peer identity expired.");
+            return active;
+        }
+
+        public async ValueTask InitiateGoAwayAsync(
+            SharpLinkErrorCode reason = SharpLinkErrorCode.Unavailable,
+            string? message = null,
+            CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!ProtocolV2PayloadCodec.IsDefinedErrorCode(reason))
+                throw new ArgumentOutOfRangeException(nameof(reason));
+            var active = Volatile.Read(ref _attachment);
+            if (active is null)
+                return;
+
+            Task drain;
+            lock (active.DrainGate)
+            {
+                if (active.Drain is null)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    active.Drain = DrainAsync(active, reason, message);
+                    // The last waiter can leave before a transport failure becomes visible.
+                    _ = ObserveDetachedTaskAsync(active.Drain);
+                }
+                drain = active.Drain;
+            }
+            // Admission cannot be reopened once marked draining. A caller may stop waiting,
+            // but only termination of the physical connection can abort the committed drain.
+            await drain.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        private static async Task DrainAsync(Attachment active, SharpLinkErrorCode reason, string? message)
+        {
+            var connection = active.Connection;
+            using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(
+                connection.Session.LifetimeToken, connection.ConnectionToken);
+            connection.MarkDraining();
+            try
+            {
+                // The dialer may retire an idle transport immediately after receiving GoAway.
+                await active.Client.DrainPeerCallsAsync(lifetime.Token).ConfigureAwait(false);
+                await connection.Session.SendGoAwayAsync(connection.LastAcceptedRequestId,
+                    reason, message, lifetime.Token).ConfigureAwait(false);
+            }
+            catch (Exception error)
+            {
+                if (!lifetime.IsCancellationRequested)
+                    connection.Session.NotifyDisconnected(error);
+                throw;
+            }
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            Volatile.Read(ref _attachment)?.Connection.Session.NotifyDisconnected();
+            return ValueTask.CompletedTask;
+        }
+    }
+}

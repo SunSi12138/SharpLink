@@ -5,7 +5,7 @@ namespace SharpLink.Runtime;
 /// </summary>
 /// <example>
 /// <code>
-/// var client = SharpClientBuilder.Create()
+/// var client = SharpLinkClientBuilder.Create()
 ///     .UseProtocol(options =&gt; options.MaxFramePayloadBytes = 8 * 1024 * 1024);
 /// </code>
 /// </example>
@@ -32,10 +32,13 @@ public sealed class SharpLinkProtocolOptions
     /// <summary>Gets or sets the largest payload accepted for a single protocol frame.</summary>
     public int MaxFramePayloadBytes { get; set; } = DefaultMaxFramePayloadBytes;
 
-    /// <summary>Gets or sets the maximum metadata size reserved for protocol v2.</summary>
+    /// <summary>Maximum contract and method counts piggybacked on a single handshake. Use zero for post-handshake binds only.</summary>
+    public int MaxHandshakeBindEntries { get; set; } = ProtocolV3Constants.DefaultMaxHandshakeBindEntries;
+
+    /// <summary>Gets or sets the maximum metadata size in bytes.</summary>
     public int MaxMetadataBytes { get; set; } = DefaultMaxMetadataBytes;
 
-    /// <summary>Gets or sets the maximum remote error message size reserved for protocol v2.</summary>
+    /// <summary>Gets or sets the maximum remote error message size in bytes.</summary>
     public int MaxErrorMessageBytes { get; set; } = DefaultMaxErrorMessageBytes;
 
     /// <summary>Gets or sets the positive RPC handshake timeout, up to 2,147,483,647 milliseconds.</summary>
@@ -57,6 +60,8 @@ public sealed class SharpLinkProtocolOptions
                 $"MaxFramePayloadBytes must be between {MinMaxFramePayloadBytes} and {MaxMaxFramePayloadBytes} bytes.");
         }
 
+        if (MaxHandshakeBindEntries is < 0 or > ushort.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(MaxHandshakeBindEntries));
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxMetadataBytes);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxErrorMessageBytes);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(HandshakeTimeout, TimeSpan.Zero);
@@ -80,6 +85,7 @@ public sealed class SharpLinkProtocolOptions
         return new SharpLinkProtocolOptions
         {
             MaxFramePayloadBytes = MaxFramePayloadBytes,
+            MaxHandshakeBindEntries = MaxHandshakeBindEntries,
             MaxMetadataBytes = MaxMetadataBytes,
             MaxErrorMessageBytes = MaxErrorMessageBytes,
             HandshakeTimeout = HandshakeTimeout,

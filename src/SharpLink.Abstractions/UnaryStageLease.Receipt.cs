@@ -133,6 +133,7 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>
             try { result = owner.TransformResponse(stage, invocation.GetAwaiter().GetResult()); }
             catch (Exception exception) { failure = exception; }
 
+            owner._observation?.Record(failure);
             if (firstStage == 0)
             {
                 var drain = firstStage == stage

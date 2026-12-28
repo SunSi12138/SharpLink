@@ -17,7 +17,7 @@ public interface ISharpLinkRpcSessionFlushControl
     /// Invalid arguments remain exceptions. Expected runtime rejection is reported as a typed
     /// result without updating the current policy. Both values must be positive.
     /// </remarks>
-    SharpLinkRuntimeConfigurationUpdateResult TryUpdateRpcSessionFlushPolicy(
+    SharpLinkRuntimeConfigurationUpdateResult UpdateRpcSessionFlushPolicy(
         int flushSizeThreshold,
         TimeSpan maxLatency);
 }

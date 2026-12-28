@@ -457,7 +457,7 @@ public partial class RpcGenerator
                 _ => false
             };
 
-        private static ISymbol? FindMember(INamedTypeSymbol type, string memberName)
+        internal static ISymbol? FindMember(INamedTypeSymbol type, string memberName)
         {
             for (var current = type;
                  current is not null && current.SpecialType != SpecialType.System_Object;

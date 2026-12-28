@@ -13,7 +13,6 @@ internal sealed partial class SharpLinkClient
         TRequest request,
         IRpcCodec<TRequest> requestCodec,
         IRpcCodec<TResponse> responseCodec,
-        ClientInterceptorGeneration interceptors,
         ResolvedCallControl control,
         CancellationToken cancellationToken,
         RpcMetricIdentity? metricIdentity,
@@ -25,23 +24,11 @@ internal sealed partial class SharpLinkClient
         try
         {
             ValueTask<TResponse> invocation;
-            if (interceptors.Count != 0)
-            {
-                invocation = InvokeUnaryInterceptedAsync(
-                    method, request, requestCodec, responseCodec, interceptors, control, cancellationToken,
-                    CanPoolUnaryInterceptorChain<TRequest, TResponse>(control.Deadline, _runtimeContext.TimeProvider),
-                    unaryLifetime);
-                // The observer below always consumes the inner result, even
-                // if it has already completed or the public caller abandons it.
-            }
-            else
-            {
-                var attemptMetricIdentity = scope.HasActivity && detailMode == SharpLinkTelemetryDetailMode.Detailed &&
-                    unaryLifetime is null ? metricIdentity : null;
-                invocation = InvokeConfiguredUnaryAsync(
-                    method, request, requestCodec, responseCodec, control, cancellationToken, unaryLifetime,
-                    metricIdentity: attemptMetricIdentity);
-            }
+            var attemptMetricIdentity = scope.HasActivity && detailMode == SharpLinkTelemetryDetailMode.Detailed &&
+                unaryLifetime is null ? metricIdentity : null;
+            invocation = InvokeConfiguredUnaryAsync(
+                method, request, requestCodec, responseCodec, control, cancellationToken, unaryLifetime,
+                metricIdentity: attemptMetricIdentity);
 
             if (!scope.HasActivity && !typeof(TResponse).IsCollectible)
                 return new(UnaryCompletionObserver<TResponse>.Observe(invocation, scope, this),
@@ -49,7 +36,7 @@ internal sealed partial class SharpLinkClient
 
             // Keep the Activity in its original execution context and consume its
             // private observer even if the invocation finished during launch.
-            if (interceptors.Count == 0 && method.HasResponsePayload && scope.HasActivity &&
+            if (method.HasResponsePayload && scope.HasActivity &&
                 unaryLifetime is null && !typeof(TResponse).IsCollectible)
                 return new(ObservePooledUnaryAsync(invocation, scope), ConsumeObserverBeforeHandoff: true);
 
@@ -67,7 +54,6 @@ internal sealed partial class SharpLinkClient
         TRequest request,
         IRpcCodec<TRequest> requestCodec,
         TStreams streams,
-        ClientInterceptorGeneration interceptors,
         ResolvedCallControl control,
         CancellationToken cancellationToken,
         RpcMetricIdentity? metricIdentity)
@@ -79,17 +65,9 @@ internal sealed partial class SharpLinkClient
         try
         {
             ValueTask invocation;
-            if (interceptors.Count != 0)
-            {
-                invocation = InvokeOneWayInterceptedAsync(
-                    method, request, requestCodec, streams, interceptors, control, cancellationToken);
-            }
-            else
-            {
-                invocation = InvokeOneWayCoreAsync(
-                    method,
-                    request, requestCodec, streams, control, cancellationToken);
-            }
+            invocation = InvokeOneWayCoreAsync(
+                method,
+                request, requestCodec, streams, control, cancellationToken);
             return ObserveCallAsync(invocation, scope);
         }
         catch (Exception exception)
@@ -105,7 +83,6 @@ internal sealed partial class SharpLinkClient
         IRpcCodec<TRequest> requestCodec,
         IRpcCodec<TResponse> responseCodec,
         TStreams streams,
-        ClientInterceptorGeneration interceptors,
         ResolvedCallControl control,
         CancellationToken cancellationToken,
         RpcMetricIdentity? metricIdentity)
@@ -117,16 +94,8 @@ internal sealed partial class SharpLinkClient
         try
         {
             ValueTask<TResponse> invocation;
-            if (interceptors.Count != 0)
-            {
-                invocation = InvokeClientStreamingInterceptedAsync(
-                    method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken);
-            }
-            else
-            {
-                invocation = InvokeClientStreamingCoreAsync(
-                    method, request, requestCodec, responseCodec, streams, control, cancellationToken);
-            }
+            invocation = InvokeClientStreamingCoreAsync(
+                method, request, requestCodec, responseCodec, streams, control, cancellationToken);
             return ObserveCallAsync(invocation, scope);
         }
         catch (Exception exception)
@@ -143,16 +112,12 @@ internal sealed partial class SharpLinkClient
         TRequest request,
         IRpcCodec<TRequest> requestCodec,
         IRpcCodec<TResponse> responseCodec,
-        ClientInterceptorGeneration interceptors,
         ResolvedCallControl control,
         CancellationToken cancellationToken,
         RpcMetricIdentity? metricIdentity)
     {
         var detailMode = control.TelemetryDetailMode;
-        var stream = interceptors.Count != 0
-            ? InvokeServerStreamingIntercepted(
-                method, request, requestCodec, responseCodec, interceptors, control, cancellationToken)
-            : InvokeServerStreamingCore(
+        var stream = InvokeServerStreamingCore(
                 method, request, requestCodec, responseCodec, control, cancellationToken);
         return ObserveLogicalStream(method, stream, control.LifetimeSource, detailMode, metricIdentity);
     }
@@ -163,17 +128,13 @@ internal sealed partial class SharpLinkClient
         IRpcCodec<TRequest> requestCodec,
         IRpcCodec<TResponse> responseCodec,
         TStreams streams,
-        ClientInterceptorGeneration interceptors,
         ResolvedCallControl control,
         CancellationToken cancellationToken,
         RpcMetricIdentity? metricIdentity)
         where TStreams : struct, IRpcClientStreamWriter
     {
         var detailMode = control.TelemetryDetailMode;
-        var stream = interceptors.Count != 0
-            ? InvokeDuplexStreamingIntercepted(
-                method, request, requestCodec, responseCodec, streams, interceptors, control, cancellationToken)
-            : InvokeDuplexStreamingCore(
+        var stream = InvokeDuplexStreamingCore(
                 method, request, requestCodec, responseCodec, streams, control, cancellationToken);
         return ObserveStream(method, stream, control.LifetimeSource, detailMode, metricIdentity);
     }

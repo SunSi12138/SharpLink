@@ -14,12 +14,12 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientEndpointAdmissio
         }
     }
 
-    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientEndpointAdmissionControl.TryUpdateEndpointAdmissionPolicy(
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientEndpointAdmissionControl.UpdateEndpointAdmissionPolicy(
         ISharpLinkEndpointAdmissionPolicy policy)
-        => TryUpdateEndpointAdmissionPolicyCore(policy);
+        => UpdateEndpointAdmissionPolicyCore(policy);
 
-    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientEndpointAdmissionControl.TryDisableEndpointAdmissionPolicy()
-        => TryDisableEndpointAdmissionPolicyCore();
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientEndpointAdmissionControl.DisableEndpointAdmissionPolicy()
+        => DisableEndpointAdmissionPolicyCore();
 
     private static SharpLinkEndpointAdmissionPolicyKind GetEndpointAdmissionPolicyKind(
         ISharpLinkEndpointAdmissionPolicy? policy)

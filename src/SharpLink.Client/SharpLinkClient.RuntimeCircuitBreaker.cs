@@ -30,12 +30,12 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientCircuitBreakerCo
         }
     }
 
-    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientCircuitBreakerControl.TryUpdateCircuitBreaker(
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientCircuitBreakerControl.UpdateCircuitBreaker(
         ISharpLinkCircuitBreakerOptions options)
-        => TryUpdateCircuitBreakerCore(options);
+        => UpdateCircuitBreakerCore(options);
 
-    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientCircuitBreakerControl.TryDisableCircuitBreaker()
-        => TryDisableCircuitBreakerCore();
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientCircuitBreakerControl.DisableCircuitBreaker()
+        => DisableCircuitBreakerCore();
 
     private void EnsureEndpointAdmissionGenerationAvailable()
     {

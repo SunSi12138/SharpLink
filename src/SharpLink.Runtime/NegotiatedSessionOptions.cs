@@ -1,6 +1,6 @@
 namespace SharpLink.Runtime;
 
-/// <summary>Immutable result of one successful Protocol v2 handshake.</summary>
+/// <summary>Immutable result of one successful Protocol v3 handshake.</summary>
 internal sealed class NegotiatedSessionOptions
 {
     internal NegotiatedSessionOptions(
@@ -51,6 +51,7 @@ internal static class RpcSessionProtocolRules
         ProtocolV2Capabilities.CancellationReason |
         ProtocolV2Capabilities.ContractManifest |
         ProtocolV2Capabilities.SessionRefresh |
+        ProtocolV2Capabilities.PeerBidirectionalRpc |
         ContractBindingWire.CoordinationCapability | ContractBindingWire.TargetDeclarationCapability |
         ContractBindingWire.OfferAdmissionCapability | ContractBindingWire.PolicyDeferralCapability;
 

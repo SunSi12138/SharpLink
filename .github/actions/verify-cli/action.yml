@@ -1,0 +1,21 @@
+name: Pack and verify the SharpLink tool
+description: Test an isolated installation, schema pull and regenerated contract against the current libraries.
+outputs:
+  sha256:
+    description: Digest of the verified tool archive
+    value: ${{ steps.cli.outputs.sha256 }}
+runs:
+  using: composite
+  steps:
+    - name: Pack tool and verify the offline round trip
+      id: cli
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 -B -m unittest eng.tests.test_verify_cli_package
+        dotnet pack src/SharpLink.Cli/SharpLink.Cli.csproj -c Release --no-restore \
+          -p:PackSharpLinkCli=true -p:RepositoryCommit="$GITHUB_SHA" -o artifacts/cli
+        digest="$(sha256sum artifacts/cli/SharpLink.Cli.*.nupkg | cut -d' ' -f1)"
+        python3 -B eng/verify-cli-package.py artifacts/cli --commit "$GITHUB_SHA" \
+          --libraries artifacts/nuget --sha256 "$digest"
+        echo "sha256=$digest" >> "$GITHUB_OUTPUT"

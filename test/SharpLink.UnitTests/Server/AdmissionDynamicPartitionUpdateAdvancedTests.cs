@@ -27,7 +27,7 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
         publicServer.EnableAdmissionControl(options =>
-            ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 2, permitLimit: 1));
+            ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 2, permitLimit: 1)).RequirePublished();
         var source = Current(server);
         var pool = source.Controller.PartitionStateForTests!;
 
@@ -56,7 +56,7 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
                 "missing-key request must pause after selector resolution and before entry locking");
 
             publicServer.UpdateAdmissionControl(options =>
-                ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 1, permitLimit: 1));
+                ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 1, permitLimit: 1)).RequirePublished();
             Ensure(pool.MaxPartitionsForTests == 1 && pool.Count == 1,
                 "shrink must commit while the missing-key request is paused");
 
@@ -81,7 +81,7 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
         {
             ConfigureQueue(options, TimeSpan.FromMinutes(1));
             ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 8, permitLimit: 3);
-        });
+        }).RequirePublished();
         var source = Current(server);
         var context = Context("tenant-a");
 
@@ -96,7 +96,7 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
         {
             ConfigureQueue(options, TimeSpan.FromMinutes(1));
             ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 8, permitLimit: 1);
-        });
+        }).RequirePublished();
         var replacement = Current(server);
         var rejected = await replacement.Controller.AcquireAsync(
             context, 1, false, CancellationToken.None);
@@ -124,7 +124,7 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
         publicServer.EnableAdmissionControl(options =>
-            ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 4, permitLimit: 1));
+            ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 4, permitLimit: 1)).RequirePublished();
         var source = Current(server);
         var pool = source.Controller.PartitionStateForTests!;
 
@@ -133,7 +133,7 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
         Ensure(oldHolder.IsAcquired, "existing key must hold one source permit");
 
         publicServer.UpdateAdmissionControl(options =>
-            ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 4, permitLimit: 2));
+            ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 4, permitLimit: 2)).RequirePublished();
         var replacement = Current(server);
         Ensure(ReferenceEquals(pool, replacement.Controller.PartitionStateForTests),
             "same selector concurrency update must preserve the namespace pool");
@@ -169,7 +169,7 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
         publicServer.EnableAdmissionControl(options =>
-            ConfigurePartitionRate(options, ConnectionSelector, kind, permitLimit: 1));
+            ConfigurePartitionRate(options, ConnectionSelector, kind, permitLimit: 1)).RequirePublished();
         var source = Current(server);
         var context = Context("tenant-a");
 
@@ -178,7 +178,7 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
         consumed.Lease!.Dispose();
 
         publicServer.UpdateAdmissionControl(options =>
-            ConfigurePartitionRate(options, ConnectionSelector, kind, permitLimit: 2));
+            ConfigurePartitionRate(options, ConnectionSelector, kind, permitLimit: 2)).RequirePublished();
         var replacement = Current(server);
         var delta = await replacement.Controller.AcquireAsync(context, 1, false, CancellationToken.None);
         var exhausted = await replacement.Controller.AcquireAsync(context, 1, false, CancellationToken.None);
@@ -197,7 +197,7 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
         publicServer.EnableAdmissionControl(options =>
-            ConfigurePartitionRate(options, ConnectionSelector, sourceKind, permitLimit: 1));
+            ConfigurePartitionRate(options, ConnectionSelector, sourceKind, permitLimit: 1)).RequirePublished();
         var source = Current(server);
         var context = Context("tenant-a");
 
@@ -206,7 +206,7 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
         consumed.Lease!.Dispose();
 
         publicServer.UpdateAdmissionControl(options =>
-            ConfigurePartitionRate(options, ConnectionSelector, targetKind, permitLimit: 1));
+            ConfigurePartitionRate(options, ConnectionSelector, targetKind, permitLimit: 1)).RequirePublished();
         var replacement = Current(server);
         var attempt = await replacement.Controller.AcquireAsync(context, 1, false, CancellationToken.None);
         Ensure(!attempt.IsAcquired && attempt.Reason == "rate",
@@ -225,7 +225,7 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
         publicServer.EnableAdmissionControl(options =>
-            ConfigurePartitionRate(options, ConnectionSelector, sourceKind, permitLimit: 1));
+            ConfigurePartitionRate(options, ConnectionSelector, sourceKind, permitLimit: 1)).RequirePublished();
         var context = Context("tenant-a");
 
         var consumed = await Current(server).Controller.AcquireAsync(
@@ -234,7 +234,7 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
         consumed.Lease!.Dispose();
 
         publicServer.UpdateAdmissionControl(options =>
-            ConfigurePartitionRate(options, ConnectionSelector, targetKind, permitLimit: 1));
+            ConfigurePartitionRate(options, ConnectionSelector, targetKind, permitLimit: 1)).RequirePublished();
         var replacement = Current(server);
         var fresh = await replacement.Controller.AcquireAsync(
             context, 1, false, CancellationToken.None);
@@ -253,7 +253,7 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
         publicServer.EnableAdmissionControl(options =>
-            ConfigurePartitionConcurrency(options, ConstantSelectorA, maxPartitions: 1, permitLimit: 1));
+            ConfigurePartitionConcurrency(options, ConstantSelectorA, maxPartitions: 1, permitLimit: 1)).RequirePublished();
         var source = Current(server);
         Ensure(source.TryAcquireUse(), "test must retain the old selector generation");
         var oldPool = source.Controller.PartitionStateForTests!;
@@ -262,7 +262,7 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
         Ensure(oldHolder.IsAcquired, "old selector/key must hold its only permit");
 
         publicServer.UpdateAdmissionControl(options =>
-            ConfigurePartitionConcurrency(options, ConstantSelectorB, maxPartitions: 1, permitLimit: 1));
+            ConfigurePartitionConcurrency(options, ConstantSelectorB, maxPartitions: 1, permitLimit: 1)).RequirePublished();
         var replacement = Current(server);
         var newPool = replacement.Controller.PartitionStateForTests!;
         var newHolder = await replacement.Controller.AcquireAsync(
@@ -281,7 +281,7 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
         publicServer.EnableAdmissionControl(options =>
-            ConfigurePartitionConcurrency(options, DefaultSelectorA, maxPartitions: 1, permitLimit: 1));
+            ConfigurePartitionConcurrency(options, DefaultSelectorA, maxPartitions: 1, permitLimit: 1)).RequirePublished();
         var source = Current(server);
         Ensure(source.TryAcquireUse(), "test must retain the old default-key namespace");
         var oldPool = source.Controller.PartitionStateForTests!;
@@ -289,7 +289,7 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
             Context("ignored"), 1, false, CancellationToken.None);
 
         publicServer.UpdateAdmissionControl(options =>
-            ConfigurePartitionConcurrency(options, DefaultSelectorB, maxPartitions: 1, permitLimit: 1));
+            ConfigurePartitionConcurrency(options, DefaultSelectorB, maxPartitions: 1, permitLimit: 1)).RequirePublished();
         var replacement = Current(server);
         var newPool = replacement.Controller.PartitionStateForTests!;
         var newHolder = await replacement.Controller.AcquireAsync(
@@ -308,7 +308,7 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
         publicServer.EnableAdmissionControl(options =>
-            ConfigurePartitionConcurrency(options, ConstantSelectorA, maxPartitions: 2, permitLimit: 1));
+            ConfigurePartitionConcurrency(options, ConstantSelectorA, maxPartitions: 2, permitLimit: 1)).RequirePublished();
         var first = Current(server);
         Ensure(first.TryAcquireUse(), "first selector generation must be retained");
         var firstPool = first.Controller.PartitionStateForTests!;
@@ -316,7 +316,7 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
             Context("ignored"), 1, false, CancellationToken.None);
 
         publicServer.UpdateAdmissionControl(options =>
-            ConfigurePartitionConcurrency(options, ConstantSelectorB, maxPartitions: 2, permitLimit: 1));
+            ConfigurePartitionConcurrency(options, ConstantSelectorB, maxPartitions: 2, permitLimit: 1)).RequirePublished();
         var second = Current(server);
         Ensure(second.TryAcquireUse(), "second selector generation must be retained");
         var secondPool = second.Controller.PartitionStateForTests!;
@@ -324,7 +324,7 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
             Context("ignored"), 1, false, CancellationToken.None);
 
         publicServer.UpdateAdmissionControl(options =>
-            ConfigurePartitionConcurrency(options, ConstantSelectorA, maxPartitions: 2, permitLimit: 1));
+            ConfigurePartitionConcurrency(options, ConstantSelectorA, maxPartitions: 2, permitLimit: 1)).RequirePublished();
         var third = Current(server);
         var thirdPool = third.Controller.PartitionStateForTests!;
         Ensure(!ReferenceEquals(firstPool, secondPool) &&
@@ -350,12 +350,12 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
         {
             options.Global.UseConcurrency(8);
             ConfigurePartitionRate(options, ConnectionSelector, PartitionRateKind.TokenBucket, permitLimit: 1);
-        });
+        }).RequirePublished();
         var historical = Current(server);
         Ensure(historical.TryAcquireUse(), "historical namespace must remain alive across remove/re-add");
         var historicalPool = historical.Controller.PartitionStateForTests!;
 
-        publicServer.UpdateAdmissionControl(options => options.Global.UseConcurrency(8));
+        publicServer.UpdateAdmissionControl(options => options.Global.UseConcurrency(8)).RequirePublished();
         Ensure(Current(server).Controller.PartitionStateForTests is null,
             "complete candidate omission must remove partitioning from the current publication");
 
@@ -363,7 +363,7 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
         {
             options.Global.UseConcurrency(8);
             ConfigurePartitionRate(options, ConnectionSelector, PartitionRateKind.TokenBucket, permitLimit: 1);
-        });
+        }).RequirePublished();
         var current = Current(server);
         var currentPool = current.Controller.PartitionStateForTests!;
         Ensure(!ReferenceEquals(historicalPool, currentPool) && current.Kernel.PartitionStateCount == 2,
@@ -375,12 +375,12 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
         consumed.Lease!.Dispose();
         Ensure(current.TryAcquireUse(), "current B namespace must remain live across Disable");
 
-        publicServer.DisableAdmissionControl();
+        publicServer.DisableAdmissionControl().RequirePublished();
         publicServer.EnableAdmissionControl(options =>
         {
             options.Global.UseConcurrency(8);
             ConfigurePartitionRate(options, ConnectionSelector, PartitionRateKind.TokenBucket, permitLimit: 1);
-        });
+        }).RequirePublished();
         var reenabled = Current(server);
         Ensure(ReferenceEquals(currentPool, reenabled.Controller.PartitionStateForTests),
             "compatible re-enable must bind the latest current B namespace while it remains live");
@@ -402,7 +402,7 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
         publicServer.EnableAdmissionControl(options =>
-            ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 2, permitLimit: 1));
+            ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 2, permitLimit: 1)).RequirePublished();
         var source = Current(server);
         Ensure(source.TryAcquireUse(), "source namespace must be retained while Disable wins");
         var pool = source.Controller.PartitionStateForTests!;
@@ -420,17 +420,17 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
                     throw new TimeoutException("partition update-vs-disable barrier timed out");
             };
 
-            var update = Task.Run(() => CaptureFailure(() => publicServer.UpdateAdmissionControl(options =>
-                ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 1, permitLimit: 2))));
+            var update = Task.Run(() => publicServer.UpdateAdmissionControl(options =>
+                ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 1, permitLimit: 2)));
             Ensure(atWriter.Wait(TimeSpan.FromSeconds(5)),
                 "partition candidate must be fully prepared before Disable publishes");
             Ensure(pool.MaxPartitionsForTests == 2,
                 "speculative candidate preparation must not mutate live MaxPartitions");
 
-            publicServer.DisableAdmissionControl();
+            publicServer.DisableAdmissionControl().RequirePublished();
             release.Set();
             var failure = await update.WaitAsync(TimeSpan.FromSeconds(5));
-            Ensure(failure is InvalidOperationException && pool.MaxPartitionsForTests == 2,
+            Ensure(failure.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.ModeConflict && pool.MaxPartitionsForTests == 2,
                 "Update losing to Disable must fail exact-source validation with no partition target mutation");
         }
         finally
@@ -448,7 +448,7 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
         publicServer.EnableAdmissionControl(options =>
-            ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 2, permitLimit: 1));
+            ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 2, permitLimit: 1)).RequirePublished();
         var source = Current(server);
         Ensure(source.TryAcquireUse(), "source namespace must remain inspectable while Stop seals publication");
         var pool = source.Controller.PartitionStateForTests!;
@@ -467,8 +467,8 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
                     throw new TimeoutException("partition update-vs-stop barrier timed out");
             };
 
-            var update = Task.Run(() => CaptureFailure(() => publicServer.UpdateAdmissionControl(options =>
-                ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 1, permitLimit: 2))));
+            var update = Task.Run(() => publicServer.UpdateAdmissionControl(options =>
+                ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 1, permitLimit: 2)));
             Ensure(atWriter.Wait(TimeSpan.FromSeconds(5)),
                 "partition candidate must reach the deterministic pre-writer barrier");
 
@@ -480,7 +480,7 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
             release.Set();
 
             var failure = await update.WaitAsync(TimeSpan.FromSeconds(5));
-            Ensure(failure is InvalidOperationException && pool.MaxPartitionsForTests == 2,
+            Ensure(failure.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed && pool.MaxPartitionsForTests == 2,
                 "prepared update must not mutate partition state after Stop seal");
             source.ReleaseUse();
             await stop.WaitAsync(TimeSpan.FromSeconds(5));
@@ -509,7 +509,7 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
         {
             options.Global.UseConcurrency(1);
             ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 2, permitLimit: 1);
-        });
+        }).RequirePublished();
         var source = Current(server);
         var pool = source.Controller.PartitionStateForTests!;
         var existing = await source.Controller.AcquireAsync(
@@ -537,7 +537,7 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
             {
                 options.Global.UseConcurrency(2);
                 ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 1, permitLimit: 2);
-            }));
+            }).RequirePublished());
             Ensure(commitPaused.Wait(TimeSpan.FromSeconds(5)),
                 "writer must pause after live partition target changes but before target-version commit closes");
             Ensure(pool.MaxPartitionsForTests == 1,
@@ -628,7 +628,7 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
         await using var server = CreateServer();
         var publicServer = (ISharpLinkServer)server;
         publicServer.EnableAdmissionControl(options =>
-            ConfigurePartitionConcurrency(options, ConstantSelectorA, maxPartitions: 1, permitLimit: 64));
+            ConfigurePartitionConcurrency(options, ConstantSelectorA, maxPartitions: 1, permitLimit: 64)).RequirePublished();
         var current = Current(server);
         var pool = current.Controller.PartitionStateForTests!;
 
@@ -651,7 +651,7 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
         {
             ConfigureQueue(options, TimeSpan.FromMinutes(1));
             ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 4, permitLimit: 1);
-        });
+        }).RequirePublished();
         var source = Current(server);
         Ensure(source.TryAcquireUse(), "old program must remain alive across ordinary Disable");
         var pool = source.Controller.PartitionStateForTests!;
@@ -661,14 +661,14 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
         await WaitUntilAsync(() => source.Kernel.QueuedCalls == 1,
             "old partition waiter must be resident before Disable");
 
-        publicServer.DisableAdmissionControl();
+        publicServer.DisableAdmissionControl().RequirePublished();
         Ensure(!queued.IsCompleted,
             "ordinary Disable must not cancel an old captured partition waiter");
         publicServer.EnableAdmissionControl(options =>
         {
             ConfigureQueue(options, TimeSpan.FromMinutes(1));
             ConfigurePartitionConcurrency(options, ConnectionSelector, maxPartitions: 4, permitLimit: 1);
-        });
+        }).RequirePublished();
         var reenabled = Current(server);
         Ensure(ReferenceEquals(pool, reenabled.Controller.PartitionStateForTests),
             "compatible re-enable must reuse the latest live namespace instead of splitting capacity");
@@ -697,7 +697,7 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
             concurrency: 2,
             PartitionRateKind.TokenBucket,
             rateLimit: 100_000,
-            idleTimeout: TimeSpan.FromHours(1)));
+            idleTimeout: TimeSpan.FromHours(1))).RequirePublished();
         var kernel = Current(server).Kernel;
         var errors = new ConcurrentQueue<Exception>();
         var stopWorkers = 0;
@@ -745,7 +745,7 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
                 var phase = iteration % 8;
                 if (phase == 6)
                 {
-                    publicServer.DisableAdmissionControl();
+                    publicServer.DisableAdmissionControl().RequirePublished();
                     enabled = false;
                     continue;
                 }
@@ -758,7 +758,7 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
                         concurrency: 2,
                         PartitionRateKind.TokenBucket,
                         rateLimit: 100_000,
-                        idleTimeout: TimeSpan.FromHours(1)));
+                        idleTimeout: TimeSpan.FromHours(1))).RequirePublished();
                     enabled = true;
                     continue;
                 }
@@ -782,7 +782,7 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
                     concurrency,
                     rateKind,
                     rateLimit: phase == 3 ? 50_000 : 100_000,
-                    idleTimeout));
+                    idleTimeout)).RequirePublished();
             }
 
             if (!enabled)
@@ -794,7 +794,7 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
                     concurrency: 2,
                     PartitionRateKind.TokenBucket,
                     rateLimit: 100_000,
-                    idleTimeout: TimeSpan.FromHours(1)));
+                    idleTimeout: TimeSpan.FromHours(1))).RequirePublished();
             }
         }
         finally
@@ -934,19 +934,6 @@ public sealed class AdmissionDynamicPartitionUpdateAdvancedTests
         options.MaxQueuedCalls = 32;
         options.MaxQueuedBytes = 32 * 1024;
         options.MaxQueueDelay = maxQueueDelay;
-    }
-
-    private static Exception? CaptureFailure(Action action)
-    {
-        try
-        {
-            action();
-            return null;
-        }
-        catch (Exception exception)
-        {
-            return exception;
-        }
     }
 
     private static async Task WaitUntilAsync(Func<bool> condition, string scenario)

@@ -8,45 +8,14 @@ using SharpLink.Abstractions;
 
 namespace SharpLink.Benchmarks;
 
-/// <summary>
-/// Isolates the two remaining <c>async ValueTask</c> layers of the client interceptor chain
-/// tracked by issue #199, independent of any full RPC round-trip.
-/// <list type="bullet">
-///   <item><b>Layer 1</b>: <c>RunTypedChainAsync&lt;TResponse&gt;</c> — awaits
-///     <c>InvokeNextAsync</c> and unpacks via <c>SharpLinkClientInvocationResult.GetValue&lt;T&gt;()</c>.</item>
-///   <item><b>Layer 2</b>: <c>InvokeTerminalAsync</c> — awaits the terminal unary invoker and boxes the
-///     response into <see cref="SharpLinkClientInvocationResult"/>.</item>
-///   <item><b>Terminal</b>: <see cref="IValueTaskSource{TResult}"/> (exactly the shape produced by
-///     <c>InvokeUnaryCoreAsync → StartUnaryCall → operation.AsValueTask()</c>).</item>
-/// </list>
-/// The chain bodies are verbatim reproductions of <c>SharpLinkClient.Interceptors.cs</c>
-/// (<c>RunTypedChainAsync</c>, <c>InvokeNextAsync</c> terminal dispatch, <c>InvokeTerminalAsync</c>,
-/// <c>MarkChainSucceeded</c>/<c>MarkTerminalSucceeded</c>/<c>MarkTerminalFailed</c>/
-/// <c>MarkTerminalElapsed</c>/<c>ValidateResult</c>/<c>IsCancellationException</c>) using the real
-/// public <see cref="SharpLinkClientInvocationResult"/>, <see cref="SharpLinkInvocationStatus"/>,
-/// <see cref="SharpLinkErrorCode"/>, and <see cref="SharpLinkException"/> types.
-/// <para>
-/// Two terminal shapes are compared (plus a bare-source control):
-/// a synchronously-completed pooled source (the hot path where the response lands before the await)
-/// and a genuinely suspended source (completes on a thread-pool thread). On the sync path no
-/// <c>async ValueTask</c> state machine is boxed, so the measured allocation is the
-/// <see cref="SharpLinkClientInvocationResult"/> object-box alone; on the suspended path the two
-/// state machines are boxed on top of it, so the delta isolates exactly the cost issue #199 tracks.
-/// </para>
-/// <para>
-/// Scope: this measures the <b>traditional async lowering</b> that ships in the .NET 10 SDK. The
-/// historical runtime-async comparison used issue #199's standalone baremetal net11-bench artifact
-/// and its harness-specific <c>-p:RuntimeAsync=on</c> switch. That artifact is not a current GA run.
-/// For a new comparison, use eng/net11/global.json and the compiler's explicit
-/// <c>Features=runtime-async=on</c> opt-in in the separate net11 project.
-/// </para>
-/// </summary>
+/// <summary>Measures synchronous and suspended typed Client interception over a pooled terminal source.</summary>
 [MemoryDiagnoser]
 [SimpleJob(BenchmarkDotNet.Engines.RunStrategy.Throughput, launchCount: 1, warmupCount: 5, iterationCount: 20)]
 public class InterceptorChainLoweringBenchmarks
 {
-    private readonly SyncCompletedChain _syncChain = new();
-    private readonly SuspendedChain _suspendedChain = new();
+    private readonly RpcGeneratedUnaryInterceptors _chain = new([new(new Forward())], detachedResults: true);
+    private readonly SharpLinkUnaryCallContext _context =
+        new(new RpcMethodDescriptor(1, 1, RpcMethodKind.Unary, true, false, false, null), default, default);
     private readonly CompletedSource _completedSource = new();
     private readonly SuspendedSource _suspendedSource = new();
     private readonly ManualResetEventSlim _controlGate = new(initialState: false);
@@ -55,13 +24,23 @@ public class InterceptorChainLoweringBenchmarks
     [GlobalSetup]
     public void Setup() => _controlContinuation = _controlGate.Set;
 
-    // ---- chain cases ---------------------------------------------------------------
+    [Benchmark]
+    public ValueTask<int> Chain_SyncCompleted() => Invoke(false);
 
     [Benchmark]
-    public ValueTask<int> Chain_SyncCompleted() => _syncChain.InvokeTypedAsync();
+    public ValueTask<int> Chain_Suspended() => Invoke(true);
 
-    [Benchmark]
-    public ValueTask<int> Chain_Suspended() => _suspendedChain.InvokeTypedAsync();
+    private ValueTask<int> Invoke(bool suspend)
+        => _chain.InvokeAsync<int, int, Terminal>(42, _context, new(this, suspend));
+
+    private sealed class Forward : ISharpLinkInterceptor;
+
+    private readonly struct Terminal(InterceptorChainLoweringBenchmarks benchmark, bool suspend)
+        : IRpcGeneratedUnaryTerminal<int, int>
+    {
+        public ValueTask<int> InvokeAsync(int request, SharpLink.Sdk.SharpLinkMetadata? metadata)
+            => suspend ? benchmark.CallSuspended() : benchmark.CallCompleted();
+    }
 
     // ---- control cases (bare IValueTaskSource, no chain) ---------------------------
 
@@ -96,151 +75,10 @@ public class InterceptorChainLoweringBenchmarks
         return awaiter.GetResult();
     }
 
-    // ---------------------------------------------------------------------------------
-    // Verbatim reproduction of the two-layer chain from SharpLinkClient.Interceptors.cs.
-    // The terminal layer (InvokeUnaryWithOptionalRetryAsync → InvokeUnaryCoreAsync →
-    // operation.AsValueTask()) is modelled as the abstract InvokeUnaryTerminalAsync(), which the
-    // two subclasses back with a completed vs suspended IValueTaskSource<int>.
-    // ---------------------------------------------------------------------------------
-
-    private abstract class UnaryChain
-    {
-        private readonly TimeProvider _timeProvider = TimeProvider.System;
-        private readonly InvocationContext _context = new();
-        private long _started;
-
-        public ValueTask<int> InvokeTypedAsync() => RunTypedChainAsync<int>();
-
-        // SharpLinkClient.Interceptors.cs:110-129 (verbatim body, terminal inlined to
-        // InvokeNextAsync → InvokeTerminalAsync for the zero-interceptor chain).
-        private async ValueTask<TResult> RunTypedChainAsync<TResult>()
-        {
-            _started = _timeProvider.GetTimestamp();
-            try
-            {
-                var result = await InvokeNextAsync(_context).ConfigureAwait(false);
-                ValidateResult(result);
-                MarkChainSucceeded(_context);
-                return result.GetValue<TResult>();
-            }
-            catch (Exception exception)
-            {
-                MarkTerminalFailed(_context, exception);
-                throw;
-            }
-            finally
-            {
-                MarkTerminalElapsed(_context);
-            }
-        }
-
-        // SharpLinkClient.Interceptors.cs:157-162 — zero interceptors → terminal directly.
-        private ValueTask<SharpLinkClientInvocationResult> InvokeNextAsync(InvocationContext context)
-            => InvokeTerminalAsync(context);
-
-        // SharpLinkClient.Interceptors.cs:438-459 (verbatim body; ResolveCallControl +
-        // InvokeUnaryWithOptionalRetryAsync collapsed to the abstract terminal call).
-        private async ValueTask<SharpLinkClientInvocationResult> InvokeTerminalAsync(InvocationContext context)
-        {
-            try
-            {
-                var response = await InvokeUnaryTerminalAsync().ConfigureAwait(false);
-                MarkTerminalSucceeded(context);
-                return new SharpLinkClientInvocationResult(response);
-            }
-            catch (Exception exception)
-            {
-                MarkTerminalFailed(context, exception);
-                throw;
-            }
-            finally
-            {
-                MarkTerminalElapsed(context);
-            }
-        }
-
-        // Stands in for InvokeUnaryWithOptionalRetryAsync → InvokeUnaryCoreAsync → operation.AsValueTask().
-        protected abstract ValueTask<int> InvokeUnaryTerminalAsync();
-
-        // SharpLinkClient.Interceptors.cs:431-436 (UnaryInterceptorState.ValidateResult, verbatim
-        // body with the null check elided: for TResponse=int, default(TResponse) is null is false).
-        protected void ValidateResult(SharpLinkClientInvocationResult result)
-            => _ = result.GetValue<int>();
-
-        // SharpLinkClient.Interceptors.cs:131-135.
-        protected void MarkChainSucceeded(InvocationContext context)
-        {
-            if (context.Status == SharpLinkInvocationStatus.Pending)
-                context.Status = SharpLinkInvocationStatus.Succeeded;
-        }
-
-        // SharpLinkClient.Interceptors.cs:372-373.
-        protected void MarkTerminalSucceeded(InvocationContext context)
-            => context.Status = SharpLinkInvocationStatus.Succeeded;
-
-        // SharpLinkClient.Interceptors.cs:375-390.
-        protected void MarkTerminalFailed(InvocationContext context, Exception exception)
-        {
-            if (IsCancellationException(exception))
-            {
-                context.Status = SharpLinkInvocationStatus.Cancelled;
-                context.ErrorCode = SharpLinkErrorCode.Cancelled;
-            }
-            else
-            {
-                context.Status = SharpLinkInvocationStatus.Failed;
-                context.ErrorCode = exception is SharpLinkException sharpLinkException
-                    ? sharpLinkException.Code
-                    : SharpLinkErrorCode.Internal;
-            }
-            context.Exception = exception;
-        }
-
-        // SharpLinkClient.Interceptors.cs:392-393.
-        protected void MarkTerminalElapsed(InvocationContext context)
-            => context.Elapsed = _timeProvider.GetElapsedTime(_started);
-
-        // SharpLinkClient.Interceptors.cs:400-402.
-        private static bool IsCancellationException(Exception exception)
-            => exception is OperationCanceledException or
-               SharpLinkException { Code: SharpLinkErrorCode.Cancelled };
-    }
-
-    private sealed class SyncCompletedChain : UnaryChain
-    {
-        private readonly CompletedSource _source = new();
-
-        [MethodImpl(MethodImplOptions.NoInlining)]
-        protected override ValueTask<int> InvokeUnaryTerminalAsync() => _source.AsValueTask();
-    }
-
-    private sealed class SuspendedChain : UnaryChain
-    {
-        private readonly SuspendedSource _source = new();
-
-        [MethodImpl(MethodImplOptions.NoInlining)]
-        protected override ValueTask<int> InvokeUnaryTerminalAsync() => _source.AsValueTask();
-    }
-
-    /// <summary>
-    /// Mutable control data of one intercepted call, mirroring
-    /// <see cref="SharpLinkClientInvocationContext"/> (its constructor is internal, so the
-    /// benchmark reproduces only the fields the chain mutates). Allocated once per chain and reused;
-    /// its per-call allocation is already attributed separately by
-    /// <see cref="InterceptorAttributionEvidenceRunner"/>.
-    /// </summary>
-    private sealed class InvocationContext
-    {
-        public SharpLinkInvocationStatus Status;
-        public SharpLinkErrorCode? ErrorCode;
-        public Exception? Exception;
-        public TimeSpan Elapsed;
-    }
-
     /// <summary>
     /// A pooled <see cref="IValueTaskSource{TResult}"/> that is already completed when the chain
     /// runs. Mirrors the hot loopback case where the response lands before the caller resumes, so
-    /// only the chain's own (box + sync overhead) is measured.
+    /// only the chain's own dispatch overhead is measured.
     /// </summary>
     private sealed class CompletedSource : IValueTaskSource<int>
     {

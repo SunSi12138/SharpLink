@@ -29,12 +29,12 @@ public sealed class ServerCallCapacityRuntimeUpdateTests
             server.TryAcquireCall(third) == ServerCallAdmissionResult.ServerCapacityExhausted,
             "the initial server target must reject a third connection");
 
-        server.UpdateCallCapacity(4, 3);
+        server.UpdateCallCapacity(4, 3).RequirePublished();
         Ensure(
             server.TryAcquireCall(third) == ServerCallAdmissionResult.Acquired,
             "server growth must expose the additional slot immediately");
 
-        server.UpdateCallCapacity(4, 1);
+        server.UpdateCallCapacity(4, 1).RequirePublished();
         Ensure(server.ActiveCallCountForDiagnostics == 3, "shrink must not preempt active calls");
         Ensure(
             server.TryAcquireCall(fourth) == ServerCallAdmissionResult.ServerCapacityExhausted,
@@ -71,11 +71,11 @@ public sealed class ServerCallCapacityRuntimeUpdateTests
             server.TryAcquireCall(connection) == ServerCallAdmissionResult.PerConnectionCapacityExhausted,
             "the initial per-connection target must reject a second call");
 
-        server.UpdateCallCapacity(3, 8);
+        server.UpdateCallCapacity(3, 8).RequirePublished();
         Ensure(server.TryAcquireCall(connection) == ServerCallAdmissionResult.Acquired, "second call after growth");
         Ensure(server.TryAcquireCall(connection) == ServerCallAdmissionResult.Acquired, "third call after growth");
 
-        server.UpdateCallCapacity(1, 8);
+        server.UpdateCallCapacity(1, 8).RequirePublished();
         Ensure(connection.ActiveCalls == 3, "per-connection shrink must not preempt active calls");
         Ensure(
             server.TryAcquireCall(connection) == ServerCallAdmissionResult.PerConnectionCapacityExhausted,
@@ -111,7 +111,7 @@ public sealed class ServerCallCapacityRuntimeUpdateTests
             timeProvider,
             maxConcurrentCalls: 1);
 
-        server.UpdateCallCapacity(3, 8);
+        server.UpdateCallCapacity(3, 8).RequirePublished();
         Ensure(
             server.TryAcquireCall(connection) == ServerCallAdmissionResult.Acquired,
             "growth acquisition must raise the existing connection scheduler ceiling before ownership");
@@ -182,7 +182,7 @@ public sealed class ServerCallCapacityRuntimeUpdateTests
 
         var failure = await Assert.ThrowsAsync(() =>
         {
-            server.UpdateCallCapacity(3, 0);
+            server.UpdateCallCapacity(3, 0).RequirePublished();
             return Task.CompletedTask;
         });
 
@@ -218,7 +218,7 @@ public sealed class ServerCallCapacityRuntimeUpdateTests
                 for (var index = 0; index < 10000; index++)
                 {
                     var target = (index & 1) == 0 ? 1 : 64;
-                    server.UpdateCallCapacity(target, target);
+                    server.UpdateCallCapacity(target, target).RequirePublished();
                 }
             }
             catch (Exception exception)
@@ -267,13 +267,8 @@ public sealed class ServerCallCapacityRuntimeUpdateTests
             maxConcurrentCallsPerServer: 4);
         SetServerState(server, draining: true);
 
-        var failure = await Assert.ThrowsAsync(() =>
-        {
-            server.UpdateCallCapacity(3, 6);
-            return Task.CompletedTask;
-        });
-
-        await Assert.That(failure).IsTypeOf<InvalidOperationException>();
+        var result = server.UpdateCallCapacity(3, 6);
+        await Assert.That(result.FailureCode).IsEqualTo(SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed);
         await Assert.That(server.MaxConcurrentCallsPerConnectionForDiagnostics).IsEqualTo(2);
         await Assert.That(server.MaxConcurrentCallsPerServerForDiagnostics).IsEqualTo(4);
     }
@@ -286,13 +281,8 @@ public sealed class ServerCallCapacityRuntimeUpdateTests
             maxConcurrentCallsPerServer: 4);
 
         await server.StopAsync(TimeSpan.Zero);
-        var failure = await Assert.ThrowsAsync(() =>
-        {
-            server.UpdateCallCapacity(3, 6);
-            return Task.CompletedTask;
-        });
-
-        await Assert.That(failure).IsTypeOf<InvalidOperationException>();
+        var result = server.UpdateCallCapacity(3, 6);
+        await Assert.That(result.FailureCode).IsEqualTo(SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed);
         await Assert.That(server.MaxConcurrentCallsPerConnectionForDiagnostics).IsEqualTo(2);
         await Assert.That(server.MaxConcurrentCallsPerServerForDiagnostics).IsEqualTo(4);
     }

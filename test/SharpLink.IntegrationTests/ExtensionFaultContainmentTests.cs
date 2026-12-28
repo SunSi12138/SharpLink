@@ -17,7 +17,7 @@ public sealed class ExtensionFaultContainmentTests
         Ensure(failure is InvalidOperationException &&
                failure.Message.Contains("before next", StringComparison.Ordinal),
             "client interceptor before-next fault should remain the authoritative local failure");
-        Ensure(interceptor.FailedContext is
+        Ensure(interceptor.FailureObservation is
         {
             Status: SharpLinkInvocationStatus.Failed,
             ErrorCode: SharpLinkErrorCode.Internal,
@@ -47,8 +47,10 @@ public sealed class ExtensionFaultContainmentTests
         Ensure(service.InvocationCount == before + 1,
             "after-next fault must execute the terminal RPC exactly once");
         Ensure(outer.Calls == 1, "nested outer interceptor should execute exactly once");
-        Ensure(inner.FailedContext is { Status: SharpLinkInvocationStatus.Failed },
-            "nested client context should be terminal Failed");
+        Ensure(inner.FailureObservation is { Status: SharpLinkInvocationStatus.Failed } &&
+               ReferenceEquals(inner.FailureObservation, outer.Observation) &&
+               ReferenceEquals(outer.Observation?.Exception, failure),
+            "both stages must observe the same terminal client failure");
         await harness.AssertReusableAsync("client interceptor after next");
     }
 
@@ -67,7 +69,7 @@ public sealed class ExtensionFaultContainmentTests
             var failure = await CaptureFailureAsync(harness.Service.EchoAsync(30).AsTask());
             Ensure(failure is SharpLinkException { Code: SharpLinkErrorCode.FailedPrecondition },
                 $"server interceptor {(afterNext ? "after" : "before")}-next public mapping");
-            Ensure(interceptor.FailedContext is
+            Ensure(interceptor.FailureObservation is
             {
                 Status: SharpLinkInvocationStatus.Failed,
                 ErrorCode: SharpLinkErrorCode.FailedPrecondition
@@ -348,7 +350,7 @@ public sealed class ExtensionFaultContainmentTests
             throw new Exception($"assert failed: {name}");
     }
 
-    private sealed class AlternatingClientInterceptorFault : ISharpLinkClientInterceptor
+    private sealed class AlternatingClientInterceptorFault : ISharpLinkInterceptor
     {
         private int _calls;
         private int _faults;
@@ -360,18 +362,17 @@ public sealed class ExtensionFaultContainmentTests
 
         internal void StopFaulting() => Volatile.Write(ref _faulting, 0);
 
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             var call = Interlocked.Increment(ref _calls);
             if (Volatile.Read(ref _faulting) == 0 || (call & 1) == 0)
             {
                 Interlocked.Increment(ref _successes);
-                return next(context);
+                return next.InvokeAsync(request);
             }
             Interlocked.Increment(ref _faults);
-            return ValueTask.FromException<SharpLinkClientInvocationResult>(
+            return ValueTask.FromException<TResponse>(
                 new InvalidOperationException("injected alternating interceptor failure"));
         }
     }

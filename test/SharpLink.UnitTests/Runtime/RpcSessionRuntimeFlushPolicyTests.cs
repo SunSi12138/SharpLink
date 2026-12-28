@@ -45,7 +45,7 @@ public sealed partial class RpcSessionRuntimeFlushPolicyTests
 
             clock.Advance(TimeSpan.FromSeconds(30));
             var read = await readTask.WaitAsync(TimeSpan.FromSeconds(2));
-            Ensure(read.Buffer.Length == ProtocolV2Constants.HeaderBytes + 64,
+            Ensure(read.Buffer.Length == ProtocolV3Constants.HeaderBytes + 64,
                 "the original deadline must publish the complete retained frame");
             output.Reader.AdvanceTo(read.Buffer.End);
             await session.FlushSendQueueAsync();
@@ -143,7 +143,7 @@ public sealed partial class RpcSessionRuntimeFlushPolicyTests
                 "the first flush decision must see the update made by the batch clock");
             Ensure(policy.Publish(1, TimeSpan.FromSeconds(30)), "lower the threshold to release the batch");
             var read = await readTask.WaitAsync(TimeSpan.FromSeconds(2));
-            Ensure(read.Buffer.Length == ProtocolV2Constants.HeaderBytes + 64, "exactly one frame must be flushed");
+            Ensure(read.Buffer.Length == ProtocolV3Constants.HeaderBytes + 64, "exactly one frame must be flushed");
             output.Reader.AdvanceTo(read.Buffer.End);
         }
         finally

@@ -1,7 +1,7 @@
 using System.Reflection;
 using System.Runtime.Loader;
 
-namespace SharpLink.Abstractions;
+namespace SharpLink.Abstractions.Generated;
 
 /// <summary>Maps one contract-owning assembly to a multi-cluster slot.</summary>
 public sealed record SharpLinkGeneratedClusterAssemblyRoute(

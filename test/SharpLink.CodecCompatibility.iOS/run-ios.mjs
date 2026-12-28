@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import { writeSync } from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
@@ -9,6 +10,17 @@ const builtinRawCategory = 'builtin-semantic-raw';
 const probeTimeoutMs = Number(process.env.SHARPLINK_IOS_PROBE_TIMEOUT_MS ?? 300_000);
 const maxProbeAttempts = Number(process.env.SHARPLINK_IOS_PROBE_ATTEMPTS ?? 2);
 const probeTimeoutCode = 'SHARPLINK_IOS_PROBE_TIMEOUT';
+const simulator = process.env.IOS_SIMULATOR_UDID || 'booted';
+const udidPattern = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+const commandTimeoutMs = Number(process.env.SHARPLINK_IOS_SIMCTL_TIMEOUT_MS ?? 180_000);
+if (!Number.isSafeInteger(commandTimeoutMs) || commandTimeoutMs < 1 || commandTimeoutMs > 180_000) {
+    throw new Error('SHARPLINK_IOS_SIMCTL_TIMEOUT_MS must be between 1 and 180000.');
+}
+
+function trace(message) {
+    // Flush before blocking in spawnSync, even when the runner pipes output to tee.
+    writeSync(2, `[${new Date().toISOString()}] [iOS] ${message}\n`);
+}
 
 async function findManifestFiles(root) {
     const found = [];
@@ -77,25 +89,68 @@ async function writeCorpus(envelope, outputDirectory) {
     }
 }
 
-function simctl(args, env = process.env) {
-    const result = spawnSync('xcrun', ['simctl', ...args], { encoding: 'utf8', env });
-    if (result.status !== 0) {
-        throw new Error(`xcrun simctl ${args.join(' ')} failed (${result.status}):\n${result.stdout ?? ''}\n${result.stderr ?? ''}`);
+function simctl(args, { env = process.env, timeout = commandTimeoutMs, optional = false } = {}) {
+    const command = `xcrun simctl ${args.join(' ')}`;
+    trace(`Starting ${command} (limit ${timeout} ms)`);
+    const start = performance.now();
+    const result = spawnSync('xcrun', ['simctl', ...args], {
+        encoding: 'utf8', env, timeout, killSignal: 'SIGKILL'
+    });
+    const elapsed = Math.round(performance.now() - start);
+    const status = `exit=${result.status} signal=${result.signal} error=${result.error?.code ?? 'none'}`;
+    trace(`Finished simctl ${args[0]} in ${elapsed} ms (${status})`);
+    if (result.error || result.status !== 0) {
+        const failure = `${command} failed (${status}):\n${result.error?.message ?? ''}\n${result.stdout ?? ''}\n${result.stderr ?? ''}`;
+        if (!optional) throw new Error(`Simulator command failure: ${failure}`, { cause: result.error });
+        trace(`Best-effort ${failure}`);
     }
     return result.stdout ?? '';
 }
 
-function simctlDiagnostic(args) {
-    const result = spawnSync('xcrun', ['simctl', ...args], {
-        encoding: 'utf8',
-        timeout: 15_000
-    });
-    return [
-        `$ xcrun simctl ${args.join(' ')}`,
-        `exit=${result.status ?? 'timeout'}`,
-        result.stdout ?? '',
-        result.stderr ?? ''
-    ].join('\n');
+function remainingMs(deadline, stage = 'boot') {
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) throw new Error(`Simulator ${stage} time budget exhausted.`);
+    return remaining;
+}
+
+function availableDevices(deadline) {
+    const args = ['list', 'devices', 'available', '-j'];
+    // Reserve half of this read's budget for one fresh xcrun process if it hangs.
+    const timeout = Math.min(commandTimeoutMs, Math.ceil(remainingMs(deadline) / 2));
+    let output;
+    try {
+        output = simctl(args, { timeout });
+    } catch (error) {
+        if (error.cause?.code !== 'ETIMEDOUT') throw error;
+        trace(`${error.message}\nRetrying the timed-out device list once.`);
+        output = simctl(args, { timeout: Math.min(commandTimeoutMs, remainingMs(deadline)) });
+    }
+    return JSON.parse(output).devices;
+}
+
+async function bootSimulator(envFile) {
+    // The workflow allows five minutes. Reserve 15 s for setup and log collection.
+    const start = performance.now();
+    const deadline = start + 285_000;
+    for (const [runtime, candidates] of Object.entries(availableDevices(start + 60_000))) {
+        if (!runtime.includes('iOS')) continue;
+        const phone = candidates.find(device => device.isAvailable && device.name?.startsWith('iPhone')
+            && udidPattern.test(device.udid));
+        if (!phone) continue;
+        trace(`Selected ${phone.name} ${phone.udid} on ${runtime} (${phone.state})`);
+        // bootstatus waits for this device's services. A second global inventory can
+        // hang after startup. Installation and both probes must use this exact UDID.
+        const output = simctl(['bootstatus', phone.udid, '-b'], { timeout: remainingMs(deadline) });
+        trace(`bootstatus succeeded for ${phone.udid}: ${output.trim()}`);
+        await fs.appendFile(envFile, `IOS_SIMULATOR_UDID=${phone.udid}\n`);
+        return;
+    }
+    throw new Error('No available iPhone simulator found.');
+}
+
+function terminate() {
+    // The app is normally absent before the first launch. Never mask a probe failure.
+    simctl(['terminate', simulator, bundleId], { timeout: 10_000, optional: true });
 }
 
 function delay(milliseconds) {
@@ -103,45 +158,94 @@ function delay(milliseconds) {
 }
 
 async function waitForResult(resultPath, launchOutput) {
-    const deadline = Date.now() + probeTimeoutMs;
-    while (Date.now() < deadline) {
+    const start = performance.now();
+    let nextUpdate = 30_000;
+    trace(`Waiting up to ${probeTimeoutMs} ms for ${resultPath}`);
+    while (performance.now() - start < probeTimeoutMs) {
         try {
-            return await fs.readFile(resultPath, 'utf8');
+            const result = await fs.readFile(resultPath, 'utf8');
+            trace(`Read probe result after ${Math.round(performance.now() - start)} ms`);
+            return result;
         } catch (error) {
             if (error?.code !== 'ENOENT') throw error;
+        }
+        if (performance.now() - start >= nextUpdate) {
+            trace(`Waiting for probe result after ${nextUpdate / 1000} s`);
+            nextUpdate += 30_000;
         }
         await delay(250);
     }
 
-    const diagnostics = [
-        `simctl launch output:\n${launchOutput}`,
-        simctlDiagnostic(['list', 'devices']),
-        simctlDiagnostic(['get_app_container', 'booted', bundleId, 'app']),
-        simctlDiagnostic(['get_app_container', 'booted', bundleId, 'data']),
-        simctlDiagnostic([
-            'spawn', 'booted', 'log', 'show',
+    trace(`Probe result timed out after launch: ${launchOutput.trim()}`);
+    for (const args of [
+        ['list', 'devices'],
+        ['get_app_container', simulator, bundleId, 'app'],
+        ['get_app_container', simulator, bundleId, 'data'],
+        [
+            'spawn', simulator, 'log', 'show',
             '--last', '5m',
             '--style', 'compact',
             '--predicate', 'process CONTAINS[c] "SharpLink" OR eventMessage CONTAINS[c] "SharpLink codec"'
-        ])
-    ].join('\n\n');
+        ]
+    ]) {
+        trace(simctl(args, { timeout: 15_000, optional: true }));
+    }
     const error = new Error(
-        `iOS simulator probe timed out after ${probeTimeoutMs} ms waiting for container result file.\n${diagnostics}`);
+        `iOS simulator probe timed out after ${probeTimeoutMs} ms waiting for container result file.`);
     error.code = probeTimeoutCode;
     throw error;
 }
 
+function validateProbeResult(parsed, mode, commit, sdkVersion, targetFramework) {
+    const identity = mode === 'produce' ? parsed?.manifest : parsed?.consumer;
+    const entries = mode === 'produce' ? identity?.cases : parsed?.results;
+    const architecture = /\/iossimulator-(arm64|x64)$/.exec(targetFramework)?.[1];
+    if (parsed?.schemaVersion !== 1 || identity?.schemaVersion !== 1 ||
+        identity.sharpLinkCommit !== commit || identity.sdkVersion !== sdkVersion ||
+        identity.targetFramework !== targetFramework || identity.os !== 'ios' ||
+        identity.executionEnvironment !== 'simulator' ||
+        (architecture && identity.processArchitecture !== architecture)) {
+        throw new Error(`Unexpected iOS ${mode} identity for ${targetFramework} at ${commit} with SDK ${sdkVersion}.`);
+    }
+    if (!Array.isArray(entries) || entries.length === 0) {
+        throw new Error(`Missing iOS ${mode} evidence.`);
+    }
+}
+
+async function appDataContainer(deadline) {
+    const args = ['get_app_container', simulator, bundleId, 'data'];
+    // A hung process can take longer to exit than its timeout. Charge the actual
+    // elapsed time before starting another read against the same concrete device.
+    const lookup = () => simctl(args, {
+        timeout: Math.min(commandTimeoutMs, remainingMs(deadline, 'data-container lookup'))
+    }).trim();
+    let container;
+    try {
+        container = lookup();
+    } catch (error) {
+        if (error.cause?.code !== 'ETIMEDOUT' || !udidPattern.test(simulator)) throw error;
+        trace(`${error.message}\nRetrying the timed-out data-container lookup once for ${simulator}.`);
+        container = lookup();
+    }
+    if (!container) throw new Error('simctl returned an empty iOS app data-container path.');
+    if (!path.isAbsolute(container) || /[\r\n]/.test(container) || !(await fs.stat(container)).isDirectory()) {
+        throw new Error(`Invalid iOS app data-container path: ${container}`);
+    }
+    return container;
+}
+
 async function runIos(mode, producerRoot, outputPath, commit, sdkVersion, targetFramework) {
+    // Leave ten of the workflow's sixteen minutes for launch, results and diagnostics.
+    const containerDeadline = performance.now() + 360_000;
+    trace(`Starting ${mode} for ${targetFramework} on ${simulator}`);
     const input = mode === 'verify' ? JSON.stringify(await loadEnvelopes(producerRoot)) : null;
 
-    const dataContainer = simctl(['get_app_container', 'booted', bundleId, 'data']).trim();
-    if (!dataContainer) throw new Error('simctl returned an empty iOS app data-container path.');
+    const dataContainer = await appDataContainer(containerDeadline);
     const documentsDirectory = path.join(dataContainer, 'Documents');
     const inputPath = path.join(documentsDirectory, inputFileName);
     const resultPath = path.join(documentsDirectory, resultFileName);
     await fs.mkdir(documentsDirectory, { recursive: true });
     await fs.rm(inputPath, { force: true });
-    if (input !== null) await fs.writeFile(inputPath, input, 'utf8');
 
     const launchEnv = {
         ...process.env,
@@ -154,20 +258,19 @@ async function runIos(mode, producerRoot, outputPath, commit, sdkVersion, target
     let resultText;
     try {
         for (let attempt = 1; attempt <= maxProbeAttempts; attempt++) {
-            try { simctl(['terminate', 'booted', bundleId]); } catch {}
-            await fs.rm(resultPath, { force: true });
-            if (input !== null) await fs.writeFile(inputPath, input, 'utf8');
-
+            // Launch already replaces a running process. Stop a timed-out probe before the retry delay.
             if (attempt > 1) {
-                console.warn(`Retrying iOS simulator probe (${attempt}/${maxProbeAttempts}) after timeout.`);
+                terminate();
+                trace(`Retrying iOS simulator probe (${attempt}/${maxProbeAttempts}) after timeout.`);
                 await delay(3_000);
             }
 
+            await fs.rm(resultPath, { force: true });
+            if (input !== null) await fs.writeFile(inputPath, input, 'utf8');
             const launchOutput = simctl(
-                ['launch', '--terminate-running-process', 'booted', bundleId],
-                launchEnv);
-            console.log(`iOS simulator launch attempt ${attempt}/${maxProbeAttempts}: ${launchOutput.trim()}`);
-            console.log(`iOS simulator data container: ${dataContainer}`);
+                ['launch', '--terminate-running-process', simulator, bundleId],
+                { env: launchEnv });
+            trace(`iOS simulator launch attempt ${attempt}/${maxProbeAttempts}: ${launchOutput.trim()}`);
 
             try {
                 resultText = await waitForResult(resultPath, launchOutput);
@@ -176,8 +279,7 @@ async function runIos(mode, producerRoot, outputPath, commit, sdkVersion, target
                 if (error?.code !== probeTimeoutCode || attempt === maxProbeAttempts) {
                     throw error;
                 }
-                console.warn(error.message);
-                try { simctl(['terminate', 'booted', bundleId]); } catch {}
+                trace(error.message);
             }
         }
 
@@ -187,37 +289,45 @@ async function runIos(mode, producerRoot, outputPath, commit, sdkVersion, target
 
         const parsed = JSON.parse(resultText);
         if (parsed?.portableProbeError) {
-            throw new Error(parsed.portableProbeError);
+            throw new Error(`iOS probe reported a failure: ${parsed.portableProbeError}`);
         }
+        validateProbeResult(parsed, mode, commit, sdkVersion, targetFramework);
         if (mode === 'produce') {
             await writeCorpus(parsed, outputPath);
-            console.log(`iOS simulator producer wrote ${parsed.manifest?.cases?.length ?? 0} fixtures for ${parsed.manifest?.platformTag}.`);
+            trace(`iOS simulator producer wrote ${parsed.manifest?.cases?.length ?? 0} fixtures for ${parsed.manifest?.platformTag}.`);
         } else {
             await fs.mkdir(path.dirname(outputPath), { recursive: true });
             await fs.writeFile(outputPath, JSON.stringify(parsed, null, 2) + '\n', 'utf8');
             const blocking = (parsed.results ?? []).filter(item => item.blocking).length;
-            console.log(`iOS simulator consumer verified ${parsed.results?.length ?? 0} entries; blocking failures: ${blocking}.`);
+            trace(`iOS simulator consumer verified ${parsed.results?.length ?? 0} entries; blocking failures: ${blocking}.`);
             if (blocking !== 0) process.exitCode = 1;
         }
     } finally {
-        try { simctl(['terminate', 'booted', bundleId]); } catch {}
+        terminate();
     }
 }
 
-const args = process.argv.slice(2);
-const mode = args[0];
-if (mode === 'produce' && args.length === 5) {
-    runIos('produce', null, args[1], args[2], args[3], args[4]).catch(error => {
-        console.error(error.stack ?? error);
-        process.exitCode = 1;
-    });
-} else if (mode === 'verify' && args.length === 6) {
-    runIos('verify', args[1], args[2], args[3], args[4], args[5]).catch(error => {
-        console.error(error.stack ?? error);
-        process.exitCode = 1;
-    });
-} else {
-    console.error('Usage: run-ios.mjs produce <corpus-output> <commit> <sdk> <target-framework>');
-    console.error('   or: run-ios.mjs verify <producer-root> <report-output> <commit> <sdk> <target-framework>');
-    process.exit(2);
+const [mode, ...args] = process.argv.slice(2);
+try {
+    if (process.env.GITHUB_ACTIONS === 'true' && ['install', 'produce', 'verify'].includes(mode)
+        && !udidPattern.test(simulator)) {
+        throw new Error('Expected IOS_SIMULATOR_UDID from the successful boot step.');
+    }
+    if (mode === 'boot' && args.length === 1) {
+        await bootSimulator(args[0]);
+    } else if (mode === 'install' && args.length === 1) {
+        simctl(['install', simulator, args[0]], { timeout: 300_000 });
+    } else if (mode === 'produce' && args.length === 4) {
+        await runIos(mode, null, ...args);
+    } else if (mode === 'verify' && args.length === 5) {
+        await runIos(mode, ...args);
+    } else {
+        console.error('Usage: run-ios.mjs boot <github-env-file> | install <app>');
+        console.error('   or: run-ios.mjs produce <corpus-output> <commit> <sdk> <target-framework>');
+        console.error('   or: run-ios.mjs verify <producer-root> <report-output> <commit> <sdk> <target-framework>');
+        process.exitCode = 2;
+    }
+} catch (error) {
+    trace(error.stack ?? error);
+    process.exitCode = 1;
 }

@@ -57,7 +57,7 @@ public interface IShapes : IService
         var manifest = generated.Single(text => text.Contains("public const string CompileTimeDescriptor", StringComparison.Ordinal));
         Ensure(CountOccurrences(manifest, "PoolingAsyncValueTaskMethodBuilder") == 1 &&
                manifest.Contains(".IsCollectible;", StringComparison.Ordinal) &&
-               manifest.Contains("__collectibleAckOwner ? global::SharpLink.Abstractions.RpcInvocationExtensions.AsVoid(pending)", StringComparison.Ordinal),
+               manifest.Contains("__collectibleAckOwner ? global::SharpLink.Abstractions.Generated.RpcInvocationExtensions.AsVoid(pending)", StringComparison.Ordinal),
             "emit one private pooled state machine, with the ordinary adapter for collectible manifests");
         var manifestWithoutAck = RunGeneratorAndGetSources(contract, reference)
             .Single(text => text.Contains("public const string CompileTimeDescriptor", StringComparison.Ordinal));
@@ -133,17 +133,17 @@ public interface IAbi4Service : SharpLink.Sdk.IService
             text.Contains("ISharpLinkGeneratedAssemblyManifest", StringComparison.Ordinal));
         var allGenerated = string.Join("\n", generated);
 
-        Ensure(manifest.Contains("public int ApiVersion => 5;", StringComparison.Ordinal) &&
-               manifest.Contains("public int ProtocolVersion => 2;", StringComparison.Ordinal),
-            "the Generator must own literal API 5 / Protocol 2 stamps");
+        Ensure(manifest.Contains("public int ApiVersion => 6;", StringComparison.Ordinal) &&
+               manifest.Contains("public int ProtocolVersion => 3;", StringComparison.Ordinal),
+            "the Generator must own literal API 6 / Protocol 3 stamps");
         Ensure(manifest.Contains("SharpLinkGeneratedAssemblyManifestAttribute(", StringComparison.Ordinal) &&
-               manifest.Contains(", 5, 2,", StringComparison.Ordinal) &&
-               manifest.Contains("sharplink-3.0-api5-prepared-contract-v1", StringComparison.Ordinal),
+               manifest.Contains(", 6, 3,", StringComparison.Ordinal) &&
+               manifest.Contains("sharplink-4.0-api6-route64-schema-v1", StringComparison.Ordinal),
             "the manifest locator must describe the API, Protocol, and exact ABI identity before materialization");
         Ensure(!manifest.Contains("SharpLinkGeneratedManifestVersions", StringComparison.Ordinal),
             "producer stamps must not read consumer-owned Runtime constants");
         Ensure(stub.Contains("IRpcGeneratedServerBridge bridge", StringComparison.Ordinal),
-            "API 4 stubs must depend on the whole-stream server bridge");
+            "API 6 stubs must depend on the whole-stream server bridge");
         Ensure(stub.Contains("IBufferWriter<byte> output", StringComparison.Ordinal),
             "response payload output must be narrowed to IBufferWriter<byte>");
         Ensure(stub.Contains("internal __Stub_", StringComparison.Ordinal) &&
@@ -171,6 +171,26 @@ public interface IAbi4Service : SharpLink.Sdk.IService
                           terminal.IndexOf("impl.", StringComparison.Ordinal) > deadline;
                }),
             "each typed continuation rechecks entry and deadline before calling user code");
+        // Upload, Duplex and OneWay each have both a direct and an
+        // intercepted path. No route may be typed before the chain proceeds.
+        const string createInput = "bridge.CreateInboundStream(";
+        var inputDispatches = dispatchMethods.Select(method => method.Body!.ToString())
+            .Where(body => body.Contains(createInput, StringComparison.Ordinal)).ToArray();
+        Ensure(inputDispatches.Length == 3 && inputDispatches.All(body =>
+        {
+            var chain = body.IndexOf("__unary.InvokeUnary<", StringComparison.Ordinal);
+            return chain >= 0 && chain < body.IndexOf(createInput, StringComparison.Ordinal);
+        }), "interceptors must be able to short-circuit before input activation");
+        var inputTerminals = continuations.Where(body => body.Contains(createInput, StringComparison.Ordinal)).ToArray();
+        Ensure(inputTerminals.Length == 3 && inputTerminals.Sum(body => CountOccurrences(body, createInput)) == 4 &&
+               inputTerminals.All(body =>
+               {
+                   var firstInput = body.IndexOf(createInput, StringComparison.Ordinal);
+                   var lastInput = body.LastIndexOf(createInput, StringComparison.Ordinal);
+                   var afterReplay = body.IndexOf("bridge.EnsureUserCodeEntry(", lastInput, StringComparison.Ordinal);
+                   return body.IndexOf(entryGuard, StringComparison.Ordinal) < firstInput &&
+                          afterReplay > lastInput && afterReplay < body.IndexOf("impl.", StringComparison.Ordinal);
+               }), "each intercepted input needs one activation between the entry and post-replay cancellation checks");
         var lastUploadRoute = stub.IndexOf("bridge.CreateInboundStream(requestId, (ushort)2,", StringComparison.Ordinal);
         var accepted = lastUploadRoute < 0
             ? -1
@@ -184,7 +204,7 @@ public interface IAbi4Service : SharpLink.Sdk.IService
                  })
         {
             Ensure(!stub.Contains(forbidden, StringComparison.Ordinal),
-                $"API 4 Stub leaked forbidden Runtime ABI token '{forbidden}'");
+                $"API 6 Stub leaked forbidden Runtime ABI token '{forbidden}'");
         }
         Ensure(proxy.Contains("private readonly IRpcContractChannel", StringComparison.Ordinal) &&
                manifest.Contains("(IRpcContractChannel channel, IRpcCodecProvider codecs)", StringComparison.Ordinal) &&
@@ -193,7 +213,7 @@ public interface IAbi4Service : SharpLink.Sdk.IService
         Ensure(!proxy.Contains("using SharpLink.Runtime;", StringComparison.Ordinal),
             "generated Proxy must not acquire a Runtime AssemblyRef through an unused import");
         Ensure(!allGenerated.Contains("SharpLink.Runtime", StringComparison.Ordinal),
-            "no generated API 4 source may reference SharpLink.Runtime");
+            "no generated API 6 source may reference SharpLink.Runtime");
         return Task.CompletedTask;
     }
 

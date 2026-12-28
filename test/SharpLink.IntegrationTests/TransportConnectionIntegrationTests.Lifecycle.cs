@@ -153,7 +153,7 @@ public partial class TransportConnectionIntegrationTests
     public async Task TcpConnectWithoutServerShouldThrowSocketException()
     {
         var port = GetFreePort();
-        var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), port)
 
             .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(500))
@@ -173,7 +173,7 @@ public partial class TransportConnectionIntegrationTests
     public async Task NamedPipeConnectWithoutServerShouldHonorCancellation()
     {
         var pipeName = $"sharplink-int-no-server-{Guid.NewGuid():N}";
-        var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseNamedPipe(pipeName)
 
             .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(500))
@@ -199,7 +199,7 @@ public partial class TransportConnectionIntegrationTests
             return;
 
         var socketPath = GetUniqueUdsPath();
-        var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseUds(socketPath)
 
             .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(500))
@@ -220,7 +220,7 @@ public partial class TransportConnectionIntegrationTests
     public async Task TcpConnectWithCanceledTokenShouldThrowOperationCanceledException()
     {
         var port = GetFreePort();
-        var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), port)
 
             .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(500))

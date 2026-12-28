@@ -7,7 +7,6 @@ namespace SharpLink.Server;
 /// </summary>
 internal sealed class ServerRuntimeComposition
 {
-    private readonly ISharpLinkServerInterceptor[] _interceptors;
     internal UnaryInterceptorStage[] UnaryInterceptors { get; init; } = [];
     private readonly IReadOnlyList<ISharpLinkGeneratedAssemblyManifest> _staticManifests;
 
@@ -23,7 +22,6 @@ internal sealed class ServerRuntimeComposition
         bool authenticationRequired,
         SharpLinkProtocolOptions protocolOptions,
         RpcSessionFlushOptions? rpcSessionFlushOptions,
-        ISharpLinkServerInterceptor[] interceptors,
         IRpcExceptionMapper exceptionMapper,
         ServerServiceCleanup serviceCleanup,
         IServiceProvider serviceProvider,
@@ -44,7 +42,6 @@ internal sealed class ServerRuntimeComposition
         ResponseCompressionPolicy = responseCompressionPolicy ?? throw new ArgumentNullException(nameof(responseCompressionPolicy));
         _ = CompressionSendPolicySnapshot.CreateValidated(ResponseCompressionPolicy);
         ProtocolOptions = protocolOptions ?? throw new ArgumentNullException(nameof(protocolOptions));
-        ArgumentNullException.ThrowIfNull(interceptors);
         ExceptionMapper = exceptionMapper ?? throw new ArgumentNullException(nameof(exceptionMapper));
         ServiceCleanup = serviceCleanup ?? throw new ArgumentNullException(nameof(serviceCleanup));
         ServiceProvider = serviceProvider ?? throw new ArgumentNullException(nameof(serviceProvider));
@@ -53,7 +50,6 @@ internal sealed class ServerRuntimeComposition
         FrameworkTasks = frameworkTasks ?? throw new ArgumentNullException(nameof(frameworkTasks));
         AdmissionController = admissionController ?? throw new ArgumentNullException(nameof(admissionController));
 
-        _interceptors = [.. interceptors];
         for (var index = 0; index < staticManifests.Count; index++)
             _ = staticManifests[index] ?? throw new ArgumentException("Static manifests cannot contain null.", nameof(staticManifests));
         _staticManifests = staticManifests;
@@ -89,7 +85,6 @@ internal sealed class ServerRuntimeComposition
 
     internal RpcSessionFlushOptions? RpcSessionFlushOptions { get; }
 
-    internal ISharpLinkServerInterceptor[] Interceptors => _interceptors;
 
     internal IRpcExceptionMapper ExceptionMapper { get; }
 

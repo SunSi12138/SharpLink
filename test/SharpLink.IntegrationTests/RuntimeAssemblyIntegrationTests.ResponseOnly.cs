@@ -11,7 +11,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         await RegisterAllAsync(harness, plugin);
         var proxy = await PrepareGeneratedServiceAsync(harness.Client, plugin.ContractType);
         var response = new TelemetryIntegrationTests.RejectFirstResponse();
-        harness.Server.TypedInterceptors.Add(SharpLinkInterceptorRegistration.Response(response));
+        harness.Server.TypedInterceptors.Add(SharpLinkInterceptorRegistration.Response<int>(response.OnResponse));
 
         var starts = 0;
         var stops = 0;

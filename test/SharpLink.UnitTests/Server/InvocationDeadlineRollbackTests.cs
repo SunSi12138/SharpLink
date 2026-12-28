@@ -27,7 +27,7 @@ public partial class SharpLinkServerInvocationTests
         var stub = new AdmissionProbeStub(oneWay: false);
         stub.Holder.Complete();
         await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024, clock, logs);
-        harness.Server.UpdateCallCapacity(1, 1);
+        harness.Server.UpdateCallCapacity(1, 1).RequirePublished();
         var dispatcher = new ThrowOnExpirationDispatcher();
         if (failDrain)
             harness.Session.StreamManager.Register(1, 1, dispatcher);
@@ -85,14 +85,14 @@ public partial class SharpLinkServerInvocationTests
         // so the next clock read belongs to the pre-activation check.
         var provider = new TerminalLoopCompressionProvider { BeforeOutput = clock.FailNextOnCurrentThread };
         await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024, clock, logs, compression: provider);
-        harness.Server.EnableAdmissionControl(options => options.Global.UseConcurrency(1));
+        harness.Server.EnableAdmissionControl(options => options.Global.UseConcurrency(1)).RequirePublished();
         var dispatcher = new ThrowOnExpirationDispatcher();
         if (failDrain)
             harness.Session.StreamManager.Register(1, 1, dispatcher);
 
-        const int prefix = ProtocolV2Constants.RequestPrefixBytes + sizeof(long);
+        const int prefix = ProtocolV3Constants.RequestPrefixBytes + sizeof(long);
         var payload = new byte[prefix + sizeof(uint) + 1];
-        BinaryPrimitives.WriteInt64LittleEndian(payload.AsSpan(ProtocolV2Constants.RequestPrefixBytes),
+        BinaryPrimitives.WriteInt64LittleEndian(payload.AsSpan(ProtocolV3Constants.RequestPrefixBytes),
             TimeSpan.FromMinutes(1).Ticks);
         BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(prefix), 64);
         const ProtocolV2FrameFlags flags = ProtocolV2FrameFlags.Compressed | ProtocolV2FrameFlags.HasTimeBudget;

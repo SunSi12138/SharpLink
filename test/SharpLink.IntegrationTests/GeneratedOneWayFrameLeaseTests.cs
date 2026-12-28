@@ -27,7 +27,7 @@ public sealed class GeneratedOneWayFrameLeaseTests
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         await using var server = builder.Build();
         await server.StartAsync(ct);
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseHeartbeat(TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2))
             .UseBufferWriterPool(options => options.MaxPooledWriters = 1)
             .UseTcp(IPAddress.Loopback.ToString(), port).Build();

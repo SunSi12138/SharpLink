@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("packaged_trim_smoke", ROOT / "eng/run-packaged-trim-smoke.py")
 smoke = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(smoke)
-VERSION = "3.0.0"
+VERSION = "4.0.0"
 COMMIT = "a" * 40
 
 
@@ -64,10 +64,25 @@ class PackagedTrimSmokeTests(unittest.TestCase):
                                "TreatWarningsAsErrors": "true", "ILLinkTreatWarningsAsErrors": "true",
                                "IlcTreatWarningsAsErrors": "true"}, "Items": {"ProjectReference": []}}
 
-    def test_complete_eight_package_closure_and_exact_bytes(self):
-        self.assertEqual(16, len(self.manifest()))
+    def test_complete_eleven_package_closure_and_exact_bytes(self):
+        self.assertEqual(22, len(self.manifest()))
         assets, cache = self.assets()
         self.assertEqual(3, len(smoke.verify_assets(assets, cache, self.manifest(), VERSION)))
+
+    def test_legacy_lines_keep_eight_pairs(self):
+        for path in self.feed.iterdir():
+            path.unlink()
+        for name in smoke.LEGACY_PACKAGES:
+            self.package(name, version="3.3.0")
+        self.assertEqual(16, len(smoke.package_manifest(self.feed, "3.3.0", COMMIT)))
+        self.package("SharpLink.Schema", version="3.3.0")
+        with self.assertRaisesRegex(ValueError, "closure mismatch"):
+            smoke.package_manifest(self.feed, "3.3.0", COMMIT)
+
+    def test_cli_tool_does_not_belong_in_library_feed(self):
+        self.package("SharpLink.Cli")
+        with self.assertRaisesRegex(ValueError, "closure mismatch"):
+            self.manifest()
 
     def test_missing_package_rejected(self):
         (self.feed / f"SharpLink.Hosting.{VERSION}.nupkg").unlink()
@@ -103,7 +118,7 @@ class PackagedTrimSmokeTests(unittest.TestCase):
 
     def test_candidate_internal_dependency_accepted(self):
         self.package("SharpLink.Client", dependency=f'<dependency id="SharpLink.Runtime" version="{VERSION}" />')
-        self.assertEqual(16, len(self.manifest()))
+        self.assertEqual(22, len(self.manifest()))
 
     def test_stale_cache_bytes_rejected(self):
         assets, cache = self.assets()

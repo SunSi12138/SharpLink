@@ -6,9 +6,9 @@ internal readonly ref struct PacketScope(IRpcByteBufferWriter writer, PacketToke
 {
     public void Dispose()
     {
-        var bodyLength = writer.WrittenCount - token.StartOffset - ProtocolV2Constants.HeaderBytes;
+        var bodyLength = writer.WrittenCount - token.StartOffset - ProtocolV3Constants.HeaderBytes;
         var span = writer.WrittenSpan;
-        var lengthSlice = span.Slice(token.StartOffset + 1, sizeof(int));
+        var lengthSlice = span.Slice(token.StartOffset + 4, sizeof(int));
         BinaryPrimitives.WriteInt32LittleEndian(lengthSlice, bodyLength);
     }
 }

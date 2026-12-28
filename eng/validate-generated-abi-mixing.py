@@ -36,6 +36,10 @@ ABI_MEMBER = re.compile(
     r"InvokeServerStreamingAsync|InvokeDuplexStreamingAsync|"
     r"SharpLinkGeneratedAssemblyManifestAttribute)\b"
 )
+ABI_NAMESPACE = re.compile(
+    r"error CS0234:\s*The type or namespace name 'Generated' does not exist in the namespace "
+    r"'SharpLink\.Abstractions'"
+)
 BUILD_ERROR = re.compile(r"\berror\s+CS\d{4}:", re.IGNORECASE)
 GENERATED_CONTEXT = re.compile(
     r"(?:\.g\.cs|\.generated\.cs|SharpLink\.Generator[/\\]|SharpLink\.Generated)",
@@ -79,7 +83,7 @@ def is_expected_rejection(phase: str, log: str) -> bool:
             if (
                 error
                 and GENERATED_CONTEXT.search(line[:error.start()])
-                and ABI_MEMBER.search(line[error.end():])
+                and (ABI_MEMBER.search(line[error.end():]) or ABI_NAMESPACE.match(line, error.start()))
             ):
                 return True
         return False

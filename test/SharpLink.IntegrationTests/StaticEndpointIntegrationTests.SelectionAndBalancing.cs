@@ -7,7 +7,7 @@ public sealed partial class StaticEndpointIntegrationTests
     {
         await using var first = await TcpServerScope.StartAsync();
         await using var second = await TcpServerScope.StartAsync();
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
 
             .UseEndpoints(
                 [Endpoint("first", first.Port), Endpoint("second", second.Port)],
@@ -35,7 +35,8 @@ public sealed partial class StaticEndpointIntegrationTests
         var sockets = SharpLinkTransportFactories.Sockets();
         var gatedFirst = new GatedConnectFactory(sockets(Endpoint("first", first.Port)));
         var selector = new ThrowOnceSelector();
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
+            .DisableImplicitContractBinding()
             .UseEndpoints(
                 [Endpoint("first", first.Port), Endpoint("second", second.Port)],
                 endpoint => endpoint.Id == "first" ? gatedFirst : sockets(endpoint))
@@ -92,7 +93,8 @@ public sealed partial class StaticEndpointIntegrationTests
         await using var first = await TcpServerScope.StartAsync("first");
         await using var second = await TcpServerScope.StartAsync("second");
         var endpoints = new[] { Endpoint("first", first.Port), Endpoint("second", second.Port) };
-        var builder = SharpClientBuilder.Create().DisableRequestTimeout();
+        var builder = SharpLinkClientBuilder.Create().DisableRequestTimeout()
+            .DisableImplicitContractBinding();
         if (useResolver)
         {
             var snapshot = new SharpLinkEndpointSnapshot(1, endpoints);
@@ -188,7 +190,7 @@ public sealed partial class StaticEndpointIntegrationTests
     {
         await using var east = await TcpServerScope.StartAsync("east");
         await using var west = await TcpServerScope.StartAsync("west");
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
 
             .UseEndpoints(
                 [Endpoint("east", east.Port, "east"), Endpoint("west", west.Port, "west")],
@@ -226,7 +228,7 @@ public sealed partial class StaticEndpointIntegrationTests
             Endpoint("second", second.Port, "west")
         };
 
-        await using (var roundRobin = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using (var roundRobin = SharpLinkClientBuilder.Create().DisableRequestTimeout()
 
                          .UseEndpoints(endpoints, SharpLinkTransportFactories.Sockets())
                          .UseLoadBalancing(SharpLinkLoadBalancingStrategy.RoundRobin)
@@ -246,7 +248,7 @@ public sealed partial class StaticEndpointIntegrationTests
             Ensure(ids[0] != ids[1] && ids[0] == ids[2] && ids[1] == ids[3], "round robin endpoint order");
         }
 
-        await using var custom = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var custom = SharpLinkClientBuilder.Create().DisableRequestTimeout()
 
             .UseEndpoints(endpoints, SharpLinkTransportFactories.Sockets())
             .UseEndpointSelector(new AttributeSelector("west"))
@@ -263,7 +265,7 @@ public sealed partial class StaticEndpointIntegrationTests
     {
         await using var first = await TcpServerScope.StartAsync("first");
         await using var second = await TcpServerScope.StartAsync("second");
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
 
             .UseEndpoints(
                 [Endpoint("first", first.Port), Endpoint("second", second.Port)],
@@ -294,7 +296,7 @@ public sealed partial class StaticEndpointIntegrationTests
     {
         await using var first = await TcpServerScope.StartAsync("first");
         await using var second = await TcpServerScope.StartAsync("second");
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
 
             .UseEndpoints(
                 [Endpoint("first", first.Port), Endpoint("second", second.Port)],

@@ -28,8 +28,11 @@ public sealed partial class DynamicEndpointIntegrationTests
         await using var second = await TcpServerScope.StartAsync("second", clock);
         var initial = Endpoint("first", first.Port, "blue");
         var resolver = new ControllableResolver(new SharpLinkEndpointSnapshot(1, [initial]));
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout().UseTimeProvider(clock)
+        // Start with no handshake grants so the automatic preparation worker
+        // owns each new binding, including rollback and retry.
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout().UseTimeProvider(clock)
             .UseReconnectPolicy(RefillPolicy)
+            .DisableImplicitContractBinding()
             .UseEndpointResolver(resolver, SharpLinkTransportFactories.Sockets())
             .UseEndpointSelector(new IdSelector("second"))
             .Build();
@@ -95,8 +98,9 @@ public sealed partial class DynamicEndpointIntegrationTests
         var two = Endpoint("second", second.Port, "green");
         var three = Endpoint("third", third.Port, "green");
         var resolver = new ControllableResolver(new SharpLinkEndpointSnapshot(1, [one]));
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout().UseTimeProvider(clock)
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout().UseTimeProvider(clock)
             .UseReconnectPolicy(RefillPolicy)
+            .DisableImplicitContractBinding()
             .UseEndpointResolver(resolver, SharpLinkTransportFactories.Sockets())
             .UseCluster(options => options.MinReadyEndpoints = 3)
             .Build();
@@ -160,8 +164,9 @@ public sealed partial class DynamicEndpointIntegrationTests
         var one = Endpoint("first", first.Port, "blue");
         var two = Endpoint("second", second.Port, "green");
         var resolver = new ControllableResolver(new SharpLinkEndpointSnapshot(1, [one]));
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout().UseTimeProvider(clock)
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout().UseTimeProvider(clock)
             .UseReconnectPolicy(RefillPolicy)
+            .DisableImplicitContractBinding()
             .UseEndpointResolver(resolver, SharpLinkTransportFactories.Sockets())
             .UseEndpointSelector(new IdSelector("second"))
             .Build();
@@ -265,8 +270,9 @@ public sealed partial class DynamicEndpointIntegrationTests
         var three = Endpoint("third", third.Port, "green");
         var resolver = new ControllableResolver(new SharpLinkEndpointSnapshot(1, [one]));
         var clientClock = new PreparationWaitClock(clock);
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout().UseTimeProvider(clientClock)
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout().UseTimeProvider(clientClock)
             .UseReconnectPolicy(RefillPolicy)
+            .DisableImplicitContractBinding()
             .UseEndpointResolver(resolver, SharpLinkTransportFactories.Sockets())
             .UseCluster(options => options.MinReadyEndpoints = 3)
             .UseEndpointSelector(new IdSelector("third"))
@@ -325,7 +331,8 @@ public sealed partial class DynamicEndpointIntegrationTests
         await using var first = await TcpServerScope.StartAsync("first");
         await using var replacement = await TcpServerScope.StartAsync("replacement");
         var resolver = new ControllableResolver(new SharpLinkEndpointSnapshot(1, [Endpoint("same", first.Port, "blue")]));
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
+            .DisableImplicitContractBinding()
             .UseEndpointResolver(resolver, SharpLinkTransportFactories.Sockets())
             .Build();
         var implementation = (SharpLinkClient)client;
@@ -339,7 +346,11 @@ public sealed partial class DynamicEndpointIntegrationTests
             BalancePreparedEndpoints = true,
             AutoPrepareNewConnections = true
         });
-        var proxy = client.CreateProxy<IConnectionBehaviorService>(new RpcProxyOptions { BalancePreparedEndpoints = true });
+        var proxy = client.CreateProxy<IConnectionBehaviorService>(new RpcProxyOptions
+        {
+            BalancePreparedEndpoints = true,
+            RequireExplicitPreparation = true
+        });
         var timeout = TimeSpan.FromSeconds(4);
         await CaptureSharpLinkException(channel.PrepareAsync(timeout).AsTask());
         await client.ConnectAsync();

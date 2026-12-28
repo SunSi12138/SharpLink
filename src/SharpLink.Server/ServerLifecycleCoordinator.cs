@@ -392,6 +392,8 @@ internal sealed partial class SharpLinkServer
                 if (callsDrained)
                 {
                     flushTask = FlushAllSessionsAsync();
+                    if (_server.PeerOptions is not null)
+                        flushTask = Task.WhenAll(goAwayTask, flushTask);
                     // Released calls can still have accepted responses in the send pump.
                     // Give the flush barrier the remainder of the original grace before
                     // closing its transport. Forced stop has no delivery wait.

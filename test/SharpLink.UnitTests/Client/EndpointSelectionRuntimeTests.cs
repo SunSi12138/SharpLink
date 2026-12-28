@@ -15,37 +15,37 @@ public sealed class EndpointSelectionRuntimeTests
             "explicit and legacy reads discover the same immutable policy");
         EnsureBuiltIn(initial, generation: 0, SharpLinkLoadBalancingStrategy.PowerOfTwoChoices);
 
-        Ensure(client.TryUpdateLoadBalancing(SharpLinkLoadBalancingStrategy.Random).Succeeded,
+        Ensure(client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.Random).Succeeded,
             "the typed strategy change publishes for future attempts");
         EnsureBuiltIn(
             client.GetEndpointSelectionPolicySnapshot(),
             generation: 1,
             SharpLinkLoadBalancingStrategy.Random);
 
-        client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.RoundRobin);
+        client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.RoundRobin).RequirePublished();
         EnsureBuiltIn(
             client.GetEndpointSelectionPolicySnapshot(),
             generation: 2,
             SharpLinkLoadBalancingStrategy.RoundRobin);
 
-        client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.LeastPending);
+        client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.LeastPending).RequirePublished();
         EnsureBuiltIn(
             client.GetEndpointSelectionPolicySnapshot(),
             generation: 3,
             SharpLinkLoadBalancingStrategy.LeastPending);
 
         var firstSelector = new FixedIndexSelector(0);
-        Ensure(control.TryUpdateEndpointSelector(firstSelector).Succeeded,
+        Ensure(control.UpdateEndpointSelector(firstSelector).Succeeded,
             "an explicit typed caller can publish a custom selector");
         EnsureCustom(client.GetEndpointSelectionPolicySnapshot(), generation: 4);
 
-        client.UpdateEndpointSelector(firstSelector);
+        client.UpdateEndpointSelector(firstSelector).RequirePublished();
         EnsureCustom(client.GetEndpointSelectionPolicySnapshot(), generation: 4);
 
-        client.UpdateEndpointSelector(new FixedIndexSelector(1));
+        client.UpdateEndpointSelector(new FixedIndexSelector(1)).RequirePublished();
         EnsureCustom(client.GetEndpointSelectionPolicySnapshot(), generation: 5);
 
-        client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.PowerOfTwoChoices);
+        client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.PowerOfTwoChoices).RequirePublished();
         EnsureBuiltIn(
             client.GetEndpointSelectionPolicySnapshot(),
             generation: 6,
@@ -58,14 +58,14 @@ public sealed class EndpointSelectionRuntimeTests
         var counter = new ConnectCounter();
         var resolver = new FixedResolver(
             new SharpLinkEndpointSnapshot(1, [Endpoint("dynamic-a", 6201), Endpoint("dynamic-b", 6202)]));
-        await using var client = SharpClientBuilder.Create()
+        await using var client = SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
             .UseEndpointResolver(resolver, _ => new CountingTransportFactory(counter))
             .Build();
 
-        client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.Random);
-        client.UpdateEndpointSelector(new FixedIndexSelector(0));
-        client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.LeastPending);
+        client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.Random).RequirePublished();
+        client.UpdateEndpointSelector(new FixedIndexSelector(0)).RequirePublished();
+        client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.LeastPending).RequirePublished();
 
         for (var index = 0; index < 8; index++)
             await Task.Yield();
@@ -81,11 +81,11 @@ public sealed class EndpointSelectionRuntimeTests
     [Test]
     public async Task FixedAndSingleEndpointFastPathsShouldRejectRuntimeSelectionPolicy()
     {
-        await using var fixedClient = SharpClientBuilder.Create()
+        await using var fixedClient = SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
             .UseTransport(new NeverUsedTransportFactory())
             .Build();
-        await using var singleStaticClient = SharpClientBuilder.Create()
+        await using var singleStaticClient = SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
             .UseEndpoint(Endpoint("single", 6251), _ => new NeverUsedTransportFactory())
             .Build();
@@ -93,18 +93,14 @@ public sealed class EndpointSelectionRuntimeTests
         foreach (var client in new[] { fixedClient, singleStaticClient })
         {
             Ensure(!client.TryGetEndpointSelectionPolicySnapshot(out var absent) && absent == default &&
-                   client.TryUpdateLoadBalancing(SharpLinkLoadBalancingStrategy.Random).FailureCode ==
+                   client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.Random).FailureCode ==
                        SharpLinkRuntimeConfigurationUpdateFailureCode.ModeConflict &&
-                   client.TryUpdateEndpointSelector(new FixedIndexSelector(0)).FailureCode ==
+                   client.UpdateEndpointSelector(new FixedIndexSelector(0)).FailureCode ==
                        SharpLinkRuntimeConfigurationUpdateFailureCode.ModeConflict,
                 "fixed endpoint reports absent snapshot and distinct mode conflict without throwing");
             EnsureThrows<NotSupportedException>(() => client.GetEndpointSelectionPolicySnapshot());
-            EnsureThrows<NotSupportedException>(() =>
-                client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.Random));
-            EnsureThrows<NotSupportedException>(() =>
-                client.UpdateEndpointSelector(new FixedIndexSelector(0)));
             await client.StopAsync();
-            Ensure(client.TryUpdateLoadBalancing(SharpLinkLoadBalancingStrategy.Random).FailureCode ==
+            Ensure(client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.Random).FailureCode ==
                    SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
                 "lifecycle seal takes precedence over a fixed-endpoint topology mismatch");
         }
@@ -117,7 +113,7 @@ public sealed class EndpointSelectionRuntimeTests
         var before = client.GetEndpointSelectionPolicySnapshot();
 
         EnsureThrows<ArgumentOutOfRangeException>(() =>
-            client.UpdateLoadBalancing((SharpLinkLoadBalancingStrategy)int.MaxValue));
+            client.UpdateLoadBalancing((SharpLinkLoadBalancingStrategy)int.MaxValue).RequirePublished());
 
         Ensure(client.GetEndpointSelectionPolicySnapshot() == before,
             "invalid built-in strategy must not advance or partially replace the published generation");
@@ -129,16 +125,12 @@ public sealed class EndpointSelectionRuntimeTests
         await using var client = CreateStaticClient();
         var prior = client.GetEndpointSelectionPolicySnapshot();
         await client.StopAsync();
-        Ensure(client.TryUpdateLoadBalancing(SharpLinkLoadBalancingStrategy.Random).FailureCode ==
+        Ensure(client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.Random).FailureCode ==
                    SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
-               client.TryUpdateEndpointSelector(new FixedIndexSelector(0)).FailureCode ==
+               client.UpdateEndpointSelector(new FixedIndexSelector(0)).FailureCode ==
                    SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
                client.TryGetEndpointSelectionPolicySnapshot(out var stopped) && stopped == prior,
             "true Stop closes both writers without replacing the readable final policy");
-        EnsureThrows<InvalidOperationException>(() =>
-            client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.Random));
-        EnsureThrows<InvalidOperationException>(() =>
-            client.UpdateEndpointSelector(new FixedIndexSelector(0)));
     }
 
     [Test]
@@ -160,19 +152,19 @@ public sealed class EndpointSelectionRuntimeTests
                     switch ((iteration + writerIndex) % 5)
                     {
                         case 0:
-                            client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.PowerOfTwoChoices);
+                            client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.PowerOfTwoChoices).RequirePublished();
                             break;
                         case 1:
-                            client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.Random);
+                            client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.Random).RequirePublished();
                             break;
                         case 2:
-                            client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.RoundRobin);
+                            client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.RoundRobin).RequirePublished();
                             break;
                         case 3:
-                            client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.LeastPending);
+                            client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.LeastPending).RequirePublished();
                             break;
                         default:
-                            client.UpdateEndpointSelector(custom);
+                            client.UpdateEndpointSelector(custom).RequirePublished();
                             break;
                     }
                 }
@@ -214,7 +206,7 @@ public sealed class EndpointSelectionRuntimeTests
     }
 
     private static ISharpLinkClient CreateStaticClient()
-        => SharpClientBuilder.Create()
+        => SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
             .UseEndpoints(
                 [Endpoint("static-a", 6101), Endpoint("static-b", 6102)],

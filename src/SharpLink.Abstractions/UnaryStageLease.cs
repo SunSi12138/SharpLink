@@ -18,7 +18,9 @@ internal abstract class UnaryStageOwner<TRequest, TResponse>
 {
     internal abstract bool CanPoolLogicalObservations { get; }
 
-    internal abstract ValueTask<TResponse> InvokeNext(long version, int stage, TRequest request);
+    internal abstract SharpLinkInvocationObservation Observe(long version, int stage);
+    internal abstract ValueTask<TResponse> InvokeNext(long version, int stage, TRequest request,
+        bool replaceMetadata = false, SharpLinkMetadata? metadata = null);
 }
 
 internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(int count)
@@ -38,21 +40,27 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
     private long _version;
     private bool _abandoned;
     private bool _detachedResults;
+    private bool _observesTransportResponses;
     private bool _needsProgressCheck;
     private TaskCompletionSource? _drained;
     private UnaryInterceptorStage[]? _stages;
     private SharpLinkUnaryCallContext _context;
     private TTerminal _terminal;
+    private int _nextStage;
+    private SharpLinkInvocationObservation? _observation;
 
     internal static ValueTask<TResponse> Run(UnaryInterceptorStage[] stages,
-        TRequest request, SharpLinkUnaryCallContext context, TTerminal terminal, bool detachedResults)
+        TRequest request, SharpLinkUnaryCallContext context, TTerminal terminal, bool detachedResults,
+        bool observesTransportResponses = false)
     {
         var lease = Rent(stages.Length + 1);
         lock (lease._gate)
         {
             lease._version++;
             lease._active = 1;
+            lease._nextStage = 0;
             lease._detachedResults = detachedResults;
+            lease._observesTransportResponses = observesTransportResponses;
             lease._stages = stages;
             lease._context = context;
             // Only skip checks whose constraints are absent from the immutable call snapshot.
@@ -101,13 +109,31 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
         return new(count);
     }
 
-    internal override ValueTask<TResponse> InvokeNext(long version, int stage, TRequest request)
+    internal override SharpLinkInvocationObservation Observe(long version, int stage)
+    {
+        lock (_gate)
+        {
+            if (version != _version || !_liveStages[stage] || _nextStage != stage)
+                throw new InvalidOperationException("Request the observation before invoking next.");
+            return _observation ??= new();
+        }
+    }
+
+    internal override ValueTask<TResponse> InvokeNext(long version, int stage, TRequest request,
+        bool replaceMetadata, SharpLinkMetadata? metadata)
     {
         lock (_gate)
         {
             // A continuation may not attach a child to a closed or recycled invocation.
-            if (version != _version || !_liveStages[stage])
+            if (version != _version || !_liveStages[stage] || _nextStage != stage)
                 throw new InvalidOperationException("This Unary continuation is no longer active.");
+            if (replaceMetadata)
+            {
+                if (!_detachedResults || _context.Call.SessionId is not null)
+                    throw new InvalidOperationException("Only an outbound interceptor can replace metadata.");
+                _context = _context.WithMetadata(metadata);
+            }
+            _nextStage++;
             _liveStages[stage + 1] = true;
             _active++;
         }
@@ -142,7 +168,10 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
                 _context.EnsureProgress();
             var stages = _stages!;
             pending = stage == stages.Length
-                ? _terminal.InvokeAsync(request)
+                ? _terminal.InvokeAsync(request,
+                    _observesTransportResponses && _observation is { } observed && _context.Method.Kind != RpcMethodKind.OneWay
+                        ? new SharpLinkMetadata(_context.Call.Metadata, observed)
+                        : _context.Call.Metadata)
                 : stages[stage].InvokeAsync<TRequest, TResponse>(request, in _context, new(this, version, stage));
             completed = pending.IsCompleted;
             if (completed)
@@ -150,6 +179,7 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
         }
         catch (Exception failure)
         {
+            _observation?.Record(failure);
             if (stage > 0)
             {
                 if (_stages![stage - 1].IsResponseOnly)
@@ -232,6 +262,15 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
 
     private TResponse TransformResponse(int stage, TResponse result)
     {
+        result = ApplyResponse(stage, result);
+        if (stage == 0 && default(TResponse) is null && result is null && _context.Method.HasResponsePayload &&
+            (!_context.Method.ResponseNullable || _context.Method.Kind is RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming))
+            throw new SharpLinkException(SharpLinkErrorCode.Internal, "A non-nullable intercepted RPC response was null.");
+        return result;
+    }
+
+    private TResponse ApplyResponse(int stage, TResponse result)
+    {
         var stages = _stages!;
         if (stage == stages.Length || !stages[stage].IsResponseOnly)
             return result;
@@ -246,6 +285,7 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
 
     private ValueTask<TResponse> CompleteInline(int stage, TResponse result, Exception? failure)
     {
+        _observation?.Record(failure);
         if (stage != 0)
         {
             CloseStage(stage);
@@ -354,6 +394,7 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
         _stages = null;
         _context = default;
         _terminal = default;
+        _observation = null;
         _drained = null;
         if (_receipts is { } receipts)
         {

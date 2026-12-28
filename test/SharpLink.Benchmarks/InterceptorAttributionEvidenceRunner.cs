@@ -1,10 +1,7 @@
 using System;
 using System.Diagnostics;
-using System.Reflection;
 using System.Runtime.CompilerServices;
 using SharpLink.Abstractions;
-using SharpLink.Client;
-using SharpLink.Server;
 
 namespace SharpLink.Benchmarks;
 
@@ -14,36 +11,18 @@ public static class InterceptorAttributionEvidenceRunner
     {
         const int iterations = 100_000;
 
-        Measure("ClientInvocationContext", iterations,
-            () => RuntimeHelpers.GetUninitializedObject(typeof(SharpLinkClientInvocationContext)));
+        Measure("InvocationObservation", iterations,
+            () => RuntimeHelpers.GetUninitializedObject(typeof(SharpLinkInvocationObservation)));
         Measure("ServerInvocationContext", iterations,
             () => RuntimeHelpers.GetUninitializedObject(typeof(SharpLinkServerInvocationContext)));
 
-        var clientInterceptorState = FindNested(typeof(SharpLinkClient), "ClientInterceptorState");
-
-        var unaryType = typeof(SharpLinkClient).GetNestedType(
-            "UnaryInterceptorState`2", BindingFlags.NonPublic)!.MakeGenericType(typeof(int), typeof(int));
-        Measure("UnaryInterceptorState", iterations,
-            () => RuntimeHelpers.GetUninitializedObject(unaryType));
-
-        var clientContinuation = FindNested(clientInterceptorState, "ClientInterceptorContinuation");
-        Measure("ClientInterceptorContinuation", iterations,
-            () => RuntimeHelpers.GetUninitializedObject(clientContinuation));
-
-        // ClientContinuationState is pooled; it contributes ~0 B per intercepted call after warmup.
-
-        // ServerPipelineFacts is now a value struct, so it contributes no per-call heap object.
-        var serverPipeline = FindNested(typeof(SharpLinkServer), "ServerPipelineFacts");
-
-        var serverContinuation = FindNested(serverPipeline, "ServerInterceptorContinuation");
-        Measure("ServerInterceptorContinuation", iterations,
-            () => RuntimeHelpers.GetUninitializedObject(serverContinuation));
-
-        // ServerContinuationState is pooled; it contributes ~0 B per intercepted call after warmup.
+        var stage = new Forward();
+        Measure("AroundRegistration", iterations, () => SharpLinkInterceptorRegistration.Around(stage));
+        Measure("RequestRegistration", iterations, () => SharpLinkInterceptorRegistration.Request(stage));
+        Measure("ResponseRegistration", iterations, () => SharpLinkInterceptorRegistration.Response(stage));
     }
 
-    private static Type FindNested(Type owner, string name)
-        => owner.GetNestedType(name, BindingFlags.NonPublic)!;
+    private sealed class Forward : ISharpLinkInterceptor;
 
     private static void Measure(string name, int iterations, Func<object> factory)
     {

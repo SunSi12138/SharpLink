@@ -198,7 +198,6 @@ internal static class ClientRuntimeMaterializer
             runtimeContext.Protocol.CloneValidated(),
             plan.RpcSessionFlushOptions,
             connectionPool,
-            plan.CreateInterceptorSnapshot(),
             plan.Retry?.CreateOptions(),
             plan.RetryPolicy,
             CreateEndpointAdmissionPolicy(plan, runtimeContext),
@@ -206,7 +205,11 @@ internal static class ClientRuntimeMaterializer
             plan.ReconnectJitter,
             logger,
             SharpLinkClient.CreateFrameworkTaskSupervisor(logger))
-        { UnaryInterceptors = plan.UnaryInterceptors };
+        {
+            UnaryInterceptors = plan.UnaryInterceptors,
+            ImplicitContractBindingDisabled = plan.ImplicitContractBindingDisabled,
+            DeclaredContracts = plan.DeclaredContracts
+        };
         return new SharpLinkClient(composition);
     }
 

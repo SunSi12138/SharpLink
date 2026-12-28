@@ -8,17 +8,20 @@ namespace SharpLink.UnitTests.Runtime;
 
 public class TransportOutputFaultTests
 {
+    private const int PayloadBytes = 64;
+    private const int FrameBytes = ProtocolV3Constants.HeaderBytes + PayloadBytes;
+
     [Test]
     [Arguments("write-sync", 0, 0)]
     [Arguments("write-partial", 7, 0)]
-    [Arguments("flush", 79, 1)]
+    [Arguments("flush", FrameBytes, 1)]
     public async Task OutputFaultMustNotReplayBufferedFrame(string failure, int expectedBytes, int expectedFlushes)
     {
         using var context = new SharpLinkRuntimeContextBuilder().Build(includeGeneratedAssemblyCatalog: false);
         var stream = new ObservingStream(failure: failure);
         var connection = new StreamTransportConnection(stream);
         var session = CreateSession(context, connection);
-        var frame = CreateFrame(session, 64, 1);
+        var frame = CreateFrame(session, PayloadBytes, 1);
         Exception? disconnected = null;
         session.OnDisconnected += exception => disconnected = exception;
         var failureResult = await CaptureAsync(() => session.SendPacketAndFlushAsync(frame));
@@ -70,7 +73,7 @@ public class TransportOutputFaultTests
         using var context = new SharpLinkRuntimeContextBuilder().Build(includeGeneratedAssemblyCatalog: false);
         var stream = new ObservingStream(blockWrite: true, failure: "write-after-gate");
         var session = CreateSession(context, new StreamTransportConnection(stream));
-        var frame = CreateFrame(session, 64, 1);
+        var frame = CreateFrame(session, PayloadBytes, 1);
         var sent = session.SendPacketAndFlushAsync(frame).AsTask();
         try
         {
@@ -79,7 +82,7 @@ public class TransportOutputFaultTests
             stream.ReleaseWrite.TrySetResult();
             _ = await CaptureAsync(() => new ValueTask(sent));
             await session.DisposeAsync();
-            Ensure(stream.WriteCount == 2 && stream.BytesWritten == 79,
+            Ensure(stream.WriteCount == 2 && stream.BytesWritten == FrameBytes,
                 "an output failure cannot replace an already-published normal stopping winner");
             EnsureReturned(frame);
         }
@@ -100,7 +103,7 @@ public class TransportOutputFaultTests
         var output = new CompletionRecordingWriter(failCompletion);
         var transport = RpcSessionTestFixture.Transport("custom-output", input.Reader, output);
         var session = CreateSession(context, transport);
-        var frame = CreateFrame(session, 64, 1);
+        var frame = CreateFrame(session, PayloadBytes, 1);
         _ = await CaptureAsync(() => session.SendPacketAndFlushAsync(frame));
         if (failCompletion)
         {
@@ -123,7 +126,7 @@ public class TransportOutputFaultTests
         using var context = new SharpLinkRuntimeContextBuilder().Build(includeGeneratedAssemblyCatalog: false);
         var stream = new ObservingStream(failure: "write-partial");
         var session = CreateSession(context, new StreamTransportConnection(stream));
-        var frame = CreateFrame(session, 64, 1);
+        var frame = CreateFrame(session, PayloadBytes, 1);
         var callback = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
         Exception? disconnected = null;
         session.OnDisconnected += exception =>
@@ -151,7 +154,7 @@ public class TransportOutputFaultTests
         var cleanupFailure = new ApplicationException("native stream disposal failure");
         var stream = new ObservingStream(failure: "write-partial", disposeFailure: cleanupFailure);
         var session = CreateSession(context, new StreamTransportConnection(stream));
-        var frame = CreateFrame(session, 64, 1);
+        var frame = CreateFrame(session, PayloadBytes, 1);
         var terminal = await CaptureAsync(() => session.SendPacketAndFlushAsync(frame));
         var first = await CaptureAsync(session.DisposeAsync);
         var second = await CaptureAsync(session.DisposeAsync);
@@ -170,7 +173,7 @@ public class TransportOutputFaultTests
     {
         using var context = new SharpLinkRuntimeContextBuilder().Configure(options =>
         {
-            options.FlowControl.MaxSendQueueBytes = 3 * 79;
+            options.FlowControl.MaxSendQueueBytes = 3 * FrameBytes;
             options.PerformanceProfile = SharpLinkPerformanceProfile.LowLatency;
         }).Build(includeGeneratedAssemblyCatalog: false);
         var stream = new ObservingStream(blockWrite: true, failure: "write-after-gate");
@@ -181,8 +184,8 @@ public class TransportOutputFaultTests
             frames[index] = new CountingWriter();
             using (frames[index].BeginPacketScope(ProtocolV2FrameType.Response, ProtocolV2FrameFlags.None, (ulong)index + 1))
             {
-                frames[index].GetSpan(64)[..64].Fill(0x5a);
-                frames[index].Advance(64);
+                frames[index].GetSpan(PayloadBytes)[..PayloadBytes].Fill(0x5a);
+                frames[index].Advance(PayloadBytes);
             }
         }
         var sends = new Task[4];
@@ -192,7 +195,7 @@ public class TransportOutputFaultTests
             await stream.WriteEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
             for (var index = 1; index < sends.Length; index++)
                 sends[index] = session.SendPacketAndFlushAsync(frames[index]).AsTask();
-            Ensure(session.QueuedSendBytes == 3 * 79 && !sends[3].IsCompleted,
+            Ensure(session.QueuedSendBytes == 3 * FrameBytes && !sends[3].IsCompleted,
                 "three reserved frames must hold capacity while the fourth waits for admission");
             Ensure(frames.All(frame => frame.ReturnCount == 0), "no owner may return before the held write terminates");
             stream.ReleaseWrite.TrySetResult();
@@ -234,7 +237,7 @@ public class TransportOutputFaultTests
         if (failOutput)
         {
             var session = CreateSession(context, connection);
-            var frame = CreateFrame(session, 64, 1);
+            var frame = CreateFrame(session, PayloadBytes, 1);
             _ = await CaptureAsync(() => session.SendPacketAndFlushAsync(frame));
             await session.DisposeAsync();
             EnsureReturned(frame);
@@ -260,7 +263,7 @@ public class TransportOutputFaultTests
         using var context = new SharpLinkRuntimeContextBuilder().Build(includeGeneratedAssemblyCatalog: false);
         var transport = new QuiescenceRecordingTransport();
         var session = CreateSession(context, transport);
-        var frame = CreateFrame(session, 64, 1);
+        var frame = CreateFrame(session, PayloadBytes, 1);
         var sent = session.SendPacketAndFlushAsync(frame).AsTask();
         try
         {
@@ -269,7 +272,7 @@ public class TransportOutputFaultTests
             var disposing = session.DisposeAsync().AsTask();
             Ensure(transport.FaultDisposals == 0 && transport.NormalDisposals == 1,
                 "non-output fault must not infer quiescence or invoke discard completion");
-            Ensure(frame.WrittenCount == 79 && session.QueuedSendBytes == 79 && !disposing.IsCompleted,
+            Ensure(frame.WrittenCount == FrameBytes && session.QueuedSendBytes == FrameBytes && !disposing.IsCompleted,
                 "pump must retain owner/credits while the actual output await is still held");
             transport.Writer.Release.TrySetResult();
             _ = await CaptureAsync(() => new ValueTask(sent));
@@ -292,7 +295,7 @@ public class TransportOutputFaultTests
         using var context = new SharpLinkRuntimeContextBuilder().Build(includeGeneratedAssemblyCatalog: false);
         var transport = new QuiescenceRecordingTransport();
         var session = CreateSession(context, transport);
-        var frame = CreateFrame(session, 64, 1);
+        var frame = CreateFrame(session, PayloadBytes, 1);
         var sent = session.SendPacketAndFlushAsync(frame).AsTask();
         await transport.Writer.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Ensure(transport.FaultDisposals == 0, "an in-flight writer cannot authorize discard completion");

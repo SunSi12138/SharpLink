@@ -255,18 +255,16 @@ internal sealed partial class SharpLinkServer
     {
         if (declaredCount != 0)
             return declaredCount;
-        var reader = new SequenceReader<byte>(payload);
-        if (!reader.TryReadLittleEndian(out long bindingId) ||
-            !reader.TryReadLittleEndian(out long methodId))
-        {
+        if (!ProtocolV3FrameParser.TryReadRouteId(ref payload, out var route))
             return UnresolvedClientStreamCount;
-        }
 
-        return connection.PreparedBindings.IsRetired(bindingId) ||
-            (connection.PreparedBindings.TryResolve(bindingId, out var registration) &&
-             registration.TryGetPreparedMethod(methodId, out var facts) &&
-             facts.Descriptor.Kind == RpcMethodKind.OneWay && !facts.Descriptor.HasClientStreams)
-            ? 0 : UnresolvedClientStreamCount;
+        var preparation = connection.PreparedBindings.BorrowDispatch(route, out var use);
+        using (use)
+        {
+            return (preparation.HasMethod && preparation.Facts.Descriptor.Kind == RpcMethodKind.OneWay &&
+                    !preparation.Facts.Descriptor.HasClientStreams) || connection.PreparedBindings.IsRetired(route)
+                ? 0 : UnresolvedClientStreamCount;
+        }
     }
 
     private static void CompleteFailedRequestStreams(

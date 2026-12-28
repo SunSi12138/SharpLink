@@ -12,7 +12,7 @@ internal static class ClientBuilderTestHelper
 {
     internal static SharpLinkClient Build(
         IClientTransportFactory transport,
-        Action<SharpClientBuilder>? configure = null)
+        Action<SharpLinkClientBuilder>? configure = null)
     {
         ArgumentNullException.ThrowIfNull(transport);
         var builder = CreateDefaultBuilder();
@@ -24,7 +24,7 @@ internal static class ClientBuilderTestHelper
     internal static SharpLinkClient BuildEndpoint(
         SharpLinkEndpoint endpoint,
         IClientTransportFactory transport,
-        Action<SharpClientBuilder>? configure = null)
+        Action<SharpLinkClientBuilder>? configure = null)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
         ArgumentNullException.ThrowIfNull(transport);
@@ -36,7 +36,7 @@ internal static class ClientBuilderTestHelper
 
     internal static SharpLinkClient BuildStatic(
         IReadOnlyList<StaticEndpointConfiguration> configurations,
-        Action<SharpClientBuilder>? configure = null)
+        Action<SharpLinkClientBuilder>? configure = null)
     {
         ArgumentNullException.ThrowIfNull(configurations);
         var endpoints = new SharpLinkEndpoint[configurations.Count];
@@ -69,7 +69,7 @@ internal static class ClientBuilderTestHelper
     internal static SharpLinkClient BuildDynamic(
         ISharpLinkEndpointResolver resolver,
         SharpLinkEndpointTransportFactory transportFactory,
-        Action<SharpClientBuilder>? configure = null)
+        Action<SharpLinkClientBuilder>? configure = null)
     {
         ArgumentNullException.ThrowIfNull(resolver);
         ArgumentNullException.ThrowIfNull(transportFactory);
@@ -79,12 +79,12 @@ internal static class ClientBuilderTestHelper
         return Materialize(builder);
     }
 
-    private static SharpClientBuilder CreateDefaultBuilder()
+    private static SharpLinkClientBuilder CreateDefaultBuilder()
         // Historical direct constructors had no default request timeout. Individual migrated tests
         // opt in through UseRequestTimeout when that behavior is part of the scenario.
-        => SharpClientBuilder.Create().DisableRequestTimeout();
+        => SharpLinkClientBuilder.Create().DisableRequestTimeout();
 
-    private static SharpLinkClient Materialize(SharpClientBuilder builder)
+    private static SharpLinkClient Materialize(SharpLinkClientBuilder builder)
     {
         // This is the production multi-cluster child path as well: Compile freezes the explicit
         // empty manifest snapshot used by these isolated runtime tests, then Materialize transfers

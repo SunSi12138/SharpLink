@@ -3,12 +3,12 @@ namespace SharpLink.Client;
 /// <summary>Provides built-in client transport configuration extensions.</summary>
 public static class TransportExtensions
 {
-    extension(SharpClientBuilder builder)
+    extension(SharpLinkClientBuilder builder)
     {
         /// <summary>Connects through a local or Windows named pipe.</summary>
         /// <param name="name">The logical pipe name.</param>
         /// <param name="configure">Optional named-pipe options, such as allowing cross-user access.</param>
-        public SharpClientBuilder UseNamedPipe(
+        public SharpLinkClientBuilder UseNamedPipe(
             string name,
             Action<NamedPipeTransportOptions>? configure = null)
         {
@@ -22,7 +22,7 @@ public static class TransportExtensions
         }
 
         /// <summary>Connects to a TCP endpoint without TLS.</summary>
-        public SharpClientBuilder UseTcp(string ip, int port)
+        public SharpLinkClientBuilder UseTcp(string ip, int port)
         {
             if (port is < 1 or > IPEndPoint.MaxPort)
                 throw new ArgumentOutOfRangeException(nameof(port));
@@ -36,7 +36,7 @@ public static class TransportExtensions
         /// <param name="port">The server TCP port.</param>
         /// <param name="tlsOptions">TLS client authentication settings. Default certificate validation remains enabled when no callback is supplied.</param>
         /// <param name="tlsHandshakeTimeout">Independent positive TLS handshake timeout, up to 2,147,483,647 milliseconds. Defaults to 10 seconds.</param>
-        public SharpClientBuilder UseTcp(
+        public SharpLinkClientBuilder UseTcp(
             string ip,
             int port,
             SslClientAuthenticationOptions tlsOptions,
@@ -54,7 +54,7 @@ public static class TransportExtensions
         }
 
         /// <summary>Connects through a Unix-domain socket.</summary>
-        public SharpClientBuilder UseUds(string socketPath)
+        public SharpLinkClientBuilder UseUds(string socketPath)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(socketPath);
             var endPoint = new UnixDomainSocketEndPoint(socketPath);
@@ -67,7 +67,7 @@ public static class TransportExtensions
         /// <see cref="AnonymousPipeOffer.CreateLocalClientTransportFactory"/> to <c>UseTransport</c>.
         /// Handle values are secrets and must not be logged or reused.
         /// </remarks>
-        public SharpClientBuilder UseAnonymousPipe(string inHandle, string outHandle)
+        public SharpLinkClientBuilder UseAnonymousPipe(string inHandle, string outHandle)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(inHandle);
             ArgumentException.ThrowIfNullOrWhiteSpace(outHandle);
@@ -75,7 +75,7 @@ public static class TransportExtensions
         }
 
         /// <summary>Uses an explicit same-user, same-machine shared-memory transport.</summary>
-        public SharpClientBuilder UseSharedMemory(
+        public SharpLinkClientBuilder UseSharedMemory(
             string name,
             Action<SharedMemoryTransportOptions>? configure = null)
         {

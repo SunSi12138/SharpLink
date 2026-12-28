@@ -261,7 +261,8 @@ def main():
                     raise ValueError("Workspace returned no target report; see inventory.log")
                 report = json.loads(report_path.read_text(encoding="utf-8"))
                 if exit_code or not report["complete"]:
-                    raise ValueError("Workspace inventory incomplete; see target.json and inventory.log")
+                    reasons = report.get("failures") or [f"tool exit {exit_code}"]
+                    raise ValueError(f"Workspace inventory incomplete: {reasons[0]}. See target.json and inventory.log")
                 if report["inputs"].get("targetFrameworkMoniker") != properties["TargetFrameworkMoniker"]:
                     raise ValueError("Compilation TargetFrameworkAttribute differs from evaluated TFM")
                 if report["inputs"].get("assemblyName") != properties["AssemblyName"]:
@@ -284,6 +285,8 @@ def main():
     provenance["outputsSha256"] = {path.relative_to(output).as_posix(): digest(path.read_bytes())
                                    for path in sorted(output.rglob("*")) if path.is_file()}
     write_json(output / "provenance.json", provenance)
+    for error in errors:
+        print("Inventory failure: " + " ".join(error.split())[:750], file=sys.stderr)
     print(f"Inventory {'FAILED' if errors else 'complete for declared scope'}: {output}")
     return 1 if errors else 0
 

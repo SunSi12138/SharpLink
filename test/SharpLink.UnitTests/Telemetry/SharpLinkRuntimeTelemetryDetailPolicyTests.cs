@@ -24,26 +24,27 @@ public sealed class SharpLinkRuntimeTelemetryDetailPolicyTests
             Ensure(initial.Generation == 0 && initial.Mode == SharpLinkTelemetryDetailMode.Detailed,
                 "Client default detail mode must preserve the historical telemetry surface");
 
-            runtime.UpdateTelemetryDetailPolicy(SharpLinkTelemetryDetailMode.Basic);
+            runtime.UpdateTelemetryDetailPolicy(SharpLinkTelemetryDetailMode.Basic).RequirePublished();
             var basic = runtime.GetTelemetryDetailPolicySnapshot();
             Ensure(basic.Generation == 1 && basic.Mode == SharpLinkTelemetryDetailMode.Basic,
                 "Client Basic detail generation");
 
-            Ensure(runtime.TryUpdateTelemetryDetailPolicy(SharpLinkTelemetryDetailMode.Basic).Succeeded &&
+            Ensure(runtime.UpdateTelemetryDetailPolicy(SharpLinkTelemetryDetailMode.Basic).Succeeded &&
                    capability.GetTelemetryDetailPolicySnapshot() == basic,
                 "publishing the same Client detail mode through the typed facade must be a no-op");
 
             EnsureThrows<ArgumentOutOfRangeException>(() =>
-                runtime.UpdateTelemetryDetailPolicy((SharpLinkTelemetryDetailMode)255));
+                runtime.UpdateTelemetryDetailPolicy((SharpLinkTelemetryDetailMode)255).RequirePublished());
             Ensure(runtime.GetTelemetryDetailPolicySnapshot() == basic,
                 "invalid Client detail candidates must not publish");
 
             await client.StopAsync();
-            Ensure(capability.TryUpdateTelemetryDetailPolicy(SharpLinkTelemetryDetailMode.Detailed).FailureCode ==
+            Ensure(capability.UpdateTelemetryDetailPolicy(SharpLinkTelemetryDetailMode.Detailed).FailureCode ==
                    SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
                 "Client capability reports terminal lifecycle without throwing");
-            EnsureThrows<InvalidOperationException>(() =>
-                runtime.UpdateTelemetryDetailPolicy(SharpLinkTelemetryDetailMode.Detailed));
+            Ensure(runtime.UpdateTelemetryDetailPolicy(SharpLinkTelemetryDetailMode.Detailed).FailureCode ==
+                SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
+                "the runtime must reject publication without changing the current policy");
             Ensure(runtime.GetTelemetryDetailPolicySnapshot() == basic,
                 "Client Stop must seal telemetry-detail publication");
         }
@@ -76,7 +77,7 @@ public sealed class SharpLinkRuntimeTelemetryDetailPolicyTests
 
         try
         {
-            runtime.UpdateTelemetryDetailPolicy(SharpLinkTelemetryDetailMode.Basic);
+            runtime.UpdateTelemetryDetailPolicy(SharpLinkTelemetryDetailMode.Basic).RequirePublished();
             var basicControl = client.ResolveCallControl(
                 metadata: null,
                 includeClientDefault: false,
@@ -85,7 +86,7 @@ public sealed class SharpLinkRuntimeTelemetryDetailPolicyTests
             Ensure(basicControl.TelemetryDetailMode == SharpLinkTelemetryDetailMode.Basic,
                 "logical call must capture Basic at its creation boundary");
 
-            runtime.UpdateTelemetryDetailPolicy(SharpLinkTelemetryDetailMode.Detailed);
+            runtime.UpdateTelemetryDetailPolicy(SharpLinkTelemetryDetailMode.Detailed).RequirePublished();
             Ensure(basicControl.TelemetryDetailMode == SharpLinkTelemetryDetailMode.Basic,
                 "publishing Detailed must not rewrite an existing logical call");
             var previous = Activity.Current;
@@ -151,7 +152,7 @@ public sealed class SharpLinkRuntimeTelemetryDetailPolicyTests
                 "Detailed Server telemetry must retain request identity");
             EnsureCoreRpcTags(detailedTags, "Detailed");
 
-            runtime.UpdateTelemetryDetailPolicy(SharpLinkTelemetryDetailMode.Basic);
+            runtime.UpdateTelemetryDetailPolicy(SharpLinkTelemetryDetailMode.Basic).RequirePublished();
             var basic = runtime.GetTelemetryDetailPolicySnapshot();
             Ensure(basic.Generation == 1 && basic.Mode == SharpLinkTelemetryDetailMode.Basic,
                 "Server Basic detail generation");
@@ -162,17 +163,17 @@ public sealed class SharpLinkRuntimeTelemetryDetailPolicyTests
             EnsureCoreRpcTags(basicTags, "Basic");
 
             var capability = (ISharpLinkTelemetryDetailControl)runtime;
-            Ensure(capability.TryUpdateTelemetryDetailPolicy(SharpLinkTelemetryDetailMode.Basic).Succeeded &&
+            Ensure(capability.UpdateTelemetryDetailPolicy(SharpLinkTelemetryDetailMode.Basic).Succeeded &&
                    runtime.GetTelemetryDetailPolicySnapshot() == basic,
                 "publishing the same Server detail mode through the typed capability must be a no-op");
 
             EnsureThrows<ArgumentOutOfRangeException>(() =>
-                runtime.UpdateTelemetryDetailPolicy((SharpLinkTelemetryDetailMode)255));
+                runtime.UpdateTelemetryDetailPolicy((SharpLinkTelemetryDetailMode)255).RequirePublished());
             Ensure(runtime.GetTelemetryDetailPolicySnapshot() == basic,
                 "invalid Server detail candidates must not publish");
 
             await server.StopAsync(TimeSpan.Zero);
-            Ensure(runtime.TryUpdateTelemetryDetailPolicy(SharpLinkTelemetryDetailMode.Detailed).FailureCode ==
+            Ensure(runtime.UpdateTelemetryDetailPolicy(SharpLinkTelemetryDetailMode.Detailed).FailureCode ==
                    SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
                    capability.GetTelemetryDetailPolicySnapshot() == basic,
                 "Stop must seal Server telemetry-detail publication with no partial generation");

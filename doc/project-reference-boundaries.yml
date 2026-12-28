@@ -53,6 +53,10 @@ projects:
   sdk: src/SharpLink.Sdk/SharpLink.Sdk.csproj
   generator: src/SharpLink.Generator/SharpLink.Generator.csproj
   serializer_sharppack: src/SharpLink.Serializer.SharpPack/SharpLink.Serializer.SharpPack.csproj
+  schema: src/SharpLink.Schema/SharpLink.Schema.csproj
+  dynamic_client: src/SharpLink.DynamicClient/SharpLink.DynamicClient.csproj
+  interop_jsonrpc: src/SharpLink.Interop.JsonRpc/SharpLink.Interop.JsonRpc.csproj
+  cli: src/SharpLink.Cli/SharpLink.Cli.csproj
 
 allowed_references:
   - from: compression_zstd
@@ -70,6 +74,10 @@ allowed_references:
     to: abstractions
     mode: assembly
 
+  # Peer sessions use the client proxy implementation for reverse calls.
+  - from: server
+    to: client
+    mode: assembly
   - from: server
     to: runtime
     mode: assembly
@@ -95,20 +103,51 @@ allowed_references:
     to: abstractions
     mode: assembly
 
+  - from: schema
+    to: abstractions
+    mode: assembly
+
+  - from: dynamic_client
+    to: client
+    mode: assembly
+  - from: dynamic_client
+    to: schema
+    mode: assembly
+
+  - from: interop_jsonrpc
+    to: server
+    mode: assembly
+  - from: interop_jsonrpc
+    to: schema
+    mode: assembly
+
+  - from: cli
+    to: abstractions
+    mode: assembly
+  - from: cli
+    to: client
+    mode: assembly
+  - from: cli
+    to: schema
+    mode: assembly
+  - from: cli
+    to: dynamic_client
+    mode: assembly
+
 temporary_exceptions:
   - from: hosting
     to: client
     mode: assembly
     provenance_issue: 337
     provenance_role: umbrella_roadmap
-    reason: Existing Hosting-to-Client edge retained on dev as debt; no new Hosting-to-Client dependency is permitted by this exception.
+    reason: Existing Hosting-to-Client edge retained as debt. No new Hosting-to-Client dependency is permitted by this exception.
 
   - from: hosting
     to: server
     mode: assembly
     provenance_issue: 337
     provenance_role: umbrella_roadmap
-    reason: Existing Hosting-to-Server edge retained on dev as debt; no new Hosting-to-Server dependency is permitted by this exception.
+    reason: Existing Hosting-to-Server edge retained as debt. No new Hosting-to-Server dependency is permitted by this exception.
 
 mechanical_rules:
   canonical_projects_are_exact: true

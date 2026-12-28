@@ -8,7 +8,7 @@ public class RuntimeInterceptorOverlapStressIntegrationTests
     public async Task ClientReplacementStressShouldOverlapInFlightRpcsAndPreserveGeneration()
     {
         await using var harness = await InterceptorHarness.CreateAsync();
-        var traces = new ConcurrentDictionary<SharpLinkClientInvocationContext, ConcurrentQueue<string>>();
+        var traces = new ConcurrentDictionary<SharpLinkInvocationObservation, ConcurrentQueue<string>>();
         var gate = new ClientOverlapGate();
         var a = new CorrelatedClientInterceptor("A", traces);
         var b = new CorrelatedClientInterceptor("B", traces);
@@ -63,7 +63,7 @@ public class RuntimeInterceptorOverlapStressIntegrationTests
     public async Task ServerReplacementStressShouldOverlapInFlightRpcsAndPreserveGeneration()
     {
         await using var harness = await InterceptorHarness.CreateAsync();
-        var traces = new ConcurrentDictionary<SharpLinkServerInvocationContext, ConcurrentQueue<string>>();
+        var traces = new ConcurrentDictionary<SharpLinkInvocationObservation, ConcurrentQueue<string>>();
         var gate = new ServerOverlapGate();
         var a = new CorrelatedServerInterceptor("A", traces);
         var b = new CorrelatedServerInterceptor("B", traces);
@@ -131,7 +131,7 @@ public class RuntimeInterceptorOverlapStressIntegrationTests
             throw new Exception($"assert failed: {name}");
     }
 
-    private sealed class ClientOverlapGate : ISharpLinkClientInterceptor
+    private sealed class ClientOverlapGate : ISharpLinkInterceptor
     {
         private readonly TaskCompletionSource _firstEntered =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -144,18 +144,17 @@ public class RuntimeInterceptorOverlapStressIntegrationTests
 
         public void Release() => _release.TrySetResult();
 
-        public async ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             if (Interlocked.Increment(ref _enteredCount) == 1)
                 _firstEntered.TrySetResult();
             await _release.Task.ConfigureAwait(false);
-            return await next(context).ConfigureAwait(false);
+            return await next.InvokeAsync(request).ConfigureAwait(false);
         }
     }
 
-    private sealed class ServerOverlapGate : ISharpLinkServerInterceptor
+    private sealed class ServerOverlapGate : ISharpLinkInterceptor
     {
         private readonly TaskCompletionSource _firstEntered =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -168,42 +167,39 @@ public class RuntimeInterceptorOverlapStressIntegrationTests
 
         public void Release() => _release.TrySetResult();
 
-        public async ValueTask InvokeAsync(
-            SharpLinkServerInvocationContext context,
-            SharpLinkServerInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             if (Interlocked.Increment(ref _enteredCount) == 1)
                 _firstEntered.TrySetResult();
             await _release.Task.ConfigureAwait(false);
-            await next(context).ConfigureAwait(false);
+            return await next.InvokeAsync(request).ConfigureAwait(false);
         }
     }
 
     private sealed class CorrelatedClientInterceptor(
         string id,
-        ConcurrentDictionary<SharpLinkClientInvocationContext, ConcurrentQueue<string>> traces)
-        : ISharpLinkClientInterceptor
+        ConcurrentDictionary<SharpLinkInvocationObservation, ConcurrentQueue<string>> traces)
+        : ISharpLinkInterceptor
     {
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
-            traces.GetOrAdd(context, static _ => new ConcurrentQueue<string>()).Enqueue(id);
-            return next(context);
+            traces.GetOrAdd(next.Observe(), static _ => new ConcurrentQueue<string>()).Enqueue(id);
+            return next.InvokeAsync(request);
         }
     }
 
     private sealed class CorrelatedServerInterceptor(
         string id,
-        ConcurrentDictionary<SharpLinkServerInvocationContext, ConcurrentQueue<string>> traces)
-        : ISharpLinkServerInterceptor
+        ConcurrentDictionary<SharpLinkInvocationObservation, ConcurrentQueue<string>> traces)
+        : ISharpLinkInterceptor
     {
-        public ValueTask InvokeAsync(
-            SharpLinkServerInvocationContext context,
-            SharpLinkServerInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
-            traces.GetOrAdd(context, static _ => new ConcurrentQueue<string>()).Enqueue(id);
-            return next(context);
+            traces.GetOrAdd(next.Observe(), static _ => new ConcurrentQueue<string>()).Enqueue(id);
+            return next.InvokeAsync(request);
         }
     }
 }

@@ -2,7 +2,7 @@ namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkServer : ISharpLinkServerConnectionAdmissionControl
 {
-    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkServerConnectionAdmissionControl.TryUpdateConnectionAdmission(
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkServerConnectionAdmissionControl.UpdateConnectionAdmission(
         int maxConcurrentConnections,
         int maxConcurrentHandshakes)
     {

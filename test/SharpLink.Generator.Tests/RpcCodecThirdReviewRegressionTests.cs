@@ -15,9 +15,9 @@ public partial class RpcAnalyzerTests
             """
 using System;
 
-[assembly: SharpLink.Abstractions.SharpLinkGeneratedAssemblyManifestAttribute(typeof(SharedPayloads.UnrelatedManifest))]
+[assembly: SharpLink.Abstractions.Generated.SharpLinkGeneratedAssemblyManifestAttribute(typeof(SharedPayloads.UnrelatedManifest))]
 
-namespace SharpLink.Abstractions
+namespace SharpLink.Abstractions.Generated
 {
     [AttributeUsage(AttributeTargets.Assembly)]
     public sealed class SharpLinkGeneratedAssemblyManifestAttribute : Attribute

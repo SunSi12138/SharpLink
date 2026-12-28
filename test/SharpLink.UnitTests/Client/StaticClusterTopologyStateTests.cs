@@ -6,6 +6,27 @@ namespace SharpLink.UnitTests.Client;
 public sealed class StaticClusterTopologyStateTests
 {
     [Test]
+    public void SharedEndpointStateShouldPreserveTopologySpecificIdentities()
+    {
+        var fixedEndpoint = CreateEndpointState("node", 4);
+        var resolved = new SharpLinkClient.DynamicEndpointState(fixedEndpoint.Configuration, generation: 19);
+
+        Ensure(fixedEndpoint.Candidate.Generation == 1 && fixedEndpoint.ConnectionGeneration == 0 &&
+               fixedEndpoint.FailureKey == 4,
+            "static admission, physical identity and diagnostic index must remain independent");
+        Ensure(resolved.Candidate.Generation == 19 && resolved.ConnectionGeneration == 19 &&
+               resolved.FailureKey == 19,
+            "resolver ownership, admission and diagnostics must agree on the endpoint generation");
+
+        fixedEndpoint.MarkReadyTimestamp(23);
+        fixedEndpoint.MarkReadyTimestamp(35);
+        Ensure(fixedEndpoint.ReadyTimestamp == 23 && !resolved.HasReadyTimestamp,
+            "pool expansion preserves the first ready timestamp and cannot affect another generation");
+        fixedEndpoint.ClearReadyTimestamp();
+        Ensure(!fixedEndpoint.HasReadyTimestamp, "losing the last ready connection ends the stable window");
+    }
+
+    [Test]
     public async Task ReadyPublicationShouldOwnSelectionSnapshotMembership()
     {
         await using var client = ClientBuilderTestHelper.Build(DynamicClusterTransportPlaceholder.Instance);

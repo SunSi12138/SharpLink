@@ -1,5 +1,6 @@
 using System.Net;
 using SharpLink.Abstractions;
+using SharpLink.Abstractions.Versioning;
 using SharpLink.Client;
 using SharpLink.Sdk;
 using SharpLink.Server;
@@ -55,7 +56,7 @@ await server.StartAsync(ct);
 
 ISharpLinkClient CreateClient()
 {
-    var builder = SharpClientBuilder.Create().UseRequestTimeout()
+    var builder = SharpLinkClientBuilder.Create().UseRequestTimeout()
         .UseConnectionPool(pool => { pool.MinConnections = 1; pool.MaxConnections = 1; })
         .UseAuthenticator(SharpLinkAuthenticator.CreateClient(_ => ValueTask.FromResult(payload)));
     return (memoryName is null

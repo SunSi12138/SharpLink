@@ -11,7 +11,6 @@ public sealed class SharpLinkInterceptorRegistry
     private readonly Lock _gate = new();
     private readonly bool _detachedResults;
     private Generation _current;
-    private bool _everEnabled;
 
     internal SharpLinkInterceptorRegistry(UnaryInterceptorStage[] initial, bool detachedResults = false)
     {
@@ -19,10 +18,8 @@ public sealed class SharpLinkInterceptorRegistry
         var entries = initial.Select(static stage => new SharpLinkInterceptorEntry(Guid.NewGuid(),
             SharpLinkInterceptorRegistration.FromStage(stage), true)).ToArray();
         _current = new Generation(Array.AsReadOnly(entries), MakeChain(entries, previous: null));
-        _everEnabled = _current.Chain is not null;
     }
 
-    internal bool EverEnabled => Volatile.Read(ref _everEnabled);
     internal RpcGeneratedUnaryInterceptors? Capture() => Volatile.Read(ref _current).Chain;
 
     /// <summary>Gets the current immutable order, including disabled registrations.</summary>
@@ -130,15 +127,16 @@ public sealed class SharpLinkInterceptorRegistry
     private void Publish(SharpLinkInterceptorEntry[] entries)
     {
         var chain = MakeChain(entries, _current.Chain);
-        if (chain is not null)
-            Volatile.Write(ref _everEnabled, true);
         Volatile.Write(ref _current, new Generation(Array.AsReadOnly(entries), chain));
     }
 
     private RpcGeneratedUnaryInterceptors? MakeChain(SharpLinkInterceptorEntry[] entries, RpcGeneratedUnaryInterceptors? previous)
     {
         var stages = entries.Where(static entry => entry.Enabled).Select(static entry => entry.Registration.Stage).ToArray();
-        return stages.Length == 0 ? null : new RpcGeneratedUnaryInterceptors(stages, _detachedResults, previous);
+        return stages.Length == 0 ? null : new RpcGeneratedUnaryInterceptors(stages, _detachedResults, previous)
+        {
+            ObservesTransportResponses = _detachedResults
+        };
     }
 
     private sealed record Generation(IReadOnlyList<SharpLinkInterceptorEntry> Entries, RpcGeneratedUnaryInterceptors? Chain);

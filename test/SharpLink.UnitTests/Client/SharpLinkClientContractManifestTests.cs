@@ -75,7 +75,7 @@ public sealed class SharpLinkClientContractManifestTests : SharpLinkMultiCluster
     public async Task HandshakeContractManifestShouldHonorNegotiatedFrameLimit()
     {
         var transport = new OversizedManifestHandshakeTransportFactory();
-        await using var client = SharpClientBuilder.Create()
+        await using var client = SharpLinkClientBuilder.Create()
             .UseGeneratedManifestSource(new FixedGeneratedManifestSource([Manifest.Instance]))
             .DisableRequestTimeout()
             .UseProtocol(static options => options.MaxFramePayloadBytes = 4096)
@@ -132,13 +132,20 @@ public sealed class SharpLinkClientContractManifestTests : SharpLinkMultiCluster
     }
 
     [Test]
-    public void SingleClientExposesOnlyPreparedProxyAndContractFactories()
+    public void SingleClientSeparatesProxyCreationFromManualContractBinding()
     {
-        Ensure(typeof(ISharpLinkClient).GetMethod("Get") is null &&
-               typeof(SharpLinkClient).GetMethod("Get") is null &&
-               typeof(ISharpLinkClient).GetMethod(nameof(ISharpLinkClient.CreateProxy)) is not null &&
-               typeof(ISharpLinkClient).GetMethod(nameof(ISharpLinkClient.CreateContractChannel)) is not null,
-            "the client factory surface must not contain the legacy generated proxy path");
+        var client = typeof(ISharpLinkClient);
+        Ensure(client.GetMethod("Get") is null && typeof(SharpLinkClient).GetMethod("Get") is null &&
+               client.GetMethod(nameof(ISharpLinkClient.CreateProxy)) is { IsAbstract: false } &&
+               client.GetMethod(nameof(ISharpLinkClient.GetProxy)) is { IsAbstract: false },
+            "ordinary clients keep both default proxy factories without restoring the legacy path");
+
+        var binding = typeof(ISharpLinkLocalContractBinding);
+        Ensure(!binding.IsAssignableFrom(client) && binding.IsAssignableFrom(typeof(SharpLinkClient)) &&
+               client.GetProperty(nameof(ISharpLinkLocalContractBinding.RuntimeContext)) is null &&
+               client.GetMember(nameof(ISharpLinkLocalContractBinding.GetLocalContract)).Length == 0 &&
+               client.GetMember(nameof(ISharpLinkLocalContractBinding.CreateContractChannel)).Length == 0,
+            "manual binding is an optional capability of the owner, outside the ordinary client interface");
     }
 
     [Test]
@@ -158,7 +165,7 @@ public sealed class SharpLinkClientContractManifestTests : SharpLinkMultiCluster
             ]);
 
     private static ISharpLinkClient CreateClient(TestClientTransportFactory transport)
-        => SharpClientBuilder.Create()
+        => SharpLinkClientBuilder.Create()
             .UseGeneratedManifestSource(new FixedGeneratedManifestSource([Manifest.Instance]))
             .DisableRequestTimeout()
             .UseTransport(transport)
@@ -184,7 +191,7 @@ public sealed class SharpLinkClientContractManifestTests : SharpLinkMultiCluster
             ProtocolV2PayloadCodec.WriteHandshakeResponse(
                 responsePayload,
                 new ProtocolV2HandshakeResponse(
-                    ProtocolV2Constants.MinorVersion,
+                    ProtocolV3Constants.MinorVersion,
                     ProtocolV2Capabilities.ContractManifest,
                     2048,
                     1024 * 1024,

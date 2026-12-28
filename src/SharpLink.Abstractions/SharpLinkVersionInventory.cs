@@ -1,4 +1,4 @@
-namespace SharpLink.Abstractions;
+namespace SharpLink.Abstractions.Versioning;
 
 /// <summary>Identifies one physical session, independently of the contracts published on it.</summary>
 /// <remarks>This value is a selector, not proof of authentication or permission to make calls.</remarks>

@@ -7,7 +7,7 @@ namespace SharpLink.UnitTests.Server;
 public sealed class SharpLinkServerRuntimeRpcSessionFlushResultTests
 {
     [Test]
-    public async Task TryUpdateShouldPublishOrReturnLifecycleClosedWithoutPartialMutation()
+    public async Task UpdateShouldPublishOrReturnLifecycleClosedWithoutPartialMutation()
     {
         await using var server = (SharpLinkServer)SharpLinkServerBuilder.Create()
             .UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
@@ -18,13 +18,13 @@ public sealed class SharpLinkServerRuntimeRpcSessionFlushResultTests
         var initial = publicServer.GetRpcSessionFlushPolicySnapshot();
 
         var invalid = CaptureException(() =>
-            publicServer.TryUpdateRpcSessionFlushPolicy(0, TimeSpan.FromMilliseconds(1)));
+            publicServer.UpdateRpcSessionFlushPolicy(0, TimeSpan.FromMilliseconds(1)));
         Ensure(invalid is ArgumentOutOfRangeException,
             "invalid structured flush candidate must remain a parameter exception");
         Ensure(publicServer.GetRpcSessionFlushPolicySnapshot() == initial,
             "invalid structured flush candidate must not publish");
 
-        var publishedResult = publicServer.TryUpdateRpcSessionFlushPolicy(
+        var publishedResult = publicServer.UpdateRpcSessionFlushPolicy(
             4096,
             TimeSpan.FromMilliseconds(5));
         Ensure(publishedResult.Succeeded &&
@@ -37,7 +37,7 @@ public sealed class SharpLinkServerRuntimeRpcSessionFlushResultTests
             "structured server flush update should atomically publish one generation");
 
         await server.StopAsync(TimeSpan.Zero);
-        var rejected = publicServer.TryUpdateRpcSessionFlushPolicy(
+        var rejected = publicServer.UpdateRpcSessionFlushPolicy(
             2048,
             TimeSpan.FromMilliseconds(2));
         Ensure(!rejected.Succeeded &&

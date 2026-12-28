@@ -142,8 +142,7 @@ def main():
         feed = args.package_directory.resolve()
         manifest = smoke.package_manifest(feed, version, args.pack_revision)
         if args.dependencies is None:
-            config = ET.parse(ROOT / "test/SharpLink.PackageSmoke/NuGet.config")
-            config.find("./packageSources/add[@key='SharpLink package smoke feed']").set("value", str(feed))
+            config = smoke.consumer_config(feed)
         else:
             config = ET.ElementTree(ET.fromstring("""<configuration>
               <packageSources><clear/></packageSources>

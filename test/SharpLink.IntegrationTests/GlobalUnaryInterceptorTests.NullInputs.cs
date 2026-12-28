@@ -10,10 +10,10 @@ public sealed partial class GlobalUnaryInterceptorTests
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = guard.Token;
         var sb = SharpLinkServerBuilder.Create().ReplaceService<ITypedShapeProbe>(new TypedShapeProbe());
-        var cb = SharpClientBuilder.Create().DisableRequestTimeout();
+        var cb = SharpLinkClientBuilder.Create().DisableRequestTimeout();
         if (interceptItems)
-            cb.AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration.RequestMessages(
-                new ExactRequest<int>(static item => item)));
+            cb.AddInterceptor(SharpLinkInterceptorRegistration.RequestMessages<int>(
+                new ExactRequest<int>(static item => item).OnRequest));
         ConnectTransports(sb, cb, sharedMemory: false);
         await using var server = (SharpLinkServer)sb.Build();
         await using var client = cb.Build();
@@ -65,7 +65,7 @@ public sealed partial class GlobalUnaryInterceptorTests
 
         // A completed response fences the same connection's request sequence without a timing window.
         Check(await rpc.UploadAsync(1, Items(2), Items("abc"), ct) == 6 &&
-            peer.LastAcceptedRequestId == before + 1, "invalid calls must not allocate or publish a request");
+            (before & 1) == 1 && peer.LastAcceptedRequestId == before + 2, "invalid calls must not allocate or publish a request");
 
         async IAsyncEnumerable<int> HeldInput()
         {

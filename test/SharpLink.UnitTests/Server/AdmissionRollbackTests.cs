@@ -32,7 +32,7 @@ public partial class SharpLinkServerInvocationTests
             options.MaxQueuedCalls = 1;
             options.MaxQueuedBytes = 1024;
             options.MaxQueueDelay = TimeSpan.FromSeconds(30);
-        });
+        }).RequirePublished();
         var program = harness.Server.CurrentAdmissionProgramForTests!;
         var controller = program.Controller;
         var limiter = controller.GlobalConcurrencyStateForTests!;
@@ -135,7 +135,7 @@ public partial class SharpLinkServerInvocationTests
                 state.AttachDecodedBytes(governor, 64);
             }
             return "partition";
-        }, rule => rule.UseConcurrency(1)));
+        }, rule => rule.UseConcurrency(1))).RequirePublished();
         var program = harness.Server.CurrentAdmissionProgramForTests!;
         var controller = program.Controller;
         // The final partition release samples idle time after removing the call,
@@ -177,7 +177,7 @@ public partial class SharpLinkServerInvocationTests
             options.MaxQueuedCalls = 1;
             options.MaxQueuedBytes = 1024;
             options.MaxQueueDelay = TimeSpan.FromSeconds(30);
-        });
+        }).RequirePublished();
         var program = harness.Server.CurrentAdmissionProgramForTests!;
         var controller = program.Controller;
         var limiter = controller.GlobalConcurrencyStateForTests!;
@@ -217,8 +217,8 @@ public partial class SharpLinkServerInvocationTests
         using var logs = new CaptureLoggerFactory();
         var stub = new AdmissionProbeStub(oneWay);
         await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024, clock, logs);
-        harness.Server.UpdateCallCapacity(1, 1);
-        harness.Server.EnableAdmissionControl(options => options.Global.UseConcurrency(1));
+        harness.Server.UpdateCallCapacity(1, 1).RequirePublished();
+        harness.Server.EnableAdmissionControl(options => options.Global.UseConcurrency(1)).RequirePublished();
         var program = harness.Server.CurrentAdmissionProgramForTests!;
         var calls = harness.Connection.CallCancellations;
         ServerCallCancellationLease published = default;
@@ -274,7 +274,7 @@ public partial class SharpLinkServerInvocationTests
             options.MaxQueuedCalls = 1;
             options.MaxQueuedBytes = 1024;
             options.MaxQueueDelay = TimeSpan.FromSeconds(30);
-        });
+        }).RequirePublished();
         var program = harness.Server.CurrentAdmissionProgramForTests!;
         var controller = program.Controller;
         var limiter = controller.GlobalConcurrencyStateForTests!;

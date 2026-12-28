@@ -95,7 +95,7 @@ public class ResponseCompressionPreferenceCohortTests
 
         var prior = ResponseCompressionPreferenceSnapshot.InitialAllowed;
         var desired = new ResponseCompressionPreferenceSnapshot(prior.Generation + 1, false);
-        var convergence = client.TrySetResponseCompressionPreferenceAsync(false, cancellation.Token).AsTask();
+        var convergence = client.SetResponseCompressionPreferenceAsync(false, cancellation.Token).AsTask();
 
         var firstUpdate = await ReadPreferenceUpdateAsync(firstOutput.Reader, firstContext.Protocol);
         var secondUpdate = await ReadPreferenceUpdateAsync(secondOutput.Reader, secondContext.Protocol);
@@ -113,7 +113,7 @@ public class ResponseCompressionPreferenceCohortTests
 
         // Repeating the value must not create a generation, but must still await every member of this cohort.
         var retry = ((ISharpLinkClientResponseCompressionPreferenceControl)client)
-            .TrySetResponseCompressionPreferenceAsync(false).AsTask();
+            .SetResponseCompressionPreferenceAsync(false).AsTask();
         Ensure(!retry.IsCompleted, "a same-value caller still awaits the outstanding generation");
         firstSession.ApplyResponseCompressionPreferenceAck(desired.Generation);
         Ensure(!retry.IsCompleted, "the first acknowledgement cannot complete a two-member cohort");
@@ -124,8 +124,8 @@ public class ResponseCompressionPreferenceCohortTests
             "the original published generation converges for another caller after the first wait is cancelled");
         ready.SetValue(client, Array.Empty<ClientConnection>());
         var sameEmpty = client.SetResponseCompressionPreferenceAsync(false, cancellation.Token);
-        Ensure(sameEmpty.IsCompletedSuccessfully, "legacy caller with an empty cohort retains synchronous success");
-        await sameEmpty;
+        Ensure(sameEmpty.IsCompletedSuccessfully, "caller with an empty cohort retains synchronous success");
+        (await sameEmpty).RequirePublished();
 
         await firstOutput.Reader.CompleteAsync();
         await firstInput.Writer.CompleteAsync();

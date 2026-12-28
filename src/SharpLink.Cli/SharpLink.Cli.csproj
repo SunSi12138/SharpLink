@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Inspect SharpLink RPC schemas, pull reviewable C# contracts and invoke endpoints with JSON.</Description>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>sharplink</ToolCommandName>
+    <PackageId>SharpLink.Cli</PackageId>
+    <!-- Keep solution-wide library and symbol batches separate from the tool feed. -->
+    <IsPackable>false</IsPackable>
+    <IsPackable Condition="'$(PackSharpLinkCli)' == 'true'">true</IsPackable>
+    <UseAppHost>false</UseAppHost>
+    <IncludeSymbols>false</IncludeSymbols>
+    <EnablePackageValidation>false</EnablePackageValidation>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="SharpLink.IntegrationTests" />
+    <ProjectReference Include="../SharpLink.Abstractions/SharpLink.Abstractions.csproj" />
+    <ProjectReference Include="../SharpLink.Client/SharpLink.Client.csproj" />
+    <ProjectReference Include="../SharpLink.Schema/SharpLink.Schema.csproj" />
+    <ProjectReference Include="../SharpLink.DynamicClient/SharpLink.DynamicClient.csproj" />
+  </ItemGroup>
+</Project>

@@ -9,7 +9,7 @@ internal sealed partial class SharpLinkServer
         ServerConnectionState connection,
         ServerDispatchPermit requestPermit)
     {
-        _ = connection;
+        connection.Session.ReleaseResponseMetadata(requestId);
         if (requestPermit.IsReserved)
             requestPermit.ReleaseDecodeResources();
         if (callState is not null)

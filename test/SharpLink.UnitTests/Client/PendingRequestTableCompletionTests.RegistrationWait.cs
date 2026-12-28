@@ -16,7 +16,8 @@ public sealed partial class PendingRequestTableCompletionTests
         var owner = new RecordingOwner();
         using var table = PendingRequestTableTestFixture.Create(2, owner);
         var first = paged ? table.Rent<int>(out _) : null;
-        var target = paged ? 2L : 1L;
+        var target = paged ? 3L : 1L; // The dialer issues odd request IDs.
+        var expectedCompletions = paged ? 2 : 1;
         var timeout = TimeSpan.FromSeconds(5);
         Exception? failure = null;
         var worker = new Thread(() =>
@@ -66,7 +67,7 @@ public sealed partial class PendingRequestTableCompletionTests
 
         table.Dispose();
         if (table.Count != 0 || table.ActiveCount != 0 || table.AttachedSlotCount != 0 ||
-            owner.Observed != 1 || owner.References != 0 || owner.Completed != target)
+            owner.Observed != 1 || owner.References != 0 || owner.Completed != expectedCompletions)
             throw new InvalidOperationException("Interruption stranded a permit, observer or page.");
         if (first is not null)
             ExpectClosed(first);

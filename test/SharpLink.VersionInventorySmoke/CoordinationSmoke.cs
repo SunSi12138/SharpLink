@@ -4,6 +4,8 @@ using System.Runtime.Loader;
 using System.Threading.Channels;
 using Microsoft.Extensions.DependencyInjection;
 using SharpLink.Abstractions;
+using SharpLink.Abstractions.Generated;
+using SharpLink.Abstractions.Versioning;
 using SharpLink.Client;
 using SharpLink.Sdk;
 using SharpLink.Server;
@@ -35,7 +37,7 @@ internal static partial class CoordinationSmoke
         var port = memory is null ? ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port : 0;
         ISharpLinkClient CreateClient()
         {
-            var builder = SharpClientBuilder.Create().UseRequestTimeout()
+            var builder = SharpLinkClientBuilder.Create().UseRequestTimeout()
                 .UseConnectionPool(pool => { pool.MinConnections = 1; pool.MaxConnections = 1; })
                 .UseAuthenticator(SharpLinkAuthenticator.CreateClient(_ => ValueTask.FromResult(proof)));
             return (memory is null

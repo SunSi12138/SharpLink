@@ -16,11 +16,11 @@ public sealed partial class GlobalUnaryInterceptorTests
         var request = new RequestDelta(10);
         var response = new ResponseDelta(100);
         var sb = SharpLinkServerBuilder.Create().ReplaceService<IPayloadHookProbe>(service);
-        var cb = SharpClientBuilder.Create().DisableRequestTimeout();
+        var cb = SharpLinkClientBuilder.Create().DisableRequestTimeout();
         if (serverOnly)
-            sb.AddRequestInterceptor(request).AddResponseInterceptor(response);
+            sb.AddInterceptor(SharpLinkInterceptorRegistration.Request(request)).AddInterceptor(SharpLinkInterceptorRegistration.Response(response));
         else
-            cb.AddRequestInterceptor(request).AddResponseInterceptor(response);
+            cb.AddInterceptor(SharpLinkInterceptorRegistration.Request(request)).AddInterceptor(SharpLinkInterceptorRegistration.Response(response));
         ConnectTransports(sb, cb, sharedMemory);
         await using var server = sb.Build();
         await using var client = cb.Build();
@@ -68,29 +68,29 @@ public sealed partial class GlobalUnaryInterceptorTests
             .UseAuthenticator(SharpLinkAuthenticator.CreateServer(static (_, _) => ValueTask.FromResult(
                 SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext("hooks")))))
             .ReplaceService<IPayloadHookProbe>(service)
-            .AddResponseInterceptor(new ResponseDelta(1000, () => events.Enqueue("s.outer")))
-            .AddRequestInterceptor(new RequestDelta(2, () => events.Enqueue("s.request")))
-            .AddTypedInterceptor(new TracedAround("server", ambient, events, expectedSubject: "hooks"))
-            .AddResponseInterceptor(new ResponseDelta(10, () =>
+            .AddInterceptor(SharpLinkInterceptorRegistration.Response(new ResponseDelta(1000, () => events.Enqueue("s.outer"))))
+            .AddInterceptor(SharpLinkInterceptorRegistration.Request(new RequestDelta(2, () => events.Enqueue("s.request"))))
+            .AddInterceptor(new TracedAround("server", ambient, events, expectedSubject: "hooks"))
+            .AddInterceptor(SharpLinkInterceptorRegistration.Response(new ResponseDelta(10, () =>
             {
                 Check(ambient.Value == "server", "pending Server response keeps its entry context");
                 events.Enqueue("s.inner");
-            }))
-            .AddUnaryInterceptor(new CompatibilityAround(events));
-        var cb = SharpClientBuilder.Create().DisableRequestTimeout()
+            })))
+            .AddInterceptor(new InnerAround(events));
+        var cb = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseAuthenticator(SharpLinkAuthenticator.CreateClient(static _ => ValueTask.FromResult<ReadOnlyMemory<byte>>(new byte[] { 1 })))
-            .AddResponseInterceptor(new ResponseDelta(10000, () =>
+            .AddInterceptor(SharpLinkInterceptorRegistration.Response(new ResponseDelta(10000, () =>
             {
                 Check(ambient.Value == "caller", "outer Client response does not inherit the inner ambient change");
                 events.Enqueue("c.outer");
-            }))
-            .AddRequestInterceptor(new RequestDelta(1, () => events.Enqueue("c.request")))
-            .AddTypedInterceptor(new TracedAround("client", ambient, events))
-            .AddResponseInterceptor(new ResponseDelta(10, () =>
+            })))
+            .AddInterceptor(SharpLinkInterceptorRegistration.Request(new RequestDelta(1, () => events.Enqueue("c.request"))))
+            .AddInterceptor(new TracedAround("client", ambient, events))
+            .AddInterceptor(SharpLinkInterceptorRegistration.Response(new ResponseDelta(10, () =>
             {
                 Check(ambient.Value == "client", "pending Client response keeps its entry context");
                 events.Enqueue("c.inner");
-            }));
+            })));
         ConnectTransports(sb, cb, sharedMemory);
         await using var server = sb.Build();
         await using var client = cb.Build();
@@ -105,14 +105,14 @@ public sealed partial class GlobalUnaryInterceptorTests
         {
             await source.Registered.Task.WaitAsync(guard.Token);
             Check(!pending.IsCompleted && ambient.Value == "caller", "the real handler is pending without leaking context");
-            Check(events.SequenceEqual(["c.request", "client.in", "s.request", "server.in", "s.compat", "handler"]),
+            Check(events.SequenceEqual(["c.request", "client.in", "s.request", "server.in", "s.innermost", "handler"]),
                 "registered request/around stages enter in order, response hooks still have not run");
         }
         finally { source.Complete(13); }
 
         Check(await pending.AsTask().WaitAsync(guard.Token) == 11233 && source.Consumptions == 1,
             "both ends transform one real pending result");
-        Check(events.SequenceEqual(["c.request", "client.in", "s.request", "server.in", "s.compat", "handler",
+        Check(events.SequenceEqual(["c.request", "client.in", "s.request", "server.in", "s.innermost", "handler",
             "s.inner", "server.out", "s.outer", "c.inner", "client.out", "c.outer"]),
             "response hooks unwind in reverse registration order across both peers");
 
@@ -121,14 +121,14 @@ public sealed partial class GlobalUnaryInterceptorTests
         Check(events.SequenceEqual(["c.request", "client.in", "c.outer"]), "short circuit does not enter inner hooks or the Server");
 
         events.Clear();
-        server.TryReplaceInterceptors([new DenyLegacy()]).RequirePublished();
+        server.TryReplaceInterceptors([new DenyInvocation()]).RequirePublished();
         try
         {
             _ = await proxy.Service.EchoAsync(10);
-            throw new InvalidOperationException("expected legacy authorization to reject");
+            throw new InvalidOperationException("expected authorization to reject");
         }
         catch (SharpLinkException failure) when (failure.Code == SharpLinkErrorCode.AuthorizationDenied) { }
-        Check(events.SequenceEqual(["c.request", "client.in"]), "legacy authorization stays outside the typed Server chain");
+        Check(events.SequenceEqual(["c.request", "client.in"]), "replacing the chain atomically removes its old registrations");
     }
 
     [Test]
@@ -146,8 +146,8 @@ public sealed partial class GlobalUnaryInterceptorTests
         {
             Reply = _ => throw new InvalidOperationException("the local pending interceptor does not dispatch")
         });
-        var cb = SharpClientBuilder.Create()
-            .AddTypedInterceptor(physical).AddResponseInterceptor(response).AddTypedInterceptor(new LocalPendingHook(source));
+        var cb = SharpLinkClientBuilder.Create()
+            .AddInterceptor(physical).AddInterceptor(SharpLinkInterceptorRegistration.Response(response)).AddInterceptor(new LocalPendingHook(source));
         if (deadline)
             cb.UseRequestTimeout(TimeSpan.FromMilliseconds(400));
         else
@@ -182,7 +182,7 @@ public sealed partial class GlobalUnaryInterceptorTests
             source.Consumptions == 1 && response.Hits == 0, "the late result drains once without a success callback");
     }
 
-    private sealed class RequestDelta(int delta, Action? report = null) : ISharpLinkRequestInterceptor
+    private sealed class RequestDelta(int delta, Action? report = null) : ISharpLinkInterceptor
     {
         private int _hits;
         internal int Hits => Volatile.Read(ref _hits);
@@ -196,7 +196,7 @@ public sealed partial class GlobalUnaryInterceptorTests
         }
     }
 
-    private sealed class ResponseDelta(int delta, Action? report = null) : ISharpLinkResponseInterceptor
+    private sealed class ResponseDelta(int delta, Action? report = null) : ISharpLinkInterceptor
     {
         private int _hits;
         internal int Hits => Volatile.Read(ref _hits);
@@ -228,13 +228,12 @@ public sealed partial class GlobalUnaryInterceptorTests
         }
     }
 
-    private sealed class CompatibilityAround(ConcurrentQueue<string> events) : ISharpLinkUnaryInterceptor
+    private sealed class InnerAround(ConcurrentQueue<string> events) : ISharpLinkInterceptor
     {
-        // Preserve explicit implementation of the previous draft interface, not just the registration name.
-        ValueTask<TResponse> ISharpLinkUnaryInterceptor.InvokeAsync<TRequest, TResponse>(
+        ValueTask<TResponse> ISharpLinkInterceptor.InvokeAsync<TRequest, TResponse>(
             TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
-            events.Enqueue("s.compat");
+            events.Enqueue("s.innermost");
             return next.InvokeAsync(request);
         }
     }

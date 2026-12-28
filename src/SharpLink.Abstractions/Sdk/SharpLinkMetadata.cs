@@ -1,5 +1,6 @@
 using System.Collections;
 using System.Collections.Generic;
+using SharpLink.Abstractions;
 
 namespace SharpLink.Sdk;
 
@@ -13,6 +14,20 @@ namespace SharpLink.Sdk;
 public sealed class SharpLinkMetadata : IReadOnlyList<KeyValuePair<string, string>>
 {
     private readonly KeyValuePair<string, string>[] _entries;
+
+    // A projected terminal forwards a single metadata argument. Carry the optional
+    // observation on a private view, never on the proxy's shared request metadata.
+    // Client contexts and wire serialization always use the original snapshot.
+    private readonly SharpLinkMetadata? _request;
+    internal SharpLinkInvocationObservation? Observation { get; }
+    internal SharpLinkMetadata? RequestOnly => Observation is null ? this : _request;
+
+    internal SharpLinkMetadata(SharpLinkMetadata? request, SharpLinkInvocationObservation observation)
+    {
+        _request = request;
+        _entries = request?._entries ?? [];
+        Observation = observation;
+    }
 
     /// <summary>Creates an immutable metadata snapshot.</summary>
     /// <param name="entries">Ordered metadata entries with non-empty keys and non-null values.</param>

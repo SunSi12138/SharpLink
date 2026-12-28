@@ -29,7 +29,7 @@ Mutation result 只描述该 control-plane operation 的结果，不承诺远端
 - 合法但当前不存在的 key（包括查询前刚被并发移除）返回 `false`；
 - default 或非法 key 是 programmer error，仍抛 `ArgumentException`。
 
-3.0 要求自定义 `ISharpLinkMultiClusterClient` 显式实现上述查询。不要从其他 getter 的异常类型或消息猜测 cluster 是否缺失。
+自定义 `ISharpLinkMultiClusterClient` 必须显式实现上述查询。不要从其他 getter 的异常类型或消息猜测 cluster 是否缺失。
 
 `SharpLinkClusterStatusSnapshot` 记录 child 的 `RuntimeState`（连接状况）和 `Readiness`（是否可接收调用）。显式 `ConnectAsync()` 可以让前者为 `Ready`，而尚未本地启动的 child 仍为 `NotReady`。这是分别观测的不可变值，不是跨域事务快照，也不保证后续操作成功。
 
@@ -37,7 +37,16 @@ Mutation result 只描述该 control-plane operation 的结果，不承诺远端
 
 ## Runtime configuration updates
 
-Client 和 Server 的 live runtime configuration 使用对应的 `Try...` structured path；当前仍保留的 throwing 兼容入口见各节。built-in runtime 在预期 control-plane 拒绝时返回 `SharpLinkRuntimeConfigurationUpdateResult`；调用方应根据 `Succeeded` 与 `FailureCode` 分支，而不是捕获并解析 `InvalidOperationException`。
+4.0 的 Client 和 Server 策略更新返回 `SharpLinkRuntimeConfigurationUpdateResult`。原先使用 Try 前缀的策略更新、启用、停用和响应压缩偏好设置方法去掉该前缀。整链替换保留 `TryReplaceInterceptors`。原先调用同名抛异常入口的代码需要检查返回值，避免漏掉拒绝。压缩策略和偏好设置方法移至 `SharpLink.Client` 和 `SharpLink.Server` 扩展。异步设置响应压缩偏好时，先等待 `ValueTask` 再读取结果。
+
+```csharp
+var result = client.UpdateRequestTimeout(TimeSpan.FromSeconds(2));
+if (!result.Succeeded)
+{
+    Console.Error.WriteLine($"Configuration rejected ({result.FailureCode}) {result.Message}");
+    return;
+}
+```
 
 稳定 failure code 包括：
 
@@ -47,109 +56,111 @@ Client 和 Server 的 live runtime configuration 使用对应的 `Try...` struct
 - `UnsupportedByImplementation`：custom `ISharpLinkClient` / `ISharpLinkServer` 未提供 built-in structured runtime update capability；
 - `CandidateRejected`：合法候选被 runtime policy 拒绝且没有 publication。
 
-参数/配置错误、application callback/provider 抛出的异常、caller cancellation、generation exhaustion、内部 invariant 与 fatal runtime failure 仍保持 exception 语义。`Try...` 不负责把这些异常降格成普通 failure result。
+无效参数和配置、应用回调或 provider 抛出的异常、调用方取消、代次耗尽、内部不变量破坏以及致命运行时故障仍通过异常传播。
 
-Runtime update 的 publication 不变量与 throwing API 相同：候选必须先完整 build/validate，再以一个 generation/immutable snapshot 原子发布；任何 structured rejection 都不得产生 partial publication 或推进 generation。已经开始的 logical call、attempt、message 或 session 继续使用各自 capture boundary 上取得的 generation；成功更新只影响既有契约定义的未来 capture。Stop/Dispose seal 之后不允许新 publication，且 structured path 不引入新的 supervisor、timer、state owner，也不增加 ordinary RPC hot path 的固定分配。
+运行时先完整构建并校验候选配置，再原子发布不可变快照。拒绝时不发布局部结果，也不推进代次。已开始的调用、尝试、消息或会话继续使用各自捕获的代次。Stop 或 Dispose 封口后拒绝新发布。
 
-Custom implementation 不会因为调用 structured path 而抛 `NotSupportedException` 作为正常分支。扩展方法会返回 `UnsupportedByImplementation`；如果 custom implementation 需要自己的 live-update capability，应提供对应的显式 contract，而不是依赖 built-in runtime 类型转换或异常消息。
+本节策略更新扩展在缺少相应能力时返回 `UnsupportedByImplementation`。第三方实现应通过对应的公开能力接口提供在线更新。快照读取和专用版本协调接口有各自的支持性检查。
 
 ### Live replacement of the original interceptor chain
 
-`SharpLink.Abstractions.ISharpLinkClientInterceptorReplacementControl` 与 `ISharpLinkServerInterceptorReplacementControl` 分别提供两端原有 interceptor 链的快照替换。扩展方法先校验空引用，再检查对应能力；不支持时不枚举调用方提供的序列。内建实现保留原有锁外枚举、完整校验和单次不可变快照发布；枚举故障或空元素仍是异常，不写入局部结果。已经捕获旧快照的 RPC 保留旧链；替换不会主动处置旧拦截器。这两个能力不涉及 `TypedInterceptors` 注册表。
+4.0 的 `ISharpLinkClientInterceptorReplacementControl` 和 `ISharpLinkServerInterceptorReplacementControl` 位于 `SharpLink.Abstractions.Capabilities`。对应的 `TryReplaceInterceptors(IEnumerable<ISharpLinkInterceptor>)` 扩展接收整条新链，逐项按 `Around` 注册。发布成功会覆盖该实例上所有旧注册，包括请求、响应、逐消息及已停用的项。空序列清空整链。要保留其他项，请按 ID 编辑注册表。
 
-2.0.3 的 `ReplaceInterceptors` 迁移为 `TryReplaceInterceptors`。Client 在首次显式 Connect 失败且仍处于 `Created` 时拒绝；本地生命周期已 `Running` 时，物理重连的瞬态 Faulted 不会单独拒绝。实际 Stop/Dispose 和 Server 生命周期封口后拒绝，不替换原快照。
+空引用是参数错误。缺少替换能力时返回 `UnsupportedByImplementation`，不会枚举序列。内建实现先在生命周期锁外枚举、校验并复制候选。空元素或枚举异常会中止本次替换。发布时遇到生命周期封口返回 `LifecycleClosed`。Client 首次显式连接失败且仍处于 `Created` 时拒绝替换，已经 `Running` 后的瞬态重连故障不单独导致拒绝。已捕获的调用继续使用旧链，旧对象由应用负责释放。
 
 ### Discovery of the existing typed interceptor registry
 
-Client/Server 用 `TryGetTypedInterceptors(out registry)` 发现同一个已有 typed registry；未提供 `ISharpLinkTypedInterceptorRegistryProvider` 返回 `false` 和 `null`，不试探调用根接口的 throwing 属性。内建两端保留原 `TypedInterceptors` 便利属性；外部 decorator 可显式转发底层已有的、真正被运行时使用的 registry。该能力不提供从零构造 registry 或执行内部链的 SPI，也不改变现有注册、代次捕获、动态更新或 RPC 数据路径。这与旧链整份 replacement capability 独立。
+Client 和 Server 用 `TryGetTypedInterceptors(out registry)` 发现同一条链的注册表。缺少 `ISharpLinkTypedInterceptorRegistryProvider` 时返回 `false` 和 `null`。内建实现的 `TypedInterceptors` 属性返回同一个注册表。第三方可以独立提供整链替换能力或注册表发现能力，例如由 decorator 转发实际运行时的注册表。
+
+直接操作注册表只受注册表自身的写锁保护，不检查所属 Client 或 Server 的生命周期。`Replace(registrations)` 能原子发布多种注册，并重新分配 ID。`Replace(id, registration)` 保留原 ID、位置和启用状态。按 ID 编辑时应处理目标已移除而返回 `false` 的情况。详见[在线修改与并发语义](runtime-interceptors.md)。
 
 ### Live session flush policy
 
-Client 和 Server 使用同一个可选能力 `SharpLink.Runtime.ISharpLinkRpcSessionFlushControl`。它与生命周期接口分离：第三方实现只在确实能原子更新自己管理的 session 时才实现它。仅用 Client / Server 包的应用可以通过它们依赖的 Runtime 包访问此接口及快照类型；不必引用 concrete runtime 类型。如果只持有 `ISharpLinkClient` 或 `ISharpLinkServer`，继续用对应的 `TryUpdateRpcSessionFlushPolicy` 扩展方法；未实现能力时返回 `UnsupportedByImplementation`。读取快照前可用 `is ISharpLinkRpcSessionFlushControl` 检查能力，原读取扩展仍对不支持的实现抛 `NotSupportedException`。
+Client 和 Server 使用同一个可选能力 `SharpLink.Runtime.ISharpLinkRpcSessionFlushControl`。它与生命周期接口分离：第三方实现只在确实能原子更新自己管理的 session 时才实现它。仅用 Client / Server 包的应用可以通过它们依赖的 Runtime 包访问此接口及快照类型；不必引用 concrete runtime 类型。如果只持有 `ISharpLinkClient` 或 `ISharpLinkServer`，继续用对应的 `UpdateRpcSessionFlushPolicy` 扩展方法；未实现能力时返回 `UnsupportedByImplementation`。读取快照前可用 `is ISharpLinkRpcSessionFlushControl` 检查能力，原读取扩展仍对不支持的实现抛 `NotSupportedException`。
 
-从 2.0.3 迁移时，将 throwing 的 `UpdateRpcSessionFlushPolicy(size, latency)` 换成 `TryUpdateRpcSessionFlushPolicy(size, latency)`，并按 `FailureCode` 处理拒绝；旧写入口本阶段仍保留，仅转发到同一份 publication 实现。size/latency 不为正时仍抛参数异常；同一组配置不推进 generation，封口后的拒绝也不改变快照。Client 正在重连时，短暂的连接 `State.Faulted` 并不是 lifecycle 封口；若 lifecycle 仍为 Running，可以继续发布配置。旧 throwing 写入口现在也遵循同一个边界，不再因连接的瞬态 Faulted 单独拒绝。
+size 和 latency 必须为正。同一组配置不推进代次，封口后的拒绝也不改变快照。Client 正在重连时，只要本地生命周期仍为 Running，就可以继续发布配置。
 
 ### Live telemetry detail policy
 
-可选的 `SharpLink.Abstractions.ISharpLinkTelemetryDetailControl` 让 Client、Server 和第三方实现共用控制契约。继续通过 Client/Server 的 `TryUpdateTelemetryDetailPolicy(mode)` 扩展写入；未实现该能力时返回 `UnsupportedByImplementation`，无效 mode 在检查能力前抛出参数异常。2.0.3 的 `UpdateTelemetryDetailPolicy` 还可用，但只转发到同一发布逻辑并将预期拒绝转回异常。Client 只在实际 lifecycle 封口时拒绝，不再因重连时的瞬态连接 Faulted 拒绝旧写入口。
+可选的 `SharpLink.Abstractions.Capabilities.ISharpLinkTelemetryDetailControl` 让 Client、Server 和第三方实现共用控制契约。继续通过 Client/Server 的 `UpdateTelemetryDetailPolicy(mode)` 扩展写入；未实现该能力时返回 `UnsupportedByImplementation`，无效 mode 在检查能力前抛出参数异常。Client 在实际生命周期封口后拒绝写入。
 
 Server 也使用生命周期边界：Stop 封口前成功提交完整代次，封口后返回 `LifecycleClosed` 而不改快照。相同模式不推进代次。已开始调用的 telemetry 捕获点、事件字段与基本模式的行为不变，普通 RPC 照常读已发布快照，不拿控制面锁。
 
 ### Live active-RPC capacity
 
-可选的 `SharpLink.Abstractions.ISharpLinkServerCallCapacityControl` 只管理同时活跃的 RPC：每连接和全服务端两项上限作为一个不可变值原子更新。它不要求实现握手/连接 admission 或业务 admission policy。使用既有 `TryUpdateCallCapacity(perConnection, perServer)` 扩展时，先校验参数范围，未实现能力的合法请求返回 `UnsupportedByImplementation`。2.0.3 旧 `UpdateCallCapacity` 暂留为转发，同一份实现不会因降低上限取消已经获准的调用；Stop 封口后的拒绝不改变任一上限。
+可选的 `SharpLink.Abstractions.Capabilities.ISharpLinkServerCallCapacityControl` 只管理同时活跃的 RPC：每连接和全服务端两项上限作为一个不可变值原子更新。它不要求实现握手/连接 admission 或业务 admission policy。使用既有 `UpdateCallCapacity(perConnection, perServer)` 扩展时，先校验参数范围，未实现能力的合法请求返回 `UnsupportedByImplementation`。降低上限不会取消已经获准的调用。Stop 封口后，拒绝更新会保留两项上限。
 
 ### Live connection and handshake admission
 
-`SharpLink.Abstractions.ISharpLinkServerConnectionAdmissionControl` 是独立可选能力，不要求实现 active-RPC 容量或业务 admission。已有的 `TryUpdateConnectionAdmission(configure)` 先检查参数和能力；不支持时不运行 configure，支持时在生命周期锁外只运行一次，并把校验后的完整目标对交给能力。回调异常照常传播。Configure 未指定握手上限时按原有默认值向连接上限收敛；直接传 0 时沿用只受连接上限约束的语义。
+`SharpLink.Abstractions.Capabilities.ISharpLinkServerConnectionAdmissionControl` 是独立可选能力，不要求实现 active-RPC 容量或业务 admission。已有的 `UpdateConnectionAdmission(configure)` 先检查参数和能力；不支持时不运行 configure，支持时在生命周期锁外只运行一次，并把校验后的完整目标对交给能力。回调异常照常传播。Configure 未指定握手上限时按原有默认值向连接上限收敛；直接传 0 时沿用只受连接上限约束的语义。
 
-旧 `UpdateConnectionAdmission` 是同一发布的 throwing 转发。正常 Stop 的封口继续拒绝后续发布；内建实现也使 terminal Faulted 和发布串行，避免终止后还推进旧候选。更新目标不关闭或取消已有连接/握手，accept 与 handshake 仍使用原有原子读取和 lease 归还点。
+正常 Stop 的封口继续拒绝后续发布；内建实现也使 terminal Faulted 和发布串行，避免终止后还推进旧候选。更新目标不关闭或取消已有连接/握手，accept 与 handshake 仍使用原有原子读取和 lease 归还点。
 
 ### Live business admission
 
-可选的 `SharpLink.Server.ISharpLinkServerAdmissionControl` 负责整份业务 admission policy 的启用、替换和停用，独立于连接、握手和 active-RPC 硬容量。原有 `TryEnableAdmissionControl`、`TryUpdateAdmissionControl` 和 `TryDisableAdmissionControl` 扩展通过该能力分派，不再要求 concrete Server。空 configure 是参数错误；未支持能力时返回 `UnsupportedByImplementation`，不会执行 configure。内建 Update 先确认已启用且未封口；Enable 与 Update 都在 registry 锁外执行 configure，配置校验和 configure 自身的异常仍会传播。
+可选的 `SharpLink.Server.ISharpLinkServerAdmissionControl` 负责整份业务 admission policy 的启用、替换和停用，独立于连接、握手和 active-RPC 硬容量。原有 `EnableAdmissionControl`、`UpdateAdmissionControl` 和 `DisableAdmissionControl` 扩展通过该能力分派，不再要求 concrete Server。空 configure 是参数错误；未支持能力时返回 `UnsupportedByImplementation`，不会执行 configure。内建 Update 先确认已启用且未封口；Enable 与 Update 都在 registry 锁外执行 configure，配置校验和 configure 自身的异常仍会传播。
 
-更新只在捕获的启用代次仍然是当前代次时发布。更新遇到停用返回 `ModeConflict`，被另一启用代次取代返回 `PublicationConflict`；重复停用成功，重复启用冲突。正常 Stop 已封口时不允许写入：若 configure 执行期间 kernel 已封口，返回 `LifecycleClosed` 而不创建候选；若关闭发生在绑定或注册中，只处理 kernel 自身的关闭并回收未发布绑定；若候选已建，则在现有发布门拒绝并回收候选。2.0.3 的旧 throwing 写入口暂留，转发到同一 writer：已封口的旧 Update 现在也在准备候选之前拒绝。已开始的 RPC 仍持原 generation，未来捕获才观察到变更；速率、并发额度与分区 lineage 继续遵循原有所有权和发布顺序。
+更新只在捕获的启用代次仍然是当前代次时发布。更新遇到停用返回 `ModeConflict`，被另一启用代次取代返回 `PublicationConflict`；重复停用成功，重复启用冲突。正常 Stop 已封口时不允许写入：若 configure 执行期间 kernel 已封口，返回 `LifecycleClosed` 而不创建候选；若关闭发生在绑定或注册中，只处理 kernel 自身的关闭并回收未发布绑定；若候选已建，则在现有发布门拒绝并回收候选。已开始的 RPC 仍持原代次，未来捕获才观察到变更。
 
 ### Live client request-timeout fallback
 
-可选的 `SharpLink.Abstractions.ISharpLinkClientRequestTimeoutControl` 同时提供快照、`TryUpdateRequestTimeout` 和 `TryDisableRequestTimeout`。扩展方法先做公共参数检查，再返回 `UnsupportedByImplementation` 或调用相应能力。只保留结构化写入口；旧 `UpdateRequestTimeout` / `DisableRequestTimeout` 迁移到相应 Try 方法。读取和 Builder 配置保持。连接瞬态 Faulted 不封口；Stop 封口后拒绝，不改变当前 generation。
+可选的 `SharpLink.Abstractions.Capabilities.ISharpLinkClientRequestTimeoutControl` 同时提供快照、`UpdateRequestTimeout` 和 `DisableRequestTimeout`。扩展方法先做公共参数检查，再返回 `UnsupportedByImplementation` 或调用相应能力。已建立连接的临时故障不影响更新。Stop 封口后拒绝更新，保留当前代次。
 
 这里改的是未来 logical RPC 的客户端默认超时，方法超时或继承期限依然可以优先，已捕获的调用、拦截器恢复、重试和流不会被重新计算。显式设置与自动推荐来源仍有区别；重复同一完整策略是无变更。
 
 ### Live client logical RPC retries
 
-可选的 `SharpLink.Abstractions.ISharpLinkClientRetryControl` 提供只读快照、三个 `TryUpdateRetryPolicy` 重载和 `TryDisableRetry`。扩展方法先检查空引用；未提供能力时返回 `UnsupportedByImplementation`，不读取应用自有 options 的属性。支持时，limits 的四个属性各读取一次，校验后以不可变快照分派；不会在能力调用时再读取调用方原 options。无效配置或属性 getter 抛出的异常照常传播。自定义策略对象仍保留其引用，不在发布时调用它。
+可选的 `SharpLink.Abstractions.Capabilities.ISharpLinkClientRetryControl` 提供只读快照、三个 `UpdateRetryPolicy` 重载和 `DisableRetry`。扩展方法先检查空引用；未提供能力时返回 `UnsupportedByImplementation`，不读取应用自有 options 的属性。支持时，limits 的四个属性各读取一次，校验后以不可变快照分派；不会在能力调用时再读取调用方原 options。无效配置或属性 getter 抛出的异常照常传播。自定义策略对象仍保留其引用，不在发布时调用它。
 
-2.0.3 的三个 `UpdateRetryPolicy` 重载和 `DisableRetry` 改用同形 Try 入口。真正生命周期封口后返回 `LifecycleClosed`，瞬态连接 Faulted 不是单独的封口。设置相同完整配置或重复停用不推进代次；禁用是已支持能力的一种状态，不是“不支持”。只有后续符合条件的幂等 Unary 才捕获新代次，已开始的逻辑 RPC（即使挂起在拦截器或 retry delay 中）仍使用原策略与限额。既有默认重试边界、等待和取消语义不变。
+真正生命周期封口后返回 `LifecycleClosed`，瞬态连接 Faulted 不是单独的封口。设置相同完整配置或重复停用不推进代次；禁用是已支持能力的一种状态，不是“不支持”。只有后续符合条件的幂等 Unary 才捕获新代次，已开始的逻辑 RPC（即使挂起在拦截器或 retry delay 中）仍使用原策略与限额。既有默认重试边界、等待和取消语义不变。
 
 ### Live client heartbeat
 
-可选的 `SharpLink.Abstractions.ISharpLinkClientHeartbeatControl` 提供完整快照、`TryUpdateHeartbeat` 两值更新和 `TryUpdateHeartbeatInterval` / `TryUpdateHeartbeatTimeout` 单值更新。扩展方法在检查能力前校验 client 非空、正值与完整 pair 的 `timeout > interval`；仅传一个值时，不在扩展上读取快照，内建实现等到同一发布锁内读取另一值并完成交叉校验，避免两个并发单值更新互相覆盖。若已封口，正值单值更新先返回 `LifecycleClosed`；未提供能力的合法请求返回 `UnsupportedByImplementation`。
+可选的 `SharpLink.Abstractions.Capabilities.ISharpLinkClientHeartbeatControl` 提供完整快照、`UpdateHeartbeat` 两值更新和 `UpdateHeartbeatInterval` / `UpdateHeartbeatTimeout` 单值更新。扩展方法在检查能力前校验 client 非空、正值与完整 pair 的 `timeout > interval`；仅传一个值时，不在扩展上读取快照，内建实现等到同一发布锁内读取另一值并完成交叉校验，避免两个并发单值更新互相覆盖。若已封口，正值单值更新先返回 `LifecycleClosed`；未提供能力的合法请求返回 `UnsupportedByImplementation`。
 
-2.0.3 的三个 heartbeat 写入口改用同形 Try 入口；瞬态连接 Faulted 不会在 Client 生命周期仍开放时单独拒绝。相同完整配置不推进 generation 也不唤醒。真正变更在锁外唤醒旧等待，沿用最后 Ping 的调度锚和既有 peer-activity age，不从更新时间重新计时，Stop 也不创建新等待。
+瞬态连接 Faulted 不会在 Client 生命周期仍开放时单独拒绝。相同完整配置不推进 generation 也不唤醒。真正变更在锁外唤醒旧等待，沿用最后 Ping 的调度锚和既有 peer-activity age，不从更新时间重新计时，Stop 也不创建新等待。
 
 ### Live client connection-pool sizing
 
-`SharpLink.Client.ISharpLinkClientConnectionPoolSizingControl` 是拥有连接池的 Client 可选能力；快照标明固定池或端点集群。两种更新均在检查能力前校验数值形状。未支持返回 `UnsupportedByImplementation`，选错当前池类型返回 `ModeConflict`，已封口返回 `LifecycleClosed`。内建集群的上限低于既有 Ready 目标仍是非法配置异常；同值不推进代次。2.0.3 的 throwing 扩展暂留，转发到唯一发布器；尚未封口的短暂物理 Faulted 不再让旧入口独立拒绝。
+`SharpLink.Client.ISharpLinkClientConnectionPoolSizingControl` 是拥有连接池的 Client 可选能力；快照标明固定池或端点集群。两种更新均在检查能力前校验数值形状。未支持返回 `UnsupportedByImplementation`，选错当前池类型返回 `ModeConflict`，已封口返回 `LifecycleClosed`。内建集群的上限低于既有 Ready 目标仍是非法配置异常；同值不推进代次。固定池使用 `UpdateFixedConnectionPoolSizing`，集群使用 `UpdateClusterConnectionPoolSizing`。
 
 发布和版本仍用原来的锁与完整限额更新。固定池下增加最小值仍由既有重连机制补齐，不发起新的后台所有者；缩容使用原有收敛流程，剩余活动调用不会被临时截断。这项能力不改变 endpoint selector 或 Request 选择。
 
 ### Live client endpoint selection
 
-`SharpLink.Client.ISharpLinkClientEndpointSelectionControl` 提供 `TryGetEndpointSelectionPolicySnapshot`、`TryUpdateLoadBalancing` 与 `TryUpdateEndpointSelector`。没有相应能力或当前为固定端点时，读取方式返回 `false`；旧 Get 转发且继续抛 `NotSupportedException`。合法写请求在缺能力、当前拓扑不适用、生命周期已封口时分别得到 `UnsupportedByImplementation`、`ModeConflict`、`LifecycleClosed`，非法枚举或空 selector 抛参数异常。
+`SharpLink.Client.ISharpLinkClientEndpointSelectionControl` 提供 `TryGetEndpointSelectionPolicySnapshot`、`UpdateLoadBalancing` 与 `UpdateEndpointSelector`。没有相应能力或当前为固定端点时，读取方式返回 `false`；旧 Get 转发且继续抛 `NotSupportedException`。合法写请求在缺能力、当前拓扑不适用、生命周期已封口时分别得到 `UnsupportedByImplementation`、`ModeConflict`、`LifecycleClosed`，非法枚举或空 selector 抛参数异常。
 
-2.0.3 的 throwing 写扩展暂留为唯一 writer 的转发：拓扑不适用/没有能力映射为不支持，已封口映射为 `InvalidOperationException`；同时发生时 canonical 先判断封口。只影响后续新物理 attempt 所捕获的选择策略；不会执行用户 selector 来验证发布，也不会重建拓扑或重拨健康连接。现有选择算法、代次/游标、重试边界和连接池不变。
+生命周期封口优先于拓扑模式冲突。更新只影响后续物理尝试捕获的策略。发布时不会执行用户 selector、重建拓扑或重拨健康连接。
 
 ### Live client reconnect timing
 
-可选的 `SharpLink.Abstractions.ISharpLinkClientReconnectControl` 提供只读策略与 `TryUpdateReconnectPolicy(policy)`。扩展方法先检查 client/policy 非空，再分派到能力；未支持返回 `UnsupportedByImplementation`。策略是构造时已验证的不可变值；同值成功但不替换、不唤醒等待。内建 Client 封口后返回 `LifecycleClosed`，仍能读取最后一次策略。2.0.3 的旧 `UpdateReconnectPolicy` 迁移为 `TryUpdateReconnectPolicy`，保 `GetReconnectPolicy` 读端；若 Client 仍 Running，重连期间暂态连接 Faulted 不影响发布。
+可选的 `SharpLink.Abstractions.Capabilities.ISharpLinkClientReconnectControl` 提供只读策略与 `UpdateReconnectPolicy(policy)`。扩展方法先检查 client/policy 非空，再分派到能力；未支持返回 `UnsupportedByImplementation`。策略是构造时已验证的不可变值；同值成功但不替换、不唤醒等待。内建 Client 封口后返回 `LifecycleClosed`，仍能读取最后一次策略。若 Client 仍处于 Running，重连期间的暂态连接故障不影响发布。
 
 成功更新仅唤醒已挂起的重连延时，不取消正在拨号的连接，也不发起首次 Connect。正在拨号的重连在返回后按最新完整策略结算，原退避位置、失败连续次数和 Ready 计时历史保留。逻辑 RPC 重试和 heartbeat 调度不变。
 
 ### Live client endpoint admission and circuit breaker
 
-可选的 `SharpLink.Abstractions.ISharpLinkClientEndpointAdmissionControl` 和 `ISharpLinkClientCircuitBreakerControl` 分别提供快照、`TryUpdate...` 和 `TryDisable...`。实现自定义准入并不要求实现熔断器（反之亦然）；扩展方法先校验空引用，缺失能力返回 `UnsupportedByImplementation`。为配置熔断器，支持时只读取应用 options 的五个属性各一次，校验后把不可变值传给能力；无效值和用户 getter 异常照常传播。缺失能力时不会调用 options getter。
+可选的 `SharpLink.Abstractions.Capabilities.ISharpLinkClientEndpointAdmissionControl` 和 `ISharpLinkClientCircuitBreakerControl` 分别提供快照、`Update...` 和 `Disable...`。实现自定义准入并不要求实现熔断器（反之亦然）；扩展方法先校验空引用，缺失能力返回 `UnsupportedByImplementation`。为配置熔断器，支持时只读取应用 options 的五个属性各一次，校验后把不可变值传给能力；无效值和用户 getter 异常照常传播。缺失能力时不会调用 options getter。
 
-内建 Client 的两组操作使用同一个发布锁和 generation：两种模式互斥，必须用匹配的入口停用当前模式再启用另一种，否则返回 `ModeConflict`；同一对象的自定义策略、等值熔断配置或停用已停用模式不推进代次。Stop 封口后返回 `LifecycleClosed`，保持最后快照；连接上的瞬态 Faulted 本身不封锁仍开放的本地生命周期。2.0.3 的四个 endpoint admission / circuit breaker 写入口改用对应 Try 方法，读取仍保留。
+内建 Client 的两组操作使用同一个发布锁和 generation：两种模式互斥，必须用匹配的入口停用当前模式再启用另一种，否则返回 `ModeConflict`；同一对象的自定义策略、等值熔断配置或停用已停用模式不推进代次。Stop 封口后返回 `LifecycleClosed`，保持最后快照；连接上的瞬态 Faulted 本身不封锁仍开放的本地生命周期。
 
 自定义策略不在发布时执行。已开始的 attempt 继续与自己捕获的 admission owner 结算；更新已启用的熔断器仍保留既有状态和样本，停用后重新启用才创建全新的熔断器。重试、deadline、物理连接和热路本身不变。
 
 ### Live client outbound request compression
 
-可选的 `SharpLink.Abstractions.ISharpLinkClientRequestCompressionControl` 只控制 Client 本地出站的 Request / StreamData。使用 `TryUpdateRequestCompressionPolicy(policy)` 时先校验参数，再返回 `UnsupportedByImplementation` 或调用该能力；已封口的内建 Client 返回 `LifecycleClosed`。2.0.3 的旧 throwing 写入口暂留并转发到同一份发布逻辑。重连期间的瞬态连接 Faulted 不是 Client 生命周期封口，只要 lifecycle 允许，旧写入口现在也可以更新本地策略。
+可选的 `SharpLink.Abstractions.Capabilities.ISharpLinkClientRequestCompressionControl` 只控制 Client 本地出站的 Request / StreamData。使用 `UpdateRequestCompressionPolicy(policy)` 时先校验参数，再返回 `UnsupportedByImplementation` 或调用该能力；已封口的内建 Client 返回 `LifecycleClosed`。
 
 仅未来的出站压缩决定读取新快照；provider 协商、入站解压、已捕获的帧决策，以及另行发布与协调的 `SetResponseCompressionPreferenceAsync` 都不变。
 
 ### Remote response-compression preference
 
-可选的 `SharpLink.Abstractions.ISharpLinkClientResponseCompressionPreferenceControl` 管理 Client 发给对端的响应压缩偏好，与 Client 本地 Request 和 Server 本地 Response 压缩策略独立。使用 `TrySetResponseCompressionPreferenceAsync`；未实现能力返回 `UnsupportedByImplementation`，内建真正封口时返回 `LifecycleClosed`。2.0.3 的 throwing 写入口暂留并转发同一发布核心；Client 仍可工作时，瞬态连接 Faulted 不再让旧入口单独拒绝。
+可选的 `SharpLink.Abstractions.Capabilities.ISharpLinkClientResponseCompressionPreferenceControl` 管理 Client 发给对端的响应压缩偏好，与 Client 本地 Request 和 Server 本地 Response 压缩策略独立。使用 `SetResponseCompressionPreferenceAsync`；未实现能力返回 `UnsupportedByImplementation`，内建真正封口时返回 `LifecycleClosed`。
 
 调用先原子发布偏好，然后只等待该次捕获的合格 Ready 会话。取消只退出这个调用方的等待，不撤销偏好、不取消会话控制工作；即使 token 调用前已取消，空 cohort 也可同步完成。相同偏好不增加 generation，但仍按既有流程协调当前 cohort。发布后才 Ready 的连接沿用原 bootstrap/Ready 对账逻辑；其他压缩和热路所有权不变。
 
 ### Live server outbound compression
 
-可选的 `SharpLink.Abstractions.ISharpLinkServerResponseCompressionControl` 控制 Server 本地向外发送的 Response / StreamData。继续用 `TryUpdateResponseCompressionPolicy(policy)` 扩展写入：先检查策略的公共值域，参数无效还是参数异常；合法策略遇到未实现能力或已封口分别返回 `UnsupportedByImplementation` 或 `LifecycleClosed`，不改变旧策略。内建 2.0.3 throwing 写入口只转发到同一份发布逻辑，旧接口声明暂留。
+可选的 `SharpLink.Abstractions.Capabilities.ISharpLinkServerResponseCompressionControl` 控制 Server 本地向外发送的 Response / StreamData。继续用 `UpdateResponseCompressionPolicy(policy)` 扩展写入：先检查策略的公共值域，参数无效还是参数异常；合法策略遇到未实现能力或已封口分别返回 `UnsupportedByImplementation` 或 `LifecycleClosed`，不改变旧策略。
 
 仅未来的出站压缩决定读取新快照。不会改变 provider 协商、已捕获的帧决策、入站解压、客户端 Request 压缩或客户端发出的对端 Response 压缩偏好。
 
@@ -159,7 +170,7 @@ Desired-session publication 同样遵循上述边界。`ISharpLinkServer.Publish
 
 - 成功时 `Succeeded=true`，并携带当前 immutable `SharpLinkServerDesiredSessionSnapshot`；
 - Server 已 Draining/Stopped/Faulted 或 stop seal 已建立时返回 `LifecycleClosed`；
-- 未实现可选 `SharpLink.Abstractions.ISharpLinkServerDesiredSessionControl` 时返回 `UnsupportedByImplementation`；第三方实现可以通过该契约提供 typed 发布和 desired 快照，无需 concrete Server。
+- 未实现可选 `SharpLink.Abstractions.Capabilities.ISharpLinkServerDesiredSessionControl` 时返回 `UnsupportedByImplementation`；第三方实现可以通过该契约提供 typed 发布和 desired 快照，无需 concrete Server。
 - 非法 `MaxFramePayloadBytes`、非法 rollout mode、caller cancellation、generation overflow/invariant failure 继续抛异常。
 
 调用开始时 token 已取消则不写配置。旧 throwing 写入口继续沿用同一发布核心；可选契约只替换 structured 扩展的分派，不改变 session 固定配置、worker 生命周期或等待语义。
@@ -172,9 +183,17 @@ Desired configuration generation 与 rolling-refresh intent 是两个不同的 c
 
 ## Generation control extension
 
-应用自有的[部署清单 RPC](generation-control.md) 不返回“执行命令”的 structured result，因为 peer 不能 stage/activate 对端。SharpLink 当前只允许 Client 发起 RPC，因此声明面使用 `GetInventoryAsync` 供 Client 查询 Server，并使用 Client 发起的 `SynchronizeAsync` duplex stream 双向交换完整 generation inventory/revision；Server 不需要、也不能反向发起 Request。
+内建[版本协调](coordinated-version-change.md)使用专用结果类型。两端的 `GetLocalVersionInventory()` 读取本地清单，`QueryPeerVersionInventoryAsync` 查询对端。清单不授予调用权限。内建版本查询和协调扩展在不支持的第三方实现上抛出 `NotSupportedException`。
 
-本地 `ISharpLinkGenerationProvider` 的 stage/validate/activate/drain 继续使用 `SharpLinkGenerationOperationStatus`：`Succeeded`、`AlreadySatisfied`、`ProcessReplacementRequired`、`Rejected` 或 `Unsupported`；`Message` 只用于诊断。非法 descriptor、caller cancellation、application-owned artifact/provider fault 与内部 invariant failure 仍通过异常传播。
+| 操作 | 结果表示什么 |
+| --- | --- |
+| 客户端 `DeclareVersionTargetAsync` | `SharpLinkVersionDeclarationResult` 只报告对端观察到的兼容性和策略状态，不发布或绑定注册。 |
+| 服务端 `ReplaceAssemblyCoordinatedAsync` | `Replacement` 报告本地发布与旧注册排空，`Peers` 按参与者顺序报告各端结果。`ActivationSent` 只表示发出激活指令。 |
+| 客户端 `JoinVersionChangeAsync` | 检查 `Resumed` 确认已准备目标路由。拒绝原因见 `DeclineReason`。断线或取消后先查询清单，再决定是否重试。 |
+
+服务端发布后取消等待不会撤回发布。`ObserveVersionChanges` 的通知可能丢失，恢复时应重新读取清单。
+
+应用也可自行定义[部署清单 RPC](generation-control.md)。例如用 `GetInventoryAsync` 查询清单，用客户端发起的 `SynchronizeAsync` 双工流交换完整快照。上述示例名称和本地部署操作的结果类型由应用定义。早期草案中的 `SharpLink.GenerationControl` 未作为 4.0 包提供。该方案无需反向调用。另行协商 [Peer RPC](rfc/4.0/RFC-002-peer-rpc.md) 也不会授予对端操作本地部署的权限。
 
 每个 endpoint 的本地 inventory 是自己的 source of truth。每个 inventory 携带 `EndpointEpoch`；`Revision` 只在相同 epoch 内可比较。revision 可能重置或声明 authority 切换时必须更换 epoch；观察到新 epoch 时必须接受新的完整 snapshot，即使 revision 数值比旧 epoch 更低。duplex stream 的首个元素应是当前完整 snapshot，后续元素携带该 epoch 内更新后的完整 revision；掉线或重连时重新建流并再次发送当前完整 snapshot，本地 reconciler 只根据收到的 peer 声明决定是否更新自己。
 

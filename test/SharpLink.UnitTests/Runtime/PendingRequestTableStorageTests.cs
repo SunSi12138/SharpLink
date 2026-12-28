@@ -84,7 +84,7 @@ public class PendingRequestTableStorageTests
         var third = table.Rent<int>(out var thirdId);
         Ensure(table.DeadlineSlotSpan == table.Capacity,
             "the next registration must settle on the paged route after the inline request exits");
-        Ensure((firstId & 1) == (thirdId & 1), "the old ring index must be available again");
+        Ensure(((firstId >> 1) & 1) == ((thirdId >> 1) & 1), "the old ring index must be available again");
         Ensure(!table.TryComplete(firstId, PendingCallCompletionReason.ConnectionClosed),
             "the old full ID must not claim the newly registered call in the same ring index");
         await FinishResponseAsync(table, secondId, second);
@@ -124,11 +124,11 @@ public class PendingRequestTableStorageTests
         {
             // Non-pending one-way IDs can leave gaps between adjacent pending calls.
             var target = page * 256L + 2;
-            while (table.AllocateRequestId() < target - 1) { }
+            while ((table.AllocateRequestId() >> 1) < target - 1) { }
             var current = table.Rent<int>(out var id);
             var cells = PendingRequestTableTestFixture.CapturePage(table, page);
             rolling ??= cells;
-            Ensure(id == target && cells is not null && ReferenceEquals(rolling, cells),
+            Ensure((id >> 1) == target && cells is not null && ReferenceEquals(rolling, cells),
                 "an empty page must be reusable without allocating at every boundary");
             Ensure(table.AttachedSlotCount == 512 && table.Count == 3 && table.ActiveCount == 3,
                 "walking the entire ring must leave only the two occupied pages");
@@ -138,9 +138,9 @@ public class PendingRequestTableStorageTests
             previous = id;
         }
 
-        while (table.AllocateRequestId() < table.Capacity) { }
+        while ((table.AllocateRequestId() >> 1) < table.Capacity - 1) { }
         var wrapped = table.Rent<int>(out var wrappedId);
-        Ensure(wrappedId == table.Capacity + 3 && table.Contains(firstId) && table.Contains(secondId),
+        Ensure((wrappedId >> 1) == table.Capacity + 2 && table.Contains(firstId) && table.Contains(secondId),
             "a probe crossing the wrap must skip both the inline and paged collisions");
         Ensure(ReferenceEquals(pinned, PendingRequestTableTestFixture.CapturePage(table, 0)),
             "a page containing a live call cannot be recycled");
@@ -179,14 +179,14 @@ public class PendingRequestTableStorageTests
             var expected = lap == 0 ? 193 : 256;
             Ensure(PendingRequestTableTestFixture.CapturePageCounts(table, 0) == (expected, expected + 1),
                 "the warm pin and at most 255 returns must be deferred separately from the live call");
-            var lastSkippedId = lap == 0 ? 511 : 767;
-            while (table.AllocateRequestId() < lastSkippedId) { }
+            var lastSkippedIndex = lap == 0 ? 511 : 767;
+            while ((table.AllocateRequestId() >> 1) < lastSkippedIndex) { }
         }
 
         var next = table.Rent<int>(out var nextId);
         Ensure(PendingRequestTableTestFixture.CapturePageCounts(table, 0) == (0, 1),
             "changing pages must settle the deferred returns exactly once");
-        Ensure(original is not null && nextId == 768 && table.AttachedSlotCount == 512 && table.Contains(heldId) &&
+        Ensure(original is not null && (nextId >> 1) == 768 && table.AttachedSlotCount == 512 && table.Contains(heldId) &&
             ReferenceEquals(original, PendingRequestTableTestFixture.CapturePage(table, 0)),
             "closing a full return batch must leave the outstanding pin intact");
         await FinishResponseAsync(table, heldId, held);
@@ -194,9 +194,9 @@ public class PendingRequestTableStorageTests
             ReferenceEquals(original, PendingRequestTableTestFixture.CaptureSpare(table)),
             "the final cold completion must retire the original page");
 
-        while (table.AllocateRequestId() < 1025) { }
+        while ((table.AllocateRequestId() >> 1) < 1024) { }
         var rebound = table.Rent<int>(out var reboundId);
-        Ensure(reboundId == 1026 && heldId == 2 && table.Contains(nextId) &&
+        Ensure((reboundId >> 1) == 1025 && heldId == 3 && table.Contains(nextId) &&
             ReferenceEquals(original, PendingRequestTableTestFixture.CapturePage(table, 0)) &&
             !table.TryComplete(heldId, PendingCallCompletionReason.ConnectionClosed),
             "a late completion must not claim the rebound page at the same offset");
@@ -217,7 +217,7 @@ public class PendingRequestTableStorageTests
         for (var round = 0; round < 4; round++)
         {
             var firstPage = 1 + 8 * round;
-            while (table.AllocateRequestId() < firstPage * 256 - 1) { }
+            while ((table.AllocateRequestId() >> 1) < firstPage * 256 - 1) { }
             for (var index = 0; index < ids.Length; index++)
                 operations[index] = table.Rent<int>(out ids[index]);
 
@@ -264,7 +264,8 @@ public class PendingRequestTableStorageTests
     {
         using var table = PendingRequestTableTestFixture.Create();
         Ensure(table.TrimIdlePageReserve(0) == 0 && !table.SlotsMaterialized, "sampling allocated a directory");
-        var ids = new long[768];
+        // Leave the next registration on the same warm page so it cannot rotate the spare.
+        var ids = new long[769];
         var operations = new RpcRequestOperation<int>[ids.Length];
         for (var i = 0; i < ids.Length; i++)
             operations[i] = table.Rent<int>(out ids[i]);
@@ -282,11 +283,11 @@ public class PendingRequestTableStorageTests
             ReferenceEquals(spare, PendingRequestTableTestFixture.CaptureSpare(table)) &&
             ReferenceEquals(burst, PendingRequestTableTestFixture.CaptureBurstCache(table)),
             "intervening calls must restart the idle interval");
-        var warm = PendingRequestTableTestFixture.CapturePage(table, (int)(id / 256));
+        var warm = PendingRequestTableTestFixture.CapturePage(table, (int)((id >> 1) / 256));
         await CheckTrimSkipsBusyGateAsync(table, second);
         Ensure(table.TrimIdlePageReserve(second) == 0 && PendingRequestTableTestFixture.CaptureSpare(table) is null &&
             PendingRequestTableTestFixture.CaptureBurstCache(table) is null, "quiet reserve was retained");
-        Ensure(warm is not null && ReferenceEquals(warm, PendingRequestTableTestFixture.CapturePage(table, (int)(id / 256))),
+        Ensure(warm is not null && ReferenceEquals(warm, PendingRequestTableTestFixture.CapturePage(table, (int)((id >> 1) / 256))),
             "trim replaced the warm page");
         var next = table.Rent<int>(out var nextId);
         for (var i = 0; i < 256; i++)
@@ -358,7 +359,7 @@ public class PendingRequestTableStorageTests
     {
         using var table = PendingRequestTableTestFixture.Create(512);
         var inline = table.Rent<int>(out var inlineId);
-        for (var skip = 0; skip < 255; skip++)
+        for (var skip = 0; skip < 256; skip++)
             table.AllocateRequestId();
         var stream = table.Rent(Int32Codec.Instance, PendingCallKind.ClientStreaming,
             default, default, out var streamId);
@@ -379,7 +380,7 @@ public class PendingRequestTableStorageTests
         table.FailAllPendingRequests(failure);
         Ensure(ReferenceEquals(failure, await CaptureExceptionAsync(stream.AsValueTask().AsTask())),
             "the first terminal must still reach the old operation");
-        Ensure(streamId == 257 && replacementId == 514 && table.Contains(replacementId) && table.Count == 1,
+        Ensure((streamId >> 1) == 257 && (replacementId >> 1) == 514 && table.Contains(replacementId) && table.Count == 1,
             "a scan must keep its original page binding throughout reentrant completion");
         await FinishResponseAsync(table, replacementId, replacement!);
         Ensure(table.ActiveCount == 0 && table.AttachedSlotCount == 256, "the scan must release its page");

@@ -54,23 +54,29 @@ public class RuntimeInterceptorUnwindIntegrationTests
         var call = harness.Service.SumStreamAsync(
             CancellationDrivenInput(requestEnumerationStarted, cancellation.Token),
             cancellation.Token).AsTask();
-        await requestEnumerationStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
-        await cancellation.CancelAsync();
-        await c.UnwindObserved.WaitAsync(TimeSpan.FromSeconds(3));
-        Ensure(!call.IsCompleted,
-            "client cancellation must remain gated inside the captured interceptor unwind");
-        EnsureSequence(oldLog, "A:before", "B:before", "C:before", "C:catch");
+        try
+        {
+            await requestEnumerationStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            await cancellation.CancelAsync();
+            await c.UnwindObserved.WaitAsync(TimeSpan.FromSeconds(3));
+            var failure = await CaptureExceptionAsync(call).WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(failure is OperationCanceledException
+                   || failure is SharpLinkException { Code: SharpLinkErrorCode.Cancelled },
+                "caller cancellation must surface while the original interceptor chain is still unwinding");
+            Ensure(!a.Completed.IsCompleted && !b.Completed.IsCompleted && !c.Completed.IsCompleted,
+                "physical completion must remain gated inside the captured interceptor unwind");
+            EnsureSequence(oldLog, "A:before", "B:before", "C:before", "C:catch");
 
-        harness.Client.TryReplaceInterceptors([
-            new UnwindClientInterceptor("X", newLog),
-            new UnwindClientInterceptor("Y", newLog),
-            new UnwindClientInterceptor("Z", newLog)]).RequirePublished();
-        c.Release();
+            harness.Client.TryReplaceInterceptors([
+                new UnwindClientInterceptor("X", newLog),
+                new UnwindClientInterceptor("Y", newLog),
+                new UnwindClientInterceptor("Z", newLog)]).RequirePublished();
+        }
+        finally
+        {
+            c.Release();
+        }
 
-        var failure = await CaptureExceptionAsync(call).WaitAsync(TimeSpan.FromSeconds(5));
-        Ensure(failure is OperationCanceledException
-               || failure is SharpLinkException { Code: SharpLinkErrorCode.Cancelled },
-            "client cancellation must retain a cancellation failure");
         await Task.WhenAll(a.Completed, b.Completed, c.Completed).WaitAsync(TimeSpan.FromSeconds(3));
         EnsureOldGenerationUnwind(oldLog);
         Ensure(newLog.IsEmpty,
@@ -151,21 +157,20 @@ public class RuntimeInterceptorUnwindIntegrationTests
     }
 
     private sealed class UnwindClientInterceptor(string id, ConcurrentQueue<string> log)
-        : ISharpLinkClientInterceptor
+        : ISharpLinkInterceptor
     {
         private readonly TaskCompletionSource _completed =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public Task Completed => _completed.Task;
 
-        public async ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             log.Enqueue($"{id}:before");
             try
             {
-                return await next(context).ConfigureAwait(false);
+                return await next.InvokeAsync(request).ConfigureAwait(false);
             }
             catch
             {
@@ -181,7 +186,7 @@ public class RuntimeInterceptorUnwindIntegrationTests
     }
 
     private sealed class GatedUnwindClientInterceptor(string id, ConcurrentQueue<string> log)
-        : ISharpLinkClientInterceptor
+        : ISharpLinkInterceptor
     {
         private readonly TaskCompletionSource _unwindObserved =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -194,14 +199,13 @@ public class RuntimeInterceptorUnwindIntegrationTests
         public Task Completed => _completed.Task;
         public void Release() => _release.TrySetResult();
 
-        public async ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             log.Enqueue($"{id}:before");
             try
             {
-                return await next(context).ConfigureAwait(false);
+                return await next.InvokeAsync(request).ConfigureAwait(false);
             }
             catch
             {
@@ -219,21 +223,20 @@ public class RuntimeInterceptorUnwindIntegrationTests
     }
 
     private sealed class UnwindServerInterceptor(string id, ConcurrentQueue<string> log)
-        : ISharpLinkServerInterceptor
+        : ISharpLinkInterceptor
     {
         private readonly TaskCompletionSource _completed =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public Task Completed => _completed.Task;
 
-        public async ValueTask InvokeAsync(
-            SharpLinkServerInvocationContext context,
-            SharpLinkServerInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             log.Enqueue($"{id}:before");
             try
             {
-                await next(context).ConfigureAwait(false);
+                return await next.InvokeAsync(request).ConfigureAwait(false);
             }
             catch
             {
@@ -249,7 +252,7 @@ public class RuntimeInterceptorUnwindIntegrationTests
     }
 
     private sealed class GatedUnwindServerInterceptor(string id, ConcurrentQueue<string> log)
-        : ISharpLinkServerInterceptor
+        : ISharpLinkInterceptor
     {
         private readonly TaskCompletionSource _unwindObserved =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -262,14 +265,13 @@ public class RuntimeInterceptorUnwindIntegrationTests
         public Task Completed => _completed.Task;
         public void Release() => _release.TrySetResult();
 
-        public async ValueTask InvokeAsync(
-            SharpLinkServerInvocationContext context,
-            SharpLinkServerInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             log.Enqueue($"{id}:before");
             try
             {
-                await next(context).ConfigureAwait(false);
+                return await next.InvokeAsync(request).ConfigureAwait(false);
             }
             catch
             {

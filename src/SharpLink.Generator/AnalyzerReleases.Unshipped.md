@@ -67,4 +67,6 @@
  SHARPLINK064 | SharpLink.Generator | Info | Implicit UnsafeBlit payload contains source-defined AutoLayout
  SHARPLINK065 | SharpLink.Generator | Error | Typed Unary request cannot be projected
  SHARPLINK066 | SharpLink.Generator | Error | RPC overloads share a wire identity
+ SHARPLINK067 | SharpLink.Generator | Error | Discoverable RPC contract has no supported schema
+ SHARPLINK068 | SharpLink.Generator | Error | Referenced assembly uses a legacy SharpLink generated ABI
  SLSP0001     | SharpLink.Serializer.SharpPack.Generator | Error | Final SharpPack payload has no authoritative or generated formatter

@@ -205,7 +205,9 @@ internal sealed record GeneratedMemberModel(
     string? EnumUnderlyingType,
     Location? Location)
 {
-    public bool RequiresNullableCodecType { get; init; }
+    // TypeName keys the one CLR codec. A member can use a different C# annotation
+    // at every level of a closed payload, including its array and type arguments.
+    public string DisplayTypeName { get; init; } = TypeName;
 }
 
 internal sealed record GeneratedCodecModel(

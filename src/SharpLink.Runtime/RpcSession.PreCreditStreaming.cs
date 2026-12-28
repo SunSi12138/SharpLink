@@ -73,7 +73,7 @@ internal sealed partial class RpcSession
 
             var encodedBytes = Math.Max(
                 1,
-                writer.WrittenCount - ProtocolV2Constants.HeaderBytes - sizeof(ushort));
+                writer.WrittenCount - ProtocolV3Constants.HeaderBytes - sizeof(ushort));
             cancellationToken.ThrowIfCancellationRequested();
 
             if (!HasStreamFlowControl ||

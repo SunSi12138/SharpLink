@@ -1,9 +1,18 @@
 namespace SharpLink.Runtime;
 
+internal enum InboundStreamPhase : byte
+{
+    PreAdmitted,
+    Active,
+    Draining,
+    Closed
+}
+
 /// <summary>
-/// Owns one stable inbound client-stream mailbox from deferred buffering through typed consumption.
-/// The mailbox identity never changes: retention and typed-consumer state change in place while
-/// <see cref="StreamManager"/> keeps the same request/stream route until peer terminal/call release.
+/// A single inbound route from pre-admission to closure. Raw retention, active
+/// typed delivery, terminal publication and receive credit share this identity.
+/// Only the typed storage is pooled. A closed consumer can still refund late
+/// frames until the transport removes this route on peer EOF.
 /// </summary>
 internal sealed partial class PreAdmissionStreamDispatcher(
     SharpLinkBufferWriterPool buffers,
@@ -14,7 +23,7 @@ internal sealed partial class PreAdmissionStreamDispatcher(
     bool retainUntilLocalCompletion = false,
     int maxRetainedBytes = int.MaxValue,
     StreamTerminalOwner retainedInputOwner = default)
-    : IStreamConsumptionAwareDispatcher, IStreamDispatchLease, IStreamDispatchState
+    : StreamManager.DispatcherEntry, IStreamConsumptionAwareDispatcher, IStreamDispatchState
 {
     private const int MaxBufferedElements = 4096;
     private static readonly Func<int, bool> UnboundedNoOpReserveBytes = static _ => true;
@@ -36,30 +45,41 @@ internal sealed partial class PreAdmissionStreamDispatcher(
         maxRetainedBytes);
     private Func<ReadOnlySequence<byte>, PreAdmissionDecodedPayload>? _decodeCompressed = decodeCompressed;
     internal bool HasCompressedDecoder => Volatile.Read(ref _decodeCompressed) is not null;
-    private IStreamDispatcher? _dispatcher;
-    private IStreamDispatchLease? _childLease;
+    private IStreamDispatcher? _consumer;
+    // EOF may arrive before a codec is available. Keep it as a FIFO marker
+    // until activation consumes the raw prefix. Only then enter Draining.
+    private InboundStreamPhase _phase;
+    private long _bufferGeneration;
+    private bool IsDrainingLocked => _phase is InboundStreamPhase.Draining or InboundStreamPhase.Closed;
+
+    internal InboundStreamPhase Phase
+    {
+        get { lock (_gate) return _phase; }
+    }
+
+    private void BeginDrainLocked()
+    {
+        if (!IsDrainingLocked)
+            _phase = InboundStreamPhase.Draining;
+    }
+
     private Action<long, ushort, int>? _bytesConsumed;
     private long _requestId;
     private ushort _streamId;
     private Exception? _completion;
     private bool _completed;
-    private bool _completionForwarded;
-    private bool _discarding;
     private bool _localAbandonRequested;
     private bool _retainUntilLocalCompletion = retainUntilLocalCompletion;
     private readonly StreamTerminalOwner _retainedInputOwner = retainUntilLocalCompletion ? retainedInputOwner : default;
-    private bool _attachmentInProgress;
+    private bool _activating;
     private int _configurationVersion;
     private int _replayedDuringAttach;
     private int _retainedBytes;
-    private int _activeChildDispatches;
-    private bool _childClosed;
-    private bool _childDetachRequested;
-    private bool _disposeChildOnDetach;
-    private bool _childDetached;
-    private bool _childDetachFinalizing;
-    private TaskCompletionSource? _childDispatchesDrained;
-    private TaskCompletionSource? _childDetachedCompletion;
+    private int _activeConsumerOperations;
+    private bool _retireRequested;
+    private bool _retiring;
+    private TaskCompletionSource? _operationsDrained;
+    private TaskCompletionSource? _closedCompletion;
 
     internal static Action<long, ushort, bool>? BufferedItemObserverForTests
     {
@@ -92,7 +112,7 @@ internal sealed partial class PreAdmissionStreamDispatcher(
         lock (_gate)
         {
             if (_localAbandonRequested ||
-                (!_retainUntilLocalCompletion && (_dispatcher is not null || _attachmentInProgress)))
+                (!_retainUntilLocalCompletion && (_phase != InboundStreamPhase.PreAdmitted || _activating)))
             {
                 return false;
             }
@@ -101,308 +121,11 @@ internal sealed partial class PreAdmissionStreamDispatcher(
 
             _completed = true;
             _completion = exception;
-            if (!_attachmentInProgress)
+            if (!_activating)
                 _ = TryAcquireCompletionDispatchLocked(out attached);
         }
 
         return true;
-    }
-
-    public ValueTask DispatchAsync(ReadOnlySequence<byte> payload)
-        => DispatchAsync(payload, Math.Max(1, checked((int)payload.Length)));
-
-    public ValueTask DispatchAsync(ReadOnlySequence<byte> payload, int encodedByteCount)
-    {
-        var retainedBytes = Math.Max(1, checked((int)payload.Length));
-
-        while (true)
-        {
-            RetentionPolicy policy;
-            IStreamDispatcher? attached = null;
-            bool completed;
-            bool discarding;
-            lock (_gate)
-            {
-                policy = _retentionPolicy;
-                completed = _completed;
-                discarding = _discarding;
-                if (!completed && !discarding)
-                    _ = TryAcquireLiveChildDispatchLocked(out attached);
-            }
-
-            if (attached is not null)
-                return DispatchAttachedAcquired(attached, payload, encodedByteCount);
-            if (completed || discarding)
-            {
-                NotifyBytesConsumed(encodedByteCount);
-                return ValueTask.CompletedTask;
-            }
-
-            if (!policy.ReserveBytes(retainedBytes))
-            {
-                var retry = false;
-                lock (_gate)
-                {
-                    retry = !ReferenceEquals(policy, _retentionPolicy);
-                    completed = _completed;
-                    discarding = _discarding;
-                    attached = null;
-                    if (!retry && !completed && !discarding)
-                        _ = TryAcquireLiveChildDispatchLocked(out attached);
-                }
-                if (retry)
-                    continue;
-                if (attached is not null)
-                    return DispatchAttachedAcquired(attached, payload, encodedByteCount);
-
-                NotifyBytesConsumed(encodedByteCount);
-                if (!completed && !discarding)
-                    policy.CapacityExceeded();
-                return ValueTask.CompletedTask;
-            }
-
-            IRpcByteBufferWriter? owner = null;
-            try
-            {
-                owner = buffers.Rent(retainedBytes);
-                foreach (var segment in payload)
-                    owner.Write(segment.Span);
-            }
-            catch
-            {
-                if (owner is not null)
-                    buffers.Return(owner);
-                policy.ReleaseBytes(retainedBytes);
-                throw;
-            }
-
-            var retryPolicy = false;
-            var buffered = false;
-            var capacityExceeded = false;
-            attached = null;
-            lock (_gate)
-            {
-                retryPolicy = !ReferenceEquals(policy, _retentionPolicy);
-                completed = _completed;
-                discarding = _discarding;
-                if (!retryPolicy && !completed && !discarding)
-                {
-                    if (!TryAcquireLiveChildDispatchLocked(out attached))
-                    {
-                        var bufferedCount = (_items?.Count ?? 0) + _replayedDuringAttach;
-                        if (bufferedCount >= MaxBufferedElements ||
-                            !CanRetainLocked(policy, retainedBytes))
-                        {
-                            capacityExceeded = true;
-                            _completed = true;
-                            _completion = bufferedCount >= MaxBufferedElements
-                                ? CreateElementCapacityException()
-                                : CreateRetentionCapacityException(policy.MaxRetainedBytes);
-                        }
-                        else
-                        {
-                            (_items ??= new Queue<BufferedItem>()).Enqueue(new BufferedItem(
-                                owner,
-                                retainedBytes,
-                                encodedByteCount,
-                                policy.ReleaseBytes));
-                            _retainedBytes = checked(_retainedBytes + retainedBytes);
-                            buffered = true;
-                        }
-                    }
-                }
-            }
-
-            if (retryPolicy)
-            {
-                buffers.Return(owner);
-                policy.ReleaseBytes(retainedBytes);
-                continue;
-            }
-            if (buffered)
-            {
-                Volatile.Read(ref s_bufferedItemObserverForTests)?.Invoke(_requestId, _streamId, false);
-                return ValueTask.CompletedTask;
-            }
-
-            buffers.Return(owner);
-            policy.ReleaseBytes(retainedBytes);
-            if (attached is not null)
-                return DispatchAttachedAcquired(attached, payload, encodedByteCount);
-
-            NotifyBytesConsumed(encodedByteCount);
-            if (capacityExceeded)
-                policy.CapacityExceeded();
-            return ValueTask.CompletedTask;
-        }
-    }
-
-    internal ValueTask DispatchCompressedAsync(
-        ReadOnlySequence<byte> wirePayload,
-        int originalByteCount)
-    {
-        var retainedBytes = checked((int)wirePayload.Length);
-
-        while (true)
-        {
-            RetentionPolicy policy;
-            Func<ReadOnlySequence<byte>, PreAdmissionDecodedPayload>? decoder;
-            IStreamDispatcher? attached = null;
-            bool completed;
-            bool discarding;
-            lock (_gate)
-            {
-                policy = _retentionPolicy;
-                decoder = _decodeCompressed;
-                completed = _completed;
-                discarding = _discarding;
-                if (!completed && !discarding)
-                    _ = TryAcquireLiveChildDispatchLocked(out attached);
-            }
-
-            if (attached is not null)
-            {
-                decoder = RequireCompressedDecoderAfterChildDispatchAcquired(decoder);
-                return DecodeAndDispatchAcquired(attached, wirePayload, originalByteCount, decoder);
-            }
-            if (completed || discarding)
-            {
-                NotifyBytesConsumed(originalByteCount);
-                return ValueTask.CompletedTask;
-            }
-            decoder = decoder ?? throw new InvalidOperationException(
-                "The inbound stream mailbox has no compressed-frame decoder.");
-
-            if (!policy.ReserveBytes(retainedBytes))
-            {
-                var retry = false;
-                lock (_gate)
-                {
-                    retry = !ReferenceEquals(policy, _retentionPolicy);
-                    decoder = _decodeCompressed;
-                    completed = _completed;
-                    discarding = _discarding;
-                    attached = null;
-                    if (!retry && !completed && !discarding)
-                        _ = TryAcquireLiveChildDispatchLocked(out attached);
-                }
-                if (retry)
-                    continue;
-                if (attached is not null)
-                {
-                    decoder = RequireCompressedDecoderAfterChildDispatchAcquired(decoder);
-                    return DecodeAndDispatchAcquired(attached, wirePayload, originalByteCount, decoder);
-                }
-
-                NotifyBytesConsumed(originalByteCount);
-                if (!completed && !discarding)
-                    policy.CapacityExceeded();
-                return ValueTask.CompletedTask;
-            }
-
-            IRpcByteBufferWriter? owner = null;
-            try
-            {
-                owner = buffers.Rent(retainedBytes);
-                foreach (var segment in wirePayload)
-                    owner.Write(segment.Span);
-            }
-            catch
-            {
-                if (owner is not null)
-                    buffers.Return(owner);
-                policy.ReleaseBytes(retainedBytes);
-                throw;
-            }
-
-            var retryPolicy = false;
-            var buffered = false;
-            var capacityExceeded = false;
-            attached = null;
-            lock (_gate)
-            {
-                retryPolicy = !ReferenceEquals(policy, _retentionPolicy);
-                decoder = _decodeCompressed;
-                completed = _completed;
-                discarding = _discarding;
-                if (!retryPolicy && !completed && !discarding)
-                {
-                    if (!TryAcquireLiveChildDispatchLocked(out attached))
-                    {
-                        var bufferedCount = (_items?.Count ?? 0) + _replayedDuringAttach;
-                        if (bufferedCount >= MaxBufferedElements ||
-                            !CanRetainLocked(policy, retainedBytes))
-                        {
-                            capacityExceeded = true;
-                            _completed = true;
-                            _completion = bufferedCount >= MaxBufferedElements
-                                ? CreateElementCapacityException()
-                                : CreateRetentionCapacityException(policy.MaxRetainedBytes);
-                        }
-                        else
-                        {
-                            (_items ??= new Queue<BufferedItem>()).Enqueue(new BufferedItem(
-                                owner,
-                                retainedBytes,
-                                originalByteCount,
-                                policy.ReleaseBytes,
-                                IsCompressed: true));
-                            _retainedBytes = checked(_retainedBytes + retainedBytes);
-                            buffered = true;
-                        }
-                    }
-                }
-            }
-
-            if (retryPolicy)
-            {
-                buffers.Return(owner);
-                policy.ReleaseBytes(retainedBytes);
-                continue;
-            }
-            if (buffered)
-            {
-                Volatile.Read(ref s_bufferedItemObserverForTests)?.Invoke(_requestId, _streamId, true);
-                return ValueTask.CompletedTask;
-            }
-
-            if (attached is not null)
-            {
-                try
-                {
-                    decoder = RequireCompressedDecoderAfterChildDispatchAcquired(decoder);
-                    var dispatch = DecodeAndDispatchAcquired(
-                        attached,
-                        new ReadOnlySequence<byte>(owner.WrittenMemory),
-                        originalByteCount,
-                        decoder);
-                    if (dispatch.IsCompletedSuccessfully)
-                    {
-                        buffers.Return(owner);
-                        policy.ReleaseBytes(retainedBytes);
-                        return ValueTask.CompletedTask;
-                    }
-                    return AwaitRetainedCompressedDispatchAsync(
-                        dispatch,
-                        owner,
-                        retainedBytes,
-                        policy.ReleaseBytes);
-                }
-                catch
-                {
-                    buffers.Return(owner);
-                    policy.ReleaseBytes(retainedBytes);
-                    throw;
-                }
-            }
-
-            buffers.Return(owner);
-            policy.ReleaseBytes(retainedBytes);
-            NotifyBytesConsumed(originalByteCount);
-            if (capacityExceeded)
-                policy.CapacityExceeded();
-            return ValueTask.CompletedTask;
-        }
     }
 
     internal void Abandon(out bool alreadyCompleted)
@@ -419,15 +142,10 @@ internal sealed partial class PreAdmissionStreamDispatcher(
                 return;
 
             _localAbandonRequested = true;
-            _discarding = true;
-            _childClosed = true;
-            if (_dispatcher is not null || _attachmentInProgress)
-            {
-                _childDetachRequested = true;
-                _disposeChildOnDetach = true;
-            }
+            BeginDrainLocked();
+            _retireRequested = true;
             discarded = TakeBufferedItemsLocked();
-            if (_activeChildDispatches == 0)
+            if (_activeConsumerOperations == 0)
                 dispatchesDrained = TakeDispatchesDrainedCompletionLocked();
         }
 
@@ -445,22 +163,15 @@ internal sealed partial class PreAdmissionStreamDispatcher(
 
         lock (_gate)
         {
-            if (_localAbandonRequested || _dispatcher is not null || _attachmentInProgress)
+            if (_phase != InboundStreamPhase.PreAdmitted || _activating || _retireRequested)
             {
                 alreadyCompleted = false;
                 return false;
             }
 
-            _dispatcher = dispatcher;
-            _childLease = dispatcher as IStreamDispatchLease;
-            _attachmentInProgress = true;
-            _childClosed = false;
-            _childDetached = false;
-            _childDetachRequested = false;
-            _disposeChildOnDetach = false;
-            _childDetachFinalizing = false;
-            _completionForwarded = false;
-            _replayedDuringAttach = 0;
+            _consumer = dispatcher;
+            _bufferGeneration = dispatcher is IInboundStreamBuffer buffer ? buffer.Generation : 0;
+            _activating = true;
             alreadyCompleted = _completed && !_retainUntilLocalCompletion;
             return true;
         }
@@ -478,16 +189,21 @@ internal sealed partial class PreAdmissionStreamDispatcher(
 
         lock (_gate)
         {
-            if (!ReferenceEquals(_dispatcher, dispatcher) || !_attachmentInProgress)
+            if (!ReferenceEquals(_consumer, dispatcher) || !_activating)
                 throw new InvalidOperationException("The generated stream dispatcher was not claimed for attachment.");
         }
 
         bool bound;
         try
         {
-            bound = dispatcher is not IStreamDispatchLease lease || lease.TryBindDispatchState(this);
-            if (bound)
-                ConfigureAttachedDispatcher(dispatcher);
+            if (dispatcher is IInboundStreamBuffer buffer)
+                bound = buffer.TryActivate(this, _bufferGeneration);
+            else
+            {
+                bound = dispatcher is not IStreamDispatchLease lease || lease.TryBindDispatchState(this);
+                if (bound)
+                    ConfigureAttachedDispatcher(dispatcher);
+            }
         }
         catch (Exception exception)
         {
@@ -499,6 +215,17 @@ internal sealed partial class PreAdmissionStreamDispatcher(
         {
             RollbackUnboundAttachment();
             throw new InvalidOperationException("Stream dispatcher is already registered.");
+        }
+
+        lock (_gate)
+        {
+            if (_phase == InboundStreamPhase.PreAdmitted)
+                _phase = InboundStreamPhase.Active;
+            if (_items is not { Count: > 0 } && !_completed && !_retireRequested && !IsDrainingLocked)
+            {
+                _activating = false;
+                return;
+            }
         }
 
         var replay = ReplayBufferedItemsAsync(dispatcher);
@@ -524,7 +251,7 @@ internal sealed partial class PreAdmissionStreamDispatcher(
                 return;
             _completed = true;
             _completion = exception;
-            if (!_attachmentInProgress)
+            if (!_activating)
                 _ = TryAcquireCompletionDispatchLocked(out attached);
         }
 
@@ -537,19 +264,17 @@ internal sealed partial class PreAdmissionStreamDispatcher(
         ushort streamId)
     {
         IStreamConsumptionAwareDispatcher? consumptionAware = null;
-        var childLeaseAcquired = false;
         lock (_gate)
         {
             _bytesConsumed = callback;
             _requestId = requestId;
             _streamId = streamId;
             _configurationVersion++;
-            if (!_attachmentInProgress && !_childClosed && !_childDetached &&
-                _dispatcher is IStreamConsumptionAwareDispatcher child &&
-                TryAcquireChildDispatchLocked(out _))
+            if (!_activating && _phase == InboundStreamPhase.Active &&
+                _consumer is IStreamConsumptionAwareDispatcher child && child is not IInboundStreamBuffer)
             {
+                _activeConsumerOperations++;
                 consumptionAware = child;
-                childLeaseAcquired = true;
             }
         }
 
@@ -559,33 +284,29 @@ internal sealed partial class PreAdmissionStreamDispatcher(
         {
             consumptionAware.SetBytesConsumedCallback(callback, requestId, streamId);
         }
-        finally
-        {
-            if (childLeaseAcquired)
-                ReleaseChildDispatch();
-        }
+        finally { ReleaseConsumerOperation(); }
     }
 
-    ValueTask IStreamDispatchLease.DispatchAcquiredAsync(
-        ReadOnlySequence<byte> payload,
-        int encodedByteCount)
-        => DispatchAsync(payload, encodedByteCount);
+    // The registry pins wire ingress. The consumer view below also includes
+    // replay and terminal publication, which can outlive the request lookup.
+    private int _routeId = -1;
+    internal override bool IsSecondInput => _routeId == 2;
+    internal override StreamManager.DispatcherEntry? First { get; set; }
 
-    void IStreamDispatchLease.BindDispatchState(IStreamDispatchState state)
-        => ArgumentNullException.ThrowIfNull(state);
+    internal void BindRoute(ushort streamId)
+    {
+        if (Interlocked.CompareExchange(ref _routeId, streamId, -1) != -1)
+            throw new InvalidOperationException("Stream dispatcher is already registered.");
+    }
 
-    void IStreamDispatchLease.OnDispatchesDrained()
+    internal void OnRouteDrained()
     {
         BufferedItem[] discarded = [];
         lock (_gate)
         {
-            if (_dispatcher is not null || _attachmentInProgress)
-                _childDetachRequested = true;
-            if (!_attachmentInProgress)
-            {
-                _discarding = true;
+            _retireRequested = true;
+            if (!_activating)
                 discarded = TakeBufferedItemsLocked();
-            }
         }
 
         DiscardAndFinalize(discarded);
@@ -596,7 +317,7 @@ internal sealed partial class PreAdmissionStreamDispatcher(
         get
         {
             lock (_gate)
-                return _activeChildDispatches != 0;
+                return _activeConsumerOperations != 0;
         }
     }
 
@@ -605,7 +326,7 @@ internal sealed partial class PreAdmissionStreamDispatcher(
         get
         {
             lock (_gate)
-                return _childDetached;
+                return _phase == InboundStreamPhase.Closed;
         }
     }
 
@@ -613,11 +334,11 @@ internal sealed partial class PreAdmissionStreamDispatcher(
     {
         lock (_gate)
         {
-            if (_activeChildDispatches == 0)
+            if (_activeConsumerOperations == 0)
                 return ValueTask.CompletedTask;
-            _childDispatchesDrained ??= new TaskCompletionSource(
+            _operationsDrained ??= new TaskCompletionSource(
                 TaskCreationOptions.RunContinuationsAsynchronously);
-            return new ValueTask(_childDispatchesDrained.Task);
+            return new ValueTask(_operationsDrained.Task);
         }
     }
 
@@ -626,11 +347,11 @@ internal sealed partial class PreAdmissionStreamDispatcher(
         Task task;
         lock (_gate)
         {
-            if (_childDetached)
+            if (_phase == InboundStreamPhase.Closed)
                 return ValueTask.CompletedTask;
-            _childDetachedCompletion ??= new TaskCompletionSource(
+            _closedCompletion ??= new TaskCompletionSource(
                 TaskCreationOptions.RunContinuationsAsynchronously);
-            task = _childDetachedCompletion.Task;
+            task = _closedCompletion.Task;
         }
         return cancellationToken.CanBeCanceled
             ? new ValueTask(task.WaitAsync(cancellationToken))
@@ -643,12 +364,11 @@ internal sealed partial class PreAdmissionStreamDispatcher(
         TaskCompletionSource? dispatchesDrained = null;
         lock (_gate)
         {
-            if (_childClosed)
+            if (IsDrainingLocked)
                 return;
-            _childClosed = true;
-            _discarding = true;
+            BeginDrainLocked();
             discarded = TakeBufferedItemsLocked();
-            if (_activeChildDispatches == 0)
+            if (_activeConsumerOperations == 0)
                 dispatchesDrained = TakeDispatchesDrainedCompletionLocked();
         }
 
@@ -688,356 +408,6 @@ internal sealed partial class PreAdmissionStreamDispatcher(
         DiscardBufferedItems(rejected);
     }
 
-    private async Task ReplayBufferedItemsAsync(IStreamDispatcher dispatcher)
-    {
-        try
-        {
-            while (true)
-            {
-                BufferedItem item;
-                Func<ReadOnlySequence<byte>, PreAdmissionDecodedPayload>? decoder;
-                IStreamDispatcher? completionDispatcher = null;
-                Exception? completion = null;
-                bool stop;
-                lock (_gate)
-                {
-                    if (_localAbandonRequested || _discarding && _childClosed ||
-                        !ReferenceEquals(_dispatcher, dispatcher))
-                    {
-                        _attachmentInProgress = false;
-                        _replayedDuringAttach = 0;
-                        item = default;
-                        decoder = null;
-                        stop = true;
-                    }
-                    else if (_items is not null && _items.TryDequeue(out item))
-                    {
-                        _replayedDuringAttach++;
-                        if (!TryAcquireReplayChildDispatchLocked(dispatcher))
-                            throw new InvalidOperationException(
-                                "The inbound stream mailbox lost its typed child during replay.");
-                        decoder = _decodeCompressed;
-                        stop = false;
-                    }
-                    else
-                    {
-                        _attachmentInProgress = false;
-                        _replayedDuringAttach = 0;
-                        item = default;
-                        decoder = null;
-                        stop = true;
-                        if (_completed && TryAcquireCompletionDispatchLocked(out completionDispatcher))
-                            completion = _completion;
-                    }
-                }
-
-                if (completionDispatcher is not null)
-                    CompleteAttachedDispatcher(completionDispatcher, completion);
-                if (stop)
-                    return;
-
-                try
-                {
-                    var bufferedPayload = new ReadOnlySequence<byte>(item.Owner.WrittenMemory);
-                    var dispatch = item.IsCompressed
-                        ? DecodeAndDispatchAcquired(
-                            dispatcher,
-                            bufferedPayload,
-                            item.EncodedByteCount,
-                            RequireCompressedDecoderAfterChildDispatchAcquired(decoder))
-                        : DispatchAttachedAcquired(
-                            dispatcher,
-                            bufferedPayload,
-                            item.EncodedByteCount);
-                    await dispatch.ConfigureAwait(false);
-                }
-                finally
-                {
-                    ReleaseBufferedItem(item, notifyBytesConsumed: false);
-                }
-            }
-        }
-        catch (Exception exception)
-        {
-            FailAttachment(dispatcher, exception);
-            throw;
-        }
-        finally
-        {
-            FinalizeAttachmentEnd();
-        }
-    }
-
-    private static async Task ObserveReplayFailureAsync(Task replay)
-    {
-        try { await replay.ConfigureAwait(false); }
-        catch { }
-    }
-
-    private void FailAttachment(IStreamDispatcher dispatcher, Exception exception)
-    {
-        BufferedItem[] discarded;
-        IStreamDispatcher? completionDispatcher = null;
-        lock (_gate)
-        {
-            if (!ReferenceEquals(_dispatcher, dispatcher))
-                return;
-
-            _attachmentInProgress = false;
-            _replayedDuringAttach = 0;
-            _discarding = true;
-            if (!_completed)
-            {
-                _completed = true;
-                _completion = exception;
-            }
-            if (!_completionForwarded && !_childClosed)
-            {
-                _completionForwarded = true;
-                _activeChildDispatches++;
-                completionDispatcher = dispatcher;
-            }
-            _childClosed = true;
-            _childDetachRequested = true;
-            discarded = TakeBufferedItemsLocked();
-        }
-
-        try { DiscardBufferedItems(discarded); }
-        catch (Exception cleanupFailure) { throw new AggregateException(exception, cleanupFailure); }
-        finally
-        {
-            if (completionDispatcher is not null)
-            {
-                try { CompleteAttachedDispatcher(completionDispatcher, exception); }
-                catch { }
-            }
-            TryFinalizeChildDetach();
-        }
-    }
-
-    private void FinalizeAttachmentEnd()
-    {
-        BufferedItem[] discarded = [];
-        lock (_gate)
-        {
-            if (_attachmentInProgress)
-                return;
-            if (_childDetachRequested)
-            {
-                _discarding = true;
-                discarded = TakeBufferedItemsLocked();
-            }
-        }
-
-        DiscardAndFinalize(discarded);
-    }
-
-    private void ConfigureAttachedDispatcher(IStreamDispatcher dispatcher)
-    {
-        while (true)
-        {
-            Action<long, ushort, int>? bytesConsumed;
-            long requestId;
-            ushort streamId;
-            int version;
-            lock (_gate)
-            {
-                if (_localAbandonRequested || !ReferenceEquals(_dispatcher, dispatcher) ||
-                    !_attachmentInProgress)
-                {
-                    return;
-                }
-                bytesConsumed = _bytesConsumed;
-                requestId = _requestId;
-                streamId = _streamId;
-                version = _configurationVersion;
-            }
-
-            if (dispatcher is IStreamConsumptionAwareDispatcher consumptionAware)
-                consumptionAware.SetBytesConsumedCallback(bytesConsumed, requestId, streamId);
-
-            lock (_gate)
-            {
-                if (_localAbandonRequested || !ReferenceEquals(_dispatcher, dispatcher) ||
-                    !_attachmentInProgress || version == _configurationVersion)
-                {
-                    return;
-                }
-            }
-        }
-    }
-
-    private bool TryAcquireLiveChildDispatchLocked(out IStreamDispatcher? dispatcher)
-    {
-        dispatcher = null;
-        if (_attachmentInProgress || _discarding || _childClosed || _childDetachRequested ||
-            _childDetached || _childDetachFinalizing)
-        {
-            return false;
-        }
-        return TryAcquireChildDispatchLocked(out dispatcher);
-    }
-
-    private bool TryAcquireReplayChildDispatchLocked(IStreamDispatcher dispatcher)
-    {
-        if (_localAbandonRequested || _childClosed || _childDetached ||
-            !ReferenceEquals(_dispatcher, dispatcher))
-        {
-            return false;
-        }
-        _activeChildDispatches++;
-        return true;
-    }
-
-    private bool TryAcquireCompletionDispatchLocked(out IStreamDispatcher? dispatcher)
-    {
-        dispatcher = null;
-        if (_completionForwarded || _childClosed || _childDetached || _childDetachFinalizing ||
-            _dispatcher is null)
-        {
-            return false;
-        }
-
-        _completionForwarded = true;
-        _activeChildDispatches++;
-        dispatcher = _dispatcher;
-        return true;
-    }
-
-    private bool TryAcquireChildDispatchLocked(out IStreamDispatcher? dispatcher)
-    {
-        dispatcher = _dispatcher;
-        if (dispatcher is null || _childClosed || _childDetached || _childDetachFinalizing)
-        {
-            dispatcher = null;
-            return false;
-        }
-        _activeChildDispatches++;
-        return true;
-    }
-
-    private ValueTask DispatchAttachedAcquired(
-        IStreamDispatcher dispatcher,
-        ReadOnlySequence<byte> payload,
-        int encodedByteCount)
-    {
-        var pending = false;
-        try
-        {
-            var dispatch = dispatcher is IStreamDispatchLease leased
-                ? leased.DispatchAcquiredAsync(payload, encodedByteCount)
-                : dispatcher is IStreamConsumptionAwareDispatcher consumptionAware
-                    ? consumptionAware.DispatchAsync(payload, encodedByteCount)
-                    : dispatcher.DispatchAsync(payload);
-            if (dispatch.IsCompletedSuccessfully)
-            {
-                dispatch.GetAwaiter().GetResult();
-                return ValueTask.CompletedTask;
-            }
-            pending = true;
-            return AwaitChildDispatchAsync(dispatch);
-        }
-        finally
-        {
-            if (!pending)
-                ReleaseChildDispatch();
-        }
-    }
-
-    private async ValueTask AwaitChildDispatchAsync(ValueTask dispatch)
-    {
-        try { await dispatch.ConfigureAwait(false); }
-        finally { ReleaseChildDispatch(); }
-    }
-
-    private Func<ReadOnlySequence<byte>, PreAdmissionDecodedPayload>
-        RequireCompressedDecoderAfterChildDispatchAcquired(
-            Func<ReadOnlySequence<byte>, PreAdmissionDecodedPayload>? decoder)
-    {
-        if (decoder is not null)
-            return decoder;
-
-        ReleaseChildDispatch();
-        throw new InvalidOperationException(
-            "The inbound stream mailbox has no compressed-frame decoder.");
-    }
-
-    private ValueTask DecodeAndDispatchAcquired(
-        IStreamDispatcher dispatcher,
-        ReadOnlySequence<byte> payload,
-        int encodedByteCount,
-        Func<ReadOnlySequence<byte>, PreAdmissionDecodedPayload> decoder)
-    {
-        PreAdmissionDecodedPayload decoded;
-        try
-        {
-            decoded = decoder(payload);
-        }
-        catch
-        {
-            DiscardUndeliveredCompressedItem(encodedByteCount);
-            throw;
-        }
-
-        if (decoded.Owner is null)
-        {
-            DiscardUndeliveredCompressedItem(encodedByteCount);
-            return ValueTask.CompletedTask;
-        }
-
-        try
-        {
-            var dispatch = DispatchAttachedAcquired(dispatcher, decoded.Payload, encodedByteCount);
-            if (dispatch.IsCompletedSuccessfully)
-            {
-                decoded.Dispose();
-                return ValueTask.CompletedTask;
-            }
-            return AwaitDecodedDispatchAsync(dispatch, decoded);
-        }
-        catch
-        {
-            decoded.Dispose();
-            throw;
-        }
-    }
-
-    private void DiscardUndeliveredCompressedItem(int encodedByteCount)
-    {
-        try { NotifyBytesConsumed(encodedByteCount); }
-        finally { ReleaseChildDispatch(); }
-    }
-
-    private static async ValueTask AwaitDecodedDispatchAsync(
-        ValueTask dispatch,
-        PreAdmissionDecodedPayload decoded)
-    {
-        try { await dispatch.ConfigureAwait(false); }
-        finally { decoded.Dispose(); }
-    }
-
-    private async ValueTask AwaitRetainedCompressedDispatchAsync(
-        ValueTask dispatch,
-        IRpcByteBufferWriter owner,
-        int retainedBytes,
-        Action<int> releaseRetainedBytes)
-    {
-        try { await dispatch.ConfigureAwait(false); }
-        finally
-        {
-            buffers.Return(owner);
-            releaseRetainedBytes(retainedBytes);
-        }
-    }
-
-    internal void CompleteAttachedDispatcher(IStreamDispatcher? dispatcher, Exception? exception)
-    {
-        if (dispatcher is null)
-            return;
-        try { dispatcher.Complete(exception); }
-        finally { ReleaseChildDispatch(); }
-    }
-
     private bool CanRetainLocked(RetentionPolicy policy, int retainedBytes)
         => retainedBytes <= policy.MaxRetainedBytes - _retainedBytes;
 
@@ -1052,8 +422,8 @@ internal sealed partial class PreAdmissionStreamDispatcher(
 
     private TaskCompletionSource? TakeDispatchesDrainedCompletionLocked()
     {
-        var completion = _childDispatchesDrained;
-        _childDispatchesDrained = null;
+        var completion = _operationsDrained;
+        _operationsDrained = null;
         return completion;
     }
 
@@ -1128,7 +498,7 @@ internal sealed partial class PreAdmissionStreamDispatcher(
             $"Existing deferred stream retention exceeds the active {maxRetainedBytes}-byte mailbox budget.");
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void NotifyBytesConsumed(int encodedByteCount)
+    internal void NotifyBytesConsumed(int encodedByteCount)
         => _bytesConsumed?.Invoke(_requestId, _streamId, encodedByteCount);
 
     private sealed record RetentionPolicy(
@@ -1143,11 +513,6 @@ internal sealed partial class PreAdmissionStreamDispatcher(
         int EncodedByteCount,
         Action<int> ReleaseBytes,
         bool IsCompressed = false);
-
-    private readonly record struct ChildDetachWork(
-        IStreamDispatcher Dispatcher,
-        IStreamDispatchLease? Lease,
-        bool DisposeChild);
 }
 
 internal readonly record struct PreAdmissionDecodedPayload(

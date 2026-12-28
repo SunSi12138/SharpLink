@@ -21,7 +21,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var proxy = await PrepareGeneratedServiceAsync(harness.Client, plugin.ContractType);
         var module = GetDynamicModule(harness.Client, plugin.ContractAssembly);
         var held = new HeldTypedOutput();
-        var id = harness.Client.TypedInterceptors.Add(SharpLinkInterceptorRegistration.Around(new LocalTypedStream(held)));
+        var id = harness.Client.TypedInterceptors.Add(SharpLinkInterceptorRegistration.Around<int, IAsyncEnumerable<int>>(new LocalTypedStream(held).InvokeAsync));
         // Streaming has no implicit Unary timeout; the alternate method declares a deadline.
         var method = deadline ? "TimedServerStreamAsync" : "ServerStreamAsync";
         await using var enumerator = InvokeStream(proxy, plugin.ContractType, method, 1,
@@ -123,14 +123,14 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     }
 
     private static SharpLinkInterceptorRegistration CreateTypedCollectibleRegistration<T>(ExactCollectibleHits count)
-        => SharpLinkInterceptorRegistration.Request(new CollectibleTypedRequest<T>(count));
+        => SharpLinkInterceptorRegistration.Request<T>(new CollectibleTypedRequest<T>(count).OnRequest);
 
     private sealed class ExactCollectibleHits
     {
         internal int Count;
     }
 
-    private sealed class CollectibleTypedRequest<T>(ExactCollectibleHits count) : ISharpLinkRequestInterceptor<T>
+    private sealed class CollectibleTypedRequest<T>(ExactCollectibleHits count)
     {
         public T OnRequest(T request, SharpLinkUnaryCallContext context)
         {
@@ -145,7 +145,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             SharpLinkUnaryNext<TRequest, TResponse> next) => next.InvokeAsync(request);
     }
 
-    private sealed class LocalTypedStream(HeldTypedOutput output) : ISharpLinkInterceptor<int, IAsyncEnumerable<int>>
+    private sealed class LocalTypedStream(HeldTypedOutput output)
     {
         public ValueTask<IAsyncEnumerable<int>> InvokeAsync(int request, SharpLinkUnaryCallContext context,
             SharpLinkUnaryNext<int, IAsyncEnumerable<int>> next) => ValueTask.FromResult<IAsyncEnumerable<int>>(output);

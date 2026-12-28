@@ -1,10 +1,10 @@
 namespace SharpLink.Client;
 
-/// <summary>Structured expected-rejection paths for Client topology and telemetry runtime controls.</summary>
+/// <summary>Structured expected-rejection paths for Client topology runtime controls.</summary>
 public static class SharpLinkClientTopologyRuntimeConfigurationExtensions
 {
     /// <summary>Attempts to publish fixed-endpoint pool sizing without throwing for lifecycle or topology-mode rejection.</summary>
-    public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateFixedConnectionPoolSizing(
+    public static SharpLinkRuntimeConfigurationUpdateResult UpdateFixedConnectionPoolSizing(
         this ISharpLinkClient client,
         int minConnections,
         int maxConnections)
@@ -12,12 +12,12 @@ public static class SharpLinkClientTopologyRuntimeConfigurationExtensions
         ArgumentNullException.ThrowIfNull(client);
         SharpLinkConnectionPoolSizingExtensions.ValidateFixed(minConnections, maxConnections);
         return client is ISharpLinkClientConnectionPoolSizingControl runtime
-            ? runtime.TryUpdateFixedConnectionPoolSizing(minConnections, maxConnections)
-            : Unsupported(nameof(TryUpdateFixedConnectionPoolSizing));
+            ? runtime.UpdateFixedConnectionPoolSizing(minConnections, maxConnections)
+            : Unsupported(nameof(UpdateFixedConnectionPoolSizing));
     }
 
     /// <summary>Attempts to publish endpoint-cluster pool sizing without throwing for lifecycle or topology-mode rejection.</summary>
-    public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateClusterConnectionPoolSizing(
+    public static SharpLinkRuntimeConfigurationUpdateResult UpdateClusterConnectionPoolSizing(
         this ISharpLinkClient client,
         int maxConnections,
         int maxConnectionsPerEndpoint)
@@ -25,12 +25,12 @@ public static class SharpLinkClientTopologyRuntimeConfigurationExtensions
         ArgumentNullException.ThrowIfNull(client);
         SharpLinkConnectionPoolSizingExtensions.ValidateCluster(maxConnections, maxConnectionsPerEndpoint);
         return client is ISharpLinkClientConnectionPoolSizingControl runtime
-            ? runtime.TryUpdateClusterConnectionPoolSizing(maxConnections, maxConnectionsPerEndpoint)
-            : Unsupported(nameof(TryUpdateClusterConnectionPoolSizing));
+            ? runtime.UpdateClusterConnectionPoolSizing(maxConnections, maxConnectionsPerEndpoint)
+            : Unsupported(nameof(UpdateClusterConnectionPoolSizing));
     }
 
     /// <summary>Attempts to publish a built-in endpoint-selection strategy.</summary>
-    public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateLoadBalancing(
+    public static SharpLinkRuntimeConfigurationUpdateResult UpdateLoadBalancing(
         this ISharpLinkClient client,
         SharpLinkLoadBalancingStrategy strategy)
     {
@@ -38,29 +38,20 @@ public static class SharpLinkClientTopologyRuntimeConfigurationExtensions
         if (!Enum.IsDefined(strategy))
             throw new ArgumentOutOfRangeException(nameof(strategy));
         return client is ISharpLinkClientEndpointSelectionControl runtime
-            ? runtime.TryUpdateLoadBalancing(strategy)
-            : Unsupported(nameof(TryUpdateLoadBalancing));
+            ? runtime.UpdateLoadBalancing(strategy)
+            : Unsupported(nameof(UpdateLoadBalancing));
     }
 
     /// <summary>Attempts to publish a custom endpoint selector.</summary>
-    public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateEndpointSelector(
+    public static SharpLinkRuntimeConfigurationUpdateResult UpdateEndpointSelector(
         this ISharpLinkClient client,
         ISharpLinkEndpointSelector selector)
     {
         ArgumentNullException.ThrowIfNull(client);
         ArgumentNullException.ThrowIfNull(selector);
         return client is ISharpLinkClientEndpointSelectionControl runtime
-            ? runtime.TryUpdateEndpointSelector(selector)
-            : Unsupported(nameof(TryUpdateEndpointSelector));
-    }
-
-    /// <summary>Attempts to publish the telemetry detail policy.</summary>
-    public static SharpLinkRuntimeConfigurationUpdateResult TryUpdateTelemetryDetailPolicy(
-        this ISharpLinkClient client,
-        SharpLinkTelemetryDetailMode mode)
-    {
-        ArgumentNullException.ThrowIfNull(client);
-        return SharpLinkTelemetryDetailExtensions.TryPublishTelemetryDetailPolicy(client, mode);
+            ? runtime.UpdateEndpointSelector(selector)
+            : Unsupported(nameof(UpdateEndpointSelector));
     }
 
     private static SharpLinkRuntimeConfigurationUpdateResult Unsupported(string operation)

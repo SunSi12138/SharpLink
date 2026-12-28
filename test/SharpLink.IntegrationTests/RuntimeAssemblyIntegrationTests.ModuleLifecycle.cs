@@ -515,7 +515,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         plugin.ResetServiceState();
         await RegisterAllAsync(harness, plugin);
 
-        var handle = CreatePreparedGeneratedProxy(harness.Client, plugin.ContractType);
+        var handle = CreatePreparedGeneratedProxy(harness.Client, plugin.ContractType,
+            new RpcProxyOptions { RequireExplicitPreparation = true });
+        var automatic = CreatePreparedGeneratedProxy(harness.Client, plugin.ContractType);
         await handle.PrepareAsync();
         var session = NStudyClientSession((SharpLinkClient)harness.Client);
         var originalBinding = session.CapturePreparedRoute(handle.ContractId).Acknowledgement;
@@ -537,8 +539,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             Ensure(!timedOut.ReferencesReleased, "ignored cancellation keeps framework references");
             Ensure(timedOut.RemainingCalls == 1, "one call remains after drain timeout");
 
-            // With a retired prepared binding this is a local failure, not a
-            // fresh request waiting for a remote module-draining response.
+            // A strict proxy must reject locally once the invalidation reaches this session.
             await WaitUntilAsync(() => !session.HasPreparedBinding(handle.ContractId, originalBinding.BindingId));
             var accepted = peer.LastAcceptedRequestId;
             try
@@ -553,6 +554,22 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                    ReferenceEquals(NStudyClientSession((SharpLinkClient)harness.Client), session) &&
                    plugin.GetStaticInt("Disposed") == 0,
                 "retirement does not admit another call, issue another Bind, or dispose the physically active R1 owner");
+
+            // The draining module still owns its registry entry. An ordinary proxy may attempt
+            // one new Bind, but that entry must not grant access to the retired generation.
+            try
+            {
+                _ = await InvokeValueTaskAsync<int>(automatic.Service, plugin.ContractType, "UnaryAsync", 2, CancellationToken.None);
+                throw new InvalidOperationException("An automatic Bind must not reopen the draining generation.");
+            }
+            catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.Unavailable)
+            {
+            }
+            Ensure(session.ContractBindOperationForDiagnostics == bindSequence + 1 &&
+                   !peer.PreparedBindings.HasOpenTarget(originalBinding.Target) && peer.LastAcceptedRequestId == accepted &&
+                   ReferenceEquals(NStudyClientSession((SharpLinkClient)harness.Client), session) &&
+                   plugin.GetStaticInt("Disposed") == 0,
+                "the default proxy cannot obtain a new grant or deliver work while the original owner drains");
         }
         finally
         {

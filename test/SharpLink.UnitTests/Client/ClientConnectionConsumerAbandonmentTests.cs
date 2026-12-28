@@ -312,7 +312,7 @@ public class ClientConnectionConsumerAbandonmentTests
             frames.Add((header.Type, header.RequestId));
         }
 
-        Ensure(remaining.IsEmpty, "the send-pump output must contain complete Protocol v2 frames");
+        Ensure(remaining.IsEmpty, "the send-pump output must contain complete Protocol v3 frames");
         output.Reader.AdvanceTo(read.Buffer.End);
         return frames;
     }

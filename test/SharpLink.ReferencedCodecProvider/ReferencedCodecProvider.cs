@@ -1,5 +1,6 @@
 using System.Buffers;
 using SharpLink.Abstractions;
+using SharpLink.Abstractions.Generated;
 
 [assembly: SharpLinkGeneratedAssemblyManifestAttribute(
     typeof(SharpLink.ReferencedCodecProvider.ProviderManifest),

@@ -32,7 +32,7 @@ CONFIG = """<configuration>
 </configuration>"""
 
 
-def download_published(directory, version, pins):
+def download_published(directory, version, pins, commit):
     directory.mkdir()
     inventory = {}
     for package in pairs["CORE"]:
@@ -47,7 +47,7 @@ def download_published(directory, version, pins):
     # Check the trusted pins before reading any package content. The gate independently
     # rechecks the bytes, nuspec identities and signatures before its local-only restores.
     pairs["check_pins"](pins, inventory)
-    pairs["baseline_manifest"](directory, version, pairs["PUBLISHED"][version])
+    pairs["baseline_manifest"](directory, version, commit)
 
 
 def direct_dependencies(directory, version):
@@ -127,24 +127,23 @@ def verify(args):
         for name in ("Directory.Build.props", "Directory.Build.targets", "Directory.Packages.props"):
             (work / name).write_text("<Project/>", encoding="utf-8")
         shutil.copyfile(ROOT / "global.json", work / "global.json")
-        published = argparse.Namespace(
-            baseline=work / "baseline", baseline_hashes=HASHES / "3.2.0.sha256",
-            previous=work / "previous", previous_hashes=HASHES / "3.1.0.sha256",
-            compatible=work / "compatible", compatible_hashes=HASHES / "3.0.0.sha256",
-            legacy=work / "legacy", legacy_hashes=HASHES / "2.0.3.sha256")
+        published = argparse.Namespace()
+        options = []
+        for role, version in pairs["ROLES"].items():
+            directory, pins = work / role, HASHES / f"{version}.sha256"
+            setattr(published, role, directory)
+            setattr(published, role + "_hashes", pins)
+            options.extend(["--" + role, directory, "--" + role + "-hashes", pins])
         inputs = pairs["published_inputs"](published, ledger)
         feed = work / "dependencies"
         feed.mkdir()
-        for version, directory, pins in inputs:
-            download_published(directory, version, pins)
+        for version, commit, directory, pins in inputs:
+            download_published(directory, version, pins, commit)
             restore_dependencies(work / version, feed, direct_dependencies(directory, version))
         restore_dependencies(work / candidate, feed, direct_dependencies(packages, candidate))
         command = [sys.executable, "-B", GATE, "--candidate", packages, "--candidate-hashes", hashes,
                    "--commit", args.commit, "--dependencies", feed,
-                   "--baseline", published.baseline, "--baseline-hashes", published.baseline_hashes,
-                   "--previous", published.previous, "--previous-hashes", published.previous_hashes,
-                   "--compatible", published.compatible, "--compatible-hashes", published.compatible_hashes,
-                   "--legacy", published.legacy, "--legacy-hashes", published.legacy_hashes]
+                   *options]
         if args.unsigned_candidate:
             command.append("--unsigned-candidate")
         subprocess.run(command, cwd=ROOT, check=True)
@@ -153,7 +152,7 @@ def verify(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--candidate", type=Path, default=ROOT / "artifacts/nuget",
-                        help="Eight package and symbol pairs from the same build or signed release")
+                        help="All package and symbol pairs from the same build or signed release")
     parser.add_argument("--candidate-hashes", type=Path,
                         help="Trusted inventory for this exact batch (default: SHA256SUMS in candidate directory)")
     parser.add_argument("--commit", required=True, help="Full source SHA from the package nuspecs")

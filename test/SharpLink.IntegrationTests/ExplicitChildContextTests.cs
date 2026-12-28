@@ -22,7 +22,7 @@ public sealed class ExplicitChildContextTests
         await using var server = builder.Build();
         await server.StartAsync(guard.Token);
 
-        ISharpLinkClient Connect(byte id, int seconds) => SharpClientBuilder.Create()
+        ISharpLinkClient Connect(byte id, int seconds) => SharpLinkClientBuilder.Create()
             .UseTcp("127.0.0.1", port).UseTimeProvider(outgoing).UseRequestTimeout(TimeSpan.FromSeconds(seconds))
             .UseAuthenticator(SharpLinkAuthenticator.CreateClient(_ =>
                 ValueTask.FromResult<ReadOnlyMemory<byte>>(new byte[] { id }))).Build();
@@ -73,23 +73,24 @@ public sealed class ExplicitChildContextTests
     }
 
     // One reader enters both requests but does not serialize their physical completion.
-    private sealed class SerialEntryWorker : ISharpLinkServerInterceptor, IAsyncDisposable
+    private sealed class SerialEntryWorker : ISharpLinkInterceptor, IAsyncDisposable
     {
         private readonly Channel<Action> _entries = Channel.CreateUnbounded<Action>();
         private readonly Task _worker;
 
         internal SerialEntryWorker() => _worker = Pump();
 
-        public ValueTask InvokeAsync(SharpLinkServerInvocationContext context, SharpLinkServerInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
-            var result = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var result = new TaskCompletionSource<TResponse>(TaskCreationOptions.RunContinuationsAsynchronously);
             if (!_entries.Writer.TryWrite(() => _ = Resume()))
                 throw new InvalidOperationException("entry worker closed");
-            return new ValueTask(result.Task);
+            return new ValueTask<TResponse>(result.Task);
 
             async Task Resume()
             {
-                try { await next(context); result.SetResult(); }
+                try { result.SetResult(await next.InvokeAsync(request)); }
                 catch (Exception error) { result.SetException(error); }
             }
         }

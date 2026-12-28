@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+
 namespace SharpLink.UnitTests.Protocol;
 
 public class ProtocolV2ErrorCompatibilityTests
@@ -6,71 +8,44 @@ public class ProtocolV2ErrorCompatibilityTests
     [Arguments((ushort)2)]
     [Arguments((ushort)3)]
     [Arguments((ushort)4)]
-    public async Task PreparedProfileShouldRejectEarlierWireMinors(ushort legacyMinor)
+    [Arguments((ushort)5)]
+    public async Task RejectLegacyOffersAndResponsesBeforeReadingTheirPayloads(ushort legacyMinor)
     {
-        // 2.0.3 used minor 4; prepared bindings require a new grammar.
-        const ushort preparedProfileMinor = 5;
-        Ensure(ProtocolV2Constants.MinorVersion == preparedProfileMinor,
-            "this test must run on the exact prepared wire generation under rehearsal");
-        Ensure(
-            ProtocolV2Constants.MinimumCompatibleMinorVersion == preparedProfileMinor,
-            "the profile must reject older wire grammars before structured error decoding");
-
-        var policy = ProtocolV2NegotiationPolicy.Create(
-            ProtocolV2Constants.MinorVersion,
-            ProtocolV2Negotiator.AlwaysImplementedCapabilities,
-            4 * 1024 * 1024,
-            1024 * 1024,
-            16 * 1024 * 1024,
-            Array.Empty<SharpLinkCompressionProviderBinding>());
-        var legacyOffer = new ProtocolV2HandshakeRequest(
-            legacyMinor,
-            ProtocolV2Capabilities.None,
-            ProtocolV2Capabilities.None,
-            4 * 1024 * 1024,
-            1024 * 1024,
-            16 * 1024 * 1024,
-            ReadOnlyMemory<byte>.Empty);
-
-        var serverFailure = Capture(() => ProtocolV2Negotiator.NegotiateServer(legacyOffer, policy));
-        await Assert.That(serverFailure).IsAssignableTo<SharpLinkException>();
-        await Assert.That((serverFailure as SharpLinkException)?.Code)
-            .IsEqualTo(SharpLinkErrorCode.Unimplemented);
-
-        var currentOffer = ProtocolV2Negotiator.CreateClientOffer(
-            policy,
-            ProtocolV2Capabilities.None,
-            ReadOnlyMemory<byte>.Empty);
-        var legacyResponse = new ProtocolV2HandshakeResponse(
-            legacyMinor,
-            ProtocolV2Capabilities.None,
-            4 * 1024 * 1024,
-            1024 * 1024,
-            16 * 1024 * 1024);
-
-        var clientFailure = Capture(() =>
-            ProtocolV2Negotiator.ValidateServerResponse(currentOffer, legacyResponse, policy));
-        await Assert.That(clientFailure).IsAssignableTo<SharpLinkException>();
-        await Assert.That((clientFailure as SharpLinkException)?.Code)
-            .IsEqualTo(SharpLinkErrorCode.Unimplemented);
-    }
-
-    private static Exception? Capture(Action action)
-    {
-        try
+        foreach (var type in new[] { ProtocolV2FrameType.HandshakeRequest, ProtocolV2FrameType.HandshakeResponse })
         {
-            action();
-            return null;
-        }
-        catch (Exception exception)
-        {
-            return exception;
+            var frame = LegacyHandshake(type, legacyMinor);
+            foreach (var length in new[] { 1, ProtocolV2Constants.HeaderBytes, frame.Length })
+            {
+                var buffer = new ReadOnlySequence<byte>(frame.AsMemory(0, length));
+                var start = buffer.Start;
+                try
+                {
+                    ProtocolV2FrameParser.TryReadFrame(ref buffer, new(), out _, out _);
+                    throw new InvalidOperationException("The session parser accepted a v2 prefix.");
+                }
+                catch (SharpLinkException error)
+                {
+                    await Assert.That(error.Code).IsEqualTo(SharpLinkErrorCode.Unimplemented);
+                }
+                await Assert.That(buffer.Start.Equals(start) && buffer.Length == length).IsTrue();
+            }
         }
     }
 
-    private static void Ensure(bool condition, string message)
+    internal static byte[] LegacyHandshake(ProtocolV2FrameType type, ushort minor)
     {
-        if (!condition)
-            throw new Exception(message);
+        // Freeze the old 15-byte envelope independently of the current frame writer.
+        var request = type == ProtocolV2FrameType.HandshakeRequest;
+        var frame = new byte[ProtocolV2Constants.HeaderBytes + (request ? 41 : 23)];
+        var body = frame.AsSpan(ProtocolV2Constants.HeaderBytes);
+        frame[0] = ProtocolV2Constants.Magic;
+        BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(1), body.Length);
+        frame[5] = (byte)type;
+        BinaryPrimitives.WriteUInt16LittleEndian(body, minor);
+        var limits = body[(request ? 18 : 10)..];
+        BinaryPrimitives.WriteInt32LittleEndian(limits, 4 * 1024 * 1024);
+        BinaryPrimitives.WriteInt32LittleEndian(limits[4..], 1024 * 1024);
+        BinaryPrimitives.WriteInt32LittleEndian(limits[8..], 16 * 1024 * 1024);
+        return frame;
     }
 }

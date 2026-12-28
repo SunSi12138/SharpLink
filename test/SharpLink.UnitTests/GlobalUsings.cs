@@ -9,3 +9,6 @@ global using SharpLink.Serializer.SharpPack;
 global using TUnit.Core;
 
 global using System.Threading.Tasks;
+global using SharpLink.Abstractions.Capabilities;
+global using SharpLink.Abstractions.Generated;
+global using SharpLink.Abstractions.Versioning;

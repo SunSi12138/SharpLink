@@ -255,6 +255,7 @@ public sealed class SharpLinkRuntimeOptions
     private static void CopyProtocol(SharpLinkProtocolOptions source, SharpLinkProtocolOptions destination)
     {
         destination.MaxFramePayloadBytes = source.MaxFramePayloadBytes;
+        destination.MaxHandshakeBindEntries = source.MaxHandshakeBindEntries;
         destination.MaxMetadataBytes = source.MaxMetadataBytes;
         destination.MaxErrorMessageBytes = source.MaxErrorMessageBytes;
         destination.HandshakeTimeout = source.HandshakeTimeout;

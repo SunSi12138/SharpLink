@@ -38,7 +38,7 @@ public partial class SharpLinkServerInvocationTests
         }, hasResponsePayload: hasReturn);
         await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024, loggerFactory: logger, mapper: mapper);
         calls = harness.Connection.CallCancellations;
-        harness.Server.EnableAdmissionControl(options => options.Global.UseConcurrency(1));
+        harness.Server.EnableAdmissionControl(options => options.Global.UseConcurrency(1)).RequirePublished();
         var flags = ProtocolV2FrameFlags.Cancellable;
         if (hasReturn)
             flags |= ProtocolV2FrameFlags.HasReturn;
@@ -69,7 +69,7 @@ public partial class SharpLinkServerInvocationTests
         var stub = new AdmissionProbeStub(oneWay: false);
         stub.Holder.Complete();
         await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024, loggerFactory: logger);
-        harness.Server.EnableAdmissionControl(options => options.Global.UseConcurrency(1));
+        harness.Server.EnableAdmissionControl(options => options.Global.UseConcurrency(1)).RequirePublished();
         try
         {
             ServerCallCancellationState.BeforeRequestActivationForTests = state =>
@@ -119,7 +119,7 @@ public partial class SharpLinkServerInvocationTests
         await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024,
             loggerFactory: logger, interceptedEndpoint: () => armed ? throw failure : null);
         if (admission)
-            harness.Server.EnableAdmissionControl(options => options.Global.UseConcurrency(1));
+            harness.Server.EnableAdmissionControl(options => options.Global.UseConcurrency(1)).RequirePublished();
         var flags = ProtocolV2FrameFlags.Cancellable;
         if (payload)
             flags |= ProtocolV2FrameFlags.HasReturn;
@@ -181,7 +181,7 @@ public partial class SharpLinkServerInvocationTests
         var stub = new AdmissionProbeStub(oneWay: true);
         stub.Holder.Complete();
         await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024, loggerFactory: logger);
-        harness.Server.EnableAdmissionControl(options => options.Global.UseConcurrency(1));
+        harness.Server.EnableAdmissionControl(options => options.Global.UseConcurrency(1)).RequirePublished();
         var program = harness.Server.CurrentAdmissionProgramForTests!;
         const ProtocolV2FrameFlags flags = ProtocolV2FrameFlags.OneWay | ProtocolV2FrameFlags.Cancellable;
         Ensure(harness.LaunchDetached(1, flags).IsCompletedSuccessfully &&
@@ -230,7 +230,7 @@ public partial class SharpLinkServerInvocationTests
         var mapper = new OversizedErrorMapper();
         await using var harness = new ServerDispatchHarness(new SynchronouslyThrowingStub(), output.Writer, 4096,
             loggerFactory: logger, negotiatedMaxFramePayloadBytes: 1024, mapper: mapper);
-        harness.Server.EnableAdmissionControl(options => options.Global.UseConcurrency(1));
+        harness.Server.EnableAdmissionControl(options => options.Global.UseConcurrency(1)).RequirePublished();
         var program = harness.Server.CurrentAdmissionProgramForTests!;
         await harness.LaunchDetached(7, ProtocolV2FrameFlags.Cancellable).WaitAsync(TimeSpan.FromSeconds(5));
         Ensure(mapper.Calls == 1 && harness.Session.IsConnected &&

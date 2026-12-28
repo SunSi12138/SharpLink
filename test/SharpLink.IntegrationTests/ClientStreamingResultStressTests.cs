@@ -248,21 +248,20 @@ public class ClientStreamingResultStressTests
     }
 
     private sealed class AwaitingServerInterceptor(string id, ConcurrentQueue<string> log)
-        : ISharpLinkServerInterceptor
+        : ISharpLinkInterceptor
     {
         private readonly TaskCompletionSource _completed =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public Task Completed => _completed.Task;
 
-        public async ValueTask InvokeAsync(
-            SharpLinkServerInvocationContext context,
-            SharpLinkServerInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             log.Enqueue($"{id}:before");
             try
             {
-                await next(context).ConfigureAwait(false);
+                return await next.InvokeAsync(request).ConfigureAwait(false);
             }
             finally
             {
@@ -273,7 +272,7 @@ public class ClientStreamingResultStressTests
     }
 
     private sealed class GatedNextServerInterceptor(string id, ConcurrentQueue<string> log)
-        : ISharpLinkServerInterceptor
+        : ISharpLinkInterceptor
     {
         private readonly TaskCompletionSource _entered =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -286,16 +285,15 @@ public class ClientStreamingResultStressTests
         public Task Completed => _completed.Task;
         public void Release() => _release.TrySetResult();
 
-        public async ValueTask InvokeAsync(
-            SharpLinkServerInvocationContext context,
-            SharpLinkServerInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             log.Enqueue($"{id}:before");
             _entered.TrySetResult();
             await _release.Task.ConfigureAwait(false);
             try
             {
-                await next(context).ConfigureAwait(false);
+                return await next.InvokeAsync(request).ConfigureAwait(false);
             }
             finally
             {
@@ -305,7 +303,7 @@ public class ClientStreamingResultStressTests
         }
     }
 
-    private sealed class ClientStreamingGateServerInterceptor : ISharpLinkServerInterceptor
+    private sealed class ClientStreamingGateServerInterceptor : ISharpLinkInterceptor
     {
         private readonly TaskCompletionSource _entered =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -315,16 +313,15 @@ public class ClientStreamingResultStressTests
         public Task Entered => _entered.Task;
         public void Release() => _release.TrySetResult();
 
-        public async ValueTask InvokeAsync(
-            SharpLinkServerInvocationContext context,
-            SharpLinkServerInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             if (context.Method.Kind == RpcMethodKind.ClientStreaming)
             {
                 _entered.TrySetResult();
                 await _release.Task.ConfigureAwait(false);
             }
-            await next(context).ConfigureAwait(false);
+            return await next.InvokeAsync(request).ConfigureAwait(false);
         }
     }
 
@@ -367,7 +364,7 @@ public class ClientStreamingResultStressTests
                 () => server.RunUntilStoppedAsync(cts.Token).AsTask(),
                 CancellationToken.None);
 
-            var clientBuilder = SharpClientBuilder.Create().DisableRequestTimeout()
+            var clientBuilder = SharpLinkClientBuilder.Create().DisableRequestTimeout()
                 .UseTcp(IPAddress.Loopback.ToString(), port)
                 .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(2));
             if (serverCompressionProvider is not null)

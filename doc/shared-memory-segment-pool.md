@@ -10,9 +10,11 @@ buffer size-bucket growth and broader transport qualification remain separate wo
 ## Implementation and ownership
 
 [SharedMemorySegmentPool<T>](../src/SharpLink.Runtime/Transport/SharedMemorySegmentPool.cs)
-owns a fixed array of reference slots. The reader staging and writer spill pools
-each construct an independent 256-slot instance in
-[SharedMemoryPipelines.cs](../src/SharpLink.Runtime/Transport/SharedMemoryPipelines.cs).
+owns a fixed array of reference slots.
+[SharedMemoryPipeReader](../src/SharpLink.Runtime/Transport/SharedMemoryPipeReader.cs)
+keeps a 256-slot pool for staging segments.
+[SharedMemoryPipeWriter](../src/SharpLink.Runtime/Transport/SharedMemoryPipeWriter.cs)
+keeps a separate 256-slot pool for spill segments.
 
 The current managed thread ID selects a first slot. `Interlocked.Exchange` takes
 and clears that slot on rent; `Interlocked.CompareExchange` publishes a returned

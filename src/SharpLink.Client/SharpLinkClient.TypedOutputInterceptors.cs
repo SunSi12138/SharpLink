@@ -197,20 +197,21 @@ internal sealed partial class SharpLinkClient
     {
         // Acquiring next's output does not enumerate it. A response hook that
         // replaces the stream therefore does not orphan an already-started RPC.
-        public ValueTask<IAsyncEnumerable<TResponse>> InvokeAsync(TRequest request)
-            => ValueTask.FromResult<IAsyncEnumerable<TResponse>>(new DeferredOutput(this, request));
+        public ValueTask<IAsyncEnumerable<TResponse>> InvokeAsync(TRequest request, SharpLinkMetadata? metadata)
+            => ValueTask.FromResult<IAsyncEnumerable<TResponse>>(new DeferredOutput(this, request, metadata));
 
-        private IAsyncEnumerable<TResponse> Start(TRequest request)
+        private IAsyncEnumerable<TResponse> Start(TRequest request, SharpLinkMetadata? metadata)
         {
             cancellationToken.ThrowIfCancellationRequested();
             EnsureLogicalCallProgress(control);
+            var updated = control with { Metadata = metadata };
             return method.HasClientStreams
                 ? client.InvokeDuplexStreamingTransport(method, request, requestCodec, responseCodec,
-                    client.InterceptClientInput(streams, method, control, cancellationToken), control, cancellationToken)
-                : client.InvokeServerStreamingTransport(method, request, requestCodec, responseCodec, control, cancellationToken);
+                    client.InterceptClientInput(streams, method, updated, cancellationToken), updated, cancellationToken)
+                : client.InvokeServerStreamingTransport(method, request, requestCodec, responseCodec, updated, cancellationToken);
         }
 
-        internal sealed class DeferredOutput(TypedOutputTerminal<TRequest, TResponse, TStreams> terminal, TRequest request)
+        internal sealed class DeferredOutput(TypedOutputTerminal<TRequest, TResponse, TStreams> terminal, TRequest request, SharpLinkMetadata? metadata)
             : IAsyncEnumerable<TResponse>
         {
             private int _enumerated;
@@ -220,7 +221,7 @@ internal sealed partial class SharpLinkClient
                 cancellationToken.ThrowIfCancellationRequested();
                 if (Interlocked.Exchange(ref _enumerated, 1) != 0)
                     throw new InvalidOperationException("The intercepted output can only be enumerated once.");
-                return terminal.Start(request).GetAsyncEnumerator(cancellationToken);
+                return terminal.Start(request, metadata).GetAsyncEnumerator(cancellationToken);
             }
         }
     }

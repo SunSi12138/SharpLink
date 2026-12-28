@@ -286,8 +286,11 @@ public class CodecSafetyTests
             var codecInput = new ReadOnlySequence<byte>(scratch.AsMemory(0, sizeof(int)));
             _ = Deserialize<int>(codecInput);
 
+            // A leading v2 magic is rejected even before the complete header arrives.
+            if (scratch[0] == ProtocolV2Constants.Magic)
+                scratch[0] = ProtocolV3Constants.Magic;
             var incompleteFrame = new ReadOnlySequence<byte>(
-                scratch.AsMemory(0, index % ProtocolV2Constants.HeaderBytes));
+                scratch.AsMemory(0, index % ProtocolV3Constants.HeaderBytes));
             Ensure(!ProtocolV2FrameParser.TryReadFrame(
                 ref incompleteFrame,
                 new SharpLinkProtocolOptions(),
@@ -297,11 +300,11 @@ public class CodecSafetyTests
             if ((index & 1023) != 0)
                 continue;
 
-            scratch[0] = ProtocolV2Constants.Magic;
+            scratch[0] = ProtocolV3Constants.Magic;
             BinaryPrimitives.WriteInt32LittleEndian(
-                scratch.AsSpan(1, sizeof(int)),
+                scratch.AsSpan(4, sizeof(int)),
                 -1);
-            var invalidFrame = new ReadOnlySequence<byte>(scratch.AsMemory(0, ProtocolV2Constants.HeaderBytes));
+            var invalidFrame = new ReadOnlySequence<byte>(scratch.AsMemory(0, ProtocolV3Constants.HeaderBytes));
             try
             {
                 _ = ProtocolV2FrameParser.TryReadFrame(

@@ -30,7 +30,7 @@ public partial class SharpLinkServerInvocationTests
             options.MaxQueuedCalls = 1;
             options.MaxQueuedBytes = 1024;
             options.MaxQueueDelay = TimeSpan.FromSeconds(30);
-        });
+        }).RequirePublished();
         var program = harness.Server.CurrentAdmissionProgramForTests!;
         var controller = program.Controller;
         var flags = ProtocolV2FrameFlags.Cancellable;
@@ -103,7 +103,7 @@ public partial class SharpLinkServerInvocationTests
                     deferred++;
                 return "same-partition";
             }, partition => partition.UseConcurrency(1));
-        });
+        }).RequirePublished();
         var program = harness.Server.CurrentAdmissionProgramForTests!;
         var controller = program.Controller;
         var timeout = TimeSpan.FromSeconds(5);
@@ -171,7 +171,7 @@ public partial class SharpLinkServerInvocationTests
             options.MaxQueuedCalls = 1;
             options.MaxQueuedBytes = 1024;
             options.MaxQueueDelay = TimeSpan.FromSeconds(30);
-        });
+        }).RequirePublished();
         var program = harness.Server.CurrentAdmissionProgramForTests!;
         var controller = program.Controller;
         var limiter = controller.GlobalConcurrencyStateForTests!;
@@ -252,7 +252,7 @@ public partial class SharpLinkServerInvocationTests
             options.MaxQueuedCalls = 1;
             options.MaxQueuedBytes = 1024;
             options.MaxQueueDelay = TimeSpan.FromSeconds(30);
-        });
+        }).RequirePublished();
         var program = harness.Server.CurrentAdmissionProgramForTests!;
         var controller = program.Controller;
         var limiter = controller.GlobalConcurrencyStateForTests!;
@@ -334,15 +334,16 @@ public partial class SharpLinkServerInvocationTests
         var stub = new SynchronouslyRespondingStub(hasResponsePayload: payload);
         await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024,
             interceptedEndpoint: () => armed ? throw failure : null);
-        harness.Server.EnableAdmissionControl(options => options.Global.UseConcurrency(1));
+        harness.Server.EnableAdmissionControl(options => options.Global.UseConcurrency(1)).RequirePublished();
         var program = harness.Server.CurrentAdmissionProgramForTests!;
         var context = new AdmissionRequestContext(stub.InterfaceHash, 1, RpcMethodKind.Unary, "test", null, null);
-        var decision = await program.Controller.AcquireAsync(context, 16, false, default, default);
-        var bindingId = ContractBindingWire.BindingId(0, 1);
-        var preparation = harness.Connection.PreparedBindings.BorrowDispatch(bindingId, 1, out var binding);
-        var prefix = new byte[ProtocolV2Constants.RequestPrefixBytes];
-        BinaryPrimitives.WriteInt64LittleEndian(prefix, bindingId);
-        BinaryPrimitives.WriteInt64LittleEndian(prefix.AsSpan(sizeof(long)), 1);
+        var decision = await program.Controller.AcquireAsync(context, ProtocolV3Constants.RequestPrefixBytes, false, default, default);
+        // The harness installs its only method in the first slot of a fresh session.
+        var route = RpcRouteId.Pack(1, 1);
+        var preparation = harness.Connection.PreparedBindings.BorrowDispatch(route, out var binding);
+        Ensure(preparation.IsBound && preparation.HasMethod, "the queued method must have a live route");
+        var prefix = new byte[ProtocolV3Constants.RequestPrefixBytes];
+        BinaryPrimitives.WriteUInt64LittleEndian(prefix, route.RawValue);
         var calls = harness.Connection.CallCancellations;
         var state = ServerCallCancellationState.Rent(1, default, TimeProvider.System, default, default, true);
         Ensure(program.TryAcquireUse(), "the original call must own its admission program");
@@ -408,7 +409,7 @@ public partial class SharpLinkServerInvocationTests
             options.MaxQueuedCalls = 1;
             options.MaxQueuedBytes = 1024;
             options.MaxQueueDelay = TimeSpan.FromSeconds(30);
-        });
+        }).RequirePublished();
         var program = harness.Server.CurrentAdmissionProgramForTests!;
         var controller = program.Controller;
         using var holder = controller.GlobalConcurrencyStateForTests!.AttemptAcquire(1);
@@ -547,6 +548,7 @@ public partial class SharpLinkServerInvocationTests
                     oneWay ? RpcMethodKind.OneWay : RpcMethodKind.Unary, false, hasInput, false, null,
                     ClientStreamCount: hasInput ? 1 : 0)
                 { SupportsCancellation = true }, Execute)
+                { SupportsUnaryInterception = true }
                 : default;
             return methodId == 1;
         }
@@ -554,6 +556,23 @@ public partial class SharpLinkServerInvocationTests
         private ValueTask Execute(object service, IRpcGeneratedServerBridge bridge, in RpcMethodDescriptor method,
             long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte>? output,
             CancellationToken cancellationToken, in RpcGeneratedEntryDeadline entryDeadline)
+        {
+            if (!entryDeadline.HasTypedInterceptors)
+                return InvokeCore(cancellationToken);
+            var pending = ((IRpcGeneratedUnaryServerBridge)bridge)
+                .InvokeUnary<RpcEmptyRequest, SharpLinkNoResponse, ProbeTerminal>(
+                    in method, requestId, default, cancellationToken, in entryDeadline, new(this, cancellationToken));
+            return RpcGeneratedUnaryInterceptors.WriteCompletionAsync(pending);
+        }
+
+        private readonly struct ProbeTerminal(AdmissionProbeStub owner, CancellationToken token)
+            : IRpcGeneratedUnaryTerminal<RpcEmptyRequest, SharpLinkNoResponse>
+        {
+            public ValueTask<SharpLinkNoResponse> InvokeAsync(RpcEmptyRequest request, SharpLink.Sdk.SharpLinkMetadata? metadata)
+                => RpcGeneratedUnaryInterceptors.ReadCompletionAsync(owner.InvokeCore(token));
+        }
+
+        private ValueTask InvokeCore(CancellationToken cancellationToken)
         {
             onInvoke?.Invoke();
             if (++Invocations == 1)

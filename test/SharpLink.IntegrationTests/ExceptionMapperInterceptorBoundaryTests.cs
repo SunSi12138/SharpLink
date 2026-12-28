@@ -92,7 +92,7 @@ public class ExceptionMapperInterceptorBoundaryTests
             throw new Exception($"assert failed: {name}");
     }
 
-    private sealed class TranslatingServerInterceptor : ISharpLinkServerInterceptor
+    private sealed class TranslatingServerInterceptor : ISharpLinkInterceptor
     {
         private readonly TaskCompletionSource _oneWayCaught =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -101,13 +101,12 @@ public class ExceptionMapperInterceptorBoundaryTests
         public int CaughtCount => Volatile.Read(ref _caughtCount);
         public Task OneWayCaught => _oneWayCaught.Task;
 
-        public async ValueTask InvokeAsync(
-            SharpLinkServerInvocationContext context,
-            SharpLinkServerInvocationDelegate next)
+        public async ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             try
             {
-                await next(context).ConfigureAwait(false);
+                return await next.InvokeAsync(request).ConfigureAwait(false);
             }
             catch (InvalidOperationException exception)
             {
@@ -167,7 +166,7 @@ public class ExceptionMapperInterceptorBoundaryTests
         public ISharpLinkClient Client { get; }
 
         public static async Task<Harness> CreateAsync(
-            ISharpLinkServerInterceptor interceptor,
+            ISharpLinkInterceptor interceptor,
             IRpcExceptionMapper mapper)
         {
             var cts = new CancellationTokenSource();
@@ -181,7 +180,7 @@ public class ExceptionMapperInterceptorBoundaryTests
             var server = serverBuilder.Build();
             var serverTask = Task.Run(() => server.RunUntilStoppedAsync(cts.Token).AsTask(), CancellationToken.None);
 
-            var client = SharpClientBuilder.Create()
+            var client = SharpLinkClientBuilder.Create()
                 .DisableRequestTimeout()
                 .UseTcp(IPAddress.Loopback.ToString(), port)
                 .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(2))

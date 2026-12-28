@@ -32,14 +32,14 @@ internal sealed record RpcSplitScopeEvidence(
 
     // Server-only; never constructed for existing modes. Check ambient scope
     // only in the two cold calls. Keep the original hook and its counters.
-    internal sealed class Response(ISharpLinkResponseInterceptor<int> original, RpcSplitLoggingWitness witness,
-        int canary, int reuse) : ISharpLinkResponseInterceptor<int>
+    internal sealed class Response(Func<int, SharpLinkUnaryCallContext, int> original, RpcSplitLoggingWitness witness,
+        int canary, int reuse)
     {
         public int OnResponse(int response, SharpLinkUnaryCallContext context)
         {
             if (response == canary || response == reuse)
                 witness.VerifyAmbient();
-            return original.OnResponse(response, context);
+            return original(response, context);
         }
     }
 

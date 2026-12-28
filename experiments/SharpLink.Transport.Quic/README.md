@@ -16,7 +16,7 @@ await using var server = SharpLinkServerBuilder.Create().UseTransport(listener).
 await server.StartAsync();
 
 var factory = new QuicClientTransportFactory(endpoint, "rpc.example.org");
-await using var client = SharpClientBuilder.Create()
+await using var client = SharpLinkClientBuilder.Create()
     .UseTransport(factory)
     .UseConnectionPool(pool => pool.MinConnections = pool.MaxConnections = 3)
     .UseRequestTimeout(TimeSpan.FromSeconds(15))

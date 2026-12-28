@@ -14,11 +14,11 @@ public sealed partial class PendingRequestTableCompletionTests
         using var table = PendingRequestTableTestFixture.Create(512, owner);
         var inline = table.Rent<int>(out var inlineId);
         var operation = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, default, default, out var id, owner);
-        for (var skip = 0; skip < 253; skip++)
+        for (var skip = 0; skip < 254; skip++)
             table.AllocateRequestId();
         var warm = table.Rent<int>(out var warmId);
         var payload = new ReadOnlySequence<byte>(new byte[] { 42, 0, 0, 0 });
-        if (id != 2 || warmId != 256 || !table.Dispatch(inlineId, ref payload))
+        if (id != 3 || (warmId >> 1) != 256 || !table.Dispatch(inlineId, ref payload))
             throw new InvalidOperationException("Expected one non-warm call on page 0 and a warm page 1.");
         _ = await inline.AsValueTask();
 
@@ -29,6 +29,47 @@ public sealed partial class PendingRequestTableCompletionTests
             throw new InvalidOperationException("Page interruption stranded a result, observer, page or permit.");
         if (!table.Dispatch(warmId, ref payload) || await warm.AsValueTask() != 42 || table.ActiveCount != 0)
             throw new InvalidOperationException("The other page did not remain independently usable.");
+    }
+
+    [Test]
+    public async Task PeerRequestIdParityDomainsShouldUseEverySlot()
+    {
+        var codecs = new SharpLinkRuntimeContextBuilder().Build();
+        try
+        {
+            foreach (var role in new[] { PeerTransportRole.Dialer, PeerTransportRole.Listener })
+            {
+                var owner = new RecordingOwner();
+                using var table = new PendingRequestTable(16, codecs.Codecs, owner, TimeProvider.System, role);
+                var ids = new long[16];
+                var ops = new RpcRequestOperation<int>[16];
+                for (var i = 0; i < 16; i++)
+                {
+                    ops[i] = table.Rent<int>(out ids[i]);
+                    var expected = (role == PeerTransportRole.Dialer ? 1L : 2L) + 2L * i;
+                    if (ids[i] != expected)
+                        throw new InvalidOperationException($"Unexpected request ID {ids[i]} for {role}.");
+                    // Flipping the low bit hits the same slot in the opposite domain.
+                    if (table.TryComplete(ids[i] ^ 1L, PendingCallCompletionReason.RemoteError))
+                        throw new InvalidOperationException("An opposite-domain terminal claimed a live request.");
+                }
+                if (table.ActiveCount != 16 || table.Count != 16)
+                    throw new InvalidOperationException("Parity domain failed to utilize 100% of table slots.");
+
+                var payload = new ReadOnlySequence<byte>(new byte[] { 7, 0, 0, 0 });
+                for (var i = 0; i < 16; i++)
+                {
+                    if (!table.Dispatch(ids[i], ref payload) || await ops[i].AsValueTask() != 7)
+                        throw new InvalidOperationException($"Dispatch failed for parity id={ids[i]}.");
+                }
+                if (table.ActiveCount != 0)
+                    throw new InvalidOperationException("Parity table did not drain to zero.");
+            }
+        }
+        finally
+        {
+            codecs.Dispose();
+        }
     }
 
     [Test]
@@ -62,7 +103,7 @@ public sealed partial class PendingRequestTableCompletionTests
         var inline = table.Rent<int>(out var inlineId);
         var first = table.Rent(Int32Codec.Instance, PendingCallKind.Unary,
             RpcDeadline.Create(TimeSpan.FromSeconds(1), clock), default, out _);
-        for (var skip = 0; skip < 253; skip++)
+        for (var skip = 0; skip < 254; skip++)
             table.AllocateRequestId();
         var later = RpcDeadline.Create(TimeSpan.FromSeconds(3), clock);
         var second = table.Rent(Int32Codec.Instance, PendingCallKind.Unary, later, default, out _);

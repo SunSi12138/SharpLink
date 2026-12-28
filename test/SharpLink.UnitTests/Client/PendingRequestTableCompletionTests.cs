@@ -27,10 +27,9 @@ public sealed partial class PendingRequestTableCompletionTests
         using (writer.BeginPacketScope(ProtocolV2FrameType.Request,
             ProtocolV2FrameFlags.HasReturn | ProtocolV2FrameFlags.Cancellable, (ulong)id))
         {
-            var prefix = writer.GetSpan(ProtocolV2Constants.RequestPrefixBytes);
-            BinaryPrimitives.WriteInt64LittleEndian(prefix, 1);
-            BinaryPrimitives.WriteInt64LittleEndian(prefix[8..], 1);
-            writer.Advance(ProtocolV2Constants.RequestPrefixBytes);
+            var prefix = writer.GetSpan(ProtocolV3Constants.RequestPrefixBytes);
+            BinaryPrimitives.WriteUInt64LittleEndian(prefix, RpcRouteId.Pack(1, 1).RawValue);
+            writer.Advance(ProtocolV3Constants.RequestPrefixBytes);
         }
         var frame = session.PrepareOutboundFrame(writer, default);
         if (!table.TryPublishRequest(id, session, frame, false, default, table, out _, out var rejection))

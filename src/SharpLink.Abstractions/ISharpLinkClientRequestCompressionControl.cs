@@ -1,4 +1,4 @@
-namespace SharpLink.Abstractions;
+namespace SharpLink.Abstractions.Capabilities;
 
 /// <summary>Optional live control of the client's local outbound request compression policy.</summary>
 public interface ISharpLinkClientRequestCompressionControl
@@ -8,5 +8,5 @@ public interface ISharpLinkClientRequestCompressionControl
     /// Invalid input remains an argument exception and expected rejection leaves the current policy unchanged.
     /// This does not change inbound decoding or the separately reconciled response-compression preference.
     /// </remarks>
-    SharpLinkRuntimeConfigurationUpdateResult TryUpdateRequestCompressionPolicy(SharpLinkCompressionSendPolicy policy);
+    SharpLinkRuntimeConfigurationUpdateResult UpdateRequestCompressionPolicy(SharpLinkCompressionSendPolicy policy);
 }

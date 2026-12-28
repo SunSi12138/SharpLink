@@ -64,7 +64,7 @@ public class ClientProxyRpcBridgeBenchmarks
             }
         }, _shutdown.Token);
 
-        _client = SharpClientBuilder.Create()
+        _client = SharpLinkClientBuilder.Create()
             .UseTcp(IPAddress.Loopback.ToString(), port)
             .DisableRequestTimeout()
             .Build();

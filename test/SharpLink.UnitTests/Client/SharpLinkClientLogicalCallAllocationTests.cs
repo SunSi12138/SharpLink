@@ -1,4 +1,3 @@
-using System.Reflection;
 using SharpLink.Client;
 using SharpLink.UnitTests.Runtime;
 
@@ -62,7 +61,7 @@ public sealed class SharpLinkClientLogicalCallAllocationTests
         // allocation decision belongs to the captured generation: a live re-read here could select
         // an intercepted pipeline while the control carries no shared deadline state.
         var capturedBeforeReplacement = CaptureInterceptorGeneration(client);
-        Ensure(capturedBeforeReplacement.Count == 0, "the client starts without interceptors");
+        Ensure(capturedBeforeReplacement.Snapshot is null, "the client starts without interceptors");
         client.TryReplaceInterceptors([new NoOpInterceptor()]).RequirePublished();
 
         var staleControl = Resolve(
@@ -71,19 +70,63 @@ public sealed class SharpLinkClientLogicalCallAllocationTests
             "an interceptor published after the capture belongs to the next logical call");
 
         var live = CaptureInterceptorGeneration(client);
-        Ensure(live.Count == 1, "the replaced generation publishes one interceptor");
+        Ensure(live.Snapshot is not null && ((SharpLinkClient)client).TypedInterceptors.GetSnapshot().Count == 1, "the replaced generation publishes one interceptor");
         var interceptedControl = Resolve(client, RpcMethodKind.Unary, hasClientStreams: false, live);
         Ensure(interceptedControl.LogicalCall is not null,
             "a captured interceptor pipeline must share the logical deadline state");
         Ensure(interceptedControl.RetryGeneration is not null,
             "the captured retry generation must survive the interceptor path");
+
+        await VerifyTimedResponseRetrySelectionAsync();
+    }
+
+    private static async Task VerifyTimedResponseRetrySelectionAsync()
+    {
+        var response = SharpLinkInterceptorRegistration.Response<int>(static (value, _) => value);
+        void Configure(SharpLinkClientBuilder builder)
+        {
+            builder.UseRetry(options => options.MaxAttempts = 2);
+            builder.AddInterceptor(response);
+        }
+
+        await using var client = ClientBuilderTestHelper.Build(new TestClientTransportFactory(), Configure);
+        var captured = CaptureInterceptorGeneration(client);
+        var around = SharpLinkInterceptorRegistration.AroundResponse<int>(new NoOpInterceptor());
+        client.TypedInterceptors.Replace([around]);
+
+        var control = Resolve(client, RpcMethodKind.Unary, false, captured);
+        Ensure(control.Deadline.HasValue && control.RetryGeneration is { Enabled: true } &&
+            control.TypedInterceptors is not null && control.LogicalCall is null,
+            "a captured response-only retry must check its system deadline without a shared object");
+        Ensure(Resolve(client, RpcMethodKind.Unary, false, CaptureInterceptorGeneration(client)).LogicalCall is not null,
+            "an around interceptor filtered by response type can detach its terminal");
+        client.TypedInterceptors.Add(response);
+        Ensure(Resolve(client, RpcMethodKind.Unary, false, CaptureInterceptorGeneration(client)).LogicalCall is not null,
+            "a response transform must not hide an around interceptor in the same chain");
+
+        await using var custom = ClientBuilderTestHelper.Build(new TestClientTransportFactory(), builder =>
+        {
+            Configure(builder);
+            builder.UseTimeProvider(new ManualTimeProvider());
+        });
+        Ensure(Resolve(custom, RpcMethodKind.Unary, false, CaptureInterceptorGeneration(custom)).LogicalCall is not null,
+            "a custom clock still requires a shared deadline claim for a response transform");
+
+        await using var admitted = ClientBuilderTestHelper.BuildEndpoint(
+            SharpLinkClientRetrySharedSupport.Endpoint("response-only", 5001), new TestClientTransportFactory(), builder =>
+            {
+                Configure(builder);
+                builder.UseEndpointAdmission(new SharpLinkClientRetryDeadlineSupport.CountingAdmissionPolicy());
+            });
+        Ensure(Resolve(admitted, RpcMethodKind.Unary, false, CaptureInterceptorGeneration(admitted)).LogicalCall is not null,
+            "endpoint admission still requires a shared deadline claim for a response transform");
     }
 
     private static SharpLinkClient.ResolvedCallControl Resolve(
         SharpLinkClient client,
         RpcMethodKind kind,
         bool hasClientStreams,
-        SharpLinkClient.ClientInterceptorGeneration interceptors)
+        SharpLinkClient.TypedInterceptorSelection interceptors)
     {
         var method = new RpcMethodDescriptor(
             ContractId: 1,
@@ -95,22 +138,18 @@ public sealed class SharpLinkClientLogicalCallAllocationTests
             MethodTimeout: TimeSpan.FromSeconds(5),
             IsIdempotent: kind is RpcMethodKind.Unary);
         return client.ResolveCallControlForInvocation(
-            method, metadata: null, includeClientDefault: false, interceptors);
+            method, metadata: null, includeClientDefault: false, typedSelection: interceptors);
     }
 
-    private static SharpLinkClient.ClientInterceptorGeneration CaptureInterceptorGeneration(
+    private static SharpLinkClient.TypedInterceptorSelection CaptureInterceptorGeneration(
         SharpLinkClient client)
-        => (SharpLinkClient.ClientInterceptorGeneration)(typeof(SharpLinkClient).GetField(
-                "_clientInterceptorGeneration",
-                BindingFlags.Instance | BindingFlags.NonPublic)
-            ?.GetValue(client) ?? throw new Exception("cannot find the interceptor generation field"));
+        => new(client.TypedInterceptors.Capture());
 
-    private sealed class NoOpInterceptor : ISharpLinkClientInterceptor
+    private sealed class NoOpInterceptor : ISharpLinkInterceptor
     {
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context,
-            SharpLinkClientInvocationDelegate next)
-            => next(context);
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+            => next.InvokeAsync(request);
     }
 
     private static void Ensure(bool condition, string message)

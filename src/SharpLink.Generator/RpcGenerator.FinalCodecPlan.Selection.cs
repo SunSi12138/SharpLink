@@ -662,7 +662,7 @@ public partial class RpcGenerator
 
             foreach (var attribute in assembly.GetAttributes())
             {
-                if (!IsAttribute(attribute, "SharpLink.Abstractions", "SharpLinkGeneratedCodecIdentityAttribute") ||
+                if (!IsAttribute(attribute, "SharpLink.Abstractions.Generated", "SharpLinkGeneratedCodecIdentityAttribute") ||
                     attribute.ConstructorArguments.Length != 3 ||
                     attribute.ConstructorArguments[0].Value is not ITypeSymbol targetType ||
                     !SymbolEqualityComparer.Default.Equals(targetType, type) ||
@@ -672,7 +672,7 @@ public partial class RpcGenerator
                     continue;
                 }
 
-                if (!HasCurrentGeneratedAbiIdentity(assembly))
+                if (!HasGeneratedAssemblyManifest(assembly))
                 {
                     Report(
                         DtoDiagnosticKind.Unsupported,
@@ -688,24 +688,6 @@ public partial class RpcGenerator
             }
 
             hash = default;
-            return false;
-        }
-
-        private static bool HasCurrentGeneratedAbiIdentity(IAssemblySymbol assembly)
-        {
-            foreach (var attribute in assembly.GetAttributes())
-            {
-                if (IsAttribute(attribute, "SharpLink.Abstractions", "SharpLinkGeneratedAssemblyManifestAttribute") &&
-                    attribute.ConstructorArguments.Length == 5 &&
-                    attribute.ConstructorArguments[1].Value is GeneratedManifestApi &&
-                    attribute.ConstructorArguments[2].Value is GeneratedProtocolVersion &&
-                    attribute.ConstructorArguments[4].Value is string abiIdentity &&
-                    string.Equals(abiIdentity, GeneratedAbiIdentity, StringComparison.Ordinal))
-                {
-                    return true;
-                }
-            }
-
             return false;
         }
 

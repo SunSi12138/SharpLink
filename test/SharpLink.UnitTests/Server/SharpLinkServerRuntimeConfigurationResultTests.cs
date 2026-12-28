@@ -8,20 +8,20 @@ namespace SharpLink.UnitTests.Server;
 public sealed class SharpLinkServerRuntimeConfigurationResultTests
 {
     [Test]
-    public async Task CallCapacityTryPathShouldPreservePublicationOnValidationAndLifecycleRejection()
+    public async Task CallCapacityPublicationShouldPreservePublicationOnValidationAndLifecycleRejection()
     {
         await using var server = CreateCapacityServer(2, 4);
         var publicServer = (ISharpLinkServer)server;
 
         var capacity = (ISharpLinkServerCallCapacityControl)publicServer;
-        var published = capacity.TryUpdateCallCapacity(3, 6);
+        var published = capacity.UpdateCallCapacity(3, 6);
         Ensure(published.Succeeded,
             "valid call-capacity candidate should publish through the structured path");
         Ensure(server.MaxConcurrentCallsPerConnectionForDiagnostics == 3 &&
                server.MaxConcurrentCallsPerServerForDiagnostics == 6,
             "successful structured update should publish both capacity fields atomically");
 
-        var invalid = CaptureException(() => publicServer.TryUpdateCallCapacity(0, 8));
+        var invalid = CaptureException(() => publicServer.UpdateCallCapacity(0, 8));
         Ensure(invalid is ArgumentOutOfRangeException,
             "invalid capacity remains a parameter exception");
         Ensure(server.MaxConcurrentCallsPerConnectionForDiagnostics == 3 &&
@@ -29,7 +29,7 @@ public sealed class SharpLinkServerRuntimeConfigurationResultTests
             "invalid candidate must publish nothing");
 
         await server.StopAsync(TimeSpan.Zero);
-        var rejected = publicServer.TryUpdateCallCapacity(4, 8);
+        var rejected = publicServer.UpdateCallCapacity(4, 8);
         Ensure(!rejected.Succeeded &&
                rejected.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
             "post-Stop capacity publication should be a structured lifecycle rejection");
@@ -45,7 +45,7 @@ public sealed class SharpLinkServerRuntimeConfigurationResultTests
         var publicServer = (ISharpLinkServer)server;
 
         var calls = 0;
-        var modeConflict = publicServer.TryUpdateAdmissionControl(options =>
+        var modeConflict = publicServer.UpdateAdmissionControl(options =>
         {
             calls++;
             options.Global.UseConcurrency(1);
@@ -56,19 +56,19 @@ public sealed class SharpLinkServerRuntimeConfigurationResultTests
             "disabled admission should report a mode conflict before running configure");
 
         var capability = (ISharpLinkServerAdmissionControl)publicServer;
-        Ensure(capability.TryDisableAdmissionControl().Succeeded, "disabling an already disabled policy is a no-op");
-        Ensure(capability.TryEnableAdmissionControl(options => options.Global.UseConcurrency(1)).Succeeded,
+        Ensure(capability.DisableAdmissionControl().Succeeded, "disabling an already disabled policy is a no-op");
+        Ensure(capability.EnableAdmissionControl(options => options.Global.UseConcurrency(1)).Succeeded,
             "direct capability must support enable");
         var current = server.CurrentAdmissionProgramForTests;
         var callbackFailure = new InvalidOperationException("user configure failed");
-        var exception = CaptureException(() => publicServer.TryUpdateAdmissionControl(_ => throw callbackFailure));
+        var exception = CaptureException(() => publicServer.UpdateAdmissionControl(_ => throw callbackFailure));
         Ensure(ReferenceEquals(exception, callbackFailure) && ReferenceEquals(server.CurrentAdmissionProgramForTests, current),
             "configure exceptions retain identity and must not change the publication");
         var attachFailure = new ObjectDisposedException("external dependency");
         try
         {
             AdmissionProgram.BeforeProgramAttachForTests = () => throw attachFailure;
-            Ensure(ReferenceEquals(CaptureException(() => publicServer.TryUpdateAdmissionControl(
+            Ensure(ReferenceEquals(CaptureException(() => publicServer.UpdateAdmissionControl(
                        options => options.Global.UseConcurrency(2))), attachFailure) &&
                    ReferenceEquals(server.CurrentAdmissionProgramForTests, current),
                 "a non-kernel ObjectDisposedException during construction still escapes unchanged");
@@ -78,25 +78,22 @@ public sealed class SharpLinkServerRuntimeConfigurationResultTests
             AdmissionProgram.BeforeProgramAttachForTests = null;
         }
 
-        var rejectedEnable = publicServer.TryEnableAdmissionControl(options => options.Global.UseConcurrency(2));
+        var rejectedEnable = publicServer.EnableAdmissionControl(options => options.Global.UseConcurrency(2));
         Ensure(rejectedEnable.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.PublicationConflict &&
                ReferenceEquals(server.CurrentAdmissionProgramForTests, current),
             "an already enabled policy rejects a new enable without publication");
         await AssertPreparedAdmissionUpdateLosingToReplacementAsync(server, publicServer);
         await server.StopAsync(TimeSpan.Zero);
-        var lifecycleClosed = publicServer.TryUpdateAdmissionControl(options =>
+        var lifecycleClosed = publicServer.UpdateAdmissionControl(options =>
             options.Global.UseConcurrency(1));
         Ensure(!lifecycleClosed.Succeeded &&
                lifecycleClosed.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
             "after Stop, lifecycle seal should take precedence over admission mode conflict");
-        Ensure(publicServer.TryEnableAdmissionControl(options => options.Global.UseConcurrency(1)).FailureCode ==
+        Ensure(publicServer.EnableAdmissionControl(options => options.Global.UseConcurrency(1)).FailureCode ==
                SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
-               publicServer.TryDisableAdmissionControl().FailureCode ==
+               publicServer.DisableAdmissionControl().FailureCode ==
                SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
             "typed enable and disable must report kernel or publication closure without throwing");
-        Ensure(CaptureException(() => publicServer.EnableAdmissionControl(options => options.Global.UseConcurrency(1)))
-                   is InvalidOperationException,
-            "legacy enable still throws for an expected shutdown refusal");
     }
 
     [Test]
@@ -111,7 +108,7 @@ public sealed class SharpLinkServerRuntimeConfigurationResultTests
     {
         await using var server = CreateAdmissionServer();
         var publicServer = (ISharpLinkServer)server;
-        var enabled = publicServer.TryEnableAdmissionControl(options =>
+        var enabled = publicServer.EnableAdmissionControl(options =>
             options.Global.UseConcurrency(1));
         Ensure(enabled.Succeeded, "test requires an enabled admission generation");
         var original = server.CurrentAdmissionProgramForTests
@@ -141,7 +138,7 @@ public sealed class SharpLinkServerRuntimeConfigurationResultTests
                     WaitAtBarrier();
             };
 
-            updateTask = Task.Run(() => publicServer.TryUpdateAdmissionControl(options =>
+            updateTask = Task.Run(() => publicServer.UpdateAdmissionControl(options =>
             {
                 configureCalls++;
                 if (stopDuringConfigure)
@@ -201,7 +198,7 @@ public sealed class SharpLinkServerRuntimeConfigurationResultTests
                     throw new TimeoutException("structured admission attach release timed out");
             };
 
-            enable = Task.Run(() => publicServer.TryEnableAdmissionControl(options => options.Global.UseConcurrency(1)));
+            enable = Task.Run(() => publicServer.EnableAdmissionControl(options => options.Global.UseConcurrency(1)));
             Ensure(aboutToAttach.Wait(TimeSpan.FromSeconds(5)),
                 "Enable has prepared bindings but has not registered any program");
             Ensure(kernel.RuleStateCount == 1 && kernel.LiveProgramCount == 0,
@@ -248,11 +245,11 @@ public sealed class SharpLinkServerRuntimeConfigurationResultTests
                     throw new TimeoutException("structured admission publication release timed out");
             };
 
-            attempted = Task.Run(() => publicServer.TryUpdateAdmissionControl(
+            attempted = Task.Run(() => publicServer.UpdateAdmissionControl(
                 options => options.Global.UseConcurrency(2)));
             Ensure(aboutToPublish.Wait(TimeSpan.FromSeconds(5)), "the losing candidate must be fully prepared");
 
-            await Task.Run(() => publicServer.UpdateAdmissionControl(options => options.Global.UseConcurrency(3)))
+            await Task.Run(() => publicServer.UpdateAdmissionControl(options => options.Global.UseConcurrency(3)).RequirePublished())
                 .WaitAsync(TimeSpan.FromSeconds(5));
             var winner = server.CurrentAdmissionProgramForTests;
             release.Set();

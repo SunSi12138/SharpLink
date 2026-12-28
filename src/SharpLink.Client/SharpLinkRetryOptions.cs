@@ -3,7 +3,7 @@ namespace SharpLink.Client;
 /// <summary>Configures the built-in retry policy for idempotent unary calls.</summary>
 /// <remarks>
 /// <see cref="MaxAttempts"/> is the total number of attempts, including the first attempt. Retry is
-/// disabled until <see cref="SharpClientBuilder.UseRetry()"/> or an overload is called.
+/// disabled until <see cref="SharpLinkClientBuilder.UseRetry()"/> or an overload is called.
 /// Runtime updates copy these values before publication; subsequent mutation of this object does not
 /// alter an already published client generation.
 /// </remarks>

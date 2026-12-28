@@ -37,9 +37,14 @@ internal sealed partial class SharpLinkClient
         ResolvedCallControl control,
         CancellationToken cancellationToken,
         RpcMetricIdentity? metricIdentity = null)
-        => HasEnabledUnaryRetryGeneration(in method, ref control)
+    {
+        if (control.SiteForDispatch.AutoBind is not null)
+            return BindAndInvokeUnaryAsync(method, request, requestCodec, responseCodec, control,
+                cancellationToken, metricIdentity);
+        return HasEnabledUnaryRetryGeneration(in method, ref control)
             ? InvokeSelectedUnaryRetryAsync(method, request, requestCodec, responseCodec, control, metricIdentity, cancellationToken)
             : InvokeUnaryCoreAsync(method, request, requestCodec, responseCodec, control, cancellationToken);
+    }
 
     // Only enabled retry returns an internal pooled loop result that must always
     // be consumed, even if completion won before handoff. Keep this special
@@ -179,9 +184,7 @@ internal sealed partial class SharpLinkClient
                 catch (Exception exception) when (exception is not OperationCanceledException)
                 {
                     attemptScope.Complete(exception);
-                    if (exception is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded })
-                        _ = control.LogicalCall?.TryClaimDeadline();
-                    EnsureLogicalCallProgress(control);
+                    EnsureRetryProgressAfterFailure(control, exception);
 
                     if (attempt == control.RetryGeneration!.Settings.MaxAttempts)
                         throw;
@@ -272,12 +275,25 @@ internal sealed partial class SharpLinkClient
         => control is { Deadline.HasValue: true, TimeProvider: { } provider }
            && control.Deadline.IsExpired(provider);
 
+    private static void EnsureRetryProgressAfterFailure(in ResolvedCallControl control, Exception exception)
+    {
+        var failure = ArbitrateLogicalCallFailure(control, exception);
+        if (!ReferenceEquals(failure, exception))
+            throw failure;
+    }
+
     internal static Exception ArbitrateLogicalCallFailure(
         in ResolvedCallControl control,
         Exception exception)
     {
         if (exception is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded })
+        {
             _ = control.LogicalCall?.TryClaimDeadline();
+            // A peer may report expiry before our clock reaches the deadline.
+            // Keep that terminal decision even without a shared claim object.
+            if (control.LogicalCall is null && control.HasTimedInterceptedRetry)
+                return CreateDeadlineExceededException();
+        }
 
         if (control.LogicalCall is { } logicalCall)
         {

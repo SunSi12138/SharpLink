@@ -1,4 +1,4 @@
-namespace SharpLink.Abstractions;
+namespace SharpLink.Abstractions.Generated;
 
 /// <summary>Helpers used by generated proxies to preserve Task/ValueTask contract shapes.</summary>
 public static class RpcInvocationExtensions

@@ -71,7 +71,7 @@ public class SendPumpTests
 
             clock.Advance(TimeSpan.FromTicks(1));
             var read = await flushedBytes;
-            Ensure(read.Buffer.Length > ProtocolV2Constants.HeaderBytes,
+            Ensure(read.Buffer.Length > ProtocolV3Constants.HeaderBytes,
                 "exact provider equality must make the timed batch visible to the transport");
             output.Reader.AdvanceTo(read.Buffer.End);
 
@@ -198,7 +198,7 @@ public class SendPumpTests
             // bounds liveness without imposing a second wall-clock deadline on the reader.
             // Observe test cancellation so a timeout also unwinds the session cleanup.
             var read = await flushedBytes.WaitAsync(cancellationToken);
-            var expectedBytes = 2 * (ProtocolV2Constants.HeaderBytes + 32);
+            var expectedBytes = 2 * (ProtocolV3Constants.HeaderBytes + 32);
             Ensure(read.Buffer.Length == expectedBytes && countingWriter.FlushCount == 1,
                 "both frames must share one flush at the first frame's deadline");
             var remaining = read.Buffer;
@@ -269,7 +269,7 @@ public class SendPumpTests
 
             clock.Advance(TimeSpan.FromMilliseconds(50));
             var read = await output.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
-            var expectedBytes = 2 * (ProtocolV2Constants.HeaderBytes + 32);
+            var expectedBytes = 2 * (ProtocolV3Constants.HeaderBytes + 32);
             Ensure(read.Buffer.Length >= expectedBytes,
                 "both frames must share one flush at the first frame's deadline");
             output.Reader.AdvanceTo(read.Buffer.End);
@@ -500,7 +500,7 @@ public class SendPumpTests
 
             EnsureReturned(frame, "force-flushed owner should be returned before completion");
             var read = await output.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
-            Ensure(read.Buffer.Length > ProtocolV2Constants.HeaderBytes, "force-flushed bytes should be visible");
+            Ensure(read.Buffer.Length > ProtocolV3Constants.HeaderBytes, "force-flushed bytes should be visible");
             output.Reader.AdvanceTo(read.Buffer.End);
         }
         finally
@@ -535,7 +535,7 @@ public class SendPumpTests
             // drains: with the clock untouched (no 1ms deadline advance) the small frame
             // must already be visible to the transport.
             var read = await output.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
-            Ensure(read.Buffer.Length > ProtocolV2Constants.HeaderBytes,
+            Ensure(read.Buffer.Length > ProtocolV3Constants.HeaderBytes,
                 "a small frame under profile-default Throughput must flush without advancing the deadline clock");
             output.Reader.AdvanceTo(read.Buffer.End);
 

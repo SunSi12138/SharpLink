@@ -2,7 +2,7 @@ namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkServer
 {
-    private SharpLinkRuntimeConfigurationUpdateResult TryUpdateResponseCompressionPolicyCore(
+    private SharpLinkRuntimeConfigurationUpdateResult UpdateResponseCompressionPolicyCore(
         SharpLinkCompressionSendPolicy policy)
     {
         CompressionSendPolicySnapshot.Validate(policy);

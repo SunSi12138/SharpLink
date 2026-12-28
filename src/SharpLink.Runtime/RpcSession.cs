@@ -105,16 +105,16 @@ internal sealed partial class RpcSession
     }
 
     internal IRpcByteBufferWriter RentFrameWriter()
-        => RuntimeContext.Buffers.Rent(checked(ProtocolV2Constants.HeaderBytes + NegotiatedMaxFramePayloadBytes));
+        => RuntimeContext.Buffers.Rent(checked(ProtocolV3Constants.HeaderBytes + NegotiatedMaxFramePayloadBytes));
 
     private IRpcByteBufferWriter RentSizedStreamItemFrameWriter(int encodedBytes)
     {
         var maxPayload = NegotiatedMaxFramePayloadBytes;
-        var maxWritten = checked(ProtocolV2Constants.HeaderBytes + maxPayload + 4);
+        var maxWritten = checked(ProtocolV3Constants.HeaderBytes + maxPayload + 4);
         // Leave invalid codec predictions on the original validation/error path.
         return (uint)encodedBytes <= maxPayload - sizeof(ushort)
             ? RuntimeContext.Buffers.RentForKnownFrame(maxWritten,
-                ProtocolV2Constants.HeaderBytes + sizeof(ushort) + encodedBytes + 4)
+                ProtocolV3Constants.HeaderBytes + sizeof(ushort) + encodedBytes + 4)
             : RuntimeContext.Buffers.Rent(maxWritten);
     }
 
@@ -330,12 +330,15 @@ internal sealed partial class RpcSession
         try
         {
             var header = packet.WrittenSpan;
-            var progress = IsProtocolProgressFrame(header);
-            if (directCompletion is not null)
-                return OwnedFrame.WithDirectCompletion(packet, forceFlush, directCompletion, progress);
-            return failureObserver is not null && flushCompletion is null && inputHead is null
-                ? OwnedFrame.WithFailureObserver(packet, forceFlush, failureObserver, progress, header)
-                : new OwnedFrame(packet, forceFlush, flushCompletion, progress, inputHead);
+            var priority = GetFramePriority(header);
+            // Capture the type before any custom writer property can invalidate the header.
+            var orderedCancel = !header.IsEmpty && (ProtocolV2FrameType)header[1] == ProtocolV2FrameType.Cancel;
+            var frame = directCompletion is not null
+                ? OwnedFrame.WithDirectCompletion(packet, forceFlush, directCompletion, priority)
+                : failureObserver is not null && flushCompletion is null && inputHead is null
+                    ? OwnedFrame.WithFailureObserver(packet, forceFlush, failureObserver, priority, header)
+                    : new OwnedFrame(packet, forceFlush, flushCompletion, priority, inputHead);
+            return orderedCancel ? frame.AsOrderedCancel() : frame;
         }
         catch (Exception failure)
         {
@@ -365,24 +368,23 @@ internal sealed partial class RpcSession
         }
     }
 
-    /// <summary>
-    /// Classifies protocol progress frames by their header type. Progress
-    /// frames carry connection liveness, flow-control credit, and drain state
-    /// and must remain timely while bulk stream data saturates the send
-    /// queue. RPC data frames, responses, stream-complete frames, and cancels
-    /// stay in the normal class: a cancel must never overtake the request it
-    /// cancels, because the peer discards cancels for requests it has not
-    /// dispatched yet (StreamData before StreamComplete is likewise preserved).
-    /// </summary>
-    private static bool IsProtocolProgressFrame(ReadOnlySpan<byte> frame)
+    private static RpcFramePriority GetFramePriority(ReadOnlySpan<byte> frame)
     {
-        if (frame.Length < ProtocolV2Constants.HeaderBytes)
-            return false;
-        return (ProtocolV2FrameType)frame[5] is
-            ProtocolV2FrameType.Ping or
-            ProtocolV2FrameType.Pong or
-            ProtocolV2FrameType.WindowUpdate or
-            ProtocolV2FrameType.GoAway;
+        // A flush marker follows every physical lane, including queued stream tails.
+        if (frame.IsEmpty)
+            return RpcFramePriority.BulkStream;
+        if (frame.Length < ProtocolV3Constants.HeaderBytes)
+            throw new InvalidOperationException("Missing Protocol v3 frame header.");
+        var type = (ProtocolV2FrameType)frame[1];
+        // Dependency ordering overrides hints. Keep raw cancels behind their
+        // requests. CreateFrameOrReturn pairs the control budget with an
+        // explicit FIFO dependency when constructing a cancel with a receipt.
+        return type switch
+        {
+            ProtocolV2FrameType.Cancel or ProtocolV2FrameType.Request => RpcFramePriority.Request,
+            ProtocolV2FrameType.StreamData or ProtocolV2FrameType.StreamComplete => RpcFramePriority.BulkStream,
+            _ => (RpcFramePriority)frame[3]
+        };
     }
 
     private void ValidateOutboundPacket(IRpcByteBufferWriter packet, bool allowEmpty)
@@ -397,7 +399,7 @@ internal sealed partial class RpcSession
                 return;
             throw new InvalidOperationException("Only an internal flush marker may be empty.");
         }
-        if (length < ProtocolV2Constants.HeaderBytes)
+        if (length < ProtocolV3Constants.HeaderBytes)
             throw new InvalidOperationException("Outbound frame is shorter than the protocol header.");
 
         var protocolState = Volatile.Read(ref _protocolState);
@@ -408,7 +410,7 @@ internal sealed partial class RpcSession
         }
         var maxFramePayloadBytes = protocolState.Options?.MaxFramePayloadBytes ??
             RuntimeContext.Protocol.MaxFramePayloadBytes;
-        var payloadLength = length - ProtocolV2Constants.HeaderBytes;
+        var payloadLength = length - ProtocolV3Constants.HeaderBytes;
         if (payloadLength > maxFramePayloadBytes)
         {
             throw new SharpLinkException(
@@ -417,10 +419,16 @@ internal sealed partial class RpcSession
         }
 
         var span = packet.WrittenSpan;
-        if (span[0] != ProtocolV2Constants.Magic)
+        if (span[0] != ProtocolV3Constants.Magic)
             throw new InvalidOperationException("Outbound frame has an invalid protocol magic byte.");
-        EnsureOutboundFrameAllowed(protocolState.Phase, (ProtocolV2FrameType)span[5]);
-        var encodedPayloadLength = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(1, sizeof(int)));
+        var type = (ProtocolV2FrameType)span[1];
+        EnsureOutboundFrameAllowed(protocolState.Phase, type);
+        // Check cached peer proxies at request publication, after application serialization.
+        // Existing streams, responses and shutdown frames must remain able to complete.
+        if (_transport is ReversePeerTransport { RequestCredentialExpiresAt: { } expires } &&
+            ContractBindingWire.IsRequestFrame(type) && expires <= RuntimeContext.TimeProvider.GetUtcNow())
+            throw new SharpLinkException(SharpLinkErrorCode.AuthenticationExpired, "The peer identity expired.");
+        var encodedPayloadLength = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(4, sizeof(int)));
         if (encodedPayloadLength != payloadLength)
             throw new InvalidOperationException("Outbound frame payload length does not match its header.");
     }
@@ -589,6 +597,7 @@ internal sealed partial class RpcSession
         finally
         {
             TransitionProtocolPhaseToTerminal();
+            CloseSchemaBindings();
             DisposeSessionCancellation();
             ClearFlushCompletionPool();
             if (cleanupException is null)

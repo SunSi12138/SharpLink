@@ -77,12 +77,8 @@ public partial class RpcGenerator
 
     private static bool HasGeneratedManifest(IAssemblySymbol assembly, IAssemblySymbol currentAssembly)
     {
-        if (assembly.GetAttributes().Any(static attribute =>
-            attribute.AttributeClass?.ToDisplayString() ==
-                "SharpLink.Abstractions.SharpLinkGeneratedAssemblyManifestAttribute"))
-        {
+        if (HasGeneratedAssemblyManifest(assembly))
             return true;
-        }
 
         return SymbolEqualityComparer.Default.Equals(assembly, currentAssembly) &&
             AssemblyContainsRpcContract(assembly.GlobalNamespace);

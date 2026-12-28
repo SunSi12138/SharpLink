@@ -337,36 +337,12 @@ internal sealed partial class SharpLinkClient
                 return false;
         }
 
-        using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdownCts.Token);
-        RpcSession? session = null;
-        ITransportConnection? transport = null;
+        var dial = new EndpointDial(this);
         ClientConnection? replacement = null;
         var replacementCommitReserved = false;
         try
         {
-            transport = await ConnectTransportAsync(transportFactory, attemptCts.Token).ConfigureAwait(false);
-            if (transport is ITransportSecurityInfo securityInfo)
-                LogTlsEstablished(_logger, securityInfo.Protocol, securityInfo.CipherSuite);
-            session = new RpcSession(
-                transport,
-                new RpcSessionCreationOptions(
-                    RpcSessionRole.Client,
-                    _runtimeContext,
-                    _rpcSessionFlushOptions,
-                    _requestCompressionPolicy));
-            transport = null;
-
-            await CompleteHandshakeAsync(session, attemptCts.Token, cancellationToken, credential).ConfigureAwait(false);
-            if (_beforeReadyPublicationTestHook is not null)
-                await _beforeReadyPublicationTestHook(attemptCts.Token).ConfigureAwait(false);
-
-            var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(_shutdownCts.Token);
-            replacement = new ClientConnection(
-                this,
-                session,
-                sessionCts,
-                _protocolOptions.MaxPendingRequestsPerConnection,
-                _runtimeContext);
+            replacement = await dial.OpenAsync(null, cancellationToken, credential).ConfigureAwait(false);
             var publishedReplacement = replacement;
             var readySession = publishedReplacement.Session;
             readySession.OnDisconnected += exception => HandleDisconnected(
@@ -387,20 +363,13 @@ internal sealed partial class SharpLinkClient
                     try
                     {
                         ReconcileResponseCompressionPreferenceAfterReadyPublication(readySession);
+                        dial.StartSessionLoops(publishedReplacement);
                     }
                     catch
                     {
                         _connections.Remove(publishedReplacement);
                         throw;
                     }
-
-                    readySession.NotifyConnected();
-                    TrackFrameworkTask(
-                        RunHeartbeatSendLoopAsync(publishedReplacement, sessionCts.Token),
-                        "HeartbeatSendLoop");
-                    TrackFrameworkTask(
-                        RunProcessRequestLoopAsync(publishedReplacement, sessionCts.Token),
-                        "ProcessRequestLoop");
 
                     if (!_connections.Contains(publishedReplacement) ||
                         !publishedReplacement.CanAcceptCalls ||
@@ -442,13 +411,11 @@ internal sealed partial class SharpLinkClient
 
             if (!published)
             {
-                session = null;
                 await publishedReplacement.DisposeAsync().ConfigureAwait(false);
                 replacement = null;
                 return !sourceStillEligible;
             }
 
-            session = null;
             replacement = null;
             TryAdvanceFixedSessionRefreshRetirement(source);
             PublishReadyState();
@@ -458,11 +425,7 @@ internal sealed partial class SharpLinkClient
         {
             if (replacementCommitReserved && replacement is not null)
                 replacement.ReleaseCallAdmissionReservation();
-            await RethrowAfterFailedConnectionCleanupAsync(
-                exception,
-                transport,
-                replacement,
-                session).ConfigureAwait(false);
+            await dial.RethrowAsync(exception, replacement).ConfigureAwait(false);
             throw new UnreachableException();
         }
     }

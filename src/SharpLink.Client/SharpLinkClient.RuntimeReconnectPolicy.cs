@@ -7,9 +7,9 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientReconnectControl
     public SharpLinkReconnectPolicy GetReconnectPolicy()
         => CaptureReconnectPolicy().Policy;
 
-    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientReconnectControl.TryUpdateReconnectPolicy(
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientReconnectControl.UpdateReconnectPolicy(
         SharpLinkReconnectPolicy policy)
-        => TryUpdateReconnectPolicyCore(policy);
+        => UpdateReconnectPolicyCore(policy);
 
     private ReconnectPolicyGeneration CaptureReconnectPolicy()
         => Volatile.Read(ref _reconnectPolicyConfiguration)

@@ -114,14 +114,14 @@ public sealed class SharpLinkClientRetryOutcomeReuseTests
         var observer = CaptureObserver(connection.PendingCalls);
         Ensure(ReferenceEquals(unregistered, observer),
             "returning a logical call before registration must release the reserved pending reference");
-        client.TryUpdateEndpointAdmissionPolicy(admission).RequirePublished();
+        client.UpdateEndpointAdmissionPolicy(admission).RequirePublished();
         await InjectErrorAsync(transport, first, SharpLinkErrorCode.Unavailable);
 
         var retried = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request)
             .WaitAsync(TimeSpan.FromSeconds(5));
         Ensure(ReferenceEquals(observer, CaptureObserver(connection.PendingCalls)),
             "the retry must keep the same logical outcome when admission is installed");
-        client.TryDisableEndpointAdmissionPolicy().RequirePublished();
+        client.DisableEndpointAdmissionPolicy().RequirePublished();
         await transport.Connection.InjectInt32ResponseAsync(unchecked((long)retried.RequestId));
         Ensure(await invocation.WaitAsync(TimeSpan.FromSeconds(5)) == 0, "retry result");
         Ensure(admission.AcquireCount == 1 && admission.ReportCount == 1,
@@ -160,7 +160,7 @@ public sealed class SharpLinkClientRetryOutcomeReuseTests
             });
         await client.ConnectAsync();
         // A process-wide Activity listener must not turn on attempt spans for this test.
-        client.UpdateTelemetryDetailPolicy(SharpLinkTelemetryDetailMode.Basic);
+        client.UpdateTelemetryDetailPolicy(SharpLinkTelemetryDetailMode.Basic).RequirePublished();
         var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);
         Ensure(client.GetVersionConnections()[0].TryGetConnection(out var connection), "ready connection");
         var invocation = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared).AsTask();
@@ -469,21 +469,19 @@ public sealed class SharpLinkClientRetryOutcomeReuseTests
             "the claimed remote failure must stop before the later logical deadline");
     }
 
-    private sealed class DeadlineClaimingAdmission : ISharpLinkClientInterceptor, ISharpLinkEndpointAdmissionPolicy
+    private sealed class DeadlineClaimingAdmission : ISharpLinkInterceptor, ISharpLinkEndpointAdmissionPolicy
     {
         private SharpLinkClient.ClientLogicalCallState? _logical;
         internal bool Claimed { get; private set; }
         internal int Acquisitions { get; private set; }
         internal int Reports { get; private set; }
 
-        public ValueTask<SharpLinkClientInvocationResult> InvokeAsync(
-            SharpLinkClientInvocationContext context, SharpLinkClientInvocationDelegate next)
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(
+            TRequest request, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
         {
             // Use the actual shared deadline flag. A custom clock would disable wire deferral.
-            var state = context.InterceptorPipelineState!;
-            _logical = (SharpLinkClient.ClientLogicalCallState)state.GetType().BaseType!
-                .GetProperty("LogicalCall", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(state)!;
-            return next(context);
+            _logical = (SharpLinkClient.ClientLogicalCallState)context.DeadlineSink!;
+            return next.InvokeAsync(request);
         }
 
         public SharpLinkEndpointAdmissionDecision TryAcquire(

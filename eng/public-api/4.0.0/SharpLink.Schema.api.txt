@@ -1,0 +1,17 @@
+namespace SharpLink.Schema
+{
+    public static class SharpLinkSchemaCodec
+    {
+        public static SharpLink.Abstractions.SharpLinkContractSchema Decode(System.ReadOnlySpan<byte> utf8Json, SharpLink.Abstractions.SharpLinkSchemaValidationOptions? options = null) { }
+        public static byte[] Encode(SharpLink.Abstractions.SharpLinkContractSchema schema, SharpLink.Abstractions.SharpLinkSchemaValidationOptions? options = null) { }
+    }
+    public static class SharpLinkSchemaValidator
+    {
+        public static void Validate(SharpLink.Abstractions.SharpLinkContractSchema schema, SharpLink.Abstractions.SharpLinkSchemaValidationOptions? options = null, int? serializedByteLength = default) { }
+    }
+    public static class StreamingJsonSharpPackTranscoder
+    {
+        public static void TranscodeBinaryToJson(System.ReadOnlySpan<byte> binaryPayload, SharpLink.Abstractions.SharpLinkContractSchema schema, int rootTypeIndex, System.Text.Json.Utf8JsonWriter writer) { }
+        public static void TranscodeJsonToBinary(System.ReadOnlySpan<byte> utf8Json, SharpLink.Abstractions.SharpLinkContractSchema schema, int rootTypeIndex, System.Buffers.IBufferWriter<byte> output, int maxDepth = 32) { }
+    }
+}

@@ -57,20 +57,29 @@ internal sealed partial class SharpLinkClient
     private ISharpLinkGeneratedAssemblyManifest FindOwningManifest(ClientProxyRegistration registration)
         => _assemblyRegistry.FindOwningManifest(registration);
 
-    private void ValidateRemoteContractOnConnection(ClientProxyRegistration registration, RpcSession session)
+    private HandshakeMethod[]? ValidateRemoteContractOnConnection(ClientProxyRegistration registration, RpcSession session)
     {
         foreach (var binding in Volatile.Read(ref _remoteContractManifestSnapshot))
         {
             if (!ReferenceEquals(binding.Session, session))
                 continue;
-            ValidateRemoteContractAssembly(registration, FindOwningManifest(registration),
+            if (registration.Descriptor.ContractType == typeof(DiscoveredContract))
+            {
+                // The document came from discovery, not from a local assembly. Require the
+                // exact advertised owner on this physical session, including after reconnect.
+                if (!binding.Manifest.Contracts.TryGetValue(registration.Descriptor.ContractId, out var owner) ||
+                    owner != registration.AssemblyFingerprint)
+                    throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition,
+                        "The discovered contract changed. Fetch its current schema before invoking it.");
+                return null;
+            }
+            return ValidateRemoteContractAssembly(registration, FindOwningManifest(registration),
                 registration.AssemblyFingerprint, session, binding.Manifest);
-            return;
         }
         throw PreparedBindingSite.Unavailable();
     }
 
-    private static void ValidateRemoteContractAssembly(
+    private static HandshakeMethod[]? ValidateRemoteContractAssembly(
         ClientProxyRegistration registration,
         ISharpLinkGeneratedAssemblyManifest localManifest,
         RpcHash128 localHash,
@@ -90,7 +99,16 @@ internal sealed partial class SharpLinkClient
         }
 
         if (remoteHash == localHash)
-            return;
+            return null;
+
+        // An assembly change may be additive. Bind only the local method set
+        // and let the registry compare the generated signatures atomically.
+        if (registration.ContractPreparationState.SupersededFingerprint != remoteHash &&
+            contract.Methods.Count is > 0 and <= ContractBindingWire.MaxMethodRoutes &&
+            contract.Methods.All(static method => method.SignatureHash != 0) &&
+            ContractBindingWire.AckBytes + ContractBindingWire.MethodRouteBytes * contract.Methods.Count <= session.NegotiatedMaxFramePayloadBytes)
+            return contract.Methods.Select(static method =>
+                new HandshakeMethod(method.MethodId, method.SignatureHash)).ToArray();
 
         throw new SharpLinkException(
             SharpLinkErrorCode.FailedPrecondition,

@@ -53,7 +53,7 @@ internal static class ProbeFrameClass
 
 public static class SendPumpIsolationEvidenceRunner
 {
-    private const int TagOffset = ProtocolV2Constants.HeaderBytes;
+    private const int TagOffset = ProtocolV3Constants.HeaderBytes;
     private const int TagBytes = sizeof(int) + sizeof(long);
 
     private static readonly TimeSpan Warmup = TimeSpan.FromSeconds(2);
@@ -152,7 +152,7 @@ public static class SendPumpIsolationEvidenceRunner
             new ProbeTransportConnection($"issue163-{name}", input.Reader, output),
             new RpcSessionCreationOptions(RpcSessionRole.Client, context));
         if (!session.TryCompleteHandshake(new NegotiatedSessionOptions(
-                ProtocolV2Constants.MinorVersion,
+                ProtocolV3Constants.MinorVersion,
                 ProtocolV2Capabilities.None,
                 context.Protocol.MaxFramePayloadBytes,
                 context.FlowControl.StreamReceiveWindowBytes,
@@ -1024,7 +1024,7 @@ internal sealed class Sampler
 /// </summary>
 internal sealed class IsolationProbePipeWriter : PipeWriter
 {
-    private const int TagOffset = ProtocolV2Constants.HeaderBytes;
+    private const int TagOffset = ProtocolV3Constants.HeaderBytes;
     private const int TagBytes = sizeof(int) + sizeof(long);
 
     private readonly Pipe _pipe = new(new PipeOptions(
