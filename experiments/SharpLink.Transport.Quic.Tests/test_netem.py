@@ -340,6 +340,33 @@ class EvidenceTests(unittest.TestCase):
                     elapsedSeconds=0.001, started=[130, 140], finished=[1000, 1130])
         server = dict(clockHz=10**6, calls=[dict(id=-1, started=115)])
         self.assertEqual(check(data, server, args), dict(maxConcurrentInitialConnections=8, peakInitialConnections=8))
+        trial = SimpleNamespace(initial=8, sessions=64, parents=8, scenario="initial", dll="a", baseline_dll="b")
+        entry = dict(processor=3, started=10, finished=50)
+        entries = [entry] * 5 + [entry | dict(started=50, finished=90)] * 3
+
+        def physical(values, config=trial, name="quic"):
+            return check(data | dict(transport=name, initial=startup | dict(openings=values)), server, config)
+
+        self.assertEqual(physical(entries)["peakPhysicalOpens"], 5)
+        # Later stream-only batches cannot explain overlapping physical connections.
+        slow_first = startup | dict(readyBeforeDial=list(range(8)) + ready[8:])
+        with self.assertRaisesRegex(RuntimeError, "more simultaneous physical opens"):
+            check(data | dict(transport="quic", initial=slow_first | dict(openings=entries)), server, trial)
+        sequential = [entry | dict(started=10 + i * 10, finished=20 + i * 10) for i in range(8)]
+        first = check(data | dict(transport="quic", initial=slow_first | dict(openings=sequential)), server, trial)
+        self.assertEqual((first["peakPhysicalOpens"], first["peakInitialConnections"]), (1, 8))
+        self.assertNotIn("peakPhysicalOpens", physical(None, SimpleNamespace(**(vars(trial) | dict(dll="b")))))
+        for invalid in (None, entries[:-1], entries + [entry], [None] + entries[1:]):
+            with self.assertRaises(RuntimeError):
+                physical(invalid)
+        for change in (dict(processor=False), dict(processor=-1), dict(started=9),
+                       dict(finished=91), dict(finished=10), dict(started=60), dict(started=10.0)):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                physical([entry | change] + entries[1:])
+        with self.assertRaises(RuntimeError):
+            physical(entries, name="tcp")
+        with self.assertRaises(RuntimeError):
+            runner["opening_overlap"](entries, 8, [10, 90], 4)
         partial = [i // 8 * 8 + (i % 8) // 2 for i in range(64)]
         result = check(data | dict(initial=startup | dict(readyBeforeDial=partial)), server, args)
         self.assertEqual(result["peakInitialConnections"], 5)
@@ -394,6 +421,84 @@ class EvidenceTests(unittest.TestCase):
                               (rows[:32] * 2, order[:4] * 2)):
             with self.assertRaises(RuntimeError):
                 controls(invalid, plan, "initial")
+
+    def test_openings_compare_builds_with_eight_parallel_dials_per_topology(self):
+        argv = ["probe", "--scenario", "openings", "--mode", "p99", "--dll", __file__, "--output", "unused"]
+        with patch("sys.argv", argv), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            runner["options"]()
+        with TemporaryDirectory() as tmp:
+            baseline = Path(tmp) / Path(__file__).name
+            baseline.touch()
+            with patch("sys.argv", argv + ["--baseline-dll", str(baseline)]):
+                args = runner["options"]()
+        self.assertEqual((args.rounds, args.concurrency, args.sessions, args.count, args.warmup,
+                          args.delay_ms, args.loss_pct), (8, 64, 8, 3000, 0, 20, 0.1))
+        plan = runner["run_order"]("openings", 8, 64)
+        arms = ["quic:8:8:8", "quic:64:8:8"]
+        for column in zip(*plan, strict=True):
+            self.assertCountEqual(column, [f"{arm}:{b}" for arm in arms for b in ("base", "head")] * 2)
+        options = runner["initial_options"]
+        rows = []
+        for n, order in enumerate(plan, 1):
+            builds = ["base", "head"] if n % 2 else ["head", "base"]
+            self.assertEqual(order, [f"{arm}:{b}" for arm in (arms if n % 4 in (1, 2) else arms[::-1]) for b in builds])
+            for arm in order:
+                opt = options(args, arm)
+                head = arm.endswith(":head")
+                self.assertEqual(opt.dll, Path(__file__).resolve() if head else baseline.resolve())
+                self.assertEqual((opt.scenario, opt.sessions, opt.parents, opt.initial),
+                                 ("initial", int(arm.split(":")[1]), 8, 8))
+                rows.append(dict(arm=arm, round=n, transport="quic", pool=dict(sessions=opt.sessions),
+                                 concurrency=64, physicalConnections=8, cipherSuite="AES", probeSha256=opt.dll,
+                                 maxConcurrentInitialConnections=8, peakInitialConnections=7,
+                                 throughput=n, connectUs=n * opt.sessions * (1 if head else 2), prepareUs=8, firstCallUs=2,
+                                 cpu=dict(totalUsPerRpc=5, allocatedBytesPerRpc=128),
+                                 metrics={k: dict(p99Us=16) for k in runner["KINDS"]}))
+        for bad in ("quic:64:1:8:base", "quic:8:8:1:head", "tcp:8:8:8:base", "quic:8:8:8:other"):
+            with self.assertRaises(RuntimeError):
+                options(args, bad)
+        controls = runner["controls"]
+        result = controls(rows, plan, "openings")
+        self.assertEqual(set(result), {f"{arm}:head/{arm}:base" for arm in arms})
+        ratios = dict(connect=0.5, preparation=1, firstCall=1, throughput=1, cpu=1, allocated=1,
+                      unaryP99=1, namedP99=1, duplexP99=1)
+        for pair in result.values():
+            self.assertEqual(pair, dict(ratios=[ratios] * 8, median=ratios))
+        for change in (dict(probeSha256="other"), dict(cipherSuite="other"), dict(maxConcurrentInitialConnections=1),
+                       dict(physicalConnections=1), dict(peakInitialConnections=1), dict(pool=dict(sessions=64))):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                controls([rows[0] | change] + rows[1:], plan, "openings")
+
+    def test_build_matches_manifest_and_arm_even_when_probe_is_identical(self):
+        hashes, check = runner["binary_hashes"], runner["check_build"]
+        with TemporaryDirectory() as tmp:
+            builds = {}
+            for role in ("head", "base"):
+                folder = Path(tmp) / role
+                folder.mkdir()
+                probe = folder / "SharpLink.Transport.Quic.Tests.dll"
+                probe.write_bytes(b"probe")
+                with self.assertRaises(RuntimeError):
+                    hashes(probe)
+                (folder / "SharpLink.Transport.Quic.dll").write_text(role)
+                builds[role] = (probe, hashes(probe))
+            for arm in ("quic-split:base", "quic:64:8:8:base"):
+                check(builds, arm, probe)
+                with self.assertRaises(RuntimeError):
+                    check(builds, arm.replace(":base", ":head"), probe)
+                with self.assertRaises(RuntimeError):
+                    check(builds, arm, builds["head"][0])
+            for name in ("SharpLink.Transport.Quic.dll", "SharpLink.dll", probe.name):
+                file = folder / name
+                previous = file.read_bytes() if file.exists() else None
+                file.write_bytes(b"changed")
+                with self.assertRaises(RuntimeError):
+                    check(builds, "quic:64:8:8:base", probe)
+                if previous is None:
+                    file.unlink()
+                else:
+                    file.write_bytes(previous)
+                check(builds, "quic-split:base", probe)
 
     def test_cpu_and_protocol_counters(self):
         sample = dict(userMs=6, systemMs=4, elapsedMs=15)

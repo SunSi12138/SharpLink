@@ -14,7 +14,7 @@ on:
         required: true
         default: '1'
       source_sha:
-        description: Allocation source, paired TLS baseline or required quic-compare, quic-cohort or quic-dedicated baseline (full first-parent commit on dev or main)
+        description: Allocation source, optional TLS or quic-initial baseline, required quic-compare/cohort/dedicated baseline (full first-parent commit on dev or main)
         type: string
 
 permissions:
@@ -93,7 +93,7 @@ jobs:
           SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
           if [[ -n "$SOURCE_SHA" ]]; then
-            [[ "$MODE" == allocation || "$MODE" == tls13 || "$MODE" == tls13-bulk || "$MODE" == quic-compare || "$MODE" == quic-cohort || "$MODE" == quic-dedicated ]]
+            [[ "$MODE" == allocation || "$MODE" == tls13 || "$MODE" == tls13-bulk || "$MODE" == quic-compare || "$MODE" == quic-cohort || "$MODE" == quic-dedicated || "$MODE" == quic-initial ]]
             [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
             git rev-list --first-parent refs/remotes/origin/dev refs/remotes/origin/main | grep -Fx "$SOURCE_SHA"
           fi
@@ -112,10 +112,15 @@ jobs:
             [[ "$SHARPLINK_MATRIX_REPETITIONS" =~ ^[2-5]$ && "$SOURCE_SHA" != "$GITHUB_SHA" ]]
             echo "TLS_BASELINE_SHA=$SOURCE_SHA" >> "$GITHUB_ENV"
             SOURCE_SHA=
-          elif [[ "$MODE" == quic-compare || "$MODE" == quic-cohort || "$MODE" == quic-dedicated ]]; then
+          elif [[ "$MODE" == quic-compare || "$MODE" == quic-cohort || "$MODE" == quic-dedicated ||
+                  ( "$MODE" == quic-initial && -n "$SOURCE_SHA" ) ]]; then
             [[ -n "$SOURCE_SHA" && "$SOURCE_SHA" != "$GITHUB_SHA" ]]
-            [[ "$SHARPLINK_MATRIX_REPETITIONS" =~ ^[246]$ ||
-               ( "$MODE" == quic-dedicated && "$SHARPLINK_MATRIX_REPETITIONS" == 8 ) ]]
+            if [[ "$MODE" == quic-initial ]]; then
+              [[ "$SHARPLINK_MATRIX_REPETITIONS" == 8 ]]
+            else
+              [[ "$SHARPLINK_MATRIX_REPETITIONS" =~ ^[246]$ ||
+                 ( "$MODE" == quic-dedicated && "$SHARPLINK_MATRIX_REPETITIONS" == 8 ) ]]
+            fi
             echo "QUIC_BASELINE_SHA=$SOURCE_SHA" >> "$GITHUB_ENV"
             SOURCE_SHA=
           elif [[ "$MODE" == quic-density || "$MODE" == quic-initial || "$MODE" == quic-batching ]]; then
@@ -250,7 +255,7 @@ jobs:
                 --delay-ms 20 --loss-pct 0 --output "$SHARPLINK_MATRIX_OUTPUT/batching-64"
               exit "$failed"
             fi
-            if [[ "$MODE" == quic-initial ]]; then
+            if [[ "$MODE" == quic-initial && -z "$QUIC_BASELINE_SHA" ]]; then
               run_control --scenario initial --concurrency 64 --warmup 0 \
                 --output "$SHARPLINK_MATRIX_OUTPUT/initial-64"
               exit "$failed"
@@ -270,7 +275,7 @@ jobs:
               done
               exit "$failed"
             fi
-            if [[ "$MODE" == quic-compare || "$MODE" == quic-cohort || "$MODE" == quic-dedicated ]]; then
+            if [[ "$MODE" == quic-compare || "$MODE" == quic-cohort || "$MODE" == quic-dedicated || "$MODE" == quic-initial ]]; then
               base="$RUNNER_TEMP/quic-baseline"
               git worktree add --detach "$base" "$QUIC_BASELINE_SHA"
               (
@@ -283,6 +288,11 @@ jobs:
                 dotnet "$dll" smoke | tee "$SHARPLINK_MATRIX_OUTPUT/baseline-smoke.log"
               )
               runner+=(--baseline-dll "$base/$project/bin/Release/net10.0/SharpLink.Transport.Quic.Tests.dll")
+              if [[ "$MODE" == quic-initial ]]; then
+                run_control --scenario openings --concurrency 64 --warmup 0 \
+                  --output "$SHARPLINK_MATRIX_OUTPUT/openings-64"
+                exit "$failed"
+              fi
               if [[ "$MODE" == quic-dedicated ]]; then
                 for concurrency in 16 64; do
                   run_control --scenario dedicated --sessions 8 --concurrency "$concurrency" \

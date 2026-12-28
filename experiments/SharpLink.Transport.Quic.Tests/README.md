@@ -34,7 +34,7 @@ python3 "$project/run-netem.py" --dll "$dll" --mode p99 --output artifacts/quic-
 
 ## 区分连接共享、CPU 和链路卸载
 
-默认 `--scenario paired` 保留弱网对照。`workers` 和 `cohort` 支持 2–64 个会话，其余控制场景的 `--sessions` 取值为 2–16。`mapping` 和 `shards` 固定为 3，`dedicated`、`density`、`initial` 和 `batching` 固定为 8，`fanout` 仅用它指定中间组。在 `connections` 中，三种传输共用相同的连接池上限、准备策略、认证与业务负载。建议 `--rounds 6`，每两轮反向，六轮覆盖三种传输的全部顺序。
+默认 `--scenario paired` 保留弱网对照。`workers` 和 `cohort` 支持 2–64 个会话，其余控制场景的 `--sessions` 取值为 2–16。`mapping` 和 `shards` 固定为 3，`dedicated`、`density`、`initial`、`openings` 和 `batching` 固定为 8，`fanout` 仅用它指定中间组。在 `connections` 中，三种传输共用相同的连接池上限、准备策略、认证与业务负载。建议 `--rounds 6`，每两轮反向，六轮覆盖三种传输的全部顺序。
 
 - `--scenario connections` 在逐包弱网下比较 TCP+TLS、多个会话共享一条 QUIC、每个会话独占一条 QUIC。对独占组，客户端和服务端均须观测到每会话不同的父连接，首个双向流号均为 0。比较两组 QUIC 可评估共享连接、流调度和拥塞控制的合并影响。
 - `--scenario windows` 使用同一条 QUIC 父连接。在两端同时配置初始接收窗口，依次对照 16 MiB 连接与 64 KiB 双向流、只把双向流放大到 1 MiB、只把连接放大到 64 MiB。每轮轮换顺序。GitHub 工作流 `quic-windows` 固定 3 个会话并分别测并发 16、64。初始大小及随后发生的自动调节是两个概念。改变初始值的对照不能直接证明发生了流控阻塞。
@@ -165,6 +165,14 @@ python3 "$project/run-netem.py" --dll "$dll" --mode p99 --scenario initial \
 主指标 `connectUs` 从客户端调用建连开始，到所有会话完成传输和 SharpLink 认证握手并核验就绪为止，包含首次执行相关代码的成本。客户端构造、证书生成和进程启动在计时前完成。`raw.json` 中的 `initial.readyBeforeDial` 记录每次进入传输工厂时已经就绪的会话数。下一批开始前上一批必须全部就绪。用累计拨号数减去当时就绪数得到在途建连数，峰值记为 `peakInitialConnections`。串行组须为 1，八并行组须在 2–8 之间，允许同批较快的握手提前完成。
 
 脚本用单调时钟复核建连、准备、一次 Unary 首调和混跑的独立区间。首调后直接测量 3000 次混合调用，各方法 1000 次，计量调用必须覆盖全部会话。每对比值均为同轮八并行组除以串行组，`connect`、`preparation`、`firstCall` 分开报告。吞吐、两端 CPU、分配及各方法 P99 只使用混跑窗口，包含首次使用流式方法的成本。
+
+### 固定八并行建连，对照两次构建
+
+在 `quic-initial` 中填写 `source_sha` 即可切换为跨版本对照。基线须为 `dev` 或 `main` 第一父链上的完整提交 SHA，且与候选不同。`repetitions` 仍为 8。工作流以两次构建各自的探针和依赖运行 `--scenario openings --baseline-dll <基线探针>`，输出到 `openings-64`。留空 `source_sha` 时沿用上面的单版本对照。
+
+两版都固定 8 条 QUIC 物理连接、初始建连并行上限 8 和业务并发 64，仅测 `quic:8:8:8` 和 `quic:64:8:8`。双向各延迟 20 ms、丢包 0.1%，首调后不预热，直接测量 3000 次混合调用。每轮同一拓扑的 `:base` 和 `:head` 相邻并复用方向种子，逐轮对调两版先后，每两轮交换拓扑顺序。四组在每个位置各运行两次。比值按拓扑和轮次取候选除以基线。两版均核验建连批次、分段时钟和混跑收据，每组开始前和结束后按版本核验探针路径及同目录的全部 `SharpLink*.dll` 摘要。清单的 `identicalBinaries` 表示两版这些文件是否全部相同。
+
+`raw.json` 的 `initial.openings` 按物理槽记录发起建连时的处理器采样，以及 `QuicConnection.ConnectAsync` 调用前和返回后的时间戳。旧基线允许缺失。`peakPhysicalOpens` 统计这段时间内同时进行的物理建连数峰值，按左闭右开区间计算。该值不得超过首次填满物理槽位期间的在途拨号峰值，后续批次只在已有连接上开流。这些诊断不参与计分。处理器采样无法确定 MsQuic 工作线程分配。
 
 ### 对照客户端自然合批与虚拟接口卸载
 
