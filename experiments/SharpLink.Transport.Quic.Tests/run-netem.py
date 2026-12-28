@@ -3,6 +3,7 @@
 
 import argparse
 from collections import Counter
+from copy import copy
 import contextlib
 import hashlib
 import json
@@ -42,8 +43,10 @@ def options():
     parser.add_argument("--dll", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--mode", choices=("smoke", "p99"), required=True)
-    parser.add_argument("--scenario", choices=("paired", "connections", "offloads", "windows"), default="paired",
-                        help="TCP/QUIC, matched connections, virtual offloads, or per-stream vs connection windows")
+    parser.add_argument("--scenario", choices=("paired", "connections", "offloads", "windows", "builds"), default="paired",
+                        help="Compare transports, topology, virtual offloads, receive windows, or QUIC builds")
+    parser.add_argument("--baseline-dll", type=Path, help="Reference probe from a compatible build")
+    parser.add_argument("--clean-link", action="store_true", help="Compare builds without netem delay or loss")
     parser.add_argument("--measure-pressure", action="store_true",
                         help="Record receive buffer overflows separately during offload saturation tests")
     parser.add_argument("--rounds", type=int)
@@ -68,16 +71,23 @@ def options():
             and 0.01 <= args.loss_pct <= 1 and 10 <= args.timeout_seconds <= 1800
             and 1 <= args.seed <= 2**31 - 50):
         parser.error("invalid bounds, see README.md")
-    if args.measure_pressure and args.scenario != "offloads":
-        parser.error("--measure-pressure is only available with --scenario offloads")
+    builds = args.scenario == "builds"
+    if builds != (args.baseline_dll is not None) or (args.clean_link and not builds):
+        parser.error("--scenario builds requires --baseline-dll and alone accepts --clean-link")
+    if args.measure_pressure and not (args.scenario == "offloads" or args.clean_link):
+        parser.error("--measure-pressure requires an unshaped link")
     if args.scenario != "paired" and not 2 <= args.sessions <= 16:
         parser.error("connection controls require 2-16 sessions")
-    if args.scenario == "offloads":
+    if args.scenario == "offloads" or args.clean_link:
         if (args.delay_ms, args.loss_pct, args.seed) != (20, 0.1, 7331):
             parser.error("clean-link controls do not accept netem parameters")
         args.delay_ms = args.loss_pct = 0
         args.seed = None
     args.dll = args.dll.resolve(strict=True)
+    if builds:
+        args.baseline_dll = args.baseline_dll.resolve(strict=True)
+        if not args.baseline_dll.is_file() or args.baseline_dll.name != args.dll.name or args.baseline_dll.samefile(args.dll):
+            parser.error("--baseline-dll must be an independent copy of the probe")
     args.output = args.output.resolve()
     return args
 
@@ -171,7 +181,7 @@ def configure(names, args, number, folder):
     config = {}
     for index, name in enumerate(names):
         params = ["limit", "10000"]
-        if args.scenario != "offloads":
+        if args.seed is not None:
             params += ["delay", f"{args.delay_ms}ms", "loss", "random", f"{args.loss_pct:g}%"]
             params += ["seed", str(args.seed + 2 * (number - 1) + index)]
         run(*ns_command(name, "tc", "qdisc", "add", "dev", "rpc0", "root", "netem", *params))
@@ -491,6 +501,9 @@ def check_offload_link(dropped, protocol, measure_pressure):
 def measure(dotnet, args, number, arm):
     transport, _, mode = arm.partition(":")
     window = mode if args.scenario == "windows" else None
+    if args.scenario == "builds" and mode == "base":
+        args = copy(args)
+        args.dll = args.baseline_dll
     folder = args.output / f"round-{number:02d}-{arm.replace(':', '-')}"
     folder.mkdir()
     print(f"Starting {folder.name}", flush=True)
@@ -509,7 +522,7 @@ def measure(dotnet, args, number, arm):
             protocol = {k: value - before[name]["protocol"][k] for k, value in after[name]["protocol"].items()}
             require(min(protocol.values()) >= 0, f"inconsistent protocol counters on {name}")
             stats["protocol"] = protocol
-            if args.scenario == "offloads":
+            if args.seed is None:
                 check_offload_link(stats["dropped"], protocol, args.measure_pressure)
             else:
                 require(args.mode == "smoke" or stats["dropped"] > 0, f"no observed drops on {name}")
@@ -521,6 +534,8 @@ def measure(dotnet, args, number, arm):
             delta[direction] = stats
     result = validate(data, args, transport, folder, window) | dict(round=number, arm=arm, network=delta)
     result["receiveBufferOverflows"] = sum(v["protocol"]["UdpRcvbufErrors"] for v in delta.values())
+    if args.scenario == "builds":
+        result["probeSha256"] = digest(args.dll)
     save(folder / "result.json", result)
     print(json.dumps(result), flush=True)
     return result
@@ -529,6 +544,11 @@ def measure(dotnet, args, number, arm):
 def run_order(scenario, rounds):
     if scenario == "paired":
         return [["tcp", "quic"] if i % 2 == 0 else ["quic", "tcp"] for i in range(rounds)]
+
+    if scenario == "builds":
+        # Balance order within each adjacent pair and which topology goes first.
+        return [[f"{t}:{b}" for t in (("quic-split", "quic") if i % 2 else ("quic", "quic-split"))
+                 for b in (("head", "base") if i % 2 else ("base", "head"))] for i in range(rounds)]
 
     # Reverse each triplet in the following round. Six rounds exercise
     # every order and put each transport in each position twice.
@@ -549,6 +569,8 @@ def run_order(scenario, rounds):
 def controls(rows, plan, scenario):
     if scenario == "connections":
         comparisons = [("quic", "tcp"), ("quic-split", "tcp"), ("quic-split", "quic")]
+    elif scenario == "builds":
+        comparisons = [(arm + ":head", arm + ":base") for arm in ("quic", "quic-split")]
     elif scenario == "windows":
         comparisons = [("quic:stream", "quic:baseline"), ("quic:connection", "quic:baseline")]
     else:
@@ -568,6 +590,8 @@ def controls(rows, plan, scenario):
                 require(a["cipherSuite"] == b["cipherSuite"], "cipher changed within controlled comparison")
             ratios = dict(throughput=a["throughput"] / b["throughput"],
                           cpu=a["cpu"]["totalUsPerRpc"] / b["cpu"]["totalUsPerRpc"])
+            if scenario == "builds":
+                ratios["allocated"] = a["cpu"]["allocatedBytesPerRpc"] / b["cpu"]["allocatedBytesPerRpc"]
             for kind in KINDS:
                 ratios[kind + "P99"] = a["metrics"][kind]["p99Us"] / b["metrics"][kind]["p99Us"]
             results[f"{top}/{bottom}"].append(ratios)
@@ -607,13 +631,15 @@ def main():
         signal.signal(sig, on_signal)
     args.output.mkdir(mode=0o700, parents=True, exist_ok=False)
     plan = run_order(args.scenario, args.rounds)
-    params = {key: value for key, value in vars(args).items() if key not in ("output", "dll")}
+    params = {key: value for key, value in vars(args).items() if key not in ("output", "dll", "baseline_dll")}
     save(args.output / "manifest.json", dict(
-        schema=5, parameters=params, order=plan, load="closed-loop-mixed", latencyUnit="us",
+        schema=6, parameters=params, order=plan, load="closed-loop-mixed", latencyUnit="us",
         utcStart=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), runnerUid=os.getuid(),
         kernel=platform.release(), architecture=platform.machine(), python=platform.python_version(),
         workflowSha=os.environ.get("GITHUB_SHA"), scriptSha256=digest(Path(__file__)),
         binaries={p.name: digest(p) for p in sorted(args.dll.parent.glob("SharpLink*.dll"))},
+        baselineBinaries=({p.name: digest(p) for p in sorted(args.baseline_dll.parent.glob("SharpLink*.dll"))}
+                          if args.baseline_dll else None),
         dotnet=str(dotnet), runtimes=run(str(dotnet), "--list-runtimes"), cpuCount=os.cpu_count(),
         msquic=(run(system("dpkg-query"), "-W", "-f=${Version}", "libmsquic")
                 if Path("/var/lib/dpkg/info/libmsquic.list").exists() else None),
