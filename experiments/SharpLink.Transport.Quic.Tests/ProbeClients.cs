@@ -3,7 +3,7 @@ using SharpLink.Sdk;
 
 namespace SharpLink.Transport.Quic.Tests;
 
-// The controlled arms use one client per prepared session. The
+// Fixed mappings use one client per prepared session. The
 // standard probe still uses one load-balanced client with the requested pool.
 internal sealed record ProbeMapping(string Policy, int Rotation)
 {
@@ -45,7 +45,7 @@ internal sealed record ProbeMapping(string Policy, int Rotation)
     }
 }
 
-internal sealed class ProbeClients(ProbeMapping? mapping, bool dedicated = false) : IAsyncDisposable
+internal sealed class ProbeClients(ProbeMapping? mapping) : IAsyncDisposable
 {
     private readonly List<ISharpLinkClient> _clients = [];
     private readonly List<RpcProxy<IProbeService>> _proxies = [];
@@ -63,7 +63,7 @@ internal sealed class ProbeClients(ProbeMapping? mapping, bool dedicated = false
     internal void Build(IClientTransportFactory factory, int sessions, ProbeCredential? credential, ProbeTlsLog? trace,
         int? initialConcurrency = null, SharpLinkPerformanceProfile? batching = null)
     {
-        _size = mapping is null && !dedicated ? sessions : 1;
+        _size = mapping is null ? sessions : 1;
         for (var i = 0; i < sessions / _size; i++)
         {
             var builder = SharpClientBuilder.Create();
@@ -73,7 +73,7 @@ internal sealed class ProbeClients(ProbeMapping? mapping, bool dedicated = false
                 builder.UseLoggerFactory(trace);
             if (credential is not null)
                 builder.UseAuthenticator(credential.Client());
-            var client = builder.UseTransport(mapping is null && !dedicated ? factory : new BorrowedTransport(factory))
+            var client = builder.UseTransport(mapping is null ? factory : new BorrowedTransport(factory))
                 .UseRequestTimeout(TimeSpan.FromSeconds(15))
                 .UseConnectionPool(pool =>
                 {
@@ -89,6 +89,7 @@ internal sealed class ProbeClients(ProbeMapping? mapping, bool dedicated = false
     internal ProbeBatching CaptureBatching(SharpLinkPerformanceProfile profile)
         => ProbeBatching.Capture(_clients.Single(), profile);
 
+    internal int ClientCount => _clients.Count;
     internal int ReadyCount => _clients.Sum(c => c.GetReadinessSnapshot().ReadyConnections);
 
     internal async Task ConnectAsync(CancellationToken token)
@@ -110,11 +111,7 @@ internal sealed class ProbeClients(ProbeMapping? mapping, bool dedicated = false
             await proxy.PrepareAsync(TimeSpan.FromSeconds(15), token);
     }
 
-    internal IProbeService Select(int id) => dedicated
-        ? SelectLane((id + id / 3) % _proxies.Count) // Stripe the serial warmup across methods and lanes.
-        : _proxies[mapping?.Index(id, _proxies.Count) ?? 0].Service;
-
-    internal IProbeService SelectLane(int lane) => _proxies[lane].Service;
+    internal IProbeService Select(int id) => _proxies[mapping?.Index(id, _proxies.Count) ?? 0].Service;
 
     internal Task StopAsync(CancellationToken token) => Task.WhenAll(_clients.Select(async c => await c.StopAsync(token)));
 

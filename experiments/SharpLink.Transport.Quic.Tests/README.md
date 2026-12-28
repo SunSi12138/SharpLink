@@ -62,7 +62,7 @@ python3 "$project/run-netem.py" --dll "$dll" --mode p99 --output artifacts/quic-
 ## 结果与边界
 
 - 可在仓库根目录执行 `python3 -B experiments/SharpLink.Transport.Quic.Tests/test_netem.py` 离线检查结果校验逻辑。
-- `manifest.json`（`fairness` 为 schema 14，`batching` 为 schema 13，两者另含各自校验模块摘要，其余为 schema 12）保留生效参数、传输顺序、系统与工具版本、脚本和程序集 SHA-256。丢包种子在运行前后均从队列读回核对。即使使用相同种子，TCP 和 QUIC 的分包也可能不同。
+- `manifest.json`（`fairness` 为 schema 15，`batching` 为 schema 13，两者另含各自校验模块摘要，其余为 schema 12）保留生效参数、传输顺序、系统与工具版本、脚本和程序集 SHA-256。丢包种子在运行前后均从队列读回核对。即使使用相同种子，TCP 和 QUIC 的分包也可能不同。
 - `summary.json` 包含各次运行统计。仅 `status=passed` 且退出码为 0 时有效。任一 RPC 错误、超时、平台不支持、拓扑不符、实测未覆盖全部会话或环境配置失败都会中止，保留已写入的证据。失败轮次可查 `round-*/client.stderr`、`server.stderr` 和 stdout。
 - 每个 `round-*` 子目录包含探针原始 JSON、按类型分开的操作序号与延迟、建连及首调时间、每个服务端会话成功数、网络配置与计数器、清理记录。逐项验证操作顺序和样本总数。共享 QUIC 组额外核对两端各一个父连接且流 ID 集合完全相同。
 - 服务端在 `server.stdout` 最后一行独立记录首调（ID −1）、预热（从 −2 递减）和测量（从 0 递增）的完成记录。两种传输都在处理方法中登记 ID、方法、会话和实际消息条数。登记开销计入延迟，报告序列化在关停后执行。脚本逐项核验全部 ID、方法和流长度，并把测量阶段的每条记录与客户端 `serverSessionIds` 及会话合计交叉核对。
@@ -181,23 +181,28 @@ python3 -B "$project/run-netem.py" --dll "$dll" --mode p99 --scenario batching \
 
 比较两个固定映射组可以观察调度策略的影响。与动态选路比较时还要考虑客户端数量和预热分布的差别。按服务端会话和客户端调用编号核对每次分派及时间区间。`owned` 要求同一会话的在途区间没有交叠，复用已准备的流，不为每次 RPC 重新建流。
 
-### 比较共享 QUIC 上逐次返还与整批返还额度
+### 在单客户端上限制共享 QUIC 的准入窗口
 
-手动选择 `quic-fairness`，设 `repetitions=8`，留空 `source_sha`。四组均使用三个会话、64 个闭环调用方，一次首调和 30 次串行预热后，三类 RPC 各测 1000 次。每方向延迟 20 ms、丢包 0.1%，同轮复用方向种子。前四轮使用平衡拉丁方，后四轮逐轮反转对应顺序。也可在一次性 Ubuntu runner 执行下列命令。
+手动选择 `quic-fairness`，设 `repetitions=8`，留空 `source_sha`。也可在一次性 Ubuntu runner 执行下列命令。
 
 ```bash
 python3 -B "$project/run-netem.py" --dll "$dll" --mode p99 --scenario fairness \
     --output artifacts/quic-fairness-64
 ```
 
-主对照 `quic:drain/quic:rolling` 均为三个单会话客户端共享一个物理连接，串行预热时轮换方法和会话。计量请求按实际入队顺序排成公共 FIFO，从上次选中会话的下一个开始轮转。队首无法分配时后续请求等待。每个会话最多 8 次调用和 256 KiB 业务输入。Unary、双 Named、Duplex 分别按 0、64、32 KiB 记账，未包含帧头、响应或重传。
+四组均使用一个客户端、一个开启 `BalancePreparedEndpoints` 的代理和三个准备好的会话。一次 Unary 首调和 30 次串行预热后，由 64 个闭环调用方混跑 3000 次，三类 RPC 各 1000 次。每方向延迟 20 ms、丢包 0.1%，同轮复用方向种子。前四轮使用平衡拉丁方，后四轮逐轮反转对应顺序。
 
-- `rolling` 在单次回复校验完成后返还该调用的额度。
-- `drain` 达到任一上限或轮到该会话却放不下队首时封闭本批，等本批所有回复（含 Duplex 结束）校验成功后再补充。各会话独立推进。两组在本流清空后都递增批次号。
-- `quic:balanced` 和 `quic-split:balanced` 保留单客户端动态选路，分别使用一条或三条物理连接。它们同时改变了客户端数、准入方式和预热分布，只作参照。
+| 组 | 物理连接 | 准入窗口 |
+|---|---:|---:|
+| `quic:balanced` | 1 | 无 |
+| `quic-split:balanced` | 3 | 无 |
+| `quic:window64` | 1 | 64 |
+| `quic:window128` | 1 | 128 |
 
-15 秒期限和端到端延迟都从排队前开始。未获准入即到期的调用不发出。已准入调用失败后停用该会话的后续准入，不重发，不把失败算作确认。任一 RPC 错误均拒绝整组比较，保留失败时间线。两端须零 UDP 发送、接收和缓冲错误，满足原有认证、拓扑、收据及计量校验。
+窗口组按实际入队顺序发放连续准入序号，再由原有代理动态选路。窗口包含最早尚未验证完整回复的请求。以 64 为例，序号 0 尚未完成时最多放行到 63，后续回复先到也不能提前放行 64。若 1–9 已完成，0 完成后窗口起点可直接前移到 10。窗口 128 仍只有 64 个调用方，允许较多后续调用在最早请求完成前轮换。
 
-`manifest.json` 使用 schema 14。`raw.json` 的 `fairness.events` 按锁内顺序保存入队、准入、成功返还或失败事件，含操作 ID、单调时间戳、会话序号和批次号。脚本独立重放两组调度并对照实际服务端流号。动态选路组无额外准入事件。四组均保存按操作编号排列的 `fairness.invoked`，表示调用代理前的时刻。
+15 秒期限和端到端延迟均从排队前开始。排队到期不发请求。已准入请求失败时关闭该轮该组的窗口，未再放行的请求标为 `admissionClosed`，不重试或将超时当成成功。任一 RPC 错误都使整组比较无效。双端须满足认证、拓扑、逐项收据及计量校验，双向均须有 netem 丢包，设备丢弃及 UDP 发送、接收和缓冲错误须为零。
 
-`summary.json` 的每轮 `fairness` 单列排队耗时、调用代理至服务入口的耗时，以及单次等待入服时其他会话进入服务的最多次数 `maxOtherDispatches`。后者包含客户端和服务端调度的影响。对照端到端 P99、吞吐、CPU 和分配判断代价。`pool` 按最终会话回溯统计，包含排队。受控组的实际准入峰值见 `peakPermitsPerSession`。该实验依赖预先已知的有限输入，不适用于任意长流，也不能直接证明底层 QUIC 的包调度方式。
+`raw.json` 中的 `fairness.events` 按锁内顺序记录窗口组的入队、准入和完成事件，含操作 ID、单调时钟、从 0 开始的准入序号 `sequence`（未获准时为 −1）及事件后的窗口起点 `oldest`。脚本用活跃序号集合独立重放，核对 FIFO、窗口跨度、完整回复后才释放、可放行时立即放行。四组都记录代理调用前的 `fairness.invoked` 和实际服务端会话，动态选路不预设流号。
+
+每轮 `fairness` 分列准入等待 `queueUs`、代理调用至服务入口 `beforeServiceUs`、含排队的入服等待 `startToServiceUs` 和各自最大值。`maxOtherDispatches` 是单次代理调用等待入服时其他会话进入服务的最多次数。窗口组另报峰值跨度 `peakSpan`、峰值未完成数 `peakActive`、峰值等待数 `peakWaiting` 和遇到满窗口的请求总数 `blockedAdmissions`。对照两组参照及两个窗口之间的同轮比值时，应同时查看端到端 P99、吞吐、CPU 和分配。全局窗口会让慢请求影响其他会话，不能据此直接推断底层 QUIC 的包调度方式。

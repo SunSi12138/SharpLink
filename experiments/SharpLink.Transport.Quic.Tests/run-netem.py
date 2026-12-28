@@ -1034,8 +1034,8 @@ def controls(rows, plan, scenario):
             if scenario in ("builds", "cohort", "shards", "density", "initial", "batching", "fairness"):
                 ratios["allocated"] = ratio(a["cpu"]["allocatedBytesPerRpc"], b["cpu"]["allocatedBytesPerRpc"])
             if scenario == "fairness":
-                ratios["maxBeforeService"] = ratio(a["fairness"]["maxBeforeServiceUs"],
-                                                   b["fairness"]["maxBeforeServiceUs"])
+                for metric in ("maxBeforeService", "maxStartToService"):
+                    ratios[metric] = ratio(a["fairness"][metric + "Us"], b["fairness"][metric + "Us"])
             if scenario == "batching":
                 denominator = batching.cost_metrics(b)
                 ratios.update({k: ratio(v, denominator[k]) for k, v in batching.cost_metrics(a).items()})
@@ -1091,7 +1091,7 @@ def main():
     plan = run_order(args.scenario, args.rounds, args.concurrency)
     params = {key: value for key, value in vars(args).items() if key not in ("output", "dll", "baseline_dll")}
     save(args.output / "manifest.json", dict(
-        schema={"batching": 13, "fairness": 14}.get(args.scenario, 12), parameters=params, order=plan,
+        schema={"batching": 13, "fairness": 15}.get(args.scenario, 12), parameters=params, order=plan,
         load="closed-loop-mixed", latencyUnit="us",
         utcStart=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), runnerUid=os.getuid(),
         kernel=platform.release(), architecture=platform.machine(), python=platform.python_version(),

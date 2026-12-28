@@ -220,7 +220,7 @@ internal static class Program
             ? new SocketClientTransportFactory(endpoint, tlsOptions: TestCertificates.ClientTls(root))
             : new QuicClientTransportFactory(endpoint, "localhost", root, ProbeWindow.Selected?.Create(),
                 physicalConnections: expectedConnections), io);
-        await using var clients = new ProbeClients(mapping, controlled);
+        await using var clients = new ProbeClients(mapping);
         clients.Build(factory, sessions, credential, transport == "tcp" ? trace : null, initialConcurrency, batching);
         // Readiness is published per session after the authenticated SharpLink handshake.
         // A transport open alone can complete synchronously on a shared QUIC connection.
@@ -268,20 +268,29 @@ internal static class Program
                 if (workers is not null)
                     workers[id] = worker;
                 var start = started[id] = Stopwatch.GetTimestamp();
-                var lane = -1;
+                var sequence = -1;
                 try
                 {
                     if (controlled)
-                        lane = await fairness!.EnterAsync(id, deadline.Token);
+                    {
+                        sequence = await fairness!.EnterAsync(id, deadline.Token);
+                        if (sequence < 0)
+                        {
+                            finished[id] = Stopwatch.GetTimestamp();
+                            failures[id] = "admissionClosed";
+                            Interlocked.Increment(ref errors);
+                            continue;
+                        }
+                    }
                     if (fairness is not null)
                     {
                         deadline.Token.ThrowIfCancellationRequested();
-                        fairness.Invoked[id] = Stopwatch.GetTimestamp();
-                        if (fairness.Invoked[id] - start >= 15 * Stopwatch.Frequency)
+                        var invoked = Stopwatch.GetTimestamp();
+                        if (invoked - start >= 15 * Stopwatch.Frequency)
                             throw new TimeoutException("Deadline elapsed before invocation.");
+                        fairness.Invoked[id] = invoked;
                     }
-                    var service = controlled ? clients.SelectLane(lane) :
-                        clients.Select(mapping?.Policy == "owned" ? worker : id);
+                    var service = clients.Select(mapping?.Policy == "owned" ? worker : id);
                     var sessionId = await Payload.InvokeAsync(service, operations[id], id, authenticated, deadline.Token);
                     var end = finished[id] = Stopwatch.GetTimestamp();
                     if (fairness is not null && (deadline.IsCancellationRequested || end - start >= 15 * Stopwatch.Frequency))
@@ -299,8 +308,8 @@ internal static class Program
                 }
                 finally
                 {
-                    if (lane >= 0)
-                        fairness!.Complete(id, lane, latencyUs[id].HasValue);
+                    if (sequence >= 0)
+                        fairness!.Complete(id, sequence, latencyUs[id].HasValue);
                 }
             }
         }
@@ -344,7 +353,7 @@ internal static class Program
             p50Us = Percentile(0.5), p95Us = Percentile(0.95), p99Us = Percentile(0.99), latencyUs, operations,
             serverSessionIds, cipherSuites, cpu, window = ProbeWindow.Selected,
             clockHz = Stopwatch.Frequency, started, finished, failures, mapping, workers, io = io?.Snapshot(),
-            fairness = fairness?.Snapshot(cpuStart.Timestamp, measuredFinished)
+            fairness = fairness?.Snapshot(clients.ClientCount, cpuStart.Timestamp, measuredFinished)
         }, JsonSerializerOptions.Web));
         return errors == 0 && topologyValid && sample.Length == count && cipherSuites.Length == sessions ? 0 : 1;
     }
