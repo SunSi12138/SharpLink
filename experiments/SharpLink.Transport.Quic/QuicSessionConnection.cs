@@ -208,11 +208,22 @@ public sealed class QuicSessionConnection : ITransportConnection
 
             internal Memory<byte> GetMemory(int sizeHint)
             {
+                EnsureCapacity(sizeHint);
+                return _active.AsMemory(WrittenCount);
+            }
+
+            internal Span<byte> GetSpan(int sizeHint)
+            {
+                EnsureCapacity(sizeHint);
+                return _active.AsSpan(WrittenCount);
+            }
+
+            private void EnsureCapacity(int sizeHint)
+            {
                 ArgumentOutOfRangeException.ThrowIfNegative(sizeHint);
                 sizeHint = Math.Max(1, sizeHint);
                 if (sizeHint > _active.Length - WrittenCount)
                     Grow(checked(WrittenCount + sizeHint));
-                return _active.AsMemory(WrittenCount);
             }
 
             private void Grow(int required)
@@ -220,8 +231,11 @@ public sealed class QuicSessionConnection : ITransportConnection
                 byte[] next;
                 if (required <= MaxRetainedBytes)
                 {
-                    var capacity = Math.Clamp(_regular.Length * 2, 256, MaxRetainedBytes);
-                    next = _regular = new byte[Math.Max(required, capacity)];
+                    // Match ArrayBufferWriter growth for ordinary batches. A
+                    // larger hint can still leave room for the next frame.
+                    var growBy = Math.Max(required - WrittenCount, _regular.Length);
+                    var capacity = Math.Clamp(_regular.Length + growBy, 256, MaxRetainedBytes);
+                    next = _regular = new byte[capacity];
                 }
                 else if (_large is not null && _large.TryGetTarget(out var cached) && cached.Length >= required)
                 {
@@ -272,7 +286,7 @@ public sealed class QuicSessionConnection : ITransportConnection
         public override long UnflushedBytes => Volatile.Read(ref _buffer)?.WrittenCount ?? Volatile.Read(ref _pendingBytes);
         public override void Advance(int bytes) => Buffer.Advance(bytes);
         public override Memory<byte> GetMemory(int sizeHint = 0) => Buffer.GetMemory(sizeHint);
-        public override Span<byte> GetSpan(int sizeHint = 0) => GetMemory(sizeHint).Span;
+        public override Span<byte> GetSpan(int sizeHint = 0) => Buffer.GetSpan(sizeHint);
         public override void CancelPendingFlush() => _stop.Cancel();
 
         public override void Complete(Exception? exception = null)

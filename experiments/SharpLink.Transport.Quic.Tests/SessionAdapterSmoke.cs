@@ -82,6 +82,7 @@ internal static class SessionAdapterSmoke
 
     internal static async Task VerifyWriterAsync()
     {
+        await VerifyNearbyBatchesAsync();
         await VerifyBurstAsync();
 
         using var stream = new PendingWriteStream();
@@ -227,6 +228,31 @@ internal static class SessionAdapterSmoke
     {
         if (writer.UnflushedBytes != 0 || writer.RetainedBufferCapacityForTests >= Oversized)
             throw new InvalidDataException("An idle writer retained a burst or unflushed bytes.");
+    }
+
+    private static async Task VerifyNearbyBatchesAsync()
+    {
+        using var stream = new PendingWriteStream();
+        var writer = stream.Writer;
+        const int batch = 16 * 1024;
+        foreach (var length in new[] { 4096, batch })
+        {
+            writer.GetSpan(length)[length - 1] = 42;
+            writer.Advance(length);
+            var pending = writer.FlushAsync();
+            if (stream.Buffer.Length != length || stream.Buffer.Span[^1] != 42)
+                throw new InvalidDataException("Unexpected batch contents.");
+            stream.Finish();
+            await pending;
+            VerifyIdle(writer);
+        }
+        var first = writer.GetMemory(batch);
+        writer.Advance(0);
+        if (!first.Equals(writer.GetMemory(batch + 1)))
+            throw new InvalidDataException("A nearby batch size displaced the regular buffer.");
+        writer.Advance(0);
+        writer.Complete();
+        stream.VerifyClosed(2);
     }
 
     private static async Task VerifyBurstAsync()
