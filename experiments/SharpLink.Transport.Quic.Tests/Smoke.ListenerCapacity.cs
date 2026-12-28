@@ -118,4 +118,70 @@ internal static partial class Smoke
             await Task.WhenAll(clients.Concat(peers).Select(session => session.DisposeAsync().AsTask()));
         }
     }
+
+    private static async Task VerifyFullQueueShutdownAsync(TestCertificates certs, CancellationToken token)
+    {
+        await using var listener = await QuicServerTransportListener.ListenAsync(
+            new IPEndPoint(IPAddress.Loopback, 0), certs.Server, token, maxPhysicalConnections: 2);
+        var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        listener.ReadyWriterBlocked = blocked;
+
+        // Keep one delivered stream on each connection so a connection close cannot hide a leak.
+        await using var first = await ConnectPeerAsync(listener, certs, token);
+        await using var second = await ConnectPeerAsync(listener, certs, token);
+        await using var left = await first.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, token);
+        await left.WriteAsync(new byte[] { 1 }, token);
+        await using var remoteLeft = await listener.AcceptAsync(token);
+        await ReceiveAsync(remoteLeft, 1, token);
+        await using var right = await second.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, token);
+        await right.WriteAsync(new byte[] { 2 }, token);
+        await using var remoteRight = await listener.AcceptAsync(token);
+        await ReceiveAsync(remoteRight, 2, token);
+
+        var unclaimed = new List<QuicStream>();
+        try
+        {
+            for (var i = 0; i < 65; i++)
+            {
+                var peer = i % 2 == 0 ? first : second;
+                var stream = await peer.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, token);
+                unclaimed.Add(stream);
+                await stream.WriteAsync(new byte[] { (byte)i }, token);
+            }
+            await blocked.Task.WaitAsync(TimeSpan.FromSeconds(10), token);
+            if (listener.ReadyCount != 64 || listener.ConnectionsAccepted != 2)
+                throw new InvalidDataException("Expected a full queue and one blocked session writer.");
+
+            await Task.WhenAll(listener.DisposeAsync().AsTask(), listener.DisposeAsync().AsTask()).WaitAsync(token);
+            if (listener.ReadyCount != 0)
+                throw new InvalidDataException("Listener shutdown left sessions in the queue.");
+            var buffer = new byte[1];
+            foreach (var stream in unclaimed)
+            {
+                if (await stream.ReadAsync(buffer, token) != 0)
+                    throw new InvalidDataException("Expected EOF on every unclaimed session.");
+            }
+
+            await CheckDeliveredAsync(left, remoteLeft, 3);
+            await CheckDeliveredAsync(right, remoteRight, 4);
+            var firstClose = first.AcceptInboundStreamAsync(token).AsTask();
+            var secondClose = second.AcceptInboundStreamAsync(token).AsTask();
+            await remoteLeft.DisposeAsync();
+            await remoteRight.DisposeAsync();
+            await Task.WhenAll(ExpectServerCloseAsync(firstClose, token), ExpectServerCloseAsync(secondClose, token));
+
+            async Task CheckDeliveredAsync(QuicStream stream, ITransportConnection session, byte value)
+            {
+                await stream.WriteAsync(new byte[] { value }, token);
+                await ReceiveAsync(session, value, token);
+                await SendAsync(session, value, token);
+                if (await stream.ReadAsync(buffer, token) != 1 || buffer[0] != value)
+                    throw new InvalidDataException("A delivered stream did not survive listener shutdown.");
+            }
+        }
+        finally
+        {
+            await Task.WhenAll(unclaimed.Select(stream => stream.DisposeAsync().AsTask()));
+        }
+    }
 }

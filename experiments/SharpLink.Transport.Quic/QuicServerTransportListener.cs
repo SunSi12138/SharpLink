@@ -27,6 +27,9 @@ public sealed class QuicServerTransportListener : IServerTransportListener
     public int ConnectionsAccepted => Volatile.Read(ref _accepted);
     public int ConnectionsRejected => Volatile.Read(ref _rejected);
 
+    internal int ReadyCount => _ready.Reader.Count;
+    internal TaskCompletionSource? ReadyWriterBlocked { private get; set; }
+
     /// <summary>Binds a UDP endpoint. The caller retains the certificate for the listener lifetime.</summary>
     /// <remarks>
     /// <paramref name="maxPhysicalConnections"/> (1–256) bounds active connections and sets the separate
@@ -87,29 +90,31 @@ public sealed class QuicServerTransportListener : IServerTransportListener
     private async Task AcceptConnectionsAsync(int limit, CancellationToken token)
     {
         var workers = new List<Task>();
-        while (!token.IsCancellationRequested)
+        try
         {
-            if (workers.Count == limit)
+            while (!token.IsCancellationRequested)
             {
-                await Task.WhenAny(workers).ConfigureAwait(false);
+                if (workers.Count == limit)
+                    await Task.WhenAny(workers).ConfigureAwait(false);
+                // A fault while stopping the listener must be observed at join.
+                workers.RemoveAll(static worker => worker.IsCompletedSuccessfully);
                 if (token.IsCancellationRequested)
                     break;
-            }
-            // A fault while stopping the listener must be observed at join.
-            workers.RemoveAll(static worker => worker.IsCompletedSuccessfully);
-            if (token.IsCancellationRequested)
-                break;
-            try
-            {
-                var connection = await _listener.AcceptConnectionAsync(token).ConfigureAwait(false);
-                workers.Add(ReceiveStreamsAsync(connection, token));
-            }
-            catch (Exception ex)
-            {
-                await HandleFailureAsync(ex, token).ConfigureAwait(false);
+                try
+                {
+                    var connection = await _listener.AcceptConnectionAsync(token).ConfigureAwait(false);
+                    workers.Add(ReceiveStreamsAsync(connection, token));
+                }
+                catch (Exception ex)
+                {
+                    await HandleFailureAsync(ex, token).ConfigureAwait(false);
+                }
             }
         }
-        await Task.WhenAll(workers).ConfigureAwait(false);
+        finally
+        {
+            await Task.WhenAll(workers).ConfigureAwait(false);
+        }
     }
 
     private async Task ReceiveStreamsAsync(QuicConnection connection, CancellationToken token)
@@ -125,7 +130,14 @@ public sealed class QuicServerTransportListener : IServerTransportListener
                 var session = await shared.AttachAsync(stream).ConfigureAwait(false);
                 try
                 {
-                    await _ready.Writer.WriteAsync(session, token).ConfigureAwait(false);
+                    token.ThrowIfCancellationRequested();
+                    if (!_ready.Writer.TryWrite(session))
+                    {
+                        var write = _ready.Writer.WriteAsync(session, token);
+                        if (!write.IsCompleted)
+                            ReadyWriterBlocked?.TrySetResult();
+                        await write.ConfigureAwait(false);
+                    }
                 }
                 catch
                 {
@@ -166,19 +178,33 @@ public sealed class QuicServerTransportListener : IServerTransportListener
 
     private async Task StopAsync()
     {
-        await _stop.CancelAsync().ConfigureAwait(false);
-        _ready.Writer.TryComplete();
         try
         {
-            await _listener.DisposeAsync().ConfigureAwait(false);
+            try
+            {
+                await _stop.CancelAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                _ready.Writer.TryComplete();
+                await _listener.DisposeAsync().ConfigureAwait(false);
+            }
         }
         finally
         {
-            await _acceptLoop.ConfigureAwait(false);
-            var unclaimed = new List<Task>();
-            while (_ready.Reader.TryRead(out var session))
-                unclaimed.Add(session.DisposeAsync().AsTask());
-            await Task.WhenAll(unclaimed).ConfigureAwait(false);
+            try
+            {
+                await _acceptLoop.ConfigureAwait(false);
+            }
+            finally
+            {
+                // No worker can publish a session after the join, even when it faulted.
+                _stop.Dispose();
+                var unclaimed = new List<Task>();
+                while (_ready.Reader.TryRead(out var session))
+                    unclaimed.Add(session.DisposeAsync().AsTask());
+                await Task.WhenAll(unclaimed).ConfigureAwait(false);
+            }
         }
     }
 }
