@@ -21,8 +21,7 @@ public sealed class QuicSessionConnection : ITransportConnection
         Id = $"{PhysicalConnectionId:N}/{StreamId}";
         LocalEndPoint = parent.Connection.LocalEndPoint;
         RemoteEndPoint = parent.Connection.RemoteEndPoint;
-        Input = new SessionReader(PipeReader.Create(stream,
-            new StreamPipeReaderOptions(bufferSize: 16 * 1024, leaveOpen: true)));
+        Input = new SessionReader(stream);
         Output = new SessionWriter(stream);
     }
 
@@ -77,6 +76,12 @@ public sealed class QuicSessionConnection : ITransportConnection
     // Shutdown can race either a pending read or dispatch of a frame from that result.
     internal sealed class SessionReader(PipeReader inner) : PipeReader
     {
+        // Balanced checks its 16 KiB threshold after adding a whole frame. Allow
+        // four 4 KiB payloads plus framing in one read when already available.
+        private static readonly StreamPipeReaderOptions Options = new(bufferSize: 32 * 1024, leaveOpen: true);
+
+        internal SessionReader(Stream stream) : this(PipeReader.Create(stream, Options)) { }
+
         private const int Idle = 0;
         private const int Reading = 1;
         private const int Closed = 2;

@@ -7,6 +7,26 @@ internal static class SessionAdapterSmoke
 {
     internal static async Task VerifyReaderAsync(CancellationToken token)
     {
+        // A fully available batch should not require another read just for framing.
+        const int batchBytes = 4 * (4096 + ProtocolV2Constants.HeaderBytes);
+        using (var stream = new MemoryStream(new byte[batchBytes]))
+        {
+            var reader = new QuicSessionConnection.SessionReader(stream);
+            var batch = await reader.ReadAsync(token);
+            try
+            {
+                if (batch.IsCanceled || !batch.Buffer.IsSingleSegment || batch.Buffer.Length != batchBytes)
+                    throw new InvalidDataException("Reader split a buffered four-frame batch.");
+            }
+            finally
+            {
+                reader.AdvanceTo(batch.Buffer.End);
+                await reader.CompleteAsync();
+            }
+            if (!stream.CanRead)
+                throw new InvalidDataException("Reader closed its session's stream.");
+        }
+
         foreach (var pending in new[] { false, true })
         {
             var pipe = new Pipe();
