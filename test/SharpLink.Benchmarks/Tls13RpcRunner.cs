@@ -25,6 +25,7 @@ namespace SharpLink.Benchmarks;
 internal static class Tls13RpcRunner
 {
     private const int Warmup = 4096;
+    private const int BulkSendQueueBytes = 8 * 1024 * 1024;
 
     internal static async Task RunAsync(string[] args)
     {
@@ -61,7 +62,14 @@ internal static class Tls13RpcRunner
             getCalls = () => service.Calls;
         }
         var clientBuilder = SharpClientBuilder.Create()
-            .UseRuntime(options => options.PerformanceProfile = profile)
+            .UseRuntime(options =>
+            {
+                options.PerformanceProfile = profile;
+                // Sixteen framed 64 KiB requests exceed the LowLatency default.
+                // Use the same bounded client queue for both bulk profiles through c64.
+                if (payloadKiB != 0)
+                    options.FlowControl.MaxSendQueueBytes = BulkSendQueueBytes;
+            })
             .UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20))
             .DisableRequestTimeout();
 
@@ -112,6 +120,8 @@ internal static class Tls13RpcRunner
             selector.ObservedSession is not { } session || session.PhysicalSessionId != peer.VersionSessionIdentity)
             throw new InvalidOperationException("Prepared peers do not share one physical session.");
         var cipher = CheckSecurity(connection.Session, peer.Session, certificates, mutual);
+        if (payloadKiB != 0 && connection.Session.RuntimeContext.FlowControl.MaxSendQueueBytes != BulkSendQueueBytes)
+            throw new InvalidOperationException("The bulk client queue limit changed.");
         await RunWindowAsync(runWorker, workers, Warmup, probe is null ? new long[Warmup] : null).ConfigureAwait(false);
         RequireDrain(client, server, connection, peer, registry);
         var before = getCalls();
