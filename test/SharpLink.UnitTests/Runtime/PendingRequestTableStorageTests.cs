@@ -275,13 +275,15 @@ public class PendingRequestTableStorageTests
         Ensure(table.DeadlineSlotSpan == 512 && table.Contains(expiringId) && table.Contains(liveId),
             "the hard maximum must not cause a capacity-wide cell scan");
         clock.Advance(delay);
-        Ensure(await CaptureExceptionAsync(expiring.AsValueTask().AsTask()) is SharpLinkException
-            { Code: SharpLinkErrorCode.DeadlineExceeded }, "the earlier page must still expire");
+        var expiration = await CaptureExceptionAsync(expiring.AsValueTask().AsTask());
+        Ensure(expiration is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded },
+            "the earlier page must still expire");
         Ensure(table.Contains(liveId) && table.Count == 1 && table.AttachedSlotCount == 256,
             "the scan must release the expired page and keep the other page discoverable");
         table.Dispose();
-        Ensure(await CaptureExceptionAsync(live.AsValueTask().AsTask()) is SharpLinkException
-            { Code: SharpLinkErrorCode.ConnectionClosed }, "shutdown must claim the remaining page");
+        var shutdown = await CaptureExceptionAsync(live.AsValueTask().AsTask());
+        Ensure(shutdown is SharpLinkException { Code: SharpLinkErrorCode.ConnectionClosed },
+            "shutdown must claim the remaining page");
         Ensure(table.ActiveCount == 0 && table.Count == 0 && table.AttachedSlotCount == 0,
             "shutdown must leave no reservations or pages");
     }

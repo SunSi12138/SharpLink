@@ -183,7 +183,8 @@ public sealed class PendingClockReentryTests
                         throw new InvalidOperationException("An expired producer lookup matched a live call.");
                 }
                 catch (Exception error) { failure = error; }
-            }) { IsBackground = true };
+            })
+            { IsBackground = true };
             var finishedUnderGate = false;
             var timeout = TimeSpan.FromSeconds(5);
             clock.OnSample = () =>
