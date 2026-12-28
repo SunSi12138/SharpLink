@@ -43,8 +43,8 @@ def options():
     parser.add_argument("--dll", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--mode", choices=("smoke", "p99"), required=True)
-    parser.add_argument("--scenario", choices=("paired", "connections", "offloads", "windows", "builds"), default="paired",
-                        help="Compare transports, topology, virtual offloads, receive windows, or QUIC builds")
+    parser.add_argument("--scenario", choices=("paired", "connections", "offloads", "windows", "builds", "mapping"), default="paired",
+                        help="Compare transports, topology, virtual offloads, receive windows, QUIC builds, or session mapping")
     parser.add_argument("--baseline-dll", type=Path, help="Reference probe from a compatible build")
     parser.add_argument("--clean-link", action="store_true", help="Compare builds without netem delay or loss")
     parser.add_argument("--measure-pressure", action="store_true",
@@ -71,6 +71,8 @@ def options():
             and 0.01 <= args.loss_pct <= 1 and 10 <= args.timeout_seconds <= 1800
             and 1 <= args.seed <= 2**31 - 50):
         parser.error("invalid bounds, see README.md")
+    if args.scenario == "mapping" and args.sessions != 3:
+        parser.error("session mapping requires exactly three sessions")
     builds = args.scenario == "builds"
     if builds != (args.baseline_dll is not None) or (args.clean_link and not builds):
         parser.error("--scenario builds requires --baseline-dll and alone accepts --clean-link")
@@ -258,6 +260,10 @@ def probe(name, dotnet, args, role, transport, folder, ca, port, credential, win
     if window:
         require(transport == "quic" and window in WINDOWS, "invalid receive window arm")
         settings += (f"SHARPLINK_QUIC_WINDOW={window}",)
+    if args.scenario == "mapping":
+        settings += ("SHARPLINK_QUIC_IO=1",)
+        if role == "client" and args.policy != "balanced":
+            settings += (f"SHARPLINK_QUIC_MAPPING={args.policy}/{args.rotation}",)
     command = ns_command(name, "setpriv", f"--reuid={os.getuid()}", f"--regid={os.getgid()}",
                          "--clear-groups", "--bounding-set=-all", "--no-new-privs", "--",
                          system("env"), "-i", f"HOME={Path.home()}", f"PATH={SYSTEM_PATH}",
@@ -390,7 +396,7 @@ def validate_server(report, data, args):
             require(session == sessions[index], f"session mismatch for operation {index}")
             hits[session] += 1
     require(dict(hits) == data["callsPerServerSession"], "server and client session totals disagree")
-    return {k: v for k, v in report.items() if k != "calls"} | {"measuredPerSession": dict(hits)}
+    return {k: v for k, v in report.items() if k not in ("calls", "io")} | {"measuredPerSession": dict(hits)}
 
 
 def validate_streams(client, server, transport, count):
@@ -440,6 +446,37 @@ def validate_counters(cpu, transport, count):
     cpu["allocatedBytesPerRpc"] = (cpu["client"]["allocatedBytes"] + cpu["server"]["allocatedBytes"]) / count
 
 
+def validate_io(records, sessions):
+    require(len(records) == len(sessions) and {x["sessionId"] for x in records} == set(sessions),
+            "I/O sessions differ from delivered sessions")
+    for stream in records:
+        require(stream["consumedBytes"] > 0 and stream["flushedBytes"] > 0, "missing I/O")
+        for key in ("readWait", "readHeld", "readGap", "flushWait", "flushGap"):
+            bucket = stream[key]
+            intervals = bucket["longest"]
+            require(0 < len(intervals) <= 8 and bucket["count"] >= len(intervals), "missing I/O intervals")
+            times = [x["finished"] - x["started"] for x in intervals]
+            require(min(times) >= 0 and times == sorted(times, reverse=True) and sum(times) <= bucket["ticks"],
+                    f"invalid {key} intervals")
+            for sample in intervals:
+                require(min(sample["beforeBytes"], sample["bytes"]) >= 0, "invalid I/O byte count")
+
+
+def validate_mapping(data, args):
+    mapping = data["mapping"]
+    if args.scenario != "mapping" or args.policy == "balanced":
+        require(mapping is None, "unexpected session assignment")
+        return
+    require(mapping == dict(policy=args.policy, rotation=args.rotation), "wrong session assignment")
+    routes = {}
+    for i, session in enumerate(data["serverSessionIds"]):
+        slot = (i + args.rotation + (i // 3 if args.policy == "striped" else 0)) % 3
+        require(routes.setdefault(slot, session) == session, f"session changed at call {i}")
+        if data["transport"] == "quic":
+            require(session.endswith(f"/{4 * slot}"), f"wrong shared stream at call {i}")
+    require(len(set(routes.values())) == 3, "incomplete dedicated session coverage")
+
+
 def validate(data, args, transport, folder, window):
     expected = dict(transport=transport, count=args.count, sessions=args.sessions, concurrency=args.concurrency,
                     warmup=args.warmup, workload="mixed", errors=0, topologyValid=True, authenticated=True,
@@ -453,6 +490,10 @@ def validate(data, args, transport, folder, window):
             "incomplete measured session coverage")
     if transport != "tcp":
         validate_streams(ids, hits, transport, args.sessions)
+    if args.scenario != "builds":
+        validate_mapping(data, args)
+    else:
+        require(data.get("mapping") is None, "mixed routing in build comparison")
     suites = data["cipherSuites"]
     require(len(suites) == args.sessions and len(set(suites)) == 1 and
             suites[0] in ("TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"),
@@ -470,6 +511,11 @@ def validate(data, args, transport, folder, window):
             math.isclose(data["throughput"], args.count / data["elapsedSeconds"]), "invalid measured throughput")
     report = json.loads((folder / "server.stdout").read_text().splitlines()[-1])
     server = validate_server(report, data, args)
+    if args.scenario == "mapping":
+        validate_io(data["io"], ids)
+        validate_io(report["io"], hits)
+    else:
+        require(data.get("io") is None and report.get("io") is None, "unexpected I/O observer")
     cpu = cpu_cost(data["cpu"], server["cpu"], args.count)
     validate_counters(cpu, transport, args.count)
     expected = None
@@ -501,6 +547,10 @@ def check_offload_link(dropped, protocol, measure_pressure):
 def measure(dotnet, args, number, arm):
     transport, _, mode = arm.partition(":")
     window = mode if args.scenario == "windows" else None
+    if args.scenario == "mapping":
+        args = copy(args)
+        args.policy = mode
+        args.rotation = (number - 1) % 3
     if args.scenario == "builds" and mode == "base":
         args = copy(args)
         args.dll = args.baseline_dll
@@ -545,10 +595,21 @@ def run_order(scenario, rounds):
     if scenario == "paired":
         return [["tcp", "quic"] if i % 2 == 0 else ["quic", "tcp"] for i in range(rounds)]
 
+    if scenario == "mapping":
+        # Alternate which physical topology is first. Exercise all six policy orders.
+        policies = ["balanced", "striped", "isolated"]
+        plan = []
+        for i in range(rounds):
+            start = (i // 2) % 3
+            order = policies[start:] + policies[:start]
+            arms = [f"{kind}:{policy}" for kind in ("quic", "quic-split") for policy in order]
+            plan.append(arms[::-1] if i % 2 else arms)
+        return plan
     if scenario == "builds":
         # Balance order within each adjacent pair and which topology goes first.
-        return [[f"{t}:{b}" for t in (("quic-split", "quic") if i % 2 else ("quic", "quic-split"))
-                 for b in (("head", "base") if i % 2 else ("base", "head"))] for i in range(rounds)]
+        policies = ("base", "head")
+        arms = [f"{t}:{b}" for t in ("quic", "quic-split") for b in policies]
+        return [arms[::-1] if i % 2 else arms[:] for i in range(rounds)]
 
     # Reverse each triplet in the following round. Six rounds exercise
     # every order and put each transport in each position twice.
@@ -569,6 +630,9 @@ def run_order(scenario, rounds):
 def controls(rows, plan, scenario):
     if scenario == "connections":
         comparisons = [("quic", "tcp"), ("quic-split", "tcp"), ("quic-split", "quic")]
+    elif scenario == "mapping":
+        comparisons = [(f"{arm}:{top}", f"{arm}:{bottom}") for arm in ("quic", "quic-split")
+                       for top, bottom in (("isolated", "striped"), ("striped", "balanced"))]
     elif scenario == "builds":
         comparisons = [(arm + ":head", arm + ":base") for arm in ("quic", "quic-split")]
     elif scenario == "windows":
@@ -633,7 +697,7 @@ def main():
     plan = run_order(args.scenario, args.rounds)
     params = {key: value for key, value in vars(args).items() if key not in ("output", "dll", "baseline_dll")}
     save(args.output / "manifest.json", dict(
-        schema=6, parameters=params, order=plan, load="closed-loop-mixed", latencyUnit="us",
+        schema=7, parameters=params, order=plan, load="closed-loop-mixed", latencyUnit="us",
         utcStart=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), runnerUid=os.getuid(),
         kernel=platform.release(), architecture=platform.machine(), python=platform.python_version(),
         workflowSha=os.environ.get("GITHUB_SHA"), scriptSha256=digest(Path(__file__)),

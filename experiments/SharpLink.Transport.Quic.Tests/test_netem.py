@@ -83,6 +83,36 @@ class EvidenceTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 runner["controls"](rows, order, scenario)
 
+    def test_stream_io_validates_session_and_time(self):
+        check = runner["validate_io"]
+        interval = dict(started=10, finished=12, bytes=50, beforeBytes=0)
+        bucket = dict(count=3, ticks=6, longest=[interval, interval, interval])
+        stream = dict(sessionId="a", consumedBytes=50, flushedBytes=80, readWait=bucket,
+                      readHeld=bucket, readGap=bucket, flushWait=bucket, flushGap=bucket)
+        check([stream], ["a"])
+        with self.assertRaises(RuntimeError):
+            check([stream], ["b"])
+        with self.assertRaises(RuntimeError):
+            check([stream | {"flushGap": bucket | {"ticks": 3}}], ["a"])
+
+    def test_class_isolation_and_striping_rotate_streams(self):
+        validate = runner["validate_mapping"]
+        orders = runner["run_order"]("mapping", 6)
+        self.assertEqual(orders[1], orders[0][::-1])
+        self.assertEqual(len(set(map(tuple, orders))), 6)
+        for rotation in range(3):
+            for policy, slots in [("striped", [0, 1, 2, 1, 2, 0, 2, 0, 1]),
+                                  ("isolated", [0, 1, 2] * 3)]:
+                args = SimpleNamespace(scenario="mapping", policy=policy, rotation=rotation)
+                ids = [f"p/{4 * ((s + rotation) % 3)}" for s in slots]
+                sample = dict(mapping=dict(policy=policy, rotation=rotation),
+                              transport="quic", serverSessionIds=ids)
+                validate(sample, args)
+                with self.assertRaises(RuntimeError):
+                    validate(sample | dict(serverSessionIds=ids[1:] + ids[:1]), args)
+                with self.assertRaises(RuntimeError):
+                    validate(sample | dict(transport="quic-split", serverSessionIds=["p/0"] * 9), args)
+
     def test_paired_builds_preserve_topology_and_reverse_order(self):
         order = runner["run_order"]("builds", 4)
         rows = []

@@ -1,0 +1,104 @@
+using SharpLink.Runtime;
+using SharpLink.Sdk;
+
+namespace SharpLink.Transport.Quic.Tests;
+
+// The controlled arms use three clients with one prepared session each. The
+// standard probe still uses one load-balanced client with the requested pool.
+internal sealed record ProbeMapping(string Policy, int Rotation)
+{
+    internal static ProbeMapping? Read() => Environment.GetEnvironmentVariable("SHARPLINK_QUIC_MAPPING")?.Split('/') switch
+    {
+        null => null,
+        ["striped" or "isolated", "0" or "1" or "2"] parts => new(parts[0], int.Parse(parts[1])),
+        _ => throw new ArgumentException("Unknown session assignment.")
+    };
+
+    // Each successive triplet contains the same three call shapes. Rotate the
+    // striped assignment within each triplet and the starting lane between rounds.
+    internal int Index(int id) => (Rotation + id + (Policy == "striped" ? id / 3 : 0)) % 3;
+
+    internal bool Verify(string transport, string[] local, string?[] remote)
+    {
+        string?[] routes = new string?[3];
+        for (var id = 0; id < remote.Length; id++)
+        {
+            var lane = Index(id);
+            if (remote[id] is not { } session)
+                continue;
+            if (routes[lane] is null)
+            {
+                if (transport == "quic" && local[lane].Split('/')[1] != session.Split('/')[1])
+                    return false;
+                routes[lane] = session;
+            }
+            else if (routes[lane] != session)
+            {
+                return false;
+            }
+        }
+        return !routes.Contains(null) && routes.Distinct().Count() == 3;
+    }
+}
+
+internal sealed class ProbeClients(ProbeMapping? mapping) : IAsyncDisposable
+{
+    private readonly List<ISharpLinkClient> _clients = [];
+    private readonly List<RpcProxy<IProbeService>> _proxies = [];
+    private int _size;
+
+    // Only the outer workload owns the common factory, including on partial setup.
+    private sealed class BorrowedTransport(IClientTransportFactory owner) : IClientTransportFactory
+    {
+        public ValueTask<ITransportConnection> ConnectAsync(CancellationToken token = default)
+            => owner.ConnectAsync(token);
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    internal void Build(IClientTransportFactory factory, int sessions, ProbeCredential? credential, ProbeTlsLog? trace)
+    {
+        _size = mapping is null ? sessions : 1;
+        for (var i = 0; i < sessions / _size; i++)
+        {
+            var builder = SharpClientBuilder.Create();
+            if (trace is not null)
+                builder.UseLoggerFactory(trace);
+            if (credential is not null)
+                builder.UseAuthenticator(credential.Client());
+            var client = builder.UseTransport(mapping is null ? factory : new BorrowedTransport(factory))
+                .UseRequestTimeout(TimeSpan.FromSeconds(15))
+                .UseConnectionPool(pool => pool.MinConnections = pool.MaxConnections = _size).Build();
+            _clients.Add(client);
+            _proxies.Add(client.CreateProxy<IProbeService>(new RpcProxyOptions { BalancePreparedEndpoints = true }));
+        }
+    }
+
+    internal int ReadyCount => _clients.Sum(c => c.GetReadinessSnapshot().ReadyConnections);
+
+    internal async Task ConnectAsync(CancellationToken token)
+    {
+        // Dial in order. The ith connection in the observed factory then belongs
+        // to the ith client for both mapping arms, even if preparation overlaps.
+        foreach (var client in _clients)
+        {
+            await client.ConnectAsync(token);
+            var ready = await client.WaitForReadinessAsync(1, token);
+            if (ready.ReadyConnections != _size)
+                throw new InvalidDataException("Incomplete fixed session pool.");
+        }
+    }
+
+    internal async Task PrepareAsync(CancellationToken token)
+    {
+        foreach (var proxy in _proxies)
+            await proxy.PrepareAsync(TimeSpan.FromSeconds(15), token);
+    }
+
+    internal IProbeService Select(int id) => _proxies[mapping?.Index(id) ?? 0].Service;
+
+    internal Task StopAsync(CancellationToken token) => Task.WhenAll(_clients.Select(async c => await c.StopAsync(token)));
+
+    public async ValueTask DisposeAsync()
+        => await Task.WhenAll(_clients.Select(async c => await c.DisposeAsync()));
+}

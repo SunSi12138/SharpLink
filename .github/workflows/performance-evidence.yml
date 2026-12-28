@@ -6,7 +6,7 @@ on:
       mode:
         description: Select a performance or transport workload
         type: choice
-        options: [smoke, allocation, tcp-mixed, tls13, quic, quic-controls, quic-windows, quic-compare]
+        options: [smoke, allocation, tcp-mixed, tls13, quic, quic-controls, quic-windows, quic-compare, quic-mapping]
         default: smoke
         required: true
       repetitions:
@@ -64,6 +64,8 @@ jobs:
             [[ -n "$SOURCE_SHA" && "$SOURCE_SHA" != "$GITHUB_SHA" && "$SHARPLINK_MATRIX_REPETITIONS" =~ ^[246]$ ]]
             echo "QUIC_BASELINE_SHA=$SOURCE_SHA" >> "$GITHUB_ENV"
             SOURCE_SHA=
+          elif [[ "$MODE" == quic-mapping ]]; then
+            [[ -z "$SOURCE_SHA" && "$SHARPLINK_MATRIX_REPETITIONS" =~ ^(1|6)$ ]]
           elif [[ "$MODE" == quic-controls || "$MODE" == quic-windows ]]; then
             [[ -z "$SOURCE_SHA" && "$SHARPLINK_MATRIX_REPETITIONS" =~ ^[1-6]$ ]]
           elif [[ "$MODE" == tcp-mixed || "$MODE" == tls13 || "$MODE" == quic ]]; then
@@ -158,7 +160,7 @@ jobs:
             sha256sum "$dll" >> "$SHARPLINK_MATRIX_OUTPUT/benchmark.sha256"
             dotnet "$dll" smoke | tee "$SHARPLINK_MATRIX_OUTPUT/smoke-$tfm.log"
           done
-          if [[ "$MODE" == quic-controls || "$MODE" == quic-windows || "$MODE" == quic-compare ]]; then
+          if [[ "$MODE" == quic-controls || "$MODE" == quic-windows || "$MODE" == quic-compare || "$MODE" == quic-mapping ]]; then
             runner=(python3 -B "$project/run-netem.py"
                 --dll "$GITHUB_WORKSPACE/$project/bin/Release/net10.0/SharpLink.Transport.Quic.Tests.dll"
                 --mode p99 --sessions 3 --rounds "$SHARPLINK_MATRIX_REPETITIONS")
@@ -194,6 +196,13 @@ jobs:
                 --output "$SHARPLINK_MATRIX_OUTPUT/builds-clean-4"
               run_control --clean-link --measure-pressure --concurrency 64 --count 12000 --warmup 1500 \
                 --output "$SHARPLINK_MATRIX_OUTPUT/builds-pressure-64"
+              exit "$failed"
+            fi
+            if [[ "$MODE" == quic-mapping ]]; then
+              for concurrency in 16 64; do
+                run_control --scenario mapping --concurrency "$concurrency" \
+                  --output "$SHARPLINK_MATRIX_OUTPUT/mapping-$concurrency"
+              done
               exit "$failed"
             fi
             if [[ "$MODE" == quic-windows ]]; then

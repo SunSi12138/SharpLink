@@ -14,15 +14,18 @@ internal static partial class Smoke
         await VerifyDisconnectAsync(certs, true, token);
         await VerifyWorkloadAsync("quic", certs, token);
         await VerifyWorkloadAsync("quic-split", certs, token);
+        await VerifyWorkloadAsync("quic", certs, token, new ProbeMapping("striped", 2));
+        await VerifyWorkloadAsync("quic-split", certs, token, new ProbeMapping("isolated", 1));
     }
 
-    private static async Task VerifyWorkloadAsync(string transport, TestCertificates certs, CancellationToken token)
+    private static async Task VerifyWorkloadAsync(string transport, TestCertificates certs, CancellationToken token,
+        ProbeMapping? mapping = null)
     {
         using var credential = ProbeCredential.Random();
         await using var host = await Program.StartAsync(transport, new IPEndPoint(IPAddress.Loopback, 0),
             certs.Server, credential, token, measuredCount: 24);
         var endpoint = (IPEndPoint)host.Endpoint;
-        if (transport == "quic")
+        if (transport == "quic" && mapping is null)
         {
             using var wrong = new TestCertificates();
             await ExpectCertificateFailureAsync(endpoint, "localhost", wrong.Root, token);
@@ -31,7 +34,7 @@ internal static partial class Smoke
             await ExpectCredentialRejectionAsync(endpoint, certs.Root, token);
         }
         // A rejected peer must not terminate the SharpLink accept loop.
-        if (await Program.RunClientAsync(transport, endpoint, certs.Root, 3, 6, 24, "mixed", 3, credential, token) != 0)
+        if (await Program.RunClientAsync(transport, endpoint, certs.Root, 3, 6, 24, "mixed", 3, credential, token, mapping) != 0)
             throw new InvalidDataException($"The {transport} RPC workload failed.");
         var report = await host.Ledger!.StopAsync(host.Runtime, token);
         if (report.Cpu.ElapsedMs <= 0 || report.Cpu.UserMs < 0 || report.Cpu.SystemMs < 0)

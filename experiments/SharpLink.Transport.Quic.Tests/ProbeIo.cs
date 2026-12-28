@@ -1,0 +1,232 @@
+using System.Buffers;
+using System.Diagnostics;
+using System.IO.Pipelines;
+using System.Runtime.CompilerServices;
+
+namespace SharpLink.Transport.Quic.Tests;
+
+// One instance per measured peer. Each direction has a single owner. Snapshot only
+// after shutdown, so the hot path needs no locks or publication of borrowed memory.
+internal sealed class ProbeIo
+{
+    internal readonly record struct Sample(long Started, long Finished, long BeforeBytes, long Bytes, string Outcome)
+    {
+        internal long Duration => Finished - Started;
+    }
+
+    internal sealed record Series(long Count, long Ticks, Sample[] Longest);
+
+    internal sealed record Report(string SessionId, long Opened, long Closing, long LastAdvance, long LastFlush,
+        long ConsumedBytes, long FlushedBytes, Series ReadWait, Series ReadHeld, Series ReadGap,
+        Series FlushWait, Series FlushGap);
+
+    private sealed class Intervals
+    {
+        private readonly Sample[] _top = new Sample[8];
+        private long _count;
+        private long _ticks;
+
+        internal void Add(long started, long finished, long before, long bytes, string outcome = "ok")
+        {
+            var duration = finished - started;
+            _ticks += duration;
+            var i = (int)Math.Min(_count++, _top.Length);
+            if (i == _top.Length && duration <= _top[^1].Duration)
+                return;
+            i = Math.Min(i, _top.Length - 1);
+            while (i > 0 && duration > _top[i - 1].Duration)
+            {
+                _top[i] = _top[i - 1];
+                i--;
+            }
+            _top[i] = new Sample(started, finished, before, bytes, outcome);
+        }
+
+        internal Series Snapshot() => new(_count, _ticks, _top[..(int)Math.Min(_count, _top.Length)]);
+    }
+
+    private sealed class StreamStats(string id)
+    {
+        internal readonly long Opened = Stopwatch.GetTimestamp();
+        internal long Closing;
+        internal long LastAdvance, ConsumedBytes;
+        internal long LastFlush, FlushedBytes;
+        internal readonly Intervals ReadWait = new(), ReadHeld = new(), ReadGap = new();
+        internal readonly Intervals FlushWait = new(), FlushGap = new();
+
+        internal Report Snapshot() => new(id, Opened, Closing, LastAdvance, LastFlush,
+            ConsumedBytes, FlushedBytes, ReadWait.Snapshot(), ReadHeld.Snapshot(), ReadGap.Snapshot(),
+            FlushWait.Snapshot(), FlushGap.Snapshot());
+    }
+
+    private readonly List<StreamStats> _streams = [];
+
+    internal Report[] Snapshot() => _streams.Select(stream => stream.Snapshot()).ToArray();
+
+    internal ITransportConnection Wrap(ITransportConnection session)
+    {
+        if (session is not QuicSessionConnection quic)
+            throw new ArgumentException("Expected a QUIC session.", nameof(session));
+        lock (_streams)
+        {
+            if (_streams.Count >= 64)
+                throw new InvalidDataException("Exceeded the fixed probe session limit.");
+            var stats = new StreamStats(quic.Id);
+            _streams.Add(stats);
+            return new Connection(quic, stats);
+        }
+    }
+
+    internal IServerTransportListener Wrap(IServerTransportListener listener) => new Listener(listener, this);
+
+    private sealed class Listener(IServerTransportListener inner, ProbeIo owner) : IServerTransportListener
+    {
+        public EndPoint? LocalEndPoint => inner.LocalEndPoint;
+        public ValueTask DisposeAsync() => inner.DisposeAsync();
+
+        public async ValueTask<ITransportConnection> AcceptAsync(CancellationToken cancellationToken = default)
+        {
+            var session = await inner.AcceptAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                return owner.Wrap(session);
+            }
+            catch
+            {
+                await session.DisposeAsync().ConfigureAwait(false);
+                throw;
+            }
+        }
+    }
+
+    private sealed class Connection(QuicSessionConnection inner, StreamStats stats) : ITransportConnection
+    {
+        public string Id => inner.Id;
+        public EndPoint LocalEndPoint => inner.LocalEndPoint;
+        public EndPoint RemoteEndPoint => inner.RemoteEndPoint;
+        public PipeReader Input { get; } = new Reader(inner.Input, stats);
+        public PipeWriter Output { get; } = new Writer(inner.Output, stats);
+
+        public ValueTask DisposeAsync()
+        {
+            Interlocked.CompareExchange(ref stats.Closing, Stopwatch.GetTimestamp(), 0);
+            return inner.DisposeAsync();
+        }
+    }
+
+    private sealed class Reader(PipeReader inner, StreamStats stats) : PipeReader
+    {
+        private long _ready = stats.Opened;
+        private long _returned;
+        private ReadOnlySequence<byte> _lease;
+
+        public override void CancelPendingRead() => inner.CancelPendingRead();
+        public override void Complete(Exception? exception = null) => inner.Complete(exception);
+        public override ValueTask CompleteAsync(Exception? exception = null) => inner.CompleteAsync(exception);
+
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        public override async ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            var started = Stopwatch.GetTimestamp();
+            ReadResult result;
+            try
+            {
+                result = await inner.ReadAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not InvalidOperationException)
+            {
+                // A rejected overlapping read must leave the current lease untouched.
+                _ready = Record(started, 0, ex is OperationCanceledException ? "canceled" : "faulted");
+                throw;
+            }
+            Borrow(started, result);
+            return result;
+        }
+
+        public override bool TryRead(out ReadResult result)
+        {
+            var started = Stopwatch.GetTimestamp();
+            if (!inner.TryRead(out result))
+                return false;
+            Borrow(started, result);
+            return true;
+        }
+
+        private void Borrow(long started, ReadResult result)
+        {
+            _lease = result.Buffer;
+            _returned = Record(started, _lease.Length, result.IsCanceled ? "canceled" : result.IsCompleted ? "eof" : "ok");
+        }
+
+        private long Record(long started, long available, string outcome)
+        {
+            var finished = Stopwatch.GetTimestamp();
+            stats.ReadGap.Add(_ready, started, stats.ConsumedBytes, 0);
+            stats.ReadWait.Add(started, finished, stats.ConsumedBytes, available, outcome);
+            return finished;
+        }
+
+        public override void AdvanceTo(SequencePosition consumed) => AdvanceTo(consumed, consumed);
+
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined)
+        {
+            var advanced = Stopwatch.GetTimestamp();
+            long bytes;
+            try
+            {
+                // A suffix may be returned again. Only count the consumed prefix.
+                bytes = _lease.Slice(0, consumed).Length;
+            }
+            finally
+            {
+                _lease = default;
+                inner.AdvanceTo(consumed, examined);
+            }
+            stats.ReadHeld.Add(_returned, advanced, stats.ConsumedBytes, bytes);
+            stats.ConsumedBytes += bytes;
+            stats.LastAdvance = _ready = advanced;
+        }
+    }
+
+    private sealed class Writer(PipeWriter inner, StreamStats stats) : PipeWriter
+    {
+        public override bool CanGetUnflushedBytes => inner.CanGetUnflushedBytes;
+        public override long UnflushedBytes => inner.UnflushedBytes;
+        public override Memory<byte> GetMemory(int sizeHint = 0) => inner.GetMemory(sizeHint);
+        public override Span<byte> GetSpan(int sizeHint = 0) => inner.GetSpan(sizeHint);
+        public override void Advance(int bytes) => inner.Advance(bytes);
+        public override void CancelPendingFlush() => inner.CancelPendingFlush();
+        public override void Complete(Exception? exception = null) => inner.Complete(exception);
+        public override ValueTask CompleteAsync(Exception? exception = null) => inner.CompleteAsync(exception);
+
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        public override async ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default)
+        {
+            var bytes = inner.UnflushedBytes;
+            var outcome = "faulted";
+            var started = Stopwatch.GetTimestamp();
+            try
+            {
+                var result = await inner.FlushAsync(cancellationToken).ConfigureAwait(false);
+                outcome = result.IsCanceled ? "canceled" : "ok";
+                return result;
+            }
+            catch (OperationCanceledException)
+            {
+                outcome = "canceled";
+                throw;
+            }
+            finally
+            {
+                var finished = Stopwatch.GetTimestamp();
+                var previous = stats.LastFlush == 0 ? stats.Opened : stats.LastFlush;
+                stats.FlushGap.Add(previous, started, stats.FlushedBytes, bytes);
+                stats.FlushWait.Add(started, finished, stats.FlushedBytes, bytes, outcome);
+                // Successful completion of the local stream write says nothing about peer ACKs.
+                if (outcome == "ok")
+                    stats.FlushedBytes += bytes;
+                stats.LastFlush = finished;
+            }
+        }
+    }
+}
