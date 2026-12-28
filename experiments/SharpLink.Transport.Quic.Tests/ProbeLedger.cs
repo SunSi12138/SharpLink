@@ -22,6 +22,8 @@ internal sealed class ProbeLedger(int? measuredCount)
     internal sealed record Report(int Started, int Duplicates, int Late, int ActiveAtStop,
         int Active, int Incomplete, long Forced, Receipt[] Calls, ProbeCpu Cpu)
     {
+        public ProbeWindow? Window => ProbeWindow.Selected;
+
         public bool Drained => Duplicates == 0 && Late == 0 && ActiveAtStop == 0 &&
             Active == 0 && Incomplete == 0 && Forced == 0;
     }

@@ -42,8 +42,10 @@ def options():
     parser.add_argument("--dll", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--mode", choices=("smoke", "p99"), required=True)
-    parser.add_argument("--scenario", choices=("paired", "connections", "offloads"), default="paired",
-                        help="Default TCP/QUIC, matched physical connections, or clean-link offload controls")
+    parser.add_argument("--scenario", choices=("paired", "connections", "offloads", "windows"), default="paired",
+                        help="TCP/QUIC, matched connections, virtual offloads, or per-stream vs connection windows")
+    parser.add_argument("--measure-pressure", action="store_true",
+                        help="Record receive buffer overflows separately during offload saturation tests")
     parser.add_argument("--rounds", type=int)
     parser.add_argument("--count", type=int, help="Measured calls per transport and round (multiple of 3)")
     parser.add_argument("--warmup", type=int)
@@ -66,6 +68,8 @@ def options():
             and 0.01 <= args.loss_pct <= 1 and 10 <= args.timeout_seconds <= 1800
             and 1 <= args.seed <= 2**31 - 50):
         parser.error("invalid bounds, see README.md")
+    if args.measure_pressure and args.scenario != "offloads":
+        parser.error("--measure-pressure is only available with --scenario offloads")
     if args.scenario != "paired" and not 2 <= args.sessions <= 16:
         parser.error("connection controls require 2-16 sessions")
     if args.scenario == "offloads":
@@ -237,14 +241,18 @@ def wipe(credential):
 
 
 @contextlib.contextmanager
-def probe(name, dotnet, args, role, transport, folder, ca, port, credential):
+def probe(name, dotnet, args, role, transport, folder, ca, port, credential, window):
     # Only trusted system tools run elevated. Drop all groups and capabilities before
     # running dotnet, with no inherited runner environment or service credentials.
+    settings = () if transport == "tcp" else ("SHARPLINK_QUIC_COUNTERS=1",)
+    if window:
+        require(transport == "quic" and window in WINDOWS, "invalid receive window arm")
+        settings += (f"SHARPLINK_QUIC_WINDOW={window}",)
     command = ns_command(name, "setpriv", f"--reuid={os.getuid()}", f"--regid={os.getgid()}",
                          "--clear-groups", "--bounding-set=-all", "--no-new-privs", "--",
                          system("env"), "-i", f"HOME={Path.home()}", f"PATH={SYSTEM_PATH}",
                          "LANG=C.UTF-8", "DOTNET_NOLOGO=1", "DOTNET_CLI_TELEMETRY_OPTOUT=1",
-                         f"DOTNET_ROOT={dotnet.parent}", system("timeout"), "--kill-after=5s",
+                         f"DOTNET_ROOT={dotnet.parent}", *settings, system("timeout"), "--kill-after=5s",
                          f"{args.timeout_seconds + (60 if role == 'server' else 0)}s",
                          str(dotnet), str(args.dll), role, transport, SERVER, str(port), str(ca))
     if role == "client":
@@ -286,16 +294,16 @@ def wait_ready(proc, folder):
     raise TimeoutError("no READY from server in 30 seconds")
 
 
-def run_pair(names, dotnet, args, transport, folder):
+def run_pair(names, dotnet, args, transport, folder, window):
     with contextlib.ExitStack() as cleanup:
         temp = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="sharplink-ca-", dir="/tmp"))
         credential = bytearray(secrets.token_bytes(32))
         cleanup.callback(wipe, credential)
         ca = Path(temp) / "ca.cer"
-        with probe(names[0], dotnet, args, "server", transport, folder, ca, 0, credential) as server:
+        with probe(names[0], dotnet, args, "server", transport, folder, ca, 0, credential, window) as server:
             port = wait_ready(server, folder)
             require(ca.is_file(), "server did not write a public root certificate")
-            with probe(names[1], dotnet, args, "client", transport, folder, ca, port, credential) as client:
+            with probe(names[1], dotnet, args, "client", transport, folder, ca, port, credential, window) as client:
                 deadline = time.monotonic() + args.timeout_seconds + 10
                 while client.poll() is None:
                     check_signal()
@@ -372,7 +380,28 @@ def cpu_cost(client, server, count):
                 systemUsPerRpc=system, totalUsPerRpc=user + system)
 
 
-def validate(data, args, transport, folder):
+WINDOWS = {"baseline": (16 << 20, 64 << 10), "stream": (16 << 20, 1 << 20),
+           "connection": (64 << 20, 64 << 10)}
+
+
+def validate_counters(cpu, transport, count):
+    for key in ("client", "server"):
+        side = cpu[key]
+        allocated = side["allocatedBytes"]
+        require(type(allocated) is int and allocated > 0, "invalid allocation sample")
+        counters = side["quic"]
+        if transport == "tcp":
+            require(counters is None, "unexpected QUIC counters on TCP")
+            continue
+        require(isinstance(counters, dict) and all(type(n) is int and n >= 0 for n in counters.values()),
+                "missing or non-monotonic MsQuic counters")
+        for k in ("sentDatagrams", "receivedDatagrams", "sendCalls", "receiveEvents",
+                  "applicationSentBytes", "applicationReceivedBytes"):
+            require(counters[k] > 0, f"no observed QUIC traffic for {key} {k}")
+    cpu["allocatedBytesPerRpc"] = (cpu["client"]["allocatedBytes"] + cpu["server"]["allocatedBytes"]) / count
+
+
+def validate(data, args, transport, folder, window):
     expected = dict(transport=transport, count=args.count, sessions=args.sessions, concurrency=args.concurrency,
                     warmup=args.warmup, workload="mixed", errors=0, topologyValid=True, authenticated=True,
                     physicalConnections=1 if transport == "quic" else args.sessions)
@@ -403,6 +432,12 @@ def validate(data, args, transport, folder):
     report = json.loads((folder / "server.stdout").read_text().splitlines()[-1])
     server = validate_server(report, data, args)
     cpu = cpu_cost(data["cpu"], server["cpu"], args.count)
+    validate_counters(cpu, transport, args.count)
+    expected = None
+    if window:
+        connection, stream = WINDOWS[window]
+        expected = dict(connectionBytes=connection, streamBytes=stream)
+    require(data["window"] == server["window"] == expected, "wrong QUIC receive window selection")
     if args.mode == "p99":
         require(cpu["totalUsPerRpc"] > 0, "CPU timer did not advance")
     metrics = {}
@@ -416,8 +451,17 @@ def validate(data, args, transport, folder):
         "metrics": metrics, "server": server, "cpu": cpu, "cipherSuite": suites[0]}
 
 
+def check_offload_link(dropped, protocol, measure_pressure):
+    overflow = protocol["UdpRcvbufErrors"]
+    require(dropped == protocol["UdpSndbufErrors"] == 0 and protocol["UdpInErrors"] == overflow,
+            "unexpected packet loss or UDP errors on virtual link")
+    require(measure_pressure or overflow == 0, "UDP receive queue overflow in clean-link comparison")
+    return overflow
+
+
 def measure(dotnet, args, number, arm):
     transport, _, mode = arm.partition(":")
+    window = mode if args.scenario == "windows" else None
     folder = args.output / f"round-{number:02d}-{arm.replace(':', '-')}"
     folder.mkdir()
     print(f"Starting {folder.name}", flush=True)
@@ -425,7 +469,7 @@ def measure(dotnet, args, number, arm):
         config = configure(names, args, number, folder)
         before = counters(config, folder, "before")
         try:
-            data = run_pair(names, dotnet, args, transport, folder)
+            data = run_pair(names, dotnet, args, transport, folder, window)
         finally:
             after = counters(config, folder, "after")
         delta = {}
@@ -437,8 +481,7 @@ def measure(dotnet, args, number, arm):
             require(min(protocol.values()) >= 0, f"inconsistent protocol counters on {name}")
             stats["protocol"] = protocol
             if args.scenario == "offloads":
-                require(stats["dropped"] == protocol["UdpInErrors"] == protocol["UdpSndbufErrors"] == 0,
-                        f"unexpected loss on clean link {name}")
+                check_offload_link(stats["dropped"], protocol, args.measure_pressure)
             else:
                 require(args.mode == "smoke" or stats["dropped"] > 0, f"no observed drops on {name}")
             tx = {k: after[name]["linkTx"][k] - before[name]["linkTx"][k]
@@ -447,7 +490,8 @@ def measure(dotnet, args, number, arm):
                     f"no egress traffic or unexpected link loss on {name}: {tx}")
             stats["linkTx"] = tx
             delta[direction] = stats
-    result = validate(data, args, transport, folder) | dict(round=number, arm=arm, network=delta)
+    result = validate(data, args, transport, folder, window) | dict(round=number, arm=arm, network=delta)
+    result["receiveBufferOverflows"] = sum(v["protocol"]["UdpRcvbufErrors"] for v in delta.values())
     save(folder / "result.json", result)
     print(json.dumps(result), flush=True)
     return result
@@ -461,7 +505,7 @@ def run_order(scenario, rounds):
     # every order and put each transport in each position twice.
     plan = []
     for i in range(rounds):
-        choices = ["tcp", "quic", "quic-split"]
+        choices = [f"quic:{k}" for k in WINDOWS] if scenario == "windows" else ["tcp", "quic", "quic-split"]
         start = (i // 2) % 3
         order = choices[start:] + choices[:start]
         if i % 2:
@@ -476,6 +520,8 @@ def run_order(scenario, rounds):
 def controls(rows, plan, scenario):
     if scenario == "connections":
         comparisons = [("quic", "tcp"), ("quic-split", "tcp"), ("quic-split", "quic")]
+    elif scenario == "windows":
+        comparisons = [("quic:stream", "quic:baseline"), ("quic:connection", "quic:baseline")]
     else:
         comparisons = [(arm + ":on", arm + ":off") for arm in ("tcp", "quic", "quic-split")]
     require(len(rows) == sum(map(len, plan)), "missing observations")
@@ -489,7 +535,7 @@ def controls(rows, plan, scenario):
         by_arm = {r["arm"]: r for r in group}
         for top, bottom in comparisons:
             a, b = by_arm[top], by_arm[bottom]
-            if scenario == "offloads" or bottom == "quic":
+            if scenario != "connections" or bottom == "quic":
                 require(a["cipherSuite"] == b["cipherSuite"], "cipher changed within controlled comparison")
             ratios = dict(throughput=a["throughput"] / b["throughput"],
                           cpu=a["cpu"]["totalUsPerRpc"] / b["cpu"]["totalUsPerRpc"])
@@ -534,7 +580,7 @@ def main():
     plan = run_order(args.scenario, args.rounds)
     params = {key: value for key, value in vars(args).items() if key not in ("output", "dll")}
     save(args.output / "manifest.json", dict(
-        schema=3, parameters=params, order=plan, load="closed-loop-mixed", latencyUnit="us",
+        schema=4, parameters=params, order=plan, load="closed-loop-mixed", latencyUnit="us",
         utcStart=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), runnerUid=os.getuid(),
         kernel=platform.release(), architecture=platform.machine(), python=platform.python_version(),
         workflowSha=os.environ.get("GITHUB_SHA"), scriptSha256=digest(Path(__file__)),
@@ -561,6 +607,8 @@ def main():
                 report.update(compare(report["rounds"]))
             else:
                 report["comparisons"] = controls(report["rounds"], plan, args.scenario)
+        report["receiveBufferOverflows"] = {r["arm"] + "/" + str(r["round"]): r["receiveBufferOverflows"]
+                                            for r in report["rounds"] if r["receiveBufferOverflows"]}
         report["status"] = "passed"
     except Exception as exc:
         report.update(status="failed", failure=str(exc))

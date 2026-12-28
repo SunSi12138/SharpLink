@@ -83,6 +83,37 @@ class EvidenceTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 runner["controls"](rows, order, scenario)
 
+    def test_receive_pressure_is_not_a_clean_link(self):
+        check = runner["check_offload_link"]
+        data = dict(UdpInErrors=1, UdpRcvbufErrors=1, UdpSndbufErrors=0)
+        self.assertEqual(check(0, data, True), 1)
+        with self.assertRaises(RuntimeError):
+            check(0, data, False)
+        for drops, protocol in [(1, data), (0, data | {"UdpInErrors": 2}), (0, data | {"UdpSndbufErrors": 1})]:
+            with self.assertRaises(RuntimeError):
+                check(drops, protocol, True)
+
+    def test_window_choices_and_telemetry(self):
+        limits = runner["WINDOWS"]
+        self.assertEqual(limits["baseline"], (16 << 20, 64 << 10))
+        self.assertEqual(limits["stream"], (16 << 20, 1 << 20))
+        self.assertEqual(limits["connection"], (64 << 20, 64 << 10))
+        plan = runner["run_order"]("windows", 6)
+        self.assertEqual(len({tuple(v) for v in plan}), 6)
+        for group in plan:
+            self.assertEqual(set(group), {"quic:" + name for name in limits})
+        counters = dict(sentDatagrams=42, receivedDatagrams=43, sendCalls=4, receiveEvents=8,
+                        applicationSentBytes=8192, applicationReceivedBytes=4096, suspectedLostPackets=0)
+        sample = dict(allocatedBytes=192, quic=counters)
+        cpu = dict(client=sample, server=sample)
+        runner["validate_counters"](cpu, "quic", 6)
+        self.assertEqual(cpu["allocatedBytesPerRpc"], 64)
+        with self.assertRaises(RuntimeError):
+            runner["validate_counters"](cpu, "tcp", 6)
+        for bad in (None, counters | {"sendCalls": 0}, counters | {"receivedDatagrams": -1}):
+            with self.assertRaises(RuntimeError):
+                runner["validate_counters"](dict(client=sample, server=sample | {"quic": bad}), "quic", 6)
+
     def test_independent_receipts(self):
         validate = runner["validate_server"]
         args = SimpleNamespace(count=3, warmup=2)

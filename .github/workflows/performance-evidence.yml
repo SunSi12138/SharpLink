@@ -6,7 +6,7 @@ on:
       mode:
         description: Select a performance or transport workload
         type: choice
-        options: [smoke, allocation, tcp-mixed, tls13, quic, quic-controls]
+        options: [smoke, allocation, tcp-mixed, tls13, quic, quic-controls, quic-windows]
         default: smoke
         required: true
       repetitions:
@@ -60,7 +60,7 @@ jobs:
             [[ "$SHARPLINK_MATRIX_REPETITIONS" =~ ^[2-5]$ && "$SOURCE_SHA" != "$GITHUB_SHA" ]]
             echo "TLS_BASELINE_SHA=$SOURCE_SHA" >> "$GITHUB_ENV"
             SOURCE_SHA=
-          elif [[ "$MODE" == quic-controls ]]; then
+          elif [[ "$MODE" == quic-controls || "$MODE" == quic-windows ]]; then
             [[ -z "$SOURCE_SHA" && "$SHARPLINK_MATRIX_REPETITIONS" =~ ^[1-6]$ ]]
           elif [[ "$MODE" == tcp-mixed || "$MODE" == tls13 || "$MODE" == quic ]]; then
             [[ -z "$SOURCE_SHA" && "$SHARPLINK_MATRIX_REPETITIONS" =~ ^[1-5]$ ]]
@@ -138,7 +138,7 @@ jobs:
             --repeat "$SHARPLINK_MATRIX_REPETITIONS" --concurrency 1 8 16 32 64
 
       - name: Compare independent QUIC streams with TCP over TLS
-        if: inputs.mode == 'quic' || inputs.mode == 'quic-controls'
+        if: startsWith(inputs.mode, 'quic')
         env:
           MODE: ${{ inputs.mode }}
         shell: bash
@@ -154,16 +154,25 @@ jobs:
             sha256sum "$dll" >> "$SHARPLINK_MATRIX_OUTPUT/benchmark.sha256"
             dotnet "$dll" smoke | tee "$SHARPLINK_MATRIX_OUTPUT/smoke-$tfm.log"
           done
-          if [[ "$MODE" == quic-controls ]]; then
+          if [[ "$MODE" == quic-controls || "$MODE" == quic-windows ]]; then
             runner=(python3 -B "$project/run-netem.py"
                 --dll "$GITHUB_WORKSPACE/$project/bin/Release/net10.0/SharpLink.Transport.Quic.Tests.dll"
                 --mode p99 --sessions 3 --rounds "$SHARPLINK_MATRIX_REPETITIONS")
+            if [[ "$MODE" == quic-windows ]]; then
+              for concurrency in 16 64; do
+                "${runner[@]}" --scenario windows --concurrency "$concurrency" \
+                  --output "$SHARPLINK_MATRIX_OUTPUT/windows-$concurrency"
+              done
+              exit 0
+            fi
             for concurrency in 16 64; do
               "${runner[@]}" --scenario connections --concurrency "$concurrency" \
                 --output "$SHARPLINK_MATRIX_OUTPUT/connections-$concurrency"
             done
             "${runner[@]}" --scenario offloads --concurrency 64 --count 12000 --warmup 1500 \
-              --output "$SHARPLINK_MATRIX_OUTPUT/offloads-64"
+              --measure-pressure --output "$SHARPLINK_MATRIX_OUTPUT/pressure-64"
+            "${runner[@]}" --scenario offloads --concurrency 4 --count 6000 --warmup 600 \
+              --output "$SHARPLINK_MATRIX_OUTPUT/offloads-4"
             exit 0
           fi
           for sessions in 1 3; do

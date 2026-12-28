@@ -31,7 +31,8 @@ public sealed class QuicServerTransportListener : IServerTransportListener
 
     /// <summary>Binds a UDP endpoint. The caller retains the certificate for the listener lifetime.</summary>
     public static async ValueTask<QuicServerTransportListener> ListenAsync(
-        IPEndPoint endpoint, X509Certificate2 certificate, CancellationToken cancellationToken = default)
+        IPEndPoint endpoint, X509Certificate2 certificate, CancellationToken cancellationToken = default,
+        QuicReceiveWindowSizes? initialWindows = null)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
         ArgumentNullException.ThrowIfNull(certificate);
@@ -49,6 +50,7 @@ public sealed class QuicServerTransportListener : IServerTransportListener
             {
                 DefaultCloseErrorCode = 0,
                 DefaultStreamErrorCode = QuicTransport.StreamError,
+                InitialReceiveWindowSizes = initialWindows ?? new(),
                 MaxInboundBidirectionalStreams = SessionLimitPerConnection,
                 MaxInboundUnidirectionalStreams = 0,
                 HandshakeTimeout = QuicTransport.HandshakeTimeout,

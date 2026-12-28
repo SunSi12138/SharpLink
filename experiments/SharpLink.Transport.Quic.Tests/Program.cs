@@ -79,7 +79,8 @@ internal static class Program
         else if (!IPAddress.IsLoopback(endpoint.Address))
             throw new InvalidOperationException("Missing non-loopback server authentication.");
         if (transport is "quic" or "quic-split")
-            builder.UseTransport(await QuicServerTransportListener.ListenAsync(endpoint, certificate, token));
+            builder.UseTransport(await QuicServerTransportListener.ListenAsync(
+                endpoint, certificate, token, ProbeWindow.Selected?.Create()));
         else
             builder.UseTcp(endpoint.Port, new SslServerAuthenticationOptions
             {
@@ -164,7 +165,7 @@ internal static class Program
         for (var i = 0; i < factoryCount; i++)
             factory.Factories.Add(transport == "tcp"
                 ? new SocketClientTransportFactory(endpoint, tlsOptions: TestCertificates.ClientTls(root))
-                : new QuicClientTransportFactory(endpoint, "localhost", root));
+                : new QuicClientTransportFactory(endpoint, "localhost", root, ProbeWindow.Selected?.Create()));
         await using var client = builder.UseTransport(factory)
             .UseRequestTimeout(TimeSpan.FromSeconds(15))
             .UseConnectionPool(pool => pool.MinConnections = pool.MaxConnections = sessions).Build();
@@ -250,7 +251,7 @@ internal static class Program
             physicalConnections, sessionIds, callsPerServerSession, topologyValid, concurrency, workload, warmup, count, errors,
             connectUs, prepareUs, firstCallUs, elapsedSeconds, throughput = sample.Length / elapsedSeconds,
             p50Us = Percentile(0.5), p95Us = Percentile(0.95), p99Us = Percentile(0.99), latencyUs, operations,
-            serverSessionIds, cipherSuites, cpu
+            serverSessionIds, cipherSuites, cpu, window = ProbeWindow.Selected
         }, JsonSerializerOptions.Web));
         return errors == 0 && topologyValid && sample.Length == count && cipherSuites.Length == sessions ? 0 : 1;
     }
