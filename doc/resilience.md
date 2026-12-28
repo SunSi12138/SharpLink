@@ -4,6 +4,13 @@
 
 默认每 endpoint 一条连接。`UseConnectionPool` 可设置 `MinConnections` 和 `MaxConnections`，范围 1–64。`ConnectAsync` 建立最小连接数，压力下最多扩展到最大值。Streaming 在开始后固定到一条连接，不跨连接迁移。
 
+固定单 endpoint 可以通过 `UseConnectionPool` 设置 `MaxConcurrentInitialConnections`，默认值为 1，范围为 1–64。
+首次建池按这个上限分批，每次尝试包含传输建连和 SharpLink 握手。例如，最小连接数为 5、并行度为 2 时，依次启动 2、2、1 条连接。
+设置为大于 1 的值前，请确认传输工厂与凭据提供程序允许并发调用。运行时扩池和断线重连沿用各自的调度方式。
+
+每条成功连接独立进入可用快照。等待 `ConnectAsync` 完成可以确认整轮初始化结果。某批出错时，客户端等待已启动的尝试结束，
+按启动顺序选取第一个错误，释放该轮建立的所有连接。取消某个调用方的等待不会取消其他调用方共用的初始化。
+
 ## 静态 endpoint
 
 `UseEndpoints` 接收 1–64 个 endpoint 和按地址创建 transport 的 factory。Builder 在 `Build()` 的

@@ -25,6 +25,7 @@ import time
 KINDS = ("unary", "named", "duplex")
 SHARD_PARENTS = {"quic:split": 3, "quic:shared": 1, "quic:three": 3, "quic:eight": 8}
 DENSITY_SESSIONS = {16: (8, 12, 16), 64: (8, 16, 64)}
+INITIAL_TOPOLOGIES = ("quic:64:8", "quic:64:1", "quic:8:8", "tcp:8:8")
 SERVER = "192.0.2.1"
 CLIENT = "192.0.2.2"
 SYSTEM_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
@@ -46,10 +47,11 @@ def options():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--mode", choices=("smoke", "p99"), required=True)
     parser.add_argument("--scenario", choices=("paired", "connections", "offloads", "windows", "builds", "mapping",
-                                              "fanout", "workers", "cohort", "shards", "density"), default="paired",
+                                              "fanout", "workers", "cohort", "shards", "density", "initial"),
+                        default="paired",
                         help="Compare transports, topology, virtual offloads, receive windows, QUIC builds, session "
-                             "mapping, pool size, worker assignment, prepared pools across builds, QUIC parent counts "
-                             "or sessions per physical connection")
+                             "mapping, pool size, worker assignment, prepared pools across builds, QUIC parent counts, "
+                             "sessions per physical connection or initial connection concurrency")
     parser.add_argument("--baseline-dll", type=Path, help="Reference probe from a compatible build")
     parser.add_argument("--clean-link", action="store_true", help="Compare builds without netem delay or loss")
     parser.add_argument("--measure-pressure", action="store_true",
@@ -69,8 +71,10 @@ def options():
                     warmup=3 if smoke else 30, concurrency=6 if smoke else 16, sessions=3)
     if args.scenario == "shards":
         defaults.update(rounds=4, warmup=0)
-    if args.scenario == "density":
+    if args.scenario in ("density", "initial"):
         defaults.update(rounds=8, warmup=0, sessions=8)
+    if args.scenario == "initial":
+        defaults.update(concurrency=64)
     for key, value in defaults.items():
         if getattr(args, key) is None:
             setattr(args, key, value)
@@ -96,6 +100,11 @@ def options():
                                            and args.concurrency in DENSITY_SESSIONS and args.count == 3000
                                            and args.warmup == 0):
         parser.error("density requires p99, 8 rounds, 8 base sessions, concurrency 16 or 64, 3000 calls and no warmup")
+    if args.scenario == "initial" and not (args.mode == "p99" and args.rounds == 8 and args.sessions == 8
+                                           and args.concurrency == 64 and args.count == 3000 and args.warmup == 0
+                                           and (args.delay_ms, args.loss_pct) == (20, 0.1)):
+        parser.error("initial requires p99, 8 rounds, 8 base sessions, concurrency 64, 3000 calls, no warmup "
+                     "and 20 ms / 0.1% per direction")
     builds = args.scenario in ("builds", "cohort")
     if builds != (args.baseline_dll is not None) or (args.clean_link and args.scenario != "builds"):
         parser.error("builds and cohort require --baseline-dll. Only builds accepts --clean-link")
@@ -285,6 +294,21 @@ def check_density_arm(args, transport):
             "wrong density arm")
 
 
+def initial_arm(transport, sessions, parents, limit):
+    topology = f"{transport}:{sessions}:{parents}"
+    require(topology in INITIAL_TOPOLOGIES and type(limit) is int and limit in (1, 8), "invalid initial arm")
+    return f"{topology}:{limit}"
+
+
+def initial_options(args, arm):
+    result = copy(args)
+    transport, sessions, parents, limit = arm.split(":")
+    result.sessions, result.parents, result.initial = map(int, (sessions, parents, limit))
+    require(args.concurrency == 64 and arm == initial_arm(transport, result.sessions, result.parents, result.initial),
+            "wrong initial arm")
+    return result
+
+
 def probe_settings(args, role, transport, window):
     settings = () if transport == "tcp" else ("SHARPLINK_QUIC_COUNTERS=1",)
     if window:
@@ -292,8 +316,13 @@ def probe_settings(args, role, transport, window):
         settings += (f"SHARPLINK_QUIC_WINDOW={window}",)
     if args.scenario == "workers" and role == "client" and args.policy != "balanced":
         settings += (f"SHARPLINK_QUIC_MAPPING={args.policy}/0",)
-    if args.scenario in ("shards", "density"):
-        if args.scenario == "density":
+    if args.scenario in ("shards", "density", "initial"):
+        if args.scenario == "initial":
+            initial_arm(transport, args.sessions, args.parents, args.initial)
+            require(not window and args.concurrency == 64, "wrong initial control")
+            if role == "client":
+                settings += (f"SHARPLINK_QUIC_INITIAL={args.initial}",)
+        elif args.scenario == "density":
             check_density_arm(args, transport)
             require(not window, "unexpected window in density control")
         else:
@@ -565,15 +594,19 @@ def validate_mapping(data, args, accepted=None):
 
 
 def validate_topology(data, args, transport):
-    parents = args.parents if args.scenario in ("shards", "density") else (1 if transport == "quic" else args.sessions)
+    parents = (args.parents if args.scenario in ("shards", "density", "initial")
+               else (1 if transport == "quic" else args.sessions))
     expected = dict(transport=transport, count=args.count, sessions=args.sessions, concurrency=args.concurrency,
                     warmup=args.warmup, workload="mixed", errors=0, topologyValid=True, authenticated=True,
                     physicalConnections=parents)
     if args.scenario == "shards":
         require(transport == "quic", "shards requires QUIC")
         expected.update(dialAttempts=args.sessions, streamsOpened=args.sessions, workers=None)
-    if args.scenario == "density":
-        check_density_arm(args, transport)
+    if args.scenario in ("density", "initial"):
+        if args.scenario == "initial":
+            initial_arm(transport, args.sessions, args.parents, args.initial)
+        else:
+            check_density_arm(args, transport)
         expected.update(dialAttempts=args.sessions, streamsOpened=None if transport == "tcp" else args.sessions,
                         mapping=None, workers=None)
     for name, value in expected.items():
@@ -587,9 +620,39 @@ def validate_topology(data, args, transport):
             "incomplete measured session coverage")
     if transport != "tcp":
         validate_streams(ids, hits, transport, args.sessions, parents)
-    elif args.scenario == "density":
+    elif args.scenario in ("density", "initial"):
         require(all(isinstance(item, str) and re.fullmatch(r"[0-9a-f]{32}", item) for item in (*ids, *hits)),
                 "invalid TCP session ID")
+
+
+def validate_initial(data, report, args):
+    startup = data.get("initial")
+    require(isinstance(startup, dict) and type(startup["maxConcurrentInitialConnections"]) is int
+            and startup["maxConcurrentInitialConnections"] == args.initial, "wrong initial concurrency")
+    ready = startup["readyBeforeDial"]
+    # Before a new batch starts all preceding batches must already be ready.
+    # Within the batch a fast handshake can finish before the next dial starts.
+    require(isinstance(ready, list) and len(ready) == args.sessions and
+            all(type(r) is int and i // args.initial * args.initial <= r <= i for i, r in enumerate(ready))
+            and sorted(ready) == ready, "invalid initial batch readiness")
+    peak = max(i + 1 - r for i, r in enumerate(ready))
+    require(args.initial == 1 or peak > 1, "no overlapping initial handshakes")
+    ticks = [startup[k] for k in ("connectStarted", "connectedAt", "preparedAt", "firstCallFinished",
+                                  "measuredStarted", "measuredFinished")]
+    require(all(type(t) is int and t > 0 for t in ticks) and all(a < b for a, b in zip(ticks, ticks[1:])),
+            "overlapping or empty startup intervals")
+    hz = data["clockHz"]
+    require(type(hz) is int and hz == report["clockHz"] > 0, "wrong initial clock")
+    for i, key in enumerate(("connectUs", "prepareUs", "firstCallUs")):
+        value = data[key]
+        require(type(value) in (float, int) and value > 0 and math.isclose(
+            value, (ticks[i + 1] - ticks[i]) * 1e6 / hz, rel_tol=0, abs_tol=0.11), f"wrong {key} interval")
+    first = [call["started"] for call in report["calls"] if call["id"] == -1]
+    require(len(first) == 1 and ticks[2] <= first[0] <= ticks[3], "first call outside startup interval")
+    require(ticks[4] <= min(data["started"]) and max(data["finished"]) <= ticks[5] and
+            math.isclose(data["elapsedSeconds"], (ticks[5] - ticks[4]) / hz, rel_tol=0, abs_tol=1.1e-7),
+            "wrong mixed measurement interval")
+    return dict(maxConcurrentInitialConnections=args.initial, peakInitialConnections=peak)
 
 
 def validate(data, args, transport, folder, window):
@@ -624,9 +687,10 @@ def validate(data, args, transport, folder, window):
         else:
             validate_mapping(data, args)
     cpu = cpu_cost(data["cpu"], server["cpu"], args.count)
-    if args.scenario == "density":
+    if args.scenario in ("density", "initial"):
         require(math.isclose(data["elapsedSeconds"], cpu["client"]["elapsedMs"] / 1000),
                 "throughput interval differs from client measurement window")
+    initial = validate_initial(data, report, args) if args.scenario == "initial" else {}
     validate_counters(cpu, transport, args.count)
     expected = None
     if window:
@@ -643,7 +707,7 @@ def validate(data, args, transport, folder, window):
     return {key: data[key] for key in ("runtime", "transport", "physicalConnections", "callsPerServerSession",
                                       "elapsedSeconds", "throughput", "connectUs", "prepareUs", "firstCallUs",
                                       "errors", "authenticated", "topologyValid")} | {
-        "metrics": metrics, "server": server, "cpu": cpu, "cipherSuite": suites[0]}
+        "metrics": metrics, "server": server, "cpu": cpu, "cipherSuite": suites[0], **initial}
 
 
 def check_udp_errors(protocol):
@@ -699,6 +763,8 @@ def measure(dotnet, args, number, arm):
         args.sessions = {"single": 1, "pool": args.sessions, "wide": args.concurrency}[mode]
     if args.scenario == "shards":
         args = shard_options(args, arm)
+    if args.scenario == "initial":
+        args = initial_options(args, arm)
     if args.scenario == "density":
         args = copy(args)
         args.parents = 8
@@ -736,14 +802,14 @@ def measure(dotnet, args, number, arm):
             stats["linkTx"] = tx
             delta[direction] = stats
     result = validate(data, args, transport, folder, window) | dict(round=number, arm=arm, network=delta)
-    if args.scenario in ("fanout", "workers", "cohort", "shards", "density"):
+    if args.scenario in ("fanout", "workers", "cohort", "shards", "density", "initial"):
         result["pool"] = pool_load(data)
         if mode == "owned":
             require(result["pool"]["peakCallsPerSession"] == 1, "worker failed to isolate concurrent calls")
     result["receiveBufferOverflows"] = sum(v["protocol"]["UdpRcvbufErrors"] for v in delta.values())
-    if args.scenario in ("builds", "cohort", "shards", "density"):
+    if args.scenario in ("builds", "cohort", "shards", "density", "initial"):
         result["probeSha256"] = digest(args.dll)
-    if args.scenario == "density":
+    if args.scenario in ("density", "initial"):
         result.update(concurrency=data["concurrency"], dialAttempts=data["dialAttempts"],
                       streamsOpened=data["streamsOpened"])
     save(folder / "result.json", result)
@@ -755,13 +821,24 @@ def run_order(scenario, rounds, concurrency=None):
     if scenario == "paired":
         return [["tcp", "quic"] if i % 2 == 0 else ["quic", "tcp"] for i in range(rounds)]
 
-    if scenario in ("shards", "density"):
+    if scenario in ("shards", "density", "initial"):
         # A balanced Latin square. Each arm occupies every position and
         # immediately precedes every other arm once per four-round block.
         require(rounds == 8 or (scenario == "shards" and rounds == 4), "incomplete topology control")
-        arms = list(SHARD_PARENTS if scenario == "shards" else density_arms(concurrency))
-        return [[arms[(start + step) % 4] for step in (0, 1, 3, 2)]
+        if scenario == "initial":
+            require(concurrency == 64, "wrong initial concurrency")
+            arms = INITIAL_TOPOLOGIES
+        else:
+            arms = list(SHARD_PARENTS if scenario == "shards" else density_arms(concurrency))
+        plan = [[arms[(start + step) % 4] for step in (0, 1, 3, 2)]
                 for start in (0, 2, 1, 3) * (rounds // 4)]
+        if scenario == "initial":
+            # Keep each topology's pair adjacent. Invert every pair in the
+            # second block so each of the eight arms occupies every slot once.
+            return [[f"{arm}:{limit}" for arm in order
+                     for limit in ((8, 1) if (i + i // 4) % 2 else (1, 8))]
+                    for i, order in enumerate(plan)]
+        return plan
     if scenario == "mapping":
         # Alternate which physical topology is first. Exercise all six policy orders.
         policies = ["balanced", "striped", "isolated"]
@@ -823,6 +900,17 @@ def controls(rows, plan, scenario):
         require(len({row["probeSha256"] for row in rows}) == 1, "probe changed during shard comparison")
         comparisons = [("quic:three", "quic:split"), ("quic:three", "quic:shared"),
                        ("quic:eight", "quic:three"), ("quic:eight", "quic:split")]
+    elif scenario == "initial":
+        require(plan == run_order("initial", len(plan), 64), "unbalanced initial order")
+        require(len({row["probeSha256"] for row in rows}) == 1, "probe changed during initial comparison")
+        require(len({row["cipherSuite"] for row in rows}) == 1, "cipher changed during initial comparison")
+        for row in rows:
+            limit = row["maxConcurrentInitialConnections"]
+            peak = row["peakInitialConnections"]
+            require(row["concurrency"] == 64 and row["arm"] == initial_arm(
+                row["transport"], row["pool"]["sessions"], row["physicalConnections"], limit)
+                and type(peak) is int and min(2, limit) <= peak <= limit, "initial result does not match its arm")
+        comparisons = [(f"{arm}:8", f"{arm}:1") for arm in INITIAL_TOPOLOGIES]
     elif scenario == "density":
         require(rows, "missing density observations")
         concurrency = rows[0]["concurrency"]
@@ -860,12 +948,12 @@ def controls(rows, plan, scenario):
                 require(a["cipherSuite"] == b["cipherSuite"], "cipher changed within controlled comparison")
             ratios = dict(throughput=ratio(a["throughput"], b["throughput"]),
                           cpu=ratio(a["cpu"]["totalUsPerRpc"], b["cpu"]["totalUsPerRpc"]))
-            if scenario == "density":
+            if scenario in ("density", "initial"):
                 ratios["connect"] = ratio(a["connectUs"], b["connectUs"])
                 ratios["firstCall"] = ratio(a["firstCallUs"], b["firstCallUs"])
-            if scenario in ("cohort", "shards", "density"):
+            if scenario in ("cohort", "shards", "density", "initial"):
                 ratios["preparation"] = ratio(a["prepareUs"], b["prepareUs"])
-            if scenario in ("builds", "cohort", "shards", "density"):
+            if scenario in ("builds", "cohort", "shards", "density", "initial"):
                 ratios["allocated"] = ratio(a["cpu"]["allocatedBytesPerRpc"], b["cpu"]["allocatedBytesPerRpc"])
             for kind in KINDS:
                 ratios[kind + "P99"] = ratio(a["metrics"][kind]["p99Us"], b["metrics"][kind]["p99Us"])
@@ -908,7 +996,7 @@ def main():
     plan = run_order(args.scenario, args.rounds, args.concurrency)
     params = {key: value for key, value in vars(args).items() if key not in ("output", "dll", "baseline_dll")}
     save(args.output / "manifest.json", dict(
-        schema=11, parameters=params, order=plan, load="closed-loop-mixed", latencyUnit="us",
+        schema=12, parameters=params, order=plan, load="closed-loop-mixed", latencyUnit="us",
         utcStart=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), runnerUid=os.getuid(),
         kernel=platform.release(), architecture=platform.machine(), python=platform.python_version(),
         workflowSha=os.environ.get("GITHUB_SHA"), scriptSha256=digest(Path(__file__)),
@@ -945,7 +1033,7 @@ def main():
                 report.update(compare(report["rounds"]))
             else:
                 report["comparisons"] = controls(report["rounds"], plan, args.scenario)
-                if args.scenario == "density":
+                if args.scenario in ("density", "initial"):
                     report["cipherSuite"] = report["rounds"][0]["cipherSuite"]
         report["receiveBufferOverflows"] = {r["arm"] + "/" + str(r["round"]): r["receiveBufferOverflows"]
                                             for r in report["rounds"] if r["receiveBufferOverflows"]}

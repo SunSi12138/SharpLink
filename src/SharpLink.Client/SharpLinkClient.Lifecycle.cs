@@ -14,9 +14,10 @@ internal sealed partial class SharpLinkClient
             return _cluster.ConnectAsync(cancellationToken, out credential);
 
         Task connectTask;
+        TaskCompletionSource? launch = null;
         lock (_stateGate)
         {
-            if (DialPhase == ClientDialPhase.Ready)
+            if (DialPhase == ClientDialPhase.Ready && PendingInitialBatch is null)
                 return ValueTask.CompletedTask;
             if (DialPhase is ClientDialPhase.Draining or ClientDialPhase.Stopped ||
                 _shutdownCts.IsCancellationRequested)
@@ -34,7 +35,9 @@ internal sealed partial class SharpLinkClient
                 // The initialization attempt belongs to the client. A caller may cancel only its
                 // WaitAsync below; shutdown remains the operation's lifetime boundary.
                 var origin = BeginCredentialAttempt();
-                var initial = ConnectInitialAsync(CancellationToken.None, origin);
+                if (_connectionPoolOptions.MaxConcurrentInitialConnections > 1)
+                    launch = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                var initial = ConnectInitialAsync(CancellationToken.None, origin, launch?.Task);
                 (_connectTask, _initialCredential) = (initial, origin);
                 TrackFrameworkTask(
                     _connectTask,
@@ -44,47 +47,17 @@ internal sealed partial class SharpLinkClient
             (connectTask, credential) = (_connectTask, _initialCredential);
         }
 
+        // Publish the shared task before parallel handshakes can trigger recovery or refresh.
+        launch?.SetResult();
         return cancellationToken.CanBeCanceled
             ? new ValueTask(connectTask.WaitAsync(cancellationToken))
             : new ValueTask(connectTask);
     }
 
-    private async Task ConnectInitialAsync(CancellationToken cancellationToken, CredentialAttempt? credential)
-    {
-        var connected = new List<ClientConnection>(_connectionPoolOptions.MinConnections);
-        try
-        {
-            for (var index = 0; index < _connectionPoolOptions.MinConnections; index++)
-                connected.Add(await ConnectOneAsync(cancellationToken, credential).ConfigureAwait(false));
-            PublishReadyState();
-        }
-        catch (Exception connectException)
-        {
-            List<Exception>? cleanupExceptions = null;
-            for (var index = 0; index < connected.Count; index++)
-            {
-                RemoveReadyConnection(connected[index]);
-                try
-                {
-                    await connected[index].DisposeAsync().ConfigureAwait(false);
-                }
-                catch (Exception cleanupException)
-                {
-                    (cleanupExceptions ??= []).Add(cleanupException);
-                }
-            }
-            if (!_shutdownCts.IsCancellationRequested)
-                TransitionTo(ClientDialPhase.Faulted);
-            if (cleanupExceptions is not null)
-            {
-                cleanupExceptions.Insert(0, connectException);
-                throw new AggregateException(cleanupExceptions);
-            }
-            throw;
-        }
-    }
-
-    private async Task<ClientConnection> ConnectOneAsync(CancellationToken cancellationToken, CredentialAttempt? credential)
+    private async Task<ClientConnection?> ConnectOneAsync(
+        CancellationToken cancellationToken,
+        CredentialAttempt? credential,
+        bool initialBatch = false)
     {
         using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(
             cancellationToken,
@@ -122,16 +95,21 @@ internal sealed partial class SharpLinkClient
                 exception ?? CreateConnectionClosedException("Transport closed."));
 
             Exception? poolException = null;
+            TaskCompletionSource<bool>? published = null;
+            var surplus = false;
             lock (_poolGate)
             {
-                if (_shutdownCts.IsCancellationRequested ||
-                    DialPhase is ClientDialPhase.Stopped)
+                if (_poolStopping || _shutdownCts.IsCancellationRequested || Volatile.Read(ref _stopStarted) != 0)
                 {
                     poolException = CreateConnectionClosedException("Client stopped while connecting.");
                 }
                 else if (CountReadyConnectionsLocked() >= _connectionPoolOptions.MaxConnections)
                 {
-                    poolException = new InvalidOperationException("The connection pool is already at capacity.");
+                    // Runtime sizing can lower the cap while the batch is handshaking.
+                    if (initialBatch)
+                        surplus = true;
+                    else
+                        poolException = new InvalidOperationException("The connection pool is already at capacity.");
                 }
                 else
                 {
@@ -149,21 +127,45 @@ internal sealed partial class SharpLinkClient
                     }
                     if (poolException is not null)
                         goto PublicationFailed;
-                    readySession.NotifyConnected();
-                    TrackFrameworkTask(
-                        RunHeartbeatSendLoopAsync(clientConnection, sessionCts.Token),
+                    if (initialBatch)
+                        published = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                    else
+                        readySession.NotifyConnected();
+                    var token = sessionCts.Token;
+                    TrackFrameworkTask(published is null
+                        ? RunHeartbeatSendLoopAsync(clientConnection, token)
+                        : StartInitialSessionLoopAsync(published.Task, clientConnection, token, heartbeat: true),
                         "HeartbeatSendLoop");
-                    TrackFrameworkTask(
-                        RunProcessRequestLoopAsync(clientConnection, sessionCts.Token),
+                    TrackFrameworkTask(published is null
+                        ? RunProcessRequestLoopAsync(clientConnection, token)
+                        : StartInitialSessionLoopAsync(published.Task, clientConnection, token, heartbeat: false),
                         "ProcessRequestLoop");
                 PublicationFailed:;
                 }
             }
-            if (poolException is not null)
+            if (published is not null)
+            {
+                try
+                {
+                    readySession.NotifyConnected();
+                }
+                catch (Exception error)
+                {
+                    RemoveReadyConnection(clientConnection);
+                    poolException = error;
+                }
+                finally
+                {
+                    published.SetResult(poolException is null);
+                }
+            }
+            if (poolException is not null || surplus)
             {
                 session = null;
                 await clientConnection.DisposeAsync().ConfigureAwait(false);
-                throw poolException;
+                if (poolException is not null)
+                    throw poolException;
+                return null;
             }
             session = null;
             return clientConnection;
