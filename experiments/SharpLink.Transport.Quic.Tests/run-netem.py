@@ -338,6 +338,12 @@ def validate_timeline(data, server, count):
     for call in server["calls"]:
         require(type(call["started"]) is type(call["finished"]) is int and
                 0 < call["started"] <= call["finished"], "invalid server clock")
+        i = call["id"]
+        require(type(i) is int and i < count, "invalid timeline operation ID")
+        if i >= 0 and data["failures"][i] is None:
+            # Both peers use the same host clock. The reply can race handler cleanup.
+            require(data["started"][i] <= call["started"] <= data["finished"][i],
+                    f"server dispatch outside client interval at {i}")
 
 
 def run_pair(names, dotnet, args, transport, folder, window):
@@ -461,18 +467,24 @@ def validate_io(records, sessions):
             "I/O sessions differ from delivered sessions")
     for stream in records:
         require(stream["consumedBytes"] > 0 and stream["flushedBytes"] > 0, "missing I/O")
+        require(0 < stream["opened"] <= min(stream["lastAdvance"], stream["lastFlush"]),
+                "invalid stream clock")
+        require(stream["readGap"]["count"] == stream["readWait"]["count"] >= stream["readHeld"]["count"]
+                and stream["flushGap"]["count"] == stream["flushWait"]["count"], "inconsistent I/O counts")
         for key in ("readWait", "readHeld", "readGap", "flushWait", "flushGap"):
             bucket = stream[key]
             intervals = bucket["longest"]
-            require(0 < len(intervals) <= 8 and bucket["count"] >= len(intervals), "missing I/O intervals")
+            require(0 < len(intervals) == min(8, bucket["count"]), "missing I/O intervals")
             times = [x["finished"] - x["started"] for x in intervals]
             require(min(times) >= 0 and times == sorted(times, reverse=True) and sum(times) <= bucket["ticks"],
                     f"invalid {key} intervals")
             for sample in intervals:
-                require(min(sample["beforeBytes"], sample["bytes"]) >= 0, "invalid I/O byte count")
+                total = stream["consumedBytes" if key.startswith("read") else "flushedBytes"]
+                require(stream["opened"] <= sample["started"] and 0 <= sample["beforeBytes"] <= total
+                        and sample["bytes"] >= 0, "invalid I/O progress")
 
 
-def validate_mapping(data, args):
+def validate_mapping(data, args, accepted=None):
     mapping = data["mapping"]
     if args.scenario == "workers" and args.policy != "balanced":
         require(mapping == dict(policy=args.policy, rotation=0), "unexpected worker policy")
@@ -496,6 +508,10 @@ def validate_mapping(data, args):
         require(routes.setdefault(slot, session) == session, f"session changed at call {i}")
         if data["transport"] == "quic":
             require(session.endswith(f"/{4 * slot}"), f"wrong shared stream at call {i}")
+        else:
+            # Each fixed client completes its handshake before the next dial.
+            require(accepted is not None and len(accepted) == 3 and session == accepted[slot],
+                    f"wrong split connection at call {i}")
     require(len(set(routes.values())) == 3, "incomplete dedicated session coverage")
 
 
@@ -512,10 +528,6 @@ def validate(data, args, transport, folder, window):
             "incomplete measured session coverage")
     if transport != "tcp":
         validate_streams(ids, hits, transport, args.sessions)
-    if args.scenario != "builds":
-        validate_mapping(data, args)
-    else:
-        require(data.get("mapping") is None, "mixed routing in build comparison")
     suites = data["cipherSuites"]
     require(len(suites) == args.sessions and len(set(suites)) == 1 and
             suites[0] in ("TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"),
@@ -536,8 +548,13 @@ def validate(data, args, transport, folder, window):
     if args.scenario == "mapping":
         validate_io(data["io"], ids)
         validate_io(report["io"], hits)
+        validate_mapping(data, args, [record["sessionId"] for record in report["io"]])
     else:
         require(data.get("io") is None and report.get("io") is None, "unexpected I/O observer")
+        if args.scenario == "builds":
+            require(data.get("mapping") is None, "mixed routing in build comparison")
+        else:
+            validate_mapping(data, args)
     cpu = cpu_cost(data["cpu"], server["cpu"], args.count)
     validate_counters(cpu, transport, args.count)
     expected = None

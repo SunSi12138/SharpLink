@@ -115,13 +115,17 @@ class EvidenceTests(unittest.TestCase):
         check = runner["validate_io"]
         interval = dict(started=10, finished=12, bytes=50, beforeBytes=0)
         bucket = dict(count=3, ticks=6, longest=[interval, interval, interval])
-        stream = dict(sessionId="a", consumedBytes=50, flushedBytes=80, readWait=bucket,
+        stream = dict(sessionId="a", opened=5, lastAdvance=15, lastFlush=18,
+                      consumedBytes=50, flushedBytes=80, readWait=bucket,
                       readHeld=bucket, readGap=bucket, flushWait=bucket, flushGap=bucket)
         check([stream], ["a"])
         with self.assertRaises(RuntimeError):
             check([stream], ["b"])
-        with self.assertRaises(RuntimeError):
-            check([stream | {"flushGap": bucket | {"ticks": 3}}], ["a"])
+        for change in (dict(flushGap=bucket | {"ticks": 3}), dict(opened=11),
+                       dict(readHeld=bucket | {"longest": [interval]}),
+                       dict(readGap=bucket | {"count": 2, "longest": [interval] * 2})):
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                check([stream | change], ["a"])
 
     def test_class_isolation_and_striping_rotate_streams(self):
         validate = runner["validate_mapping"]
@@ -138,6 +142,12 @@ class EvidenceTests(unittest.TestCase):
                 validate(sample, args)
                 with self.assertRaises(RuntimeError):
                     validate(sample | dict(serverSessionIds=ids[1:] + ids[:1]), args)
+                order = ["a/0", "b/0", "c/0"]
+                split = sample | dict(transport="quic-split",
+                                      serverSessionIds=[order[(s + rotation) % 3] for s in slots])
+                validate(split, args, order)
+                with self.assertRaises(RuntimeError):
+                    validate(split, args, order[1:] + order[:1])
                 with self.assertRaises(RuntimeError):
                     validate(sample | dict(transport="quic-split", serverSessionIds=["p/0"] * 9), args)
 
@@ -204,7 +214,8 @@ class EvidenceTests(unittest.TestCase):
         check = runner["validate_timeline"]
         client = dict(clockHz=10**9, started=[1, 3], finished=[1100, 2000], failures=[None, "callerDeadline"],
                       latencyUs=[1.0, None], errors=1)
-        server = dict(clockHz=10**9, calls=[dict(started=5, finished=100)])
+        server = dict(clockHz=10**9, calls=[dict(id=0, started=5, finished=1200),
+                                          dict(id=1, started=2100, finished=2200)])
         check(client, server, 2)
         for broken in (dict(started=[1]), dict(finished=[0, 100]), dict(clockHz=1),
                        dict(failures=[None, None]), dict(errors=0), dict(latencyUs=[1.0, 2.0]),
@@ -212,7 +223,9 @@ class EvidenceTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 check(client | broken, server, 2)
         with self.assertRaises(RuntimeError):
-            check(client, server | dict(calls=[dict(started=100, finished=99)]), 2)
+            check(client, server | dict(calls=[dict(id=0, started=100, finished=99)]), 2)
+        with self.assertRaises(RuntimeError):
+            check(client | dict(started=[11, 3], finished=[1110, 2000]), server, 2)
 
     def test_independent_receipts(self):
         validate = runner["validate_server"]
