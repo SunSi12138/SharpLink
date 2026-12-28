@@ -291,15 +291,19 @@ internal sealed partial class SharpLinkClient
         {
             ClientConnection? selected = null;
             var leastLoad = long.MaxValue;
-            foreach (var candidate in Volatile.Read(ref _readyConnections))
+            var ready = Volatile.Read(ref _readyConnections);
+            for (var i = 0; i < ready.Length; i++)
             {
-                if (!candidate.CanAcceptCalls || prepared.Find(candidate) is null)
+                var candidate = ready[i];
+                if (!candidate.CanAcceptCalls || !prepared.HasReadyRoute(candidate, i))
                     continue;
                 var load = (long)candidate.ActiveCallCount + candidate.CallAdmissionReservationCount;
                 if (load < leastLoad)
                 {
                     selected = candidate;
                     leastLoad = load;
+                    if (load == 0)
+                        break;
                 }
             }
             if (selected is null)

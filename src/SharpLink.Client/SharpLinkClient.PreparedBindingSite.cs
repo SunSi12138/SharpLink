@@ -33,6 +33,16 @@ internal sealed partial class SharpLinkClient
 
         internal PreparedRoute? Find(ClientConnection connection) => Find(connection, out _);
 
+        internal bool HasReadyRoute(ClientConnection connection, int readyIndex)
+        {
+            // Fixed pools prepare in Ready order. A later snapshot can move a survivor
+            // or reuse its index, so the hint must still match the physical connection.
+            if (_cohort is { } cohort && (uint)readyIndex < (uint)cohort.Length &&
+                cohort[readyIndex].IsReadyOn(connection))
+                return true;
+            return Find(connection) is not null;
+        }
+
         private PreparedRoute? Find(ClientConnection connection, out PreparedContractRoute? route)
         {
             if (_cohort is null)
