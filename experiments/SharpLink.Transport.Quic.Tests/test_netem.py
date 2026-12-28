@@ -161,6 +161,14 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             runner["controls"](rows, order, "builds")
 
+    def test_netem_loss_cannot_explain_local_udp_errors(self):
+        check = runner["check_udp_errors"]
+        data = dict(UdpInErrors=3, UdpRcvbufErrors=3, UdpSndbufErrors=0)
+        self.assertEqual(check(data), 3)
+        for field in data:
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                check(data | {field: data[field] + 1})
+
     def test_receive_pressure_is_not_a_clean_link(self):
         check = runner["check_offload_link"]
         data = dict(UdpInErrors=1, UdpRcvbufErrors=1, UdpSndbufErrors=0)
@@ -221,6 +229,7 @@ class EvidenceTests(unittest.TestCase):
                           receipt(-3, "named", "a", 8, 8), receipt(2, "duplex", "a", 8, 0, 8),
                           receipt(0, "unary", "a"), receipt(1, "named", "b", 8, 8)])
         self.assertEqual(validate(report, data, args)["measuredPerSession"], data["callsPerServerSession"])
+        self.assertEqual(validate(report, data, args)["warmupPerSession"], {"a": 2})
         for field in ("duplicates", "late", "activeAtStop", "active", "incomplete", "forced"):
             with self.subTest(field=field), self.assertRaises(RuntimeError):
                 validate(report | {field: 1}, data, args)

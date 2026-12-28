@@ -386,6 +386,7 @@ def validate_server(report, data, args):
     require(len(sessions) == args.count, "missing per-call session IDs")
     counts = {"unary": (0, 0, 0), "named": (8, 8, 0), "duplex": (8, 0, 8)}
     hits = Counter()
+    warm = Counter()
     seen = set()
     for call in report["calls"]:
         index = call["id"]
@@ -401,8 +402,11 @@ def validate_server(report, data, args):
         if index >= 0:
             require(session == sessions[index], f"session mismatch for operation {index}")
             hits[session] += 1
+        elif index < -1:
+            warm[session] += 1
     require(dict(hits) == data["callsPerServerSession"], "server and client session totals disagree")
-    return {k: v for k, v in report.items() if k not in ("calls", "io")} | {"measuredPerSession": dict(hits)}
+    return {k: v for k, v in report.items() if k not in ("calls", "io")} | {
+        "measuredPerSession": dict(hits), "warmupPerSession": dict(warm)}
 
 
 def validate_streams(client, server, transport, count):
@@ -554,10 +558,16 @@ def validate(data, args, transport, folder, window):
         "metrics": metrics, "server": server, "cpu": cpu, "cipherSuite": suites[0]}
 
 
-def check_offload_link(dropped, protocol, measure_pressure):
+def check_udp_errors(protocol):
     overflow = protocol["UdpRcvbufErrors"]
-    require(dropped == protocol["UdpSndbufErrors"] == 0 and protocol["UdpInErrors"] == overflow,
-            "unexpected packet loss or UDP errors on virtual link")
+    require(protocol["UdpSndbufErrors"] == 0 and protocol["UdpInErrors"] == overflow,
+            "UDP send failure or unexplained receive loss")
+    return overflow
+
+
+def check_offload_link(dropped, protocol, measure_pressure):
+    require(dropped == 0, "unexpected packet loss on virtual link")
+    overflow = check_udp_errors(protocol)
     require(measure_pressure or overflow == 0, "UDP receive queue overflow in clean-link comparison")
     return overflow
 
@@ -616,6 +626,7 @@ def measure(dotnet, args, number, arm):
             if args.seed is None:
                 check_offload_link(stats["dropped"], protocol, args.measure_pressure)
             else:
+                check_udp_errors(protocol)
                 require(args.mode == "smoke" or stats["dropped"] > 0, f"no observed drops on {name}")
             tx = {k: after[name]["linkTx"][k] - before[name]["linkTx"][k]
                   for k in ("bytes", "packets", "dropped", "errors")}
@@ -750,7 +761,7 @@ def main():
     plan = run_order(args.scenario, args.rounds)
     params = {key: value for key, value in vars(args).items() if key not in ("output", "dll", "baseline_dll")}
     save(args.output / "manifest.json", dict(
-        schema=9, parameters=params, order=plan, load="closed-loop-mixed", latencyUnit="us",
+        schema=10, parameters=params, order=plan, load="closed-loop-mixed", latencyUnit="us",
         utcStart=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), runnerUid=os.getuid(),
         kernel=platform.release(), architecture=platform.machine(), python=platform.python_version(),
         workflowSha=os.environ.get("GITHUB_SHA"), scriptSha256=digest(Path(__file__)),
