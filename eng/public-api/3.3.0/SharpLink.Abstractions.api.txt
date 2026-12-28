@@ -676,6 +676,12 @@ namespace SharpLink.Abstractions
         public bool SupportsUnaryInterception { get; init; }
         public bool UsesCallContextValue { get; init; }
     }
+    public sealed class RpcGeneratedSnapshotPool
+    {
+        public void Return(SharpLink.Abstractions.IRpcSizedCodecSnapshot snapshot) { }
+        public SharpLink.Abstractions.IRpcSizedCodecSnapshot? TryRent() { }
+        public static SharpLink.Abstractions.RpcGeneratedSnapshotPool? Create(SharpLink.Abstractions.IRpcCodecProvider provider, int fieldBytes) { }
+    }
     public sealed class RpcGeneratedUnaryInterceptors
     {
         public System.Collections.Generic.IAsyncEnumerable<T> InterceptRequestMessages<T>(System.Collections.Generic.IAsyncEnumerable<T> source, SharpLink.Abstractions.SharpLinkUnaryCallContext context, bool payloadNullable) { }

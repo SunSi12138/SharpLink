@@ -1,4 +1,3 @@
-using System.Collections;
 using System.Collections.Concurrent;
 using System.Reflection;
 
@@ -11,8 +10,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     private const int SnapshotRounds = 6;
 
     // Select /*/*/RuntimeAssemblyIntegrationTests/GeneratedDtoSnapshotPoolsReturnToIdleAndReleaseTheirOwners
-    // explicitly in a dedicated process: the probe forces full collections and inspects the
-    // current BCL's ConcurrentBag layout. It is not part of the normal integration test workload.
+    // explicitly in a dedicated process. The probe forces full collections.
     [Test, Explicit]
     public async Task GeneratedDtoSnapshotPoolsReturnToIdleAndReleaseTheirOwners()
     {
@@ -57,8 +55,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var peer = registry.SnapshotActive().Single();
         var up = DirectionalCreditIntegrationTests.FlowOf(connection.Session, SnapshotWindow);
         var down = DirectionalCreditIntegrationTests.FlowOf(peer.Session, SnapshotWindow);
-        // TCP uses the runtime scheduler, not the two deterministic workers above. Record its
-        // additional return queues rather than assuming the thread pool has a fixed size.
+        // TCP exercises runtime-selected return threads against the same bounded storage.
         var inputs = new TrackedWeakReferences();
         for (var round = 0; round < SnapshotRounds; round++)
         {
@@ -95,7 +92,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
         static void SetWindow(SharpLinkRuntimeOptions options)
             => options.FlowControl.StreamReceiveWindowBytes = SnapshotWindow;
-        static int Count(object bag) => ((ICollection)bag).Count;
+        static int Count(object pool) => SnapshotSlots(pool).Count(static shell => shell is not null);
     }
 
     private static TrackedWeakReferences ExerciseReturnThreads(IRpcSizedCodec<SnapshotParent> codec,
@@ -176,31 +173,34 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         int Sample(string name, object pool)
         {
             var count = 0;
-            foreach (var shell in (IEnumerable)pool)
+            var slots = SnapshotSlots(pool);
+            foreach (var shell in slots)
             {
+                if (shell is null)
+                    continue;
                 Ensure(seen.Add(shell), "Duplicate snapshot return");
-                foreach (var field in shell.GetType().GetFields(BindingFlags.Instance | BindingFlags.Public))
-                    Ensure(field.FieldType.IsValueType || field.GetValue(shell) is null, $"Retained {field.Name}");
+                EnsureEmptySnapshot(shell);
                 owners?.Add(name + " shell", shell);
                 count++;
             }
             Ensure(count == SnapshotPeak, $"Expected {SnapshotPeak} {name} shells after drain, got {count}");
-            var workers = new HashSet<int>();
-            var slots = 0;
-            for (var queue = SnapshotField(pool, "_workStealingQueues"); queue is not null;
-                 queue = ReadSnapshotField(queue, "_nextQueue"))
-            {
-                var array = (Array)SnapshotField(queue, "_array");
-                Ensure(seen.Add(array), "Shared or repeated backing array");
-                owners?.Add(name + " backing", array);
-                slots += array.Length;
-                workers.Add((int)SnapshotField(queue, "_ownerThreadId"));
-            }
-            Ensure(slots >= count && workers.Count != 0, "Missing backing references");
-            Console.WriteLine($"DTO {arm} round={round} {name} shells={count} " +
-                $"queueOwners={workers.Count} ids={string.Join(',', workers.Order())} backingSlots={slots}");
-            return slots;
+            var backing = SnapshotField(pool, "_slots");
+            Ensure(slots.Length == 8 && seen.Add(backing), "Missing or shared bounded backing array");
+            owners?.Add(name + " backing", backing);
+            Console.WriteLine($"DTO {arm} round={round} {name} shells={count} backingSlots={slots.Length}");
+            return slots.Length;
         }
+    }
+
+    private static IRpcSizedCodecSnapshot?[] SnapshotSlots(object pool)
+        => ((Array)SnapshotField(pool, "_slots")).Cast<object>()
+            .Select(slot => (IRpcSizedCodecSnapshot?)ReadSnapshotField(slot, "Value")).ToArray();
+
+    private static void EnsureEmptySnapshot(object shell)
+    {
+        var fields = SnapshotField(shell, "Fields");
+        foreach (var field in fields.GetType().GetFields(BindingFlags.Instance | BindingFlags.Public))
+            Ensure(field.FieldType.IsValueType || field.GetValue(fields) is null, $"Retained {field.Name}");
     }
 
     private static object SnapshotField(object target, string field)
