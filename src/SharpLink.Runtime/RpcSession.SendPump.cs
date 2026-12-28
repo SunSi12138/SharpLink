@@ -63,12 +63,14 @@ internal sealed partial class RpcSession
             TimeProvider timeProvider,
             CancellationToken sessionCancellation,
             Action<IRpcByteBufferWriter> returnBuffer,
-            RpcSession session)
+            RpcSession session,
+            IVectoredWriteTransport? vectoredTransport = null)
         {
             ArgumentNullException.ThrowIfNull(output);
             ArgumentNullException.ThrowIfNull(flushPolicyState);
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxQueuedBytes);
             _output = output;
+            _vectoredTransport = vectoredTransport;
             _flushPolicyState = flushPolicyState;
             _maxQueuedBytes = maxQueuedBytes;
             _normalQueueLimit = maxQueuedBytes - ComputeProgressReserveBytes(maxQueuedBytes);
@@ -567,8 +569,7 @@ internal sealed partial class RpcSession
             if (pending.Count == 0)
                 return;
 
-            WritePendingBatch(pending);
-            var flush = _output.FlushAsync(_sessionCancellation);
+            var flush = WriteAndFlushPendingBatch(pending);
             var result = await flush.ConfigureAwait(false);
             if (result.IsCanceled || result.IsCompleted)
                 throw CreateTransportClosedException();
