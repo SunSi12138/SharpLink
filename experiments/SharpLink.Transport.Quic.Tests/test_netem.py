@@ -341,7 +341,7 @@ class EvidenceTests(unittest.TestCase):
         server = dict(clockHz=10**6, calls=[dict(id=-1, started=115)])
         self.assertEqual(check(data, server, args), dict(maxConcurrentInitialConnections=8, peakInitialConnections=8))
         trial = SimpleNamespace(initial=8, sessions=64, parents=8, scenario="initial", dll="a", baseline_dll="b")
-        entry = dict(caller=1, processor=3, dispatched=True, started=10, finished=50)
+        entry = dict(processor=3, started=10, finished=50)
         entries = [entry] * 5 + [entry | dict(started=50, finished=90)] * 3
 
         def physical(values, config=trial, name="quic"):
@@ -352,7 +352,7 @@ class EvidenceTests(unittest.TestCase):
         for invalid in (None, entries[:-1], entries + [entry], [None] + entries[1:]):
             with self.assertRaises(RuntimeError):
                 physical(invalid)
-        for change in (dict(dispatched=1), dict(processor=False), dict(caller=-1), dict(started=9),
+        for change in (dict(processor=False), dict(processor=-1), dict(started=9),
                        dict(finished=91), dict(finished=10), dict(started=60), dict(started=10.0)):
             with self.subTest(change=change), self.assertRaises(RuntimeError):
                 physical([entry | change] + entries[1:])

@@ -172,7 +172,7 @@ python3 "$project/run-netem.py" --dll "$dll" --mode p99 --scenario initial \
 
 两版都固定 8 条 QUIC 物理连接、初始建连并行上限 8 和业务并发 64，仅测 `quic:8:8:8` 和 `quic:64:8:8`。双向各延迟 20 ms、丢包 0.1%，首调后不预热，直接测量 3000 次混合调用。每轮同一拓扑的 `:base` 和 `:head` 相邻并复用方向种子，逐轮对调两版先后，每两轮交换拓扑顺序。四组在每个位置各运行两次。比值按拓扑和轮次取候选除以基线。两版均核验建连批次、分段时钟和混跑收据，每组开始前和结束后按版本核验探针路径及同目录的全部 `SharpLink*.dll` 摘要。清单的 `identicalBinaries` 表示两版这些文件是否全部相同。
 
-`raw.json` 的 `initial.openings` 按物理槽记录调度前后的处理器采样，以及 `QuicConnection.ConnectAsync` 调用前和返回后的时间戳。旧基线允许缺失。`peakPhysicalOpens` 统计这段时间内同时进行的物理建连数峰值，按左闭右开区间计算。这些诊断不参与计分。处理器采样无法确定 MsQuic 工作线程分配。
+`raw.json` 的 `initial.openings` 按物理槽记录发起建连时的处理器采样，以及 `QuicConnection.ConnectAsync` 调用前和返回后的时间戳。旧基线允许缺失。`peakPhysicalOpens` 统计这段时间内同时进行的物理建连数峰值，按左闭右开区间计算。这些诊断不参与计分。处理器采样无法确定 MsQuic 工作线程分配。
 
 ### 对照客户端自然合批与虚拟接口卸载
 

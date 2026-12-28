@@ -51,8 +51,7 @@ internal static partial class Smoke
             if (!Balanced(sessions) || !Balanced(peers) || factory.ConnectionsOpened != 3 ||
                 factory.StreamsOpened != 6 || listener.ConnectionsAccepted != 3)
                 throw new InvalidDataException("Expected two sessions on each of three QUIC connections.");
-            if (factory.Openings is not [{ Caller: >= 0, Processor: >= 0, Dispatched: false },
-                { Caller: >= 0, Processor: >= 0 }, { Caller: >= 0, Processor: >= 0 }])
+            if (factory.Openings is not [{ Processor: >= 0 }, { Processor: >= 0 }, { Processor: >= 0 }])
                 throw new InvalidDataException("Missing physical connection opening samples.");
 
             await sessions[^1].DisposeAsync();

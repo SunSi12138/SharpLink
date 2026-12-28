@@ -672,9 +672,9 @@ def validate_topology(data, args, transport):
 def opening_overlap(openings, parents, ticks, limit):
     require(isinstance(openings, list) and len(openings) == parents, "wrong physical opening count")
     for entry in openings:
-        require(isinstance(entry, dict) and type(entry.get("dispatched")) is bool and
+        require(isinstance(entry, dict) and
                 all(type(entry.get(k)) is int and entry[k] >= 0
-                    for k in ("caller", "processor", "started", "finished")) and
+                    for k in ("processor", "started", "finished")) and
                 ticks[0] <= entry["started"] < entry["finished"] <= ticks[1], "invalid physical opening")
     # Half-open intervals around ConnectAsync. A queued dial or a processor change is not an open.
     peak = max(sum(other["started"] <= entry["started"] < other["finished"] for other in openings)

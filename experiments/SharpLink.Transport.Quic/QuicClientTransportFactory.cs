@@ -26,9 +26,9 @@ public sealed class QuicClientTransportFactory : IClientTransportFactory
 
     internal CancellationToken Stopping => _stop.Token;
 
-    // Snapshot the caller and opening CPUs after all dials complete. These are
-    // processor samples, not MsQuic worker IDs or affinity guarantees.
-    internal readonly record struct Opening(int Caller, int Processor, bool Dispatched, long Started, long Finished);
+    // Read after the initial dials complete. The initiating processor can
+    // differ from the native worker servicing the connection.
+    internal readonly record struct Opening(int Processor, long Started, long Finished);
     internal Opening?[] Openings => _slots.Select(slot => slot.LastOpening).ToArray();
 
     public int ConnectionsOpened => Volatile.Read(ref _connections);
@@ -104,23 +104,15 @@ public sealed class QuicClientTransportFactory : IClientTransportFactory
             await slot.Gate.WaitAsync(token).ConfigureAwait(false);
             try
             {
-                token.ThrowIfCancellationRequested();
+                ThrowIfCancelled(cancellationToken, token);
                 var current = slot.Current;
                 if (current is null)
                 {
-                    // A batch can enter every connection's native open on the
-                    // same caller. Give overlapping physical dials independent
-                    // scheduling opportunities. Never reschedule a stream open.
-                    var caller = Thread.GetCurrentProcessorId();
-                    var dispatch = _slots.Length > 1 && Volatile.Read(ref _dialing) > 1;
-                    if (dispatch)
-                        await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
-                    ThrowIfCancelled(cancellationToken, token);
                     var processor = Thread.GetCurrentProcessorId();
                     var started = Stopwatch.GetTimestamp();
                     var connection = await QuicConnection.ConnectAsync(slot.Options, token).ConfigureAwait(false);
                     var finished = Stopwatch.GetTimestamp();
-                    slot.LastOpening = new Opening(caller, processor, dispatch, started, finished);
+                    slot.LastOpening = new Opening(processor, started, finished);
                     current = new SharedConnection(connection);
                     lock (_admission)
                         slot.Current = current;

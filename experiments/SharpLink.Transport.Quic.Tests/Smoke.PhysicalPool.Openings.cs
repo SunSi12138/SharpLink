@@ -57,9 +57,9 @@ internal static partial class Smoke
         await using var peer2 = await listener.AcceptConnectionAsync(token);
         await using var session1 = await first;
         await using var session2 = await second;
-        if (pool.Openings is not [{ Dispatched: false } a, { Dispatched: true } b] ||
+        if (pool.Openings is not [{ Processor: >= 0 } a, { Processor: >= 0 } b] ||
             a.Started <= 0 || a.Started >= b.Started || b.Started >= Math.Min(a.Finished, b.Finished))
-            throw new InvalidDataException("Expected overlapping inline and dispatched QUIC handshakes.");
+            throw new InvalidDataException("Expected overlapping QUIC handshakes on independent slots.");
     }
 
     private static async Task VerifyQueuedHandshakeCancellationAsync(TestCertificates certs, bool stopFactory,
