@@ -253,10 +253,10 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         Func<ObservedVersionTarget, TimeSpan, CancellationToken, ValueTask<ContractBindAck>> PrepareExact);
 
     private static SharpLinkClient NewNStudyClient(IGeneratedManifestSource source, int port, string? memoryName,
-        Action<SharpClientBuilder>? configure = null,
+        Action<SharpLinkClientBuilder>? configure = null,
         Func<IClientTransportFactory, IClientTransportFactory>? decorateTransport = null)
     {
-        var builder = SharpClientBuilder.Create().UseGeneratedManifestSource(source).DisableRequestTimeout()
+        var builder = SharpLinkClientBuilder.Create().UseGeneratedManifestSource(source).DisableRequestTimeout()
             .UseAuthenticator(SharpLinkAuthenticator.CreateClient(static _ =>
                 ValueTask.FromResult<ReadOnlyMemory<byte>>(NStudyAuthenticationPayload)));
         if (decorateTransport is not null)

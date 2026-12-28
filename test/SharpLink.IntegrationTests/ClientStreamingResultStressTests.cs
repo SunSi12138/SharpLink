@@ -367,7 +367,7 @@ public class ClientStreamingResultStressTests
                 () => server.RunUntilStoppedAsync(cts.Token).AsTask(),
                 CancellationToken.None);
 
-            var clientBuilder = SharpClientBuilder.Create().DisableRequestTimeout()
+            var clientBuilder = SharpLinkClientBuilder.Create().DisableRequestTimeout()
                 .UseTcp(IPAddress.Loopback.ToString(), port)
                 .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(2));
             if (serverCompressionProvider is not null)

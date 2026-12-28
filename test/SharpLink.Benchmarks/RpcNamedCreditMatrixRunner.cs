@@ -79,7 +79,7 @@ internal static partial class RpcNamedCreditMatrixRunner
             var port = checked((int)ReceiveInt(input));
             using var caller = profile == RpcNamedControlFeatureRunner.Cancel ? new CancellationTokenSource() : null;
             CancellationToken? controlToken = controlled ? caller?.Token ?? CancellationToken.None : null;
-            var builder = SharpClientBuilder.Create()
+            var builder = SharpLinkClientBuilder.Create()
                 .UseTcp(IPAddress.Loopback.ToString(), port)
                 .UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20))
                 .UseRuntime(RpcNamedCreditMatrixFixture.Configure);

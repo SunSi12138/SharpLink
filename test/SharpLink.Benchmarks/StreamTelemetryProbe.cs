@@ -43,7 +43,7 @@ internal static class StreamTelemetryProbe
         Require(!SharpLinkTelemetry.ClientActivitySource.HasListeners() && !SharpLinkTelemetry.ServerActivitySource.HasListeners(),
             "standalone stream probe requires tracing off");
         Require(!requireCandidate || ObserveCombined is not null, "combined observation entry");
-        var client = (SharpLinkClient)SharpClientBuilder.Create().UseTcp("127.0.0.1", 1).DisableRequestTimeout().Build();
+        var client = (SharpLinkClient)SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", 1).DisableRequestTimeout().Build();
         try
         {
             using var backend = new Moves();

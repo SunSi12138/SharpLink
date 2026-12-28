@@ -137,7 +137,7 @@ internal static class RpcTypedAllocationRunner
         using var input = process.StandardOutput.BaseStream;
         using var output = process.StandardInput.BaseStream;
         var diagnostics = process.StandardError.ReadToEndAsync();
-        var cb = SharpClientBuilder.Create().UseTcp(IPAddress.Loopback.ToString(), checked((int)ReceiveInt(input)))
+        var cb = SharpLinkClientBuilder.Create().UseTcp(IPAddress.Loopback.ToString(), checked((int)ReceiveInt(input)))
             .UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20));
         if (cell.Deadline)
             cb.UseRequestTimeout(TimeSpan.FromSeconds(cell.Terminal ? 1 : 5));

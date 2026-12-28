@@ -54,7 +54,7 @@ public class HostedServiceProviderIntegrationTests
         try
         {
             Ensure(readiness.Status == SharpLinkHealthStatus.Ready, "Host readiness must be published");
-            await using var client = SharpClientBuilder.Create()
+            await using var client = SharpLinkClientBuilder.Create()
                 .UseTcp(IPAddress.Loopback.ToString(), port).UseRequestTimeout(TimeSpan.FromSeconds(10)).Build();
             await client.ConnectAsync();
             var servicesBeforePrepare = selected.ServicesCreated;
@@ -119,7 +119,7 @@ public class HostedServiceProviderIntegrationTests
         await hosted.StartAsync(CancellationToken.None);
         try
         {
-            await using var client = SharpClientBuilder.Create()
+            await using var client = SharpLinkClientBuilder.Create()
                 .UseTcp(IPAddress.Loopback.ToString(), port).UseRequestTimeout(TimeSpan.FromSeconds(10)).Build();
             await client.ConnectAsync();
             var service = await client.PrepareTestServiceAsync<IHostedProviderContract>();

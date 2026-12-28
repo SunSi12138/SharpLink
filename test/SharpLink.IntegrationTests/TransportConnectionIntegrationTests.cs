@@ -212,7 +212,7 @@ public partial class TransportConnectionIntegrationTests
         var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
         var server = serverBuilder.Build();
         var serverTask = Task.Run(() => server.RunUntilStoppedAsync(cts.Token).AsTask(), CancellationToken.None);
-        var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), port)
 
             .UseProtocol(options => options.MaxFramePayloadBytes = clientLimit)
@@ -245,7 +245,7 @@ public partial class TransportConnectionIntegrationTests
 
     private static ISharpLinkClient BuildClientForEndpoint(TransportEndpoint endpoint)
     {
-        var builder = SharpClientBuilder.Create().DisableRequestTimeout()
+        var builder = SharpLinkClientBuilder.Create().DisableRequestTimeout()
 
             .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(500));
 
@@ -329,7 +329,7 @@ public partial class TransportConnectionIntegrationTests
 
                 .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(500));
 
-            var clientBuilder = SharpClientBuilder.Create().DisableRequestTimeout()
+            var clientBuilder = SharpLinkClientBuilder.Create().DisableRequestTimeout()
 
                 .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(500));
 

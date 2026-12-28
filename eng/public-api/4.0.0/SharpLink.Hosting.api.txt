@@ -5,7 +5,7 @@ namespace SharpLink.Hosting
         extension(Microsoft.Extensions.DependencyInjection.IServiceCollection services)
         {
             public SharpLink.Server.SharpLinkServerBuilder AddSharpLinkServer(System.Action<SharpLink.Server.SharpLinkServerBuilder>? configure = null) { }
-            public SharpLink.Client.SharpClientBuilder AddSharpLinkClient(System.Action<SharpLink.Client.SharpClientBuilder>? configure = null) { }
+            public SharpLink.Client.SharpLinkClientBuilder AddSharpLinkClient(System.Action<SharpLink.Client.SharpLinkClientBuilder>? configure = null) { }
             public SharpLink.Client.SharpLinkMultiClusterClientBuilder AddSharpLinkMultiClusterClient(System.Action<SharpLink.Client.SharpLinkMultiClusterClientBuilder>? configure = null) { }
         }
     }

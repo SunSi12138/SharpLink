@@ -23,7 +23,7 @@ public sealed class CallContextValueTests
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         await using var server = builder.Build();
-        await using var client = SharpClientBuilder.Create().UseTcp("127.0.0.1", port).UseRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", port).UseRequestTimeout()
             .UseAuthenticator(SharpLinkAuthenticator.CreateClient(static _ =>
                 ValueTask.FromResult<ReadOnlyMemory<byte>>(new byte[] { 1 }))).Build();
         await server.StartAsync(guard.Token);
@@ -84,7 +84,7 @@ public sealed class CallContextValueTests
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         await using var server = builder.Build();
-        await using var client = SharpClientBuilder.Create().UseTcp("127.0.0.1", port).UseRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", port).UseRequestTimeout()
             .UseAuthenticator(SharpLinkAuthenticator.CreateClient(static _ =>
                 ValueTask.FromResult<ReadOnlyMemory<byte>>(new byte[] { 1 }))).Build();
         await server.StartAsync(guard.Token);

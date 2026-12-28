@@ -145,7 +145,7 @@ internal static class RpcUnaryFeatureRunner
         sb.ReplaceService<IRpcUnaryFeatureProbe>(service);
         var port = ((IPEndPoint)sb.Transport!.LocalEndPoint!).Port;
 
-        var cb = SharpClientBuilder.Create().UseTcp(IPAddress.Loopback.ToString(), port)
+        var cb = SharpLinkClientBuilder.Create().UseTcp(IPAddress.Loopback.ToString(), port)
             .UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20));
         if (deadline)
             cb.UseRequestTimeout(TimeSpan.FromSeconds(5));

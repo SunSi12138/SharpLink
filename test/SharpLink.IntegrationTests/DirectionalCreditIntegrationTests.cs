@@ -25,7 +25,7 @@ public sealed class DirectionalCreditIntegrationTests
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         await using var server = (SharpLinkServer)builder.Build();
         await server.StartAsync(ct);
-        await using var client = (SharpLinkClient)SharpClientBuilder.Create().UseTcp("127.0.0.1", port)
+        await using var client = (SharpLinkClient)SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", port)
             .UseRuntime(options => options.FlowControl.StreamReceiveWindowBytes = ItemWindow)
             .DisableRequestTimeout().Build();
         await client.ConnectAsync(ct);
@@ -141,7 +141,7 @@ public sealed class DirectionalCreditIntegrationTests
             Require(registration.Succeeded, $"Runtime registration failed: {registration.Error}");
         }
 
-        await using var client = (SharpLinkClient)SharpClientBuilder.Create().UseTcp("127.0.0.1", port)
+        await using var client = (SharpLinkClient)SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", port)
             .UseGeneratedManifestSource(source).UseRuntime(ConfigureCredit).DisableRequestTimeout().Build();
         await server.StartAsync(ct);
         await client.ConnectAsync(ct);
@@ -205,7 +205,7 @@ public sealed class DirectionalCreditIntegrationTests
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         await using var server = (SharpLinkServer)builder.Build();
         await server.StartAsync(ct);
-        await using var client = (SharpLinkClient)SharpClientBuilder.Create().UseTcp("127.0.0.1", port)
+        await using var client = (SharpLinkClient)SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", port)
             .UseRuntime(options => options.FlowControl.StreamReceiveWindowBytes = ItemWindow)
             .DisableRequestTimeout().Build();
         await client.ConnectAsync(ct);

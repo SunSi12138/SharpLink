@@ -24,7 +24,7 @@ public sealed class Stack13MetadataWriteTests
     }
 
     private static ISharpLinkClient CreateClient(TimeProvider clock)
-        => SharpClientBuilder.Create().UseTransport(new UnusedTransport())
+        => SharpLinkClientBuilder.Create().UseTransport(new UnusedTransport())
             .UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .UseTimeProvider(clock).DisableRequestTimeout().Build();
 

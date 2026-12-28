@@ -16,7 +16,7 @@ public sealed partial class GlobalUnaryInterceptorTests
         var request = new RequestDelta(10);
         var response = new ResponseDelta(100);
         var sb = SharpLinkServerBuilder.Create().ReplaceService<IPayloadHookProbe>(service);
-        var cb = SharpClientBuilder.Create().DisableRequestTimeout();
+        var cb = SharpLinkClientBuilder.Create().DisableRequestTimeout();
         if (serverOnly)
             sb.AddRequestInterceptor(request).AddResponseInterceptor(response);
         else
@@ -77,7 +77,7 @@ public sealed partial class GlobalUnaryInterceptorTests
                 events.Enqueue("s.inner");
             }))
             .AddUnaryInterceptor(new CompatibilityAround(events));
-        var cb = SharpClientBuilder.Create().DisableRequestTimeout()
+        var cb = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseAuthenticator(SharpLinkAuthenticator.CreateClient(static _ => ValueTask.FromResult<ReadOnlyMemory<byte>>(new byte[] { 1 })))
             .AddResponseInterceptor(new ResponseDelta(10000, () =>
             {
@@ -146,7 +146,7 @@ public sealed partial class GlobalUnaryInterceptorTests
         {
             Reply = _ => throw new InvalidOperationException("the local pending interceptor does not dispatch")
         });
-        var cb = SharpClientBuilder.Create()
+        var cb = SharpLinkClientBuilder.Create()
             .AddTypedInterceptor(physical).AddResponseInterceptor(response).AddTypedInterceptor(new LocalPendingHook(source));
         if (deadline)
             cb.UseRequestTimeout(TimeSpan.FromMilliseconds(400));

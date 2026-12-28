@@ -3,7 +3,7 @@ namespace SharpLink.Client;
 /// <summary>Configures the bounded connection pool owned by one SharpLink client endpoint.</summary>
 /// <example>
 /// <code>
-/// var client = SharpClientBuilder.Create()
+/// var client = SharpLinkClientBuilder.Create()
 ///     .UseConnectionPool(options =&gt;
 ///     {
 ///         options.MinConnections = 1;

@@ -5,7 +5,7 @@ namespace SharpLink.UnitTests.Client;
 
 internal static class SharpLinkClientRetrySharedSupport
 {
-    internal static void ConfigureRetry(SharpClientBuilder builder, SharpLinkRetryOptions options)
+    internal static void ConfigureRetry(SharpLinkClientBuilder builder, SharpLinkRetryOptions options)
     {
         builder.UseRetry(configured =>
         {

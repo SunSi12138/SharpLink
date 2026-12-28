@@ -70,7 +70,7 @@ public class NamedPipeTransportOptionsTests
     [Test]
     public async Task ClientBuilderShouldDefaultToCurrentUserOnly()
     {
-        var builder = SharpClientBuilder.Create().UseNamedPipe($"np{Guid.NewGuid():N}");
+        var builder = SharpLinkClientBuilder.Create().UseNamedPipe($"np{Guid.NewGuid():N}");
         var factory = builder.FixedTransportFactory as NamedPipeClientTransportFactory;
 
         await Assert.That(factory).IsNotNull();
@@ -80,7 +80,7 @@ public class NamedPipeTransportOptionsTests
     [Test]
     public async Task ClientBuilderShouldAllowExplicitCrossUserAccess()
     {
-        var builder = SharpClientBuilder.Create().UseNamedPipe(
+        var builder = SharpLinkClientBuilder.Create().UseNamedPipe(
             $"np{Guid.NewGuid():N}",
             options => options.AllowCrossUserAccess = true);
         var factory = builder.FixedTransportFactory as NamedPipeClientTransportFactory;

@@ -25,7 +25,7 @@ public partial class InterceptorIntegrationTests
     [Test]
     public async Task ClientInterceptorShouldShortCircuitWithoutAConnection()
     {
-        var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), GetFreePort())
             .AddInterceptor(new ShortCircuitClientInterceptor(777))
             .Build();
@@ -715,7 +715,7 @@ public partial class InterceptorIntegrationTests
     }
 
     private static ISharpLinkClient CreateDisconnectedClient(ISharpLinkClientInterceptor interceptor)
-        => SharpClientBuilder.Create().DisableRequestTimeout()
+        => SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), GetFreePort())
             .AddInterceptor(interceptor)
             .Build();

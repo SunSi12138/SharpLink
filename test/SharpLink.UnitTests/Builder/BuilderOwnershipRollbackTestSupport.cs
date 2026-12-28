@@ -32,8 +32,8 @@ public partial class BuilderOwnershipRollbackTests
         }
     }
 
-    private static SharpClientBuilder CreateClientBuilder()
-        => SharpClientBuilder.Create()
+    private static SharpLinkClientBuilder CreateClientBuilder()
+        => SharpLinkClientBuilder.Create()
             .UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .DisableRequestTimeout();
 

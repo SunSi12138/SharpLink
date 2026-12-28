@@ -14,7 +14,7 @@ var serverB = CreateServer(portB, "node-b");
 var serverTaskA = DemoTcp.StartServerAsync(serverA, app.Token);
 var serverTaskB = DemoTcp.StartServerAsync(serverB, app.Token);
 
-var client = SharpClientBuilder.Create()
+var client = SharpLinkClientBuilder.Create()
     .UseRequestTimeout()
     .UseEndpoints(
         [

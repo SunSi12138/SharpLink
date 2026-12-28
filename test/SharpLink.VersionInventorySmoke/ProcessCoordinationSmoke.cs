@@ -63,7 +63,7 @@ internal static partial class CoordinationSmoke
         else
         {
             var endpoint = await WaitForAsync("server-ready");
-            var builder = SharpClientBuilder.Create().UseRequestTimeout()
+            var builder = SharpLinkClientBuilder.Create().UseRequestTimeout()
                 .UseAuthenticator(SharpLinkAuthenticator.CreateClient(_ => ValueTask.FromResult(credential)));
             await using var client = (sharedMemory
                 ? builder.UseSharedMemory(endpoint)

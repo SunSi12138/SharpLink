@@ -84,7 +84,7 @@ public class LocalProxyCreationBenchmarks
     [Benchmark]
     public object CreateLocalProxy_DynamicCollectible() => _createDynamicProxy(_dynamicClient!);
 
-    private static SharpClientBuilder CreateLocalClient() => SharpClientBuilder.Create()
+    private static SharpLinkClientBuilder CreateLocalClient() => SharpLinkClientBuilder.Create()
         .UseTcp(IPAddress.Loopback.ToString(), 1)
         .DisableRequestTimeout();
 

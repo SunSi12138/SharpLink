@@ -22,7 +22,7 @@ internal sealed partial class PendingRequestTable
             for (var attempt = 0; attempt < _capacity; attempt++)
             {
                 id = NextRequestId();
-                var index = (int)(id & _indexMask);
+                var index = SlotIndexForId(id);
                 if (IsOccupied(slots, index, reservedIndex))
                     continue;
 
@@ -64,7 +64,7 @@ internal sealed partial class PendingRequestTable
             for (var attempt = 0; attempt < _capacity; attempt++)
             {
                 id = NextRequestId();
-                var index = (int)(id & _indexMask);
+                var index = SlotIndexForId(id);
                 if (IsOccupied(slots, index, reservedIndex))
                     continue;
 

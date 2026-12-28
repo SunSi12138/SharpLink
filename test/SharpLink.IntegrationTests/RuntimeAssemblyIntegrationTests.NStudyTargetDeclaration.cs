@@ -30,7 +30,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             Id = $"peer-{index}",
             Address = new SharpLinkTcpAddress("127.0.0.1", port)
         }).ToArray();
-        var builder = SharpClientBuilder.Create().UseRequestTimeout(TimeSpan.FromSeconds(5))
+        var builder = SharpLinkClientBuilder.Create().UseRequestTimeout(TimeSpan.FromSeconds(5))
             .UseAuthenticator(SharpLinkAuthenticator.CreateClient(static _ =>
                 ValueTask.FromResult<ReadOnlyMemory<byte>>(NStudyAuthenticationPayload)));
         if (useResolver)

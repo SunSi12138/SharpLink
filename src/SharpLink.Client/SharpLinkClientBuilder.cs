@@ -1,7 +1,7 @@
 namespace SharpLink.Client;
 
 /// <summary>Configures and creates an independently owned SharpLink RPC client.</summary>
-public sealed partial class SharpClientBuilder
+public sealed partial class SharpLinkClientBuilder
 {
     private const string ConsumedBuilderMessage = "This SharpLink builder has already been consumed.";
     private static readonly TimeSpan RecommendedRequestTimeout = TimeSpan.FromSeconds(30);
@@ -37,11 +37,11 @@ public sealed partial class SharpClientBuilder
     private SharpLinkReconnectPolicy? _reconnectPolicy;
 
     /// <summary>Creates a client builder. A request-timeout policy must be selected before Build.</summary>
-    public static SharpClientBuilder Create() => new();
+    public static SharpLinkClientBuilder Create() => new();
 
     /// <summary>Uses an outbound transport factory owned by the built client.</summary>
     /// <param name="transport">The factory used for initial connections and reconnects.</param>
-    public SharpClientBuilder UseTransport(IClientTransportFactory transport)
+    public SharpLinkClientBuilder UseTransport(IClientTransportFactory transport)
     {
         Configure(() =>
         {
@@ -64,7 +64,7 @@ public sealed partial class SharpClientBuilder
     }
 
     /// <summary>Configures an instance-scoped client authentication payload provider.</summary>
-    public SharpClientBuilder UseAuthenticator(ISharpLinkClientAuthenticator authenticator)
+    public SharpLinkClientBuilder UseAuthenticator(ISharpLinkClientAuthenticator authenticator)
     {
         Configure(() =>
         {
@@ -75,7 +75,7 @@ public sealed partial class SharpClientBuilder
     }
 
     /// <summary>Adds an interceptor to the initial client pipeline in registration order. After Build, use <c>TryReplaceInterceptors</c> and inspect the result for runtime replacement.</summary>
-    public SharpClientBuilder AddInterceptor(ISharpLinkClientInterceptor interceptor)
+    public SharpLinkClientBuilder AddInterceptor(ISharpLinkClientInterceptor interceptor)
     {
         Configure(() =>
         {
@@ -86,7 +86,7 @@ public sealed partial class SharpClientBuilder
     }
 
     /// <summary>Adds a typed interceptor to all generated Unary calls on the built Client.</summary>
-    public SharpClientBuilder AddUnaryInterceptor(ISharpLinkUnaryInterceptor interceptor)
+    public SharpLinkClientBuilder AddUnaryInterceptor(ISharpLinkUnaryInterceptor interceptor)
     {
         ArgumentNullException.ThrowIfNull(interceptor);
         Configure(() => _unaryInterceptors.Add(new(interceptor)));
@@ -94,7 +94,7 @@ public sealed partial class SharpClientBuilder
     }
 
     /// <summary>Adds an around interceptor to generated calls on the built Client.</summary>
-    public SharpClientBuilder AddTypedInterceptor(ISharpLinkInterceptor interceptor)
+    public SharpLinkClientBuilder AddTypedInterceptor(ISharpLinkInterceptor interceptor)
     {
         ArgumentNullException.ThrowIfNull(interceptor);
         Configure(() => _unaryInterceptors.Add(new(interceptor)));
@@ -102,7 +102,7 @@ public sealed partial class SharpClientBuilder
     }
 
     /// <summary>Adds a global or exact-type typed interceptor in registration order.</summary>
-    public SharpClientBuilder AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration registration)
+    public SharpLinkClientBuilder AddTypedInterceptorRegistration(SharpLinkInterceptorRegistration registration)
     {
         ArgumentNullException.ThrowIfNull(registration);
         Configure(() => _unaryInterceptors.Add(registration.Stage));
@@ -110,7 +110,7 @@ public sealed partial class SharpClientBuilder
     }
 
     /// <summary>Adds a whole-call request transform to generated calls on the built Client.</summary>
-    public SharpClientBuilder AddRequestInterceptor(ISharpLinkRequestInterceptor interceptor)
+    public SharpLinkClientBuilder AddRequestInterceptor(ISharpLinkRequestInterceptor interceptor)
     {
         ArgumentNullException.ThrowIfNull(interceptor);
         Configure(() => _unaryInterceptors.Add(new(interceptor)));
@@ -118,7 +118,7 @@ public sealed partial class SharpClientBuilder
     }
 
     /// <summary>Adds a whole-call transform to successful generated results on the built Client.</summary>
-    public SharpClientBuilder AddResponseInterceptor(ISharpLinkResponseInterceptor interceptor)
+    public SharpLinkClientBuilder AddResponseInterceptor(ISharpLinkResponseInterceptor interceptor)
     {
         ArgumentNullException.ThrowIfNull(interceptor);
         Configure(() => _unaryInterceptors.Add(new(interceptor)));
@@ -126,7 +126,7 @@ public sealed partial class SharpClientBuilder
     }
 
     /// <summary>Uses an application-owned time source for the built client. The client never disposes it.</summary>
-    public SharpClientBuilder UseTimeProvider(TimeProvider timeProvider)
+    public SharpLinkClientBuilder UseTimeProvider(TimeProvider timeProvider)
     {
         Configure(() =>
         {
@@ -140,14 +140,14 @@ public sealed partial class SharpClientBuilder
     /// Uses an isolated generated-manifest source for this Client build. The source is queried once
     /// by Compile and is not retained by the resulting Client.
     /// </summary>
-    internal SharpClientBuilder UseGeneratedManifestSource(IGeneratedManifestSource source)
+    internal SharpLinkClientBuilder UseGeneratedManifestSource(IGeneratedManifestSource source)
     {
         Configure(() => _runtimeContextBuilder.UseGeneratedManifestSource(source));
         return this;
     }
 
     /// <summary>Configures per-client protocol safety limits.</summary>
-    public SharpClientBuilder UseProtocol(Action<SharpLinkProtocolOptions> configure)
+    public SharpLinkClientBuilder UseProtocol(Action<SharpLinkProtocolOptions> configure)
     {
         Configure(() =>
         {
@@ -158,7 +158,7 @@ public sealed partial class SharpClientBuilder
     }
 
     /// <summary>Uses the supplied application-owned logger factory.</summary>
-    public SharpClientBuilder UseLoggerFactory(ILoggerFactory loggerFactory)
+    public SharpLinkClientBuilder UseLoggerFactory(ILoggerFactory loggerFactory)
     {
         Configure(() =>
         {
@@ -169,7 +169,7 @@ public sealed partial class SharpClientBuilder
     }
 
     /// <summary>Configures the instance-owned outbound buffer pool.</summary>
-    public SharpClientBuilder UseBufferWriterPool(Action<BufferWriterPoolOptions> configure)
+    public SharpLinkClientBuilder UseBufferWriterPool(Action<BufferWriterPoolOptions> configure)
     {
         Configure(() =>
         {
@@ -180,7 +180,7 @@ public sealed partial class SharpClientBuilder
     }
 
     /// <summary>Configures striped state-store concurrency for this client.</summary>
-    public SharpClientBuilder UseStateStoreConcurrency(Action<RuntimeConcurrencyOptions> configure)
+    public SharpLinkClientBuilder UseStateStoreConcurrency(Action<RuntimeConcurrencyOptions> configure)
     {
         Configure(() =>
         {
@@ -201,7 +201,7 @@ public sealed partial class SharpClientBuilder
     }
 
     /// <summary>Configures the heartbeat send interval and peer-liveness timeout.</summary>
-    public SharpClientBuilder UseHeartbeat(TimeSpan interval, TimeSpan timeout)
+    public SharpLinkClientBuilder UseHeartbeat(TimeSpan interval, TimeSpan timeout)
     {
         Configure(() =>
         {
@@ -216,7 +216,7 @@ public sealed partial class SharpClientBuilder
     }
 
     /// <summary>Configures how often the client sends heartbeat frames.</summary>
-    public SharpClientBuilder UseHeartbeatInterval(TimeSpan interval)
+    public SharpLinkClientBuilder UseHeartbeatInterval(TimeSpan interval)
     {
         Configure(() =>
         {
@@ -229,7 +229,7 @@ public sealed partial class SharpClientBuilder
     }
 
     /// <summary>Configures how long peer inactivity is allowed before the connection is closed.</summary>
-    public SharpClientBuilder UseHeartbeatTimeout(TimeSpan timeout)
+    public SharpLinkClientBuilder UseHeartbeatTimeout(TimeSpan timeout)
     {
         Configure(() =>
         {
@@ -242,21 +242,21 @@ public sealed partial class SharpClientBuilder
     }
 
     /// <summary>Uses the recommended 30-second client-wide request-timeout fallback.</summary>
-    public SharpClientBuilder UseRequestTimeout()
+    public SharpLinkClientBuilder UseRequestTimeout()
     {
         Configure(() => _requestTimeoutPolicy = ClientRequestTimeoutPolicy.Recommended(RecommendedRequestTimeout));
         return this;
     }
 
     /// <summary>Uses a custom client-wide request-timeout fallback.</summary>
-    public SharpClientBuilder UseRequestTimeout(TimeSpan timeout)
+    public SharpLinkClientBuilder UseRequestTimeout(TimeSpan timeout)
     {
         Configure(() => _requestTimeoutPolicy = ClientRequestTimeoutPolicy.Custom(timeout));
         return this;
     }
 
     /// <summary>Explicitly disables the client-wide request-timeout fallback.</summary>
-    public SharpClientBuilder DisableRequestTimeout()
+    public SharpLinkClientBuilder DisableRequestTimeout()
     {
         Configure(() => _requestTimeoutPolicy = ClientRequestTimeoutPolicy.Disabled);
         return this;
@@ -275,14 +275,14 @@ public sealed partial class SharpClientBuilder
     }
 
     /// <summary>Enables bounded send coalescing by byte threshold and maximum latency.</summary>
-    public SharpClientBuilder UseRpcSessionFlush(int flushSizeThreshold, TimeSpan maxLatency)
+    public SharpLinkClientBuilder UseRpcSessionFlush(int flushSizeThreshold, TimeSpan maxLatency)
     {
         Configure(() => _rpcSessionFlushOptions = RpcSessionFlushOptions.Create(flushSizeThreshold, maxLatency));
         return this;
     }
 
     /// <summary>Configures the bounded connection pool for the selected endpoint.</summary>
-    public SharpClientBuilder UseConnectionPool(Action<SharpLinkConnectionPoolOptions> configure)
+    public SharpLinkClientBuilder UseConnectionPool(Action<SharpLinkConnectionPoolOptions> configure)
     {
         Configure(() =>
         {
@@ -294,7 +294,7 @@ public sealed partial class SharpClientBuilder
     }
 
     /// <summary>Uses one static endpoint and an endpoint-specific transport factory.</summary>
-    public SharpClientBuilder UseEndpoint(
+    public SharpLinkClientBuilder UseEndpoint(
         SharpLinkEndpoint endpoint,
         SharpLinkEndpointTransportFactory transportFactory)
     {
@@ -308,7 +308,7 @@ public sealed partial class SharpClientBuilder
     }
 
     /// <summary>Uses a static endpoint collection and an endpoint-specific transport factory.</summary>
-    public SharpClientBuilder UseEndpoints(
+    public SharpLinkClientBuilder UseEndpoints(
         IEnumerable<SharpLinkEndpoint> endpoints,
         SharpLinkEndpointTransportFactory transportFactory)
     {
@@ -322,7 +322,7 @@ public sealed partial class SharpClientBuilder
     }
 
     /// <summary>Uses a client-owned resolver to maintain a dynamic endpoint topology.</summary>
-    public SharpClientBuilder UseEndpointResolver(
+    public SharpLinkClientBuilder UseEndpointResolver(
         ISharpLinkEndpointResolver resolver,
         SharpLinkEndpointTransportFactory transportFactory)
     {
@@ -336,7 +336,7 @@ public sealed partial class SharpClientBuilder
     }
 
     /// <summary>Uses the built-in DNS resolver for a dynamic TCP endpoint topology.</summary>
-    public SharpClientBuilder UseDnsEndpoints(
+    public SharpLinkClientBuilder UseDnsEndpoints(
         string host,
         int port,
         SharpLinkEndpointTransportFactory transportFactory,
@@ -360,7 +360,7 @@ public sealed partial class SharpClientBuilder
     }
 
     /// <summary>Configures the bounded resources used only by a multi-endpoint static cluster.</summary>
-    public SharpClientBuilder UseCluster(Action<SharpLinkClusterOptions> configure)
+    public SharpLinkClientBuilder UseCluster(Action<SharpLinkClusterOptions> configure)
     {
         Configure(() =>
         {
@@ -372,7 +372,7 @@ public sealed partial class SharpClientBuilder
     }
 
     /// <summary>Selects a built-in static endpoint load-balancing strategy.</summary>
-    public SharpClientBuilder UseLoadBalancing(SharpLinkLoadBalancingStrategy strategy)
+    public SharpLinkClientBuilder UseLoadBalancing(SharpLinkLoadBalancingStrategy strategy)
     {
         Configure(() =>
         {
@@ -387,7 +387,7 @@ public sealed partial class SharpClientBuilder
     }
 
     /// <summary>Uses a custom static endpoint selector.</summary>
-    public SharpClientBuilder UseEndpointSelector(ISharpLinkEndpointSelector selector)
+    public SharpLinkClientBuilder UseEndpointSelector(ISharpLinkEndpointSelector selector)
     {
         Configure(() =>
         {
@@ -400,7 +400,7 @@ public sealed partial class SharpClientBuilder
     }
 
     /// <summary>Enables the built-in retry policy for explicitly idempotent unary calls.</summary>
-    public SharpClientBuilder UseRetry()
+    public SharpLinkClientBuilder UseRetry()
     {
         Configure(() =>
         {
@@ -411,7 +411,7 @@ public sealed partial class SharpClientBuilder
     }
 
     /// <summary>Enables and configures the built-in retry policy for explicitly idempotent unary calls.</summary>
-    public SharpClientBuilder UseRetry(Action<SharpLinkRetryOptions> configure)
+    public SharpLinkClientBuilder UseRetry(Action<SharpLinkRetryOptions> configure)
     {
         Configure(() =>
         {
@@ -424,7 +424,7 @@ public sealed partial class SharpClientBuilder
     }
 
     /// <summary>Enables a custom retry policy for explicitly idempotent unary calls.</summary>
-    public SharpClientBuilder UseRetry(ISharpLinkRetryPolicy policy)
+    public SharpLinkClientBuilder UseRetry(ISharpLinkRetryPolicy policy)
     {
         Configure(() =>
         {
@@ -436,7 +436,7 @@ public sealed partial class SharpClientBuilder
     }
 
     /// <summary>Uses a synchronous custom endpoint admission policy for cluster attempts.</summary>
-    public SharpClientBuilder UseEndpointAdmission(ISharpLinkEndpointAdmissionPolicy policy)
+    public SharpLinkClientBuilder UseEndpointAdmission(ISharpLinkEndpointAdmissionPolicy policy)
     {
         Configure(() =>
         {
@@ -449,7 +449,7 @@ public sealed partial class SharpClientBuilder
     }
 
     /// <summary>Enables the built-in endpoint-generation circuit breaker for cluster attempts.</summary>
-    public SharpClientBuilder UseCircuitBreaker(Action<SharpLinkCircuitBreakerOptions> configure)
+    public SharpLinkClientBuilder UseCircuitBreaker(Action<SharpLinkCircuitBreakerOptions> configure)
     {
         Configure(() =>
         {
@@ -463,7 +463,7 @@ public sealed partial class SharpClientBuilder
     }
 
     /// <summary>Configures one explicit reconnect timing policy for every endpoint mode.</summary>
-    public SharpClientBuilder UseReconnectPolicy(SharpLinkReconnectPolicy policy)
+    public SharpLinkClientBuilder UseReconnectPolicy(SharpLinkReconnectPolicy policy)
     {
         Configure(() => _reconnectPolicy = policy ?? throw new ArgumentNullException(nameof(policy)));
         return this;
@@ -473,7 +473,7 @@ public sealed partial class SharpClientBuilder
     /// Sets the reconnect-jitter strategy for deterministic internal lifecycle tests. Production
     /// callers use the process-safe random strategy selected by the Builder default.
     /// </summary>
-    internal SharpClientBuilder UseReconnectJitterForTesting(ISharpLinkReconnectJitter reconnectJitter)
+    internal SharpLinkClientBuilder UseReconnectJitterForTesting(ISharpLinkReconnectJitter reconnectJitter)
     {
         Configure(() => _reconnectJitter = reconnectJitter ?? throw new ArgumentNullException(nameof(reconnectJitter)));
         return this;

@@ -45,7 +45,7 @@ internal static partial class CoordinationSmoke
         var targetSetup = Listen("target", targetCalls);
         var untouchedSetup = Listen("untouched", untouchedCalls);
         var endpoints = new[] { targetSetup.Endpoint, untouchedSetup.Endpoint };
-        var clientBuilder = SharpClientBuilder.Create().UseRequestTimeout()
+        var clientBuilder = SharpLinkClientBuilder.Create().UseRequestTimeout()
             .UseAuthenticator(SharpLinkAuthenticator.CreateClient(_ => ValueTask.FromResult(proof)))
             .UseEndpointSelector(new PreferredEndpoint("untouched"))
             .UseCluster(options =>

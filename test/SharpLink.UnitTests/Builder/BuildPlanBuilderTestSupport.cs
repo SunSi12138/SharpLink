@@ -16,7 +16,7 @@ public sealed partial class BuildPlanBuilderTests
     private static RpcHash128 SyntheticManifestHash => new(0x6275696c642d706cUL, 0x616e2d6d616e6966UL);
     private static RpcHash128 SyntheticCodecHash => new(0x6275696c642d706cUL, 0x616e2d636f646563UL);
 
-    private static void ConfigureTopology(SharpClientBuilder builder, ClientTopology topology)
+    private static void ConfigureTopology(SharpLinkClientBuilder builder, ClientTopology topology)
     {
         switch (topology)
         {
@@ -34,8 +34,8 @@ public sealed partial class BuildPlanBuilderTests
         }
     }
 
-    private static SharpClientBuilder CreateClientBuilder()
-        => SharpClientBuilder.Create()
+    private static SharpLinkClientBuilder CreateClientBuilder()
+        => SharpLinkClientBuilder.Create()
             .UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
             .DisableRequestTimeout();
 

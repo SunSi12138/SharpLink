@@ -21,7 +21,7 @@ internal sealed class Tls13WriteProbe : IDisposable
     private readonly Counts _server = new();
     private readonly MeterListener _meter = new();
 
-    internal void Configure(SharpLinkServerBuilder server, SharpClientBuilder client,
+    internal void Configure(SharpLinkServerBuilder server, SharpLinkClientBuilder client,
         SslServerAuthenticationOptions serverOptions, SslClientAuthenticationOptions clientOptions)
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);

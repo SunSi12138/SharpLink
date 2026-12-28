@@ -182,9 +182,9 @@ public class TransportValidationTests
         await Assert.That(() => new SocketClientTransportFactory(
                 new DnsEndPoint("localhost", 0)))
             .Throws<ArgumentOutOfRangeException>();
-        await Assert.That(() => SharpClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty).UseTcp("127.0.0.1", 0))
+        await Assert.That(() => SharpLinkClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty).UseTcp("127.0.0.1", 0))
             .Throws<ArgumentOutOfRangeException>();
-        await Assert.That(() => SharpClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty).UseTcp(
+        await Assert.That(() => SharpLinkClientBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty).UseTcp(
                 "127.0.0.1",
                 0,
                 new SslClientAuthenticationOptions()))

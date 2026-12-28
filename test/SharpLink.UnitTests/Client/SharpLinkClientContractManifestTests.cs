@@ -75,7 +75,7 @@ public sealed class SharpLinkClientContractManifestTests : SharpLinkMultiCluster
     public async Task HandshakeContractManifestShouldHonorNegotiatedFrameLimit()
     {
         var transport = new OversizedManifestHandshakeTransportFactory();
-        await using var client = SharpClientBuilder.Create()
+        await using var client = SharpLinkClientBuilder.Create()
             .UseGeneratedManifestSource(new FixedGeneratedManifestSource([Manifest.Instance]))
             .DisableRequestTimeout()
             .UseProtocol(static options => options.MaxFramePayloadBytes = 4096)
@@ -158,7 +158,7 @@ public sealed class SharpLinkClientContractManifestTests : SharpLinkMultiCluster
             ]);
 
     private static ISharpLinkClient CreateClient(TestClientTransportFactory transport)
-        => SharpClientBuilder.Create()
+        => SharpLinkClientBuilder.Create()
             .UseGeneratedManifestSource(new FixedGeneratedManifestSource([Manifest.Instance]))
             .DisableRequestTimeout()
             .UseTransport(transport)

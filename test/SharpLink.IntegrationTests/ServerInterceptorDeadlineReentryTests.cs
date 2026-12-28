@@ -22,7 +22,7 @@ public class ServerInterceptorDeadlineReentryTests
         var serverTask = Task.Run(
             () => server.RunUntilStoppedAsync(serverCancellation.Token).AsTask(),
             CancellationToken.None);
-        await using var client = SharpClientBuilder.Create()
+        await using var client = SharpLinkClientBuilder.Create()
             .UseTcp(IPAddress.Loopback.ToString(), port)
             .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(2))
             .UseRequestTimeout(TimeSpan.FromMilliseconds(100))

@@ -6,7 +6,7 @@ internal sealed partial class SharpLinkMultiClusterClient
 {
     ValueTask<SharpLinkClusterAddResult> ISharpLinkMultiClusterMutationControl.AddClusterAsync(
         SharpLinkClusterKey cluster,
-        SharpClientBuilder builder,
+        SharpLinkClientBuilder builder,
         bool allowDynamicContracts,
         CancellationToken cancellationToken)
         => AddClusterWithDiscoveryAsync(cluster, builder, allowDynamicContracts, cancellationToken,
@@ -14,7 +14,7 @@ internal sealed partial class SharpLinkMultiClusterClient
 
     internal async ValueTask<SharpLinkClusterAddResult> AddClusterWithDiscoveryAsync(
         SharpLinkClusterKey cluster,
-        SharpClientBuilder builder,
+        SharpLinkClientBuilder builder,
         bool allowDynamicContracts,
         CancellationToken cancellationToken,
         IGeneratedManifestSource manifestSource,
@@ -221,7 +221,7 @@ internal sealed partial class SharpLinkMultiClusterClient
 
     async ValueTask<SharpLinkClusterReplacementResult> ISharpLinkMultiClusterMutationControl.ReplaceClusterAsync(
         SharpLinkClusterKey cluster,
-        SharpClientBuilder builder,
+        SharpLinkClientBuilder builder,
         TimeSpan gracefulTimeout,
         CancellationToken cancellationToken)
     {

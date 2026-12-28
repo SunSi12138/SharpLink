@@ -11,7 +11,7 @@ public static class Program
             throw new ArgumentException("Expected one shared-memory name.");
 
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseSharedMemory(args[0])
             .Build();
         var proxy = client.CreateProxy<IReferencedPackageService>();

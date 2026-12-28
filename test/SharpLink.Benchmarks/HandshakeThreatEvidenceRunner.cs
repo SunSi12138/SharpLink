@@ -267,7 +267,7 @@ public static class HandshakeThreatEvidenceRunner
 
         async Task ConnectAsync()
         {
-            var client = SharpClientBuilder.Create()
+            var client = SharpLinkClientBuilder.Create()
                 .UseTransport(new SocketClientTransportFactory(
                     new IPEndPoint(IPAddress.Loopback, TcpPort),
                     tlsOptions: CreateClientTlsOptions(),

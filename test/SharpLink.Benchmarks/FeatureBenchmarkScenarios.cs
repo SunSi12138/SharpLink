@@ -252,16 +252,16 @@ internal sealed class FeatureBenchmarkCase : IAsyncDisposable
         }
     }
 
-    private static SharpClientBuilder CreateFixedClient(int port)
-        => SharpClientBuilder.Create()
+    private static SharpLinkClientBuilder CreateFixedClient(int port)
+        => SharpLinkClientBuilder.Create()
             .UseHeartbeat(SHeartbeatInterval, SHeartbeatTimeout)
             .UseTcp(IPAddress.Loopback.ToString(), port);
 
-    private static SharpClientBuilder CreateClient(
+    private static SharpLinkClientBuilder CreateClient(
         int port,
         ClientFeatureScenario scenario)
     {
-        SharpClientBuilder builder;
+        SharpLinkClientBuilder builder;
         switch (scenario)
         {
             case ClientFeatureScenario.StaticTwoEndpoints:
@@ -320,8 +320,8 @@ internal sealed class FeatureBenchmarkCase : IAsyncDisposable
         return builder;
     }
 
-    private static SharpClientBuilder CreateStaticClient(int port, int endpointCount)
-        => SharpClientBuilder.Create()
+    private static SharpLinkClientBuilder CreateStaticClient(int port, int endpointCount)
+        => SharpLinkClientBuilder.Create()
             .UseHeartbeat(SHeartbeatInterval, SHeartbeatTimeout)
             .UseEndpoints(CreateEndpoints(port, endpointCount), SharpLinkTransportFactories.Sockets())
             .UseCluster(options =>
@@ -332,8 +332,8 @@ internal sealed class FeatureBenchmarkCase : IAsyncDisposable
                 options.MaxRetiringConnections = endpointCount;
             });
 
-    private static SharpClientBuilder CreateDynamicClient(int port, int endpointCount)
-        => SharpClientBuilder.Create()
+    private static SharpLinkClientBuilder CreateDynamicClient(int port, int endpointCount)
+        => SharpLinkClientBuilder.Create()
             .UseHeartbeat(SHeartbeatInterval, SHeartbeatTimeout)
             .UseEndpointResolver(
                 new StableEndpointResolver(CreateEndpoints(port, endpointCount)),

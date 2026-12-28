@@ -14,7 +14,7 @@ public sealed class StaticOutputEnumerationTests
         var ct = budget.Token;
         var calls = new CallCounter();
         var serverBuilder = SharpLinkServerBuilder.Create().AddInterceptor(calls);
-        var clientBuilder = SharpClientBuilder.Create().DisableRequestTimeout();
+        var clientBuilder = SharpLinkClientBuilder.Create().DisableRequestTimeout();
         if (transport == "tcp")
         {
             serverBuilder.UseTcp(0, IPAddress.Loopback);
@@ -154,7 +154,7 @@ public sealed class StaticOutputEnumerationTests
         var serverBuilder = SharpLinkServerBuilder.Create();
         serverBuilder.UseTcp(0, IPAddress.Loopback);
         var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
-        var clientBuilder = SharpClientBuilder.Create()
+        var clientBuilder = SharpLinkClientBuilder.Create()
             .UseTcp(IPAddress.Loopback.ToString(), port)
             .UseTimeProvider(clock)
             .DisableRequestTimeout();
@@ -224,7 +224,7 @@ public sealed class StaticOutputEnumerationTests
         serverBuilder.UseTcp(0, IPAddress.Loopback);
         var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
         await using var server = serverBuilder.Build();
-        await using var client = SharpClientBuilder.Create()
+        await using var client = SharpLinkClientBuilder.Create()
             .UseTcp(IPAddress.Loopback.ToString(), port)
             .UseTimeProvider(clock)
             .DisableRequestTimeout()
@@ -569,7 +569,7 @@ public sealed class StaticOutputEnumerationTests
             .ReplaceService<IStaticCancellationService>(implementation);
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         await using var server = builder.Build();
-        await using var client = SharpClientBuilder.Create()
+        await using var client = SharpLinkClientBuilder.Create()
             .UseTcp(IPAddress.Loopback.ToString(), port)
             .DisableRequestTimeout()
             .AddInterceptor(interceptor)

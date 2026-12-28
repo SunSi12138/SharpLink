@@ -184,7 +184,7 @@ public class CompressionDecodeDeadlineAdmissionIndependenceTests
                 }
             }, CancellationToken.None);
 
-            var client = SharpClientBuilder.Create()
+            var client = SharpLinkClientBuilder.Create()
                 .UseHeartbeat(TimeSpan.FromMilliseconds(250), TimeSpan.FromSeconds(5))
                 .UseRequestTimeout(requestTimeout)
                 .UseTcp(IPAddress.Loopback.ToString(), port)

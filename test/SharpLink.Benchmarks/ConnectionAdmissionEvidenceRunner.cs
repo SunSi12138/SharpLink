@@ -355,7 +355,7 @@ public static class ConnectionAdmissionEvidenceRunner
 
         Task ConnectAuthStallClientAsync()
         {
-            var client = SharpClientBuilder.Create()
+            var client = SharpLinkClientBuilder.Create()
                 .UseTransport(new SocketClientTransportFactory(
                     new IPEndPoint(IPAddress.Loopback, TcpPort),
                     tlsOptions: CreateClientTlsOptions(),
@@ -443,7 +443,7 @@ public static class ConnectionAdmissionEvidenceRunner
 
         Task ConnectReadyClientAsync()
         {
-            var client = SharpClientBuilder.Create()
+            var client = SharpLinkClientBuilder.Create()
                 .UseTcp(IPAddress.Loopback.ToString(), TcpPort)
                 .Build();
             lock (clients)

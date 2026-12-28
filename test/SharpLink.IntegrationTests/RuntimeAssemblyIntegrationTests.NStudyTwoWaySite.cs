@@ -45,7 +45,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                     options.MaxQueueDelay = TimeSpan.FromSeconds(1);
                 }
             });
-        var clientBuilder = SharpClientBuilder.Create().DisableRequestTimeout();
+        var clientBuilder = SharpLinkClientBuilder.Create().DisableRequestTimeout();
         var sender = new ObservedInputCompression();
         var receiver = new ObservedInputCompression();
         if (compressed)

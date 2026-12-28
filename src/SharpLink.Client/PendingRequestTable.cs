@@ -1,5 +1,12 @@
 namespace SharpLink.Client;
 
+internal enum PendingRequestIdParity : byte
+{
+    Any = 0,
+    Odd = 1,
+    Even = 2
+}
+
 internal enum PendingCallKind : byte
 {
     Unary,
@@ -100,6 +107,8 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
 {
     private readonly int _indexMask;
     private readonly int _capacity;
+    private readonly PendingRequestIdParity _requestIdParity;
+    private readonly int _slotShift;
     private readonly object _slotsInitializationGate = new();
     // The two references can only point to the same array. _slots is published
     // after the inline cell is empty and can no longer accept new calls.
@@ -125,7 +134,8 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
         int capacity,
         IRpcCodecProvider codecProvider,
         IPendingCallOwner owner,
-        TimeProvider timeProvider)
+        TimeProvider timeProvider,
+        PendingRequestIdParity requestIdParity = PendingRequestIdParity.Any)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacity);
         if (!System.Numerics.BitOperations.IsPow2(capacity))
@@ -143,6 +153,8 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
 
         _capacity = capacity;
         _indexMask = capacity - 1;
+        _requestIdParity = requestIdParity;
+        _slotShift = requestIdParity == PendingRequestIdParity.Any ? 0 : 1;
         _codecProvider = codecProvider;
         _owner = owner;
         _timeProvider = timeProvider;
@@ -1059,10 +1071,26 @@ internal sealed partial class PendingRequestTable : IDisposable, IRequestEmissio
         _slotAvailable.Dispose();
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private int SlotIndexForId(long id) => (int)((id >> _slotShift) & _indexMask);
+
     private long NextRequestId()
     {
-        var id = Interlocked.Increment(ref _nextId);
-        return id != 0 ? id : Interlocked.Increment(ref _nextId);
+        if (_requestIdParity == PendingRequestIdParity.Any)
+        {
+            var id = Interlocked.Increment(ref _nextId);
+            return id != 0 ? id : Interlocked.Increment(ref _nextId);
+        }
+
+        while (true)
+        {
+            var seq = Interlocked.Increment(ref _nextId);
+            var id = _requestIdParity == PendingRequestIdParity.Odd
+                ? unchecked((seq << 1) - 1)
+                : unchecked(seq << 1);
+            if (id != 0)
+                return id;
+        }
     }
 
     private bool TryTakeExpiredCall(

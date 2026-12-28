@@ -22,7 +22,7 @@ public sealed class ExplicitChildContextTests
         await using var server = builder.Build();
         await server.StartAsync(guard.Token);
 
-        ISharpLinkClient Connect(byte id, int seconds) => SharpClientBuilder.Create()
+        ISharpLinkClient Connect(byte id, int seconds) => SharpLinkClientBuilder.Create()
             .UseTcp("127.0.0.1", port).UseTimeProvider(outgoing).UseRequestTimeout(TimeSpan.FromSeconds(seconds))
             .UseAuthenticator(SharpLinkAuthenticator.CreateClient(_ =>
                 ValueTask.FromResult<ReadOnlyMemory<byte>>(new byte[] { id }))).Build();

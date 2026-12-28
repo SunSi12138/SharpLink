@@ -44,7 +44,7 @@ public sealed class DynamicCompressionPolicyIntegrationTests
                 return new ValueTask(releaseHooks.Task.WaitAsync(cancellationToken));
             }
 
-            var builder = SharpClientBuilder.Create()
+            var builder = SharpLinkClientBuilder.Create()
                 .DisableRequestTimeout()
                 .UseHeartbeat(TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(5))
                 .UseRuntime(options => options.Compression.Providers.Add(clientProvider))
@@ -96,7 +96,7 @@ public sealed class DynamicCompressionPolicyIntegrationTests
     {
         await using var server = await CompressionServerScope.StartAsync();
         var clientProvider = new CountingCompressionProvider(new TestCompressionProvider());
-        await using var client = SharpClientBuilder.Create()
+        await using var client = SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), server.Port)
             .UseRuntime(options => options.Compression.Providers.Add(clientProvider))
@@ -176,7 +176,7 @@ public sealed class DynamicCompressionPolicyIntegrationTests
         try
         {
             var clientProvider = new CountingCompressionProvider(new TestCompressionProvider());
-            await using var client = SharpClientBuilder.Create()
+            await using var client = SharpLinkClientBuilder.Create()
                 .DisableRequestTimeout()
                 .UseRuntime(options => options.Compression.Providers.Add(clientProvider))
                 .UseRequestCompressionPolicy(EnabledPolicy)
@@ -215,7 +215,7 @@ public sealed class DynamicCompressionPolicyIntegrationTests
     }
 
     private static void ConfigureTopology(
-        SharpClientBuilder builder,
+        SharpLinkClientBuilder builder,
         string topology,
         IReadOnlyList<CompressionServerScope> servers)
     {

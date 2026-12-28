@@ -348,7 +348,7 @@ public sealed class SharpLinkClientSessionRefreshInteractionTests
             options.MaxConnectionsPerEndpoint = 1;
             options.MaxRetiringConnections = 1;
         };
-        void Configure(SharpClientBuilder builder)
+        void Configure(SharpLinkClientBuilder builder)
         {
             if (beforeReady is not null)
                 builder.UseBeforeReadyPublicationTestHook(beforeReady);

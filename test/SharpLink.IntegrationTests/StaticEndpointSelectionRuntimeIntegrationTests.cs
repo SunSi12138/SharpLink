@@ -10,7 +10,7 @@ public sealed partial class StaticEndpointIntegrationTests
         await using var second = await TcpServerScope.StartAsync("second");
         var counter = new RuntimeSelectionConnectCounter();
         var sockets = SharpLinkTransportFactories.Sockets();
-        await using var client = SharpClientBuilder.Create().DisableRequestTimeout()
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
             .UseEndpoints(
                 [Endpoint("first", first.Port), Endpoint("second", second.Port)],
                 endpoint => new RuntimeSelectionCountingTransportFactory(sockets(endpoint), counter))

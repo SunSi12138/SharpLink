@@ -20,7 +20,7 @@ public sealed partial class GlobalUnaryInterceptorTests
         var service = new GlobalUnaryProbe();
         var stage = new HoldAfterTypedNext();
         var sb = SharpLinkServerBuilder.Create().ReplaceService<IGlobalUnaryProbe>(service);
-        var cb = SharpClientBuilder.Create().AddTypedInterceptor(stage);
+        var cb = SharpLinkClientBuilder.Create().AddTypedInterceptor(stage);
         if (deadline) cb.UseRequestTimeout(TimeSpan.FromSeconds(2));
         else cb.DisableRequestTimeout();
         ConnectTransports(sb, cb, sharedMemory: false);

@@ -46,7 +46,7 @@ internal static class Tls13RpcRunner
             .UseRuntime(options => options.PerformanceProfile = profile)
             .UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20));
         serverBuilder.ReplaceService<IRpcAllocationBaseline>(service);
-        var clientBuilder = SharpClientBuilder.Create()
+        var clientBuilder = SharpLinkClientBuilder.Create()
             .UseRuntime(options => options.PerformanceProfile = profile)
             .UseHeartbeat(TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(20))
             .DisableRequestTimeout();
