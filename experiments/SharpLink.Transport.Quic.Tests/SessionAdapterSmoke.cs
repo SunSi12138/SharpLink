@@ -117,6 +117,28 @@ internal static class SessionAdapterSmoke
         {
         }
 
+        // A successful write can leave a transport callback registered. Cancellation of
+        // the next write must reach only that write, even if it reuses the source.
+        using (var next = new CancellationTokenSource())
+        using (var borrowed = new PendingWriteStream())
+        {
+            var stale = false;
+            var active = false;
+            var write = borrowed.Start(9);
+            var token = borrowed.Token;
+            using var oldRegistration = token.Register(() => stale = true);
+            borrowed.Finish();
+            await write;
+            var following = borrowed.Start(10, next.Token);
+            using var currentRegistration = borrowed.Token.Register(() => active = true);
+            next.Cancel();
+            borrowed.Finish();
+            await following;
+            if (borrowed.Token != token || stale || !active)
+                throw new InvalidDataException("Cancellation registrations crossed write boundaries.");
+            borrowed.VerifyClosed(2);
+        }
+
         // The transport can report success even when cancellation raced the send.
         using var late = new CancellationTokenSource();
         var raced = stream.Start(4, late.Token);

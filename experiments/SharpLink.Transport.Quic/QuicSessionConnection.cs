@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.IO.Pipelines;
+using System.Runtime.CompilerServices;
 
 namespace SharpLink.Transport.Quic;
 
@@ -99,6 +100,7 @@ public sealed class QuicSessionConnection : ITransportConnection
                 _drained!.SetResult();
         }
 
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
         public override async ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
         {
             Acquire();
@@ -205,6 +207,7 @@ public sealed class QuicSessionConnection : ITransportConnection
             }
         }
 
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
         public override async ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default)
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _completed) != 0, this);
@@ -229,7 +232,9 @@ public sealed class QuicSessionConnection : ITransportConnection
             finally
             {
                 _bytes.ResetWrittenCount();
-                if (!succeeded || flush.IsCancellationRequested)
+                // The write has completed and neither input can still cancel the source.
+                // Drop any remaining transport registrations. Never reset a caller's source.
+                if (!succeeded || !flush.TryReset())
                     flush.Dispose();
                 else
                 {
