@@ -120,7 +120,7 @@ public sealed class TlsSendPumpIntegrationTests
                         session.SendPacket(Frame(id));
                 var fence = session.FlushSendQueueAsync().AsTask();
                 if (scenario == "policy-change")
-                    options.FlushPolicyState.Publish(1, TimeSpan.FromSeconds(1));
+                    options.FlushPolicyState.Publish(16 * 1024, TimeSpan.FromSeconds(1));
                 if (scenario == "stop")
                     session.BeginShutdown();
 
