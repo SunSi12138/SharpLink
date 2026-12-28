@@ -1,5 +1,8 @@
 using System.Buffers;
+using System.Buffers.Binary;
+using System.IO.Pipelines;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using SharpLink.Sdk;
 
@@ -48,6 +51,7 @@ public class ProtocolV2WireGenerationBoundaryTests
             "the client must reject a previous wire-generation response during handshake");
 
         VerifyProtocolV3FramingHandshakeAutoBindAndCanary();
+        VerifySymmetricPeerRpcChaosAndIsolationAsync().GetAwaiter().GetResult();
     }
 
     private static void VerifyProtocolV3FramingHandshakeAutoBindAndCanary()
@@ -237,6 +241,193 @@ public class ProtocolV2WireGenerationBoundaryTests
         Ensure(DualGenerationCanaryRouter.IsAdditiveMethodCompatible(clientMethods, serverAdditive) &&
                !DualGenerationCanaryRouter.IsAdditiveMethodCompatible(clientMethods, serverBreaking),
             "additive method compatibility must accept new methods and reject signature drift");
+    }
+
+    private static async Task VerifySymmetricPeerRpcChaosAndIsolationAsync()
+    {
+        // 1. Unidirectional zero-tax check + odd/even RequestId parity enforcement.
+        var uniA = new Pipe();
+        var uniB = new Pipe();
+        await using (var uniDialer = new SymmetricPeerSession("uni-d", "d", PeerTransportRole.Dialer, uniB.Reader, uniA.Writer, enableBidirectionalInbound: false))
+        await using (var uniListener = new SymmetricPeerSession("uni-l", "l", PeerTransportRole.Listener, uniA.Reader, uniB.Writer, enableBidirectionalInbound: true))
+        {
+            Ensure(!uniDialer.HasInboundDispatchAllocated && !uniDialer.IsBidirectionalEnabled,
+                "unidirectional peer session must not allocate inbound dispatch tables");
+            Ensure((uniDialer.AllocateOutboundRequestId() & 1UL) == 1UL &&
+                   (uniListener.AllocateOutboundRequestId() & 1UL) == 0UL,
+                "Dialer must allocate odd RequestIds and Listener must allocate even RequestIds");
+        }
+        await uniA.Writer.CompleteAsync();
+        await uniA.Reader.CompleteAsync();
+        await uniB.Writer.CompleteAsync();
+        await uniB.Reader.CompleteAsync();
+
+        // 2. Reentrant Anti-Deadlock Chaos + Concurrent 64 KiB Bulk Stream (Exp 2 verification).
+        var d2l = new Pipe();
+        var l2d = new Pipe();
+        await using (var dialer = new SymmetricPeerSession(
+            "chaos-d", "worker-1", PeerTransportRole.Dialer, l2d.Reader, d2l.Writer,
+            enableBidirectionalInbound: true, maxInboundConcurrentCalls: 4, normalSendQueueBudgetBytes: 16 * 1024))
+        await using (var listener = new SymmetricPeerSession(
+            "chaos-l", "hub-1", PeerTransportRole.Listener, d2l.Reader, l2d.Writer,
+            enableBidirectionalInbound: true, maxInboundConcurrentCalls: 4, normalSendQueueBudgetBytes: 16 * 1024))
+        {
+            var dialerCallbackRoute = dialer.RegisterInboundHandler(static ctx =>
+            {
+                var v = BinaryPrimitives.ReadInt32LittleEndian(ctx.Payload.Span);
+                var reply = new byte[4];
+                BinaryPrimitives.WriteInt32LittleEndian(reply, v * 2);
+                return ValueTask.FromResult<ReadOnlyMemory<byte>>(reply);
+            });
+
+            var listenerWorkRoute = listener.RegisterInboundHandler(async ctx =>
+            {
+                // Listener invokes reverse RPC back onto Dialer while holding an inbound admission slot!
+                var cbResult = await ctx.Session.InvokeRawAsync(dialerCallbackRoute, ctx.Payload, RpcFramePriority.Request, ctx.CancellationToken)
+                    .ConfigureAwait(false);
+                var doubled = BinaryPrimitives.ReadInt32LittleEndian(cbResult.Span);
+                var finalBytes = new byte[4];
+                BinaryPrimitives.WriteInt32LittleEndian(finalBytes, doubled + 1);
+                return finalBytes;
+            });
+
+            var streamPayload = new byte[64 * 1024];
+            for (var i = 0; i < streamPayload.Length; i++)
+                streamPayload[i] = (byte)(i * 31 + 7);
+
+            for (var round = 0; round < 5; round++)
+            {
+                var streamReqId = (ulong)(100_000 + round * 2);
+                var receiveStreamTask = dialer.WaitForInboundStreamAsync(streamReqId);
+                var sendStreamTask = listener.SendBulkStreamAsync(streamReqId, streamId: 1, streamPayload, chunkSize: 2048).AsTask();
+
+                var calls = Enumerable.Range(1, 16).Select(async idx =>
+                {
+                    var req = new byte[4];
+                    BinaryPrimitives.WriteInt32LittleEndian(req, idx + round * 100);
+                    var resp = await dialer.InvokeRawAsync(listenerWorkRoute, req).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+                    var got = BinaryPrimitives.ReadInt32LittleEndian(resp.Span);
+                    Ensure(got == (idx + round * 100) * 2 + 1, "reentrant bidirectional response mismatch");
+                }).ToArray();
+
+                await Task.WhenAll(calls).WaitAsync(TimeSpan.FromSeconds(15));
+                await sendStreamTask.WaitAsync(TimeSpan.FromSeconds(15));
+                var receivedStream = await receiveStreamTask.WaitAsync(TimeSpan.FromSeconds(15));
+                Ensure(receivedStream.SequenceEqual(streamPayload),
+                    "concurrent 64 KiB reverse bulk stream must arrive intact without early StreamComplete truncation");
+            }
+        }
+        await d2l.Writer.CompleteAsync();
+        await d2l.Reader.CompleteAsync();
+        await l2d.Writer.CompleteAsync();
+        await l2d.Reader.CompleteAsync();
+
+        // 3. Multi-peer targeted addressing isolation (10 peers x 50 calls = 500 calls, 0 cross-peer leakage).
+        var registry = new SharpLinkPeerRegistry();
+        var peerPairs = new List<(Pipe P1, Pipe P2, SymmetricPeerSession Dialer, SymmetricPeerSession Listener, RpcRouteId Route, string PeerId)>();
+        try
+        {
+            for (var i = 0; i < 10; i++)
+            {
+                var peerId = $"edge-node-{i}";
+                var p1 = new Pipe();
+                var p2 = new Pipe();
+                var dialer = new SymmetricPeerSession($"d-{i}", peerId, PeerTransportRole.Dialer, p2.Reader, p1.Writer);
+                var listener = new SymmetricPeerSession($"l-{i}", peerId, PeerTransportRole.Listener, p1.Reader, p2.Writer);
+                var expectedBytes = Encoding.UTF8.GetBytes(peerId);
+                var route = dialer.RegisterInboundHandler(_ => ValueTask.FromResult<ReadOnlyMemory<byte>>(expectedBytes));
+                registry.Register(listener);
+                peerPairs.Add((p1, p2, dialer, listener, route, peerId));
+            }
+
+            Ensure(registry.ActivePeerCount == 10 && registry.ActiveSessionCount == 10,
+                "peer registry must track all 10 distinct peer identities");
+
+            var isolationTasks = new List<Task>(500);
+            foreach (var pair in peerPairs)
+            {
+                for (var c = 0; c < 50; c++)
+                {
+                    var expectedPeer = pair.PeerId;
+                    var route = pair.Route;
+                    isolationTasks.Add(Task.Run(async () =>
+                    {
+                        Ensure(registry.TryGetSession(expectedPeer, out var session) && session is not null,
+                            "registry must locate exact target peer");
+                        var resp = await session!.InvokeRawAsync(route, ReadOnlyMemory<byte>.Empty).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+                        Ensure(Encoding.UTF8.GetString(resp.Span) == expectedPeer,
+                            "targeted reverse RPC must never leak across distinct peers");
+                    }));
+                }
+            }
+            await Task.WhenAll(isolationTasks).WaitAsync(TimeSpan.FromSeconds(15));
+
+            foreach (var pair in peerPairs)
+                Ensure(registry.Unregister(pair.Listener), "unregistering active peer must succeed");
+            Ensure(registry.ActivePeerCount == 0 && registry.ActiveSessionCount == 0,
+                "registry must be empty after all peers unregister");
+        }
+        finally
+        {
+            foreach (var pair in peerPairs)
+            {
+                await pair.Dialer.DisposeAsync();
+                await pair.Listener.DisposeAsync();
+                await pair.P1.Writer.CompleteAsync();
+                await pair.P1.Reader.CompleteAsync();
+                await pair.P2.Writer.CompleteAsync();
+                await pair.P2.Reader.CompleteAsync();
+            }
+        }
+
+        // 4. Simultaneous bidirectional GoAway drain (16 in-flight calls complete; post-GoAway calls rejected).
+        var g1 = new Pipe();
+        var g2 = new Pipe();
+        await using (var dialer = new SymmetricPeerSession("go-d", "d", PeerTransportRole.Dialer, g2.Reader, g1.Writer))
+        await using (var listener = new SymmetricPeerSession("go-l", "l", PeerTransportRole.Listener, g1.Reader, g2.Writer))
+        {
+            var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var inFlightStarted = 0;
+            var allStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            async ValueTask<ReadOnlyMemory<byte>> SlowEcho(PeerInboundCallContext ctx)
+            {
+                if (Interlocked.Increment(ref inFlightStarted) == 16)
+                    allStarted.TrySetResult();
+                await gate.Task.ConfigureAwait(false);
+                return ctx.Payload;
+            }
+
+            var dRoute = dialer.RegisterInboundHandler(SlowEcho);
+            var lRoute = listener.RegisterInboundHandler(SlowEcho);
+
+            var inflight = new List<Task<ReadOnlyMemory<byte>>>(16);
+            for (var i = 0; i < 8; i++)
+            {
+                inflight.Add(dialer.InvokeRawAsync(lRoute, new byte[] { (byte)i }).AsTask());
+                inflight.Add(listener.InvokeRawAsync(dRoute, new byte[] { (byte)(100 + i) }).AsTask());
+            }
+
+            await allStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var goAwayD = dialer.InitiateGoAwayAsync().AsTask();
+            var goAwayL = listener.InitiateGoAwayAsync().AsTask();
+
+            var postGoAwayRejected = false;
+            try { await dialer.InvokeRawAsync(lRoute, new byte[] { 1 }); }
+            catch (SharpLinkException ex) when (ex.Code == SharpLinkErrorCode.Unavailable) { postGoAwayRejected = true; }
+            Ensure(postGoAwayRejected, "new outbound calls after GoAway must fail with Unavailable");
+
+            gate.SetResult();
+            await Task.WhenAll(inflight).WaitAsync(TimeSpan.FromSeconds(10));
+            await Task.WhenAll(goAwayD, goAwayL).WaitAsync(TimeSpan.FromSeconds(10));
+            Ensure(dialer.ActiveInboundCallCount == 0 && dialer.ActiveOutboundCallCount == 0 &&
+                   listener.ActiveInboundCallCount == 0 && listener.ActiveOutboundCallCount == 0,
+                "simultaneous bidirectional GoAway must drain all 16 in-flight calls cleanly");
+        }
+        await g1.Writer.CompleteAsync();
+        await g1.Reader.CompleteAsync();
+        await g2.Writer.CompleteAsync();
+        await g2.Reader.CompleteAsync();
     }
 
     private static SharpLinkException Capture(Action action)

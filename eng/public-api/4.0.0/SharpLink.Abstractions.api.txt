@@ -9,6 +9,16 @@ namespace SharpLink.Abstractions
         System.Threading.Tasks.ValueTask<System.IO.Pipelines.FlushResult> WriteLaneAsync(SharpLink.Abstractions.RpcFramePriority priority, System.ReadOnlyMemory<byte> frame, System.Threading.CancellationToken cancellationToken = default);
         System.Threading.Tasks.ValueTask<System.IO.Pipelines.FlushResult> WriteLaneVectoredAsync(SharpLink.Abstractions.RpcFramePriority priority, System.ReadOnlyMemory<System.ReadOnlyMemory<byte>> segments, System.Threading.CancellationToken cancellationToken = default);
     }
+    public interface IPeerSession : System.IAsyncDisposable
+    {
+        bool IsBidirectionalEnabled { get; }
+        string? PeerId { get; }
+        string SessionId { get; }
+        SharpLink.Abstractions.PeerSessionState State { get; }
+        SharpLink.Abstractions.PeerTransportRole TransportRole { get; }
+        System.Threading.Tasks.ValueTask InitiateGoAwayAsync(SharpLink.Abstractions.SharpLinkErrorCode reason = 10, string? message = null, System.Threading.CancellationToken cancellationToken = default);
+        System.Threading.Tasks.ValueTask<System.ReadOnlyMemory<byte>> InvokeRawAsync(SharpLink.Abstractions.RpcRouteId routeId, System.ReadOnlyMemory<byte> requestPayload, SharpLink.Abstractions.RpcFramePriority priority = 2, System.Threading.CancellationToken cancellationToken = default);
+    }
     public interface IRpcBufferWriterPool
     {
         SharpLink.Abstractions.IRpcByteBufferWriter Rent();
@@ -327,6 +337,13 @@ namespace SharpLink.Abstractions
         System.Threading.Tasks.ValueTask WaitForReadyAsync(SharpLink.Abstractions.SharpLinkClusterKey cluster, System.Threading.CancellationToken cancellationToken = default);
         System.Threading.Tasks.Task WaitForShutdownAsync(System.Threading.CancellationToken cancellationToken = default);
     }
+    public interface ISharpLinkPeerRegistry
+    {
+        int ActivePeerCount { get; }
+        int ActiveSessionCount { get; }
+        System.Collections.Generic.IReadOnlyList<SharpLink.Abstractions.IPeerSession> GetSessions(string peerId);
+        bool TryGetSession(string peerId, out SharpLink.Abstractions.IPeerSession? session);
+    }
     public interface ISharpLinkPreparedProxyFactory
     {
         SharpLink.Abstractions.RpcProxy<TContract> CreateProxy<TContract>(SharpLink.Abstractions.RpcProxyOptions? options = null)
@@ -488,6 +505,35 @@ namespace SharpLink.Abstractions
         {
             public const int TlsEstablished = 4001;
         }
+    }
+    public readonly struct PeerGoAwayFrame : System.IEquatable<SharpLink.Abstractions.PeerGoAwayFrame>
+    {
+        public PeerGoAwayFrame(ulong LastAcceptedPeerRequestId, SharpLink.Abstractions.SharpLinkErrorCode Reason, string? DiagnosticMessage = null) { }
+        public string? DiagnosticMessage { get; init; }
+        public ulong LastAcceptedPeerRequestId { get; init; }
+        public SharpLink.Abstractions.SharpLinkErrorCode Reason { get; init; }
+    }
+    public readonly struct PeerInboundCallContext : System.IEquatable<SharpLink.Abstractions.PeerInboundCallContext>
+    {
+        public PeerInboundCallContext(ulong RequestId, SharpLink.Abstractions.RpcRouteId RouteId, System.ReadOnlyMemory<byte> Payload, SharpLink.Abstractions.IPeerSession Session, System.Threading.CancellationToken CancellationToken) { }
+        public System.Threading.CancellationToken CancellationToken { get; init; }
+        public System.ReadOnlyMemory<byte> Payload { get; init; }
+        public ulong RequestId { get; init; }
+        public SharpLink.Abstractions.RpcRouteId RouteId { get; init; }
+        public SharpLink.Abstractions.IPeerSession Session { get; init; }
+    }
+    public delegate System.Threading.Tasks.ValueTask<System.ReadOnlyMemory<byte>> PeerServiceHandler(SharpLink.Abstractions.PeerInboundCallContext context);
+    public enum PeerSessionState : byte
+    {
+        Connecting = 0,
+        Active = 1,
+        Draining = 2,
+        Closed = 3,
+    }
+    public enum PeerTransportRole : byte
+    {
+        Dialer = 0,
+        Listener = 1,
     }
     public enum ProtocolV2CancelReason : byte
     {
