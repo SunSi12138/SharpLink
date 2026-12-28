@@ -270,6 +270,18 @@ public sealed class SharpLinkReconnectPolicyLifecycleRaceTests
                 () => $"third Ready publication did not succeed; ready={client.ReadyConnectionCount}, connects={transport.ConnectCount}, attempts={Volatile.Read(ref reconciliationAttempt)}");
             Ensure(reconciliationAttempt == 3,
                 "exactly two Ready reconciliation attempts must roll back before the successful publication");
+            // The publication hook runs inside ConnectOneAsync. A buffered GoAway
+            // processed before reconnect returns would turn the successful dial
+            // into a failed attempt and double the backoff under test.
+            await WaitUntilAsync(
+                () =>
+                {
+                    var snapshot = implementation.FrameworkTaskSnapshotForDiagnostics;
+                    return snapshot.TruncatedOperations == 0 &&
+                           snapshot.Operations.Any(static t => t.Operation == "DynamicClusterProcessRequestLoop") &&
+                           snapshot.Operations.All(static t => t.Operation != "DynamicClusterReconnect");
+                },
+                () => "the third dial did not complete its reconnect and start receiving");
 
             // At t=5 the pre-fix stale anchor from the failed t=0 candidate would satisfy the
             // five-second stable window. The real continuously-Ready period only began at t=3.
@@ -279,8 +291,7 @@ public sealed class SharpLinkReconnectPolicyLifecycleRaceTests
             await WaitUntilAsync(
                 () => client.ReadyConnectionCount == 0,
                 () => $"GoAway did not remove the successfully published dynamic connection; ready={client.ReadyConnectionCount}");
-            // Ready is visible before the heartbeat starts. A new heartbeat timer is
-            // insufficient evidence that the reconnect delay has been armed.
+            // Teardown timers are not evidence of the reconnect delay being armed.
             await time.WaitForPendingTimerAsync(TimeSpan.FromSeconds(2)).WaitAsync(TimeSpan.FromSeconds(3));
 
             time.Advance(TimeSpan.FromMilliseconds(1_999));
