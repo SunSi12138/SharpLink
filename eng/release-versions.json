@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "release": "3.2.0",
+  "release": "4.0.0",
   "publishedBaseline": {
     "version": "3.1.0",
     "commit": "de394a5bc5ab996c6d53462eb5f6a56d641cd5c5"

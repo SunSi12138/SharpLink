@@ -43,7 +43,7 @@ class PackedApiGateTests(unittest.TestCase):
             with patch("sys.argv", args), self.assertRaises(FileNotFoundError):
                 main()
             self.assertEqual(extract.call_args.args[1], "3.1.0")
-            for version in (None, "3.0.0", "3.3.0"):
+            for version in (None, "3.0.0", "3.3.0", "4.0.0"):
                 target = ["--baseline", str(script.parent / "public-api" / version)] if version else []
                 with self.subTest(baseline=version), patch("sys.argv", args + ["--update"] + target), \
                         patch("sys.stderr", new_callable=io.StringIO) as error, self.assertRaises(SystemExit):
