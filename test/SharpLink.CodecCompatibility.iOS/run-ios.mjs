@@ -100,22 +100,46 @@ function simctl(args, { env = process.env, timeout = commandTimeoutMs, optional 
     trace(`Finished simctl ${args[0]} in ${elapsed} ms (${status})`);
     if (result.error || result.status !== 0) {
         const failure = `${command} failed (${status}):\n${result.error?.message ?? ''}\n${result.stdout ?? ''}\n${result.stderr ?? ''}`;
-        if (!optional) throw new Error(`Simulator command failure: ${failure}`);
+        if (!optional) throw new Error(`Simulator command failure: ${failure}`, { cause: result.error });
         trace(`Best-effort ${failure}`);
     }
     return result.stdout ?? '';
 }
 
+function remainingMs(deadline) {
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) throw new Error('Simulator boot time budget exhausted.');
+    return remaining;
+}
+
+function availableDevices(deadline) {
+    const args = ['list', 'devices', 'available', '-j'];
+    // Reserve half of this read's budget for one fresh xcrun process if it hangs.
+    const timeout = Math.min(commandTimeoutMs, Math.ceil(remainingMs(deadline) / 2));
+    let output;
+    try {
+        output = simctl(args, { timeout });
+    } catch (error) {
+        if (error.cause?.code !== 'ETIMEDOUT') throw error;
+        trace(`${error.message}\nRetrying the timed-out device list once.`);
+        output = simctl(args, { timeout: Math.min(commandTimeoutMs, remainingMs(deadline)) });
+    }
+    return JSON.parse(output).devices;
+}
+
 async function bootSimulator(envFile) {
-    const devices = () => JSON.parse(simctl(['list', 'devices', 'available', '-j'])).devices;
-    for (const [runtime, candidates] of Object.entries(devices())) {
+    // The workflow allows five minutes. Keep 15 s for setup and log collection,
+    // at most a minute for discovery, and at least a minute to confirm readiness.
+    const start = performance.now();
+    const deadline = start + 285_000;
+    for (const [runtime, candidates] of Object.entries(availableDevices(start + 60_000))) {
         if (!runtime.includes('iOS')) continue;
         const phone = candidates.find(device => device.isAvailable && device.name?.startsWith('iPhone'));
         if (!phone?.udid) continue;
         trace(`Selected ${phone.name} ${phone.udid} on ${runtime} (${phone.state})`);
         // -b starts the selected simulator if necessary and waits for services to be ready.
-        trace(simctl(['bootstatus', phone.udid, '-b'], { timeout: 600_000 }).trim());
-        const state = devices()[runtime]?.find(device => device.udid === phone.udid)?.state;
+        trace(simctl(['bootstatus', phone.udid, '-b'], { timeout: remainingMs(deadline - 60_000) }).trim());
+        const state = availableDevices(deadline)[runtime]?.find(device => device.udid === phone.udid)?.state;
         if (state !== 'Booted') throw new Error(`Simulator ${phone.udid} is ${state ?? 'missing'} after bootstatus.`);
         await fs.appendFile(envFile, `IOS_SIMULATOR_UDID=${phone.udid}\n`);
         return;

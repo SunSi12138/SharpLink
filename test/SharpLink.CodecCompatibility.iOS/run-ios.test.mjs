@@ -17,8 +17,28 @@ function fixture(t) {
 set -eu
 echo "$*" >> commands
 case "$2" in
-    list) echo '{"devices":{"iOS-27":[{"isAvailable":true,"name":"iPhone","udid":"selected","state":"Booted"}]}}' ;;
-    bootstatus) if [ -n "$FAIL_BOOT" ]; then echo "boot error" >&2; exit 9; fi ;;
+    list)
+        udid=selected
+        state=Booted
+        if [ -f booted ]; then
+            case "$LIST_MODE" in
+                once|always)
+                    if [ "$LIST_MODE" = always ] || [ ! -f timed-out ]; then
+                        : > timed-out
+                        echo "stalled device inventory" >&2
+                        exec sleep 10
+                    fi ;;
+                error) echo "inventory unavailable" >&2; exit 6 ;;
+                invalid) echo 'malformed'; exit 0 ;;
+                missing) udid=other ;;
+                shutdown) state=Shutdown ;;
+            esac
+        fi
+        printf '{"devices":{"iOS-27":[{"isAvailable":true,"name":"iPhone","udid":"%s","state":"%s"}]}}' "$udid" "$state"
+        ;;
+    bootstatus)
+        if [ -n "$FAIL_BOOT" ]; then echo "boot error" >&2; exit 9; fi
+        : > booted ;;
     install) ;;
     get_app_container) echo "$PWD" ;;
     launch)
@@ -38,7 +58,7 @@ esac
             cwd, timeout: 5_000, encoding: 'utf8', killSignal: 'SIGKILL',
             env: {
                 ...process.env, PATH: `${cwd}:${process.env.PATH}`, IOS_SIMULATOR_UDID: 'selected',
-                FAIL_BOOT: '', HANG: '', RESULT: '', ...env
+                FAIL_BOOT: '', LIST_MODE: '', HANG: '', RESULT: '', ...env
             }
         });
         assert.ifError(result.error);
@@ -58,6 +78,29 @@ test('waits for boot readiness before exporting the target and installing the ap
     assert.equal(run(['install', 'Codec.app']).status, 0);
     assert.match(read('commands'), /simctl bootstatus selected -b\nsimctl list devices available -j\nsimctl install selected Codec.app/);
 });
+
+for (const mode of ['once', 'always']) {
+    test(`post-boot inventory hangs ${mode}: retry only the read and preserve timeout diagnostics`, t => {
+        const { run, read, cwd } = fixture(t);
+        const result = run(['boot', 'env'], { LIST_MODE: mode, SHARPLINK_IOS_SIMCTL_TIMEOUT_MS: '250' });
+        assert.equal(result.status, mode === 'once' ? 0 : 1);
+        assert.match(result.stderr, /error=ETIMEDOUT[\s\S]*stalled device inventory[\s\S]*Retrying/);
+        assert.equal(read('commands').match(/simctl list devices available -j/g).length, 3);
+        assert.equal(read('commands').match(/simctl bootstatus selected -b/g).length, 1);
+        if (mode === 'once') assert.equal(read('env'), 'IOS_SIMULATOR_UDID=selected\n');
+        else assert.ok(!existsSync(path.join(cwd, 'env')));
+    });
+}
+
+for (const mode of ['error', 'invalid', 'missing', 'shutdown']) {
+    test(`post-boot inventory ${mode} fails immediately without exporting a simulator`, t => {
+        const { run, read, cwd } = fixture(t);
+        const result = run(['boot', 'env'], { LIST_MODE: mode });
+        assert.equal(result.status, 1);
+        assert.equal(read('commands').match(/simctl list devices available -j/g).length, 2);
+        assert.ok(!existsSync(path.join(cwd, 'env')));
+    });
+}
 
 test('hung launch fails with a timestamp and the original timeout, without retrying', t => {
     const { run, read } = fixture(t);
