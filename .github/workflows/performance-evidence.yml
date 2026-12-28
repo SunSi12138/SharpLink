@@ -6,11 +6,11 @@ on:
       mode:
         description: Select a performance or transport workload
         type: choice
-        options: [smoke, allocation, tcp-mixed, tls13, tls13-bulk, quic, quic-controls, quic-windows, quic-compare, quic-mapping, quic-fanout, quic-workers, quic-cohort, quic-dedicated, quic-shards, quic-density, quic-initial, quic-batching]
+        options: [smoke, allocation, tcp-mixed, tls13, tls13-bulk, quic, quic-loopback, quic-controls, quic-windows, quic-compare, quic-mapping, quic-fanout, quic-workers, quic-cohort, quic-dedicated, quic-shards, quic-density, quic-initial, quic-batching]
         default: smoke
         required: true
       repetitions:
-        description: Repetitions (allocation 1, paired TLS 2–5, bulk 2/4, QUIC density/initial/batching 8, shards 4/8, compare/cohort 2/4/6, dedicated 2/4/6/8, mapping/fanout/workers 1/6, controls/windows 1–6, otherwise 1–5)
+        description: Repetitions (allocation and quic-loopback 1, paired TLS 2–5, bulk 2/4, QUIC density/initial/batching 8, shards 4/8, compare/cohort 2/4/6, dedicated 2/4/6/8, mapping/fanout/workers 1/6, controls/windows 1–6, otherwise 1–5)
         required: true
         default: '1'
       source_sha:
@@ -21,7 +21,58 @@ permissions:
   contents: read
 
 jobs:
+  quic-loopback:
+    if: inputs.mode == 'quic-loopback'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check loopback workload and source
+        shell: bash
+        env:
+          REPETITIONS: ${{ inputs.repetitions }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          test "$REPETITIONS" = 1
+          test -z "$SOURCE_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
+      - name: Setup .NET CI environment
+        uses: ./.github/actions/setup-dotnet
+
+      - name: Install MsQuic
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libmsquic
+          dpkg-query -W libmsquic
+
+      - name: Exercise both QUIC runtimes on loopback
+        shell: bash
+        run: |
+          project=experiments/SharpLink.Transport.Quic.Tests
+          dotnet build "$project" -c Release --nologo
+          failed=0
+          for tfm in net10.0 net11.0; do
+            dll="$project/bin/Release/$tfm/SharpLink.Transport.Quic.Tests.dll"
+            sha256sum "$dll"
+            if ! dotnet "$dll" smoke | tr -d '\r' | tee "$tfm.log" || ! grep -Fxq 'QUIC_SMOKE_PASS' "$tfm.log"; then
+              failed=1
+            fi
+          done
+          exit "$failed"
+
   performance-smoke:
+    if: inputs.mode != 'quic-loopback'
     runs-on: ubuntu-latest
     timeout-minutes: ${{ inputs.mode == 'allocation' && 95 || 45 }}
     env:

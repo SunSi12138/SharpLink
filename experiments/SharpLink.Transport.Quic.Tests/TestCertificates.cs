@@ -41,8 +41,26 @@ internal sealed class TestCertificates : IDisposable
         request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(
             new OidCollection { new Oid("1.3.6.1.5.5.7.3.1") }, true));
         using var leaf = request.Create(ca, now.AddMinutes(-2), now.AddHours(12), RandomNumberGenerator.GetBytes(16));
-        Server = leaf.CopyWithPrivateKey(key);
+        Server = WithServerKey(leaf, key);
         Root = X509CertificateLoader.LoadCertificate(ca.RawData);
+    }
+
+    private static X509Certificate2 WithServerKey(X509Certificate2 leaf, RSA key)
+    {
+        // Schannel needs a key container. Let the loader manage its lifetime
+        // with the certificate and keep the PFX out of the filesystem.
+        if (!OperatingSystem.IsWindows())
+            return leaf.CopyWithPrivateKey(key);
+        using var signed = leaf.CopyWithPrivateKey(key);
+        var pkcs12 = signed.Export(X509ContentType.Pkcs12);
+        try
+        {
+            return X509CertificateLoader.LoadPkcs12(pkcs12, password: null);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(pkcs12);
+        }
     }
 
     internal static SslClientAuthenticationOptions ClientTls(X509Certificate2 root) => new()
