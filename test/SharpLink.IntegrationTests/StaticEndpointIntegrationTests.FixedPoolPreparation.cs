@@ -65,6 +65,18 @@ public sealed partial class StaticEndpointIntegrationTests
                sessions[^1].ContractBindOperationForDiagnostics == 0 && await pinned.Service.PingAsync(11) == 12,
             "the failed batch leaves only the original pin and never starts the next batch");
 
+        var lastFailure = new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "reject the last batch");
+        site.BeforePublishingPreparationForTests = (ack, _) => sessions[^1].HasVersionSessionAuthority(ack.Authority)
+            ? ValueTask.FromException(lastFailure)
+            : default;
+        var late = channel.PrepareAsync(timeout).AsTask();
+        Ensure(ReferenceEquals(await EnsureThrowsSharpLink(late, "failure in a later batch"), lastFailure),
+            "the last batch must report its original failure");
+        await WaitUntilAsync(() => server.OpenBindings == 1, timeout);
+        Ensure(sessions.Skip(1).All(session => session.PreparedBindingCount == 0) &&
+               sessions[^1].ContractBindOperationForDiagnostics == 1 && await pinned.Service.PingAsync(20) == 21,
+            "a later failure rolls back all new routes from the earlier batch and keeps the pin");
+
         site.BeforePublishingPreparationForTests = null;
         await channel.PrepareAsync(timeout);
         Ensure(sessions[0].ContractBindOperationForDiagnostics == 1 && server.OpenBindings == poolSize &&
