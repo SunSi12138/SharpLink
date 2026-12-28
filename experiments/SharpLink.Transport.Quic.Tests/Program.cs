@@ -192,6 +192,11 @@ internal static class Program
         var operations = Enumerable.Range(0, count).Select(i => kinds[i % kinds.Length]).ToArray();
         var latencyUs = new double?[count];
         var serverSessionIds = new string?[count];
+        // Both network namespaces use the same host monotonic clock. Keep failed calls
+        // on the timeline too, without treating an elapsed timeout as a latency sample.
+        var started = new long[count];
+        var finished = new long[count];
+        var failures = new string?[count];
         var errors = 0;
         var next = -1;
         async Task WorkerAsync()
@@ -204,15 +209,19 @@ internal static class Program
                 token.ThrowIfCancellationRequested();
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
                 deadline.CancelAfter(TimeSpan.FromSeconds(15));
-                var start = Stopwatch.GetTimestamp();
+                var start = started[id] = Stopwatch.GetTimestamp();
                 try
                 {
                     serverSessionIds[id] = await Payload.InvokeAsync(proxy.Service, operations[id], id,
                         authenticated, deadline.Token);
-                    latencyUs[id] = Stopwatch.GetElapsedTime(start).TotalMicroseconds;
+                    var end = finished[id] = Stopwatch.GetTimestamp();
+                    latencyUs[id] = Stopwatch.GetElapsedTime(start, end).TotalMicroseconds;
                 }
                 catch (Exception ex) when (!token.IsCancellationRequested)
                 {
+                    finished[id] = Stopwatch.GetTimestamp();
+                    failures[id] = ex is OperationCanceledException && deadline.IsCancellationRequested
+                        ? "callerDeadline" : ex.GetType().Name;
                     if (Interlocked.Increment(ref errors) <= 3)
                         Console.Error.WriteLine($"Operation {id} ({operations[id]}) failed: {ex}");
                 }
@@ -251,7 +260,8 @@ internal static class Program
             physicalConnections, sessionIds, callsPerServerSession, topologyValid, concurrency, workload, warmup, count, errors,
             connectUs, prepareUs, firstCallUs, elapsedSeconds, throughput = sample.Length / elapsedSeconds,
             p50Us = Percentile(0.5), p95Us = Percentile(0.95), p99Us = Percentile(0.99), latencyUs, operations,
-            serverSessionIds, cipherSuites, cpu, window = ProbeWindow.Selected
+            serverSessionIds, cipherSuites, cpu, window = ProbeWindow.Selected,
+            clockHz = Stopwatch.Frequency, started, finished, failures
         }, JsonSerializerOptions.Web));
         return errors == 0 && topologyValid && sample.Length == count && cipherSuites.Length == sessions ? 0 : 1;
     }

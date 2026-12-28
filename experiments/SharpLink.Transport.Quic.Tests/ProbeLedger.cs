@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Diagnostics.Metrics;
 
 namespace SharpLink.Transport.Quic.Tests;
@@ -17,11 +18,12 @@ internal sealed class ProbeLedger(int? measuredCount)
     private ProbeCpu _cpu;
 
     internal readonly record struct Receipt(int Id, string Method, string SessionId,
-        int LeftItems, int RightItems, int OutputItems);
+        int LeftItems, int RightItems, int OutputItems, long Started, long Finished);
 
     internal sealed record Report(int Started, int Duplicates, int Late, int ActiveAtStop,
         int Active, int Incomplete, long Forced, Receipt[] Calls, ProbeCpu Cpu)
     {
+        public long ClockHz => Stopwatch.Frequency;
         public ProbeWindow? Window => ProbeWindow.Selected;
 
         public bool Drained => Duplicates == 0 && Late == 0 && ActiveAtStop == 0 &&
@@ -30,10 +32,12 @@ internal sealed class ProbeLedger(int? measuredCount)
 
     internal sealed class Call(ProbeLedger owner, int id, string method, string sessionId) : IDisposable
     {
+        private readonly long _started = Stopwatch.GetTimestamp();
         private Receipt? _receipt;
 
         internal void Complete(int left = 0, int right = 0, int output = 0)
-            => _receipt = new Receipt(id, method, sessionId, left, right, output);
+            => _receipt = new Receipt(id, method, sessionId, left, right, output, _started,
+                Stopwatch.GetTimestamp());
 
         public void Dispose()
         {

@@ -114,6 +114,20 @@ class EvidenceTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 runner["validate_counters"](dict(client=sample, server=sample | {"quic": bad}), "quic", 6)
 
+    def test_call_timeline_keeps_failures_out_of_latency(self):
+        check = runner["validate_timeline"]
+        client = dict(clockHz=10**9, started=[1, 3], finished=[1100, 2000], failures=[None, "callerDeadline"],
+                      latencyUs=[1.0, None], errors=1)
+        server = dict(clockHz=10**9, calls=[dict(started=5, finished=100)])
+        check(client, server, 2)
+        for broken in (dict(started=[1]), dict(finished=[0, 100]), dict(clockHz=1),
+                       dict(failures=[None, None]), dict(errors=0), dict(latencyUs=[1.0, 2.0]),
+                       dict(latencyUs=[5.5, None])):
+            with self.assertRaises(RuntimeError):
+                check(client | broken, server, 2)
+        with self.assertRaises(RuntimeError):
+            check(client, server | dict(calls=[dict(started=100, finished=99)]), 2)
+
     def test_independent_receipts(self):
         validate = runner["validate_server"]
         args = SimpleNamespace(count=3, warmup=2)

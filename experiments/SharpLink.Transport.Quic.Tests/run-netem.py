@@ -294,6 +294,30 @@ def wait_ready(proc, folder):
     raise TimeoutError("no READY from server in 30 seconds")
 
 
+class FailedCalls(RuntimeError):
+    """The client reported RPC failures. No subset of the arm can be scored."""
+
+
+def validate_timeline(data, server, count):
+    require(type(data["clockHz"]) is int and data["clockHz"] == server["clockHz"] > 0, "clock mismatch")
+    for key in ("started", "finished", "failures", "latencyUs"):
+        require(len(data[key]) == count, "incomplete call timeline")
+    failed = 0
+    for i, (start, end, reason, latency) in enumerate(zip(
+            data["started"], data["finished"], data["failures"], data["latencyUs"], strict=True)):
+        require(type(start) is type(end) is int and 0 < start <= end, f"invalid client clock at {i}")
+        if reason is None:
+            require(latency is not None and math.isclose(
+                (end - start) * 1e6 / data["clockHz"], latency, abs_tol=0.11), f"invalid elapsed time at {i}")
+        else:
+            require(isinstance(reason, str) and reason and latency is None, f"invalid failure at {i}")
+            failed += 1
+    require(failed == data["errors"], "call failures disagree with timeline")
+    for call in server["calls"]:
+        require(type(call["started"]) is type(call["finished"]) is int and
+                0 < call["started"] <= call["finished"], "invalid server clock")
+
+
 def run_pair(names, dotnet, args, transport, folder, window):
     with contextlib.ExitStack() as cleanup:
         temp = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="sharplink-ca-", dir="/tmp"))
@@ -310,10 +334,15 @@ def run_pair(names, dotnet, args, transport, folder, window):
                     require(server.poll() is None, f"server stopped early ({server.returncode})")
                     require(time.monotonic() < deadline, "client watchdog expired")
                     time.sleep(0.1)
-                require(client.returncode == 0, f"client exited {client.returncode}, see client.stderr")
-        require(server.returncode == 0, f"server exited {server.returncode}, see server.stderr")
+                require(client.returncode in (0, 1), f"client exited {client.returncode}, see client.stderr")
+        require(server.returncode in (0, 1), f"server exited {server.returncode}, see server.stderr")
     data = json.loads((folder / "client.stdout").read_text().splitlines()[-1])
     save(folder / "raw.json", data)
+    report = json.loads((folder / "server.stdout").read_text().splitlines()[-1])
+    validate_timeline(data, report, args.count)
+    if client.returncode == 1 and data["errors"] > 0:
+        raise FailedCalls(f'{folder.name}: {data["errors"]} failed calls, see client.stderr')
+    require(client.returncode == server.returncode == 0, "client or server rejected the run")
     return data
 
 
@@ -580,7 +609,7 @@ def main():
     plan = run_order(args.scenario, args.rounds)
     params = {key: value for key, value in vars(args).items() if key not in ("output", "dll")}
     save(args.output / "manifest.json", dict(
-        schema=4, parameters=params, order=plan, load="closed-loop-mixed", latencyUnit="us",
+        schema=5, parameters=params, order=plan, load="closed-loop-mixed", latencyUnit="us",
         utcStart=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), runnerUid=os.getuid(),
         kernel=platform.release(), architecture=platform.machine(), python=platform.python_version(),
         workflowSha=os.environ.get("GITHUB_SHA"), scriptSha256=digest(Path(__file__)),
@@ -590,17 +619,25 @@ def main():
                 if Path("/var/lib/dpkg/info/libmsquic.list").exists() else None),
         ip=run(system("ip"), "-V"), tc=run(system("tc"), "-V"), ethtool=run(system("ethtool"), "--version"),
     ))
-    report = dict(status="running", mode=args.mode, rounds=[])
+    report = dict(status="running", mode=args.mode, rounds=[], failedArms=[])
     summary = args.output / "summary.json"
     save(summary, report)
     try:
         for number, order in enumerate(plan, 1):
             for arm in order:
                 check_signal()
-                row = measure(dotnet, args, number, arm)
-                report["rounds"].append(row)
+                try:
+                    row = measure(dotnet, args, number, arm)
+                except FailedCalls as exc:
+                    # Complete the other independent controls, but never score a partial set.
+                    print(str(exc), file=sys.stderr, flush=True)
+                    report["failedArms"].append(dict(round=number, arm=arm, reason=str(exc)))
+                else:
+                    report["rounds"].append(row)
                 save(summary, report)
         check_signal()
+        if report["failedArms"]:
+            raise FailedCalls("RPC failures in one or more arms, comparisons withheld")
         require(len({row["runtime"] for row in report["rounds"]}) == 1, "runtime changed during experiment")
         if args.mode == "p99":
             if args.scenario == "paired":
@@ -619,4 +656,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except FailedCalls as error:
+        print(error, file=sys.stderr)
+        sys.exit(85)
