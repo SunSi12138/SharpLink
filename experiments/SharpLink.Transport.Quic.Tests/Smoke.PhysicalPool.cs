@@ -1,0 +1,178 @@
+namespace SharpLink.Transport.Quic.Tests;
+
+internal static partial class Smoke
+{
+    private static async Task VerifyPhysicalPoolAsync(TestCertificates certs, CancellationToken token)
+    {
+        await using var listener = await QuicServerTransportListener.ListenAsync(
+            new IPEndPoint(IPAddress.Loopback, 0), certs.Server, token);
+        var endpoint = (IPEndPoint)listener.LocalEndPoint;
+        foreach (var limit in new[] { 0, 17 })
+        {
+            try
+            {
+                await using var invalid = new QuicClientTransportFactory(endpoint, "localhost", certs.Root,
+                    physicalConnections: limit);
+                throw new InvalidDataException("Invalid physical connection limit accepted.");
+            }
+            catch (ArgumentOutOfRangeException ex) when (ex.ParamName == "physicalConnections")
+            {
+            }
+        }
+
+        await using var factory = new QuicClientTransportFactory(endpoint, "localhost", certs.Root,
+            physicalConnections: 3);
+        var dials = Enumerable.Range(0, 6).Select(_ => factory.ConnectAsync(token).AsTask()).ToArray();
+        var peers = new List<QuicSessionConnection>();
+        try
+        {
+            var sessions = (await Task.WhenAll(dials)).Cast<QuicSessionConnection>().ToArray();
+            foreach (var session in sessions)
+            {
+                await SendAsync(session, 1, token);
+                var peer = (QuicSessionConnection)await listener.AcceptAsync(token);
+                peers.Add(peer);
+                await ReceiveAsync(peer, 1, token);
+                if (peer.StreamId != session.StreamId)
+                    throw new InvalidDataException("Stream IDs did not match.");
+            }
+
+            static bool Balanced(IEnumerable<QuicSessionConnection> streams)
+            {
+                var groups = streams.GroupBy(stream => stream.PhysicalConnectionId).ToArray();
+                return groups.Length == 3 && groups.All(group =>
+                    group.Select(stream => stream.StreamId).Order().SequenceEqual(new long[] { 0, 4 }));
+            }
+
+            if (!Balanced(sessions) || !Balanced(peers) || factory.ConnectionsOpened != 3 ||
+                factory.StreamsOpened != 6 || listener.ConnectionsAccepted != 3)
+                throw new InvalidDataException("Expected two sessions on each of three QUIC connections.");
+
+            await sessions[^1].DisposeAsync();
+            await peers[^1].DisposeAsync();
+            await using var refill = (QuicSessionConnection)await factory.ConnectAsync(token);
+            if (refill.PhysicalConnectionId != sessions[^1].PhysicalConnectionId || refill.StreamId != 8 ||
+                factory.ConnectionsOpened != 3 || factory.StreamsOpened != 7)
+                throw new InvalidDataException("Expected reuse of the least loaded connection.");
+            await SendAsync(refill, 2, token);
+            await using var remote = (QuicSessionConnection)await listener.AcceptAsync(token);
+            await ReceiveAsync(remote, 2, token);
+            if (remote.PhysicalConnectionId != peers[^1].PhysicalConnectionId || remote.StreamId != 8)
+                throw new InvalidDataException("Replacement stream arrived on another connection.");
+
+            await factory.DisposeAsync();
+            await listener.DisposeAsync();
+            for (var i = 0; i < sessions.Length - 1; i++)
+            {
+                await SendAsync(peers[i], 3, token);
+                await ReceiveAsync(sessions[i], 3, token);
+            }
+            await SendAsync(refill, 4, token);
+            await ReceiveAsync(remote, 4, token);
+        }
+        finally
+        {
+            await Task.WhenAll(dials.Where(dial => dial.IsCompletedSuccessfully).Select(dial => dial.Result)
+                .Concat(peers).Select(session => session.DisposeAsync().AsTask()));
+        }
+    }
+
+    private static async Task VerifyRetirementAsync(TestCertificates certs, CancellationToken token)
+    {
+        SslApplicationProtocol protocol = new("sharplink-v2-exp1");
+        await using var listener = await QuicListener.ListenAsync(new QuicListenerOptions
+        {
+            ListenEndPoint = new IPEndPoint(IPAddress.Loopback, 0),
+            ApplicationProtocols = [protocol],
+            ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new QuicServerConnectionOptions
+            {
+                DefaultCloseErrorCode = 0,
+                DefaultStreamErrorCode = 1,
+                MaxInboundBidirectionalStreams = 1,
+                ServerAuthenticationOptions = new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = certs.Server,
+                    ApplicationProtocols = [protocol]
+                }
+            })
+        }, token);
+        await using var factory = new QuicClientTransportFactory(listener.LocalEndPoint, "localhost", certs.Root,
+            physicalConnections: 2);
+        var accept = listener.AcceptConnectionAsync(token);
+        await using var first = (QuicSessionConnection)await factory.ConnectAsync(token);
+        await using var failed = await accept;
+        await SendAsync(first, 1, token);
+        await using var victim = await failed.AcceptInboundStreamAsync(token);
+        accept = listener.AcceptConnectionAsync(token);
+        await using var second = (QuicSessionConnection)await factory.ConnectAsync(token);
+        await using var healthy = await accept;
+        await SendAsync(second, 1, token);
+        await using var peer = await healthy.AcceptInboundStreamAsync(token);
+        var buffer = new byte[1];
+        if (await peer.ReadAsync(buffer, token) != 1 || buffer[0] != 1)
+            throw new InvalidDataException("Healthy connection did not receive data.");
+
+        await failed.CloseAsync(42, token);
+        try
+        {
+            await ReceiveAsync(first, 1, token);
+            throw new InvalidDataException("Physical disconnect went unnoticed.");
+        }
+        catch (QuicException ex) when (ex.QuicError == QuicError.ConnectionAborted && ex.ApplicationErrorCode == 42)
+        {
+        }
+        await first.DisposeAsync();
+        try
+        {
+            await using var unexpected = await factory.ConnectAsync(token);
+            throw new InvalidDataException("Dial to a closed connection was replayed.");
+        }
+        catch (QuicException ex) when (ex.QuicError == QuicError.ConnectionAborted)
+        {
+        }
+        accept = listener.AcceptConnectionAsync(token);
+        await using var replacement = (QuicSessionConnection)await factory.ConnectAsync(token);
+        await using var restored = await accept;
+        if (replacement.PhysicalConnectionId == first.PhysicalConnectionId ||
+            replacement.PhysicalConnectionId == second.PhysicalConnectionId || replacement.StreamId != 0 ||
+            factory.ConnectionsOpened != 3 || factory.StreamsOpened != 3)
+            throw new InvalidDataException("Expected exactly one replacement connection.");
+
+        // Each peer allows just one stream. Cancel a blocked open, then stop with both slots blocked.
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var cancelled = factory.ConnectAsync(cancellation.Token);
+        cancellation.Cancel();
+        await ExpectCancelledAsync(cancelled);
+        var pending = factory.ConnectAsync(token);
+        var other = factory.ConnectAsync(token);
+        await Task.WhenAll(factory.DisposeAsync().AsTask(), factory.DisposeAsync().AsTask());
+        await ExpectCancelledAsync(pending);
+        await ExpectCancelledAsync(other);
+        try
+        {
+            await using var unexpected = await factory.ConnectAsync(token);
+            throw new InvalidDataException("Stopped pool accepted a session.");
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        await peer.WriteAsync(new byte[] { 2 }, token);
+        await ReceiveAsync(second, 2, token);
+        await SendAsync(replacement, 3, token);
+        await using var fresh = await restored.AcceptInboundStreamAsync(token);
+        if (await fresh.ReadAsync(buffer, token) != 1 || buffer[0] != 3)
+            throw new InvalidDataException("Replacement session did not survive factory stop.");
+
+        static async Task ExpectCancelledAsync(ValueTask<ITransportConnection> attempt)
+        {
+            try
+            {
+                await using var unexpected = await attempt;
+                throw new InvalidDataException("Cancelled stream open succeeded.");
+            }
+            catch (OperationCanceledException)
+            {
+            }
+        }
+    }
+}
