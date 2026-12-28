@@ -27,7 +27,8 @@ await proxy.PrepareAsync(TimeSpan.FromSeconds(15));
 可通过构造参数 `physicalConnections: 3` 为上述三个会话分别建立物理连接，隔离拥塞控制和故障范围。取值为 1–16，默认 1。工厂按需拨号，用已附着会话数与排队拨号数之和选择负载最低的槽。若会话数多于槽数，仍会复用物理连接。此选择只发生在建立会话时。更多物理连接会占用额外的 TLS、拥塞控制和监听资源，需按实际流量评估。
 
 - 每个槽独立处理拨号。打开流时发现父连接故障，仅将该槽退役，本次错误返回给调用方。后续拨号可以补建连接。已交付流仍各自持有旧连接的引用。`ConnectionsOpened` 为累计成功建连次数，发生替补后可以超过槽数。
-- 默认限制为 16 个接收工作任务、16 个监听积压名额、每连接 64 条并行双向流、0 条单向流和 64 个待交付会话。TLS 握手先于 SharpLink 连接准入，握手和客户端开流各自受时间限制。客户端单次工厂调用的 10 秒预算包括排队、建连和开流。连接空闲超时为 2 分钟。
+- 服务端用 `QuicServerTransportListener.ListenAsync(endpoint, serverCertificate, maxPhysicalConnections: 32)` 设置所有客户端共享的并发物理连接上限。取值为 1–256，默认 16。监听器按接入的物理连接启动接收任务，另设同等容量的监听积压队列。到达上限时，新连接即使已完成 TLS 握手也要等物理连接腾出名额才能交付会话。关闭单条流时，客户端工厂可能仍持有物理连接。请按所有客户端的连接池总规模和重连需求预留容量。`ConnectionsAccepted` 是累计接入次数。
+- 每个物理连接最多承载 64 条并行双向流，禁止单向流。整个监听器的待交付队列容量为 64 个会话。TLS 握手先于 SharpLink 连接准入，握手和客户端开流各自受时间限制。客户端单次工厂调用的 10 秒预算包括排队、建连和开流。连接空闲超时为 2 分钟。
 - 开流后由 SharpLink 客户端写入握手请求，对端收到数据才看见新流。单流中止不关闭其他会话。关闭物理连接会中断其全部流。停止 factory/listener 后，已交付会话仍持有父连接，最后一个所有者释放才关闭它。
 - `Output.FlushAsync` 是本地提交边界，清理不重发未确认字节。写入失败时远端结果可能未知。取消正在进行的底层读写可以终止该流。
 - [.NET 10](https://github.com/dotnet/runtime/blob/v10.0.0/src/libraries/System.Net.Quic/ref/System.Net.Quic.cs) 与 [.NET 11](https://github.com/dotnet/runtime/blob/v11.0.0/src/libraries/System.Net.Quic/ref/System.Net.Quic.cs) 的公开 API 均未提供 0-RTT 应用数据接口。实验只做标准 TLS 握手和已建立连接上的开流。详见 [Microsoft QUIC 概述](https://learn.microsoft.com/dotnet/fundamentals/networking/quic/quic-overview) 和 [配置](https://learn.microsoft.com/dotnet/fundamentals/networking/quic/quic-options)。
@@ -45,7 +46,7 @@ dotnet "$probe10" smoke
 dotnet "$probe11" smoke
 ```
 
-`smoke` 用真实 UDP loopback 和内存中临时 CA 签发的 localhost 证书，检查握手、单次 accept 取消、同连接两流同时存在、单流挂起和重置、关闭接入方后已交付流继续读写、最后一个会话释放后对端收到父连接关闭、父连接中止传播、错误根证书和错误主机名。ALPN 先以正确协议握手，再只改变协议名，要求明确的协商失败或 TLS `no_application_protocol` 警报。随后分别在共享和独占 QUIC 连接下建立三个会话，以 6 个并发调用方执行 24 次混合 RPC，要求三个会话都实际完成业务请求。成功时输出 `QUIC_SMOKE_PASS`。
+`smoke` 用真实 UDP loopback 和内存中临时 CA 签发的 localhost 证书，检查握手、单次 accept 取消、同连接两流同时存在、单流挂起和重置、关闭接入方后已交付流继续读写、最后一个会话释放后对端收到父连接关闭、父连接中止传播、错误根证书和错误主机名。ALPN 先以正确协议握手，再只改变协议名，要求明确的协商失败或 TLS `no_application_protocol` 警报。容量检查用两个客户端分别占满默认 16 个和自定义 18 个物理连接名额，验证双向收发、超额等待、单个名额回收和并发关闭。随后分别在共享和独占 QUIC 连接下建立三个会话，以 6 个并发调用方执行 24 次混合 RPC，要求三个会话都实际完成业务请求。成功时输出 `QUIC_SMOKE_PASS`。
 
 ## 双进程和跨版本
 
@@ -56,7 +57,7 @@ server <quic|quic-split|tcp> <bind-ip> <port> <ca.cer> [count]
 client <quic|quic-split|tcp> <server-ip> <port> <ca.cer> <sessions> <concurrency> <count> <unary|named|duplex|mixed> [warmup]
 ```
 
-可选的服务端 `count` 与客户端测量数一致时，探针在最后一次计量操作结束时采集服务端进程 CPU。每个会话独立建连使用 `quic-split`，受监听器并发上限约束，最多 16 个会话。
+可选的服务端 `count` 与客户端测量数一致时，探针在最后一次计量操作结束时采集服务端进程 CPU。每个会话独立建连使用 `quic-split`，该探针使用默认监听容量和单个客户端连接池，最多 16 个会话。
 
 服务端每次签发新证书，只把公有根证书写入指定的新文件。请使用可信私有目录及可信传递方式，避免根证书被替换。输出 `READY <port>` 后可连接，端口 0 自动选择。保持标准输入开启，收到换行或 EOF 后排空退出。可在 Bash 中用下列方式运行一次 10 客户端到 11 服务端的测试。
 

@@ -5,24 +5,22 @@ namespace SharpLink.Transport.Quic;
 /// <summary>Accepts independent SharpLink sessions over bounded, multiplexed QUIC connections.</summary>
 public sealed class QuicServerTransportListener : IServerTransportListener
 {
-    private const int ConnectionLimit = 16;
     private const int SessionLimitPerConnection = 64;
     private readonly Channel<QuicSessionConnection> _ready =
         Channel.CreateBounded<QuicSessionConnection>(SessionLimitPerConnection);
     private readonly QuicListener _listener;
     private readonly CancellationTokenSource _stop = new();
-    private readonly SemaphoreSlim _accept = new(1, 1);
     private readonly Lock _disposeGate = new();
-    private readonly Task[] _workers;
+    private readonly Task _acceptLoop;
     private Task? _shutdown;
     private int _accepted;
     private int _rejected;
 
-    private QuicServerTransportListener(QuicListener listener)
+    private QuicServerTransportListener(QuicListener listener, int maxPhysicalConnections)
     {
         _listener = listener;
         LocalEndPoint = listener.LocalEndPoint;
-        _workers = Enumerable.Range(0, ConnectionLimit).Select(_ => RunWorkerAsync(_stop.Token)).ToArray();
+        _acceptLoop = AcceptConnectionsAsync(maxPhysicalConnections, _stop.Token);
     }
 
     public EndPoint LocalEndPoint { get; }
@@ -30,12 +28,18 @@ public sealed class QuicServerTransportListener : IServerTransportListener
     public int ConnectionsRejected => Volatile.Read(ref _rejected);
 
     /// <summary>Binds a UDP endpoint. The caller retains the certificate for the listener lifetime.</summary>
+    /// <remarks>
+    /// <paramref name="maxPhysicalConnections"/> (1–256) bounds active connections and sets the separate
+    /// listen backlog. When full, new peers wait for a slot even if TLS has completed.
+    /// </remarks>
     public static async ValueTask<QuicServerTransportListener> ListenAsync(
         IPEndPoint endpoint, X509Certificate2 certificate, CancellationToken cancellationToken = default,
-        QuicReceiveWindowSizes? initialWindows = null)
+        QuicReceiveWindowSizes? initialWindows = null, int maxPhysicalConnections = 16)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
         ArgumentNullException.ThrowIfNull(certificate);
+        if (maxPhysicalConnections is < 1 or > 256)
+            throw new ArgumentOutOfRangeException(nameof(maxPhysicalConnections));
         if (!certificate.HasPrivateKey)
             throw new ArgumentException("A TLS server certificate with a private key is required.", nameof(certificate));
         if (!QuicListener.IsSupported)
@@ -44,7 +48,7 @@ public sealed class QuicServerTransportListener : IServerTransportListener
         var listener = await QuicListener.ListenAsync(new QuicListenerOptions
         {
             ListenEndPoint = endpoint,
-            ListenBacklog = ConnectionLimit,
+            ListenBacklog = maxPhysicalConnections,
             ApplicationProtocols = [QuicTransport.Protocol],
             ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new QuicServerConnectionOptions
             {
@@ -62,7 +66,7 @@ public sealed class QuicServerTransportListener : IServerTransportListener
                 }
             })
         }, cancellationToken).ConfigureAwait(false);
-        return new QuicServerTransportListener(listener);
+        return new QuicServerTransportListener(listener, maxPhysicalConnections);
     }
 
     public async ValueTask<ITransportConnection> AcceptAsync(CancellationToken cancellationToken = default)
@@ -78,65 +82,79 @@ public sealed class QuicServerTransportListener : IServerTransportListener
         }
     }
 
-    // One physical accept at a time. Each worker independently waits for as many client
-    // streams as its connection opens; a peer that sends no bytes cannot stall the listener.
-    private async Task RunWorkerAsync(CancellationToken token)
+    // Only this loop owns the task list. Leave excess peers in the bounded listener
+    // backlog until a worker has released its connection, including during shutdown.
+    private async Task AcceptConnectionsAsync(int limit, CancellationToken token)
+    {
+        var workers = new List<Task>();
+        while (!token.IsCancellationRequested)
+        {
+            if (workers.Count == limit)
+            {
+                await Task.WhenAny(workers).ConfigureAwait(false);
+                if (token.IsCancellationRequested)
+                    break;
+            }
+            // A fault while stopping the listener must be observed at join.
+            workers.RemoveAll(static worker => worker.IsCompletedSuccessfully);
+            if (token.IsCancellationRequested)
+                break;
+            try
+            {
+                var connection = await _listener.AcceptConnectionAsync(token).ConfigureAwait(false);
+                workers.Add(ReceiveStreamsAsync(connection, token));
+            }
+            catch (Exception ex)
+            {
+                await HandleFailureAsync(ex, token).ConfigureAwait(false);
+            }
+        }
+        await Task.WhenAll(workers).ConfigureAwait(false);
+    }
+
+    private async Task ReceiveStreamsAsync(QuicConnection connection, CancellationToken token)
     {
         try
         {
+            await using var shared = new SharedConnection(connection);
+            QuicTransport.Verify(connection);
+            Interlocked.Increment(ref _accepted);
             while (!token.IsCancellationRequested)
             {
+                var stream = await connection.AcceptInboundStreamAsync(token).ConfigureAwait(false);
+                var session = await shared.AttachAsync(stream).ConfigureAwait(false);
                 try
                 {
-                    await _accept.WaitAsync(token).ConfigureAwait(false);
-                    QuicConnection connection;
-                    try
-                    {
-                        connection = await _listener.AcceptConnectionAsync(token).ConfigureAwait(false);
-                    }
-                    finally
-                    {
-                        _accept.Release();
-                    }
-                    await using var shared = new SharedConnection(connection);
-                    QuicTransport.Verify(connection);
-                    Interlocked.Increment(ref _accepted);
-                    while (!token.IsCancellationRequested)
-                    {
-                        var stream = await connection.AcceptInboundStreamAsync(token).ConfigureAwait(false);
-                        var session = await shared.AttachAsync(stream).ConfigureAwait(false);
-                        try
-                        {
-                            await _ready.Writer.WriteAsync(session, token).ConfigureAwait(false);
-                        }
-                        catch
-                        {
-                            await session.DisposeAsync().ConfigureAwait(false);
-                            throw;
-                        }
-                    }
+                    await _ready.Writer.WriteAsync(session, token).ConfigureAwait(false);
                 }
-                catch (AuthenticationException)
+                catch
                 {
-                    Interlocked.Increment(ref _rejected);
-                }
-                catch (QuicException ex) when (ex.QuicError is not
-                    (QuicError.InternalError or QuicError.CallbackError or QuicError.AlpnInUse))
-                {
-                    // Per-peer handshake failure, timeout or normal disconnect.
-                    if (ex.QuicError is not (QuicError.ConnectionAborted or QuicError.ConnectionIdle))
-                        Interlocked.Increment(ref _rejected);
+                    await session.DisposeAsync().ConfigureAwait(false);
+                    throw;
                 }
             }
         }
-        catch (Exception ex) when (token.IsCancellationRequested &&
-            ex is OperationCanceledException or ObjectDisposedException or ChannelClosedException)
-        {
-        }
         catch (Exception ex)
         {
-            _ready.Writer.TryComplete(ex);
-            await _stop.CancelAsync().ConfigureAwait(false);
+            await HandleFailureAsync(ex, token).ConfigureAwait(false);
+        }
+    }
+
+    private Task HandleFailureAsync(Exception error, CancellationToken token)
+    {
+        switch (error)
+        {
+            case OperationCanceledException or ObjectDisposedException or ChannelClosedException
+                when token.IsCancellationRequested:
+            case QuicException { QuicError: QuicError.ConnectionAborted or QuicError.ConnectionIdle }:
+                return Task.CompletedTask;
+            case AuthenticationException:
+            case QuicException { QuicError: not (QuicError.InternalError or QuicError.CallbackError or QuicError.AlpnInUse) }:
+                Interlocked.Increment(ref _rejected);
+                return Task.CompletedTask;
+            default:
+                _ready.Writer.TryComplete(error);
+                return _stop.CancelAsync();
         }
     }
 
@@ -156,7 +174,7 @@ public sealed class QuicServerTransportListener : IServerTransportListener
         }
         finally
         {
-            await Task.WhenAll(_workers).ConfigureAwait(false);
+            await _acceptLoop.ConfigureAwait(false);
             var unclaimed = new List<Task>();
             while (_ready.Reader.TryRead(out var session))
                 unclaimed.Add(session.DisposeAsync().AsTask());

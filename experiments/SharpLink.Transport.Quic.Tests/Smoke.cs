@@ -9,6 +9,7 @@ internal static partial class Smoke
         using var certs = new TestCertificates();
         await VerifyStreamsAsync(certs, token);
         await VerifyPhysicalPoolAsync(certs, token);
+        await VerifyListenerCapacityAsync(certs, token);
         await VerifyRetirementAsync(certs, token);
         await VerifyDisconnectAsync(certs, false, token);
         await VerifyDisconnectAsync(certs, true, token);
