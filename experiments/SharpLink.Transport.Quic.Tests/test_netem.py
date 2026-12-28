@@ -171,6 +171,24 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             runner["controls"](rows, order, "builds")
 
+    def test_cohort_comparison_preserves_the_single_connection_and_separates_prepare(self):
+        order = runner["run_order"]("cohort", 4)
+        self.assertEqual(order, [["quic:base", "quic:head"], ["quic:head", "quic:base"]] * 2)
+        rows = []
+        for n, arms in enumerate(order, 1):
+            for arm in arms:
+                rows.append(dict(arm=arm, round=n, cipherSuite="AES", throughput=400,
+                                 prepareUs=300 if arm.endswith(":head") else 1200,
+                                 cpu={"totalUsPerRpc": 4, "allocatedBytesPerRpc": 1024},
+                                 metrics={k: {"p99Us": 15} for k in runner["KINDS"]}))
+        result = runner["controls"](rows, order, "cohort")
+        self.assertEqual(set(result), {"quic:head/quic:base"})
+        self.assertEqual(result["quic:head/quic:base"]["median"]["preparation"], 0.25)
+        self.assertEqual(result["quic:head/quic:base"]["median"]["throughput"], 1)
+        rows[-1]["prepareUs"] = 0
+        with self.assertRaises(RuntimeError):
+            runner["controls"](rows, order, "cohort")
+
     def test_netem_loss_cannot_explain_local_udp_errors(self):
         check = runner["check_udp_errors"]
         data = dict(UdpInErrors=3, UdpRcvbufErrors=3, UdpSndbufErrors=0)

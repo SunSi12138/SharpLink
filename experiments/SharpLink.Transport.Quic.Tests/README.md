@@ -34,7 +34,7 @@ python3 "$project/run-netem.py" --dll "$dll" --mode p99 --output artifacts/quic-
 
 ## 区分连接共享、CPU 和链路卸载
 
-默认 `--scenario paired` 保留弱网对照。除 `workers` 外，其余场景的 `--sessions` 取值为 2–16。`mapping` 固定为 3，`fanout` 仅用它指定中间组。三种传输共用相同的连接池上限、准备策略、认证与业务负载。建议 `--rounds 6`，每两轮反向，六轮覆盖三种传输的全部顺序。
+默认 `--scenario paired` 保留弱网对照。`workers` 和 `cohort` 支持 2–64 个会话，其余控制场景的 `--sessions` 取值为 2–16。`mapping` 固定为 3，`fanout` 仅用它指定中间组。三种传输共用相同的连接池上限、准备策略、认证与业务负载。建议 `--rounds 6`，每两轮反向，六轮覆盖三种传输的全部顺序。
 
 - `--scenario connections` 在逐包弱网下比较 TCP+TLS、多个会话共享一条 QUIC、每个会话独占一条 QUIC。对独占组，客户端和服务端均须观测到每会话不同的父连接，首个双向流号均为 0。比较两组 QUIC 可评估共享连接、流调度和拥塞控制的合并影响。
 - `--scenario windows` 使用同一条 QUIC 父连接。在两端同时配置初始接收窗口，依次对照 16 MiB 连接与 64 KiB 双向流、只把双向流放大到 1 MiB、只把连接放大到 64 MiB。每轮轮换顺序。GitHub 工作流 `quic-windows` 固定 3 个会话并分别测并发 16、64。初始大小及随后发生的自动调节是两个概念。改变初始值的对照不能直接证明发生了流控阻塞。
@@ -62,7 +62,7 @@ python3 "$project/run-netem.py" --dll "$dll" --mode p99 --output artifacts/quic-
 ## 结果与边界
 
 - 可在仓库根目录执行 `python3 -B experiments/SharpLink.Transport.Quic.Tests/test_netem.py` 离线检查结果校验逻辑。
-- `manifest.json`（schema 10）保留生效参数、传输顺序、系统与工具版本、脚本和程序集 SHA-256。丢包种子在运行前后均从队列读回核对。即使使用相同种子，TCP 和 QUIC 的分包也可能不同。
+- `manifest.json`（schema 11）保留生效参数、传输顺序、系统与工具版本、脚本和程序集 SHA-256。丢包种子在运行前后均从队列读回核对。即使使用相同种子，TCP 和 QUIC 的分包也可能不同。
 - `summary.json` 包含各次运行统计。仅 `status=passed` 且退出码为 0 时有效。任一 RPC 错误、超时、平台不支持、拓扑不符、实测未覆盖全部会话或环境配置失败都会中止，保留已写入的证据。失败轮次可查 `round-*/client.stderr`、`server.stderr` 和 stdout。
 - 每个 `round-*` 子目录包含探针原始 JSON、按类型分开的操作序号与延迟、建连及首调时间、每个服务端会话成功数、网络配置与计数器、清理记录。逐项验证操作顺序和样本总数。共享 QUIC 组额外核对两端各一个父连接且流 ID 集合完全相同。
 - 服务端在 `server.stdout` 最后一行独立记录首调（ID −1）、预热（从 −2 递减）和测量（从 0 递增）的完成记录。两种传输都在处理方法中登记 ID、方法、会话和实际消息条数。登记开销计入延迟，报告序列化在关停后执行。脚本逐项核验全部 ID、方法和流长度，并把测量阶段的每条记录与客户端 `serverSessionIds` 及会话合计交叉核对。
@@ -81,6 +81,12 @@ python3 "$project/run-netem.py" --dll "$dll" --mode p99 --output artifacts/quic-
 选择工作流的 `quic-compare`，填写基线 `source_sha`（`dev` 或 `main` 的完整第一父链提交）及 2、4 或 6 轮。两次构建均须提供相同工作负载、时钟和服务端收据格式。脚本用 `--scenario builds --baseline-dll <基线探针>` 为每种连接方式分别配对，交替基线与候选的顺序。在同机两端使用同一构建，每轮重新启动，核对密码套件并输出两组二进制摘要。
 
 弱网并发为 16 和 64。另用 `--clean-link` 在无注入的链路上对照并发 4 与 64，仅并发 64 显式测量接收队列溢出。所有组均关闭虚拟接口卸载。汇总比值均为同轮候选除以基线，包括两端进程合计的 CPU 和分配。测量覆盖协议、应用代码和探针自身。
+
+### 对照两次构建的多会话准备和选路
+
+`quic-cohort` 工作流采用与 `quic-compare` 相同的基线规则，运行 `--scenario cohort`。每组使用一个客户端、一条物理 QUIC 连接和相同的动态选路。对照并发 16、64，每档准备 3 个会话或与并发数相同的会话。两个构建各执行一次首调，均跳过额外的串行预热，避免预热覆盖的会话数量不同。正式样本包含首次使用流式方法的成本。
+
+单独报告 `prepareUs` 和同轮准备时间比值 `preparation`。准备阶段不计入业务吞吐和延迟。根据 `pool` 中的会话使用情况判断调用是否集中在少量流上。每轮反转执行顺序，固定协议参数与丢包种子。
 
 ### 隔离会话内的排队
 
