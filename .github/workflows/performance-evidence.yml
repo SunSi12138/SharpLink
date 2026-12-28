@@ -6,7 +6,7 @@ on:
       mode:
         description: Select a performance or transport workload
         type: choice
-        options: [smoke, allocation, tcp-mixed, tls13, quic, quic-controls, quic-windows, quic-compare]
+        options: [smoke, allocation, tcp-mixed, tls13, quic, quic-controls, quic-windows, quic-compare, quic-mapping, quic-fanout, quic-workers]
         default: smoke
         required: true
       repetitions:
@@ -64,6 +64,8 @@ jobs:
             [[ -n "$SOURCE_SHA" && "$SOURCE_SHA" != "$GITHUB_SHA" && "$SHARPLINK_MATRIX_REPETITIONS" =~ ^[246]$ ]]
             echo "QUIC_BASELINE_SHA=$SOURCE_SHA" >> "$GITHUB_ENV"
             SOURCE_SHA=
+          elif [[ "$MODE" == quic-mapping || "$MODE" == quic-fanout || "$MODE" == quic-workers ]]; then
+            [[ -z "$SOURCE_SHA" && "$SHARPLINK_MATRIX_REPETITIONS" =~ ^(1|6)$ ]]
           elif [[ "$MODE" == quic-controls || "$MODE" == quic-windows ]]; then
             [[ -z "$SOURCE_SHA" && "$SHARPLINK_MATRIX_REPETITIONS" =~ ^[1-6]$ ]]
           elif [[ "$MODE" == tcp-mixed || "$MODE" == tls13 || "$MODE" == quic ]]; then
@@ -158,10 +160,10 @@ jobs:
             sha256sum "$dll" >> "$SHARPLINK_MATRIX_OUTPUT/benchmark.sha256"
             dotnet "$dll" smoke | tee "$SHARPLINK_MATRIX_OUTPUT/smoke-$tfm.log"
           done
-          if [[ "$MODE" == quic-controls || "$MODE" == quic-windows || "$MODE" == quic-compare ]]; then
+          if [[ "$MODE" == quic-controls || "$MODE" == quic-windows || "$MODE" == quic-compare || "$MODE" == quic-mapping || "$MODE" == quic-fanout || "$MODE" == quic-workers ]]; then
             runner=(python3 -B "$project/run-netem.py"
                 --dll "$GITHUB_WORKSPACE/$project/bin/Release/net10.0/SharpLink.Transport.Quic.Tests.dll"
-                --mode p99 --sessions 3 --rounds "$SHARPLINK_MATRIX_REPETITIONS")
+                --mode p99 --rounds "$SHARPLINK_MATRIX_REPETITIONS")
             failed=0
             run_control() {
               # Exit 85 preserves independent controls after measured RPC failures.
@@ -174,6 +176,14 @@ jobs:
                 exit "$rc"
               fi
             }
+            if [[ "$MODE" == quic-workers ]]; then
+              for concurrency in 16 64; do
+                run_control --scenario workers --sessions "$concurrency" --concurrency "$concurrency" \
+                  --warmup "$((3 * concurrency))" --output "$SHARPLINK_MATRIX_OUTPUT/workers-$concurrency"
+              done
+              exit "$failed"
+            fi
+            runner+=(--sessions 3)
             if [[ "$MODE" == quic-compare ]]; then
               base="$RUNNER_TEMP/quic-baseline"
               git worktree add --detach "$base" "$QUIC_BASELINE_SHA"
@@ -194,6 +204,20 @@ jobs:
                 --output "$SHARPLINK_MATRIX_OUTPUT/builds-clean-4"
               run_control --clean-link --measure-pressure --concurrency 64 --count 12000 --warmup 1500 \
                 --output "$SHARPLINK_MATRIX_OUTPUT/builds-pressure-64"
+              exit "$failed"
+            fi
+            if [[ "$MODE" == quic-fanout ]]; then
+              for concurrency in 16 64; do
+                run_control --scenario fanout --concurrency "$concurrency" --warmup "$((3 * concurrency))" \
+                  --output "$SHARPLINK_MATRIX_OUTPUT/fanout-$concurrency"
+              done
+              exit "$failed"
+            fi
+            if [[ "$MODE" == quic-mapping ]]; then
+              for concurrency in 16 64; do
+                run_control --scenario mapping --concurrency "$concurrency" \
+                  --output "$SHARPLINK_MATRIX_OUTPUT/mapping-$concurrency"
+              done
               exit "$failed"
             fi
             if [[ "$MODE" == quic-windows ]]; then
