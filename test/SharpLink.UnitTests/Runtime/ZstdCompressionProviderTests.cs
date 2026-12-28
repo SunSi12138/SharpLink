@@ -85,6 +85,71 @@ public class ZstdCompressionProviderTests
     }
 
     [Test]
+    [Arguments(true)]
+    [Arguments(false)]
+    public void OnlyAnExactDecodeLengthShouldReserveTheRemainderAfterProgress(bool exact)
+    {
+        var provider = new SharpLinkZstdCompressionProvider();
+        var source = new byte[2 * 1024 * 1024];
+        new Random(318).NextBytes(source);
+        var compressed = Compress(provider, new ReadOnlySequence<byte>(source), 2 * source.Length);
+        using var output = new PooledByteBufferWriter();
+        output.GetSpan(1)[0] = 0xA7;
+        output.Advance(1);
+
+        // Observe the contiguous writer between input segments. Validation
+        // reads segment headers before any output exists, so ignore those.
+        var early = false;
+        var middle = false;
+        using var observed = new ObservedInput(compressed, () =>
+        {
+            var written = output.WrittenCount - 1;
+            if (written > 0 && written < source.Length / 4)
+            {
+                Ensure(output.Capacity < source.Length, "no speculative full-size rent");
+                early = true;
+            }
+            if (written >= 3 * source.Length / 8 && written < source.Length / 2)
+            {
+                Ensure((output.Capacity >= source.Length + 1) == exact, "only reserve an exact length");
+                middle = true;
+            }
+        });
+        provider.Decompress(CreateSegmented(observed.Memory, 32 * 1024), output,
+            exact ? source.Length : source.Length + 1);
+
+        Ensure(early && middle, "observed both stages of the decode");
+        Ensure(output.WrittenSpan[0] == 0xA7, "existing prefix preserved");
+        Ensure(output.WrittenSpan[1..].SequenceEqual(source), "complete segmented output");
+    }
+
+    [Test]
+    public void LargeDecodeShouldPreserveChecksumAndCancellationAfterReservation()
+    {
+        var provider = new SharpLinkZstdCompressionProvider();
+        var source = CreateDtoLikePayload(2 * 1024 * 1024);
+        var compressed = Compress(provider, new ReadOnlySequence<byte>(source), source.Length);
+        using var cancellation = new CancellationTokenSource();
+        using var output = new PooledByteBufferWriter();
+        using var observed = new ObservedInput(compressed, () =>
+        {
+            if (output.WrittenCount >= source.Length / 2)
+            {
+                Ensure(output.Capacity >= source.Length, "reserved before cancellation");
+                cancellation.Cancel();
+            }
+        });
+        EnsureThrows<OperationCanceledException>(() => provider.Decompress(
+            CreateSegmented(observed.Memory, 13), output, source.Length, cancellation.Token), "mid-frame cancellation");
+        Ensure(output.WrittenCount < source.Length, "cancellation stopped before the end");
+
+        output.Clear();
+        compressed[^1] ^= 0x40;
+        EnsureThrows<InvalidDataException>(() => provider.Decompress(
+            new ReadOnlySequence<byte>(compressed), output, source.Length), "large frame checksum");
+    }
+
+    [Test]
     public void EncodeTuningShouldNotChangeWireIdentity()
     {
         var fast = new SharpLinkZstdCompressionProvider(1);
@@ -153,13 +218,13 @@ public class ZstdCompressionProviderTests
         return payload;
     }
 
-    private static ReadOnlySequence<byte> CreateSegmented(byte[] bytes, int segmentSize)
+    private static ReadOnlySequence<byte> CreateSegmented(ReadOnlyMemory<byte> bytes, int segmentSize)
     {
         Segment? first = null;
         Segment? last = null;
         for (var offset = 0; offset < bytes.Length; offset += segmentSize)
         {
-            var segment = new Segment(bytes.AsMemory(offset, Math.Min(segmentSize, bytes.Length - offset)));
+            var segment = new Segment(bytes.Slice(offset, Math.Min(segmentSize, bytes.Length - offset)));
             if (first is null)
                 first = segment;
             else
@@ -187,6 +252,20 @@ public class ZstdCompressionProviderTests
     {
         if (!condition)
             throw new InvalidOperationException($"Zstd compression assertion failed: {scenario}.");
+    }
+
+    private sealed class ObservedInput(byte[] bytes, Action observe) : MemoryManager<byte>
+    {
+        public override Memory<byte> Memory => CreateMemory(bytes.Length);
+        public override Span<byte> GetSpan()
+        {
+            observe();
+            return bytes;
+        }
+
+        public override MemoryHandle Pin(int elementIndex = 0) => throw new NotSupportedException();
+        public override void Unpin() { }
+        protected override void Dispose(bool disposing) { }
     }
 
     private sealed class Segment : ReadOnlySequenceSegment<byte>
