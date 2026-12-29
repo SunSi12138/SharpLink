@@ -70,6 +70,28 @@ internal sealed partial class ServerConnectionState
     // The authenticated context is visible just before the bootstrap manifest
     // enters the ordinary FIFO. Version queries and offers must follow that frame.
     private long _bootstrapManifestGeneration = -1;
+    private int _bootstrapPending;
+    private TaskCompletionSource? _bootstrapWaiter;
+
+    internal void BeginBootstrapManifest() => Volatile.Write(ref _bootstrapPending, 1);
+
+    internal void EndBootstrapManifest()
+    {
+        Interlocked.Exchange(ref _bootstrapPending, 0);
+        Volatile.Read(ref _bootstrapWaiter)?.TrySetResult();
+    }
+
+    // Only the elected GoAway sender waits. Publish its signal before
+    // rechecking completion so an ordinary handshake allocates no waiter.
+    private Task WaitForBootstrapManifestAsync(CancellationToken ct)
+    {
+        if (Volatile.Read(ref _bootstrapPending) == 0)
+            return Task.CompletedTask;
+        var waiter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Interlocked.Exchange(ref _bootstrapWaiter, waiter);
+        return Volatile.Read(ref _bootstrapPending) == 0 ? Task.CompletedTask : waiter.Task.WaitAsync(ct);
+    }
+
     internal long BootstrapManifestGeneration => Volatile.Read(ref _bootstrapManifestGeneration);
     internal ProtocolV2ContractManifest? PendingContractManifest;
     internal bool VersionControlReady => LifecycleState == ServerConnectionLifecycleState.Ready &&

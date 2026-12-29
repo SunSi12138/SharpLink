@@ -331,7 +331,8 @@ internal sealed partial class SharpLinkServer
                 else
                     await SendAsync(VersionCoordinationPhase.Propose).ConfigureAwait(false);
 
-                var localDecision = await scope.DecideAsync(change, logger, controlDeadline, ControlToken).ConfigureAwait(false);
+                using var voting = CancellationTokenSource.CreateLinkedTokenSource(ControlToken, scope.DrainToken);
+                var localDecision = await scope.DecideAsync(change, logger, controlDeadline, voting.Token).ConfigureAwait(false);
                 if (localDecision != SharpLinkVersionDecision.Approve)
                 {
                     await DeclineAsync(VersionCoordinationProjection.FromNonApproval(localDecision)).ConfigureAwait(false);
@@ -433,7 +434,8 @@ internal sealed partial class SharpLinkServer
         private void Terminate(Exception error)
         {
             Terminated = true;
-            Session.NotifyDisconnected(error);
+            if (!Session.EndsVersionControlDuringDrain(error))
+                Session.NotifyDisconnected(error);
         }
 
         public void Dispose()

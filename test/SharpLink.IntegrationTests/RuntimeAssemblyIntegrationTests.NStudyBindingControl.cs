@@ -8,6 +8,89 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     [Arguments("shared-memory", true)]
     [Arguments("tcp", false)]
     [Arguments("shared-memory", false)]
+    public Task ContractWarmupWakesAfterExclusiveBindingControlSettles(string transport, bool coordinated)
+    {
+        // Block the client's exact Bind, leaving the server writer free to deliver
+        // its last manifest before either waiter starts.
+        var writer = new NStudyOutboundProbe(frame => frame.Header.Type == ContractBindingWire.Bind);
+        return WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: false,
+            async (fixture, _, ct) =>
+            {
+                var (server, contracts, oldAssembly, newAssembly, _, _, peer, _, _) = fixture;
+                ISharpLinkClient client = peer.Client;
+                ISharpLinkServer publicServer = server;
+                var local = client.GetLocalContract(contracts.ContractAssembly, peer.A.Contract);
+                var initialBinds = peer.Session.ContractBindOperationForDiagnostics;
+                var generation = peer.Client.GetRemoteManifestGenerationForDiagnostics(peer.Session);
+                var expectedGeneration = coordinated ? generation + 2 : generation;
+                static ValueTask<SharpLinkVersionDecision> Approve(SharpLinkVersionChange _, CancellationToken __)
+                    => ValueTask.FromResult(SharpLinkVersionDecision.Approve);
+
+                try
+                {
+                    Task exclusive;
+                    if (coordinated)
+                    {
+                        var participant = new SharpLinkVersionParticipant(publicServer.GetVersionPeers().Single(),
+                            SharpLinkVersionInitiator.Server);
+                        writer.StartRecording();
+                        var joining = client.JoinVersionChangeAsync(local, participant, Approve, ct).AsTask();
+                        var replacing = publicServer.ReplaceAssemblyCoordinatedAsync(oldAssembly, newAssembly,
+                            peer.A.Contract, [participant], TimeSpan.FromSeconds(10), Approve, ct).AsTask();
+                        await writer.FlushEntered.Task.WaitAsync(ct);
+                        EnsureReplacementReleased((await replacing.WaitAsync(ct)).Replacement, "server drained R1");
+                        // Publishing R2 and releasing R1 each advance the registry once.
+                        // Both broadcasts can coalesce into a single final snapshot.
+                        await WaitForNStudyAsync(() =>
+                            peer.Client.GetRemoteManifestGenerationForDiagnostics(peer.Session) == expectedGeneration, ct);
+                        exclusive = joining;
+                    }
+                    else
+                    {
+                        Ensure(await peer.Client.ReleasePreparedContractAsync(peer.A.Contract, ct), "retire the pin");
+                        var channel = (SharpLinkClient.PreparedContractSite)client.CreateContractChannel(local);
+                        writer.StartRecording();
+                        exclusive = channel.PrepareExactAsync(new(peer.A.Authority, peer.A.Contract, peer.A.Hash,
+                            peer.A.Target), TimeSpan.FromSeconds(5), ct).AsTask();
+                        await writer.FlushEntered.Task.WaitAsync(ct);
+                    }
+
+                    var warmup = client.WaitForContractsReadyAsync([contracts.ContractType],
+                        TimeSpan.FromSeconds(5), ct).AsTask();
+                    using var canceled = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    var sibling = client.WaitForContractsReadyAsync([contracts.ContractType],
+                        TimeSpan.FromSeconds(5), canceled.Token).AsTask();
+                    Ensure(!warmup.IsCompleted && !sibling.IsCompleted && !exclusive.IsCompleted &&
+                        peer.Session.ContractBindOperationForDiagnostics == initialBinds + 1,
+                        "both waiters are blocked behind the same exclusive Bind");
+                    canceled.Cancel();
+                    try
+                    {
+                        await sibling.WaitAsync(ct);
+                        throw new InvalidOperationException("The canceled waiter unexpectedly completed.");
+                    }
+                    catch (OperationCanceledException error) when (error.CancellationToken == canceled.Token) { }
+
+                    writer.Release();
+                    await exclusive.WaitAsync(ct);
+                    await warmup.WaitAsync(ct);
+                    var receipt = peer.Session.CapturePreparedRoute(peer.A.Contract).Acknowledgement;
+                    Ensure(receipt.Target == (coordinated ? server.ReadVersionTarget(newAssembly, peer.A.Contract) : peer.A.Target) &&
+                        peer.Client.GetRemoteManifestGenerationForDiagnostics(peer.Session) == expectedGeneration &&
+                        peer.Session.ContractBindOperationForDiagnostics == initialBinds + 1 &&
+                        await InvokeValueTaskAsync<int>(peer.Receiver.Service, contracts.ContractType, "UnaryAsync", 41, ct) == 42,
+                        "warmup sees the published pin without another manifest, Bind or reconnect");
+                }
+                finally { writer.Release(); }
+            }, factory => new NStudyFenceTransportFactory(factory, writer));
+    }
+
+    [Test]
+    [NotInParallel]
+    [Arguments("tcp", true)]
+    [Arguments("shared-memory", true)]
+    [Arguments("tcp", false)]
+    [Arguments("shared-memory", false)]
     public Task NStudyOrdinaryPrepareDoesNotDisconnectAnOverlappingVersionChange(string transport, bool beforeReady)
     {
         var writer = new NStudyOutboundProbe(frame => beforeReady

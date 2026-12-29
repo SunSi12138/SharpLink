@@ -54,7 +54,7 @@ internal sealed partial class SharpLinkClient
             : new ValueTask(connectTask);
     }
 
-    private static async Task RethrowAfterFailedConnectionCleanupAsync(
+    private async Task RethrowAfterFailedConnectionCleanupAsync(
         Exception primaryException,
         ITransportConnection? transport,
         ClientConnection? clientConnection,
@@ -67,7 +67,12 @@ internal sealed partial class SharpLinkClient
             if (clientConnection is not null)
                 await clientConnection.DisposeAsync().ConfigureAwait(false);
             else if (session is not null)
-                await session.DisposeAsync().ConfigureAwait(false);
+            {
+                // Initial publication precedes overflow binds and the Ready
+                // hook. A failed dial has no ClientConnection subscriber yet.
+                try { await session.DisposeAsync().ConfigureAwait(false); }
+                finally { RemoveRemoteContractManifest(session); }
+            }
         }
         catch (Exception cleanupException)
         {
@@ -244,8 +249,7 @@ internal sealed partial class SharpLinkClient
             authPayload,
             handshakePreference.Generation,
             handshakePreference.Allowed);
-        var declarations = Volatile.Read(ref _handshakeBindings);
-        var offer = CreateHandshakeOffer(session, handshakeRequest, declarations);
+        var offer = CreateHandshakeOffer(session, handshakeRequest, out var declarations);
         await session.SendHandshakeRequestAndFlushAsync(handshakeRequest, _protocolOptions, ct, offer)
             .ConfigureAwait(false);
 

@@ -17,6 +17,11 @@ internal sealed class CanaryWatch(ISharpLinkGenerationRouter router, CanarySigna
 {
     internal ISharpLinkGenerationRouter Router { get; } = router;
     internal CanarySignal Signal { get; } = signal;
+
+    // Owned exclusively by the client's single catalog worker. Replacing
+    // this watch starts a new observation without retaining a session.
+    internal long? InventoryFullAt { get; set; }
+    internal bool RetryPending { get; set; }
 }
 
 // Sites hold weak references to this stable handle. Promotion changes the
@@ -48,6 +53,11 @@ internal sealed class PreparedGeneration(PreparedContractRoute primary)
 
     private Rollout? _rollout;
     internal RpcHash128 VerifiedOwner => _rollout?.VerifiedOwner ?? default;
+
+    // Catalog continuity for a previously validated view only. This supplies
+    // neither a candidate route nor permission to bind a stale document.
+    internal void RememberCatalogOwner(RpcHash128 owner) => (_rollout ??= new()).VerifiedOwner = owner;
+
     internal CanaryWatch? Watcher
     {
         get => _rollout?.Watcher;
@@ -81,7 +91,7 @@ internal sealed class PreparedGeneration(PreparedContractRoute primary)
     internal void Stage(PreparedContractRoute candidate, ISharpLinkGenerationRouter router)
     {
         candidate.ShareGeneration(this);
-        (_rollout ??= new()).VerifiedOwner = candidate.CanaryOwner;
+        RememberCatalogOwner(candidate.CanaryOwner);
         candidate.Sampler = router is SharpLinkHealthGenerationRouter health ? new CanarySampler(health) : null;
         _selection = new(Primary, candidate, router);
     }
@@ -276,7 +286,7 @@ internal sealed partial class RpcSession
 
     internal async ValueTask<bool> FinishCanaryAsync(long contract, bool promote, CancellationToken ct)
     {
-        EnsureContractBindingReady(RpcSessionRole.Client);
+        EnsureLocalBindingControlReady();
         PreparedContractRoute? expected = null;
         while (true)
         {
@@ -292,6 +302,7 @@ internal sealed partial class RpcSession
             lock (_preparedBindingGate)
             {
                 ct.ThrowIfCancellationRequested();
+                EnsureLocalBindingControlReady();
                 var schemaOnly = !_preparedBindings.TryGetValue(contract, out var primary);
                 if (schemaOnly && !TryGetBindingLocked(contract, schema: true, out primary) ||
                     primary.Candidate is not { } candidate ||
@@ -381,6 +392,10 @@ internal sealed partial class RpcSession
                 await SendContractBindingReleaseAsync(schemaToken, budget).ConfigureAwait(false);
             await SendContractBindingReleaseAsync(retiringToken, budget).ConfigureAwait(false);
             return true;
+        }
+        catch (Exception error) when (IsAbandonedBindingControl(error))
+        {
+            throw BindingControlUnavailable();
         }
         catch (Exception error)
         {

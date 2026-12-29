@@ -112,7 +112,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             await peer.Session.SendBindingInvalidationsAsync(tokens.AsMemory(0, count), ct);
             Ensure(peer.PreparedBindings.TakeInvalidated(tokens) == 0, "invalidations drained");
             await WaitForNStudyAsync(() => policy.Candidate?.Target == target && route.Candidate?.Target == target, ct);
-            Ensure(await ReadSchemaTouchAsync(view, ct) == 41, "the refreshed pair preserves rollback");
+            Ensure(route.Generation.VerifiedOwner == owner && await ReadSchemaTouchAsync(view, ct) == 41,
+                "the latest verified catalog replaces the old fingerprint while rollback stays on R1");
             weight.CanaryWeightPercent = 100;
             Ensure(await ReadSchemaTouchAsync(view, ct) == (binding == "independent" ? 41 : 121) &&
                    await client.PromoteCanaryAsync(id, ct) && await ReadSchemaTouchAsync(view, ct) == 121,

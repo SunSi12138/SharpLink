@@ -58,12 +58,13 @@ internal sealed partial class SharpLinkClient
             }
             catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.Unavailable)
             {
-                // The server can retire a grant before its catalog update arrives.
+                // The signal was captured before this attempt. A new catalog,
+                // released version scope or settled exact Prepare can all wake us.
                 return GroupReadiness.Wait;
             }
             catch (Exception error) when (!ct.IsCancellationRequested &&
                 error is (OperationCanceledException or SharpLinkException
-                    { Code: SharpLinkErrorCode.ConnectionClosed or SharpLinkErrorCode.FailedPrecondition }) &&
+                { Code: SharpLinkErrorCode.ConnectionClosed or SharpLinkErrorCode.FailedPrecondition }) &&
                 (!CurrentSnapshot() || Array.Exists(peers, static peer => !peer.CanAcceptCalls)))
             {
                 return GroupReadiness.Retry;

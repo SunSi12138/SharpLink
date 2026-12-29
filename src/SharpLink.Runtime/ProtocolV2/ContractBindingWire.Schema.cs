@@ -100,7 +100,20 @@ internal static partial class ContractBindingWire
         writer.Advance(total);
     }
 
+    // Expired operations no longer retain a contract or a response buffer.
+    // The disjoint lengths still allow full wire validation on terminal input.
+    internal static void ValidateLateInventoryReply(ReadOnlySequence<byte> payload, bool allowSchema)
+    {
+        if (allowSchema && IsSchemaReplyLength(checked((int)payload.Length)))
+            _ = ReadSchemaResultCore(payload, null);
+        else
+            _ = ReadInventory(payload);
+    }
+
     internal static SchemaInventoryResult ReadSchemaResult(ReadOnlySequence<byte> payload, long contractId)
+        => ReadSchemaResultCore(payload, contractId);
+
+    private static SchemaInventoryResult ReadSchemaResultCore(ReadOnlySequence<byte> payload, long? contractId)
     {
         if (payload.Length > MaxSchemaReplyBytes || !IsSchemaReplyLength((int)payload.Length))
             throw Invalid("Invalid schema inventory reply length.");
@@ -119,8 +132,9 @@ internal static partial class ContractBindingWire
                 throw Invalid("Invalid schema inventory error.");
             return SchemaInventoryResult.Failure(error);
         }
+        var list = contractId.HasValue ? contractId.Value == 0 : bytes == 0;
         if (count is < 0 or > MaxSchemaContracts || bytes is < 0 or > MaxSchemaBytes ||
-            (contractId == 0 ? bytes != 0 : count != 1 || bytes == 0) ||
+            (list ? bytes != 0 : count != 1 || bytes == 0) ||
             reader.Remaining < count * (SchemaEntryPrefix + 1) + bytes)
             throw Invalid("Schema reply exceeds the requested shape or limits.");
 
@@ -134,7 +148,7 @@ internal static partial class ContractBindingWire
             reader.Advance(prefix.Length);
             var (id, hash) = ReadContract(prefix);
             var size = BinaryPrimitives.ReadInt32LittleEndian(prefix[24..]);
-            if ((contractId != 0 && id != contractId) || (index != 0 && id <= entries[index - 1].ContractId) ||
+            if ((contractId.HasValue && contractId != 0 && id != contractId) || (index != 0 && id <= entries[index - 1].ContractId) ||
                 size is <= 0 or > MaxContractNameBytes || !reader.TryCopyTo(name[..size]))
                 throw Invalid("Invalid schema entry identity or name.");
             reader.Advance(size);

@@ -105,7 +105,7 @@ OneWay 矩阵测量本地发送队列在背压约束下接受请求的速率。�
 
 ## 发布与回滚
 
-`release-gate.yml` 仅在 `v*` 标签推送且全部必需检查通过时进入 `release` 环境。手动执行只验证。发布任务下载同次运行的库包、符号包和工具包，复核提交、版本、原包哈希及工具摘要，然后使用 NuGet.org OIDC Trusted Publishing。12 个库按 `python3 eng/package_inventory.py` 的依赖顺序发布，先 Client 再 Server，最后单独发布 `SharpLink.Cli`。发布后用空缓存核对所有库、符号及工具安装。
+`release-gate.yml` 仅在 `v*` 标签推送且全部必需检查通过时进入 `release` 环境。手动执行只验证。发布任务下载同次运行的库包、符号包和工具包，复核提交、版本、原包哈希及工具摘要，然后使用 NuGet.org OIDC Trusted Publishing。打包和发布作业分别运行 `eng/verify-package-batch.py --publish-list`，核对原始清单、哈希、12 个库及对应符号后，按 `eng/package_inventory.py` 的依赖顺序生成发布列表。推送步骤只读取复核后的列表，先 Client 再 Server，最后单独发布 `SharpLink.Cli`。发布后用空缓存核对所有库、符号及工具安装。
 
 NuGet 包不可覆盖或删除来替代修复。若发布内容有缺陷：
 

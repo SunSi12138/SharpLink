@@ -14,22 +14,54 @@ internal sealed partial class SharpLinkServer
         ServerConnectionState connection, ulong operation, ContractBind bind, CancellationToken ct)
     {
         var session = connection.Session;
-        session.EnsureContractBindingReady(RpcSessionRole.Server);
+        session.EnsureServerBindingControl();
         var table = connection.PreparedBindings;
         table.ObserveOperation(operation);
-        var choice = ChooseCanaryBinding(connection, bind, bind.Methods);
-        // Resolve the pump outside the registry gate. Its initial construction
-        // may access the transport. A cold BindAck travels on the ordinary lane.
-        var capacity = session.NormalFramePayloadCapacity;
-        ContractBindAck ack;
-        lock (_registryGate)
-            ack = SelectContractBindingLocked(connection, bind, bind.Methods, choice, capacity);
 
-        // The successful exact selection is captured before publication.
-        // No external work or send-pump wait is part of the registry gate.
-        using var timer = new CancellationTokenSource(TimeSpan.FromSeconds(5), _runtimeContext.TimeProvider);
+        // Validate every operation, including one already in flight when
+        // GoAway won. Never consult application policy for a draining peer.
+        ContractBindAck ack = new(ContractBindStatus.Unavailable, bind.Contract, bind.Hash,
+            ReadVersionSessionAuthority(connection), 0, default);
+        if (CanGrant())
+        {
+            var choice = ChooseCanaryBinding(connection, bind, bind.Methods);
+            var capacity = session.NormalFramePayloadCapacity;
+            lock (_registryGate)
+                ack = SelectContractBindingLocked(connection, bind, bind.Methods, choice, capacity);
+        }
+
+        // Never hold a send ticket across registry selection or user callbacks.
+        using var timer = new CancellationTokenSource(RpcSession.ContractBindingTimeout, _runtimeContext.TimeProvider);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct, timer.Token);
-        await session.SendContractBindAckAsync(operation, ack, budget.Token).ConfigureAwait(false);
+        if (!session.TryBeginServerControlReply(ContractBindingWire.BindAck))
+        {
+            if (ack.Status == ContractBindStatus.Bound)
+                table.Release(ack.BindingId);
+            return;
+        }
+        try
+        {
+            if (ack.Status == ContractBindStatus.Bound && !CanGrant())
+            {
+                table.Release(ack.BindingId);
+                ack = new(ContractBindStatus.Unavailable, bind.Contract, bind.Hash, ack.Authority, 0, default);
+            }
+            await session.SendContractBindAckAsync(operation, ack, budget.Token).ConfigureAwait(false);
+        }
+        catch (Exception error)
+        {
+            // Cancellation can abandon an already queued write. Stop the pump
+            // before releasing GoAway if this flush has no confirmed outcome.
+            session.NotifyDisconnected(error);
+            throw;
+        }
+        finally
+        {
+            session.EndServerControlReply(ContractBindingWire.BindAck);
+        }
+
+        bool CanGrant() => CurrentState == ServerState.Running &&
+            connection.LifecycleState == ServerConnectionLifecycleState.Ready && session.CanAcceptCalls;
     }
 
     // Both handshake and cold binding use the same registry cut, including the

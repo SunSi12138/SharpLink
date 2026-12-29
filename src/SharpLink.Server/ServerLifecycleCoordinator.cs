@@ -401,7 +401,9 @@ internal sealed partial class SharpLinkServer
                 if (callsDrained)
                 {
                     flushTask = FlushAllSessionsAsync();
-                    if (_server.PeerOptions is not null)
+                    // A listener can defer GoAway until its first manifest has
+                    // flushed, even when no reverse calls were negotiated.
+                    if (!goAwayTask.IsCompleted)
                         flushTask = Task.WhenAll(goAwayTask, flushTask);
                     // Released calls can still have accepted responses in the send pump.
                     // Give the flush barrier the remainder of the original grace before

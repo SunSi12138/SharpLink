@@ -118,7 +118,9 @@ internal sealed partial class SharpLinkServer
     private async ValueTask HandleSchemaQueryAsync(ServerConnectionState connection, ulong operation,
         long contractId, CancellationToken ct)
     {
-        var result = ReadPublishedSchemas(connection, contractId);
+        var result = connection.Session.AcceptServerInventoryQuery(operation)
+            ? ReadPublishedSchemas(connection, contractId)
+            : SchemaInventoryResult.Failure(SharpLinkErrorCode.Unavailable);
         using var timer = new CancellationTokenSource(RpcSession.ContractBindingTimeout, _runtimeContext.TimeProvider);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct, timer.Token);
         await connection.Session.SendSchemaReplyAsync(operation, result, budget.Token).ConfigureAwait(false);

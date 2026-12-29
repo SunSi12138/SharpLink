@@ -620,7 +620,7 @@ internal sealed partial class SharpLinkClient
             }
             catch (Exception cleanup) when (cleanup is not OutOfMemoryException and not StackOverflowException)
             {
-                if (session.HasPreparedBinding(contract, bound.BindingId, UsesSchemaGrant))
+                if (session.HasPreparedBinding(contract, bound.BindingId, UsesSchemaGrant) && !session.IsDraining)
                     session.NotifyDisconnected(cleanup);
             }
         }
@@ -639,6 +639,10 @@ internal sealed partial class SharpLinkClient
                 else
                     error ??= PreparedBindingSite.Unavailable();
             }
+            // An unqualified group warmup cannot join an exact-target Prepare.
+            // Its completion changes local eligibility without changing a manifest.
+            if (operation.Observation is not null)
+                _client.PulseContractReadiness();
             if (error is not null)
                 operation.Completion.TrySetException(error);
             else

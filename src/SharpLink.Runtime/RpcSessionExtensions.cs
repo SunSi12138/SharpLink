@@ -262,6 +262,8 @@ internal static class RpcSessionExtensions
             string? message,
             CancellationToken cancellationToken = default)
         {
+            if (session.Role == RpcSessionRole.Server)
+                await session.SealServerControlRepliesAsync(cancellationToken).ConfigureAwait(false);
             var writer = session.RentFrameWriter();
             var ownsWriter = true;
             try

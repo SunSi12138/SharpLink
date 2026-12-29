@@ -59,13 +59,14 @@ internal sealed partial class SharpLinkServer
     private async ValueTask HandleVersionInventoryAsync(ServerConnectionState connection, ulong operation, CancellationToken ct)
     {
         var session = connection.Session;
+        var ready = session.AcceptServerInventoryQuery(operation);
         var authority = ReadVersionSessionAuthority(connection);
-        var authenticated = connection.AuthenticationContext is { } auth && !auth.IsExpired();
+        var authenticated = ready && connection.AuthenticationContext is { } auth && !auth.IsExpired();
         var snapshot = CaptureServerVersionInventory(authority, session.VersionInventoryReplyCapacity,
             connection, authenticated);
         using var timer = new CancellationTokenSource(RpcSession.ContractBindingTimeout, _runtimeContext.TimeProvider);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct, timer.Token);
-        await session.SendVersionInventoryReplyAsync(operation, snapshot, budget.Token).ConfigureAwait(false);
+        await session.SendServerInventoryReplyAsync(operation, snapshot, budget.Token).ConfigureAwait(false);
     }
 
     private WireVersionInventorySnapshot CaptureServerVersionInventory(

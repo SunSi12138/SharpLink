@@ -63,6 +63,20 @@ internal sealed partial class RpcSession
             Volatile.Read(ref _responseQueue)?.Reader.TryPeek(out _) == true ||
             Volatile.Read(ref _bulkQueue)?.Reader.TryPeek(out _) == true;
 
+        // Only the physical pump knows the final ordering, including staged requests
+        // and reverse frames. A GoAway may overtake catalog updates but never an
+        // already selected batch. Its direction alone stops advertising new work.
+        private bool _forwardDraining;
+        private bool _reverseDraining;
+
+        private void ObserveGoAway(ProtocolV2FrameType type)
+        {
+            if (type == ProtocolV2FrameType.GoAway)
+                _forwardDraining = true;
+            else if (type == ReversePeerTransport.ReverseGoAway)
+                _reverseDraining = true;
+        }
+
         private bool TryReadApplicationFrame(out OwnedFrame frame)
         {
             // Snapshot the bulk head first. If a Request and its first chunk are
@@ -76,8 +90,16 @@ internal sealed partial class RpcSession
             var replies = Volatile.Read(ref _responseQueue);
             if (replies is not null && replies.Reader.TryRead(out frame))
                 return true;
-            if (TryReadRequest(out frame))
-                return true;
+            while (TryReadRequest(out frame))
+            {
+                if (!(_forwardDraining && frame.OrderingType == ProtocolV2FrameType.ContractManifest) &&
+                    !(_reverseDraining && frame.OrderingType == ReversePeerTransport.ReverseManifest))
+                    return true;
+
+                // Superseded snapshots need no write. Refund their reservations
+                // and settle any reverse forwarding receipt before the next fence.
+                ReleaseFlushedBatch([frame]);
+            }
             if (!hasBulk)
                 return false;
 

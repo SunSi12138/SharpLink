@@ -102,7 +102,7 @@ public sealed class PeerRpcIntegrationTests
         var port = Port(builder);
         await using var server = builder.Build();
         await server.StartAsync(ct);
-        var clients = ids.ToDictionary(id => id, id => Worker(port, (byte)id));
+        var clients = ids.ToDictionary(id => id, id => Worker(port, (byte)id, new PeerEndpointTests.Probe(id)));
         try
         {
             await Task.WhenAll(clients.Values.Select(client => client.ConnectAsync(ct).AsTask())).WaitAsync(ct);
@@ -112,7 +112,10 @@ public sealed class PeerRpcIntegrationTests
             var targets = ids.ToDictionary(id => id,
                 id => server.Peers.GetEndpoint($"worker-{id}", "devices", "worker")
                     .GetProxy<IConnectionBehaviorService>());
+            var streamTargets = ids.ToDictionary(id => id,
+                id => server.Peers.GetEndpoint($"worker-{id}", "devices", "worker").GetProxy<IPeerPoolProbe>());
             await Task.WhenAll(ids.Select(CheckAsync)).WaitAsync(ct);
+            await CheckStreamsAsync(ids);
 
             const int leaving = 7;
             await clients[leaving].StopPeerGracefullyAsync(TimeSpan.FromSeconds(10), ct);
@@ -127,7 +130,58 @@ public sealed class PeerRpcIntegrationTests
                 throw new InvalidOperationException("The departed peer's endpoint fell back to a different identity.");
             }
             catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.Unavailable) { }
-            await Task.WhenAll(ids.Where(id => id != leaving).Select(CheckAsync)).WaitAsync(ct);
+            try
+            {
+                await foreach (var item in streamTargets[leaving].RangeAsync(ct))
+                    throw new InvalidOperationException($"A stream for the departed peer received {item}.");
+                throw new InvalidOperationException("The departed peer returned an empty stream.");
+            }
+            catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.Unavailable) { }
+
+            var survivors = ids.Where(id => id != leaving).ToArray();
+            await Task.WhenAll(survivors.Select(CheckAsync)).WaitAsync(ct);
+            await CheckStreamsAsync(survivors);
+
+            async Task CheckStreamsAsync(int[] participants)
+            {
+                const int length = 32;
+                var remaining = participants.Length;
+                var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                await Task.WhenAll(participants.Select(ReadAsync)).WaitAsync(ct);
+
+                async Task ReadAsync(int id)
+                {
+                    var position = 0;
+                    try
+                    {
+                        await foreach (var item in streamTargets[id].DuplexAsync(Input(ct), ct))
+                        {
+                            position++;
+                            if (position == 1 && Interlocked.Decrement(ref remaining) == 0)
+                                resume.TrySetResult();
+                            // Only the remote service instance knows its own offset.
+                            if (item != id * 100 + position)
+                                throw new InvalidOperationException($"Worker {id} received {item} at position {position}.");
+                        }
+                        Require(position == length);
+                    }
+                    finally
+                    {
+                        // A failed open must not strand the other producers at the barrier.
+                        if (position == 0) resume.TrySetResult();
+                    }
+                }
+
+                async IAsyncEnumerable<int> Input([EnumeratorCancellation] CancellationToken token)
+                {
+                    // Every peer gets identical values. Keep all streams open until
+                    // the listener has received a first frame from every connection.
+                    yield return 1;
+                    await resume.Task.WaitAsync(token);
+                    for (var value = 2; value <= length; value++)
+                        yield return value;
+                }
+            }
 
             async Task CheckAsync(int id)
             {
@@ -135,6 +189,11 @@ public sealed class PeerRpcIntegrationTests
                 var peer = await ready[subject].Task;
                 Require(server.Peers.TryGetSession(subject, out var chosen) && ReferenceEquals(chosen, peer));
                 Require(server.Peers.TryGetSessionById(peer.SessionId, out var direct) && ReferenceEquals(direct, peer));
+                var sensor = direct!.GetProxy<IPeerPoolProbe>();
+                await using var reader = sensor.RangeAsync(ct).GetAsyncEnumerator(ct);
+                Require(await reader.MoveNextAsync() && reader.Current == id * 100 + 1);
+                Require(await reader.MoveNextAsync() && reader.Current == id * 100 + 2);
+                Require(!await reader.MoveNextAsync());
                 var pinned = peer.GetProxy<IConnectionBehaviorService>();
                 for (var turn = 0; turn < 4; turn++)
                 {
@@ -304,8 +363,9 @@ public sealed class PeerRpcIntegrationTests
     private static ISharpLinkClientAuthenticator Credentials(byte id)
         => SharpLinkAuthenticator.CreateClient(_ => ValueTask.FromResult<ReadOnlyMemory<byte>>(new byte[] { id }));
 
-    private static ISharpLinkClient Worker(int port, byte id)
-        => SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", port)
+    private static ISharpLinkClient Worker(int port, byte id, IPeerPoolProbe? probe = null)
+    {
+        var builder = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", port)
             .UseRequestTimeout()
             .UseAuthenticator(Credentials(id))
             .UsePeerAuthenticator(SharpLinkAuthenticator.CreateServer(static (request, _) =>
@@ -313,8 +373,10 @@ public sealed class PeerRpcIntegrationTests
                     ? SharpLinkAuthenticationResult.Authenticate(
                         new SharpLinkAuthenticationContext("hub", "fleet", ["control"]))
                     : SharpLinkAuthenticationResult.Reject())))
-            .AddService<IConnectionBehaviorService>(new ConnectionBehaviorService { EndpointId = $"device-{id}" })
-            .Build();
+            .AddService<IConnectionBehaviorService>(new ConnectionBehaviorService { EndpointId = $"device-{id}" });
+        if (probe is not null) builder.AddService<IPeerPoolProbe>(probe);
+        return builder.Build();
+    }
 
     private const int BlockBytes = 64 * 1024;
 

@@ -332,13 +332,13 @@ internal sealed partial class RpcSession
             var header = packet.WrittenSpan;
             var priority = GetFramePriority(header);
             // Capture the type before any custom writer property can invalidate the header.
-            var orderedCancel = !header.IsEmpty && (ProtocolV2FrameType)header[1] == ProtocolV2FrameType.Cancel;
+            var type = header.IsEmpty ? default : (ProtocolV2FrameType)header[1];
             var frame = directCompletion is not null
                 ? OwnedFrame.WithDirectCompletion(packet, forceFlush, directCompletion, priority)
                 : failureObserver is not null && flushCompletion is null && inputHead is null
                     ? OwnedFrame.WithFailureObserver(packet, forceFlush, failureObserver, priority, header)
                     : new OwnedFrame(packet, forceFlush, flushCompletion, priority, inputHead);
-            return orderedCancel ? frame.AsOrderedCancel() : frame;
+            return frame.WithOrdering(type);
         }
         catch (Exception failure)
         {
@@ -422,7 +422,7 @@ internal sealed partial class RpcSession
         if (span[0] != ProtocolV3Constants.Magic)
             throw new InvalidOperationException("Outbound frame has an invalid protocol magic byte.");
         var type = (ProtocolV2FrameType)span[1];
-        EnsureOutboundFrameAllowed(protocolState.Phase, type);
+        EnsureOutboundFrameAllowed(protocolState.Phase, type, packet);
         // Check cached peer proxies at request publication, after application serialization.
         // Existing streams, responses and shutdown frames must remain able to complete.
         if (_transport is ReversePeerTransport { RequestCredentialExpiresAt: { } expires } &&
@@ -481,11 +481,6 @@ internal sealed partial class RpcSession
             }
         }
     }
-
-    internal void MarkDraining()
-        => TransitionProtocolPhase(
-            RpcSessionProtocolPhase.Ready,
-            RpcSessionProtocolPhase.Draining);
 
     internal event Action? OnConnected;
     internal void NotifyConnected()

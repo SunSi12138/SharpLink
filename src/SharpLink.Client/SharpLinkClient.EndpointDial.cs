@@ -88,6 +88,6 @@ internal sealed partial class SharpLinkClient
         }
 
         public Task RethrowAsync(Exception exception, ClientConnection? connection)
-            => RethrowAfterFailedConnectionCleanupAsync(exception, _transport, connection, _session);
+            => client.RethrowAfterFailedConnectionCleanupAsync(exception, _transport, connection, _session);
     }
 }

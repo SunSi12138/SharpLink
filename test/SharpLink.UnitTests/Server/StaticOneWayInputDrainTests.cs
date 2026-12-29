@@ -34,7 +34,8 @@ public partial class SharpLinkServerInvocationTests
             streamReceiveWindowBytes: 16, connectionReceiveWindowBytes: 64);
         var calls = CreateCallCancellations(runtime);
         var connection = new ServerConnectionState(session, new ServerGeneratedBridge(harness.Server, session, calls),
-            calls, default, runtime.TimeProvider) { DispatchPeerCalls = peer };
+            calls, default, runtime.TimeProvider)
+        { DispatchPeerCalls = peer };
         Ensure(connection.MarkReady(null), "OneWay connection must be ready.");
 
         using var provider = new ServiceCollection().BuildServiceProvider();

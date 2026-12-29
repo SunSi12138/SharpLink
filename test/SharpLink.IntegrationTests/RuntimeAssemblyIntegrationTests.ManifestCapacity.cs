@@ -99,6 +99,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         await using var provider = new ServiceCollection().AddSingleton(TimeProvider.System).BuildServiceProvider();
         var responses = new NStudyOutboundProbe(frame => transient && frame.Header.Type == ProtocolV2FrameType.Response);
         var builder = SharpLinkServerBuilder.Create().UseServiceProvider(provider)
+            .DisableAutomaticServiceRegistration().EnableService<ICompressionService>()
             .UseTransport(new NStudyFenceListener(new SocketServerTransportListener(
                 new IPEndPoint(IPAddress.Loopback, 0)), responses))
             .UseRuntime(runtime => runtime.FlowControl.MaxSendQueueBytes = 32768);
@@ -131,7 +132,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             selected.TrySetResult();
             return release.Task;
         };
-        var saved = original;
+        FrozenDictionary<long, ServiceRegistration>? saved = null;
         try
         {
             responses.StartRecording();
@@ -175,7 +176,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             responses.Release();
             release.TrySetResult();
             server.ContractManifestPublishBarrierForTesting = null;
-            ServerRegistryTestAccessor.PublishServices(server, saved);
+            if (saved is not null)
+                ServerRegistryTestAccessor.PublishServices(server, saved);
         }
 
         PreparedGeneratedProxy CreateLocal(ISharpLinkClient client)

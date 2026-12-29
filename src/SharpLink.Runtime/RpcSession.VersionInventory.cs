@@ -33,7 +33,7 @@ internal sealed partial class RpcSession
     private async Task<WireVersionInventorySnapshot> QueryPeerVersionInventoryFrameAsync(RpcSessionRole role,
         VersionSessionAuthority? authority, CancellationToken cancellationToken)
     {
-        EnsureContractBindingReady(role);
+        RequireVersionControlReady(role);
         cancellationToken.ThrowIfCancellationRequested();
         using var timer = new CancellationTokenSource(ContractBindingTimeout, RuntimeContext.TimeProvider);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(LifetimeToken, timer.Token, cancellationToken);
@@ -41,6 +41,7 @@ internal sealed partial class RpcSession
         PendingVersionInventory pending;
         lock (_preparedBindingGate)
         {
+            RequireVersionControlReady(role);
             if (_versionInventory is not null || _schemaQuery is not null)
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "A private inventory query is already pending.");
             pending = new(checked(++_versionInventoryIssued), authority);
@@ -54,6 +55,15 @@ internal sealed partial class RpcSession
             ct.ThrowIfCancellationRequested();
             return snapshot;
         }
+        catch (OutboundFramePhaseException error) when (error.Phase == RpcSessionProtocolPhase.Draining)
+        {
+            throw VersionControlDraining();
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested &&
+            ProtocolPhase == RpcSessionProtocolPhase.Draining)
+        {
+            throw VersionControlDraining();
+        }
         catch (OperationCanceledException) when (timer.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
             throw new SharpLinkException(SharpLinkErrorCode.DeadlineExceeded, "The private inventory query expired.");
@@ -62,17 +72,20 @@ internal sealed partial class RpcSession
         {
             // A read-only request owns no remote binding. A late reply can simply be ignored.
             lock (_preparedBindingGate)
-                _versionInventory = null;
+            {
+                if (!pending.Completion.Task.IsCanceled)
+                    _versionInventory = null;
+            }
         }
     }
 
     internal void OnVersionInventoryReply(ulong operation, ReadOnlySequence<byte> payload)
     {
-        EnsureContractBindingReady(Role);
+        EnsureBindingRetirementPhase(Role);
         PendingVersionInventory? pending;
         lock (_preparedBindingGate)
         {
-            if (operation > _versionInventoryIssued)
+            if (operation == 0 || operation > _versionInventoryIssued)
                 throw InvalidContractBindingFrame("Inventory reply does not match an issued query.");
             if (_schemaQuery is { } query && query.Operation == operation)
             {
@@ -81,7 +94,11 @@ internal sealed partial class RpcSession
             }
             pending = _versionInventory;
             if (pending?.Operation != operation)
+            {
+                if (ProtocolPhase == RpcSessionProtocolPhase.Draining)
+                    ContractBindingWire.ValidateLateInventoryReply(payload, Role == RpcSessionRole.Client);
                 return;
+            }
         }
         var snapshot = ContractBindingWire.ReadInventory(payload);
         lock (_preparedBindingGate)
@@ -97,6 +114,8 @@ internal sealed partial class RpcSession
                 if ((_versionInventoryPublisher != default && _versionInventoryPublisher != snapshot.PublisherEpoch) ||
                     snapshot.Revision < _versionInventoryRevision)
                     throw InvalidContractBindingFrame("Private inventory changed publisher or regressed revision on this Session.");
+                if (ProtocolPhase == RpcSessionProtocolPhase.Draining)
+                    return;
                 if (Role == RpcSessionRole.Client)
                     _versionSessionAuthority = snapshot.Authority;
                 _versionInventoryPublisher = snapshot.PublisherEpoch;
@@ -108,7 +127,7 @@ internal sealed partial class RpcSession
 
     internal void ValidateVersionInventoryQueryAuthority(VersionSessionAuthority authority)
     {
-        EnsureContractBindingReady(RpcSessionRole.Client);
+        EnsureBindingRetirementPhase(RpcSessionRole.Client);
         lock (_preparedBindingGate)
         {
             if (_versionSessionAuthority != default && _versionSessionAuthority != authority)
@@ -116,11 +135,36 @@ internal sealed partial class RpcSession
         }
     }
 
-    internal ValueTask SendVersionInventoryReplyAsync(ulong operation, WireVersionInventorySnapshot snapshot, CancellationToken ct)
+    internal bool AcceptServerInventoryQuery(ulong operation)
     {
-        EnsureContractBindingReady(Role);
+        EnsureBindingRetirementPhase(RpcSessionRole.Server);
         AdvanceInventoryOperation(operation);
-        return SendVersionInventoryFrameAsync(ContractBindingWire.InventoryReply, operation, snapshot, null, ct);
+        return ProtocolPhase == RpcSessionProtocolPhase.Ready;
+    }
+
+    internal ValueTask SendServerInventoryReplyAsync(ulong operation, WireVersionInventorySnapshot snapshot, CancellationToken ct)
+        => SendServerVersionReplyAsync(ContractBindingWire.InventoryReply, operation, ct, inventory: snapshot);
+
+    internal async ValueTask SendClientInventoryReplyAsync(ulong operation, WireVersionInventorySnapshot snapshot, CancellationToken ct)
+    {
+        EnsureBindingRetirementPhase(RpcSessionRole.Client);
+        AdvanceInventoryOperation(operation);
+        if (ProtocolPhase == RpcSessionProtocolPhase.Ready)
+        {
+            try
+            {
+                await SendVersionInventoryFrameAsync(ContractBindingWire.InventoryReply, operation, snapshot, null, ct)
+                    .ConfigureAwait(false);
+                return;
+            }
+            catch (OutboundFramePhaseException error) when (error.Phase == RpcSessionProtocolPhase.Draining) { }
+        }
+        // Local pool retirement may leave the server Ready and waiting for
+        // its final inventory check. Do not advertise any local registrations.
+        var unavailable = new WireVersionInventorySnapshot(snapshot.Authority, snapshot.PublisherEpoch,
+            snapshot.Revision, WireVersionInventoryStatus.Unavailable, []);
+        await SendVersionInventoryFrameAsync(ContractBindingWire.InventoryReply, operation, unavailable, null, ct)
+            .ConfigureAwait(false);
     }
 
     private void AdvanceInventoryOperation(ulong operation)
@@ -151,7 +195,10 @@ internal sealed partial class RpcSession
                     ContractBindingWire.WriteInventoryQueryAuthority(writer, authority);
             }
             ownsWriter = false;
-            await SendPacketAndFlushAsync(writer, ct).ConfigureAwait(false);
+            if (Role == RpcSessionRole.Client && snapshot?.Status == WireVersionInventoryStatus.Unavailable)
+                await SendDrainingControlReceiptAsync(writer, ct).ConfigureAwait(false);
+            else
+                await SendPacketAndFlushAsync(writer, ct).ConfigureAwait(false);
         }
         finally
         {

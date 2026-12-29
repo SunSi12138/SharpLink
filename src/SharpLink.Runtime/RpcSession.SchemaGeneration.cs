@@ -11,12 +11,78 @@ internal sealed partial class RpcSession
         public bool UseCanary(in SharpLinkGenerationContext context) => false;
     }
 
+    // Removing a dynamic proxy leaves a scalar receipt for version coordination.
+    // Retire it only when a local rollout needs the independent view on that
+    // same target. Never borrow the old proxy's signature list or candidate.
+    internal async ValueTask<bool> PrepareCanaryAfterProxyRemovalAsync(ObservedVersionTarget observed,
+        ISharpLinkGenerationRouter router, CancellationToken ct, PreparedContractRoute typed,
+        CanaryWatch? watch, Func<long, bool> hasRegisteredProxy)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (observed.Target.Publication <= typed.Target.Publication)
+            return false;
+
+        var contract = observed.Contract;
+        PreparedContractRoute primary;
+        HandshakeMethod[] methods;
+        using (var timer = new CancellationTokenSource(ContractBindingTimeout, RuntimeContext.TimeProvider))
+        using (var budget = CancellationTokenSource.CreateLinkedTokenSource(LifetimeToken, timer.Token))
+        {
+            Task drained;
+            lock (_versionCoordinationGate)
+            {
+                lock (_preparedBindingGate)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (observed.Authority != _versionSessionAuthority ||
+                        !_preparedBindings.TryGetValue(contract, out var current) || !ReferenceEquals(current, typed) ||
+                        !typed.IsOpenOn(this) || typed.Candidate is not null ||
+                        watch is not null && !ReferenceEquals(typed.Generation.Watcher, watch) ||
+                        SchemaOnPrimaryLocked(contract, typed) is not { } schema || schema.Methods.Length == 0 ||
+                        !schema.Route.IsOpenOn(this) || schema.Route.Candidate is not null ||
+                        schema.Route.Generation.Watcher is not null || hasRegisteredProxy(contract))
+                        return false;
+                    if (_versionCoordinationScope is not null || _incomingVersionOffer is not null ||
+                        _versionSourceFrozen || _versionCandidate is not null || _versionTargetDeclaration is not null ||
+                        _pendingContractBind is not null || _preparedBindingReleasePending)
+                        throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Session binding control is busy.");
+
+                    budget.Token.ThrowIfCancellationRequested();
+                    primary = schema.Route;
+                    methods = schema.Methods;
+                    primary.Generation.Watcher = typed.Generation.Watcher;
+                    typed.Generation.Watcher = null;
+                    _preparedBindings.Remove(contract);
+                    _preparedBindingReleasePending = true;
+                    drained = typed.Retire();
+                }
+            }
+            // The cut is final even if the caller cancels. Release first so a
+            // two-slot peer has room for the view's own exact candidate Bind.
+            await ReleaseCanaryCutAsync(drained, 0, typed.Token, budget.Token).ConfigureAwait(false);
+        }
+
+        return await PrepareSingleGenerationAsync(observed, router, ct, primary, methods, watch, schema: true)
+            .ConfigureAwait(false);
+    }
+
     private bool MatchesTypedCandidateLocked(long contract, PreparedContractRoute candidate)
         => _preparedBindings.TryGetValue(contract, out var primary) && ReferenceEquals(primary.Candidate, candidate);
 
     private SchemaBinding? SchemaOnPrimaryLocked(long contract, PreparedContractRoute primary)
         => _schemaBindings is { } bindings && bindings.TryGetValue(contract, out var item) &&
            item.Route.Target == primary.Target ? item : null;
+
+    // The independent primary and the typed candidate can arrive in either
+    // order. Preserve the catalog match even if the partner Bind is full and
+    // the typed receipt is later replaced or released. Only another exact
+    // Bind can add methods or let this view dispatch to the candidate.
+    private void RememberSchemaCatalogLocked(long contract, PreparedContractRoute typed)
+    {
+        if (SchemaOnPrimaryLocked(contract, typed) is { } schema && typed.IsOpenOn(this) &&
+            schema.Route.IsOpenOn(this) && !typed.Generation.VerifiedOwner.IsEmpty)
+            schema.Route.Generation.RememberCatalogOwner(typed.Generation.VerifiedOwner);
+    }
 
     private ValueTask<bool> PrepareSchemaPartnerAsync(long contract, PreparedContractRoute candidate,
         SchemaBinding schema, CancellationToken ct)

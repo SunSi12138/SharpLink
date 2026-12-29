@@ -17,7 +17,11 @@ internal sealed partial class SharpLinkClient
 
         lock (_remoteContractManifestGate)
         {
-            PruneDisconnectedRemoteContractManifestsLocked();
+            // A 4.0 server can send a buffered manifest after GoAway. Its
+            // contents are still validated, but a retiring session must not
+            // advertise new work or reappear after terminal removal.
+            if (!session.IsConnected || session.IsDraining)
+                return;
             if (_remoteContractManifests.TryGetValue(session, out var current))
             {
                 if (manifest.Generation < current.Generation)
@@ -27,32 +31,32 @@ internal sealed partial class SharpLinkClient
             else
                 _remoteContractManifests.Add(session, manifest);
 
-            var snapshot = new RemoteContractManifestBinding[_remoteContractManifests.Count];
-            var index = 0;
-            foreach (var pair in _remoteContractManifests)
-                snapshot[index++] = new RemoteContractManifestBinding(pair.Key, pair.Value);
-            Volatile.Write(ref _remoteContractManifestSnapshot, snapshot);
+            PublishManifestSnapshotLocked();
         }
         PulseSchemaCatalog();
         PulseRemoteContractWaiters();
     }
 
-    private void PruneDisconnectedRemoteContractManifestsLocked()
+    internal void RemoveRemoteContractManifest(RpcSession session)
     {
-        if (_remoteContractManifests.Count == 0)
-            return;
-
-        List<RpcSession>? disconnected = null;
-        foreach (var pair in _remoteContractManifests)
+        lock (_remoteContractManifestGate)
         {
-            if (!pair.Key.IsConnected)
-                (disconnected ??= []).Add(pair.Key);
+            // A replacement may already be ready on the very same endpoint.
+            if (!_remoteContractManifests.Remove(session))
+                return;
+            PublishManifestSnapshotLocked();
         }
+        PulseSchemaCatalog();
+        PulseRemoteContractWaiters();
+    }
 
-        if (disconnected is null)
-            return;
-        for (var index = 0; index < disconnected.Count; index++)
-            _remoteContractManifests.Remove(disconnected[index]);
+    private void PublishManifestSnapshotLocked()
+    {
+        var snapshot = new RemoteContractManifestBinding[_remoteContractManifests.Count];
+        var index = 0;
+        foreach (var pair in _remoteContractManifests)
+            snapshot[index++] = new RemoteContractManifestBinding(pair.Key, pair.Value);
+        Volatile.Write(ref _remoteContractManifestSnapshot, snapshot);
     }
 
     private ISharpLinkGeneratedAssemblyManifest FindOwningManifest(ClientProxyRegistration registration)

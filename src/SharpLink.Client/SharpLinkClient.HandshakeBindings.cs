@@ -99,8 +99,9 @@ internal sealed partial class SharpLinkClient
     }
 
     private HandshakeOffer CreateHandshakeOffer(RpcSession session, in ProtocolV2HandshakeRequest request,
-        HandshakeBinding[] declarations)
+        out HandshakeBinding[] declarations)
     {
+        declarations = Volatile.Read(ref _handshakeBindings);
         var maximum = _protocolOptions.MaxHandshakeBindEntries;
         // Negotiation has not happened yet. Spend only the known common budget,
         // including authentication and the worst successful reply. Never retry
@@ -111,22 +112,70 @@ internal sealed partial class SharpLinkClient
             HandshakeOffer.PrefixBytes;
         var responseBytes = bootstrapLimit - ProtocolV2PayloadCodec.GetResponseBytes(null) -
             SharpLinkCompressionProfile.MaxAsciiBytes - sizeof(ushort);
-        var remainingMethods = maximum;
-        var count = 0;
-        foreach (var item in declarations)
-        {
-            if (count == maximum || item.Methods.Length > remainingMethods ||
-                item.RequestBytes > available || item.ResponseBytes > responseBytes)
-                break;
-            available -= item.RequestBytes;
-            responseBytes -= item.ResponseBytes;
-            remainingMethods -= item.Methods.Length;
-            count++;
-        }
+        var budget = new HandshakeBudget(maximum, available, responseBytes);
+        if (_implicitHandshakeBindings && maximum != 0 && declarations.Length > 1 &&
+            session.ReverseTransport?.Physical.PeerContracts is { Length: > 0 } advertised)
+            declarations = PreferReverseContracts(declarations, advertised, ref budget);
+
+        // The same per-dial snapshot supplies both the desired prefix and the overflow suffix.
+        foreach (var item in declarations.AsSpan(budget.Count))
+            if (!budget.TryTake(item)) break;
         var exposed = session.GetPeerContractSummary();
-        var exposedCount = Math.Min(exposed.Length, Math.Min(maximum - count,
-            Math.Max(available, 0) / ContractBindingWire.BindBytes));
-        return new(declarations.AsMemory(0, count), exposed.AsMemory(0, exposedCount));
+        var exposedCount = Math.Min(exposed.Length, Math.Min(maximum - budget.Count,
+            Math.Max(budget.Available, 0) / ContractBindingWire.BindBytes));
+        return new(declarations.AsMemory(0, budget.Count), exposed.AsMemory(0, exposedCount));
+    }
+
+    private struct HandshakeBudget(int maximum, int available, int responseBytes)
+    {
+        private readonly int _maximum = maximum;
+        private int _remainingMethods = maximum;
+        private int _responseBytes = responseBytes;
+        internal int Available = available;
+        internal int Count;
+
+        internal bool TryTake(in HandshakeBinding item)
+        {
+            if (Count == _maximum || item.Methods.Length > _remainingMethods ||
+                item.RequestBytes > Available || item.ResponseBytes > _responseBytes)
+                return false;
+            Available -= item.RequestBytes;
+            _responseBytes -= item.ResponseBytes;
+            _remainingMethods -= item.Methods.Length;
+            Count++;
+            return true;
+        }
+    }
+
+    // Only the listener's reverse client has an authenticated physical offer. The summary
+    // is allowed to be incomplete. It can reorder optional local declarations, never add
+    // one, supply methods or replace verification of the independent reverse handshake.
+    private static HandshakeBinding[] PreferReverseContracts(HandshakeBinding[] declarations,
+        ReadOnlySpan<ContractBind> advertised, ref HandshakeBudget budget)
+    {
+        var exact = new BindingIdentitySet<(long, RpcHash128)>();
+        foreach (var hint in advertised)
+            exact.Add((hint.Contract, hint.Hash));
+
+        // All three variable costs grow with method count. Smallest first prevents a
+        // large contract from blocking a whole group of callbacks on a tight budget.
+        HandshakeBinding[]? ordered = null;
+        var selected = new BindingIdentitySet<long>();
+        foreach (var item in declarations.Where(d => exact.Contains((d.Bind.Contract, d.Bind.Hash)))
+                     .OrderBy(static d => d.Methods.Length))
+        {
+            if (!budget.TryTake(item)) break;
+            ordered ??= new HandshakeBinding[declarations.Length];
+            ordered[budget.Count - 1] = item;
+            selected.Add(item.Bind.Contract);
+        }
+        if (ordered is null) return declarations;
+
+        var next = budget.Count;
+        foreach (var item in declarations)
+            if (!selected.Contains(item.Bind.Contract))
+                ordered[next++] = item;
+        return ordered;
     }
 
     private static void VerifyHandshakeResults(ReadOnlySpan<HandshakeBinding> desired,

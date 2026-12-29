@@ -17,7 +17,11 @@ internal sealed partial class SharpLinkClient
         // Offer enrollment can require a published connection. Neither reader
         // may wait for that decision before processing the next frame.
         if (session.OnVersionCoordination(header.RequestId, payload, () => VersionCoordinationMode) is { } offer)
+        {
+            if (session.ProtocolPhase == RpcSessionProtocolPhase.Draining)
+                return new ValueTask(offer);
             TrackFrameworkTask(offer, "NStudyOfferAdmission");
+        }
         return ValueTask.CompletedTask;
     }
 
@@ -28,6 +32,6 @@ internal sealed partial class SharpLinkClient
         var snapshot = _assemblyRegistry.CaptureVersionInventory(authority, session.VersionInventoryReplyCapacity);
         using var timer = new CancellationTokenSource(RpcSession.ContractBindingTimeout, _runtimeContext.TimeProvider);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct, timer.Token);
-        await session.SendVersionInventoryReplyAsync(operation, snapshot, budget.Token).ConfigureAwait(false);
+        await session.SendClientInventoryReplyAsync(operation, snapshot, budget.Token).ConfigureAwait(false);
     }
 }

@@ -153,18 +153,17 @@ internal sealed partial class SharpLinkServer
         if (connection.LifecycleState is ServerConnectionLifecycleState.Draining or ServerConnectionLifecycleState.Closed)
             return;
 
-        connection.MarkDraining();
         try
         {
             using var timer = new CancellationTokenSource(RpcSession.ContractBindingTimeout, _runtimeContext.TimeProvider);
             using var budget = CancellationTokenSource.CreateLinkedTokenSource(connection.ConnectionToken, timer.Token);
-            await connection.Session.SendGoAwayAsync(connection.LastAcceptedRequestId,
-                SharpLinkErrorCode.ResourceExhausted, message, budget.Token).ConfigureAwait(false);
+            await connection.SendListenerGoAwayAsync(SharpLinkErrorCode.ResourceExhausted,
+                message, budget.Token).ConfigureAwait(false);
         }
         catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException)
         {
-            // If even the reserved control lane is stalled the obsolete peer
-            // must not continue accepting calls under its old advertisement.
+            // Cancelling a peer drain stops only this waiter. A missed
+            // deadline must still terminate the obsolete physical session.
             connection.Session.NotifyDisconnected(error);
         }
     }

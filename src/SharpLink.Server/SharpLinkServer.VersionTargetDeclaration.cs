@@ -6,8 +6,10 @@ internal sealed partial class SharpLinkServer
         WireVersionTargetDeclaration declaration, CancellationToken ct)
     {
         var session = connection.Session;
-        session.AcceptVersionTargetDeclarationOperation(operation);
-        var reply = ObserveDeclaredVersionTarget(connection, declaration);
+        var reply = session.AcceptVersionTargetDeclarationOperation(operation)
+            ? ObserveDeclaredVersionTarget(connection, declaration)
+            : new WireVersionTargetDeclarationReply(declaration, ReadVersionSessionAuthority(connection),
+                WireVersionTargetStatus.NotReady, default);
         using var timer = new CancellationTokenSource(RpcSession.ContractBindingTimeout, _runtimeContext.TimeProvider);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct, timer.Token);
         await session.SendVersionTargetDeclarationReplyAsync(operation, reply, budget.Token).ConfigureAwait(false);

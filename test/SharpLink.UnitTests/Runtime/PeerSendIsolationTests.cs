@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Diagnostics.Metrics;
 using System.IO.Pipelines;
+using System.Linq;
 using FrameType = SharpLink.Abstractions.ProtocolV2FrameType;
 using GatePipeWriter = SharpLink.UnitTests.Runtime.BackpressuredSendOwnershipTests.GatePipeWriter;
 
@@ -127,6 +128,54 @@ public sealed class PeerSendIsolationTests
         var sent = await ReadAsync(output.Reader);
         Require(sent is [(FrameType.Request, 1), (FrameType.WindowUpdate, 1), (FrameType.Cancel, 1),
             (ContractBindingWire.Bind, 3), (FrameType.Request, 3), (FrameType.Cancel, 3), (FrameType.Request, 5)]);
+        await output.Reader.CompleteAsync();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task GoAwaySupersedesOnlyStagedSnapshotsInItsOwnDirection(bool retireReverse)
+    {
+        using var guard = new CancellationTokenSource(Limit);
+        var ct = guard.Token;
+        using var context = Context(4096);
+        var output = new Pipe();
+        var gate = new GatePipeWriter(output.Writer);
+        await using var physical = Physical(context, gate);
+        await using var reverse = Reverse(physical, context);
+        Task goAway;
+        try
+        {
+            // Already selected by the physical writer, but not yet flushed.
+            physical.SendContractManifest(new ProtocolV2ContractManifest(1, []));
+            await gate.FirstFlushEntered.Task.WaitAsync(ct);
+            var first = physical.QueuedSendBytes;
+            physical.SendContractManifest(new ProtocolV2ContractManifest(2, []));
+            reverse.SendContractManifest(new ProtocolV2ContractManifest(3, []));
+            while (physical.QueuedSendBytes != first * 3)
+                await Task.Delay(1, ct);
+
+            // Cancel will stage the normal queue through Request 3 before
+            // the next control (GoAway) is selected by the physical pump.
+            physical.SendPacket(Frame(context, FrameType.Request, 3));
+            physical.SendCancelAsync(3, ProtocolV2CancelReason.UserCancellation);
+            var beforeGoAway = physical.QueuedSendBytes;
+            var retiring = retireReverse ? reverse : physical;
+            goAway = retiring.SendGoAwayAsync(0, SharpLinkErrorCode.Unavailable, "retire", ct).AsTask();
+            while (physical.QueuedSendBytes == beforeGoAway)
+                await Task.Delay(1, ct);
+        }
+        finally { gate.Release(); }
+
+        await goAway.WaitAsync(ct);
+        await reverse.FlushSendQueueAsync(ct);
+        await physical.FlushSendQueueAsync(ct);
+        var sent = await ReadAsync(output.Reader);
+        var expectedGoAway = retireReverse ? ReversePeerTransport.ReverseGoAway : FrameType.GoAway;
+        var expectedUpdate = retireReverse ? FrameType.ContractManifest : ReversePeerTransport.ReverseManifest;
+        Require(sent.SequenceEqual([(FrameType.ContractManifest, 0), (expectedGoAway, 0),
+            (expectedUpdate, 0), (FrameType.Request, 3), (FrameType.Cancel, 3)]));
+        Require(physical.QueuedSendBytes == 0 && reverse.QueuedSendBytes == 0);
         await output.Reader.CompleteAsync();
     }
 

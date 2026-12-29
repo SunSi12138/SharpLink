@@ -43,6 +43,10 @@ internal sealed partial class RpcSession
     private uint[]? _preparedBindingRetiredThrough;
     private bool _preparedBindingReleasePending;
     private PendingContractBind? _pendingContractBind;
+    // Once draining, no new operation can take the slot. Retain only the wire
+    // declaration for a possible last reply, never a timer, proxy or waiter.
+    private sealed record RetiredContractBind(ContractBind Bind);
+    private RetiredContractBind? _retiredContractBind;
     private TaskCompletionSource? _bindingControlSettled;
     private ulong _lastContractBindOperation;
     private VersionSessionAuthority _versionSessionAuthority;
@@ -126,7 +130,7 @@ internal sealed partial class RpcSession
         bool queuePreparation = false, CanaryBind? canary = null, bool schema = false,
         HandshakeMethod[]? schemaMethods = null)
     {
-        EnsureContractBindingReady(RpcSessionRole.Client);
+        EnsureLocalBindingControlReady();
         cancellationToken.ThrowIfCancellationRequested();
         // No packet or operation has been published. An impossible declaration
         // must not enter the ambiguous-send failure path that retires the peer.
@@ -152,6 +156,7 @@ internal sealed partial class RpcSession
             lock (_preparedBindingGate)
             {
                 ct.ThrowIfCancellationRequested();
+                EnsureLocalBindingControlReady();
                 if (!queuePreparation || _pendingContractBind is not { QueuePreparation: true } &&
                     !(schema && (_preparedBindingReleasePending || _pendingContractBind?.Bind.Contract == bind.Contract)))
                 {
@@ -164,7 +169,7 @@ internal sealed partial class RpcSession
                         bind = bind with { Expected = primary.Target };
                     upgrade = schema && canary is null
                         ? CaptureSchemaUpgradeLocked(ref bind, schemaMethods, signatureCapacity) : null;
-                    pending = new PendingContractBind(bind, queuePreparation, schema);
+                    pending = new PendingContractBind(bind, queuePreparation, schema, timeout);
                     operation = BeginContractBindLocked(pending, resuming, localModule, canary, schema, upgrade);
                     break;
                 }
@@ -178,8 +183,6 @@ internal sealed partial class RpcSession
         {
             await SendContractBindAsync(operation, bind, ct).ConfigureAwait(false);
             var ack = await pending.Completion.Task.WaitAsync(ct).ConfigureAwait(false);
-            if (bind.Methods is { Length: > 0 } methods)
-                new HandshakeBinding(bind, methods, Required: false).Verify(ack);
             PreparedContractRoute? prior = null;
             Task? drained = null;
             lock (_preparedBindingGate)
@@ -214,6 +217,8 @@ internal sealed partial class RpcSession
                             drained = next.Retire();
                             ack = ack with { Status = ContractBindStatus.Superseded, BindingId = 0, Target = default };
                         }
+                        else if (!schema)
+                            RememberSchemaCatalogLocked(ack.Contract, canary.Primary);
                     }
                     else if (upgrade is not null && !TryLinkRediscoveredSchema(upgrade, next))
                     {
@@ -228,7 +233,11 @@ internal sealed partial class RpcSession
                         if (TryGetBindingLocked(ack.Contract, schema, out prior))
                             drained = prior.Retire();
                         if (schema)
+                        {
                             (_schemaBindings ??= [])[ack.Contract] = new(next, schemaMethods ?? []);
+                            if (_preparedBindings.TryGetValue(ack.Contract, out var typed))
+                                RememberSchemaCatalogLocked(ack.Contract, typed);
+                        }
                         else
                             _preparedBindings[ack.Contract] = next;
                     }
@@ -240,6 +249,12 @@ internal sealed partial class RpcSession
                 await SendContractBindingReleaseAsync(prior!.Token, ct).ConfigureAwait(false);
             }
             return ack;
+        }
+        catch (Exception error) when (IsAbandonedBindingControl(error))
+        {
+            // The final operation has a bounded reply slot, and this connection
+            // can never reuse its grants. Accepted calls still own the transport.
+            throw BindingControlUnavailable();
         }
         catch (Exception error)
         {
@@ -255,6 +270,10 @@ internal sealed partial class RpcSession
                 _pendingContractBind = null;
                 SignalBindingControlSettled();
             }
+            // CancelAsync never runs a registration under the binding gate.
+            // Join it before disposing the private linked source.
+            if (pending.Drain is { } drain)
+                await drain.ConfigureAwait(false);
         }
     }
 
@@ -306,7 +325,7 @@ internal sealed partial class RpcSession
     internal async Task<bool> ReleasePreparedBindingAsync(long contract, CancellationToken cancellationToken,
         long? exactBindingId = null, bool schema = false)
     {
-        EnsureContractBindingReady(RpcSessionRole.Client);
+        EnsureLocalBindingControlReady();
         cancellationToken.ThrowIfCancellationRequested();
         // An owned rollback also allows one bounded activation to settle. An
         // ordinary Release still never waits behind another local control.
@@ -323,6 +342,7 @@ internal sealed partial class RpcSession
             lock (_preparedBindingGate)
             {
                 budget.Token.ThrowIfCancellationRequested();
+                EnsureLocalBindingControlReady();
                 if (schema && _schemaBindings is null)
                     return false;
                 // Reconciliation may only detach the route installed by its own operation.
@@ -374,6 +394,10 @@ internal sealed partial class RpcSession
             if (partner is not null)
                 await SendContractBindingReleaseAsync(partner.Token, budget.Token).ConfigureAwait(false);
             return true;
+        }
+        catch (Exception error) when (IsAbandonedBindingControl(error))
+        {
+            throw BindingControlUnavailable();
         }
         catch (Exception error)
         {
@@ -466,17 +490,53 @@ internal sealed partial class RpcSession
         }
     }
 
+    private static SharpLinkException BindingControlUnavailable() =>
+        new(SharpLinkErrorCode.Unavailable, "The connection is draining and cannot prepare a private binding.");
+
+    private void EnsureLocalBindingControlReady()
+    {
+        EnsureBindingRetirementPhase(RpcSessionRole.Client);
+        if (IsDraining)
+            throw BindingControlUnavailable();
+    }
+
+    private bool IsAbandonedBindingControl(Exception error) => IsDraining &&
+        error is OperationCanceledException or OutboundFramePhaseException { Phase: RpcSessionProtocolPhase.Draining };
+
+    // MarkDraining holds the same gate used for admission and grant publication.
+    private void DrainPendingContractBindLocked()
+    {
+        if (_pendingContractBind is { Drain: null } pending)
+        {
+            if (!pending.Completion.Task.IsCompleted)
+                _retiredContractBind = new(pending.Bind);
+            pending.Drain = pending.Budget.CancelAsync();
+        }
+        SignalBindingControlSettled();
+    }
+
     internal void OnContractBindAck(ulong operation, ReadOnlySequence<byte> payload)
     {
-        EnsureContractBindingReady(RpcSessionRole.Client);
         var ack = ContractBindingWire.ReadAck(payload);
         lock (_preparedBindingGate)
         {
-            if (_pendingContractBind is not { } pending || _lastContractBindOperation != operation ||
-                pending.Bind.Contract != ack.Contract || pending.Bind.Hash != ack.Hash ||
-                (ack.Status == ContractBindStatus.Bound && pending.Bind.Expected != default &&
-                 ack.Target != pending.Bind.Expected) || !pending.Completion.TrySetResult(ack))
+            EnsureBindingRetirementPhase(RpcSessionRole.Client);
+            var retiring = IsDraining;
+            var declaration = retiring ? _retiredContractBind?.Bind : _pendingContractBind?.Bind;
+            if (declaration is not { } bind || _lastContractBindOperation != operation ||
+                bind.Contract != ack.Contract || bind.Hash != ack.Hash ||
+                (ack.Status == ContractBindStatus.Bound && bind.Expected != default && ack.Target != bind.Expected) ||
+                (_versionSessionAuthority != default && _versionSessionAuthority != ack.Authority))
                 throw InvalidContractBindingFrame("Private Bind acknowledgement does not match its outstanding operation.");
+            if (bind.Methods is { Length: > 0 } methods)
+                new HandshakeBinding(bind, methods, Required: false).Verify(ack);
+            if (retiring)
+            {
+                _retiredContractBind = null;
+                return;
+            }
+            if (!_pendingContractBind!.Completion.TrySetResult(ack))
+                throw InvalidContractBindingFrame("Duplicate private Bind acknowledgement.");
         }
     }
 
@@ -522,6 +582,7 @@ internal sealed partial class RpcSession
     {
         lock (_preparedBindingGate)
         {
+            _retiredContractBind = null;
             if (_schemaBindings is not { } bindings)
                 return;
             foreach (var entry in bindings.Values)
@@ -554,7 +615,9 @@ internal sealed partial class RpcSession
 
     internal ValueTask SendContractBindAckAsync(ulong operation, ContractBindAck ack, CancellationToken ct)
     {
-        EnsureContractBindingReady(RpcSessionRole.Server);
+        EnsureServerBindingControl();
+        if (!HasServerControlReply(ContractBindingWire.BindAck))
+            throw InvalidContractBindingFrame("BindAck requires a registered server reply.");
         return SendContractBindingControlAsync(ContractBindingWire.BindAck, operation, default, ack, ct);
     }
 
@@ -562,7 +625,8 @@ internal sealed partial class RpcSession
         => SendContractBindingControlAsync(ContractBindingWire.Bind, operation, bind, default, ct);
 
     private ValueTask SendContractBindingReleaseAsync(long token, CancellationToken ct)
-        => SendContractBindingControlAsync(ContractBindingWire.Release, 0, default, default, ct, token);
+        => IsDraining ? ValueTask.CompletedTask :
+            SendContractBindingControlAsync(ContractBindingWire.Release, 0, default, default, ct, token);
 
     private ValueTask SendContractBindingControlAsync(ProtocolV2FrameType type, ulong operation,
         ContractBind bind, ContractBindAck ack, CancellationToken ct, long retiredToken = 0,
@@ -606,8 +670,11 @@ internal sealed partial class RpcSession
     internal static SharpLinkException InvalidContractBindingFrame(string reason) =>
         new SharpLinkProtocolViolationException(ProtocolViolationReason.ProtocolState, reason);
 
-    private sealed class PendingContractBind(ContractBind bind, bool queuePreparation, bool schema)
+    private sealed class PendingContractBind(ContractBind bind, bool queuePreparation, bool schema,
+        CancellationTokenSource budget)
     {
+        internal CancellationTokenSource Budget { get; } = budget;
+        internal Task? Drain { get; set; }
         internal bool QueuePreparation { get; } = queuePreparation;
         internal bool Schema { get; } = schema;
         internal ContractBind Bind { get; } = bind;

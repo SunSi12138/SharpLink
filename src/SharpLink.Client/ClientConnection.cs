@@ -62,8 +62,20 @@ internal sealed partial class ClientConnection :
     }
 
     internal void OnTransportDisconnected(Exception? exception)
-        => _client.HandleConnectionFatalFailure(this,
-            exception ?? new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "Transport closed."));
+    {
+        try
+        {
+            _client.HandleConnectionFatalFailure(this,
+                exception ?? new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "Transport closed."));
+        }
+        finally { DetachTransport(); }
+    }
+
+    private void DetachTransport()
+    {
+        Session.OnDisconnected -= OnTransportDisconnected;
+        _client.RemoveRemoteContractManifest(Session);
+    }
 
     public RpcSession Session { get; }
     public OutboundPendingTable PendingCalls { get; }
@@ -574,6 +586,9 @@ internal sealed partial class ClientConnection :
         catch (Exception exception) { (failures ??= []).Add(exception); }
         try { await Session.DisposeAsync().ConfigureAwait(false); }
         catch (Exception exception) { (failures ??= []).Add(exception); }
+        // A terminal can precede subscription during dial. Do not depend on
+        // receiving the notification, even if transport disposal itself failed.
+        finally { DetachTransport(); }
         ThrowCleanupFailures(failures);
     }
 

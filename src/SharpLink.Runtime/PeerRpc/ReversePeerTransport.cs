@@ -11,6 +11,10 @@ internal sealed partial class ReversePeerTransport : ITransportConnection
     // have their own sequence space). 0x40..0x50 and 0xb4..0xbe are the corresponding
     // reverse control opcodes. Unknown opcodes remain errors in the ordinary parser.
     private const byte ControlDirection = 0x40;
+    internal const ProtocolV2FrameType ReverseGoAway =
+        (ProtocolV2FrameType)((byte)ProtocolV2FrameType.GoAway ^ ControlDirection);
+    internal const ProtocolV2FrameType ReverseManifest =
+        (ProtocolV2FrameType)((byte)ProtocolV2FrameType.ContractManifest ^ ControlDirection);
     private readonly Pipe _inbox;
     private readonly Lock _gate = new();
     private bool _closed;

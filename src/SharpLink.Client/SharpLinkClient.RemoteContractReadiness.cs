@@ -88,10 +88,21 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private void PulseRemoteContractWaiters()
+    internal long GetRemoteManifestGenerationForDiagnostics(RpcSession session)
     {
+        foreach (var binding in Volatile.Read(ref _remoteContractManifestSnapshot))
+            if (ReferenceEquals(binding.Session, session))
+                return binding.Manifest.Generation;
+        return -1;
+    }
+
+    private void PulseContractReadiness() =>
         Interlocked.Exchange(ref _remoteContractChanged,
             new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).TrySetResult();
+
+    private void PulseRemoteContractWaiters()
+    {
+        PulseContractReadiness();
         Volatile.Read(ref _canarySignal)?.Pulse();
     }
 }

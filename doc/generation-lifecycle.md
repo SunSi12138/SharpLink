@@ -53,6 +53,12 @@ Once admitted to the send queue, the request keeps its original route. The clien
 
 On a 4.1 server, unregistering either member of a live canary pair closes its routes to new work immediately. The server waits for previously borrowed requests, including admission waiters, whether the release arrived before or after unregister started. The same grace period covers those requests and ongoing executions. When it expires, outstanding waiters lose admission and active executions receive cancellation. A caller cancelling its wait does not cancel retirement. Ordinary unregister, replacement and zero grace still close admission immediately. Requests remain subject to their original deadlines, cancellation and connection lifetime.
 
+### Inventory capacity while watching
+
+The bootstrap catalog and the version inventory have different sizes. With a 1,024-byte negotiated payload, the catalog can advertise 42 contracts, while a complete inventory fits 19 entries (80 bytes plus 48 per entry). The sender’s queue may impose a lower limit. A successful connection can therefore have too little room for automatic candidate discovery.
+
+An inventory capacity refusal leaves existing routes usable. Background discovery waits for a new catalog generation on that connection or a new watch registration. An explicit `PrepareCanaryAsync` makes a fresh query and reports `ResourceExhausted` if the inventory still exceeds the limit. A temporary local conflict with an outstanding query or Bind is retried on the affected connection.
+
 ### Mixed generated and discovered views
 
 A view validated on the original physical session can keep using its live primary while the watch checks a new fingerprint. If the next catalog arrives before an earlier candidate’s retirement notice, calls rolled back to the primary can still use it. Calls selecting the withdrawn candidate may fail until that notice arrives. A view sharing a static proxy’s binding follows the proxy’s routing policy. Creating another view from a stale document or reconnecting requires a fresh fingerprint check, even if a compatible generated proxy is already available.

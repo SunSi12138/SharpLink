@@ -12,7 +12,7 @@ internal sealed partial class RpcSession
     internal async Task<WireVersionTargetDeclarationReply> DeclareVersionTargetCoreAsync(
         WireVersionTargetDeclaration declaration, CancellationToken cancellationToken)
     {
-        EnsureContractBindingReady(RpcSessionRole.Client);
+        RequireVersionControlReady(RpcSessionRole.Client);
         if (!SupportsVersionTargetDeclaration)
             throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "The peer did not negotiate target declarations.");
         cancellationToken.ThrowIfCancellationRequested();
@@ -22,6 +22,7 @@ internal sealed partial class RpcSession
         PendingVersionTargetDeclaration pending;
         lock (_preparedBindingGate)
         {
+            RequireVersionControlReady(RpcSessionRole.Client);
             if (_versionTargetDeclaration is not null)
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "A target declaration is already pending.");
             pending = new(checked(++_versionTargetDeclarationIssued), declaration);
@@ -34,6 +35,15 @@ internal sealed partial class RpcSession
             ct.ThrowIfCancellationRequested();
             return reply;
         }
+        catch (OutboundFramePhaseException error) when (error.Phase == RpcSessionProtocolPhase.Draining)
+        {
+            throw VersionControlDraining();
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested &&
+            ProtocolPhase == RpcSessionProtocolPhase.Draining)
+        {
+            throw VersionControlDraining();
+        }
         catch (OperationCanceledException) when (timer.IsCancellationRequested &&
             !cancellationToken.IsCancellationRequested && !LifetimeToken.IsCancellationRequested)
         {
@@ -43,7 +53,10 @@ internal sealed partial class RpcSession
         {
             // There is no remote grant to unwind. An expired request can ignore its late reply.
             lock (_preparedBindingGate)
-                _versionTargetDeclaration = null;
+            {
+                if (!pending.Completion.Task.IsCanceled)
+                    _versionTargetDeclaration = null;
+            }
         }
     }
 
@@ -55,32 +68,39 @@ internal sealed partial class RpcSession
             if (operation == 0 || operation > _versionTargetDeclarationIssued)
                 throw InvalidContractBindingFrame("The target reply does not match an issued declaration.");
             if (_versionTargetDeclaration is not { } pending || operation != pending.Operation)
+            {
+                if (ProtocolPhase == RpcSessionProtocolPhase.Draining)
+                    _ = ContractBindingWire.ReadTargetDeclarationReply(payload);
                 return;
+            }
 
             var reply = ContractBindingWire.ReadTargetDeclarationReply(payload);
             if (reply.Declaration != pending.Declaration ||
                 (_versionSessionAuthority != default && _versionSessionAuthority != reply.Authority))
                 throw InvalidContractBindingFrame("The target reply changed the declaration or physical authority.");
+            if (ProtocolPhase == RpcSessionProtocolPhase.Draining)
+                return;
             _versionSessionAuthority = reply.Authority;
             pending.Completion.TrySetResult(reply);
         }
     }
 
-    internal void AcceptVersionTargetDeclarationOperation(ulong operation)
+    internal bool AcceptVersionTargetDeclarationOperation(ulong operation)
     {
         ValidateVersionTargetFrame(RpcSessionRole.Server);
         if (operation <= _versionTargetDeclarationReceived)
             throw InvalidContractBindingFrame("The target declaration did not advance on this physical Session.");
         _versionTargetDeclarationReceived = operation;
+        return ProtocolPhase == RpcSessionProtocolPhase.Ready;
     }
 
     internal ValueTask SendVersionTargetDeclarationReplyAsync(
         ulong operation, WireVersionTargetDeclarationReply reply, CancellationToken ct)
-        => SendVersionTargetFrameAsync(operation, reply.Declaration, reply, ct);
+        => SendServerVersionReplyAsync(ContractBindingWire.TargetDeclarationReply, operation, ct, declaration: reply);
 
     private void ValidateVersionTargetFrame(RpcSessionRole role)
     {
-        EnsureContractBindingReady(role);
+        EnsureBindingRetirementPhase(role);
         if (!SupportsVersionTargetDeclaration)
             throw InvalidContractBindingFrame("Target declaration was not negotiated on this physical Session.");
     }

@@ -45,6 +45,45 @@ internal sealed partial class ServerConnectionState
         return Volatile.Read(ref _peerOneWay) == 0 ? Task.CompletedTask : drained.Task.WaitAsync(ct);
     }
 
+    // Stop and a failed manifest broadcast may both own a reference to this
+    // connection. Commit one reason and deadline, even before a ListenerPeer
+    // exists to coalesce concurrent drains. The loser only joins cleanup.
+    private TaskCompletionSource? _listenerRetirement;
+
+    internal async Task SendListenerGoAwayAsync(SharpLinkErrorCode reason, string? message, CancellationToken ct)
+    {
+        var retired = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (Interlocked.CompareExchange(ref _listenerRetirement, retired, null) is { } existing)
+        {
+            await existing.Task.WaitAsync(ConnectionToken).ConfigureAwait(false);
+            return;
+        }
+
+        try
+        {
+            MarkDraining();
+            // The control lane may overtake ordinary frames. Older clients
+            // still require their first negotiated manifest before GoAway.
+            await WaitForBootstrapManifestAsync(ct).ConfigureAwait(false);
+            var physicalPeer = Session.PeerTransport is not null;
+            if (PeerSession is { } peer)
+                await peer.InitiateGoAwayAsync(reason, message, ct).ConfigureAwait(false);
+            else
+            {
+                // The reverse handshake can still be running while the
+                // listener already owns accepted forward notifications.
+                if (physicalPeer)
+                    await WaitForPeerOneWayAsync(ct).ConfigureAwait(false);
+                await Session.SendGoAwayAsync(LastAcceptedRequestId, reason, message ?? "Server is draining.", ct)
+                    .ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            retired.TrySetResult();
+        }
+    }
+
     // This is the reverse service host on the dialer. The forward client has
     // already stopped selecting the physical connection. Keep both read loops
     // running so streams, cancels and responses can finish in the meantime.

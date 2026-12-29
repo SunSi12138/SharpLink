@@ -131,6 +131,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     private sealed class NStudyOutboundProbe(Func<NStudyWriterFrame, bool>? holdControl = null)
     {
         private RpcMethodRoute[]? _blockingRoutes;
+        internal Action<ReadOnlyMemory<byte>>? ObserveBatch { get; init; }
         private int _recording;
         internal bool IsRecording => Volatile.Read(ref _recording) != 0;
         internal TaskCompletionSource FlushEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -169,12 +170,18 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         public ValueTask DisposeAsync() => inner.DisposeAsync();
     }
 
-    private sealed class NStudyFenceListener(IServerTransportListener inner, NStudyOutboundProbe probe)
+    private sealed class NStudyFenceListener(
+        IServerTransportListener inner, NStudyOutboundProbe probe, bool firstOnly = false)
         : IServerTransportListener
     {
+        private int _observed;
         public EndPoint? LocalEndPoint => inner.LocalEndPoint;
         public async ValueTask<ITransportConnection> AcceptAsync(CancellationToken cancellationToken = default)
-            => new NStudyFenceConnection(await inner.AcceptAsync(cancellationToken), probe);
+        {
+            var connection = await inner.AcceptAsync(cancellationToken);
+            return firstOnly && Interlocked.Exchange(ref _observed, 1) != 0
+                ? connection : new NStudyFenceConnection(connection, probe);
+        }
         public ValueTask DisposeAsync() => inner.DisposeAsync();
     }
 
@@ -202,6 +209,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
         public override void Advance(int bytes)
         {
+            probe.ObserveBatch?.Invoke(_writeBuffer[..bytes]);
             if (probe.IsRecording)
             {
                 var buffer = new ReadOnlySequence<byte>(_writeBuffer[..bytes]);

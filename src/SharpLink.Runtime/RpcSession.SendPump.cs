@@ -514,6 +514,7 @@ internal sealed partial class RpcSession
                     await SwitchLaneAsync(pending, frame).ConfigureAwait(false);
                 else
                     pending.Add(frame);
+                ObserveGoAway(frame.OrderingType);
                 drainedCount++;
                 if (frame.IsWindowUpdate)
                     Volatile.Write(ref _consumedWindowUpdates, _consumedWindowUpdates + 1);

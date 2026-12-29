@@ -157,37 +157,28 @@ internal sealed partial class SharpLinkServer
 
             if ((session.NegotiatedCapabilities & ProtocolV2Capabilities.ContractManifest) != 0)
             {
-                // Registry mutation, the Ready transition, and bootstrap-manifest enqueue share
-                // one ordering boundary. A register/replace/drain either happens before this
-                // lock (and is represented by the bootstrap snapshot) or after Ready (and is
-                // published as a later manifest generation). The request loop is still stopped.
-                var capacity = Math.Min(session.NormalFramePayloadCapacity, _protocolOptions.MaxFramePayloadBytes);
+                string? failure = null;
+                connection.BeginBootstrapManifest();
                 try
                 {
-                    lock (_registryGate)
-                    {
-                        if (CurrentState != ServerState.Running)
-                        {
-                            connection.MarkDraining();
-                            return;
-                        }
-                        // Registration can race the successful handshake response.
-                        if (!ProtocolV2ContractManifestCodec.Fits(Volatile.Read(ref _services).Count, capacity))
-                            throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, ManifestCapacityError);
-                        if (!connection.MarkReady(authResult.Context))
-                            return;
-                        var snapshot = CreateContractManifestSnapshotLocked();
-                        session.SendContractManifest(snapshot);
-                        connection.MarkBootstrapManifestQueued(snapshot.Generation);
-                    }
+                    if (!TryQueueBootstrapManifest(connection, authResult.Context))
+                        return;
+                    await session.FlushSendQueueAsync(ct).ConfigureAwait(false);
                 }
                 catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.ResourceExhausted)
                 {
-                    await RetireManifestPeerAsync(connection, error.Message).ConfigureAwait(false);
+                    failure = error.Message;
+                }
+                finally
+                {
+                    // Release the sender before reporting any bootstrap failure on this path.
+                    connection.EndBootstrapManifest();
+                }
+                if (failure is not null)
+                {
+                    await RetireManifestPeerAsync(connection, failure).ConfigureAwait(false);
                     return;
                 }
-
-                await session.FlushSendQueueAsync(ct).ConfigureAwait(false);
             }
             else if (!connection.MarkReady(authResult.Context))
             {
@@ -252,6 +243,32 @@ internal sealed partial class SharpLinkServer
                 LogClientDisconnected(_logger);
             await DisconnectConnectionAsync(connection).ConfigureAwait(false);
         }
+    }
+
+    private bool TryQueueBootstrapManifest(
+        ServerConnectionState connection, SharpLinkAuthenticationContext? authentication)
+    {
+        var session = connection.Session;
+        var capacity = Math.Min(session.NormalFramePayloadCapacity, _protocolOptions.MaxFramePayloadBytes);
+        // Publish Ready and the registry snapshot together. A registration
+        // after this boundary publishes a later generation independently.
+        lock (_registryGate)
+        {
+            if (CurrentState != ServerState.Running)
+            {
+                connection.MarkDraining();
+                return false;
+            }
+            // Registration can race the successful handshake response.
+            if (!ProtocolV2ContractManifestCodec.Fits(Volatile.Read(ref _services).Count, capacity))
+                throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, ManifestCapacityError);
+            if (!connection.MarkReady(authentication))
+                return false;
+            var snapshot = CreateContractManifestSnapshotLocked();
+            session.SendContractManifest(snapshot);
+            connection.MarkBootstrapManifestQueued(snapshot.Generation);
+        }
+        return true;
     }
 
     /// <summary>

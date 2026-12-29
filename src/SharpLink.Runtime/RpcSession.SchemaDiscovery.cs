@@ -15,12 +15,13 @@ internal sealed partial class RpcSession
     internal async ValueTask<SchemaInventoryResult> QuerySchemaAsync(long contractId, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        EnsureContractBindingReady(RpcSessionRole.Client);
+        RequireVersionControlReady(RpcSessionRole.Client);
         using var timer = new CancellationTokenSource(ContractBindingTimeout, RuntimeContext.TimeProvider);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(LifetimeToken, timer.Token, cancellationToken);
         PendingSchema pending;
         lock (_preparedBindingGate)
         {
+            RequireVersionControlReady(RpcSessionRole.Client);
             if (_versionInventory is not null || _schemaQuery is not null)
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "A peer inventory read is already pending.");
             pending = new PendingSchema(checked(++_versionInventoryIssued), contractId);
@@ -36,6 +37,15 @@ internal sealed partial class RpcSession
                 throw new SharpLinkException(result.Status, $"Peer schema query failed ({result.Status}).");
             return result;
         }
+        catch (OutboundFramePhaseException error) when (error.Phase == RpcSessionProtocolPhase.Draining)
+        {
+            throw VersionControlDraining();
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested &&
+            ProtocolPhase == RpcSessionProtocolPhase.Draining)
+        {
+            throw VersionControlDraining();
+        }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             if (timer.IsCancellationRequested)
@@ -45,15 +55,13 @@ internal sealed partial class RpcSession
         finally
         {
             lock (_preparedBindingGate)
-                _schemaQuery = null;
+            {
+                if (!pending.Completion.Task.IsCanceled)
+                    _schemaQuery = null;
+            }
         }
     }
 
     internal ValueTask SendSchemaReplyAsync(ulong operation, SchemaInventoryResult result, CancellationToken ct)
-    {
-        EnsureContractBindingReady(RpcSessionRole.Server);
-        AdvanceInventoryOperation(operation);
-        return SendVersionInventoryFrameAsync(ContractBindingWire.InventoryReply, operation, null, null, ct,
-            schemaResult: result);
-    }
+        => SendServerVersionReplyAsync(ContractBindingWire.InventoryReply, operation, ct, schema: result);
 }

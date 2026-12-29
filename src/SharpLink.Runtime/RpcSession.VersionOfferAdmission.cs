@@ -20,23 +20,28 @@ internal sealed partial class RpcSession
 
     private Task ObserveVersionOffer(VersionCoordinationChange change, Func<VersionCoordinationPolicy> readLivePolicy)
     {
-        PendingVersionOffer pending;
+        PendingVersionOffer? pending = null;
         lock (_versionCoordinationGate)
+        lock (_preparedBindingGate)
         {
-            if (_incomingVersionOffer is not null || _versionCoordinationScope?.AdmittedOffer is not null)
-                throw InvalidContractBindingFrame("The physical Session already has an offer.");
-            lock (_preparedBindingGate)
+            var offer = new VersionCoordinationMessage(VersionCoordinationPhase.Offer, change);
+            if (ProtocolPhase == RpcSessionProtocolPhase.Draining)
+                ObserveDrainingVersionPhase(offer);
+            else
             {
+                if (_incomingVersionOffer is not null || _versionCoordinationScope?.AdmittedOffer is not null)
+                    throw InvalidContractBindingFrame("The physical Session already has an offer.");
                 if (_versionSessionAuthority != default && _versionSessionAuthority != change.Authority)
                     throw InvalidContractBindingFrame("An incoming offer changed the physical Session authority.");
                 // An authenticated Ready peer can offer before any business Binding.
                 // This observes identity only; Candidate still needs the exact source route.
                 _versionSessionAuthority = change.Authority;
+                ObserveVersionTransitionId(change.Id);
+                RecordVersionPhase(offer);
+                _incomingVersionOffer = pending = new(change);
             }
-            ObserveVersionTransitionId(change.Id);
-            _incomingVersionOffer = pending = new(change);
         }
-        return SettleVersionOfferAsync(pending, readLivePolicy);
+        return pending is null ? SettleDrainingVersionAsync() : SettleVersionOfferAsync(pending, readLivePolicy);
     }
 
     private async Task SettleVersionOfferAsync(PendingVersionOffer pending, Func<VersionCoordinationPolicy> readLivePolicy)
@@ -62,6 +67,7 @@ internal sealed partial class RpcSession
             WireVersionDeclineReason reason;
             lock (_versionCoordinationGate)
             {
+                RequireVersionControlReady(Role);
                 if (_versionCoordinationScope is { EnrollmentClosed: false } scope &&
                     scope.Initiator == pending.Change.Initiator)
                 {
@@ -87,6 +93,10 @@ internal sealed partial class RpcSession
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (LifetimeToken.IsCancellationRequested) { }
+        catch (Exception error) when (EndsVersionControlDuringDrain(error))
+        {
+            await SettleDrainingVersionAsync().ConfigureAwait(false);
+        }
         catch (Exception error)
         {
             NotifyDisconnected(error);

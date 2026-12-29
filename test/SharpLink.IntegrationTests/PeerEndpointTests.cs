@@ -196,7 +196,7 @@ public sealed class PeerEndpointTests
         }
     }
 
-    private sealed class Probe(int id) : IPeerPoolProbe
+    internal sealed class Probe(int id) : IPeerPoolProbe
     {
         internal readonly TaskCompletionSource<int> Notify = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public ValueTask<int> IdentifyAsync(CancellationToken ct) => ValueTask.FromResult(id);

@@ -322,7 +322,7 @@ internal sealed partial class SharpLinkServer
                                     session.OnVersionInventoryReply(header.RequestId, payload);
                                     break;
                                 case ContractBindingWire.Release:
-                                    session.EnsureContractBindingReady(RpcSessionRole.Server);
+                                    session.EnsureServerBindingControl();
                                     ReleaseClientBinding(connection.PreparedBindings, ContractBindingWire.ReadRelease(payload));
                                     break;
                                 case ContractBindingWire.Coordination:

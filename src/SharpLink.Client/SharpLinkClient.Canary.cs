@@ -77,14 +77,24 @@ internal sealed partial class SharpLinkClient
             return session.PrepareCanaryAsync(observed, router, ct, primary, discovered, watch, schema: true);
         foreach (var registration in _assemblyRegistry.CaptureProxySnapshot().Values)
         {
-            if (registration.Descriptor.ContractId != observed.Contract ||
-                registration.AssemblyFingerprint != primary.Hash ||
-                registration.Module is { State: not SharpLinkDynamicModuleState.Running })
+            if (registration.Descriptor.ContractId != observed.Contract)
                 continue;
+            if (registration.AssemblyFingerprint != primary.Hash ||
+                registration.Module is { State: not SharpLinkDynamicModuleState.Running })
+                return ValueTask.FromResult(false);
             var signatures = CaptureMethodSignatures(registration);
             return session.PrepareCanaryAsync(observed, router, ct, primary, signatures, watch);
         }
-        return ValueTask.FromResult(false);
+        return session.PrepareCanaryAfterProxyRemovalAsync(observed, router, ct, primary, watch, HasRegisteredProxy);
+    }
+
+    // Called under the session binding gate. Only read the immutable snapshot.
+    private bool HasRegisteredProxy(long contract)
+    {
+        foreach (var registration in _assemblyRegistry.CaptureProxySnapshot().Values)
+            if (registration.Descriptor.ContractId == contract)
+                return true;
+        return false;
     }
 
     private static HandshakeMethod[] CaptureMethodSignatures(ClientProxyRegistration registration)
@@ -115,34 +125,76 @@ internal sealed partial class SharpLinkClient
     private async Task WatchRouteCatalogAsync(CanarySignal signal)
     {
         var ct = _shutdownCts.Token;
+        Task? scheduled = null;
         try
         {
             while (!ct.IsCancellationRequested && Volatile.Read(ref _stopStarted) == 0)
             {
                 var changed = signal.Changed;
-                var retry = await ReconcileCanariesAsync(ct).ConfigureAwait(false);
-                if (retry)
+                // A timer retries only sessions that were busy. A concurrent
+                // signal still requests a full pass, including new watches.
+                var retryOnly = ReferenceEquals(changed, scheduled);
+                if (await ReconcileCanariesAsync(retryOnly, ct).ConfigureAwait(false))
+                {
+                    scheduled = changed;
                     await Task.Delay(TimeSpan.FromMilliseconds(250), ct).ConfigureAwait(false);
+                }
                 else
+                {
+                    scheduled = null;
                     await changed.WaitAsync(ct).ConfigureAwait(false);
+                }
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
     }
 
-    private async Task<bool> ReconcileCanariesAsync(CancellationToken ct)
+    private long ReadCanaryCatalogGeneration(RpcSession session)
+    {
+        foreach (var binding in Volatile.Read(ref _remoteContractManifestSnapshot))
+            if (ReferenceEquals(binding.Session, session))
+                return binding.Manifest.Generation;
+        return -1;
+    }
+
+    private async Task<bool> ReconcileCanariesAsync(bool retryOnly, CancellationToken ct)
     {
         var retry = false;
         foreach (var connection in CaptureReadyPreparationConnections())
         {
             var session = connection.Session;
-            if (session.GetGenerationWatches() is not { } watches)
+            if (session.GetGenerationWatches() is not { } watches ||
+                retryOnly && !watches.Exists(static item => item.Watch.RetryPending))
+                continue;
+
+            // Only the original session and catalog are known to be full.
+            // Capture before the query so an older reply cannot suppress a
+            // manifest update received while the exchange was in flight.
+            var generation = ReadCanaryCatalogGeneration(session);
+            var query = false;
+            foreach (var (_, watch) in watches)
+            {
+                query |= watch.InventoryFullAt != generation;
+                watch.RetryPending = false;
+            }
+            if (!query)
                 continue;
             try
             {
-                var snapshot = await QueryRemoteVersionInventoryOnAsync(connection, ct).ConfigureAwait(false);
+                // Keep the wire outcome distinct from temporary local control
+                // contention. Public queries still report ResourceExhausted.
+                var snapshot = await session.QueryVersionInventoryCoreAsync(ct).ConfigureAwait(false);
+                if (snapshot.Status == WireVersionInventoryStatus.CapacityExceeded)
+                {
+                    foreach (var (_, watch) in watches)
+                        watch.InventoryFullAt = generation;
+                    continue;
+                }
+                if (snapshot.Status != WireVersionInventoryStatus.Current)
+                    continue;
                 foreach (var (contract, watch) in watches)
                 {
+                    watch.InventoryFullAt = null;
                     foreach (var entry in snapshot.Entries)
                     {
                         if (entry.Contract != contract)
@@ -156,6 +208,8 @@ internal sealed partial class SharpLinkClient
             catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.ResourceExhausted)
             {
                 // An ordinary bind or inventory query can own this session temporarily.
+                foreach (var (_, watch) in watches)
+                    watch.RetryPending = true;
                 retry = true;
             }
             catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException)

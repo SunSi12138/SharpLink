@@ -37,6 +37,8 @@
 
 独立 Bind 和 BindAck 使用普通发送队列。发送方同时检查协商帧上限和空队列中一帧可用的容量。反向 RPC 还要检查物理连接的发送队列。握手请求和响应使用控制队列，按上表的握手预算处理。
 
+连接进入排空后，4.1 服务端仍校验在途 Bind 和 Release，处理合法的 Release，停止授予新路由。GoAway 发送前仍能回复的 Bind 会收到 `Unavailable`。开始发送 GoAway 时，服务端封闭回执入口，等待已登记的 BindAck 在原有 5 秒发送预算内写出。超时无法确认写出结果时会断开连接。封闭后才到达的 Bind 不再收到回执。4.0 客户端在这种交错下可能一直等到自身绑定超时。见[回执与 GoAway 顺序测试](../test/SharpLink.UnitTests/Runtime/ServerControlReplyTests.cs)。
+
 当 `MaxSendQueueBytes` 为 32 KiB 时，普通队列最多容纳 24,576 字节，含 16 字节帧头。即使协商载荷上限为 4 MiB，客户端的独立 Bind 请求也最多携带 1,532 个方法签名，服务端的独立回执最多携带 1,527 条路由。低于 32 KiB 的队列在空闲时允许一帧超过队列预算，协商载荷上限仍然有效。
 
 客户端发现带签名的补绑请求无法发送时，会跳过可选声明。服务端发现回执无法发送时，会在分配路由前返回 `Full`。这两种情况下，可选声明不阻止连接就绪，必需声明会使连接以 `FailedPrecondition` 失败。
@@ -55,6 +57,8 @@
 4.1 服务端在认证通过后检查这两项容量。初始清单放不下时，握手以 `ResourceExhausted` 失败。如果在握手成功响应和初始清单入队之间新增了服务，服务端会再次核对，无法发送时通过 GoAway 告知该连接。4.1 客户端在等待初始清单或补绑时会保留这个失败原因。4.0 客户端在这一时段可能只报告协议或连接错误。
 
 连接就绪后，动态更新按物理连接分别发布。队列暂满时，该连接最多等待 5 秒入队，期间的后续更新合并为最新快照。清单超过容量或等待超时，服务端向该连接发送 `ResourceExhausted` 的 GoAway 并停止接收新调用。若控制帧也无法发出，连接会关闭。其他连接仍可收到本代更新。发布新服务前应按预计总契约数检查最小协商帧和服务端队列，重复重连无法消除永久超限。见[真实连接容量用例](../test/SharpLink.IntegrationTests/RuntimeAssemblyIntegrationTests.ManifestCapacity.cs)。
+
+清单失败触发退役时，服务端另给 5 秒完成 GoAway 发送。已经入队的初始清单会先写出。物理发送泵选中 GoAway 后，会跳过同方向尚未选中的动态清单并归还队列额度。已选中的批次与另一方向的清单不受影响。对于双向 Peer，这段时间还包括等待反向在途调用和已接收的正向单向调用结束，反向认证尚未完成时也会等待正向单向调用。超时会强制断开连接。并发停机共用同一次 GoAway，原有停机期限仍然生效。见[双向 Peer 与初始清单退役用例](../test/SharpLink.IntegrationTests/RuntimeAssemblyIntegrationTests.ManifestPeerRetirement.cs)。
 
 ## Flow control 默认值
 

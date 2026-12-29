@@ -270,7 +270,13 @@ public partial class ClientStreamProducerDeadlineTests
     [Test]
     [Arguments(false)]
     [Arguments(true)]
-    public async Task LostDuplexAbortMustNotRetireTheNextRentalDuringProducerCancellation(bool goAway)
+    public Task LostDuplexAbortMustNotRetireTheNextRentalDuringProducerCancellation(bool goAway)
+        // Each parallel case must be the only user of its closed generic dispatcher pool.
+        => goAway
+            ? VerifyLostAbortAsync<GoAwayRentalItem>(goAway)
+            : VerifyLostAbortAsync<CancellationRentalItem>(goAway);
+
+    private static async Task VerifyLostAbortAsync<TItem>(bool goAway)
     {
         await using var owner = ClientBuilderTestHelper.Build(new TestClientTransportFactory());
         var context = (SharpLinkRuntimeContext)owner.RuntimeContext;
@@ -281,8 +287,8 @@ public partial class ClientStreamProducerDeadlineTests
         using var lifetime = new CancellationTokenSource();
         await using var connection = new ClientConnection(owner, session, lifetime, 8, context);
         var table = connection.PendingCalls;
-        var codec = new RentalCodec();
-        var dispatcher = PooledAsyncStreamDispatcher<RentalItem>.Rent(default, codec);
+        var codec = new RentalCodec<TItem>();
+        var dispatcher = PooledAsyncStreamDispatcher<TItem>.Rent(default, codec);
         var first = dispatcher.CapturePhysicalLeaseGeneration();
         var id = table.RegisterStream(PendingCallKind.DuplexStreaming, dispatcher, default, default);
         dispatcher.SetConsumerAbandonedCallback(connection.ConsumerAbandonedCallback, id);
@@ -291,7 +297,7 @@ public partial class ClientStreamProducerDeadlineTests
         var reader = dispatcher.GetAsyncEnumerator();
         // An independently completed route leaves no registration or abort lease.
         dispatcher.Complete(exception: null);
-        PooledAsyncStreamDispatcher<RentalItem>? next = null;
+        PooledAsyncStreamDispatcher<TItem>? next = null;
         long second = 0;
         var returned = 0;
         var claimed = StreamLocalAbortResult.None;
@@ -303,7 +309,7 @@ public partial class ClientStreamProducerDeadlineTests
                 var closed = reader.DisposeAsync();
                 Ensure(closed.IsCompletedSuccessfully, "the detached old reader must dispose synchronously");
                 closed.GetAwaiter().GetResult();
-                next = PooledAsyncStreamDispatcher<RentalItem>.Rent(default, codec);
+                next = PooledAsyncStreamDispatcher<TItem>.Rent(default, codec);
                 second = next.CapturePhysicalLeaseGeneration();
                 next.SetAfterReturnTransitionForTests(() => Interlocked.Increment(ref returned));
                 var nextAbort = (IStreamLocalAbortDispatcher)next;
@@ -342,11 +348,12 @@ public partial class ClientStreamProducerDeadlineTests
         }
     }
 
-    private sealed class RentalItem;
+    private sealed class GoAwayRentalItem;
+    private sealed class CancellationRentalItem;
 
-    private sealed class RentalCodec : IRpcCodec<RentalItem>
+    private sealed class RentalCodec<TItem> : IRpcCodec<TItem>
     {
-        public void Serialize(in RentalItem value, IBufferWriter<byte> buffer) => throw new NotSupportedException();
-        public RentalItem Deserialize(in ReadOnlySequence<byte> buffer) => throw new NotSupportedException();
+        public void Serialize(in TItem value, IBufferWriter<byte> buffer) => throw new NotSupportedException();
+        public TItem Deserialize(in ReadOnlySequence<byte> buffer) => throw new NotSupportedException();
     }
 }

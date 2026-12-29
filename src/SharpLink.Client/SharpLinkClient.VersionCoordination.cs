@@ -45,6 +45,19 @@ internal sealed partial class SharpLinkClient
             VersionCoordinationProjection.ToDeclineReason(outcome.DeclineReason), outcome.Activation?.LocalRegistration);
     }
 
+    // A group warmup can observe either the session's pending candidate or
+    // the registration's reserved pin. Release both before waking it, including
+    // when a declined transition has no new catalog or receipt to publish.
+    private readonly struct VersionBindingScope(SharpLinkClient client, RpcSession.VersionCoordinationScope ownership)
+        : IDisposable
+    {
+        public void Dispose()
+        {
+            ownership.Dispose();
+            client.PulseContractReadiness();
+        }
+    }
+
     private async Task<ClientVersionCoordinationOutcome> NegotiateVersionReplacementCoreAsync(
         WireVersionInitiator localChoice,
         Func<VersionCoordinationChange, CancellationToken, ValueTask<SharpLinkVersionDecision>>? approveLocally,
@@ -57,8 +70,9 @@ internal sealed partial class SharpLinkClient
             throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "Local policy disabled version coordination.");
         var connection = expectedSession is { } peer ? RequireVersionConnection(peer) : RequireSingleVersionConnection();
         var session = connection.Session;
-        using var ownership = session.EnterVersionCoordination(mode, localChoice, approveLocally,
+        var ownership = session.EnterVersionCoordination(mode, localChoice, approveLocally,
             requirePolicyDeferral: expectedSession.HasValue, versions: _versions);
+        using var bindingScope = new VersionBindingScope(this, ownership);
         var clock = _runtimeContext.TimeProvider;
         var controlDeadline = RpcDeadline.Create(VersionApprovalScheduler.ControlTimeout, clock);
         using var timer = new CancellationTokenSource(controlDeadline.GetRemaining(clock), clock);
@@ -114,7 +128,10 @@ internal sealed partial class SharpLinkClient
                 // install them, and the local registry is rechecked after policy awaits.
                 if (module.Manifest.RpcAssemblyHash != change.Hash)
                     return await RefuseAsync(change, WireVersionDeclineReason.LocalAssetIncompatible).ConfigureAwait(false);
-                var decision = await ownership.DecideAsync(change, _logger, controlDeadline, ct).ConfigureAwait(false);
+                // Cancel only waits that cannot settle through the inbox. An already
+                // admitted physical send must retain its own flush receipt.
+                using var voting = CancellationTokenSource.CreateLinkedTokenSource(ct, ownership.DrainToken);
+                var decision = await ownership.DecideAsync(change, _logger, controlDeadline, voting.Token).ConfigureAwait(false);
                 if (decision != SharpLinkVersionDecision.Approve)
                     return await RefuseAsync(change, VersionCoordinationProjection.FromNonApproval(decision)).ConfigureAwait(false);
                 if (!IsStillLocalVersionRegistration(change.Contract, registration))
@@ -130,7 +147,7 @@ internal sealed partial class SharpLinkClient
                 }
                 if (reserved is null)
                     return await RefuseAsync(change, WireVersionDeclineReason.SourceUnavailable).ConfigureAwait(false);
-                if (!await session.FreezeVersionSourceAsync(change, ct).ConfigureAwait(false))
+                if (!await session.FreezeVersionSourceAsync(change, voting.Token).ConfigureAwait(false))
                     return await RefuseAsync(change, WireVersionDeclineReason.SourceUnavailable).ConfigureAwait(false);
                 await session.SendVersionCoordinationAsync(new(VersionCoordinationPhase.Ready, change, module.VersionRegistration),
                     ct).ConfigureAwait(false);
@@ -168,6 +185,13 @@ internal sealed partial class SharpLinkClient
         }
         catch (Exception error)
         {
+            if (session.EndsVersionControlDuringDrain(error))
+            {
+                await session.SettleDrainingVersionAsync().ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                throw new SharpLinkException(SharpLinkErrorCode.Unavailable,
+                    "The selected connection is draining during version coordination.", error);
+            }
             // Check the original lifetime before abort cleanup can disconnect the Session.
             var endedSession = expectedSession.HasValue && error is OperationCanceledException &&
                 !cancellationToken.IsCancellationRequested && !timer.IsCancellationRequested &&

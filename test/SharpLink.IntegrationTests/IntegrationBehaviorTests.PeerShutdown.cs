@@ -59,7 +59,7 @@ public partial class IntegrationBehaviorTests
             "forward notifications retained a peer or physical permit");
     }
 
-    private sealed class HeldPeerNotifications : IWirePeerProbe
+    internal sealed class HeldPeerNotifications : IWirePeerProbe
     {
         internal readonly TaskCompletionSource[] Entered = [Signal(), Signal()];
         internal readonly TaskCompletionSource[] Release = [Signal(), Signal()];
