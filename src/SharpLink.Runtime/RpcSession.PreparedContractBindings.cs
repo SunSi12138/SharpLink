@@ -114,6 +114,13 @@ internal sealed partial class RpcSession
                 route.Hash == hash && route.IsOpenOn(this) ? route : null;
     }
 
+    private static void EnsureBindSignaturesFit(int count, int capacity)
+    {
+        if (!ContractBindingWire.FitsColdBind(count, capacity))
+            throw SharpLinkResourceExhaustion.Create(SharpLinkResourceExhaustion.PreparedBindingCapacity,
+                "The method signatures exceed the Bind method, frame or ordinary send queue limit.");
+    }
+
     internal async Task<ContractBindAck> PrepareContractBindingAsync(ContractBind bind, CancellationToken cancellationToken,
         VersionCoordinationChange? resuming = null, SharpLinkDynamicModule? localModule = null, ILogger? logger = null,
         bool queuePreparation = false, CanaryBind? canary = null, bool schema = false,
@@ -123,10 +130,12 @@ internal sealed partial class RpcSession
         cancellationToken.ThrowIfCancellationRequested();
         // No packet or operation has been published. An impossible declaration
         // must not enter the ambiguous-send failure path that retires the peer.
-        if (bind.Methods is { Length: > 0 } declared &&
-            !ContractBindingWire.FitsColdBind(declared.Length, NormalFramePayloadCapacity))
-            throw SharpLinkResourceExhaustion.Create(SharpLinkResourceExhaustion.PreparedBindingCapacity,
-                "The method signatures exceed the Bind method, frame or ordinary send queue limit.");
+        // Read the pump ceiling outside the binding gate. A schema rediscovery
+        // may add its signatures only after the current grant is known.
+        var signatureCapacity = bind.Methods is { Length: > 0 } || schemaMethods is { Length: > 0 }
+            ? NormalFramePayloadCapacity : 0;
+        if (bind.Methods is { Length: > 0 } declared)
+            EnsureBindSignaturesFit(declared.Length, signatureCapacity);
         // A user-supplied clock can fail to create the timer. Acquire no binding
         // control until the cancellation budget is fully constructed.
         using var timer = new ContractBindingTimer(RuntimeContext.TimeProvider, logger);
@@ -153,7 +162,8 @@ internal sealed partial class RpcSession
                         _preparedBindings.TryGetValue(bind.Contract, out var primary) &&
                         primary.CanaryOwner == bind.Hash && !bind.Hash.IsEmpty)
                         bind = bind with { Expected = primary.Target };
-                    upgrade = schema && canary is null ? CaptureSchemaUpgradeLocked(ref bind, schemaMethods) : null;
+                    upgrade = schema && canary is null
+                        ? CaptureSchemaUpgradeLocked(ref bind, schemaMethods, signatureCapacity) : null;
                     pending = new PendingContractBind(bind, queuePreparation, schema);
                     operation = BeginContractBindLocked(pending, resuming, localModule, canary, schema, upgrade);
                     break;

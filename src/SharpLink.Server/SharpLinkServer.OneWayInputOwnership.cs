@@ -2,7 +2,7 @@ namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkServer
 {
-    private static async ValueTask CompleteDynamicOneWayInputAsync(
+    private static async ValueTask CompleteOneWayInputAsync(
         ValueTask invocation,
         ServiceLease lease,
         StreamManager.InputStreamDrain inputDrain)

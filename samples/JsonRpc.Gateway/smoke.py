@@ -57,6 +57,7 @@ def exercise(gateway, log, node, *, mount=False, require_aot=False):
             raise RuntimeError("Expected the mounted gateway to run without dynamic code")
         clients = [[sys.executable, "-B", "python/mounted.py"]] if mount else [
             [sys.executable, "-B", "python/quickstart.py"],
+            [sys.executable, "-B", "python/reentry.py"],
             [node, "node/quickstart.mjs"],
             [sys.executable, "-B", "python/peer.py"],
             [node, "node/peer.mjs"],

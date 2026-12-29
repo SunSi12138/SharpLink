@@ -313,6 +313,10 @@ internal sealed partial class SharpLinkClient
                                 }
                             }
                         }
+                        else if (negotiated is not null && header.Type == ProtocolV2FrameType.GoAway)
+                        {
+                            handshakeException = ReadBootstrapGoAway(session, header.Flags, payload);
+                        }
                         else if (negotiated is not null &&
                             header.Type is ContractBindingWire.InventoryQuery or ContractBindingWire.Coordination)
                         {

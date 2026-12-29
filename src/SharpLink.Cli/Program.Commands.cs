@@ -100,6 +100,8 @@ internal static partial class Program
     private static async Task InvokeAsync(
         SharpLinkDynamicClient client, Options options, TextWriter output, CancellationToken ct)
     {
+        if (options.PortableOnly)
+            SharpLinkPortableWireProfile.Validate(client.Schema);
         var name = options.Method!;
         var candidates = client.Schema.Methods.Where(m => m.Name == name).ToArray();
         if (candidates.Length != 1)

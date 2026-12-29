@@ -69,12 +69,15 @@ internal sealed partial class ServerConnectionState
 
     // The authenticated context is visible just before the bootstrap manifest
     // enters the ordinary FIFO. Version queries and offers must follow that frame.
-    private bool _bootstrapManifestQueued;
+    private long _bootstrapManifestGeneration = -1;
+    internal long BootstrapManifestGeneration => Volatile.Read(ref _bootstrapManifestGeneration);
+    internal ProtocolV2ContractManifest? PendingContractManifest;
     internal bool VersionControlReady => LifecycleState == ServerConnectionLifecycleState.Ready &&
         ((Session.NegotiatedCapabilities & ProtocolV2Capabilities.ContractManifest) == 0 ||
-         Volatile.Read(ref _bootstrapManifestQueued));
+         BootstrapManifestGeneration >= 0);
 
-    internal void MarkBootstrapManifestQueued() => Volatile.Write(ref _bootstrapManifestQueued, true);
+    internal void MarkBootstrapManifestQueued(long generation)
+        => Volatile.Write(ref _bootstrapManifestGeneration, generation);
 
     internal ServerPreparedBindings PreparedBindings { get; }
 

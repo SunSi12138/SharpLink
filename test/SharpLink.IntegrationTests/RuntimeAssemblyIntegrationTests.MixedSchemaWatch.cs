@@ -12,8 +12,19 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     [Arguments(false, true, 1)]
     [Arguments(false, true, 2)]
     [Arguments(false, false, 2)]
-    public async Task MixedSchemaWatchKeepsOnlyAlreadyValidatedViewsAcrossAdditiveRollout(
+    public Task MixedSchemaWatchKeepsOnlyAlreadyValidatedViewsAcrossAdditiveRollout(
         bool shared, bool promote, int holdAck)
+        => CheckMixedWatchAsync(shared, promote, holdAck);
+
+    [Test, NotInParallel]
+    [Arguments(false)]
+    [Arguments(true)]
+    public Task IndependentSchemaKeepsItsPrimaryWhenThePartnerGrantIsFull(bool stopBeforeDiscard)
+        => CheckMixedWatchAsync(shared: false, promote: false, holdAck: 2, limitRoutes: true,
+            stopBeforeDiscard: stopBeforeDiscard);
+
+    private static async Task CheckMixedWatchAsync(bool shared, bool promote, int holdAck,
+        bool limitRoutes = false, bool stopBeforeDiscard = true)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var ct = guard.Token;
@@ -36,6 +47,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var baseline = new FixedGeneratedManifestSource([host!]);
         await using var provider = new ServiceCollection().AddSingleton(TimeProvider.System).BuildServiceProvider();
         var builder = NewNStudyServer(baseline, provider);
+        if (limitRoutes)
+            builder.UseProtocol(options => options.MaxMethodRoutesPerConnection = 3);
         builder.UseTransport(new NStudyFenceListener(new SocketServerTransportListener(
             new IPEndPoint(IPAddress.Loopback, 0)), replies));
         builder.EnableSchemaIntrospection(options =>
@@ -98,16 +111,34 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         }
         finally { replies.Release(); }
 
-        await WaitForNStudyAsync(() => typed.Candidate is not null && expected.Candidate is not null, ct);
+        if (limitRoutes)
+        {
+            // The two single-method R1 grants and the typed R2 grant fill
+            // all three slots. Even an explicit promotion cannot add a fourth.
+            var operations = session.ContractBindOperationForDiagnostics;
+            Ensure(typed.Candidate is not null && expected.Candidate is null &&
+                   !await client.PromoteCanaryAsync(id, ct) &&
+                   session.ContractBindOperationForDiagnostics == operations + 1,
+                "a failed partner Bind must leave both primaries untouched");
+            if (stopBeforeDiscard)
+                client.WatchCanary(id, null);
+        }
+        else
+            await WaitForNStudyAsync(() => typed.Candidate is not null && expected.Candidate is not null, ct);
         weight.CanaryWeightPercent = 100;
         Ensure(await ReadSchemaTouchAsync(view, ct) == (shared ? 81 : 41),
             "only a shared view follows the generated request policy before promotion");
-        client.WatchCanary(id, null);
+        if (!limitRoutes)
+            client.WatchCanary(id, null);
         await ExpectStaleDocumentAsync(SharpLinkDynamicClient.Create(client, document), ct);
         Ensure(promote ? await client.PromoteCanaryAsync(id, ct) : await client.DiscardCanaryAsync(id, ct),
             "finish the validated pair");
         Ensure(await ReadSchemaTouchAsync(view, ct) == (promote ? 81 : 41),
             "the original view retains its verified binding after the watch ends");
+        if (limitRoutes)
+            Ensure(ReferenceEquals(session.FindSchemaRoute(id, document.Entry.AssemblyHash), expected) &&
+                   expected.Candidate is null && expected.IsOpenOn(session),
+                "the view still owns only its original R1 grant");
         await ExpectStaleDocumentAsync(SharpLinkDynamicClient.Create(client, document), ct);
         session.NotifyDisconnected();
         await WaitForNStudyAsync(() => client.GetVersionConnections().Any(selector =>

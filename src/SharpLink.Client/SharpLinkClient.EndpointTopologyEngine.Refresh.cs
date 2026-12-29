@@ -299,8 +299,11 @@ internal sealed partial class SharpLinkClient
                 {
                     if (!source.HasPlannedSessionRefreshRetirement)
                         return;
+                    // Stop takes ownership under this same gate, including
+                    // replaced connections still serving a forward call. Its
+                    // drain must not race a second, shorter retirement timer.
                     endpoint = _engine?.FindEndpointLocked(source);
-                    if (!OwnsLocked(source, endpoint))
+                    if (Stopping || !OwnsLocked(source, endpoint))
                     {
                         source.CompletePlannedSessionRefreshRetirement();
                         return;

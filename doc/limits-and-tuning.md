@@ -45,6 +45,17 @@
 
 计算依据见[客户端选取逻辑](../src/SharpLink.Client/SharpLinkClient.HandshakeBindings.cs)、[握手扩展编码](../src/SharpLink.Runtime/ProtocolV3/HandshakeOffer.cs)、[多声明与路由容量用例](../test/SharpLink.UnitTests/Protocol/ProtocolV3BindingCapacityTests.cs)和[握手集成用例](../test/SharpLink.IntegrationTests/ProtocolV3HandshakeBindingTests.cs)。
 
+### 完整契约清单的容量
+
+服务端在协商了契约清单后发送完整快照。清单包含服务端发布的全部契约，调整客户端的 `MaxHandshakeBindEntries` 或关闭隐式绑定不会缩小这张清单。设契约数为 C，载荷占 `12 + 24 × C` 字节，连同帧头占 `28 + 24 × C` 字节。
+
+- 协商载荷为 1 KiB 时，42 条占 1,020 字节，43 条占 1,044 字节，超过单帧上限。
+- 发送队列为 32 KiB 时，普通队列的 24,576 字节最多容纳 1,022 条。低于 32 KiB 的队列仍适用空队列允许单帧超额的规则。
+
+4.1 服务端在认证通过后检查这两项容量。初始清单放不下时，握手以 `ResourceExhausted` 失败。如果在握手成功响应和初始清单入队之间新增了服务，服务端会再次核对，无法发送时通过 GoAway 告知该连接。4.1 客户端在等待初始清单或补绑时会保留这个失败原因。4.0 客户端在这一时段可能只报告协议或连接错误。
+
+连接就绪后，动态更新按物理连接分别发布。队列暂满时，该连接最多等待 5 秒入队，期间的后续更新合并为最新快照。清单超过容量或等待超时，服务端向该连接发送 `ResourceExhausted` 的 GoAway 并停止接收新调用。若控制帧也无法发出，连接会关闭。其他连接仍可收到本代更新。发布新服务前应按预计总契约数检查最小协商帧和服务端队列，重复重连无法消除永久超限。见[真实连接容量用例](../test/SharpLink.IntegrationTests/RuntimeAssemblyIntegrationTests.ManifestCapacity.cs)。
+
 ## Flow control 默认值
 
 | 配置 | 默认 |

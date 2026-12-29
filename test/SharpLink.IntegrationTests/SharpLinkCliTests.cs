@@ -190,12 +190,27 @@ public sealed class SharpLinkCliTests
     }
 
     [Test]
-    public async Task AuthenticatedTcpCommandsUseTheRemoteSchemaAndInvokeWithoutLocalProxies()
+    public async Task PortableOnlyIsASingleNetworkFlag()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        Check((await Command(["--help"], guard.Token)).Contains("--portable-only", StringComparison.Ordinal));
+        await Command(["pull", "--schema", "local.json", "--portable-only"], guard.Token, 2);
+        await Command(["list", "127.0.0.1:1", "--portable-only", "--portable-only"], guard.Token, 2);
+        await Command(["list", "127.0.0.1:1", "--portable-only", "true"], guard.Token, 2);
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task AuthenticatedTcpCommandsUseTheRemoteSchemaAndInvokeWithoutLocalProxies(bool portableOnly)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var gateway = new JsonGateway();
         var builder = SharpLinkServerBuilder.Create()
             .DisableAutomaticServiceRegistration()
             .ReplaceService<ICliCalculator>(new CliCalculator())
+            .ReplaceService<IJsonGateway>(gateway)
+            .UseProtocol(options => options.RequirePortableWireProfile = portableOnly)
             .RequireAuthentication()
             .UseAuthenticator(SharpLinkAuthenticator.CreateServer(static (request, _) =>
                 ValueTask.FromResult(request.Payload.Span.SequenceEqual("cli-test"u8)
@@ -204,6 +219,7 @@ public sealed class SharpLinkCliTests
             .EnableSchemaIntrospection(options =>
             {
                 options.Allow<ICliCalculator>();
+                options.Allow<IJsonGateway>();
                 options.Authorize = identity => identity.Subject == "cli";
             })
             .UseTcp(0);
@@ -215,12 +231,18 @@ public sealed class SharpLinkCliTests
         try
         {
             string[] auth = ["--auth-env", variable];
+            if (portableOnly)
+            {
+                // The identical authenticated client without the flag cannot pass this listener's handshake.
+                await Command(["list", endpoint, .. auth], guard.Token, 1);
+                auth = [.. auth, "--portable-only"];
+            }
             var contract = typeof(ICliCalculator).FullName!;
             var listing = await Command(["list", endpoint, .. auth], guard.Token);
             using var json = JsonDocument.Parse(listing);
-            Check(json.RootElement.GetArrayLength() == 1);
-            Check(json.RootElement[0].GetProperty("contractName").GetString() == contract);
-            var id = json.RootElement[0].GetProperty("contractId").GetString()!;
+            Check(json.RootElement.GetArrayLength() == 2);
+            var entry = json.RootElement.EnumerateArray().Single(e => e.GetProperty("contractName").GetString() == contract);
+            var id = entry.GetProperty("contractId").GetString()!;
             var document = await Command(["get", endpoint, id, .. auth], guard.Token);
             var schema = SharpLinkSchemaCodec.Decode(Encoding.UTF8.GetBytes(document));
             Check(schema.ContractId == Read<ICliCalculator>().ContractId);
@@ -234,6 +256,12 @@ public sealed class SharpLinkCliTests
             await Command(["pull", endpoint, contract, "--assembly", .. auth], guard.Token, 1);
             var sum = await Command(["call", endpoint, contract, "AddAsync", "--json", "[19,23]", .. auth], guard.Token);
             Check(sum.Trim() == "42");
+
+            // AddAsync itself is portable but LabelAsync in the same contract uses a generated CLR string.
+            var mixed = await Command(["call", endpoint, typeof(IJsonGateway).FullName!, "AddAsync", "--json",
+                "[19,23]", .. auth], guard.Token, portableOnly ? 1 : 0);
+            Check(gateway.AddCalls == (portableOnly ? 0 : 1));
+            if (!portableOnly) Check(mixed.Trim() == "42");
             var streamed = await Command(["call", endpoint, contract, "SumAsync", "--json", "[2]",
                 "--streams", """{"rows":[18,22]}""", .. auth], guard.Token);
             Check(streamed.Trim() == "42");

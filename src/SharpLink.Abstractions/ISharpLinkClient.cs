@@ -97,7 +97,11 @@ public interface ISharpLinkClient : ISharpLinkAssemblyRegistry, IAsyncDisposable
     TContract GetProxy<TContract>() where TContract : IService => CreateProxy<TContract>().Service;
 
     /// <summary>Waits for the registered contracts to become available and prepares their routes within one timeout.</summary>
-    /// <remarks>Canceling the wait leaves shared binding operations running for other callers.</remarks>
+    /// <remarks>
+    /// Rechecks the group's local registrations, advertisements on every ready connection and
+    /// a live pinned route per contract before returning. Changes during the wait use the original
+    /// timeout. Canceling the wait leaves shared binding operations running for other callers.
+    /// </remarks>
     ValueTask WaitForContractsReadyAsync(IReadOnlyList<Type> contracts, TimeSpan timeout,
         CancellationToken cancellationToken = default)
         => ValueTask.FromException(new NotSupportedException("This client does not support contract readiness."));

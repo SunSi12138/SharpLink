@@ -68,6 +68,12 @@ internal sealed partial class SharpLinkServer
                             if (authResult.IsAuthenticated)
                             {
                                 ct.ThrowIfCancellationRequested();
+                                // The bootstrap is mandatory once negotiated. Resolve the pump
+                                // before taking the registry gate or issuing any grants.
+                                if ((negotiation.Options.Capabilities & ProtocolV2Capabilities.ContractManifest) != 0 &&
+                                    !ProtocolV2ContractManifestCodec.Fits(Volatile.Read(ref _services).Count,
+                                        Math.Min(negotiation.Options.MaxFramePayloadBytes, session.NormalFramePayloadCapacity)))
+                                    throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, ManifestCapacityError);
                                 connection.PortableOnly =
                                     (negotiation.Options.Capabilities & ProtocolV2Capabilities.PortableOnly) != 0;
                                 bindings = BindHandshakeContracts(connection, negotiation.Response, offer.Desired.Span);

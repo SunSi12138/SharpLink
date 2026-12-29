@@ -78,7 +78,8 @@ internal sealed partial class RpcSession
     // A promoted subset may still have a watch (e.g. the server withdrew
     // R1). Reacquire the same target and require the listener to verify the
     // rediscovered declaration. The old grant remains usable until commit.
-    private PreparedContractRoute? CaptureSchemaUpgradeLocked(ref ContractBind bind, HandshakeMethod[]? methods)
+    private PreparedContractRoute? CaptureSchemaUpgradeLocked(ref ContractBind bind, HandshakeMethod[]? methods,
+        int signatureCapacity)
     {
         if (_schemaBindings is not { } bindings || !bindings.TryGetValue(bind.Contract, out var source))
             return null;
@@ -88,7 +89,9 @@ internal sealed partial class RpcSession
         if (prior.Candidate is not null || !prior.IsOpenOn(this) ||
             bind.Expected != default && bind.Expected != prior.Target)
             throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "A different generation owns this schema.");
-        if (methods is null || methods.Length > ContractBindingWire.MaxMethodRoutes ||
+        if (methods is { Length: > 0 })
+            EnsureBindSignaturesFit(methods.Length, signatureCapacity);
+        if (methods is null ||
             ContractBindingWire.AckBytes + methods.Length * ContractBindingWire.MethodRouteBytes > NegotiatedMaxFramePayloadBytes ||
             !CoversSchemaDeclaration(source.Methods, methods))
             throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition,

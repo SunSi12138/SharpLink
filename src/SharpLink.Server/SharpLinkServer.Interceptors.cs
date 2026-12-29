@@ -97,8 +97,10 @@ internal sealed partial class SharpLinkServer
         if (deferredInputs)
             ReservePreInvocationRequestStreams(connection, methodDescriptor.ClientStreamCount,
                 requestId, cancellationToken);
-        var isStaticSingleton = registration.TryGetStaticSingleton(
-            connection.GeneratedBridge, requestId, out var singleton, context);
+        // A OneWay upload needs an invocation owner even for a static singleton.
+        object singleton = null!;
+        var isStaticSingleton = !oneWayInput && registration.TryGetStaticSingleton(
+            connection.GeneratedBridge, requestId, out singleton, context);
         // The static payload path can enter its selected executor directly. It
         // must still hand synchronous failures to the owner of the reply writer.
         if (isStaticSingleton && methodDescriptor.Kind == RpcMethodKind.Unary &&
@@ -132,13 +134,13 @@ internal sealed partial class SharpLinkServer
                         metadata, deadline, _runtimeContext.TimeProvider))
                     : new RpcGeneratedEntryDeadline(deadline, _runtimeContext.TimeProvider));
 
-        return InvokeNonStaticServiceAsync(execute, registration, connection, in requestOwner, requestId,
+        return InvokeOwnedServiceAsync(execute, registration, connection, in requestOwner, requestId,
             arguments, output, cancellationToken, context, invocationMethod, oneWayInput, deferredInputs,
             out handoff, allowScopedContinuation,
             allowRuntimeScopedContinuation && callState is not null && executionLease.IsAcquired);
     }
 
-    private ValueTask InvokeNonStaticServiceAsync(
+    private ValueTask InvokeOwnedServiceAsync(
         RpcGeneratedMethodExecutor execute,
         ServiceRegistration registration,
         ServerConnectionState connection,
@@ -159,10 +161,11 @@ internal sealed partial class SharpLinkServer
         var methodDescriptor = invocationMethod.Descriptor;
         var session = connection.Session;
         ArgumentNullException.ThrowIfNull(context);
-        // Two-way typed inputs are finished at the invocation boundary for both
-        // static and dynamic services. OneWay retains its existing physical join.
+        // Capture before invoking any factory or executor. Session teardown can
+        // remove the routes while an input codec still owns a physical dispatch.
+        // The outer OneWay completion retains late-credit routes until peer EOF.
         var hasRequestStreams = registration.HasModule && oneWayInput;
-        var inputDrain = registration.HasModule && oneWayInput
+        var inputDrain = oneWayInput
             ? session.StreamManager.CaptureInputStreamDrain(requestId, methodDescriptor.ClientStreamCount)
             : default;
 
@@ -170,14 +173,14 @@ internal sealed partial class SharpLinkServer
         try
         {
             if (registration.TryGetAdmittedDynamicSingleton(
-                    connection.GeneratedBridge,
-                    requestId,
-                    out var dynamicSingleton, context))
+                    connection.GeneratedBridge, requestId, out var singleton, context) ||
+                (oneWayInput && registration.TryGetStaticSingleton(
+                    connection.GeneratedBridge, requestId, out singleton, context)))
             {
                 invocationTracked = true;
                 var invocation = InvokeServiceTrackedAsync(
                     execute,
-                    dynamicSingleton,
+                    singleton,
                     session,
                     connection.GeneratedBridge,
                     requestId,
@@ -187,7 +190,7 @@ internal sealed partial class SharpLinkServer
                     context,
                     invocationMethod, out _, out _);
                 if (!inputDrain.IsEmpty)
-                    return CompleteDynamicOneWayInputAsync(invocation, default, inputDrain);
+                    return CompleteOneWayInputAsync(invocation, default, inputDrain);
                 return hasRequestStreams ? CompleteDynamicInputAsync(invocation, session, requestId) : invocation;
             }
         }
@@ -202,7 +205,7 @@ internal sealed partial class SharpLinkServer
             }
             var failed = ValueTask.FromException(exception);
             if (!inputDrain.IsEmpty)
-                return CompleteDynamicOneWayInputAsync(failed, default, inputDrain);
+                return CompleteOneWayInputAsync(failed, default, inputDrain);
             return hasRequestStreams ? CompleteDynamicInputAsync(failed, session, requestId) : failed;
         }
 

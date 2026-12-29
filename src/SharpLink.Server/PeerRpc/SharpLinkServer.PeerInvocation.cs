@@ -61,12 +61,12 @@ internal sealed partial class SharpLinkServer
 
             // Keep one worker per admitted call. The dispatch owner awaits this
             // invocation (including any scope disposal) before releasing its permit.
-            if (registration.TryGetStaticSingleton(connection.GeneratedBridge, requestId, out var singleton, context))
+            if (!oneWayInput && registration.TryGetStaticSingleton(connection.GeneratedBridge, requestId, out var singleton, context))
                 await InvokeServiceTrackedAsync(execute, singleton, connection.Session, connection.GeneratedBridge,
                     requestId, arguments, output, cancellationToken, context, method, out _, out _,
                     entryDeadline: entry).ConfigureAwait(false);
             else
-                await InvokeNonStaticServiceAsync(execute, registration, connection, in requestOwner, requestId,
+                await InvokeOwnedServiceAsync(execute, registration, connection, in requestOwner, requestId,
                     arguments, output, cancellationToken, context, method, oneWayInput, deferredInputs: true,
                     out _).ConfigureAwait(false);
         }

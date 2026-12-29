@@ -30,6 +30,19 @@ sharplink pull --schema schema.json --output Calculator.cs
 
 `list` 输出 JSON 数组，其中 `contractId` 为十进制字符串，避免 JavaScript 丢失 64 位整数精度。后续命令接受完整契约名或该 ID。已知非零 ID 时，`get`、单契约 `pull` 和 `call` 直接查询该契约。即使完整目录超过服务端的 `MaxContracts`，已授权的单份查询仍然可用。`pull --assembly` 始终需要完整目录。`get` 输出经过校验的 UTF-8 JSON，保留 64 位数字的精度。离线拉取可直接读取该文件。
 
+## 连接严格可移植端点
+
+服务端设置 `RequirePortableWireProfile = true` 时，在每条联网命令中加上 `--portable-only`。该开关要求握手协商 [PortableOnly](portable-wire-profile.md)，协商失败时不会降级重试。省略开关时沿用默认 .NET 会话，兼容 4.0 端点。离线的 `pull --schema` 不接受此开关。
+
+```sh
+sharplink list 127.0.0.1:5050 --portable-only --auth-env SL_TOKEN
+sharplink get 127.0.0.1:5050 Shop.ICalculator --portable-only --auth-env SL_TOKEN
+sharplink pull 127.0.0.1:5050 Shop.ICalculator --portable-only --auth-env SL_TOKEN --output Calculator.cs
+sharplink call 127.0.0.1:5050 Shop.ICalculator AddAsync --portable-only --auth-env SL_TOKEN --json '[19,23]'
+```
+
+发现和拉取仍按服务端自省授权返回描述。目录中可见的契约可能含有扩展类型。严格模式下，`call` 会先检查整个契约，服务端还会在分配路由前核对生成器提供的可移植性标记。即使目标方法只收发整数，契约中另一个方法使用扩展类型也会阻止调用。
+
 ## 生成引用程序集
 
 要重建原程序集身份，可直接拉取指定契约所属的完整程序集。

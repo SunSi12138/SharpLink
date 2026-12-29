@@ -196,6 +196,17 @@ internal sealed partial class SharpLinkClient
         }
     }
 
+    private SharpLinkException ReadBootstrapGoAway(RpcSession session, ProtocolV2FrameFlags flags,
+        ReadOnlySequence<byte> payload)
+    {
+        var accepted = ReadGoAwayBound(payload);
+        if (accepted != 0 && (session.NegotiatedCapabilities & ProtocolV2Capabilities.GoAwayRequestBound) != 0)
+            throw CreateProtocolViolationException("GoAway acknowledged a request before client readiness.");
+        var error = ProtocolV2PayloadCodec.ReadError(payload.Slice(sizeof(ulong)),
+            flags | ProtocolV2FrameFlags.Error, _protocolOptions.MaxErrorMessageBytes);
+        return new SharpLinkException(error.Code, error.DetailCode, error.Message);
+    }
+
     private async Task ReadOverflowReplyAsync(RpcSession session, CancellationToken ct)
     {
         var reader = session.Input;
@@ -231,7 +242,7 @@ internal sealed partial class SharpLinkClient
                                 .ConfigureAwait(false);
                             break;
                         case ProtocolV2FrameType.GoAway:
-                            throw CreateConnectionClosedException("Server is draining during handshake binding.");
+                            throw ReadBootstrapGoAway(session, header.Flags, payload);
                         default:
                             throw CreateProtocolViolationException("Unexpected frame while awaiting a handshake overflow Bind.");
                     }

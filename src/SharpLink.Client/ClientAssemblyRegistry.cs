@@ -7,8 +7,13 @@ internal sealed class ClientProxyLookup
 {
     private FrozenDictionary<Type, SharpLinkClient.ClientProxyRegistration> _snapshot;
 
-    internal ClientProxyLookup(FrozenDictionary<Type, SharpLinkClient.ClientProxyRegistration> snapshot)
-        => _snapshot = snapshot ?? throw new ArgumentNullException(nameof(snapshot));
+    private readonly Action _changed;
+
+    internal ClientProxyLookup(FrozenDictionary<Type, SharpLinkClient.ClientProxyRegistration> snapshot, Action changed)
+    {
+        _snapshot = snapshot ?? throw new ArgumentNullException(nameof(snapshot));
+        _changed = changed;
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool TryGetValue(Type contractType, out SharpLinkClient.ClientProxyRegistration registration)
@@ -18,7 +23,10 @@ internal sealed class ClientProxyLookup
         => Volatile.Read(ref _snapshot);
 
     internal void Publish(FrozenDictionary<Type, SharpLinkClient.ClientProxyRegistration> snapshot)
-        => Volatile.Write(ref _snapshot, snapshot);
+    {
+        Volatile.Write(ref _snapshot, snapshot);
+        _changed();
+    }
 }
 
 /// <summary>

@@ -29,9 +29,11 @@ def http_call(post, method, params):
 
 
 class Pending:
-    def __init__(self, client, request_id):
+    def __init__(self, client, request_id, *, streaming=False):
         self.client = client
         self.id = request_id
+        self.streaming = streaming
+        self.queue = None
         self.reply = None
 
     def cancel(self):
@@ -60,8 +62,8 @@ class RpcClient:
     def notify(self, method, params):
         self.transport.send(_message(method, params))
 
-    def start(self, method, params):
-        pending = Pending(self, next(self.ids))
+    def start(self, method, params, *, streaming=False):
+        pending = Pending(self, next(self.ids), streaming=streaming)
         self.transport.send(dict(_message(method, params), id=pending.id))
         self.pending[pending.id] = pending
         return pending
@@ -75,7 +77,16 @@ class RpcClient:
         if message.get("jsonrpc") != "2.0":
             raise ValueError("Expected JSON-RPC 2.0")
         if "method" not in message:
-            self.pending.pop(message["id"]).reply = message
+            pending = self.pending.pop(message["id"])
+            pending.reply = message
+            # A callback can be waiting for a nested call on this same reader.
+            # Install the queue before it reads the next frame, even if stream()
+            # cannot resume until the callback replies.
+            if pending.streaming and "error" not in message:
+                result = message.get("result")
+                stream_id = result.get("streamId") if isinstance(result, dict) else None
+                if isinstance(stream_id, str) and stream_id and stream_id not in self.streams:
+                    pending.queue = self.streams[stream_id] = deque()
             return
         method = message["method"]
         params = message.get("params", {})
@@ -103,8 +114,12 @@ class RpcClient:
             self.handlers[method][0](params)
 
     def stream(self, method, params):
-        stream_id = self.call(method, params)["streamId"]
-        queue = self.streams[stream_id] = deque()
+        opening = self.start(method, params, streaming=True)
+        result = opening.result()
+        queue = opening.queue
+        if queue is None:
+            raise ValueError("Invalid or duplicate stream ID")
+        stream_id = result["streamId"]
         received = 0
         complete = False
         try:

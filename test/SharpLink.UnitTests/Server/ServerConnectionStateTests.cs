@@ -23,7 +23,7 @@ public class ServerConnectionStateTests
             Ensure(state.MarkReady(new SharpLinkAuthenticationContext("peer")), "authenticated Ready transition");
             Ensure(state.VersionControlReady == !manifest, "only negotiated manifests delay version requests");
             if (manifest)
-                state.MarkBootstrapManifestQueued();
+                state.MarkBootstrapManifestQueued(0);
             Ensure(state.VersionControlReady, "the bootstrap permits version requests");
             state.MarkDraining();
             Ensure(!state.VersionControlReady, "drain closes the same gate");

@@ -77,7 +77,7 @@ internal sealed partial class SharpLinkClient :
         _versions = _runtimeContext.CreateEndpointVersions();
         _requestCompressionPolicy = CompressionSendPolicyState.CreateInitial(composition.RequestCompressionPolicy);
         _beforeReadyPublicationTestHook = composition.BeforeReadyPublicationTestHook;
-        _proxies = new ClientProxyLookup(composition.StaticProxies);
+        _proxies = new ClientProxyLookup(composition.StaticProxies, PulseRemoteContractWaiters);
         _implicitHandshakeBindings = !composition.ImplicitContractBindingDisabled && composition.DeclaredContracts.Length == 0;
         _handshakeBindings = BuildHandshakeBindings(composition);
         _heartbeatInterval = composition.HeartbeatInterval;

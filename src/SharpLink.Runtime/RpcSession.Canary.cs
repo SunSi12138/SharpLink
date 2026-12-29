@@ -161,10 +161,16 @@ internal sealed partial class RpcSession
         return watches;
     }
 
-    // A broadcast can precede the watch worker. A locally watched existing
-    // grant may still dispatch to its original target while the candidate is
-    // checked. Only a successful signature-checked Bind can route to the peer's
-    // new fingerprint. Never use this exception to establish a fresh grant.
+    // A catalog change alone does not revoke a watched grant. A previous
+    // candidate may still await invalidation, or a second Bind may be full.
+    // Neither affects the live primary or permits routing to an unbound peer.
+    private static bool TracksCatalog(PreparedContractRoute owner, RpcHash128 advertised)
+        => owner.Generation.Watcher is not null || owner.CanaryOwner == advertised ||
+           owner.Generation.VerifiedOwner == advertised;
+
+    // The caller has already validated this view on the original generation.
+    // Recheck its own declaration, registration and lifetime before consulting
+    // the policy owner. The owner's grants never enter the view's selection.
     internal bool HasPinnedSchemaGeneration(long contract, RpcHash128 declared, RpcHash128 advertised,
         PreparedGeneration pin)
     {
@@ -178,14 +184,9 @@ internal sealed partial class RpcSession
             if (!shared && (!TryGetBindingLocked(contract, schema: true, out var full) || !ReferenceEquals(full, route)))
                 return false;
 
-            if (route.CanaryOwner == advertised || pin.VerifiedOwner == advertised)
-                return true;
-            // A watch on the same original target protects an independent
-            // view while its own method list is being checked. It grants no
-            // authority to select the typed candidate or a different target.
-            return route.Candidate is null && (pin.Watcher is not null ||
+            return TracksCatalog(route, advertised) ||
                 !shared && hasTyped && typed.Target == route.Target && typed.IsOpenOn(this) &&
-                typed.Generation.Watcher is not null);
+                TracksCatalog(typed, advertised);
         }
     }
 

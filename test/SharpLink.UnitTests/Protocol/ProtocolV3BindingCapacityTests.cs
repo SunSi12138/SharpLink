@@ -1,3 +1,4 @@
+using System.Linq;
 using System.Net;
 using System.Reflection;
 using SharpLink.Client;
@@ -239,6 +240,59 @@ public sealed class ProtocolV3BindingCapacityTests
         var retry = await session.PrepareContractBindingAsync(new(2, manifest.RpcAssemblyHash, default), ct);
         Ensure(retry.Status == ContractBindStatus.Bound && retry.BindingId != original &&
             ReferenceEquals(ReadySession(client), session), "a subsequent Bind uses the same healthy session");
+    }
+
+    [Test]
+    [Arguments(1532, true)]
+    [Arguments(1533, false)]
+    public async Task SchemaUpgradeChecksTheExpandedSignaturesBeforeTakingTheBindSlot(int width, bool fits)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = guard.Token;
+        var manifest = new BindingManifest(1, width);
+        var source = new FixedGeneratedManifestSource([manifest]);
+        var builder = SharpLinkServerBuilder.Create().UseGeneratedManifestSource(source)
+            .UseRuntime(options => options.FlowControl.MaxSendQueueBytes = 65536)
+            .UseTcp(0, IPAddress.Loopback);
+        var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
+        await using var server = builder.Build();
+        await server.StartAsync(ct);
+        await using var client = (SharpLinkClient)SharpLinkClientBuilder.Create().UseGeneratedManifestSource(source)
+            .DisableImplicitContractBinding().UseRequestTimeout().UseTcp("127.0.0.1", port)
+            .UseRuntime(options => options.FlowControl.MaxSendQueueBytes = 32768).Build();
+        await client.ConnectAsync(ct);
+        var session = ReadySession(client);
+        var declarations = manifest.Contracts[0].Methods.Select(method =>
+            new HandshakeMethod(method.MethodId, method.SignatureHash)).ToArray();
+        var old = new ContractBind(1, new RpcHash128(2, 1), default) { Methods = [declarations[0]] };
+        var receipt = await session.PrepareContractBindingAsync(old, ct, schema: true, schemaMethods: old.Methods);
+        Ensure(receipt.Status == ContractBindStatus.Bound && receipt.Routes?.Length == 1,
+            "the server approved the original single-method projection");
+        var subset = session.CapturePreparedRoute(1, schema: true);
+        // Model the verified owner recorded at takeover on this real TCP grant.
+        // A fresh schema request starts short and expands under the binding gate.
+        subset.CanaryOwner = manifest.RpcAssemblyHash;
+        var operations = session.ContractBindOperationForDiagnostics;
+        var request = new ContractBind(1, manifest.RpcAssemblyHash, default);
+        try
+        {
+            var upgraded = await session.PrepareContractBindingAsync(request, ct, schema: true,
+                schemaMethods: declarations);
+            Ensure(fits && upgraded.Status == ContractBindStatus.Bound && upgraded.Target == receipt.Target &&
+                upgraded.Routes?.Length == width && !subset.IsOpenOn(session) &&
+                session.ContractBindOperationForDiagnostics == operations + 1, "the exact-fit upgrade was sent");
+        }
+        catch (SharpLinkException error) when (!fits && error.Code == SharpLinkErrorCode.ResourceExhausted &&
+            error.DetailCode == SharpLinkErrorDetails.ResourceExhausted.PreparedBindingCapacity)
+        {
+            Ensure(session.ContractBindOperationForDiagnostics == operations && subset.IsOpenOn(session) &&
+                ReferenceEquals(session.CapturePreparedRoute(1, schema: true), subset),
+                "reject the expanded vector locally without changing the approved subset");
+            var retry = await session.PrepareContractBindingAsync(request, ct);
+            Ensure(retry.Status == ContractBindStatus.Bound && retry.Routes?.Length == width,
+                "a short exact request can still use the ordinary send lane");
+        }
+        Ensure(ReferenceEquals(ReadySession(client), session), "rediscovery preserves the physical session");
     }
 
     [Test]

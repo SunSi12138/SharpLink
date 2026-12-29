@@ -327,6 +327,7 @@ jobs:
         run: >-
           python3 -B eng/verify-package-batch.py artifacts/nuget
           --hashes "$RUNNER_TEMP/pack-origin/packages.sha256" --commit "$GITHUB_SHA"
+          --publish-list "$RUNNER_TEMP/library-order.txt"
 
       - name: Upload NuGet artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -466,7 +467,8 @@ jobs:
           ./eng/verify-packages.sh artifacts/nuget "$TAG_VERSION"
           unzip -p "$RUNNER_TEMP/origin/pack-origin.zip" packages.sha256 > "$RUNNER_TEMP/original.sha256"
           python3 -B eng/verify-package-batch.py artifacts/nuget \
-            --hashes "$RUNNER_TEMP/original.sha256" --commit "$GITHUB_SHA"
+            --hashes "$RUNNER_TEMP/original.sha256" --commit "$GITHUB_SHA" \
+            --publish-list "$RUNNER_TEMP/library-order.txt"
 
           [[ "$CLI_SHA256" =~ ^[a-f0-9]{64}$ ]]
           python3 -B eng/verify-cli-package.py artifacts/cli --version "$TAG_VERSION" \
@@ -484,12 +486,11 @@ jobs:
           NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
         run: |
           set -euo pipefail
-          python3 -B eng/package_inventory.py > "$RUNNER_TEMP/library-ids"
-          mapfile -t packages < "$RUNNER_TEMP/library-ids"
-          [[ "${#packages[@]}" == 11 ]]
+          mapfile -t libraries < "$RUNNER_TEMP/library-order.txt"
+          (( ${#libraries[@]} > 0 ))
           version="${GITHUB_REF_NAME#v}"
-          for package_id in "${packages[@]}"; do
-            dotnet nuget push "artifacts/nuget/$package_id.$version.nupkg" \
+          for archive in "${libraries[@]}"; do
+            dotnet nuget push "artifacts/nuget/$archive" \
               --api-key "$NUGET_API_KEY" \
               --source https://api.nuget.org/v3/index.json \
               --skip-duplicate

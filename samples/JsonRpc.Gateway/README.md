@@ -139,4 +139,5 @@ Node.js 复用 WebSocket 的 RPC 客户端，在折扣回调内向同一子进�
 - [Quotes.cs](Quotes.cs) 使用 `[RpcContract]`、`[SharpLinkDiscoverable]` 和生成的服务桩。项目关闭了默认的 JSON 反射序列化。
 - [Python RPC 模块](python/rpc.py) 和 [Node.js RPC 模块](node/rpc.mjs) 接收实现 `send` 和 `receive` 的 JSON 传输对象。它们按请求 ID 和流 ID 分派消息，管理信用、取消和反向回调。可分别传入同步或异步的 `post` 函数进行 HTTP 调用。
 - 在等待调用结果和迭代流时，模块会读取并处理回调。Node.js 的 `Client.Discount` 在同一连接上再次请求 `TotalAsync`，得到折扣价后才答复网关。外层和内层请求各占一个准入名额。Node.js 默认最多允许 64 个尚未结束的回调。Python 客户端使用单线程阻塞读取。每条流默认最多缓存 64 条未读消息，服务端信用窗口应小于这个上限。
+- [Python 嵌套回调用例](python/reentry.py) 使用一对本地套接字和现有分帧模块，验证回调等待内层报价期间收到的开流确认和首项。客户端在收到确认时就为流建立队列。可单独运行 `python3 -B python/reentry.py`，也可通过 `smoke.py` 一并检查。
 - [Python 逐帧检查](python/client.py) 和 [Node.js 逐帧检查](node/client.mjs) 保留固定顺序的协议断言。各自的 `wire` 文件提供带认证头的本机 HTTP 与 WebSocket 文本传输。生产环境应替换成支持 TLS 的完整传输库。
