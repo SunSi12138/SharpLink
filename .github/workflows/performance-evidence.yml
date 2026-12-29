@@ -6,11 +6,11 @@ on:
       mode:
         description: Select a performance or transport workload
         type: choice
-        options: [smoke, allocation, tcp-mixed, tls13, tls13-bulk, quic, quic-loopback, quic-lanes, quic-controls, quic-windows, quic-compare, quic-mapping, quic-fanout, quic-workers, quic-cohort, quic-dedicated, quic-shards, quic-density, quic-initial, quic-batching]
+        options: [smoke, allocation, tcp-first-call, tcp-mixed, tls13, tls13-bulk, quic, quic-loopback, quic-lanes, quic-controls, quic-windows, quic-compare, quic-mapping, quic-fanout, quic-workers, quic-cohort, quic-dedicated, quic-shards, quic-density, quic-initial, quic-batching]
         default: smoke
         required: true
       repetitions:
-        description: Repetitions (allocation and quic-loopback 1, paired TLS 2–5, bulk 2/4, QUIC density/initial/batching 8, shards 4/8, compare/cohort 2/4/6, dedicated 2/4/6/8, mapping/fanout/workers 1/6, lanes 1/2/4/6, controls/windows 1–6, otherwise 1–5)
+        description: Repetitions (allocation, tcp-first-call and quic-loopback 1, paired TLS 2–5, bulk 2/4, QUIC density/initial/batching 8, shards 4/8, compare/cohort 2/4/6, dedicated 2/4/6/8, mapping/fanout/workers 1/6, lanes 1/2/4/6, controls/windows 1–6, otherwise 1–5)
         required: true
         default: '1'
       source_sha:
@@ -71,8 +71,48 @@ jobs:
           done
           exit "$failed"
 
+  tcp-first-call:
+    if: inputs.mode == 'tcp-first-call'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout both releases
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify first-call inputs
+        shell: bash
+        env:
+          REPETITIONS: ${{ inputs.repetitions }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          test "$REPETITIONS" = 1
+          test -z "$SOURCE_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git rev-parse --verify 'refs/tags/v3.3.0^{commit}'
+
+      - name: Setup .NET CI environment
+        uses: ./.github/actions/setup-dotnet
+
+      - name: Measure connection through first result with loopback and netem delays
+        shell: bash
+        run: |
+          python3 eng/perf/tcp-first-call/run.py \
+            --baseline refs/tags/v3.3.0 --candidate "$GITHUB_SHA" \
+            --output artifacts/performance/tcp-first-call/results.json
+
+      - name: Upload first-call samples and paired differences
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sharplink-performance-tcp-first-call-${{ github.sha }}
+          path: artifacts/performance/tcp-first-call/results.json
+          if-no-files-found: error
+          retention-days: 30
+
   performance-smoke:
-    if: inputs.mode != 'quic-loopback'
+    if: inputs.mode != 'quic-loopback' && inputs.mode != 'tcp-first-call'
     runs-on: ubuntu-latest
     timeout-minutes: ${{ inputs.mode == 'allocation' && 95 || 45 }}
     env:

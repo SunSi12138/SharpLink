@@ -18,6 +18,7 @@ public sealed class PeerDtoSnapshotBudgetTests
         await using var server = listener.Build();
         await server.StartAsync(ct);
         await using var client = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", port)
+            .UseRequestTimeout()
             .UseRuntime(options => options.MaxPooledDtoSnapshotBytes = dialerBytes)
             .AddService<IPeerSnapshotEcho>(new Echo()).Build();
         await client.ConnectAsync(ct);

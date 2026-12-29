@@ -9,6 +9,36 @@ namespace SharpLink.UnitTests.Hosting;
 public sealed class SharpLinkMultiClusterClientAccessorTests
 {
     [Test]
+    public async Task FailedStartupPreservesTheOriginalErrorForRemainingWaiters()
+    {
+        var accessor = new SharpLinkMultiClusterClientAccessor();
+        using var cancellation = new CancellationTokenSource();
+        var cancelled = accessor.GetClientAsync(cancellation.Token);
+        var remaining = accessor.GetClientAsync();
+        cancellation.Cancel();
+        try
+        {
+            await cancelled;
+            throw new InvalidOperationException("A cancelled client lookup completed successfully.");
+        }
+        catch (OperationCanceledException error) when (error.CancellationToken == cancellation.Token)
+        {
+        }
+
+        var failure = new IOException("Startup failed.");
+        accessor.Fail(failure);
+        accessor.Stop();
+        try
+        {
+            await remaining;
+            throw new InvalidOperationException("The client lookup missed the startup failure.");
+        }
+        catch (IOException error) when (ReferenceEquals(error, failure))
+        {
+        }
+    }
+
+    [Test]
     public async Task StopShouldRejectLaterPublicationAndReads()
     {
         var accessor = new SharpLinkMultiClusterClientAccessor();

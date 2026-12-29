@@ -220,7 +220,9 @@ public sealed class ProtocolV3BindingCapacityTests
                 throw new InvalidOperationException("An impossible signature list was sent.");
             }
             catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.ResourceExhausted &&
-                error.DetailCode == SharpLinkErrorDetails.ResourceExhausted.PreparedBindingCapacity) { }
+                error.DetailCode == SharpLinkErrorDetails.ResourceExhausted.PreparedBindingCapacity)
+            {
+            }
             Ensure(session.ContractBindOperationForDiagnostics == 0, "local rejection consumes no operation");
             var exact = await session.PrepareContractBindingAsync(request, ct);
             Ensure(exact.Status == ContractBindStatus.Bound && exact.Routes?.Length == width,
