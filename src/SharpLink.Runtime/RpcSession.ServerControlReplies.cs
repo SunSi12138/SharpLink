@@ -14,6 +14,8 @@ internal sealed partial class RpcSession
         ContractBindingWire.BindAck => 1,
         ContractBindingWire.InventoryReply => 2,
         ContractBindingWire.TargetDeclarationReply => 4,
+        ContractBindingWire.InventoryQuery => 8,
+        ContractBindingWire.Coordination => 16,
         _ => 0
     };
 
@@ -25,7 +27,8 @@ internal sealed partial class RpcSession
     {
         EnsureServerBindingControl();
         var bit = ServerReplyBit(type);
-        if (bit == 0 || (type == ContractBindingWire.TargetDeclarationReply && !SupportsVersionTargetDeclaration))
+        if (bit == 0 || (type == ContractBindingWire.TargetDeclarationReply && !SupportsVersionTargetDeclaration) ||
+            (type == ContractBindingWire.Coordination && !SupportsVersionCoordination))
             throw InvalidContractBindingFrame("Unexpected or unnegotiated server control reply.");
 
         while (true)
@@ -34,7 +37,8 @@ internal sealed partial class RpcSession
             if ((current & ControlRepliesSealed) != 0)
                 return false;
             if ((current & bit) != 0)
-                throw new InvalidOperationException("The server reader already owns this control reply.");
+                throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
+                    "A previous server control frame is still awaiting its physical flush.");
             if (Interlocked.CompareExchange(ref _serverControlReplies, current | bit, current) == current)
                 return true;
         }
@@ -52,7 +56,16 @@ internal sealed partial class RpcSession
 
     internal Task SealServerControlRepliesAsync(CancellationToken ct)
     {
-        var previous = Interlocked.Or(ref _serverControlReplies, ControlRepliesSealed);
+        // A concurrent stop can already own the connection lifecycle while
+        // its session is still Ready, or be between the binding and vote
+        // phases of MarkDraining. Finish both cuts before closing registration.
+        MarkDraining();
+        int previous;
+        lock (_versionCoordinationGate)
+        {
+            ScheduleServerVersionDeclineLocked();
+            previous = Interlocked.Or(ref _serverControlReplies, ControlRepliesSealed);
+        }
         if ((previous & ~ControlRepliesSealed) == 0)
             return Task.CompletedTask;
 

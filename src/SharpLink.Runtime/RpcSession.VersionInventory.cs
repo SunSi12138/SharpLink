@@ -195,7 +195,9 @@ internal sealed partial class RpcSession
                     ContractBindingWire.WriteInventoryQueryAuthority(writer, authority);
             }
             ownsWriter = false;
-            if (Role == RpcSessionRole.Client && snapshot?.Status == WireVersionInventoryStatus.Unavailable)
+            if (Role == RpcSessionRole.Server && type == ContractBindingWire.InventoryQuery)
+                await SendServerVersionControlAsync(writer, null, ct).ConfigureAwait(false);
+            else if (Role == RpcSessionRole.Client && snapshot?.Status == WireVersionInventoryStatus.Unavailable)
                 await SendDrainingControlReceiptAsync(writer, ct).ConfigureAwait(false);
             else
                 await SendPacketAndFlushAsync(writer, ct).ConfigureAwait(false);

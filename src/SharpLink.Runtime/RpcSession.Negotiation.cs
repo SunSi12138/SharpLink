@@ -186,7 +186,7 @@ internal sealed partial class RpcSession
             return;
         if (phase == RpcSessionProtocolPhase.Draining &&
             NegotiatedOptions?.ProtocolMinorVersion == ContractBindingWire.Minor &&
-            (Role == RpcSessionRole.Server && HasServerControlReply(frameType) ||
+            (Role == RpcSessionRole.Server && IsDrainingServerControlReply(frameType, packet) ||
              Role == RpcSessionRole.Client && IsDrainingClientControlReply(frameType, packet)))
             return;
         if (phase == RpcSessionProtocolPhase.Draining && ContractBindingWire.IsRequestFrame(frameType))

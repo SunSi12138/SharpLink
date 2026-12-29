@@ -22,25 +22,25 @@ internal sealed partial class RpcSession
     {
         PendingVersionOffer? pending = null;
         lock (_versionCoordinationGate)
-        lock (_preparedBindingGate)
-        {
-            var offer = new VersionCoordinationMessage(VersionCoordinationPhase.Offer, change);
-            if (ProtocolPhase == RpcSessionProtocolPhase.Draining)
-                ObserveDrainingVersionPhase(offer);
-            else
+            lock (_preparedBindingGate)
             {
-                if (_incomingVersionOffer is not null || _versionCoordinationScope?.AdmittedOffer is not null)
-                    throw InvalidContractBindingFrame("The physical Session already has an offer.");
-                if (_versionSessionAuthority != default && _versionSessionAuthority != change.Authority)
-                    throw InvalidContractBindingFrame("An incoming offer changed the physical Session authority.");
-                // An authenticated Ready peer can offer before any business Binding.
-                // This observes identity only; Candidate still needs the exact source route.
-                _versionSessionAuthority = change.Authority;
-                ObserveVersionTransitionId(change.Id);
-                RecordVersionPhase(offer);
-                _incomingVersionOffer = pending = new(change);
+                var offer = new VersionCoordinationMessage(VersionCoordinationPhase.Offer, change);
+                if (ProtocolPhase == RpcSessionProtocolPhase.Draining)
+                    ObserveDrainingVersionPhase(offer);
+                else
+                {
+                    if (_incomingVersionOffer is not null || _versionCoordinationScope?.AdmittedOffer is not null)
+                        throw InvalidContractBindingFrame("The physical Session already has an offer.");
+                    if (_versionSessionAuthority != default && _versionSessionAuthority != change.Authority)
+                        throw InvalidContractBindingFrame("An incoming offer changed the physical Session authority.");
+                    // An authenticated Ready peer can offer before any business Binding.
+                    // This observes identity only; Candidate still needs the exact source route.
+                    _versionSessionAuthority = change.Authority;
+                    ObserveVersionTransitionId(change.Id);
+                    RecordVersionPhase(offer);
+                    _incomingVersionOffer = pending = new(change);
+                }
             }
-        }
         return pending is null ? SettleDrainingVersionAsync() : SettleVersionOfferAsync(pending, readLivePolicy);
     }
 

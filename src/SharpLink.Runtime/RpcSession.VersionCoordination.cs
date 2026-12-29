@@ -74,6 +74,17 @@ internal sealed partial class RpcSession
         _versionTransitionId = id;
     }
 
+    private static void ValidateCoordinationDirection(VersionCoordinationMessage message, bool sentByClient)
+    {
+        var fromClient = message.Phase is VersionCoordinationPhase.Ready or VersionCoordinationPhase.Declined or VersionCoordinationPhase.Enrolled ||
+            (message.Phase == VersionCoordinationPhase.Propose && message.Change.Initiator == WireVersionInitiator.Client);
+        var fromServer = message.Phase is VersionCoordinationPhase.Candidate or VersionCoordinationPhase.Prepare or VersionCoordinationPhase.Activated or
+            VersionCoordinationPhase.Declined or VersionCoordinationPhase.Offer ||
+            (message.Phase == VersionCoordinationPhase.Propose && message.Change.Initiator == WireVersionInitiator.Server);
+        if (!(sentByClient ? fromClient : fromServer))
+            throw InvalidContractBindingFrame("Version coordination exceeded the Session's role or inbox.");
+    }
+
     internal Task? OnVersionCoordination(ulong id, ReadOnlySequence<byte> payload,
         Func<VersionCoordinationPolicy>? readLivePolicy = null)
     {
@@ -81,31 +92,28 @@ internal sealed partial class RpcSession
         var message = ContractBindingWire.ReadCoordination(id, payload);
         ValidateVersionCoordinationCapabilities(message);
 
-        var fromClient = message.Phase is VersionCoordinationPhase.Ready or VersionCoordinationPhase.Declined or VersionCoordinationPhase.Enrolled ||
-            (message.Phase == VersionCoordinationPhase.Propose && message.Change.Initiator == WireVersionInitiator.Client);
-        var fromServer = message.Phase is VersionCoordinationPhase.Candidate or VersionCoordinationPhase.Prepare or VersionCoordinationPhase.Activated or
-            VersionCoordinationPhase.Declined or VersionCoordinationPhase.Offer ||
-            (message.Phase == VersionCoordinationPhase.Propose && message.Change.Initiator == WireVersionInitiator.Server);
-        if (!(Role == RpcSessionRole.Server ? fromClient : fromServer))
-            throw InvalidContractBindingFrame("Version coordination exceeded the Session's role or inbox.");
+        ValidateCoordinationDirection(message, Role == RpcSessionRole.Server);
         if (message.Phase == VersionCoordinationPhase.Offer)
             return ObserveVersionOffer(message.Change, readLivePolicy!);
 
         lock (_versionCoordinationGate)
-        lock (_preparedBindingGate)
-        {
-            if (ProtocolPhase == RpcSessionProtocolPhase.Draining)
-                ObserveDrainingVersionPhase(message);
-            else
+            lock (_preparedBindingGate)
             {
-                if (message.Phase == VersionCoordinationPhase.Candidate)
-                    ObserveVersionCandidate(message.Change);
-                RecordVersionPhase(message);
-                if (!GetVersionCoordinationInbox().Writer.TryWrite(message))
-                    throw InvalidContractBindingFrame("The bounded version coordination inbox was full.");
-                return null;
+                if (ProtocolPhase == RpcSessionProtocolPhase.Draining)
+                {
+                    ObserveDrainingVersionPhase(message);
+                    ScheduleServerVersionDeclineLocked();
+                }
+                else
+                {
+                    if (message.Phase == VersionCoordinationPhase.Candidate)
+                        ObserveVersionCandidate(message.Change);
+                    RecordVersionPhase(message);
+                    if (!GetVersionCoordinationInbox().Writer.TryWrite(message))
+                        throw InvalidContractBindingFrame("The bounded version coordination inbox was full.");
+                    return null;
+                }
             }
-        }
         return Role == RpcSessionRole.Client ? SettleDrainingVersionAsync() : null;
     }
 
@@ -178,56 +186,64 @@ internal sealed partial class RpcSession
     {
         EnsureVersionCoordinationAvailable();
         ValidateVersionCoordinationCapabilities(message);
+        ValidateCoordinationDirection(message, Role == RpcSessionRole.Client);
         ct.ThrowIfCancellationRequested();
+        if (Role == RpcSessionRole.Server)
+        {
+            var packet = EncodeServerCoordination(message);
+            await SendServerVersionControlAsync(packet, message, ct).ConfigureAwait(false);
+            return;
+        }
         VersionCoordinationPhase previous;
+        ClientVoteAdmission admission;
         lock (_versionCoordinationGate)
         {
             RequireVersionControlReady(Role);
+            admission = _clientVoteAdmission = new(ct);
             previous = RecordVersionPhase(message);
         }
-        var writer = RentFrameWriter();
+        IRpcByteBufferWriter? writer = null;
+        PooledFlushCompletion? flush = null;
         var transferred = false;
+        var admitted = false;
         try
         {
+            writer = RentFrameWriter();
             using (writer.BeginPacketScope(ContractBindingWire.Coordination, ProtocolV2FrameFlags.None, message.Change.Id))
                 ContractBindingWire.WriteCoordination(writer, message);
 
-            if (message.Phase != VersionCoordinationPhase.Activated)
-            {
-                transferred = true;
-                await SendPacketAndFlushAsync(writer, ct).ConfigureAwait(false);
-                return;
-            }
-
-            ValueTask emitted;
-            lock (_versionCoordinationGate)
-            {
-                RequireVersionControlReady(Role);
-                if (_versionActivationNotSent != message.Change)
-                    throw InvalidContractBindingFrame("Activation does not match the one prepared target.");
-                transferred = true;
-                if (!TryEnqueuePreparedFrame(writer, true, ct, null, out emitted, out var rejection))
-                    throw rejection!;
-                // R2 Bind may pass only after the activation was queued in this
-                // physical Session's ordinary FIFO. A racing receiver sees this cut.
-                _versionActivationNotSent = null;
-                _keepVersionTargetBlocked = false;
-            }
-            await emitted.ConfigureAwait(false);
+            // A cancelled capacity wait withdraws this vote. Cancellation of
+            // the physical flush wait cannot recall a vote already in the FIFO.
+            flush = RentFlushCompletion();
+            transferred = true;
+            writer = PrepareOutboundFrame(writer, ct);
+            var pump = GetOrCreatePumpOrReturn(writer);
+            var frame = CreateFrameOrReturn(writer, forceFlush: true, null, directCompletion: flush);
+            var result = await pump.EnqueueAsync(frame, admission.Source.Token).ConfigureAwait(false);
+            if (result != SendEnqueueResult.Accepted)
+                throw CreateSendEnqueueFailure(result);
+            admitted = true;
+            await flush.WaitAsync(ct).ConfigureAwait(false);
         }
         catch (OutboundFramePhaseException error) when (error.Phase == RpcSessionProtocolPhase.Draining)
         {
-            // The packet was never admitted. Preserve the previous vote so the
-            // draining client can still decline a waiting Offer or Prepare.
-            lock (_versionCoordinationGate)
-                if (_lastVersionExchange is { } exchange && exchange.Change == message.Change &&
-                    exchange.Phase == message.Phase)
-                    exchange.Phase = previous;
             throw VersionControlDraining();
         }
         finally
         {
-            if (!transferred)
+            lock (_versionCoordinationGate)
+            {
+                if (ReferenceEquals(_clientVoteAdmission, admission))
+                    _clientVoteAdmission = null;
+                // Never overwrite a newer receipt from the ordered reader.
+                if (!admitted && _lastVersionExchange is { } exchange &&
+                    exchange.Change == message.Change && exchange.Phase == message.Phase)
+                    exchange.Phase = previous;
+            }
+            await admission.DisposeAsync().ConfigureAwait(false);
+            if (!admitted)
+                flush?.AbandonUnaccepted();
+            if (!transferred && writer is not null)
                 RuntimeContext.Buffers.Return(writer);
         }
     }

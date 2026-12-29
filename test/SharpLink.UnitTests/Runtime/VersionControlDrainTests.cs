@@ -1,6 +1,6 @@
 namespace SharpLink.UnitTests.Runtime;
 
-public sealed class VersionControlDrainTests
+public sealed partial class VersionControlDrainTests
 {
     private const ProtocolV2Capabilities Controls = ProtocolV2Capabilities.HealthCheck |
         ProtocolV2Capabilities.DotNetExtensions | ContractBindingWire.CoordinationCapability |

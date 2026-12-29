@@ -2,6 +2,20 @@ namespace SharpLink.Runtime;
 
 internal sealed partial class RpcSession
 {
+    // A 4.0 server can emit GoAway ahead of an old inventory request or
+    // version offer, yet rejects new control replies once it is draining.
+    // A locally retired client has no such evidence about the peer.
+    private volatile bool _receivedVersionGoAway;
+    internal void ObserveVersionGoAway()
+    {
+        lock (_versionCoordinationGate)
+        {
+            _receivedVersionGoAway = true;
+            if (_clientVoteAdmission is { Settling: true } receipt)
+                receipt.Cancel();
+        }
+    }
+
     // Called at the phase cut, under _preparedBindingGate. Cancellation is
     // internal and asynchronous. A canceled receipt keeps only the identity
     // of the final operation, so a late answer can still be checked exactly.
@@ -39,6 +53,11 @@ internal sealed partial class RpcSession
 
     private ValueTask SendDrainingControlReceiptAsync(IRpcByteBufferWriter packet, CancellationToken ct)
     {
+        if (_receivedVersionGoAway)
+        {
+            RuntimeContext.Buffers.Return(packet);
+            return ValueTask.CompletedTask;
+        }
         var previous = t_drainingControlReceipt;
         t_drainingControlReceipt = packet;
         try { return SendPacketAndFlushAsync(packet, ct); }

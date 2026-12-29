@@ -279,6 +279,8 @@ internal sealed partial class SharpLinkClient
 
     private void MarkConnectionDraining(ClientConnection connection)
     {
+        // Record peer shutdown even when local retirement has already won.
+        connection.Session.ObserveVersionGoAway();
         if (connection.Session.ReverseTransport is { } reverse)
         {
             // This client is pinned to the listener's physical session. Its owner

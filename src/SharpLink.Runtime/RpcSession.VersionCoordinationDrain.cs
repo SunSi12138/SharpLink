@@ -11,18 +11,44 @@ internal sealed partial class RpcSession
         internal readonly VersionCoordinationChange Change = change;
         internal VersionCoordinationPhase Phase;
         internal bool EnrolledCandidate;
+        internal bool AnnouncedByServer;
     }
 
     private VersionExchange? _lastVersionExchange;
+
+    // A new peer phase can race the previous vote's flush continuation,
+    // but only the latest vote can still be waiting for queue capacity.
+    private ClientVoteAdmission? _clientVoteAdmission;
+
+    private sealed class ClientVoteAdmission(CancellationToken ct, bool settling = false)
+    {
+        internal readonly bool Settling = settling;
+        internal readonly CancellationTokenSource Source = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        private Task? _callbacks;
+
+        // CancelAsync marks the token observed by the pump immediately,
+        // without running queue cleanup under the topology or vote gate.
+        internal void Cancel() => _callbacks ??= Source.CancelAsync();
+
+        internal async ValueTask DisposeAsync()
+        {
+            if (_callbacks is { } callbacks)
+                await callbacks.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            Source.Dispose();
+        }
+    }
 
     private void DrainVersionCoordination()
     {
         // No application callbacks or writes while the caller owns a topology gate.
         lock (_versionCoordinationGate)
         {
+            if (_clientVoteAdmission is { Settling: false } vote)
+                vote.Cancel();
             _versionCoordinationScope?.BeginDrain();
             _incomingVersionOffer?.EnrollmentChanged.TrySetResult();
             _versionCoordinationInbox?.Writer.TryComplete();
+            ScheduleServerVersionDeclineLocked();
         }
     }
 
@@ -110,8 +136,8 @@ internal sealed partial class RpcSession
         VersionCoordinationMessage receipt;
         lock (_versionCoordinationGate)
         {
-            if (Role != RpcSessionRole.Client || ProtocolPhase != RpcSessionProtocolPhase.Draining ||
-                _lastVersionExchange is not { } exchange)
+            if (Role != RpcSessionRole.Client || _receivedVersionGoAway ||
+                ProtocolPhase != RpcSessionProtocolPhase.Draining || _lastVersionExchange is not { } exchange)
                 return;
             var change = exchange.Change;
             if (exchange.Phase is VersionCoordinationPhase.Offer or VersionCoordinationPhase.Prepare)
@@ -127,16 +153,34 @@ internal sealed partial class RpcSession
         using var timer = new CancellationTokenSource(ContractBindingTimeout, RuntimeContext.TimeProvider);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(timer.Token, LifetimeToken);
         var writer = RentFrameWriter();
+        ClientVoteAdmission? admission = null;
         var transferred = false;
         try
         {
             using (writer.BeginPacketScope(ContractBindingWire.Coordination, ProtocolV2FrameFlags.None, receipt.Change.Id))
                 ContractBindingWire.WriteCoordination(writer, receipt);
+            lock (_versionCoordinationGate)
+            {
+                if (_receivedVersionGoAway)
+                    return;
+                admission = _clientVoteAdmission = new(budget.Token, settling: true);
+            }
             transferred = true;
-            await SendDrainingControlReceiptAsync(writer, budget.Token).ConfigureAwait(false);
+            await SendDrainingControlReceiptAsync(writer, admission.Source.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (_receivedVersionGoAway)
+        {
+            // Peer shutdown supersedes a local refusal still waiting for capacity.
         }
         finally
         {
+            if (admission is not null)
+            {
+                lock (_versionCoordinationGate)
+                    if (ReferenceEquals(_clientVoteAdmission, admission))
+                        _clientVoteAdmission = null;
+                await admission.DisposeAsync().ConfigureAwait(false);
+            }
             if (!transferred)
                 RuntimeContext.Buffers.Return(writer);
         }

@@ -4,11 +4,14 @@
 
 ## [Unreleased]
 
+## [4.1.0] - 2026-12-30
+
 ### Added
 
 - Share a runtime between listeners and dialers, including endpoints managed by dependency injection. Opt in to peer deadline propagation or wait for a replacement connection during automatic binding.
 - Select a service generation with request metadata and use a health policy to revert traffic. Calls already in progress retain their original generation.
 - Discover enum members, pull C# contracts with the CLI and use the optional `SharpLink.DynamicClient.Emit` package for dynamic DTOs on JIT hosts.
+- Bind matching reverse contracts during the Peer handshake. Configure inbound limits per authenticated identity.
 - Negotiate the portable wire profile, use explicit UTC timestamp and UUID types and choose newline or length framing for JSON-RPC over standard I/O.
 
 ### Changed
@@ -19,6 +22,7 @@
 ### Fixed
 
 - Preserve the original stream error during cancellation and shutdown. Record failures that happen after a canary stream has started returning items.
+- Keep accepted streams running while a connection drains with pending binding or version operations. When rolling from 4.0, [finish cold binds and version changes before shutdown](doc/migration.md).
 - Prevent stale preparation results from replacing routes on a new connection and keep shared endpoint resources alive until their owners release them.
 
 ## [4.0.0] - 2026-12-28

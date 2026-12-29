@@ -17,10 +17,12 @@ public sealed class ServerControlReplyTests
         if (alreadyDraining)
             session.MarkDraining();
         Ensure(session.TryBeginServerControlReply(ContractBindingWire.BindAck), "register one binding reply");
-        session.MarkDraining();
+        // If the first lifecycle owner has yet to reach Session.MarkDraining,
+        // the concurrent GoAway caller must complete that transition itself.
         var goAway = session.SendGoAwayAsync(0, SharpLinkErrorCode.Unavailable, "draining", ct).AsTask();
         try
         {
+            Ensure(session.ProtocolPhase == RpcSessionProtocolPhase.Draining, "seal only a draining session");
             Ensure(!goAway.IsCompleted && !session.TryBeginServerControlReply(ContractBindingWire.InventoryReply),
                 "GoAway seals new replies and waits for the previous writer");
             var ack = new ContractBindAck(ContractBindStatus.Unavailable, 41, new RpcHash128(1, 2),
