@@ -5,6 +5,7 @@ import subprocess
 import sys
 from contextlib import closing
 
+from receipts import check_receipts, check_review
 from rpc import RpcClient, RpcError
 
 LIMIT = 1024 * 1024
@@ -42,6 +43,8 @@ class Stdio:
 
 
 def exercise(peer):
+    check_receipts(peer.call)
+    check_review(peer)
     peer.on("Client.Discount", lambda p: p["subtotal"] // 2)
     if peer.call("IQuotes.DiscountAsync", [750]) != 375:
         raise RuntimeError("Unexpected callback result")
@@ -72,7 +75,7 @@ def run(command, framed):
         finally:
             if server.poll() is None:
                 server.kill()
-    print("Python", mode, "passed (callback, stream, credit, unary, cancellation)")
+    print("Python", mode, "passed (Int64/UInt64 receipts, DTO callback and stream, credit, cancellation)")
 
 
 if __name__ == "__main__":

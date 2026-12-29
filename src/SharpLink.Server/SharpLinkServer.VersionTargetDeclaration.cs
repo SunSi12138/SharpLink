@@ -20,10 +20,11 @@ internal sealed partial class SharpLinkServer
     {
         var authority = ReadVersionSessionAuthority(connection);
         var reply = new WireVersionTargetDeclarationReply(declaration, authority, WireVersionTargetStatus.NotReady, default);
+        var now = connection.AuthenticationContext?.ExpiresAt.HasValue == true ? SampleVersionAuthenticationTime() : null;
         lock (_registryGate)
         {
             if (CurrentState != ServerState.Running || connection.LifecycleState != ServerConnectionLifecycleState.Ready ||
-                connection.AuthenticationContext is not { } auth || auth.IsExpired())
+                connection.AuthenticationContext is not { } auth || auth.IsExpired(now))
                 return reply;
 
             var mode = VersionCoordinationMode;

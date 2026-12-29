@@ -125,12 +125,13 @@ public sealed class SharpLinkEmitClient : IDisposable
                 metadata, cancellationToken).ConfigureAwait(false);
             return null;
         }
+        var response = At(state, schema.ResponseTypeIndex);
+        IRpcCodec<object?> transport = response.ImmutableResponse is { } immutable ? immutable : response;
         var result = await channel.InvokeUnaryAsync<object?, object?>(method, value, request,
-            At(state, schema.ResponseTypeIndex),
-            metadata, cancellationToken).ConfigureAwait(false);
+            transport, metadata, cancellationToken).ConfigureAwait(false);
         if (result is null && !method.ResponseNullable)
             throw RpcGeneratedCodecWire.DataLoss("Unexpected null result.");
-        return result;
+        return response.ImmutableResponse is null ? result : Codec.ArrayResponse.Project(result);
     }
 
     /// <summary>

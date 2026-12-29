@@ -78,8 +78,9 @@ internal static class Compiler
         {
             if (included is not null && !included[index])
                 throw new InvalidOperationException("Incomplete Emit type selection.");
+            if (cache[index] is { } existing) return existing;
             var t = types[index];
-            return cache[index] ??= t.Kind switch
+            Codec codec = t.Kind switch
             {
                 K.Bool => new Codec<bool>(Wire.WriteBoolean, Wire.ReadBoolean, RpcGeneratedWireType.Fixed1),
                 K.UInt8 => Scalars.Fixed<byte>(),
@@ -103,6 +104,9 @@ internal static class Compiler
                     Record(module, index, t, t.Fields!.Select(f => Resolve(f.TypeIndex)).ToArray()),
                 _ => throw new NotSupportedException()
             };
+            if (ImmutableArraySchema.Matches(types, t))
+                codec.EnableArrayDefault();
+            return cache[index] = codec;
         }
     }
 

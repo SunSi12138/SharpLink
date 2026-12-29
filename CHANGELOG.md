@@ -17,10 +17,14 @@
 ### Changed
 
 - Keep Protocol v3 and Generated API 6 with optional capabilities negotiated per connection. See the [4.1 upgrade guide](doc/migration.md).
+- Group overflow bindings into ordered windows when both socket endpoints support them. A 4.0 peer retains serial binding.
+- Validate request and result nullability before staging a canary. Ambiguous short names in dynamic discovery now require an explicit contract ID or a qualified name.
 - Allocate pending request storage and dispatch tables on demand. Reclaim inactive storage and bound large buffer reuse.
 
 ### Fixed
 
+- Let individual callers cancel their wait for hosted client shutdown while shared cleanup continues.
+- Publish reverse services after the dialer owns the connection and keep accepted peer calls alive during graceful shutdown.
 - Preserve the original stream error during cancellation and shutdown. Record failures that happen after a canary stream has started returning items.
 - Keep accepted streams running while a connection drains with pending binding or version operations. When rolling from 4.0, [finish cold binds and version changes before shutdown](doc/migration.md).
 - Prevent stale preparation results from replacing routes on a new connection and keep shared endpoint resources alive until their owners release them.

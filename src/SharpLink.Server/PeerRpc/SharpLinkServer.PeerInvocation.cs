@@ -56,7 +56,7 @@ internal sealed partial class SharpLinkServer
             cancellationToken.ThrowIfCancellationRequested();
             connection.GeneratedBridge.EnsureUserCodeEntry(requestId, context);
             entry.ThrowIfExpired();
-            if (entry.Authentication?.IsExpired() == true)
+            if (entry.AuthenticationExpired)
                 throw CreateExpiredAuthenticationError();
 
             // Keep one worker per admitted call. The dispatch owner awaits this

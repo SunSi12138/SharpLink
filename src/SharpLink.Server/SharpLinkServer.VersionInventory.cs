@@ -2,6 +2,12 @@ namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkServer
 {
+    // Sample application clocks before taking the registry gate. The default
+    // system comparison stays at the original point inside the critical section.
+    private DateTimeOffset? SampleVersionAuthenticationTime()
+        => ReferenceEquals(_runtimeContext.TimeProvider, TimeProvider.System)
+            ? null : SharpLinkAuthenticationContext.GetComparisonInstant(_runtimeContext.TimeProvider);
+
     private VersionSessionAuthority ReadVersionSessionAuthority(ServerConnectionState connection)
         => new(_desiredSessionServerInstanceId, _bindingRegistryEpoch, connection.VersionSessionIdentity);
 
@@ -44,14 +50,14 @@ internal sealed partial class SharpLinkServer
     private bool IsVersionPeerReady(ServerConnectionState connection)
         => CurrentState == ServerState.Running && connection.Session.CanAcceptCalls &&
             connection.VersionControlReady &&
-            connection.AuthenticationContext is { } auth && !auth.IsExpired() &&
+            connection.AuthenticationContext is { } auth && !auth.IsExpiredOn(_runtimeContext.TimeProvider) &&
             _connectionRegistry.TryGetValue(connection.Session.Id, out var current) && ReferenceEquals(current, connection);
 
     internal Task<WireVersionInventorySnapshot> QueryClientVersionInventoryCoreAsync(ServerConnectionState connection, CancellationToken ct)
     {
         if (!_connectionRegistry.TryGetValue(connection.Session.Id, out var current) || !ReferenceEquals(current, connection) ||
             !connection.VersionControlReady ||
-            connection.AuthenticationContext is not { } auth || auth.IsExpired())
+            connection.AuthenticationContext is not { } auth || auth.IsExpiredOn(_runtimeContext.TimeProvider))
             throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "No authenticated Ready peer for the private inventory query.");
         return connection.Session.QueryClientVersionInventoryCoreAsync(ReadVersionSessionAuthority(connection), ct);
     }
@@ -61,7 +67,7 @@ internal sealed partial class SharpLinkServer
         var session = connection.Session;
         var ready = session.AcceptServerInventoryQuery(operation);
         var authority = ReadVersionSessionAuthority(connection);
-        var authenticated = ready && connection.AuthenticationContext is { } auth && !auth.IsExpired();
+        var authenticated = ready && connection.AuthenticationContext is { } auth && !auth.IsExpiredOn(_runtimeContext.TimeProvider);
         var snapshot = CaptureServerVersionInventory(authority, session.VersionInventoryReplyCapacity,
             connection, authenticated);
         using var timer = new CancellationTokenSource(RpcSession.ContractBindingTimeout, _runtimeContext.TimeProvider);

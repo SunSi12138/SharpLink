@@ -262,7 +262,7 @@ static async Task<int> AskAsync(ISharpLinkPeerRegistry peers, string subject, Ca
 
 ## 限额和错误处理
 
-默认每条消息或整个批次上限为 1 MiB，深度 32，批次最多 32 项。每个双向会话默认最多有 64 个并发请求、8 条活动流和 32 个待完成回调，每条流的窗口为 16。未设置 `ConfigureAdmission` 时，分派器允许 256 个并发调用。自定义时可使用 [SharpLink 准入策略](admission-control.md)，网关默认独立计数。需要合并原生配额时请配置 [共享准入](#与原生调用共享准入配额)。
+默认每条消息或整个批次上限为 1 MiB，批次最多 32 项。`MaxJsonDepth` 限制网关解析传入请求和回调回复时的嵌套深度，默认为 32。输出的 Schema 等文档可能更深，请按实际嵌套层数配置接收端。每个双向会话默认最多有 64 个并发请求、8 条活动流和 32 个待完成回调，每条流的窗口为 16。未设置 `ConfigureAdmission` 时，分派器允许 256 个并发调用。自定义时可使用 [SharpLink 准入策略](admission-control.md)，网关默认独立计数。需要合并原生配额时请配置 [共享准入](#与原生调用共享准入配额)。
 
 `MaxJsonPayloadBytes` 分别限制两种表示的字节数。网关按 UTF-8 计算输入消息、普通输出消息和整个批次的 JSON 大小。同一上限还适用于网关编码或转发的每份 SharpPack 二进制载荷，包括参数、返回值和流项。两种表示各自检查，大小不相加。
 

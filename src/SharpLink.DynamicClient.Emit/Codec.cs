@@ -17,6 +17,18 @@ internal abstract class Codec(Type valueType) : IRpcCodec<object?>
         static (_, value) => { if (value is not null) throw Invalid("Expected no arguments."); },
         static (ref SequenceReader<byte> _) => null);
 
+    // Project default(ImmutableArray<T>) as a null T[] only at the Emit boundary.
+    // The channel and interceptors must still enforce the non-nullable RPC signature.
+    internal sealed class ArrayResponse(Codec projection) : IRpcCodec<object?>
+    {
+        private static readonly object DefaultArray = new();
+        internal static object? Project(object? value) => ReferenceEquals(value, DefaultArray) ? null : value;
+        public object Deserialize(in ReadOnlySequence<byte> buffer) => projection.Deserialize(buffer) ?? DefaultArray;
+        public void Serialize(in object? value, IBufferWriter<byte> buffer) => projection.Serialize(Project(value), buffer);
+    }
+
+    internal ArrayResponse? ImmutableResponse { get; private set; }
+    internal void EnableArrayDefault() => ImmutableResponse = new(this);
     internal Type ValueType { get; } = valueType;
     internal RecordFactory? CreateRecord { get; init; }
     internal int FieldCount { get; init; }
@@ -100,11 +112,13 @@ internal sealed class Edge<T>(Codec<T> codec, SchemaFieldDescriptor field)
     private readonly RpcGeneratedWireType _wire = field.IsLengthDelimited
         ? RpcGeneratedWireType.LengthDelimited : codec.WireType;
 
-    public T Extract(ReadOnlySpan<object?> fields) => Codec<T>.Cast(fields[field.Slot], field.IsNullable);
+    private readonly bool _allowsNullProjection = field.IsNullable || codec.ImmutableResponse is not null;
+
+    public T Extract(ReadOnlySpan<object?> fields) => Codec<T>.Cast(fields[field.Slot], _allowsNullProjection);
 
     public void Write(IBufferWriter<byte> output, T value)
     {
-        if (value is null && !field.IsNullable) throw Codec.Invalid("Unexpected null field.");
+        if (value is null && !_allowsNullProjection) throw Codec.Invalid("Unexpected null field.");
         if (field.FieldId != 0)
         {
             var nullKey = value is null && !field.IsLengthDelimited;
@@ -147,7 +161,7 @@ internal sealed class Edge<T>(Codec<T> codec, SchemaFieldDescriptor field)
             Wire.EnsureFullyConsumed(nested);
         }
         else value = codec.Read(ref input);
-        if (value is null && !field.IsNullable) throw Wire.DataLoss("Unexpected null field.");
+        if (value is null && !_allowsNullProjection) throw Wire.DataLoss("Unexpected null field.");
         return value;
     }
 }

@@ -61,6 +61,13 @@ public sealed partial class DynamicEndpointIntegrationTests
     [Arguments("dynamic-stop")]
     public async Task PlannedRetirementDrainsReverseCallsWhenNoForwardCallIsActive(string change)
     {
+        if (change == "fixed-stop")
+        {
+            await VerifyInitialPeerRollbackAsync(parallel: false, stopping: true);
+            await VerifyInitialPeerRollbackAsync(parallel: true, stopping: true);
+            await VerifyInitialPeerRollbackAsync(parallel: true, stopping: false);
+        }
+
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var ct = timeout.Token;
         var connected = Channel.CreateUnbounded<IPeerSession>();
@@ -170,5 +177,93 @@ public sealed partial class DynamicEndpointIntegrationTests
             : await connected.Reader.ReadAsync(ct);
         Ensure(await current.GetProxy<IConnectionBehaviorService>().PingAsync(41) == 42,
             "The surviving or replacement peer could not accept a new reverse call.");
+    }
+
+    private static async Task VerifyInitialPeerRollbackAsync(bool parallel, bool stopping)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        var ct = guard.Token;
+        var ready = new TaskCompletionSource<IPeerSession>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var staged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var fail = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failure = new SharpLinkException(SharpLinkErrorCode.Unavailable, "Second dial failed.");
+        var arrivals = 0;
+        var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
+            .OnPeerConnected(peer => { ready.TrySetResult(peer); });
+        var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
+        await using var server = listener.Build();
+        await server.StartAsync(ct);
+        var device = new ConnectionBehaviorService
+        {
+            SlowUnaryStarted = new(TaskCreationOptions.RunContinuationsAsynchronously),
+            ContinueSlowUnary = release.Task
+        };
+        await using var client = (SharpLinkClient)SharpLinkClientBuilder.Create()
+            .UseTcp("127.0.0.1", port).UseRequestTimeout()
+            .UseConnectionPool(options =>
+            {
+                options.MinConnections = options.MaxConnections = 2;
+                options.MaxConcurrentInitialConnections = parallel ? 2 : 1;
+            })
+            .UseBeforeReadyPublicationTestHook(async token =>
+            {
+                if (Interlocked.Increment(ref arrivals) != 2)
+                    return;
+                staged.TrySetResult();
+                await fail.Task.WaitAsync(token);
+                throw failure;
+            })
+            .AddService<IConnectionBehaviorService>(device).Build();
+
+        var connect = client.ConnectAsync(ct).AsTask();
+        Task<int>? call = null;
+        try
+        {
+            // The first member is independently usable during the second dial.
+            await staged.Task.WaitAsync(ct);
+            var peer = await ready.Task.WaitAsync(ct);
+            var pair = await PeerFlowPair.CaptureAsync(client, peer, ct);
+            var first = pair.Forward.Client;
+            Ensure(!connect.IsCompleted && client.ReadyConnectionCount == 1, "expected a partially built pool");
+            Task stop = Task.CompletedTask;
+            if (stopping)
+            {
+                call = peer.GetProxy<IConnectionBehaviorService>().SlowAsync(73, ct).AsTask();
+                await device.SlowUnaryStarted!.Task.WaitAsync(ct);
+                stop = client.StopPeerGracefullyAsync(TimeSpan.FromSeconds(12), ct).AsTask();
+                await pair.Forward.Server.Session.PeerTransport!.GoAwayReceived.WaitAsync(ct);
+            }
+
+            fail.TrySetResult();
+            try
+            {
+                await connect.WaitAsync(ct);
+                throw new InvalidOperationException("The failed initial pool was published.");
+            }
+            catch (SharpLinkException error) when (ReferenceEquals(error, failure)) { }
+
+            if (call is not null)
+            {
+                Ensure(first.State == ClientConnectionState.Draining && first.Session.IsConnected &&
+                       !call.IsCompleted && !stop.IsCompleted,
+                    "initial rollback disposed a connection already owned by graceful stop");
+                release.TrySetResult();
+                Ensure(await call.WaitAsync(ct) == 73, "initial rollback cut off the accepted reverse reply");
+                await stop.WaitAsync(ct);
+            }
+            Ensure(first.Session.LifetimeToken.IsCancellationRequested && client.ReadyConnectionCount == 0,
+                "the owner of the failed pool must release its successful member");
+            await client.StopAsync(ct);
+            Ensure(client.FrameworkTaskSnapshotForDiagnostics is { IsDrained: true, RetainedFailures: 0 },
+                "failed initial pool retained a background task");
+        }
+        finally
+        {
+            fail.TrySetResult();
+            release.TrySetResult();
+            if (call is not null)
+                await ((Task)call).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
     }
 }

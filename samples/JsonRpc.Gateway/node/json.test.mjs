@@ -71,3 +71,37 @@ test('callbacks echo the original ID and notifications never emit a reply', asyn
   assert.deepEqual(received, Array(ids.length + 1).fill(supportsInt64 ? BigInt(literal) : 42));
   assert.deepEqual(sent, ids.map(id => '{"jsonrpc":"2.0","id":' + id + ',"result":' + literal + '}'));
 });
+
+test('an unencodable callback result sends one error and the peer can answer again', async () => {
+  const first = supportsInt64 ? parseJson('1E16') : 1e16;
+  const frames = [first, 5].map((value, i) => ({
+    jsonrpc: '2.0', method: 'Client.Echo', id: 's:' + i, params: [value],
+  }));
+  const sent = [];
+  const peer = new RpcClient({
+    receive: async () => frames.shift(),
+    send: message => sent.push(parseJson(stringifyJson(message))),
+  });
+  let completed = 0;
+  peer.on('Client.Echo', ([value]) => value, () => completed++);
+  await peer.read();
+  await peer.read();
+  assert.equal(completed, 1);
+  assert.deepEqual(sent, [
+    { jsonrpc: '2.0', id: 's:0', error: { code: -32603, message: 'Cannot encode callback result' } },
+    { jsonrpc: '2.0', id: 's:1', result: 5 },
+  ]);
+  if (supportsInt64) assert.equal(stringifyJson(JSON.rawJSON((1e16).toExponential())), '1e+16');
+});
+
+test('a transport failure cannot trigger a second callback reply', async () => {
+  let writes = 0;
+  const failure = new RangeError('socket write failed');
+  const peer = new RpcClient({
+    receive: async () => ({ jsonrpc: '2.0', id: 's:1', method: 'Client.Ready' }),
+    send: () => { writes++; throw failure; },
+  });
+  peer.on('Client.Ready', () => 42);
+  await assert.rejects(peer.read(), error => error === failure);
+  assert.equal(writes, 1);
+});

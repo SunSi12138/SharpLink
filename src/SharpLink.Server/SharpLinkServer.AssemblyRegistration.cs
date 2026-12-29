@@ -278,19 +278,20 @@ internal sealed partial class SharpLinkServer
                 if (stageCanary && !ValidateCanary(detachedServices, newModule, candidate.Services))
                 {
                     rollbackError = CreateError(SharpLinkAssemblyRegistrationErrorCode.MethodConflict,
-                        "A canary must preserve every existing service and method signature.", newAssembly);
+                        "A canary must preserve every existing service, method signature and generated schema input and output nullability contract.", newAssembly);
                     return SharpLinkAssemblyReplacementResult.Failure(rollbackError);
                 }
 
                 if (coordinated is not null)
                 {
+                    var stageTime = coordinated.HasExpiringCredential ? SampleVersionAuthenticationTime() : null;
                     lock (_registryGate)
                     {
                         // Reserve the exact candidate's identity; it will not be
                         // substituted or reused if this preparation is abandoned.
                         newModule.VersionPublication = _bindingPublicationGeneration = checked(_bindingPublicationGeneration + 1);
                         if (generation != _registryGeneration ||
-                            !coordinated.TryStage(Volatile.Read(ref _services), candidate.Services, oldModule, newModule))
+                            !coordinated.TryStage(Volatile.Read(ref _services), candidate.Services, oldModule, newModule, stageTime))
                         {
                             rollbackError = CreateError(SharpLinkAssemblyRegistrationErrorCode.InvalidObjectState,
                                 "The compatible group could not be staged on this Session.", newAssembly);
@@ -306,6 +307,7 @@ internal sealed partial class SharpLinkServer
                 }
 
                 var retry = false;
+                var commitTime = coordinated?.HasExpiringCredential == true ? SampleVersionAuthenticationTime() : null;
                 lock (_registryGate)
                 {
                     if (generation != _registryGeneration)
@@ -336,7 +338,7 @@ internal sealed partial class SharpLinkServer
                             return SharpLinkAssemblyReplacementResult.Failure(dependencyError);
                         }
 
-                        if (coordinated is not null && !coordinated.CanCommit)
+                        if (coordinated is not null && !coordinated.CanCommit(commitTime))
                         {
                             rollbackError = CreateError(SharpLinkAssemblyRegistrationErrorCode.InvalidObjectState,
                                 "The negotiated Session is no longer ready to commit.", newAssembly);

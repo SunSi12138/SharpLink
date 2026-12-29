@@ -44,6 +44,8 @@ static async Task<int> AddAsync(ISharpLinkClient client, CancellationToken ct)
 | Array、GeneratedArray | 元素类型匹配的数组 |
 | Struct、GeneratedStruct、GeneratedClass、Arguments | 本地只读 DTO，按槽位访问 |
 
+对于生成的 `System.Collections.Immutable.ImmutableArray<T>`，Emit 继续用数组传递元素。在该类型的槽位，`null` 表示 `default(ImmutableArray<T>)`，零长度数组表示 `ImmutableArray<T>.Empty`。单参数调用可用 `emit.Create(requestTypeIndex, (object?)null)` 传入默认值。结果为 `null` 时，可根据方法声明区分默认值和无业务返回值。已有非空数组参数和结果无需修改。带有外层 `Nullable` 的不可变数组仍超出 Emit 的支持范围，请用[动态 JSON 调用](schema-dynamic-client.md)区分外层无值与数组默认值。
+
 引用类型字段和数组元素遵循 Schema 的可空声明。标签对象按声明顺序和字段 ID 精确解码。默认构造器要求整个类型表都在白名单内。含有 Map、Nullable、DotNetDateTime 或 DotNetGuid 的契约会在生成前抛出 `NotSupportedException`。
 
 ## 同一契约中只为部分方法生成代码

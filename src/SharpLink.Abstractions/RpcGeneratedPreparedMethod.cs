@@ -90,7 +90,7 @@ public readonly struct RpcGeneratedEntryDeadline
         await bridge.PumpOutboundStreamAsync(requestId, 0, stream, codec, method, cancellationToken, Snapshot).ConfigureAwait(false);
     }
 
-    internal SharpLinkAuthenticationContext? Authentication => _value.Authentication;
+    internal bool AuthenticationExpired => _value.Authentication?.IsExpiredOn(_value.Clock) == true;
 
     /// <summary>Supplies the value parameter from this invocation, including from the middleware scope when one exists.</summary>
     public SharpLinkCallContextValue GetCallContextValue()

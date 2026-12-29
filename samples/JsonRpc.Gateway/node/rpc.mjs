@@ -1,3 +1,5 @@
+import { JsonEncodingError } from './json.mjs';
+
 // Inject a JSON transport with send(message) and async receive().
 export class RpcError extends Error {
   constructor(error) {
@@ -102,7 +104,13 @@ export class RpcClient {
           reply.error = { code: -32603, message: 'Callback failed' };
         }
       }
-      this.transport.send(reply);
+      try {
+        this.transport.send(reply);
+      } catch (error) {
+        if (!(error instanceof JsonEncodingError) || !('result' in reply)) throw error;
+        this.transport.send({ jsonrpc: '2.0', id, error: { code: -32603, message: 'Cannot encode callback result' } });
+        return;
+      }
       // Sending the parent cancellation before answering would cancel the callback too.
       if ('result' in reply && afterReply) await afterReply();
     } else if (['$/stream/item', '$/stream/complete'].includes(method)) {

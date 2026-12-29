@@ -46,7 +46,7 @@ public readonly struct SharpLinkUnaryCallContext
             DeadlineSink?.TryClaimDeadline();
             throw new SharpLinkException(SharpLinkErrorCode.DeadlineExceeded, "Request deadline exceeded.");
         }
-        if (recheckAuthentication && Call.Authentication?.IsExpired() == true)
+        if (recheckAuthentication && Call.Authentication?.IsExpiredOn(Call.Clock) == true)
             throw new SharpLinkException(SharpLinkErrorCode.AuthenticationExpired, "Authentication expired.");
         CancellationToken.ThrowIfCancellationRequested();
     }

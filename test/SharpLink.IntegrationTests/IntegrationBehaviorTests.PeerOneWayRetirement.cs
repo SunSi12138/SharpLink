@@ -144,6 +144,14 @@ public partial class IntegrationBehaviorTests
     [Test]
     public async Task ListenerStopDrainsForwardOneWayBeforeReverseHandshakePublication()
     {
+        await VerifyPeerBootstrapAsync("publish");
+        await VerifyPeerBootstrapAsync("dialer");
+        await VerifyPeerBootstrapAsync("listener");
+        await VerifyForwardOneWayDuringReverseHandshakeAsync();
+    }
+
+    private static async Task VerifyForwardOneWayDuringReverseHandshakeAsync()
+    {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(25));
         var ct = guard.Token;
         var authenticating = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

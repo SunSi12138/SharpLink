@@ -69,9 +69,13 @@ node node/client.mjs
 
 ## 64 位整数
 
+[Python 回执用例](python/receipts.py) 直接用标准库的 `int` 接收和发送 `Int64`、`UInt64`。例如，`IQuotes.ReceiptAsync` 接受命名参数 `{"quoteId":18446744073709551615,"orderId":-9223372036854775808}`，也接受按声明顺序排列的 `[-9223372036854775808,18446744073709551615]`。返回的 `QuoteReceipt` 保留 C# 字段名 `OrderId` 和 `QuoteId`。不要把这些数字转换为浮点数。
+
 在 Node.js 22+ 上运行完整的 64 位整数用例。样例按运行时能力检查 `JSON.parse` 的 `context.source` 和 `JSON.rawJSON`。Node.js 20 仍可使用普通报价、通知、流和回调。缺少任一能力时，遇到超出安全整数范围的 64 位整数（包括 Schema 中的 ID 和签名）会显式报错。没有原始数字文本时，部分舍入为大整数的浮点数也会触发此保护。
 
 [编解码模块](node/json.mjs) 保留安全整数的 `Number` 类型。读取超出 ±(2⁵³ − 1) 的 64 位十进制整数时返回 `BigInt`，含小数点或指数的数字仍按浮点数读取。发送时请直接传 `BigInt`，模块会写成 JSON 数字。若传入的 `Number` 会写成超出安全范围的无小数点、无指数整数，模块会拒绝发送，以免把已经舍入的值当作 ID。
+
+浮点数也可能触发这项保护。例如 `1E16` 在支持原始数字文本的运行时可读为 `Number`，但标准序列化会将它写成 `10000000000000000`，已经无法与不安全的整数区分。若契约明确要求 `Float64`，可在支持 `JSON.rawJSON` 的运行时对有限数值显式传入 `JSON.rawJSON(value.toExponential())`。回调返回值无法序列化时，样例客户端会用原请求 ID 回复 `-32603`，网关无需等到超时。连接写入失败仍会向调用方抛出错误。
 
 启动上面的默认网关后，保留客户端终端设置的环境变量。将下面的代码保存到本目录的 `receipt.mjs`，用 `node receipt.mjs` 运行。
 
@@ -87,6 +91,12 @@ console.log(receipt.OrderId, receipt.QuoteId);
 ```
 
 `smoke.py` 在 HTTP、WebSocket 和两种 stdio 分帧上检查回执。在支持上述能力的运行时还会检查完整的 64 位边界值和 Schema。旧运行时会检查对大整数的拒绝行为。可单独运行 `node --test node/json.test.mjs` 检查整数、回调和通知。在仓库内运行时还会对照可移植线格式的 UInt64 向量。
+
+### 通过同一连接修订回执
+
+[Python](python/receipts.py) 和 [Node.js](node/receipts.mjs) 客户端还在 WebSocket 和两种 stdio 连接上调用 `IQuotes.ReviewAsync`。该方法接收一份回执，发出原件作为第一个流项，再反向调用 `Client.Revise`。客户端检查收到的 `params.receipt`，返回修改后的回执。网关通过生成的 C# 代理读取回调结果，作为第二个流项发回。两端按字段核对两个不同的对象。
+
+传入 `[null]` 会在开流前收到 `-32602`。若客户端给 `Client.Revise` 返回 `null`，流在第一项后以 `DataLoss` 结束，`count` 为 1。以上用例使用默认网关。自动挂载模式仍然只允许总价查询和报价流。
 
 ## 接收服务器主动发起的请求
 

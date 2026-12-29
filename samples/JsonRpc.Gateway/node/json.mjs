@@ -32,18 +32,27 @@ export function parseJson(text) {
   });
 }
 
+// Only failures before a transport writes any bytes can be answered with a different reply.
+export class JsonEncodingError extends RangeError {}
+
+function encodeNumber(_, value) {
+  if (typeof value === 'bigint') {
+    if (Number.isSafeInteger(Number(value))) return Number(value);
+    requireInt64();
+    return JSON.rawJSON(checked(value).toString());
+  }
+  if (typeof value === 'number' && !Number.isFinite(value)) throw new RangeError('JSON number out of range');
+  // Number-to-string uses exponent notation at 1e21 and above.
+  if (Number.isInteger(value) && !Number.isSafeInteger(value) && Math.abs(value) < 1e21) {
+    throw new RangeError('Unsafe integer Number: pass a BigInt or construct one from the original decimal text');
+  }
+  return value;
+}
+
 export function stringifyJson(message) {
-  return JSON.stringify(message, (_, value) => {
-    if (typeof value === 'bigint') {
-      if (Number.isSafeInteger(Number(value))) return Number(value);
-      requireInt64();
-      return JSON.rawJSON(checked(value).toString());
-    }
-    if (typeof value === 'number' && !Number.isFinite(value)) throw new RangeError('JSON number out of range');
-    // Number-to-string uses exponent notation at 1e21 and above.
-    if (Number.isInteger(value) && !Number.isSafeInteger(value) && Math.abs(value) < 1e21) {
-      throw new RangeError('Unsafe integer Number: pass a BigInt or construct one from the original decimal text');
-    }
-    return value;
-  });
+  try {
+    return JSON.stringify(message, encodeNumber);
+  } catch (cause) {
+    throw new JsonEncodingError(cause?.message ?? 'Cannot encode JSON message', { cause });
+  }
 }

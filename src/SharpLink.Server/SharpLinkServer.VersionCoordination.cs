@@ -140,7 +140,8 @@ internal sealed partial class SharpLinkServer
         private bool _aborted;
         internal bool Published { get; private set; }
 
-        internal bool CanCommit => peers[0].CanContinue && IsCohortStillComplete();
+        internal bool HasExpiringCredential => peers.Any(static peer => peer.HasExpiringCredential);
+        internal bool CanCommit(DateTimeOffset? now) => peers[0].CanContinueAt(now) && IsCohortStillComplete();
 
         private bool IsCohortStillComplete() => registry.SnapshotActive().All(peer =>
             !peer.Session.SupportsVersionCoordination || enrolled.Contains(peer) ||
@@ -148,14 +149,14 @@ internal sealed partial class SharpLinkServer
 
         internal bool TryStage(FrozenDictionary<long, ServiceRegistration> current,
             FrozenDictionary<long, ServiceRegistration> candidate,
-            SharpLinkDynamicModule oldModule, SharpLinkDynamicModule newModule)
+            SharpLinkDynamicModule oldModule, SharpLinkDynamicModule newModule, DateTimeOffset? now)
         {
             if (!current.TryGetValue(contract, out var before) ||
                 !ReferenceEquals(before.Module, oldModule) || !candidate.TryGetValue(contract, out var after) ||
                 !ReferenceEquals(after.Module, newModule))
                 return false;
             _original = before.VersionTarget;
-            if (!IsCohortStillComplete() || peers.Any(static peer => !peer.CanContinue))
+            if (!IsCohortStillComplete() || peers.Any(peer => !peer.CanContinueAt(now)))
                 return false;
             var count = 0;
             foreach (var (id, service) in current)
@@ -251,9 +252,13 @@ internal sealed partial class SharpLinkServer
         private WireVersionDeclineReason _declineReason;
         private bool _activationSent;
         internal bool Terminated { get; private set; }
-        internal bool CanContinue => !Terminated && !ControlToken.IsCancellationRequested &&
-            offer.Peer.VersionControlReady && Session.CanAcceptCalls &&
-            offer.Peer.AuthenticationContext is { } authenticated && !authenticated.IsExpired();
+        internal bool HasExpiringCredential => offer.Peer.AuthenticationContext?.ExpiresAt.HasValue == true;
+        private bool IsReady => !Terminated && !ControlToken.IsCancellationRequested &&
+            offer.Peer.VersionControlReady && Session.CanAcceptCalls;
+        internal bool CanContinueAt(DateTimeOffset? now) => IsReady &&
+            offer.Peer.AuthenticationContext is { } authenticated && !authenticated.IsExpired(now);
+        private bool CanContinue => IsReady && offer.Peer.AuthenticationContext is { } authenticated &&
+            !authenticated.IsExpiredOn(Session.RuntimeContext.TimeProvider);
         internal PeerVersionActivation Outcome => new(_change, _clientRegistration, _declineReason,
             _activationSent, Terminated);
 

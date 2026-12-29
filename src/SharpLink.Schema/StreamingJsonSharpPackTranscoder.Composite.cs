@@ -217,12 +217,13 @@ public static partial class StreamingJsonSharpPackTranscoder
     }
 
     private static void ReadCollection(ref Input input, IReadOnlyList<SchemaTypeDescriptor> types,
-        SchemaTypeDescriptor t, Utf8JsonWriter w, bool nullable)
+        int index, Utf8JsonWriter w, bool nullable)
     {
+        var t = types[index];
         var map = t.Kind is K.Map or K.GeneratedMap;
         var framed = t.Kind is K.GeneratedArray or K.GeneratedMap;
         var count = framed ? (long)input.VarUInt32() - 1 : input.Int32();
-        if (count == -1) { WriteNull(w, nullable); return; }
+        if (count == -1) { WriteAbsentCollection(w, types, index, nullable); return; }
         if (count < 0 || count > RpcGeneratedCodecWire.MaximumCollectionItems)
             throw Violation("Invalid collection item count.");
 

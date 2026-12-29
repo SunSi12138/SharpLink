@@ -58,10 +58,13 @@ internal sealed partial class ServiceRegistration
     // Only scalar wire identities may survive the previous registration's release.
     internal bool PreserveMethodsOf(ServiceRegistration primary)
     {
-        if (RegisteredContractFingerprint != primary.RegisteredContractFingerprint)
+        var changed = RegisteredContractFingerprint != primary.RegisteredContractFingerprint;
+        if (changed && !PreservesMethods(primary._contractDescriptor, _contractDescriptor))
+            return false;
+        if (!PreservesSchemaOf(primary))
+            return false;
+        if (changed)
         {
-            if (!PreservesMethods(primary._contractDescriptor, _contractDescriptor))
-                return false;
             _previousFingerprint = primary.RegisteredContractFingerprint;
             if (primary.PreparedMethods.Count < PreparedMethods.Count)
                 _previousMethods = new(primary.PreparedMethods.Keys);

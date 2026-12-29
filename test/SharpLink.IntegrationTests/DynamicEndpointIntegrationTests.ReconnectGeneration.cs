@@ -8,7 +8,17 @@ public sealed partial class DynamicEndpointIntegrationTests
     [NotInParallel]
     [Arguments(false)]
     [Arguments(true)]
-    public async Task FirstCallUsesReadyReplacementAfterOverlappingCohortRollsBack(bool balanced)
+    public Task FirstCallUsesReadyReplacementAfterOverlappingCohortRollsBack(bool balanced)
+        => CheckOverlappingCohortAsync(balanced, beforeRefresh: false, leader: false);
+
+    [Test]
+    [NotInParallel]
+    [Arguments(false)]
+    [Arguments(true)]
+    public Task UnsentBalancedCallResamplesAfterItsOriginalCohortLosesAMember(bool leader)
+        => CheckOverlappingCohortAsync(balanced: true, beforeRefresh: true, leader);
+
+    private static async Task CheckOverlappingCohortAsync(bool balanced, bool beforeRefresh, bool leader)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = guard.Token;
@@ -46,22 +56,34 @@ public sealed partial class DynamicEndpointIntegrationTests
         var old = client.CreateProxy<IJsonGateway>(new RpcProxyOptions
         {
             BalancePreparedEndpoints = true,
-            RequireExplicitPreparation = true
+            RequireExplicitPreparation = !leader
         });
         var staged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var receipts = 0;
         ((SharpLinkClient.PreparedContractSite)old.Channel).BeforePublishingPreparationForTests = (_, token) =>
         {
-            if (Interlocked.Increment(ref receipts) == 1)
+            if (Interlocked.Increment(ref receipts) != 2)
                 return ValueTask.CompletedTask;
             staged.TrySetResult();
             return new ValueTask(release.Task.WaitAsync(token));
         };
         try
         {
+            // Leader and follower share one physical preparation. Only the
+            // automatic call may resample after the original snapshot retires.
+            var service = balanced
+                ? client.CreateProxy<IJsonGateway>(new RpcProxyOptions { BalancePreparedEndpoints = true }).Service
+                : client.GetProxy<IJsonGateway>();
+            var first = leader ? old.Service.AddAsync(20, 22).AsTask() : null;
             var original = old.PrepareAsync(TimeSpan.FromSeconds(5), ct).AsTask();
             await staged.Task.WaitAsync(ct);
+            if (beforeRefresh)
+            {
+                first ??= service.AddAsync(20, 22).AsTask();
+                Ensure(client.ContractPrepareWaitersForDiagnostics == 2 && !first.IsCompleted,
+                    "both callers are waiting on the original cohort");
+            }
             await server.PublishDesiredSessionAsync(new() { MaxFramePayloadBytes = 128 * 1024 },
                 SharpLinkSessionRolloutMode.RollingRefresh, ct);
             await WaitUntilAsync(() => client.GetVersionConnections().Any(p => p.EndpointId == "b" &&
@@ -72,10 +94,7 @@ public sealed partial class DynamicEndpointIntegrationTests
             Ensure(current.Single(p => p.EndpointId == "b").TryGetConnection(out var replacement) &&
                 !source.CanAcceptCalls && source.Session.IsConnected, "only the stream keeps the old session alive");
 
-            var service = balanced
-                ? client.CreateProxy<IJsonGateway>(new RpcProxyOptions { BalancePreparedEndpoints = true }).Service
-                : client.GetProxy<IJsonGateway>();
-            var first = service.AddAsync(20, 22).AsTask();
+            first ??= service.AddAsync(20, 22).AsTask();
             Ensure(client.ContractPrepareWaitersForDiagnostics == 2 && !first.IsCompleted &&
                 replacement.Session.ContractBindOperationForDiagnostics == 0, "the caller waits for rollback");
             release.TrySetResult();

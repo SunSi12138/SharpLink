@@ -30,7 +30,10 @@ internal sealed partial class SharpLinkClient
             List<Exception>? cleanupExceptions = null;
             for (var index = 0; index < connected.Count; index++)
             {
-                RemoveReadyConnection(connected[index]);
+                // A published member may already belong to graceful stop or
+                // a detached retirement. Only its removal transfers disposal.
+                if (!RemoveReadyConnection(connected[index], retainForStop: true))
+                    continue;
                 try
                 {
                     await connected[index].DisposeAsync().ConfigureAwait(false);

@@ -28,6 +28,8 @@
     <ProjectReference Include="../SharpLink.CodecPublicationDrainConsumer/SharpLink.CodecPublicationDrainConsumer.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\SharpLink.AotSmoke\SharpLink.AotSmoke.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\SharpLink.BreakingContracts\SharpLink.BreakingContracts.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\SharpLink.CanarySchemaV1\SharpLink.CanarySchemaV1.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\SharpLink.CanarySchemaV2\SharpLink.CanarySchemaV2.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\SharpLink.DynamicContracts\SharpLink.DynamicContracts.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\SharpLink.ReplacementServices\SharpLink.ReplacementServices.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\SharpLink.DynamicServices\SharpLink.DynamicServices.csproj" ReferenceOutputAssembly="false" />

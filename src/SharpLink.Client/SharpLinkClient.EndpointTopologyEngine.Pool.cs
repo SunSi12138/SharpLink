@@ -149,6 +149,7 @@ internal sealed partial class SharpLinkClient
                         await connection.DisposeAsync().ConfigureAwait(false);
                         return null;
                     }
+                    connection.Session.PeerTransport?.PublishDialer();
                     _engine?.PublishClientReadiness();
                     _engine?.EnsureMinimumReadyEndpoints();
                     return connection;

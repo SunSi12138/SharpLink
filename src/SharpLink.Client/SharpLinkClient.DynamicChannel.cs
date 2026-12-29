@@ -145,8 +145,8 @@ internal static class SharpLinkModuleRpcChannel
             method, metadata, includeClientDefault: false, in parent, metricIdentity) with
         { PreparedSite = prepared, LocalMethodSlot = localMethodSlot };
         if (module is not null)
-            return EnumerateModuleServerStream(inner, module, method, request, requestCodec, responseCodec,
-                control, cancellationToken, metricIdentity);
+            return new ModuleOutput<TResponse>(EnumerateModuleServerStream(inner, module, method, request,
+                requestCodec, responseCodec, control, cancellationToken, metricIdentity));
 
         return control.Deadline.HasValue
             ? new StaticServerStreamingInvocation<TRequest, TResponse, TimedOutputControl>(
@@ -169,7 +169,7 @@ internal static class SharpLinkModuleRpcChannel
         { PreparedSite = prepared, LocalMethodSlot = localMethodSlot };
         var invocation = new DuplexInvocation<TRequest, TResponse, TStreams>(inner, module,
             method, request, requestCodec, responseCodec, streams, control, cancellationToken, metricIdentity);
-        return module is null ? invocation : invocation.EnumerateAsync();
+        return module is null ? invocation : new ModuleOutput<TResponse>(invocation.EnumerateAsync());
     }
 
     private static async ValueTask<T> AwaitAsync<T>(ValueTask<T> call, SharpLinkDynamicModuleLease lease,
@@ -385,6 +385,44 @@ internal static class SharpLinkModuleRpcChannel
         }
     }
 
+    // A compiler iterator can clone itself on every GetAsyncEnumerator, even when cast
+    // back from its reader. Keep it private and transfer the only claim before any move.
+    private sealed class ModuleOutput<T>(IAsyncEnumerable<T> source) : IAsyncEnumerable<T>, IAsyncEnumerator<T>
+    {
+        private IAsyncEnumerable<T>? _source = source;
+        private IAsyncEnumerator<T>? _reader;
+
+        public IAsyncEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = default)
+        {
+            var stream = Interlocked.Exchange(ref _source, null)
+                ?? throw new InvalidOperationException("A logical RPC stream can only be enumerated once.");
+            _reader = stream.GetAsyncEnumerator(cancellationToken);
+            return this;
+        }
+
+        public T Current => _reader is { } reader ? reader.Current : default!;
+
+        public ValueTask<bool> MoveNextAsync() => _reader is { } reader
+            ? reader.MoveNextAsync()
+            : ValueTask.FromResult(false);
+
+        public ValueTask DisposeAsync()
+        {
+            // Detach even an unused iterator so the closed reader cannot root the duplex input.
+            var reader = Interlocked.Exchange(ref _reader, null);
+            if (reader is null)
+                return ValueTask.CompletedTask;
+            try { return reader.DisposeAsync(); }
+            catch
+            {
+                // A compiler iterator rejects disposal during a pending move. Let the
+                // consumer retry after joining that move, retaining the module owners.
+                _reader = reader;
+                throw;
+            }
+        }
+    }
+
     private static async IAsyncEnumerable<TResponse> EnumerateModuleServerStream<TRequest, TResponse>(
         SharpLinkClient inner, SharpLinkDynamicModule module, RpcMethodDescriptor method,
         TRequest request,
@@ -396,6 +434,8 @@ internal static class SharpLinkModuleRpcChannel
         [EnumeratorCancellation] CancellationToken enumerationCancellation = default)
     {
         SharpLinkClient.EnsureLogicalCallProgress(control);
+        callCancellation.ThrowIfCancellationRequested();
+        enumerationCancellation.ThrowIfCancellationRequested();
         if (!module.TryAcquire(true, out var lease))
         {
             SharpLinkClient.EnsureLogicalCallProgress(control);
@@ -578,6 +618,8 @@ internal static class SharpLinkModuleRpcChannel
             [EnumeratorCancellation] CancellationToken enumerationCancellation = default)
         {
             SharpLinkClient.EnsureLogicalCallProgress(control);
+            callCancellation.ThrowIfCancellationRequested();
+            enumerationCancellation.ThrowIfCancellationRequested();
             SharpLinkDynamicModuleLease lease = default;
             if (module is not null && !module.TryAcquire(true, out lease))
             {

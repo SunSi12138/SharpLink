@@ -13,6 +13,11 @@ public sealed partial class ProtocolV3BindingCapacityTests
     [Test]
     [Arguments("ordered")]
     [Arguments("serial")]
+    [Arguments("serial-prefix-binding")]
+    [Arguments("serial-prefix-route")]
+    [Arguments("serial-binding")]
+    [Arguments("serial-route")]
+    [Arguments("serial-reuse")]
     [Arguments("operation")]
     [Arguments("contract")]
     [Arguments("hash")]
@@ -40,11 +45,13 @@ public sealed partial class ProtocolV3BindingCapacityTests
         var manifest = new BindingManifest(mode switch
         {
             "ordered" => 128,
+            "serial-prefix-binding" or "serial-prefix-route" => 8,
+            "serial-binding" or "serial-route" or "serial-reuse" => 9,
             "batch-binding" or "batch-route" => 23, // two full windows
             "tail-binding" or "tail-route" => 16, // a full window, then a single Bind
             _ => 15
         });
-        var serial = mode is "serial" or "timeout-serial";
+        var serial = mode.StartsWith("serial", StringComparison.Ordinal) || mode == "timeout-serial";
         var clock = mode.StartsWith("timeout-", StringComparison.Ordinal) ? new ManualTimeProvider() : null;
         var source = new FixedGeneratedManifestSource([manifest]);
         var host = SharpLinkServerBuilder.Create().UseGeneratedManifestSource(source).UseTcp(0, IPAddress.Loopback);
@@ -90,7 +97,8 @@ public sealed partial class ProtocolV3BindingCapacityTests
             var width = serial ? 1 : 8;
             var corrupt = mode switch
             {
-                "ordered" or "serial" or "retire" => 0,
+                "ordered" or "serial" or "retire" or "serial-reuse" => 0,
+                "serial-prefix-binding" or "serial-prefix-route" => 1,
                 "batch-binding" or "batch-route" or "tail-binding" or "tail-route" => 9,
                 _ => 2
             };
@@ -162,6 +170,18 @@ public sealed partial class ProtocolV3BindingCapacityTests
                         receipt.AsSpan(header + 80, sizeof(long)).CopyTo(retire.AsSpan(header));
                         await dialer.WriteAsync(retire, ct);
                     }
+                    if (first == 2 && mode == "serial-reuse")
+                    {
+                        // A later incarnation retires its predecessor even if
+                        // the corresponding Invalidated notice is delayed.
+                        var old = ContractBindingWire.ReadAck(new(previous!.AsMemory(header)));
+                        var token = ContractBindingWire.BindingId(ContractBindingWire.SlotIndex(old.BindingId),
+                            ContractBindingWire.Incarnation(old.BindingId) + 1);
+                        var id = old.Routes![0].RouteId;
+                        BinaryPrimitives.WriteInt64LittleEndian(receipt.AsSpan(header + 80), token);
+                        BinaryPrimitives.WriteUInt64LittleEndian(receipt.AsSpan(header + ContractBindingWire.AckBytes + 8),
+                            RpcRouteId.Pack(id.SlotIndex, id.Generation + 1).RawValue);
+                    }
                     if (first + i == 8 && mode == "batch-route")
                         BinaryPrimitives.WriteUInt64LittleEndian(receipt.AsSpan(header + ContractBindingWire.AckBytes + 8),
                             RpcRouteId.Pack(RpcRouteId.MaxSlotIndex, 1).RawValue);
@@ -175,15 +195,19 @@ public sealed partial class ProtocolV3BindingCapacityTests
                             case "authority": receipt[header + 32] ^= 1; break;
                             case "method": receipt[header + ContractBindingWire.AckBytes] ^= 2; break;
                             case "duplicate": receipt = previous!; break;
-                            case "prefix-binding":
+                            case "prefix-binding" or "serial-prefix-binding":
                                 BinaryPrimitives.WriteInt64LittleEndian(receipt.AsSpan(header + 80), grants[0].BindingId);
                                 break;
-                            case "prefix-route":
+                            case "prefix-route" or "serial-prefix-route":
                                 BinaryPrimitives.WriteUInt64LittleEndian(receipt.AsSpan(header + ContractBindingWire.AckBytes + 8),
                                     grants[0].Routes![0].RouteId.RawValue);
                                 break;
-                            case "binding-slot" or "batch-binding" or "tail-binding": CopySlot(80); break;
-                            case "route-slot" or "batch-route" or "tail-route": CopySlot(ContractBindingWire.AckBytes + 8); break;
+                            case "binding-slot" or "batch-binding" or "tail-binding" or "serial-binding":
+                                CopySlot(80);
+                                break;
+                            case "route-slot" or "batch-route" or "tail-route" or "serial-route":
+                                CopySlot(ContractBindingWire.AckBytes + 8);
+                                break;
                         }
                         await dialer.WriteAsync(receipt, ct);
                         if (mode is "binding-slot" or "route-slot" or "prefix-binding" or "prefix-route" or
@@ -207,14 +231,15 @@ public sealed partial class ProtocolV3BindingCapacityTests
             }
             await connect.WaitAsync(ct);
             var session = ReadySession(client);
-            Ensure(rounds == (mode == "ordered" ? 16 : width == 1 ? 8 : 1) &&
-                session.PreparedBindingCount == manifest.Contracts.Count - (mode == "retire" ? 1 : 0) &&
+            var retired = mode is "retire" or "serial-reuse";
+            Ensure(rounds == (mode == "ordered" ? 16 : serial ? total : 1) &&
+                session.PreparedBindingCount == manifest.Contracts.Count - (retired ? 1 : 0) &&
                 session.ContractBindOperationForDiagnostics == (ulong)total &&
                 ((session.NegotiatedCapabilities & ProtocolV2Capabilities.BootstrapBindWindow) != 0) ==
-                    (mode != "serial"), "all overflow receipts belong to the same session");
+                    !serial, "all overflow receipts belong to the same session");
             foreach (var item in manifest.Contracts)
                 Ensure(session.TryCaptureHandshakeRoute(item.ContractId, manifest.RpcAssemblyHash, out _) ==
-                       (mode != "retire" || item.ContractId != 8), "only live grants survive bootstrap");
+                       (!retired || item.ContractId != 8), "only live grants survive bootstrap");
         }
         finally
         {

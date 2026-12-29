@@ -36,12 +36,13 @@ internal sealed partial class SharpLinkServer
         out ServiceInvocationHandoff handoff,
         bool allowResponseHandoff,
         RpcDeadline deadline = default, SharpLinkMetadata? metadata = null,
-        bool allowScopedContinuation = false, bool allowRuntimeScopedContinuation = false)
+        bool allowScopedContinuation = false, bool allowRuntimeScopedContinuation = false,
+        ServiceRegistration? admittedPeer = null)
     {
         handoff = default;
         var methodDescriptor = facts.Descriptor;
         var authentication = context is null ? connection.AuthenticationContext : context.Authentication;
-        if (authentication?.IsExpired() == true)
+        if (authentication?.IsExpiredOn(_runtimeContext.TimeProvider) == true)
         {
             // A valid connection can outlive its credential. A request already
             // expired here must not resolve a service factory or create a scope.
@@ -55,7 +56,16 @@ internal sealed partial class SharpLinkServer
         var oneWayInput = methodDescriptor.Kind == RpcMethodKind.OneWay && methodDescriptor.HasClientStreams;
         var isStream = oneWayInput || methodDescriptor.Kind is RpcMethodKind.ClientStreaming or
             RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming;
-        if (!binding.TryEnterExecution(isStream, out var registration, out var executionLease))
+        SharpLinkDynamicModuleLease executionLease = default;
+        ServiceRegistration registration;
+        if (admittedPeer is not null)
+        {
+            // The reader already passed the static binding's execution gate.
+            cancellationToken.ThrowIfCancellationRequested();
+            connection.GeneratedBridge.EnsureUserCodeEntry(requestId, context);
+            registration = admittedPeer;
+        }
+        else if (!binding.TryEnterExecution(isStream, out registration, out executionLease))
         {
             var error = PreparedBindingRetiredError();
             var rejectedTelemetry = StartServerTelemetryCall(
@@ -79,7 +89,7 @@ internal sealed partial class SharpLinkServer
             : registration.GetPreparedExecutor(facts.ExecutorSlot);
         // Admission and the exact execution lease stay with the existing call owner.
         // Even the first singleton factory can synchronously call back into this peer.
-        if (connection.DispatchPeerCalls)
+        if (connection.DispatchPeerCalls && admittedPeer is null)
             return InvokePeerServiceAsync(execute, registration, connection, requestOwner, requestId,
                 arguments, callState?.OwnsDecodedPayload == true, output,
                 cancellationToken, context, new InvocationMethod(methodDescriptor,
@@ -571,7 +581,8 @@ internal sealed partial class SharpLinkServer
         in RpcGeneratedEntryDeadline entryDeadline)
     {
         // The credential can also expire while service acquisition awaits.
-        if ((context is null ? entryDeadline.Authentication : context.Authentication)?.IsExpired() == true)
+        if (context is null ? entryDeadline.AuthenticationExpired
+            : context.Authentication?.IsExpiredOn(context.DeadlineTimeProvider) == true)
             return ValueTask.FromException(CreateExpiredAuthenticationError());
         return execute(service, generatedBridge, in method, requestId, arguments, output, cancellationToken, in entryDeadline);
     }

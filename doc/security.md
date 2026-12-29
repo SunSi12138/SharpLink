@@ -48,7 +48,9 @@ serverBuilder
 
 原始凭据是握手输入，不作为连接身份保存，也不传入调用 Metadata。`SharpLinkAuthenticationContext` 的 scope、claim 及授权 helper 的 tenant 比较区分大小写。可指定 `ExpiresAt`，省略则没有框架可检查的到期时间。
 
-Server 在握手及新 RPC 进入服务时检查到期时间（UTC）。已过期的凭据不能启动新业务调用。有响应的调用报 `AuthenticationExpired`，OneWay 不增加回执。到期本身不会主动关闭连接、取消已接受的业务流或重新授权每个流消息。框架不会定期向 provider 查询撤销状态。
+Server 在握手及新 RPC 进入服务时检查到期时间（UTC）。接收端使用自己的 `TimeProvider.GetUtcNow()`，默认使用系统 UTC。正向凭据由监听端检查，包括选择 Peer 和通过缓存代理发起反调时的检查。独立的反向凭据由拨号端检查。当前时刻等于 `ExpiresAt` 即视为过期。
+
+已过期的凭据不能启动新业务调用。有响应的调用报 `AuthenticationExpired`，OneWay 不增加回执。到期本身不会主动关闭连接、取消已接受的业务流或重新授权每个流消息。框架不会定期向 provider 查询撤销状态。
 
 已建立的连接不会原地刷新身份。重连或滚动替换会在**新**物理连接上获取凭据并重新握手，旧连接上已接受的调用可以排空。滚动替换不是即时撤销。动态契约/manifest 换代改变契约路由，不更新已建立的应用身份。见 [Session 配置生命周期](limits-and-tuning.md#session-配置生命周期与运行时更新)。
 
@@ -73,6 +75,8 @@ Server 在握手及新 RPC 进入服务时检查到期时间（UTC）。已过�
 - `RequireActiveToken(in call)`
 - `RequireScope(in call, "orders.read")`
 - `RequireTenant(in call, "tenant-a")`
+
+`RequireActiveToken(in call)` 默认沿用接收端的 UTC 时钟，显式传入 `now` 时以该值为准。单独调用 `SharpLinkAuthenticationContext.IsExpired()` 仍使用系统 UTC。
 
 没有身份时返回 `AuthenticationRejected`，`RequireActiveToken(in call)` 发现过期时返回 `AuthenticationExpired`，scope 或 tenant 不符时返回 `AuthorizationDenied`。单独调用 `RequireScope()` 或 `RequireTenant()` 不检查凭据到期或撤销状态。授权应在业务副作用前完成。需要即时撤销或逐消息授权的应用必须实现自己的策略。可参考[认证与授权示例](../demo/Security/Program.cs)。
 

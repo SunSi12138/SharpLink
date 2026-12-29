@@ -29,7 +29,8 @@ public sealed class JsonRpcBridgeOptions
     /// <summary>Standard I/O framing. Defaults to newline-delimited JSON.</summary>
     public JsonRpcStdioFraming StdioFraming { get; init; } = JsonRpcStdioFraming.Ndjson;
 
-    /// <summary>Maximum JSON nesting depth.</summary>
+    /// <summary>Maximum nesting depth when parsing incoming JSON, including callback replies.</summary>
+    /// <remarks>Outgoing documents can be deeper, for example a schema response.</remarks>
     public int MaxJsonDepth { get; init; } = 32;
 
     /// <summary>Maximum requests in one batch.</summary>

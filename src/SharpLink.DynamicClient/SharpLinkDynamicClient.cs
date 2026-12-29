@@ -54,10 +54,10 @@ public sealed partial class SharpLinkDynamicClient
         ArgumentNullException.ThrowIfNull(client);
         ArgumentException.ThrowIfNullOrWhiteSpace(contractName);
         var entries = await client.ListSchemasAsync(cancellationToken).ConfigureAwait(false);
-        var matches = entries.Where(entry => entry.ContractName == contractName).Take(2).ToArray();
-        if (matches.Length == 0 && !contractName.Contains('.'))
-            matches = entries.Where(entry => entry.ContractName.EndsWith("." + contractName, StringComparison.Ordinal))
-                .Take(2).ToArray();
+        // A name without a qualifier can identify both a global contract and a namespaced one.
+        var suffix = contractName.Contains('.') ? null : "." + contractName;
+        var matches = entries.Where(entry => entry.ContractName == contractName ||
+            suffix is not null && entry.ContractName.EndsWith(suffix, StringComparison.Ordinal)).Take(2).ToArray();
         if (matches.Length == 0)
             throw new SharpLinkException(SharpLinkErrorCode.NotFound, "No visible contract matches this name.");
         if (matches.Length != 1)

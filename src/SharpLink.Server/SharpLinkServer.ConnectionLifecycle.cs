@@ -123,6 +123,10 @@ internal sealed partial class SharpLinkServer
             try
             {
                 authResult = await ProcessHandshakeAsync(connection, desiredSession, handshakeCts.Token);
+                // Acknowledge reverse authentication immediately, but withhold
+                // the manifest and dispatch loop until forward publication.
+                if (authResult.IsAuthenticated && session.ReverseTransport is { } callback)
+                    await callback.WaitForDialerPublicationAsync(handshakeCts.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (handshakeTimeoutCts.IsCancellationRequested && !ct.IsCancellationRequested)
             {

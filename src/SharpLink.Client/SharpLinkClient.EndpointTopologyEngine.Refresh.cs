@@ -220,6 +220,7 @@ internal sealed partial class SharpLinkClient
                         return sourceGone;
                     }
 
+                    replacement.Session.PeerTransport?.PublishDialer();
                     TryAdvancePlannedSessionRefreshRetirement(source);
                     if (_engine is null)
                         _owner.PublishReadyState();

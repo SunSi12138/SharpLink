@@ -202,7 +202,7 @@ internal sealed partial class SharpLinkClient
         // continuation owns its reader. A window never straddles the required
         // and optional groups or bypasses the per-frame checks.
         HandshakeBinding[]? batch = null;
-        var usedWindow = false;
+        var hasOverflowGrants = false;
         var windowed = (session.NegotiatedCapabilities & ProtocolV2Capabilities.BootstrapBindWindow) != 0;
         for (var i = start; i < declarations.Length; i++)
         {
@@ -226,7 +226,7 @@ internal sealed partial class SharpLinkClient
                 {
                     var window = new RpcSession.BootstrapBindWindow(session, batch.AsMemory(0, count));
                     await window.RunAsync(ReadOverflowReplyAsync, ct, _logger).ConfigureAwait(false);
-                    usedWindow = true;
+                    hasOverflowGrants = true;
                     i = end - 1;
                     continue;
                 }
@@ -250,9 +250,14 @@ internal sealed partial class SharpLinkClient
             var ack = await pending.ConfigureAwait(false);
             item.Verify(ack);
             if (ack.Status == ContractBindStatus.Bound)
+            {
                 session.MarkHandshakeBinding(ack);
+                hasOverflowGrants = true;
+            }
         }
-        if (usedWindow)
+        // The prefix, serial Bind replies and all windows share one slot
+        // space. Check only surviving grants, once, before publication.
+        if (hasOverflowGrants && declarations.Length > 1)
             session.ValidateBootstrapGrants(ct);
         foreach (var item in declarations)
         {

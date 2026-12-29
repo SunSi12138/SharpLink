@@ -8,10 +8,13 @@
 | --- | --- |
 | 4.0 和 4.1 混跑 | [握手](protocol-v3.md)只启用双方支持的可选能力。旧端仍使用原有的 Schema 和 GoAway 布局。保持兼容模式，等两端都升级后再要求[严格可移植模式](portable-wire-profile.md)。 |
 | 跨语言数据 | 新契约可使用 [PortableTimestamp 和 PortableUuid](portable-scalars.md)。改动原契约的字段类型会改变线格式，需并行提供旧契约，直到旧调用方全部退出。 |
+| 大量契约 | 双方启用有序补绑窗口时，普通 TCP、TLS 或 UDS 连接可在就绪前成批补绑。混合版本沿用串行方式。仅在所有目标都能接收更大握手帧时才提高 [`KnownPeerHandshakeFramePayloadBytes`](limits-and-tuning.md)。 |
 | 多连接均衡 | 启用 `BalancePreparedEndpoints` 并按需绑定时，在握手中已获同一契约授权的新连接就绪后可直接参与选路。严格代理和手动 `PrepareAsync` 的代理保留原准备快照。 |
 | 连接替换 | [WaitForReconnect](client-reconnect-policy.md#等待替代连接) 默认关闭。启用后，自动绑定等待替代连接也消耗原始调用预算。已发送的请求和已打开的流不会迁移。 |
 | 双向调用 | 在[需要传播截止时间的端点](peer-rpc.md)显式启用 `UsePeerDeadlinePropagation`。调用预算随处理时间递减，认证、元数据和取消令牌仍分别配置。 |
 | 多端点进程 | [共享运行时](shared-runtime-context.md)由应用或宿主容器管理。先停用所有使用它的端点，再释放共享资源。未指定上下文的端点保持各自独立。 |
+| 同连接灰度 | [候选注册](generation-lifecycle.md)会检查新服务能否读旧请求、旧调用方能否读新响应。即使方法签名没有变化，也要核对嵌套字段和集合元素的可空性。 |
+| 动态契约发现 | 短名与全局命名空间中的同名契约冲突时，请改用契约 ID。向动态客户端传入不可变数组时，用 [`{"$default":true}`](schema-dynamic-client.md#区分不可变数组的默认值和空值) 表示默认值，空数组仍使用 `[]`，空字节序列使用空的 Base64 字符串。 |
 | 动态调用 | 可继续使用[解释型客户端](schema-dynamic-client.md)。[Emit](dynamic-client-emit.md) 是独立的 JIT 扩展，NativeAOT 项目保留解释型路径。 |
 | JSON-RPC | 升级使用标准输入输出的工具时，检查[自省授权](json-rpc.md)。4.1 默认拒绝匿名自省。若操作系统已限制管道两端，可显式设定 `TrustStdioForSchemaIntrospection = true`。网络入口的认证要求保持不变。 |
 

@@ -16,6 +16,7 @@ internal sealed partial class ReversePeerTransport : ITransportConnection
     internal const ProtocolV2FrameType ReverseManifest =
         (ProtocolV2FrameType)((byte)ProtocolV2FrameType.ContractManifest ^ ControlDirection);
     private readonly Pipe _inbox;
+    private readonly TaskCompletionSource? _dialerPublished;
     private readonly Lock _gate = new();
     private bool _closed;
     private ValueTask<FlushResult>? _pendingFlush;
@@ -23,6 +24,8 @@ internal sealed partial class ReversePeerTransport : ITransportConnection
     internal ReversePeerTransport(RpcSession physical)
     {
         Physical = physical;
+        if (physical.Role == RpcSessionRole.Client)
+            _dialerPublished = new(TaskCreationOptions.RunContinuationsAsynchronously);
         var high = (long)physical.RuntimeContext.FlowControl.ConnectionReceiveWindowBytes +
                    physical.RuntimeContext.FlowControl.MaxSendQueueBytes +
                    physical.NegotiatedMaxFramePayloadBytes;
@@ -31,6 +34,13 @@ internal sealed partial class ReversePeerTransport : ITransportConnection
     }
 
     internal RpcSession Physical { get; }
+
+    // The dialer forwards reverse handshake frames during its own overflow
+    // binds. Only a committed connection has an owner that can drain callbacks.
+    internal void PublishDialer() => _dialerPublished!.TrySetResult();
+    internal Task WaitForDialerPublicationAsync(CancellationToken ct)
+        => _dialerPublished!.Task.WaitAsync(ct);
+
     // The listener snapshots the outer identity before starting the reverse client.
     // The reverse handshake authenticates the listener independently.
     internal DateTimeOffset? RequestCredentialExpiresAt { get; set; }

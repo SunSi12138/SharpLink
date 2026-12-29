@@ -318,6 +318,13 @@ public sealed class PeerRpcIntegrationTests
     [Test]
     public async Task RejectedReverseCredentialsNeverPublishAPeer()
     {
+        await CheckRejectedReverseCredentialsAsync(expired: false);
+        await CheckRejectedReverseCredentialsAsync(expired: true);
+    }
+
+    private static async Task CheckRejectedReverseCredentialsAsync(bool expired)
+    {
+        var expires = DateTimeOffset.UtcNow.AddDays(1);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = timeout.Token;
         var rejected = Completion<bool>();
@@ -330,15 +337,21 @@ public sealed class PeerRpcIntegrationTests
         await server.StartAsync(ct);
         await using var client = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", port)
             .UseRequestTimeout()
+            .UseTimeProvider(new SharpLink.UnitTests.Runtime.ManualTimeProvider(expires))
             .AddService<IWirePeerProbe>(new Probe())
             .UsePeerAuthenticator(SharpLinkAuthenticator.CreateServer((request, _) =>
             {
                 rejected.TrySetResult(request.Payload.Span.SequenceEqual(new byte[] { 7 }));
-                return ValueTask.FromResult(SharpLinkAuthenticationResult.Reject());
+                return ValueTask.FromResult(expired
+                    ? SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext("hub", expiresAt: expires))
+                    : SharpLinkAuthenticationResult.Reject());
             })).Build();
         try { await client.ConnectAsync(ct); }
         catch (SharpLinkException) when (rejected.Task.IsCompletedSuccessfully) { }
         Require(await rejected.Task.WaitAsync(ct));
+        // Let the handshake reach its own terminal before stopping the dialer.
+        while (((SharpLinkServer)server).ConnectionAdmission.ActiveConnections != 0 && Volatile.Read(ref connected) == 0)
+            await Task.Delay(1, ct);
         await client.StopAsync(ct);
         Require(Volatile.Read(ref connected) == 0 && server.Peers.ActiveSessionCount == 0);
     }

@@ -114,13 +114,19 @@ Console.WriteLine(value.RootElement.GetProperty("Limit").GetInt32()); // 15
 
 `BuildSchemaOnlyClient()` 跳过进程中的生成清单，适合不带本地契约的工具。它不会创建强类型代理。需要混用本地代理时用普通 `Build()`。动态视图要求内置的原生 SharpLink 客户端，且不会接管客户端的生命周期。
 
-`CreateAsync(client, "IInventory", ct)` 先列目录，再按 ID 取文档。短名必须能唯一匹配，遇到重名就用命名空间限定的完整名称。已知非零契约 ID 时，`CreateAsync(client, contractId, ct)` 直接获取文档。首个调用会按需绑定，也可先执行 `await inventory.PrepareAsync(TimeSpan.FromSeconds(5), ct)`，在接收业务流量前发现绑定错误。
+`CreateAsync(client, "IInventory", ct)` 先列目录，再按 ID 取文档。不含点号的名称必须在可见目录中唯一。例如，同时公开全局契约 `IInventory` 和 `Shop.IInventory` 时，传入 `"IInventory"` 会返回 `InvalidArgument`。用 `"Shop.IInventory"` 选择命名空间内的契约，用 ID 或发现文档选择全局契约。
+
+已知非零契约 ID 时，`CreateAsync(client, contractId, ct)` 直接获取文档。首个调用会按需绑定，也可先执行 `await inventory.PrepareAsync(TimeSpan.FromSeconds(5), ct)`，在接收业务流量前发现绑定错误。
 
 动态视图会在实际调用的连接上核对契约程序集指纹。重新连接后，如果服务器公布的指纹与缓存文档不一致，请重新获取文档。旧版强类型代理即使仍能调用兼容方法，也不能替代这项核对。
 
 同一条连接可以同时使用旧版生成代理和新版动态视图。如果旧代理只绑定了新版契约的一部分方法，动态视图会单独取得完整绑定。两份绑定都计入会话的绑定和方法路由上限。替换或卸载服务后，旧绑定按各自的生命周期退役。
 
 ### 在纯 Schema 客户端切换服务代次
+
+服务端在 `StageCanaryAsync` 发布候选前检查原有方法的 Schema。R2 必须能接收 R1 声明允许的请求和输入流，R1 视图必须能读取 R2 的结果和输出流。检查会深入嵌套字段、集合元素和字典值。相同程序集指纹下，两代视图可能绑定任意一代，必须双向兼容。
+
+例如，原结果的可选字段从 `string` 放宽到 `string?`，或从 `List<string>` 放宽到 `List<string?>`，原生签名可能不变，但旧视图会拒绝空值。服务端以 `MethodConflict` 拒绝这次灰度，保留 R1 声明和授权。迁移时可保留原方法，为新返回结构单独增加方法。旧契约带有生成的 Schema 时，请让候选也生成 Schema。
 
 `BuildSchemaOnlyClient()` 创建的客户端可以在没有本地生成代理时独立绑定两代。以一条就绪连接为例，先在 R1 仍是当前服务时准备视图。下面的片段还需要导入 `SharpLink.Abstractions.Versioning`。
 
@@ -175,6 +181,12 @@ var view = SharpLinkDynamicClient.Create(client, document);
 | 输入和输出都为流 | `InvokeDuplexStreamingAsync` | 可异步枚举的 UTF-8 JSON 值 |
 
 无业务返回值和 OneWay 都返回 JSON 字面量 `null` 对应的字节。OneWay 只表示本地接受了发送请求。各方法可以另外传入 `metadata` 和 `cancellationToken`。
+
+### 区分不可变数组的默认值和空值
+
+对于生成的 `System.Collections.Immutable.ImmutableArray<T>` 声明，使用 `{"$default":true}` 表示 `default(ImmutableArray<T>)`。标记对象只允许这一个字段。空数组仍写作 `[]`，使用 `Bytes` 布局的空字节数组仍写作 Base64 空串 `""`。对于 `ImmutableArray<T>?`，JSON 的 `null` 表示外层没有值。参数、结果、DTO 字段、集合元素和流消息遵循同一规则。
+
+升级动态客户端后，如果此前在独立转码时用 `null` 表示不可变数组的默认值，请改用上述标记。普通数组、列表和字节序列的可空性保持不变。旧 Schema 可继续使用，原生调用仍然收发相同的二进制计数。
 
 ### 直接传入 JSON 节点和字典
 

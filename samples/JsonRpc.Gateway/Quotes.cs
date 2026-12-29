@@ -11,6 +11,9 @@ public interface IQuotes : IService
 
     ValueTask<QuoteReceipt> ReceiptAsync(long orderId, ulong quoteId, CancellationToken cancellationToken);
 
+    IAsyncEnumerable<QuoteReceipt> ReviewAsync(QuoteReceipt receipt, CancellationToken cancellationToken,
+        SharpLinkCallContextValue call = default);
+
     [Oneway, NonCancellable]
     ValueTask MarkAsync(int marker);
 
@@ -24,6 +27,8 @@ public interface IQuotes : IService
 public interface IQuoteClient : IService
 {
     ValueTask<int> Discount(int subtotal, CancellationToken cancellationToken, SharpLinkParentDeadline parent = default);
+    ValueTask<QuoteReceipt> Revise(QuoteReceipt receipt, CancellationToken cancellationToken,
+        SharpLinkParentDeadline parent = default);
     ValueTask Ready(CancellationToken cancellationToken, SharpLinkParentDeadline parent = default);
 
     [Oneway, NonCancellable]
@@ -51,6 +56,13 @@ public sealed class Quotes : IQuotes
 
     public ValueTask<QuoteReceipt> ReceiptAsync(long orderId, ulong quoteId, CancellationToken cancellationToken)
         => ValueTask.FromResult(new QuoteReceipt { OrderId = orderId, QuoteId = quoteId });
+
+    public async IAsyncEnumerable<QuoteReceipt> ReviewAsync(QuoteReceipt receipt,
+        [EnumeratorCancellation] CancellationToken cancellationToken, SharpLinkCallContextValue call = default)
+    {
+        yield return receipt;
+        yield return await Client(call).Revise(receipt, cancellationToken, call.ParentDeadline);
+    }
 
     public ValueTask MarkAsync(int marker)
     {

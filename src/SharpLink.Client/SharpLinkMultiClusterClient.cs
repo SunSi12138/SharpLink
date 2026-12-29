@@ -89,7 +89,14 @@ internal sealed partial class SharpLinkMultiClusterClient : ISharpLinkMultiClust
         Task operation;
         lock (_gate)
         {
-            _stopTask ??= StopCoreAsync();
+            if (_stopTask is null)
+            {
+                // A child transport may synchronously reenter coordinator
+                // shutdown. Publish its joinable task before stopping any slot.
+                var owner = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _stopTask = owner.Task.Unwrap();
+                owner.SetResult(StopCoreAsync());
+            }
             operation = _stopTask;
         }
         return cancellationToken.CanBeCanceled

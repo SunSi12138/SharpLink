@@ -42,7 +42,7 @@ The source timing audit intentionally retains these uses:
 | Use | Reason | Owner / terminal behavior |
 |---|---|---|
 | `SharpLinkTelemetry` `Stopwatch` timestamps | measurement only; never controls an RPC state transition | an Activity/Meter scope ends with the observed call |
-| `SharpLinkAuthenticationContext` optional `DateTimeOffset.UtcNow` | absolute credential expiry; callers may pass an explicit `now` | authentication policy, not a Runtime timer |
+| Standalone `SharpLinkAuthenticationContext.IsExpired()` | Compares absolute expiry against system UTC unless the caller supplies `now` | Server handshakes, new calls and bound authorization guards use the receiver’s UTC clock |
 | `SharedMemoryMapping` `DateTime.UtcNow` | compares an OS file modification time while reclaiming stale mappings | shared-memory transport setup |
 | TLS and shared-memory transport handshake timeout sources | transport options exist below a `SharpLinkRuntimeContext` | the transport owns and disposes each timeout source |
 | shared-memory writer cleanup wait | bounded best-effort transport teardown | the control channel owns the writer task and teardown budget |

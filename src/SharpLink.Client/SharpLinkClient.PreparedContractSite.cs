@@ -254,10 +254,7 @@ internal sealed partial class SharpLinkClient
                 if (observed is not null)
                     throw new NotSupportedException("An exact observed registration names one physical Session, not a cohort.");
                 cohort ??= _client.CaptureReadyPreparationConnections();
-                if (cohort.Length == 0)
-                    throw PreparedBindingSite.Unavailable();
-                if (cohort.Length > ContractPreparation.MaximumCohortSize)
-                    throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Too many Ready Sessions for one prepared cohort.");
+                ValidateCohortSize(cohort.Length);
             }
             // Only the shared operation leader consults a cluster endpoint selector. Reusing a
             // live Ready site must not consult it again, even if the ranking policy changes.
@@ -276,7 +273,9 @@ internal sealed partial class SharpLinkClient
             CancellationToken cancellationToken, ObservedVersionTarget? observed, ClientConnection[]? cohort,
             object? automaticManifest, bool forCall)
         {
-            _client.ReserveContractPrepareWaiter();
+            var reserved = !forCall || _registration.Module is not null || UsesSchemaGrant;
+            if (reserved)
+                _client.ReserveContractPrepareWaiter();
             try
             {
                 var clock = _client._runtimeContext.TimeProvider;
@@ -319,7 +318,12 @@ internal sealed partial class SharpLinkClient
                         return ConfirmWaiter(alreadyReady, cohort, deadline, cancellationToken);
 
                     if (start)
-                        StartPreparation(operation);
+                        StartPreparation(operation, ref reserved);
+                    else if (!reserved)
+                    {
+                        _client.ReserveContractPrepareWaiter();
+                        reserved = true;
+                    }
                     cancellationToken.ThrowIfCancellationRequested();
                     PreparedBindingSite prepared;
                     try
@@ -333,15 +337,20 @@ internal sealed partial class SharpLinkClient
                         prepared = await completion.ConfigureAwait(false);
                     }
                     catch (TimeoutException) { throw CreateDeadlineExceededException(); }
-                    catch (Exception error) when (forCall && !start && operation.LostMember &&
+                    catch (Exception error) when (forCall && operation.LostMember &&
                         IsRetirementFailure(error, cancellationToken) &&
-                        (cohort is null
-                            ? WaitForReconnect || _client.ReadyConnectionCount != 0
-                            : Array.TrueForAll(cohort, static peer => peer.CanAcceptCalls)))
+                        (cohort is not null || !start && (WaitForReconnect || _client.ReadyConnectionCount != 0)))
                     {
-                        // Rollback has released the shared peers. A follower can now
-                        // bind its own Ready selection within the original deadline.
-                        // Only BindAcrossReconnectAsync waits for a future connection.
+                        // Rollback has released the shared peers. A call that was
+                        // already waiting at retirement needs a fresh selection.
+                        // Never wait for a future connection or reset the deadline here.
+                        if (cohort is not null && Array.Exists(cohort, static peer => !peer.CanAcceptCalls))
+                        {
+                            cohort = _client.CaptureReadyPreparationConnections();
+                            ValidateCohortSize(cohort.Length);
+                            if (Array.Exists(cohort, static peer => !peer.CanAcceptCalls))
+                                throw PreparedBindingSite.Unavailable();
+                        }
                         continue;
                     }
                     catch (SharpLinkException error) when (!start && automaticManifest is not null &&
@@ -370,7 +379,11 @@ internal sealed partial class SharpLinkClient
                     return ConfirmWaiter(prepared, cohort, deadline, cancellationToken);
                 }
             }
-            finally { _client.ReturnContractPrepareWaiter(); }
+            finally
+            {
+                if (reserved)
+                    _client.ReturnContractPrepareWaiter();
+            }
         }
 
         private static bool CanReuse(PreparedBindingSite prepared, ClientConnection? expected,
@@ -407,26 +420,6 @@ internal sealed partial class SharpLinkClient
             return prepared.Ack;
         }
 
-        private void StartPreparation(PrepareOperation operation)
-        {
-            // Register before sending so Stop can drain the operation even after all waiters leave.
-            bool registered;
-            lock (_client._poolGate)
-            {
-                registered = !_client._poolStopping;
-                if (registered)
-                    _client.TrackFrameworkTask(operation.Completion.Task, "NStudySitePrepare",
-                        TaskObservationMode.ExternallyObserved);
-            }
-            if (registered)
-            {
-                _ = RunPreparationAsync(operation);
-                return;
-            }
-            FinishPreparation(operation, null, CreateConnectionClosedException("Client is not accepting Prepare."));
-            _ = operation.Completion.Task.Exception;
-        }
-
         private async Task RunPreparationAsync(PrepareOperation operation)
         {
             PreparedBindingSite? ready = null;
@@ -449,7 +442,8 @@ internal sealed partial class SharpLinkClient
                 }
                 else
                 {
-                    var connection = operation.FixedConnection ?? _client.SelectPreparationConnection();
+                    var connection = operation.SelectedConnection ?? operation.FixedConnection ??
+                        _client.SelectPreparationConnection();
                     Volatile.Write(ref operation.SelectedConnection, connection);
                     var route = operation.Observation is null ? FindExistingRoute(connection) : null;
                     route ??= await PreparePhysicalAsync(connection, operation.Observation, deadline, ct).ConfigureAwait(false);
@@ -510,10 +504,7 @@ internal sealed partial class SharpLinkClient
                 ct.ThrowIfCancellationRequested();
                 if (deadline.IsExpired(_client._runtimeContext.TimeProvider))
                     throw CreateDeadlineExceededException();
-                for (var i = 0; i < peers.Length; i++)
-                    if (!routes[i].IsReadyOn(peers[i]) || !_client.IsPreparationConnectionCurrent(peers[i]))
-                        throw PreparedBindingSite.Unavailable();
-                return new PreparedBindingSite(routes);
+                return ConfirmPreparedCohort(peers, routes);
             }
             catch
             {

@@ -210,11 +210,11 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private bool RemoveReadyConnection(ClientConnection connection)
+    private bool RemoveReadyConnection(ClientConnection connection, bool retainForStop = false)
     {
         lock (_poolGate)
         {
-            if (!_connections.Remove(connection))
+            if ((retainForStop && _poolStopping) || !_connections.Remove(connection))
                 return false;
             PublishReadySnapshotLocked();
             return true;

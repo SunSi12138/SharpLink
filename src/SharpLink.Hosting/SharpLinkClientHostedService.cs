@@ -53,23 +53,10 @@ internal sealed class SharpLinkClientHostedService(
     public Task StopAsync(CancellationToken cancellationToken)
     {
         accessor.Stop();
-        return BeginStop(cancellationToken, disposing: false);
+        return HostedClientShutdown.Begin(_lifecycleGate, ref _stopTask, StopCoreAsync, cancellationToken);
     }
 
-    private Task BeginStop(CancellationToken cancellationToken, bool disposing)
-    {
-        lock (_lifecycleGate)
-        {
-            if (_stopTask is not null)
-                return _stopTask;
-            var owner = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
-            _stopTask = owner.Task.Unwrap();
-            owner.SetResult(disposing ? DisposeCoreAsync() : StopCoreAsync(cancellationToken));
-            return _stopTask;
-        }
-    }
-
-    private async Task StopCoreAsync(CancellationToken cancellationToken)
+    private async Task StopCoreAsync()
     {
         var client = Interlocked.Exchange(ref _client, null);
         if (client is null)
@@ -77,34 +64,13 @@ internal sealed class SharpLinkClientHostedService(
             builder.DisposeUnbuiltResources();
             return;
         }
-
-        Exception? stopException = null;
-        try
-        {
-            await client.StopAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception exception)
-        {
-            stopException = exception;
-        }
-        try
-        {
-            await client.DisposeAsync().ConfigureAwait(false);
-        }
-        catch (Exception cleanupException)
-        {
-            if (stopException is not null)
-                throw new AggregateException(stopException, cleanupException);
-            throw;
-        }
-        if (stopException is not null)
-            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(stopException).Throw();
+        await HostedClientShutdown.StopAndDisposeAsync(client, static value => value.StopAsync()).ConfigureAwait(false);
     }
 
     public ValueTask DisposeAsync()
     {
         accessor.Stop();
-        return new ValueTask(BeginStop(CancellationToken.None, disposing: true));
+        return new ValueTask(HostedClientShutdown.Begin(_lifecycleGate, ref _stopTask, DisposeCoreAsync));
     }
 
     private async Task DisposeCoreAsync()

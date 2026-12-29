@@ -599,6 +599,11 @@ internal sealed partial class SharpLinkServer
             }
 
             payload = default;
+            if (handoff.Peer is { } peer)
+            {
+                peer.Queue(ref bindingUse, ref requestScope);
+                return Task.CompletedTask;
+            }
             if (handoff.State is { } detached)
             {
                 // The inner response owns the physical call. Its existing state now

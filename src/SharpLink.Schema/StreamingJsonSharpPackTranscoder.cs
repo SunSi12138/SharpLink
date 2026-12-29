@@ -65,6 +65,16 @@ public static partial class StreamingJsonSharpPackTranscoder
     {
         var t = types[index];
         var isNull = r.TokenType == JsonTokenType.Null;
+        if ((isNull || r.TokenType == JsonTokenType.StartObject) && IsImmutableArray(types, index))
+        {
+            // Keep null available to an enclosing Nullable<ImmutableArray<T>>.
+            if (isNull || !r.Read() || r.TokenType != JsonTokenType.PropertyName || !r.ValueTextEquals("$default"u8) ||
+                !r.Read() || r.TokenType != JsonTokenType.True || !r.Read() || r.TokenType != JsonTokenType.EndObject)
+                throw Invalid("Expected an immutable array value or an exact default marker.");
+            if (t.Kind == K.GeneratedArray) RpcGeneratedCodecWire.WriteCollectionCount(output, 0, true);
+            else Int32(output, -1);
+            return;
+        }
         switch (t.Kind)
         {
             case K.Bool: Byte(output, r.GetBoolean() ? (byte)1 : (byte)0); break;
@@ -155,6 +165,24 @@ public static partial class StreamingJsonSharpPackTranscoder
         }
     }
 
+    private static bool IsImmutableArray(IReadOnlyList<SchemaTypeDescriptor> types, int index)
+        => types is SharpLinkSchemaCodec.ValidatedTypeTable table
+            ? table.IsImmutableArray(index)
+            : ImmutableArraySchema.Matches(types, types[index]);
+
+    private static void WriteAbsentCollection(Utf8JsonWriter writer, IReadOnlyList<SchemaTypeDescriptor> types,
+        int index, bool nullable)
+    {
+        if (!IsImmutableArray(types, index))
+        {
+            WriteNull(writer, nullable);
+            return;
+        }
+        writer.WriteStartObject();
+        writer.WriteBoolean("$default"u8, true);
+        writer.WriteEndObject();
+    }
+
     private static void WriteNull(Utf8JsonWriter writer, bool allowed)
     {
         if (!allowed) throw Violation("Unexpected null in a non-nullable field or collection item.");
@@ -206,7 +234,7 @@ public static partial class StreamingJsonSharpPackTranscoder
                 break;
             case K.Bytes:
                 var length = input.Int32();
-                if (length == -1) WriteNull(w, nullable);
+                if (length == -1) WriteAbsentCollection(w, types, index, nullable);
                 else w.WriteBase64StringValue(input.Take(length));
                 break;
             case K.Nullable:
@@ -236,7 +264,7 @@ public static partial class StreamingJsonSharpPackTranscoder
             case K.Map:
             case K.GeneratedArray:
             case K.GeneratedMap:
-                ReadCollection(ref input, types, t, w, nullable);
+                ReadCollection(ref input, types, index, w, nullable);
                 break;
             case K.Struct:
             case K.Arguments:

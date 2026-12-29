@@ -7,9 +7,20 @@ public static class SharpLinkSchemaCodec
 {
     // Only decoder-owned tables have immutable backing storage, including every nested field list.
     // This lets repeated invocations use the original validated depth and type limits.
-    internal sealed class ValidatedTypeTable(SchemaTypeDescriptor[] types)
-        : System.Collections.ObjectModel.ReadOnlyCollection<SchemaTypeDescriptor>(types)
-    { }
+    internal sealed class ValidatedTypeTable : System.Collections.ObjectModel.ReadOnlyCollection<SchemaTypeDescriptor>
+    {
+        // A long generic name need only be compared once, even for a million default items.
+        private readonly bool[]? _immutableArrays;
+
+        internal ValidatedTypeTable(SchemaTypeDescriptor[] types) : base(types)
+        {
+            for (var i = 0; i < types.Length; i++)
+                if (ImmutableArraySchema.Matches(types, types[i]))
+                    (_immutableArrays ??= new bool[types.Length])[i] = true;
+        }
+
+        internal bool IsImmutableArray(int index) => _immutableArrays?[index] == true;
+    }
 
     /// <summary>Validates the schema and emits its canonical UTF-8 form, including all non-default annotations.</summary>
     public static byte[] Encode(SharpLinkContractSchema schema, SharpLinkSchemaValidationOptions? options = null)
