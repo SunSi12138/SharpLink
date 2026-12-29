@@ -5,6 +5,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="SharpLink.DynamicClient.Emit" />
     <ProjectReference Include="../SharpLink.Client/SharpLink.Client.csproj" />
     <ProjectReference Include="../SharpLink.Schema/SharpLink.Schema.csproj" />
   </ItemGroup>

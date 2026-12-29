@@ -92,8 +92,23 @@ internal sealed partial class ServiceRegistration
     internal SharpLinkSchemaEntry SchemaEntry =>
         new(_contractDescriptor.ContractId, _contractDescriptor.ContractName, RegisteredContractFingerprint);
 
-    internal ReadOnlySpan<byte> ReadGeneratedSchema()
-        => _schemaSource is { } source ? source.GetSchema(ContractType) : default;
+    internal bool TryReadGeneratedSchema(bool includeEnumMembers, int capacity, out ReadOnlySpan<byte> schema)
+    {
+        schema = default;
+        if (_schemaSource is not { } source) return true;
+        if (includeEnumMembers)
+        {
+            schema = source.GetSchemaWithEnumMembers(ContractType);
+            if (schema.Length <= capacity) return true;
+        }
+
+        // Only an optional declaration may be omitted. Never trim a document or
+        // silently hide an oversized publication from an otherwise valid list.
+        var original = source.GetSchema(ContractType);
+        if (original.Length > capacity || (original.IsEmpty && !schema.IsEmpty)) return false;
+        schema = original;
+        return true;
+    }
 }
 
 internal sealed partial class SharpLinkServer
@@ -147,14 +162,21 @@ internal sealed partial class SharpLinkServer
 
         var entries = new List<SharpLinkSchemaEntry>();
         ReadOnlyMemory<byte> document = default;
+        var includeEnumMembers = (connection.Session.NegotiatedCapabilities & ProtocolV2Capabilities.SchemaEnumMembers) != 0;
+        var replyCapacity = connection.Session.InventoryPayloadCapacity;
         foreach (var service in selected)
         {
-            var schema = service.ReadGeneratedSchema();
+            // List and Get must agree on whether a complete single-document reply can be sent.
+            var entry = service.SchemaEntry;
+            var capacity = Math.Min(policy.MaxSchemaBytes,
+                ContractBindingWire.GetSchemaDocumentCapacity(entry.ContractName, replyCapacity));
+            if (!service.TryReadGeneratedSchema(includeEnumMembers, capacity, out var schema))
+                return SchemaInventoryResult.Failure(SharpLinkErrorCode.ResourceExhausted);
             if (schema.IsEmpty)
                 continue;
-            if (schema.Length > policy.MaxSchemaBytes || entries.Count == policy.MaxContracts)
+            if (entries.Count == policy.MaxContracts)
                 return SchemaInventoryResult.Failure(SharpLinkErrorCode.ResourceExhausted);
-            entries.Add(service.SchemaEntry);
+            entries.Add(entry);
             if (contractId != 0)
                 document = schema.ToArray();
         }

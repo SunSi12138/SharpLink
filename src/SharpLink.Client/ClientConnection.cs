@@ -61,6 +61,10 @@ internal sealed partial class ClientConnection :
         EndpointGeneration = endpointGeneration;
     }
 
+    internal void OnTransportDisconnected(Exception? exception)
+        => _client.HandleConnectionFatalFailure(this,
+            exception ?? new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "Transport closed."));
+
     public RpcSession Session { get; }
     public OutboundPendingTable PendingCalls { get; }
     public string? EndpointId { get; }

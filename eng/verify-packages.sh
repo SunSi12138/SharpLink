@@ -36,19 +36,13 @@ if (( ${#package_files[@]} != 2 * ${#PACKAGES[@]} )); then
 fi
 
 for package_id in "${PACKAGES[@]}"; do
-  nupkg_candidates=("$ARTIFACT_DIR/$package_id."*.nupkg)
-  snupkg_candidates=("$ARTIFACT_DIR/$package_id."*.snupkg)
-  if [[ ${#nupkg_candidates[@]} -ne 1 || ! -f "${nupkg_candidates[0]}" ]]; then
-    echo "Expected exactly one $package_id nupkg in $ARTIFACT_DIR." >&2
+  # DynamicClient and DynamicClient.Emit share a prefix. Require both exact paths.
+  nupkg="$ARTIFACT_DIR/$package_id.$EXPECTED_VERSION.nupkg"
+  snupkg="$ARTIFACT_DIR/$package_id.$EXPECTED_VERSION.snupkg"
+  if [[ ! -f "$nupkg" || ! -f "$snupkg" ]]; then
+    echo "Missing $package_id $EXPECTED_VERSION package or symbols in $ARTIFACT_DIR." >&2
     exit 1
   fi
-  if [[ ${#snupkg_candidates[@]} -ne 1 || ! -f "${snupkg_candidates[0]}" ]]; then
-    echo "Expected exactly one $package_id snupkg in $ARTIFACT_DIR." >&2
-    exit 1
-  fi
-
-  nupkg="${nupkg_candidates[0]}"
-  snupkg="${snupkg_candidates[0]}"
   unzip -Z1 "$nupkg" | grep -Fx "sharplink-icon.png" >/dev/null
   python3 "$ROOT/eng/verify-package-identities.py" "$nupkg" "$snupkg" "$package_id" "$EXPECTED_VERSION" "$EXPECTED_COMMIT"
 done

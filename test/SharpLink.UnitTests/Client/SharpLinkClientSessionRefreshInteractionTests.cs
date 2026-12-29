@@ -75,7 +75,7 @@ public sealed class SharpLinkClientSessionRefreshInteractionTests
             lock (GetGate(owner, pool))
             {
                 var debt = GetField<Dictionary<ClientConnection, ProtocolV2SessionRefreshRequested>>(
-                    owner, "_sessionRefreshDebt");
+                    client, "_sessionRefreshDebt");
                 Ensure(advance
                         ? debt.TryGetValue(replacement, out var pending) &&
                           pending == new ProtocolV2SessionRefreshRequested(instance, 3)

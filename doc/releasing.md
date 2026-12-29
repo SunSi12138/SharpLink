@@ -7,14 +7,14 @@
 - NuGet 包版本由 `VersionPrefix` 和可选的 `VersionSuffix` 组成。稳定版不设置后缀；预发布版本可使用例如 `rc7` 的后缀。
 - `AssemblyVersion` 与 `FileVersion` 始终使用四段纯数字；预发布后缀只进入包版本和 `InformationalVersion`。
 - 冻结前更新 `CHANGELOG.md`、包引用示例和迁移说明。公开 API、线协议、生成代码、契约 Manifest 或默认行为的变化必须明确标注兼容性。
-- 4.0.0 用已发布的 3.3.0 做基线。在 `eng/release-versions.json` 和历史包清单中核对发布提交。`eng/compare-published-api.py` 从 NuGet.org 下载八个 3.3.0 签名包，在各自运行时上核对 .NET 10 和 11 的 DLL、程序集身份、公开 API 和类型转发。旧版实际清单应与冻结的 `eng/public-api/3.3.0` 一致。11 个新库包必须匹配 `eng/public-api/4.0.0`。新增的 Schema、DynamicClient 和 Interop.JsonRpc 无历史 DLL。旧库删除或移动成员时，逐项核对[迁移指南](migration.md)，用 `transition_digest` 绑定旧、新两份完整清单。未经核对的变化以及类型转发变化均应失败。
-- 4.0.0 使用 Generated API 6（`sharplink-4.0-api6-route64-schema-v1`）和 Protocol v3，minor 与最低兼容 minor 均为 0。3.0.0 到 3.3.0 使用 Generated API 5 和 Protocol v2。需要分别验证跨进程握手拒绝和进程内旧清单拒绝，同一主版本内仍要检查方法签名和必需能力。
-- `eng/verify-protocol-v2-cross-version.sh` 保留历史入口，验证当前 v3 的跨进程互通。用 `eng/verify-release-boundary.py` 运行[真实包边界验收](../test/fixtures/protocol-v2-cross-version/README.md)。分别检查 4.0.0、3.3.0、3.2.0、3.1.0、3.0.0 和 2.0.3 的自测，确认 4.0 与各旧版本的双向混连均被拒绝，并在独立宿主验证生成代码身份。发布前用冻结构建和原始哈希清单。NuGet 签名会改变包字节，发布后从公开源重新下载并使用独立清单复核。
+- 4.1.0 以已发布的 4.0.0 为基线。在 `eng/release-versions.json` 和历史包清单中核对发布提交。`eng/compare-published-api.py` 从 NuGet.org 下载 11 个 4.0.0 签名库包，在各自运行时上核对 .NET 10 和 11 的 DLL、程序集身份、公开 API 和类型转发。旧版实际清单应与冻结的 `eng/public-api/4.0.0` 一致。12 个候选库包必须匹配 `eng/public-api/4.1.0`。4.1.0 首次发布的可选 JIT 库 `SharpLink.DynamicClient.Emit` 没有历史包。现有库启用 NuGet 二进制兼容性检查，只允许经审核的 API 新增，已有成员删除、替换及类型转发变化均应失败。
+- 4.1.0 和 4.0.0 均使用 Generated API 6（`sharplink-4.0-api6-route64-schema-v1`）和 Protocol v3，minor 与最低兼容 minor 均为 0。3.0.0 到 3.3.0 使用 Generated API 5 和 Protocol v2。需要分别验证跨进程握手拒绝和进程内旧清单拒绝，同一主版本内仍要检查方法签名和必需能力。
+- `eng/verify-protocol-v2-cross-version.sh` 保留历史入口，验证当前 v3 的跨进程互通。用 `eng/verify-release-boundary.py` 运行[真实包边界验收](../test/fixtures/protocol-v2-cross-version/README.md)。分别检查 4.1.0、4.0.0、3.3.0、3.2.0、3.1.0、3.0.0 和 2.0.3 的自测。4.1.0 与 4.0.0 的双向混连均需通过五类 RPC，4.1.0 宿主须接受 4.0.0 生成物。4.1.0 与所有 v2 对端双向混连均应被拒绝，独立宿主须拒绝其生成物。发布前用冻结构建和原始哈希清单。NuGet 签名会改变包字节，发布后从公开源重新下载并使用独立清单复核。
 - Release Gate 的 `pack` 任务还使用同批 NuGet 包，在 Linux JIT 的两个独立进程之间执行一次真实热换代。新旧服务实现分开构建；同一物理连接上，原代理恢复后调用新实现，已开始的请求由旧实现完成。应用释放 R1 后，检查其程序集及可收集加载上下文已经回收，新实现和无关 RPC 仍可调用。运行证据在 `packaged-coordination` 工件中；此项是功能门禁，不计入换代延迟或 NativeAOT 动态加载验收。
 
 ## 复核同批构建出处
 
-先核对 Release Gate 的运行编号、尝试次数、冻结提交和工件摘要。下载同次成功的 `nuget-packages` 与 `packed-assembly-origin-<SHA>`，分别解出包目录和 `pack-origin.zip`，再将后者解压到空目录。内含编译时的 23 份原始 DLL（保留 `src/.../bin/Release` 路径）、22 个库包和符号文件的 `packages.sha256` 及 `provenance.json`。不要把包内 DLL 解到构建目录，也不要重新编译产品替代原件。
+先核对 Release Gate 的运行编号、尝试次数、冻结提交和工件摘要。下载同次成功的 `nuget-packages` 与 `packed-assembly-origin-<SHA>`，分别解出包目录和 `pack-origin.zip`，再将后者解压到空目录。内含编译时的 25 份原始 DLL（保留 `src/.../bin/Release` 路径）、24 个库包和符号文件的 `packages.sha256` 及 `provenance.json`。不要把包内 DLL 解到构建目录，也不要重新编译产品替代原件。
 
 在同一提交只构建核对工具后执行以下命令，输出目录须为新路径。实包 ALC 检查也用同一包目录，不另打包。
 
@@ -30,17 +30,17 @@ python3 eng/verify-public-api.py "$packages" --audit-hashes "$origin/packages.sh
 
 1. 强制还原并执行非增量 Release 构建，要求零警告、零错误。
 2. 执行 Generator、Unit、Integration 全套测试；Integration 必须覆盖真实传输、TLS/mTLS、认证授权、取消、deadline、流式背压、接入控制、优雅排空和故障恢复。
-3. 打包 11 个库和对应的符号，核对版本、依赖、仓库提交、XML 文档、portable PDB 和 SDK 内的生成器。`SharpLink.Cli` 单独打包为 .NET 工具。从 `sharplink-cli` 工件取工具包，与同次 `pack` 给出的 SHA-256 比对。按 [CLI 验收说明](cli.md)执行隔离安装、拉取和重新编译。
+3. 打包 12 个库和对应的符号，核对版本、依赖、仓库提交、XML 文档、portable PDB 和 SDK 内的生成器。`SharpLink.Cli` 单独打包为 .NET 工具。从 `sharplink-cli` 工件取工具包，与同次 `pack` 给出的 SHA-256 比对。按 [CLI 验收说明](cli.md)执行隔离安装、拉取和重新编译。
 4. 使用空 NuGet 缓存执行 `SharpLink.PackageSmoke`，避免项目引用或开发机缓存掩盖缺包。
 5. 在支持的平台执行独立进程 SharedMemory NativeAOT 验证。`interop-smoke` 在 Linux 上另验同连接双向回调、NativeAOT 动态客户端、Python 与 Node.js 对托管和原生网关的调用。
    - 发布门禁还直接运行以实际包发布的 NativeAOT 消费者：三个桌面平台验证 TCP，Linux 加验 SharedMemory。两端清单必须与同一条认证连接的本地注册一致；静态代理须在正常拒绝动态注册后继续可用。运行记录保留在各平台的 `packaged-trim` 工件中。
-6. 4.0.0 正式长稳只在 GitHub Actions 托管 Linux 上运行。对同一冻结 SHA 手动运行 [Nightly Regression](../.github/workflows/nightly.yml)，同时设置 `release_soak: true` 和 `release_soak_1h: true`，核对三份工件中的提交和实际时长：
+6. 4.1.0 正式长稳只在 GitHub Actions 托管 Linux 上运行。对同一冻结 SHA 手动运行 [Nightly Regression](../.github/workflows/nightly.yml)，同时设置 `release_soak: true` 和 `release_soak_1h: true`，核对三份工件中的提交和实际时长：
    - TCP 和 SharedMemory 并行各跑 60 分钟，每 2 分钟记录检查点。核对 `release-soak-60m-<transport>-<sha>` 中 `release-60m-<transport>.json` 的 `Commit`、`DurationSeconds`（3600）、`ActualElapsedSeconds`、`IsFinal`、`Status` 和 `ExitCode`；检查滚动重启、恢复和资源归零，不能以中途检查点代替最终报告。
    - 并行的 `generated-abi-dynamic-module-soak` 以 3600 秒为目标，每轮完整执行。核对 `summary.txt` 中的 `commit`、`duration_seconds`（至少 3600）及 `rounds`（至少一轮）。
    - Nightly 还会启动常规性能烟测和分配趋势，单独报告，另行记录针对性对照。[Release Gate](../.github/workflows/release-gate.yml) 的 120 秒 SharedMemory 烟测也不能抵销这两项长稳。
 
-   两个开关默认均关闭。只打开 `release_soak` 时仍为 10 分钟（ABI 600 秒），不替代 4.0.0 正式长稳；只打开 `release_soak_1h` 不生效，仍与日常定时任务一样运行两小时常规长稳。发布前等待三项全部通过；非注入错误、崩溃、恢复超时或资源泄漏须先处理。2.0.0 的异步验收例外不沿用。
-7. 分别记录 3.3.0 和 4.0.0 的分配矩阵、六项分配预算、千连接空闲占用与针对性性能对照。保留提交、机器、运行时、原始报告与复测原因，覆盖基础传输、重试、准入、流式、真实载荷与并发延迟。分别报告产品分配与进程总分配、托管驻留量与 RSS、物理核数与并发度。完整 JIT 与 NativeAOT 性能矩阵独立运行。
+   两个开关默认均关闭。只打开 `release_soak` 时仍为 10 分钟（ABI 600 秒），不替代 4.1.0 正式长稳；只打开 `release_soak_1h` 不生效，仍与日常定时任务一样运行两小时常规长稳。发布前等待三项全部通过；非注入错误、崩溃、恢复超时或资源泄漏须先处理。2.0.0 的异步验收例外不沿用。
+7. 分别记录 4.0.0 和 4.1.0 的分配矩阵、六项分配预算、千连接空闲占用与针对性性能对照。保留提交、机器、运行时、原始报告与复测原因，覆盖基础传输、重试、准入、流式、真实载荷与并发延迟。分别报告产品分配与进程总分配、托管驻留量与 RSS、物理核数与并发度。完整 JIT 与 NativeAOT 性能矩阵独立运行。
 8. 执行传递依赖漏洞和弃用扫描；高危漏洞或运行时可达的中危漏洞必须在发布前解决。
 
 ### 独立的完整性能矩阵
@@ -50,7 +50,7 @@ python3 eng/verify-public-api.py "$packages" --audit-hashes "$origin/packages.sh
 实际执行入口是 [`eng/run-performance-matrix.sh`](../eng/run-performance-matrix.sh)。其默认 tier 为 `smoke`、默认 runtime 为 `jit`，不能省略配置后把结果称为完整 JIT/NativeAOT 矩阵。完整候选在支持的平台使用：
 
 ```bash
-performance_root="$PWD/artifacts/performance/3.2/$(git rev-parse HEAD)"
+performance_root="$PWD/artifacts/performance/4.1/$(git rev-parse HEAD)"
 mkdir -p "$performance_root"
 performance_attempt="$(mktemp -d "$performance_root/attempt.XXXXXX")"
 SHARPLINK_MATRIX_TIER=full \
@@ -99,13 +99,13 @@ OneWay 矩阵测量本地发送队列在背压约束下接受请求的速率。�
 这一步由仓库和 NuGet.org 管理员在首次发布前完成一次，不能由本地提交代替：
 
 1. 在 GitHub 仓库 `Settings → Environments` 创建 `release` Environment；建议配置 Required reviewers，并添加环境 secret `NUGET_USER`，值为 NuGet.org profile username（不是邮箱，也不是 API key）。
-2. 在 [NuGet.org Trusted Publishing](https://www.nuget.org/account/trustedpublishing) 创建 policy：Repository Owner=`SunSi12138`、Repository=`SharpLink`、Workflow File=`release-gate.yml`、Environment=`release`。Policy 的个人或组织所有权必须与八个 SharpLink 包的实际 NuGet.org owner 一致。
+2. 在 [NuGet.org Trusted Publishing](https://www.nuget.org/account/trustedpublishing) 创建 policy：Repository Owner=`SunSi12138`、Repository=`SharpLink`、Workflow File=`release-gate.yml`、Environment=`release`。Policy 的个人或组织所有权必须与所有待发布 SharpLink 包的实际 NuGet.org owner 一致。
 3. 启用 GitHub Private vulnerability reporting、Dependabot alerts 与 dependency graph；首次合并 CodeQL workflow 后确认 Security 页面产生 C# 分析结果。把 `release-gate.yml` 设为标签发布前的必需检查。私有仓库的新 policy 需在其临时有效期内完成第一次成功发布。
 4. 在首次正式标签前先用本地 `dotnet pack Sharplink.slnx -c Release -o artifacts/nuget` 和 `./eng/verify-packages.sh artifacts/nuget` 检查包；只有 policy 与 Environment 都就绪后才推送发布标签。
 
 ## 发布与回滚
 
-`release-gate.yml` 仅在 `v*` 标签推送且全部必需检查通过时进入 `release` 环境。手动执行只验证。发布任务下载同次运行的库包、符号包和工具包，复核提交、版本、原包哈希及工具摘要，然后使用 NuGet.org OIDC Trusted Publishing。11 个库按 `python3 eng/package_inventory.py` 的依赖顺序发布，先 Client 再 Server，最后单独发布 `SharpLink.Cli`。发布后用空缓存核对所有库、符号及工具安装。
+`release-gate.yml` 仅在 `v*` 标签推送且全部必需检查通过时进入 `release` 环境。手动执行只验证。发布任务下载同次运行的库包、符号包和工具包，复核提交、版本、原包哈希及工具摘要，然后使用 NuGet.org OIDC Trusted Publishing。12 个库按 `python3 eng/package_inventory.py` 的依赖顺序发布，先 Client 再 Server，最后单独发布 `SharpLink.Cli`。发布后用空缓存核对所有库、符号及工具安装。
 
 NuGet 包不可覆盖或删除来替代修复。若发布内容有缺陷：
 

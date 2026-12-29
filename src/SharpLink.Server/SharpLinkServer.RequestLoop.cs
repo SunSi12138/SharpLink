@@ -33,7 +33,8 @@ internal sealed partial class SharpLinkServer
         // Losing a pooled generation is not a terminal decision. Retry current ownership;
         // removal falls back to ordinary existing-route handling, never terminal abandonment.
         var retries = 0;
-        while (!callLease.TryAcquire())
+        StreamProgressClaim claim;
+        while ((claim = callLease.BeginStreamProgress()) == StreamProgressClaim.Stale)
         {
             if (++retries > 3)
                 throw new SharpLinkException(SharpLinkErrorCode.ConnectionClosed,
@@ -47,6 +48,11 @@ internal sealed partial class SharpLinkServer
             }
         }
         hasOwningCallState = true;
+        if (claim == StreamProgressClaim.Accepted)
+        {
+            terminalOwner = default;
+            return true;
+        }
 
         var releaseLease = true;
         try

@@ -631,6 +631,8 @@ public partial class RpcGenerator
             {
                 "System.Half" => "half/fixed2/v1",
                 "System.Text.Rune" => "rune/fixed4/v1",
+                PortableTimestampType => "timestamp-utc-ticks-le/fixed8/v1",
+                PortableUuidType => "uuid-rfc4122/fixed16/v1",
                 "System.Guid" => "guid/fixed16/v1",
                 "System.DateTimeOffset" => "datetime-offset/root-ticks-i64le-offset-minutes-i16le/v1",
                 "System.DateTime" => "datetime/fixed8/v1",

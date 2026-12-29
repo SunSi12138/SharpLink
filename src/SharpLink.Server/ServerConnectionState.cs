@@ -62,6 +62,8 @@ internal sealed partial class ServerConnectionState
     }
 
     internal RpcSession Session { get; }
+    // Set once before any handshake, overflow or cold binding can install a route.
+    internal bool PortableOnly { get; set; }
     internal Guid VersionSessionIdentity { get; } = Guid.NewGuid();
     internal ServerPreparedBindings PreparedBindings { get; } = new();
 
@@ -170,7 +172,17 @@ internal sealed partial class ServerConnectionState
         if (LifecycleState != ServerConnectionLifecycleState.Ready)
             return false;
 
-        Volatile.Write(ref _lastAcceptedRequestId, requestId);
+        // Concurrent callers can allocate their IDs in a different order from
+        // publication. GoAway must never exclude an already accepted request.
+        // Publish before rechecking the drain cut, even across the sign bit.
+        var seen = Volatile.Read(ref _lastAcceptedRequestId);
+        while (unchecked((ulong)requestId) > unchecked((ulong)seen))
+        {
+            var previous = Interlocked.CompareExchange(ref _lastAcceptedRequestId, requestId, seen);
+            if (previous == seen)
+                break;
+            seen = previous;
+        }
         return LifecycleState == ServerConnectionLifecycleState.Ready;
     }
 

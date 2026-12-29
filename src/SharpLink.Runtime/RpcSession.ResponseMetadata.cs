@@ -12,7 +12,8 @@ internal sealed partial class RpcSession
         var store = Volatile.Read(ref _responseMetadata);
         if (store is null)
         {
-            var created = new ResponseMetadataStore(RuntimeContext.Protocol.MaxMetadataBytes);
+            var created = new ResponseMetadataStore(RuntimeContext.Protocol.MaxMetadataBytes,
+                RuntimeContext.FlowControl.MaxConcurrentCallsPerConnection);
             store = Interlocked.CompareExchange(ref _responseMetadata, created, null) ?? created;
         }
         var trailers = kind is RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming;
@@ -84,7 +85,7 @@ internal sealed partial class RpcSession
         }
     }
 
-    private sealed class ResponseMetadataStore(int limit)
+    private sealed class ResponseMetadataStore(int limit, int maxRetainedSlots)
     {
         private readonly Lock _gate = new();
         private readonly Dictionary<long, ResponseMetadataSlot> _active = new();
@@ -110,7 +111,9 @@ internal sealed partial class RpcSession
                 if (!_active.Remove(id, out var slot))
                     return;
                 slot.Close(null);
-                if (_idle.Count < 32 && slot.Generation != long.MaxValue)
+                // Reuse the observed concurrency up to the configured connection limit.
+                // Close already detached the encoded bytes, even for an aborted call.
+                if (_idle.Count < maxRetainedSlots && slot.Generation != long.MaxValue)
                     _idle.Push(slot);
             }
         }

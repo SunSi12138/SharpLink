@@ -1,10 +1,33 @@
-# SharpLink 4.0 Portable Wire Profile
+# SharpLink Portable Wire Profile
 
 本文面向直接连接 SharpLink 原生二进制端口的实现者。它定义 Protocol v3（minor 0）中一组可逐字节实现的 SharpPack 数据类型，并说明如何把它们放入调用帧。会话生命周期、部署上限、压缩及反向会话见 [Protocol v3](protocol-v3.md)。使用 HTTP、WebSocket 或 stdio 的应用可直接接入 [JSON-RPC 网关](json-rpc.md)。
 
-**4.0 握手没有独立的 Portable 能力位。** 握手成功只确认双方协商的会话能力。应用须取得匹配的契约描述，逐方法检查请求、返回值和流元素的全部可达类型。双方使用同一种逻辑类型，也可能选用不同的 Codec。
+**仅实现可移植类型的客户端应在握手时要求 `PortableOnly`。** 4.1 服务端会在分配路由前核对整个契约。客户端仍须取得可信的 Schema 并核对程序集指纹。握手不会自动切换业务 Codec，也不会开放远程 Schema 查询。
 
 建议从无压缩的正向普通调用开始。准备好一份可信的 Schema 和对应程序集指纹，完成握手，读取契约清单，取得方法路由，再按 Schema 编码请求。收到响应后用请求 ID 找回方法描述，按标志解析错误或返回值。只在实现相应状态机后声明其他可选能力。
+
+## 选择会话模式
+
+4.1 保留 v3 minor 0 的帧头和载荷。能力位从最低位 0 开始编号。
+
+| 握手选择 | 语义 |
+|---|---|
+| 位 12 `DotNetExtensions`，`0x1000` | 双方接受 .NET 扩展布局。4.1 .NET 客户端默认将此位放入支持集合，具体布局由契约决定 |
+| 位 13 `PortableOnly`，`0x2000` | 拨号端必须同时放入支持集合与必需集合，并排除位 12 和位 11（反向 RPC）。冲突提议按 `ProtocolViolation` 处理 |
+| 两位均未选定 | 兼容 4.0。对端可能继续使用扩展类型，不能据此推断可移植性 |
+
+只实现普通调用时，把 `supported` 和 `required` 都设为 `0x2020`（契约清单及严格模式）。4.0 端点会忽略未知可选位，拒绝未知必需位。严格模式下，拒绝缺少必需位的成功响应，也不要清除必需位重试。服务端可设置同一选项，只接受要求严格模式的客户端。
+
+```csharp
+// 在客户端或服务端构建时配置
+builder.UseProtocol(options => options.RequirePortableWireProfile = true);
+
+// 使用 SharpLink.Schema 在本地检查一份生成的契约
+var schema = SharpLinkSchemaCodec.Decode(SharpLinkGeneratedSchemas.Get<IMyContract>());
+SharpLinkPortableWireProfile.Validate(schema);
+```
+
+服务端使用 4.1 生成器为 `[SharpLinkDiscoverable]` 契约生成的标记。任一方法、参数、返回值或流元素含扩展类型，或生成物没有证明时，握手绑定和独立 Bind 都会返回 `Incompatible`。声明为必需的契约绑定失败会阻止连接就绪。即使只请求部分方法，也要整个契约合格。可将跨语言接口独立成一个契约。检查混合目录中的单个方法时可调用 `SharpLinkPortableWireProfile.ValidateMethod(schema, methodId)`，它会检查整个图的结构，再检查该方法所有可达类型。
 
 ## 记法和帧头
 
@@ -25,7 +48,7 @@
 
 正向调用使用非零奇数 ID，例如依次分配 1、3、5。同一调用的响应、取消、流帧和窗口更新沿用该 ID。独立 Bind 使用另一组非零序号，在同一物理连接上按实际发送顺序严格递增。并发绑定时可在串行写帧时分配序号，避免先发 2 后发 1。失败的绑定也会消耗序号。握手、心跳、清单、释放、撤销和 GoAway 均使用 ID 0。
 
-优先级按帧类型选择。握手、心跳、健康检查、取消、窗口更新和 GoAway 用 0，Response 用 1，Request、OneWayInputRequest、清单及绑定相关帧用 2，StreamData 与 StreamComplete 用 3。
+优先级按帧类型选择。握手、心跳、健康检查、取消、窗口更新和 GoAway 用 0，Response 用 1，Request、OneWayInputRequest、清单及绑定相关帧用 2，StreamData 与 StreamComplete 用 3。优先级只提示发送调度。接收端容许低两位的其他组合，按帧类型和调用状态处理。
 
 ## 握手与路由
 
@@ -43,8 +66,8 @@
 | 可选绑定扩展 | 所需契约数 `u16`、反向摘要数 `u16`，随后是两组条目 | 回执数 `u16`，随后是各项 BindAck |
 
 - 每次最多声明 16 个不同的压缩配置，标识为 1 至 64 个可见 ASCII 字节（`0x21` 至 `0x7E`）。支持集合中的压缩位必须与配置列表是否非空一致。无压缩时清除此位，配置数量写 0。无反向 RPC 时反向摘要数写 0。两组声明都为空时省略整个绑定扩展。没有回执时也省略整个响应扩展。
-- 从最低位起，能力位 0 至 5 分别为元数据、压缩、流控、健康检查、取消原因、契约清单。必需集合须为支持集合的子集，选定集合须包含全部必需位且不得超出支持集合。
-- 本文的调用流程依赖契约清单。支持集合和必需集合都要包含 `0x20`，并在成功响应中核对该位。未协商此能力时服务端不会发送清单。最小普通调用可用 `supported = required = 32`，响应压缩偏好的代次和允许标志都写 0。帧向量用 `supported = 61` 和 `required = 32`，还支持元数据、流控、健康检查及取消原因。
+- 能力位 0 至 5 分别为元数据、压缩、流控、健康检查、取消原因、契约清单。位 6 为会话刷新，7 至 10 为版本协调，11 为反向 RPC，12、13 见上表，14 为枚举成员描述，15 为 GoAway 请求界限。必需集合须为支持集合的子集，选定集合须包含全部必需位且不得超出支持集合。
+- 本文的调用流程依赖契约清单。支持集合和必需集合都要包含 `0x20`，并在成功响应中核对该位。未协商此能力时服务端不会发送清单。4.0 兼容模式的最小普通调用可用 `supported = required = 32`，响应压缩偏好的代次和允许标志都写 0。帧向量用 `supported = 61` 和 `required = 32`，还支持元数据、流控、健康检查及取消原因。
 - 版本和三个限制各取双方较小值。两个窗口均为正，连接窗口至少等于流窗口。默认窗口分别为 1 MiB 和 16 MiB。认证载荷与元数据块的本地长度限制默认各为 16 KiB。
 - 握手附带的每个所需契约为下文的 48 字节绑定基础字段、必需标志 `u8`（0 或 1）、方法数 `u16` 和对应的方法签名。每个反向摘要仅含 48 字节基础字段。两组中目标版本均须写 24 个零字节，每组内契约 ID 不得重复。默认两组合计最多 256 个契约，所附方法总数也最多 256 个。
 - 在握手中绑定含方法的契约时，必须列出要绑定的方法签名，即使指纹完全匹配也不能填零个方法。若想只凭精确指纹取得全部方法，可省略握手绑定扩展，收到清单后再发独立 Bind。
@@ -188,8 +211,8 @@ Schema 是一份 UTF-8 JSON 对象。以 [Schema 向量](../test/SharpLink.UnitT
 
 假设已取得目标契约的 Schema 和程序集指纹，所选普通方法只有一个直接内联的 Int32 参数，返回 Int32。下面从新连接开始，省略握手绑定扩展。
 
-1. 发送 HandshakeRequest，minor 为 0，两个能力集合均为 32。帧载荷上限、流窗口和连接窗口依次写 4 MiB、1 MiB 和 16 MiB 的字节数。响应压缩代次、允许标志和压缩配置数量都写 0。按服务端要求填写认证段，若允许空凭据则最后只写一个 0，此时握手载荷为 41 字节。
-2. 检查 HandshakeResponse 成功且选定了契约清单能力。读到 ContractManifest 后，按契约 ID 核对指纹。
+1. 发送 HandshakeRequest，minor 为 0，两个能力集合均为 `0x2020`。帧载荷上限、流窗口和连接窗口依次写 4 MiB、1 MiB 和 16 MiB 的字节数。响应压缩代次、允许标志和压缩配置数量都写 0。按服务端要求填写认证段，若允许空凭据则最后只写一个 0，此时握手载荷为 41 字节。
+2. 检查 HandshakeResponse 成功且选定能力等于 `0x2020`。读到 ContractManifest 后，按契约 ID 核对指纹。
 3. 发送事务 ID 为 1 的 Bind，载荷为契约 ID、指纹和 24 个零字节，共 48 字节。核对 BindAck 成功，从中按所选方法的 `methodId` 查得 `routeId`。
 4. 发送调用 ID 为 1 的 Request，标志为 `0x80`，载荷为刚取得的 8 字节路由和 `d6ffffff`。等待调用 ID 为 1 的 Response，若有 Error 则读错误结构，成功时按 Int32 读取 4 字节返回值。
 
@@ -224,8 +247,8 @@ Schema 是一份 UTF-8 JSON 对象。以 [Schema 向量](../test/SharpLink.UnitT
 
 本手册限定在上文定义的类型编号 1 至 21 及其组合。以下差异需要在选择方法前识别。
 
-- 生成器对 CLR `DateTime`、`Guid` 分别给出 `DotNetDateTime (28)`、`DotNetGuid (29)`，标为不可移植。前者含 CLR Kind 位，后者采用混合字节序。即使业务值表示同一时刻或同一标识，也只能在 Schema 明确声明 20 或 21 时使用本文的 Timestamp 或 Uuid。
-- `GeneratedStruct` 至 `GeneratedNullable`（22 至 27）和 `BuiltInNullable (30)` 有各自的编码。即使 `isPortable` 为真，也不能直接按本文的 SharpPack 子集读取。例如 `GeneratedString (24)` 以字节长度开头，内容为 UTF-16LE。业务接口里出现普通字符串时就可能使用此类型。
+- 生成器对 CLR `DateTime`、`Guid` 分别给出 `DotNetDateTime (28)`、`DotNetGuid (29)`，标为不可移植。前者含 CLR Kind 位，后者采用混合字节序。即使业务值表示同一时刻或同一标识，也只能在 Schema 明确声明 20 或 21 时使用本文的 Timestamp 或 Uuid。C# 方法签名可选用 [PortableTimestamp 和 PortableUuid](portable-scalars.md)。
+- `GeneratedStruct` 至 `GeneratedNullable`（22 至 27）和 `BuiltInNullable (30)` 有各自的编码。即使 `isPortable` 为真，也不能直接按本文的 SharpPack 子集读取。例如 `GeneratedString (24)` 以字节长度开头，内容为 UTF-16LE。业务接口里出现普通字符串时就可能使用此类型。4.1 生成器会把这些类型以及引用它们的节点标为不可移植。可将字符串放在使用 SharpPack 顺序布局的对象内，并核对生成的成员类型为 5。
 - `UnsafeBlit`、依赖宿主内存布局的对象、没有明确描述的自定义 Codec、联合类型和递归类型均不在此范围。不要以相似类型代替或把 JSON 字节直接送进原生业务载荷。契约作者可参阅[契约与编解码器](contracts-and-codecs.md)。
 
 两份向量可以独立用于编码和解码核对。比较十六进制解出的字节，忽略字母大小写。
@@ -236,3 +259,15 @@ Schema 是一份 UTF-8 JSON 对象。以 [Schema 向量](../test/SharpLink.UnitT
 | [schema-v3.json](../test/SharpLink.UnitTests/Protocol/Vectors/schema-v3.json) | `format` 为 `sharplink.portable.schema.v3`。读取 `schema`，逐项用 `typeIndex` 将 `value` 编为 `hex`，再反向解码。这里没有帧头和路由，JSON 中的 64 位整数须无损读取 |
 
 每个向量是独立样本。示例身份值只适用于向量，帧列表也不代表可直接重放的会话。向量可用于检查字节布局，实际接入还需同目标服务核对身份、协商、绑定、流控、取消及断线后的重新建连行为。
+
+### 用独立客户端验证
+
+[Python 3.9+ 示例](../test/SharpLink.UnitTests/Protocol/Vectors/portable_v3.py) 只使用标准库。以下命令在仓库根目录执行。第一条根据向量的结构化字段独立编码并逐字节比对。第二条启动本地测试服务，向 Python 传入生成的 Schema 和指纹，经 TCP 完成严格握手、清单核验、拒绝扩展契约、绑定、调用和释放。
+
+```sh
+python3 test/SharpLink.UnitTests/Protocol/Vectors/portable_v3.py
+SHARPLINK_PORTABLE_PYTHON=python3 dotnet run --project test/SharpLink.IntegrationTests -c Release -- \
+  --treenode-filter '/*/*/PortableWireProfileTests/*'
+```
+
+未设置环境变量时，集成测试仅运行 .NET 客户端。示例限定在回环地址、固定测试数据和单次会话，未实现生产环境需要的认证、重连、流控及并发调用。

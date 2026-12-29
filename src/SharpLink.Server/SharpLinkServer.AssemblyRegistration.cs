@@ -53,7 +53,8 @@ internal sealed partial class SharpLinkServer
                     currentModules = [.. _dynamicModules.Values.Where(module => !_detachedModuleServices.TryGetValue(module, out _))];
                 }
 
-                codecRegistration = _runtimeContext.PrepareGeneratedManifest(manifest!);
+                codecRegistration = _runtimeContext.PrepareEndpointManifest(manifest!);
+                manifest = codecRegistration.Manifest;
                 var module = new SharpLinkDynamicModule(assembly, manifest!, codecRegistration);
                 var candidate = BuildRegistrationCandidate(
                     manifest!, module, currentServices, currentModules, currentCodecs: null, out var error);
@@ -102,7 +103,7 @@ internal sealed partial class SharpLinkServer
 
                         var nextNPublication = checked(_bindingPublicationGeneration + 1);
                         if (generation != _registryGeneration ||
-                            !_runtimeContext.TryPublishGeneratedCodecs(candidate.Codecs, codecRegistration))
+                            !_runtimeContext.TryPublishEndpointCodecs(candidate.Codecs, pending: codecRegistration))
                         {
                             retry = true;
                         }
@@ -262,7 +263,8 @@ internal sealed partial class SharpLinkServer
                     retainedCodecs = stageCanary ? _runtimeContext.CreateGeneratedCodecSnapshot() : CreateCodecSnapshotWithout(oldModule);
                 }
 
-                codecRegistration = _runtimeContext.PrepareGeneratedManifest(manifest!);
+                codecRegistration = _runtimeContext.PrepareEndpointManifest(manifest!);
+                manifest = codecRegistration.Manifest;
                 newModule = new SharpLinkDynamicModule(newAssembly, manifest!, codecRegistration);
                 var candidate = BuildRegistrationCandidate(
                     manifest!, newModule, retainedServices, currentModules, retainedCodecs, out var error);
@@ -343,7 +345,7 @@ internal sealed partial class SharpLinkServer
                         var nextNPublication = coordinated is null
                             ? checked(_bindingPublicationGeneration + 1) : newModule.VersionPublication;
                         if (generation != _registryGeneration ||
-                            !_runtimeContext.TryPublishGeneratedCodecs(candidate.Codecs, codecRegistration))
+                            !_runtimeContext.TryPublishEndpointCodecs(candidate.Codecs, pending: codecRegistration))
                         {
                             retry = true;
                         }
@@ -608,7 +610,7 @@ internal sealed partial class SharpLinkServer
             throw new AggregateException(failures);
     }
 
-    private static void DisposeRegistrationCandidate(
+    private void DisposeRegistrationCandidate(
         IReadOnlyDictionary<long, ServiceRegistration>? candidateServices,
         IReadOnlyDictionary<long, ServiceRegistration>? retainedServices,
         RpcGeneratedManifestRegistration? codecRegistration)
@@ -627,7 +629,7 @@ internal sealed partial class SharpLinkServer
         }
         try
         {
-            codecRegistration?.Dispose();
+            _runtimeContext.AbandonEndpointManifest(codecRegistration);
         }
         catch (Exception exception)
         {

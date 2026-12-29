@@ -100,7 +100,8 @@ internal sealed partial class SharpLinkServer
         ScheduleContractManifestPublish();
     }
 
-    private bool TryResolveGenerationLocked(ContractBind bind, out ServiceRegistration service)
+    private bool TryResolveGenerationLocked(ContractBind bind, out ServiceRegistration service,
+        ReadOnlySpan<HandshakeMethod> methods = default)
     {
         if (!Volatile.Read(ref _services).TryGetValue(bind.Contract, out service!))
             return false;
@@ -112,13 +113,18 @@ internal sealed partial class SharpLinkServer
             return false;
         foreach (var previous in originals)
         {
-            if (previous.GenerationContractId == bind.Contract &&
-                (bind.Expected == previous.VersionTarget ||
-                 bind.Expected == default && previous.RegisteredContractFingerprint == bind.Hash))
-            {
+            if (previous.GenerationContractId != bind.Contract)
+                continue;
+
+            // An older subset can have a third assembly fingerprint. Its first
+            // call must not bypass local rollout policy simply because R2 is
+            // advertised. Exact targets and R2-only declarations still reach R2.
+            if (bind.Expected == previous.VersionTarget ||
+                bind.Expected == default && (previous.RegisteredContractFingerprint == bind.Hash ||
+                    service.RegisteredContractFingerprint != bind.Hash && !methods.IsEmpty &&
+                    previous.IsHandshakeCompatible(methods, sameFingerprint: false)))
                 service = previous;
-                break;
-            }
+            break;
         }
         return true;
     }

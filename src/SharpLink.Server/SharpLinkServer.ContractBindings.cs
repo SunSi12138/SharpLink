@@ -38,8 +38,10 @@ internal sealed partial class SharpLinkServer
         if (CurrentState != ServerState.Running ||
             connection.LifecycleState is not (ServerConnectionLifecycleState.Handshaking or ServerConnectionLifecycleState.Ready))
             return ack;
-        if (!TryResolveGenerationLocked(bind, out var service))
+        if (!TryResolveGenerationLocked(bind, out var service, methods))
             return ack with { Status = ContractBindStatus.Missing };
+        if (connection.PortableOnly && !service.IsPortableContract)
+            return ack with { Status = ContractBindStatus.Incompatible };
         if (!service.IsHandshakeCompatible(methods, service.AcceptsGenerationFingerprint(bind.Hash)))
             return ack with { Status = ContractBindStatus.Incompatible };
         var target = service.VersionTarget;
@@ -149,15 +151,26 @@ internal sealed partial class SharpLinkServer
 // bounded scalar changes; existing user work is always outside it.
 internal sealed class ServerPreparedBindings
 {
-    private const int InitialSlotCount = 4;
+    private const int InitialSlotCount = 1;
     private readonly Lock _gate = new();
     private Slot[]? _slots;
     // A Use pins its binding index until Return, so static admission can read its
     // open bit without holding the table gate even while the slot array grows.
-    private readonly ulong[] _openSlots = new ulong[ContractBindingWire.BindingLimit / 64];
+    // Keep the first word at a stable address. Growing the binding table must
+    // never copy a live bit away from a concurrent static admission reader.
+    private ulong _openSlots;
+    private ulong[]? _additionalOpenSlots;
     private RpcRouteTable<MethodTarget>? _routes;
     private ulong[]? _retiredGenerations;
-    private sealed record MethodTarget(long BindingId, PreparedMethodFacts Facts);
+    // The binding owns the retirement chain. The wire receipt can be collected
+    // immediately after encoding. No target points back to a collectible registration.
+    private sealed class MethodTarget(long bindingId, int executorSlot, MethodTarget? previous)
+    {
+        internal readonly long BindingId = bindingId;
+        internal readonly int ExecutorSlot = executorSlot;
+        internal readonly MethodTarget? Previous = previous;
+        internal RpcRouteId Route;
+    }
     private ulong _operation;
     private bool _publishingInvalidations;
     private bool _closed;
@@ -168,7 +181,7 @@ internal sealed class ServerPreparedBindings
         internal VersionTarget Target;
         internal uint Incarnation;
         internal uint PendingInvalidation;
-        internal RpcMethodRoute[]? Routes;
+        internal MethodTarget? LastRoute;
         internal int Users;
         internal bool Occupied;
     }
@@ -210,6 +223,8 @@ internal sealed class ServerPreparedBindings
                 // selection of every borrowed slot at its original index.
                 var expanded = new Slot[Math.Min(index * 2, ContractBindingWire.BindingLimit)];
                 slots.AsSpan().CopyTo(expanded);
+                if (index == 64)
+                    _additionalOpenSlots = new ulong[(ContractBindingWire.BindingLimit - 1) / 64];
                 Volatile.Write(ref _slots, expanded);
                 slots = expanded;
             }
@@ -225,43 +240,48 @@ internal sealed class ServerPreparedBindings
                 bindingId = 0;
                 return false;
             }
-            routes = new RpcMethodRoute[count];
+            MethodTarget? lastRoute = null;
             if (count > 0)
             {
+                routes = new RpcMethodRoute[count];
                 var table = _routes ??= new RpcRouteTable<MethodTarget>(ContractBindingWire.MaxMethodRoutes);
                 var allocated = 0;
                 try
                 {
                     if (requested is null)
                     {
-                        foreach (var (method, facts) in methods)
+                        foreach (var (method, executorSlot) in methods)
                         {
-                            var id = table.Allocate(new MethodTarget(bindingId, facts));
-                            routes[allocated++] = new(method, id);
+                            var target = new MethodTarget(bindingId, executorSlot, lastRoute);
+                            target.Route = table.Allocate(target);
+                            lastRoute = target;
+                            routes[allocated++] = new(method, target.Route);
                         }
                     }
                     else
                     {
                         foreach (var method in requested)
                         {
-                            var id = table.Allocate(new MethodTarget(bindingId, methods[method]));
-                            routes[allocated++] = new(method, id);
+                            var target = new MethodTarget(bindingId, methods[method], lastRoute);
+                            target.Route = table.Allocate(target);
+                            lastRoute = target;
+                            routes[allocated++] = new(method, target.Route);
                         }
                     }
                 }
                 catch
                 {
-                    for (var i = 0; i < allocated; i++)
-                        table.TryRelease(routes[i].RouteId);
+                    for (var target = lastRoute; target is not null; target = target.Previous)
+                        table.TryRelease(target.Route);
                     throw;
                 }
             }
             entry.Service = new(service);
             entry.Target = service.VersionTarget;
-            entry.Routes = routes;
+            entry.LastRoute = lastRoute;
             entry.Occupied = true;
             entry.Incarnation++;
-            ref var word = ref _openSlots[index >> 6];
+            ref var word = ref OpenWord(index);
             Volatile.Write(ref word, word | SlotBit(index));
             return true;
         }
@@ -317,7 +337,7 @@ internal sealed class ServerPreparedBindings
                     return default;
                 checked { entry.Users++; }
                 use = new(this, target.BindingId);
-                return new(registration.ForDispatch(target.Facts), registration.ModuleCancellation,
+                return new(registration.ForDispatch(target.ExecutorSlot), registration.ModuleCancellation,
                     IsBound: true, registration.AcceptsCalls, HasMethod: true);
             }
         }
@@ -332,23 +352,24 @@ internal sealed class ServerPreparedBindings
 
     private void CloseSlot(int index)
     {
-        ref var word = ref _openSlots[index >> 6];
+        ref var word = ref OpenWord(index);
         Volatile.Write(ref word, word & ~SlotBit(index));
         ref var entry = ref _slots![index];
-        if (entry.Routes is { } routes)
+        while (entry.LastRoute is { } route)
         {
-            foreach (var method in routes)
+            var id = route.Route;
+            var slot = (int)id.SlotIndex;
+            if (_retiredGenerations is null || slot >= _retiredGenerations.Length)
             {
-                var id = method.RouteId;
-                var slot = (int)id.SlotIndex;
-                if (_retiredGenerations is null || slot >= _retiredGenerations.Length)
-                    Array.Resize(ref _retiredGenerations, Math.Max(16, (slot + 1) * 2));
-                _retiredGenerations[slot] = id.Generation;
-                // All method lookups and lease returns occur inside _gate.
-                if (!_routes!.TryRelease(id))
-                    throw new InvalidOperationException("A retiring method route still has a pending lookup.");
+                var capacity = Math.Min(ContractBindingWire.MaxMethodRoutes + 1,
+                    Math.Max(slot + 1, (_retiredGenerations?.Length ?? 2) * 2));
+                Array.Resize(ref _retiredGenerations, capacity);
             }
-            entry.Routes = null;
+            _retiredGenerations[slot] = id.Generation;
+            // All method lookups and lease returns occur inside _gate.
+            if (!_routes!.TryRelease(id))
+                throw new InvalidOperationException("A retiring method route still has a pending lookup.");
+            entry.LastRoute = route.Previous;
         }
         ReclaimRetiredIfIdle(ref entry);
     }
@@ -377,8 +398,10 @@ internal sealed class ServerPreparedBindings
         lock (_gate)
         {
             _closed = true;
-            for (var i = 0; i < _openSlots.Length; i++)
-                Volatile.Write(ref _openSlots[i], 0);
+            Volatile.Write(ref _openSlots, 0);
+            if (_additionalOpenSlots is { } additional)
+                for (var i = 0; i < additional.Length; i++)
+                    Volatile.Write(ref additional[i], 0);
             _routes?.ClearAll();
             _routes = null;
             _retiredGenerations = null;
@@ -389,7 +412,7 @@ internal sealed class ServerPreparedBindings
                 // The closed peer cannot consume new invalidations. Physical borrowers
                 // still return their exact original slot through Return.
                 entry.PendingInvalidation = 0;
-                entry.Routes = null;
+                entry.LastRoute = null;
                 ReclaimRetiredIfIdle(ref entry);
             }
         }
@@ -453,12 +476,15 @@ internal sealed class ServerPreparedBindings
 
     private static ulong SlotBit(int index) => 1UL << (index & 63);
 
-    private bool IsOpenUnderGate(int index) => (_openSlots[index >> 6] & SlotBit(index)) != 0;
+    private ref ulong OpenWord(int index)
+        => ref (index < 64 ? ref _openSlots : ref _additionalOpenSlots![(index >> 6) - 1]);
+
+    private bool IsOpenUnderGate(int index) => (OpenWord(index) & SlotBit(index)) != 0;
 
     private bool CanPrepareDispatch(long bindingId)
     {
         var index = ContractBindingWire.SlotIndex(bindingId);
-        return (Volatile.Read(ref _openSlots[index >> 6]) & SlotBit(index)) != 0;
+        return (Volatile.Read(ref OpenWord(index)) & SlotBit(index)) != 0;
     }
 
     private bool TryEnterExecution(long bindingId, bool isStream, out ServiceRegistration registration,

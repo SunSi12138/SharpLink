@@ -161,6 +161,16 @@ public sealed partial class SharpLinkDynamicClient
         };
     }
 
+    // Optional JIT clients share exactly the discovery, invocation shape and session owner checks above.
+    internal (IRpcContractChannel Channel, RpcMethodDescriptor Invocation, SchemaMethodDescriptor Schema)
+        ResolveUnary(string name, CancellationToken cancellationToken)
+    {
+        var method = Resolve(name, false, false, cancellationToken);
+        return (_channel, method.Invocation, method.Schema);
+    }
+
+    internal static IRpcCodec<SharpLinkNoResponse> Acknowledgement => AckCodec.Instance;
+
     private Method Resolve(string name, bool input, bool output, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();

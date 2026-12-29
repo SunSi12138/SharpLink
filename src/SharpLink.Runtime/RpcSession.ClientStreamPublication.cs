@@ -307,23 +307,13 @@ internal sealed partial class RpcSession
             return false;
         }
         writer = RentSizedStreamItemFrameWriter(encodedBytes);
-        using (writer.BeginPacketScope(
-                   ProtocolV2FrameType.StreamData,
-                   ProtocolV2FrameFlags.None,
-                   unchecked((ulong)requestId)))
+        WriteStreamPrefix(writer, requestId, streamId, encodedBytes);
+        sizedCodec.SerializeSized(item, writer, encodedBytes, sizedSnapshot);
+        if (sizedSnapshot is not null)
         {
-            writer.GetSpan(sizeof(ushort) + encodedBytes + 4);
-            writer.Advance(0);
-            var idSpan = writer.GetSpan(sizeof(ushort));
-            BinaryPrimitives.WriteUInt16LittleEndian(idSpan, streamId);
-            writer.Advance(sizeof(ushort));
-            sizedCodec.SerializeSized(item, writer, encodedBytes, sizedSnapshot);
-            if (sizedSnapshot is not null)
-            {
-                var snapshotToRelease = sizedSnapshot;
-                sizedSnapshot = null;
-                sizedCodec.ReleaseSnapshot(snapshotToRelease);
-            }
+            var snapshotToRelease = sizedSnapshot;
+            sizedSnapshot = null;
+            sizedCodec.ReleaseSnapshot(snapshotToRelease);
         }
 
         var actualEncodedBytes = writer.WrittenCount - ProtocolV3Constants.HeaderBytes - sizeof(ushort);
@@ -365,20 +355,7 @@ internal sealed partial class RpcSession
             ThrowIfClientStreamPublicationRejected(deadline, timeProvider, terminalToken);
 
             writer = RentFrameWriter();
-            using (writer.BeginPacketScope(
-                       ProtocolV2FrameType.StreamData,
-                       ProtocolV2FrameFlags.None,
-                       unchecked((ulong)requestId)))
-            {
-                var idSpan = writer.GetSpan(sizeof(ushort));
-                BinaryPrimitives.WriteUInt16LittleEndian(idSpan, streamId);
-                writer.Advance(sizeof(ushort));
-                codec.Serialize(item, writer);
-            }
-
-            var encodedBytes = Math.Max(
-                1,
-                writer.WrittenCount - ProtocolV3Constants.HeaderBytes - sizeof(ushort));
+            var encodedBytes = WriteUnsizedStreamItem(writer, requestId, streamId, in item, codec);
             ThrowIfClientStreamPublicationRejected(deadline, timeProvider, terminalToken);
 
             if (!HasStreamFlowControl ||

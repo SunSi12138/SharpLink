@@ -3,11 +3,11 @@ namespace SharpLink.Client;
 internal sealed partial class SharpLinkClient
 {
     /// <summary>
-    /// Applies the same selection, admission, dial budget and publication rules to static and
-    /// resolver-owned endpoints. Implementations supply the ownership store and recovery policy.
-    /// The fixed pool shares EndpointDial and retains its direct, allocation-free selection path.
+    /// Pool owns the physical connection lifecycle for all three topologies. A cluster
+    /// adds selection across endpoints and a generation-specific ownership store. A
+    /// fixed pool uses the client's existing fields directly, without a synthetic endpoint.
     /// </summary>
-    private abstract class EndpointTopologyEngine<TEndpoint>(SharpLinkClient client, SharpLinkClusterOptions options)
+    private abstract partial class EndpointTopologyEngine<TEndpoint>(SharpLinkClient client, SharpLinkClusterOptions options)
         where TEndpoint : EndpointStateBase
     {
         protected readonly SharpLinkClient _client = client ?? throw new ArgumentNullException(nameof(client));
@@ -56,8 +56,9 @@ internal sealed partial class SharpLinkClient
             // under its gate to avoid losing the slot between the capacity check and the cut.
             lock (_gate)
             {
-                if (!connection.CanAcceptCalls || (connection.ActiveCallCount != 0 &&
-                    RetiringConnectionCountLocked >= _options.MaxRetiringConnections))
+                if (!connection.CanAcceptCalls || connection.CallAdmissionReservationCount != 0 ||
+                    (connection.ActiveCallCount != 0 &&
+                     RetiringConnectionCountLocked >= _options.MaxRetiringConnections))
                     return false;
                 MarkConnectionDraining(connection);
                 return connection.State != ClientConnectionState.Ready;
@@ -130,16 +131,11 @@ internal sealed partial class SharpLinkClient
                     excluded |= 1UL << selectedIndex;
                     continue;
                 }
-                var connection = EndpointSelectionKernel.SelectConnection(endpoints[selectedIndex].ReadyConnections, reserveCall, prepared);
+                var connection = new Pool(this).SelectMember(endpoints[selectedIndex], reserveCall, prepared);
                 if (!retrySelection.IsEmpty)
                     retrySelection[0].Exclude(snapshot, selectedIndex);
                 if (connection is not null)
-                {
-                    // Expansion opens transport only. It does not add the new Session to an existing prepared cohort.
-                    if (reserveCall && connection.ActiveCallCount != 0)
-                        EnsureExpansion(endpoints[selectedIndex]);
                     return connection;
-                }
                 reservationMissed = true;
                 attemptOutcome?.CompleteWithoutPending(
                     PendingCallCompletionReason.ConnectionClosed,
@@ -179,10 +175,21 @@ internal sealed partial class SharpLinkClient
             {
                 if (IsStopping)
                     return;
+                // The client has already closed admission before entering this gate.
                 endpoint = FindEndpointLocked(connection);
+                if (endpoint is null || !RemoveLocked(endpoint, connection))
+                    return;
+                PublishReadySnapshotLocked();
+                if (endpoint.ReadyConnections.Length == 0 && !IsRetiring(endpoint))
+                {
+                    var policy = _client.CaptureReconnectPolicy().Policy;
+                    if (_client.HasReachedReconnectStableWindow(endpoint.ReadyTimestamp, endpoint.HasReadyTimestamp, policy))
+                        endpoint.ReconnectDelayTicks = policy.InitialDelay.Ticks;
+                    endpoint.ClearReadyTimestamp();
+                }
+                _client.QueueConnectionCleanup(connection, TaskPrefix + "DisconnectedConnectionCleanup", exception);
             }
-            if (endpoint is not null)
-                HandleDisconnected(endpoint, connection, exception);
+            OnDisconnected(endpoint);
         }
 
         protected async Task<InitialDialResult> TryConnectOneAfterInitialReservationAsync(
@@ -207,102 +214,9 @@ internal sealed partial class SharpLinkClient
             }
         }
 
-        protected async Task ConnectOneAsync(
+        protected Task ConnectOneAsync(
             TEndpoint endpoint, CancellationToken cancellationToken, CredentialAttempt? credential)
-        {
-            lock (_gate)
-            {
-                if (IsStopping || _client._shutdownCts.IsCancellationRequested)
-                {
-                    if (endpoint is StaticClientRuntimeEndpointState)
-                        throw CreateConnectionClosedException("Client has stopped.");
-                    return;
-                }
-                if (!CanDialLocked(endpoint))
-                    return;
-                endpoint.ConnectingCount++;
-            }
-
-            var ownsDialReservation = true;
-            var dial = new EndpointDial(_client);
-            ClientConnection? unpublished = null;
-            Exception? connectFailure = null;
-            try
-            {
-                var connection = await dial.OpenAsync(endpoint, cancellationToken, credential).ConfigureAwait(false);
-                unpublished = connection;
-                connection.Session.OnDisconnected += exception => HandleDisconnected(
-                    endpoint, connection, exception ?? CreateConnectionClosedException("Transport closed."));
-
-                lock (_gate)
-                {
-                    if (IsStopping || _client._shutdownCts.IsCancellationRequested || !CanPublishLocked(endpoint))
-                        throw CreateConnectionClosedException("Client stopped or endpoint generation retired while connecting.");
-                    AddLocked(endpoint, connection);
-                    // Convert a connecting slot to an owned connection before publishing a snapshot.
-                    // Reentrant readiness callbacks must never charge this connection twice.
-                    endpoint.ConnectingCount--;
-                    ownsDialReservation = false;
-                    try
-                    {
-                        PublishReadySnapshotLocked();
-                        _client.ReconcileResponseCompressionPreferenceAfterReadyPublication(connection.Session);
-                        if (endpoint.ReadyConnections.Length != 0)
-                            endpoint.MarkReadyTimestamp(_client._runtimeContext.TimeProvider.GetTimestamp());
-                        dial.StartSessionLoops(connection);
-                    }
-                    catch
-                    {
-                        RemoveLocked(endpoint, connection);
-                        PublishReadySnapshotLocked();
-                        throw;
-                    }
-                    unpublished = null;
-                }
-                PublishClientReadiness();
-                EnsureMinimumReadyEndpoints();
-            }
-            catch (Exception exception)
-            {
-                connectFailure = exception;
-                if (exception is not OperationCanceledException ||
-                    (!cancellationToken.IsCancellationRequested && !_client._shutdownCts.IsCancellationRequested))
-                {
-                    _client.RecordClusterConnectionFailure(dial.Stage, exception, endpoint.FailureKey);
-                }
-            }
-            finally
-            {
-                lock (_gate)
-                {
-                    if (ownsDialReservation)
-                        endpoint.ConnectingCount--;
-                    OnDialFinishedLocked(endpoint);
-                }
-            }
-            if (connectFailure is not null)
-                await dial.RethrowAsync(connectFailure, unpublished).ConfigureAwait(false);
-        }
-
-        protected void HandleDisconnected(TEndpoint endpoint, ClientConnection connection, Exception exception)
-        {
-            connection.ObserveFatalFailureForAdmission();
-            lock (_gate)
-            {
-                if (IsStopping || !RemoveLocked(endpoint, connection))
-                    return;
-                PublishReadySnapshotLocked();
-                if (endpoint.ReadyConnections.Length == 0 && !IsRetiring(endpoint))
-                {
-                    var policy = _client.CaptureReconnectPolicy().Policy;
-                    if (_client.HasReachedReconnectStableWindow(endpoint.ReadyTimestamp, endpoint.HasReadyTimestamp, policy))
-                        endpoint.ReconnectDelayTicks = policy.InitialDelay.Ticks;
-                    endpoint.ClearReadyTimestamp();
-                }
-                _client.QueueConnectionCleanup(connection, TaskPrefix + "DisconnectedConnectionCleanup", exception);
-            }
-            OnDisconnected(endpoint);
-        }
+            => new Pool(this).ConnectOneAsync(endpoint, cancellationToken, credential);
 
         private bool CanDialLocked(TEndpoint endpoint)
             => CanPublishLocked(endpoint) && TotalConnectionsLocked() < _options.MaxConnections &&

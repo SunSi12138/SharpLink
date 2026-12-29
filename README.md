@@ -6,14 +6,16 @@
 [![Nightly Regression](https://github.com/SunSi12138/SharpLink/actions/workflows/nightly.yml/badge.svg)](https://github.com/SunSi12138/SharpLink/actions/workflows/nightly.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-SharpLink 是面向 .NET 10 和 .NET 11 的 RPC 框架。源生成器在编译时为契约生成代理、服务端 Stub 和 DTO 编解码器。4.0 支持在同一连接上双向发起 RPC，按需绑定契约，也可以用 Schema 客户端或 JSON-RPC 网关接入。
+SharpLink 是面向 .NET 10 和 .NET 11 的 RPC 框架。源生成器在编译时为契约生成代理、服务端 Stub 和 DTO 编解码器。4.1 支持在同一连接上双向发起 RPC，按需绑定契约，也可以用 Schema 客户端或 JSON-RPC 网关接入。
+
+在一个进程中同时监听和拨号时，可让多个端点[共享运行时上下文](doc/shared-runtime-context.md)。与其他语言交互时，可选择 [JSON-RPC](doc/json-rpc.md)，或按[可移植线格式](doc/portable-wire-profile.md)实现原生客户端。
 
 ## 安装与 package map
 
-以下示例使用 SharpLink `4.0.0`。契约、客户端和服务端请使用同一版本的 SDK 与运行时。**4.0 与 3.x 不能混连。** 升级时请按[迁移指南](doc/migration.md)重新生成代码，并将两个版本分组部署。
+以下示例使用 SharpLink `4.1.0`。契约、客户端和服务端请使用同一版本的 SDK 与运行时。4.1 默认可与 4.0 滚动升级。**4.x 与 3.x 不能混连。** 跨主版本升级请按[迁移指南](doc/migration.md)重新生成代码，并将两个版本分组部署。
 
 - 从 NuGet.org 安装正式包的命令见下方 Quick Start。
-- 在仓库内可以使用项目引用。独立项目测试候选包时，使用同一次构建的本地 NuGet 源，并把 `4.0.0` 换成实际版本。
+- 在仓库内可以使用项目引用。独立项目测试候选包时，使用同一次构建的本地 NuGet 源，并把 `4.1.0` 换成实际版本。
 
 维护旧版应用时请参阅 [3.3.0 示例](https://github.com/SunSi12138/SharpLink/blob/v3.3.0/README.md)或 [2.0.3 示例](https://github.com/SunSi12138/SharpLink/blob/v2.0.3/README.md)。
 
@@ -24,8 +26,9 @@ SharpLink 是面向 .NET 10 和 .NET 11 的 RPC 框架。源生成器在编译�
 | Client | `SharpLink.Client` + `SharpLink.Sdk` | Client runtime，以及当前 Client 编译中的静态 manifest/bootstrap 生成 |
 | Host/DI（可选） | `SharpLink.Hosting` | `Microsoft.Extensions.Hosting` / DI 集成 |
 | 契约发现与动态调用 | `SharpLink.Schema`、`SharpLink.DynamicClient` | [无需预编译契约即可检查 Schema、绑定和调用](doc/schema-dynamic-client.md) |
+| JIT 动态类型（可选） | `SharpLink.DynamicClient.Emit` | [为已发现的契约生成可回收的本地 DTO 和编解码器](doc/dynamic-client-emit.md) |
 | JSON-RPC | `SharpLink.Interop.JsonRpc` | [ASP.NET Core 网关与 Python、Node.js 客户端](doc/json-rpc.md) |
-| 命令行 | `dotnet tool install --global SharpLink.Cli --version 4.0.0` | [列出契约、调用方法或拉取 C# 接口](doc/cli.md) |
+| 命令行 | `dotnet tool install --global SharpLink.Cli --version 4.1.0` | [列出契约、调用方法或拉取 C# 接口](doc/cli.md) |
 
 `SharpLink.Sdk` 的 NuGet 包会把 `SharpLink.Generator.dll` 放在 `analyzers/dotnet/cs`，所以通常**不要**再单独安装 `SharpLink.Generator`。SDK 传递依赖 `SharpLink.Abstractions`，**不依赖 `SharpLink.Runtime`**；纯 Contracts 项目不需要为了定义 RPC contract 引入完整 Runtime。
 
@@ -43,15 +46,15 @@ dotnet new classlib -n QuickStart.Contracts -f net10.0
 dotnet new console -n QuickStart.Server -f net10.0
 dotnet new console -n QuickStart.Client -f net10.0
 
-dotnet add QuickStart.Contracts package SharpLink.Sdk --version 4.0.0
+dotnet add QuickStart.Contracts package SharpLink.Sdk --version 4.1.0
 
 dotnet add QuickStart.Server reference QuickStart.Contracts/QuickStart.Contracts.csproj
-dotnet add QuickStart.Server package SharpLink.Sdk --version 4.0.0
-dotnet add QuickStart.Server package SharpLink.Server --version 4.0.0
+dotnet add QuickStart.Server package SharpLink.Sdk --version 4.1.0
+dotnet add QuickStart.Server package SharpLink.Server --version 4.1.0
 
 dotnet add QuickStart.Client reference QuickStart.Contracts/QuickStart.Contracts.csproj
-dotnet add QuickStart.Client package SharpLink.Sdk --version 4.0.0
-dotnet add QuickStart.Client package SharpLink.Client --version 4.0.0
+dotnet add QuickStart.Client package SharpLink.Sdk --version 4.1.0
+dotnet add QuickStart.Client package SharpLink.Client --version 4.1.0
 ```
 
 ### 1. Contracts
@@ -208,7 +211,7 @@ README 只负责把第一次 RPC 跑通。完整语义以这些文档为准：
 - 多集群与动态模块：[`doc/dynamic-modules-and-multicluster.md`](doc/dynamic-modules-and-multicluster.md)
 - 资源限制与调优：[`doc/limits-and-tuning.md`](doc/limits-and-tuning.md)、[容量与驻留](doc/resource-capacity-and-retention.md)
 - 故障排查 / 迁移：[`doc/troubleshooting.md`](doc/troubleshooting.md)、[`doc/migration.md`](https://github.com/SunSi12138/SharpLink/blob/main/doc/migration.md)
-- [架构](doc/architecture.md)、[Protocol v3](doc/protocol-v3.md)、[同一连接的双向回调](doc/peer-rpc.md)、[4.0 迁移](doc/migration.md)
+- [架构](doc/architecture.md)、[Protocol v3](doc/protocol-v3.md)、[同一连接的双向回调](doc/peer-rpc.md)、[版本迁移](doc/migration.md)
 
 ## Developer / repository build
 

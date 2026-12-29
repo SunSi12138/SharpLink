@@ -342,6 +342,8 @@ public partial class RpcGenerator
             var name = type.ToDisplayString();
             return name switch
             {
+                PortableTimestampType => 8,
+                PortableUuidType => 16,
                 "System.Half" => 2,
                 "System.Text.Rune" or "System.Index" or "System.DateOnly" => 4,
                 "System.Range" or "System.DateTime" or "System.TimeOnly" or "System.TimeSpan" => 8,

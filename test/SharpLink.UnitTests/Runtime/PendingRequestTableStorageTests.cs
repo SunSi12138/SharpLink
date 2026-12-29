@@ -108,6 +108,59 @@ public class PendingRequestTableStorageTests
     }
 
     [Test]
+    [Arguments(8, 1, 1)]
+    [Arguments(2048, 1, 8)]
+    [Arguments(65536, 16, 16)]
+    [Arguments(1048576, 256, 16)]
+    public async Task OnlyTouchedDirectoryGroupsAreAllocated(int capacity, int roots, int entries)
+    {
+        using var table = PendingRequestTableTestFixture.Create(capacity);
+        var first = table.Rent<int>(out var firstId);
+        Ensure(PendingRequestTableTestFixture.DirectoryShape(table) == (0, 0),
+            "a serial request materialized the root");
+        var second = table.Rent<int>(out var secondId);
+        Ensure(!table.Contains(2L * capacity - 1) && table.Count == 2 &&
+            PendingRequestTableTestFixture.DirectoryShape(table) == (roots, entries),
+            "a lookup or scan allocated an unused group");
+        await FinishResponseAsync(table, firstId, first);
+        await FinishResponseAsync(table, secondId, second);
+        table.TrimIdlePageReserve(table.TrimIdlePageReserve(0));
+        Ensure(table.AttachedSlotCount == 0 &&
+            PendingRequestTableTestFixture.DirectoryShape(table) == (roots, entries),
+            "empty page retirement changed the published group directory");
+    }
+
+    [Test]
+    public async Task SparseGroupScanMustSkipHolesAndEnforceGoAwayAndDeadline()
+    {
+        var clock = new ManualTimeProvider();
+        using var table = PendingRequestTableTestFixture.Create(timeProvider: clock);
+        var inline = table.Rent<int>(out var inlineId);
+        var first = table.Rent<int>(out var firstId);
+        await FinishResponseAsync(table, inlineId, inline);
+        for (var i = 0; i < 8192; i++)
+            table.AllocateRequestId();
+        var delay = TimeSpan.FromMilliseconds(50);
+        var middle = table.Rent(Int32Codec.Instance, PendingCallKind.Unary,
+            RpcDeadline.Create(delay, clock), default, out var middleId);
+        for (var i = 0; i < 8192; i++)
+            table.AllocateRequestId();
+        var last = table.Rent<int>(out _);
+        Ensure(table.Count == 3 && PendingRequestTableTestFixture.DirectoryShape(table) == (16, 48),
+            "sparse registrations did not materialize exactly three groups");
+        var error = new SharpLinkException(SharpLinkErrorCode.Unavailable, "go away");
+        table.ApplyGoAway((ulong)middleId, error);
+        Ensure(ReferenceEquals(await CaptureExceptionAsync(last.AsValueTask().AsTask()), error),
+            "the GoAway scan skipped a live group after a gap");
+        clock.Advance(delay);
+        Ensure(await CaptureExceptionAsync(middle.AsValueTask().AsTask()) is
+            SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded }, "deadline scan skipped a group");
+        await FinishResponseAsync(table, firstId, first);
+        Ensure(table.Count == 0 && PendingRequestTableTestFixture.DirectoryShape(table) == (16, 48),
+            "a scan grew the directory or lost a call");
+    }
+
+    [Test]
     public async Task SparsePageReuseShouldSurviveAnEntireRingWithTwoLongCalls()
     {
         using var table = PendingRequestTableTestFixture.Create();
@@ -295,6 +348,54 @@ public class PendingRequestTableStorageTests
         var across = table.Rent<int>(out var acrossId);
         await FinishResponseAsync(table, acrossId, across);
         await FinishResponseAsync(table, nextId, next);
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task QuietSinglePageCanReopenAtFullCapacityAndHonorGoAway(bool listener)
+    {
+        var role = listener ? PeerTransportRole.Listener : PeerTransportRole.Dialer;
+        var clock = new ManualTimeProvider();
+        using var table = new PendingRequestTable(8, PendingRequestTableTestFixture.Codecs,
+            PendingRequestTableTestFixture.Owner, clock, role);
+        // The deadline scheduler already owns a disarmed timer at construction.
+        var baselineTimers = clock.CreatedTimerCount;
+        var first = table.Rent<int>(out var firstId);
+        var second = table.Rent<int>(out var secondId);
+        await FinishResponseAsync(table, firstId, first);
+        await FinishResponseAsync(table, secondId, second);
+        var sample = table.TrimIdlePageReserve(0);
+        Ensure(sample == secondId && table.AttachedSlotCount == 8, "first idle sample retired a warm page");
+        table.AllocateRequestId();
+        sample = table.TrimIdlePageReserve(sample);
+        Ensure(sample != secondId && table.AttachedSlotCount == 8, "one-way activity failed to reset sampling");
+        Ensure(table.TrimIdlePageReserve(sample) == 0 && table.AttachedSlotCount == 0 &&
+            PendingRequestTableTestFixture.CaptureSpare(table) is null &&
+            PendingRequestTableTestFixture.CapturePageCounts(table, 0) == (0, int.MinValue),
+            "the final empty page remained after trim");
+        Ensure(clock.CreatedTimerCount == baselineTimers && clock.EarliestTimerTimestamp == long.MaxValue,
+            "idle sampling created or armed a timer");
+
+        var ids = new long[table.Capacity];
+        var operations = new RpcRequestOperation<int>[ids.Length];
+        for (var i = 0; i < ids.Length; i++)
+            operations[i] = table.Rent<int>(out ids[i]);
+        Ensure(table.Count == ids.Length && table.ActiveCount == ids.Length &&
+            !table.TryComplete(secondId, PendingCallCompletionReason.UserCancellation) &&
+            table.TrimIdlePageReserve(ids[^1]) == 0, "a stale ID or sample affected a reused cell");
+
+        var draining = new SharpLinkException(SharpLinkErrorCode.Unavailable, "draining");
+        table.ApplyGoAway((ulong)ids[3], draining);
+        for (var i = 4; i < ids.Length; i++)
+            Ensure(ReferenceEquals(await CaptureExceptionAsync(operations[i].AsValueTask().AsTask()), draining),
+                "GoAway did not reject a reopened call above its bound");
+        for (var i = 0; i < 4; i++)
+            await FinishResponseAsync(table, ids[i], operations[i]);
+        table.TrimIdlePageReserve(table.TrimIdlePageReserve(0));
+        var late = table.Rent<int>(out _);
+        Ensure(ReferenceEquals(await CaptureExceptionAsync(late.AsValueTask().AsTask()), draining) &&
+            table.Count == 0 && table.ActiveCount == 0, "trim lost the negotiated GoAway bound");
     }
 
     private static async Task CheckTrimSkipsBusyGateAsync(PendingRequestTable table, long sample)

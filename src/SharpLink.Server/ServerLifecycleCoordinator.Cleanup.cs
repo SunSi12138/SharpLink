@@ -75,12 +75,12 @@ internal sealed partial class SharpLinkServer
             }
         }
 
-        private async Task DisposeServicesWhenDrainedAsync(Task callsDrained)
+        private async Task DisposeServicesWhenDrainedAsync(Task callsDrained, Task frameworkCleanup)
         {
             try
             {
                 await callsDrained.ConfigureAwait(false);
-                await DisposeRegisteredServicesAsync().ConfigureAwait(false);
+                await DisposeRegisteredServicesAsync(frameworkCleanup).ConfigureAwait(false);
             }
             catch (Exception exception)
             {
@@ -88,7 +88,7 @@ internal sealed partial class SharpLinkServer
             }
         }
 
-        private async Task DisposeRegisteredServicesAsync()
+        private async Task DisposeRegisteredServicesAsync(Task frameworkCleanup)
         {
             List<Exception>? failures = null;
             try
@@ -123,7 +123,11 @@ internal sealed partial class SharpLinkServer
 
             try
             {
-                _server._runtimeContext.Dispose();
+                // Stop may have exhausted its budget while a transport still owns a session.
+                // Its failures are reported by the existing framework cleanup observer.
+                if (_server._runtimeContext.IsShared && !frameworkCleanup.IsCompleted)
+                    await frameworkCleanup.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                _server._runtimeContext.ReleaseEndpoint();
             }
             catch (Exception exception)
             {

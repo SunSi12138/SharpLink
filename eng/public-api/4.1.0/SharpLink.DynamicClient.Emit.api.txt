@@ -1,0 +1,13 @@
+namespace SharpLink.DynamicClient.Emit
+{
+    public sealed class SharpLinkEmitClient : System.IDisposable
+    {
+        [System.Diagnostics.CodeAnalysis.RequiresDynamicCode("Creates collectible DTO types and compiled binary codecs using Reflection.Emit.")]
+        [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("The JIT codec compiler binds local generic helpers by reflection.")]
+        public SharpLinkEmitClient(SharpLink.DynamicClient.SharpLinkDynamicClient client) { }
+        public System.Runtime.CompilerServices.ITuple Create(int typeIndex, [System.Runtime.CompilerServices.ParamCollection] [System.Runtime.CompilerServices.ScopedRef] System.ReadOnlySpan<object?> fields) { }
+        public void Dispose() { }
+        public SharpLink.Abstractions.IRpcCodec<object?> GetCodec(int typeIndex) { }
+        public System.Threading.Tasks.ValueTask<object?> InvokeAsync(string methodName, System.Runtime.CompilerServices.ITuple? arguments = null, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default) { }
+    }
+}

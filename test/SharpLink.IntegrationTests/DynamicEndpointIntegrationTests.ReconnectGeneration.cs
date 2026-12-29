@@ -1,0 +1,103 @@
+using SharpLink.UnitTests.Runtime;
+
+namespace SharpLink.IntegrationTests;
+
+public sealed partial class DynamicEndpointIntegrationTests
+{
+    [Test]
+    [NotInParallel]
+    [Arguments(false, false)]
+    [Arguments(false, true)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public async Task ReplacementBindIsIndependentOfAnUnpublishedReceiptOnTheRetiringSession(
+        bool oldBalanced, bool newBalanced)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var clock = new ManualTimeProvider();
+        var closeStream = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback).UseTimeProvider(clock)
+            .ReplaceService<IConnectionBehaviorService>(new ConnectionBehaviorService { ContinueSlowRange = closeStream.Task });
+        var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
+        await using var server = listener.Build();
+        await server.StartAsync(ct);
+        await using var client = (SharpLinkClient)SharpLinkClientBuilder.Create().DisableRequestTimeout()
+            .UseTimeProvider(clock).UseTcp("127.0.0.1", port).RequireContract<IConnectionBehaviorService>().Build();
+        await client.ConnectAsync(ct);
+
+        // Pin the old connection with a different contract, so its Bind cannot be
+        // cancelled by socket teardown as soon as the refresh commits.
+        await using var stream = client.GetProxy<IConnectionBehaviorService>()
+            .SlowRangeAsync(2, 0, ct).GetAsyncEnumerator(ct);
+        Ensure(await stream.MoveNextAsync() && stream.Current == 0, "stream pinned on the source");
+        Ensure(client.GetVersionConnections().Single().TryGetConnection(out var source), "source session");
+        var old = client.CreateProxy<ITestService>(new RpcProxyOptions
+        {
+            BalancePreparedEndpoints = oldBalanced,
+            RequireExplicitPreparation = true
+        });
+        var current = client.CreateProxy<ITestService>(new RpcProxyOptions
+        {
+            BalancePreparedEndpoints = newBalanced,
+            WaitForReconnect = true
+        });
+        var oldStaged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseOld = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var newStaged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseNew = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ((SharpLinkClient.PreparedContractSite)old.Channel).BeforePublishingPreparationForTests = (_, token) =>
+        {
+            oldStaged.TrySetResult();
+            return new ValueTask(releaseOld.Task.WaitAsync(token));
+        };
+        ((SharpLinkClient.PreparedContractSite)current.Channel).BeforePublishingPreparationForTests = (_, token) =>
+        {
+            newStaged.TrySetResult();
+            return new ValueTask(releaseNew.Task.WaitAsync(token));
+        };
+
+        try
+        {
+            var original = old.PrepareAsync(TimeSpan.FromSeconds(5), ct).AsTask();
+            await oldStaged.Task.WaitAsync(ct);
+            await server.PublishDesiredSessionAsync(new() { MaxFramePayloadBytes = 128 * 1024 },
+                SharpLinkSessionRolloutMode.RollingRefresh, ct);
+            await WaitUntilAsync(() => client.GetVersionConnections().Any(selector =>
+                selector.TryGetConnection(out var peer) && !ReferenceEquals(peer, source)), TimeSpan.FromSeconds(5));
+            Ensure(client.GetVersionConnections().Single().TryGetConnection(out var replacement) &&
+                !source.CanAcceptCalls && source.Session.IsConnected && source.PendingCalls.ActiveCount == 1,
+                "the source remains connected solely for its original stream");
+
+            var first = current.Service.AddAsync(20, 22).AsTask();
+            await newStaged.Task.WaitAsync(ct);
+            Ensure(!original.IsCompleted && !first.IsCompleted, "both physical binds can suspend independently");
+            releaseOld.TrySetResult();
+            var retired = await CaptureSharpLinkException(original.WaitAsync(ct));
+            Ensure(retired.Code == SharpLinkErrorCode.Unavailable, "explicit Prepare remains bound to its original selection");
+
+            // The old continuation must not clear B's in-flight operation.
+            var followers = Enumerable.Range(0, 15).Select(i => current.Service.AddAsync(i, 10).AsTask()).ToArray();
+            var shortCall = current.Service.SlowAddWithMethodTimeoutAsync(1, 2, ct).AsTask();
+            clock.Advance(TimeSpan.FromMilliseconds(101));
+            Ensure((await CaptureSharpLinkException(shortCall.WaitAsync(ct))).Code == SharpLinkErrorCode.DeadlineExceeded,
+                "joining the new operation preserves each deadline");
+            releaseNew.TrySetResult();
+            Ensure(await first.WaitAsync(ct) == 42 &&
+                (await Task.WhenAll(followers).WaitAsync(ct)).SequenceEqual(Enumerable.Range(10, 15)),
+                "all surviving calls use the replacement");
+            Ensure(source.Session.ContractBindOperationForDiagnostics == 1 &&
+                replacement.Session.ContractBindOperationForDiagnostics == 1 &&
+                client.ContractPrepareWaitersForDiagnostics == 0, "one Bind on each physical session");
+        }
+        finally
+        {
+            releaseOld.TrySetResult();
+            releaseNew.TrySetResult();
+            closeStream.TrySetResult();
+        }
+
+        Ensure(await stream.MoveNextAsync() && stream.Current == 1 && !await stream.MoveNextAsync(),
+            "replacement binding leaves the original stream intact");
+    }
+}

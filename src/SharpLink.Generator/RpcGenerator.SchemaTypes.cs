@@ -9,7 +9,7 @@ public partial class RpcGenerator
             Bool = 1, Int32 = 2, Int64 = 3, Float64 = 4, String = 5, Bytes = 6,
             Struct = 7, Array = 8, Nullable = 9, Arguments = 10,
             Int8 = 11, UInt8 = 12, Int16 = 13, UInt16 = 14, UInt32 = 15, UInt64 = 16,
-            Float32 = 17, Enum = 18, Map = 19,
+            Float32 = 17, Enum = 18, Map = 19, Timestamp = 20, Uuid = 21,
             GeneratedStruct = 22, GeneratedClass = 23, GeneratedString = 24,
             GeneratedArray = 25, GeneratedMap = 26, GeneratedNullable = 27,
             DotNetDateTime = 28, DotNetGuid = 29, BuiltInNullable = 30
@@ -27,6 +27,7 @@ public partial class RpcGenerator
         private readonly Dictionary<string, SharpPackSidecarModel> _sidecars;
         private readonly List<Node> _types = [];
         private readonly Dictionary<(string Name, bool SharpPack), int> _indices = [];
+        private readonly List<(int Index, INamedTypeSymbol Type)> _enums = [];
         private int _nesting;
 
         internal SchemaBuilder(
@@ -57,7 +58,7 @@ public partial class RpcGenerator
                 throw new SchemaError("the schema exceeds 512 types");
 
             var depth = 1;
-            var portable = node.Portable;
+            var portable = node.Portable && (int)node.Kind is >= 1 and <= 21;
             void Include(int index)
             {
                 if (index < 0)
@@ -114,6 +115,8 @@ public partial class RpcGenerator
                 throw new SchemaError("the schema exceeds 32 levels of type nesting");
             _indices.Add(key, -1);
             var index = Add(Describe(type, name, sharpPack, factory));
+            if (type is INamedTypeSymbol { TypeKind: TypeKind.Enum } enumeration)
+                _enums.Add((index, enumeration));
             _indices[key] = index;
             _nesting--;
             return index;
@@ -137,6 +140,9 @@ public partial class RpcGenerator
                 SpecialType.System_String => sharpPack ? Wire.String : Wire.GeneratedString,
                 SpecialType.System_DateTime => Wire.DotNetDateTime,
                 _ when name == "System.Guid" => Wire.DotNetGuid,
+                // SharpPack can copy unmanaged fields by layout, bypassing the portable codecs.
+                _ when !sharpPack && name == PortableTimestampType => Wire.Timestamp,
+                _ when !sharpPack && name == PortableUuidType => Wire.Uuid,
                 _ => null
             };
             if (primitive is { } kind)

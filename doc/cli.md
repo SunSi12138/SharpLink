@@ -3,7 +3,7 @@
 `SharpLink.Cli` 是 .NET 10 工具。它通过原生 TCP 会话读取已授权的纯数据 Schema。拉取过程不接收程序集，也不在工具进程中编译或运行远端代码。
 
 ```sh
-dotnet tool install --global SharpLink.Cli --version 4.0.0
+dotnet tool install --global SharpLink.Cli --version 4.1.0
 sharplink --help
 ```
 
@@ -28,7 +28,7 @@ sharplink get 127.0.0.1:5050 Shop.ICalculator --auth-env SL_TOKEN --output schem
 sharplink pull --schema schema.json --output Calculator.cs
 ```
 
-`list` 输出 JSON 数组，其中 `contractId` 为十进制字符串，避免 JavaScript 丢失 64 位整数精度。后续命令接受完整契约名或该 ID。`get` 输出经过校验的 UTF-8 JSON，保留 64 位数字的精度。离线拉取可直接读取该文件。
+`list` 输出 JSON 数组，其中 `contractId` 为十进制字符串，避免 JavaScript 丢失 64 位整数精度。后续命令接受完整契约名或该 ID。已知非零 ID 时，`get`、单契约 `pull` 和 `call` 直接查询该契约。即使完整目录超过服务端的 `MaxContracts`，已授权的单份查询仍然可用。`pull --assembly` 始终需要完整目录。`get` 输出经过校验的 UTF-8 JSON，保留 64 位数字的精度。离线拉取可直接读取该文件。
 
 ## 生成引用程序集
 
@@ -42,7 +42,15 @@ sharplink pull 127.0.0.1:5050 Shop.ICalculator --assembly --auth-env SL_TOKEN --
 
 审查并提交生成的 `.cs` 文件。将文件放入引用同版本 `SharpLink.Sdk` 的独立契约项目，设置 `AssemblyName` 与文件头中的原程序集名一致，再通过正常的 `dotnet build` 生成代理和编解码器。生成的接口不主动开启自省。工具统一使用 `ValueTask` 表达非流式异步返回值，保留方法的取消、幂等、单向和超时语义。服务端上下文注入参数不属于请求载荷。
 
-当前支持 ASCII 标识符、常规整数和浮点数、布尔值、字符串、Guid、DateTime、可空值、数组、List、Memory、ReadOnlyMemory、ImmutableArray、字符串键字典及带编号字段的原生 DTO。对不能证实布局一致的类型会停止生成，包括缺少枚举成员定义的枚举、SharpPack 专用结构、联合类型、自定义编解码器和直接内存布局。默认限制为每份 Schema 256 KiB，生成源码合计 1 MiB。
+当前支持 ASCII 标识符、常规整数和浮点数、布尔值、字符串、Guid、DateTime、[PortableTimestamp 和 PortableUuid](portable-scalars.md)、具有完整声明的整数枚举、可空值、数组、List、Memory、ReadOnlyMemory、ImmutableArray、字符串键字典及带编号字段的原生 DTO。对不能证实布局一致的类型会停止生成，包括缺少枚举成员定义的枚举、不透明的 SharpPack 格式化器、联合类型、自定义编解码器和直接内存布局。默认限制为每份 Schema 256 KiB，生成源码合计 1 MiB。
+
+对于由官方 SharpPack 适配器生成独立格式化器的顺序类，工具还会依据字段名、顺序、类型和原程序集名重新计算格式化器签名。支持其中的字符串、标量可空值、数组和字符串键字典。请在消费项目中同时引用同版本的 `SharpLink.Serializer.SharpPack`。无法根据这些元数据核验的自定义布局会停止生成。
+
+### 枚举与旧版端点
+
+4.1 的原生客户端和服务端在握手时协商可选能力 `SchemaEnumMembers`（位 14）。双方都支持时，新生成器可在 Schema 中提供 `enums` 表，每项关联一个类型索引。成员包含名称和标准十进制字符串，可准确保留 `ulong.MaxValue` 和同值别名。CLI 校验名称、数值范围和原始方法签名后才写入声明。业务调用中的枚举仍按底层整数传送。
+
+旧版端点继续使用原格式。旧生成器或未协商该能力的连接会省略枚举声明。如果增加成员会超过服务端的 `MaxSchemaBytes`、协商帧上限或发送队列的单帧容量，服务端会回退到完整的旧格式文档。两种格式都放不下时，`list` 和 `get` 都会返回 `ResourceExhausted`。此时 `call` 仍能按整数调用，涉及枚举的 `pull` 会拒绝生成。需要重建原始枚举时，请用新版 SDK 重新生成契约并确认双方已升级。
 
 ## 调试调用
 
@@ -70,4 +78,7 @@ python3 eng/verify-cli-package.py artifacts/cli --commit "$sha" --libraries arti
 
 使用预发布版本时，给验证器加上 `--version` 并传入实际包版本。跨任务传递产物时，使用 `--sha256` 对照独立可信构建清单里的摘要。仓库提交号是包内声明，仅凭该字段无法证明来源。对未信任的产物先用 `--inspect-only` 检查归档，完整验证会安装并执行工具及 SDK 分析器。
 
-完整验证在临时目录创建只含候选工具的本地源，使用独立 NuGet 缓存安装并比对已安装版本、命令和入口文件。它还会比对随工具分发的五个 SharpLink 运行库与同批库包的内容，从 SDK 包直接读取生成器和依赖，用相同程序集名分别编译原契约和离线拉取的源码，并核对两次生成的程序集指纹。成功标记为 `CLI_PACKAGE_OFFLINE_PASS`。
+完整验证在临时目录创建只含候选工具的本地源，使用独立 NuGet 缓存安装并比对已安装版本、命令和入口文件。它还会比对随工具分发的五个 SharpLink 运行库与同批库包的内容，从 SDK 包直接读取生成器和依赖，用相同程序集名分别编译原契约和离线拉取的源码，并核对两次生成的程序集指纹。验证契约覆盖小型对象、含数组的订单、二进制载荷和枚举。成功标记为 `CLI_PACKAGE_OFFLINE_PASS`。
+
+
+[跨进程集成测试](../test/SharpLink.IntegrationTests/SharpLinkCliRoundTripTests.cs) 还会从经过认证的回环 TCP 端点拉取源码，在独立的 .NET 10 项目中编译，然后用新代理调用服务。它逐项检查三个 DTO 的返回值，包括十个字符串和 4 KiB 二进制数据，并验证无符号 64 位枚举和 SharpPack 顺序类的往返结果。

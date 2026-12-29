@@ -48,6 +48,7 @@ internal sealed partial class SharpLinkClient
     internal partial class PreparedContractSite
     {
         private readonly PreparedBindingSite _coldSite;
+        internal bool WaitForReconnect { get; init; }
 
         // Called once when a server stream or duplex call reaches the transport.
         // Keep the original logical budget and interceptor snapshot. After dispatch
@@ -60,7 +61,12 @@ internal sealed partial class SharpLinkClient
             return true;
         }
 
-        internal virtual async ValueTask<PreparedBindingSite> BindForCallAsync(RpcDeadline deadline, CancellationToken cancellationToken)
+        internal virtual ValueTask<PreparedBindingSite> BindForCallAsync(RpcDeadline deadline, CancellationToken cancellationToken)
+            => WaitForReconnect
+                ? BindAcrossReconnectAsync(deadline, cancellationToken)
+                : BindOnceAsync(deadline, cancellationToken);
+
+        private async ValueTask<PreparedBindingSite> BindOnceAsync(RpcDeadline deadline, CancellationToken cancellationToken)
         {
             // Prepare owns the single in-flight operation. The waiter keeps this call's
             // absolute deadline, while the operation has a separate session budget.

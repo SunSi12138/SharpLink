@@ -86,16 +86,16 @@ public static partial class StreamingJsonSharpPackTranscoder
     }
 
     private static void ReadComposite(ref Input input, IReadOnlyList<SchemaTypeDescriptor> types,
-        SchemaTypeDescriptor t, Utf8JsonWriter w)
+        SchemaTypeDescriptor t, Utf8JsonWriter w, bool nullable)
     {
         var fields = t.Fields!;
         if (t.Kind == K.Struct)
         {
             var count = input.Byte();
-            if (count == byte.MaxValue) { w.WriteNullValue(); return; }
+            if (count == byte.MaxValue) { WriteNull(w, nullable); return; }
             if (count != fields.Count) throw Violation("SharpPack object field count does not match the schema.");
         }
-        if (t.Kind == K.GeneratedClass && !input.Marker()) { w.WriteNullValue(); return; }
+        if (t.Kind == K.GeneratedClass && !input.Marker()) { WriteNull(w, nullable); return; }
 
         w.WriteStartObject();
         for (var pass = 0; pass < (t.Kind == K.Arguments ? 2 : 1); pass++)
@@ -108,7 +108,7 @@ public static partial class StreamingJsonSharpPackTranscoder
                 if (t.Kind is K.GeneratedClass or K.GeneratedStruct)
                     ReadTagged(ref input, types, f, w);
                 else
-                    ReadItem(ref input, types, f.TypeIndex, framed, w);
+                    ReadItem(ref input, types, f.TypeIndex, framed, w, f.IsNullable);
             }
         }
         if (t.Kind is K.GeneratedClass or K.GeneratedStruct && input.VarUInt32() != 0)
@@ -177,7 +177,7 @@ public static partial class StreamingJsonSharpPackTranscoder
             return;
         }
         if (wire != expected) throw Violation($"Unexpected wire type for '{f.Name}'.");
-        ReadItem(ref input, types, index, f.IsLengthDelimited, w);
+        ReadItem(ref input, types, index, f.IsLengthDelimited, w, f.IsNullable);
     }
 
     private static void WriteCollection(ref Utf8JsonReader r, IReadOnlyList<SchemaTypeDescriptor> types,
@@ -217,12 +217,12 @@ public static partial class StreamingJsonSharpPackTranscoder
     }
 
     private static void ReadCollection(ref Input input, IReadOnlyList<SchemaTypeDescriptor> types,
-        SchemaTypeDescriptor t, Utf8JsonWriter w)
+        SchemaTypeDescriptor t, Utf8JsonWriter w, bool nullable)
     {
         var map = t.Kind is K.Map or K.GeneratedMap;
         var framed = t.Kind is K.GeneratedArray or K.GeneratedMap;
         var count = framed ? (long)input.VarUInt32() - 1 : input.Int32();
-        if (count == -1) { w.WriteNullValue(); return; }
+        if (count == -1) { WriteNull(w, nullable); return; }
         if (count < 0 || count > RpcGeneratedCodecWire.MaximumCollectionItems)
             throw Violation("Invalid collection item count.");
 
@@ -245,7 +245,7 @@ public static partial class StreamingJsonSharpPackTranscoder
                 if (key is null || !keys!.Add(key)) throw Violation("Null or duplicate map key.");
                 w.WritePropertyName(key);
             }
-            ReadItem(ref input, types, t.ElementTypeIndex, framed, w);
+            ReadItem(ref input, types, t.ElementTypeIndex, framed, w, t.ElementNullable);
         }
         if (map) w.WriteEndObject();
         else w.WriteEndArray();
@@ -266,15 +266,15 @@ public static partial class StreamingJsonSharpPackTranscoder
     }
 
     private static void ReadItem(ref Input input, IReadOnlyList<SchemaTypeDescriptor> types,
-        int index, bool framed, Utf8JsonWriter w)
+        int index, bool framed, Utf8JsonWriter w, bool nullable)
     {
         if (!framed)
         {
-            Decode(ref input, types, index, w);
+            Decode(ref input, types, index, w, nullable);
             return;
         }
         var item = new Input(input.Take(input.Int32()));
-        Decode(ref item, types, index, w);
+        Decode(ref item, types, index, w, nullable);
         item.Finish();
     }
 }

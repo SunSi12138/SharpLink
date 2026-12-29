@@ -134,7 +134,7 @@ internal sealed partial class OutboundPendingTable
     // Only transport-terminal paths use this fallback. Normal response/cancel/deadline races
     // retain their authoritative clock sample before entering the shared drain.
     private bool TryTakeTransportFailure(ref PendingCall? slot, long? expectedId, out PendingCall? call,
-        out bool deadlineExpired, ref List<Exception>? failures)
+        out bool deadlineExpired, ref List<Exception>? failures, GoAwayBound? bound = null)
     {
         while (true)
         {
@@ -147,6 +147,11 @@ internal sealed partial class OutboundPendingTable
                     expectedId is { } requestId && current.Id != requestId)
                     continue;
 
+                // Inspect the complete ID under the terminal gate. Health checks
+                // have their own frame type and do not contribute to this bound.
+                if (bound is not null && (current.Kind == PendingCallKind.Health ||
+                    unchecked((ulong)current.Id) <= bound.LastAccepted))
+                    break;
                 Exception? clockFailure = null;
                 deadlineExpired = false;
                 var sampledId = current.Id;
@@ -200,8 +205,7 @@ internal sealed partial class OutboundPendingTable
         // Claim the duplex terminal and its dispatch retention before that callback
         // can report abandonment. The owner still drains and sends Cancel afterwards.
         if (call.Kind == PendingCallKind.DuplexStreaming &&
-            reason is (PendingCallCompletionReason.InvalidClientInput or PendingCallCompletionReason.StreamDecodeFailure or
-                PendingCallCompletionReason.UserCancellation or PendingCallCompletionReason.DeadlineExceeded) &&
+            PendingCallCompletion.RequiresStreamAbort(reason, call.RequestPublished) &&
             call.Dispatcher is IStreamLocalAbortDispatcher dispatcher)
         {
             exception ??= CreateCompletionException(call, reason);
@@ -229,6 +233,13 @@ internal sealed partial class OutboundPendingTable
                 reason = PendingCallCompletionReason.RemoteError;
         }
         exception ??= CreateCompletionException(call, reason);
+        // Record a physical attempt before retry or inline user continuations
+        // can make the next selection. Local cancellation is not a remote error.
+        if (call.Observation is CanarySampler.Sample sample)
+        {
+            call.Observation = null;
+            sample.Finish(reason, exception);
+        }
         var completion = new PendingCallCompletion(call.Id, call.Kind, reason, call.Dispatcher, exception, call.RequestPublished);
         // AttemptOutcomeState can fail while sampling elapsed time before its policy catch.
         // An observer owns diagnostics, not permission to strand an already-removed operation.

@@ -56,11 +56,11 @@ class PackagePairTests(unittest.TestCase):
 
     def test_no_historical_control_can_be_omitted_or_reassigned(self):
         inputs = pairs["published_inputs"]
-        before = {"version": "3.3.0", "commit": pairs["PUBLISHED"]["3.3.0"]}
-        ledger = {"publishedBaseline": before, "release": "4.0.0"}
+        before = {"version": "4.0.0", "commit": pairs["PUBLISHED"]["4.0.0"]}
+        ledger = {"publishedBaseline": before, "release": "4.1.0"}
         args = SimpleNamespace()
         expected = []
-        for role, version in (("baseline", "3.3.0"), ("v32", "3.2.0"), ("previous", "3.1.0"),
+        for role, version in (("baseline", "4.0.0"), ("v33", "3.3.0"), ("v32", "3.2.0"), ("previous", "3.1.0"),
                               ("compatible", "3.0.0"), ("legacy", "2.0.3")):
             directory, hashes = self.root / role, self.root / f"{version}.sha256"
             setattr(args, role, directory)
@@ -74,7 +74,7 @@ class PackagePairTests(unittest.TestCase):
                       {**before, "commit": pairs["PUBLISHED"]["3.2.0"]}, {**before, "version": "3.2.0"}):
             with self.subTest(baseline=wrong), self.assertRaisesRegex(ValueError, "baseline"):
                 inputs(args, {**ledger, "publishedBaseline": wrong})
-        for wrong in ("2.0.3", "3.3.0", "4.0.0-rc1", "4.00.0", "4.0.1"):
+        for wrong in ("2.0.3", "3.3.0", "4.0.0", "4.1.0-rc1", "4.00.0", "4.0.1"):
             with self.subTest(candidate=wrong), self.assertRaisesRegex(ValueError, "candidate"):
                 inputs(args, {**ledger, "release": wrong})
 
@@ -103,24 +103,41 @@ class PackagePairTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "differs"):
             pairs["verify_binaries"](output, self.root, version)
 
-    def test_all_six_self_pairs_and_distinct_abi_host_precede_mixed_checks(self):
+    def test_all_seven_self_pairs_and_distinct_abi_host_precede_mixed_checks(self):
         exercise = pairs["exercise"]
-        published = {v: "fixture-" + v for v in ("3.3.0", "3.2.0", "3.1.0", "3.0.0", "2.0.3")}
+        published = {v: "fixture-" + v for v in ("4.0.0", "3.3.0", "3.2.0", "3.1.0", "3.0.0", "2.0.3")}
         rpc, abi = Mock(), Mock()
         with patch.dict(exercise.__globals__, verify_pair=rpc, verify_abi=abi):
             with self.assertRaisesRegex(ValueError, "Incomplete"):
-                exercise("new", "host", {"3.3.0": "baseline"}, "4.0.0")
-            exercise("new", "host", published, "4.0.0")
-        expected = [call("new", "new"), *(call(peer, peer) for peer in published.values())]
-        for peer in published.values():
+                exercise("new", "host", {"4.0.0": "baseline"}, "4.1.0")
+            exercise("new", "host", published, "4.1.0")
+        expected = [call("new", "new", profile="4.1")]
+        expected.extend(call(peer, peer, profile="4.0" if version == "4.0.0" else None)
+                        for version, peer in published.items())
+        for version, peer in published.items():
+            if version == "4.0.0":
+                expected.extend([call(peer, "new", profile="4.0"), call("new", peer, profile="4.0")])
+                continue
             expected.extend([call(peer, "new", rejection="v2-server"), call("new", peer, rejection="v3-server")])
         self.assertEqual(rpc.call_args_list, expected)
-        self.assertEqual(abi.call_args_list, [call("host", "new", "4.0.0", "4.0.0"),
-                         *(call("host", peer, version, "4.0.0") for version, peer in published.items())])
+        self.assertEqual(abi.call_args_list, [call("host", "new", "4.1.0", "4.1.0"),
+                         *(call("host", peer, version, "4.1.0") for version, peer in published.items())])
+
+    def test_mixed_negotiation_cannot_use_4_1_flags(self):
+        verify = pairs["verify_capabilities"]
+        common = "CAPABILITIES FlowControl, HealthCheck, ContractManifest"
+        verify(common, "4.0")
+        verify(common + ", GoAwayRequestBound", "4.1")
+        for flag in ("DotNetExtensions", "PortableOnly", "SchemaEnumMembers", "GoAwayRequestBound"):
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "Unexpected capabilities"):
+                verify(common + ", " + flag, "4.0")
+        for line, profile in ((common, "4.1"), ("CAPABILITIES 32812", "4.0"), ("", "4.0")):
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                verify(line, profile)
 
     def test_abi_requires_the_expected_identity_and_explicit_result(self):
-        accepted = f'ABI Registered 4.0.0 {pairs["ABI"]}\n'
-        for version in ("4.0.0", "3.3.0", "3.2.0", "3.1.0", "3.0.0", "2.0.3"):
+        for version in ("4.1.0", "4.0.0", "3.3.0", "3.2.0", "3.1.0", "3.0.0", "2.0.3"):
+            accepted = f'ABI Registered {version} {pairs["ABI"]}\n'
             old = version == "2.0.3"
             identity = ("sharplink-2.0-api4-rpcchannel-codec-provider-v1" if old
                         else "sharplink-3.0-api5-prepared-contract-v1")
@@ -128,16 +145,16 @@ class PackagePairTests(unittest.TestCase):
                         f"Protocol 2/3, ABI '{identity}'/sharplink-4.0-api6-route64-schema-v1, Generator '{version}'. "
                         "Action: delete stale generated outputs, then regenerate and rebuild this assembly "
                         "with the SharpLink SDK version that matches the current Runtime.\n")
-            expected, wrong = (accepted, rejected) if version == "4.0.0" else (rejected, accepted)
+            expected, wrong = (accepted, rejected) if version in ("4.1.0", "4.0.0") else (rejected, accepted)
             result = SimpleNamespace(returncode=0, stdout=expected)
             with patch.object(pairs["subprocess"], "run", return_value=result), patch("builtins.print"):
-                pairs["verify_abi"]("host", "plugin", version, "4.0.0")
+                pairs["verify_abi"]("host", "plugin", version, "4.1.0")
                 for status, text in ((1, expected), (0, wrong), (0, expected.replace(pairs["ABI"], "other")),
                                      (0, expected.replace(version, "0.0.0")), (0, expected + "other\n"),
                                      (0, "ABI IncompatibleManifest: unrelated\n")):
                     result.returncode, result.stdout = status, text
                     with self.subTest(version=version, status=status, text=text), self.assertRaises(ValueError):
-                        pairs["verify_abi"]("host", "plugin", version, "4.0.0")
+                        pairs["verify_abi"]("host", "plugin", version, "4.1.0")
 
     def test_only_protocol_specific_rejection_with_zero_dispatches_counts(self):
         server, client = Mock(), SimpleNamespace(returncode=0, stdout="CONNECT_OK\nCLIENT_PASS\n")

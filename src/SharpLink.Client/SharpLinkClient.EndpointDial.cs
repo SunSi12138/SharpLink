@@ -41,6 +41,9 @@ internal sealed partial class SharpLinkClient
             if (client._beforeReadyPublicationTestHook is not null)
                 await client._beforeReadyPublicationTestHook(attempt.Token).ConfigureAwait(false);
 
+            // Authentication and overflow binds use the handshake budget. The
+            // first Ping can complete before the response reader even starts.
+            _session.MarkActive();
             var lifetime = CancellationTokenSource.CreateLinkedTokenSource(client._shutdownCts.Token);
             try
             {
@@ -48,6 +51,8 @@ internal sealed partial class SharpLinkClient
                 var connection = new ClientConnection(
                     client, _session, lifetime, client._protocolOptions.MaxPendingRequestsPerConnection,
                     client._runtimeContext, endpoint?.Configuration.Endpoint.Id, endpoint?.ConnectionGeneration ?? 0);
+                // Include refresh and initial connections in the same fatal-admission fence.
+                _session.OnDisconnected += connection.OnTransportDisconnected;
                 _session = null;
                 return connection;
             }

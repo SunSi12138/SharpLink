@@ -52,7 +52,14 @@ def exercise(gateway, log, node):
         server = subprocess.Popen(command, cwd=gateway.parent, stdout=output, stderr=subprocess.STDOUT, env=env)
     try:
         env["SHARPLINK_SAMPLE_PORT"] = ready_port(server, log)
-        for client in ([sys.executable, "-B", "python/client.py"], [node, "node/client.mjs"]):
+        clients = [
+            [sys.executable, "-B", "python/quickstart.py"],
+            [node, "node/quickstart.mjs"],
+            [sys.executable, "-B", "python/client.py"],
+            [node, "node/client.mjs"],
+            [sys.executable, "-B", "python/stdio.py", *command],
+        ]
+        for client in clients:
             subprocess.run(client, check=True, cwd=ROOT, env=env, timeout=45)
         if server.poll() is not None:
             raise RuntimeError("Gateway stopped unexpectedly")

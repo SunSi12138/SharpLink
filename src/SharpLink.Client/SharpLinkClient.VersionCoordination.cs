@@ -16,7 +16,7 @@ internal sealed partial class SharpLinkClient
 
     internal VersionObservationQueue ConfigureVersionObserverCore(
         Func<VersionNotice, CancellationToken, ValueTask> observer)
-        => _runtimeContext.ConfigureVersionObserverCore(observer, _logger);
+        => _versions.ConfigureVersionObserverCore(observer, _logger);
 
     internal async Task<ClientVersionActivation?> NegotiateVersionReplacementAsync(
         WireVersionInitiator localChoice,
@@ -58,7 +58,7 @@ internal sealed partial class SharpLinkClient
         var connection = expectedSession is { } peer ? RequireVersionConnection(peer) : RequireSingleVersionConnection();
         var session = connection.Session;
         using var ownership = session.EnterVersionCoordination(mode, localChoice, approveLocally,
-            requirePolicyDeferral: expectedSession.HasValue);
+            requirePolicyDeferral: expectedSession.HasValue, versions: _versions);
         var clock = _runtimeContext.TimeProvider;
         var controlDeadline = RpcDeadline.Create(VersionApprovalScheduler.ControlTimeout, clock);
         using var timer = new CancellationTokenSource(controlDeadline.GetRemaining(clock), clock);
@@ -84,7 +84,7 @@ internal sealed partial class SharpLinkClient
             if (change.Initiator != localChoice)
                 throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "The announced candidate has a different initiator.");
             observedChange = change;
-            _runtimeContext.PublishVersionNotice(new(VersionNoticeKind.Proposed, change, false));
+            _versions.PublishVersionNotice(new(VersionNoticeKind.Proposed, change, false));
             if (localChoice == WireVersionInitiator.Client)
                 await session.SendVersionCoordinationAsync(new(VersionCoordinationPhase.Propose, change), ct).ConfigureAwait(false);
             else
@@ -191,7 +191,7 @@ internal sealed partial class SharpLinkClient
             }
             if (observedChange is { } change)
             {
-                _runtimeContext.PublishVersionNotice(new(observation, change,
+                _versions.PublishVersionNotice(new(observation, change,
                     observation == VersionNoticeKind.Completed, declineReason));
             }
         }

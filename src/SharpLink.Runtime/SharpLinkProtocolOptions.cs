@@ -35,6 +35,12 @@ public sealed class SharpLinkProtocolOptions
     /// <summary>Maximum contract and method counts piggybacked on a single handshake. Use zero for post-handshake binds only.</summary>
     public int MaxHandshakeBindEntries { get; set; } = ProtocolV3Constants.DefaultMaxHandshakeBindEntries;
 
+    /// <summary>
+    /// Requires a PortableOnly handshake and server-side proof for every bound contract.
+    /// Connections with earlier endpoints or reverse RPC cannot use this mode.
+    /// </summary>
+    public bool RequirePortableWireProfile { get; set; }
+
     /// <summary>Gets or sets the maximum metadata size in bytes.</summary>
     public int MaxMetadataBytes { get; set; } = DefaultMaxMetadataBytes;
 
@@ -86,6 +92,7 @@ public sealed class SharpLinkProtocolOptions
         {
             MaxFramePayloadBytes = MaxFramePayloadBytes,
             MaxHandshakeBindEntries = MaxHandshakeBindEntries,
+            RequirePortableWireProfile = RequirePortableWireProfile,
             MaxMetadataBytes = MaxMetadataBytes,
             MaxErrorMessageBytes = MaxErrorMessageBytes,
             HandshakeTimeout = HandshakeTimeout,

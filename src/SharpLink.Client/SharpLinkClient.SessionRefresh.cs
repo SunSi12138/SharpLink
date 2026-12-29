@@ -2,9 +2,9 @@ namespace SharpLink.Client;
 
 internal sealed partial class SharpLinkClient
 {
-    private readonly Dictionary<ClientConnection, ProtocolV2SessionRefreshRequested> _sessionRefreshDebt = [];
+    // Lazily allocated once, under the owning pool's gate. Each client has exactly one topology.
+    private Dictionary<ClientConnection, ProtocolV2SessionRefreshRequested>? _sessionRefreshDebt;
     private object? _sessionRefreshWorker;
-    private Task? _sessionRefreshTask;
 
     // Deterministic review-race hooks. They are null in production and stay off the ordinary RPC path.
     // Only one reference on a production client; hook slots are allocated on test use.
@@ -128,7 +128,7 @@ internal sealed partial class SharpLinkClient
             _cluster.TryAdvancePlannedSessionRefreshRetirement(connection);
             return;
         }
-        TryAdvanceFixedSessionRefreshRetirement(connection);
+        FixedPool.TryAdvancePlannedSessionRefreshRetirement(connection);
     }
 
     private void HandleSessionRefreshRequest(
@@ -136,148 +136,9 @@ internal sealed partial class SharpLinkClient
         ProtocolV2SessionRefreshRequested request)
     {
         if (_cluster is not null)
-        {
             _cluster.RequestSessionRefresh(session, request);
-            return;
-        }
-
-        if (transportFactory is AnonymousPipeClientTransportFactory)
-            return;
-
-        lock (_poolGate)
-        {
-            if (_poolStopping || _shutdownCts.IsCancellationRequested || Volatile.Read(ref _stopStarted) != 0)
-                return;
-
-            ClientConnection? source = null;
-            foreach (var connection in _connections)
-            {
-                if (ReferenceEquals(connection.Session, session))
-                {
-                    source = connection;
-                    break;
-                }
-            }
-            if (source is null || !source.CanAcceptCalls)
-                return;
-
-            if (_sessionRefreshDebt.TryGetValue(source, out var previous) &&
-                previous.ServerInstanceId == request.ServerInstanceId &&
-                request.DesiredGeneration <= previous.DesiredGeneration)
-            {
-                return;
-            }
-
-            _sessionRefreshDebt[source] = request;
-            EnsureFixedSessionRefreshWorkerLocked();
-        }
-    }
-
-    private void EnsureFixedSessionRefreshWorkerLocked()
-    {
-        if (_sessionRefreshWorker is not null)
-            return;
-
-        var owner = new object();
-        _sessionRefreshWorker = owner;
-        var task = RunFixedSessionRefreshRolloutAsync(owner);
-        _sessionRefreshTask = task;
-        TrackFrameworkTask(task, "SessionRefreshRollout");
-    }
-
-    private async Task RunFixedSessionRefreshRolloutAsync(object owner)
-    {
-        try
-        {
-            // A replacement cannot escape an initial batch's rollback. The scan below
-            // drops requests for any source removed while the batch was settling.
-            if (PendingInitialBatch is { } initial)
-            {
-                _beforeInitialRefreshWaitTestHook?.Invoke(initial);
-                await initial.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-            }
-
-            while (!_shutdownCts.IsCancellationRequested)
-            {
-                ClientConnection? source = null;
-                ProtocolV2SessionRefreshRequested processedRequest = default;
-                lock (_poolGate)
-                {
-                    if (_poolStopping || Volatile.Read(ref _stopStarted) != 0)
-                    {
-                        ReleaseFixedSessionRefreshWorkerLocked(owner);
-                        return;
-                    }
-
-                    List<ClientConnection>? stale = null;
-                    foreach (var pair in _sessionRefreshDebt)
-                    {
-                        var candidate = pair.Key;
-                        if (!_connections.Contains(candidate) ||
-                            candidate.HasPlannedSessionRefreshRetirement ||
-                            !candidate.CanAcceptCalls)
-                        {
-                            (stale ??= []).Add(candidate);
-                            continue;
-                        }
-                        if (source is null && CanPlanFixedRefreshLocked())
-                        {
-                            source = candidate;
-                            processedRequest = pair.Value;
-                        }
-                    }
-                    if (stale is not null)
-                    {
-                        for (var index = 0; index < stale.Count; index++)
-                            _sessionRefreshDebt.Remove(stale[index]);
-                    }
-                    if (_sessionRefreshDebt.Count == 0)
-                    {
-                        _beforeSessionRefreshWorkerReleaseTestHook?.Invoke();
-                        ReleaseFixedSessionRefreshWorkerLocked(owner);
-                        return;
-                    }
-                }
-
-                if (source is null)
-                {
-                    await DelaySessionRefreshRetryAsync().ConfigureAwait(false);
-                    continue;
-                }
-
-                var origin = BeginCredentialAttempt();
-                try
-                {
-                    await Task.Delay(Random.Shared.Next(10, 76), _shutdownCts.Token).ConfigureAwait(false);
-                    var completed = await ReplaceFixedSessionAsync(source, processedRequest, _shutdownCts.Token, origin).ConfigureAwait(false);
-                    if (completed)
-                    {
-                        lock (_poolGate)
-                        {
-                            if (_sessionRefreshDebt.TryGetValue(source, out var current) && current == processedRequest)
-                                _sessionRefreshDebt.Remove(source);
-                        }
-                        continue;
-                    }
-                }
-                catch (OperationCanceledException) when (_shutdownCts.IsCancellationRequested)
-                {
-                    return;
-                }
-                catch (Exception exception)
-                {
-                    using var scope = BeginSessionLogScope(_logger, source.Session.Id);
-                    LogDialFailure(_logger, nameof(RunFixedSessionRefreshRolloutAsync), exception, origin);
-                }
-
-                await DelaySessionRefreshRetryAsync().ConfigureAwait(false);
-            }
-        }
-        finally
-        {
-            lock (_poolGate)
-                ReleaseFixedSessionRefreshWorkerLocked(owner);
-        }
+        else if (transportFactory is not AnonymousPipeClientTransportFactory)
+            FixedPool.RequestSessionRefresh(session, request);
     }
 
     private static void CompleteSessionRefreshDebtLocked(
@@ -301,14 +162,6 @@ internal sealed partial class SharpLinkClient
         debt[replacement] = current;
     }
 
-    private void ReleaseFixedSessionRefreshWorkerLocked(object owner)
-    {
-        if (!ReferenceEquals(_sessionRefreshWorker, owner))
-            return;
-        _sessionRefreshWorker = null;
-        _sessionRefreshTask = null;
-    }
-
     private bool CanPlanFixedRefreshLocked()
     {
         var retiring = 0;
@@ -320,150 +173,5 @@ internal sealed partial class SharpLinkClient
         // Every cut needs a slot: even an idle source can admit work while the replacement
         // connects. Planned sources retain physical sessions until those admitted calls drain.
         return retiring < _connectionPoolOptions.MaxConnections;
-    }
-
-    private async Task<bool> ReplaceFixedSessionAsync(
-        ClientConnection source,
-        ProtocolV2SessionRefreshRequested processedRequest,
-        CancellationToken cancellationToken, CredentialAttempt? credential)
-    {
-        lock (_poolGate)
-        {
-            if (_poolStopping || _shutdownCts.IsCancellationRequested || Volatile.Read(ref _stopStarted) != 0)
-                return true;
-            if (!_connections.Contains(source) || !source.CanAcceptCalls)
-                return true;
-            if (!CanPlanFixedRefreshLocked())
-                return false;
-        }
-
-        var dial = new EndpointDial(this);
-        ClientConnection? replacement = null;
-        var replacementCommitReserved = false;
-        try
-        {
-            replacement = await dial.OpenAsync(null, cancellationToken, credential).ConfigureAwait(false);
-            var publishedReplacement = replacement;
-            var readySession = publishedReplacement.Session;
-            readySession.OnDisconnected += exception => HandleDisconnected(
-                publishedReplacement,
-                exception ?? CreateConnectionClosedException("Transport closed."));
-
-            var published = false;
-            var sourceStillEligible = false;
-            lock (_poolGate)
-            {
-                if (_poolStopping || _shutdownCts.IsCancellationRequested || Volatile.Read(ref _stopStarted) != 0)
-                    throw CreateConnectionClosedException("Client stopped while refreshing a session.");
-
-                sourceStillEligible = _connections.Contains(source) && source.CanAcceptCalls;
-                if (sourceStillEligible && CanPlanFixedRefreshLocked())
-                {
-                    _connections.Add(publishedReplacement);
-                    try
-                    {
-                        ReconcileResponseCompressionPreferenceAfterReadyPublication(readySession);
-                        dial.StartSessionLoops(publishedReplacement);
-                    }
-                    catch
-                    {
-                        _connections.Remove(publishedReplacement);
-                        throw;
-                    }
-
-                    if (!_connections.Contains(publishedReplacement) ||
-                        !publishedReplacement.CanAcceptCalls ||
-                        !publishedReplacement.TryReserveSessionRefreshCommit())
-                    {
-                        _connections.Remove(publishedReplacement);
-                    }
-                    else
-                    {
-                        replacementCommitReserved = true;
-                        if (!publishedReplacement.TryCommitSessionRefreshRetirement(source))
-                        {
-                            // A fatal transition linearized before the eligibility cut while this
-                            // attempt already held the admission reservation. Roll the replacement
-                            // back and keep the healthy source selectable so the refresh debt retries.
-                            _connections.Remove(publishedReplacement);
-                        }
-                        else
-                        {
-                            CompleteSessionRefreshDebtLocked(
-                                _sessionRefreshDebt, source, publishedReplacement, processedRequest);
-                            // Deliberately place the deterministic cut hook before immutable snapshot
-                            // publication. A reader retaining the old source-only snapshot must redirect
-                            // through source admission to this already-Ready replacement instead of seeing
-                            // a transient Unavailable gap.
-                            _afterSessionRefreshEligibilitySwapTestHook?.Invoke();
-                            PublishReadySnapshotLocked();
-                            published = true;
-                        }
-                    }
-                }
-            }
-
-            if (replacementCommitReserved)
-            {
-                publishedReplacement.ReleaseCallAdmissionReservation();
-                replacementCommitReserved = false;
-            }
-
-            if (!published)
-            {
-                await publishedReplacement.DisposeAsync().ConfigureAwait(false);
-                replacement = null;
-                return !sourceStillEligible;
-            }
-
-            replacement = null;
-            TryAdvanceFixedSessionRefreshRetirement(source);
-            PublishReadyState();
-            return true;
-        }
-        catch (Exception exception)
-        {
-            if (replacementCommitReserved && replacement is not null)
-                replacement.ReleaseCallAdmissionReservation();
-            await dial.RethrowAsync(exception, replacement).ConfigureAwait(false);
-            throw new UnreachableException();
-        }
-    }
-
-    private void TryAdvanceFixedSessionRefreshRetirement(ClientConnection source)
-    {
-        lock (_poolGate)
-        {
-            if (!source.HasPlannedSessionRefreshRetirement)
-                return;
-            if (!_connections.Contains(source))
-            {
-                source.CompletePlannedSessionRefreshRetirement();
-                return;
-            }
-            // Pending capacity, untracked-call ownership, and the selection-to-registration
-            // reservation are the formal admission boundary.
-            if (source.CallAdmissionReservationCount != 0 || source.ActiveCallCount != 0)
-                return;
-
-            source.CompletePlannedSessionRefreshRetirement();
-            _ = source.MarkDraining();
-            if (_connections.Remove(source))
-            {
-                PublishReadySnapshotLocked();
-                QueueConnectionCleanup(source, "SessionRefreshRetiredConnectionCleanup");
-            }
-        }
-    }
-
-    private async Task DelaySessionRefreshRetryAsync()
-    {
-        try
-        {
-            await Task.Delay(Random.Shared.Next(250, 751), _shutdownCts.Token).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (_shutdownCts.IsCancellationRequested)
-        {
-        }
     }
 }

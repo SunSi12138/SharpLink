@@ -10,17 +10,17 @@
 | --- | --- | --- |
 | 普通调用、通知、批次 | 默认 HTTP POST `/rpc` | 请求体是一个 JSON 对象或非空数组 |
 | 还需要取消、服务端流或反向请求 | 默认 WebSocket `/rpc/ws` | 每条 WebSocket 文本消息包含一个完整 JSON 值，允许分片 |
-| 本地子进程或命令行工具 | `RunStdioAsync` | UTF-8 NDJSON，每行一条消息，支持双向会话 |
+| 本地子进程或命令行工具 | `RunStdioAsync` | 双向会话。默认 UTF-8 NDJSON，可显式改用 `Content-Length` 分帧 |
 
-HTTP 的每次 POST 互相隔离。WebSocket 和 NDJSON 各自维护会话状态，批次中的单项不能打开输出流。4.0 的 JSON 入口不支持客户端输入流、双工流、WebSocket 二进制消息或标准输入输出的 `Content-Length` 分帧。
+HTTP 的每次 POST 互相隔离。WebSocket 和标准输入输出各自维护会话状态，批次中的单项不能打开输出流。JSON 入口不支持客户端输入流、双工流或 WebSocket 二进制消息。
 
 ## 接入已有宿主
 
 在 ASP.NET Core 项目中使用同一版本的包。契约所在的项目需要 `SharpLink.Sdk`，并为接口添加 `[RpcContract, SharpLinkDiscoverable]`。生成器会在编译时检查类型布局。
 
 ```sh
-dotnet add package SharpLink.Sdk --version 4.0.0
-dotnet add package SharpLink.Interop.JsonRpc --version 4.0.0
+dotnet add package SharpLink.Sdk --version 4.1.0
+dotnet add package SharpLink.Interop.JsonRpc --version 4.1.0
 ```
 
 下面的函数接收应用已有的 SharpLink 认证器和 [报价服务](../samples/JsonRpc.Gateway/Quotes.cs)。认证器应验证完整的 Authorization 头，并在成功时返回包含业务权限的身份。示例分别授予调用和查询权限。
@@ -72,7 +72,42 @@ await proxy.PrepareAsync(TimeSpan.FromSeconds(5), ct);
 gateway.RegisterProxy(proxy);
 ```
 
+### 与原生调用共享准入配额
+
+如果同一实例同时接受原生调用和 JSON 调用，可以把原生服务端传给 `AdmissionServer`。下面的片段在本机使用同一个报价实例，服务实现无需修改。实际部署时请沿用上面的认证和授权设置。
+
+```csharp
+using SharpLink.Server;
+
+await using var server = SharpLinkServerBuilder.Create()
+    .UseTcp(8500, System.Net.IPAddress.Loopback)
+    .DisableAutomaticServiceRegistration()
+    .ReplaceService<IQuotes>(quotes)
+    .UseAdmissionControl(policy => policy.Global.UseConcurrency(20))
+    .Build();
+await server.StartAsync(ct);
+
+await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions
+{
+    AdmissionServer = server,
+    ConfigureAdmission = policy => policy.Global.UseConcurrency(8)
+});
+gateway.RegisterService<IQuotes>(quotes);
+```
+
+例如，8 个 JSON 调用占满网关配额时，两种入口合计仍可接受 12 个原生调用。反过来，若已有 20 个原生调用，JSON 调用也要排队或被拒绝。网关先执行自身策略，再用原生服务端当前的全局、契约、方法和分区策略检查每一项。准入分区可以读取网关验证的身份和合并后的元数据。
+
+- 直接注册的服务、二进制处理器和自省请求都会使用共享准入。服务端更新策略后，新请求读取新配置。已进入准入的请求持有原策略直到执行结束。停用原生准入不会停用网关自身策略。原生服务端未启动或已开始关闭时，绑定到它的直接调用返回 `-32003`。
+- `RegisterProxy` 的业务请求经网关自身准入后由上游执行原生准入，即使绑定到同一服务端也只占一次原生配额。需要原生拦截器、依赖作用域或动态注册表时使用代理。共享准入本身不会复制这些行为，也不会共享连接容量、认证或自省设置。
+- 网关和服务端都不释放调用方传入的实例。先停止 JSON 入口、等待请求结束并释放网关，再关闭原生服务端，最后释放业务实例。
+
+### 标准输入输出
+
 本地工具可以直接运行 `await gateway.RunStdioAsync(Console.OpenStandardInput(), Console.OpenStandardOutput(), credentials, ct)`。`credentials` 是交给认证器的字节，日志应写入标准错误。输入结束时，网关仍会发送普通调用的最后一条响应，等待新信用或对端回调回复的操作则会结束。两个流仍归调用方所有。
+
+默认的 `JsonRpcStdioFraming.Ndjson` 每行一个 JSON 值，接受 LF、CRLF 和未带换行的最后一行。若对端使用长度前缀，在创建分派器时设置 `StdioFraming = JsonRpcStdioFraming.ContentLength`。会话两端须预先约定相同的模式。请求、回复、流通知和反向请求都使用同一种分帧。
+
+`Content-Length` 模式每帧先发送 ASCII 头部，例如 `Content-Length: 123\r\n\r\n`，随后紧接 123 个 UTF-8 字节。正文可以包含换行。只有一个正整数长度字段，头部总长含结束空行最多 8 KiB，正文受 `MaxJsonPayloadBytes` 限制。长度无效、超限或帧不完整都会终止会话并抛出 `SharpLinkException`。完整帧中的 JSON 解析失败只会得到 `-32700`，之后仍能处理下一帧。
 
 `HandleMessageAsync` 只适合受信任的进程内调用。同一分派器上的这些调用共享取消范围，且不会经过网络认证。不要把多个外部连接直接转到这个方法。
 
@@ -80,7 +115,7 @@ gateway.RegisterProxy(proxy);
 
 - HTTP 在每次请求时验证凭据，WebSocket 在升级前验证。任一端地址不在回环范围或无法确定地址时，入口要求 HTTPS 和 `Authenticator`。未配置提取器时，认证器收到空载荷。
 - 浏览器的 WebSocket 请求通常带 `Origin`。默认 `AllowedOrigins` 为空，会拒绝带来源的连接。按需配置精确来源，例如 `AllowedOrigins = ["https://app.example.com"]`。无来源头的客户端仍需满足认证策略。
-- `Authorize` 根据认证身份和完整方法名判断调用权限。网络自省还要求显式打开 `EnableSchemaIntrospection` 并完成认证。`CanDiscover` 同时过滤列表和单份文档。它只影响查询，对业务方法的直接调用仍由 `Authorize` 和服务本身检查。
+- `Authorize` 根据认证身份和完整方法名判断调用权限。网络自省还要求显式打开 `EnableSchemaIntrospection`，且认证器须通过 `SharpLinkAuthenticationResult.Authenticate(context)` 返回身份。4.1 起，无身份的 `SharpLinkAuthenticationResult.Success` 仍可访问获准的业务方法，自省会收到 `-32005`。`CanDiscover` 同时过滤列表和单份文档。它只影响查询，对业务方法的直接调用仍由 `Authorize` 和服务本身检查。两项策略默认允许，任一策略抛出异常时，该请求返回 `-32007` 并隐藏异常内容。
 - 网关自省独立于原生服务端的自省开关。查询返回已注册的完整契约描述，其中可能包含网关不支持或没有绑定处理器的方法。公开前请检查整份契约。
 
 客户端可以先列出可见的契约短名，再读取类型表、参数和方法签名。
@@ -92,6 +127,16 @@ gateway.RegisterProxy(proxy);
 ```json
 {"jsonrpc":"2.0","id":2,"method":"sharplink.schema.get","params":{"contract":"IQuotes"}}
 ```
+
+`list` 无参数，`get` 也接受 `"params":["IQuotes"]`。参数重复、缺失或多余时，查询返回 `-32602`。
+
+默认返回 4.0 客户端可解码的文档。需要枚举成员名和值时，4.1 客户端可在本次 `get` 请求中指定 `includeEnumMembers`，或按位置发送 `"params":["IQuotes",true]`。
+
+```json
+{"jsonrpc":"2.0","id":3,"method":"sharplink.schema.get","params":{"contract":"IQuotes","includeEnumMembers":true}}
+```
+
+只有已提供枚举声明的契约才会带上根字段 `enums`。若加入声明后超过单条响应字节上限，网关会回退到旧格式。客户端应检查是否存在这个字段。成员值使用十进制字符串表示，避免大整数丢失精度。这个开关只影响本次查询，同批次和同连接的其他查询仍按各自的参数决定返回内容。
 
 ## 普通请求、通知和批次
 
@@ -143,13 +188,13 @@ gateway.RegisterProxy(proxy);
 
 ## 限额和错误处理
 
-默认每条消息或整个批次上限为 1 MiB，深度 32，批次最多 32 项。每个双向会话默认最多有 64 个并发请求、8 条活动流和 32 个待完成回调，每条流的窗口为 16。未设置 `ConfigureAdmission` 时，分派器允许 256 个并发调用。自定义时可使用 [SharpLink 准入策略](admission-control.md)，网关独立计数。
+默认每条消息或整个批次上限为 1 MiB，深度 32，批次最多 32 项。每个双向会话默认最多有 64 个并发请求、8 条活动流和 32 个待完成回调，每条流的窗口为 16。未设置 `ConfigureAdmission` 时，分派器允许 256 个并发调用。自定义时可使用 [SharpLink 准入策略](admission-control.md)，网关默认独立计数。需要合并原生配额时请配置 [共享准入](#与原生调用共享准入配额)。
 
 `MaxJsonPayloadBytes` 按 UTF-8 字节数限制输入、普通输出和整个批次的 JSON 内容。为保证小额度下仍能报告失败，单独发送的错误响应（含批次级错误）有独立的 16 KiB 上限，`$/stream/complete` 的上限取配置值和 16 KiB 中的较大值。批次内各项错误仍计入批次总量。
 
 请将代理和客户端接收单个 HTTP 响应体或重组后 WebSocket 文本消息的上限至少设为 `Math.Max(MaxJsonPayloadBytes, 16384)` 字节。若传输层还计入分帧开销，请另留相应空间。例如配置为 4 KiB 时，接收方应允许 16 KiB 的 JSON 内容。按整行计数的 NDJSON 读取器还需为网关写入的换行符预留 1 字节，共 16,385 字节。
 
-`RequestTimeout` 默认两分钟，包含准入和流信用等待。HTTP 头 `X-SharpLink-Timeout-Ms` 或消息中的 `"_meta":{"timeoutMs":1500}` 可缩短预算。HTTP 头或 `_meta` 中的 `X-SharpLink-Meta-Trace` 等字符串条目会转换成小写键 `trace`。避免重复设置同一键。元数据和凭据各自默认上限为 8 KiB。身份只来自认证器。超时或取消会结束等待，仍在执行的异步方法会继续持有准入许可，直到实际完成。
+`RequestTimeout` 默认两分钟，包含准入和流信用等待。HTTP 头 `X-SharpLink-Timeout-Ms` 或消息中的 `"_meta":{"timeoutMs":1500}` 可缩短预算。HTTP 头或 `_meta` 中的 `X-SharpLink-Meta-Trace` 等字符串条目会转换成小写键 `trace`。同一键重复出现在请求头、消息或两者之间时会返回 `-32602`。两处同时指定超时时采用较短的预算。元数据和凭据各自默认上限为 8 KiB。身份只来自认证器。超时或取消会结束等待，仍在执行的异步方法会继续持有准入许可，直到实际完成。
 
 先检查 HTTP 状态或 WebSocket 升级结果，再解析 JSON-RPC 响应。HTTP 401 常见于认证失败，403 常见于授权或来源拒绝。HTTP 200 仍可能包含方法错误。例如认证通过后，若凭据在准入排队期间先于请求期限失效，网关会释放队列名额并返回 `-32006`（`AuthenticationExpired`），该请求不会进入业务方法。
 
@@ -157,4 +202,18 @@ gateway.RegisterProxy(proxy);
 {"jsonrpc":"2.0","id":9,"error":{"code":-32004,"message":"ResourceExhausted","data":{"code":"ResourceExhausted","detailCode":3}}}
 ```
 
-按 `error.code`、`error.data.code` 和 `error.data.detailCode` 分支。上例的细分码 3 表示准入并发额度用尽。`-32601` 常见于方法名错误或该调用形态未开放，`-32602` 表示参数错误，`-32002` 表示超时。完整映射见 [RFC-004](rfc/4.0/RFC-004-cross-language-and-jsonrpc-interop.md) 和 [错误细分码](error-details.md)。`EnableDetailedErrors` 默认关闭。
+按 `error.code`、`error.data.code` 和 `error.data.detailCode` 分支。上例的细分码 3 表示准入并发额度用尽。`-32601` 常见于方法名错误或该调用形态未开放，`-32602` 表示参数错误，`-32002` 表示超时。`EnableDetailedErrors` 默认关闭。
+
+| JSON-RPC 码 | `error.data.code` |
+| --- | --- |
+| `-32700` / `-32600` | `ProtocolViolation`，分别表示解析失败和请求格式无效 |
+| `-32601` | `Unimplemented`、`NotFound` |
+| `-32602` | `InvalidArgument`、`OutOfRange` |
+| `-32603` | `Internal`、`RemoteError`、`ConnectionClosed`、`HeartbeatTimeout`、`DataLoss`、`AlreadyExists`、`FailedPrecondition` |
+| `-32001` / `-32002` | `Cancelled` / `DeadlineExceeded` |
+| `-32003` | `Unavailable`、`Aborted` |
+| `-32004` | `ResourceExhausted` |
+| `-32005` / `-32006` | `AuthenticationRejected` / `AuthenticationExpired` |
+| `-32007` | `AuthorizationDenied`、`PermissionDenied` |
+
+客户端回复反向请求时可以带上同样的结构化错误。网关仅在名称与外层数字码匹配时采用 `data.code`，并保留有效的 16 位无符号 `detailCode`。更多说明见 [RFC-004](rfc/4.0/RFC-004-cross-language-and-jsonrpc-interop.md) 和 [错误细分码](error-details.md)。

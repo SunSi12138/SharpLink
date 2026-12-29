@@ -123,6 +123,11 @@ internal sealed partial class PreAdmissionStreamDispatcher
             if (--_activeConsumerOperations != 0)
                 return;
 
+            // Every requester of retirement also attempts it after releasing
+            // this gate. A later request therefore cannot miss the last release.
+            if (!_completed && !_retireRequested && _operationsDrained is null)
+                return;
+
             // A terminal racing a live decode must follow the admitted item.
             // Keep the same pin through publication so disposal cannot win the gap.
             if (_completed && !_activating && TryAcquireCompletionDispatchLocked(out terminal))

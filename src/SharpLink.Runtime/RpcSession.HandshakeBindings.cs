@@ -15,9 +15,9 @@ internal sealed partial class RpcSession
             var authority = bindings[0].Authority;
             if (_preparedBindings.Count != 0 || (_versionSessionAuthority != default && _versionSessionAuthority != authority))
                 throw InvalidContractBindingFrame("Handshake routes have already been published.");
-            var contracts = new HashSet<long>();
-            var grants = new HashSet<int>();
-            var slots = new HashSet<uint>();
+            var contracts = new BindingIdentitySet<long>();
+            var grants = new BindingIdentitySet<int>();
+            var slots = new BindingIdentitySet<uint>();
             foreach (ref readonly var ack in bindings)
             {
                 if (!contracts.Add(ack.Contract) || ack.Authority != authority)

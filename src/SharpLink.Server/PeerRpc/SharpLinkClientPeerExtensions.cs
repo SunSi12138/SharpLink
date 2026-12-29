@@ -29,6 +29,17 @@ public static class SharpLinkClientPeerExtensions
         return builder;
     }
 
+    /// <summary>
+    /// Caps calls made through this dialer inside a reverse handler by its remaining deadline.
+    /// Disabled by default. This does not expose services or propagate cancellation or metadata.
+    /// </summary>
+    public static SharpLinkClientBuilder UsePeerDeadlinePropagation(this SharpLinkClientBuilder builder)
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        builder.ConfigurePeerHost<ClientPeerHost>(host => host.Deadlines ??= new());
+        return builder;
+    }
+
     /// <summary>Applies admission rules to inbound reverse calls on each physical connection.</summary>
     public static SharpLinkClientBuilder UsePeerAdmissionControl(
         this SharpLinkClientBuilder builder, Action<SharpLinkAdmissionControlOptions> configure)
@@ -54,6 +65,7 @@ internal sealed class ClientPeerHost : IClientPeerHost
 {
     private readonly Dictionary<Type, Registration> _services = [];
     internal ISharpLinkServerAuthenticator? Authenticator { get; set; }
+    public PeerDeadlinePropagation? Deadlines { get; internal set; }
     internal Action<SharpLinkAdmissionControlOptions>? Admission { get; set; }
     internal List<ISharpLinkInterceptor> Interceptors { get; } = [];
 
@@ -87,6 +99,7 @@ internal sealed class ClientPeerHost : IClientPeerHost
             service.Register(builder);
 
         await using var server = builder.Build();
+        ((SharpLinkServer)server).TelemetryTransportRole = transport.Physical.TransportRole;
         await server.StartAsync(cancellationToken).ConfigureAwait(false);
         try
         {

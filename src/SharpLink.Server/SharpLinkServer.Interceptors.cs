@@ -100,7 +100,8 @@ internal sealed partial class SharpLinkServer
         // must still hand synchronous failures to the owner of the reply writer.
         if (isStaticSingleton && methodDescriptor.Kind == RpcMethodKind.Unary &&
             context is null && facts.CanOmitCallContext && !facts.UsesCallContextValue &&
-            typed is null && authentication is null && !SharpLinkTelemetry.ServerCallsEnabled)
+            typed is null && authentication is null && !SharpLinkTelemetry.ServerCallsEnabled &&
+            session.PeerDeadlines is null)
         {
             var entry = new RpcGeneratedEntryDeadline(deadline, _runtimeContext.TimeProvider);
             try
@@ -122,7 +123,8 @@ internal sealed partial class SharpLinkServer
                 requestId, arguments, output, cancellationToken, context, invocationMethod, out handoff.DeferredMetrics,
                 out handoff.SynchronousFailure,
                 allowResponseHandoff && output is not null && methodDescriptor.Kind == RpcMethodKind.Unary,
-                context is not null ? default : facts.UsesCallContextValue || invocationMethod.TypedInterceptors is not null
+                context is not null ? default : facts.UsesCallContextValue || invocationMethod.TypedInterceptors is not null ||
+                    session.PeerDeadlines is not null
                     ? new RpcGeneratedEntryDeadline(new SharpLinkCallContextValue(session.Id, authentication,
                         metadata, deadline, _runtimeContext.TimeProvider))
                     : new RpcGeneratedEntryDeadline(deadline, _runtimeContext.TimeProvider));
@@ -369,8 +371,12 @@ internal sealed partial class SharpLinkServer
                 if (methodDescriptor.Kind != RpcMethodKind.OneWay &&
                     (method.UsesCallContextValue || method.TypedInterceptors is not null))
                     invocationEntry = session.BindResponseMetadata(requestId, methodDescriptor.Kind, in invocationEntry);
-                invocation = InvokeServiceCoreAsync(execute, service, generatedBridge,
-                    requestId, arguments, output, cancellationToken, context, methodDescriptor, in invocationEntry);
+                invocation = session.PeerDeadlines is { } propagation &&
+                    invocationEntry.GetCallContextValue().Deadline is { HasValue: true } inbound
+                    ? InvokeWithPeerDeadlineAsync(propagation, inbound, execute, service, generatedBridge,
+                        requestId, arguments, output, cancellationToken, context, methodDescriptor, invocationEntry)
+                    : InvokeServiceCoreAsync(execute, service, generatedBridge,
+                        requestId, arguments, output, cancellationToken, context, methodDescriptor, in invocationEntry);
             }
             catch (Exception exception) when (inputOwner is not null)
             {
@@ -498,6 +504,27 @@ internal sealed partial class SharpLinkServer
                     "The RPC handler completed before its request streams drained."));
         }
         return ValueTask.CompletedTask;
+    }
+
+    // An async entry restores the reader's ExecutionContext on the first suspension,
+    // while the handler and its stream pump retain the scope until completion.
+    private static async ValueTask InvokeWithPeerDeadlineAsync(
+        PeerDeadlinePropagation propagation,
+        RpcDeadline deadline,
+        RpcGeneratedMethodExecutor execute,
+        object service,
+        IRpcGeneratedServerBridge generatedBridge,
+        long requestId,
+        ReadOnlySequence<byte> arguments,
+        IRpcByteBufferWriter? output,
+        CancellationToken cancellationToken,
+        SharpLinkCallContextSnapshot? context,
+        RpcMethodDescriptor method,
+        RpcGeneratedEntryDeadline entryDeadline)
+    {
+        using var scope = propagation.Enter(deadline);
+        await InvokeServiceCoreAsync(execute, service, generatedBridge, requestId, arguments,
+            output, cancellationToken, context, in method, in entryDeadline).ConfigureAwait(false);
     }
 
     private static ValueTask InvokeServiceCoreAsync(

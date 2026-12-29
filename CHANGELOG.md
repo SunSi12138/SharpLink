@@ -4,6 +4,23 @@
 
 ## [Unreleased]
 
+### Added
+
+- Share a runtime between listeners and dialers, including endpoints managed by dependency injection. Opt in to peer deadline propagation or wait for a replacement connection during automatic binding.
+- Select a service generation with request metadata and use a health policy to revert traffic. Calls already in progress retain their original generation.
+- Discover enum members, pull C# contracts with the CLI and use the optional `SharpLink.DynamicClient.Emit` package for dynamic DTOs on JIT hosts.
+- Negotiate the portable wire profile, use explicit UTC timestamp and UUID types and choose newline or length framing for JSON-RPC over standard I/O.
+
+### Changed
+
+- Keep Protocol v3 and Generated API 6 with optional capabilities negotiated per connection. See the [4.1 upgrade guide](doc/migration.md).
+- Allocate pending request storage and dispatch tables on demand. Reclaim inactive storage and bound large buffer reuse.
+
+### Fixed
+
+- Preserve the original stream error during cancellation and shutdown. Record failures that happen after a canary stream has started returning items.
+- Prevent stale preparation results from replacing routes on a new connection and keep shared endpoint resources alive until their owners release them.
+
 ## [4.0.0] - 2026-12-28
 
 ### Breaking changes

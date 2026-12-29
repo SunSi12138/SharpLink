@@ -39,11 +39,39 @@ The internal `SharpLinkRetirementHandle` lets callers observe retirement after p
 Use this flow to split traffic for a contract on one physical connection. Staging on the server, choosing a route on the client and releasing a server assembly are separate operations.
 
 1. Bind the primary on the intended client connection. The handshake, a normal first call with implicit binding enabled, or explicit proxy preparation can establish the route. With multiple Ready connections, choose a current selector from `client.GetVersionConnections()` and pass it to the client operations below. Reacquire the selector and bindings after reconnecting.
-2. On the server call `await server.StageCanaryAsync(primary, candidate)` with the registered dynamic assembly and the locally loaded candidate. Check `Succeeded`. The candidate must preserve every primary service. When a contract fingerprint differs, the candidate must retain the primary's method IDs and matching nonzero signature hashes. Compatible additions are allowed. Publication advertises the candidate and keeps existing routes live. An ordinary bind with the primary fingerprint and no explicit version target still selects the primary.
+2. On the server call `await server.StageCanaryAsync(primary, candidate)` with the registered dynamic assembly and the locally loaded candidate. Check `Succeeded`. The candidate must preserve every primary service. When a contract fingerprint differs, the candidate must retain the primary's method IDs and matching nonzero signature hashes. Compatible additions are allowed. Publication advertises the candidate and keeps existing routes live. An ordinary bind with the primary fingerprint and no explicit version target still selects the primary. A client with a different fingerprint from both generations also starts on the primary when all its declared methods have matching nonzero signatures there. An exact candidate target, a distinct candidate fingerprint or declarations that only the candidate satisfies can select the candidate directly.
 3. On the client call `await client.PrepareCanaryAsync(contractId, router, cancellationToken, connection)`. A `false` result can indicate that no newer generation is available or that binding was rejected. To request best-effort binding on catalog changes, call `client.WatchCanary(contractId, router, connection)`. Pass a null router to stop watching. A catalog notification cannot install assemblies or choose a local policy.
 4. While both routes are open, `ISharpLinkGenerationRouter.UseCanary` runs concurrently for new requests. Keep it nonblocking. A custom policy can use method identity, request metadata and locally observed health. `SharpLinkWeightedGenerationRouter` defaults to 0 percent. Adjust `CanaryWeightPercent` from 0 through 100. `RollbackToPrimary()` sets it to zero and retains both bindings.
 5. Call `PromoteCanaryAsync` to keep the candidate or `DiscardCanaryAsync` to keep the primary. Check the returned boolean. With a bound pair, either operation stops watching, switches new work to the retained route, waits for admitted work on the other route to drain and sends its release. Cancellation is checked before the switch. Once switched, release uses the session lifetime and its own deadline. Failure during drain or release disconnects the session.
 6. After the affected clients have moved, call `server.UnregisterAssemblyAsync` for the unwanted generation. If the primary is withdrawn first, only a candidate already bound through local opt-in can take over on that pair. Check `ReferencesReleased`, `RemainingCalls` and `RemainingStreams` before attempting to unload the retired generation.
+
+### Choosing a local policy
+
+Import `SharpLink.Abstractions.Versioning` and `SharpLink.Client`. Make the decision on the caller before it encodes the request. The listener dispatches the exact route it granted. A request already launched keeps that route through stream completion.
+
+| Rollout goal | Router |
+| --- | --- |
+| Send 5 out of every 100 selections to the candidate at a fixed weight | `new SharpLinkWeightedGenerationRouter(5)` |
+| Include requests with exactly one `canary=true` entry | `new SharpLinkStickyGenerationRouter("canary", requiredValue: "true")` |
+| Keep each tenant on one generation as traffic increases | `new SharpLinkStickyGenerationRouter("tenant", 5)` |
+| Automatically roll back on candidate errors or slow responses | Wrap the selected router in `SharpLinkHealthGenerationRouter` and pass the wrapper directly to `PrepareCanaryAsync` or `WatchCanary` |
+
+For example, prepare a proxy on a single connection, stage the candidate, then install the following policy for its contract.
+
+```csharp
+var tenants = new SharpLinkStickyGenerationRouter("tenant", 5);
+var rollout = new SharpLinkHealthGenerationRouter(tenants,
+    sampleSize: 100, failurePercent: 5, maxLatency: TimeSpan.FromMilliseconds(250));
+
+if (!await client.PrepareCanaryAsync(contractId, rollout, cancellationToken))
+    throw new InvalidOperationException("Candidate unavailable.");
+```
+
+The sticky router compares metadata keys and values ordinally. Missing, empty or duplicate values stay on the primary, even at 100 percent. Set trusted request metadata in `RpcProxyOptions.Metadata`. Always authorize the operation separately. FNV-1a over the UTF-16LE bytes of the value assigns a stable bucket from 0 to 99 across processes. Raising `tenants.CanaryWeightPercent` from 5 to 50 retains every previously selected tenant. The fraction of requests depends on traffic per tenant.
+
+The health router closes each window after 100 eligible candidate attempts in this example. Five failures or slow successes in that window set `rollout.IsRolledBack`. Each retry counts as a separate physical attempt. Timing runs from successful request enqueue through local completion, including response decoding and the full lifetime of a response stream. Omit `maxLatency` for long-lived streams. Remote errors, response decoding failures and expired deadlines count as failures. One-way traffic, local cancellation, abandoned readers, invalid local input, transport failures and attempts that never entered the send queue contribute no samples. No failed request is replayed by the router.
+
+Reuse a wrapper across bindings only to share their health decisions. Call `rollout.RollbackToPrimary()` for an immediate manual stop. After investigating, call `rollout.Reset()` to resume at the inner policy's current weight with a fresh window. Late completions from earlier windows cannot affect it. Neither action exchanges control frames. Explicit promotion or withdrawal of the primary ends the split, including when the health policy has rolled back. Keep the primary available until you are ready to commit.
 
 ## Ordinary replacement and retirement
 
@@ -84,6 +112,9 @@ The following tests exercise the lifecycle boundaries.
 - `StaticEndpointIntegrationTests` covers GoAway removing a draining connection from new selection while existing work drains.
 - `RuntimeAssemblyIntegrationTests` covers collectible dynamic assembly generations and final ALC release.
 - [RuntimeAssemblyIntegrationTests.Canary](../test/SharpLink.IntegrationTests/RuntimeAssemblyIntegrationTests.Canary.cs) covers additive binding, signature drift, traffic selection, promotion, discard and unloading the drained generation.
+- [CanaryPolicyTests](../test/SharpLink.UnitTests/Runtime/CanaryPolicyTests.cs) covers stable metadata cohorts, cancellation, concurrent window boundaries and resets.
+- [CanaryPolicies](../test/SharpLink.IntegrationTests/RuntimeAssemblyIntegrationTests.CanaryPolicies.cs) covers automatic rollback on a real candidate error and a slow call, along with collection after discard.
+- [CanaryFingerprint](../test/SharpLink.IntegrationTests/RuntimeAssemblyIntegrationTests.CanaryFingerprint.cs) checks first binding by an older generated client during a rollout.
 - [ProtocolV3HandshakeBindingTests](../test/SharpLink.IntegrationTests/ProtocolV3HandshakeBindingTests.cs) exercises handshake bindings.
 - [PeerRpcIntegrationTests](../test/SharpLink.IntegrationTests/PeerRpcIntegrationTests.cs) and [DynamicEndpointIntegrationTests.PeerRetirement](../test/SharpLink.IntegrationTests/DynamicEndpointIntegrationTests.PeerRetirement.cs) cover bidirectional sessions and retirement.
 

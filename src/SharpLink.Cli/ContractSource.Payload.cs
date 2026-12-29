@@ -41,6 +41,11 @@ internal sealed partial class ContractSource
             K.UInt64 => Scalar("ulong", "u64", 8),
             K.Float32 => Scalar("float", "f32", 4),
             K.Float64 => Scalar("double", "f64", 8),
+            // Portable scalars use their codec for arguments and generated collection elements.
+            K.Timestamp => Scalar("global::SharpLink.Abstractions.PortableTimestamp",
+                "timestamp-utc-ticks-le", 8, inline: false) with { Physical = null },
+            K.Uuid => Scalar("global::SharpLink.Abstractions.PortableUuid",
+                "uuid-rfc4122", 16, inline: false) with { Physical = null },
             K.DotNetGuid => Scalar("global::System.Guid", "guid", 16, "guid128"),
             K.DotNetDateTime => Scalar("global::System.DateTime", "datetime", 8, "datetime64", inline: false),
             K.GeneratedString => new Payload("string", "string",
@@ -48,6 +53,8 @@ internal sealed partial class ContractSource
             K.BuiltInNullable or K.GeneratedNullable => Nullable(type),
             K.GeneratedMap => Dictionary(type),
             K.Bytes or K.Array or K.GeneratedArray => Collection(type),
+            K.Struct => Sidecar(index, type),
+            K.Enum => Enumeration(index, type),
             K.GeneratedClass or K.GeneratedStruct => Dto(type),
             _ => throw new InvalidDataException($"No verified C# declaration for schema kind {type.Kind}.")
         };
@@ -69,7 +76,7 @@ internal sealed partial class ContractSource
     {
         var item = Resolve(type.ElementTypeIndex);
         var builtin = type.Kind == K.BuiltInNullable;
-        Require(!item.Reference && !item.NullableValue && builtin == (item.Fixed is not null),
+        Require(!item.Reference && !item.NullableValue && builtin == (item.Fixed is not null && schema.Types[type.ElementTypeIndex].Kind != K.Enum),
             "Inconsistent nullable codec.");
         var codec = builtin ? Hash(["codec/v1", "nullable", item.Codec])
             : Hash(["codec/v1", "collection", "Nullable", item.Codec]);

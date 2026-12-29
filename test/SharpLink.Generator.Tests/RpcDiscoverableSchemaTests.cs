@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Runtime.Loader;
@@ -29,6 +30,37 @@ public partial class RpcAnalyzerTests
         Ensure(result.GeneratedTrees.Length > 0 && !result.GeneratedTrees.Any(tree =>
             tree.ToString().Contains("ISharpLinkGeneratedSchemaManifest", StringComparison.Ordinal) ||
             tree.FilePath.EndsWith(SchemaHint, StringComparison.Ordinal)), "unmarked contracts must not emit schemas");
+    }
+
+    [Test]
+    [Arguments("true", 2)]
+    [Arguments("FALSE", 1)]
+    [Arguments("invalid", 1)]
+    public void ProjectSchemaOptInIsExplicitAndPreservesContractOverrides(string setting, int count)
+    {
+        var input = GeneratorTestHarness.CreateCompilation("ProjectOptIn", """
+            using System.Threading.Tasks;
+            using SharpLink.Abstractions;
+            using SharpLink.Sdk;
+            [RpcContract] public interface IFirst : IService { [NonCancellable] ValueTask<int> Read(); }
+            [RpcContract, SharpLinkDiscoverable(Version = "contract-label")]
+            public interface ISecond : IService { [NonCancellable] ValueTask<int> Read(); }
+            """, [RealAbstractionsCompilationReference.Create()]);
+        var options = new TestAnalyzerConfigOptionsProvider(new Dictionary<string, string>
+        {
+            ["build_property.SharpLinkGenerateContractSchemas"] = setting
+        });
+        GeneratorDriver driver = CSharpGeneratorDriver.Create([new RpcGenerator().AsSourceGenerator()],
+            [], CSharpParseOptions.Default, options);
+        driver = driver.RunGeneratorsAndUpdateCompilation(input, out var output, out var diagnostics);
+        var errors = diagnostics.Concat(output.GetDiagnostics()).Where(d =>
+            d.Severity == DiagnosticSeverity.Error || d.Id == "CS8785").ToArray();
+        Ensure(errors.Length == 0, FormatDiagnostics(errors));
+        var tree = driver.GetRunResult().GeneratedTrees.Single(t => t.FilePath.EndsWith(SchemaHint, StringComparison.Ordinal));
+        var documents = tree.GetRoot().DescendantTokens().Where(t => t.IsKind(SyntaxKind.Utf8StringLiteralToken))
+            .Select(t => t.ValueText).ToArray();
+        Ensure(documents.Length == count && documents.Count(t => t.Contains("contract-label", StringComparison.Ordinal)) == 1,
+            "the project opt-in must neither drop nor duplicate explicit per-contract schemas");
     }
 
     [Test]
@@ -86,6 +118,12 @@ public partial class RpcAnalyzerTests
                     var bytes = SharpLinkGeneratedSchemas.Get<ICatalog>().ToArray();
                     if (!SharpLinkGeneratedSchemas.Get(typeof(ICatalog)).SequenceEqual(bytes))
                         throw new Exception("Typed and untyped lookup disagree.");
+                    var manifest = SharpLink.Abstractions.Generated.SharpLinkGeneratedAssemblyCatalog.CreateSnapshot()
+                        .OfType<SharpLink.Abstractions.Generated.ISharpLinkGeneratedSchemaManifest>()
+                        .Single(m => m.OwnerAssembly == typeof(ICatalog).Assembly);
+                    using var legacy = JsonDocument.Parse(manifest.GetSchema(typeof(ICatalog)).ToArray());
+                    if (legacy.RootElement.TryGetProperty("enums", out _))
+                        throw new Exception("A 4.0 reader cannot accept enum declarations.");
                     var contract = SharpLink.Abstractions.Generated.SharpLinkGeneratedAssemblyCatalog.CreateSnapshot()
                         .SelectMany(m => m.Contracts).Single(c => c.ContractType == typeof(ICatalog));
                     using var document = JsonDocument.Parse(bytes);
@@ -143,6 +181,11 @@ public partial class RpcAnalyzerTests
         static int Kind(JsonElement element) => element.GetProperty("kind").GetInt32();
         static bool Flag(JsonElement element, string name) => element.TryGetProperty(name, out var flag) && flag.GetBoolean();
 
+        var declaration = root.GetProperty("enums")[0];
+        Ensure(Kind(TypeOf(declaration)) == 18 &&
+            declaration.GetProperty("members")[0].GetProperty("name").GetString() == "First" &&
+            declaration.GetProperty("members")[0].GetProperty("value").GetString() == "1",
+            "an enriched document must include original enum values in ordinal name order");
         var find = methods["FindAsync"];
         Ensure(Kind(find) == 0 && Flag(find, "isIdempotent") && Flag(find, "responseNullable"), "unary flags");
         var args = types[find.GetProperty("requestTypeIndex").GetInt32()];

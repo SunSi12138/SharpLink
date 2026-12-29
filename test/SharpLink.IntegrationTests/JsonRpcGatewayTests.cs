@@ -80,7 +80,7 @@ public sealed class JsonGateway : IJsonGateway
 }
 
 [NotInParallel]
-public sealed class JsonRpcGatewayTests
+public sealed partial class JsonRpcGatewayTests
 {
     private const string Add = """{"jsonrpc":"2.0","id":1,"method":"IJsonGateway.AddAsync","params":[19,23]}""";
     private const string Label = """
@@ -345,6 +345,7 @@ public sealed class JsonRpcGatewayTests
             EnableSchemaIntrospection = true,
             MaxConcurrentRequests = 2,
             MaxActiveStreams = 1,
+            MaxPendingCallbacks = 1,
             StreamWindow = 1,
             MaxJsonPayloadBytes = 8192,
             ExtractCredentials = static context => Encoding.UTF8.GetBytes(context.Request.Headers.Authorization.ToString()),
@@ -413,6 +414,7 @@ public sealed class JsonRpcGatewayTests
         await SendAsync(other, Cancel, token);
         await SendAsync(other, Add, token);
         Check((await ReceiveAsync(other, token)).GetProperty("result").GetInt32() == 42);
+        await CheckCreditOverflowAsync(other, token);
 
         await SendAsync(socket, """{"jsonrpc":"2.0","id":3,"method":"IJsonGateway.CallbackAsync"}""", token);
         var callback = await ReceiveAsync(socket, token);
@@ -421,6 +423,7 @@ public sealed class JsonRpcGatewayTests
         Check(callbackId.StartsWith("s:", StringComparison.Ordinal));
         await SendAsync(socket, $$"""{"jsonrpc":"2.0","id":"{{callbackId}}","result":42}""", token);
         Check((await ReceiveAsync(socket, token)).GetProperty("result").GetInt32() == 42);
+        await CheckPeerErrorMappingAsync(socket, token);
         foreach (var code in new[] { -32600, -32700, -32603 })
         {
             await SendAsync(socket, """{"jsonrpc":"2.0","id":3,"method":"IJsonGateway.CallbackAsync"}""", token);
@@ -433,6 +436,7 @@ public sealed class JsonRpcGatewayTests
         }
         await SendAsync(socket, Cancel, token);
         Check(Error(await ReceiveAsync(socket, token)) == -32001);
+        await CheckPendingCallbackLimitAsync(socket, token);
 
         await SendAsync(socket, """{"jsonrpc":"2.0","id":4,"method":"IJsonGateway.RangeAsync","params":[4]}""", token);
         var open = await ReceiveAsync(socket, token);

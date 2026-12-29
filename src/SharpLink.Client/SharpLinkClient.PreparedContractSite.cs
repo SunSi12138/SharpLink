@@ -11,7 +11,8 @@ internal sealed partial class SharpLinkClient
         var site = new PreparedContractSite<T>(this, registration, metadata, registration.ContractPreparationState.Get(),
             balancePreparedEndpoints: options?.BalancePreparedEndpoints == true,
             autoPrepareNewConnections: options?.AutoPrepareNewConnections == true,
-            requireExplicitPreparation: options?.RequireExplicitPreparation == true);
+            requireExplicitPreparation: options?.RequireExplicitPreparation == true)
+        { WaitForReconnect = options?.WaitForReconnect == true };
         if (options?.RequireExplicitPreparation == true)
             ExcludeImplicitContract(registration);
         return new(site.Service, site);
@@ -38,7 +39,8 @@ internal sealed partial class SharpLinkClient
         var site = new PreparedContractSite(this, registration, metadata, registration.ContractPreparationState.Get(),
             balancePreparedEndpoints: options?.BalancePreparedEndpoints == true,
             autoPrepareNewConnections: options?.AutoPrepareNewConnections == true,
-            requireExplicitPreparation: options?.RequireExplicitPreparation == true);
+            requireExplicitPreparation: options?.RequireExplicitPreparation == true)
+        { WaitForReconnect = options?.WaitForReconnect == true };
         if (options?.RequireExplicitPreparation == true)
             ExcludeImplicitContract(registration);
         return site;
@@ -48,6 +50,8 @@ internal sealed partial class SharpLinkClient
     {
         if (options is { AutoPrepareNewConnections: true, BalancePreparedEndpoints: false })
             throw new ArgumentException("AutoPrepareNewConnections requires BalancePreparedEndpoints.", nameof(options));
+        if (options is { WaitForReconnect: true, RequireExplicitPreparation: true })
+            throw new ArgumentException("WaitForReconnect requires automatic contract binding.", nameof(options));
         var metadata = options?.Metadata;
         if (metadata is { Count: > 0 } && ProtocolV2PayloadCodec.GetMetadataPayloadLength(metadata) > _protocolOptions.MaxMetadataBytes)
             throw new ArgumentOutOfRangeException(nameof(options), "Proxy metadata exceeds the client size limit.");
@@ -68,38 +72,6 @@ internal sealed partial class SharpLinkClient
         if (!Volatile.Read(ref _proxies).TryGetValue(typeof(T), out var registration))
             throw new InvalidOperationException($"Proxy for service interface {typeof(T).FullName} is not registered.");
         return new PreparedContractSite<T>(this, registration, metadata, new());
-    }
-
-    internal readonly record struct PreparedClientMethodFacts(RpcMethodDescriptor Descriptor, RpcMetricIdentity MetricIdentity);
-
-    internal sealed class ContractPreparationCell
-    {
-        private ContractPreparation? _state;
-        private FrozenDictionary<long, PreparedClientMethodFacts>? _methods;
-        internal AutomaticPreparation? Automatic;
-        internal RpcHash128? SupersededFingerprint;
-
-        internal ContractPreparation Get() => LazyInitializer.EnsureInitialized(ref _state);
-
-        // Only a not-yet-published replacement cell receives these dormant receipts.
-        internal void InheritResumeReceipts(ContractPreparationCell previous)
-            => _state = Volatile.Read(ref previous._state)?.CreateDormantResumeLineage();
-
-        internal FrozenDictionary<long, PreparedClientMethodFacts> GetMethods(SharpLinkGeneratedContractDescriptor contract)
-            => Volatile.Read(ref _methods) ?? PublishMethods(contract);
-
-        private FrozenDictionary<long, PreparedClientMethodFacts> PublishMethods(SharpLinkGeneratedContractDescriptor contract)
-        {
-            var methods = new Dictionary<long, PreparedClientMethodFacts>(contract.Methods.Count);
-            foreach (var method in contract.Methods)
-            {
-                if (!methods.TryAdd(method.MethodId, new(method.Invocation, new RpcMetricIdentity(method.Invocation))))
-                    throw new NotSupportedException("The private site requires matching generated method facts.");
-            }
-
-            var frozen = methods.ToFrozenDictionary();
-            return Interlocked.CompareExchange(ref _methods, frozen, null) ?? frozen;
-        }
     }
 
     internal sealed class ContractPreparation
@@ -205,6 +177,15 @@ internal sealed partial class SharpLinkClient
         ClientConnection[]? cohort, object? manifest)
     {
         internal ClientConnection? FixedConnection { get; } = connection;
+        // FixedConnection is null for a normal pin. Record the leader's actual
+        // choice before Bind so later callers can distinguish retired work.
+        internal ClientConnection? SelectedConnection;
+        internal bool FullyRetired => Cohort is { } peers
+            ? Array.TrueForAll(peers, static peer => !peer.CanAcceptCalls)
+            : Volatile.Read(ref SelectedConnection) is { CanAcceptCalls: false };
+        internal bool LostMember => Cohort is { } peers
+            ? Array.Exists(peers, static peer => !peer.CanAcceptCalls)
+            : FullyRetired;
         internal ObservedVersionTarget? Observation { get; } = observation;
         internal ClientConnection[]? Cohort { get; } = cohort;
         internal bool MatchesSnapshot(ClientConnection[] peers, object snapshot) =>
@@ -293,11 +274,13 @@ internal sealed partial class SharpLinkClient
             if (ReadPrepared() is { } current && CanReuse(current, connection, observed, cohort))
                 return ValueTask.FromResult(ConfirmWaiter(current, cohort, deadline, cancellationToken));
 
-            return AwaitPreparationAsync(connection, deadline, cancellationToken, observed, cohort, automaticManifest);
+            return AwaitPreparationAsync(connection, deadline, cancellationToken, observed, cohort, automaticManifest,
+                followRetirement: WaitForReconnect && callDeadline.HasValue);
         }
 
         private async ValueTask<ContractBindAck> AwaitPreparationAsync(ClientConnection? connection, RpcDeadline deadline,
-            CancellationToken cancellationToken, ObservedVersionTarget? observed, ClientConnection[]? cohort, object? automaticManifest)
+            CancellationToken cancellationToken, ObservedVersionTarget? observed, ClientConnection[]? cohort,
+            object? automaticManifest, bool followRetirement)
         {
             _client.ReserveContractPrepareWaiter();
             try
@@ -323,7 +306,8 @@ internal sealed partial class SharpLinkClient
                         {
                             throw PreparedBindingSite.Unavailable();
                         }
-                        else if (_preparation.InFlight is { } pending)
+                        else if (_preparation.InFlight is { } pending &&
+                            !(followRetirement && pending.FullyRetired))
                         {
                             if (!ReferenceEquals(pending.FixedConnection, connection) || pending.Observation != observed)
                                 throw PreparedBindingSite.Unavailable();
@@ -354,6 +338,14 @@ internal sealed partial class SharpLinkClient
                         prepared = await completion.ConfigureAwait(false);
                     }
                     catch (TimeoutException) { throw CreateDeadlineExceededException(); }
+                    catch (Exception error) when (followRetirement && !start && operation.LostMember &&
+                        IsRetirementFailure(error, cancellationToken) &&
+                        (cohort is null || Array.TrueForAll(cohort, static peer => peer.CanAcceptCalls)))
+                    {
+                        // Overlapping cohorts must finish rollback before sharing
+                        // their surviving peers. Re-enter on the original budget.
+                        continue;
+                    }
                     catch (SharpLinkException error) when (!start && automaticManifest is not null &&
                         error.Code == SharpLinkErrorCode.FailedPrecondition &&
                         !operation.MatchesSnapshot(cohort!, automaticManifest))
@@ -463,6 +455,7 @@ internal sealed partial class SharpLinkClient
                 else
                 {
                     var connection = operation.FixedConnection ?? _client.SelectPreparationConnection();
+                    Volatile.Write(ref operation.SelectedConnection, connection);
                     var route = operation.Observation is null ? FindExistingRoute(connection) : null;
                     route ??= await PreparePhysicalAsync(connection, operation.Observation, deadline, ct).ConfigureAwait(false);
                     ready = new PreparedBindingSite(route);
@@ -644,9 +637,15 @@ internal sealed partial class SharpLinkClient
         {
             lock (_preparation.Gate)
             {
-                if (ready is not null)
-                    _preparation.PublishPrepared(ready);
-                _preparation.InFlight = null;
+                // Detached work retains its own completion, never the new pin.
+                if (ReferenceEquals(_preparation.InFlight, operation))
+                {
+                    if (ready is not null)
+                        _preparation.PublishPrepared(ready);
+                    _preparation.InFlight = null;
+                }
+                else
+                    error ??= PreparedBindingSite.Unavailable();
             }
             if (error is not null)
                 operation.Completion.TrySetException(error);
@@ -709,9 +708,11 @@ internal sealed partial class SharpLinkClient
             var prepared = CaptureSiteForCall(method, RpcMethodKind.Unary);
             return _registration.Module is { } module
                 ? SharpLinkModuleRpcChannel.InvokeUnaryWithModule(_client, module, method, request, requestCodec,
-                    responseCodec, metadata ?? _metadata, cancellationToken, prepared, in parent, facts.MetricIdentity)
+                    responseCodec, metadata ?? _metadata, cancellationToken, prepared, in parent, facts.MetricIdentity,
+                    localMethodSlot: facts.LocalMethodSlot)
                 : _client.InvokeUnary(method, request, requestCodec, responseCodec, metadata ?? _metadata,
-                    cancellationToken, prepared, in parent, facts.MetricIdentity);
+                    cancellationToken, prepared, in parent, facts.MetricIdentity,
+                    localMethodSlot: facts.LocalMethodSlot);
         }
 
         private PreparedBindingSite CaptureSiteForCall(RpcMethodDescriptor method, RpcMethodKind kind)
@@ -721,7 +722,8 @@ internal sealed partial class SharpLinkClient
             // A deferred output may outlive the current connection before its first read.
             // Automatic proxies carry the receiver to the transport boundary. Explicit
             // preparation still captures the exact site (including an unprepared one).
-            if (kind is (RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming) && _coldSite.AutoBind is not null)
+            if ((kind is RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming ||
+                WaitForReconnect && _client.TypedInterceptors.Capture() is not null) && _coldSite.AutoBind is not null)
                 return _coldSite;
             var prepared = ReadPrepared();
             if (prepared is null)
@@ -744,9 +746,11 @@ internal sealed partial class SharpLinkClient
             var prepared = CaptureSiteForCall(method, RpcMethodKind.ClientStreaming);
             return _registration.Module is { } module
                 ? SharpLinkModuleRpcChannel.InvokeClientStreamingWithModule(_client, module, method, request, codec,
-                    responseCodec, streams, metadata ?? _metadata, ct, prepared, facts.MetricIdentity, parent: in parentDeadline)
+                    responseCodec, streams, metadata ?? _metadata, ct, prepared, facts.MetricIdentity, parent: in parentDeadline,
+                    localMethodSlot: facts.LocalMethodSlot)
                 : _client.InvokeClientStreaming(method, request, codec, responseCodec, streams, metadata ?? _metadata,
-                    ct, prepared, null, facts.MetricIdentity, parent: in parentDeadline);
+                    ct, prepared, null, facts.MetricIdentity, parent: in parentDeadline,
+                    localMethodSlot: facts.LocalMethodSlot);
         }
 
         IAsyncEnumerable<TResponse> IRpcContractChannel.InvokeServerStreamingAsync<TRequest, TResponse>(RpcMethodDescriptor method,
@@ -761,7 +765,8 @@ internal sealed partial class SharpLinkClient
             var method = facts.Descriptor;
             var prepared = CaptureSiteForCall(method, RpcMethodKind.ServerStreaming);
             return SharpLinkModuleRpcChannel.InvokeServerStreamingDeferred(_client, _registration.Module, method, request,
-                codec, responseCodec, metadata ?? _metadata, ct, prepared, facts.MetricIdentity, parent: in parentDeadline);
+                codec, responseCodec, metadata ?? _metadata, ct, prepared, facts.MetricIdentity, parent: in parentDeadline,
+                localMethodSlot: facts.LocalMethodSlot);
         }
 
         IAsyncEnumerable<TResponse> IRpcContractChannel.InvokeDuplexStreamingAsync<TRequest, TResponse, TStreams>(RpcMethodDescriptor method,
@@ -777,7 +782,8 @@ internal sealed partial class SharpLinkClient
             var method = facts.Descriptor;
             var prepared = CaptureSiteForCall(method, RpcMethodKind.DuplexStreaming);
             return SharpLinkModuleRpcChannel.InvokeDuplexStreamingDeferred(_client, _registration.Module, method, request,
-                codec, responseCodec, streams, metadata ?? _metadata, ct, prepared, facts.MetricIdentity, parent: in parentDeadline);
+                codec, responseCodec, streams, metadata ?? _metadata, ct, prepared, facts.MetricIdentity, parent: in parentDeadline,
+                localMethodSlot: facts.LocalMethodSlot);
         }
     }
     internal sealed class PreparedContractSite<T> : PreparedContractSite, IGeneratedProxySite where T : IService

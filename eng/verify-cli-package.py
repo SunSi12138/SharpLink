@@ -225,17 +225,46 @@ CONTRACT = """using SharpLink.Abstractions;
 using SharpLink.Sdk;
 namespace Offline;
 
+public enum State : ulong { Ready = 1, Legacy = 1, Complete = ulong.MaxValue }
+
+public sealed class TinyDto
+{
+    [RpcMember(1)] public int A { get; set; }
+    [RpcMember(2)] public int B { get; set; }
+    [RpcMember(3)] public long Timestamp { get; set; }
+}
+
+public sealed class OrderDto
+{
+    [RpcMember(1)] public long Id { get; set; }
+    [RpcMember(2)] public string Customer { get; set; } = "";
+    [RpcMember(3)] public double Total { get; set; }
+    [RpcMember(4)] public string[] Items { get; set; } = [];
+}
+
+public sealed class BulkDto
+{
+    [RpcMember(1)] public long Seq { get; set; }
+    [RpcMember(2)] public string Tag { get; set; } = "";
+    [RpcMember(3)] public byte[] Payload { get; set; } = [];
+}
+
 public sealed class Product
 {
     [RpcMember(3)] public int? Count { get; set; }
     [RpcMember(9), RpcRequired] public string Label { get; set; } = "";
     [RpcMember(12)] public byte[]? Data { get; set; }
     [RpcMember(15)] public Dictionary<string, string?>? Tags { get; set; }
+    [RpcMember(16)] public State State { get; set; }
 }
 
 [RpcContract, SharpLinkDiscoverable]
 public interface IStore : IService
 {
+    [NonCancellable] ValueTask<TinyDto> TinyAsync(TinyDto data);
+    [NonCancellable] ValueTask<OrderDto> OrderAsync(OrderDto data);
+    [NonCancellable] ValueTask<BulkDto> BulkAsync(BulkDto data);
+    [NonCancellable] ValueTask<State> EchoAsync(State state);
     [Idempotent, SharpLink.Sdk.Timeout(1.25)]
     Task<Product?> GetAsync(int id, CancellationToken cancellationToken);
     [Oneway, NonCancellable] ValueTask NotifyAsync(Product product);
@@ -250,7 +279,7 @@ using SharpLink.Abstractions;
 var manifest = SharpLinkGeneratedAssemblyCatalog.CreateSnapshot()
     .Single(x => x.OwnerAssembly == typeof(IStore).Assembly);
 var contract = manifest.Contracts.Single(c => c.ContractType == typeof(IStore));
-if (manifest.RpcAssemblyHash.IsEmpty || contract.Methods.Count != 3)
+if (manifest.RpcAssemblyHash.IsEmpty || contract.Methods.Count != 7)
     throw new InvalidOperationException("No complete generated manifest");
 Console.WriteLine(manifest.RpcAssemblyHash.ToString());
 if (args.Length != 0)
@@ -304,6 +333,8 @@ def offline_roundtrip(work, path, version):
     run(cli, "pull", "--schema", schema, "--output", source)
     text = source.read_text(encoding="utf-8")
     require("public interface IStore " in text and "public sealed class Product" in text, "No pulled declarations")
+    require(all(token in text for token in ("class TinyDto", "class OrderDto", "class BulkDto", "enum State : ulong",
+                                            "Complete = 18446744073709551615,")), "Incomplete generated DTOs or enum")
     require(build(consumer) == original, "Pulled contract changed the generated assembly identity")
     run(cli, "pull", "--schema", schema, "--output", source, expect=1)
     invalid = json.loads(schema.read_bytes())

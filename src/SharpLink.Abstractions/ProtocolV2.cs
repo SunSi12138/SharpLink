@@ -102,8 +102,16 @@ internal enum ProtocolV2Capabilities : ulong
     ContractManifest = 1UL << 5,
     /// <summary>Supports server-requested blue-green physical-session replacement.</summary>
     SessionRefresh = 1UL << 6,
+    /// <summary>Supports schema documents with named integral enumeration members.</summary>
+    SchemaEnumMembers = 1UL << 14,
     /// <summary>Supports a separately authenticated reverse RPC direction on this transport.</summary>
-    PeerBidirectionalRpc = 1UL << 11
+    PeerBidirectionalRpc = 1UL << 11,
+    /// <summary>Supports the .NET extension profile in addition to the portable layouts.</summary>
+    DotNetExtensions = 1UL << 12,
+    /// <summary>Requires each granted contract to be proven portable.</summary>
+    PortableOnly = 1UL << 13,
+    /// <summary>Negotiates an enforced last-accepted request bound on GoAway.</summary>
+    GoAwayRequestBound = 1UL << 15
 }
 
 /// <summary>Identifies why a client abandoned an active RPC call.</summary>

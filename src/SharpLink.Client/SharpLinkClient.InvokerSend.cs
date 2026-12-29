@@ -6,6 +6,7 @@ internal sealed partial class SharpLinkClient
         RpcSession session,
         PreparedContractRoute binding,
         long methodId,
+        int localMethodSlot,
         long requestId,
         ProtocolV2FrameFlags flags,
         in TRequest request,
@@ -45,7 +46,7 @@ internal sealed partial class SharpLinkClient
         }
 
         if (!binding.IsOpenOn(session))
-            throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "The prepared private site no longer owns this Session route.");
+            binding = binding.RequireKeptRoute(session);
         var writer = session.RentFrameWriter();
         var ownsWriter = true;
         try
@@ -62,7 +63,7 @@ internal sealed partial class SharpLinkClient
                 }
                 var prefixLength = ProtocolV3Constants.RequestPrefixBytes + (deadline.HasValue ? sizeof(long) : 0);
                 var span = writer.GetSpan(prefixLength);
-                BinaryPrimitives.WriteUInt64LittleEndian(span, binding.GetRouteId(methodId).RawValue);
+                BinaryPrimitives.WriteUInt64LittleEndian(span, binding.GetRouteId(methodId, localMethodSlot).RawValue);
                 if (deadline.HasValue)
                     BinaryPrimitives.WriteInt64LittleEndian(
                         span[ProtocolV3Constants.RequestPrefixBytes..],
@@ -152,7 +153,7 @@ internal sealed partial class SharpLinkClient
                     failureObserver,
                     out var plainEmission,
                     out var plainRejection,
-                    directCompletion: directCompletion))
+                    directCompletion: directCompletion, deadline: deadline))
             {
                 throw plainRejection!;
             }

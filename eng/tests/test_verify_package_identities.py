@@ -93,11 +93,14 @@ class PackageInventoryTests(unittest.TestCase):
             self.assertEqual(mapped, [str(feed.resolve())])
 
     def test_publish_order_covers_direct_project_dependencies(self):
-        packages = INVENTORY["packages_for_version"]("4.0.0-rc.1")
+        packages = INVENTORY["packages_for_version"]("4.1.0-rc.1")
+        baseline = INVENTORY["packages_for_version"]("4.0.0-rc.1")
         legacy = INVENTORY["packages_for_version"]("3.3.0")
         self.assertCountEqual(legacy, ["SharpLink." + name for name in (
             "Abstractions", "Runtime", "Sdk", "Client", "Server", "Hosting", "Serializer.SharpPack", "Compression.Zstd")])
-        self.assertCountEqual(packages, [*legacy, "SharpLink.Schema", "SharpLink.DynamicClient", "SharpLink.Interop.JsonRpc"])
+        self.assertCountEqual(baseline, [*legacy, "SharpLink.Schema", "SharpLink.DynamicClient", "SharpLink.Interop.JsonRpc"])
+        self.assertCountEqual(packages, [*baseline, "SharpLink.DynamicClient.Emit"])
+        self.assertEqual(INVENTORY["DEPENDENCIES"]["SharpLink.DynamicClient.Emit"], ("SharpLink.DynamicClient",))
         published = set()
         for package_id in packages:
             with self.subTest(package=package_id):
@@ -109,13 +112,14 @@ class PackageInventoryTests(unittest.TestCase):
                 self.assertTrue(set(refs).issubset(published), refs)
                 published.add(package_id)
 
-    def test_package_smoke_references_all_4_0_libraries_directly_or_transitively(self):
+    def test_package_smoke_references_all_4_1_libraries_directly_or_transitively(self):
         project = MODULE_PATH.parents[1] / "test/SharpLink.PackageSmoke/SharpLink.PackageSmoke.csproj"
         references = {item.get("Include"): item.get("Version")
                       for item in ET.parse(project).findall(".//PackageReference")
                       if item.get("Include").startswith("SharpLink.")}
         self.assertEqual(set(references.values()), {"$(SharpLinkPackageVersion)"})
-        self.assertTrue({"SharpLink.Schema", "SharpLink.DynamicClient", "SharpLink.Interop.JsonRpc"} <= references.keys())
+        self.assertTrue({"SharpLink.Schema", "SharpLink.DynamicClient", "SharpLink.Interop.JsonRpc",
+                         "SharpLink.DynamicClient.Emit"} <= references.keys())
         closure = set(references)
         for name in reversed(INVENTORY["PACKAGES"]):
             if name in closure:
@@ -146,6 +150,18 @@ class PackageInventoryTests(unittest.TestCase):
                 group = ET.SubElement(references, "group", targetFramework=tfm)
                 ET.SubElement(group, "frameworkReference", name="Microsoft.AspNetCore.App")
         return metadata
+
+    def test_emit_requires_only_the_matching_dynamic_client_in_each_target(self):
+        check = INVENTORY["verify_dependencies"]
+        name = "SharpLink.DynamicClient.Emit"
+        check(self.metadata(name, "4.1.0"), name, "4.1.0")
+        for target in (0, 1):
+            for extra in ("SharpLink.Server", "External.Library"):
+                data = self.metadata(name, "4.1.0")
+                group = data.findall("./dependencies/group")[target]
+                ET.SubElement(group, "dependency", id=extra, version="4.1.0")
+                with self.assertRaisesRegex(ValueError, "unexpected dependency"):
+                    check(data, name, "4.1.0")
 
     def test_server_client_dependency_is_new_for_both_4_0_targets(self):
         check = INVENTORY["verify_dependencies"]

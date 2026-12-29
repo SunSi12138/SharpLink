@@ -1,10 +1,10 @@
 # Project-reference boundaries
 
-The [production reference policy](project-reference-boundaries.yml) lists every project and every permitted direct `ProjectReference` in SharpLink 4.0. The [guard](../eng/check-project-reference-boundaries.py) denies all other production references. The YAML is authoritative.
+The [production reference policy](project-reference-boundaries.yml) lists every project and every permitted direct `ProjectReference` in SharpLink 4.1. The [guard](../eng/check-project-reference-boundaries.py) denies all other production references. The YAML is authoritative.
 
 ## Scope
 
-The guard enumerates `src/**/*.csproj` and compares normalized repository-relative paths with `projects`. Either an extra project or a missing registered project fails the check. There are **13 production projects** in 4.0, comprising eleven shipping libraries, the compiler generator and the CLI tool.
+The guard enumerates `src/**/*.csproj` and compares normalized repository-relative paths with `projects`. Either an extra project or a missing registered project fails the check. There are **14 production projects** in 4.1, comprising twelve shipping libraries, the compiler generator and the CLI tool.
 
 Production projects cannot reference tests, samples, demos or other projects outside the registry. References originating in tests and samples are outside this policy. Test-project topology is tracked separately in #431. See [NuGet package and consumer boundaries](nuget-package-boundaries.md) for package dependencies, framework references and shipped assets.
 
@@ -30,6 +30,7 @@ graph LR
     Sdk -. analyzer only .-> Generator[SharpLink.Generator]
     Schema[SharpLink.Schema] --> Abstractions
     Dynamic[SharpLink.DynamicClient] --> Client
+    Emit[SharpLink.DynamicClient.Emit] --> Dynamic
     Dynamic --> Schema
     JsonRpc[SharpLink.Interop.JsonRpc] --> Schema
     JsonRpc --> Server
@@ -41,7 +42,7 @@ graph LR
 
 ## Exact allowed edges
 
-The 23 declarations below include one conditioned analyzer reference and two temporary Hosting exceptions. All remaining entries use assembly mode. Project names omit the common `SharpLink.` prefix.
+The 24 declarations below include one conditioned analyzer reference and two temporary Hosting exceptions. All remaining entries use assembly mode. Project names omit the common `SharpLink.` prefix.
 
 | Project | Direct assembly references | Other references |
 | --- | --- | --- |
@@ -56,6 +57,7 @@ The 23 declarations below include one conditioned analyzer reference and two tem
 | Serializer.SharpPack | Abstractions | None |
 | Schema | Abstractions | None |
 | DynamicClient | Client, Schema | None |
+| DynamicClient.Emit | DynamicClient | None |
 | Interop.JsonRpc | Server, Schema | None |
 | Cli | Abstractions, Client, Schema, DynamicClient | None |
 

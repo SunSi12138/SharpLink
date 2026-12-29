@@ -119,10 +119,19 @@ public sealed class PooledAsyncStreamDispatcherSegmentPoolTests
     }
 
     [Test]
-    public async Task Item4097IsRejectedAndEveryAcceptedOrRejectedByteIsCreditedOnce()
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task Item4097IsRejectedAndEveryAcceptedOrRejectedByteIsCreditedOnce(bool wrap)
     {
         PooledAsyncStreamDispatcher<SegmentItem>.ClearPoolForTests();
         var dispatcher = Rent();
+        if (wrap)
+        {
+            // Place both cursors just before wrap while this rental is still empty.
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            dispatcher.GetType().GetField("_reservedItems", flags)!.SetValue(dispatcher, uint.MaxValue - 31);
+            dispatcher.GetType().GetField("_consumedItems", flags)!.SetValue(dispatcher, uint.MaxValue - 31);
+        }
         var credited = 0;
         var creditEvents = 0;
         dispatcher.SetBytesConsumedCallback((requestId, streamId, bytes) =>

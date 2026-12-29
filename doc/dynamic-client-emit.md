@@ -1,0 +1,65 @@
+# 在 JIT 宿主中使用本地生成的 DTO
+
+`SharpLink.DynamicClient.Emit` 适用于已发现一个契约、准备在同一宿主中高频重复调用的场景。构造客户端时会生成一批可回收的本地类型与读写委托。调用期间直接读写原生二进制载荷，省去 JSON 转换。首次构造和首次调用都有成本，请按契约版本复用实例。
+
+需要小端序、支持动态代码编译的完整 .NET JIT 宿主。构造函数标有 `RequiresDynamicCode` 和 `RequiresUnreferencedCode`。NativeAOT、裁剪发布或流式调用请使用[解释型动态客户端](schema-dynamic-client.md)。该客户端及其依赖均无需引用 Emit 包。
+
+```sh
+dotnet add package SharpLink.DynamicClient.Emit --version 4.1.0
+```
+
+## 从现有连接调用
+
+服务端先按[发现配置](schema-dynamic-client.md)启用认证、授权与契约白名单。以下示例假定已连接的 `client` 可见 `IJsonGateway.AddAsync(int left, int right)`。完整服务和连接过程见[原生 TCP 集成测试](../test/SharpLink.IntegrationTests/DynamicClientEmitTests.cs)。
+
+```csharp
+using System.Linq;
+using SharpLink.Abstractions;
+using SharpLink.DynamicClient;
+using SharpLink.DynamicClient.Emit;
+
+static async Task<int> AddAsync(ISharpLinkClient client, CancellationToken ct)
+{
+    var view = await SharpLinkDynamicClient.CreateAsync(client, "IJsonGateway", ct);
+    var add = view.Schema.Methods.Single(m => m.Name == "AddAsync");
+    using var emit = new SharpLinkEmitClient(view);
+    var arguments = emit.Create(add.RequestTypeIndex, 19, 23);
+    var result = await emit.InvokeAsync(add.Name, arguments, cancellationToken: ct);
+    return (int)result!;
+}
+```
+
+生产代码可将发现、选方法和构造客户端移到循环外。多个并发调用可共用一个客户端。参数按 Schema 字段的 `Slot` 顺序填写，编码器会自动处理内联参数和带长度前缀的参数顺序。没有业务参数时省略 `arguments`。单向调用和没有业务返回值的调用均返回 `null`。
+
+嵌套对象先按字段的 `TypeIndex` 调用同一实例的 `Create`，再传给外层。组合结果实现 `System.Runtime.CompilerServices.ITuple`，可按位置读取。数组按引用借用，直到调用完成前请保持内容不变。需要直接读写一个完整值时，`GetCodec(typeIndex)` 返回缓存的 `IRpcCodec<object?>`，它拒绝截断数据和多余尾字节。
+
+## 支持的线格式
+
+| Schema 类型 | 本地值 |
+|---|---|
+| Bool、8/16/32/64 位有符号和无符号整数、Float32、Float64 | 对应的 CLR 基元类型，浮点数必须为有限值 |
+| Enum | 精确匹配其底层整数类型 |
+| Timestamp、Uuid | `PortableTimestamp`、`PortableUuid` |
+| String、GeneratedString、Bytes | `string`、`byte[]` |
+| Array、GeneratedArray | 元素类型匹配的数组 |
+| Struct、GeneratedStruct、GeneratedClass、Arguments | 本地只读 DTO，按槽位访问 |
+
+引用类型字段和数组元素遵循 Schema 的可空声明。标签对象按声明顺序和字段 ID 精确解码。整个类型表都必须在白名单内。例如，含有 Map、Nullable、DotNetDateTime 或 DotNetGuid 的契约会在生成前抛出 `NotSupportedException`，可以继续用原来的 `view` 调用。
+
+以下反例均在发出调用前被拒绝。
+
+```csharp
+// AddAsync 的第二个参数要求 Int32，传入 Int64 会得到 InvalidArgument。
+emit.Create(add.RequestTypeIndex, 19, 23L);
+
+// 即使 Schema 相同，另一个实例也不会接收这个实例生成的参数对象。
+using var other = new SharpLinkEmitClient(view);
+await other.InvokeAsync(add.Name, arguments, cancellationToken: ct);
+```
+
+## 生成与回收边界
+
+- 仅接受 `SharpLinkDynamicClient` 已验证的不可变 Schema。沿用原始连接的契约指纹、路由绑定、元数据和取消策略。连接切换后仍要核对契约所有者。
+- 契约描述按数据处理。生成器只选择本地预定义的代码模板、标量和方法。CLR 名称来自本地序号。对端的字符串、程序集名和字节载荷均不会用来加载程序集或执行代码。
+- 在默认 Schema 限制（256 KiB、512 个类型、256 个方法、32 层深度）之上，每个对象或参数向量最多 128 个槽，整个表最多 1024 个槽。Array 和 GeneratedArray 最多 1,048,576 项。单个字符串或字节序列的编码内容最多为 64 MiB 减 4 字节。缓存只属于此实例，没有跨契约的全局类型缓存。
+- 契约更新时，获取新描述并构造新实例。旧请求结束后调用 `Dispose()`，释放所有旧 DTO、类型、编解码器和包含它们的数组。旧加载上下文由 GC 异步回收。`Dispose()` 不会关闭原始连接，也不会强制触发 GC。

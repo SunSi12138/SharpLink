@@ -145,8 +145,8 @@ internal sealed partial class SharpLinkClient
                 {
                     var binding = control.SiteForDispatch.RequireRoute(connection, method.MethodId, control.Metadata);
                     emission = CanSendSmallOneWay(requestCodec, control.OneWayPath, timed, control.Metadata)
-                        ? SendSmallOneWay(connection.Session, binding, method.MethodId, requestId, request, requestCodec)
-                        : SendRpcCall(connection.Session, binding, method.MethodId, requestId, flags, request,
+                        ? SendSmallOneWay(connection.Session, binding, method.MethodId, control.LocalMethodSlot, requestId, request, requestCodec)
+                        : SendRpcCall(connection.Session, binding, method.MethodId, control.LocalMethodSlot, requestId, flags, request,
                             requestCodec, control.Deadline, control.Metadata, observeEmission: timed, directCompletion: waiter);
                 }
                 catch
@@ -272,7 +272,7 @@ internal sealed partial class SharpLinkClient
                 var emission = SendRpcCall(
                     connection.Session,
                     control.SiteForDispatch.RequireRoute(connection, method.MethodId, control.Metadata),
-                    method.MethodId,
+                    method.MethodId, control.LocalMethodSlot,
                     requestId,
                     flags,
                     request,

@@ -6,9 +6,13 @@ using CliProgram = SharpLink.Cli.Program;
 
 namespace SharpLink.IntegrationTests;
 
+public enum CliState : ulong { Ready = 1, Legacy = 1, Complete = ulong.MaxValue }
+
 [RpcContract, SharpLinkDiscoverable]
 public interface ICliCalculator : IService
 {
+    [NonCancellable] ValueTask<CliState> EchoStateAsync(CliState state);
+
     [Idempotent, SharpLink.Sdk.Timeout(1.25)]
     ValueTask<int> AddAsync(int left, int right, CancellationToken cancellationToken);
 
@@ -19,6 +23,8 @@ public interface ICliCalculator : IService
 
 public sealed class CliCalculator : ICliCalculator
 {
+    public ValueTask<CliState> EchoStateAsync(CliState state) => ValueTask.FromResult(state);
+
     public ValueTask<int> AddAsync(int left, int right, CancellationToken cancellationToken)
         => ValueTask.FromResult(left + right);
 
@@ -79,6 +85,9 @@ public sealed class SharpLinkCliTests
         Check(source == ContractSource.Generate(SharpLinkSchemaCodec.Decode(SharpLinkSchemaCodec.Encode(schema))));
 
         var calculator = ContractSource.Generate(Read<ICliCalculator>());
+        Check(calculator.Contains("public enum CliState : ulong", StringComparison.Ordinal));
+        Check(calculator.Contains("Complete = 18446744073709551615,", StringComparison.Ordinal));
+        Check(calculator.Contains("Legacy = 1,", StringComparison.Ordinal));
         Check(calculator.Contains("[global::SharpLink.Sdk.Timeout(1.25d)]", StringComparison.Ordinal));
         Check(calculator.Contains("[global::SharpLink.Sdk.Idempotent]", StringComparison.Ordinal));
         Check(calculator.Contains("global::System.Threading.CancellationToken cancellationToken = default",
@@ -91,6 +100,11 @@ public sealed class SharpLinkCliTests
         var schema = Read<ICliProducts>();
         Reject(schema with { ContractName = "ICliProducts\n#error rejected" });
         Reject(schema with { ContractId = schema.ContractId ^ 1 });
+        var calculator = Read<ICliCalculator>();
+        Reject(calculator with { Enums = null });
+        var declaration = calculator.Enums!.Single();
+        Reject(calculator with { Enums = [declaration with { Members = [new("Substituted", "1")] }] });
+        Reject(calculator with { Enums = [declaration with { Members = [new("A; #error", "1")] }] });
         Reject(schema with { AssemblyName = "Contracts\n#error rejected" });
         var methods = schema.Methods.ToArray();
         methods[0] = methods[0] with { SignatureHash = methods[0].SignatureHash ^ 1 };
@@ -116,6 +130,34 @@ public sealed class SharpLinkCliTests
         types = schema.Types.Select(t => t.Kind == SchemaTypeKind.Bytes
             ? t with { Kind = SchemaTypeKind.String, Name = "string" } : t).ToArray();
         Reject(schema with { Types = types });
+    }
+
+    [Test]
+    public void SharedEnumAcrossNativeAndSharpPackIndicesMustHaveOneIdenticalDeclaration()
+    {
+        var schema = Read<ICliRoundTrip>();
+        var declarations = schema.Enums!.ToArray();
+        Check(declarations.Length == 2);
+        Check(declarations.All(item => schema.Types[item.TypeIndex].Name == typeof(CliState).FullName));
+        var text = ContractSource.Generate(schema);
+        Check(text.Split("public enum CliState", StringSplitOptions.None).Length == 2);
+        var packed = schema.Types.Single(item => item.Kind == SchemaTypeKind.Struct);
+        var state = packed.Fields!.Single(field => field.Name == nameof(CliSidecar.State));
+        var reordered = declarations.Select(item => item.TypeIndex == state.TypeIndex
+            ? item with { Members = item.Members.Reverse().ToArray() } : item).ToArray();
+        Check(ContractSource.Generate(schema with { Enums = reordered }) == text);
+        var invalid = schema with
+        {
+            Enums = declarations.Select(item => item.TypeIndex == state.TypeIndex
+                ? item with { Members = [new("Ready", "2")] } : item).ToArray()
+        };
+        Reject(invalid);
+        // A changed sidecar member declaration cannot be detected from its CLR name alone.
+        var assembly = new ContractSource.AssemblySource(new RpcHash128(1, 1));
+        assembly.Add(Read<ICliCalculator>());
+        try { assembly.Add(invalid); }
+        catch (InvalidDataException) { return; }
+        throw new InvalidOperationException("An incompatible enum was accepted by assembly pull.");
     }
 
     [Test]
@@ -184,6 +226,10 @@ public sealed class SharpLinkCliTests
             Check(schema.ContractId == Read<ICliCalculator>().ContractId);
             var source = await Command(["pull", endpoint, contract, .. auth], guard.Token);
             Check(source == ContractSource.Generate(schema));
+            Check(source.Contains("Complete = 18446744073709551615,", StringComparison.Ordinal));
+            var state = await Command(["call", endpoint, contract, "EchoStateAsync", "--json",
+                """{"state":18446744073709551615}""", .. auth], guard.Token);
+            Check(state.Trim() == "18446744073709551615");
             // This test assembly includes other, deliberately undisclosed contracts.
             await Command(["pull", endpoint, contract, "--assembly", .. auth], guard.Token, 1);
             var sum = await Command(["call", endpoint, contract, "AddAsync", "--json", "[19,23]", .. auth], guard.Token);

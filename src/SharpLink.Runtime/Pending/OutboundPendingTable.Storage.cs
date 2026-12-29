@@ -7,20 +7,39 @@ partial class OutboundPendingTable
     private const int PageMask = PageSize - 1;
     private const int Detached = int.MinValue;
 
-    // Point lookups read only the bindings. Separate the counters so writers
-    // and the response reader can update different cache lines.
-    // All three arrays are fixed and published together via _transitionSlots.
+    private const int GroupShift = 4;
+    private const int GroupSize = 1 << GroupShift;
+    private const int GroupMask = GroupSize - 1;
+    private int PageCount => (_capacity + PageMask) >> PageShift;
+
     private struct PageEntry
     {
         public PendingCall?[]? Cells;
     }
 
-    // A pin belongs to a directory index, even across detach and reattach.
-    // The sign bit means no array is available. The low bits count writer,
-    // call, scan and warm pins. _warmReturns holds the subset owned by the
-    // warm page, including the call pins it has accepted for later release.
-    private int[] _pagePins = null!;
-    private int[] _warmReturns = null!;
+    // Publish the bindings, writer pins and deferred call returns together.
+    // Keep the two write-heavy counters on separate arrays. Groups stay put
+    // for the lifetime of this table, even as their empty pages detach.
+    private sealed class PageGroup
+    {
+        internal readonly PageEntry[] Entries;
+        // The sign bit marks a detached page. Low bits count writers, calls,
+        // scans and the warm pin. WarmReturns includes the warm pin itself
+        // and the completed calls waiting for the batched decrement.
+        internal readonly int[] Pins;
+        internal readonly int[] WarmReturns;
+
+        internal PageGroup(int length)
+        {
+            Entries = new PageEntry[length];
+            Pins = new int[length];
+            Array.Fill(Pins, Detached);
+            WarmReturns = new int[length];
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private PageGroup GroupForPin(int pageIndex) => _transitionSlots![pageIndex >> GroupShift]!;
 
     // Only the initialization gate changes these. Keep the last opened page warm
     // across short idle gaps and one empty array for overlapping page boundaries.
@@ -46,8 +65,13 @@ partial class OutboundPendingTable
             var count = 0;
             if (pages is not null)
             {
-                foreach (ref var page in pages.AsSpan())
-                    count += Volatile.Read(ref page.Cells)?.Length ?? 0;
+                foreach (ref var entry in pages.AsSpan())
+                {
+                    if (Volatile.Read(ref entry) is not { } group)
+                        continue;
+                    foreach (ref var page in group.Entries.AsSpan())
+                        count += Volatile.Read(ref page.Cells)?.Length ?? 0;
+                }
             }
             return count;
         }
@@ -67,13 +91,12 @@ partial class OutboundPendingTable
             if (pages is null)
                 return count;
 
-            for (var index = 0; index < pages.Length; index++)
+            var index = -1;
+            while (TryPinNextPage(pages, ref index, out var cells))
             {
-                if (!TryPinForScan(ref _pagePins[index]))
-                    continue;
                 try
                 {
-                    foreach (ref var cell in pages[index].Cells!.AsSpan())
+                    foreach (ref var cell in cells.AsSpan())
                         if (Volatile.Read(ref cell) is not null)
                             count++;
                 }
@@ -107,7 +130,7 @@ partial class OutboundPendingTable
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private ref PendingCall? ReadPagedSlot(PageEntry[] pages, long id)
+    private ref PendingCall? ReadPagedSlot(PageGroup?[] pages, long id)
     {
         if (id == Volatile.Read(ref _inlineRequestId) && Volatile.Read(ref _inlineSlot) is not null)
             return ref _inlineSlot;
@@ -117,24 +140,23 @@ partial class OutboundPendingTable
         // A missing page can return an unrelated live inline call. Reject an
         // ID mismatch before taking its gate, then recheck under the gate.
         var index = SlotIndexForId(id);
-        var cells = Volatile.Read(ref pages[index >> PageShift].Cells);
-        if (cells is null)
+        var pageIndex = index >> PageShift;
+        var group = Volatile.Read(ref pages[pageIndex >> GroupShift]);
+        if (group is null ||
+            Volatile.Read(ref group.Entries[pageIndex & GroupMask].Cells) is not { } cells)
             return ref _inlineSlot;
         return ref cells[index & PageMask];
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private PageEntry[] PreparePages()
+    private PageGroup?[] PreparePages()
     {
         lock (_slotsInitializationGate)
         {
             var pages = _transitionSlots;
             if (pages is null)
             {
-                pages = new PageEntry[(_capacity + PageMask) >> PageShift];
-                _pagePins = new int[pages.Length];
-                Array.Fill(_pagePins, Detached);
-                _warmReturns = new int[pages.Length];
+                pages = new PageGroup?[(PageCount + GroupMask) >> GroupShift];
                 Volatile.Write(ref _transitionSlots, pages);
             }
 
@@ -143,7 +165,7 @@ partial class OutboundPendingTable
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private int GetReservedIndex(PageEntry[] pages)
+    private int GetReservedIndex(PageGroup?[] pages)
     {
         // The directory was published under the same gate as inline installation.
         // From that point the inline ID is fixed and its slot can only become
@@ -156,23 +178,43 @@ partial class OutboundPendingTable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private bool IsOccupied(PageEntry[] pages, int index, int reservedIndex)
+    private PageGroup GroupForRegistration(PageGroup?[] pages, int index)
+    {
+        var groupIndex = index >> (PageShift + GroupShift);
+        return Volatile.Read(ref pages[groupIndex]) ?? CreateGroup(pages, groupIndex);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private PageGroup CreateGroup(PageGroup?[] pages, int groupIndex)
+    {
+        lock (_slotsInitializationGate)
+        {
+            if (pages[groupIndex] is { } existing)
+                return existing;
+            var group = new PageGroup(Math.Min(GroupSize, PageCount));
+            Volatile.Write(ref pages[groupIndex], group);
+            return group;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool IsOccupied(PageGroup group, int index, int reservedIndex)
     {
         if (index == reservedIndex && Volatile.Read(ref _inlineSlot) is not null)
             return true;
-        var cells = Volatile.Read(ref pages[index >> PageShift].Cells);
+        var cells = Volatile.Read(ref group.Entries[(index >> PageShift) & GroupMask].Cells);
         return cells is not null && Volatile.Read(ref cells[index & PageMask]) is not null;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private bool TryInstallPaged(PageEntry[] pages, int index, PendingCall call)
+    private bool TryInstallPaged(PageGroup group, int index, PendingCall call)
     {
         var pageIndex = index >> PageShift;
-        ref var page = ref pages[pageIndex];
+        ref var page = ref group.Entries[pageIndex & GroupMask];
         // A single RMW, even when many writers target the same page. If
         // detachment wins first, this writer owns a pin on the next binding.
-        if (Interlocked.Increment(ref _pagePins[pageIndex]) < 0)
-            OpenPage(pages, pageIndex, call);
+        if (Interlocked.Increment(ref group.Pins[pageIndex & GroupMask]) < 0)
+            OpenPage(group, pageIndex, call);
 
         // The optimistic occupancy check can race a detach. Always obtain the
         // authoritative array after pinning, then hand the pin to the CAS winner.
@@ -180,6 +222,30 @@ partial class OutboundPendingTable
         if (Interlocked.CompareExchange(ref page.Cells![index & PageMask], call, null) is null)
             return true;
         ReturnUnpublishedCall(pageIndex, call);
+        return false;
+    }
+
+    // A scan never creates a group. Late registrations self-check disposal,
+    // GoAway and deadlines, just as they do when a scan has passed a page.
+    private static bool TryPinNextPage(PageGroup?[] pages, ref int index, out PendingCall?[] cells)
+    {
+        while (++index < pages.Length * GroupSize)
+        {
+            var group = Volatile.Read(ref pages[index >> GroupShift]);
+            if (group is null)
+            {
+                index |= GroupMask;
+                continue;
+            }
+            var offset = index & GroupMask;
+            if (offset >= group.Pins.Length)
+                break;
+            if (!TryPinForScan(ref group.Pins[offset]))
+                continue;
+            cells = group.Entries[offset].Cells!;
+            return true;
+        }
+        cells = null!;
         return false;
     }
 
@@ -200,30 +266,30 @@ partial class OutboundPendingTable
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private void OpenPage(PageEntry[] pages, int pageIndex, PendingCall call)
+    private void OpenPage(PageGroup group, int pageIndex, PendingCall call)
     {
-        ref var page = ref pages[pageIndex];
+        ref var page = ref group.Entries[pageIndex & GroupMask];
         try
         {
             lock (_slotsInitializationGate)
             {
-                if (Volatile.Read(ref _pagePins[pageIndex]) >= 0)
+                if (Volatile.Read(ref group.Pins[pageIndex & GroupMask]) >= 0)
                     return;
 
-                Volatile.Write(ref page.Cells, TakePageUnderGate(pages.Length));
+                Volatile.Write(ref page.Cells, TakePageUnderGate(PageCount));
 
                 // Late registrars still self-complete after Dispose. Do not
                 // leave a warm pin behind them once the cache is closed.
                 if (Volatile.Read(ref _disposed) == 0)
                 {
                     _warmPage = pageIndex;
-                    Interlocked.Increment(ref _pagePins[pageIndex]);
+                    Interlocked.Increment(ref group.Pins[pageIndex & GroupMask]);
                     // One stands for the warm pin itself. Zero closes the batch.
-                    Volatile.Write(ref _warmReturns[pageIndex], 1);
+                    Volatile.Write(ref group.WarmReturns[pageIndex & GroupMask], 1);
                 }
 
                 // Publish without losing concurrent writers' reservations.
-                Interlocked.And(ref _pagePins[pageIndex], int.MaxValue);
+                Interlocked.And(ref group.Pins[pageIndex & GroupMask], int.MaxValue);
             }
         }
         catch
@@ -242,7 +308,7 @@ partial class OutboundPendingTable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void ReleasePage(int pageIndex)
     {
-        if (Interlocked.Decrement(ref _pagePins[pageIndex]) == 0)
+        if (Interlocked.Decrement(ref GroupForPin(pageIndex).Pins[pageIndex & GroupMask]) == 0)
             DetachPage(pageIndex);
     }
 
@@ -252,7 +318,7 @@ partial class OutboundPendingTable
         // Responses usually arrive on one reader while many registrars pin
         // this page. Hand the call pin to the warm page instead of writing
         // their counter. Bound the batch even if IDs keep wrapping on one page.
-        ref var returns = ref _warmReturns[pageIndex];
+        ref var returns = ref GroupForPin(pageIndex).WarmReturns[pageIndex & GroupMask];
         var count = Volatile.Read(ref returns);
         if (count is > 0 and < PageSize &&
             Interlocked.CompareExchange(ref returns, count + 1, count) == count)
@@ -266,7 +332,7 @@ partial class OutboundPendingTable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void ReleasePageDuringDrain(int pageIndex, ref List<Exception>? failures)
     {
-        if (Interlocked.Decrement(ref _pagePins[pageIndex]) == 0)
+        if (Interlocked.Decrement(ref GroupForPin(pageIndex).Pins[pageIndex & GroupMask]) == 0)
             DetachPageDuringDrain(pageIndex, ref failures);
     }
 
@@ -300,9 +366,11 @@ partial class OutboundPendingTable
         {
             // Race the next writer's increment. Either it keeps the current
             // binding alive or it must enter the gate after this detach.
-            if (Interlocked.CompareExchange(ref _pagePins[pageIndex], Detached, 0) == 0)
+            var group = GroupForPin(pageIndex);
+            var offset = pageIndex & GroupMask;
+            if (Interlocked.CompareExchange(ref group.Pins[offset], Detached, 0) == 0)
             {
-                ref var page = ref _transitionSlots![pageIndex];
+                ref var page = ref group.Entries[offset];
                 // All cells are empty now. Never lend this array to another
                 // table whose IDs could match a suspended point lookup.
                 if (Volatile.Read(ref _disposed) == 0)
@@ -363,8 +431,10 @@ partial class OutboundPendingTable
         _warmPage = -1;
         // Every racing completion either joined this batch before the exchange
         // or will subtract its own pin. Scans always release independently.
-        var count = Interlocked.Exchange(ref _warmReturns[pageIndex], 0);
-        if (Interlocked.Add(ref _pagePins[pageIndex], -count) == 0)
+        var group = GroupForPin(pageIndex);
+        var offset = pageIndex & GroupMask;
+        var count = Interlocked.Exchange(ref group.WarmReturns[offset], 0);
+        if (Interlocked.Add(ref group.Pins[offset], -count) == 0)
             DetachPage(pageIndex);
     }
 
@@ -373,7 +443,8 @@ partial class OutboundPendingTable
     // call between samples has finished. Zero is not a request ID.
     internal long TrimIdlePageReserve(long previousIdleId)
     {
-        if (Volatile.Read(ref _sparePage) is null && Volatile.Read(ref _burstPages) is null)
+        if (Volatile.Read(ref _warmPage) < 0 && Volatile.Read(ref _sparePage) is null &&
+            Volatile.Read(ref _burstPages) is null)
             return 0;
 
         var id = Volatile.Read(ref _nextId);
@@ -383,10 +454,16 @@ partial class OutboundPendingTable
             return id;
         try
         {
-            // Only discard detached arrays. Keep the warm page, pins, and directory
-            // intact, even if a caller starts as the heartbeat finishes.
             if (ActiveCount == 0 && Volatile.Read(ref _nextId) == id)
+            {
+                // Give a burst one more quiet interval with its last page warm.
+                // A quiet single-page connection can retire it immediately. Use
+                // the normal pin protocol: a concurrent writer or scan may still
+                // need the binding and will detach it when its final pin leaves.
+                if (_sparePage is null && _burstPages is null)
+                    ReleaseWarmPage();
                 ClearPageReserveUnderGate();
+            }
         }
         finally { Monitor.Exit(_slotsInitializationGate); }
         return 0;

@@ -21,7 +21,7 @@ internal readonly record struct HandshakeBinding(ContractBind Bind, HandshakeMet
         var routes = ack.Routes.AsSpan();
         if (routes.Length != Methods.Length)
             throw ProtocolV2FrameParser.Violation("Handshake method count does not match the declaration.");
-        var ids = new HashSet<long>();
+        var ids = new BindingIdentitySet<long>();
         foreach (var route in routes)
             if (!ids.Add(route.MethodId))
                 throw ProtocolV2FrameParser.Violation("Duplicate handshake method route.");
@@ -85,12 +85,12 @@ internal readonly record struct HandshakeOffer(
             throw ProtocolV2FrameParser.Violation("Invalid handshake contract count.");
 
         var desired = new HandshakeBinding[count];
-        var contracts = new HashSet<long>();
-        var methods = new HashSet<long>();
+        var contracts = new BindingIdentitySet<long>();
+        var methods = new BindingIdentitySet<long>();
         var remaining = limit;
         for (var i = 0; i < desired.Length; i++)
         {
-            var bind = ReadContract(ref reader, contracts);
+            var bind = ReadContract(ref reader, ref contracts);
             if (!reader.TryRead(out var required) || required > 1)
                 throw ProtocolV2FrameParser.Violation("Invalid required-contract flag.");
             var methodCount = ReadCount(ref reader);
@@ -112,7 +112,7 @@ internal readonly record struct HandshakeOffer(
         contracts.Clear();
         var exposed = new ContractBind[exposedCount];
         for (var i = 0; i < exposed.Length; i++)
-            exposed[i] = ReadContract(ref reader, contracts);
+            exposed[i] = ReadContract(ref reader, ref contracts);
         if (!reader.End)
             throw ProtocolV2FrameParser.Violation("Trailing handshake contract bytes.");
         return new(desired, exposed);
@@ -138,9 +138,9 @@ internal readonly record struct HandshakeOffer(
             throw ProtocolV2FrameParser.Violation("Invalid handshake binding result count or size.");
 
         var results = new ContractBindAck[count];
-        var contracts = new HashSet<long>();
-        var slots = new HashSet<int>();
-        var routeSlots = new HashSet<uint>();
+        var contracts = new BindingIdentitySet<long>();
+        var slots = new BindingIdentitySet<int>();
+        var routeSlots = new BindingIdentitySet<uint>();
         bytes = reader.UnreadSequence;
         for (var i = 0; i < results.Length; i++)
         {
@@ -161,7 +161,7 @@ internal readonly record struct HandshakeOffer(
         return results;
     }
 
-    private static ContractBind ReadContract(ref SequenceReader<byte> reader, HashSet<long> contracts)
+    private static ContractBind ReadContract(ref SequenceReader<byte> reader, ref BindingIdentitySet<long> contracts)
     {
         if (reader.Remaining < ContractBindingWire.BindBytes)
             throw ProtocolV2FrameParser.Violation("Truncated handshake contract.");

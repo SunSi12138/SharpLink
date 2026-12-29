@@ -34,7 +34,7 @@ LEGACY_FRIENDS = {
     "Server": "Benchmarks ChaosTests Hosting IntegrationTests UnitTests",
     "Generator": "",
 }
-FRIENDS = {
+V40_FRIENDS = {
     **LEGACY_FRIENDS,
     "Abstractions": "Benchmarks Client IntegrationTests Interop.JsonRpc Runtime Server UnitTests",
     "Client": "Benchmarks DynamicClient Hosting IntegrationTests Server UnitTests",
@@ -43,6 +43,11 @@ FRIENDS = {
     "Schema": "",
     # JsonRpcGatewayTests drives admission expiry and stream write ordering directly.
     "Interop.JsonRpc": "IntegrationTests",
+}
+FRIENDS = {
+    **V40_FRIENDS,
+    "DynamicClient": "DynamicClient.Emit",
+    "DynamicClient.Emit": "",
 }
 GENERATOR = "analyzers/dotnet/cs/SharpLink.Generator.dll"
 
@@ -121,7 +126,10 @@ def validate_identity(row, assembly, tfm, version, commit, build_hash, inventory
 
 def validate_metadata(row, assembly, tfm, version, commit, build_hash, inventory=None):
     validate_identity(row, assembly, tfm, version, commit, build_hash, inventory)
-    grants = LEGACY_FRIENDS if packages_for_version(version) == LEGACY_PACKAGES else FRIENDS
+    packages = packages_for_version(version)
+    grants = LEGACY_FRIENDS if packages == LEGACY_PACKAGES else FRIENDS
+    if packages == _inventory["V40_PACKAGES"]:
+        grants = V40_FRIENDS
     friends = sorted("SharpLink." + x for x in grants[assembly.removeprefix("SharpLink.")].split())
     if row["Grants"] != friends or row["Forwarders"]:
         raise ValueError(f"{assembly}/{tfm}: unreviewed friend or forwarder change. "
@@ -240,7 +248,7 @@ def main():
     parser.add_argument("packages", type=Path)
     release = json.loads((root / "eng/release-versions.json").read_text(encoding="utf-8"))["release"]
     parser.add_argument("--version", default=release)
-    reviewed = root / "eng/public-api/4.0.0"
+    reviewed = root / "eng/public-api/4.1.0"
     parser.add_argument("--baseline", type=Path, default=reviewed)
     parser.add_argument("--output", type=Path, default=root / "artifacts/public-api/current")
     parser.add_argument("--update", action="store_true", help="Write a shared candidate baseline if both targets agree")
@@ -254,8 +262,8 @@ def main():
             parser.error("Capture must use the current checkout and cannot update or audit")
         archive_build(root, options.packages, options.version, options.commit, options.archive_build)
         return
-    if options.update and options.baseline.resolve() in {reviewed.resolve(), (root / "eng/public-api/3.0.0").resolve(), (root / "eng/public-api/3.3.0").resolve()}:
-        parser.error("The published 3.0.0 baseline is frozen. To change the reviewed 4.0.0 surface, "
+    if options.update and options.baseline.resolve().is_relative_to((root / "eng/public-api").resolve()):
+        parser.error("Published and reviewed API baselines are frozen. To propose a change to the 4.1.0 surface, "
                      "write a new --baseline elsewhere and review its diff.")
     if options.audit_hashes or options.commit is not None or options.build_root != root:
         if options.update or not options.audit_hashes or not re.fullmatch("[0-9a-f]{40}", options.commit or ""):

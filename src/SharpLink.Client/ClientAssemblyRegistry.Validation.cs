@@ -177,23 +177,21 @@ internal sealed partial class ClientAssemblyRegistry
         => _dynamicModules.ContainsKey(assembly) ||
            _staticManifests.Any(manifest => ReferenceEquals(manifest.OwnerAssembly, assembly));
 
-    private Assembly[] GetDynamicAssembliesForShutdown()
+    private KeyValuePair<Assembly, SharpLinkDynamicModule>[] GetDynamicAssembliesForShutdown()
     {
-        SharpLinkDynamicModule[] modules;
+        KeyValuePair<Assembly, SharpLinkDynamicModule>[] modules;
+        ISharpLinkGeneratedAssemblyManifest[] manifests;
         lock (_gate)
-            modules = [.. _dynamicModules.Values];
+        {
+            modules = [.. _dynamicModules];
+            if (modules.Length < 2)
+                return modules;
+            // A concurrent release clears the module's assembly and manifest after removal.
+            manifests = modules.Select(static pair => pair.Value.Manifest).ToArray();
+        }
 
-        if (modules.Length == 0)
-            return [];
-        if (modules.Length == 1)
-            return [modules[0].Assembly];
-
-        var manifests = modules.Select(static module => module.Manifest).ToArray();
         var order = SharpLinkGeneratedDependencyBinding.GetDependantsFirstOrder(manifests);
-        var assemblies = new Assembly[order.Length];
-        for (var index = 0; index < order.Length; index++)
-            assemblies[index] = modules[order[index]].Assembly;
-        return assemblies;
+        return order.Select(index => modules[index]).ToArray();
     }
 
     private void EnsureNoDynamicDependants(SharpLinkDynamicModule module)

@@ -57,6 +57,15 @@ public sealed class SharpLinkClientLifecycleHeartbeatTests
         await WaitForPing(15);
         Ensure(PendingRequestTableTestFixture.CaptureSpare(table) is null && table.AttachedSlotCount == 256 &&
             connection.CanAcceptCalls, "quiet heartbeat failed to trim only the detached reserve");
+        provider.Advance(TimeSpan.FromSeconds(5));
+        await WaitForPing(20);
+        Ensure(table.AttachedSlotCount == 256, "one sample retired the warm page too early");
+        provider.Advance(TimeSpan.FromSeconds(5));
+        await WaitForPing(25);
+        Ensure(table.AttachedSlotCount == 0 && PendingRequestTableTestFixture.CaptureSpare(table) is null &&
+            connection.CanAcceptCalls, "a quiet connection kept its last page");
+        var resumed = table.Rent<int>(out var resumedId);
+        await Finish(resumedId, resumed);
     }
 
     [Test]

@@ -3,7 +3,8 @@ namespace SharpLink.Hosting;
 internal sealed class SharpLinkClientHostedService(
     SharpLinkClientBuilder builder,
     SharpLinkClientAccessor accessor,
-    ILoggerFactory loggerFactory) : IHostedService, IAsyncDisposable
+    ILoggerFactory loggerFactory,
+    HostedRuntime? runtime = null) : IHostedService, IAsyncDisposable
 {
     private readonly Lock _lifecycleGate = new();
     private ISharpLinkClient? _client;
@@ -21,6 +22,8 @@ internal sealed class SharpLinkClientHostedService(
                 if (_client is not null)
                     throw new DuplicateStartException();
                 builder.UseLoggerFactoryIfUnset(loggerFactory);
+                if (runtime is not null)
+                    builder.AttachHostedRuntime(runtime.Context);
                 client = builder.Build();
                 _client = client;
             }
@@ -50,15 +53,30 @@ internal sealed class SharpLinkClientHostedService(
     public Task StopAsync(CancellationToken cancellationToken)
     {
         accessor.Stop();
+        return BeginStop(cancellationToken, disposing: false);
+    }
+
+    private Task BeginStop(CancellationToken cancellationToken, bool disposing)
+    {
         lock (_lifecycleGate)
-            return _stopTask ??= StopCoreAsync(cancellationToken);
+        {
+            if (_stopTask is not null)
+                return _stopTask;
+            var owner = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _stopTask = owner.Task.Unwrap();
+            owner.SetResult(disposing ? DisposeCoreAsync() : StopCoreAsync(cancellationToken));
+            return _stopTask;
+        }
     }
 
     private async Task StopCoreAsync(CancellationToken cancellationToken)
     {
         var client = Interlocked.Exchange(ref _client, null);
         if (client is null)
+        {
+            builder.DisposeUnbuiltResources();
             return;
+        }
 
         Exception? stopException = null;
         try
@@ -86,15 +104,16 @@ internal sealed class SharpLinkClientHostedService(
     public ValueTask DisposeAsync()
     {
         accessor.Stop();
-        lock (_lifecycleGate)
-            return new ValueTask(_stopTask ??= DisposeCoreAsync());
+        return new ValueTask(BeginStop(CancellationToken.None, disposing: true));
     }
 
     private async Task DisposeCoreAsync()
     {
         var client = Interlocked.Exchange(ref _client, null);
         if (client is not null)
-            await client.DisposeAsync();
+            await client.DisposeAsync().ConfigureAwait(false);
+        else
+            builder.DisposeUnbuiltResources();
     }
 
     private sealed class DuplicateStartException : Exception;

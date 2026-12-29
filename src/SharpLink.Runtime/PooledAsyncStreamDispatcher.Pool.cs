@@ -113,7 +113,8 @@ internal sealed partial class PooledAsyncStreamDispatcher<T>
         _producerSegment = _firstSegment;
         _consumerIndex = 0;
         _producerIndex = 0;
-        Volatile.Write(ref _bufferedCount, 0);
+        _reservedItems = 0;
+        _consumedItems = 0;
 
         Volatile.Write(ref _signalState, 0);
         Volatile.Write(ref _waiterState, 0);
@@ -260,6 +261,9 @@ internal sealed partial class PooledAsyncStreamDispatcher<T>
     internal void SetAfterDisposeFinalizedForTests(Action? callback)
         => SetTestHook(9, callback);
 
+    internal void SetAfterCurrentReaderAcquireForTests(Action? callback)
+        => SetTestHook(10, callback);
+
     private void SetTestHook(int index, Action? callback)
     {
         var hooks = Volatile.Read(ref _testHooks);
@@ -267,7 +271,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T>
         {
             if (callback is null)
                 return;
-            var candidate = new Action?[10];
+            var candidate = new Action?[11];
             hooks = Interlocked.CompareExchange(ref _testHooks, candidate, null) ?? candidate;
         }
         Volatile.Write(ref hooks[index], callback);

@@ -27,7 +27,7 @@ try
     {
         "2.0.3" => 4,
         "3.0.0" or "3.1.0" or "3.2.0" or "3.3.0" => 5,
-        "4.0.0" => 6,
+        "4.0.0" or "4.1.0" => 6,
         _ => throw new ArgumentException("Unsupported source package.")
     };
     var expectedAbi = api switch

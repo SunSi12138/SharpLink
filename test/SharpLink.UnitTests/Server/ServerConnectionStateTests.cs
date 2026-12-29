@@ -50,7 +50,11 @@ public class ServerConnectionStateTests
         Ensure(!ReferenceEquals(callContext, metadataContext), "metadata calls must not reuse the default context");
         Ensure(ReferenceEquals(metadata, metadataContext.Metadata), "metadata call context");
         Ensure(state.TryRecordAcceptedRequest(42), "ready connection should accept request IDs");
-        Ensure(state.LastAcceptedRequestId == 42, "last accepted request ID");
+        Ensure(state.TryRecordAcceptedRequest(40) && state.LastAcceptedRequestId == 42,
+            "an older arrival cannot move the GoAway upper bound backwards");
+        const long unsignedHigh = long.MinValue + 2;
+        Ensure(state.TryRecordAcceptedRequest(unsignedHigh) && state.TryRecordAcceptedRequest(44) &&
+            state.LastAcceptedRequestId == unsignedHigh, "request ID ordering is unsigned");
 
         state.MarkDraining();
         state.Session.AssertStateInvariant();
@@ -232,6 +236,40 @@ public class ServerConnectionStateTests
             Ensure(!nextUse.CanPrepareDispatch() && !nextUse.TryEnterExecution(isStream: false, out _, out _),
                 "single-binding release prevents subsequent preparation and execution claims");
         }
+    }
+
+    [Test]
+    public async Task FirstBindingWordStaysInlineAndBothSidesOfTheBoundaryCloseWithOutstandingUses()
+    {
+        var table = new ServerPreparedBindings();
+        await using var service = CreateConnectionRegistration(new ThrowingService("never activated"));
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance |
+                                                     System.Reflection.BindingFlags.NonPublic;
+        var words = typeof(ServerPreparedBindings).GetField("_additionalOpenSlots", flags)!;
+        var slots = typeof(ServerPreparedBindings).GetField("_slots", flags)!;
+        Ensure(table.TryInstall(service, out _), "install the first grant");
+        Ensure(slots.GetValue(table) is Array { Length: 1 }, "one grant needs only one binding slot");
+        long lower = 0;
+        for (var i = 1; i < 64; i++)
+            Ensure(table.TryInstall(service, out lower), "fill the first word");
+        Ensure(words.GetValue(table) is null, "the first 64 grants need no separate bitmap");
+        Ensure(table.TryBorrow(lower, out _, out var lowUse), "borrow the last inline bit");
+        using (lowUse)
+        {
+            Ensure(table.TryInstall(service, out var upper), "allocate the second word");
+            Ensure(table.TryBorrow(upper, out _, out var highUse), "borrow the first overflow bit");
+            using (highUse)
+            {
+                Ensure(lowUse.CanPrepareDispatch() && highUse.CanPrepareDispatch(), "both words are open");
+                table.Release(lower);
+                Ensure(!lowUse.CanPrepareDispatch() && highUse.CanPrepareDispatch(),
+                    "releasing bit 63 must preserve bit 64");
+                await Task.Run(table.Close);
+                Ensure(!lowUse.CanPrepareDispatch() && !highUse.CanPrepareDispatch() &&
+                       table.Snapshot() == (0, 2, 2), "close denies both starts without losing either lease");
+            }
+        }
+        Ensure(table.Snapshot() == (0, 0, 0), "both pinned slots drain on return");
     }
 
     [Test]

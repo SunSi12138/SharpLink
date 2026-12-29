@@ -171,6 +171,8 @@ public partial class RpcGenerator
             "System.Text.Rune" => "Rune",
             "decimal" or "System.Decimal" => "Decimal",
             "System.DateOnly" => "DateOnly",
+            PortableTimestampType => "PortableTimestamp",
+            PortableUuidType => "PortableUuid",
             "System.DateTime" => "DateTime",
             "System.TimeOnly" => "TimeOnly",
             "System.DateTimeOffset" => "DateTimeOffset",

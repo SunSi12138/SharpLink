@@ -21,7 +21,7 @@ public sealed class PeerRpcIntegrationTests
                 var identity = request.Payload.Span[0] == 1 ? "worker-1" : "worker-2";
                 requestedSessions[identity] = request.ConnectionId;
                 return ValueTask.FromResult(SharpLinkAuthenticationResult.Authenticate(
-                    new SharpLinkAuthenticationContext(identity, scopes: ["worker"])));
+                    new SharpLinkAuthenticationContext(identity, "devices", ["worker"])));
             }))
             .UsePeerAuthenticator(Credentials(42))
             .OnPeerConnected(peer =>
@@ -54,13 +54,22 @@ public sealed class PeerRpcIntegrationTests
         Require(await b.GetProxy<IConnectionBehaviorService>().GetEndpointIdAsync() == "device-2");
         Require(await reverse.RequireScopeAsync("control") == 1);
         Require(await reverse.RequireTenantAsync("fleet") == 1);
-        Require(await first.GetProxy<IConnectionBehaviorService>().RequireScopeAsync("worker") == 1);
-        try
+        var forward = first.GetProxy<IConnectionBehaviorService>();
+        Require(await forward.RequireScopeAsync("worker") == 1);
+        Require(await forward.RequireTenantAsync("devices") == 1);
+        Require(await forward.GetAuthenticationSummaryAsync() == "worker-1|<null>");
+        Require(await reverse.GetAuthenticationSummaryAsync() == "hub|<null>");
+        await DeniedAsync(reverse.RequireScopeAsync("worker"));
+        await DeniedAsync(reverse.RequireTenantAsync("devices"));
+        await DeniedAsync(forward.RequireScopeAsync("control"));
+        await DeniedAsync(forward.RequireTenantAsync("fleet"));
+
+        async Task DeniedAsync(ValueTask<int> call)
         {
-            await reverse.RequireScopeAsync("worker");
-            throw new InvalidOperationException("Forward claims leaked into the reverse call.");
+            try { await call.AsTask().WaitAsync(ct); }
+            catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.AuthorizationDenied) { return; }
+            throw new InvalidOperationException("The opposite direction's claims authorized this request.");
         }
-        catch (SharpLinkException e) when (e.Code == SharpLinkErrorCode.AuthorizationDenied) { }
 
         try
         {

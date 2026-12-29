@@ -18,7 +18,9 @@ internal sealed partial class SharpLinkServer
             compressionProviders,
             enableSessionRefresh: session.SupportsSessionRefreshReplacement,
             enableVersionCoordination: session.HandshakeVersionCoordinationPolicy != VersionCoordinationPolicy.Disabled,
-            enablePeerRpc: session.SupportsPeerRpc);
+            enablePeerRpc: session.SupportsPeerRpc,
+            role: RpcSessionRole.Server,
+            requirePortableWireProfile: _protocolOptions.RequirePortableWireProfile);
         var reader = session.Input;
         SharpLinkAuthenticationResult? handshakeResult = null;
 
@@ -66,6 +68,8 @@ internal sealed partial class SharpLinkServer
                             if (authResult.IsAuthenticated)
                             {
                                 ct.ThrowIfCancellationRequested();
+                                connection.PortableOnly =
+                                    (negotiation.Options.Capabilities & ProtocolV2Capabilities.PortableOnly) != 0;
                                 bindings = BindHandshakeContracts(connection, negotiation.Response, offer.Desired.Span);
                                 if ((negotiation.Options.Capabilities & ProtocolV2Capabilities.PeerBidirectionalRpc) != 0)
                                     session.PeerContracts = offer.Exposed.ToArray();

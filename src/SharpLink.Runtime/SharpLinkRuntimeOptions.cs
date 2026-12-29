@@ -256,6 +256,7 @@ public sealed class SharpLinkRuntimeOptions
     {
         destination.MaxFramePayloadBytes = source.MaxFramePayloadBytes;
         destination.MaxHandshakeBindEntries = source.MaxHandshakeBindEntries;
+        destination.RequirePortableWireProfile = source.RequirePortableWireProfile;
         destination.MaxMetadataBytes = source.MaxMetadataBytes;
         destination.MaxErrorMessageBytes = source.MaxErrorMessageBytes;
         destination.HandshakeTimeout = source.HandshakeTimeout;

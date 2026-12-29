@@ -1,7 +1,7 @@
 namespace SharpLink.Runtime;
 
 /// <summary>Physical session addressing is separate from authenticated peer sub-pools.</summary>
-internal sealed class SharpLinkPeerRegistry : ISharpLinkPeerRegistry
+internal class SharpLinkPeerRegistry : ISharpLinkPeerRegistry
 {
     private sealed class Bucket
     {
@@ -110,6 +110,42 @@ internal sealed class SharpLinkPeerRegistry : ISharpLinkPeerRegistry
             }
             session = null;
             return false;
+        }
+    }
+
+    // Each endpoint keeps its own cursor. Advancing the shared bucket cursor
+    // before filtering tenants or scopes would bias selection toward one session.
+    internal bool TrySelect(string peerId, Predicate<IPeerSession> eligible, ref string? previous,
+        out IPeerSession? session)
+    {
+        lock (_gate)
+        {
+            session = null;
+            if (!_peers.TryGetValue(peerId, out var bucket))
+                return false;
+
+            var afterPrevious = false;
+            for (var i = 0; i < bucket.Sessions.Count;)
+            {
+                var candidate = bucket.Sessions[i];
+                if (candidate.State != PeerSessionState.Active)
+                {
+                    RemoveLocked(candidate);
+                    continue;
+                }
+                i++;
+                if (!eligible(candidate))
+                    continue;
+                if (afterPrevious)
+                {
+                    session = candidate;
+                    break;
+                }
+                session ??= candidate;
+                afterPrevious = candidate.SessionId == previous;
+            }
+            previous = session?.SessionId;
+            return session is not null;
         }
     }
 

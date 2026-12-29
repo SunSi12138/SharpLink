@@ -65,48 +65,58 @@ partial class OutboundPendingTable
             return false;
 
         RpcSession.RequestFrame request;
-        try
-        {
-            request = new RpcSession.RequestFrame(session, writer, observeEmission, cancellationToken,
-                failureObserver, useInputHeadReceipt);
-        }
-        catch (Exception failure)
-        {
-            rejection = failure;
-            return false;
-        }
-
         PendingCall? expiredCall = null;
-        lock (current.CompletionGate)
+        while (true)
         {
-            if (!ReferenceEquals(Volatile.Read(ref slot), current) || current.Id != id)
-                return false;
-
-            if (!TrySampleDeadline(ref slot, current, id, out var expired))
-                return false;
-            if (expired)
+            try
             {
-                // The deadline boundary and the admission have to be decided together. Relying on
-                // the scheduler callback here would let a late callback publish a Request whose
-                // budget already elapsed, and the peer would then dispatch work the caller has
-                // already given up on.
-                if (!ReferenceEquals(Interlocked.CompareExchange(ref slot, null, current), current))
-                    return false;
-                expiredCall = current;
+                request = new RpcSession.RequestFrame(session, writer, observeEmission, cancellationToken,
+                    failureObserver, useInputHeadReceipt);
             }
-            else
+            catch (Exception failure)
             {
-                // No writer access, callbacks or receipt registration under the gate.
-                rejection = request.TryAppend(binding, pending: true);
-                if (rejection is null)
+                rejection = failure;
+                return false;
+            }
+
+            lock (current.CompletionGate)
+            {
+                if (!ReferenceEquals(Volatile.Read(ref slot), current) || current.Id != id)
+                    return false;
+
+                if (!TrySampleDeadline(ref slot, current, id, out var expired))
+                    return false;
+                if (expired)
                 {
-                    // The same gate protects the response claim. Clear a previous
-                    // retry's metadata before exposing the new attempt.
-                    observation?.RecordHeaders(null);
-                    current.ResponseObservation = observation;
-                    current.MarkRequestPublished();
+                    // Sample the deadline at admission even if its timer has not fired.
+                    if (!ReferenceEquals(Interlocked.CompareExchange(ref slot, null, current), current))
+                        return false;
+                    expiredCall = current;
+                    break;
+                }
+                if (binding is null || binding.TryEnter(session))
+                {
+                    // No writer access, callbacks or receipt registration under the gate.
+                    try { rejection = request.TryAppend(pending: true); }
+                    finally { binding?.Leave(); }
+                    if (rejection is null)
+                    {
+                        // Clear previous retry metadata before exposing the new attempt.
+                        observation?.RecordHeaders(null);
+                        current.Observation = binding?.Sampler is { } sampler &&
+                            current.Kind != PendingCallKind.OneWayClientStreaming
+                            ? sampler.Start(id, observation) : observation;
+                        current.MarkRequestPublished();
+                    }
+                    break;
                 }
             }
+
+            // No append was attempted. Custom writers can reenter, so patch and
+            // recapture the frame outside the gate, then recheck slot and deadline.
+            if (!session.TryRetargetUnpublishedRequest(binding, writer, cancellationToken, default,
+                    out binding, out rejection))
+                return false;
         }
 
         if (rejection is not null)

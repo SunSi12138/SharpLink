@@ -11,7 +11,7 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
 {
     private readonly JsonRpcBridgeOptions _options;
     private readonly SharpLinkAdmissionController _admission;
-    private readonly Dictionary<string, byte[]> _schemas = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (byte[] Legacy, byte[] WithEnumMembers)> _schemas = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Route> _routes = new(StringComparer.Ordinal);
     private readonly Session _local;
     private SharpLinkRuntimeContext? _runtime;
@@ -22,7 +22,7 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
     internal delegate ValueTask<ReadOnlyMemory<byte>> Invoke(
         Call call, ReadOnlyMemory<byte> arguments, OutputStream? stream);
 
-    internal sealed record Route(SharpLinkContractSchema Schema, SchemaMethodDescriptor Method, Invoke Execute)
+    internal sealed record Route(SharpLinkContractSchema Schema, SchemaMethodDescriptor Method, Invoke Execute, bool Forwarded = false)
     {
         internal RpcMethodKind Kind => Method.IsOneWay || Method.Kind == SchemaMethodKind.OneWay
             ? RpcMethodKind.OneWay
@@ -111,7 +111,7 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
                 }
                 return default;
             };
-        });
+        }, forwarded: true);
     }
 
     private sealed class PayloadCodec(int maximum) : IRpcCodec<ReadOnlyMemory<byte>>
@@ -154,7 +154,8 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
         });
     }
 
-    private void Register(SharpLinkContractSchema schema, byte[] bytes, Func<SchemaMethodDescriptor, Invoke?> bind)
+    private void Register(SharpLinkContractSchema schema, byte[] bytes, Func<SchemaMethodDescriptor, Invoke?> bind,
+        bool forwarded = false)
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
         var routes = new Dictionary<string, Route>(StringComparer.Ordinal);
@@ -165,9 +166,12 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
             if (name.StartsWith("$/", StringComparison.Ordinal) || name.StartsWith("sharplink.schema.", StringComparison.Ordinal)
                 || _routes.ContainsKey(name))
                 throw new ArgumentException("Reserved or duplicate JSON-RPC method name.", nameof(schema));
-            routes.Add(name, new Route(schema, method, invoke));
+            routes.Add(name, new Route(schema, method, invoke, forwarded));
         }
-        _schemas.Add(schema.ContractName, bytes);
+        // 4.0 readers reject unknown root members. Prepare both representations from the
+        // validated snapshot once, sharing the same buffer when the manifest has no extension.
+        var legacy = schema.Enums is null ? bytes : SharpLinkSchemaCodec.Encode(schema with { Enums = null });
+        _schemas.Add(schema.ContractName, (legacy, bytes));
         foreach (var pair in routes)
             _routes.Add(pair.Key, pair.Value);
     }
@@ -180,18 +184,35 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
         ReadOnlyMemory<byte> utf8Request, CancellationToken transportCancellation = default)
         => _local.DispatchAsync(utf8Request, transportCancellation);
 
+    private static bool EmptyParameters(JsonElement parameters)
+        => parameters.ValueKind == JsonValueKind.Undefined ||
+           parameters.ValueKind == JsonValueKind.Array && parameters.GetArrayLength() == 0 ||
+           parameters.ValueKind == JsonValueKind.Object && !parameters.EnumerateObject().Any();
+
+    private static bool CheckPolicy(Func<SharpLinkAuthenticationContext?, string, bool>? policy,
+        SharpLinkAuthenticationContext? identity, string name)
+    {
+        try { return policy?.Invoke(identity, name) ?? true; }
+        catch (Exception)
+        {
+            // A policy failure must never disclose its inputs, even in detailed error mode.
+            throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Access denied.");
+        }
+    }
+
     private byte[] Discover(Session session, string method, JsonElement id, JsonElement parameters)
     {
         if (!_options.EnableSchemaIntrospection)
             throw new SharpLinkException(SharpLinkErrorCode.Unimplemented, "Schema discovery is disabled.");
-        if (!session.Trusted && _options.Authenticator is null)
+        if (!session.Trusted && session.Authentication is null)
             throw new SharpLinkException(SharpLinkErrorCode.AuthenticationRejected, "Authentication required.");
 
-        bool Visible(string name) => _options.CanDiscover?.Invoke(session.Authentication, name) ?? true;
+        bool Visible(string name) => CheckPolicy(_options.CanDiscover, session.Authentication, name);
         return Message(_options.MaxJsonPayloadBytes, id, writer =>
         {
             if (method == "sharplink.schema.list")
             {
+                if (!EmptyParameters(parameters)) throw Invalid();
                 writer.WriteStartArray("result");
                 foreach (var name in _schemas.Keys.Order(StringComparer.Ordinal))
                     if (Visible(name)) writer.WriteStringValue(name);
@@ -199,24 +220,73 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
                 return;
             }
 
-            if (parameters.ValueKind != JsonValueKind.Object || !parameters.TryGetProperty("contract", out var contract)
-                || contract.ValueKind != JsonValueKind.String) throw Invalid();
-            var requested = contract.GetString()!;
-            if (!_schemas.TryGetValue(requested, out var bytes) || !Visible(requested))
+            var (requested, includeEnumMembers) = ReadSchemaQuery(parameters);
+            if (!_schemas.TryGetValue(requested, out var documents) || !Visible(requested))
                 throw new SharpLinkException(SharpLinkErrorCode.NotFound, "Unknown contract.");
             writer.WritePropertyName("result");
+            // Reserve the outer closing brace. Optional metadata must not make an otherwise
+            // deliverable schema fail the per-response budget.
+            var remaining = _options.MaxJsonPayloadBytes - writer.BytesCommitted - writer.BytesPending - 1;
+            var bytes = includeEnumMembers && documents.WithEnumMembers.Length <= remaining
+                ? documents.WithEnumMembers : documents.Legacy;
             writer.WriteRawValue(bytes, skipInputValidation: true);
         });
     }
 
-    private async ValueTask<AdmissionLease?> AdmitAsync(Route? route, Call call, int bytes)
+    private static (string Contract, bool IncludeEnumMembers) ReadSchemaQuery(JsonElement parameters)
+    {
+        JsonElement contract;
+        JsonElement include = default;
+        if (parameters.ValueKind == JsonValueKind.Array && parameters.GetArrayLength() is 1 or 2)
+        {
+            contract = parameters[0];
+            if (parameters.GetArrayLength() == 2) include = parameters[1];
+        }
+        else if (parameters.ValueKind == JsonValueKind.Object && parameters.TryGetProperty("contract", out contract))
+        {
+            var count = parameters.TryGetProperty("includeEnumMembers", out include) ? 2 : 1;
+            if (parameters.EnumerateObject().Count() != count) throw Invalid();
+        }
+        else throw Invalid();
+
+        if (contract.ValueKind != JsonValueKind.String ||
+            include.ValueKind is not (JsonValueKind.Undefined or JsonValueKind.True or JsonValueKind.False))
+            throw Invalid();
+        return (contract.GetString()!, include.ValueKind == JsonValueKind.True);
+    }
+
+    private async ValueTask AdmitAsync(Route? route, Call call, int bytes)
     {
         var identity = call.Context;
         var request = new SharpLinkAdmissionContext(route?.Schema.ContractId ?? 0, route?.Method.MethodId ?? 0,
             route?.Kind ?? RpcMethodKind.Unary, identity.SessionId, identity.Authentication, identity.Metadata);
-        var queue = route?.Kind != RpcMethodKind.OneWay || _admission.QueueOneWayCalls;
-        var decision = await _admission.AcquireAsync(request, bytes, queue, identity.LocalRpcDeadline, call.Token)
-            .ConfigureAwait(false);
+        var server = route?.Forwarded == true ? null : _options.AdmissionServer as SharpLinkServer;
+        if (server is { IsRunningForCallAdmission: false }) throw Unavailable();
+        call.Lease = await AcquireAsync(_admission, request, bytes, call).ConfigureAwait(false);
+        if (server is null) return;
+
+        // Pin exactly one live generation. In particular, an update cannot reclaim a
+        // queue or limiter while a cancelled JSON request is still running user code.
+        var program = server.CaptureAdmissionProgram(Interlocked.Increment(ref _invocationSequence));
+        call.Program = program;
+        if (!server.IsRunningForCallAdmission) throw Unavailable();
+        if (program is null) return;
+        call.SharedLease = await AcquireAsync(program.Controller, request, bytes, call).ConfigureAwait(false);
+        if (!server.IsRunningForCallAdmission) throw Unavailable();
+
+        static SharpLinkException Unavailable()
+            => new(SharpLinkErrorCode.Unavailable, "The admission server is not running.");
+    }
+
+    private static async ValueTask<AdmissionLease?> AcquireAsync(SharpLinkAdmissionController admission,
+        SharpLinkAdmissionContext request, int bytes, Call call)
+    {
+        var queue = request.MethodKind != RpcMethodKind.OneWay || admission.QueueOneWayCalls;
+        var deadline = call.Context.LocalRpcDeadline;
+        var clock = admission.Kernel.TimeProvider;
+        if (!ReferenceEquals(clock, TimeProvider.System))
+            deadline = RpcDeadline.Create(deadline.GetRemaining(TimeProvider.System), clock);
+        var decision = await admission.AcquireAsync(request, bytes, queue, deadline, call.Token).ConfigureAwait(false);
         if (decision.IsAcquired) return decision.Lease;
         var detail = decision.ErrorCode != SharpLinkErrorCode.ResourceExhausted ? (ushort)0 : decision.Reason switch
         {

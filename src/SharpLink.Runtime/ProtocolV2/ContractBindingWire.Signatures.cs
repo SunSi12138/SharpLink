@@ -34,7 +34,7 @@ internal static partial class ContractBindingWire
             return null;
         var methods = new HandshakeMethod[checked((int)(input.Length / SignatureBytes))];
         var reader = new SequenceReader<byte>(input);
-        var seen = new HashSet<long>();
+        var seen = new BindingIdentitySet<long>();
         for (var index = 0; index < methods.Length; index++)
         {
             if (!reader.TryReadLittleEndian(out long method) || !reader.TryReadLittleEndian(out long hash) ||

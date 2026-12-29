@@ -5,6 +5,7 @@
     <Project Path="src/SharpLink.Schema/SharpLink.Schema.csproj" />
     <Project Path="src/SharpLink.Interop.JsonRpc/SharpLink.Interop.JsonRpc.csproj" />
     <Project Path="src/SharpLink.DynamicClient/SharpLink.DynamicClient.csproj" />
+    <Project Path="src/SharpLink.DynamicClient.Emit/SharpLink.DynamicClient.Emit.csproj" />
     <Project Path="src/SharpLink.Cli/SharpLink.Cli.csproj" />
     <Project Path="test/SharpLink.DynamicClient.AotSmoke/SharpLink.DynamicClient.AotSmoke.csproj" />
     <Project Path="samples/JsonRpc.Gateway/JsonRpc.Gateway.csproj" />

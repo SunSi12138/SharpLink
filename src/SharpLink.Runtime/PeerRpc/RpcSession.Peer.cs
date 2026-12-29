@@ -5,6 +5,8 @@ internal sealed partial class RpcSession
     private ReversePeerTransport? _peerTransport;
     private ContractBind[]? _localPeerContracts;
 
+    internal PeerDeadlinePropagation? PeerDeadlines { get; set; }
+
     internal bool SupportsPeerRpc => _localPeerContracts is not null;
 
     internal PeerTransportRole TransportRole

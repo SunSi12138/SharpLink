@@ -302,6 +302,7 @@ public partial class RpcGenerator
                         item.Symbol.Name,
                         EscapeIdentifier(item.Symbol.Name),
                         GetTypeName(item.Type),
+                        item.Type.ToDisplayString(FullyQualifiedNullableFormat),
                         item.Order))
                     .ToImmutableArray(),
                 constructorMembers);

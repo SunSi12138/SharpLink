@@ -28,7 +28,7 @@ dotnet publish test/SharpLink.DynamicClient.AotSmoke -c Release --use-current-ru
 Windows 上的可执行文件带 `.exe` 后缀。在独立客户端项目中只需安装同版本的动态调用包，它会引入 `SharpLink.Client` 和 `SharpLink.Schema`。
 
 ```sh
-dotnet add package SharpLink.DynamicClient --version 4.0.0
+dotnet add package SharpLink.DynamicClient --version 4.1.0
 ```
 
 ## 服务端发布只读 Schema
@@ -53,6 +53,14 @@ public sealed record Line(string Name, int[] Quantities, int? Limit);
 ```
 
 生成器把契约描述写入本地清单。可通过 `SharpLinkGeneratedSchemas.Get<IInventory>()` 读取 UTF-8 字节。没有可发现描述时，返回的 `ReadOnlySpan<byte>` 为空。添加特性本身不会开启远端查询。
+
+如果一个契约项目内的所有 RPC 接口都需要生成 Schema，可在该项目中显式设置以下 MSBuild 属性。默认关闭。已标记的接口保留自身的 `Version`，其余接口使用空版本。项目选项只控制本地编译产物，服务端仍需配置认证与允许列表。
+
+```xml
+<PropertyGroup>
+  <SharpLinkGenerateContractSchemas>true</SharpLinkGenerateContractSchemas>
+</PropertyGroup>
+```
 
 在引用 `SharpLink.Server` 和 `SharpLink.Sdk` 的宿主中注册服务、配置认证，并显式开放可见范围。以下片段假定 `inventory` 是服务实例，`authenticator` 会校验握手凭据并返回包含权限的 `SharpLinkAuthenticationContext`。两端使用相同的本地管道名 `pipeName`。
 
@@ -148,6 +156,34 @@ var view = SharpLinkDynamicClient.Create(client, document);
 
 无业务返回值和 OneWay 都返回 JSON 字面量 `null` 对应的字节。OneWay 只表示本地接受了发送请求。各方法可以另外传入 `metadata` 和 `cancellationToken`。
 
+### 直接传入 JSON 节点和字典
+
+已有 `JsonNode` 时可以直接使用节点接口（Mode 2a）。节点只在本地适配。调用仍会使用同一份已校验的 Schema、原生绑定和二进制编解码器。以下代码接续前面的 `inventory` 示例。
+
+```csharp
+using System.Text.Json.Nodes;
+
+var source = JsonNode.Parse("""
+    {"multiplier":3,"line":{"Limit":null,"Name":"茶","Quantities":[2,3]}}
+    """)!;
+var first = await inventory.InvokeNodeAsync("QuoteAsync", source, cancellationToken: ct);
+Console.WriteLine(first!["Limit"]!.GetValue<int>()); // 15
+
+var named = new Dictionary<string, JsonNode?>
+{
+    ["multiplier"] = 7,
+    ["line"] = source["line"]
+};
+var second = await inventory.InvokeNamedAsync("QuoteAsync", named, cancellationToken: ct);
+Console.WriteLine(second!["Limit"]!.GetValue<int>()); // 35
+```
+
+参数名和嵌套字段名都区分大小写，书写顺序任意。字典可以引用已有树的子节点，调用不会移动它们。参数向量传入 `null` 表示没有普通参数。要传一个值为 null 的参数，请在对象中显式写出该字段。返回 JSON 的 null 对应 C# 的 `null`，单向调用与空确认也遵循这个规则。
+
+节点流使用 `InvokeNodeServerStreamingAsync`、`InvokeNodeClientStreamingAsync` 和 `InvokeNodeDuplexStreamingAsync`。每条输入流是 `IAsyncEnumerable<JsonNode?>`，字典的键为流参数名。输出流逐项产生独立节点。单个流元素为 `null` 时仍会按照 Schema 校验可空性。
+
+如果输入已经是 UTF-8 JSON，前面的字节接口（Mode 2b）通过 `Utf8JsonReader` 和 `Utf8JsonWriter` 直接转码，省去节点树的构建。按名重排字段、写入长度前缀和保存结果仍会使用缓冲区。两条路径都支持 NativeAOT，均不解析远端 CLR 类型或加载远端程序集。
+
 ### 两条命名输入流
 
 输入字典按参数名精确匹配，顺序任意。每条流的每个元素是一份完整的 UTF-8 JSON 值。以下调用使用两条都产生 2 和 3 的流，普通参数只有 `offset`。示例服务用 `5 + (2 + 3) + 3 × (2 + 3)` 得到 25。
@@ -184,7 +220,7 @@ await foreach (var bytes in inventory.InvokeDuplexStreamingAsync("DoubleAsync", 
 
 ## 类型、资源边界和排错
 
-`SharpLinkSchemaCodec.Decode` 与 `Encode` 会验证类型引用和布局。手工构造的 `SharpLinkContractSchema` 可用 `SharpLinkSchemaValidator.Validate` 单独检查。`SharpLinkSchemaValidationOptions` 默认限制每份文档 256 KiB、512 个类型、256 个方法和 32 层嵌套，循环引用、未知类型和越界引用会被拒绝。
+`SharpLinkSchemaCodec.Decode` 与 `Encode` 会验证类型引用和布局。手工构造的 `SharpLinkContractSchema` 可用 `SharpLinkSchemaValidator.Validate` 单独检查。`SharpLinkSchemaValidationOptions` 限制每份文档最多 256 KiB、512 个类型、256 个方法和 32 层嵌套。可以设置更低的值，更高的配置仍受这些上限约束。循环引用、未知类型、越界引用和依赖非可移植子类型的可移植声明都会被拒绝。
 
 生成器支持常用标量、枚举、可空值、已知集合、字符串键字典、生成的 DTO 和可验证布局的 SharpPack 对象。具体 JSON 表示取决于 `Schema.Types`，例如枚举使用底层整数，`Bytes` 使用 Base64 字符串。字段名区分大小写。声明同名重载、递归类型、无法描述的自定义 Codec、联合类型或 `UnsafeBlit` 时，检查生成器的 `SHARPLINK067` 诊断。动态调用会进行 JSON 转码并分配结果缓冲区，固定契约的高频调用可以继续使用生成代理。
 

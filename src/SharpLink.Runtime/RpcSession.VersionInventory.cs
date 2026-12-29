@@ -8,9 +8,10 @@ internal sealed partial class RpcSession
     private long _versionInventoryRevision = -1;
     private PendingVersionInventory? _versionInventory;
 
-    internal int VersionInventoryReplyCapacity
-        => ContractBindingWire.GetInventoryCapacity(Math.Min(
-            NegotiatedMaxFramePayloadBytes, GetOrCreatePump().MaxNormalFrameBytes - ProtocolV3Constants.HeaderBytes));
+    internal int InventoryPayloadCapacity => Math.Min(NegotiatedMaxFramePayloadBytes,
+        GetOrCreatePump().MaxNormalFrameBytes - ProtocolV3Constants.HeaderBytes);
+
+    internal int VersionInventoryReplyCapacity => ContractBindingWire.GetInventoryCapacity(InventoryPayloadCapacity);
 
     internal bool HasVersionSessionAuthority(VersionSessionAuthority authority)
     {
@@ -144,8 +145,7 @@ internal sealed partial class RpcSession
                 if (schemaContract.HasValue)
                     ContractBindingWire.WriteSchemaQuery(writer, schemaContract.Value);
                 else if (schemaResult.HasValue)
-                    ContractBindingWire.WriteSchemaResult(writer, schemaResult.Value,
-                        Math.Min(NegotiatedMaxFramePayloadBytes, GetOrCreatePump().MaxNormalFrameBytes - ProtocolV3Constants.HeaderBytes));
+                    ContractBindingWire.WriteSchemaResult(writer, schemaResult.Value, InventoryPayloadCapacity);
                 else if (snapshot is not null)
                     ContractBindingWire.WriteInventory(writer, snapshot);
                 else if (queryAuthority is { } authority)

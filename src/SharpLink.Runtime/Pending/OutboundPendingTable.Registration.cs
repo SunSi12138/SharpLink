@@ -207,6 +207,12 @@ internal sealed partial class OutboundPendingTable
             // Its terminal clock sample needs the same fallback as cancellation.
             if (Volatile.Read(ref _disposed) != 0)
                 TryComplete(id, PendingCallCompletionReason.ConnectionClosed);
+            else if (Volatile.Read(ref _goAway) is { } bound)
+            {
+                List<Exception>? failures = null;
+                FailPendingSlot(ref ReadSlot(id), bound.Reason, ref failures, bound, id);
+                ThrowTerminalCleanupFailures(failures);
+            }
         }
         catch (Exception failure)
         {

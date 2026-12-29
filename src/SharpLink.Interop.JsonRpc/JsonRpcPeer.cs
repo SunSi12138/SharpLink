@@ -11,7 +11,7 @@ public sealed class JsonRpcPeer
     internal JsonRpcPeer(Func<string, ReadOnlyMemory<byte>, CancellationToken, ValueTask<JsonElement>> invoke)
         => _invoke = invoke;
 
-    /// <summary>Gets the current WebSocket or NDJSON peer, or throws when no bidirectional call is active.</summary>
+    /// <summary>Gets the current WebSocket or standard I/O peer, or throws when no bidirectional call is active.</summary>
     public static JsonRpcPeer Current => Active.Value?.Peer
         ?? throw new SharpLinkException(SharpLinkErrorCode.Unimplemented, "No bidirectional JSON-RPC peer.");
 
@@ -124,7 +124,7 @@ public sealed partial class JsonRpcBridgeDispatcher
             var failed = request.TryGetProperty("error", out var error);
             if (success && !failed)
                 pending.TrySetResult(result.Clone());
-            else if (!success && failed && error.ValueKind == JsonValueKind.Object &&
+            else if (!success && failed && error.ValueKind == JsonValueKind.Object && Unique(error) &&
                 error.TryGetProperty("code", out var code) && code.ValueKind == JsonValueKind.Number
                 && code.TryGetInt32(out var number) && error.TryGetProperty("message", out var message)
                 && message.ValueKind == JsonValueKind.String)
@@ -147,9 +147,14 @@ public sealed partial class JsonRpcBridgeDispatcher
                 ushort detail = 0;
                 if (error.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object)
                 {
+                    if (!Unique(data))
+                    {
+                        pending.TrySetException(new SharpLinkException(SharpLinkErrorCode.ProtocolViolation, "Ambiguous callback error."));
+                        return true;
+                    }
                     if (data.TryGetProperty("code", out var value) && value.ValueKind == JsonValueKind.String
                         && Enum.TryParse<SharpLinkErrorCode>(value.GetString(), out var reported)
-                        && reported != SharpLinkErrorCode.Unknown && Enum.IsDefined(reported)
+                        && reported != SharpLinkErrorCode.Unknown && Enum.IsDefined(reported) && value.ValueEquals(reported.ToString())
                         && (JsonRpcErrorCodeMapper.ToJsonRpcCode(reported) == number ||
                             reported == SharpLinkErrorCode.ProtocolViolation && number == -32700))
                         status = reported;

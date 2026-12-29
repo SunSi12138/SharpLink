@@ -1,3 +1,4 @@
+using System.Globalization;
 using K = SharpLink.Abstractions.SchemaTypeKind;
 
 namespace SharpLink.Schema;
@@ -24,7 +25,8 @@ public static class SharpLinkSchemaValidator
             schema.Types is null || schema.Methods is null)
             throw Invalid("Missing contract schema metadata.");
         var types = schema.Types;
-        if (types.Count > options.MaxTypes || schema.Methods.Count > options.MaxMethods)
+        if (types.Count > Math.Min(options.MaxTypes, Defaults.MaxTypes) ||
+            schema.Methods.Count > Math.Min(options.MaxMethods, Defaults.MaxMethods))
             throw Limit("Schema type or method count exceeds the configured limit.");
 
         foreach (var t in types)
@@ -58,6 +60,7 @@ public static class SharpLinkSchemaValidator
         }
 
         // Check the current path before descending. Memoized depths still contribute to longer paths.
+        var maxDepth = Math.Min(options.MaxNestingDepth, Defaults.MaxNestingDepth);
         var depths = new int[types.Count];
         for (var i = 0; i < types.Count; i++)
             Visit(i, 1);
@@ -65,6 +68,25 @@ public static class SharpLinkSchemaValidator
         {
             if (t.Kind is K.Nullable or K.BuiltInNullable && FixedSize(types, t.ElementTypeIndex) == 0)
                 throw Invalid("Fixed nullable values require a scalar element.");
+        }
+
+        if (schema.Enums is { } declarations)
+        {
+            var indices = new HashSet<int>();
+            foreach (var entry in declarations)
+            {
+                if (!Valid(entry.TypeIndex) || types[entry.TypeIndex].Kind != K.Enum ||
+                    entry.Members is null || !indices.Add(entry.TypeIndex))
+                    throw Invalid("Invalid enum declaration or duplicate type index.");
+                var kind = types[types[entry.TypeIndex].ElementTypeIndex].Kind;
+                var members = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var member in entry.Members)
+                {
+                    if (string.IsNullOrWhiteSpace(member.Name) || !members.Add(member.Name) ||
+                        !ValidEnumValue(member.Value, kind))
+                        throw Invalid("Invalid enum member name or integral value.");
+                }
+            }
         }
 
         var names = new HashSet<string>(StringComparer.Ordinal);
@@ -81,6 +103,11 @@ public static class SharpLinkSchemaValidator
                 (method.IsOneWay && (method.ResponseTypeIndex != -1 ||
                     method.Kind is not (SchemaMethodKind.Unary or SchemaMethodKind.OneWay))))
                 throw Invalid($"Invalid invocation shape for '{method.Name}'.");
+            if (method.ResponseTypeIndex < 0 &&
+                (method.ResponseNullable || method.Kind is SchemaMethodKind.ServerStream or SchemaMethodKind.Duplex))
+                throw Invalid("A nullable or streamed response must declare an item type.");
+            if (method.IsIdempotent && (method.Kind != SchemaMethodKind.Unary || method.IsOneWay))
+                throw Invalid("Only unary methods may be idempotent.");
             if (method.ResponseTypeIndex >= 0 && types[method.ResponseTypeIndex].Kind == K.Arguments)
                 throw Invalid("An RPC parameter vector cannot be a response.");
             if (method.Streams is not null)
@@ -120,20 +147,30 @@ public static class SharpLinkSchemaValidator
         {
             if (depths[index] < 0)
                 throw Invalid($"Cyclic reference to '{types[index].Name}'.");
-            if (level > options.MaxNestingDepth)
+            if (level > maxDepth)
                 throw Limit("Schema exceeds MaxNestingDepth.");
             if (depths[index] > 0)
                 return depths[index];
 
             depths[index] = -1;
             var t = types[index];
+            if (t.IsPortable)
+            {
+                if (t.ElementTypeIndex >= 0 && !types[t.ElementTypeIndex].IsPortable ||
+                    t.KeyTypeIndex >= 0 && !types[t.KeyTypeIndex].IsPortable)
+                    throw Invalid("Portable types cannot depend on non-portable elements or keys.");
+                if (t.Fields is not null)
+                    foreach (var field in t.Fields)
+                        if (!types[field.TypeIndex].IsPortable)
+                            throw Invalid("Portable types cannot contain non-portable fields.");
+            }
             var maxChild = 0;
             if (t.ElementTypeIndex >= 0) maxChild = Visit(t.ElementTypeIndex, level + 1);
             if (t.KeyTypeIndex >= 0) maxChild = Math.Max(maxChild, Visit(t.KeyTypeIndex, level + 1));
             if (t.Fields is not null)
                 foreach (var field in t.Fields)
                     maxChild = Math.Max(maxChild, Visit(field.TypeIndex, level + 1));
-            if (maxChild >= options.MaxNestingDepth)
+            if (maxChild >= maxDepth)
                 throw Limit("Schema exceeds MaxNestingDepth.");
             return depths[index] = maxChild + 1;
         }
@@ -158,6 +195,26 @@ public static class SharpLinkSchemaValidator
                     throw Invalid($"Unexpected length prefix for '{f.Name}'.");
             }
         }
+    }
+
+    private static bool ValidEnumValue(string text, K kind)
+    {
+        if (text is not { Length: > 0 and <= 20 } ||
+            !Int128.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var value) ||
+            value.ToString(CultureInfo.InvariantCulture) != text)
+            return false;
+        return kind switch
+        {
+            K.Int8 => value >= sbyte.MinValue && value <= sbyte.MaxValue,
+            K.UInt8 => value >= 0 && value <= byte.MaxValue,
+            K.Int16 => value >= short.MinValue && value <= short.MaxValue,
+            K.UInt16 => value >= 0 && value <= ushort.MaxValue,
+            K.Int32 => value >= int.MinValue && value <= int.MaxValue,
+            K.UInt32 => value >= 0 && value <= uint.MaxValue,
+            K.Int64 => value >= long.MinValue && value <= long.MaxValue,
+            K.UInt64 => value >= 0 && value <= ulong.MaxValue,
+            _ => false
+        };
     }
 
     internal static int FixedSize(IReadOnlyList<SchemaTypeDescriptor> types, int index)

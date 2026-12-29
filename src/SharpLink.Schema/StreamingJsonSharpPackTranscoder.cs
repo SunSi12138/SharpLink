@@ -155,7 +155,14 @@ public static partial class StreamingJsonSharpPackTranscoder
         }
     }
 
-    private static void Decode(ref Input input, IReadOnlyList<SchemaTypeDescriptor> types, int index, Utf8JsonWriter w)
+    private static void WriteNull(Utf8JsonWriter writer, bool allowed)
+    {
+        if (!allowed) throw Violation("Unexpected null in a non-nullable field or collection item.");
+        writer.WriteNullValue();
+    }
+
+    private static void Decode(ref Input input, IReadOnlyList<SchemaTypeDescriptor> types, int index,
+        Utf8JsonWriter w, bool nullable = true)
     {
         var t = types[index];
         switch (t.Kind)
@@ -194,11 +201,12 @@ public static partial class StreamingJsonSharpPackTranscoder
                 break;
             case K.String:
             case K.GeneratedString:
-                w.WriteStringValue(input.String(t.Kind));
+                if (input.String(t.Kind) is { } text) w.WriteStringValue(text);
+                else WriteNull(w, nullable);
                 break;
             case K.Bytes:
                 var length = input.Int32();
-                if (length == -1) w.WriteNullValue();
+                if (length == -1) WriteNull(w, nullable);
                 else w.WriteBase64StringValue(input.Take(length));
                 break;
             case K.Nullable:
@@ -228,13 +236,13 @@ public static partial class StreamingJsonSharpPackTranscoder
             case K.Map:
             case K.GeneratedArray:
             case K.GeneratedMap:
-                ReadCollection(ref input, types, t, w);
+                ReadCollection(ref input, types, t, w, nullable);
                 break;
             case K.Struct:
             case K.Arguments:
             case K.GeneratedClass:
             case K.GeneratedStruct:
-                ReadComposite(ref input, types, t, w);
+                ReadComposite(ref input, types, t, w, nullable);
                 break;
             default:
                 throw Violation("Unsupported wire type.");

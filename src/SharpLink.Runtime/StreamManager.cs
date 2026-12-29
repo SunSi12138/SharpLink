@@ -214,6 +214,16 @@ internal sealed partial class StreamManager
         Unregister(requestId, streamId, requestDispatchers, expected: null);
     }
 
+    // Registration still pins this physical dispatcher. A racing completion
+    // may already have detached its entry and even installed a replacement.
+    internal void UnregisterAbortedOutput(long requestId, IStreamDispatcher dispatcher)
+    {
+        var routes = Volatile.Read(ref _dispatchersByRequestId);
+        if (routes is not null && routes.TryGetValue(requestId, out var request) &&
+            request.GetForCompletion(0) is { } entry && ReferenceEquals(entry.Dispatcher, dispatcher))
+            Unregister(requestId, 0, request, entry);
+    }
+
     private void Unregister(long requestId, ushort streamId, RequestDispatchers requestDispatchers,
         DispatcherEntry? expected)
     {
@@ -346,6 +356,12 @@ internal sealed partial class StreamManager
             request.GetForCompletion(streamId) is not { } captured)
             return;
 
+        CompleteCapturedStream(requestId, streamId, request, captured, exception, peerTerminal);
+    }
+
+    private void CompleteCapturedStream(long requestId, ushort streamId, RequestDispatchers request,
+        DispatcherEntry captured, Exception? exception, bool peerTerminal, bool afterIngress = false)
+    {
         // Keep a single identity through peer marking, retention and removal. A callback
         // can drain the request and install a new route using the same numeric IDs.
         var mailbox = captured.Dispatcher as PreAdmissionStreamDispatcher;
@@ -357,8 +373,19 @@ internal sealed partial class StreamManager
                 IStreamDispatcher? child = null;
                 try
                 {
-                    if (peerTerminal)
-                        captured.MarkPeerTerminalReceived();
+                    if (peerTerminal && !afterIngress)
+                    {
+                        if (!captured.MarkPeerTerminalReceived())
+                            return;
+                        // Raw retention and credit admission can run callbacks before
+                        // the item has acquired a typed operation. Reject late frames
+                        // now, but keep the FIFO marker behind the in-flight ingress.
+                        if (mailbox is not null && captured.HasOtherDispatches)
+                        {
+                            DeferMailboxTerminal(requestId, streamId, request, captured, exception);
+                            return;
+                        }
+                    }
                     retained = mailbox is not null && mailbox.TryBeginRetainedCompletion(exception, out child);
                 }
                 finally
@@ -393,6 +420,13 @@ internal sealed partial class StreamManager
         else
             CompleteRemovedStream(requestId, streamId, request, entry, exception);
     }
+
+    // Allocate only for an overlapping EOF. Retained routes remain open for
+    // activation and local disposal, so their final detach is too late to wait for.
+    private void DeferMailboxTerminal(long requestId, ushort streamId, RequestDispatchers request,
+        DispatcherEntry captured, Exception? exception)
+        => captured.DeferPeerTerminal(() => CompleteCapturedStream(
+            requestId, streamId, request, captured, exception, peerTerminal: true, afterIngress: true));
 
     // A peer EOF is ordered behind every previously admitted StreamData.
     // Keep the entry pinned to its original request even if its slot is reused.

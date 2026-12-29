@@ -190,8 +190,8 @@ internal static partial class ContractBindingWire
         if (count > 0)
         {
             routes = new RpcMethodRoute[count];
-            var methods = new HashSet<long>();
-            var slots = new HashSet<uint>();
+            var methods = new BindingIdentitySet<long>();
+            var slots = new BindingIdentitySet<uint>();
             for (var i = 0; i < count; i++)
             {
                 if (!reader.TryReadLittleEndian(out long method) || !reader.TryReadLittleEndian(out long raw))

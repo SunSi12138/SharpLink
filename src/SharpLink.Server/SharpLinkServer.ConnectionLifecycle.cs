@@ -149,6 +149,9 @@ internal sealed partial class SharpLinkServer
                 return;
             }
 
+            // Begin the first idle interval before publishing Ready. The
+            // handshake timeout independently covers authentication.
+            session.MarkActive();
             if ((session.NegotiatedCapabilities & ProtocolV2Capabilities.ContractManifest) != 0)
             {
                 // Registry mutation, the Ready transition, and bootstrap-manifest enqueue share
@@ -184,7 +187,10 @@ internal sealed partial class SharpLinkServer
                 TrackFrameworkTask(RunPeerAsync(connection, peers, reverse), "ReversePeerClient");
             session.NotifyConnected();
             if (session.ReverseTransport is { } peerTransport)
+            {
+                session.PeerDeadlines = peerTransport.Physical.PeerDeadlines;
                 peerTransport.BindRetirement(connection.DrainReverseServerAsync);
+            }
             LogClientConnected(_logger);
             await ProcessRequestLoop(connection);
         }
@@ -367,7 +373,8 @@ internal sealed partial class SharpLinkServer
             foreach (var (id, connection) in _connectionRegistry.EnumerateActiveEntries())
             {
                 var session = connection.Session;
-                if (session.TimeSinceLastActivity <= _heartbeatTimeout || !session.IsConnected)
+                if (connection.LifecycleState == ServerConnectionLifecycleState.Handshaking ||
+                    session.TimeSinceLastActivity <= _heartbeatTimeout || !session.IsConnected)
                     continue;
 
                 using var sessionScope = BeginSessionLogScope(_logger, session.Id);

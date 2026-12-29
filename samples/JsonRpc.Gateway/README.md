@@ -1,6 +1,8 @@
 # 用 Python 和 Node.js 调用 SharpLink 报价服务
 
-这个 SharpLink 4.0 样例把 `IQuotes` 注册到 JSON-RPC 网关。Python 和 Node.js 客户端都只用标准库，分别通过 HTTP 和 WebSocket 验证报价、通知、流控、反向折扣计算和取消。网关只监听本机回环地址。
+这个 SharpLink 4.1 样例把 `IQuotes` 注册到 JSON-RPC 网关。Python 和 Node.js 客户端都只用标准库，分别通过 HTTP 和 WebSocket 验证报价、通知、流控、反向折扣计算和取消。网关只监听本机回环地址。
+
+先看 [Python 业务调用](python/quickstart.py) 或 [Node.js 业务调用](node/quickstart.mjs)。两个入口都从 HTTP 获取 750 分的总价，通过 WebSocket 标记订单、收取三笔报价，并在服务端反向请求时给出 375 分的折扣价。收到 `Client.Ready` 后，客户端取消正在等待的请求。每个入口都少于 30 行，协议处理和传输代码单独放在可复用模块中。
 
 接入自己的服务时，请看 [JSON-RPC 网关指南](../../doc/json-rpc.md)。需要从 .NET 发送客户端流或双工流时，请看 [原生 Schema 与 DynamicClient](../../doc/schema-dynamic-client.md)。
 
@@ -13,7 +15,7 @@ python3 samples/JsonRpc.Gateway/smoke.py
 python3 samples/JsonRpc.Gateway/smoke.py --aot
 ```
 
-脚本将网关发布到临时目录，生成只供本次运行使用的随机凭据，让 Kestrel 在 IPv4 回环地址选择空闲端口。Python 和 Node.js 依次访问同一进程，随后脚本关闭网关。两个客户端全部通过时输出 `JSONRPC_SMOKE_OK`。启动失败、超时、错误码不符或回调顺序异常都会让脚本以非零状态退出。
+脚本将网关发布到临时目录，生成只供本次运行使用的随机凭据，让 Kestrel 在 IPv4 回环地址选择空闲端口。Python 和 Node.js 依次访问同一进程。随后 Python 还会分别启动 NDJSON 和 `Content-Length` 子进程，验证双向 stdio 调用。脚本会关闭所有网关。全部通过时输出 `JSONRPC_SMOKE_OK`。启动失败、超时、错误码不符或回调顺序异常都会让脚本以非零状态退出。
 
 已有发布产物时可跳过构建。把路径换成本机的 DLL 或 NativeAOT 可执行文件。
 
@@ -21,7 +23,7 @@ python3 samples/JsonRpc.Gateway/smoke.py --aot
 python3 samples/JsonRpc.Gateway/smoke.py --gateway /path/to/JsonRpc.Gateway.dll
 ```
 
-仓库内的项目使用源码引用。单独复制本目录时，项目默认使用 `SharpLink.Sdk` 和 `SharpLink.Interop.JsonRpc` 4.0.0 包，可用 MSBuild 属性 `SharpLinkPackageVersion` 指定同一批次的版本。已按目标配置还原依赖时可给脚本添加 `--no-restore`。
+仓库内的项目使用源码引用。单独复制本目录时，项目默认使用 `SharpLink.Sdk` 和 `SharpLink.Interop.JsonRpc` 4.1.0 包，可用 MSBuild 属性 `SharpLinkPackageVersion` 指定同一批次的版本。已按目标配置还原依赖时可给脚本添加 `--no-restore`。
 
 ## 手动调用
 
@@ -42,8 +44,8 @@ curl -sS "http://127.0.0.1:$SHARPLINK_SAMPLE_PORT/rpc" \
   -H "Authorization: Bearer $SHARPLINK_SAMPLE_TOKEN" \
   -H 'Content-Type: application/json' \
   --data '{"jsonrpc":"2.0","id":1,"method":"IQuotes.TotalAsync","params":{"units":3,"cents":250}}'
-python3 -B python/client.py
-node node/client.mjs
+python3 -B python/quickstart.py
+node node/quickstart.mjs
 ```
 
 报价以分为单位。3 件商品每件 250 分，curl 应收到下面的响应。
@@ -58,7 +60,22 @@ node node/client.mjs
 {"jsonrpc":"2.0","id":2,"method":"sharplink.schema.get","params":{"contract":"IQuotes"}}
 ```
 
-两个客户端分别输出 HTTP 和 WebSocket 通过信息后，在网关终端按 Ctrl+C 退出。
+要验证完整的错误码、准入和流控交互，可以继续运行原有的逐帧检查。完成后在网关终端按 Ctrl+C 退出。
+
+```sh
+python3 -B python/client.py
+node node/client.mjs
+```
+
+## 使用标准输入输出
+
+将前面的 `SHARPLINK_SAMPLE_TOKEN` 保留在环境中，替换下面的发布路径即可单独运行 [Python 子进程用例](python/stdio.py)。它会依次使用 `--stdio` 和 `--stdio-content-length`，两次都复用同一个 RPC 客户端模块。
+
+```sh
+python3 -B python/stdio.py dotnet /path/to/JsonRpc.Gateway.dll
+```
+
+脚本把本次调用凭据通过子进程环境变量 `SHARPLINK_STDIO_TOKEN` 传入。网关从 `SHARPLINK_SAMPLE_TOKEN` 读取期望值。标准输出仅发送协议消息，这两种模式都不启动 HTTP 监听器。
 
 ## 客户端验证了什么
 
@@ -85,5 +102,6 @@ node node/client.mjs
 
 - [Program.cs](Program.cs) 显式配置凭据提取、SharpLink 认证、契约可见范围、准入和窗口。仅监听 `127.0.0.1`。示例令牌只适合本机开发。
 - [Quotes.cs](Quotes.cs) 使用 `[RpcContract]`、`[SharpLinkDiscoverable]` 和生成的服务桩。项目关闭了默认的 JSON 反射序列化。
-- [Python 入口](python/client.py) 和 [Node.js 入口](node/client.mjs) 展示调用顺序。各自的 `quotes` 文件负责核对 ID、流序号和结构化错误，`wire` 文件实现带认证头的本机 HTTP 与 WebSocket 文本传输。
-- 这两个演示客户端只对受控场景的消息顺序作断言。生产客户端还需按请求 ID 和流 ID 分派任意交错的消息，并使用支持 TLS 的完整 WebSocket 库。
+- [Python RPC 模块](python/rpc.py) 和 [Node.js RPC 模块](node/rpc.mjs) 接收实现 `send` 和 `receive` 的 JSON 传输对象。它们按请求 ID 和流 ID 分派消息，管理信用、取消和反向回调。可分别传入同步或异步的 `post` 函数进行 HTTP 调用。
+- 在等待调用结果和迭代流时，模块会读取并处理回调。Node.js 的 `Client.Discount` 在同一连接上再次请求 `TotalAsync`，得到折扣价后才答复网关。外层和内层请求各占一个准入名额。Node.js 默认最多允许 64 个尚未结束的回调。Python 客户端使用单线程阻塞读取。每条流默认最多缓存 64 条未读消息，服务端信用窗口应小于这个上限。
+- [Python 逐帧检查](python/client.py) 和 [Node.js 逐帧检查](node/client.mjs) 保留固定顺序的协议断言。各自的 `wire` 文件提供带认证头的本机 HTTP 与 WebSocket 文本传输。生产环境应替换成支持 TLS 的完整传输库。

@@ -2,6 +2,15 @@ using Microsoft.AspNetCore.Http;
 
 namespace SharpLink.Interop.JsonRpc;
 
+/// <summary>Message boundaries for both directions of a JSON-RPC standard I/O session.</summary>
+public enum JsonRpcStdioFraming
+{
+    /// <summary>One UTF-8 JSON value per line, compatible with SharpLink 4.0.</summary>
+    Ndjson = 0,
+    /// <summary>ASCII headers terminated by CRLF CRLF, followed by Content-Length bytes of UTF-8 JSON.</summary>
+    ContentLength = 1
+}
+
 /// <summary>Limits and authorization policy for a JSON-RPC gateway.</summary>
 public sealed class JsonRpcBridgeOptions
 {
@@ -12,6 +21,9 @@ public sealed class JsonRpcBridgeOptions
     /// outgoing JSON document in transport and client limits, plus any framing such as an NDJSON newline.
     /// </remarks>
     public int MaxJsonPayloadBytes { get; init; } = 1024 * 1024;
+
+    /// <summary>Standard I/O framing. Defaults to newline-delimited JSON.</summary>
+    public JsonRpcStdioFraming StdioFraming { get; init; } = JsonRpcStdioFraming.Ndjson;
 
     /// <summary>Maximum JSON nesting depth.</summary>
     public int MaxJsonDepth { get; init; } = 32;
@@ -55,7 +67,15 @@ public sealed class JsonRpcBridgeOptions
     /// <summary>Configures the gateway's SharpLink admission controller. The default permits 256 concurrent calls.</summary>
     public Action<SharpLinkAdmissionControlOptions>? ConfigureAdmission { get; init; }
 
-    /// <summary>Enables schema methods. Network discovery also requires a successful server authenticator.</summary>
+    /// <summary>Optionally shares the live admission policy of a caller-owned SharpLink server.</summary>
+    /// <remarks>
+    /// Direct services, binary handlers and discovery first pass the gateway's own limits, then the
+    /// server's current policy. Forwarded proxies pass only the gateway and their upstream server.
+    /// The gateway never starts, reconfigures or stops this server.
+    /// </remarks>
+    public ISharpLinkServer? AdmissionServer { get; init; }
+
+    /// <summary>Enables schema methods. Network discovery also requires an authenticated identity context.</summary>
     public bool EnableSchemaIntrospection { get; init; }
 
     /// <summary>Optional contract visibility policy applied to both schema methods.</summary>
@@ -68,6 +88,7 @@ public sealed class JsonRpcBridgeOptions
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxJsonPayloadBytes);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(MaxJsonPayloadBytes, int.MaxValue / 8);
+        if (!Enum.IsDefined(StdioFraming)) throw new ArgumentOutOfRangeException(nameof(StdioFraming));
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxJsonDepth);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(MaxJsonDepth, 128);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxBatchSize);
@@ -80,6 +101,8 @@ public sealed class JsonRpcBridgeOptions
         ArgumentOutOfRangeException.ThrowIfLessThan(RequestTimeout, TimeSpan.FromMilliseconds(1));
         ArgumentOutOfRangeException.ThrowIfGreaterThan(RequestTimeout, TimeSpan.FromMilliseconds(int.MaxValue));
         ArgumentNullException.ThrowIfNull(AllowedOrigins);
+        if (AdmissionServer is not null and not SharpLinkServer)
+            throw new ArgumentException("A server built by SharpLinkServerBuilder is required.", nameof(AdmissionServer));
     }
 }
 

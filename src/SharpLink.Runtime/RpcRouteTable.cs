@@ -14,10 +14,11 @@ internal sealed class RpcRouteTable<TTarget>
     private const int PageShift = 6;
     private const int PageSize = 1 << PageShift;
     private const int PageMask = PageSize - 1;
+    private const int FirstPageSize = 4;
 
     private readonly Lock _gate = new();
     private readonly uint _maxSlots;
-    private readonly Stack<uint> _freeSlots = new();
+    private Stack<uint>? _freeSlots;
     private Slot?[]?[] _pages = [];
     private uint _nextFreshSlot = 1; // Slot 0 is reserved invalid.
     private ulong _nextGeneration = 1; // Generation 0 is reserved invalid.
@@ -70,20 +71,17 @@ internal sealed class RpcRouteTable<TTarget>
             if (_nextGeneration > RpcRouteId.MaxGeneration)
                 throw new InvalidOperationException("Session route generation space exhausted.");
 
-            var reuse = _freeSlots.TryPeek(out var slotIndex);
-            if (!reuse)
-            {
-                if (_nextFreshSlot > _maxSlots)
-                    throw new InvalidOperationException("Session route table capacity exhausted.");
-                slotIndex = _nextFreshSlot;
-            }
+            var reuse = _freeSlots is { Count: > 0 };
+            var slotIndex = reuse ? _freeSlots!.Peek() : _nextFreshSlot;
+            if (slotIndex > _maxSlots)
+                throw new InvalidOperationException("Session route table capacity exhausted.");
 
             // Do not consume capacity if growing a directory or page fails.
             var generation = _nextGeneration;
             var page = GetOrCreatePageLocked(slotIndex);
             var slot = new Slot(generation, target);
             if (reuse)
-                _freeSlots.Pop();
+                _freeSlots!.Pop();
             else
                 _nextFreshSlot++;
             _nextGeneration++;
@@ -118,14 +116,15 @@ internal sealed class RpcRouteTable<TTarget>
         }
 
         var page = Volatile.Read(ref pages[pageIndex]);
-        if (page is null)
+        var offset = (int)(slotIndex & PageMask);
+        if (page is null || (uint)offset >= (uint)page.Length)
         {
             target = null;
             lease = default;
             return false;
         }
 
-        var slot = Volatile.Read(ref page[slotIndex & PageMask]);
+        var slot = Volatile.Read(ref page[offset]);
         if (slot is null || slot.Generation != expectedGen || Volatile.Read(ref slot.Draining) != 0)
         {
             target = null;
@@ -190,8 +189,10 @@ internal sealed class RpcRouteTable<TTarget>
             var page = _pages[routeId.SlotIndex >> PageShift]!;
             Volatile.Write(ref page[routeId.SlotIndex & PageMask], null);
             Volatile.Write(ref slot.Target, null);
-            Interlocked.Decrement(ref _activeRoutes);
-            _freeSlots.Push(routeId.SlotIndex);
+            if (Interlocked.Decrement(ref _activeRoutes) == 0)
+                ResetStorageLocked();
+            else
+                (_freeSlots ??= new Stack<uint>()).Push(routeId.SlotIndex);
             return true;
         }
     }
@@ -216,11 +217,18 @@ internal sealed class RpcRouteTable<TTarget>
                 }
                 Volatile.Write(ref _pages[p], null);
             }
-            Volatile.Write(ref _pages, Array.Empty<Slot?[]?>());
-            _freeSlots.Clear();
-            _nextFreshSlot = 1;
+            ResetStorageLocked();
             Volatile.Write(ref _activeRoutes, 0);
         }
+    }
+
+    private void ResetStorageLocked()
+    {
+        // All published slots have been closed and stripped of targets. An old
+        // reader may still hold one, so keep the generation counter monotonic.
+        Volatile.Write(ref _pages, Array.Empty<Slot?[]?>());
+        _freeSlots = null;
+        _nextFreshSlot = 1;
     }
 
     private Slot?[] GetOrCreatePageLocked(uint slotIndex)
@@ -236,16 +244,23 @@ internal sealed class RpcRouteTable<TTarget>
             var length = Math.Min(limit, Math.Max(pageIndex + 1, pages.Length * 2));
             var expanded = new Slot?[]?[length];
             Array.Copy(pages, expanded, pages.Length);
-            var first = new Slot?[PageSize];
+            var first = new Slot?[pageIndex == 0 ? FirstPageSize : PageSize];
             expanded[pageIndex] = first;
             Volatile.Write(ref _pages, expanded);
             return first;
         }
         var page = pages[pageIndex];
-        if (page is null)
+        var offset = (int)(slotIndex & PageMask);
+        if (page is null || offset >= page.Length)
         {
-            page = new Slot?[PageSize];
-            Volatile.Write(ref pages[pageIndex], page);
+            // Only the first page grows in place in its directory (4 → 16 → 64).
+            // Copy references, never slot state. A reader of the old page sees
+            // the same drain flag, lease count and target clearing as a new reader.
+            var length = page is null ? PageSize : Math.Min(page.Length * 4, PageSize);
+            var larger = new Slot?[length];
+            page?.CopyTo(larger, 0);
+            Volatile.Write(ref pages[pageIndex], larger);
+            page = larger;
         }
         return page;
     }
@@ -260,7 +275,8 @@ internal sealed class RpcRouteTable<TTarget>
         if ((uint)pageIndex >= (uint)_pages.Length)
             return null;
         var page = _pages[pageIndex];
-        var slot = page?[slotIndex & PageMask];
+        var offset = (int)(slotIndex & PageMask);
+        var slot = page is not null && offset < page.Length ? page[offset] : null;
         return slot is not null && slot.Generation == expectedGen ? slot : null;
     }
 }

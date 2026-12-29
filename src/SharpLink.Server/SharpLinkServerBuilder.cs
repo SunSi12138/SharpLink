@@ -418,7 +418,7 @@ public sealed partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
             plan.Resources.RegisterWith(transaction);
             var runtimeContext = transaction.Own(
                 plan.RuntimeContext.Materialize(),
-                static context => context.Dispose(),
+                static context => context.ReleaseEndpoint(),
                 SynchronousBuildResourceMetadata.FrameworkOwned("Server runtime context"));
             if (plan.Resources.Transport is IPerformanceProfileAwareTransport profileAwareTransport)
                 profileAwareTransport.BindPerformanceProfile(runtimeContext.PerformanceProfile);
@@ -495,6 +495,7 @@ public sealed partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
                 SharpLinkServer.CreateFrameworkTaskSupervisor(logger))
             { UnaryInterceptors = plan.UnaryInterceptors };
             var server = new SharpLinkServer(composition) { PeerOptions = _peerOptions, SchemaPolicy = _schemaPublication };
+            _peerOptions?.Registry.Attach(server);
             transaction.Commit();
             plan.Resources.MarkTransferred();
             CompleteBuild();
@@ -521,7 +522,7 @@ public sealed partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
             ? NullLogger<SharpLinkServer>.Instance
             : factory.CreateLogger<SharpLinkServer>();
 
-    private void DisposeUnbuiltResources()
+    internal void DisposeUnbuiltResources()
     {
         ServerRuntimeResources? resources;
         lock (_configurationGate)

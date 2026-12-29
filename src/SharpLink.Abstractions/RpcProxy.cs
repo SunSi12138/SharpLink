@@ -12,6 +12,12 @@ public sealed class RpcProxyOptions
     /// and selection mode share preparation results.</remarks>
     public bool RequireExplicitPreparation { get; init; }
 
+    /// <summary>Allows an unsent call to wait for a replacement connection during reconnect.</summary>
+    /// <remarks>Defaults to false. Requires automatic binding. The wait and binding share the
+    /// original call deadline, or a five-second preparation budget for calls without a deadline.
+    /// This option neither starts the client nor replays a dispatched call.</remarks>
+    public bool WaitForReconnect { get; init; }
+
     /// <summary>Prepares the current Ready Sessions of the client and balances calls only among them.</summary>
     /// <remarks>Leaving this option off pins one Session. A missing or retired selection binds on demand by default.</remarks>
     public bool BalancePreparedEndpoints { get; init; }

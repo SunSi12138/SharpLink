@@ -10,8 +10,18 @@ internal sealed class CanaryWatch(ISharpLinkGenerationRouter router)
 // binding visible to existing proxies without pinning any old session.
 internal sealed class PreparedGeneration(PreparedContractRoute primary)
 {
-    private sealed record Selection(PreparedContractRoute Primary, PreparedContractRoute? Candidate,
-        ISharpLinkGenerationRouter? Router);
+    internal sealed record Selection(PreparedContractRoute Primary, PreparedContractRoute? Candidate,
+        ISharpLinkGenerationRouter? Router)
+    {
+        internal PreparedContractRoute Select(long methodId, SharpLinkMetadata? metadata)
+        {
+            if (Candidate is not { } candidate)
+                return Primary;
+            var context = new SharpLinkGenerationContext(Primary.Acknowledgement.Contract,
+                methodId, metadata, Primary.Target.Publication, candidate.Target.Publication);
+            return Router!.UseCanary(in context) ? candidate : Primary;
+        }
+    }
 
     private volatile Selection _selection = new(primary, null, null);
 
@@ -21,29 +31,42 @@ internal sealed class PreparedGeneration(PreparedContractRoute primary)
     internal PreparedContractRoute Primary => _selection.Primary;
     internal PreparedContractRoute? Candidate => _selection.Candidate;
 
-    internal PreparedContractRoute Select(long methodId, SharpLinkMetadata? metadata)
+    // Resolve the physical session and both possible targets from one publication.
+    // The selected route still has to enter its own append gate before sending.
+    internal Selection? ReadOpenSelectionOn(RpcSession session)
     {
         var current = _selection;
-        if (current.Candidate is not { } candidate)
-            return current.Primary;
-        var context = new SharpLinkGenerationContext(current.Primary.Acknowledgement.Contract,
-            methodId, metadata, current.Primary.Target.Publication, candidate.Target.Publication);
-        return current.Router!.UseCanary(in context) ? candidate : current.Primary;
+        while (!current.Primary.IsOpenOn(session))
+        {
+            // Keep publishes the successor before closing the old append gate.
+            var latest = _selection;
+            if (ReferenceEquals(current, latest))
+                return null;
+            current = latest;
+        }
+        return current;
     }
 
     // Only the session binding control owner writes these snapshots.
     internal void Stage(PreparedContractRoute candidate, ISharpLinkGenerationRouter router)
     {
         candidate.ShareGeneration(this);
+        candidate.Sampler = router is SharpLinkHealthGenerationRouter health ? new CanarySampler(health) : null;
         _selection = new(Primary, candidate, router);
     }
 
-    internal void Keep(PreparedContractRoute route) => _selection = new(route, null, null);
+    internal void Keep(PreparedContractRoute route)
+    {
+        if (Candidate is { } candidate)
+            candidate.Sampler = null;
+        _selection = new(route, null, null);
+    }
 }
 
 internal sealed partial class PreparedContractRoute
 {
     private PreparedGeneration? _generation;
+    internal volatile CanarySampler? Sampler;
     internal PreparedGeneration Generation => Volatile.Read(ref _generation) ?? CreateGeneration();
     internal PreparedContractRoute? Candidate => Volatile.Read(ref _generation)?.Candidate;
     // Only an explicitly bound candidate carries its observed server fingerprint.

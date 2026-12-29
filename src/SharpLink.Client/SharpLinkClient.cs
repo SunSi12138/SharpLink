@@ -16,6 +16,7 @@ internal sealed partial class SharpLinkClient :
     // Retained for endpoint-aware diagnostics without routing fixed calls through cluster selection.
     private readonly SharpLinkEndpoint? _fixedEndpoint;
     private readonly SharpLinkRuntimeContext _runtimeContext;
+    private readonly EndpointVersionServices _versions;
     private readonly ClientAssemblyRegistry _assemblyRegistry;
     // The registry owns and atomically publishes the snapshots behind this shared lookup.
     private ClientProxyLookup _proxies;
@@ -24,7 +25,7 @@ internal sealed partial class SharpLinkClient :
     private readonly Lock _readySignalGate = new();
     private readonly Lock _poolGate = new();
     private readonly FrameworkTaskSupervisor _frameworkTasks;
-    private readonly SemaphoreSlim _reconnectSignal = new(0, 1);
+    private SemaphoreSlim? _reconnectSignal;
     private ClientConnection[] _readyConnections = [];
     private readonly HashSet<ClientConnection> _connections = [];
     private bool _poolStopping;
@@ -73,6 +74,7 @@ internal sealed partial class SharpLinkClient :
         _readinessPublication = new ClientReadinessPublication(DialPhase, _readinessFacts);
         transportFactory = composition.TransportFactory;
         _runtimeContext = composition.RuntimeContext;
+        _versions = _runtimeContext.CreateEndpointVersions();
         _requestCompressionPolicy = CompressionSendPolicyState.CreateInitial(composition.RequestCompressionPolicy);
         _beforeReadyPublicationTestHook = composition.BeforeReadyPublicationTestHook;
         _proxies = new ClientProxyLookup(composition.StaticProxies);
@@ -151,7 +153,11 @@ internal sealed partial class SharpLinkClient :
             if (_stopTask is null)
             {
                 Volatile.Write(ref _stopStarted, 1);
-                _stopTask = StopCoreAsync();
+                // DisposeAsync on a transport may synchronously call StopAsync again.
+                // Publish the one joinable task before any cleanup callback runs.
+                var owner = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _stopTask = owner.Task.Unwrap();
+                owner.SetResult(StopCoreAsync());
             }
             stopTask = _stopTask;
         }
@@ -163,17 +169,12 @@ internal sealed partial class SharpLinkClient :
 
     private async Task StopCoreAsync()
     {
-        _runtimeContext.SealVersionObservations();
-        if (_cluster is not null)
-        {
-            await StopStaticClusterCoreAsync().ConfigureAwait(false);
-            return;
-        }
-
+        _versions.SealVersionObservations();
         var cleanupFailures = new List<Exception>();
         lock (_stateGate)
             TransitionTo(ClientDialPhase.Draining);
         _assemblyRegistry.BeginShutdown();
+        _cluster?.BeginStop();
         lock (_poolGate)
         {
             _poolStopping = true;
@@ -184,6 +185,37 @@ internal sealed partial class SharpLinkClient :
         catch (Exception exception) { cleanupFailures.Add(exception); }
         PulseReadySignal();
 
+        if (_cluster is null)
+            await StopFixedPoolAsync(cleanupFailures).ConfigureAwait(false);
+        else
+        {
+            try { await _cluster.StopAsync().ConfigureAwait(false); }
+            catch (Exception exception) { cleanupFailures.Add(exception); }
+        }
+
+        cleanupFailures.AddRange(await _assemblyRegistry.DrainForShutdownAsync().ConfigureAwait(false));
+
+        try { await _frameworkTasks.DrainAsync().ConfigureAwait(false); }
+        catch (Exception exception) { cleanupFailures.Add(exception); }
+
+        try
+        {
+            var release = _cluster is null ? transportFactory.DisposeAsync() : _cluster.DisposeResourcesAsync();
+            await release.ConfigureAwait(false);
+        }
+        catch (Exception exception) { cleanupFailures.Add(exception); }
+        try { _reconnectSignal?.Dispose(); }
+        catch (Exception exception) { cleanupFailures.Add(exception); }
+        try { _shutdownCts.Dispose(); }
+        catch (Exception exception) { cleanupFailures.Add(exception); }
+        try { _runtimeContext.ReleaseEndpoint(); }
+        catch (Exception exception) { cleanupFailures.Add(exception); }
+        TransitionTo(ClientDialPhase.Stopped);
+        ThrowStopCleanupFailures(cleanupFailures);
+    }
+
+    private async ValueTask StopFixedPoolAsync(List<Exception> cleanupFailures)
+    {
         var stoppingException = CreateConnectionClosedException("Client is stopping.");
         ClientConnection[] connections;
         lock (_poolGate)
@@ -199,57 +231,6 @@ internal sealed partial class SharpLinkClient :
             try { await connections[index].DisposeAsync().ConfigureAwait(false); }
             catch (Exception exception) { cleanupFailures.Add(exception); }
         }
-
-        cleanupFailures.AddRange(await _assemblyRegistry.DrainForShutdownAsync().ConfigureAwait(false));
-
-        try { await _frameworkTasks.DrainAsync().ConfigureAwait(false); }
-        catch (Exception exception) { cleanupFailures.Add(exception); }
-
-        try { await transportFactory.DisposeAsync().ConfigureAwait(false); }
-        catch (Exception exception) { cleanupFailures.Add(exception); }
-        try { _reconnectSignal.Dispose(); }
-        catch (Exception exception) { cleanupFailures.Add(exception); }
-        try { _shutdownCts.Dispose(); }
-        catch (Exception exception) { cleanupFailures.Add(exception); }
-        try { _runtimeContext.Dispose(); }
-        catch (Exception exception) { cleanupFailures.Add(exception); }
-        TransitionTo(ClientDialPhase.Stopped);
-        ThrowStopCleanupFailures(cleanupFailures);
-    }
-
-    private async Task StopStaticClusterCoreAsync()
-    {
-        var cleanupFailures = new List<Exception>();
-        lock (_stateGate)
-            TransitionTo(ClientDialPhase.Draining);
-        _assemblyRegistry.BeginShutdown();
-        _cluster!.BeginStop();
-        lock (_poolGate)
-        {
-            _poolStopping = true;
-            _frameworkTasks.Seal();
-        }
-        try { await _shutdownCts.CancelAsync().ConfigureAwait(false); }
-        catch (Exception exception) { cleanupFailures.Add(exception); }
-        PulseReadySignal();
-        try { await _cluster.StopAsync().ConfigureAwait(false); }
-        catch (Exception exception) { cleanupFailures.Add(exception); }
-
-        cleanupFailures.AddRange(await _assemblyRegistry.DrainForShutdownAsync().ConfigureAwait(false));
-
-        try { await _frameworkTasks.DrainAsync().ConfigureAwait(false); }
-        catch (Exception exception) { cleanupFailures.Add(exception); }
-        try { await _cluster.DisposeResourcesAsync().ConfigureAwait(false); }
-        catch (Exception exception) { cleanupFailures.Add(exception); }
-
-        try { _reconnectSignal.Dispose(); }
-        catch (Exception exception) { cleanupFailures.Add(exception); }
-        try { _shutdownCts.Dispose(); }
-        catch (Exception exception) { cleanupFailures.Add(exception); }
-        try { _runtimeContext.Dispose(); }
-        catch (Exception exception) { cleanupFailures.Add(exception); }
-        TransitionTo(ClientDialPhase.Stopped);
-        ThrowStopCleanupFailures(cleanupFailures);
     }
 
     private static void ThrowStopCleanupFailures(List<Exception> failures)

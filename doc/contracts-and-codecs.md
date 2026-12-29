@@ -98,6 +98,8 @@ DTO 演进规则：
 
 ### 跨时区传递日期和时间
 
+跨语言契约可显式选用 [`PortableTimestamp` 和 `PortableUuid`](portable-scalars.md)，分别按 UTC ticks 和 RFC 4122 网络序传输。
+
 内置 `DateTime` 编解码保留 `Ticks` 和 `Kind`，标量、可空值与集合元素遵循相同规则。
 例如，东京发送的 `09:00 Local` 在 UTC 主机上读出仍是 `09:00 Local`，而不是 `00:00 UTC`。
 `Unspecified` 不指定时区。要让两端表示同一时刻，请在发送前转换为 UTC；若还要保留偏移量，请使用 `DateTimeOffset`。

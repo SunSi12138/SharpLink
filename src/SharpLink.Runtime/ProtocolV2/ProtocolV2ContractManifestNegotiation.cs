@@ -9,11 +9,22 @@ internal static class ProtocolV2ContractManifestNegotiation
         IReadOnlyList<SharpLinkCompressionProviderBinding> compressionProviders,
         bool enableSessionRefresh = true,
         bool enableVersionCoordination = false,
-        bool enablePeerRpc = false)
+        bool enablePeerRpc = false,
+        RpcSessionRole role = RpcSessionRole.Client,
+        bool requirePortableWireProfile = false)
     {
         ArgumentNullException.ThrowIfNull(compressionProviders);
         var capabilities = ProtocolV2Negotiator.AlwaysImplementedCapabilities |
-                           ProtocolV2Capabilities.ContractManifest;
+                           ProtocolV2Capabilities.SchemaEnumMembers |
+                           ProtocolV2Capabilities.ContractManifest |
+                           ProtocolV2Capabilities.GoAwayRequestBound;
+        if (requirePortableWireProfile && enablePeerRpc)
+            throw new InvalidOperationException("PortableOnly cannot be combined with reverse RPC.");
+        // The listener can serve either profile, but a dialer makes one unambiguous offer.
+        if (!requirePortableWireProfile)
+            capabilities |= ProtocolV2Capabilities.DotNetExtensions;
+        if (role == RpcSessionRole.Server || requirePortableWireProfile)
+            capabilities |= ProtocolV2Capabilities.PortableOnly;
         if (enablePeerRpc)
             capabilities |= ProtocolV2Capabilities.PeerBidirectionalRpc;
         if (enableSessionRefresh)

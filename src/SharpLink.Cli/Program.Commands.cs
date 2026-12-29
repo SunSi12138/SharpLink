@@ -15,6 +15,16 @@ internal static partial class Program
     private static async Task RunConnectedAsync(
         ISharpLinkClient client, Options options, TextWriter output, CancellationToken ct)
     {
+        if (!options.Assembly && long.TryParse(options.Contract, NumberStyles.AllowLeadingSign,
+            CultureInfo.InvariantCulture, out var id) && id != 0)
+        {
+            var direct = await client.GetSchemaAsync(id, ct);
+            if (direct.Entry.ContractId != id)
+                throw new InvalidDataException("Unexpected document identity.");
+            await ConsumeAsync(direct);
+            return;
+        }
+
         var entries = await client.ListSchemasAsync(ct);
         if (options.Command == "list")
         {
@@ -46,32 +56,45 @@ internal static partial class Program
             var assembly = new ContractSource.AssemblySource(selected.AssemblyHash);
             foreach (var entry in entries.Where(e => e.AssemblyHash == selected.AssemblyHash).OrderBy(e => e.ContractId))
             {
-                var (_, contract) = await FetchAsync(client, entry, ct);
-                assembly.Add(contract);
+                var document = await FetchAsync(client, entry, ct);
+                assembly.Add(Decode(document));
             }
             await WriteAsync(assembly.Finish(), options, output, ct);
             return;
         }
 
-        var (document, schema) = await FetchAsync(client, selected, ct);
-        if (options.Command == "call")
-            await InvokeAsync(SharpLinkDynamicClient.Create(client, document), options, output, ct);
-        else
+        await ConsumeAsync(await FetchAsync(client, selected, ct));
+
+        async Task ConsumeAsync(SharpLinkSchemaDocument document)
+        {
+            if (options.Command == "call")
+            {
+                await InvokeAsync(SharpLinkDynamicClient.Create(client, document), options, output, ct);
+                return;
+            }
+            var schema = Decode(document);
             await WriteAsync(options.Command == "pull" ? ContractSource.Generate(schema)
                 : Encoding.UTF8.GetString(SharpLinkSchemaCodec.Encode(schema)), options, output, ct);
+        }
     }
 
-    private static async Task<(SharpLinkSchemaDocument, SharpLinkContractSchema)> FetchAsync(
+    private static async Task<SharpLinkSchemaDocument> FetchAsync(
         ISharpLinkClient client, SharpLinkSchemaEntry entry, CancellationToken ct)
     {
         var document = await client.GetSchemaAsync(entry.ContractId, ct);
+        if (document.Entry != entry)
+            throw new InvalidDataException("Contract identity changed between list and get.");
+        return document;
+    }
+
+    private static SharpLinkContractSchema Decode(SharpLinkSchemaDocument document)
+    {
         var schema = SharpLinkSchemaCodec.Decode(document.Utf8Json.Span);
         var name = schema.Namespace.Length == 0 ? schema.ContractName : schema.Namespace + "." + schema.ContractName;
-        if (entry.ContractId != schema.ContractId || entry.ContractName != name ||
-            document.Entry.ContractId != entry.ContractId || document.Entry.ContractName != entry.ContractName ||
-            document.Entry.AssemblyHash != entry.AssemblyHash)
-            throw new InvalidDataException("Contract identity changed between list and get.");
-        return (document, schema);
+        if (document.Entry.ContractId != schema.ContractId || document.Entry.ContractName != name ||
+            document.Entry.AssemblyHash.IsEmpty)
+            throw new InvalidDataException("The document does not match its discovery entry.");
+        return schema;
     }
 
     private static async Task InvokeAsync(

@@ -2,6 +2,9 @@ namespace SharpLink.Generator;
 
 public partial class RpcGenerator
 {
+    private const string PortableTimestampType = "SharpLink.Abstractions.PortableTimestamp";
+    private const string PortableUuidType = "SharpLink.Abstractions.PortableUuid";
+
     private static readonly SymbolDisplayFormat ClrTypeIdentityFormat =
         SymbolDisplayFormat.FullyQualifiedFormat.WithMiscellaneousOptions(
             SymbolDisplayFormat.FullyQualifiedFormat.MiscellaneousOptions |
@@ -52,6 +55,7 @@ public partial class RpcGenerator
         return type.ToDisplayString() is
             "System.Half" or
             "System.Text.Rune" or
+            PortableTimestampType or PortableUuidType or
             "System.Guid" or
             "System.DateTimeOffset" or
             "System.DateTime" or

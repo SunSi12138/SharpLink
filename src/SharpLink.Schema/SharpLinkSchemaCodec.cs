@@ -32,10 +32,11 @@ public static class SharpLinkSchemaCodec
             using var doc = JsonDocument.Parse(utf8Json.ToArray(),
                 new JsonDocumentOptions { MaxDepth = 8, AllowDuplicateProperties = false });
             var root = doc.RootElement;
-            Members(root, "contractName", "version", "contractId", "types", "methods", "namespace", "assemblyName");
+            Members(root, "contractName", "version", "contractId", "types", "methods", "namespace", "assemblyName", "enums");
             var types = root.GetProperty("types");
             var methods = root.GetProperty("methods");
-            if (types.GetArrayLength() > options.MaxTypes || methods.GetArrayLength() > options.MaxMethods)
+            if (types.GetArrayLength() > Math.Min(options.MaxTypes, SharpLinkSchemaValidator.Defaults.MaxTypes) ||
+                methods.GetArrayLength() > Math.Min(options.MaxMethods, SharpLinkSchemaValidator.Defaults.MaxMethods))
                 throw Limit("Contract schema has too many types or methods.");
 
             var table = new SchemaTypeDescriptor[types.GetArrayLength()];
@@ -72,7 +73,10 @@ public static class SharpLinkSchemaCodec
                 Text(root, "contractName"), Text(root, "version"), root.GetProperty("contractId").GetInt64(),
                 new ValidatedTypeTable(table), Array.AsReadOnly(routes),
                 root.TryGetProperty("namespace", out _) ? Text(root, "namespace") : "",
-                root.TryGetProperty("assemblyName", out _) ? Text(root, "assemblyName") : "");
+                root.TryGetProperty("assemblyName", out _) ? Text(root, "assemblyName") : "")
+            {
+                Enums = ReadEnums(root, table.Length)
+            };
             SharpLinkSchemaValidator.ValidateGraph(result, options);
             return result;
         }
@@ -86,8 +90,9 @@ public static class SharpLinkSchemaCodec
     {
         if (size < 0)
             throw Invalid("Schema length cannot be negative.");
-        if (size > options.MaxSchemaBytes)
-            throw Limit($"Contract schema exceeds MaxSchemaBytes ({options.MaxSchemaBytes}).");
+        var maxBytes = Math.Min(options.MaxSchemaBytes, SharpLinkSchemaValidator.Defaults.MaxSchemaBytes);
+        if (size > maxBytes)
+            throw Limit($"Contract schema exceeds MaxSchemaBytes ({maxBytes}).");
     }
 
     private static IReadOnlyList<SchemaFieldDescriptor>? Fields(JsonElement owner, string name)
@@ -104,6 +109,28 @@ public static class SharpLinkSchemaCodec
                 f.GetProperty("slot").GetInt32(), Text(f, "name"), f.GetProperty("typeIndex").GetInt32(),
                 f.TryGetProperty("fieldId", out var id) ? id.GetUInt32() : 0,
                 Flag(f, "isNullable"), Flag(f, "isLengthDelimited"), Flag(f, "isRequired"));
+        }
+        return Array.AsReadOnly(result);
+    }
+
+    private static IReadOnlyList<SchemaEnumDescriptor>? ReadEnums(JsonElement root, int typeCount)
+    {
+        if (!root.TryGetProperty("enums", out var declarations)) return null;
+        if (declarations.GetArrayLength() > typeCount) throw Invalid("Too many enum declarations.");
+        var result = new SchemaEnumDescriptor[declarations.GetArrayLength()];
+        var i = 0;
+        foreach (var entry in declarations.EnumerateArray())
+        {
+            Members(entry, "typeIndex", "members");
+            var members = entry.GetProperty("members");
+            var values = new SchemaEnumMember[members.GetArrayLength()];
+            var j = 0;
+            foreach (var member in members.EnumerateArray())
+            {
+                Members(member, "name", "value");
+                values[j++] = new(Text(member, "name"), Text(member, "value"));
+            }
+            result[i++] = new(entry.GetProperty("typeIndex").GetInt32(), Array.AsReadOnly(values));
         }
         return Array.AsReadOnly(result);
     }
@@ -173,6 +200,26 @@ public static class SharpLinkSchemaCodec
             w.WriteEndObject();
         }
         w.WriteEndArray();
+        if (schema.Enums is { } declarations)
+        {
+            w.WriteStartArray("enums");
+            foreach (var entry in declarations)
+            {
+                w.WriteStartObject();
+                w.WriteNumber("typeIndex", entry.TypeIndex);
+                w.WriteStartArray("members");
+                foreach (var member in entry.Members)
+                {
+                    w.WriteStartObject();
+                    w.WriteString("name", member.Name);
+                    w.WriteString("value", member.Value);
+                    w.WriteEndObject();
+                }
+                w.WriteEndArray();
+                w.WriteEndObject();
+            }
+            w.WriteEndArray();
+        }
         w.WriteEndObject();
     }
 

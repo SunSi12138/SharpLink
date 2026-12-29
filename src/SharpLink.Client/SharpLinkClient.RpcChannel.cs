@@ -92,6 +92,14 @@ internal sealed partial class SharpLinkClient
         using var sessionScope = BeginSessionLogScope(_logger, session.Id);
         LogClientDisconnectedWithError(_logger, ex);
 
+        if (session.ReverseTransport is not null)
+        {
+            // A listener peer owns one physical session. Only its forward owner
+            // can establish another session and issue a new peer handle.
+            TransitionTo(ClientDialPhase.Draining);
+            return;
+        }
+
         if (ReadyConnectionCount != 0)
         {
             TransitionTo(ClientDialPhase.Ready);
@@ -119,12 +127,6 @@ internal sealed partial class SharpLinkClient
     {
         ArgumentNullException.ThrowIfNull(connection);
         ArgumentNullException.ThrowIfNull(exception);
-        if (_cluster is not null)
-        {
-            _cluster.HandleConnectionFailure(connection, exception);
-            return;
-        }
-
         HandleDisconnected(connection, exception);
     }
 
@@ -136,23 +138,25 @@ internal sealed partial class SharpLinkClient
                 return;
             if (publishRecoveryState && ReadyConnectionCount == 0)
                 TransitionTo(ClientDialPhase.Reconnecting);
+            // Cluster clients and healthy fixed pools never need this semaphore.
+            var signal = _reconnectSignal ??= new SemaphoreSlim(0, 1);
             if (_reconnectTask is not { IsCompleted: false })
             {
-                _reconnectTask = ReconnectLoopAsync();
+                _reconnectTask = ReconnectLoopAsync(signal);
                 TrackFrameworkTask(_reconnectTask, "ReconnectLoop");
             }
-            if (_reconnectSignal.CurrentCount == 0)
-                _reconnectSignal.Release();
+            if (signal.CurrentCount == 0)
+                signal.Release();
         }
     }
 
-    private async Task ReconnectLoopAsync()
+    private async Task ReconnectLoopAsync(SemaphoreSlim signal)
     {
         while (!_shutdownCts.IsCancellationRequested)
         {
             try
             {
-                await _reconnectSignal.WaitAsync(_shutdownCts.Token).ConfigureAwait(false);
+                await signal.WaitAsync(_shutdownCts.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (_shutdownCts.IsCancellationRequested)
             {
@@ -204,128 +208,6 @@ internal sealed partial class SharpLinkClient
                 }
             }
         }
-    }
-
-    private ClientConnection GetReadyConnection(
-        RpcMethodDescriptor method,
-        scoped Span<EndpointRetrySelectionState> retrySelection,
-        AttemptOutcomeState? attemptOutcome,
-        PreparedBindingSite prepared)
-        => GetReadyConnectionOrAdmissionDenial(method, retrySelection, attemptOutcome, prepared, deferFixedDenial: false)!;
-
-    private ClientConnection? GetReadyConnectionOrAdmissionDenial(
-        RpcMethodDescriptor method,
-        scoped Span<EndpointRetrySelectionState> retrySelection,
-        AttemptOutcomeState? attemptOutcome,
-        PreparedBindingSite prepared,
-        bool deferFixedDenial)
-    {
-        // Reached only by a remote continuation, not by a local interceptor result.
-        if (ReferenceEquals(prepared, PreparedBindingSite.Unprepared))
-            throw PreparedBindingSite.Unavailable();
-
-        if (_cluster is not null)
-            return !prepared.IsBalanced
-                ? ReserveClusterPreparedSite(prepared, attemptOutcome)
-                : _cluster.GetReadyConnection(method, retrySelection, attemptOutcome, prepared: prepared)!;
-
-        if (attemptOutcome is null || _fixedEndpoint is null || ReadyConnectionCount == 0)
-            return ReservePreparedSite(prepared);
-
-        var candidate = new SharpLinkEndpointCandidate(
-            _fixedEndpoint,
-            ReadyConnectionCount,
-            ActiveClientCallCount,
-            generation: 0);
-        if (!attemptOutcome.TryAcquire(candidate))
-        {
-            if (deferFixedDenial)
-                return null;
-            throw CreateFixedAdmissionRejection();
-        }
-        try
-        {
-            return ReservePreparedSite(prepared);
-        }
-        catch (Exception exception)
-        {
-            attemptOutcome.CompleteLocalFailure(exception);
-            throw;
-        }
-    }
-
-    private static SharpLinkException CreateFixedAdmissionRejection()
-        => new(SharpLinkErrorCode.Unavailable, "The configured endpoint admission policy rejected the endpoint.");
-
-    private ClientConnection ReserveClusterPreparedSite(PreparedBindingSite prepared, AttemptOutcomeState? outcome)
-    {
-        // Without endpoint admission policy, the captured binding and the exact connection's
-        // reservation gate are sufficient. Refresh, endpoint retirement and failure close that
-        // gate; resolving the endpoint again would block an ordinary call on the topology lock.
-        if (outcome is null)
-            return ReservePreparedSite(prepared);
-
-        if (_shutdownCts.IsCancellationRequested || DialPhase == ClientDialPhase.Stopped)
-            throw CreateConnectionClosedException("Client is not accepting new calls.");
-        if (!prepared.TryGetReadyPinnedConnection(out var owner) ||
-            !TryGetPreparationClusterCandidate(owner, out var candidate))
-            throw PreparedBindingSite.Unavailable();
-        if (!outcome.TryAcquire(candidate))
-            throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "The endpoint admission policy rejected the prepared endpoint.");
-        try
-        {
-            // Do not use the cluster picker or the Session refresh redirect here.
-            return ReservePreparedSite(prepared);
-        }
-        catch (Exception exception)
-        {
-            outcome.CompleteLocalFailure(exception);
-            throw;
-        }
-    }
-
-    private ClientConnection ReservePreparedSite(PreparedBindingSite prepared)
-    {
-        if (_shutdownCts.IsCancellationRequested || DialPhase == ClientDialPhase.Stopped)
-            throw CreateConnectionClosedException("Client is not accepting new calls.");
-        if (prepared.IsBalanced)
-            return ReserveFixedPoolPreparedCohort(prepared);
-
-        if (!prepared.TryGetReadyPinnedConnection(out var connection) ||
-            !connection.TryReserveExactCallAdmission())
-            throw PreparedBindingSite.Unavailable();
-        return connection;
-    }
-
-    private ClientConnection ReserveFixedPoolPreparedCohort(PreparedBindingSite prepared)
-    {
-        for (var snapshotAttempt = 0; snapshotAttempt < 2; snapshotAttempt++)
-        {
-            ClientConnection? selected = null;
-            var leastLoad = long.MaxValue;
-            foreach (var candidate in Volatile.Read(ref _readyConnections))
-            {
-                if (!candidate.CanAcceptCalls || prepared.Find(candidate) is null)
-                    continue;
-                var load = (long)candidate.ActiveCallCount + candidate.CallAdmissionReservationCount;
-                if (load < leastLoad)
-                {
-                    selected = candidate;
-                    leastLoad = load;
-                }
-            }
-            if (selected is null)
-                break;
-            if (selected.TryReserveExactCallAdmission())
-            {
-                // Expand the transport pool under load, without binding or using the new Session here.
-                if (selected.ActiveCallCount != 0)
-                    EnsureExpansion();
-                return selected;
-            }
-        }
-
-        throw PreparedBindingSite.Unavailable();
     }
 
     private bool RemoveReadyConnection(ClientConnection connection)

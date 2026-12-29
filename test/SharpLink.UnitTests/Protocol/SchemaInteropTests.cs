@@ -1,3 +1,4 @@
+using System.Linq;
 using System.Text.Json;
 using SharpLink.Schema;
 using SharpLink.UnitTests.Runtime;
@@ -155,6 +156,72 @@ public class SchemaInteropTests
     }
 
     [Test]
+    public void EnumDeclarationsRequireCanonicalRangeCheckedValuesAndDistinctNames()
+    {
+        var schema = Contract with
+        {
+            Types = [new("sbyte", K.Int8), new("State", K.Enum, ElementTypeIndex: 0)],
+            Methods = [],
+            Enums = [new(1, [new("Pending", "-128"), new("Ready", "127"), new("Alias", "127")])]
+        };
+        var copy = SharpLinkSchemaCodec.Decode(SharpLinkSchemaCodec.Encode(schema));
+        Ensure(copy.Enums!.Single().Members.SequenceEqual(schema.Enums!.Single().Members), "enum values lost");
+        foreach (var bad in new[] { "128", "-129", "+1", "-0", "01", "1.0", "1,\n#error invalid" })
+            Reject(() => SharpLinkSchemaCodec.Encode(schema with { Enums = [new(1, [new("Value", bad)])] }));
+        Reject(() => SharpLinkSchemaCodec.Encode(schema with { Enums = [new(0, [])] }));
+        Reject(() => SharpLinkSchemaCodec.Encode(schema with { Enums = [new(1, []), new(1, [])] }));
+        Reject(() => SharpLinkSchemaCodec.Encode(schema with { Enums = [new(1, [new("A", "1"), new("A", "2")])] }));
+    }
+
+    [Test]
+    public void PortableDeclarationsAndInvocationShapesMustCloseOverAllReferences()
+    {
+        var dotnet = new SchemaTypeDescriptor("guid", K.DotNetGuid, IsPortable: false);
+        foreach (var enclosing in new SchemaTypeDescriptor[]
+        {
+            new("items", K.Array, ElementTypeIndex: 0),
+            new("optional", K.Nullable, ElementTypeIndex: 0),
+            new("customer", K.Struct, Fields: [new(0, "Id", 0)]),
+            new("parameters", K.Arguments, Fields: [new(0, "id", 0)])
+        })
+            Reject(() => SharpLinkSchemaCodec.Encode(Contract with { Types = [dotnet, enclosing], Methods = [] }));
+        Reject(() => SharpLinkSchemaCodec.Encode(Contract with
+        {
+            Methods = [new("Empty", 1, 2, -1, -1, Kind: SchemaMethodKind.ServerStream)]
+        }));
+        Reject(() => SharpLinkSchemaCodec.Encode(Contract with
+        {
+            Methods = [new("Empty", 1, 2, -1, -1, ResponseNullable: true)]
+        }));
+    }
+
+    [Test]
+    public void SchemaHardLimitsAreInclusiveEvenWithPermissiveCallerSettings()
+    {
+        var loose = new SharpLinkSchemaValidationOptions
+        {
+            MaxSchemaBytes = int.MaxValue, MaxTypes = int.MaxValue, MaxMethods = int.MaxValue,
+            MaxNestingDepth = int.MaxValue
+        };
+        var types = Enumerable.Range(0, 512).Select(i => new SchemaTypeDescriptor("value" + i, K.Int32)).ToArray();
+        for (var i = 1; i < 32; i++) types[i] = new("array" + i, K.Array, ElementTypeIndex: i - 1);
+        var methods = Enumerable.Range(1, 256).Select(i => new SchemaMethodDescriptor("M" + i, i, 1, -1, 0)).ToArray();
+        var schema = Contract with { Types = types, Methods = methods };
+        var bytes = SharpLinkSchemaCodec.Encode(schema, loose);
+        Array.Resize(ref bytes, 256 * 1024);
+        for (var i = bytes.Length - 1; i >= 0 && bytes[i] == 0; i--) bytes[i] = (byte)' ';
+        var decoded = SharpLinkSchemaCodec.Decode(bytes, loose);
+        Ensure(decoded.Methods.Count == 256 && decoded.Types.Count == 512, "lost schema declarations");
+        Reject(() => SharpLinkSchemaCodec.Decode(new byte[bytes.Length + 1], loose), SharpLinkErrorCode.ResourceExhausted);
+        Reject(() => SharpLinkSchemaCodec.Encode(schema with { Methods = [.. methods, methods[0]] }, loose),
+            SharpLinkErrorCode.ResourceExhausted);
+        Reject(() => SharpLinkSchemaCodec.Encode(schema with { Types = [.. types, types[0]] }, loose),
+            SharpLinkErrorCode.ResourceExhausted);
+        types[32] = new("array32", K.Array, ElementTypeIndex: 31);
+        Reject(() => SharpLinkSchemaCodec.Encode(schema, loose), SharpLinkErrorCode.ResourceExhausted);
+    }
+
+    [Test]
     public void TranscoderShouldRejectMismatchedJsonAndWireValues()
     {
         Reject(() => Encode(5, """{"Value":"a","Value":"b"}"""u8), SharpLinkErrorCode.InvalidArgument);
@@ -168,6 +235,9 @@ public class SchemaInteropTests
         Reject(() => Decode(0, [1, 0, 0, 0, 0]));
         Reject(() => Decode(11, [0, 1, 0, 0, 0]));
         Reject(() => Decode(16, [2]));
+        // A non-null string in a map and a framed non-null argument must also be checked on receive.
+        Reject(() => Decode(4, [1, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255]));
+        Reject(() => Decode(9, [1, 0, 0, 0, 4, 0, 0, 0, 255, 255, 255, 255, 5, 0, 0, 0, 1, 0, 0, 0, 0]));
     }
 
     private static void Check<T>(IRpcCodec<T> codec, int index, T value, ReadOnlySpan<byte> json)

@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.IO.Pipelines;
 using System.Net;
 using System.Net.WebSockets;
 using Microsoft.AspNetCore.Builder;
@@ -69,9 +68,12 @@ public sealed partial class JsonRpcBridgeDispatcher
                     || !_options.AllowedOrigins.Contains(origins[0]!, StringComparer.OrdinalIgnoreCase)))
                     throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "WebSocket origin rejected.");
             }
+            // A custom HTTP host may omit IHttpConnectionFeature.ConnectionId. Generated
+            // context injection requires a non-null session ID, including in that case.
+            var connectionId = string.IsNullOrEmpty(connection.Id) ? Guid.NewGuid().ToString("N") : connection.Id;
             var credential = _options.ExtractCredentials?.Invoke(context) ?? default;
             var identity = await AuthenticateAsync(new SharpLinkAuthenticationRequest(
-                connection.Id, credential, local, remote), token).ConfigureAwait(false);
+                connectionId, credential, local, remote), token).ConfigureAwait(false);
 
             var timeout = _options.RequestTimeout;
             var metadata = ReadHeaders(request, ref timeout, _options.MaxMetadataBytes);
@@ -79,14 +81,14 @@ public sealed partial class JsonRpcBridgeDispatcher
             {
                 if (request.ContentLength is { } size && size > _options.MaxJsonPayloadBytes) throw Limit();
                 var input = await ReadBodyAsync(request.Body, token).ConfigureAwait(false);
-                var session = new Session(this, connection.Id, identity, metadata: metadata, timeout: timeout);
+                var session = new Session(this, connectionId, identity, metadata: metadata, timeout: timeout);
                 var response = await session.DispatchAsync(input, token).ConfigureAwait(false);
                 await RespondAsync(context, response, StatusCodes.Status200OK).ConfigureAwait(false);
                 return;
             }
 
             using var socket = await context.WebSockets.AcceptWebSocketAsync().ConfigureAwait(false);
-            var peer = new Session(this, connection.Id, identity,
+            var peer = new Session(this, connectionId, identity,
                 send: (data, ct) => socket.SendAsync(data, WebSocketMessageType.Text, true, ct),
                 metadata: metadata, timeout: timeout);
             try
@@ -174,49 +176,6 @@ public sealed partial class JsonRpcBridgeDispatcher
         }
     }
 
-    /// <summary>Serves a local, bidirectional newline-delimited UTF-8 JSON session. Both streams remain caller-owned.</summary>
-    public async Task RunStdioAsync(Stream input, Stream output, ReadOnlyMemory<byte> credentials = default,
-        CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(input);
-        ArgumentNullException.ThrowIfNull(output);
-        var id = Guid.NewGuid().ToString("N");
-        var identity = await AuthenticateAsync(new SharpLinkAuthenticationRequest(id, credentials, null, null),
-            cancellationToken).ConfigureAwait(false);
-        var reader = PipeReader.Create(input, new StreamPipeReaderOptions(leaveOpen: true));
-        try
-        {
-            var session = new Session(this, id, identity, trusted: true, send: async (message, token) =>
-            {
-                await output.WriteAsync(message, token).ConfigureAwait(false);
-                await output.WriteAsync("\n"u8.ToArray(), token).ConfigureAwait(false);
-                await output.FlushAsync(token).ConfigureAwait(false);
-            });
-            await session.RunAsync(ReadLineAsync, cancellationToken, drainOnEof: true).ConfigureAwait(false);
-        }
-        finally { await reader.CompleteAsync().ConfigureAwait(false); }
-
-        async ValueTask<byte[]?> ReadLineAsync(CancellationToken token)
-        {
-            while (true)
-            {
-                var result = await reader.ReadAsync(token).ConfigureAwait(false);
-                var buffer = result.Buffer;
-                var delimiter = buffer.PositionOf((byte)'\n');
-                var line = delimiter.HasValue ? buffer.Slice(0, delimiter.Value) : buffer;
-                if (line.Length > _options.MaxJsonPayloadBytes) throw Limit();
-                if (delimiter.HasValue || result.IsCompleted)
-                {
-                    var data = line.ToArray();
-                    reader.AdvanceTo(delimiter is { } position ? buffer.GetPosition(1, position) : buffer.End);
-                    if (data.Length != 0) return data;
-                    if (!delimiter.HasValue) return null;
-                }
-                else reader.AdvanceTo(buffer.Start, buffer.End);
-            }
-        }
-    }
-
     private static SharpLinkMetadata? ReadHeaders(HttpRequest request, ref TimeSpan timeout, int limit)
     {
         List<KeyValuePair<string, string>> entries = [];
@@ -229,7 +188,10 @@ public sealed partial class JsonRpcBridgeDispatcher
                 timeout = TimeSpan.FromMilliseconds(Math.Min(ms, timeout.TotalMilliseconds));
             }
             else if (header.Key.StartsWith(HeaderPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                if (header.Value.Count != 1) throw Invalid();
                 entries.Add(new(header.Key[HeaderPrefix.Length..].ToLowerInvariant(), header.Value.ToString()));
+            }
         }
         return Metadata(entries, limit);
     }

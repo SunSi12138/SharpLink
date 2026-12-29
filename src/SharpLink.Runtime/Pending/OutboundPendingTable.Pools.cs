@@ -268,7 +268,11 @@ partial class OutboundPendingTable
             => InputProducer?.ProducerToken ?? CancellationToken.None;
         public PendingInputProducer? InputProducer { get; private set; }
         public IPendingCallCompletionObserver? CompletionObserver => _completionObserver;
-        internal SharpLinkInvocationObservation? ResponseObservation { get; set; }
+        // Keep the ordinary pending entry the same size. A monitored attempt
+        // carries its optional interceptor observation in the sample instead.
+        internal object? Observation { get; set; }
+        internal SharpLinkInvocationObservation? ResponseObservation => Observation is CanarySampler.Sample sample
+            ? sample.Response : (SharpLinkInvocationObservation?)Observation;
 
         /// <summary>
         /// Whether the owning Request frame reached the session send queue while this call was
@@ -413,7 +417,7 @@ partial class OutboundPendingTable
             Deadline = default;
             CancellationToken = CancellationToken.None;
             _completionObserver = null;
-            ResponseObservation = null;
+            Observation = null;
             InputProducer = null;
             _cancellationRegistration = default;
             Volatile.Write(ref _registered, false);

@@ -4,7 +4,8 @@ namespace SharpLink.Server;
 
 internal sealed class ListenerPeerOptions
 {
-    internal SharpLinkPeerRegistry Registry { get; } = new();
+    internal SharpLinkServer.ListenerPeerRegistry Registry { get; } = new();
+    internal bool PropagateDeadlines { get; set; }
     internal ISharpLinkClientAuthenticator? Authenticator { get; set; }
     internal Func<IPeerSession, ValueTask>? Connected { get; set; }
 }
@@ -27,6 +28,16 @@ public sealed partial class SharpLinkServerBuilder
     public SharpLinkServerBuilder EnablePeerRpc()
     {
         Configure(() => ConfigurePeer());
+        return this;
+    }
+
+    /// <summary>
+    /// Enables Peer RPC and caps callbacks to the requesting peer by the active handler's
+    /// remaining deadline. Disabled by default. Cancellation and metadata stay explicit.
+    /// </summary>
+    public SharpLinkServerBuilder UsePeerDeadlinePropagation()
+    {
+        Configure(() => ConfigurePeer().PropagateDeadlines = true);
         return this;
     }
 
@@ -84,8 +95,10 @@ internal sealed partial class SharpLinkServer
     private async Task RunPeerAsync(
         ServerConnectionState connection, ListenerPeerOptions options, ReversePeerTransport reverse)
     {
-        await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         var session = connection.Session;
+        if (options.PropagateDeadlines)
+            session.PeerDeadlines = new();
+        await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(
             session.LifetimeToken, connection.ConnectionToken);
         var ct = lifetime.Token;
@@ -101,6 +114,8 @@ internal sealed partial class SharpLinkServer
             if (options.Authenticator is not null)
                 builder.UseAuthenticator(options.Authenticator);
             await using var client = builder.Build();
+            ((SharpLinkClient)client).PeerDeadlines = session.PeerDeadlines;
+            ((SharpLinkClient)client).TelemetryTransportRole = session.TransportRole;
             await client.ConnectAsync(ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
             if (connection.LifecycleState != ServerConnectionLifecycleState.Ready)
@@ -200,6 +215,7 @@ internal sealed partial class SharpLinkServer
         {
             internal readonly Lock DrainGate = new();
             internal Task? Drain;
+            internal ConcurrentDictionary<Type, IRpcContractChannel>? EndpointChannels;
         }
         private Attachment? _attachment = new(connection, client);
         internal void Detach() => Interlocked.Exchange(ref _attachment, null);
@@ -232,6 +248,23 @@ internal sealed partial class SharpLinkServer
                 ServerConnectionLifecycleState.Handshaking => PeerSessionState.Connecting,
                 _ => PeerSessionState.Closed
             };
+
+        internal bool Matches(string peerId, string? tenantId, string? scope)
+        {
+            var identity = Volatile.Read(ref _attachment)?.Connection.AuthenticationContext;
+            return identity is not null && identity.Subject == peerId && identity.TenantId == tenantId &&
+                (scope is null || identity.HasScope(scope));
+        }
+
+        internal IRpcContractChannel GetEndpointChannel<TContract>() where TContract : IService
+        {
+            var active = RequireActive();
+            // Cache on the detachable attachment, never on the endpoint. A replacement
+            // session owns a different route table even when the identity is unchanged.
+            var channels = LazyInitializer.EnsureInitialized(ref active.EndpointChannels);
+            return channels.GetOrAdd(typeof(TContract), static (_, client) =>
+                client.CreateContractChannel(client.GetLocalContract<TContract>()), active.Client);
+        }
 
         public TContract GetProxy<TContract>() where TContract : IService
         {

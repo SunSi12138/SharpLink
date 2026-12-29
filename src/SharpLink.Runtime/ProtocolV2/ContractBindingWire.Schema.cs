@@ -45,6 +45,16 @@ internal static partial class ContractBindingWire
 
     private static int AlignedSchemaLength(int length) => (length + 7) & ~7;
 
+    // A Get reply aligns the combined entry and document, excluding its fixed header.
+    internal static int GetSchemaDocumentCapacity(string contractName, int payloadCapacity)
+    {
+        if (payloadCapacity <= SchemaHeaderBytes) return 0;
+        var nameBytes = SchemaEncoding.GetByteCount(contractName);
+        if (nameBytes is <= 0 or > MaxContractNameBytes) return 0;
+        var usable = (Math.Min(payloadCapacity, MaxSchemaReplyBytes) - SchemaHeaderBytes) & ~7;
+        return Math.Clamp(usable - SchemaEntryPrefix - nameBytes, 0, MaxSchemaBytes);
+    }
+
     internal static void WriteSchemaResult(IBufferWriter<byte> writer, SchemaInventoryResult result, int capacity)
     {
         var documentBytes = result.Document.Length;

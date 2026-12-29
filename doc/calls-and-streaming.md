@@ -16,6 +16,7 @@ var value = await service.GetAsync(id, cancellationToken);
 | --- | --- |
 | 要求连接就绪前具备指定契约 | 在 `SharpLinkClientBuilder` 上调用 `RequireContract<T>()`。可选契约使用 `RegisterContract<T>()`。只关闭静态清单的隐式声明可用 `DisableImplicitContractBinding()`，显式声明和按需绑定仍有效。 |
 | 主动预热 | 用 `WaitForContractsReadyAsync(contracts, timeout, cancellationToken)` 等待一组契约，或对具体代理调用 `PrepareAsync`。连接就绪不保证每个可选服务都可用。 |
+| 在断线重连期间等待替代连接 | 使用 [`RpcProxyOptions.WaitForReconnect`](client-reconnect-policy.md#等待替代连接)，仅适用于自动绑定，默认关闭。 |
 | 禁止代理首次调用时补做绑定 | 设置 `RpcProxyOptions.RequireExplicitPreparation = true`。缺少可用路由时远端调用以 `Unavailable` 失败。同一注册和选择模式已共享的准备结果、显式声明仍有效，该注册会从后续隐式声明中排除。 |
 | 在多条连接之间选择 | 默认代理固定一条连接。设置 `BalancePreparedEndpoints = true` 时在已准备的连接中选择。要把新增连接纳入集合，可再次准备，或同时设置 `AutoPrepareNewConnections = true`，首次准备成功后在后台跟踪。 |
 
@@ -86,6 +87,21 @@ await tenantProxy.Service.GetAsync(id, cancellationToken);
 客户端在调用下游前用 `var observation = next.Observe();` 获取可留存的观察对象。输出流的 `next` 返回可枚举对象，此时还不能判断是否收到尾部元数据。没有收到相应元数据时属性为 `null`。示例见[拦截器与观测](observability.md#client-interceptor)和[响应元数据集成用例](../test/SharpLink.IntegrationTests/ResponseMetadataIntegrationTests.cs)。
 
 每次响应最多写入一份非空元数据。空集合不占用线字节，超过 `MaxMetadataBytes` 会触发 `ResourceExhausted`。形态不匹配、重复写入或在响应关闭后写入会抛出 `InvalidOperationException`。帧布局见[协议 v3](protocol-v3.md)。
+
+元数据大小按编码后的字节数计算，包含条目数、键值长度和 UTF-8 内容，外层 4 字节长度前缀另计。接收端也会执行本地上限检查，即使没有安装观察器，读到超限元数据仍会以 `ProtocolViolation` 断开连接。下面的服务端方法在输出流正常结束前写入一条尾部元数据。
+
+```csharp
+public async IAsyncEnumerable<int> DownloadAsync(SharpLinkCallContextValue call = default)
+{
+    yield return 11;
+    await Task.Yield();
+    yield return 22;
+    call.SetResponseTrailers(new SharpLinkMetadata(
+        new KeyValuePair<string, string>("status", "done")));
+}
+```
+
+带有错误的响应或流结束帧也可携带元数据。处理异常时可从本次调用的观察对象读取已收到的响应头或尾部。调用被本地取消或连接提前关闭时，可能收不到结束帧。
 
 ## Streaming
 

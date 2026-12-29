@@ -55,14 +55,21 @@ internal sealed partial class ContractSource(SharpLinkContractSchema schema, Con
         EndNamespace(indent);
 
         // Resolve the graph from methods only. Never emit additional, unreachable declarations.
-        Require(_arguments.Count + _payloads.Count == schema.Types.Count, "Unreferenced schema types.");
+        Require(_arguments.Count + _payloads.Keys.Union(_packed.Keys).Count() == schema.Types.Count, "Unreferenced schema types.");
         foreach (var pair in _payloads.OrderBy(p => p.Key))
         {
             var type = schema.Types[pair.Key];
-            if (type.Kind is K.GeneratedClass or K.GeneratedStruct)
+            if (type.Kind is K.GeneratedClass or K.GeneratedStruct or K.Enum or K.Struct)
             {
+                if (type.Kind == K.Enum && _enumDeclarations[type.Name].Index != pair.Key)
+                    continue;
                 var start = _source.Length;
-                WriteDto(type);
+                if (type.Kind == K.Enum)
+                    WriteEnumeration(pair.Key, type);
+                else if (type.Kind == K.Struct)
+                    WriteSidecar(type);
+                else
+                    WriteDto(type);
                 if (assembly is not null && assembly.AlreadyDeclared(type.Name,
                     _source.ToString(start, _source.Length - start)))
                     _source.Length = start;
@@ -224,7 +231,7 @@ internal sealed partial class ContractSource(SharpLinkContractSchema schema, Con
         }
         foreach (var part in name.Split('.'))
             Identifier(part);
-        foreach (var reserved in new[] { "System", "Microsoft", "SharpLink.Sdk", "SharpLink.Abstractions", "SharpLink.Generated" })
+        foreach (var reserved in new[] { "System", "Microsoft", "SharpLink.Sdk", "SharpLink.Abstractions", "SharpLink.Generated", "SharpLink.Serializer" })
             Require(name != reserved && !name.StartsWith(reserved + ".", StringComparison.Ordinal),
                 "Cannot declare types in a reserved namespace.");
         foreach (var other in _names)

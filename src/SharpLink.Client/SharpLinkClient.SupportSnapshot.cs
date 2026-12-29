@@ -247,7 +247,7 @@ internal sealed partial class SharpLinkClient
                     _protocolOptions.MaxConcurrentStreamsPerConnection),
                 new SharpLinkSupportNegotiationSnapshot(
                     session.ProtocolPhase.ToString(),
-                    2,
+                    ProtocolV3Constants.MajorVersion,
                     session.ProtocolMinorVersion,
                     session.Capabilities?.ToString(),
                     session.CompressionNegotiated,

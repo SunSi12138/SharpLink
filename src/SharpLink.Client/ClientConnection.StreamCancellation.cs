@@ -29,12 +29,9 @@ internal sealed partial class ClientConnection
     void IPendingCallOwner.OnResponseStreamCompleted(
         in PendingCallCompletion completion, long dispatcherGeneration, StreamLocalAbortResult abortResult)
     {
-        var shouldSendCancel = ShouldSendCancel(in completion);
-        // Local cleanup follows shouldSendCancel - a dispatcher must be torn down even when the
-        // Request never reached the peer. Only the transport cancel is gated on publication: a
-        // cancel for a Request the peer never received is discarded by it, and emitting one would
-        // also let the cancel overtake a Request this connection is still serializing.
-        var shouldNotifyPeer = shouldSendCancel && completion.RequestPublished;
+        // Stream retirement and sending a wire Cancel have separate ownership.
+        // In particular a GoAway rejection never owes a Cancel.
+        var shouldNotifyPeer = completion.RequestPublished && ShouldSendCancel(in completion);
 
         if (completion.Reason == PendingCallCompletionReason.ConsumerAbandoned)
         {
@@ -43,7 +40,7 @@ internal sealed partial class ClientConnection
             Session.StreamManager.Unregister(completion.RequestId, 0);
             completion.Dispatcher?.Complete(completion.Exception);
         }
-        else if (shouldSendCancel)
+        else if (PendingCallCompletion.RequiresStreamAbort(completion.Reason, completion.RequestPublished))
         {
             var localAbort = completion.Dispatcher as IStreamLocalAbortDispatcher;
             ValueTask drain;
@@ -78,7 +75,7 @@ internal sealed partial class ClientConnection
                         FinishCancellationAfterDispatchesAsync(
                             drain,
                             completion.RequestId,
-                            GetCancelReason(completion.Reason),
+                            shouldNotifyPeer ? GetCancelReason(completion.Reason) : default,
                             shouldNotifyPeer),
                         "CancellationDispatchCleanup");
                 }

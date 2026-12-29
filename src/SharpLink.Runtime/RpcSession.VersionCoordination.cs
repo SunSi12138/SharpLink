@@ -34,7 +34,7 @@ internal sealed partial class RpcSession
 
     internal VersionCoordinationScope EnterVersionCoordination(VersionCoordinationPolicy mode, WireVersionInitiator initiator,
         Func<VersionCoordinationChange, CancellationToken, ValueTask<SharpLinkVersionDecision>>? manualDecision,
-        bool requirePolicyDeferral = false)
+        bool requirePolicyDeferral = false, EndpointVersionServices? versions = null)
     {
         EnsureVersionCoordinationAvailable();
         if (requirePolicyDeferral && mode == VersionCoordinationPolicy.Manual && !SupportsVersionPolicyDeferral)
@@ -52,7 +52,7 @@ internal sealed partial class RpcSession
                 ArgumentNullException.ThrowIfNull(manualDecision);
             else if (manualDecision is not null)
                 throw new ArgumentException("An application approval callback is used only in Manual mode.", nameof(manualDecision));
-            var scope = new VersionCoordinationScope(this, mode, initiator, manualDecision);
+            var scope = new VersionCoordinationScope(this, mode, initiator, manualDecision, versions);
             _versionCoordinationScope = scope;
             _incomingVersionOffer?.EnrollmentChanged.TrySetResult();
             return scope;
@@ -275,7 +275,8 @@ internal sealed partial class RpcSession
     }
 
     internal sealed class VersionCoordinationScope(RpcSession session, VersionCoordinationPolicy mode,
-        WireVersionInitiator initiator, Func<VersionCoordinationChange, CancellationToken, ValueTask<SharpLinkVersionDecision>>? manualDecision) : IDisposable
+        WireVersionInitiator initiator, Func<VersionCoordinationChange, CancellationToken, ValueTask<SharpLinkVersionDecision>>? manualDecision,
+        EndpointVersionServices? versions) : IDisposable
     {
         internal VersionCoordinationPolicy Mode => mode;
         internal WireVersionInitiator Initiator => initiator;
@@ -304,7 +305,7 @@ internal sealed partial class RpcSession
         {
             ct.ThrowIfCancellationRequested();
             return mode == VersionCoordinationPolicy.Manual
-                ? session.RuntimeContext.VersionApprovals.DecideAsync(change, manualDecision!, logger,
+                ? (versions?.VersionApprovals ?? session.RuntimeContext.VersionApprovals).DecideAsync(change, manualDecision!, logger,
                     session.RuntimeContext.TimeProvider, controlDeadline, ct)
                 : ValueTask.FromResult(mode == VersionCoordinationPolicy.Automatic
                     ? SharpLinkVersionDecision.Approve : SharpLinkVersionDecision.Reject);

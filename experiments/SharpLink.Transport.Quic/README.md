@@ -2,9 +2,9 @@
 
 这是独立、不可打包的 `net10.0` / `net11.0` 项目。库只引用 `SharpLink.Abstractions`，使用框架内置的 `System.Net.Quic`。实验没有加入主解决方案、核心包或发布门禁。
 
-默认由一条 TLS 1.3 QUIC 连接承载多个客户端发起的双向流。每次 SharpLink `ConnectAsync` 工厂调用返回一条独立流上的 `ITransportConnection`，服务端经 `AcceptAsync` 交付对应会话。每个会话分别做 SharpLink 握手、应用认证（如启用）、绑定和流控。Unary、双 Named 输入、Duplex 仍使用原有协议帧和生成代理。会话内各 RPC 共享有序字节流，单个 RPC 和 Named 参数没有独立的 QUIC 流。同一物理连接内的 QUIC 流共享拥塞控制和连接级资源。
+默认由一条 TLS 1.3 QUIC 连接承载多个客户端发起的双向流。每次 SharpLink `ConnectAsync` 工厂调用返回一条独立流上的 `ITransportConnection`，服务端经 `AcceptAsync` 交付对应会话。每个会话分别做 SharpLink 握手、应用认证（如启用）、绑定和流控。Unary、双 Named 输入、Duplex 仍使用原有协议帧和生成代理。默认模式下，会话内各 RPC 共享有序字节流，单个 RPC 和 Named 参数没有独立的 QUIC 流。同一物理连接内的 QUIC 流共享拥塞控制和连接级资源。
 
-客户端必须提供证书主机名，默认使用系统信任链。传入 `privateRoot` 时只信任该私有根，关闭联网下载和撤销查询，适用于隔离测试。服务端证书需要私钥，证书对象由调用方在运行期间保持有效。两端只接受 `sharplink-v2-exp1` ALPN。此实验验证服务端身份，未提供客户端证书认证。跨信任边界部署还需显式配置 SharpLink 应用认证和访问控制。自定义传输不会触发内置 TCP 的安全检查。
+客户端必须提供证书主机名，默认使用系统信任链。传入 `privateRoot` 时只信任该私有根，关闭联网下载和撤销查询，适用于隔离测试。服务端证书需要私钥，证书对象由调用方在运行期间保持有效。默认两端只接受 `sharplink-v2-exp1` ALPN。下方[四流实验](#四流实验)使用独立的 ALPN。此实验验证服务端身份，未提供客户端证书认证。跨信任边界部署还需显式配置 SharpLink 应用认证和访问控制。自定义传输不会触发内置 TCP 的安全检查。
 
 每个会话的写入器会按需保留最多 80 KiB 连续缓冲，足以容纳 64 KiB 载荷和常见帧头。更大的批次在写入期间持有缓冲，提交结束后只通过本会话的弱引用尝试复用。GC 回收后，再次发送大批次需要重新分配。此上限只针对空闲写入器的强引用，传输层、活动帧和排队字节需另外计入。
 
@@ -52,16 +52,43 @@ dotnet "$probe11" smoke
 
 `smoke` 用真实 UDP loopback 和内存中临时 CA 签发的 localhost 证书，检查握手、单次 accept 取消、同连接两流同时存在、单流挂起和重置、关闭接入方后已交付流继续读写、最后一个会话释放后对端收到父连接关闭、父连接中止传播、错误根证书和错误主机名。ALPN 先以正确协议握手，再只改变协议名，要求明确的协商失败或 TLS `no_application_protocol` 警报。容量检查用两个客户端分别占满默认 16 个和自定义 18 个物理连接名额，验证双向收发、超额等待、单个名额回收和并发关闭。另用两条物理连接填满 64 个待交付名额，等第 65 条流阻塞后关闭监听器，检查未交付流全部释放、已交付流仍可双向收发。随后分别在共享和独占 QUIC 连接下建立三个会话，以 6 个并发调用方执行 24 次混合 RPC，要求三个会话都实际完成业务请求。成功时输出 `QUIC_SMOKE_PASS`。
 
+## 四流实验
+
+`quic-lanes` 用 `IMultiLaneTransport` 将**同一会话**内的四个优先级分别映射到独立 QUIC 双向流。每个会话独占一条物理连接。两端须显式选择 `sharplink-lanes-exp1`，协商不匹配时建连失败。无需修改业务契约或 SharpLink 帧格式。可把上方接入示例中的监听器与工厂替换为以下两行。
+
+```csharp
+var listener = await QuicServerTransportListener.ListenLanesAsync(endpoint, serverCertificate);
+var factory = QuicClientTransportFactory.CreateLanes(endpoint, "rpc.example.org", dialSlots: 3);
+```
+
+| 优先级 | 客户端发起的双向流 ID | 典型提交 |
+|---|---:|---|
+| `Control` | 0 | 握手、窗口更新、有序取消 |
+| `UnaryResponse` | 4 | Unary 响应 |
+| `Request` | 8 | 请求、普通 `Output` 管道提交 |
+| `BulkStream` | 12 | 同一流的 `StreamData` 与 `StreamComplete`，保持 FIFO |
+
+- 服务端每条连接允许四条双向流，不接受单向流。每条流由客户端先发一个字节的优先级序号（0–3），服务端逐一核对流 ID 与序号，收齐后才交付会话。客户端单次拨号（含排队、握手和开流）与服务端 TLS 完成后的四流组装各有 10 秒预算。监听器保留默认 16 条物理连接和 64 个待交付会话的上限。客户端 `dialSlots`（1–16，默认 1）只限制并行拨号，存活会话数由 SharpLink 连接池限制。
+- 每方向从 1 起按提交顺序独立编号。一次单帧或同优先级连续向量批次共用 12 字节头，依次为大端有符号 64 位顺序号、大端有符号 32 位总字节数（1–134217728）。向量按原顺序逐段写出，等待最后一段写完才归还内存。单批写入限时 10 秒。提交由发送泵串行驱动，直接使用管道时应先完成刷新再切换写入接口。
+- 接收端每条流最多预读一个头，只按期望编号从对应流向单一 `Input` 分段读载荷。没有按声明长度分配的重排队列。管道消费速度会反向限制流量，底层 QUIC 窗口和解析中的帧仍占用资源。乱序到达的取消、窗口更新与流数据必须等待早先的请求。**跨流仍有队头阻塞**，四条流也共享拥塞控制和连接级流量窗口。本实验不保证优先级抢占或延迟收益。
+- 空闲流可以等待首字节。部分头、已知缺失的下一序号和每次载荷读取分别有 10 秒进展超时，连接保留 2 分钟空闲超时。重复或过期序号、非法长度、意外 FIN、重置、超时和底层读写取消均使整个会话终止。未确认的提交不会重放。停止工厂或监听器不会收回已交付的会话。
+- `lanes-smoke` 独立运行真实 QUIC 回环，检查 ALPN 隔离、错误流标记、跨流乱序、向量提交、重复或过期序号、非法长度、截断、重置、缺序超时、取消挂起的读取或受流控阻塞的写入、1 MiB 分段读取和并发释放。随后分别在 `quic-split` 与 `quic-lanes` 上运行三会话、六并发、24 次混合 RPC，使用应用认证和服务端独立记录校验。成功输出 `QUIC_LANES_SMOKE_PASS`，缺序用例会实际等待 10 秒。原 `smoke` 和历史结果仅覆盖原有模式。弱网脚本和 GitHub 手动工作流可显式选择[四流对照](../SharpLink.Transport.Quic.Tests/README.md#同一会话的优先级四流对照)。
+
+```bash
+dotnet "$probe10" lanes-smoke
+dotnet "$probe11" lanes-smoke
+```
+
 ## 双进程和跨版本
 
 下方独立命令用于回环互操作。使用非回环地址时，请通过[弱网对照脚本](../SharpLink.Transport.Quic.Tests/README.md)启动两端。两种传输都需要脚本通过独立 stdin 管道提供一次性应用凭据，缺失凭据会阻止启动。单进程 `smoke` 也启用应用认证，先验证错误凭据被明确拒绝，再验证正常 RPC。
 
 ```text
-server <quic|quic-split|tcp> <bind-ip> <port> <ca.cer> [count]
-client <quic|quic-split|tcp> <server-ip> <port> <ca.cer> <sessions> <concurrency> <count> <unary|named|duplex|mixed> [warmup]
+server <quic|quic-split|quic-lanes|tcp> <bind-ip> <port> <ca.cer> [count]
+client <quic|quic-split|quic-lanes|tcp> <server-ip> <port> <ca.cer> <sessions> <concurrency> <count> <unary|named|duplex|mixed> [warmup]
 ```
 
-可选的服务端 `count` 与客户端测量数一致时，探针在最后一次计量操作结束时采集服务端进程 CPU。每个会话独立建连使用 `quic-split`，该探针使用默认监听容量和单个客户端连接池，最多 16 个会话。
+可选的服务端 `count` 与客户端测量数一致时，探针在最后一次计量操作结束时采集服务端进程 CPU。`quic-split` 与 `quic-lanes` 均为每会话一条物理连接，探针使用默认监听容量和单个客户端连接池，最多 16 个会话。
 
 服务端每次签发新证书，只把公有根证书写入指定的新文件。请使用可信私有目录及可信传递方式，避免根证书被替换。输出 `READY <port>` 后可连接，端口 0 自动选择。保持标准输入开启，收到换行或 EOF 后排空退出。可在 Bash 中用下列方式运行一次 10 客户端到 11 服务端的测试。
 
@@ -75,6 +102,28 @@ client_status=$?
 printf '\n' >&"${SERVER[1]}"
 wait "$server_pid" && test "$client_status" -eq 0
 ```
+
+要在相同物理连接数下比较单流与四流，可按以下 Bash 命令运行。每组都使用新进程和临时证书，回环 CLI 仅验证服务端证书，应用认证由上方独立烟测覆盖。保留每轮 JSON 与两端退出状态。重复时交换顺序并保持运行时与工作量一致。
+
+```bash
+(
+  set -e
+  for mode in quic-split quic-lanes; do
+    run_dir=$(mktemp -d)
+    coproc SERVER { dotnet "$probe11" server "$mode" 127.0.0.1 0 "$run_dir/ca.cer"; }
+    server_pid=$SERVER_PID
+    read -r status port <&"${SERVER[0]}"
+    test "$status" = READY
+    client_status=0
+    dotnet "$probe10" client "$mode" 127.0.0.1 "$port" "$run_dir/ca.cer" 3 6 120 mixed 12 || client_status=$?
+    printf '\n' >&"${SERVER[1]}"
+    wait "$server_pid"
+    test "$client_status" -eq 0
+  done
+)
+```
+
+两组都应得到 `errors=0`、`topologyValid=true`、`physicalConnections=3`。单流和四流的 `streamsOpened` 应分别为 3 和 12。四流的会话 ID 以首条流 `/0` 为标识，`laneBatches` 按会话记录客户端从建连到停止的各优先级收发批次数（数组顺序见上表），包含握手、首调和预热。混合测量至少三次时检查四个优先级均有实际流量。四流不支持单流专用的 `SHARPLINK_QUIC_IO` 或 `SHARPLINK_QUIC_MAPPING` 对照。
 
 分别交换两端运行时，覆盖 10→10、10→11、11→10 和 11→11。两端传输参数同时改为 `tcp` 即使用 TLS 1.3 TCP 对照。两项使用同样的证书校验策略、会话池大小和业务契约。进程退出码非零时整轮无效。
 

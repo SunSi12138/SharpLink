@@ -25,6 +25,7 @@ internal static class ExternalApiBoundaryProbe
         var version = typeof(SharpLinkException).Assembly.GetName().Version;
         Verify(typeof(global::SharpLink.Schema.SharpLinkSchemaCodec), "SharpLink.Schema");
         Verify(typeof(global::SharpLink.DynamicClient.SharpLinkDynamicClient), "SharpLink.DynamicClient");
+        Verify(typeof(global::SharpLink.DynamicClient.Emit.SharpLinkEmitClient), "SharpLink.DynamicClient.Emit");
         Verify(typeof(global::SharpLink.Interop.JsonRpc.JsonRpcBridgeDispatcher), "SharpLink.Interop.JsonRpc");
 
         void Verify(Type type, string package)

@@ -26,7 +26,7 @@ internal sealed partial class RpcSession
     }
 
     private readonly Lock _preparedBindingGate = new();
-    private readonly Dictionary<long, PreparedContractRoute> _preparedBindings = [];
+    private PreparedBindingStore _preparedBindings;
     // An older generated proxy may own only a compatible subset. An independent
     // schema grant must not retire that subset or borrow its incomplete method
     // table. At most one such grant per contract, under the same session quotas.
@@ -50,13 +50,18 @@ internal sealed partial class RpcSession
         get { lock (_preparedBindingGate) return _lastContractBindOperation; }
     }
 
-    private Dictionary<long, PreparedContractRoute>? BindingTableLocked(bool schema)
-        => schema ? _schemaBindings : _preparedBindings;
+    private bool TryGetBindingLocked(long contract, bool schema, out PreparedContractRoute route)
+    {
+        if (!schema)
+            return _preparedBindings.TryGetValue(contract, out route);
+        route = null!;
+        return _schemaBindings is { } bindings && bindings.TryGetValue(contract, out route!);
+    }
 
     internal bool HasPreparedBinding(long contractId, long bindingId, bool schema = false)
     {
         lock (_preparedBindingGate)
-            return BindingTableLocked(schema) is { } table && table.TryGetValue(contractId, out var route) &&
+            return TryGetBindingLocked(contractId, schema, out var route) &&
                 route.Token == bindingId;
     }
 
@@ -67,7 +72,7 @@ internal sealed partial class RpcSession
     }
 
     private PreparedContractRoute CapturePreparedRouteLocked(long contractId, bool schema = false)
-        => BindingTableLocked(schema) is { } table && table.TryGetValue(contractId, out var route) ? route :
+        => TryGetBindingLocked(contractId, schema, out var route) ? route :
             throw new SharpLinkException(SharpLinkErrorCode.Unavailable,
                 "No prepared private binding on the selected physical Session.");
 
@@ -160,10 +165,12 @@ internal sealed partial class RpcSession
                     }
                     else
                     {
-                        var bindings = schema ? (_schemaBindings ??= []) : _preparedBindings;
-                        if (bindings.TryGetValue(ack.Contract, out prior))
+                        if (TryGetBindingLocked(ack.Contract, schema, out prior))
                             drained = prior.Retire();
-                        bindings[ack.Contract] = next;
+                        if (schema)
+                            (_schemaBindings ??= [])[ack.Contract] = next;
+                        else
+                            _preparedBindings[ack.Contract] = next;
                     }
                 }
             }
@@ -249,15 +256,17 @@ internal sealed partial class RpcSession
             lock (_preparedBindingGate)
             {
                 budget.Token.ThrowIfCancellationRequested();
-                if (BindingTableLocked(schema) is not { } bindings)
+                if (schema && _schemaBindings is null)
                     return false;
                 // Reconciliation may only detach the route installed by its own operation.
                 if (exactBindingId is { } expected &&
-                    (!bindings.TryGetValue(contract, out var current) || current.Token != expected))
+                    (!TryGetBindingLocked(contract, schema, out var current) || current.Token != expected))
                     return false;
                 if (!_versionSourceFrozen && _pendingContractBind is null && !_preparedBindingReleasePending)
                 {
-                    if (!bindings.Remove(contract, out route!))
+                    var removed = schema ? _schemaBindings!.Remove(contract, out route!) :
+                        _preparedBindings.Remove(contract, out route!);
+                    if (!removed)
                         return false;
                     candidate = route.Candidate;
                     drained = route.Retire();
@@ -313,12 +322,16 @@ internal sealed partial class RpcSession
     internal bool TryEnqueuePreparedRequest(PreparedContractRoute route, IRpcByteBufferWriter writer,
         bool observeEmission, CancellationToken ct, IRequestEmissionFailureObserver? observer,
         out ValueTask emission, out Exception? rejection, bool useInputHeadReceipt = false,
-        IFrameFlushCompletion? directCompletion = null)
+        IFrameFlushCompletion? directCompletion = null, RpcDeadline deadline = default)
     {
-        if (!route.TryEnter(this))
+        while (!route.TryEnter(this))
         {
+            if (TryRetargetUnpublishedRequest(route, writer, ct, deadline, out var kept, out rejection))
+            {
+                route = kept;
+                continue;
+            }
             emission = default;
-            rejection = RejectRetiredRequest(writer);
             return false;
         }
         try
@@ -334,10 +347,44 @@ internal sealed partial class RpcSession
         finally { route.Leave(); }
     }
 
-    private Exception RejectRetiredRequest(IRpcByteBufferWriter writer)
+    // Called only after failed append admission, outside all gates. The request
+    // prefix remains plain even with compression. BindAck routes have unique
+    // slots, so recover the exact method on this rare path without carrying
+    // another index through every send or re-running any serializer.
+    internal bool TryRetargetUnpublishedRequest(PreparedContractRoute prior, IRpcByteBufferWriter writer,
+        CancellationToken ct, RpcDeadline deadline, out PreparedContractRoute kept, out Exception? rejection)
     {
-        var failure = new SharpLinkException(SharpLinkErrorCode.Unavailable, "This private binding is retired.");
-        return ReturnRejectedWriter(writer, failure);
+        try
+        {
+            kept = prior.RequireKeptRoute(this);
+            var frame = writer.WrittenSpan;
+            var type = (ProtocolV2FrameType)frame[1];
+            var offset = ProtocolV3Constants.HeaderBytes + (type == ContractBindingWire.OneWayInputRequest ? 1 : 0);
+            var prefix = frame.Slice(offset, ProtocolV3Constants.RequestPrefixBytes);
+            var original = BinaryPrimitives.ReadUInt64LittleEndian(prefix);
+            if (ContractBindingWire.IsRequestFrame(type) && prior.Acknowledgement.Routes is { } routes)
+            {
+                foreach (var method in routes)
+                {
+                    if (method.RouteId.RawValue != original)
+                        continue;
+                    var replacement = kept.GetRouteId(method.MethodId);
+                    BinaryPrimitives.WriteUInt64LittleEndian(prefix, replacement.RawValue);
+                    ct.ThrowIfCancellationRequested();
+                    if (deadline.HasValue && deadline.IsExpired(RuntimeContext.TimeProvider))
+                        throw new SharpLinkException(SharpLinkErrorCode.DeadlineExceeded, "The call deadline expired.");
+                    rejection = null;
+                    return true;
+                }
+            }
+            throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "The request has no matching method grant.");
+        }
+        catch (Exception failure)
+        {
+            kept = null!;
+            rejection = ReturnRejectedWriter(writer, failure);
+            return false;
+        }
     }
 
     internal void OnContractBindAck(ulong operation, ReadOnlySequence<byte> payload)
@@ -369,7 +416,14 @@ internal sealed partial class RpcSession
 
     private void MarkPreparedBindingRetiredThrough(int slot, uint incarnation)
     {
-        var retired = _preparedBindingRetiredThrough ??= new uint[ContractBindingWire.BindingLimit];
+        var retired = _preparedBindingRetiredThrough;
+        if (retired is null || slot >= retired.Length)
+        {
+            var capacity = Math.Min(ContractBindingWire.BindingLimit,
+                Math.Max(slot + 1, (retired?.Length ?? 2) * 2));
+            Array.Resize(ref retired, capacity);
+            _preparedBindingRetiredThrough = retired;
+        }
         retired[slot] = Math.Max(retired[slot], incarnation);
     }
 
@@ -403,6 +457,7 @@ internal sealed partial class RpcSession
 
     private bool IsPreparedBindingRetired(long token) =>
         _preparedBindingRetiredThrough is { } retired &&
+        (uint)ContractBindingWire.SlotIndex(token) < (uint)retired.Length &&
         ContractBindingWire.Incarnation(token) <= retired[ContractBindingWire.SlotIndex(token)];
 
     internal ValueTask SendBindingInvalidationsAsync(ReadOnlyMemory<long> tokens, CancellationToken ct)

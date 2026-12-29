@@ -268,7 +268,9 @@ public partial class ClientStreamProducerDeadlineTests
     }
 
     [Test]
-    public async Task LostDuplexAbortMustNotRetireTheNextRentalDuringProducerCancellation()
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task LostDuplexAbortMustNotRetireTheNextRentalDuringProducerCancellation(bool goAway)
     {
         await using var owner = ClientBuilderTestHelper.Build(new TestClientTransportFactory());
         var context = (SharpLinkRuntimeContext)owner.RuntimeContext;
@@ -312,8 +314,11 @@ public partial class ClientStreamProducerDeadlineTests
                 Ensure(disposed.IsCompletedSuccessfully, "the new reader must dispose synchronously");
                 disposed.GetAwaiter().GetResult();
             });
-            Ensure(table.TryComplete(id, PendingCallCompletionReason.UserCancellation),
-                "the old pending request must finish");
+            if (goAway)
+                table.ApplyGoAway(0, new SharpLinkException(SharpLinkErrorCode.Unavailable, "draining"));
+            else
+                Ensure(table.TryComplete(id, PendingCallCompletionReason.UserCancellation),
+                    "the old pending request must finish");
             Ensure(next is not null && ReferenceEquals(dispatcher, next) && first != second &&
                 claimed == StreamLocalAbortResult.Claimed, "the callback must rent and abort the same object");
             Ensure(returned == 0, "the failed old claim must leave the next rental retained");

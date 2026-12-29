@@ -10,6 +10,74 @@ namespace SharpLink.UnitTests.Server;
 public sealed class ServerCallCancellationStatePoolTests
 {
     [Test]
+    public void SparseReturnsDoNotAllocateTheEntireCancellationPool()
+    {
+        // A holder and follower can finish on different workers each time.
+        // Exercise all home stripes without depending on worker placement.
+        var shards = Enumerable.Range(0, 8).Select(_ => new ServerCallCancellationState.RetainedShard()).ToArray();
+        var states = Enumerable.Range(1, 2 * shards.Length).Select(id => Rent(id)).ToArray();
+        try
+        {
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            for (var i = 0; i < shards.Length; i++)
+            {
+                lock (shards[i].Gate)
+                {
+                    shards[i].PushUnderGate(states[2 * i]);
+                    shards[i].PushUnderGate(states[2 * i + 1]);
+                }
+            }
+            var bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+            Require(bytes < 2048, $"Sparse cancellation state returns allocated {bytes} bytes.");
+
+            for (var i = 0; i < shards.Length; i++)
+            {
+                lock (shards[i].Gate)
+                {
+                    Require(ReferenceEquals(shards[i].PopUnderGate(), states[2 * i + 1]), "Lost the follower.");
+                    Require(ReferenceEquals(shards[i].PopUnderGate(), states[2 * i]), "Lost the holder.");
+                }
+            }
+        }
+        finally
+        {
+            foreach (var state in states)
+                state.Dispose();
+        }
+    }
+
+    [Test]
+    public void GrowingCancellationShardPreservesEveryRentalAndReusesItsStorage()
+    {
+        var shard = new ServerCallCancellationState.RetainedShard();
+        var states = Enumerable.Range(1, 512).Select(id => Rent(id)).ToArray();
+        try
+        {
+            lock (shard.Gate)
+            {
+                FillAndDrain();
+                var before = GC.GetAllocatedBytesForCurrentThread();
+                FillAndDrain();
+                Require(GC.GetAllocatedBytesForCurrentThread() == before, "A warmed shard allocated again.");
+            }
+        }
+        finally
+        {
+            foreach (var state in states)
+                state.Dispose();
+        }
+
+        void FillAndDrain()
+        {
+            foreach (var state in states)
+                shard.PushUnderGate(state);
+            for (var i = states.Length - 1; i >= 0; i--)
+                Require(ReferenceEquals(shard.PopUnderGate(), states[i]), "Growth lost or duplicated a state.");
+            Require(shard.Count == 0, "Draining left a retained state.");
+        }
+    }
+
+    [Test]
     [NotInParallel]
     public void FullPoolDiscardsExcessAndAllocatesWhenEmpty()
     {

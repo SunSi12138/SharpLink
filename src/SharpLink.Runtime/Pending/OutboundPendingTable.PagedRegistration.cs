@@ -4,7 +4,7 @@ internal sealed partial class OutboundPendingTable
 {
     [MethodImpl(MethodImplOptions.NoInlining)]
     private PendingCall InstallPagedCall<T>(
-        PageEntry[] slots,
+        PageGroup?[] slots,
         PendingCallKind kind,
         RpcRequestOperation<T> operation,
         IStreamDispatcher? dispatcher,
@@ -23,7 +23,8 @@ internal sealed partial class OutboundPendingTable
             {
                 id = NextRequestId();
                 var index = SlotIndexForId(id);
-                if (IsOccupied(slots, index, reservedIndex))
+                var group = GroupForRegistration(slots, index);
+                if (IsOccupied(group, index, reservedIndex))
                     continue;
 
                 operation.Initialize(id, responseCodec, hasResponsePayload, responseNullable);
@@ -36,7 +37,7 @@ internal sealed partial class OutboundPendingTable
                     deadline,
                     cancellationToken,
                     completionObserver);
-                if (TryInstallPaged(slots, index, call))
+                if (TryInstallPaged(group, index, call))
                     return call;
             }
 
@@ -49,7 +50,7 @@ internal sealed partial class OutboundPendingTable
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private PendingCall InstallPagedCall(
-        PageEntry[] slots,
+        PageGroup?[] slots,
         PendingCallKind kind,
         IRpcOperation? operation,
         IStreamDispatcher? dispatcher,
@@ -65,7 +66,8 @@ internal sealed partial class OutboundPendingTable
             {
                 id = NextRequestId();
                 var index = SlotIndexForId(id);
-                if (IsOccupied(slots, index, reservedIndex))
+                var group = GroupForRegistration(slots, index);
+                if (IsOccupied(group, index, reservedIndex))
                     continue;
 
                 var call = PendingCall.Rent(
@@ -77,7 +79,7 @@ internal sealed partial class OutboundPendingTable
                     deadline,
                     cancellationToken,
                     completionObserver);
-                if (TryInstallPaged(slots, index, call))
+                if (TryInstallPaged(group, index, call))
                     return call;
             }
 

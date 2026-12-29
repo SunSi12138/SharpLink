@@ -138,7 +138,7 @@ internal sealed partial class RpcSession
             return false;
         }
 
-        rejection = request.TryAppend(binding: null, pending: false);
+        rejection = request.TryAppend(pending: false);
         if (rejection is not null)
         {
             rejection = request.ReturnRejected(rejection);
@@ -218,18 +218,12 @@ internal sealed partial class RpcSession
 
         internal void SignalAfterQueued() => _pump.SignalAfterQueued();
 
-        internal Exception? TryAppend(PreparedContractRoute? binding, bool pending)
+        internal Exception? TryAppend(bool pending)
         {
-            if (binding is not null && !binding.TryEnter(_session))
-                return new SharpLinkException(SharpLinkErrorCode.Unavailable, "This private binding is retired.");
-            try
-            {
-                if (Volatile.Read(ref _session._terminal) is { } terminal)
-                    return terminal.Exception;
-                var result = _pump.TryAppend(_frame, pending);
-                return result == SendEnqueueResult.Accepted ? null : _session.CreateSendEnqueueFailure(result);
-            }
-            finally { binding?.Leave(); }
+            if (Volatile.Read(ref _session._terminal) is { } terminal)
+                return terminal.Exception;
+            var result = _pump.TryAppend(_frame, pending);
+            return result == SendEnqueueResult.Accepted ? null : _session.CreateSendEnqueueFailure(result);
         }
 
         internal Exception ReturnRejected(Exception rejection)

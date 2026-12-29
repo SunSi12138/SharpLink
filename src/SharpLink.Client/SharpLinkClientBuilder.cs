@@ -375,7 +375,12 @@ public sealed partial class SharpLinkClientBuilder
         {
             var client = ClientRuntimeMaterializer.Materialize(plan);
             if (_peerHost is not null)
-                ((SharpLinkClient)client).PeerHost = _peerHost;
+            {
+                var dialer = (SharpLinkClient)client;
+                dialer.PeerHost = _peerHost;
+                dialer.PeerDeadlines = _peerHost.Deadlines;
+                dialer.TelemetryTransportRole = PeerTransportRole.Dialer;
+            }
             return client;
         }
         finally

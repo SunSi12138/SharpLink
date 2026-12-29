@@ -174,9 +174,19 @@ public sealed record SharpLinkContractSchema(
     IReadOnlyList<SchemaTypeDescriptor> Types,
     IReadOnlyList<SchemaMethodDescriptor> Methods,
     string Namespace = "",
-    string AssemblyName = "");
+    string AssemblyName = "")
+{
+    /// <summary>Optional enum declarations for source generation, absent on legacy schemas.</summary>
+    public IReadOnlyList<SchemaEnumDescriptor>? Enums { get; init; }
+}
 
-/// <summary>Hard resource bounds enforced when validating untrusted pure-data contract schemas (RFC-003 §3.2).</summary>
+/// <summary>A closed enum declaration with a type table index and named integral constants.</summary>
+public readonly record struct SchemaEnumDescriptor(int TypeIndex, IReadOnlyList<SchemaEnumMember> Members);
+
+/// <summary>A logical enum member and its canonical decimal value, including the full unsigned 64-bit range.</summary>
+public readonly record struct SchemaEnumMember(string Name, string Value);
+
+/// <summary>Resource bounds for untrusted schemas. Settings may tighten the defaults but cannot exceed them.</summary>
 public sealed class SharpLinkSchemaValidationOptions
 {
     /// <summary>Maximum serialized schema payload size in bytes (default 256 KiB).</summary>

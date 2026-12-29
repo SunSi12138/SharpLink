@@ -32,11 +32,12 @@ internal sealed class ServerGeneratedBridge(
 
     public void EnsureUserCodeEntry(long requestId, SharpLinkCallContextSnapshot? callContext = null)
     {
-        if (callCancellations.TryCapture(
-                requestId,
-                static (capturedRequestId, state) => state.CaptureLease(capturedRequestId),
-                out var callLease) &&
-            callLease.TryAcquire())
+        var claim = TryCaptureCall(requestId, out var callLease)
+            ? callLease.BeginStreamProgress()
+            : StreamProgressClaim.Stale;
+        if (claim == StreamProgressClaim.Accepted)
+            return;
+        if (claim == StreamProgressClaim.LeaseAcquired)
         {
             try
             {

@@ -18,6 +18,7 @@ internal sealed partial class SharpLinkServer : ISharpLinkServer
     private readonly TimeSpan _heartbeatCheckInterval;
     private readonly TimeSpan _heartbeatTimeout;
     private readonly SharpLinkRuntimeContext _runtimeContext;
+    private readonly EndpointVersionServices _versions;
     private readonly ServerServiceModuleRegistry _serviceModuleRegistry;
     private readonly ServerConnectionRegistry _connectionRegistry = new();
     private readonly IServiceProvider _serviceProvider;
@@ -74,6 +75,7 @@ internal sealed partial class SharpLinkServer : ISharpLinkServer
         _heartbeatTimeout = composition.HeartbeatTimeout;
         _logger = composition.Logger;
         _runtimeContext = composition.RuntimeContext;
+        _versions = _runtimeContext.CreateEndpointVersions();
         _responseCompressionPolicy = CompressionSendPolicyState.CreateInitial(composition.ResponseCompressionPolicy);
         _authentication = composition.Authentication;
         _protocolOptions = composition.ProtocolOptions;

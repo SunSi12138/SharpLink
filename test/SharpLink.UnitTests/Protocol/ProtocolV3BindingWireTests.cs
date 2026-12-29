@@ -61,6 +61,29 @@ public sealed class ProtocolV3BindingWireTests
     }
 
     [Test]
+    public void LargerReceiptsRejectDuplicatesOfEarlyMethodAndSlotIdentities()
+    {
+        var routes = new RpcMethodRoute[6];
+        for (var i = 0; i < routes.Length; i++)
+            routes[i] = new(i + 1, RpcRouteId.Pack((uint)i + 1, 1));
+        var writer = new ArrayBufferWriter<byte>();
+        ContractBindingWire.WriteAck(writer, CreateReceipt() with { Routes = routes });
+        var decoded = ContractBindingWire.ReadAck(new ReadOnlySequence<byte>(writer.WrittenMemory));
+        if (!decoded.Routes.AsSpan().SequenceEqual(routes))
+            throw new InvalidOperationException("The larger receipt lost a route.");
+
+        var last = ContractBindingWire.AckBytes + (routes.Length - 1) * ContractBindingWire.MethodRouteBytes;
+        var copy = writer.WrittenSpan.ToArray();
+        BinaryPrimitives.WriteInt64LittleEndian(copy.AsSpan(last), routes[0].MethodId);
+        ExpectInvalid(copy, routes.Length);
+
+        copy = writer.WrittenSpan.ToArray();
+        BinaryPrimitives.WriteUInt64LittleEndian(copy.AsSpan(last + sizeof(long)),
+            RpcRouteId.Pack(routes[0].RouteId.SlotIndex, 2).RawValue);
+        ExpectInvalid(copy, routes.Length);
+    }
+
+    [Test]
     public void InvalidationSlotsInDifferentWordsAreIndependent()
     {
         long[] tokens = [ContractBindingWire.BindingId(0, 1), ContractBindingWire.BindingId(64, 2),

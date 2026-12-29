@@ -1,7 +1,7 @@
 namespace SharpLink.Hosting;
 
 /// <summary>Registers SharpLink servers, clients, health checks, and lifecycle services with a generic host.</summary>
-public static class HostExtensions
+public static partial class HostExtensions
 {
     extension(IServiceCollection services)
     {
@@ -86,11 +86,13 @@ public static class HostExtensions
                     "AddSharpLink* cannot configure a builder that is not an existing singleton instance.");
             }
 
+            ReserveHostedRuntime(services, existing);
             configure?.Invoke(existing);
             return existing;
         }
 
         var builder = create();
+        ReserveHostedRuntime(services, builder);
         configure?.Invoke(builder);
         services.AddSingleton(builder);
         return builder;

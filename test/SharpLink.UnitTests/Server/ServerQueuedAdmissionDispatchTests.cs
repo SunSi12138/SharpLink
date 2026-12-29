@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Diagnostics.Metrics;
 using System.IO.Pipelines;
 using System.Linq;
 using Microsoft.Extensions.Logging;
@@ -9,6 +10,7 @@ namespace SharpLink.UnitTests.Server;
 public partial class SharpLinkServerInvocationTests
 {
     [Test]
+    [NotInParallel]
     [Arguments(false)]
     [Arguments(true)]
     public async Task DetachedAdmissionIsolatesQueuedAndRejectedRequestContexts(bool oneWay)
@@ -17,6 +19,23 @@ public partial class SharpLinkServerInvocationTests
         using var logs = new SharpLinkServerRequestScopeReviewTests.ScopeCaptureLoggerFactory();
         var serviceLogger = logs.CreateLogger("queued-dispatch");
         var ambient = new AsyncLocal<int>();
+        var measurements = 0;
+        using var listener = new MeterListener();
+        listener.InstrumentPublished = static (instrument, meter) =>
+        {
+            if (instrument.Meter.Name == "SharpLink" && instrument.Name == "sharplink.admission.queue.duration")
+                meter.EnableMeasurementEvents(instrument);
+        };
+        listener.SetMeasurementEventCallback<double>((_, _, _, _) =>
+        {
+            if (ambient.Value != 2)
+                return;
+            Interlocked.Increment(ref measurements);
+            // This runs immediately before publication. The resumed handler must
+            // still see the context captured when it registered its wait.
+            ambient.Value = -2;
+        });
+        listener.Start();
         var stub = new AdmissionProbeStub(oneWay, () =>
         {
             serviceLogger.LogWarning("handler context {Ambient}", ambient.Value);
@@ -57,6 +76,7 @@ public partial class SharpLinkServerInvocationTests
         var timeout = TimeSpan.FromSeconds(5);
         Ensure(SpinWait.SpinUntil(() => logs.Snapshot().DisposeCount == 3, timeout),
             "all detached observers must release their request scopes");
+        Ensure(Volatile.Read(ref measurements) == 1, "the follower must report one wait in its own context");
         var entries = logs.Logs.Where(entry => entry.Message.StartsWith("handler context ", StringComparison.Ordinal)).ToArray();
         Ensure(entries.Length == 2 && ambient.Value == 42 && logs.Snapshot().MaxDepth == 1,
             "the queue-full request must neither enter a handler nor inherit a sibling scope");

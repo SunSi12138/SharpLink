@@ -10,6 +10,14 @@ internal sealed class SharpLinkRuntimeContextBuildPlan
     private readonly RuntimeConcurrencyOptions _concurrency;
     private readonly BufferWriterPoolOptions _bufferPool;
     private readonly GeneratedManifestSnapshot _generatedManifests;
+    private readonly SharpLinkRuntimeContext? _sharedContext;
+
+    private SharpLinkRuntimeContextBuildPlan(SharpLinkRuntimeContextBuildPlan source, SharpLinkRuntimeContext shared)
+        : this(source._options, source._concurrency, source._bufferPool, source.TimeProvider, source._generatedManifests)
+        => _sharedContext = shared;
+
+    internal SharpLinkRuntimeContextBuildPlan ForSharing(SharpLinkRuntimeContext context)
+        => new(this, context);
 
     internal SharpLinkRuntimeContextBuildPlan(
         SharpLinkRuntimeOptions options,
@@ -37,9 +45,9 @@ internal sealed class SharpLinkRuntimeContextBuildPlan
     internal IReadOnlyList<ISharpLinkGeneratedAssemblyManifest> GeneratedManifests
         => _generatedManifests.Manifests;
 
-    /// <summary>Creates the Context-owned pool, codec provider, and generated registration scopes.</summary>
+    /// <summary>Creates a private context or acquires one endpoint reference to the shared context.</summary>
     internal SharpLinkRuntimeContext Materialize()
-        => new(
+        => _sharedContext?.AcquireEndpoint() ?? new SharpLinkRuntimeContext(
             _options,
             _concurrency,
             _bufferPool,

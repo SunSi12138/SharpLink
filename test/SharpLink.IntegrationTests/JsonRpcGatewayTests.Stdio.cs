@@ -1,0 +1,107 @@
+using System.Text;
+using SharpLink.Interop.JsonRpc;
+
+namespace SharpLink.IntegrationTests;
+
+public sealed partial class JsonRpcGatewayTests
+{
+    [Test]
+    public async Task ContentLengthHandlesFragmentedUtf8AndRecoversAfterBadJson()
+    {
+        await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions
+        {
+            StdioFraming = JsonRpcStdioFraming.ContentLength
+        });
+        var service = new JsonGateway();
+        gateway.RegisterService<IJsonGateway>(service);
+        var label = Label.Replace("abc", "报价", StringComparison.Ordinal);
+        var requests = Frame("{") + Frame(Notify) + Frame(label) + Frame(Add);
+        using var input = new FragmentedInput(Encoding.UTF8.GetBytes(requests));
+        using var output = new MemoryStream();
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await gateway.RunStdioAsync(input, output, cancellationToken: guard.Token);
+
+        Check(input.CanRead && output.CanWrite && service.Observed == 35);
+        var replies = ReadFrames(output.ToArray()).Select(static frame => Parse(frame)).ToArray();
+        Check(replies.Length == 3 && replies.Count(reply => reply.TryGetProperty("error", out _)
+            && Error(reply) == -32700) == 1);
+        Check(replies.Single(reply => reply.GetProperty("id").GetRawText() == "2")
+            .GetProperty("result").GetString() == "报价/7//");
+        Check(replies.Single(reply => reply.GetProperty("id").GetRawText() == "1")
+            .GetProperty("result").GetInt32() == 42);
+
+        static string Frame(string body)
+            => $"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\ncontent-length: {Encoding.UTF8.GetByteCount(body)}\r\n\r\n{body}";
+    }
+
+    private sealed class FragmentedInput(byte[] bytes) : MemoryStream(bytes)
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+            => base.ReadAsync(buffer[..Math.Min(3, buffer.Length)], cancellationToken);
+    }
+
+    private static List<byte[]> ReadFrames(byte[] bytes)
+    {
+        var messages = new List<byte[]>();
+        var remaining = bytes.AsSpan();
+        while (!remaining.IsEmpty)
+        {
+            var separator = remaining.IndexOf("\r\n\r\n"u8);
+            Check(separator > 0 && remaining.StartsWith("Content-Length: "u8));
+            var length = int.Parse(remaining["Content-Length: ".Length..separator],
+                System.Globalization.CultureInfo.InvariantCulture);
+            remaining = remaining[(separator + 4)..];
+            messages.Add(remaining[..length].ToArray());
+            remaining = remaining[length..];
+        }
+        return messages;
+    }
+
+    [Test]
+    public async Task ContentLengthRejectsInvalidOrOversizedFramesBeforeDispatch()
+    {
+        await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions
+        {
+            StdioFraming = JsonRpcStdioFraming.ContentLength,
+            MaxJsonPayloadBytes = 128
+        });
+        var service = new JsonGateway();
+        gateway.RegisterService<IJsonGateway>(service);
+        await RejectAsync("Content-Length: 100\r\n\r\n" + Add);
+        await RejectAsync("Content-Length: 10\r\n");
+        await RejectAsync("Content-Length: 0\r\n\r\n");
+        await RejectAsync("Content-Length: +1\r\n\r\n{");
+        await RejectAsync("Content-Length: 1\r\nContent-Length: 1\r\n\r\n{");
+        await RejectAsync("X-Test: ignored\r\n\r\n" + Add);
+        await RejectAsync("Content-Length: 129\r\n\r\n", SharpLinkErrorCode.ResourceExhausted);
+        await RejectAsync(new string('x', 8192), SharpLinkErrorCode.ResourceExhausted);
+        Check(service.AddCalls == 0);
+
+        async Task RejectAsync(string frame, SharpLinkErrorCode expected = SharpLinkErrorCode.ProtocolViolation)
+        {
+            using var input = new MemoryStream(Encoding.ASCII.GetBytes(frame));
+            using var output = new MemoryStream();
+            try { await gateway.RunStdioAsync(input, output); }
+            catch (SharpLinkException failure) when (failure.Code == expected)
+            {
+                Check(input.CanRead && output.CanWrite && output.Length == 0);
+                return;
+            }
+            throw new InvalidOperationException("Expected the stdio session to reject invalid framing.");
+        }
+    }
+
+    [Test]
+    public async Task DefaultNdjsonExcludesBothCrAndLfFromThePayloadLimit()
+    {
+        await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions
+        {
+            MaxJsonPayloadBytes = Encoding.UTF8.GetByteCount(Add)
+        });
+        gateway.RegisterService<IJsonGateway>(new JsonGateway());
+        using var input = new FragmentedInput(Encoding.UTF8.GetBytes(Add + "\r\n"));
+        using var output = new MemoryStream();
+        await gateway.RunStdioAsync(input, output);
+        Check(Parse(output.ToArray()).GetProperty("result").GetInt32() == 42);
+    }
+}

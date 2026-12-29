@@ -80,7 +80,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                 if (controlsOnly) throw Limit();
                 if (authentication?.IsExpired() == true)
                     throw new SharpLinkException(SharpLinkErrorCode.AuthenticationExpired, "Authentication expired.");
-                if (Options.Authorize?.Invoke(authentication, method) == false)
+                if (!CheckPolicy(Options.Authorize, authentication, method))
                     throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Access denied.");
 
                 var budget = timeout ?? Options.RequestTimeout;
@@ -113,10 +113,18 @@ public sealed partial class JsonRpcBridgeDispatcher
                 if (Interlocked.Increment(ref _running) > Options.MaxConcurrentRequests) throw Limit();
                 call.Token.ThrowIfCancellationRequested();
                 owner._routes.TryGetValue(method, out var route);
-                call.Lease = await owner.AdmitAsync(route, call, bytes).ConfigureAwait(false);
+                await owner.AdmitAsync(route, call, bytes).ConfigureAwait(false);
                 call.Token.ThrowIfCancellationRequested();
                 if (method is "sharplink.schema.get" or "sharplink.schema.list")
-                    return hasId ? owner.Discover(this, method, id, parameters) : null;
+                {
+                    if (!hasId) return null;
+                    var response = owner.Discover(this, method, id, parameters);
+                    // Visibility policies run synchronously and may outlive the original identity.
+                    if (authentication?.IsExpired() == true)
+                        throw new SharpLinkException(SharpLinkErrorCode.AuthenticationExpired, "Authentication expired.");
+                    call.Token.ThrowIfCancellationRequested();
+                    return response;
+                }
                 if (route is null)
                     throw new SharpLinkException(SharpLinkErrorCode.Unimplemented, "Unknown method.");
 
@@ -172,10 +180,7 @@ public sealed partial class JsonRpcBridgeDispatcher
         {
             if (route.Method.RequestTypeIndex < 0)
             {
-                if (parameters.ValueKind == JsonValueKind.Undefined ||
-                    parameters.ValueKind == JsonValueKind.Array && parameters.GetArrayLength() == 0 ||
-                    parameters.ValueKind == JsonValueKind.Object && !parameters.EnumerateObject().Any())
-                    return default;
+                if (EmptyParameters(parameters)) return default;
                 throw Invalid();
             }
             if (parameters.ValueKind == JsonValueKind.Undefined) throw Invalid();
@@ -271,6 +276,8 @@ public sealed partial class JsonRpcBridgeDispatcher
         private readonly bool _expiresFirst;
         private Task<ReadOnlyMemory<byte>>? _execution;
         internal AdmissionLease? Lease { private get; set; }
+        internal AdmissionProgram? Program { private get; set; }
+        internal AdmissionLease? SharedLease { private get; set; }
         internal SemaphoreSlim? Credit { private get; set; }
         private const int Cancelled = 1;
         private const int Acknowledged = 2;
@@ -320,7 +327,8 @@ public sealed partial class JsonRpcBridgeDispatcher
         {
             // Admission uses its own timer for the same deadline. Its rejection can arrive
             // before the call timer fires. Keep a service's own DeadlineExceeded distinct.
-            var admissionDeadline = Lease is null && e is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded };
+            var admissionDeadline = (Lease is null || Program is not null && SharedLease is null) &&
+                e is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded };
             var deadline = admissionDeadline || _deadline.IsCancellationRequested ||
                 Context.LocalRpcDeadline.IsExpired(TimeProvider.System);
             if (e is OperationCanceledException or SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded }
@@ -355,8 +363,14 @@ public sealed partial class JsonRpcBridgeDispatcher
             Credit?.Dispose();
             _source.Dispose();
             _deadline.Dispose();
-            // The gateway's runtime context remains alive until all admission leases drain.
-            Lease?.Dispose();
+            // Release the server permit before its generation. The gateway runtime stays
+            // alive until the final local lease drains, including detached execution.
+            try { SharedLease?.Dispose(); }
+            finally
+            {
+                try { Program?.ReleaseUse(); }
+                finally { Lease?.Dispose(); }
+            }
         }
     }
 

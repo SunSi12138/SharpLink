@@ -7,17 +7,38 @@ internal static class PendingRequestTableTestFixture
 {
     private const BindingFlags SlotFlags = BindingFlags.Instance | BindingFlags.NonPublic;
     private static readonly FieldInfo Directory = typeof(PendingRequestTable).GetField("_transitionSlots", SlotFlags)!;
-    private static readonly FieldInfo Cells = Directory.FieldType.GetElementType()!.GetField("Cells")!;
+    private static readonly Type Group = Directory.FieldType.GetElementType()!;
+    private static readonly FieldInfo Entries = Group.GetField("Entries", SlotFlags)!;
+    private static readonly FieldInfo Cells = Entries.FieldType.GetElementType()!.GetField("Cells")!;
     private static readonly FieldInfo InlineSlot = typeof(PendingRequestTable).GetField("_inlineSlot", SlotFlags)!;
     private static readonly FieldInfo Spare = typeof(PendingRequestTable).GetField("_sparePage", SlotFlags)!;
 
+    private static object? CaptureGroup(PendingRequestTable table, int index)
+        => (Directory.GetValue(table) as Array)?.GetValue(index / 16);
+
     internal static Array? CapturePage(PendingRequestTable table, int index)
-        => Directory.GetValue(table) is Array pages ? (Array?)Cells.GetValue(pages.GetValue(index)) : null;
+        => CaptureGroup(table, index) is { } group
+            ? (Array?)Cells.GetValue(((Array)Entries.GetValue(group)!).GetValue(index % 16)) : null;
 
     internal static (int Returns, int Pins) CapturePageCounts(PendingRequestTable table, int index)
     {
-        int Read(string field) => ((int[])typeof(PendingRequestTable).GetField(field, SlotFlags)!.GetValue(table)!)[index];
-        return (Read("_warmReturns"), Read("_pagePins"));
+        var group = CaptureGroup(table, index)!;
+        int Read(string field) => ((int[])Group.GetField(field, SlotFlags)!.GetValue(group)!)[index % 16];
+        return (Read("WarmReturns"), Read("Pins"));
+    }
+
+    internal static (int Roots, int Entries) DirectoryShape(PendingRequestTable table)
+    {
+        if (Directory.GetValue(table) is not Array groups)
+            return default;
+        var count = 0;
+        foreach (var group in groups)
+        {
+            if (group is null)
+                continue;
+            count += ((Array)Entries.GetValue(group)!).Length;
+        }
+        return (groups.Length, count);
     }
 
     internal static Array? CaptureSpare(PendingRequestTable table) => (Array?)Spare.GetValue(table);
@@ -45,19 +66,24 @@ internal static class PendingRequestTableTestFixture
     internal static object CaptureSinglePendingCall(PendingRequestTable table)
     {
         var pending = InlineSlot.GetValue(table);
-        if (Directory.GetValue(table) is Array pages)
+        if (Directory.GetValue(table) is Array groups)
         {
-            foreach (var entry in pages)
+            foreach (var group in groups)
             {
-                if (Cells.GetValue(entry) is not Array slots)
+                if (group is null)
                     continue;
-                foreach (var slot in slots)
+                foreach (var entry in (Array)Entries.GetValue(group)!)
                 {
-                    if (slot is null)
+                    if (Cells.GetValue(entry) is not Array slots)
                         continue;
-                    if (pending is not null)
-                        throw new InvalidOperationException("Expected only one live pending call at the test checkpoint.");
-                    pending = slot;
+                    foreach (var slot in slots)
+                    {
+                        if (slot is null)
+                            continue;
+                        if (pending is not null)
+                            throw new InvalidOperationException("Expected only one live pending call at the test checkpoint.");
+                        pending = slot;
+                    }
                 }
             }
         }

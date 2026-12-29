@@ -155,7 +155,7 @@ internal sealed partial class SharpLinkServer
                     else
                         nextFactories[codecType] = replacement;
                 }
-                if (!_runtimeContext.TryPublishGeneratedCodecs(nextFactories))
+                if (!_runtimeContext.TryPublishEndpointCodecs(nextFactories, retiring: codecRegistration))
                     continue;
                 _detachedModuleServices.Remove(module, out _);
                 Volatile.Write(ref _services, nextServices);
@@ -195,7 +195,7 @@ internal sealed partial class SharpLinkServer
         }
         try
         {
-            _runtimeContext.ReleaseGeneratedManifest(codecRegistration);
+            _runtimeContext.ReleaseEndpointManifest(codecRegistration);
         }
         catch (Exception exception)
         {
@@ -243,13 +243,16 @@ internal sealed partial class SharpLinkServer
     private async Task ReleaseDrainedDynamicModulesAsync()
     {
         KeyValuePair<Assembly, SharpLinkDynamicModule>[] modules;
+        ISharpLinkGeneratedAssemblyManifest[] manifests;
         lock (_registryGate)
         {
             _canaries.Clear();
             modules = [.. _dynamicModules];
+            // A concurrent timed-out unregister can clear the module after removal.
+            // Capture the references here and evaluate user metadata outside the lock.
+            manifests = modules.Select(static pair => pair.Value.Manifest).ToArray();
         }
 
-        var manifests = modules.Select(static pair => pair.Value.Manifest).ToArray();
         var order = SharpLinkGeneratedDependencyBinding.GetDependantsFirstOrder(manifests);
         List<Exception>? failures = null;
         for (var index = 0; index < order.Length; index++)

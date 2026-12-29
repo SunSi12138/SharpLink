@@ -4,6 +4,7 @@ namespace SharpLink.Client;
 // never load a server assembly or construct a listener, admission controller or registry.
 internal interface IClientPeerHost
 {
+    PeerDeadlinePropagation? Deadlines { get; }
     ContractBind[] Describe(ISharpLinkClient client);
     Task ServeAsync(ReversePeerTransport transport, CancellationToken cancellationToken);
 }
@@ -23,12 +24,15 @@ public sealed partial class SharpLinkClientBuilder
 internal sealed partial class SharpLinkClient
 {
     internal IClientPeerHost? PeerHost { get; set; }
+    internal PeerDeadlinePropagation? PeerDeadlines { get; set; }
+    internal PeerTransportRole? TelemetryTransportRole { get; set; }
 
     private void ConfigurePeerSession(RpcSession session, IClientPeerHost host)
     {
         var services = host.Describe(this);
         if (services.Length == 0)
             return;
+        session.PeerDeadlines = host.Deadlines;
         session.OfferPeerRpc(services);
     }
 
@@ -76,9 +80,11 @@ internal sealed partial class SharpLinkClient
         if (!route.IsValid)
             throw new ArgumentException("Invalid route handle.", nameof(route));
         ct.ThrowIfCancellationRequested();
-        var deadline = _hasRequestTimeout ? RpcDeadline.Create(_requestTimeoutValue, _runtimeContext.TimeProvider) : default;
-        if (!TryGetHealthProbeConnection(out var connection))
-            throw CreateConnectionClosedException("The peer connection is unavailable.");
+        var source = ClientCallLifetimeSource.None;
+        var deadline = PeerDeadlines is null
+            ? _hasRequestTimeout ? RpcDeadline.Create(_requestTimeoutValue, _runtimeContext.TimeProvider) : default
+            : ResolveCallControl(null, true, false, null, ref source, allocateSharedLogicalCall: false).Deadline;
+        var connection = FixedPool.ReservePeer();
 
         RpcRequestOperation<ReadOnlyMemory<byte>> operation;
         long id;

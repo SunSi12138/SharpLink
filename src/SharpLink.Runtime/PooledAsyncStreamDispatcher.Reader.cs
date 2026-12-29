@@ -13,15 +13,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T>
             finally { buffer.ReleaseReader(); }
         }
 
-        internal T Current
-        {
-            get
-            {
-                buffer.AcquireReader(generation);
-                try { return buffer.Current; }
-                finally { buffer.ReleaseReader(); }
-            }
-        }
+        internal T Current => buffer.ReadCurrent(generation);
 
         internal ValueTask<bool> MoveNextAsync()
         {
@@ -35,6 +27,48 @@ internal sealed partial class PooledAsyncStreamDispatcher<T>
         internal ValueTask DisposeAsync() => buffer.DisposeCapturedLeaseAsync(generation);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private T ReadCurrent(long generation)
+    {
+        // Only a single atomic snapshot can be validated without pinning.
+        // The acquire load of the item must precede the generation recheck:
+        // disposal leaves Active before clearing Current or publishing a new
+        // rental, so a snapshot from either transition cannot escape.
+        if (GetLeaseStatus(generation) != LeaseActive || Volatile.Read(ref _leaseState) != generation)
+            ThrowStaleReader();
+
+        T snapshot;
+        if (!typeof(T).IsValueType)
+        {
+            var item = Volatile.Read(ref Unsafe.As<T?, object?>(ref _current));
+            snapshot = Unsafe.As<object?, T>(ref item);
+        }
+        else if (typeof(T).IsPrimitive && Unsafe.SizeOf<T>() == sizeof(int))
+        {
+            var item = Volatile.Read(ref Unsafe.As<T?, int>(ref _current));
+            snapshot = Unsafe.As<int, T>(ref item);
+        }
+        else if (typeof(T).IsPrimitive && Unsafe.SizeOf<T>() == sizeof(long) && IntPtr.Size == sizeof(long))
+        {
+            var item = Volatile.Read(ref Unsafe.As<T?, long>(ref _current));
+            snapshot = Unsafe.As<long, T>(ref item);
+        }
+        else
+        {
+            AcquireReader(generation);
+            try
+            {
+                InvokeTestHook(10);
+                return Current;
+            }
+            finally { ReleaseReader(); }
+        }
+
+        if (Volatile.Read(ref _leaseState) != generation)
+            ThrowStaleReader();
+        return snapshot;
+    }
+
     private void AcquireReader(long generation)
     {
         // Match the count recheck in TryReturnToPool. A plain generation test
@@ -44,9 +78,13 @@ internal sealed partial class PooledAsyncStreamDispatcher<T>
             return;
 
         ReleaseReader();
-        throw new ObjectDisposedException(typeof(PooledAsyncStreamDispatcher<T>).FullName,
-            "The inbound stream reader no longer owns this buffer generation.");
+        ThrowStaleReader();
     }
+
+    [DoesNotReturn]
+    private static void ThrowStaleReader()
+        => throw new ObjectDisposedException(typeof(PooledAsyncStreamDispatcher<T>).FullName,
+            "The inbound stream reader no longer owns this buffer generation.");
 
     private void ReleaseReader()
     {

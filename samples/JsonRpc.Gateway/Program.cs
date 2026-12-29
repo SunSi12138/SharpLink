@@ -10,13 +10,11 @@ var token = Environment.GetEnvironmentVariable("SHARPLINK_SAMPLE_TOKEN");
 if (string.IsNullOrWhiteSpace(token))
     throw new InvalidOperationException("Set SHARPLINK_SAMPLE_TOKEN before starting the gateway.");
 var expected = Encoding.UTF8.GetBytes($"Bearer {token}");
-var port = int.Parse(Environment.GetEnvironmentVariable("SHARPLINK_SAMPLE_PORT") ?? "5088",
-    System.Globalization.CultureInfo.InvariantCulture);
-
-var builder = WebApplication.CreateSlimBuilder(args);
-builder.WebHost.ConfigureKestrel(server => server.Listen(IPAddress.Loopback, port));
+var stdio = args is ["--stdio"] or ["--stdio-content-length"];
 await using var bridge = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions
 {
+    StdioFraming = args is ["--stdio-content-length"]
+        ? JsonRpcStdioFraming.ContentLength : JsonRpcStdioFraming.Ndjson,
     ExtractCredentials = static context => Encoding.UTF8.GetBytes(context.Request.Headers.Authorization.ToString()),
     Authenticator = SharpLinkAuthenticator.CreateServer((request, _) => ValueTask.FromResult(
         CryptographicOperations.FixedTimeEquals(request.Payload.Span, expected)
@@ -31,6 +29,18 @@ await using var bridge = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions
 });
 bridge.RegisterService<IQuotes>(new Quotes());
 
+if (stdio)
+{
+    var credential = Environment.GetEnvironmentVariable("SHARPLINK_STDIO_TOKEN");
+    await bridge.RunStdioAsync(Console.OpenStandardInput(), Console.OpenStandardOutput(),
+        Encoding.UTF8.GetBytes($"Bearer {credential}"));
+    return;
+}
+
+var port = int.Parse(Environment.GetEnvironmentVariable("SHARPLINK_SAMPLE_PORT") ?? "5088",
+    System.Globalization.CultureInfo.InvariantCulture);
+var builder = WebApplication.CreateSlimBuilder(args);
+builder.WebHost.ConfigureKestrel(server => server.Listen(IPAddress.Loopback, port));
 await using var app = builder.Build();
 app.UseWebSockets();
 app.MapSharpLinkJsonRpc(bridge);

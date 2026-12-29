@@ -241,6 +241,24 @@ public sealed class SharpLinkClientLifecycleReadinessDrainTests
     }
 
     [Test]
+    public async Task LegacyGoAwayIsOnlyAnArrivalHintAndMustDrainAllRegisteredCalls()
+    {
+        var transport = new TestClientTransportFactory();
+        await using var client = ClientBuilderTestHelper.Build(transport);
+        await client.ConnectAsync();
+        var ready = (ClientConnection[])typeof(SharpLinkClient)
+            .GetField("_readyConnections", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client)!;
+        var peer = ready[0];
+        Ensure((peer.Session.NegotiatedCapabilities & ProtocolV2Capabilities.GoAwayRequestBound) == 0,
+            "legacy peer did not negotiate an enforced upper bound");
+        var result = peer.PendingCalls.Rent<int>(out var id).AsValueTask().AsTask();
+        await InjectGoAwayAsync(transport.Connection);
+        await transport.Connection.InjectInt32ResponseAsync(id, 42);
+        Ensure(await result.WaitAsync(TimeSpan.FromSeconds(3)) == 42,
+            "an arrival hint of zero cannot discard the subsequent response");
+    }
+
+    [Test]
     public async Task GoAwayShouldDrainOnlyItsConnectionAndRefillMinimumPool()
     {
         var transport = new SequenceClientTransportFactory();

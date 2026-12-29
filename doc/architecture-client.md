@@ -30,6 +30,8 @@
 
 `client.GetProxy<T>()` 可直接取得本地代理。首次调用先复用授权，缺少路由时按需准备。同一准备操作的并发等待者共享绑定工作，每个等待者独立遵守原始期限和取消令牌。延迟执行的输出流可能在第一次读取时才报告绑定失败。
 
+客户端为每份本地契约按有符号 `MethodId` 升序分配方法下标，握手与按需绑定取得的回执也在发布前按相同顺序排列。每次发送先选择会话和代次，再用下标直接读取回执中的 8 字节 `routeId` 并核对方法 ID。若契约子集或新增方法改变了下标，则在当前回执中按方法 ID 二分查找。未获授权的方法返回 `Unimplemented`。本地下标不会写入帧，也不会跨代复用已缓存的路由 ID。
+
 需要启动时确认一组契约时可用 `WaitForContractsReadyAsync`。需要控制代理的连接集合时，使用 `CreateProxy<T>()` 返回的句柄执行 `PrepareAsync`，再通过 `Service` 调用。
 
 ## 统一端点拓扑
@@ -58,6 +60,10 @@
 选择服务端候选代时，先准备普通代理，再用 `PrepareCanaryAsync(contractId, router, ct)` 在同一物理会话上取得第二组授权。多连接场景通过 `GetVersionConnections()` 逐条处理。`WatchCanary` 的通知只触发后台尝试。需要确认生效时应检查显式准备的结果。
 
 `SharpLinkWeightedGenerationRouter.CanaryWeightPercent` 影响新请求。两代授权仍然有效时可用 `RollbackToPrimary()` 回到主代。逐连接确认 `PromoteCanaryAsync` 或 `DiscardCanaryAsync` 后，被放弃的路由需要重新取得才可使用。在途调用和长流继续使用原目标。详见[动态模块与多集群](dynamic-modules-and-multicluster.md)。
+
+如果同一租户需要一直访问同一代，使用 `new SharpLinkStickyGenerationRouter("tenant", 5)` 按请求元数据稳定分桶。也可以用 `new SharpLinkStickyGenerationRouter("canary", requiredValue: "true")` 按指定值选择。对应的键缺失、值为空或键重复时均保留在主代。元数据只用于分流，授权仍需独立检查。
+
+将分流策略包装为 `new SharpLinkHealthGenerationRouter(router, sampleSize: 100, failurePercent: 5)` 并把包装后的对象传给客户端，候选代每满 100 个有效样本便检查一次。至少 5 个失败时，新请求自动回到主代。可选的 `maxLatency` 将超出阈值的成功请求也计入失败，长流会计入整个流的耗时。用户取消和单向调用不计样本。检查 `IsRolledBack` 并确认恢复后，用 `Reset()` 开启新一轮观测。详见[灰度策略和采样边界](generation-lifecycle.md#choosing-a-local-policy)。
 
 ## 在线控制与排空
 

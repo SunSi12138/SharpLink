@@ -1,8 +1,8 @@
 # NuGet 包与消费者边界
 
-SharpLink 4.0 的 13 个[生产项目](project-reference-boundaries.md)交付 **11 个常规库包和 1 个独立工具包**。生成器随 SDK 交付。下表描述仓库对 4.0 的打包要求和预期依赖，验证结果以对应提交的实包与运行记录为准。
+SharpLink 4.1 的 14 个[生产项目](project-reference-boundaries.md)交付 **12 个常规库包和 1 个独立工具包**。生成器随 SDK 交付。下表描述仓库对 4.1 的打包要求和预期依赖，验证结果以对应提交的实包与运行记录为准。
 
-从 3.x 升级时，应用、契约、服务和插件要统一版本并重新生成。4.0 使用 Generated API 6 和 Protocol v3。跨主版本部署与回滚步骤见[迁移指南](migration.md#从-3x-升级到-40)。
+从 3.x 升级时，应用、契约、服务和插件要统一版本并重新生成。4.0 与 4.1 均使用 Generated API 6 和 Protocol v3。跨主版本部署与回滚步骤见[迁移指南](migration.md#从-3x-升级到-40)。
 
 ## 资产和依赖闭包
 
@@ -20,13 +20,15 @@ SharpLink 4.0 的 13 个[生产项目](project-reference-boundaries.md)交付 **
 | Hosting | Abstractions、Client、Runtime、Server | 无 | Generic Host 与依赖注入 |
 | Schema | Abstractions | 无 | 解析、校验和编码契约 Schema |
 | DynamicClient | Client、Schema | Abstractions、Runtime | 通过已授权的 Schema 发起原生调用 |
+| DynamicClient.Emit | DynamicClient | Abstractions、Runtime、Client、Schema | 在 JIT 环境生成可回收的 DTO 和编解码器 |
 | Interop.JsonRpc | Schema、Server | Abstractions、Client、Runtime | JSON-RPC 网关 |
 
 ### 选包与类型归属
 
 - 纯契约项目只需引用 `SharpLink.Sdk`。SDK 在 `analyzers/dotnet/cs/` 携带 `SharpLink.Generator.dll` 及[私有编译依赖](../src/SharpLink.Generator/SharpLink.Generator.AnalyzerDependencies.props)，并提供 `build/`、`buildTransitive/` 两个 targets 入口。生成器目标为 `netstandard2.0`，无需单独安装。
 - `SharpLink.Sdk.IService`、`SharpLink.Sdk.RpcContractAttribute` 与 `SharpLink.Abstractions.Generated.IRpcContractChannel` 都由 `SharpLink.Abstractions.dll` 定义。命名空间和 NuGet 包 ID 可以不同。手写 Stub 或通道的项目请核对 `SharpLink.Abstractions.Generated` 导入。
-- 4.0 的 Server 通过 Client 的代理支持[反向调用](peer-rpc.md)。即使未启用 Peer RPC，安装 Server 仍会还原 Client。单独安装 Client 不会还原 Server。两端均不传递引入 SDK、Schema、动态客户端、JSON-RPC、SharpPack 或 Zstd。
+- 4.x 的 Server 通过 Client 的代理支持[反向调用](peer-rpc.md)。即使未启用 Peer RPC，安装 Server 仍会还原 Client。单独安装 Client 不会还原 Server。两端均不传递引入 SDK、Schema、动态客户端、JSON-RPC、SharpPack 或 Zstd。
+- `SharpLink.DynamicClient.Emit` 仅供支持动态代码的小端 JIT 环境使用，普通 DynamicClient 和 CLI 均不依赖它。NativeAOT 应使用 `SharpLink.DynamicClient`。
 - `SharpLink.Interop.JsonRpc` 在两个目标上都声明 `Microsoft.AspNetCore.App` 框架引用。部署时需要相应的 ASP.NET Core 共享框架或包含该框架的自包含发布。原生客户端和服务端无需为 Schema 自省安装网关。
 - SharpPack 和 Zstd 按需引用。第三方依赖版本见[集中版本清单](../Directory.Packages.props)。核查消费者实际使用的版本时，应查看对应目标的 nuspec 和还原后的 `project.assets.json`。
 
@@ -34,11 +36,11 @@ SharpLink 4.0 的 13 个[生产项目](project-reference-boundaries.md)交付 **
 
 [SharpLink.Cli](cli.md) 是命令名为 `sharplink` 的 .NET 10 工具，按 `dotnet tool` 安装。单独打包时设置 `PackSharpLinkCli=true`，产物放在独立目录。工具随 `tools/net10.0/any/` 携带 Abstractions、Client、Runtime、Schema、DynamicClient 及所需运行时依赖。它不进入常规库包目录，也不生成配对的符号包。
 
-## 4.0 验证范围
+## 4.1 验证范围
 
-- [包清单](../eng/package_inventory.py)按依赖顺序列出 11 个常规包。[包验证](../eng/verify-packages.sh)核对 11 对文件、版本、提交、各目标依赖、XML、符号和 SDK 生成器资产。常规包目录多出 CLI 或旧版本会导致验证失败。
-- [程序集审计](../eng/verify-public-api.py)将原构建的 22 个库 DLL 和 1 个生成器 DLL 与包内对应文件逐字节核对，记录 22 个包文件的哈希。API 审核分别检查两个目标的公开及受保护成员、友元授权和转发信息。
-- [包消费程序](../test/SharpLink.PackageSmoke/SharpLink.PackageSmoke.csproj)直接或间接引用全部常规库。[外部消费脚本](../eng/run-quickstart-package-smoke.sh)指定目标框架时单独引用 DynamicClient 和 Interop.JsonRpc，核对 7 个 SharpLink 库的版本、目标和 DLL 字节，并验证 ASP.NET Core 类型可用。
+- [包清单](../eng/package_inventory.py)按依赖顺序列出 12 个常规包。[包验证](../eng/verify-packages.sh)核对 12 对文件、版本、提交、各目标依赖、XML、符号和 SDK 生成器资产。常规包目录多出 CLI 或旧版本会导致验证失败。
+- [程序集审计](../eng/verify-public-api.py)将原构建的 24 个库 DLL 和 1 个生成器 DLL 与包内对应文件逐字节核对，记录 24 个包文件的哈希。API 审核分别检查两个目标的公开及受保护成员、友元授权和转发信息。
+- [包消费程序](../test/SharpLink.PackageSmoke/SharpLink.PackageSmoke.csproj)直接或间接引用全部常规库。[外部消费脚本](../eng/run-quickstart-package-smoke.sh)指定目标框架时单独引用 DynamicClient 和 Interop.JsonRpc，核对 7 个 SharpLink 库的版本、目标和 DLL 字节，并验证 ASP.NET Core 类型可用。另一个独立程序只引用 DynamicClient.Emit，核对 6 个 SharpLink 库并使用动态生成的 DTO 完成二进制往返。
 - [工具验证](../eng/verify-cli-package.py)单独核对 CLI 归档、安装及契约往返。常规包的 [Trim 和 NativeAOT 检查](../eng/run-packaged-trim-smoke.py)只覆盖各消费程序实际还原并执行的依赖。可选包和动态加载场景需要各自的验证记录。
 
 ## 历史证据

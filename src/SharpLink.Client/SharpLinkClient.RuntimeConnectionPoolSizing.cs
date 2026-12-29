@@ -172,7 +172,8 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientConnectionPoolSi
             var surplus = ready.Length - _connectionPoolOptions.MaxConnections;
             for (var index = 0; surplus > 0 && index < ready.Length; index++)
             {
-                if (!ready[index].MarkDraining())
+                // A selection may still be transferring its reservation into pending work.
+                if (ready[index].CallAdmissionReservationCount != 0 || !ready[index].MarkDraining())
                     continue;
                 (marked ??= []).Add(ready[index]);
                 surplus--;
