@@ -162,12 +162,16 @@ public partial class RpcGenerator
         {
             using var stream = new MemoryStream();
             using var json = new Utf8JsonWriter(stream);
+            // The discovery entry and contract ID use the complete manifest name.
+            // Keep containing types in the scope so joining the two fields reproduces it.
+            var fullName = RemoveGlobalPrefix(contract.FullName);
+            var separator = fullName.LastIndexOf('.');
             json.WriteStartObject();
-            json.WriteString("contractName", symbol.Name);
+            json.WriteString("contractName", fullName.Substring(separator + 1));
             json.WriteString("version", version);
             json.WriteNumber("contractId", contract.Hash);
-            if (contract.Namespace.Length != 0)
-                json.WriteString("namespace", contract.Namespace);
+            if (separator >= 0)
+                json.WriteString("namespace", fullName.Substring(0, separator));
             json.WriteString("assemblyName", symbol.ContainingAssembly.Identity.Name);
             json.WriteStartArray("types");
             foreach (var type in _types)

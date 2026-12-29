@@ -41,6 +41,9 @@ partial class OutboundPendingTable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private PageGroup GroupForPin(int pageIndex) => _transitionSlots![pageIndex >> GroupShift]!;
 
+    // Armed by the connection heartbeat and invalidated by paged registrations.
+    private int _idlePageSample;
+
     // Only the initialization gate changes these. Keep the last opened page warm
     // across short idle gaps and one empty array for overlapping page boundaries.
     private int _warmPage = -1;
@@ -209,6 +212,12 @@ partial class OutboundPendingTable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private bool TryInstallPaged(PageGroup group, int index, PendingCall call)
     {
+        // Capacity is already held. Only the first writers after an idle
+        // sample need to invalidate it, even if their calls finish before
+        // the next heartbeat. Plain OneWay never reaches page installation.
+        if (Volatile.Read(ref _idlePageSample) != 0)
+            Volatile.Write(ref _idlePageSample, 0);
+
         var pageIndex = index >> PageShift;
         ref var page = ref group.Entries[pageIndex & GroupMask];
         // A single RMW, even when many writers target the same page. If
@@ -438,23 +447,25 @@ partial class OutboundPendingTable
             DetachPage(pageIndex);
     }
 
-    // A completely quiet connection never opens another page to age its reserve.
-    // Sample only on existing heartbeats. The sequence advances even if every
-    // call between samples has finished. Zero is not a request ID.
-    internal long TrimIdlePageReserve(long previousIdleId)
+    // Only one heartbeat loop samples this table. Arm before reading capacity
+    // so a racing registration either sees the sample or is already counted.
+    internal void TrimIdlePageReserve()
     {
         if (Volatile.Read(ref _warmPage) < 0 && Volatile.Read(ref _sparePage) is null &&
             Volatile.Read(ref _burstPages) is null)
-            return 0;
+            return;
 
-        var id = Volatile.Read(ref _nextId);
+        var previouslyIdle = Interlocked.Exchange(ref _idlePageSample, 1) != 0;
         if (ActiveCount != 0)
-            return 0;
-        if (id == 0 || previousIdleId != id || !Monitor.TryEnter(_slotsInitializationGate))
-            return id;
+        {
+            Volatile.Write(ref _idlePageSample, 0);
+            return;
+        }
+        if (!previouslyIdle || !Monitor.TryEnter(_slotsInitializationGate))
+            return;
         try
         {
-            if (ActiveCount == 0 && Volatile.Read(ref _nextId) == id)
+            if (ActiveCount == 0 && Volatile.Read(ref _idlePageSample) != 0)
             {
                 // Give a burst one more quiet interval with its last page warm.
                 // A quiet single-page connection can retire it immediately. Use
@@ -465,8 +476,11 @@ partial class OutboundPendingTable
                 ClearPageReserveUnderGate();
             }
         }
-        finally { Monitor.Exit(_slotsInitializationGate); }
-        return 0;
+        finally
+        {
+            Volatile.Write(ref _idlePageSample, 0);
+            Monitor.Exit(_slotsInitializationGate);
+        }
     }
 
     private void ClearPageReserveUnderGate()

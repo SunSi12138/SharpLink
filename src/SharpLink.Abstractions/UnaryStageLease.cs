@@ -14,6 +14,15 @@ internal static class UnaryTerminalObservation
         => await pending.ConfigureAwait(false);
 }
 
+// Generated projections pass the stage context by value. Share only the outbound
+// state needed after the opening chain returns, without making every call context
+// larger or changing the immutable metadata visible to an earlier Around stage.
+internal sealed class OutputInterceptorState(IDeadlineClaimSink? deadline, SharpLinkMetadata? metadata) : IDeadlineClaimSink
+{
+    internal SharpLinkMetadata? Metadata = metadata;
+    void IDeadlineClaimSink.TryClaimDeadline() => deadline?.TryClaimDeadline();
+}
+
 internal abstract class UnaryStageOwner<TRequest, TResponse>
 {
     internal abstract bool CanPoolLogicalObservations { get; }
@@ -132,6 +141,8 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
                 if (!_detachedResults || _context.Call.SessionId is not null)
                     throw new InvalidOperationException("Only an outbound interceptor can replace metadata.");
                 _context = _context.WithMetadata(metadata);
+                if (_context.DeadlineSink is OutputInterceptorState output)
+                    output.Metadata = _context.Call.Metadata;
             }
             _nextStage++;
             _liveStages[stage + 1] = true;

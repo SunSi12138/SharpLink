@@ -26,6 +26,7 @@ public interface ICliRoundTrip : IService
     [NonCancellable] ValueTask<CliBulk> BulkAsync(CliBulk data);
     [NonCancellable] ValueTask<CliState> StateAsync(CliState state);
     [NonCancellable] ValueTask<CliSidecar> PackedAsync(CliSidecar data);
+    [NonCancellable] ValueTask<CliProduct> ProductAsync(CliProduct product);
 }
 
 [RpcContract, SharpLinkDiscoverable]
@@ -58,6 +59,14 @@ public sealed class SharpLinkCliRoundTripTests
             Interlocked.Increment(ref Calls);
             Array.Reverse(data.Payload);
             return ValueTask.FromResult(data with { Seq = data.Seq + 1 });
+        }
+
+        public ValueTask<CliProduct> ProductAsync(CliProduct product)
+        {
+            Interlocked.Increment(ref Calls);
+            if (product.Label == "unset" ? product.State is not null : product.State != CliState.Complete)
+                throw new InvalidOperationException("Incorrect nullable enum on the server.");
+            return ValueTask.FromResult(product);
         }
 
         public ValueTask<CliSidecar> PackedAsync(CliSidecar data)
@@ -102,8 +111,8 @@ public sealed class SharpLinkCliRoundTripTests
             await DotnetAsync(directory, ct, "build", "Probe.csproj", "-c", "Release", "--no-restore");
             await DotnetAsync(directory, ct, Path.Combine("bin", "Release", "net10.0", "SharpLink.IntegrationTests.dll"),
                 endpoint.Port.ToString(CultureInfo.InvariantCulture));
-            if (Volatile.Read(ref store.Calls) != 5)
-                throw new InvalidOperationException("The generated proxy did not issue all five calls.");
+            if (Volatile.Read(ref store.Calls) != 7)
+                throw new InvalidOperationException("The generated proxy did not issue all seven calls.");
             var hash = await File.ReadAllTextAsync(Path.Combine(directory, "fingerprint.txt"), ct);
             await PullAssemblyAsync(store, variable, new RpcHash128(
                 ulong.Parse(hash[..16], NumberStyles.HexNumber, CultureInfo.InvariantCulture),
@@ -152,6 +161,7 @@ public sealed class SharpLinkCliRoundTripTests
         var source = output.ToString();
         if (exit != 0 || !source.Contains("interface ICliSibling", StringComparison.Ordinal) ||
             !source.Contains("interface ICliRoundTrip", StringComparison.Ordinal) ||
+            !source.Contains("global::SharpLink.IntegrationTests.CliState? State", StringComparison.Ordinal) ||
             source.Split("public enum CliState", StringSplitOptions.None).Length != 2)
             throw new InvalidOperationException($"Expected two contracts with one shared enum. {error}");
     }
@@ -254,6 +264,10 @@ public sealed class SharpLinkCliRoundTripTests
             if (bulk.Seq != 778 || bulk.Tag != "sample" || !bulk.Payload.SequenceEqual(bytes.Reverse()))
                 throw new Exception("bulk");
             if (await proxy.StateAsync(CliState.Complete) != CliState.Complete) throw new Exception("enum");
+            var unset = await proxy.ProductAsync(new CliProduct { Label = "unset", State = null });
+            var complete = await proxy.ProductAsync(new CliProduct { Label = "done", State = CliState.Complete });
+            if (unset.Label != "unset" || unset.State != null || complete.Label != "done" ||
+                complete.State != CliState.Complete) throw new Exception("nullable enum");
             var packed = await proxy.PackedAsync(new CliSidecar
             {
                 Code = "备货", State = CliState.Complete, Items = items, Labels = new() { ["sku"] = "A", ["note"] = null }

@@ -434,11 +434,17 @@ internal sealed partial class ServerCallCancellationState : IDisposable
     }
 
     public bool TryCancel(ServerCallCancellationReason reason)
+        => TryCancel(reason, signalCancellation: true, out _);
+
+    // The terminal is always claimed synchronously. If notification is
+    // deferred, the caller keeps this generation pinned until it completes.
+    internal bool TryCancel(ServerCallCancellationReason reason, bool signalCancellation,
+        out bool cancellationNotificationRequired)
     {
         if (reason is ServerCallCancellationReason.None or ServerCallCancellationReason.Completed)
             throw new ArgumentOutOfRangeException(nameof(reason));
 
-        return TryClaimTerminal(reason, signalCancellation: true, out _, out _);
+        return TryClaimTerminal(reason, signalCancellation, out _, out cancellationNotificationRequired);
     }
 
     public bool TryAcceptStreamData()

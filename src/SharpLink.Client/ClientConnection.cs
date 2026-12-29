@@ -313,6 +313,9 @@ internal sealed partial class ClientConnection :
 
     public bool MarkDraining()
     {
+        // A received GoAway has already claimed retirement. Otherwise a
+        // concurrent last-call completion must observe the local budget.
+        Session.PeerTransport?.BeginLocalRetirement();
         if (Interlocked.CompareExchange(
                 ref _state,
                 (int)ClientConnectionState.Draining,

@@ -11,6 +11,9 @@ public partial class IntegrationBehaviorTests
         var ct = guard.Token;
         var ready = new TaskCompletionSource<IPeerSession>(TaskCreationOptions.RunContinuationsAsynchronously);
         var service = new HeldPeerNotifications();
+        var device = new HeldPeerNotifications();
+        foreach (var signal in device.Release)
+            signal.TrySetResult();
         var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
             .AddService<IWirePeerProbe>(service)
             .OnPeerConnected(peer => { ready.TrySetResult(peer); });
@@ -18,12 +21,15 @@ public partial class IntegrationBehaviorTests
         await using var server = (SharpLinkServer)listener.Build();
         await server.StartAsync(ct);
         await using var client = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", port)
-            .UseRequestTimeout().AddService<IConnectionBehaviorService>(new ConnectionBehaviorService()).Build();
+            .UseRequestTimeout().AddService<IWirePeerProbe>(device).Build();
         await client.ConnectAsync(ct);
         var peer = await ready.Task.WaitAsync(ct);
         var dialer = ReadCreditTestField<ClientConnection[]>(client, "_readyConnections").Single();
         var physical = ServerRegistryTestAccessor.ActiveConnections(server).Values.Single();
         var forward = client.GetProxy<IWirePeerProbe>();
+        var cached = peer.GetProxy<IWirePeerProbe>();
+        await cached.NotifyAsync(0).AsTask().WaitAsync(ct);
+        await device.Entered[0].Task.WaitAsync(ct);
         try
         {
             // Local OneWay completion remains independent of remote business completion.
@@ -32,8 +38,43 @@ public partial class IntegrationBehaviorTests
             await Task.WhenAll(service.Entered.Select(signal => signal.Task)).WaitAsync(ct);
             Ensure(dialer.ActiveCallCount == 0 && physical.ActiveCalls == 2, "unexpected OneWay ownership");
 
-            var stop = client.StopPeerGracefullyAsync(TimeSpan.FromSeconds(10), ct).AsTask();
-            await physical.Session.PeerTransport!.GoAwayReceived.WaitAsync(ct);
+            // Freeze the asynchronous reply at its first gate. Only the
+            // reverse reader can seal the cached proxy in this interval.
+            var attachment = ReadCreditTestField<object>(peer, "_attachment");
+            var gate = ReadCreditTestField<Lock>(attachment, "DrainGate");
+            var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var resume = new ManualResetEventSlim();
+            var blocker = Task.Run(() =>
+            {
+                lock (gate)
+                {
+                    held.TrySetResult();
+                    resume.Wait(ct);
+                }
+            }, ct);
+            Task stop;
+            try
+            {
+                await held.Task.WaitAsync(ct);
+                stop = client.StopPeerGracefullyAsync(TimeSpan.FromSeconds(10), ct).AsTask();
+                await physical.Session.PeerTransport!.GoAwayReceived.WaitAsync(ct);
+                Ensure(peer.State == PeerSessionState.Active && !stop.IsCompleted,
+                    "the asynchronous listener reply escaped its gate");
+                try
+                {
+                    await cached.NotifyAsync(1).AsTask().WaitAsync(ct);
+                    throw new InvalidOperationException("A cached reverse OneWay succeeded after receiving GoAway.");
+                }
+                catch (SharpLinkException error) when (error.Code is SharpLinkErrorCode.ConnectionClosed or
+                    SharpLinkErrorCode.Unavailable or SharpLinkErrorCode.FailedPrecondition)
+                { }
+                Ensure(!device.Entered[1].Task.IsCompleted, "A rejected reverse notification reached the handler.");
+            }
+            finally
+            {
+                resume.Set();
+                await blocker.WaitAsync(ct);
+            }
             while (!stop.IsCompleted && ReadCreditTestField<TaskCompletionSource?>(physical, "_peerOneWayDrained") is null)
                 await Task.Delay(1, ct);
             Ensure(!stop.IsCompleted && peer.State == PeerSessionState.Draining,

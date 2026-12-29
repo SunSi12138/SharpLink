@@ -13,6 +13,12 @@ public sealed partial class DynamicEndpointIntegrationTests
     public async Task ReplacementBindIsIndependentOfAnUnpublishedReceiptOnTheRetiringSession(
         bool oldBalanced, bool newBalanced)
     {
+        await CheckReplacementBindAsync(oldBalanced, newBalanced, waitForReconnect: false);
+        await CheckReplacementBindAsync(oldBalanced, newBalanced, waitForReconnect: true);
+    }
+
+    private static async Task CheckReplacementBindAsync(bool oldBalanced, bool newBalanced, bool waitForReconnect)
+    {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = guard.Token;
         var clock = new ManualTimeProvider();
@@ -37,11 +43,6 @@ public sealed partial class DynamicEndpointIntegrationTests
             BalancePreparedEndpoints = oldBalanced,
             RequireExplicitPreparation = true
         });
-        var current = client.CreateProxy<ITestService>(new RpcProxyOptions
-        {
-            BalancePreparedEndpoints = newBalanced,
-            WaitForReconnect = true
-        });
         var oldStaged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseOld = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var newStaged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -51,11 +52,26 @@ public sealed partial class DynamicEndpointIntegrationTests
             oldStaged.TrySetResult();
             return new ValueTask(releaseOld.Task.WaitAsync(token));
         };
-        ((SharpLinkClient.PreparedContractSite)current.Channel).BeforePublishingPreparationForTests = (_, token) =>
+
+        ITestService service;
+        if (waitForReconnect)
         {
-            newStaged.TrySetResult();
-            return new ValueTask(releaseNew.Task.WaitAsync(token));
-        };
+            var current = client.CreateProxy<ITestService>(new RpcProxyOptions
+            {
+                BalancePreparedEndpoints = newBalanced,
+                WaitForReconnect = true
+            });
+            ((SharpLinkClient.PreparedContractSite)current.Channel).BeforePublishingPreparationForTests = (_, token) =>
+            {
+                newStaged.TrySetResult();
+                return new ValueTask(releaseNew.Task.WaitAsync(token));
+            };
+            service = current.Service;
+        }
+        else
+            service = newBalanced
+                ? client.CreateProxy<ITestService>(new RpcProxyOptions { BalancePreparedEndpoints = true }).Service
+                : client.GetProxy<ITestService>();
 
         try
         {
@@ -69,20 +85,29 @@ public sealed partial class DynamicEndpointIntegrationTests
                 !source.CanAcceptCalls && source.Session.IsConnected && source.PendingCalls.ActiveCount == 1,
                 "the source remains connected solely for its original stream");
 
-            var first = current.Service.AddAsync(20, 22).AsTask();
-            await newStaged.Task.WaitAsync(ct);
-            Ensure(!original.IsCompleted && !first.IsCompleted, "both physical binds can suspend independently");
+            // The default call has no deadline and must select the already Ready
+            // replacement even while the old receipt is still unpublished.
+            var first = service.AddAsync(20, 22).AsTask();
+            if (waitForReconnect)
+            {
+                await newStaged.Task.WaitAsync(ct);
+                Ensure(!first.IsCompleted, "the replacement bind is suspended");
+            }
+            Ensure(!original.IsCompleted, "the old preparation is still suspended");
             releaseOld.TrySetResult();
             var retired = await CaptureSharpLinkException(original.WaitAsync(ct));
             Ensure(retired.Code == SharpLinkErrorCode.Unavailable, "explicit Prepare remains bound to its original selection");
 
             // The old continuation must not clear B's in-flight operation.
-            var followers = Enumerable.Range(0, 15).Select(i => current.Service.AddAsync(i, 10).AsTask()).ToArray();
-            var shortCall = current.Service.SlowAddWithMethodTimeoutAsync(1, 2, ct).AsTask();
-            clock.Advance(TimeSpan.FromMilliseconds(101));
-            Ensure((await CaptureSharpLinkException(shortCall.WaitAsync(ct))).Code == SharpLinkErrorCode.DeadlineExceeded,
-                "joining the new operation preserves each deadline");
-            releaseNew.TrySetResult();
+            var followers = Enumerable.Range(0, 15).Select(i => service.AddAsync(i, 10).AsTask()).ToArray();
+            if (waitForReconnect)
+            {
+                var shortCall = service.SlowAddWithMethodTimeoutAsync(1, 2, ct).AsTask();
+                clock.Advance(TimeSpan.FromMilliseconds(101));
+                Ensure((await CaptureSharpLinkException(shortCall.WaitAsync(ct))).Code == SharpLinkErrorCode.DeadlineExceeded,
+                    "joining the new operation preserves each deadline");
+                releaseNew.TrySetResult();
+            }
             Ensure(await first.WaitAsync(ct) == 42 &&
                 (await Task.WhenAll(followers).WaitAsync(ct)).SequenceEqual(Enumerable.Range(10, 15)),
                 "all surviving calls use the replacement");

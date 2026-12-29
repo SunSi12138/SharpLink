@@ -283,9 +283,10 @@ internal sealed partial class SharpLinkClient
         connection.Session.ObserveVersionGoAway();
         if (connection.Session.ReverseTransport is { } reverse)
         {
-            // This client is pinned to the listener's physical session. Its owner
-            // drains registered calls and replies on the forward direction. Never
-            // reconnect the reverse client or block its response reader here.
+            // Seal cached proxies before publishing the signal. Keep the pinned
+            // connection in the owner snapshot so the asynchronous listener
+            // drain can join admitted calls and flush while this reader runs.
+            connection.MarkDraining();
             reverse.NotifyGoAway();
             return;
         }

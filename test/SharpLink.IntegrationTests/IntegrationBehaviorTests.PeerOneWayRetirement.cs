@@ -10,12 +10,22 @@ public partial class IntegrationBehaviorTests
     [Arguments("expiry")]
     public async Task ListenerStopWaitsForReverseOneWayRetirementWithinGrace(string mode)
     {
+        await VerifyReverseOneWayRetirementAsync(mode);
+        if (mode == "listener")
+            await VerifyReverseOneWayRetirementAsync("session");
+        if (mode == "expiry")
+            await VerifyReverseOneWayRetirementAsync("dialerExpiry");
+    }
+
+    private static async Task VerifyReverseOneWayRetirementAsync(string mode)
+    {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(25));
         var ct = guard.Token;
         var ready = new TaskCompletionSource<IPeerSession>(TaskCreationOptions.RunContinuationsAsynchronously);
         var hub = new HeldPeerNotifications();
         var device = new HeldPeerNotifications();
         var clock = new ManualTimeProvider();
+        var dialerClock = new ManualTimeProvider();
         var builder = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
             .UseTimeProvider(clock)
             .AddService<IWirePeerProbe>(hub)
@@ -24,12 +34,13 @@ public partial class IntegrationBehaviorTests
         await using var server = (SharpLinkServer)builder.Build();
         await server.StartAsync(ct);
         await using var client = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", port)
-            .UseTimeProvider(new ManualTimeProvider()).UseRequestTimeout()
+            .UseTimeProvider(dialerClock).UseRequestTimeout()
             .AddService<IWirePeerProbe>(device).Build();
         await client.ConnectAsync(ct);
         var peer = await ready.Task.WaitAsync(ct);
-        var dialer = ReadCreditTestField<ClientConnection[]>(client, "_readyConnections").Single();
-        var physical = ServerRegistryTestAccessor.ActiveConnections(server).Values.Single();
+        var pair = await PeerFlowPair.CaptureAsync(client, peer, ct);
+        var dialer = pair.Forward.Client;
+        var physical = pair.Forward.Server;
         try
         {
             await peer.GetProxy<IWirePeerProbe>().NotifyAsync(0).AsTask().WaitAsync(ct);
@@ -40,8 +51,11 @@ public partial class IntegrationBehaviorTests
                 await hub.Entered[1].Task.WaitAsync(ct);
             }
 
-            var grace = TimeSpan.FromMilliseconds(2175);
-            var listenerStop = server.StopAsync(grace, ct).AsTask();
+            var longGrace = mode is "listener" or "session" or "dialerExpiry";
+            var grace = longGrace ? TimeSpan.FromSeconds(15) : TimeSpan.FromMilliseconds(2175);
+            var listenerStop = mode == "session"
+                ? peer.StopPeerGracefullyAsync(grace, ct).AsTask()
+                : server.StopAsync(grace, ct).AsTask();
             var dialerStop = Task.CompletedTask;
             if (mode == "both")
             {
@@ -57,13 +71,38 @@ public partial class IntegrationBehaviorTests
             await dialer.Session.PeerTransport!.GoAwayReceived.WaitAsync(ct);
             while (!listenerStop.IsCompleted && !clock.HasActiveTimerAt(grace.Ticks))
                 await Task.Delay(1, ct);
-            clock.Advance(grace - TimeSpan.FromMilliseconds(1));
-            Ensure(!listenerStop.IsCompleted && !physical.SessionTask.IsCompleted &&
+            // Receiving GoAway precedes the asynchronous retirement worker.
+            // Join its admission cut before advancing either clock.
+            var reverse = pair.Reverse.Server;
+            while (!listenerStop.IsCompleted && reverse.LifecycleState == ServerConnectionLifecycleState.Ready)
+                await Task.Delay(1, ct);
+            var competingTimer = dialerClock.HasActiveTimerAt(TimeSpan.FromSeconds(5).Ticks);
+            var elapsed = longGrace ? TimeSpan.FromSeconds(6) : grace - TimeSpan.FromMilliseconds(1);
+            dialerClock.Advance(elapsed);
+            clock.Advance(elapsed);
+            Ensure(!competingTimer && dialer.Session.IsConnected && reverse.ActiveCalls == 1 &&
+                   reverse.LifecycleState == ServerConnectionLifecycleState.Draining &&
+                   !listenerStop.IsCompleted && !physical.SessionTask.IsCompleted &&
                    physical.ActiveCalls == 0 && peer.State == PeerSessionState.Draining &&
                    Volatile.Read(ref device.Finished) == 0,
                 "listener disposed the transport before reverse OneWay retirement");
 
-            if (mode == "expiry")
+            if (mode == "dialerExpiry")
+            {
+                // A detached socket is absent from the client's stop snapshot.
+                // Its supervised retirement must still observe local shutdown.
+                var budget = TimeSpan.FromSeconds(2);
+                dialerStop = client.StopPeerGracefullyAsync(budget, ct).AsTask();
+                while (!dialerStop.IsCompleted && !dialerClock.HasActiveTimerAt((elapsed + budget).Ticks))
+                    await Task.Delay(1, ct);
+                dialerClock.Advance(budget);
+                await listenerStop.WaitAsync(ct);
+                Ensure(physical.SessionTask.IsCompleted && Volatile.Read(ref device.Finished) == 0,
+                    "detached retirement ignored the dialer's own shutdown deadline");
+                device.Release[0].TrySetResult();
+                await dialerStop.WaitAsync(ct);
+            }
+            else if (mode == "expiry")
             {
                 // No new grace period may start after a successful GoAway flush.
                 clock.Advance(TimeSpan.FromMilliseconds(1));
@@ -85,6 +124,8 @@ public partial class IntegrationBehaviorTests
             device.Release[0].TrySetResult();
         }
         await client.StopAsync(ct);
+        if (mode == "session")
+            await server.StopAsync(TimeSpan.FromSeconds(5), ct);
         Ensure(server.Peers.ActiveSessionCount == 0 && server.ActiveCallCountForDiagnostics == 0 &&
                server.FrameworkTaskSnapshotForDiagnostics is { IsDrained: true, ActiveTasks: 0, RetainedFailures: 0 },
             "peer shutdown left listener work behind");

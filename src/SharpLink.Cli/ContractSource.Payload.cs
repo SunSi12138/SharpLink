@@ -22,12 +22,18 @@ internal sealed partial class ContractSource
         }
     }
 
-    private Payload Resolve(int index)
+    private Payload Resolve(int index, bool taggedNullableFixed = false)
     {
+        var type = schema.Types[index];
+        // The native generator inlines a fixed enum member without selecting
+        // a standalone Nullable<T> codec. Its schema can still say BuiltInNullable.
+        // Guard each use before consulting the cache, including a later root
+        // or collection element that shares the member's type index.
+        if (type.Kind == K.BuiltInNullable && schema.Types[type.ElementTypeIndex].Kind == K.Enum)
+            Require(taggedNullableFixed, "Inconsistent nullable codec.");
         if (_payloads.TryGetValue(index, out var known))
             return known;
 
-        var type = schema.Types[index];
         var payload = type.Kind switch
         {
             K.Bool => Scalar("bool", "bool", 1, "bool1"),
@@ -78,7 +84,9 @@ internal sealed partial class ContractSource
     {
         var item = Resolve(type.ElementTypeIndex);
         var builtin = type.Kind == K.BuiltInNullable;
-        Require(!item.Reference && !item.NullableValue && builtin == (item.Fixed is not null && schema.Types[type.ElementTypeIndex].Kind != K.Enum),
+        var enumeration = schema.Types[type.ElementTypeIndex].Kind == K.Enum;
+        Require(!item.Reference && !item.NullableValue &&
+            (enumeration ? item.Fixed is not null : builtin == (item.Fixed is not null)),
             "Inconsistent nullable codec.");
         var codec = builtin ? Hash(["codec/v1", "nullable", item.Codec])
             : Hash(["codec/v1", "collection", "Nullable", item.Codec]);
@@ -131,7 +139,8 @@ internal sealed partial class ContractSource
         var managed = false;
         foreach (var field in type.Fields!.OrderBy(f => f.FieldId))
         {
-            var payload = Resolve(field.TypeIndex);
+            var payload = Resolve(field.TypeIndex,
+                taggedNullableFixed: field.IsNullable && !field.IsLengthDelimited);
             managed |= payload.Reference || payload.ManagedStruct;
             var kind = payload.Fixed is not null ? payload.NullableValue ? "NullableFixed" : "Fixed"
                 : payload.Source == "string" ? "String" : "Complex";

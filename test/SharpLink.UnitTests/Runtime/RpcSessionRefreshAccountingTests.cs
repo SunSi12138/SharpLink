@@ -84,6 +84,35 @@ public sealed class RpcSessionRefreshAccountingTests
         await output.Reader.CompleteAsync();
     }
 
+    [Test]
+    public async Task BootstrapRefreshTransfersTheLatestGenerationOfTheCurrentInstanceOnce()
+    {
+        await using var session = new RpcSession(new TestTransportConnection(), RpcSessionTestFixture.ClientOptions());
+        RpcSessionTestFixture.CompleteHandshake(session, ProtocolV2Capabilities.SessionRefresh);
+        var current = Guid.NewGuid();
+        var writer = session.RentFrameWriter();
+        try
+        {
+            Append(new(Guid.NewGuid(), 100));
+            Append(new(current, 2));
+            Append(new(current, 5));
+            Append(new(current, 3));
+            var buffer = new ReadOnlySequence<byte>(writer.WrittenSpan.ToArray());
+            Ensure(!session.TryReadInboundFrame(ref buffer, session.RuntimeContext.Protocol, out _, out _) && buffer.IsEmpty,
+                "bootstrap consumes every complete refresh before BindAck");
+            Ensure(session.TakeBootstrapRefresh() == new ProtocolV2SessionRefreshRequested(current, 5) &&
+                   session.TakeBootstrapRefresh() is null,
+                "a single handoff preserves the greatest generation from the latest instance");
+        }
+        finally { session.RuntimeContext.Buffers.Return(writer); }
+
+        void Append(ProtocolV2SessionRefreshRequested request)
+        {
+            using (writer.BeginPacketScope(ProtocolV2FrameType.SessionRefreshRequested, ProtocolV2FrameFlags.None, 0))
+                ProtocolV2PayloadCodec.WriteSessionRefreshRequested(writer, request);
+        }
+    }
+
     private static void Ensure(bool condition, string message)
     {
         if (!condition)

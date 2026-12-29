@@ -386,7 +386,7 @@ public partial class RpcGenerator
             };
         }
 
-        private static bool IsNullable(ISymbol member, ITypeSymbol type)
+        internal static bool IsNullable(ISymbol member, ITypeSymbol type)
         {
             if (type is INamedTypeSymbol nullable &&
                 nullable.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T)

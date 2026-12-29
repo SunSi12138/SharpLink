@@ -1,3 +1,4 @@
+using System.Linq;
 using SharpLink.Client;
 
 namespace SharpLink.UnitTests.Runtime;
@@ -124,7 +125,8 @@ public class PendingRequestTableStorageTests
             "a lookup or scan allocated an unused group");
         await FinishResponseAsync(table, firstId, first);
         await FinishResponseAsync(table, secondId, second);
-        table.TrimIdlePageReserve(table.TrimIdlePageReserve(0));
+        table.TrimIdlePageReserve();
+        table.TrimIdlePageReserve();
         Ensure(table.AttachedSlotCount == 0 &&
             PendingRequestTableTestFixture.DirectoryShape(table) == (roots, entries),
             "empty page retirement changed the published group directory");
@@ -316,9 +318,11 @@ public class PendingRequestTableStorageTests
     public async Task QuietSamplesShouldDropOnlyDetachedPagesAndRestartAfterActivity()
     {
         using var table = PendingRequestTableTestFixture.Create();
-        Ensure(table.TrimIdlePageReserve(0) == 0 && !table.SlotsMaterialized, "sampling allocated a directory");
-        // Leave the next registration on the same warm page so it cannot rotate the spare.
-        var ids = new long[769];
+        table.TrimIdlePageReserve();
+        Ensure(!table.SlotsMaterialized, "sampling allocated a directory");
+        // Fill the warm page, spare and all six burst slots. Leave the next
+        // registrations on the same warm page so they cannot rotate the spare.
+        var ids = new long[7 * 256 + 1];
         var operations = new RpcRequestOperation<int>[ids.Length];
         for (var i = 0; i < ids.Length; i++)
             operations[i] = table.Rent<int>(out ids[i]);
@@ -326,22 +330,36 @@ public class PendingRequestTableStorageTests
             await FinishResponseAsync(table, ids[i], operations[i]);
         var spare = PendingRequestTableTestFixture.CaptureSpare(table);
         var burst = PendingRequestTableTestFixture.CaptureBurstCache(table);
-        Ensure(spare is not null && burst is not null, "missing burst reserve");
-        var first = table.TrimIdlePageReserve(0);
+        Ensure(spare is not null && burst is { Length: 6 } && burst.Cast<object?>().All(page => page is not null),
+            "missing burst reserve");
+        var busy = table.Rent<int>(out var busyId);
+        table.TrimIdlePageReserve();
+        Ensure(table.Contains(busyId), "sample counted a busy table as idle");
+        await FinishResponseAsync(table, busyId, busy);
+        table.TrimIdlePageReserve();
+        Ensure(ReferenceEquals(spare, PendingRequestTableTestFixture.CaptureSpare(table)), "first idle sample trimmed a spare");
         var operation = table.Rent<int>(out var id);
-        Ensure(table.TrimIdlePageReserve(id) == 0 && table.Contains(id), "sample counted a busy table as idle");
         await FinishResponseAsync(table, id, operation);
-        var second = table.TrimIdlePageReserve(first);
-        Ensure(second == id && first != second &&
-            ReferenceEquals(spare, PendingRequestTableTestFixture.CaptureSpare(table)) &&
+        table.TrimIdlePageReserve();
+        Ensure(ReferenceEquals(spare, PendingRequestTableTestFixture.CaptureSpare(table)) &&
             ReferenceEquals(burst, PendingRequestTableTestFixture.CaptureBurstCache(table)),
             "intervening calls must restart the idle interval");
         var warm = PendingRequestTableTestFixture.CapturePage(table, (int)((id >> 1) / 256));
-        await CheckTrimSkipsBusyGateAsync(table, second);
-        Ensure(table.TrimIdlePageReserve(second) == 0 && PendingRequestTableTestFixture.CaptureSpare(table) is null &&
+        await CheckTrimSkipsBusyGateAsync(table);
+        // Plain OneWay takes a wire ID each heartbeat but never enters the table.
+        table.AllocateRequestId();
+        table.TrimIdlePageReserve();
+        Ensure(PendingRequestTableTestFixture.CaptureSpare(table) is null &&
             PendingRequestTableTestFixture.CaptureBurstCache(table) is null, "quiet reserve was retained");
         Ensure(warm is not null && ReferenceEquals(warm, PendingRequestTableTestFixture.CapturePage(table, (int)((id >> 1) / 256))),
             "trim replaced the warm page");
+        table.AllocateRequestId();
+        table.TrimIdlePageReserve();
+        Ensure(table.AttachedSlotCount == 256, "one sample retired the warm page");
+        table.AllocateRequestId();
+        table.TrimIdlePageReserve();
+        Ensure(table.AttachedSlotCount == 0 &&
+            PendingRequestTableTestFixture.CaptureSpare(table) is null, "one-way traffic retained the final page");
         var next = table.Rent<int>(out var nextId);
         for (var i = 0; i < 256; i++)
             table.AllocateRequestId();
@@ -365,12 +383,11 @@ public class PendingRequestTableStorageTests
         var second = table.Rent<int>(out var secondId);
         await FinishResponseAsync(table, firstId, first);
         await FinishResponseAsync(table, secondId, second);
-        var sample = table.TrimIdlePageReserve(0);
-        Ensure(sample == secondId && table.AttachedSlotCount == 8, "first idle sample retired a warm page");
-        table.AllocateRequestId();
-        sample = table.TrimIdlePageReserve(sample);
-        Ensure(sample != secondId && table.AttachedSlotCount == 8, "one-way activity failed to reset sampling");
-        Ensure(table.TrimIdlePageReserve(sample) == 0 && table.AttachedSlotCount == 0 &&
+        table.TrimIdlePageReserve();
+        Ensure(table.AttachedSlotCount == 8, "first idle sample retired a warm page");
+        Ensure(table.AllocateRequestId() == secondId + 2, "one-way must advance the shared wire sequence");
+        table.TrimIdlePageReserve();
+        Ensure(table.AttachedSlotCount == 0 &&
             PendingRequestTableTestFixture.CaptureSpare(table) is null &&
             PendingRequestTableTestFixture.CapturePageCounts(table, 0) == (0, int.MinValue),
             "the final empty page remained after trim");
@@ -381,9 +398,10 @@ public class PendingRequestTableStorageTests
         var operations = new RpcRequestOperation<int>[ids.Length];
         for (var i = 0; i < ids.Length; i++)
             operations[i] = table.Rent<int>(out ids[i]);
+        table.TrimIdlePageReserve();
         Ensure(table.Count == ids.Length && table.ActiveCount == ids.Length &&
             !table.TryComplete(secondId, PendingCallCompletionReason.UserCancellation) &&
-            table.TrimIdlePageReserve(ids[^1]) == 0, "a stale ID or sample affected a reused cell");
+            table.Contains(ids[^1]), "a stale ID or sample affected a reused cell");
 
         var draining = new SharpLinkException(SharpLinkErrorCode.Unavailable, "draining");
         table.ApplyGoAway((ulong)ids[3], draining);
@@ -392,13 +410,14 @@ public class PendingRequestTableStorageTests
                 "GoAway did not reject a reopened call above its bound");
         for (var i = 0; i < 4; i++)
             await FinishResponseAsync(table, ids[i], operations[i]);
-        table.TrimIdlePageReserve(table.TrimIdlePageReserve(0));
+        table.TrimIdlePageReserve();
+        table.TrimIdlePageReserve();
         var late = table.Rent<int>(out _);
         Ensure(ReferenceEquals(await CaptureExceptionAsync(late.AsValueTask().AsTask()), draining) &&
             table.Count == 0 && table.ActiveCount == 0, "trim lost the negotiated GoAway bound");
     }
 
-    private static async Task CheckTrimSkipsBusyGateAsync(PendingRequestTable table, long sample)
+    private static async Task CheckTrimSkipsBusyGateAsync(PendingRequestTable table)
     {
         var gate = typeof(PendingRequestTable).GetField("_slotsInitializationGate",
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(table)!;
@@ -415,8 +434,8 @@ public class PendingRequestTableStorageTests
         try
         {
             await held.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            Ensure(table.TrimIdlePageReserve(sample) == sample &&
-                PendingRequestTableTestFixture.CaptureSpare(table) is not null,
+            table.TrimIdlePageReserve();
+            Ensure(PendingRequestTableTestFixture.CaptureSpare(table) is not null,
                 "busy gate must defer the trim for another heartbeat");
         }
         finally

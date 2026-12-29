@@ -65,7 +65,30 @@ services.AddSharpLinkClient(client => client
 
 若应用已经持有独立上下文，可在两个托管端点的回调中分别调用 `UseRuntimeContext(runtime)`，此时省略 `AddSharpLink()`，由应用在宿主退出后释放上下文。
 
-`UseTcp` 在配置时即绑定监听端口。解析共享上下文失败时，框架会回滚两个构建器尚未移交的传输资源。托管服务已经解析后，即使后续服务启动失败、宿主跳过 `StopAsync`，异步释放宿主也会清理已接管的端点。若只创建了一个裸 `ServiceProvider`，从未解析共享上下文或托管服务，容器尚未接管这批资源。此时放弃配置应由调用方释放预先创建的监听器和客户端传输工厂。
+### 启动前释放资源
+
+`UseTcp` 在配置时就绑定端口。首次调用 `AddSharpLinkServer` 或 `AddSharpLinkClient` 时，若新构建器的配置回调抛出异常，SharpLink 会立即释放该构建器已接管的监听器或传输工厂。重复注册时若回调失败，原构建器仍由原注册持有，回调已做的修改会保留。
+
+**只调用宿主的 `Build()` 不保证容器已接管传输资源。** 如果应用可能在 `StartAsync` 前退出，可在构建后立即解析共享上下文。下面的示例引用 `Microsoft.Extensions.Hosting` 和 `SharpLink.Hosting`，使用默认 Generic Host，在离开作用域时释放监听端口，无需启动服务。
+
+```csharp
+using System;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using SharpLink.Hosting;
+using SharpLink.Runtime;
+using SharpLink.Server;
+
+var builder = Host.CreateApplicationBuilder();
+builder.Services.AddSharpLink();
+builder.Services.AddSharpLinkServer(server => server.UseTcp(0));
+
+var host = builder.Build();
+await using var owner = (IAsyncDisposable)host;
+_ = host.Services.GetRequiredService<SharpLinkRuntimeContext>();
+```
+
+解析共享上下文失败时，SharpLink 会回滚两个构建器尚未移交的传输资源。若使用应用持有的上下文，可改为解析 `host.Services.GetServices<IHostedService>()`，这也会创建其他托管服务。托管服务已解析后，即使后续启动失败、宿主跳过 `StopAsync`，异步释放宿主也会清理已接管的端点。直接使用 `ServiceProvider` 时也需先解析共享上下文或托管服务。若从未触发解析，放弃配置时应由调用方释放自行创建的监听器和传输工厂。
 
 ## 配置和释放边界
 

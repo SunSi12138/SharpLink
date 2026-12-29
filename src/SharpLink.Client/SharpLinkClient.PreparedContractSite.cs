@@ -242,7 +242,7 @@ internal sealed partial class SharpLinkClient
 
         private ValueTask<ContractBindAck> PrepareAsync(TimeSpan timeout, CancellationToken cancellationToken,
             ObservedVersionTarget? observed, ClientConnection[]? cohort = null, object? automaticManifest = null,
-            RpcDeadline callDeadline = default)
+            RpcDeadline callDeadline = default, bool forCall = false)
         {
             ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
             ArgumentOutOfRangeException.ThrowIfGreaterThan(timeout, SharpLinkTimer.MaximumDelay);
@@ -269,13 +269,12 @@ internal sealed partial class SharpLinkClient
             if (ReadPrepared() is { } current && CanReuse(current, connection, observed, cohort))
                 return ValueTask.FromResult(ConfirmWaiter(current, cohort, deadline, cancellationToken));
 
-            return AwaitPreparationAsync(connection, deadline, cancellationToken, observed, cohort, automaticManifest,
-                followRetirement: WaitForReconnect && callDeadline.HasValue);
+            return AwaitPreparationAsync(connection, deadline, cancellationToken, observed, cohort, automaticManifest, forCall);
         }
 
         private async ValueTask<ContractBindAck> AwaitPreparationAsync(ClientConnection? connection, RpcDeadline deadline,
             CancellationToken cancellationToken, ObservedVersionTarget? observed, ClientConnection[]? cohort,
-            object? automaticManifest, bool followRetirement)
+            object? automaticManifest, bool forCall)
         {
             _client.ReserveContractPrepareWaiter();
             try
@@ -301,8 +300,9 @@ internal sealed partial class SharpLinkClient
                         {
                             throw PreparedBindingSite.Unavailable();
                         }
-                        else if (_preparation.InFlight is { } pending &&
-                            !(followRetirement && pending.FullyRetired))
+                        // Even a call without a deadline can select a Ready replacement.
+                        // Only detach work that cannot share any live physical binding.
+                        else if (_preparation.InFlight is { } pending && !(forCall && pending.FullyRetired))
                         {
                             if (!ReferenceEquals(pending.FixedConnection, connection) || pending.Observation != observed)
                                 throw PreparedBindingSite.Unavailable();
@@ -333,7 +333,7 @@ internal sealed partial class SharpLinkClient
                         prepared = await completion.ConfigureAwait(false);
                     }
                     catch (TimeoutException) { throw CreateDeadlineExceededException(); }
-                    catch (Exception error) when (followRetirement && !start && operation.LostMember &&
+                    catch (Exception error) when (forCall && WaitForReconnect && !start && operation.LostMember &&
                         IsRetirementFailure(error, cancellationToken) &&
                         (cohort is null || Array.TrueForAll(cohort, static peer => peer.CanAcceptCalls)))
                     {

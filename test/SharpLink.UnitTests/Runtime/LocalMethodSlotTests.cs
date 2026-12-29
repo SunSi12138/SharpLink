@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.IO.Pipelines;
 using SharpLink.Client;
 
@@ -27,12 +28,22 @@ public sealed class LocalMethodSlotTests
 
         var ordinal = local[11].LocalMethodSlot;
         var expected = RpcRouteId.Pack(3, 1);
+        // Exercise the exact lookup loop before taking the single strict
+        // sample. Keep async continuations outside both allocation counters.
+        _ = MeasureLookups(receipt, ordinal, expected);
+        var allocated = MeasureLookups(receipt, ordinal, expected);
+        await Assert.That(allocated).IsEqualTo(0L);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining |
+        MethodImplOptions.AggressiveOptimization)]
+    private static long MeasureLookups(PreparedContractRoute receipt, int ordinal, RpcRouteId expected)
+    {
         var before = GC.GetAllocatedBytesForCurrentThread();
         for (var i = 0; i < 4096; i++)
             if (receipt.GetRouteId(11, ordinal) != expected)
                 throw new InvalidOperationException("The slot must preserve the exact route granted on the wire.");
-        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
-        await Assert.That(allocated).IsEqualTo(0L);
+        return GC.GetAllocatedBytesForCurrentThread() - before;
     }
 
     [Test]

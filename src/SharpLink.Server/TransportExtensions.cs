@@ -32,7 +32,7 @@ public static class TransportExtensions
             ValidateBacklog(backlog);
 
             var endPoint = new IPEndPoint(IPAddress.Loopback, port);
-            return builder.UseTransport(new SocketServerTransportListener(endPoint, backlog));
+            return UseBoundSocket(builder, endPoint, backlog);
         }
 
         /// <summary>Listens on a TCP endpoint without TLS.</summary>
@@ -43,7 +43,7 @@ public static class TransportExtensions
             ValidateBacklog(backlog);
 
             var endPoint = new IPEndPoint(address, port);
-            return builder.UseTransport(new SocketServerTransportListener(endPoint, backlog));
+            return UseBoundSocket(builder, endPoint, backlog);
         }
 
         /// <summary>Uses loopback TCP with TLS completed before the SharpLink protocol handshake.</summary>
@@ -58,11 +58,7 @@ public static class TransportExtensions
             ValidateBacklog(backlog);
 
             var endPoint = new IPEndPoint(IPAddress.Loopback, port);
-            return builder.UseTransport(new SocketServerTransportListener(
-                endPoint,
-                backlog,
-                tlsOptions: tlsOptions,
-                tlsHandshakeTimeout: tlsHandshakeTimeout));
+            return UseBoundSocket(builder, endPoint, backlog, tlsOptions, tlsHandshakeTimeout);
         }
 
         /// <summary>Uses TCP with TLS completed before the SharpLink protocol handshake.</summary>
@@ -79,11 +75,7 @@ public static class TransportExtensions
             ValidateBacklog(backlog);
 
             var endPoint = new IPEndPoint(address, port);
-            return builder.UseTransport(new SocketServerTransportListener(
-                endPoint,
-                backlog,
-                tlsOptions: tlsOptions,
-                tlsHandshakeTimeout: tlsHandshakeTimeout));
+            return UseBoundSocket(builder, endPoint, backlog, tlsOptions, tlsHandshakeTimeout);
         }
 
         /// <summary>Listens on a Unix-domain socket.</summary>
@@ -93,7 +85,7 @@ public static class TransportExtensions
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(backlog);
 
             var endPoint = new UnixDomainSocketEndPoint(socketPath);
-            return builder.UseTransport(new SocketServerTransportListener(endPoint, backlog));
+            return UseBoundSocket(builder, endPoint, backlog);
         }
 
         /// <summary>Creates a one-client anonymous-pipe listener and handle offer.</summary>
@@ -122,5 +114,22 @@ public static class TransportExtensions
 
         private static void ValidateBacklog(int backlog)
             => ArgumentOutOfRangeException.ThrowIfNegativeOrZero(backlog);
+    }
+
+    private static SharpLinkServerBuilder UseBoundSocket(
+        SharpLinkServerBuilder builder, EndPoint endPoint, int backlog,
+        SslServerAuthenticationOptions? tlsOptions = null, TimeSpan? tlsHandshakeTimeout = null)
+    {
+        // Construction binds immediately. Only a successful UseTransport transfers
+        // this listener to the builder. Direct callers retain rejected instances.
+        var listener = new SocketServerTransportListener(
+            endPoint, backlog, tlsOptions: tlsOptions, tlsHandshakeTimeout: tlsHandshakeTimeout);
+        try { return builder.UseTransport(listener); }
+        catch (Exception failure)
+        {
+            try { SharpLinkAsyncCleanup.DisposeSynchronously(listener); }
+            catch (Exception cleanup) { failure.Data["SharpLink.SocketListenerCleanup"] = cleanup; }
+            throw;
+        }
     }
 }

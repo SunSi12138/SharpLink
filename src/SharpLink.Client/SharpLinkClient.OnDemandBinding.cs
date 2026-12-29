@@ -79,7 +79,7 @@ internal sealed partial class SharpLinkClient
             // Prepare owns the single in-flight operation. The waiter keeps this call's
             // absolute deadline, while the operation has a separate session budget.
             _ = await PrepareAsync(RpcSession.ContractBindingTimeout, cancellationToken, null,
-                callDeadline: deadline).ConfigureAwait(false);
+                callDeadline: deadline, forCall: true).ConfigureAwait(false);
             if (_autoPrepareNewConnections)
                 _client.EnableAutomaticPreparation(_registration);
             return ReadPreparedForCall() ?? throw PreparedBindingSite.Unavailable();

@@ -202,7 +202,7 @@ if (server.Peers.TryGetSessionById(sessionId, out var peer))
     await peer!.StopPeerGracefullyAsync(TimeSpan.FromSeconds(10), ct);
 ```
 
-两种操作都会停止接收新请求，给已准入的调用和流留下完成时间。排空期间，已准入的请求仍可创建或复用连接级服务。监听端会等已进入的正向 OneWay 处理器结束，再回复 GoAway。每次 OneWay 调用仍只表示本地发送完成，应用需要逐条确认时请使用有响应的方法。
+两种操作都会停止接收新请求，给已准入的调用和流留下完成时间。排空期间，已准入的请求仍可创建或复用连接级服务。监听端收到反向 GoAway 后立即停止受理通过已缓存代理发起的新反向调用，再等已进入的正向 OneWay 处理器结束后回复 GoAway。每次 OneWay 调用仍只表示本地发送完成，应用需要逐条确认时请使用有响应的方法。
 
 宽限期可设为零，表示立即断开。到期后会强制断开，剩余调用可能失败，清理资源还需要额外时间。拨号端首次调用 `StopAsync` 或 `StopPeerGracefullyAsync` 决定停机方式。监听端同一会话的首次 `StopPeerGracefullyAsync` 决定其宽限期。重复调用不会重新计时。启动后，取消 `ct` 只结束本次等待。传入已取消的令牌时，监听端不会启动新的会话排空，拨号端仍会启动客户端停机。
 
@@ -215,6 +215,6 @@ if (server.Peers.TryGetSessionById(sessionId, out var peer))
 
 一次会话的多个 `InitiateGoAwayAsync` 调用共用同一排空过程。提交前令牌已取消时不会启动排空。提交后取消令牌只结束该调用方的等待，不能重新打开准入。要强制结束这条连接可调用 `peer.DisposeAsync()`。手动调用 `InitiateGoAwayAsync` 本身没有固定的 5 秒超时。
 
-两端各自执行关闭时限。拨号端收到 GoAway 且正向调用已排空时，自动退役也会给反向处理器最多 **5 秒**收尾。即使监听端设置了更长的宽限期，连接仍可能在拨号端的时限到达时断开。若双方都显式发起优雅停机，先到期的一方可以强制断开。
+监听端先发起排空时，拨号端收到 GoAway 后等待已接收的反向调用结束，沿用监听端的停机期限。GoAway 帧不携带时长，监听端通过到期断开连接来执行期限。拨号端先因拓扑变化退役时，收到 GoAway 确认仍保留原有的 5 秒上限。两种情况下，拨号端都可以调用 `StopAsync` 立即停止，或调用 `StopPeerGracefullyAsync` 设置自己的期限。双方都显式发起优雅停机时，先到期的一方可以强制断开。
 
 从 3.x 迁移时，先将通信双方升级到使用 [Protocol v3](protocol-v3.md) 的 4.0，并重新生成契约代码。协议不自动回退到 v2。普通代理首次调用可自动绑定，`RegisterContract<T>()` 和 `RequireContract<T>()` 控制拨号端希望调用的契约，服务暴露仍需分别配置。已有双工流可以继续使用。若要把原先手工复用在流里的回调改为独立 RPC，需要为回调定义契约并注册反向服务。有关连接替换和绑定时机，见[服务发现与韧性](resilience.md)。

@@ -128,12 +128,17 @@ public sealed partial class JsonRpcBridgeDispatcher
         private T Decode<T>(PeerContract contract, SchemaMethodDescriptor method, JsonElement result, IRpcCodec<T> codec)
         {
             if (method.ResponseTypeIndex < 0) return default!;
+            if (!method.ResponseNullable && result.ValueKind == JsonValueKind.Null)
+                throw UnexpectedNullResponse();
             using var binary = new BoundedWriter(Options.MaxJsonPayloadBytes);
             try
             {
                 StreamingJsonSharpPackTranscoder.TranscodeJsonToBinary(Encoding.UTF8.GetBytes(result.GetRawText()),
                     contract.Schema, method.ResponseTypeIndex, binary, Options.MaxJsonDepth);
-                return codec.Deserialize(new ReadOnlySequence<byte>(binary.WrittenMemory))!;
+                var value = codec.Deserialize(new ReadOnlySequence<byte>(binary.WrittenMemory));
+                if (!method.ResponseNullable && default(T) is null && value is null)
+                    throw UnexpectedNullResponse();
+                return value!;
             }
             catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.InvalidArgument)
             {

@@ -54,7 +54,7 @@ public static class ConnectionAdmissionEvidenceRunner
             AddIfMatched(await RunTlsReadyStallProtocolAsync(count, gauge, admissionGauge, scenarioFilter));
         foreach (var count in new[] { 100, 500 })
             AddIfMatched(await RunAuthenticationStallAsync(count, gauge, admissionGauge, scenarioFilter));
-        foreach (var count in new[] { 16, 128 })
+        foreach (var count in new[] { 16, 128, 1000 })
             AddIfMatched(await RunReadyConnectionsAsync(count, gauge, admissionGauge, scenarioFilter));
         AddIfMatched(await RunTlsHandshakeBurstAsync(gauge, admissionGauge, scenarioFilter));
         if (results.Count == 0)
@@ -445,6 +445,7 @@ public static class ConnectionAdmissionEvidenceRunner
         {
             var client = SharpLinkClientBuilder.Create()
                 .UseTcp(IPAddress.Loopback.ToString(), TcpPort)
+                .UseRequestTimeout()
                 .Build();
             lock (clients)
                 clients.Add(client);

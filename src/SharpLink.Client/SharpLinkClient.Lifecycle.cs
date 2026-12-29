@@ -194,6 +194,14 @@ internal sealed partial class SharpLinkClient
         var session = connection.Session;
         try
         {
+            if (session.TakeBootstrapRefresh() is { } refresh)
+            {
+                // Loop registration may still hold the topology gate. Let
+                // publication commit or roll back before looking up this exact
+                // session, and preserve wire order with later refresh frames.
+                await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+                HandleSessionRefreshRequest(session, refresh);
+            }
             await ProcessRequestLoop(connection, ct);
         }
         catch (Exception ex) when (IsExpectedCancellation(ex, ct))
@@ -571,7 +579,6 @@ internal sealed partial class SharpLinkClient
         var timeProvider = _runtimeContext.TimeProvider;
         using var sessionScope = BeginSessionLogScope(_logger, session.Id);
         var lastPingTimestamp = timeProvider.GetTimestamp();
-        long previousIdleId = 0;
         var sendImmediately = true;
 
         while (!ct.IsCancellationRequested)
@@ -607,7 +614,7 @@ internal sealed partial class SharpLinkClient
 
             await session.SendPingWithBackpressureAsync(ct).ConfigureAwait(false);
             lastPingTimestamp = timeProvider.GetTimestamp();
-            previousIdleId = connection.PendingCalls.TrimIdlePageReserve(previousIdleId);
+            connection.PendingCalls.TrimIdlePageReserve();
             sendImmediately = false;
         }
     }

@@ -10,6 +10,96 @@ public sealed partial class SharedRuntimeHostingTests
 {
     [Test]
     [NotInParallel]
+    public async Task FailedFirstServerRegistrationReleasesThePreboundPortImmediately()
+    {
+        var services = NewHostServices();
+        services.AddSharpLink();
+        SharpLinkServerBuilder? rejected = null;
+        IPEndPoint? endpoint = null;
+        try
+        {
+            services.AddSharpLinkServer(server =>
+            {
+                rejected = server.UseTcp(0, IPAddress.Loopback);
+                endpoint = (IPEndPoint)server.Transport!.LocalEndPoint!;
+                server.UseRuntime(static _ => { });
+            });
+            throw new Exception("Shared and private runtime configuration must conflict.");
+        }
+        catch (InvalidOperationException error) when (error.Message.Contains("AddSharpLink", StringComparison.Ordinal)) { }
+
+        Require(rejected is not null && rejected.Transport is null && endpoint is not null &&
+                !services.Any(item => item.ServiceType == typeof(SharpLinkServerBuilder)),
+            "The failed registration must release its listener without publishing a builder.");
+        // No provider has been built or disposed. Retry on the exact same endpoint.
+        var retry = services.AddSharpLinkServer(server => server.UseTcp(endpoint!.Port, endpoint.Address));
+        await using var provider = services.BuildServiceProvider();
+        _ = provider.GetServices<IHostedService>().ToArray();
+        await provider.DisposeAsync();
+        Require(retry.Transport is null, "The successful retry must transfer ownership to the host.");
+    }
+
+    [Test]
+    public async Task FailedFirstClientRegistrationDisposesOnlyTheRejectedFactory()
+    {
+        var services = NewHostServices();
+        services.AddSharpLink();
+        var rejected = new TrackingFactory();
+        try
+        {
+            services.AddSharpLinkClient(client => client.UseTransport(rejected).UseRuntime(static _ => { }));
+            throw new Exception("Shared and private runtime configuration must conflict.");
+        }
+        catch (InvalidOperationException error) when (error.Message.Contains("AddSharpLink", StringComparison.Ordinal)) { }
+
+        Require(rejected.Disposals == 1 && !services.Any(item => item.ServiceType == typeof(SharpLinkClientBuilder)),
+            "The rejected factory must be disposed before registration returns.");
+        var retained = new TrackingFactory();
+        var existing = services.AddSharpLinkClient(client => client.UseTransport(retained));
+        var failure = new LaterStartupFailure();
+        try
+        {
+            services.AddSharpLinkClient(_ => throw failure);
+            throw new Exception("The callback failure was lost.");
+        }
+        catch (LaterStartupFailure error) when (ReferenceEquals(error, failure)) { }
+
+        Require(retained.Disposals == 0 && ReferenceEquals(existing,
+                services.AddSharpLinkClient(client => client.UseRequestTimeout())),
+            "Failing a later callback must leave the registered builder usable.");
+        await using var provider = services.BuildServiceProvider();
+        _ = provider.GetServices<IHostedService>().ToArray();
+        await provider.DisposeAsync();
+        Require(rejected.Disposals == 1 && retained.Disposals == 1,
+            "Only the successful registration should be disposed by the host.");
+    }
+
+    [Test]
+    public void FailedRegistrationPreservesBothConfigurationAndCleanupErrors()
+    {
+        var services = NewHostServices();
+        var failure = new LaterStartupFailure();
+        var cleanup = new IOException("factory disposal failed");
+        var factory = new TrackingFactory { CleanupFailure = cleanup };
+        try
+        {
+            services.AddSharpLinkClient(client =>
+            {
+                client.UseTransport(factory);
+                throw failure;
+            });
+            throw new Exception("The callback failure was lost.");
+        }
+        catch (AggregateException error)
+        {
+            Require(factory.Disposals == 1 && error.InnerExceptions.Count == 2 &&
+                    ReferenceEquals(error.InnerExceptions[0], failure) && ReferenceEquals(error.InnerExceptions[1], cleanup),
+                "Cleanup must preserve the original configuration error and the disposal failure in order.");
+        }
+    }
+
+    [Test]
+    [NotInParallel]
     [Arguments(false)]
     [Arguments(true)]
     public async Task LaterHostStartupFailureReleasesServerAndClientWithoutStop(bool diOwned)
@@ -178,12 +268,13 @@ public sealed partial class SharedRuntimeHostingTests
     private sealed class TrackingFactory : IClientTransportFactory
     {
         internal int Disposals;
+        internal Exception? CleanupFailure;
         public ValueTask<ITransportConnection> ConnectAsync(CancellationToken cancellationToken = default)
             => throw new NotSupportedException();
         public ValueTask DisposeAsync()
         {
             Interlocked.Increment(ref Disposals);
-            return ValueTask.CompletedTask;
+            return CleanupFailure is { } failure ? ValueTask.FromException(failure) : ValueTask.CompletedTask;
         }
     }
 

@@ -195,8 +195,10 @@ public partial class RpcGenerator
             var fields = new List<Field>(factory.Members.Length);
             foreach (var member in factory.Members)
             {
-                var memberType = ResolveMemberType(type, member.Name);
-                fields.Add(new Field(member.Name, Resolve(memberType), member.Nullable,
+                // The factory is shared by Box<string> and Box<string?>. Read
+                // the annotation from this construction while keeping the wire plan.
+                var (symbol, memberType) = ResolveMember(type, member.Name);
+                fields.Add(new Field(member.Name, Resolve(memberType), DtoAnalysisState.IsNullable(symbol, memberType),
                     member.FieldId, member.Kind == GeneratedMemberKind.Complex, member.Required));
             }
             return new Node(name, factory.IsReferenceType ? Wire.GeneratedClass : Wire.GeneratedStruct, Fields: fields);
@@ -207,7 +209,7 @@ public partial class RpcGenerator
             var fields = new List<Field>(sidecar.Members.Length);
             foreach (var member in sidecar.Members)
             {
-                var memberType = ResolveMemberType(type, member.Name);
+                var (_, memberType) = ResolveMember(type, member.Name);
                 fields.Add(new Field(member.Name, Resolve(memberType, sharpPack: true), IsNullablePayload(memberType)));
             }
             return new Node(name, Wire.Struct, Fields: fields);
@@ -253,12 +255,12 @@ public partial class RpcGenerator
             return new Node(name, Wire.Struct, Fields: fields);
         }
 
-        private static ITypeSymbol ResolveMemberType(INamedTypeSymbol owner, string member)
+        private static (ISymbol Symbol, ITypeSymbol Type) ResolveMember(INamedTypeSymbol owner, string member)
         {
             var symbol = SharpPackSidecarAnalysis.FindMember(owner, member);
             if (symbol is null || GetMemberType(symbol) is not { } type)
                 throw Unsupported(owner, $"member '{member}' could not be resolved");
-            return type;
+            return (symbol, type);
         }
 
         private static SchemaError Unsupported(ITypeSymbol type, string reason)

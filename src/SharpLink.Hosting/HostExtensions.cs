@@ -92,10 +92,27 @@ public static partial class HostExtensions
         }
 
         var builder = create();
-        ReserveHostedRuntime(services, builder);
-        configure?.Invoke(builder);
-        services.AddSingleton(builder);
-        return builder;
+        try
+        {
+            ReserveHostedRuntime(services, builder);
+            configure?.Invoke(builder);
+            services.AddSingleton(builder);
+            return builder;
+        }
+        catch (Exception failure)
+        {
+            // Configuration may already have bound a port or accepted a factory.
+            // Only this unpublished builder lacks an owner to release it later.
+            try
+            {
+                if (builder is SharpLinkServerBuilder server)
+                    server.DisposeUnbuiltResources();
+                else if (builder is SharpLinkClientBuilder client)
+                    client.DisposeUnbuiltResources();
+            }
+            catch (Exception cleanup) { throw new AggregateException(failure, cleanup); }
+            throw;
+        }
     }
 
     private static void AddHealthCheckOnce<THealthCheck>(IServiceCollection services, string name)

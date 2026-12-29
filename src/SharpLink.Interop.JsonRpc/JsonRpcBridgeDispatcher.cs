@@ -352,6 +352,10 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
             using var writer = new BoundedWriter(output.Limit);
             await foreach (var item in stream.WithCancellation(cancellationToken).ConfigureAwait(false))
             {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!method.ResponseNullable && default(T) is null && item is null)
+                    throw new SharpLinkException(SharpLinkErrorCode.Internal,
+                        "A non-nullable RPC stream response was null.");
                 await output.WaitForCreditAsync(cancellationToken).ConfigureAwait(false);
                 writer.Clear();
                 codec.Serialize(item, writer);

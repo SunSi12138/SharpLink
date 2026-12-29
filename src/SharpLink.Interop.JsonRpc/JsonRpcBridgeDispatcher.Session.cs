@@ -160,15 +160,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                 var result = await call.ExecuteAsync(route, arguments, null).ConfigureAwait(false);
                 call.Token.ThrowIfCancellationRequested();
                 if (!hasId) return null;
-                return Message(Options.MaxJsonPayloadBytes, id, writer =>
-                {
-                    writer.WritePropertyName("result");
-                    if (route.Method.ResponseTypeIndex < 0)
-                        writer.WriteNullValue();
-                    else
-                        StreamingJsonSharpPackTranscoder.TranscodeBinaryToJson(
-                            result.Span, route.Schema, route.Method.ResponseTypeIndex, writer);
-                });
+                return ResponseMessage(Options.MaxJsonPayloadBytes, id, route, result);
             }
             catch (Exception e) when (call?.StreamAcknowledged != true)
             {
@@ -392,6 +384,44 @@ public sealed partial class JsonRpcBridgeDispatcher
         }
     }
 
+    private static SharpLinkException UnexpectedNullResponse()
+        => new(SharpLinkErrorCode.DataLoss, "A non-nullable RPC response was null.");
+
+    private static byte[] ResponseMessage(int limit, JsonElement id, Route route, ReadOnlyMemory<byte> payload,
+        string? streamId = null, long sequence = 0)
+    {
+        // A binary handler or forwarding channel returns bytes even for an encoded null.
+        // Check only the root value emitted by the transcoder before publishing
+        // the frame. This shares the envelope buffer and leaves nested nulls to the schema.
+        long start = 0, length = 0;
+        var message = Message(limit, id, writer =>
+        {
+            if (streamId is not null)
+            {
+                writer.WriteString("method", "$/stream/item");
+                writer.WriteStartObject("params");
+                writer.WriteString("streamId", streamId);
+                writer.WriteNumber("seq", sequence);
+                writer.WritePropertyName("data");
+            }
+            else writer.WritePropertyName("result");
+
+            if (route.Method.ResponseTypeIndex < 0)
+                writer.WriteNullValue();
+            else
+            {
+                start = writer.BytesCommitted + writer.BytesPending;
+                StreamingJsonSharpPackTranscoder.TranscodeBinaryToJson(
+                    payload.Span, route.Schema, route.Method.ResponseTypeIndex, writer);
+                length = writer.BytesCommitted + writer.BytesPending - start;
+            }
+            if (streamId is not null) writer.WriteEndObject();
+        });
+        if (!route.Method.ResponseNullable && message.AsSpan((int)start, (int)length).SequenceEqual("null"u8))
+            throw UnexpectedNullResponse();
+        return message;
+    }
+
     internal sealed class OutputStream(Call call, string id, JsonRpcBridgeOptions options, Route route,
         Session session, CancellationToken inputEnded)
     {
@@ -409,20 +439,7 @@ public sealed partial class JsonRpcBridgeDispatcher
         }
 
         internal ValueTask SendItemAsync(ReadOnlyMemory<byte> item, CancellationToken token)
-        {
-            var message = Message(Limit, default, writer =>
-            {
-                writer.WriteString("method", "$/stream/item");
-                writer.WriteStartObject("params");
-                writer.WriteString("streamId", id);
-                writer.WriteNumber("seq", _sequence);
-                writer.WritePropertyName("data");
-                StreamingJsonSharpPackTranscoder.TranscodeBinaryToJson(
-                    item.Span, route.Schema, route.Method.ResponseTypeIndex, writer);
-                writer.WriteEndObject();
-            });
-            return session.SendAsync(message, token, item: this);
-        }
+            => session.SendAsync(ResponseMessage(Limit, default, route, item, id, _sequence), token, item: this);
 
         internal void CommitItem() => _sequence++;
 

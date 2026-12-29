@@ -56,10 +56,14 @@ internal sealed partial class SharpLinkClient
                 deadlineCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             var token = deadlineCancellation?.Token ?? cancellationToken;
             var context = CreateTypedStreamingContext(method, control, token);
+            // An Around stage can wrap the returned source or short-circuit before
+            // reaching the transport. Capture each forwarded replacement at next.
+            var output = chain.HasResponseMessages
+                ? new OutputInterceptorState(context.DeadlineSink, context.Call.Metadata) : null;
             var terminal = new TypedOutputTerminal<TRequest, TResponse, TStreams>(
                 this, method, requestCodec, responseCodec, streams, control, token);
             var opening = InvokeTypedGeneratedAsync<TRequest, IAsyncEnumerable<TResponse>, TypedOutputTerminal<TRequest, TResponse, TStreams>>(
-                chain, request, requestCodec, context, terminal);
+                chain, request, requestCodec, output is null ? context : context with { DeadlineSink = output }, terminal);
             IAsyncEnumerable<TResponse> source;
             if (opening.IsCompleted || (!control.Deadline.HasValue && !token.CanBeCanceled))
             {
@@ -77,6 +81,13 @@ internal sealed partial class SharpLinkClient
             token.ThrowIfCancellationRequested();
             if (source is null)
                 throw new SharpLinkException(SharpLinkErrorCode.Internal, "An intercepted RPC output stream was null.");
+            if (output is not null)
+            {
+                context = context.WithMetadata(output.Metadata);
+                // An earlier stage may retain its own context beyond the call.
+                output.Metadata = null;
+            }
+
             // The stock dispatcher already arbitrates deadlines and cancellation while it
             // waits for frames. Only a replacement source can need a separate wait.
             var transportOwnsWait = source is TypedOutputTerminal<TRequest, TResponse, TStreams>.DeferredOutput;

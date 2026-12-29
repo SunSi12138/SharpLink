@@ -189,7 +189,8 @@ internal sealed partial class ContractSource(SharpLinkContractSchema schema, Con
         {
             Identifier(field.Name);
             Require(field.Name != name, "A member cannot have the name of its DTO.");
-            var payload = Resolve(field.TypeIndex);
+            // Dto already resolved and checked this tagged member's framing.
+            var payload = _payloads[field.TypeIndex];
             Line($"{indent}    [global::SharpLink.Sdk.RpcMember({field.FieldId.ToString(Invariant)})]");
             if (field.IsRequired)
                 Line(indent + "    [global::SharpLink.Sdk.RpcRequired]");

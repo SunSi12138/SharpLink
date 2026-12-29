@@ -79,6 +79,33 @@ internal sealed partial class SharpLinkServer
         }
     }
 
+    private static void CancelInboundCall(ServerCallCancellationLease callLease,
+        ProtocolV2CancelReason cancelReason, bool dispatchPeerCalls)
+    {
+        if (!callLease.TryAcquire())
+            return;
+
+        var releaseLease = true;
+        try
+        {
+            // Both Peer readers must keep accepting frames while a token
+            // callback synchronously calls the other endpoint. Only defer
+            // notification, never the terminal decision for subsequent frames.
+            callLease.State.TryCancel(ServerCallTerminationMapper.MapRemoteCancellationReason(cancelReason),
+                signalCancellation: !dispatchPeerCalls, out var notifyCancellation);
+            if (notifyCancellation)
+            {
+                QueueInboundCancellation(callLease);
+                releaseLease = false;
+            }
+        }
+        finally
+        {
+            if (releaseLease)
+                callLease.ReleaseUse();
+        }
+    }
+
     private static void QueueInboundCancellation(ServerCallCancellationLease callLease)
     {
         // Keep the captured lease in the notification path, not in every frame check.
@@ -359,19 +386,8 @@ internal sealed partial class SharpLinkServer
                                     if (requestCancellationMap.TryCapture(
                                             cancelRequestId,
                                             static (requestId, state) => state.CaptureLease(requestId),
-                                            out var callLease) &&
-                                        callLease.TryAcquire())
-                                    {
-                                        try
-                                        {
-                                            callLease.State.TryCancel(
-                                                ServerCallTerminationMapper.MapRemoteCancellationReason(cancelReason));
-                                        }
-                                        finally
-                                        {
-                                            callLease.ReleaseUse();
-                                        }
-                                    }
+                                            out var callLease))
+                                        CancelInboundCall(callLease, cancelReason, connection.DispatchPeerCalls);
                                     break;
                                 case ProtocolV2FrameType.StreamData:
                                     await DispatchStreamChunkAsync(

@@ -45,6 +45,7 @@ public sealed class CliProduct
     [RpcMember(8), RpcRequired] public string Label { get; set; } = "";
     [RpcMember(12)] public byte[]? Bytes { get; set; }
     [RpcMember(21)] public Dictionary<string, string?>? Tags { get; set; }
+    [RpcMember(22)] public CliState? State { get; set; }
 }
 
 [RpcContract, SharpLinkDiscoverable(Version = "ignored\n#error ignored")]
@@ -92,6 +93,44 @@ public sealed class SharpLinkCliTests
         Check(calculator.Contains("[global::SharpLink.Sdk.Idempotent]", StringComparison.Ordinal));
         Check(calculator.Contains("global::System.Threading.CancellationToken cancellationToken = default",
             StringComparison.Ordinal));
+    }
+
+    [Test]
+    public void PullChecksNullableEnumFramingAndItsFixedMemberSignature()
+    {
+        var schema = Read<ICliProducts>();
+        var dto = schema.Types.Single(t => t.Name == typeof(CliProduct).FullName);
+        var state = dto.Fields!.Single(f => f.FieldId == 22);
+        var nullable = schema.Types[state.TypeIndex];
+        Check(state.IsNullable && !state.IsLengthDelimited && nullable.Kind == SchemaTypeKind.BuiltInNullable);
+        Check(schema.Types[nullable.ElementTypeIndex].Kind == SchemaTypeKind.Enum);
+        var text = ContractSource.Generate(schema);
+        Check(text.Contains("[global::SharpLink.Sdk.RpcMember(22)]", StringComparison.Ordinal));
+        Check(text.Contains("public global::SharpLink.IntegrationTests.CliState? State", StringComparison.Ordinal));
+        Check(text.Contains("Complete = 18446744073709551615,", StringComparison.Ordinal));
+        Reject(schema with { Enums = null });
+        var declaration = schema.Enums!.Single();
+        Reject(schema with { Enums = [declaration with { Members = [new("Ready", "2")] }] });
+        foreach (var invalid in new[] { state with { IsNullable = false }, state with { IsLengthDelimited = true } })
+        {
+            var fields = dto.Fields!.Select(f => f.FieldId == 22 ? invalid : f).ToArray();
+            Reject(schema with { Types = schema.Types.Select(t => t == dto ? t with { Fields = fields } : t).ToArray() });
+        }
+    }
+
+    [Test]
+    public void PullDoesNotReuseATaggedNullableEnumAsAStandaloneCodec()
+    {
+        var schema = Read<ICliRoundTrip>();
+        var dto = schema.Types.Single(t => t.Name == typeof(CliProduct).FullName);
+        var state = dto.Fields!.Single(f => f.FieldId == 22);
+        // ProductAsync resolves its request DTO first. Reuse the very same
+        // index as its response to exercise the already-populated type cache.
+        var methods = schema.Methods.Select(m => m.Name == nameof(ICliRoundTrip.ProductAsync)
+            ? m with { ResponseTypeIndex = state.TypeIndex, ResponseNullable = true } : m).ToArray();
+        try { ContractSource.Generate(schema with { Methods = methods }); }
+        catch (InvalidDataException error) when (error.Message == "Inconsistent nullable codec.") { return; }
+        throw new InvalidOperationException("Expected a standalone nullable enum codec rejection.");
     }
 
     [Test]
