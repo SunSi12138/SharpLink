@@ -102,12 +102,11 @@ internal sealed partial class SharpLinkClient
         HandshakeBinding[] declarations)
     {
         var maximum = _protocolOptions.MaxHandshakeBindEntries;
-        // The remote ceiling is unknown until the response. Only piggyback a
-        // prefix whose request AND successful reply fit the smallest legal
-        // frame. Leave the original credentials and advertised limit intact.
-        // A larger base handshake needs a peer that accepts it, and carries
-        // no extension. Remaining contracts bind under the negotiated limit.
-        const int bootstrapLimit = SharpLinkProtocolOptions.MinMaxFramePayloadBytes;
+        // Negotiation has not happened yet. Spend only the known common budget,
+        // including authentication and the worst successful reply. Never retry
+        // a rejected handshake or silently change the advertised frame limit.
+        var bootstrapLimit = Math.Min(request.MaxFramePayloadBytes,
+            _protocolOptions.KnownPeerHandshakeFramePayloadBytes);
         var available = bootstrapLimit - ProtocolV2PayloadCodec.GetRequestBytes(request) -
             HandshakeOffer.PrefixBytes;
         var responseBytes = bootstrapLimit - ProtocolV2PayloadCodec.GetResponseBytes(null) -

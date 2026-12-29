@@ -8,6 +8,7 @@
 | --- | --- |
 | 4.0 和 4.1 混跑 | [握手](protocol-v3.md)只启用双方支持的可选能力。旧端仍使用原有的 Schema 和 GoAway 布局。保持兼容模式，等两端都升级后再要求[严格可移植模式](portable-wire-profile.md)。 |
 | 跨语言数据 | 新契约可使用 [PortableTimestamp 和 PortableUuid](portable-scalars.md)。改动原契约的字段类型会改变线格式，需并行提供旧契约，直到旧调用方全部退出。 |
+| 多连接均衡 | 启用 `BalancePreparedEndpoints` 并按需绑定时，在握手中已获同一契约授权的新连接就绪后可直接参与选路。严格代理和手动 `PrepareAsync` 的代理保留原准备快照。 |
 | 连接替换 | [WaitForReconnect](client-reconnect-policy.md#等待替代连接) 默认关闭。启用后，自动绑定等待替代连接也消耗原始调用预算。已发送的请求和已打开的流不会迁移。 |
 | 双向调用 | 在[需要传播截止时间的端点](peer-rpc.md)显式启用 `UsePeerDeadlinePropagation`。调用预算随处理时间递减，认证、元数据和取消令牌仍分别配置。 |
 | 多端点进程 | [共享运行时](shared-runtime-context.md)由应用或宿主容器管理。先停用所有使用它的端点，再释放共享资源。未指定上下文的端点保持各自独立。 |
@@ -166,6 +167,10 @@ if (server.Peers.TryGetSessionById(sessionId, out var peer) && peer is not null)
 
 在相同契约 ID 下，旧调用方声明的方法 ID 和签名哈希都匹配时，新服务可以增加方法。已生成的签名包含载荷 Codec 身份。删除方法、改变调用形态或更改原有 DTO 的位置编码不能靠灰度兼容。需要改变数据布局时，引入新 DTO 和新方法，或显式设计兼容 Codec 并重新生成。
 
+从 4.1 起，若契约和服务分开部署，服务端可先保留 R1 的纯契约程序集，再调用 `server.RegisterAssembly(candidateContracts)` 注册 R2 的纯契约程序集。两者使用不同的程序集指纹。让候选服务在自己的加载上下文中解析到 R2 契约，再用下列步骤发布服务。单独注册契约不会改变已有服务的路由。重复加载同一指纹仍会返回 `ContractConflict`。共享契约删除方法或改变方法签名时，注册会返回 `MethodConflict`，可通过 `Error.MethodId` 和 `Error.MethodName` 定位。
+
+例如，R2 为同一接口新增批量方法后，旧代理仍只能使用原有方法，R2 代理可以同时调用原方法和批量方法。两套服务分别释放时，先注销对应服务程序集，待依赖方释放后再注销其契约程序集。可参考[跨指纹演进测试](../test/SharpLink.IntegrationTests/RuntimeAssemblyIntegrationTests.ContractEvolution.cs)。
+
 以下步骤针对已注册的动态服务程序集，使用 `SharpLink.Server` 和 `SharpLink.Client` 命名空间中的扩展方法。新实现来自本地可信部署，服务依赖必须仍可解析。同一个服务组只能同时保留主代和一个候选代。普通 `ReplaceAssemblyAsync` 仍会在发布时开始排空原代。
 
 1. 服务端调用 `var staged = await server.StageCanaryAsync(primary, candidate);`。检查 `staged.Succeeded` 和 `staged.Error`。成功后现有主代路由继续可用，新代出现在版本清单中。
@@ -180,7 +185,7 @@ if (server.Peers.TryGetSessionById(sessionId, out var peer) && peer is not null)
    ```
 
 3. 观察错误率、延迟和在途流，再把权重调到 50、100。需要回滚时调用 `router.RollbackToPrimary()`，后续请求立即在本地选择主代，已经发出的请求继续使用原代。也可实现 `ISharpLinkGenerationRouter.UseCanary`，按元数据或本地健康信号选择。
-4. 确认各连接可以放弃旧代后，逐一检查 `await client.PromoteCanaryAsync(contractId, ct)` 的返回值。然后在服务端调用 `await server.UnregisterAssemblyAsync(primary, gracefulTimeout, ct)`。排空超过宽限期时框架会请求取消剩余调用。检查 `ReferencesReleased`、`RemainingCalls` 和 `RemainingStreams`，释放应用持有的旧实例、类型及程序集引用后，再卸载可回收的加载上下文。
+4. 确认各连接可以放弃旧代后，逐一检查 `await client.PromoteCanaryAsync(contractId, ct)` 的返回值。等旧代准入队列排空后，在服务端调用 `await server.UnregisterAssemblyAsync(primary, gracefulTimeout, ct)`。排空超过宽限期时框架会请求取消剩余调用。检查 `ReferencesReleased`、`RemainingCalls` 和 `RemainingStreams`，释放应用持有的旧实例、类型及程序集引用后，再卸载可回收的加载上下文。
 5. 若决定放弃候选，在提升前将流量回滚，逐一调用并检查 `DiscardCanaryAsync`，再在服务端注销 `candidate`。提升或撤销旧代路由后，仅调整权重已无法恢复旧实现。
 
 需要在目录变化时自动尝试绑定，可提前对已准备的契约调用 `client.WatchCanary(contractId, router)`。通知只触发本地策略下的后台尝试，必要时用显式准备核对结果。主代被撤销时，已经由本地授权并绑定的候选可以接管，故应在各调用方确认切流后才注销主代。同一程序集提供多个服务时要覆盖所有相关契约。使用这条灰度流程时，客户端无需调用 `JoinVersionChangeAsync`。

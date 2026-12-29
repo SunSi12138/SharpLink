@@ -104,6 +104,44 @@ public sealed class ResponseMetadataIntegrationTests
         Require(stage.Take().ResponseHeaders?[0].Value == "ack");
     }
 
+    [Test]
+    public async Task ReverseClientObservesErrorHeadersTrailersAndFollowingAck()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = guard.Token;
+        var ready = new TaskCompletionSource<IPeerSession>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stage = new ObserveResponses();
+        var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
+            .AddPeerInterceptor(stage)
+            .OnPeerConnected(peer => { ready.TrySetResult(peer); });
+        var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
+        await using var server = listener.Build();
+        await server.StartAsync(ct);
+        await using var client = SharpLinkClientBuilder.Create().UseRequestTimeout().UseTcp("127.0.0.1", port)
+            .AddService<IResponseMetadataProbe>(new Probe("reverse-error")).Build();
+        await client.ConnectAsync(ct);
+        var proxy = (await ready.Task.WaitAsync(ct)).GetProxy<IResponseMetadataProbe>();
+        try
+        {
+            await proxy.EchoAsync(2).AsTask().WaitAsync(ct);
+            throw new InvalidOperationException("Expected a reverse unary error.");
+        }
+        catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.InvalidArgument) { }
+        var unary = stage.Take();
+        Require(unary.ResponseHeaders?[0].Value == "reverse-error" && unary.ResponseTrailers is null);
+        try
+        {
+            await foreach (var _ in proxy.DownloadAsync().WithCancellation(ct)) { }
+            throw new InvalidOperationException("Expected a reverse stream error.");
+        }
+        catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.InvalidArgument) { }
+        var stream = stage.Take();
+        Require(stream.ResponseTrailers?[0].Value == "reverse-error" && stream.ResponseHeaders is null);
+        await proxy.AcknowledgeAsync().AsTask().WaitAsync(ct);
+        var ack = stage.Take();
+        Require(ack.ResponseHeaders?[0].Value == "ack" && ack.ResponseTrailers is null);
+    }
+
     private sealed class ObserveResponses : ISharpLinkInterceptor
     {
         private readonly ConcurrentQueue<SharpLinkInvocationObservation> _calls = new();

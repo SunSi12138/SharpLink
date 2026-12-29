@@ -3,7 +3,7 @@ using System.Reflection;
 namespace SharpLink.Server;
 
 /// <summary>Stages a second, compatible service generation without closing existing bindings.</summary>
-public static class SharpLinkServerCanaryExtensions
+public static partial class SharpLinkServerCanaryExtensions
 {
     /// <summary>
     /// Publishes the candidate in the version inventory and broadcasts a catalog change.
@@ -31,25 +31,40 @@ internal sealed partial class ServiceRegistration
 {
     private SharpLinkGeneratedContractDescriptor _contractDescriptor = null!;
     private RpcHash128? _previousFingerprint;
+    private HashSet<long>? _previousMethods;
 
     internal long GenerationContractId => _contractDescriptor.ContractId;
 
     internal bool AcceptsGenerationFingerprint(RpcHash128 hash)
         => RegisteredContractFingerprint == hash || _previousFingerprint == hash;
 
+    // Legacy fixed-length Bind has no method vector. Grant just the methods
+    // of the fingerprint it presented, even after the primary has unloaded.
+    internal HashSet<long>? GetPreviousMethods(RpcHash128 hash)
+        => _previousFingerprint == hash ? _previousMethods : null;
+
+    internal static bool PreservesMethods(SharpLinkGeneratedContractDescriptor primary,
+        SharpLinkGeneratedContractDescriptor candidate)
+    {
+        if (primary.Methods.Count == 0 || candidate.Methods.Count < primary.Methods.Count ||
+            primary.Methods.Any(static method => method.SignatureHash == 0) ||
+            candidate.Methods.Any(static method => method.SignatureHash == 0))
+            return false;
+        var required = primary.Methods.ToDictionary(static method => method.MethodId, static method => method.SignatureHash);
+        var available = candidate.Methods.ToDictionary(static method => method.MethodId, static method => method.SignatureHash);
+        return DualGenerationCanaryRouter.IsAdditiveMethodCompatible(required, available);
+    }
+
     // Only scalar wire identities may survive the previous registration's release.
     internal bool PreserveMethodsOf(ServiceRegistration primary)
     {
         if (RegisteredContractFingerprint != primary.RegisteredContractFingerprint)
         {
-            var required = primary._contractDescriptor.Methods.ToDictionary(
-                static method => method.MethodId, static method => method.SignatureHash);
-            var available = _contractDescriptor.Methods.ToDictionary(
-                static method => method.MethodId, static method => method.SignatureHash);
-            if (required.Count == 0 || required.ContainsValue(0) ||
-                !DualGenerationCanaryRouter.IsAdditiveMethodCompatible(required, available))
+            if (!PreservesMethods(primary._contractDescriptor, _contractDescriptor))
                 return false;
             _previousFingerprint = primary.RegisteredContractFingerprint;
+            if (primary.PreparedMethods.Count < PreparedMethods.Count)
+                _previousMethods = new(primary.PreparedMethods.Keys);
         }
         return true;
     }
@@ -129,6 +144,20 @@ internal sealed partial class SharpLinkServer
         return true;
     }
 
+    // A paired release closes lookup immediately but does not revoke earlier
+    // heads that already borrowed this binding on the same ordered connection.
+    private void ReleaseClientBinding(ServerPreparedBindings bindings, long token)
+    {
+        lock (_registryGate)
+        {
+            SharpLinkDynamicModule? survivor = null;
+            if (_canaries.Count != 0 && bindings.TryResolve(token, out var service) &&
+                service.Module is { } module && _canaries.TryGetValue(module, out var pair))
+                survivor = ReferenceEquals(module, pair.Primary) ? pair.Candidate : pair.Primary;
+            bindings.Release(token, survivor);
+        }
+    }
+
     private void FinishCanaryLocked(SharpLinkDynamicModule retiring)
     {
         if (!_canaries.TryGetValue(retiring, out var pair))
@@ -149,6 +178,7 @@ internal sealed partial class SharpLinkServer
             _detachedModuleServices.Remove(pair.Primary, out _);
             Volatile.Write(ref _services, snapshot);
         }
+        RemoveBindingPoliciesLocked(pair.Candidate);
         _canaries.Remove(pair.Primary);
         _canaries.Remove(pair.Candidate);
     }

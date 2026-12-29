@@ -23,7 +23,7 @@ dotnet run --project samples/PeerRpc/PeerRpc.csproj
 
 ## 启用双向调用
 
-拨号端用 `SharpLinkClientBuilder.AddService<ISensor>(sensor)` 注册反向服务。监听端用 `SharpLinkServerBuilder.AddService<IHub>(hub)` 注册正向服务，再调用 `EnablePeerRpc()` 或 `OnPeerConnected(...)`。监听端配置 `UsePeerAuthenticator(...)` 或 `UsePeerDeadlinePropagation()` 也会启用 Peer 协商。只在监听端调用 `AddService` 不会开启反向调用。
+拨号端用 `SharpLinkClientBuilder.AddService<ISensor>(sensor)` 注册反向服务。监听端用 `SharpLinkServerBuilder.AddService<IHub>(hub)` 注册正向服务，再调用 `EnablePeerRpc()` 或 `OnPeerConnected(...)`。监听端配置 `UsePeerAuthenticator(...)`、`AddPeerInterceptor(...)`、`UsePeerInboundConcurrency(...)` 或 `UsePeerDeadlinePropagation()` 也会启用 Peer 协商。只在监听端调用 `AddService` 不会开启反向调用。
 
 双方都启用后，[Protocol v3](protocol-v3.md) 才会协商反向调用能力。拨号端至少要注册一个反向服务，单独配置验证器或拦截器不会发起协商。只有一端启用时，仍可使用正向 RPC。监听端没有启用 Peer 时，访问 `server.Peers` 会抛出 `NotSupportedException`。
 
@@ -96,7 +96,17 @@ await foreach (var value in sensor.ReadAsync(cancellationToken))
 
 正向调用可通过 `client.CreateProxy<T>(new RpcProxyOptions { Metadata = metadata }).Service` 发送请求元数据。处理器从 `call.Metadata` 读取。监听端的 `peer.GetProxy<T>()` 当前没有选项参数，需要传给反向服务的业务字段应写进契约。正向请求的元数据和身份不会随反调自动复制。
 
-处理器可以在返回单次响应前调用一次 `call.SetResponseHeaders(...)`，或在结束输出流前调用一次 `call.SetResponseTrailers(...)`。普通客户端可通过调用拦截器中的 `next.Observe()` 读取响应头或流结束后的尾部元数据。反向代理没有公开的调用方观察器配置入口。拨号端的 `AddPeerInterceptor` 配置的是反向服务的接收管道。
+处理器可以在返回单次响应前调用一次 `call.SetResponseHeaders(...)`，或在结束输出流前调用一次 `call.SetResponseTrailers(...)`。普通客户端可通过调用拦截器中的 `next.Observe()` 读取响应头或流结束后的尾部元数据。反向代理也可在监听端用 `AddPeerInterceptor` 注册调用方观察器，拨号端的同名方法配置反向服务的接收管道。两端均接受 `ISharpLinkInterceptor` 和 `SharpLinkInterceptorRegistration`，按注册顺序装入各自的反向管道。原有 `AddInterceptor` 只影响正向调用。
+
+```csharp
+// 仅处理反向调用。监听端改写发出的请求，拨号端改写服务返回的流元素。
+listener.AddPeerInterceptor(SharpLinkInterceptorRegistration.Request<int>(
+    static (value, _) => Math.Max(0, value)));
+dialer.AddPeerInterceptor(SharpLinkInterceptorRegistration.ResponseMessages<int>(
+    static (value, _) => Math.Min(100, value)));
+```
+
+物理会话代理与按身份选路的代理都使用选中连接的反向管道。多个连接可能并发使用同一个拦截器实例，实例中的可变状态需要同步。
 
 示例把正向调用的 `CancellationToken` 和 `call.ParentDeadline` 分别传给反向方法。前者传播取消，后者限制子调用的剩余时间。只传截止时间不会传递取消令牌。反向代理的单次请求响应调用（Unary）默认超时为 30 秒。方法上指定的超时会替代默认值，可以长于 30 秒。流式调用和 OneWay 默认不套用这个时长，需用方法超时、父调用截止时间或取消令牌限制等待。传入父调用截止时间后，子调用还受父调用剩余时间限制。
 
@@ -112,8 +122,8 @@ listener.UsePeerDeadlinePropagation();
 dialer.UsePeerDeadlinePropagation();
 ```
 
-- 监听端的处理器通过发起请求的那条 `IPeerSession` 反调时，自动继承剩余时间。调用其他会话仍按各自超时策略执行。
-- 拨号端的反向处理器通过同一个客户端实例发起新调用时，自动继承剩余时间。使用连接池时，普通代理仍按原策略选路。只配置此选项不会暴露拨号端服务。
+- 监听端通过原会话反调时自动继承剩余时间。通过同一监听端的另一条连接反调时，只有双方都经过认证、`Subject` 非空白且 `Subject` 与 `TenantId` 分别完全相同才继承。身份比较区分大小写，取自连接认证结果。作用域仍由代理选路和服务授权分别检查。匿名会话互相隔离。
+- 拨号端的反向处理器通过同一个客户端实例发起新调用时，自动继承剩余时间。使用连接池时，普通代理仍按原策略选路。需要区分不同监听端的预算时，请使用独立的客户端实例。只配置此选项不会暴露拨号端服务。
 - 运行时取自动继承的截止时间、显式 `call.ParentDeadline` 和本次调用选定超时中最早的期限。例如设备给请求 20 秒，中心处理 2 秒再反调，设备收到的预算最多 18 秒。设备又处理 3 秒再调用中心，最多剩 15 秒。延迟枚举输出流也消耗预算。根调用没有截止时间时，需设置方法或客户端超时才能保证有界等待。
 - 自动继承跟随 .NET 的 `ExecutionContext`，在处理器及其流执行结束后失效。手动切到不传递执行上下文的工作队列时，请继续显式传递 `call.ParentDeadline`。取消令牌、凭据和元数据始终由调用方单独处理。
 
@@ -128,19 +138,31 @@ dialer.UseRuntime(options => options.FlowControl.MaxConcurrentCallsPerConnection
 
 双向重入时，处理中的调用继续占用槽位。满槽后新请求会收到 `ResourceExhausted`，详情为 `PerConnectionCallCapacity`。OneWay 没有业务响应，拒绝记录在接收端。已有调用的响应、取消、流量控制和健康检查不需要额外的业务槽位。
 
-同一设备能建立多条连接时，可在监听端按认证身份合并计数。以下配置要求已启用认证，且 `Subject` 能唯一标识设备。
+4.1 新增可选的 `UsePeerInboundConcurrency`。设备使用连接池时，单条连接的限制无法约束整个池。下例给每个身份最多 4 个并发入站调用，同时允许最多 128 个身份持有调用槽。
 
 ```csharp
-listener.UseAdmissionControl(rules => rules.UsePartition(
-    call => call.AuthenticationContext?.Subject,
-    partition => partition.UseConcurrency(4)));
+listener.UsePeerInboundConcurrency(maxConcurrentCallsPerPeer: 4, maxActivePeers: 128);
+dialer.UsePeerInboundConcurrency(maxConcurrentCallsPerPeer: 4, maxActivePeers: 128);
 ```
+
+- 监听端按正向认证结果处理该监听端的全部入站请求，包括未协商反向调用的连接。拨号端按 `UsePeerAuthenticator` 的反向认证结果合并同一客户端实例内的连接。两个方向各自计数。
+- 只有认证结果中非空白的 `Subject` 和完全匹配的 `TenantId` 才能跨连接合并。两项均区分大小写。声明、请求元数据和对端地址均不参与分组。匿名连接及缺少有效 `Subject` 的连接分别占用一个身份名额。需要限制单一设备开多条连接时，请要求认证并提供稳定、唯一的设备标识。
+- 两个参数都必须为正数，`maxActivePeers` 默认 1024。已有身份达到调用上限时返回 `ResourceExhausted`，详情为 `AdmissionConcurrency`。身份名额用尽时，新身份收到 `AdmissionPartitionCapacity`。最后一个调用归还槽位时立即释放身份名额。
+- 这项限制与连接、服务端和常规准入限制同时生效。请求通过常规准入后才会申请调用槽，聚合上限本身不排队。重入链上的每个入站调用都需要独立的槽。超过限额的子调用会被拒绝，已在途调用的响应仍能交付。
 
 拨号端用 `UsePeerAdmissionControl` 配置反向服务的[准入规则](admission-control.md)，每条连接分别创建控制器。并发规则默认不排队，超额时返回 `ResourceExhausted`，详情为 `AdmissionConcurrency`。开启排队时请设置有限的 `MaxQueueDelay`，同时为重入链设置截止时间。
 
-反向 Unary 通过准入检查后，会先保留调用参数，再由工作线程执行处理器。参数副本占用拨号端的 `MaxDecodedBytesInFlightPerServer` 预算。预算不足时，调用方收到带 `ServerDecodedBytes` 详情的 `ResourceExhausted`。处理器完成、取消或抛错后，运行时归还这部分容量。
+双方协商启用 Peer RPC 后，两个方向的请求都在通过准入检查后交给线程池执行。即使服务工厂、调用拦截器或处理器在入口处同步等待对端返回，读循环也能继续接收嵌套请求和响应。这同样适用于流式调用和 OneWay。建议优先使用 `await`，减少等待时占用的工作线程。只在一端开启 Peer RPC 时，普通调用沿用原来的执行路径。
+
+接收端会在调度前保留调用参数，参数副本占用该端的 `MaxDecodedBytesInFlightPerServer` 预算。已解压的请求复用原有缓冲区和预算。预算不足时，需要响应的调用会收到带 `ServerDecodedBytes` 详情的 `ResourceExhausted`。运行时在处理结束后归还容量，调用方取消等待时，仍在执行的处理器会继续占用容量。
 
 反向接收缓冲有独立的容量限制。触及暂停阈值的完整帧仍会交给反向接收端，正向响应和流控帧可以继续通过。如果反向缓冲尚未恢复就又收到完整反向帧，运行时会关闭共享连接。发送大参数时，应限制并发反调数，并结合[容量选项](limits-and-tuning.md)评估突发流量。
+
+## 发送优先级与队列容量
+
+两个方向共用一个物理写入者。反向发送分别为控制帧、Unary 回包、请求与流数据保留三个转发位置，每个位置最多有一个帧等待物理队列接纳或刷出。普通配额用尽时，控制帧和回包仍能使用各自的预留容量。取消可以越过无关请求，但要等本次请求和此前的窗口更新。流数据与流结束帧按顺序发送。排空会等待已提交的物理写入完成。
+
+Peer 端点的 `MaxSendQueueBytes` 小于 32 KiB 时，两份预留各为总上限的四分之一（向下取整，最多 4 KiB）。小队列为空时仍可单独接纳一个超限帧。预留放不下整帧、单个大帧占满队列或底层写入本身停滞时，其他帧仍需等待。应给预期回包和控制帧留足空间。
 
 ## 区分调用角色和建连角色
 

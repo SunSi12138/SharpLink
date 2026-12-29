@@ -17,10 +17,12 @@ internal sealed partial class RpcSession
             _ => _normalQueueLimit
         };
 
+        private bool AllowsSingleOversizedFrame => _maxQueuedBytes < 32 * 1024;
+
         private bool ExceedsLaneCapacity(OwnedFrame frame)
         {
             var limit = QueueLimit(frame.Priority);
-            return limit != _maxQueuedBytes && frame.Length > limit;
+            return limit != _maxQueuedBytes && frame.Length > limit && !AllowsSingleOversizedFrame;
         }
 
         private bool TryPublishFrame(OwnedFrame frame)
@@ -31,7 +33,8 @@ internal sealed partial class RpcSession
             // Cancel uses reserved control bytes but must follow its request.
             var queue = frame.Priority switch
             {
-                RpcFramePriority.Control when !frame.IsOrderedCancel => _progressQueue,
+                RpcFramePriority.Control when !frame.IsOrderedCancel ||
+                    _session.ReverseTransport is not null || _session.PeerTransport is not null => _progressQueue,
                 RpcFramePriority.UnaryResponse => GetLane(ref _responseQueue),
                 RpcFramePriority.BulkStream => GetLane(ref _bulkQueue),
                 _ => _normalQueue
@@ -56,7 +59,7 @@ internal sealed partial class RpcSession
         }
 
         private bool HasNormalFrames() =>
-            _normalQueue.Reader.TryPeek(out _) ||
+            _staged?.First is not null || _normalQueue.Reader.TryPeek(out _) ||
             Volatile.Read(ref _responseQueue)?.Reader.TryPeek(out _) == true ||
             Volatile.Read(ref _bulkQueue)?.Reader.TryPeek(out _) == true;
 
@@ -68,10 +71,12 @@ internal sealed partial class RpcSession
             var bulk = Volatile.Read(ref _bulkQueue);
             OwnedFrame head = default;
             var hasBulk = bulk is not null && bulk.Reader.TryPeek(out head);
+            if (_staged?.First?.Value.IsOrderedCancel == true)
+                return TryReadRequest(out frame);
             var replies = Volatile.Read(ref _responseQueue);
             if (replies is not null && replies.Reader.TryRead(out frame))
                 return true;
-            if (_normalQueue.Reader.TryRead(out frame))
+            if (TryReadRequest(out frame))
                 return true;
             if (!hasBulk)
                 return false;

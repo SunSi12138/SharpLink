@@ -47,6 +47,7 @@ internal sealed partial class ServerConnectionState
     {
         _plainRequestPermitAdmission = plainRequestPermitAdmission;
         Session = session ?? throw new ArgumentNullException(nameof(session));
+        PreparedBindings = new(Session.RuntimeContext.Protocol.MaxMethodRoutesPerConnection);
         GeneratedBridge = generatedBridge ?? throw new ArgumentNullException(nameof(generatedBridge));
         CallCancellations = callCancellations ?? throw new ArgumentNullException(nameof(callCancellations));
         _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
@@ -65,7 +66,7 @@ internal sealed partial class ServerConnectionState
     // Set once before any handshake, overflow or cold binding can install a route.
     internal bool PortableOnly { get; set; }
     internal Guid VersionSessionIdentity { get; } = Guid.NewGuid();
-    internal ServerPreparedBindings PreparedBindings { get; } = new();
+    internal ServerPreparedBindings PreparedBindings { get; }
 
     internal IRpcGeneratedServerBridge GeneratedBridge { get; }
 
@@ -193,14 +194,16 @@ internal sealed partial class ServerConnectionState
 
         if (Interlocked.Increment(ref _activeCalls) > maxConcurrentCalls)
         {
-            Interlocked.Decrement(ref _activeCalls);
+            ReleaseCall();
             return false;
         }
 
         if (LifecycleState == ServerConnectionLifecycleState.Ready)
             return true;
 
-        Interlocked.Decrement(ref _activeCalls);
+        // MarkDraining may have observed this provisional slot as the last
+        // outstanding call. Signal the same drain fence as a normal completion.
+        ReleaseCall();
         return false;
     }
 

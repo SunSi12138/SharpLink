@@ -145,7 +145,10 @@ internal sealed partial class ServerCallCancellationState : IDisposable
 
     public bool IsAbandoned => Reason is not (ServerCallCancellationReason.None or ServerCallCancellationReason.Completed);
 
-    internal bool HasPayloadOwnerForDiagnostics => Volatile.Read(ref _payloadOwner) is not null;
+    // Compressed requests attach their decoded payload before invocation. Its
+    // byte permit follows this physical owner through asynchronous dispatch.
+    internal bool OwnsDecodedPayload => Volatile.Read(ref _payloadOwner) is not null;
+    internal bool HasPayloadOwnerForDiagnostics => OwnsDecodedPayload;
 
     // Read under this generation's acquired call lease. Dynamic execution attaches
     // before admission to user code and cannot detach while the call is pinned.

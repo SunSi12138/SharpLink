@@ -36,21 +36,15 @@ public sealed partial class SharpLinkDynamicClient
     private SharpLinkDynamicClient(SharpLinkClient client, SharpLinkSchemaEntry entry, SharpLinkContractSchema schema)
     {
         Schema = schema;
-        var descriptors = new SharpLinkGeneratedMethodDescriptor[schema.Methods.Count];
+        _channel = client.CreateSchemaChannel(entry, schema, out var descriptors);
         var methods = new Method[descriptors.Length];
         for (var i = 0; i < methods.Length; i++)
         {
             var method = schema.Methods[i];
-            var invocation = Describe(schema, method);
-            descriptors[i] = new(method.Name, TypeName(method.RequestTypeIndex), TypeName(method.ResponseTypeIndex),
-                method.SignatureHash.ToString("x16", System.Globalization.CultureInfo.InvariantCulture), invocation)
-            { SignatureHash = method.SignatureHash };
-            methods[i] = new(method, invocation, new ValueCodec(schema, method.ResponseTypeIndex, method.ResponseNullable));
+            methods[i] = new(method, descriptors[i].Invocation,
+                new ValueCodec(schema, method.ResponseTypeIndex, method.ResponseNullable));
         }
         _methods = methods.ToFrozenDictionary(static method => method.Schema.Name, StringComparer.Ordinal);
-        _channel = client.CreateSchemaChannel(entry.ContractName, entry.ContractId, entry.AssemblyHash, descriptors);
-
-        string TypeName(int index) => index < 0 ? "" : schema.Types[index].Name;
     }
 
     /// <summary>Resolves a fully qualified or unambiguous short contract name using authorized discovery.</summary>
@@ -98,9 +92,6 @@ public sealed partial class SharpLinkDynamicClient
         var schema = SharpLinkSchemaCodec.Decode(document.Utf8Json.Span);
         var entry = document.Entry;
         ArgumentNullException.ThrowIfNull(entry);
-        var name = schema.Namespace.Length == 0 ? schema.ContractName : schema.Namespace + "." + schema.ContractName;
-        if (entry.ContractId != schema.ContractId || entry.ContractName != name || entry.AssemblyHash.IsEmpty)
-            throw Mismatch("The schema identity does not match its discovery entry.");
         return new SharpLinkDynamicClient(native, entry, schema);
     }
 
@@ -138,27 +129,6 @@ public sealed partial class SharpLinkDynamicClient
         var method = Resolve(methodName, false, true, cancellationToken);
         return _channel.InvokeServerStreamingAsync(method.Invocation, Request(method, utf8Arguments),
             RequestCodec.Instance, method.Response, metadata, cancellationToken);
-    }
-
-    private static RpcMethodDescriptor Describe(SharpLinkContractSchema schema, SchemaMethodDescriptor method)
-    {
-        if (method.RequestTypeIndex >= 0 && schema.Types[method.RequestTypeIndex].Kind != SchemaTypeKind.Arguments)
-            throw Mismatch($"Method '{method.Name}' is missing its RPC argument vector.");
-        var count = method.Streams?.Count ?? 0;
-        if (count > ushort.MaxValue) throw Invalid("Too many input streams.");
-        var output = method.Kind is SchemaMethodKind.ServerStream or SchemaMethodKind.Duplex ||
-            method.Kind == SchemaMethodKind.NamedStream && method.HasStreamResponse;
-        if (output && method.ResponseTypeIndex < 0)
-            throw Mismatch("An output stream must declare an item type.");
-        var kind = method.IsOneWay ? RpcMethodKind.OneWay
-            : output ? count == 0 ? RpcMethodKind.ServerStreaming : RpcMethodKind.DuplexStreaming
-            : count == 0 ? RpcMethodKind.Unary : RpcMethodKind.ClientStreaming;
-        return new RpcMethodDescriptor(schema.ContractId, method.MethodId, kind, method.ResponseTypeIndex >= 0,
-            count != 0, method.HasTimeoutAttribute, method.TimeoutTicks is { } ticks ? TimeSpan.FromTicks(ticks) : null,
-            method.IsIdempotent, count, method.ResponseNullable)
-        {
-            SupportsCancellation = method.HasCancellationToken || output || count != 0
-        };
     }
 
     // Optional JIT clients share exactly the discovery, invocation shape and session owner checks above.

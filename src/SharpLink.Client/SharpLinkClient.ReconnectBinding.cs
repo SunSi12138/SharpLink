@@ -31,7 +31,7 @@ internal sealed partial class SharpLinkClient
                     publication.Facts.ActiveEndpoints == 0)
                     throw PreparedBindingSite.Unavailable();
 
-                if (ReadPrepared() is { } current && current.HasLiveRoute())
+                if (ReadPreparedForCall() is { } current && current.HasLiveRoute())
                     return current;
 
                 var peers = _client.CaptureReadyPreparationConnections();
@@ -66,6 +66,6 @@ internal sealed partial class SharpLinkClient
         private static bool IsRetirementFailure(Exception error, CancellationToken token)
             => !token.IsCancellationRequested &&
                error is (OperationCanceledException or SharpLinkException
-                   { Code: SharpLinkErrorCode.ConnectionClosed or SharpLinkErrorCode.Unavailable });
+               { Code: SharpLinkErrorCode.ConnectionClosed or SharpLinkErrorCode.Unavailable });
     }
 }

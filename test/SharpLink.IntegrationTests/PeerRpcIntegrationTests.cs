@@ -86,6 +86,72 @@ public sealed class PeerRpcIntegrationTests
     }
 
     [Test]
+    public async Task TenAuthenticatedPeersRemainPinnedDuringTargetedShutdown()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+        var ct = guard.Token;
+        var ids = Enumerable.Range(1, 10).ToArray();
+        var ready = ids.ToDictionary(id => $"worker-{id}", _ => Completion<IPeerSession>());
+        var builder = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
+            .RequireAuthentication()
+            .UseAuthenticator(SharpLinkAuthenticator.CreateServer((request, _) =>
+                ValueTask.FromResult(SharpLinkAuthenticationResult.Authenticate(
+                    new SharpLinkAuthenticationContext($"worker-{request.Payload.Span[0]}", "devices", ["worker"])))))
+            .UsePeerAuthenticator(Credentials(42))
+            .OnPeerConnected(peer => { ready[peer.PeerId!].TrySetResult(peer); });
+        var port = Port(builder);
+        await using var server = builder.Build();
+        await server.StartAsync(ct);
+        var clients = ids.ToDictionary(id => id, id => Worker(port, (byte)id));
+        try
+        {
+            await Task.WhenAll(clients.Values.Select(client => client.ConnectAsync(ct).AsTask())).WaitAsync(ct);
+            var peers = await Task.WhenAll(ready.Values.Select(source => source.Task)).WaitAsync(ct);
+            Require(peers.Select(peer => peer.SessionId).Distinct().Count() == 10);
+            Require(server.Peers.ActivePeerCount == 10 && server.Peers.ActiveSessionCount == 10);
+            var targets = ids.ToDictionary(id => id,
+                id => server.Peers.GetEndpoint($"worker-{id}", "devices", "worker")
+                    .GetProxy<IConnectionBehaviorService>());
+            await Task.WhenAll(ids.Select(CheckAsync)).WaitAsync(ct);
+
+            const int leaving = 7;
+            await clients[leaving].StopPeerGracefullyAsync(TimeSpan.FromSeconds(10), ct);
+            var retired = await ready[$"worker-{leaving}"].Task;
+            while (retired.State != PeerSessionState.Closed || server.Peers.ActivePeerCount != 9)
+                await Task.Delay(1, ct);
+            Require(!server.Peers.TryGetSession(retired.PeerId!, out _));
+            Require(!server.Peers.TryGetSessionById(retired.SessionId, out _));
+            try
+            {
+                await targets[leaving].GetEndpointIdAsync().AsTask().WaitAsync(ct);
+                throw new InvalidOperationException("The departed peer's endpoint fell back to a different identity.");
+            }
+            catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.Unavailable) { }
+            await Task.WhenAll(ids.Where(id => id != leaving).Select(CheckAsync)).WaitAsync(ct);
+
+            async Task CheckAsync(int id)
+            {
+                var subject = $"worker-{id}";
+                var peer = await ready[subject].Task;
+                Require(server.Peers.TryGetSession(subject, out var chosen) && ReferenceEquals(chosen, peer));
+                Require(server.Peers.TryGetSessionById(peer.SessionId, out var direct) && ReferenceEquals(direct, peer));
+                var pinned = peer.GetProxy<IConnectionBehaviorService>();
+                for (var turn = 0; turn < 4; turn++)
+                {
+                    Require(await targets[id].GetEndpointIdAsync() == $"device-{id}");
+                    Require(await pinned.GetEndpointIdAsync() == $"device-{id}");
+                }
+            }
+        }
+        finally
+        {
+            await Task.WhenAll(clients.Values.Select(client => client.DisposeAsync().AsTask()));
+        }
+        await server.StopAsync(TimeSpan.FromSeconds(5), ct);
+        Require(server.Peers.ActiveSessionCount == 0 && server.Peers.ActivePeerCount == 0);
+    }
+
+    [Test]
     public async Task ReverseStreamsOneWayAndCancellationShareTheForwardSocket()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));

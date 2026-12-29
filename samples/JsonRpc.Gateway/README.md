@@ -1,6 +1,6 @@
 # 用 Python 和 Node.js 调用 SharpLink 报价服务
 
-这个 SharpLink 4.1 样例把 `IQuotes` 注册到 JSON-RPC 网关。Python 和 Node.js 客户端都只用标准库，分别通过 HTTP 和 WebSocket 验证报价、通知、流控、反向折扣计算和取消。网关只监听本机回环地址。
+这个 SharpLink 4.1 样例把 `IQuotes` 注册到 JSON-RPC 网关。Python 和 Node.js 客户端都只用标准库，通过 HTTP、WebSocket 和标准输入输出验证报价、通知、流控、反向折扣计算和取消。网关只监听本机回环地址。
 
 先看 [Python 业务调用](python/quickstart.py) 或 [Node.js 业务调用](node/quickstart.mjs)。两个入口都从 HTTP 获取 750 分的总价，通过 WebSocket 标记订单、收取三笔报价，并在服务端反向请求时给出 375 分的折扣价。收到 `Client.Ready` 后，客户端取消正在等待的请求。每个入口都少于 30 行，协议处理和传输代码单独放在可复用模块中。
 
@@ -15,7 +15,7 @@ python3 samples/JsonRpc.Gateway/smoke.py
 python3 samples/JsonRpc.Gateway/smoke.py --aot
 ```
 
-脚本将网关发布到临时目录，生成只供本次运行使用的随机凭据，让 Kestrel 在 IPv4 回环地址选择空闲端口。Python 和 Node.js 依次访问同一进程。随后 Python 还会分别启动 NDJSON 和 `Content-Length` 子进程，验证双向 stdio 调用。脚本会关闭所有网关。全部通过时输出 `JSONRPC_SMOKE_OK`。启动失败、超时、错误码不符或回调顺序异常都会让脚本以非零状态退出。
+脚本将网关发布到临时目录，生成只供本次运行使用的随机凭据，让 Kestrel 在 IPv4 回环地址选择空闲端口。Python 和 Node.js 依次访问同一进程。随后两个客户端各自启动 NDJSON 和 `Content-Length` 子进程，验证双向 stdio 调用。脚本会关闭所有网关。全部通过时输出 `JSONRPC_SMOKE_OK`。启动失败、超时、错误码不符或回调顺序异常都会让脚本以非零状态退出。
 
 已有发布产物时可跳过构建。把路径换成本机的 DLL 或 NativeAOT 可执行文件。
 
@@ -69,13 +69,17 @@ node node/client.mjs
 
 ## 使用标准输入输出
 
-将前面的 `SHARPLINK_SAMPLE_TOKEN` 保留在环境中，替换下面的发布路径即可单独运行 [Python 子进程用例](python/stdio.py)。它会依次使用 `--stdio` 和 `--stdio-content-length`，两次都复用同一个 RPC 客户端模块。
+将前面的 `SHARPLINK_SAMPLE_TOKEN` 保留在环境中，替换下面的发布路径即可单独运行 [Python 子进程用例](python/stdio.py) 或 [Node.js 子进程用例](node/stdio.mjs)。Python 依次验证两种分帧。Node.js 用 `--stdio` 选择每行一条消息的 NDJSON，用 `--stdio-content-length` 选择按 UTF-8 字节数读取消息。使用 NativeAOT 时，把 `dotnet /path/to/JsonRpc.Gateway.dll` 换成可执行文件的路径。
 
 ```sh
 python3 -B python/stdio.py dotnet /path/to/JsonRpc.Gateway.dll
+node node/stdio.mjs --stdio dotnet /path/to/JsonRpc.Gateway.dll
+node node/stdio.mjs --stdio-content-length dotnet /path/to/JsonRpc.Gateway.dll
 ```
 
 脚本把本次调用凭据通过子进程环境变量 `SHARPLINK_STDIO_TOKEN` 传入。网关从 `SHARPLINK_SAMPLE_TOKEN` 读取期望值。标准输出仅发送协议消息，这两种模式都不启动 HTTP 监听器。
+
+Node.js 复用 WebSocket 的 RPC 客户端，在折扣回调内向同一子进程请求报价。收到 110、111 两笔报价后，客户端在流仍打开时发起一次普通调用，确认结果为 42，随后取消流和另一个等待中的请求。最后关闭标准输入，检查网关正常退出。
 
 ## 客户端验证了什么
 

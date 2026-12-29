@@ -4,6 +4,27 @@ namespace SharpLink.Server;
 public static class SharpLinkPeerEndpointExtensions
 {
     /// <summary>
+    /// Drains one built-in listener session, including its reverse calls and the dialer's
+    /// outstanding requests. Forces disconnection if the dialer has not retired the
+    /// physical connection within the specified grace period.
+    /// </summary>
+    /// <remarks>
+    /// The first bounded stop sets the deadline. Zero requests immediate disconnection.
+    /// After initiation, cancellation only stops this caller waiting. Other sessions
+    /// and the listener remain available.
+    /// </remarks>
+    public static ValueTask StopPeerGracefullyAsync(this IPeerSession peer, TimeSpan gracefulTimeout,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(peer);
+        ArgumentOutOfRangeException.ThrowIfLessThan(gracefulTimeout, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(gracefulTimeout, TimeSpan.FromMilliseconds(uint.MaxValue - 1));
+        return peer is SharpLinkServer.ListenerPeer listener
+            ? listener.StopWithGraceAsync(gracefulTimeout, cancellationToken)
+            : throw new NotSupportedException("This session does not support bounded peer shutdown.");
+    }
+
+    /// <summary>
     /// Gets a reusable endpoint for an exact authenticated subject and tenant.
     /// A null tenant matches only credentials without a tenant. If specified, the
     /// scope must also be present on each connection selected for a call.
@@ -74,10 +95,10 @@ internal sealed partial class SharpLinkServer
             // Use the listener's static catalog and codec lifetime. The generated
             // proxy can outlive any particular reverse client and its codec catalog.
             foreach (var manifest in listener._staticManifests)
-            foreach (var contract in manifest.Contracts)
-                if (contract.ContractType == typeof(TContract))
-                    return (TContract)contract.ProxyFactory(new Channel<TContract>(this, listener._runtimeContext),
-                        RpcGeneratedCodecResolver.GetProvider(listener._runtimeContext, typeof(TContract)));
+                foreach (var contract in manifest.Contracts)
+                    if (contract.ContractType == typeof(TContract))
+                        return (TContract)contract.ProxyFactory(new Channel<TContract>(this, listener._runtimeContext),
+                            RpcGeneratedCodecResolver.GetProvider(listener._runtimeContext, typeof(TContract)));
             throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition,
                 "The listener has no static generated proxy for this contract.");
         }

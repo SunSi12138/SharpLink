@@ -11,7 +11,7 @@
 | `[OneWay]` | 成功只承诺本地发送边界成功，不承诺远端 handler 已执行，更不承诺业务成功。需要确认远端执行结果时使用 request/response RPC。 |
 | Retry | 只有 `[Idempotent]` Unary 可重试。按需绑定发生在尝试循环之前。每次 retry 是新的物理 attempt，只能在该逻辑调用捕获的已准备连接中选择，并共享原 deadline。timeout/disconnect 不证明 Server 未执行过请求。 |
 | Multi-cluster replace | 已取得的代理仍属于旧 child。要调用新 child，在切换后重新 `CreateProxy<T>()`，再通过 `Service` 调用。显式准备模式下先确认路由可用。 |
-| Server module / endpoint update | 已发出的请求和流不会迁移。默认代理缺少可用路由时按需绑定。扩大已有负载均衡集合可再次准备，或选择[自动准备新连接](resilience.md#自动准备新连接)。 |
+| Server module / endpoint update | 已发出的请求和流不会迁移。默认代理缺少可用路由时按需绑定。自动均衡代理直接复用新增连接上的握手授权，缺少授权时可选择[后台准备](resilience.md#自动准备新连接)。 |
 
 ## 1. Deadline、timeout 与 cancellation
 
@@ -127,7 +127,7 @@ OneWay 没有 response frame，因此不存在“远端业务成功”这一客�
 - 需要预热时，对 `CreateProxy<T>()` 的结果调用有时限的 `PrepareAsync`。默认选择一条物理连接，`BalancePreparedEndpoints` 选择一组已准备连接。相同本地注册和选择模式可以共享准备结果，代理的请求元数据仍各自独立。
 - `RequireExplicitPreparation = true` 禁止该代理自行补做绑定。远端调用缺少可用路由时以 `Unavailable` 失败。这个选项会将该注册从后续隐式握手声明中排除，已有共享授权和显式声明仍保留。它与要求连接就绪前必须绑定的 `RequireContract<T>()` 作用不同。
 - 同一准备操作的并发调用可以共享绑定。普通代理的不同准备操作在同一会话上串行使用 Bind 控制槽。当前内建客户端最多允许 64 个等待准备的调用，一个均衡集合最多含 64 条连接。超出限制可返回 `ResourceExhausted`，已准备的方法仍可并发调用。
-- 每个服务方向的会话绑定表上限为 1,024 个槽，方法路由表上限为 65,536。排空中的绑定仍占槽。仅在客户端卸载契约不会立即归还远端绑定，协调换代可能仍需识别来源。表满时正常准备报告 `ResourceExhausted` 和 `SharpLinkErrorDetails.ResourceExhausted.PreparedBindingCapacity`，已有可用绑定不受影响。可在退役绑定排空后重新准备，或使用新的物理连接。
+- 每个服务方向的会话绑定表上限为 1,024 个槽，活动方法路由总数默认上限为 65,536。服务端可用 `MaxMethodRoutesPerConnection` 提高至 16,777,215，单份绑定回执仍最多包含 65,536 条路由。排空中的绑定仍占槽。仅在客户端卸载契约不会立即归还远端绑定，协调换代可能仍需识别来源。表满时正常准备报告 `ResourceExhausted` 和 `SharpLinkErrorDetails.ResourceExhausted.PreparedBindingCapacity`，已有可用绑定不受影响。可在退役绑定排空后重新准备，或使用新的物理连接。
 
 ### 4.1 Multi-cluster child replacement
 
@@ -147,11 +147,13 @@ Coordinator 的 `ReplaceClusterAsync` 先把 candidate child connect/validate �
 
 如果替换的是 **客户端可卸载契约程序集**，旧代理、类型和 Codec 仍属于旧 AssemblyLoadContext。用新一代的契约类型创建并准备新代理，并释放对旧对象的强引用，才能让旧 ALC 回收。双端操作见[在现有连接上协调服务换代](coordinated-version-change.md)；历史恢复示例见 [3.0 迁移](rpc-channel-3.0-migration.md#换代中断后先查清单再重试)。
 
-同连接灰度通过 `StageCanaryAsync` 和客户端逐连接的 `PrepareCanaryAsync` 单独建立候选路由。两代并存时，改变选择权重或调用 `RollbackToPrimary()` 只影响之后的选择。选择参加灰度时，也允许主代撤回后由本地已绑定的候选代接管。已经发出的调用和流仍归原路由。方法签名兼容性、回滚和退出边界见 [RFC-003](rfc/4.0/RFC-003-dynamic-capabilities-v2-and-schema-introspection.md)。
+同连接灰度通过 `StageCanaryAsync` 和客户端逐连接的 `PrepareCanaryAsync` 单独建立候选路由。两代并存时，改变选择权重或调用 `RollbackToPrimary()` 只影响之后的选择。选择参加灰度时，也允许主代撤回后由本地已绑定的候选代接管。晋升或撤销候选时，尚未取得发送队列准入的调用可改用同一连接保留的授权，沿用请求 ID 和已编码的载荷，无需开启重试。已经入队的调用和流仍归原路由，切换不会重放请求。4.1 服务端收到释放通知时，若同一连接仍持有同一契约的另一代灰度授权，已借用旧授权并等待准入的请求可以在旧代继续执行。晋升或撤销返回时，这些请求可能仍在排队。显式注销旧模块会关闭其业务准入，因此需要等旧代队列排空再注销。方法签名兼容性、回滚和退出边界见 [RFC-003](rfc/4.0/RFC-003-dynamic-capabilities-v2-and-schema-introspection.md)。
 
 ### 4.3 Dynamic endpoint topology / selection policy
 
-解析器更新、扩池或重连后，新连接可以在握手时获得授权。缺少可用路由时默认代理可按需绑定。扩充已有健康的均衡集合还需再次准备。若同时启用 `BalancePreparedEndpoints` 和 `AutoPrepareNewConnections`，首次准备成功后，客户端会为该本地契约注册[自动准备新连接](resilience.md#自动准备新连接)。后台准备只在整组校验成功后发布结果。显式准备加入已有准备任务后，仍需在原截止时间内覆盖本次快照中的所有连接才能成功。准备期间或失败后，已有健康路由仍可调用。
+解析器更新、扩池或重连后，按需绑定的均衡代理可以立即选用新连接上与当前静态契约、程序集指纹匹配的握手授权。即使原连接仍有可用路由，也无需另发 Bind。严格代理和已成功手动执行过 `PrepareAsync` 的代理继续使用共享的准备快照。新连接就绪本身不会扩大这个快照。
+
+若同时启用 `BalancePreparedEndpoints` 和 `AutoPrepareNewConnections`，首次准备成功后，客户端会为该本地契约注册[自动准备新连接](resilience.md#自动准备新连接)。后台准备只在整组校验成功后发布结果。显式准备加入已有准备任务后，仍需在原截止时间内覆盖本次快照中的所有连接才能成功。准备期间或失败后，已有健康路由仍可调用。
 
 版本协调只能在同一物理会话恢复已有代理的获准路由，不会迁移固定绑定或扩充连接组。选择策略只在该调用的已准备候选内生效，已经选中的 attempt 不会中途换连接。
 

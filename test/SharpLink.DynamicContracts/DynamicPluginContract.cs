@@ -88,7 +88,7 @@ public interface IFlakyConnectionService : IService
 }
 
 [RpcContract, SharpLink.Abstractions.SharpLinkDiscoverable]
-public interface IRetiredConnectionService : IService
+public partial interface IRetiredConnectionService : IService
 {
     ValueTask<int> TouchAsync(int value, CancellationToken cancellationToken);
 }

@@ -141,7 +141,10 @@ internal sealed partial class SharpLinkServer
                             ? unchecked((long)header.RequestId)
                             : 0;
                         var hasOwningStreamCallState = false;
-                        if (isStreamProgress &&
+                        // Only decompression can run a provider before the final progress
+                        // check below. Plain stream frames go straight to that check.
+                        var compressed = (header.Flags & ProtocolV2FrameFlags.Compressed) != 0;
+                        if (isStreamProgress && compressed &&
                             !TryAcceptInboundStreamProgress(
                                 requestCancellationMap,
                                 streamRequestId,
@@ -158,8 +161,7 @@ internal sealed partial class SharpLinkServer
                         var compressedMailboxOwnedFrame = false;
                         try
                         {
-                            if (header.Type == ProtocolV2FrameType.StreamData &&
-                                (header.Flags & ProtocolV2FrameFlags.Compressed) != 0)
+                            if (header.Type == ProtocolV2FrameType.StreamData && compressed)
                             {
                                 var preAdmissionStreams = session.StreamManager;
                                 session.ValidateInboundPayloadEnvelope(
@@ -189,8 +191,7 @@ internal sealed partial class SharpLinkServer
                                 }
                             }
                             if (header.Type == ProtocolV2FrameType.Request &&
-                                (_admissionController is not null ||
-                                 (header.Flags & ProtocolV2FrameFlags.Compressed) != 0))
+                                (_admissionController is not null || compressed))
                             {
                                 // Request compression preserves the routing/metadata/TimeBudget
                                 // prefix. Never perform potentially blocking decompression here:
@@ -199,7 +200,7 @@ internal sealed partial class SharpLinkServer
                                 if (oneWayInputCount == 0)
                                     session.ValidateInboundPayloadEnvelope(header.Type, header.Flags, payload);
                             }
-                            else
+                            else if (compressed)
                             {
                                 payload = session.DecodeInboundPayload(
                                     header.Type, header.Flags, payload, ct, out decodedOwner);
@@ -322,7 +323,7 @@ internal sealed partial class SharpLinkServer
                                     break;
                                 case ContractBindingWire.Release:
                                     session.EnsureContractBindingReady(RpcSessionRole.Server);
-                                    connection.PreparedBindings.Release(ContractBindingWire.ReadRelease(payload));
+                                    ReleaseClientBinding(connection.PreparedBindings, ContractBindingWire.ReadRelease(payload));
                                     break;
                                 case ContractBindingWire.Coordination:
                                     // Client-to-server coordination messages are queued synchronously.

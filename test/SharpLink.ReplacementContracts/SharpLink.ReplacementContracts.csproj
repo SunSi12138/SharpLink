@@ -8,6 +8,8 @@
 
   <ItemGroup>
     <Compile Include="..\SharpLink.DynamicContracts\DynamicPluginContract.cs" Link="DynamicPluginContract.cs" />
+    <Compile Include="..\SharpLink.DynamicContracts\OneWayDrainContracts.cs" Link="OneWayDrainContracts.cs" />
+    <Compile Include="..\SharpLink.DynamicContracts\PhysicalTailAuditContracts.cs" Link="PhysicalTailAuditContracts.cs" />
     <ProjectReference Include="..\..\src\SharpLink.Sdk\SharpLink.Sdk.csproj" />
     <ProjectReference Include="..\..\src\SharpLink.Abstractions\SharpLink.Abstractions.csproj" />
     <ProjectReference Include="..\..\src\SharpLink.Serializer.SharpPack\SharpLink.Serializer.SharpPack.csproj" />

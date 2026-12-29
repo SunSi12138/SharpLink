@@ -5,7 +5,9 @@ namespace SharpLink.Server;
 internal sealed class ListenerPeerOptions
 {
     internal SharpLinkServer.ListenerPeerRegistry Registry { get; } = new();
-    internal bool PropagateDeadlines { get; set; }
+    internal PeerInboundConcurrency? InboundConcurrency { get; set; }
+    internal PeerDeadlinePropagation? Deadlines { get; set; }
+    internal List<SharpLinkInterceptorRegistration>? Interceptors { get; set; }
     internal ISharpLinkClientAuthenticator? Authenticator { get; set; }
     internal Func<IPeerSession, ValueTask>? Connected { get; set; }
 }
@@ -33,11 +35,24 @@ public sealed partial class SharpLinkServerBuilder
 
     /// <summary>
     /// Enables Peer RPC and caps callbacks to the requesting peer by the active handler's
-    /// remaining deadline. Disabled by default. Cancellation and metadata stay explicit.
+    /// remaining deadline. Connections to the same authenticated subject and tenant share
+    /// this scope. Anonymous scopes are per session. Cancellation and metadata stay explicit.
     /// </summary>
     public SharpLinkServerBuilder UsePeerDeadlinePropagation()
     {
-        Configure(() => ConfigurePeer().PropagateDeadlines = true);
+        Configure(() => ConfigurePeer().Deadlines ??= new());
+        return this;
+    }
+
+    /// <summary>Enables Peer RPC and adds an interceptor to outbound reverse calls only.</summary>
+    public SharpLinkServerBuilder AddPeerInterceptor(ISharpLinkInterceptor interceptor)
+        => AddPeerInterceptor(SharpLinkInterceptorRegistration.Around(interceptor));
+
+    /// <summary>Adds a typed or open registration to the outbound reverse client pipeline only.</summary>
+    public SharpLinkServerBuilder AddPeerInterceptor(SharpLinkInterceptorRegistration registration)
+    {
+        ArgumentNullException.ThrowIfNull(registration);
+        Configure(() => (ConfigurePeer().Interceptors ??= []).Add(registration));
         return this;
     }
 
@@ -96,8 +111,8 @@ internal sealed partial class SharpLinkServer
         ServerConnectionState connection, ListenerPeerOptions options, ReversePeerTransport reverse)
     {
         var session = connection.Session;
-        if (options.PropagateDeadlines)
-            session.PeerDeadlines = new();
+        if (options.Deadlines is { } deadlines)
+            session.PeerDeadlines = deadlines.ForPeer(connection.AuthenticationContext);
         await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(
             session.LifetimeToken, connection.ConnectionToken);
@@ -113,6 +128,11 @@ internal sealed partial class SharpLinkServer
             builder.InheritPeerFlowControl(_runtimeContext.FlowControl);
             if (options.Authenticator is not null)
                 builder.UseAuthenticator(options.Authenticator);
+            if (options.Interceptors is { } registrations)
+            {
+                foreach (var registration in registrations)
+                    builder.AddInterceptor(registration);
+            }
             await using var client = builder.Build();
             ((SharpLinkClient)client).PeerDeadlines = session.PeerDeadlines;
             ((SharpLinkClient)client).TelemetryTransportRole = session.TransportRole;
@@ -207,7 +227,7 @@ internal sealed partial class SharpLinkServer
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
-    private sealed class ListenerPeer(ServerConnectionState connection, SharpLinkClient client) : IRawPeerSession
+    internal sealed class ListenerPeer(ServerConnectionState connection, SharpLinkClient client) : IRawPeerSession
     {
         // A retained callback or a cached handle must not root the connection, generated
         // service graph or reverse client after the physical session has ended.
@@ -215,6 +235,7 @@ internal sealed partial class SharpLinkServer
         {
             internal readonly Lock DrainGate = new();
             internal Task? Drain;
+            internal Task? Stop;
             internal ConcurrentDictionary<Type, IRpcContractChannel>? EndpointChannels;
         }
         private Attachment? _attachment = new(connection, client);
@@ -291,6 +312,54 @@ internal sealed partial class SharpLinkServer
             if (IdentityExpired(active))
                 throw new SharpLinkException(SharpLinkErrorCode.AuthenticationExpired, "The peer identity expired.");
             return active;
+        }
+
+        internal ValueTask StopWithGraceAsync(TimeSpan timeout, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var active = Volatile.Read(ref _attachment);
+            if (active is null)
+                return ValueTask.CompletedTask;
+
+            Task stop;
+            lock (active.DrainGate)
+            {
+                if (active.Stop is null)
+                {
+                    active.Stop = StopSessionAsync(active.Connection, timeout);
+                    _ = ObserveDetachedTaskAsync(active.Stop);
+                }
+                stop = active.Stop;
+            }
+            return new ValueTask(stop.WaitAsync(cancellationToken));
+        }
+
+        private async Task StopSessionAsync(ServerConnectionState owner, TimeSpan timeout)
+        {
+            var session = owner.Session;
+            if (timeout == TimeSpan.Zero)
+            {
+                session.NotifyDisconnected();
+                return;
+            }
+
+            using var grace = new CancellationTokenSource(timeout, session.RuntimeContext.TimeProvider);
+            try
+            {
+                await InitiateGoAwayAsync(cancellationToken: grace.Token).ConfigureAwait(false);
+                // GoAway delivery alone does not prove that the dialer consumed
+                // forward replies. The dialer retires after its last response.
+                await owner.SessionTask.WaitAsync(grace.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (grace.IsCancellationRequested)
+            {
+                session.NotifyDisconnected();
+            }
+            catch (Exception error) when (session.LifetimeToken.IsCancellationRequested &&
+                error is OperationCanceledException or SharpLinkException or System.IO.IOException or ObjectDisposedException)
+            {
+                // The opposite side closed while its acknowledgement was in flight.
+            }
         }
 
         public async ValueTask InitiateGoAwayAsync(

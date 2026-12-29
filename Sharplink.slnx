@@ -53,6 +53,7 @@
     <Project Path="test/SharpLink.ChaosTests/SharpLink.ChaosTests.csproj" />
     <Project Path="test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj" />
     <Project Path="test/SharpLink.VersionInventorySmoke/SharpLink.VersionInventorySmoke.csproj" />
+    <Project Path="test/SharpLink.BreakingContracts/SharpLink.BreakingContracts.csproj" />
     <Project Path="test/SharpLink.ReplacementContracts/SharpLink.ReplacementContracts.csproj" />
     <Project Path="test/SharpLink.ReplacementServices/SharpLink.ReplacementServices.csproj" />
     <Project Path="test/SharpLink.DynamicContracts/SharpLink.DynamicContracts.csproj" />

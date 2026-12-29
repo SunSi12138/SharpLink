@@ -1,0 +1,102 @@
+using Microsoft.Extensions.DependencyInjection;
+using SharpLink.DynamicClient;
+
+namespace SharpLink.IntegrationTests;
+
+public sealed partial class RuntimeAssemblyIntegrationTests
+{
+    [Test, NotInParallel]
+    [Arguments(true)]
+    [Arguments(false)]
+    public async Task AdditiveSchemaCanaryUsesTheOriginalDeclarationOnlyOnItsPreparedConnection(bool watch)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = guard.Token;
+        var budget = TimeSpan.FromSeconds(5);
+        using var original = PluginBundle.Load("schema-source");
+        using var next = PluginBundle.Load("schema-additive", replacement: true);
+        const string serviceName = "SharpLink.DynamicPlugin.RetiredConnectionService";
+        original.InvokeServiceStatic(serviceName, "ReleaseDispose");
+        next.InvokeServiceStatic(serviceName, "ReleaseDispose");
+        next.ServiceAssembly.GetType(serviceName, true)!.GetProperty("TouchOffset")!.SetValue(null, 80);
+        Ensure(SharpLinkAssemblyManifestLoader.TryLoad(typeof(IShutdownCleanupProbe).Assembly, out var host).Succeeded,
+            "static host");
+        Ensure(SharpLinkAssemblyManifestLoader.TryLoad(original.ContractAssembly, out var source).Succeeded,
+            "original declaration");
+        var id = source!.Contracts.Single(c => c.ContractType.FullName == PublishedPluginContract).ContractId;
+        await using var provider = new ServiceCollection().AddSingleton(TimeProvider.System).BuildServiceProvider();
+        var builder = NewNStudyServer(new FixedGeneratedManifestSource([host!]), provider);
+        builder.UseTcp(0, IPAddress.Loopback);
+        builder.EnableSchemaIntrospection(options =>
+        {
+            options.Allow(id);
+            options.Authorize = static identity => identity.Subject == "n-validation";
+        });
+        var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
+        await using var server = (SharpLinkServer)builder.Build();
+        RegisterSchemaPlugin(server, original);
+        await server.StartAsync(ct);
+        await using var client = NewSchemaCanaryClient(port);
+        await client.ConnectAsync(ct);
+        var document = await client.GetSchemaAsync(id, ct);
+        var api = SharpLinkDynamicClient.Create(client, document);
+        await api.PrepareAsync(budget, ct);
+        var session = NStudyClientSession(client);
+        var route = session.CapturePreparedRoute(id, schema: true);
+        var weight = new SharpLinkWeightedGenerationRouter();
+        Ensure(await ReadSchemaTouchAsync(api, ct) == 41, "initial R1 result");
+        if (watch)
+            client.WatchCanary(id, weight);
+        var registration = server.RegisterAssembly(next.ContractAssembly);
+        Ensure(registration.Succeeded, $"compatible second contract module: {registration.Error}");
+        var owner = GetDynamicModule(server, next.ContractAssembly).Manifest.RpcAssemblyHash;
+        Ensure(owner != document.Entry.AssemblyHash, "independent generated fingerprints");
+        var staged = await server.StageCanaryAsync(original.ServiceAssembly, next.ServiceAssembly);
+        Ensure(staged.Succeeded, $"real method addition: {staged.Error}");
+        await client.WaitForRemoteContractAsync(id, owner, ct);
+        if (watch)
+        {
+            Ensure(await ReadSchemaTouchAsync(api, ct) == 41, "R1 remains callable during watched preparation");
+            await WaitForNStudyAsync(() => route.Candidate is not null, ct);
+        }
+        else
+        {
+            await ExpectStaleDocumentAsync(api, ct);
+            Ensure(await client.PrepareCanaryAsync(id, weight, ct), "explicit additive bind");
+        }
+        var newer = route.Candidate!;
+        Ensure(newer.CanaryOwner == owner && newer.Hash == document.Entry.AssemblyHash &&
+               newer.Acknowledgement.Routes!.Length == 1, "old view negotiated only TouchAsync");
+        weight.CanaryWeightPercent = 100;
+        Ensure(await ReadSchemaTouchAsync(api, ct) == 81, "generated signature accepted by R2");
+        weight.RollbackToPrimary();
+        Ensure(await ReadSchemaTouchAsync(api, ct) == 41, "old document still works on the original R1 grant");
+
+        await using var fresh = NewSchemaCanaryClient(port);
+        await fresh.ConnectAsync(ct);
+        await ExpectStaleDocumentAsync(SharpLinkDynamicClient.Create(fresh, document), ct);
+        Ensure(NStudyClientSession(fresh).ContractBindOperationForDiagnostics == 0,
+            "a new connection cannot inherit authorization from the old one");
+        var full = await SharpLinkDynamicClient.CreateAsync(fresh, id, ct);
+        var added = await full.InvokeAsync("AddedAsync", "[1]"u8.ToArray(), cancellationToken: ct);
+        Ensure(added.AsSpan().SequenceEqual("91"u8) && await ReadSchemaTouchAsync(api, ct) == 41,
+            "new connection uses the new method while the existing connection stays on R1");
+        Ensure(await client.PromoteCanaryAsync(id, ct) && await ReadSchemaTouchAsync(api, ct) == 81,
+            "the promoted grant retains the negotiated subset");
+        var upgraded = await SharpLinkDynamicClient.CreateAsync(client, id, ct);
+        var result = await upgraded.InvokeAsync("AddedAsync", "[2]"u8.ToArray(), cancellationToken: ct);
+        Ensure(result.AsSpan().SequenceEqual("92"u8) && ReferenceEquals(session, NStudyClientSession(client)),
+            "fresh local discovery can now install the full R2 declaration on the same session");
+        await ExpectStaleDocumentAsync(api, ct);
+    }
+
+    private static async Task ExpectStaleDocumentAsync(SharpLinkDynamicClient api, CancellationToken ct)
+    {
+        try
+        {
+            _ = await ReadSchemaTouchAsync(api, ct);
+            throw new InvalidOperationException("A stale document without a pinned compatible grant was admitted.");
+        }
+        catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.FailedPrecondition) { }
+    }
+}

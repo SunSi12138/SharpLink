@@ -7,6 +7,9 @@
 | 配置 | 默认 | 约束 |
 |---|---:|---|
 | `MaxFramePayloadBytes` | 4 MiB | 1 KiB–64 MiB |
+| `KnownPeerHandshakeFramePayloadBytes` | 1 KiB | 1 KiB 至 64 MiB，客户端确认所有目标都能接受的握手载荷预算 |
+| `MaxMethodRoutesPerConnection` | 65,536 | 1 至 16,777,215，服务端按会话方向限制活动方法路由总数 |
+| `RequirePortableWireProfile` | `false` | 要求 [PortableOnly](portable-wire-profile.md) 并验证可移植契约，不能与反向 RPC 组合 |
 | `MaxHandshakeBindEntries` | 256 | 0–65,535，限制握手携带的契约条数与请求的方法总数 |
 | `MaxMetadataBytes` | 16 KiB | 正数，分别约束认证载荷、请求元数据、响应头与输出流尾部元数据 |
 | `MaxErrorMessageBytes` | 64 KiB | 正数 |
@@ -18,21 +21,23 @@
 
 ### 握手绑定预算
 
-[Protocol v3](protocol-v3.md) 使用 16 字节固定帧头，普通 Request 载荷起始为 8 字节方法路由。握手发出前还不知道对端的帧上限。内建客户端按最小合法载荷 **1 KiB** 分别检查请求和成功回执，只把两边都能放下的连续前缀捎带在握手中。提高本机 `MaxFramePayloadBytes` 不会扩大这个预估窗口。
+[Protocol v3](protocol-v3.md) 使用 16 字节固定帧头，普通 Request 载荷起始为 8 字节方法路由。客户端取本机 `MaxFramePayloadBytes` 与 `KnownPeerHandshakeFramePayloadBytes` 的较小值 B，分别检查请求和成功回执，只捎带两边都能放下的连续声明前缀。对端上限未知时保持 **1 KiB** 默认预算。单独提高本机帧上限不会扩大这个窗口。
 
-| 预算 | 4.0 内建客户端的计算 |
+若所有目标在滚动更新和重连期间也能接受至少 64 KiB，可在客户端配置 `.UseProtocol(o => o.KnownPeerHandshakeFramePayloadBytes = 64 * 1024)`。该值只指导协商前的选取，不改变本机对外声明的帧上限。高估对端能力可能导致握手失败。调整服务端帧限制时，应同时检查旧客户端配置、动态端点和未来连接的会话配置。反向 RPC 已知物理连接协商的帧上限，反向握手直接使用该值。
+
+| 预算 | 4.1 内建客户端的计算 |
 | --- | --- |
 | 条目 | 请求绑定数加反向服务摘要数不超过 `MaxHandshakeBindEntries`。请求绑定的方法总数另受同一个上限约束。 |
-| 请求 | 从 1,024 B 中扣除基础握手实际编码长度（含凭据、压缩配置）和两个计数共 4 B。一个含 M 个方法的声明占 `51 + 16 × M` B。反向服务摘要每项 48 B，只使用剩余额度。 |
-| 回执 | 从 1,024 B 中扣除 23 B 基础响应、最多 64 B 压缩配置名及 2 B 计数。一个成功回执占 `116 + 16 × M` B。 |
+| 请求 | 从预算 B 中扣除基础握手实际编码长度（含凭据、压缩配置）和两个计数共 4 B。一个含 M 个方法的声明占 `51 + 16 × M` B。反向服务摘要每项 48 B，只使用剩余额度。 |
+| 回执 | 从预算 B 中扣除 23 B 基础响应、最多 64 B 压缩配置名及 2 B 计数。一个成功回执占 `116 + 16 × M` B。 |
 
-例如每个契约只有一个方法时，回执最多容纳 `floor(935 / 132) = 7` 个成功项。凭据较大时请求一侧可能先放不下。框架保留原凭据和声明的帧上限，基础握手本身仍须符合双方限制。没有扩展时整段省略。
+每个契约只有一个方法时，默认预算最多容纳 `floor(935 / 132) = 7` 个成功项。8 条回执需要预留 1,145 字节，256 条需要 33,881 字节。若双方都接受 64 KiB，且请求和条数也在预算内，这 256 个契约可随握手完成绑定，无需单独 Bind。凭据较大时请求一侧可能先放不下。框架保留原凭据和声明的帧上限，基础握手本身仍须符合双方限制。没有扩展时整段省略。
 
-必需契约排在可选契约之前。超出预算的前向声明在协商完成后、连接 Ready 前按协商帧上限串行处理，远端清单缺少的可选契约可跳过。设置 0 可让本端不捎带声明，但配置同样约束接收端解码，不能假定对端会预知本地更小的限制。仅需关闭静态契约隐式声明时，用 `DisableImplicitContractBinding()`。调整声明数量时也应评估额外 Bind 往返对 `HandshakeTimeout` 的影响。
+必需契约排在可选契约之前。超出预算的前向声明在协商完成后、连接 Ready 前按协商帧上限串行处理，远端清单缺少的可选契约可跳过。将 `MaxHandshakeBindEntries` 设为 0 可让本端不捎带声明，但配置同样约束接收端解码，不能假定对端会预知本地更小的限制。仅需关闭静态契约隐式声明时，用 `DisableImplicitContractBinding()`。调整声明数量时也应评估额外 Bind 往返对 `HandshakeTimeout` 的影响。
 
-每个服务方向的会话绑定表最多 1,024 个绑定槽，方法路由表上限为 65,536。排空中的旧绑定仍占槽。正常准备遇到表满时检查 `ResourceExhausted` 的 `PreparedBindingCapacity` 明细。握手必需契约未满足时连接无法进入 Ready。这些限制与单个握手的条目上限和业务请求 pending 表分开计量。
+每个服务方向的会话绑定表最多 1,024 个绑定槽，活动方法路由总数默认最多 65,536。服务端可通过 `MaxMethodRoutesPerConnection` 将其提高至 16,777,215。路由按需分配，活跃路由和已退休槽位的代次记录均会消耗内存。提高上限前应按并发会话数评估内存预算。单份 BindAck 仍最多包含 65,536 条路由，并须放入协商后的帧。排空中的旧绑定仍占槽。正常准备遇到表满时检查 `ResourceExhausted` 的 `PreparedBindingCapacity` 明细。握手必需契约未满足时连接无法进入 Ready。这些限制与单个握手的条目上限和业务请求 pending 表分开计量。
 
-计算依据见[客户端选取逻辑](../src/SharpLink.Client/SharpLinkClient.HandshakeBindings.cs)、[握手扩展编码](../src/SharpLink.Runtime/ProtocolV3/HandshakeOffer.cs)和[握手集成用例](../test/SharpLink.IntegrationTests/ProtocolV3HandshakeBindingTests.cs)。
+计算依据见[客户端选取逻辑](../src/SharpLink.Client/SharpLinkClient.HandshakeBindings.cs)、[握手扩展编码](../src/SharpLink.Runtime/ProtocolV3/HandshakeOffer.cs)、[多声明与路由容量用例](../test/SharpLink.UnitTests/Protocol/ProtocolV3BindingCapacityTests.cs)和[握手集成用例](../test/SharpLink.IntegrationTests/ProtocolV3HandshakeBindingTests.cs)。
 
 ## Flow control 默认值
 
@@ -143,7 +148,7 @@ Profile 为相关资源提供默认值；显式配置优先。`MaxPreCreditSeria
 
 ## 连接与 topology
 
-默认代理复用可用路由，缺少路由时按需绑定。等待绑定消耗当前逻辑调用的剩余预算。高峰前可用 `WaitForContractsReadyAsync` 或代理的 `PrepareAsync` 预热。均衡代理要纳入新连接，需再次准备或启用 `AutoPrepareNewConnections`。详见[准备、换代与重连](public-rpc-semantics.md#4-准备换代与重连)。
+默认代理复用可用路由，缺少路由时按需绑定。等待绑定消耗当前逻辑调用的剩余预算。高峰前可用 `WaitForContractsReadyAsync` 或代理的 `PrepareAsync` 预热。自动均衡代理可直接复用新连接的握手授权。要把缺少授权的新连接加入仍然健康的集合，可再次准备或启用 `AutoPrepareNewConnections`。详见[准备、换代与重连](public-rpc-semantics.md#4-准备换代与重连)。
 
 - 固定单 endpoint pool：连接数范围 1–64；默认最小/最大为 1/1。若选择 `Throughput` 且未显式调用 `UseConnectionPool`，最小仍为 1，最大为 `min(Environment.ProcessorCount, 4)`。显式连接池配置优先。见[构建逻辑](https://github.com/SunSi12138/SharpLink/blob/6614a65e4c36796c1bc72f56d7a9410a592dccd6/src/SharpLink.Client/SharpClientBuilder.cs#L756-L770)与[现有测试](https://github.com/SunSi12138/SharpLink/blob/6614a65e4c36796c1bc72f56d7a9410a592dccd6/test/SharpLink.UnitTests/Client/SharpClientBuilderTests.cs#L210-L255)。
 - 固定单 endpoint 的 `MaxConcurrentInitialConnections` 只限制首次建池，每批包含传输和握手。默认 1，可配 1–64，实际并发受待建连接数限制。详见[建连与回滚](resilience.md#单-endpoint-连接池)。

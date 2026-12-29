@@ -43,9 +43,11 @@ internal sealed partial class ContractSource
             K.Float64 => Scalar("double", "f64", 8),
             // Portable scalars use their codec for arguments and generated collection elements.
             K.Timestamp => Scalar("global::SharpLink.Abstractions.PortableTimestamp",
-                "timestamp-utc-ticks-le", 8, inline: false) with { Physical = null },
+                "timestamp-utc-ticks-le", 8, inline: false) with
+            { Physical = null },
             K.Uuid => Scalar("global::SharpLink.Abstractions.PortableUuid",
-                "uuid-rfc4122", 16, inline: false) with { Physical = null },
+                "uuid-rfc4122", 16, inline: false) with
+            { Physical = null },
             K.DotNetGuid => Scalar("global::System.Guid", "guid", 16, "guid128"),
             K.DotNetDateTime => Scalar("global::System.DateTime", "datetime", 8, "datetime64", inline: false),
             K.GeneratedString => new Payload("string", "string",

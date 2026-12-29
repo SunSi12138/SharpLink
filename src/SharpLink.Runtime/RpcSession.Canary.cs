@@ -84,11 +84,32 @@ internal sealed partial class PreparedContractRoute
 
 internal sealed partial class RpcSession
 {
+    internal PreparedContractRoute CaptureGenerationSource(long contract, out HandshakeMethod[]? schemaMethods)
+    {
+        lock (_preparedBindingGate)
+        {
+            if (_preparedBindings.TryGetValue(contract, out var typed))
+            {
+                schemaMethods = null;
+                return typed;
+            }
+            var route = CapturePreparedRouteLocked(contract, schema: true);
+            schemaMethods = _schemaBindings![contract].Methods;
+            return route;
+        }
+    }
+
     internal void SetGenerationWatch(long contract, ISharpLinkGenerationRouter? router)
     {
         lock (_preparedBindingGate)
         {
-            var primary = CapturePreparedRouteLocked(contract);
+            if (!_preparedBindings.TryGetValue(contract, out var primary))
+            {
+                primary = CapturePreparedRouteLocked(contract, schema: true);
+                if (router is not null && _pendingContractBind?.Bind.Contract == contract &&
+                    primary.Generation.Watcher is null)
+                    throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "A binding is pending for this contract.");
+            }
             primary.Generation.Watcher = router is null ? null : new CanaryWatch(router);
         }
     }
@@ -101,8 +122,29 @@ internal sealed partial class RpcSession
             foreach (var (contract, route) in _preparedBindings)
                 if (route.Generation.Watcher is { } watch && route.Candidate is null)
                     (watches ??= []).Add((contract, watch));
+            if (_schemaBindings is { } schemas)
+                foreach (var (contract, entry) in schemas)
+                    if (entry.Route.Generation.Watcher is { } watch && entry.Route.Candidate is null)
+                        (watches ??= []).Add((contract, watch));
         }
         return watches;
+    }
+
+    // A broadcast can precede the watch worker. A locally watched existing
+    // grant may still dispatch to its original target while the candidate is
+    // checked. Only a successful signature-checked Bind can route to the peer's
+    // new fingerprint. Never use this exception to establish a fresh grant.
+    internal bool HasPinnedSchemaGeneration(long contract, RpcHash128 declared, RpcHash128 advertised)
+    {
+        lock (_preparedBindingGate)
+        {
+            if (_schemaBindings is not { } schemas || !schemas.TryGetValue(contract, out var entry))
+                return false;
+            var route = entry.Route;
+            return !advertised.IsEmpty && route.Hash == declared && route.IsOpenOn(this) &&
+                (route.Candidate is null && route.Generation.Watcher is not null ||
+                 entry.VerifiedOwner == advertised || route.CanaryOwner == advertised);
+        }
     }
 
     // The session owns the exchange. The caller and watch can revoke only its publication.
@@ -129,13 +171,13 @@ internal sealed partial class RpcSession
 
     internal async ValueTask<bool> PrepareCanaryAsync(ObservedVersionTarget observed,
         ISharpLinkGenerationRouter router, CancellationToken ct, PreparedContractRoute primary,
-        HandshakeMethod[] signatures, CanaryWatch? watch = null)
+        HandshakeMethod[] signatures, CanaryWatch? watch = null, bool schema = false)
     {
         lock (_preparedBindingGate)
         {
             ct.ThrowIfCancellationRequested();
             if (_versionSessionAuthority != observed.Authority ||
-                !_preparedBindings.TryGetValue(observed.Contract, out var current) || !ReferenceEquals(current, primary) ||
+                !TryGetBindingLocked(observed.Contract, schema, out var current) || !ReferenceEquals(current, primary) ||
                 !primary.IsOpenOn(this) || observed.Target.Publication <= primary.Target.Publication)
                 return false;
             if (watch is not null && (!ReferenceEquals(primary.Generation.Watcher, watch) || primary.Candidate is not null))
@@ -151,14 +193,14 @@ internal sealed partial class RpcSession
 
         // Reuse the client's declaration even when several successive additive
         // publications have changed the server's assembly-level hash.
-        if (signatures.Length > ContractBindingWire.MaxMethodRoutes ||
+        if (schema && signatures.Length == 0 || signatures.Length > ContractBindingWire.MaxMethodRoutes ||
             ContractBindingWire.AckBytes + signatures.Length * ContractBindingWire.MethodRouteBytes > NegotiatedMaxFramePayloadBytes)
             return false;
         var bind = new ContractBind(observed.Contract, primary.Hash, observed.Target) { Methods = signatures };
         var candidate = new CanaryBind(primary, router, watch, ct, observed.Hash);
         // Once the slot is acquired, only the session lifetime and its bounded Bind timer
         // can interrupt the exchange. A cancelled waiter need not wait for a late grant.
-        var exchange = PrepareContractBindingAsync(bind, CancellationToken.None, canary: candidate);
+        var exchange = PrepareContractBindingAsync(bind, CancellationToken.None, canary: candidate, schema: schema);
         try
         {
             var ack = await exchange.WaitAsync(ct).ConfigureAwait(false);
@@ -197,7 +239,9 @@ internal sealed partial class RpcSession
         lock (_preparedBindingGate)
         {
             ct.ThrowIfCancellationRequested();
-            if (!_preparedBindings.TryGetValue(contract, out var primary) || primary.Candidate is not { } candidate)
+            var schemaOnly = !_preparedBindings.TryGetValue(contract, out var primary);
+            if (schemaOnly && !TryGetBindingLocked(contract, schema: true, out primary) ||
+                primary.Candidate is not { } candidate)
                 return false;
             if (_versionSourceFrozen || _versionCandidate is not null || _pendingContractBind is not null ||
                 _preparedBindingReleasePending)
@@ -209,15 +253,18 @@ internal sealed partial class RpcSession
             // A full schema receipt can coexist with a generated subset. Close only the
             // departing primary's receipt. A newer document may already be bound to R2.
             Task? schemaDrained = null;
-            if (promote && _schemaBindings is { } bindings &&
-                bindings.TryGetValue(contract, out var schema) && schema.Target == retiring.Target)
+            if (!schemaOnly && promote && _schemaBindings is { } bindings &&
+                bindings.TryGetValue(contract, out var schema) && schema.Route.Target == retiring.Target)
             {
                 bindings.Remove(contract);
-                schemaToken = schema.Token;
-                schemaDrained = schema.Retire();
+                schemaToken = schema.Route.Token;
+                schemaDrained = schema.Route.Retire();
             }
             primary.Generation.Keep(keep);
-            _preparedBindings[contract] = keep;
+            if (schemaOnly)
+                _schemaBindings![contract].Route = keep;
+            else
+                _preparedBindings[contract] = keep;
             drained = retiring.Retire();
             if (schemaDrained is not null)
                 drained = Task.WhenAll(drained, schemaDrained);
@@ -248,7 +295,7 @@ internal sealed partial class RpcSession
         }
     }
 
-    private void ReconcileGenerationLocked(long contract, PreparedContractRoute route)
+    private void ReconcileGenerationLocked(long contract, PreparedContractRoute route, SchemaBinding? schema = null)
     {
         var retirePrimary = IsPreparedBindingRetired(route.Token);
         if (route.Candidate is { } candidate)
@@ -263,7 +310,10 @@ internal sealed partial class RpcSession
                 // Only locally opted-in, successfully bound candidates can
                 // survive withdrawal of the primary. No unsolicited route is adopted.
                 route.Generation.Keep(candidate);
-                _preparedBindings[contract] = candidate;
+                if (schema is null)
+                    _preparedBindings[contract] = candidate;
+                else
+                    schema.Route = candidate;
                 _ = route.Retire();
                 return;
             }
@@ -271,6 +321,9 @@ internal sealed partial class RpcSession
         if (!retirePrimary)
             return;
         _ = route.Retire();
-        _preparedBindings.Remove(contract);
+        if (schema is null)
+            _preparedBindings.Remove(contract);
+        else
+            _schemaBindings!.Remove(contract);
     }
 }

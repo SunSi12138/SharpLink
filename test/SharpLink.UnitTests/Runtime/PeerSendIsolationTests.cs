@@ -1,0 +1,238 @@
+using System.Buffers.Binary;
+using System.Diagnostics.Metrics;
+using System.IO.Pipelines;
+using FrameType = SharpLink.Abstractions.ProtocolV2FrameType;
+using GatePipeWriter = SharpLink.UnitTests.Runtime.BackpressuredSendOwnershipTests.GatePipeWriter;
+
+namespace SharpLink.UnitTests.Runtime;
+
+public sealed class PeerSendIsolationTests
+{
+    private static readonly TimeSpan Limit = TimeSpan.FromSeconds(10);
+
+    [Test]
+    [NotInParallel]
+    [Arguments(32768, false)]
+    [Arguments(32768, true)]
+    [Arguments(1024, false)]
+    [Arguments(1024, true)]
+    public async Task ReverseControlsAndReplyFlushWhilePhysicalNormalAdmissionIsBlocked(int budget, bool stream)
+    {
+        using var guard = new CancellationTokenSource(Limit);
+        var ct = guard.Token;
+        using var context = Context(budget);
+        var output = new Pipe();
+        await using var physical = Physical(context, output.Writer);
+        await using var reverse = Reverse(physical, context);
+
+        await reverse.SendPacketAndFlushAsync(Frame(context, FrameType.Request, 2), ct);
+        var capacity = budget - 2 * Math.Min(budget / 4, 4096);
+        // Pin the real physical reservation before publication. Blocking output
+        // instead would also block a correctly prioritized socket writer.
+        var reserved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        using var meter = new MeterListener();
+        meter.InstrumentPublished = (instrument, listener) =>
+        {
+            if (ReferenceEquals(instrument.Meter, SharpLinkTelemetry.Meter) &&
+                instrument.Name == "sharplink.send.queue.bytes")
+                listener.EnableMeasurementEvents(instrument);
+        };
+        meter.SetMeasurementEventCallback<long>((_, bytes, _, _) =>
+        {
+            if (bytes == capacity && reserved.TrySetResult())
+                release.Wait(Limit + Limit);
+        });
+        meter.Start();
+        var producer = Task.Factory.StartNew(
+            () => physical.SendPacket(Frame(context, FrameType.Request, 1, capacity)),
+            CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        Task fence;
+        try
+        {
+            await reserved.Task.WaitAsync(ct);
+            Require(physical.QueuedSendBytes == capacity);
+            reverse.SendPacket(Frame(context, stream ? FrameType.StreamData : FrameType.Request, 4));
+            while (physical.CaptureBackpressuredSendDrain().IsCompleted)
+                await Task.Delay(1, ct);
+
+            if (stream)
+                reverse.SendPacket(Frame(context, FrameType.StreamComplete, 4));
+            else
+            {
+                reverse.SendPacket(Frame(context, FrameType.Request, 6));
+                // Both a not-yet-admitted request and a still queued request.
+                reverse.SendCancelAsync(4, ProtocolV2CancelReason.UserCancellation);
+                reverse.SendCancelAsync(6, ProtocolV2CancelReason.UserCancellation);
+            }
+
+            reverse.SendWindowUpdate(2, 0, 100);
+            var cancel = reverse.SendPacketAndFlushAsync(Frame(context, FrameType.Cancel, 2), ct).AsTask();
+            var reply = reverse.SendPacketAndFlushAsync(Frame(context, FrameType.Response, 8), ct).AsTask();
+            fence = reverse.FlushSendQueueAsync().AsTask();
+            await Task.WhenAll(cancel, reply).WaitAsync(ct);
+            Require(!producer.IsCompleted && !fence.IsCompleted && physical.QueuedSendBytes == capacity);
+            var early = await ReadAsync(output.Reader);
+            Require(early.Count == 4 && early[0] == (FrameType.Request, 2));
+            Require(early.Contains((FrameType.Response, 8)));
+            Before(early, (FrameType.WindowUpdate, 2), (FrameType.Cancel, 2));
+        }
+        finally
+        {
+            release.Set();
+            await producer.WaitAsync(Limit);
+        }
+
+        await fence.WaitAsync(ct);
+        await physical.FlushSendQueueAsync(ct);
+        var remaining = await ReadAsync(output.Reader);
+        Require(remaining[0] == (FrameType.Request, 1));
+        if (stream)
+        {
+            Require(remaining.Count == 3);
+            Before(remaining, (FrameType.StreamData, 4), (FrameType.StreamComplete, 4));
+        }
+        else
+        {
+            Require(remaining.Count == 5);
+            Before(remaining, (FrameType.Request, 4), (FrameType.Cancel, 4));
+            Before(remaining, (FrameType.Request, 6), (FrameType.Cancel, 6));
+        }
+        Require(physical.QueuedSendBytes == 0 && reverse.QueuedSendBytes == 0);
+        await output.Reader.CompleteAsync();
+    }
+
+    [Test]
+    public async Task PhysicalCancelsOvertakeOnlyUnrelatedQueuedRequests()
+    {
+        using var context = Context(1024);
+        var output = new Pipe();
+        var gate = new GatePipeWriter(output.Writer);
+        await using var physical = Physical(context, gate);
+        await using var reverse = physical.OpenReverseTransport()!;
+        try
+        {
+            physical.SendPacket(Frame(context, FrameType.Request, 1));
+            await gate.FirstFlushEntered.Task.WaitAsync(Limit);
+            // A binding transaction must not satisfy the dependency on Request 3.
+            physical.SendPacket(Frame(context, ContractBindingWire.Bind, 3));
+            physical.SendPacket(Frame(context, FrameType.Request, 3));
+            physical.SendPacket(Frame(context, FrameType.Request, 5));
+            physical.SendCancelAsync(3, ProtocolV2CancelReason.UserCancellation);
+            physical.SendWindowUpdate(1, 0, 100);
+            physical.SendCancelAsync(1, ProtocolV2CancelReason.UserCancellation);
+        }
+        finally { gate.Release(); }
+        await physical.FlushSendQueueAsync().AsTask().WaitAsync(Limit);
+        var sent = await ReadAsync(output.Reader);
+        Require(sent is [(FrameType.Request, 1), (FrameType.WindowUpdate, 1), (FrameType.Cancel, 1),
+            (ContractBindingWire.Bind, 3), (FrameType.Request, 3), (FrameType.Cancel, 3), (FrameType.Request, 5)]);
+        await output.Reader.CompleteAsync();
+    }
+
+    [Test]
+    [Arguments(1)]
+    [Arguments(1024)]
+    public async Task EmptySmallQueuesStillAcceptOneOversizedPeerFrame(int budget)
+    {
+        using var context = Context(budget);
+        var output = new Pipe();
+        await using var physical = Physical(context, output.Writer);
+        await using var reverse = Reverse(physical, context);
+        await reverse.SendPacketAndFlushAsync(Frame(context, FrameType.Request, 2, budget + 64))
+            .AsTask().WaitAsync(Limit);
+        Require(await ReadAsync(output.Reader) is [(FrameType.Request, 2)]);
+        Require(physical.QueuedSendBytes == 0 && reverse.QueuedSendBytes == 0);
+        await output.Reader.CompleteAsync();
+    }
+
+    [Test]
+    public async Task FailedPhysicalFlushReleasesAllReverseOwnersAndFence()
+    {
+        using var guard = new CancellationTokenSource(Limit);
+        using var context = Context(1024);
+        var output = new Pipe();
+        var gate = new GatePipeWriter(output.Writer) { FailOnRelease = true };
+        await using var physical = Physical(context, gate);
+        await using var reverse = Reverse(physical, context);
+        var normal = reverse.SendPacketAndFlushAsync(Frame(context, FrameType.Request, 2)).AsTask();
+        Task control, reply, fence;
+        try
+        {
+            await gate.FirstFlushEntered.Task.WaitAsync(guard.Token);
+            reply = reverse.SendPacketAndFlushAsync(Frame(context, FrameType.Response, 4)).AsTask();
+            control = reverse.SendPacketAndFlushAsync(Frame(context, FrameType.WindowUpdate, 6)).AsTask();
+            fence = reverse.FlushSendQueueAsync().AsTask();
+            while (physical.QueuedSendBytes != 3 * 64)
+                await Task.Delay(1, guard.Token);
+            Require(!normal.IsCompleted && !control.IsCompleted && !reply.IsCompleted && !fence.IsCompleted);
+        }
+        finally { gate.Release(); }
+        foreach (var send in new[] { normal, control, reply, fence })
+        {
+            try { await send.WaitAsync(guard.Token); }
+            catch (SharpLinkException) { continue; }
+            throw new InvalidOperationException("A failed physical flush was reported as successful.");
+        }
+        Require(physical.QueuedSendBytes == 0 && reverse.QueuedSendBytes == 0);
+        await output.Reader.CompleteAsync();
+    }
+
+    private static SharpLinkRuntimeContext Context(int budget)
+        => new SharpLinkRuntimeContextBuilder().Configure(options =>
+        {
+            options.PerformanceProfile = SharpLinkPerformanceProfile.LowLatency;
+            options.FlowControl.MaxSendQueueBytes = budget;
+        }).Build(includeGeneratedAssemblyCatalog: false);
+
+    private static RpcSession Physical(SharpLinkRuntimeContext context, PipeWriter output)
+    {
+        var transport = RpcSessionTestFixture.Transport("peer-send", PipeReader.Create(Stream.Null), output);
+        var physical = new RpcSession(transport, RpcSessionTestFixture.ClientOptions(context));
+        physical.OfferPeerRpc([]);
+        RpcSessionTestFixture.CompleteHandshake(physical, ProtocolV2Capabilities.PeerBidirectionalRpc);
+        return physical;
+    }
+
+    private static RpcSession Reverse(RpcSession physical, SharpLinkRuntimeContext context)
+    {
+        var reverse = new RpcSession(physical.OpenReverseTransport()!, RpcSessionTestFixture.ServerOptions(context));
+        RpcSessionTestFixture.CompleteHandshake(reverse);
+        return reverse;
+    }
+
+    private static IRpcByteBufferWriter Frame(SharpLinkRuntimeContext context, FrameType type, ulong id, int size = 64)
+    {
+        var writer = context.Buffers.Rent();
+        using (writer.BeginPacketScope(type, ProtocolV2FrameFlags.None, id))
+        {
+            var length = size - ProtocolV3Constants.HeaderBytes;
+            writer.GetSpan(length)[..length].Clear();
+            writer.Advance(length);
+        }
+        return writer;
+    }
+
+    private static async Task<List<(FrameType, int)>> ReadAsync(PipeReader reader)
+    {
+        var read = await reader.ReadAsync().AsTask().WaitAsync(Limit);
+        var bytes = read.Buffer.ToArray();
+        reader.AdvanceTo(read.Buffer.End);
+        var frames = new List<(FrameType, int)>();
+        for (var offset = 0; offset < bytes.Length;)
+        {
+            frames.Add(((FrameType)bytes[offset + 1], (int)BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan(offset + 8))));
+            offset += ProtocolV3Constants.HeaderBytes + BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(offset + 4));
+        }
+        return frames;
+    }
+
+    private static void Before(List<(FrameType, int)> sent, (FrameType, int) first, (FrameType, int) second)
+        => Require(sent.IndexOf(first) >= 0 && sent.IndexOf(first) < sent.IndexOf(second));
+
+    private static void Require(bool condition, [System.Runtime.CompilerServices.CallerArgumentExpression(nameof(condition))] string? check = null)
+    {
+        if (!condition)
+            throw new InvalidOperationException(check);
+    }
+}

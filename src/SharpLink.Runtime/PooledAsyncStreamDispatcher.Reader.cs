@@ -43,10 +43,9 @@ internal sealed partial class PooledAsyncStreamDispatcher<T>
             var item = Volatile.Read(ref Unsafe.As<T?, object?>(ref _current));
             snapshot = Unsafe.As<object?, T>(ref item);
         }
-        else if (typeof(T).IsPrimitive && Unsafe.SizeOf<T>() == sizeof(int))
+        else if (UsesCurrentWord)
         {
-            var item = Volatile.Read(ref Unsafe.As<T?, int>(ref _current));
-            snapshot = Unsafe.As<int, T>(ref item);
+            snapshot = Current;
         }
         else if (typeof(T).IsPrimitive && Unsafe.SizeOf<T>() == sizeof(long) && IntPtr.Size == sizeof(long))
         {

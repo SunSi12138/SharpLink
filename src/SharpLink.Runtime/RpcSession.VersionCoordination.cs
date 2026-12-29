@@ -235,8 +235,8 @@ internal sealed partial class RpcSession
             // Only the generated source resumes through the exact version vote.
             if (_schemaBindings is { } bindings && bindings.Remove(change.Contract, out var schema))
             {
-                schemaToken = schema.Token;
-                drained = Task.WhenAll(drained, schema.Retire());
+                schemaToken = schema.Route.Token;
+                drained = Task.WhenAll(drained, schema.Route.Retire());
             }
         }
         await drained.WaitAsync(ct).ConfigureAwait(false);

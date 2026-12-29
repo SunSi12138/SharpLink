@@ -76,7 +76,7 @@ internal sealed partial class SharpLinkClient
             if (Volatile.Read(ref _shared.Ready) is { } ready &&
                 ready.TryGetReadyPinnedConnection(out var pinned) && _owner.IsPreparationConnectionCurrent(pinned))
             {
-                _owner.ValidateRemoteContractOnConnection(_schema, pinned.Session);
+                _owner.ValidateRemoteContractOnConnection(_schema, pinned.Session, pinnedSchema: true);
                 return ready;
             }
 
@@ -89,7 +89,7 @@ internal sealed partial class SharpLinkClient
             var site = await _binding.BindForCallAsync(deadline, cancellationToken).ConfigureAwait(false);
             if (!site.TryGetReadyPinnedConnection(out var connection))
                 throw PreparedBindingSite.Unavailable();
-            _owner.ValidateRemoteContractOnConnection(_schema, connection.Session);
+            _owner.ValidateRemoteContractOnConnection(_schema, connection.Session, pinnedSchema: true);
             return site;
         }
     }

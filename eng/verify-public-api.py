@@ -46,6 +46,8 @@ V40_FRIENDS = {
 }
 FRIENDS = {
     **V40_FRIENDS,
+    "Runtime": "Benchmarks ChaosTests Client CodecCompatibility IntegrationTests Interop.JsonRpc Server UnitTests",
+    "Client": "Benchmarks DynamicClient Hosting IntegrationTests Interop.JsonRpc Server UnitTests",
     "DynamicClient": "DynamicClient.Emit",
     "DynamicClient.Emit": "",
 }

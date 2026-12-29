@@ -12,28 +12,35 @@ public partial class SharpLinkServerInvocationTests
     [Arguments(false)]
     [Arguments(true)]
     public Task CompressedTerminalStreamShouldRefundOriginalBytesAtActualRequestLoopBoundary(bool terminalDuringDecode)
-        => RunCompressedTerminalLoopAsync(terminalDuringDecode, existingRoute: true, originalLength: 37);
+        => RunTerminalLoopAsync(terminalDuringDecode, existingRoute: true, originalLength: 37);
+
+    [Test]
+    [Arguments(true)]
+    [Arguments(false)]
+    public Task PlainTerminalInputMustRetainTheFinalProgressCheck(bool existingRoute)
+        => RunTerminalLoopAsync(terminalDuringDecode: false, existingRoute: existingRoute,
+            originalLength: 37, expectedInput: true, plain: true);
 
     [Test]
     public Task CompressedTerminalStreamDecodeFailureShouldRefundValidatedOriginalBytesOnce()
-        => RunCompressedTerminalLoopAsync(terminalDuringDecode: true, existingRoute: true,
+        => RunTerminalLoopAsync(terminalDuringDecode: true, existingRoute: true,
             originalLength: 37, failDecode: true);
 
     [Test]
     [Arguments(true)]
     [Arguments(false)]
     public Task CompressedTerminalStreamWithoutRouteShouldOnlyRefundKnownEarlyInput(bool expectedInput)
-        => RunCompressedTerminalLoopAsync(terminalDuringDecode: false, existingRoute: false,
+        => RunTerminalLoopAsync(terminalDuringDecode: false, existingRoute: false,
             originalLength: 37, expectedInput: expectedInput);
 
     [Test]
     [Arguments(0u)]
     [Arguments(uint.MaxValue)]
     public Task CompressedTerminalStreamShouldValidateOriginalLengthBeforeDiscard(uint originalLength)
-        => RunCompressedTerminalLoopAsync(terminalDuringDecode: false, existingRoute: true, originalLength);
+        => RunTerminalLoopAsync(terminalDuringDecode: false, existingRoute: true, originalLength);
 
-    private static async Task RunCompressedTerminalLoopAsync(bool terminalDuringDecode, bool existingRoute,
-        uint originalLength, bool failDecode = false, bool expectedInput = false)
+    private static async Task RunTerminalLoopAsync(bool terminalDuringDecode, bool existingRoute,
+        uint originalLength, bool failDecode = false, bool expectedInput = false, bool plain = false)
     {
         const long requestId = 9017;
         var provider = new TerminalLoopCompressionProvider { FailDecode = failDecode };
@@ -90,7 +97,7 @@ public partial class SharpLinkServerInvocationTests
             var loopMethod = typeof(SharpLinkServer).GetMethod("ProcessRequestLoop",
                 BindingFlags.Instance | BindingFlags.NonPublic)!;
             var loop = (Task)loopMethod.Invoke(server, [connection])!;
-            using var frames = BuildTerminalCompressedFrames(requestId, originalLength);
+            using var frames = BuildTerminalFrames(requestId, originalLength, plain);
             await input.Writer.WriteAsync(frames.WrittenMemory);
             await input.Writer.CompleteAsync();
             var malformed = originalLength is 0 or uint.MaxValue;
@@ -127,16 +134,22 @@ public partial class SharpLinkServerInvocationTests
         }
     }
 
-    private static PooledByteBufferWriter BuildTerminalCompressedFrames(long requestId, uint originalLength)
+    private static PooledByteBufferWriter BuildTerminalFrames(long requestId, uint originalLength, bool plain)
     {
         var frames = new PooledByteBufferWriter();
         var data = ProtocolV2FrameWriter.BeginFrame(frames, ProtocolV2FrameType.StreamData,
-            ProtocolV2FrameFlags.Compressed, unchecked((ulong)requestId));
+            plain ? ProtocolV2FrameFlags.None : ProtocolV2FrameFlags.Compressed, unchecked((ulong)requestId));
         Span<byte> envelope = stackalloc byte[sizeof(ushort) + sizeof(uint) + 1];
         BinaryPrimitives.WriteUInt16LittleEndian(envelope, 1);
         BinaryPrimitives.WriteUInt32LittleEndian(envelope[sizeof(ushort)..], originalLength);
         envelope[^1] = 0x42;
-        frames.Write(envelope);
+        if (plain)
+        {
+            frames.Write(envelope[..sizeof(ushort)]);
+            frames.Write(new byte[checked((int)originalLength)]);
+        }
+        else
+            frames.Write(envelope);
         ProtocolV2FrameWriter.EndFrame(frames, data);
         var complete = ProtocolV2FrameWriter.BeginFrame(frames, ProtocolV2FrameType.StreamComplete,
             ProtocolV2FrameFlags.None, unchecked((ulong)requestId));

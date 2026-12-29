@@ -247,6 +247,7 @@ internal sealed partial class SharpLinkServer
         lock (_registryGate)
         {
             _canaries.Clear();
+            _bindingPolicies = null;
             modules = [.. _dynamicModules];
             // A concurrent timed-out unregister can clear the module after removal.
             // Capture the references here and evaluate user metadata outside the lock.

@@ -202,7 +202,7 @@ var schema = new SharpLinkContractSchema("Echo", "1", 42,
     [new("int", SchemaTypeKind.Int32), new("Args", SchemaTypeKind.Arguments, Fields: [new(0, "value", 0)])],
     [new("Value", 101, 123UL, 1, 0)]);
 var document = new SharpLinkSchemaDocument(new(42, "Echo", new(1, 2)), SharpLinkSchemaCodec.Encode(schema));
-await using var client = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", 1).BuildSchemaOnlyClient();
+await using var client = SharpLinkClientBuilder.Create().UseRequestTimeout().UseTcp("127.0.0.1", 1).BuildSchemaOnlyClient();
 using var emit = new SharpLinkEmitClient(SharpLinkDynamicClient.Create(client, document));
 var codec = emit.GetCodec(1);
 var output = new ArrayBufferWriter<byte>();

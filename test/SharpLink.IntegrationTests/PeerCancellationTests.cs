@@ -87,7 +87,8 @@ public sealed class PeerCancellationTests
             }
             catch (SharpLinkException error) when (expire && error.Code == SharpLinkErrorCode.DeadlineExceeded) { }
             catch (SharpLinkException error) when (!expire && token.IsCancellationRequested &&
-                                                  error.Code == SharpLinkErrorCode.Cancelled) { }
+                                                  error.Code == SharpLinkErrorCode.Cancelled)
+            { }
             catch (OperationCanceledException) when (!expire && token.IsCancellationRequested) { }
         }
     }

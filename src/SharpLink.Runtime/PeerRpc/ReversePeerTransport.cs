@@ -2,10 +2,10 @@ namespace SharpLink.Runtime;
 
 /// <summary>
 /// A logical reverse direction on one authenticated physical transport. Its reader owns
-/// a bounded inbox, never the socket. Its vectored writer submits complete encoded frames
-/// to the physical send pump. No second reader or writer can race the physical transport.
+/// a bounded inbox, never the socket. Its logical pump submits complete encoded frames to
+/// the physical send pump. No second reader or writer can race the physical transport.
 /// </summary>
-internal sealed partial class ReversePeerTransport : ITransportConnection, IVectoredWriteTransport
+internal sealed partial class ReversePeerTransport : ITransportConnection
 {
     // Logical control frames have no RPC request parity (binding transactions also
     // have their own sequence space). 0x40..0x50 and 0xb4..0xbe are the corresponding
@@ -36,6 +36,9 @@ internal sealed partial class ReversePeerTransport : ITransportConnection, IVect
         options.MaxFramePayloadBytes = Physical.NegotiatedMaxFramePayloadBytes;
         options.HandshakeTimeout = limits.HandshakeTimeout;
         options.MaxHandshakeBindEntries = limits.MaxHandshakeBindEntries;
+        // The physical handshake has already established this bound in both directions.
+        options.KnownPeerHandshakeFramePayloadBytes = Physical.NegotiatedMaxFramePayloadBytes;
+        options.MaxMethodRoutesPerConnection = limits.MaxMethodRoutesPerConnection;
         options.MaxMetadataBytes = limits.MaxMetadataBytes;
         options.MaxErrorMessageBytes = limits.MaxErrorMessageBytes;
         options.MaxPendingRequestsPerConnection = limits.MaxPendingRequestsPerConnection;
@@ -46,17 +49,9 @@ internal sealed partial class ReversePeerTransport : ITransportConnection, IVect
     public EndPoint? LocalEndPoint => Physical.LocalEndPoint;
     public EndPoint? RemoteEndPoint => Physical.RemoteEndPoint;
     public PipeReader Input => _inbox.Reader;
-    // SendPump uses IVectoredWriteTransport exclusively. A fallback must never write
+    // The logical pump forwards directly to the physical pump. A fallback must never write
     // directly to the socket or silently discard data.
     public PipeWriter Output { get; } = new UnsupportedWriter();
-
-    public async ValueTask<FlushResult> WriteVectoredAsync(
-        ReadOnlyMemory<ReadOnlyMemory<byte>> segments, CancellationToken cancellationToken = default)
-    {
-        for (var i = 0; i < segments.Length; i++)
-            await Physical.ForwardPeerFrameAsync(segments.Span[i], cancellationToken).ConfigureAwait(false);
-        return new FlushResult(isCanceled: false, isCompleted: false);
-    }
 
     private static bool UsesParity(ProtocolV2FrameType type) => type is
         ProtocolV2FrameType.Request or ContractBindingWire.OneWayInputRequest or

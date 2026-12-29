@@ -85,6 +85,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
     private CancellationTokenRegistration _additionalEnumerationCancellationRegistration;
 
     private T? _current;
+    private int _currentWord;
     private IRpcCodec<T>? _codec;
     private IDisposable? _physicalOwner;
     private bool _payloadNullable;
@@ -338,8 +339,32 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
         return this;
     }
 
+    // A small struct can have byte alignment (or several fields). Store its
+    // bits in a naturally aligned word instead of assuming a volatile read
+    // through a cast of the struct field would be atomic on every platform.
+    private static bool UsesCurrentWord
+        => Unsafe.SizeOf<T>() == sizeof(int) && !RuntimeHelpers.IsReferenceOrContainsReferences<T>();
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void SetCurrent(T? value)
+    {
+        if (UsesCurrentWord)
+            Volatile.Write(ref _currentWord, Unsafe.ReadUnaligned<int>(ref Unsafe.As<T?, byte>(ref value)));
+        else
+            _current = value;
+    }
+
     /// <inheritdoc />
-    public T Current => _current!;
+    public T Current
+    {
+        get
+        {
+            if (!UsesCurrentWord)
+                return _current!;
+            var bits = Volatile.Read(ref _currentWord);
+            return Unsafe.As<int, T>(ref bits);
+        }
+    }
 
     /// <inheritdoc />
     public ValueTask<bool> MoveNextAsync()

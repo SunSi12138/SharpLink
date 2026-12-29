@@ -23,7 +23,7 @@ dotnet add package SharpLink.Sdk --version 4.1.0
 dotnet add package SharpLink.Interop.JsonRpc --version 4.1.0
 ```
 
-下面的函数接收应用已有的 SharpLink 认证器和 [报价服务](../samples/JsonRpc.Gateway/Quotes.cs)。认证器应验证完整的 Authorization 头，并在成功时返回包含业务权限的身份。示例分别授予调用和查询权限。
+下面的函数使用应用已有的 SharpLink 认证器和 [报价服务](../samples/JsonRpc.Gateway/Quotes.cs)。认证器应验证完整的 Authorization 头，并在成功时返回包含业务权限的身份。示例分别授予调用和查询权限。
 
 ```csharp
 using System.Text;
@@ -31,7 +31,7 @@ using JsonRpc.Gateway;
 using SharpLink.Abstractions;
 using SharpLink.Interop.JsonRpc;
 
-static async Task ServeAsync(WebApplicationBuilder builder, IQuotes quotes,
+static async Task ServeAsync(WebApplicationBuilder builder,
     ISharpLinkServerAuthenticator authenticator, CancellationToken stopping)
 {
     await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions
@@ -47,7 +47,9 @@ static async Task ServeAsync(WebApplicationBuilder builder, IQuotes quotes,
         CanDiscover = (_, contract) => contract == nameof(IQuotes),
         StreamWindow = 1
     });
-    gateway.RegisterService<IQuotes>(quotes);
+    gateway.RegisterPeerContract<IQuoteClient>(
+        identity => identity.TenantId == "shop" && identity.HasScope("quotes.callback"), "Client");
+    gateway.RegisterService<IQuotes>(new Quotes { Peers = gateway.Peers });
 
     await using var app = builder.Build();
     app.UseWebSockets();
@@ -71,6 +73,29 @@ var proxy = client.CreateProxy<IQuotes>();
 await proxy.PrepareAsync(TimeSpan.FromSeconds(5), ct);
 gateway.RegisterProxy(proxy);
 ```
+
+### 从后端自动挂载契约
+
+网关可以使用一个已经认证、只有一条就绪连接的原生客户端，按后端目录自动添加和撤下方法。网关无需引用这些契约的程序集，适用于 NativeAOT。后端须[启用原生自省](schema-dynamic-client.md)、授权该连接并发布相应契约。使用 `Allow(contractId)` 可允许后续同 ID 的替换版本，`Allow<T>()` 只允许这个类型。
+
+先注册本地服务，再对同一个分派器调用一次以下方法，完成后启动 JSON 入口。下例只挂载指定的报价契约和库存命名空间下的契约。
+
+```csharp
+await gateway.MountSchemasAsync(client, ["Trading.IQuotes", "Trading.Inventory.*"], ct);
+```
+
+允许列表按大小写精确匹配，支持 1 至 512 条规则。`Trading.Inventory.*` 包含子命名空间，不包含 `Trading.InventoryAdmin`，也不能使用单独的 `*`。后端发布新服务后，客户端收到契约清单推送，网关重新查询目录并只下载允许的文档。每份文档最多 256 KiB，所选文档总计最多 16 MiB。网关验证契约 ID、名称、程序集指纹和类型表，只解释数据，不加载后端代码。
+
+远程契约使用全名。本例可用下面的请求调用报价服务。请让 `Authorize` 按完整方法名检查外部身份。启用 JSON 自省后，`CanDiscover` 和 `sharplink.schema.get` 也使用完整契约名。允许列表不会自行开启 JSON 自省。
+
+```json
+{"jsonrpc":"2.0","id":3,"method":"Trading.IQuotes.TotalAsync","params":{"units":3,"cents":250}}
+```
+
+- 普通调用、通知和服务端流沿用 `RegisterProxy` 的准入、元数据、剩余截止时间、取消和流控规则。后端看到的是原生连接的身份。
+- 网关在目录或连接变化时立即撤下旧的远程路由，校验完整目录后一次性发布新路由。刷新期间和撤下后，新请求会得到 `-32601`。已选定路由的调用保留原方法描述和通道，仍受后端的指纹校验及排空规则约束。
+- 保留方法名、重复名称、与本地注册冲突、文档越界或发现失败都会阻止发布整批远程路由。本地服务不受影响。首次挂载失败时调用方收到异常，可以更正规则后重试。运行中刷新失败后，网关从 250 毫秒开始退避，最长 30 秒，收到新推送可提前重试。
+- `ct` 只控制初次挂载。关闭 JSON 入口后，先释放网关停止监听，再释放调用方持有的原生客户端。
 
 ### 与原生调用共享准入配额
 
@@ -105,6 +130,8 @@ gateway.RegisterService<IQuotes>(quotes);
 
 本地工具可以直接运行 `await gateway.RunStdioAsync(Console.OpenStandardInput(), Console.OpenStandardOutput(), credentials, ct)`。`credentials` 是交给认证器的字节，日志应写入标准错误。输入结束时，网关仍会发送普通调用的最后一条响应，等待新信用或对端回调回复的操作则会结束。两个流仍归调用方所有。
 
+从 4.1 起，即使启用自省，stdio 在没有认证身份时也会对 `sharplink.schema.list` 和 `sharplink.schema.get` 返回 `-32005`。若宿主已通过操作系统权限限定管道两端，可显式设置 `TrustStdioForSchemaIntrospection = true` 保留 4.0 的本地访问方式。已配置的认证器、`Authorize` 和 `CanDiscover` 仍然生效。这项信任不适用于网络连接或会话级回调。
+
 默认的 `JsonRpcStdioFraming.Ndjson` 每行一个 JSON 值，接受 LF、CRLF 和未带换行的最后一行。若对端使用长度前缀，在创建分派器时设置 `StdioFraming = JsonRpcStdioFraming.ContentLength`。会话两端须预先约定相同的模式。请求、回复、流通知和反向请求都使用同一种分帧。
 
 `Content-Length` 模式每帧先发送 ASCII 头部，例如 `Content-Length: 123\r\n\r\n`，随后紧接 123 个 UTF-8 字节。正文可以包含换行。只有一个正整数长度字段，头部总长含结束空行最多 8 KiB，正文受 `MaxJsonPayloadBytes` 限制。长度无效、超限或帧不完整都会终止会话并抛出 `SharpLinkException`。完整帧中的 JSON 解析失败只会得到 `-32700`，之后仍能处理下一帧。
@@ -118,7 +145,7 @@ gateway.RegisterService<IQuotes>(quotes);
 - `Authorize` 根据认证身份和完整方法名判断调用权限。网络自省还要求显式打开 `EnableSchemaIntrospection`，且认证器须通过 `SharpLinkAuthenticationResult.Authenticate(context)` 返回身份。4.1 起，无身份的 `SharpLinkAuthenticationResult.Success` 仍可访问获准的业务方法，自省会收到 `-32005`。`CanDiscover` 同时过滤列表和单份文档。它只影响查询，对业务方法的直接调用仍由 `Authorize` 和服务本身检查。两项策略默认允许，任一策略抛出异常时，该请求返回 `-32007` 并隐藏异常内容。
 - 网关自省独立于原生服务端的自省开关。查询返回已注册的完整契约描述，其中可能包含网关不支持或没有绑定处理器的方法。公开前请检查整份契约。
 
-客户端可以先列出可见的契约短名，再读取类型表、参数和方法签名。
+客户端可以先列出可见的契约名，再读取类型表、参数和方法签名。
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"sharplink.schema.list"}
@@ -179,7 +206,34 @@ gateway.RegisterService<IQuotes>(quotes);
 - 要提前结束已确认的流，发送 `{"jsonrpc":"2.0","method":"$/stream/cancel","params":{"streamId":"st:1"}}`，继续读取完成通知。
 - 取消尚未返回的请求时，发送 `{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":8}}`。控制消息本身没有 ID。原请求通常返回 `-32001`。已经完成的请求不会回滚，复用 ID 后也不要再发送指向旧请求的取消消息。
 
-服务方法可通过 `JsonRpcPeer.Current.InvokeAsync("Client.Discount", utf8Parameters, cancellationToken)` 在当前双向会话中反向调用。参数是 UTF-8 JSON 对象或数组，返回值是独立的 `JsonElement`。客户端应处理这类请求并回复，即使自己的原始调用仍在等待。
+### 通过生成代理主动调用客户端
+
+`RegisterPeerContract<IQuoteClient>` 指定异构客户端实现的契约和授权规则。上面的示例将线上的契约名设为 `Client`，因此 `Discount` 方法收到的请求名是 `Client.Discount`。省略别名时使用契约短名。服务端不会因此开放同名方法，自省列表也不会增加该契约。
+
+WebSocket 升级或 stdio 认证成功后，若认证器提供了非空的 `Subject`，且至少一项回调契约授权通过，连接就能通过 `gateway.Peers` 查到。仅注册服务、HTTP POST、仅信任本地管道或无身份认证成功都不会发布会话。回调授权委托需要检查租户、权限和客户端是否支持该契约。初次检查未通过的契约在该连接上一直不可用。获取代理和发起请求时会再次检查。客户端应从建立连接开始持续读取和处理消息。
+
+宿主可以在连接建立后主动请求折扣，无需等待客户端先发出业务请求。下面的代码使用已验证的身份标识选择一个连接。
+
+```csharp
+static async Task<int> AskAsync(ISharpLinkPeerRegistry peers, string subject, CancellationToken ct)
+{
+    if (!peers.TryGetSession(subject, out var session) || session is null)
+        throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "Client disconnected.");
+    return await session.GetProxy<IQuoteClient>().Discount(750, ct);
+}
+```
+
+`TryGetSession` 按身份轮询，身份标识须在共享注册表内唯一地对应一个主体。业务处理期间需要回调原连接时，请从注入的 `SharpLinkCallContextValue` 获取 `SessionId`，并调用 `peers.TryGetSessionById`。[报价服务](../samples/JsonRpc.Gateway/Quotes.cs) 和 [原生传感器样例](../samples/PeerRpc/Services.cs) 都采用这种写法。代理始终绑定到当前物理连接，断开后重新获取。
+
+默认注册表归网关独立使用。若原生监听器已启用 Peer RPC，可设置 `PeerRegistry = server.Peers`，同一个服务实例即可按会话 ID 回调原生和异构客户端。两端的认证器必须使用相同的身份约定。共享注册表独立于 `AdmissionServer`，原生端点选择器 `GetEndpoint` 仍只选择原生连接。网关只关闭自己管理的会话。
+
+- 支持普通请求、单向通知和服务端流。反向流交换相同的确认、数据、信用和结束消息，发送方改为异构客户端。两个方向分别管理流 ID，合计受 `MaxActiveStreams` 限制。反向回调从发起到结束占用 `MaxPendingCallbacks` 配额。
+- 身份、入站元数据和取消令牌不会自动复制到另一条调用。传入取消令牌和 `call.ParentDeadline` 可以把等待时间限制在原调用的范围内。网关还检查方法超时、`RequestTimeout` 和凭据到期时间。提前结束枚举会发出流取消通知。
+- `InitiateGoAwayAsync` 先移除会话并停止接受新请求，等待双向在途调用完成后关闭 WebSocket 输出或停止 stdio 会话。直接释放会话会取消在途操作。断开的代理不会切换到另一条连接。
+
+### 仅在当前请求内调用 JSON 方法
+
+服务方法可通过 `JsonRpcPeer.Current.InvokeAsync("Client.Discount", utf8Parameters, cancellationToken)` 在当前双向会话中反向调用。参数是 UTF-8 JSON 对象或数组，返回值是独立的 `JsonElement`。该对象只在当前服务调用期间有效，与生成代理共享回调配额。客户端应处理这类请求并回复，即使自己的原始调用仍在等待。
 
 ```text
 服务端 → {"jsonrpc":"2.0","id":"s:1","method":"Client.Discount","params":{"subtotal":750}}

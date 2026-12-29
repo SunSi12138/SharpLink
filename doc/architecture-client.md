@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | 连接 Ready | 完成协商、认证和必需契约检查，连接可发布 | 可选服务仍可能缺失 |
 | 契约已绑定 | 在该会话、该方向拿到目标版本的方法路由 | 该授权仅供对应会话使用 |
-| 代理可选连接 | 代理准备结果包含该连接，且路由仍然有效 | 池扩容不会直接改写现有代理的选择集合 |
+| 代理可选连接 | 代理可以使用该连接上的有效授权 | 自动均衡代理可以直接选用扩容连接上的握手授权 |
 | 反向会话可用 | 监听端完成独立的反向握手并登记 `IPeerSession` | 可通过 `OnPeerConnected` 获知，可能晚于正向连接就绪 |
 
 ## 握手声明与首次调用
@@ -40,7 +40,7 @@
 
 1. 拓扑更新方发布候选快照。拨号完成、认证通过且必需契约满足后，新连接才能进入就绪集合。
 2. 普通代理固定使用一条已准备连接。开启 `BalancePreparedEndpoints` 后，选择器只能在该代理已准备的连接中均衡，还要排除本次尝试不可用的端点。
-3. 扩容后可以重新执行 `PrepareAsync`。同时开启 `BalancePreparedEndpoints` 和 `AutoPrepareNewConnections` 时，首次准备成功后会跟踪新连接并尝试扩展集合。
+3. 物理连接集合更新后的首次自动均衡调用，会把同一本地静态契约、同一指纹的新握手授权合并到选路快照。后续调用复用结果。严格代理和已成功手动准备的代理继续读取共享的准备结果。缺少授权时可再次准备，或启用 `AutoPrepareNewConnections` 在后台准备。
 4. 断连、换址、缩容或收到 GoAway 时，退出的连接不再接收新调用。替代连接要取得自己的授权。不能把旧会话的路由或在途请求移到新会话。
 
 端点选择、故障恢复与重试条件见[端点选择](client-endpoint-selection-policy.md)、[重连策略](client-reconnect-policy.md)和[韧性策略](resilience.md)。
@@ -57,7 +57,7 @@
 
 `RegisterAssembly`、`ReplaceAssemblyAsync` 和 `UnregisterAssemblyAsync` 管理本地契约及代理代次。退场代次退出新调用选择，已有调用和流保留对应 Codec 与清单直到租约释放。
 
-选择服务端候选代时，先准备普通代理，再用 `PrepareCanaryAsync(contractId, router, ct)` 在同一物理会话上取得第二组授权。多连接场景通过 `GetVersionConnections()` 逐条处理。`WatchCanary` 的通知只触发后台尝试。需要确认生效时应检查显式准备的结果。
+选择服务端候选代时，先准备普通代理或[纯 Schema 视图](schema-dynamic-client.md)，再用 `PrepareCanaryAsync(contractId, router, ct)` 在同一物理会话上取得第二组授权。多连接场景通过 `GetVersionConnections()` 逐条处理。`WatchCanary` 的通知只触发后台尝试。需要确认生效时应检查显式准备的结果。
 
 `SharpLinkWeightedGenerationRouter.CanaryWeightPercent` 影响新请求。两代授权仍然有效时可用 `RollbackToPrimary()` 回到主代。逐连接确认 `PromoteCanaryAsync` 或 `DiscardCanaryAsync` 后，被放弃的路由需要重新取得才可使用。在途调用和长流继续使用原目标。详见[动态模块与多集群](dynamic-modules-and-multicluster.md)。
 

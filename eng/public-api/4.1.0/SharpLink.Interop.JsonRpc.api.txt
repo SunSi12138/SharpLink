@@ -3,12 +3,16 @@ namespace SharpLink.Interop.JsonRpc
     public sealed class JsonRpcBridgeDispatcher : System.IAsyncDisposable
     {
         public JsonRpcBridgeDispatcher(SharpLink.Interop.JsonRpc.JsonRpcBridgeOptions? options = null) { }
+        public SharpLink.Abstractions.ISharpLinkPeerRegistry Peers { get; }
         public string AllocateServerCallbackId() { }
         public System.Threading.Tasks.ValueTask DisposeAsync() { }
         public System.Threading.Tasks.Task HandleHttpAsync(Microsoft.AspNetCore.Http.HttpContext context) { }
         public System.Threading.Tasks.ValueTask<byte[]?> HandleMessageAsync(System.ReadOnlyMemory<byte> utf8Request, System.Threading.CancellationToken transportCancellation = default) { }
         public System.Threading.Tasks.Task HandleWebSocketAsync(Microsoft.AspNetCore.Http.HttpContext context) { }
+        public System.Threading.Tasks.ValueTask MountSchemasAsync(SharpLink.Abstractions.ISharpLinkClient client, System.Collections.Generic.IReadOnlyCollection<string> allowedContracts, System.Threading.CancellationToken cancellationToken = default) { }
         public void RegisterContract(SharpLink.Abstractions.SharpLinkContractSchema schema, System.Collections.Generic.IReadOnlyDictionary<string, System.Func<System.ReadOnlyMemory<byte>, System.Threading.CancellationToken, System.Threading.Tasks.ValueTask<System.ReadOnlyMemory<byte>>>> handlers, SharpLink.Abstractions.SharpLinkSchemaValidationOptions? validationOptions = null) { }
+        public void RegisterPeerContract<TContract>(System.Func<SharpLink.Abstractions.SharpLinkAuthenticationContext, bool> authorize, string? name = null)
+            where TContract : SharpLink.Sdk.IService { }
         public void RegisterProxy<TContract>(SharpLink.Abstractions.RpcProxy<TContract> proxy)
             where TContract : SharpLink.Sdk.IService { }
         public void RegisterService<TContract>(TContract service)
@@ -35,9 +39,11 @@ namespace SharpLink.Interop.JsonRpc
         public int MaxJsonPayloadBytes { get; init; }
         public int MaxMetadataBytes { get; init; }
         public int MaxPendingCallbacks { get; init; }
+        public SharpLink.Abstractions.ISharpLinkPeerRegistry? PeerRegistry { get; init; }
         public System.TimeSpan RequestTimeout { get; init; }
         public SharpLink.Interop.JsonRpc.JsonRpcStdioFraming StdioFraming { get; init; }
         public int StreamWindow { get; init; }
+        public bool TrustStdioForSchemaIntrospection { get; init; }
     }
     public static class JsonRpcEndpointExtensions
     {

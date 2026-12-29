@@ -55,7 +55,7 @@ internal sealed partial class SharpLinkClient
         // the pending call and its streams remain owned by the selected connection.
         internal bool TryResolveOutputSite(ref ResolvedCallControl control)
         {
-            if (ReadPrepared() is not { } ready || !ready.HasLiveRoute())
+            if (ReadPreparedForCall() is not { } ready || !ready.HasLiveRoute())
                 return false;
             control = control with { PreparedSite = ready };
             return true;
@@ -74,7 +74,7 @@ internal sealed partial class SharpLinkClient
                 callDeadline: deadline).ConfigureAwait(false);
             if (_autoPrepareNewConnections)
                 _client.EnableAutomaticPreparation(_registration);
-            return ReadPrepared() ?? throw PreparedBindingSite.Unavailable();
+            return ReadPreparedForCall() ?? throw PreparedBindingSite.Unavailable();
         }
     }
 

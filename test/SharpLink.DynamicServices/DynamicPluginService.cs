@@ -389,7 +389,7 @@ public sealed class FlakyConnectionService : IFlakyConnectionService, IAsyncDisp
 }
 
 [RpcService(Lifetime = SharpLinkServiceLifetime.Connection)]
-public sealed class RetiredConnectionService : IRetiredConnectionService, IAsyncDisposable
+public sealed partial class RetiredConnectionService : IRetiredConnectionService, IAsyncDisposable
 {
     private static TaskCompletionSource _disposeStarted = NewSignal();
     private static TaskCompletionSource _disposeRelease = NewSignal();
@@ -398,6 +398,7 @@ public sealed class RetiredConnectionService : IRetiredConnectionService, IAsync
     public static Task DisposeStarted => Volatile.Read(ref _disposeStarted).Task;
 
     public static int Disposed => Volatile.Read(ref _disposed);
+    public static int TouchOffset { get; set; } = 40;
 
     public static void Reset()
     {
@@ -409,7 +410,7 @@ public sealed class RetiredConnectionService : IRetiredConnectionService, IAsync
     public static void ReleaseDispose() => Volatile.Read(ref _disposeRelease).TrySetResult();
 
     public ValueTask<int> TouchAsync(int value, CancellationToken cancellationToken)
-        => ValueTask.FromResult(value + 40);
+        => ValueTask.FromResult(value + TouchOffset);
 
     public async ValueTask DisposeAsync()
     {

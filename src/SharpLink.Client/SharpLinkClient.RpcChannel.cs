@@ -241,20 +241,29 @@ internal sealed partial class SharpLinkClient
     // can seal supervision, but never execute Fail/Dispose synchronously under that gate:
     // pending completion can wait for registration, which may need the same topology gate.
     private void QueueConnectionCleanup(ClientConnection connection, string operation, Exception? failure = null)
-        => TrackFrameworkTask(Task.Run(async () =>
+    {
+        var retirement = failure is null && connection.State == ClientConnectionState.Draining
+            ? connection.Session.PeerTransport : null;
+        if (retirement is not null)
+            Interlocked.Increment(ref _retiringPeers);
+        TrackFrameworkTask(Task.Run(async () =>
         {
             Exception? completionFailure = null;
             try
             {
                 if (failure is not null)
                     connection.Fail(failure);
-                else if (connection.State == ClientConnectionState.Draining &&
-                         connection.Session.PeerTransport is { } reverse)
-                    await reverse.RetireAsync(_shutdownCts.Token).ConfigureAwait(false);
+                else if (retirement is not null)
+                    await retirement.RetireAsync(_shutdownCts.Token).ConfigureAwait(false);
             }
             catch (Exception exception)
             {
                 completionFailure = exception;
+            }
+            finally
+            {
+                if (retirement is not null)
+                    Interlocked.Decrement(ref _retiringPeers);
             }
             try { await DisposeDisconnectedConnectionAsync(connection).ConfigureAwait(false); }
             catch (Exception exception)
@@ -266,6 +275,7 @@ internal sealed partial class SharpLinkClient
             if (completionFailure is not null)
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(completionFailure).Throw();
         }), operation);
+    }
 
     private void MarkConnectionDraining(ClientConnection connection)
     {

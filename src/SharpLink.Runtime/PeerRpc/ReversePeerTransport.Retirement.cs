@@ -19,6 +19,12 @@ internal sealed partial class ReversePeerTransport
     internal void BindRetirement(Func<CancellationToken, Task> drainServer)
         => _drainServer.TrySetResult(drainServer);
 
+    internal async Task DrainAsync(CancellationToken ct)
+    {
+        var drain = await _drainServer.Task.WaitAsync(ct).ConfigureAwait(false);
+        await drain(ct).ConfigureAwait(false);
+    }
+
     // An orderly topology change can race the reverse handshake. Include that wait
     // in the same finite grace period as the drain. Explicit stop and physical
     // failure bypass the grace, even after topology ownership has been detached.
@@ -29,8 +35,7 @@ internal sealed partial class ReversePeerTransport
             grace.Token, shutdown, Physical.LifetimeToken);
         try
         {
-            var drain = await _drainServer.Task.WaitAsync(stop.Token).ConfigureAwait(false);
-            await drain(stop.Token).ConfigureAwait(false);
+            await DrainAsync(stop.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
         catch (Exception error) when (error is SharpLinkException or IOException or SocketException or ObjectDisposedException)

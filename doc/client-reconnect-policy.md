@@ -38,7 +38,7 @@ var orders = client.CreateProxy<IOrders>(
 var order = await orders.GetAsync(orderId, ct);
 ```
 
-`RequireContract` 让每条新连接在进入 Ready 集合前取得订单服务路由。握手空间不足时，客户端先发完必需的 Bind。若改用未声明契约，并发首调仍可共享一次按需绑定。启用 `BalancePreparedEndpoints` 时也可以等待重连。需要把扩容连接加入仍然可用的均衡集合时，另行设置 `AutoPrepareNewConnections`。
+`RequireContract` 让每条新连接在进入 Ready 集合前取得订单服务路由。握手空间不足时，客户端先发完必需的 Bind。若改用未声明契约，并发首调仍可共享一次按需绑定。启用 `BalancePreparedEndpoints` 时也可以等待重连。按需绑定的均衡代理可以直接选用扩容连接上的订单服务授权。若还需要在后台绑定未声明契约，可设置 `AutoPrepareNewConnections`。
 
 | 时机 | 行为 |
 | --- | --- |

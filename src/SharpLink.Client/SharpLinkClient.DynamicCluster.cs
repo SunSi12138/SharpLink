@@ -53,6 +53,12 @@ internal sealed partial class SharpLinkClient
                 return _connections.CaptureReadyConnections();
         }
 
+        public ClientConnection[] CaptureOwnedConnections()
+        {
+            lock (_gate)
+                return _connections.CaptureOwnedConnections();
+        }
+
         public void BeginStop() => _lifecycle.BeginStop();
 
         public ValueTask ConnectAsync(CancellationToken cancellationToken, out CredentialAttempt? credential)

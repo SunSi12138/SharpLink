@@ -27,7 +27,8 @@ await using var bridge = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions
     MaxBatchSize = 4,
     RequestTimeout = TimeSpan.FromSeconds(20)
 });
-bridge.RegisterService<IQuotes>(new Quotes());
+bridge.RegisterPeerContract<IQuoteClient>(static identity => identity.Subject == "sample", "Client");
+bridge.RegisterService<IQuotes>(new Quotes { Peers = bridge.Peers });
 
 if (stdio)
 {

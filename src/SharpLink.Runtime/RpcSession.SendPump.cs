@@ -52,8 +52,8 @@ internal sealed partial class RpcSession
         internal bool IsStopRequested => Volatile.Read(ref _stopped) != 0;
         internal bool HasPendingIdleWait => _wakeup.HasPendingIdleWait;
 
-        // Without a progress reserve, an empty queue admits one oversized frame.
-        internal int MaxNormalFrameBytes => _normalQueueLimit == _maxQueuedBytes ? int.MaxValue : _normalQueueLimit;
+        // Small queues admit one oversized frame while empty.
+        internal int MaxNormalFrameBytes => AllowsSingleOversizedFrame ? int.MaxValue : _normalQueueLimit;
 
         public SendPump(
             PipeWriter output,
@@ -71,7 +71,7 @@ internal sealed partial class RpcSession
             _output = output;
             _flushPolicyState = flushPolicyState;
             _maxQueuedBytes = maxQueuedBytes;
-            var reserve = ComputeProgressReserveBytes(maxQueuedBytes);
+            var reserve = ComputeProgressReserveBytes(maxQueuedBytes, session.SupportsPeerRpc || session.ReverseTransport is not null);
             _responseQueueLimit = maxQueuedBytes - reserve;
             _normalQueueLimit = _responseQueueLimit - reserve;
             _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
@@ -88,14 +88,12 @@ internal sealed partial class RpcSession
             _pumpLifetime = RunAsync(namedPipe && !_useTransportLanes);
         }
 
-        private static int ComputeProgressReserveBytes(int maxQueuedBytes)
+        private static int ComputeProgressReserveBytes(int maxQueuedBytes, bool peer)
         {
-            // The headroom applies to production-sized queues. Below this
-            // floor the queue is smaller than realistic frames and reserving a
-            // slice would change the single-frame admission semantics that the
-            // runtime's own small-queue tests rely on.
+            // Tiny Peer queues still need both reserves. Preserve the historical
+            // empty-queue exception even for a frame larger than its normal lane.
             if (maxQueuedBytes < 32 * 1024)
-                return 0;
+                return peer ? Math.Min(ProgressReserveMinimumBytes, maxQueuedBytes / 4) : 0;
             var reserve = Math.Clamp(
                 maxQueuedBytes / ProgressReserveDivisor,
                 ProgressReserveMinimumBytes,
@@ -239,7 +237,9 @@ internal sealed partial class RpcSession
 
         private async Task RunAsync(bool namedPipe)
         {
-            var pending = new List<OwnedFrame>(32);
+            // Most connections send one frame at a time. Grow only when a real
+            // batch arrives, independently of the configured byte threshold.
+            var pending = new List<OwnedFrame>(2);
             var pipeFlush = namedPipe ? new NamedPipeFlush(this, pending) : null;
             var terminalException = CreateTransportClosedException();
             Exception? flushCleanupFailure = null;
@@ -248,7 +248,9 @@ internal sealed partial class RpcSession
 
             try
             {
-                while (true)
+                if (_session.ReverseTransport is { } reverse)
+                    await ForwardReverseAsync(reverse, pending).ConfigureAwait(false);
+                else while (true)
                 {
                     if (!HasProgressFrames() && !HasNormalFrames())
                     {
@@ -504,7 +506,7 @@ internal sealed partial class RpcSession
         {
             var drainedCount = 0;
             while (drainedCount < ProgressFramesPerDrain &&
-                   _progressQueue.Reader.TryRead(out var frame))
+                   TryReadProgress(default, out var frame))
             {
                 if (StartsNewLane(pending, in frame))
                     await SwitchLaneAsync(pending, frame).ConfigureAwait(false);
@@ -595,18 +597,13 @@ internal sealed partial class RpcSession
                 return true;
 
             // Protocol-progress frames may use the full queue budget; normal
-            // frames may not occupy the reserved progress headroom. A normal
-            // frame larger than its limit is rejected, even on an empty queue,
-            // so it cannot consume the reserve and break liveness isolation
-            // under transport saturation. When the queue is too small to hold
-            // any reserve the headroom does not exist and the base single-frame
-            // oversized exception is preserved; progress frames keep the base
-            // oversized semantics (admitted once when the queue is empty).
+            // frames leave two reserves. Small queues and controls retain the
+            // historical single oversized frame exception on an empty queue.
             var limit = QueueLimit(priority);
             var maxCurrent = limit - bytes;
             if (maxCurrent < 0)
             {
-                if (limit != _maxQueuedBytes)
+                if (limit != _maxQueuedBytes && !AllowsSingleOversizedFrame)
                     return false;
                 maxCurrent = 0;
             }

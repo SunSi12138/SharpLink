@@ -11,8 +11,7 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
 {
     private readonly JsonRpcBridgeOptions _options;
     private readonly SharpLinkAdmissionController _admission;
-    private readonly Dictionary<string, (byte[] Legacy, byte[] WithEnumMembers)> _schemas = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, Route> _routes = new(StringComparer.Ordinal);
+    private readonly Catalog _localCatalog = new();
     private readonly Session _local;
     private SharpLinkRuntimeContext? _runtime;
     private long _reverseRequestSequence;
@@ -34,6 +33,12 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
     {
         _options = options ?? new JsonRpcBridgeOptions();
         _options.Validate();
+        _peers = _options.PeerRegistry switch
+        {
+            null => new SharpLinkPeerRegistry(),
+            SharpLinkPeerRegistry registry => registry,
+            _ => throw new ArgumentException("Use a built-in SharpLink peer registry.", nameof(options))
+        };
         var policy = new SharpLinkAdmissionControlOptions();
         if (_options.ConfigureAdmission is { } configure)
             configure(policy);
@@ -82,36 +87,37 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(proxy);
         var (schema, bytes, contract) = ResolveContract<TContract>();
-        var channel = proxy.Channel;
         var codec = new PayloadCodec(_options.MaxJsonPayloadBytes);
-        Register(schema, bytes, method =>
+        Register(schema, bytes, method => Forward(proxy.Channel, codec,
+            contract.Methods.Single(item => item.MethodId == method.MethodId).Invocation), forwarded: true);
+    }
+
+    private static Invoke? Forward(IRpcContractChannel channel, PayloadCodec codec, RpcMethodDescriptor descriptor)
+    {
+        if (descriptor.HasClientStreams)
+            return null;
+        return async (call, request, stream) =>
         {
-            var descriptor = contract.Methods.Single(item => item.MethodId == method.MethodId).Invocation;
-            if (descriptor.HasClientStreams)
-                return null;
-            return async (call, request, stream) =>
+            var metadata = call.Context.Metadata;
+            var deadline = call.Context.Call.ParentDeadline;
+            if (descriptor.Kind == RpcMethodKind.OneWay)
             {
-                var metadata = call.Context.Metadata;
-                var deadline = call.Context.Call.ParentDeadline;
-                if (descriptor.Kind == RpcMethodKind.OneWay)
-                {
-                    await channel.InvokeOneWayAsync(descriptor, request, codec, default(RpcNoClientStreams),
-                        metadata, call.Token, deadline).ConfigureAwait(false);
-                    return default;
-                }
-                if (stream is null)
-                    return await channel.InvokeUnaryAsync(descriptor, request, codec, codec, metadata,
-                        call.Token, deadline).ConfigureAwait(false);
-                var responses = channel.InvokeServerStreamingAsync(descriptor, request, codec, codec, metadata,
-                    call.Token, deadline);
-                await foreach (var item in responses.WithCancellation(call.Token).ConfigureAwait(false))
-                {
-                    await stream.WaitForCreditAsync(call.Token).ConfigureAwait(false);
-                    await stream.SendItemAsync(item, call.Token).ConfigureAwait(false);
-                }
+                await channel.InvokeOneWayAsync(descriptor, request, codec, default(RpcNoClientStreams),
+                    metadata, call.Token, deadline).ConfigureAwait(false);
                 return default;
-            };
-        }, forwarded: true);
+            }
+            if (stream is null)
+                return await channel.InvokeUnaryAsync(descriptor, request, codec, codec, metadata,
+                    call.Token, deadline).ConfigureAwait(false);
+            var responses = channel.InvokeServerStreamingAsync(descriptor, request, codec, codec, metadata,
+                call.Token, deadline);
+            await foreach (var item in responses.WithCancellation(call.Token).ConfigureAwait(false))
+            {
+                await stream.WaitForCreditAsync(call.Token).ConfigureAwait(false);
+                await stream.SendItemAsync(item, call.Token).ConfigureAwait(false);
+            }
+            return default;
+        };
     }
 
     private sealed class PayloadCodec(int maximum) : IRpcCodec<ReadOnlyMemory<byte>>
@@ -157,23 +163,34 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
     private void Register(SharpLinkContractSchema schema, byte[] bytes, Func<SchemaMethodDescriptor, Invoke?> bind,
         bool forwarded = false)
     {
-        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        lock (_localCatalog)
+        {
+            ObjectDisposedException.ThrowIf(_disposed != 0, this);
+            if (_mount is not null)
+                throw new InvalidOperationException("Register local services before mounting remote schemas.");
+            Register(_localCatalog, schema.ContractName, schema, bytes, bind, forwarded);
+        }
+    }
+
+    private static void Register(Catalog catalog, string contract, SharpLinkContractSchema schema, byte[] bytes,
+        Func<SchemaMethodDescriptor, Invoke?> bind, bool forwarded)
+    {
         var routes = new Dictionary<string, Route>(StringComparer.Ordinal);
         foreach (var method in schema.Methods)
         {
             if (bind(method) is not { } invoke) continue;
-            var name = $"{schema.ContractName}.{method.Name}";
+            var name = $"{contract}.{method.Name}";
             if (name.StartsWith("$/", StringComparison.Ordinal) || name.StartsWith("sharplink.schema.", StringComparison.Ordinal)
-                || _routes.ContainsKey(name))
+                || catalog.Routes.ContainsKey(name))
                 throw new ArgumentException("Reserved or duplicate JSON-RPC method name.", nameof(schema));
             routes.Add(name, new Route(schema, method, invoke, forwarded));
         }
         // 4.0 readers reject unknown root members. Prepare both representations from the
         // validated snapshot once, sharing the same buffer when the manifest has no extension.
         var legacy = schema.Enums is null ? bytes : SharpLinkSchemaCodec.Encode(schema with { Enums = null });
-        _schemas.Add(schema.ContractName, (legacy, bytes));
+        catalog.Schemas.Add(contract, (legacy, bytes));
         foreach (var pair in routes)
-            _routes.Add(pair.Key, pair.Value);
+            catalog.Routes.Add(pair.Key, pair.Value);
     }
 
     /// <summary>
@@ -207,6 +224,7 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
         if (!session.Trusted && session.Authentication is null)
             throw new SharpLinkException(SharpLinkErrorCode.AuthenticationRejected, "Authentication required.");
 
+        var schemas = CurrentCatalog.Schemas;
         bool Visible(string name) => CheckPolicy(_options.CanDiscover, session.Authentication, name);
         return Message(_options.MaxJsonPayloadBytes, id, writer =>
         {
@@ -214,14 +232,14 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
             {
                 if (!EmptyParameters(parameters)) throw Invalid();
                 writer.WriteStartArray("result");
-                foreach (var name in _schemas.Keys.Order(StringComparer.Ordinal))
+                foreach (var name in schemas.Keys.Order(StringComparer.Ordinal))
                     if (Visible(name)) writer.WriteStringValue(name);
                 writer.WriteEndArray();
                 return;
             }
 
             var (requested, includeEnumMembers) = ReadSchemaQuery(parameters);
-            if (!_schemas.TryGetValue(requested, out var documents) || !Visible(requested))
+            if (!schemas.TryGetValue(requested, out var documents) || !Visible(requested))
                 throw new SharpLinkException(SharpLinkErrorCode.NotFound, "Unknown contract.");
             writer.WritePropertyName("result");
             // Reserve the outer closing brace. Optional metadata must not make an otherwise
@@ -328,7 +346,15 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        try { await _admission.DisposeAsync().ConfigureAwait(false); }
-        finally { _runtime?.Dispose(); }
+        try
+        {
+            try { await StopMountAsync().ConfigureAwait(false); }
+            finally { await StopPeersAsync().ConfigureAwait(false); }
+        }
+        finally
+        {
+            try { await _admission.DisposeAsync().ConfigureAwait(false); }
+            finally { _runtime?.Dispose(); }
+        }
     }
 }

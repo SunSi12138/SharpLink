@@ -66,6 +66,7 @@ internal sealed partial class SharpLinkClient
         TaskCompletionSource? changed;
         lock (_readinessGate)
         {
+            Volatile.Write(ref _readyConnectionVersion, _readyConnectionVersion + 1);
             _readinessFacts = facts;
             changed = PublishReadinessLocked();
             UpdateReadySignalLevelLocked();

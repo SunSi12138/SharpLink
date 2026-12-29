@@ -36,6 +36,12 @@ internal sealed partial class SharpLinkClient
             SharpLinkTelemetry.AddClientActiveEndpoints(_endpoints.Length);
         }
 
+        public ClientConnection[] CaptureOwnedConnections()
+        {
+            lock (_gate)
+                return _endpoints.SelectMany(static endpoint => endpoint.Connections).ToArray();
+        }
+
         public void BeginStop()
         {
             lock (_gate)

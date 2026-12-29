@@ -58,6 +58,8 @@ def exercise(gateway, log, node):
             [sys.executable, "-B", "python/client.py"],
             [node, "node/client.mjs"],
             [sys.executable, "-B", "python/stdio.py", *command],
+            [node, "node/stdio.mjs", "--stdio", *command],
+            [node, "node/stdio.mjs", "--stdio-content-length", *command],
         ]
         for client in clients:
             subprocess.run(client, check=True, cwd=ROOT, env=env, timeout=45)

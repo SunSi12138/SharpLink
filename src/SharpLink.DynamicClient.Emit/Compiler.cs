@@ -14,21 +14,48 @@ namespace SharpLink.DynamicClient.Emit;
 [RequiresUnreferencedCode("Reflects over local codec helpers and freshly generated types.")]
 internal static class Compiler
 {
-    internal static void CheckProfile(IReadOnlyList<SchemaTypeDescriptor> types)
+    // Keep the authenticated method table and all original indices intact. The schema
+    // validator has already bounded the depth and rejected cycles and invalid references.
+    internal static bool[] Reachable(SharpLinkDynamicClient client, HashSet<string> methods)
+    {
+        var types = client.Schema.Types;
+        var included = new bool[types.Count];
+        foreach (var name in methods)
+        {
+            var method = client.ResolveUnary(name, default).Schema;
+            Visit(method.RequestTypeIndex);
+            Visit(method.ResponseTypeIndex);
+        }
+        return included;
+
+        void Visit(int index)
+        {
+            if (index < 0 || included[index]) return;
+            included[index] = true;
+            var type = types[index];
+            Visit(type.ElementTypeIndex);
+            Visit(type.KeyTypeIndex);
+            if (type.Fields is { } fields)
+                foreach (var field in fields) Visit(field.TypeIndex);
+        }
+    }
+
+    internal static void CheckProfile(IReadOnlyList<SchemaTypeDescriptor> types, bool[]? included)
     {
         var slots = 0;
-        foreach (var t in types)
+        for (var index = 0; index < types.Count; index++)
         {
+            var t = types[index];
+            slots += t.Fields?.Count ?? 0;
+            if (t.Fields is { Count: > 128 } || slots > 1024)
+                throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Emit field budget exceeded.");
+            if (included is not null && !included[index]) continue;
             if (t.Kind is not (K.Bool or K.UInt8 or K.Int8 or K.UInt16 or K.Int16 or K.UInt32 or K.Int32
                 or K.UInt64 or K.Int64 or K.Float32 or K.Float64 or K.Enum or K.Timestamp or K.Uuid or K.Bytes or K.String
                 or K.GeneratedString or K.Array or K.GeneratedArray or K.GeneratedClass or K.GeneratedStruct
                 or K.Struct or K.Arguments))
                 throw new NotSupportedException($"Wire kind {t.Kind} is outside the Emit profile.");
             if (t.Fields is not { } fields) continue;
-            slots += fields.Count;
-            if (fields.Count > 128 || slots > 1024)
-                throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Emit field budget exceeded.");
-
             if (t.Kind is not (K.GeneratedClass or K.GeneratedStruct)) continue;
             foreach (var f in fields)
             {
@@ -40,14 +67,17 @@ internal static class Compiler
         }
     }
 
-    internal static Codec[] Compile(ModuleBuilder module, IReadOnlyList<SchemaTypeDescriptor> types)
+    internal static Codec?[] Compile(ModuleBuilder module, IReadOnlyList<SchemaTypeDescriptor> types, bool[]? included)
     {
-        var cache = new Codec[types.Count];
-        for (var i = 0; i < cache.Length; i++) Resolve(i);
+        var cache = new Codec?[types.Count];
+        for (var i = 0; i < cache.Length; i++)
+            if (included is null || included[i]) Resolve(i);
         return cache;
 
         Codec Resolve(int index)
         {
+            if (included is not null && !included[index])
+                throw new InvalidOperationException("Incomplete Emit type selection.");
             var t = types[index];
             return cache[index] ??= t.Kind switch
             {

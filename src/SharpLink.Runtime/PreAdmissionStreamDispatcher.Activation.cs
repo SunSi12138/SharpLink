@@ -32,6 +32,9 @@ internal sealed partial class PreAdmissionStreamDispatcher
                     }
                     else
                     {
+                        // The last replay has finished. New ingress enters the
+                        // typed consumer directly, even if the route lives on.
+                        _items = null;
                         _activating = false;
                         _replayedDuringAttach = 0;
                         item = default;
@@ -79,7 +82,7 @@ internal sealed partial class PreAdmissionStreamDispatcher
 
     private void FailAttachment(IStreamDispatcher dispatcher, Exception exception)
     {
-        BufferedItem[] discarded;
+        Queue<BufferedItem>? discarded;
         IStreamDispatcher? completionDispatcher = null;
         lock (_gate)
         {
@@ -118,7 +121,7 @@ internal sealed partial class PreAdmissionStreamDispatcher
 
     private void FinalizeAttachmentEnd()
     {
-        BufferedItem[] discarded = [];
+        Queue<BufferedItem>? discarded = null;
         lock (_gate)
         {
             if (_activating)

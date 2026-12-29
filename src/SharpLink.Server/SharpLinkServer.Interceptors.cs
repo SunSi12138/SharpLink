@@ -76,6 +76,18 @@ internal sealed partial class SharpLinkServer
         RpcGeneratedMethodExecutor execute = typed is not null && !facts.SupportsUnaryInterception
             ? RejectMissingTypedInterception
             : registration.GetPreparedExecutor(facts.ExecutorSlot);
+        // Admission and the exact execution lease stay with the existing call owner.
+        // Even the first singleton factory can synchronously call back into this peer.
+        if (connection.DispatchPeerCalls)
+            return InvokePeerServiceAsync(execute, registration, connection, requestId,
+                arguments, callState?.OwnsDecodedPayload == true, output,
+                cancellationToken, context, new InvocationMethod(methodDescriptor,
+                    registration.GetPreparedMethodMetricIdentity(facts.ExecutorSlot), interceptors, facts.UsesCallContextValue),
+                context is null
+                    ? new RpcGeneratedEntryDeadline(new SharpLinkCallContextValue(session.Id, authentication, metadata,
+                        deadline, _runtimeContext.TimeProvider))
+                    : new RpcGeneratedEntryDeadline(context, interceptors));
+
         // The typed terminal creates inputs only after the whole-call chain
         // proceeds. Reserve their raw routes before even a singleton can suspend.
         // Reconfiguration retains the owner of every queued item.
@@ -86,16 +98,6 @@ internal sealed partial class SharpLinkServer
                 requestId, cancellationToken);
         var isStaticSingleton = registration.TryGetStaticSingleton(
             connection.GeneratedBridge, requestId, out var singleton, context);
-        // Peer services are explicit, instance-backed registrations. Their synchronous
-        // user code must not pin the reverse reader while the physical reader keeps
-        // forwarding frames. Admission, cancellation and execution ownership are live.
-        if (isStaticSingleton && methodDescriptor.Kind == RpcMethodKind.Unary && session.ReverseTransport is not null)
-            return InvokeReverseUnaryAsync(execute, singleton, connection, requestId, arguments, output,
-                cancellationToken, context, new InvocationMethod(methodDescriptor,
-                    registration.GetPreparedMethodMetricIdentity(facts.ExecutorSlot), interceptors, facts.UsesCallContextValue),
-                new RpcGeneratedEntryDeadline(new SharpLinkCallContextValue(session.Id, authentication, metadata,
-                    deadline, _runtimeContext.TimeProvider)));
-
         // The static payload path can enter its selected executor directly. It
         // must still hand synchronous failures to the owner of the reply writer.
         if (isStaticSingleton && methodDescriptor.Kind == RpcMethodKind.Unary &&
@@ -129,6 +131,31 @@ internal sealed partial class SharpLinkServer
                         metadata, deadline, _runtimeContext.TimeProvider))
                     : new RpcGeneratedEntryDeadline(deadline, _runtimeContext.TimeProvider));
 
+        return InvokeNonStaticServiceAsync(execute, registration, connection, requestId,
+            arguments, output, cancellationToken, context, invocationMethod, oneWayInput, deferredInputs,
+            out handoff, allowScopedContinuation,
+            allowRuntimeScopedContinuation && callState is not null && executionLease.IsAcquired);
+    }
+
+    private ValueTask InvokeNonStaticServiceAsync(
+        RpcGeneratedMethodExecutor execute,
+        ServiceRegistration registration,
+        ServerConnectionState connection,
+        long requestId,
+        ReadOnlySequence<byte> arguments,
+        IRpcByteBufferWriter? output,
+        CancellationToken cancellationToken,
+        SharpLinkCallContextSnapshot? context,
+        InvocationMethod invocationMethod,
+        bool oneWayInput,
+        bool deferredInputs,
+        out ServiceInvocationHandoff handoff,
+        bool allowScopedContinuation = false,
+        bool allowRuntimeScopedContinuation = false)
+    {
+        handoff = default;
+        var methodDescriptor = invocationMethod.Descriptor;
+        var session = connection.Session;
         ArgumentNullException.ThrowIfNull(context);
         // Two-way typed inputs are finished at the invocation boundary for both
         // static and dynamic services. OneWay retains its existing physical join.
@@ -233,7 +260,6 @@ internal sealed partial class SharpLinkServer
             var runtimeScope = registration.HasModule;
             if (runtimeScope
                 ? allowRuntimeScopedContinuation && invocationMethod.TypedInterceptors is null &&
-                  callState is not null && executionLease.IsAcquired &&
                   registration.Module is { Assembly.IsCollectible: false }
                 : allowScopedContinuation)
             {

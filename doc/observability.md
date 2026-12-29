@@ -37,7 +37,7 @@ public sealed class ObserveCall : ISharpLinkInterceptor
 
 服务端在准入后的调用准备阶段捕获配置。可从 `context.Method` 取方法，从 `context.Call` 取会话、认证和请求元数据，从 `context.RequestId`、`context.LocalEndPoint`、`context.RemoteEndPoint` 取请求和传输信息。鉴权失败时可抛出对端可见的 `SharpLinkException`。需要短路时返回符合方法形态和可空性约束的结果。服务端不能通过 `next` 替换入站请求元数据。
 
-拨号端接受 Peer RPC 时，使用服务端包提供的 `clientBuilder.AddPeerInterceptor(interceptor)` 配置反向服务拦截，出站注册不会自动应用于入站回调。
+监听端发起 Peer RPC 回调时，用 `serverBuilder.AddPeerInterceptor(interceptor)` 在反向客户端观察响应头和流尾部元数据。拨号端用服务端包提供的 `clientBuilder.AddPeerInterceptor(interceptor)` 配置反向服务拦截。两端的反向注册与正向管道相互独立。
 
 ## 全局强类型拦截器
 

@@ -87,6 +87,11 @@ internal sealed partial class PreAdmissionStreamDispatcher(
         set => Volatile.Write(ref s_bufferedItemObserverForTests, value);
     }
 
+    internal int RetainedQueueCapacityForTests
+    {
+        get { lock (_gate) return _items?.EnsureCapacity(0) ?? 0; }
+    }
+
     internal int RetainedBytesForTests
     {
         get
@@ -133,7 +138,7 @@ internal sealed partial class PreAdmissionStreamDispatcher(
 
     private void Abandon(out bool alreadyCompleted, bool admissionAlreadyClosed)
     {
-        BufferedItem[] discarded;
+        Queue<BufferedItem>? discarded;
         TaskCompletionSource? dispatchesDrained = null;
         lock (_gate)
         {
@@ -301,7 +306,7 @@ internal sealed partial class PreAdmissionStreamDispatcher(
 
     internal void OnRouteDrained()
     {
-        BufferedItem[] discarded = [];
+        Queue<BufferedItem>? discarded = null;
         lock (_gate)
         {
             _retireRequested = true;
@@ -360,7 +365,7 @@ internal sealed partial class PreAdmissionStreamDispatcher(
 
     void IStreamDispatchState.Close()
     {
-        BufferedItem[] discarded;
+        Queue<BufferedItem>? discarded;
         TaskCompletionSource? dispatchesDrained = null;
         lock (_gate)
         {
@@ -387,7 +392,7 @@ internal sealed partial class PreAdmissionStreamDispatcher(
             replacementRetainUntilLocalCompletion = replacement._retainUntilLocalCompletion;
         }
 
-        BufferedItem[] rejected = [];
+        Queue<BufferedItem>? rejected = null;
         lock (_gate)
         {
             _retentionPolicy = replacementPolicy;
@@ -411,12 +416,12 @@ internal sealed partial class PreAdmissionStreamDispatcher(
     private bool CanRetainLocked(RetentionPolicy policy, int retainedBytes)
         => retainedBytes <= policy.MaxRetainedBytes - _retainedBytes;
 
-    private BufferedItem[] TakeBufferedItemsLocked()
+    private Queue<BufferedItem>? TakeBufferedItemsLocked()
     {
-        if (_items is null || _items.Count == 0)
-            return [];
-        var items = _items.ToArray();
-        _items.Clear();
+        // Detach the backing array with its items. Cleanup owns the queue
+        // exclusively and can invoke refunds outside the route gate.
+        var items = _items;
+        _items = null;
         return items;
     }
 

@@ -79,8 +79,12 @@ public sealed class PortableWireProfileTests
             throw new InvalidOperationException("The portable scalar values changed in transit.");
         var result = await probe.UpdateAsync(new PortableParcel
         {
-            Name = "A中🍎", Data = [0, 255, 16], Numbers = [11, -12],
-            Tags = new() { ["a"] = "茶" }, Rank = PortableRank.Priority, Limit = 7
+            Name = "A中🍎",
+            Data = [0, 255, 16],
+            Numbers = [11, -12],
+            Tags = new() { ["a"] = "茶" },
+            Rank = PortableRank.Priority,
+            Limit = 7
         }, 35).AsTask().WaitAsync(ct);
         if (result.Name != "A中🍎" || result.Limit != 42 || result.Tags["a"] != "茶" ||
             result.Rank != PortableRank.Priority || result.Numbers is not [11, -12] || result.Data is not [0, 255, 16])
@@ -124,7 +128,9 @@ public sealed class PortableWireProfileTests
         var mixed = owner.Contracts.Single(c => c.ContractType == typeof(IJsonGateway));
         var start = new ProcessStartInfo(interpreter)
         {
-            UseShellExecute = false, RedirectStandardInput = true, RedirectStandardError = true,
+            UseShellExecute = false,
+            RedirectStandardInput = true,
+            RedirectStandardError = true,
             ArgumentList =
             {
                 Path.Combine(directory.FullName, path), port.ToString(CultureInfo.InvariantCulture),

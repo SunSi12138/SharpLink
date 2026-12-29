@@ -75,8 +75,16 @@ public sealed class JsonRpcBridgeOptions
     /// </remarks>
     public ISharpLinkServer? AdmissionServer { get; init; }
 
+    /// <summary>Optional built-in registry shared with a SharpLink listener. The default is gateway-local.</summary>
+    /// <remarks>Only authenticated sessions with at least one authorized reverse contract are published.</remarks>
+    public ISharpLinkPeerRegistry? PeerRegistry { get; init; }
+
     /// <summary>Enables schema methods. Network discovery also requires an authenticated identity context.</summary>
     public bool EnableSchemaIntrospection { get; init; }
+
+    /// <summary>Allows schema discovery without an identity on an explicitly trusted local pipe.</summary>
+    /// <remarks>Still requires EnableSchemaIntrospection and all configured policies. Does not affect HTTP or WebSocket.</remarks>
+    public bool TrustStdioForSchemaIntrospection { get; init; }
 
     /// <summary>Optional contract visibility policy applied to both schema methods.</summary>
     public Func<SharpLinkAuthenticationContext?, string, bool>? CanDiscover { get; init; }

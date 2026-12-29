@@ -32,6 +32,7 @@ internal sealed partial class SharpLinkServer
         var remaining = response.MaxFramePayloadBytes -
             ProtocolV2PayloadCodec.GetResponseBytes(response.CompressionProfile) - sizeof(ushort);
         var bindings = new ContractBindAck[desired.Length];
+        var choices = ChooseHandshakeCanaries(connection, desired);
 
         // One authenticated registry snapshot. The connection is already tracked
         // for retirement but has no request loop and is not visible as Ready.
@@ -45,7 +46,7 @@ internal sealed partial class SharpLinkServer
                 if (entry.Methods.Length == 0 && TryResolveGenerationLocked(entry.Bind, out var service)
                     && service.PreparedMethods.Count != 0)
                     throw ProtocolV2FrameParser.Violation("Missing handshake method declarations.");
-                var ack = SelectContractBindingLocked(connection, entry.Bind, entry.Methods);
+                var ack = SelectContractBindingLocked(connection, entry.Bind, entry.Methods, choices?[i]);
                 if (entry.Required && ack.Status != ContractBindStatus.Bound)
                     throw entry.RequiredFailure(ack.Status);
                 remaining -= ContractBindingWire.AckBytes +

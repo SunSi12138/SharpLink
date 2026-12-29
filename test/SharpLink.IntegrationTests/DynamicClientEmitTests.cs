@@ -63,6 +63,45 @@ public partial class IntegrationBehaviorTests
     }
 
     [Test]
+    public async Task SelectedEmitMethodsKeepTheirOriginalIndicesAndRejectOtherMethodsBeforeDispatch()
+    {
+        await using var client = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", 1).UseRequestTimeout().BuildSchemaOnlyClient();
+        var document = CachedSchema(SchemaManifest());
+        var schema = SharpLinkSchemaCodec.Decode(document.Utf8Json.Span);
+        var add = schema.Methods.Single(m => m.Name == "AddAsync");
+        var extra = schema.Types.Count;
+        var mixed = schema with
+        {
+            Types = [.. schema.Types, new("opaque", K.DotNetGuid, false),
+                new("nested", K.GeneratedArray, false, ElementTypeIndex: extra)],
+            Methods = [.. schema.Methods, new("OtherAsync", 101, 123UL, add.RequestTypeIndex, add.ResponseTypeIndex),
+                new("MixedAsync", 102, 124UL, add.RequestTypeIndex, extra + 1)]
+        };
+        var view = SharpLinkDynamicClient.Create(client, document with { Utf8Json = SharpLinkSchemaCodec.Encode(mixed) });
+        Ensure(CaptureException(() => new SharpLinkEmitClient(view).Dispose()) is NotSupportedException,
+            "whole-contract mode remains strict");
+        Ensure(CaptureException(() => SharpLinkEmitClient.ForMethods(view, "AddAsync", "MixedAsync").Dispose())
+            is NotSupportedException, "check transitive response type");
+        Ensure(CaptureException(() => SharpLinkEmitClient.ForMethods(view, "RangeAsync").Dispose())
+            is SharpLinkException { Code: SharpLinkErrorCode.InvalidArgument }, "reject streams");
+        Ensure(CaptureException(() => SharpLinkEmitClient.ForMethods(view, "addAsync").Dispose())
+            is SharpLinkException { Code: SharpLinkErrorCode.Unimplemented }, "case-sensitive method names");
+        Ensure(CaptureException(() => SharpLinkEmitClient.ForMethods(view).Dispose()) is ArgumentException
+            && CaptureException(() => SharpLinkEmitClient.ForMethods(view, "AddAsync", "AddAsync").Dispose())
+                is ArgumentException, "select a nonempty set");
+
+        string[] names = ["AddAsync"];
+        using var selected = SharpLinkEmitClient.ForMethods(view, names);
+        names[0] = "OtherAsync";
+        var args = selected.Create(add.RequestTypeIndex, 1, 2);
+        Ensure(await CaptureExceptionAsync(selected.InvokeAsync("OtherAsync", args).AsTask()) is NotSupportedException,
+            "unselected method even with identical argument and result types");
+        var label = schema.Methods.Single(m => m.Name == "LabelAsync");
+        Ensure(CaptureException(() => selected.Create(label.RequestTypeIndex, "test", 7)) is NotSupportedException
+            && CaptureException(() => selected.GetCodec(extra)) is NotSupportedException, "no unselected codecs");
+    }
+
+    [Test]
     public async Task EmittedDtoCodecsMatchTheInterpreterAndRejectMalformedPayloads()
     {
         await using var client = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", 1).UseRequestTimeout().BuildSchemaOnlyClient();
@@ -86,10 +125,11 @@ public partial class IntegrationBehaviorTests
             new("multiByteKey", K.GeneratedStruct, false, Fields: [new(0, "value", n, 16)]),
             new("single", K.Float32)
         };
-        SharpLinkEmitClient Compile() => new(SharpLinkDynamicClient.Create(client, document with
+        SharpLinkDynamicClient View() => SharpLinkDynamicClient.Create(client, document with
         {
             Utf8Json = SharpLinkSchemaCodec.Encode(schema with { Types = types })
-        }));
+        });
+        SharpLinkEmitClient Compile() => new(View());
         using var emit = Compile();
         var tiny = emit.Create(n + 6, 1, -2, 3L);
         var order = emit.Create(n + 7, 4L, "茶", 3.25, Enumerable.Repeat("x", 10).ToArray());
@@ -117,16 +157,19 @@ public partial class IntegrationBehaviorTests
         foreach (var value in new[] { double.NaN, double.NegativeInfinity, double.PositiveInfinity })
             RejectFloat(n + 2, value, BitConverter.GetBytes(value));
         Ensure(CaptureException(() => emit.Create(n + 6, 1, 2, 3)) is SharpLinkException
-            { Code: SharpLinkErrorCode.InvalidArgument }, "no implicit conversion from int to long");
+        { Code: SharpLinkErrorCode.InvalidArgument }, "no implicit conversion from int to long");
         Ensure(CaptureException(() => emit.Create(n + 7, 4L, null, 3.25, Array.Empty<string>())) is SharpLinkException
-            { Code: SharpLinkErrorCode.InvalidArgument }, "non-nullable field");
+        { Code: SharpLinkErrorCode.InvalidArgument }, "non-nullable field");
 
         types.Add(new("opaque", K.DotNetGuid, false));
         Ensure(CaptureException(() => Compile().Dispose()) is NotSupportedException, "unsupported unused node");
         types[^1] = new("wide", K.Struct, Fields: Enumerable.Range(0, 129)
             .Select(i => new SchemaFieldDescriptor(i, $"field{i}", n)).ToArray());
         Ensure(CaptureException(() => Compile().Dispose()) is SharpLinkException
-            { Code: SharpLinkErrorCode.ResourceExhausted }, "bounded code generation");
+        { Code: SharpLinkErrorCode.ResourceExhausted }, "bounded code generation");
+
+        Ensure(CaptureException(() => SharpLinkEmitClient.ForMethods(View(), "AddAsync").Dispose()) is SharpLinkException
+        { Code: SharpLinkErrorCode.ResourceExhausted }, "selection preserves the full schema field budget");
 
         void RejectFloat(int index, object value, byte[] payload)
         {
@@ -140,7 +183,7 @@ public partial class IntegrationBehaviorTests
             using var writer = new System.Text.Json.Utf8JsonWriter(new ArrayBufferWriter<byte>());
             Ensure(CaptureException(() => StreamingJsonSharpPackTranscoder.TranscodeBinaryToJson(
                 payload, schema with { Types = types }, index, writer)) is SharpLinkException
-                { Code: SharpLinkErrorCode.ProtocolViolation }, "interpreter rejected malformed value");
+            { Code: SharpLinkErrorCode.ProtocolViolation }, "interpreter rejected malformed value");
             Ensure(CaptureException(() => emit.GetCodec(index).Deserialize(new ReadOnlySequence<byte>(payload)))
                 is SharpLinkException { Code: SharpLinkErrorCode.DataLoss }, "Emit rejected the same value");
         }
@@ -162,7 +205,7 @@ public partial class IntegrationBehaviorTests
             Ensure(copy.WrittenSpan.SequenceEqual(expected.WrittenSpan), "binary round trip");
             var shortInput = new ReadOnlySequence<byte>(output.WrittenMemory[..^1]);
             Ensure(CaptureException(() => codec.Deserialize(shortInput)) is SharpLinkException
-                { Code: SharpLinkErrorCode.DataLoss }, "truncated data");
+            { Code: SharpLinkErrorCode.DataLoss }, "truncated data");
             output.Write(new byte[] { 0 });
             Ensure(CaptureException(() => codec.Deserialize(new ReadOnlySequence<byte>(output.WrittenMemory)))
                 is SharpLinkException { Code: SharpLinkErrorCode.DataLoss }, "trailing data");

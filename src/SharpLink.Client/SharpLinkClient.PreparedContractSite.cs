@@ -218,6 +218,8 @@ internal sealed partial class SharpLinkClient
             _preparation = preparation;
             _balancePreparedEndpoints = balancePreparedEndpoints;
             _autoPrepareNewConnections = autoPrepareNewConnections;
+            _includeHandshakeRoutes = balancePreparedEndpoints && !requireExplicitPreparation &&
+                registration.Module is null && !UsesSchemaGrant;
             _coldSite = requireExplicitPreparation ? PreparedBindingSite.Unprepared : new PreparedBindingSite(this);
             _methods = registration.ContractPreparationState.GetMethods(registration.Descriptor);
             _plainOneWayPath = this is IGeneratedProxySite ? StaticOneWayPath.GeneratedPlain : StaticOneWayPath.None;
@@ -229,13 +231,6 @@ internal sealed partial class SharpLinkClient
 
         internal ValueTask<ContractBindAck> PrepareAsync(TimeSpan timeout, CancellationToken cancellationToken)
             => PrepareAsync(timeout, cancellationToken, null);
-
-        async ValueTask IRpcContractChannel.PrepareAsync(TimeSpan timeout, CancellationToken cancellationToken)
-        {
-            _ = await PrepareAsync(timeout, cancellationToken).ConfigureAwait(false);
-            if (_autoPrepareNewConnections)
-                _client.EnableAutomaticPreparation(_registration);
-        }
 
         internal ValueTask<ContractBindAck> PrepareExactAsync(ObservedVersionTarget observed, TimeSpan timeout,
             CancellationToken cancellationToken)
@@ -374,9 +369,6 @@ internal sealed partial class SharpLinkClient
             }
             finally { _client.ReturnContractPrepareWaiter(); }
         }
-
-        private PreparedBindingSite? ReadPrepared() => _balancePreparedEndpoints
-            ? Volatile.Read(ref _preparation.BalancedReady) : Volatile.Read(ref _preparation.Ready);
 
         private static bool CanReuse(PreparedBindingSite prepared, ClientConnection? expected,
             ObservedVersionTarget? observed, ClientConnection[]? cohort)
@@ -586,7 +578,8 @@ internal sealed partial class SharpLinkClient
                 var ack = await session.PrepareContractBindingAsync(new ContractBind(contract, _hash,
                     observation?.Target ?? default)
                 { Methods = signatures }, ct, localModule: _registration.Module,
-                    logger: _client._logger, queuePreparation: true, schema: UsesSchemaGrant).ConfigureAwait(false);
+                    logger: _client._logger, queuePreparation: true, schema: UsesSchemaGrant,
+                    schemaMethods: UsesSchemaGrant ? CaptureMethodSignatures(_registration) : null).ConfigureAwait(false);
                 if (ack.Status == ContractBindStatus.Full)
                     throw CreatePreparedBindingCapacityError();
                 if (ack.Status == ContractBindStatus.Incompatible)
@@ -725,7 +718,7 @@ internal sealed partial class SharpLinkClient
             if ((kind is RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming ||
                 WaitForReconnect && _client.TypedInterceptors.Capture() is not null) && _coldSite.AutoBind is not null)
                 return _coldSite;
-            var prepared = ReadPrepared();
+            var prepared = ReadPreparedForCall();
             if (prepared is null)
                 return _coldSite;
             return _coldSite.AutoBind is not null && !prepared.HasLiveRoute() ? _coldSite : prepared;

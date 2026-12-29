@@ -78,7 +78,9 @@ var readiness = await client.WaitForReadinessAsync(
 
 ## 自动准备新连接
 
-默认代理选定一条连接。启用 `BalancePreparedEndpoints` 后，代理在已准备的连接中选路。要让扩容、重连和解析器更新带来的新连接在后台加入，可同时启用 `AutoPrepareNewConnections`。
+默认代理选定一条连接。启用 `BalancePreparedEndpoints` 并使用按需绑定时，新连接一旦就绪，代理即可选用它在握手时取得的同一契约授权。例如，A 上的流仍在传输，扩容加入 B。若两条连接都通过了 `RequireContract<IGreetingService>()` 检查，下一次调用即可按选路策略使用 B，无需再次准备。原流继续使用 A。
+
+严格代理和手动执行过 `PrepareAsync` 且准备成功的代理继续使用上次成功准备的集合。要扩展这个集合，或为缺少握手授权的新连接补做绑定，可再次调用 `PrepareAsync`，也可启用 `AutoPrepareNewConnections`。
 
 ```csharp
 var proxy = client.CreateProxy<IGreetingService>(new RpcProxyOptions

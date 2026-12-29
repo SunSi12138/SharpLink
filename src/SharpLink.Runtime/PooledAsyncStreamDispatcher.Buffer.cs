@@ -80,7 +80,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T>
     {
         try
         {
-            _current = value;
+            SetCurrent(value);
             NotifyBytesConsumed(encodedByteCount);
         }
         finally

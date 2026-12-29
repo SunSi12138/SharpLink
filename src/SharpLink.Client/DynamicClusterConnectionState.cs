@@ -213,14 +213,15 @@ internal sealed partial class SharpLinkClient
             return ready.Count == 0 ? [] : ready.ToArray();
         }
 
+        public ClientConnection[] CaptureOwnedConnections()
+            => _connectionsByEndpoint.Values.SelectMany(static owned => owned).ToArray();
+
         public ClientConnection[] DetachAll()
         {
-            var connections = new List<ClientConnection>();
-            foreach (var owned in _connectionsByEndpoint.Values)
-                connections.AddRange(owned);
+            var connections = CaptureOwnedConnections();
             _connectionsByEndpoint.Clear();
             _retiringConnections.Clear();
-            return connections.ToArray();
+            return connections;
         }
     }
 }

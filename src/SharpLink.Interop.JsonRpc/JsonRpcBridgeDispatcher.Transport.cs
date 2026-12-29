@@ -70,7 +70,11 @@ public sealed partial class JsonRpcBridgeDispatcher
             }
             // A custom HTTP host may omit IHttpConnectionFeature.ConnectionId. Generated
             // context injection requires a non-null session ID, including in that case.
-            var connectionId = string.IsNullOrEmpty(connection.Id) ? Guid.NewGuid().ToString("N") : connection.Id;
+            // Multiplexed HTTP streams can share a connection ID. A POST or another
+            // upgrade must never be able to borrow a registered peer's return path.
+            var connectionId = bidirectional && _peerContracts.Count != 0
+                ? $"jsonrpc:{Guid.NewGuid():N}"
+                : string.IsNullOrEmpty(connection.Id) ? Guid.NewGuid().ToString("N") : connection.Id;
             var credential = _options.ExtractCredentials?.Invoke(context) ?? default;
             var identity = await AuthenticateAsync(new SharpLinkAuthenticationRequest(
                 connectionId, credential, local, remote), token).ConfigureAwait(false);
@@ -90,7 +94,8 @@ public sealed partial class JsonRpcBridgeDispatcher
             using var socket = await context.WebSockets.AcceptWebSocketAsync().ConfigureAwait(false);
             var peer = new Session(this, connectionId, identity,
                 send: (data, ct) => socket.SendAsync(data, WebSocketMessageType.Text, true, ct),
-                metadata: metadata, timeout: timeout);
+                metadata: metadata, timeout: timeout,
+                closeOutput: ct => socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, null, ct));
             try
             {
                 await peer.RunAsync(ct => ReadFrameAsync(socket, ct), token).ConfigureAwait(false);

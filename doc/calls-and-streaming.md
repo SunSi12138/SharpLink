@@ -18,7 +18,7 @@ var value = await service.GetAsync(id, cancellationToken);
 | 主动预热 | 用 `WaitForContractsReadyAsync(contracts, timeout, cancellationToken)` 等待一组契约，或对具体代理调用 `PrepareAsync`。连接就绪不保证每个可选服务都可用。 |
 | 在断线重连期间等待替代连接 | 使用 [`RpcProxyOptions.WaitForReconnect`](client-reconnect-policy.md#等待替代连接)，仅适用于自动绑定，默认关闭。 |
 | 禁止代理首次调用时补做绑定 | 设置 `RpcProxyOptions.RequireExplicitPreparation = true`。缺少可用路由时远端调用以 `Unavailable` 失败。同一注册和选择模式已共享的准备结果、显式声明仍有效，该注册会从后续隐式声明中排除。 |
-| 在多条连接之间选择 | 默认代理固定一条连接。设置 `BalancePreparedEndpoints = true` 时在已准备的连接中选择。要把新增连接纳入集合，可再次准备，或同时设置 `AutoPrepareNewConnections = true`，首次准备成功后在后台跟踪。 |
+| 在多条连接之间选择 | 默认代理固定一条连接。设置 `BalancePreparedEndpoints = true` 时在已准备的连接中选择。自动均衡代理可直接选用新连接的握手授权。若新连接还需绑定，或代理采用显式准备，可再次准备，或启用[后台准备](resilience.md#自动准备新连接)。 |
 
 监听端向拨号端发起调用需要单独配置 [Peer RPC](rfc/4.0/RFC-002-peer-rpc.md)。监听端使用 `EnablePeerRpc()`，拨号端通过服务端包提供的 `AddService<TContract>(instance)` 显式公开回调服务。监听端通过目标 `IPeerSession.GetProxy<TContract>()` 调用。反向服务有独立的身份验证、准入和拦截配置。
 

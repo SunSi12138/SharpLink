@@ -200,7 +200,9 @@ public class SchemaInteropTests
     {
         var loose = new SharpLinkSchemaValidationOptions
         {
-            MaxSchemaBytes = int.MaxValue, MaxTypes = int.MaxValue, MaxMethods = int.MaxValue,
+            MaxSchemaBytes = int.MaxValue,
+            MaxTypes = int.MaxValue,
+            MaxMethods = int.MaxValue,
             MaxNestingDepth = int.MaxValue
         };
         var types = Enumerable.Range(0, 512).Select(i => new SchemaTypeDescriptor("value" + i, K.Int32)).ToArray();

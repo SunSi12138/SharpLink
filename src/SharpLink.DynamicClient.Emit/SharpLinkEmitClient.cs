@@ -16,13 +16,40 @@ namespace SharpLink.DynamicClient.Emit;
 /// </summary>
 public sealed class SharpLinkEmitClient : IDisposable
 {
-    private sealed record State(SharpLinkDynamicClient Client, AssemblyLoadContext Context, Codec[] Codecs);
+    private sealed record State(SharpLinkDynamicClient Client, AssemblyLoadContext Context, Codec?[] Codecs,
+        HashSet<string>? Methods);
     private State? _state;
 
     /// <summary>Validates the entire immutable schema against the local Emit profile before generating any types.</summary>
     [RequiresDynamicCode("Creates collectible DTO types and compiled binary codecs using Reflection.Emit.")]
     [RequiresUnreferencedCode("The JIT codec compiler binds local generic helpers by reflection.")]
-    public SharpLinkEmitClient(SharpLinkDynamicClient client)
+    public SharpLinkEmitClient(SharpLinkDynamicClient client) : this(client, null) { }
+
+    /// <summary>
+    /// Compiles only the named unary and one-way methods, retaining the original schema indices.
+    /// The complete schema is validated. Every type reachable from a selected method must be supported.
+    /// </summary>
+    /// <remarks>Use the original dynamic client for other methods. No invocation is retried as JSON.</remarks>
+    [RequiresDynamicCode("Creates collectible DTO types and compiled binary codecs using Reflection.Emit.")]
+    [RequiresUnreferencedCode("The JIT codec compiler binds local generic helpers by reflection.")]
+    public static SharpLinkEmitClient ForMethods(SharpLinkDynamicClient client, params ReadOnlySpan<string> methodNames)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        if (methodNames.IsEmpty || methodNames.Length > client.Schema.Methods.Count)
+            throw new ArgumentException("Select one or more distinct contract methods.", nameof(methodNames));
+        var selected = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var name in methodNames)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(name);
+            if (!selected.Add(name))
+                throw new ArgumentException("Duplicate method name.", nameof(methodNames));
+        }
+        return new SharpLinkEmitClient(client, selected);
+    }
+
+    [RequiresDynamicCode("Creates collectible DTO types and compiled binary codecs using Reflection.Emit.")]
+    [RequiresUnreferencedCode("The JIT codec compiler binds local generic helpers by reflection.")]
+    private SharpLinkEmitClient(SharpLinkDynamicClient client, HashSet<string>? methods)
     {
         ArgumentNullException.ThrowIfNull(client);
         if (!RuntimeFeature.IsDynamicCodeSupported || !RuntimeFeature.IsDynamicCodeCompiled || !BitConverter.IsLittleEndian)
@@ -30,7 +57,8 @@ public sealed class SharpLinkEmitClient : IDisposable
 
         var schema = client.Schema;
         SharpLinkSchemaValidator.Validate(schema);
-        Compiler.CheckProfile(schema.Types);
+        var included = methods is null ? null : Compiler.Reachable(client, methods);
+        Compiler.CheckProfile(schema.Types, included);
         var context = new AssemblyLoadContext("SharpLink.Emit", isCollectible: true);
         try
         {
@@ -44,8 +72,8 @@ public sealed class SharpLinkEmitClient : IDisposable
                     AssemblyBuilderAccess.Run);
             if (!assembly.IsCollectible || AssemblyLoadContext.GetLoadContext(assembly.ManifestModule.Assembly) != context)
                 throw new PlatformNotSupportedException("The runtime did not place the DTO assembly in its collectible context.");
-            var codecs = Compiler.Compile(assembly.DefineDynamicModule("Dtos"), schema.Types);
-            _state = new State(client, context, codecs);
+            var codecs = Compiler.Compile(assembly.DefineDynamicModule("Dtos"), schema.Types, included);
+            _state = new State(client, context, codecs, methods);
         }
         catch
         {
@@ -78,7 +106,9 @@ public sealed class SharpLinkEmitClient : IDisposable
     {
         var state = Current;
         var (channel, method, schema) = state.Client.ResolveUnary(methodName, cancellationToken);
-        var request = schema.RequestTypeIndex < 0 ? Codec.Empty : state.Codecs[schema.RequestTypeIndex];
+        if (state.Methods is not null && !state.Methods.Contains(methodName))
+            throw new NotSupportedException("The method was not selected for this Emit client.");
+        var request = schema.RequestTypeIndex < 0 ? Codec.Empty : At(state, schema.RequestTypeIndex);
         if (schema.RequestTypeIndex < 0 ? arguments is not null : arguments?.GetType() != request.ValueType)
             throw Codec.Invalid("Expected this method's argument vector from the same Emit client.");
         object? value = arguments;
@@ -96,7 +126,7 @@ public sealed class SharpLinkEmitClient : IDisposable
             return null;
         }
         var result = await channel.InvokeUnaryAsync<object?, object?>(method, value, request,
-            state.Codecs[schema.ResponseTypeIndex],
+            At(state, schema.ResponseTypeIndex),
             metadata, cancellationToken).ConfigureAwait(false);
         if (result is null && !method.ResponseNullable)
             throw RpcGeneratedCodecWire.DataLoss("Unexpected null result.");
@@ -112,5 +142,6 @@ public sealed class SharpLinkEmitClient : IDisposable
     private State Current => Volatile.Read(ref _state) ?? throw new ObjectDisposedException(nameof(SharpLinkEmitClient));
 
     private static Codec At(State state, int index) => (uint)index < (uint)state.Codecs.Length
-        ? state.Codecs[index] : throw new ArgumentOutOfRangeException(nameof(index));
+        ? state.Codecs[index] ?? throw new NotSupportedException("This type is outside the selected methods.")
+        : throw new ArgumentOutOfRangeException(nameof(index));
 }

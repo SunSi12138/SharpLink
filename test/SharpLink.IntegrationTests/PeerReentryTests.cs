@@ -133,7 +133,8 @@ public sealed class PeerReentryTests
                 throw new InvalidOperationException("A second connection bypassed the identity partition.");
             }
             catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.ResourceExhausted &&
-                error.DetailCode == SharpLinkErrorDetails.ResourceExhausted.AdmissionConcurrency) { }
+                error.DetailCode == SharpLinkErrorDetails.ResourceExhausted.AdmissionConcurrency)
+            { }
             if (await other.GetProxy<IConnectionBehaviorService>().PingAsync(1) != 2)
                 throw new InvalidOperationException("The other identity was blocked.");
             foreach (var session in sessions)
@@ -233,7 +234,8 @@ public sealed class PeerReentryTests
                 throw new InvalidOperationException("An extra request bypassed the configured inbound limit.");
             }
             catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.ResourceExhausted &&
-                                                  error.DetailCode == expectedDetail) { }
+                                                  error.DetailCode == expectedDetail)
+            { }
         }
     }
 

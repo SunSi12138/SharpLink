@@ -17,6 +17,7 @@ internal sealed partial class SharpLinkClient
         void UpdateLoadBalancing(SharpLinkLoadBalancingStrategy strategy);
         void UpdateEndpointSelector(ISharpLinkEndpointSelector selector);
         ClientConnection[] CaptureReadyConnections();
+        ClientConnection[] CaptureOwnedConnections();
         SupportTopologyCapture CaptureSupportTopology(
             SharpLinkClientSupportSnapshotOptions options,
             long? failureEndpointKey);

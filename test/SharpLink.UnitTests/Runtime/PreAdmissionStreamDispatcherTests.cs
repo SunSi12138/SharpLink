@@ -179,6 +179,45 @@ public class PreAdmissionStreamDispatcherTests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task RawQueueStorageIsReleasedBeforePeerEof(bool activate)
+    {
+        using var buffers = new SharpLinkBufferWriterPool(new BufferWriterPoolOptions());
+        var manager = new StreamManager();
+        var released = 0;
+        var route = new PreAdmissionStreamDispatcher(buffers, static _ => true,
+            bytes => released += bytes, static () => throw new InvalidOperationException(),
+            retainUntilLocalCompletion: true);
+        manager.Register(118, 1, route);
+        var item = new ReadOnlySequence<byte>(new byte[] { 1 });
+        for (var i = 0; i < 4096; i++)
+            await manager.DispatchChunkAsync(118, 1, item);
+        await Assert.That(route.RetainedQueueCapacityForTests >= 4096).IsTrue();
+        if (activate)
+        {
+            var consumer = new RecordingDispatcher();
+            manager.Register(118, 1, consumer);
+            await manager.DispatchChunkAsync(118, 1, item);
+            await Assert.That(consumer.DispatchCount).IsEqualTo(4097);
+        }
+        else
+        {
+            manager.AbandonExistingRequestStreams(118, 1);
+            await manager.DispatchChunkAsync(118, 1, item);
+        }
+
+        await Assert.That(manager.ActiveStreamCount).IsEqualTo(1);
+        await Assert.That(released).IsEqualTo(4096);
+        await Assert.That(route.RetainedBytesForTests).IsEqualTo(0);
+        await Assert.That(route.RetainedQueueCapacityForTests).IsEqualTo(0);
+        manager.CompletePeerStream(118, 1, null);
+        manager.AbandonExistingRequestStreams(118, 1);
+        await Assert.That(manager.ActiveStreamCount).IsEqualTo(0);
+        await Assert.That(released).IsEqualTo(4096);
+    }
+
+    [Test]
     public async Task TypedChildShouldBindDirectlyToStableMailboxState()
     {
         var buffers = new SharpLinkBufferWriterPool(new BufferWriterPoolOptions());

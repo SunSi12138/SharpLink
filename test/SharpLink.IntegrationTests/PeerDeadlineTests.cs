@@ -98,6 +98,54 @@ public sealed class PeerDeadlineTests
             throw new InvalidOperationException("A detached task inherited a completed handler's deadline.");
     }
 
+    [Test]
+    [Arguments("worker", "north", 18)]
+    [Arguments("worker", "North", 30)]
+    [Arguments("Worker", "north", 30)]
+    public async Task LogicalCallbackUsesExactAuthenticatedSubjectAndTenant(
+        string subject, string tenant, int expectedSeconds)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = guard.Token;
+        var hub = new RelayHub();
+        var ready = System.Threading.Channels.Channel.CreateUnbounded<IPeerSession>();
+        var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
+            .UseTimeProvider(hub.Clock).UsePeerDeadlinePropagation()
+            .AddService<IPeerDeadlineRelay>(hub)
+            .RequireAuthentication().UseAuthenticator(SharpLinkAuthenticator.CreateServer((request, _) =>
+            {
+                var identity = request.Payload.Span[0] == 1
+                    ? new SharpLinkAuthenticationContext("worker", "north", ["caller"])
+                    : new SharpLinkAuthenticationContext(subject, tenant, ["callback"]);
+                return ValueTask.FromResult(SharpLinkAuthenticationResult.Authenticate(identity));
+            }))
+            .OnPeerConnected(peer => { ready.Writer.TryWrite(peer); });
+        var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
+        await using var server = listener.Build();
+        await server.StartAsync(ct);
+
+        ISharpLinkClient CreateClient(byte id) => SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", port)
+            .UseTimeProvider(new ManualTimeProvider()).UseRequestTimeout(TimeSpan.FromSeconds(20))
+            .UseAuthenticator(SharpLinkAuthenticator.CreateClient(_ =>
+                ValueTask.FromResult<ReadOnlyMemory<byte>>(new byte[] { id })))
+            .AddService<IPeerDeadlineCallback>(new Callback()).Build();
+
+        await using var first = CreateClient(1);
+        await first.ConnectAsync(ct);
+        hub.Primary = (await ready.Reader.ReadAsync(ct)).GetProxy<IPeerDeadlineCallback>();
+        await using var second = CreateClient(2);
+        await second.ConnectAsync(ct);
+        await ready.Reader.ReadAsync(ct);
+        hub.Other = server.Peers.GetEndpoint(subject, tenant, "callback").GetProxy<IPeerDeadlineCallback>();
+
+        long[] budgets;
+        try { budgets = await first.GetProxy<IPeerDeadlineRelay>().RelayAsync().AsTask().WaitAsync(ct); }
+        finally { hub.AfterReturn.TrySetResult(); }
+        long[] expected = [Ticks(8), Ticks(18), Ticks(expectedSeconds), Ticks(15)];
+        if (!budgets.SequenceEqual(expected) || await hub.Detached!.WaitAsync(ct) != Ticks(30))
+            throw new InvalidOperationException("A pooled callback inherited the wrong caller's deadline.");
+    }
+
     // No injected context or explicit parent on this root method. This exercises
     // the singleton Unary path that normally omits the context snapshot.
     private sealed class RelayHub : IPeerDeadlineRelay

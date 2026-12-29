@@ -456,29 +456,15 @@ internal sealed partial class SharpLinkServer
         if (error is not null)
             return default;
 
-        var contractOwners = EnumerateRegisteredManifests(currentModules)
-            .SelectMany(static manifest => manifest.Contracts.Select(contract => (Contract: contract, Manifest: manifest)))
-            .ToDictionary(static item => item.Contract.ContractId, static item => item);
-        foreach (var contract in incoming.Contracts)
-        {
-            if (contractOwners.TryGetValue(contract.ContractId, out var existing))
-            {
-                error = Conflict(
-                    SharpLinkAssemblyRegistrationErrorCode.ContractConflict,
-                    "Contract",
-                    incoming,
-                    contract.ContractName,
-                    contract.ContractId,
-                    contract.Fingerprint,
-                    existing.Manifest,
-                    existing.Contract.Fingerprint);
-                return default;
-            }
-        }
+        error = ValidateContractRevisions(incoming, currentModules);
+        if (error is not null)
+            return default;
 
-        var allContracts = new Dictionary<long, (SharpLinkGeneratedContractDescriptor Contract, ISharpLinkGeneratedAssemblyManifest Manifest)>(contractOwners);
-        foreach (var contract in incoming.Contracts)
-            allContracts.Add(contract.ContractId, (contract, incoming));
+        // Two compatible declarations can have the same wire ID. Stubs,
+        // codec factories and the CLR interface belong to one exact assembly.
+        var allContracts = EnumerateRegisteredManifests(currentModules).Append(incoming)
+            .SelectMany(static manifest => manifest.Contracts.Select(contract => (Contract: contract, Manifest: manifest)))
+            .ToDictionary(static item => item.Contract.ContractType);
 
         var factories = currentCodecs ?? _runtimeContext.CreateGeneratedCodecSnapshot();
         var nextFactories = factories.ToDictionary(static pair => pair.Key, static pair => pair.Value);
@@ -524,7 +510,8 @@ internal sealed partial class SharpLinkServer
                     DisposeCreatedServices(createdServices);
                     return default;
                 }
-                if (!allContracts.TryGetValue(service.ContractId, out var contract) ||
+                if (!allContracts.TryGetValue(service.ContractType, out var contract) ||
+                    contract.Contract.ContractId != service.ContractId ||
                     !ReferenceEquals(contract.Contract.ContractType, service.ContractType))
                 {
                     error = CreateError(

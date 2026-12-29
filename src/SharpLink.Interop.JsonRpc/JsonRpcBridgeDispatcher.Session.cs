@@ -11,7 +11,8 @@ public sealed partial class JsonRpcBridgeDispatcher
         bool trusted = false,
         Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask>? send = null,
         SharpLinkMetadata? metadata = null,
-        TimeSpan? timeout = null)
+        TimeSpan? timeout = null,
+        Func<CancellationToken, Task>? closeOutput = null)
     {
         private readonly ConcurrentDictionary<string, Call> _active = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, OutputStream> _streams = new(StringComparer.Ordinal);
@@ -19,6 +20,10 @@ public sealed partial class JsonRpcBridgeDispatcher
         private int _streamCount;
         private long _streamSequence;
 
+        private JsonRpcBridgeDispatcher Owner => owner;
+        private string ConnectionId => connectionId;
+        private Func<CancellationToken, Task>? CloseOutput => closeOutput;
+        private static TimeSpan RemainingUntil(DateTimeOffset expires) => expires - DateTimeOffset.UtcNow;
         internal bool Trusted => trusted;
         internal SharpLinkAuthenticationContext? Authentication => authentication;
         private JsonRpcBridgeOptions Options => owner._options;
@@ -77,6 +82,7 @@ public sealed partial class JsonRpcBridgeDispatcher
             var counted = false;
             try
             {
+                if (_draining) throw PeerUnavailable();
                 if (controlsOnly) throw Limit();
                 if (authentication?.IsExpired() == true)
                     throw new SharpLinkException(SharpLinkErrorCode.AuthenticationExpired, "Authentication expired.");
@@ -90,7 +96,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                 var expiresFirst = false;
                 if (authentication?.ExpiresAt is { } expires)
                 {
-                    var remaining = expires - DateTimeOffset.UtcNow;
+                    var remaining = RemainingUntil(expires);
                     if (remaining <= budget)
                     {
                         expiresFirst = true;
@@ -112,7 +118,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                 counted = true;
                 if (Interlocked.Increment(ref _running) > Options.MaxConcurrentRequests) throw Limit();
                 call.Token.ThrowIfCancellationRequested();
-                owner._routes.TryGetValue(method, out var route);
+                owner.CurrentCatalog.Routes.TryGetValue(method, out var route);
                 await owner.AdmitAsync(route, call, bytes).ConfigureAwait(false);
                 call.Token.ThrowIfCancellationRequested();
                 if (method is "sharplink.schema.get" or "sharplink.schema.list")
@@ -214,7 +220,13 @@ public sealed partial class JsonRpcBridgeDispatcher
                 return;
             }
             if (!parameters.TryGetProperty("streamId", out var streamId) || streamId.ValueKind != JsonValueKind.String
-                || !_streams.TryGetValue(streamId.GetString()!, out var stream)) return;
+                || streamId.GetString() is not { } keyId) return;
+            if (method is "$/stream/item" or "$/stream/complete")
+            {
+                if (_incoming is not null && _incoming.TryGetValue(keyId, out var incoming)) incoming.Accept(method, parameters);
+                return;
+            }
+            if (!_streams.TryGetValue(keyId, out var stream)) return;
             if (method == "$/stream/cancel")
                 stream.Call.Cancel();
             else if (method == "$/stream/credit" && parameters.TryGetProperty("credit", out var count)

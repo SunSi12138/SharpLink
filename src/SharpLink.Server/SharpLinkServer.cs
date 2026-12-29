@@ -231,6 +231,10 @@ internal sealed partial class SharpLinkServer : ISharpLinkServer
                 SharpLinkResourceExhaustion.PerConnectionCallCapacity,
             ServerCallAdmissionResult.ServerCapacityExhausted =>
                 SharpLinkResourceExhaustion.ServerCallCapacity,
+            ServerCallAdmissionResult.PeerConcurrencyExhausted =>
+                SharpLinkResourceExhaustion.AdmissionConcurrency,
+            ServerCallAdmissionResult.PeerPartitionCapacityExhausted =>
+                SharpLinkResourceExhaustion.AdmissionPartitionCapacity,
             _ => throw new ArgumentOutOfRangeException(nameof(result), result, "A capacity result is required.")
         };
 
@@ -239,8 +243,7 @@ internal sealed partial class SharpLinkServer : ISharpLinkServer
         long requestId,
         ServerCallAdmissionResult admission)
     {
-        if (admission is not (ServerCallAdmissionResult.PerConnectionCapacityExhausted or
-                              ServerCallAdmissionResult.ServerCapacityExhausted))
+        if (admission == ServerCallAdmissionResult.Unavailable)
         {
             return connection.Session.SendRpcErrorWithBackpressureAsync(
                 requestId, SharpLinkErrorCode.Unavailable, SharpLinkErrorDetails.Unspecified,
@@ -255,8 +258,15 @@ internal sealed partial class SharpLinkServer : ISharpLinkServer
         SharpLinkTelemetry.RecordResourceExhausted("server", reason);
         return connection.Session.SendRpcErrorWithBackpressureAsync(
             requestId, SharpLinkErrorCode.ResourceExhausted, SharpLinkResourceExhaustion.GetDetailCode(reason),
-            admission == ServerCallAdmissionResult.PerConnectionCapacityExhausted ? connectionMessage : serverMessage,
-            connection.ConnectionToken);
+            admission switch
+            {
+                ServerCallAdmissionResult.PerConnectionCapacityExhausted => connectionMessage,
+                ServerCallAdmissionResult.PeerConcurrencyExhausted =>
+                    SharpLinkResourceExhaustion.FormatAdmissionRejectionMessage(reason, "partition", "concurrency"),
+                ServerCallAdmissionResult.PeerPartitionCapacityExhausted =>
+                    SharpLinkResourceExhaustion.FormatAdmissionRejectionMessage(reason, "partition", "partition_capacity"),
+                _ => serverMessage
+            }, connection.ConnectionToken);
     }
 
     private bool TryAcceptRequest(ServerConnectionState connection, long requestId)

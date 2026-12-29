@@ -10,6 +10,7 @@ internal sealed partial class SharpLinkClient
         private ContractPreparation? _state;
         private FrozenDictionary<long, PreparedClientMethodFacts>? _methods;
         internal AutomaticPreparation? Automatic;
+        internal BalancedHandshakeRoutes? HandshakeRoutes;
         internal RpcHash128? SupersededFingerprint;
 
         internal ContractPreparation Get() => LazyInitializer.EnsureInitialized(ref _state);

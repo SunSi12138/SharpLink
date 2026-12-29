@@ -58,12 +58,12 @@
 | 归属 | 范围 |
 | --- | --- |
 | 配置入口 | Client Builder：`UseProtocol`、`RegisterContract<T>()`、`RequireContract<T>()`、`DisableImplicitContractBinding()`；Server Builder：`UseProtocol` |
-| Options/Policy 实例属性 | `SharpLinkProtocolOptions`（7 项，含 `MaxHandshakeBindEntries`）；`SharpLinkServerDesiredSessionConfiguration`（全部 1 项）；`SharpLinkFlowControlOptions`：`ConnectionReceiveWindowBytes`、`StreamReceiveWindowBytes` |
+| Options/Policy 实例属性 | `SharpLinkProtocolOptions`（10 项，含握手预算、方法路由配额和可移植配置）；`SharpLinkServerDesiredSessionConfiguration`（全部 1 项）；`SharpLinkFlowControlOptions`：`ConnectionReceiveWindowBytes`、`StreamReceiveWindowBytes` |
 | 在线能力接口 | `ISharpLinkServerDesiredSessionControl` |
 
 - 保留 `UseProtocol` 作为 `UseRuntime(x => x.Protocol...)` 的便利入口；两者写同一个 draft，同属性后写优先。协议各字段的默认值、单位与范围见 [Protocol 默认值](limits-and-tuning.md#protocol-默认值)；连接收窗口必须不少于 stream 收窗口。wire credit 消耗／归还不等于重写协商窗口。
 - [协议 v3](protocol-v3.md) 默认声明带有线协议指纹的静态契约。显式注册替换隐式清单。必需声明优先，同一契约的可选声明不会降低其要求。关闭隐式声明仍可显式声明和按需绑定。认证通过后，缺少必需契约或签名不兼容会导致连接失败。
-- `MaxHandshakeBindEntries` 默认 256。客户端在发送握手前按最小合法载荷分别估算声明和成功回执，剩余前向声明可在 Ready 前补充绑定。详见[握手绑定预算](limits-and-tuning.md#握手绑定预算)。
+- `MaxHandshakeBindEntries` 默认 256。客户端按本机帧上限和 `KnownPeerHandshakeFramePayloadBytes`（默认 1 KiB）的较小值分别估算声明和成功回执，剩余前向声明可在 Ready 前补充绑定。服务端按 `MaxMethodRoutesPerConnection` 独立限制会话内活动方法路由总数。详见[握手绑定预算](limits-and-tuning.md#握手绑定预算)。
 - 保留 `TryPublishDesiredSessionAsync`：目前唯一字段 `MaxFramePayloadBytes`，合法目标 `1 KiB..当前 Server 的 Build hard ceiling`。`FutureOnly` 仅影响之后物理 Accept 捕获；`RollingRefresh` 让有能力的端点另建 Session，不改旧 Session 的协议、identity、窗口或 codec。错误及取消边界见 [Session 发布和滚动刷新](session-refresh.md#publication-and-rollout-intent)。
 - 证据：[本地正常 TCP FutureOnly 旧／旧／新上限](https://github.com/SunSi12138/SharpLink/issues/1212#issuecomment-7622232984)、[既有 TCP/SHM Rolling 执行](https://github.com/SunSi12138/SharpLink/blob/16496c07ac4f024e0262ef08176f072fbedcc8ba/test/SharpLink.IntegrationTests/RuntimeAssemblyIntegrationTests.NStudyCombinedRollingRefresh.cs#L9-L13)。前者为特定提交的专项收据，不当成正式发布或额外 regression guard。
 
@@ -93,7 +93,7 @@
 | 在线能力接口 | `ISharpLinkClientConnectionPoolSizingControl`、`ISharpLinkClientEndpointSelectionControl`、`ISharpLinkMultiClusterMutationControl` |
 
 - 保留固定池与静态／动态 cluster 的独立入口。固定池默认和 Throughput 的例外见 [调优表](limits-and-tuning.md#连接与-topology)，显式 `UseConnectionPool` 优先。不要把初始 `MinConnections=1` 当成最大连接数。通过 `UpdateFixedConnectionPoolSizing` 或 `UpdateClusterConnectionPoolSizing` 缩容、已有调用排空和 topology 各有所有者，见 [池 sizing](control-plane-results.md#live-client-connection-pool-sizing)、[选择策略](client-endpoint-selection-policy.md)。
-- 服务器 `StageCanaryAsync` 成功后，客户端对已准备的普通代理逐连接使用 `PrepareCanaryAsync`，检查布尔结果。`WatchCanary` 可跟踪目录变化。两代可用时，`SharpLinkWeightedGenerationRouter.CanaryWeightPercent` 在 0–100 间设置，默认 0。`RollbackToPrimary()` 只归零权重。逐连接确认或撤销用 `PromoteCanaryAsync` 或 `DiscardCanaryAsync`。见[路由配置](../src/SharpLink.Client/SharpLinkClient.Canary.cs)。
+- 服务器 `StageCanaryAsync` 成功后，服务端可用 `SetCanaryRouter` 为未指定代次的兼容新绑定选代。客户端对已准备的普通代理或纯 Schema 视图逐连接使用 `PrepareCanaryAsync`，检查布尔结果。`WatchCanary` 可跟踪目录变化。两代可用时，`SharpLinkWeightedGenerationRouter.CanaryWeightPercent` 在 0–100 间设置，默认 0。`RollbackToPrimary()` 只归零权重。逐连接确认或撤销用 `PromoteCanaryAsync` 或 `DiscardCanaryAsync`。见[路由配置](../src/SharpLink.Client/SharpLinkClient.Canary.cs)。
 - 内置 DNS 默认 `30 s`，最小 `1 s`、最大 `5 min`；三值须为正且 min≤max，结果夹到范围，jitter 默认 `0.2`、合法 `0..1`，`AddressFamily=null` 接受 A/AAAA，显式仅支持 IPv4/IPv6。`UseDnsEndpoints` 回调在配置期执行并克隆校验 options；运行的是已配置 resolver 的发现/更新，不把 DNS options 当可在线热改字段。见 [DNS 字段](https://github.com/SunSi12138/SharpLink/blob/16496c07ac4f024e0262ef08176f072fbedcc8ba/src/SharpLink.Client/SharpLinkEndpointResolvers.cs#L132-L175)、[实际调度](https://github.com/SunSi12138/SharpLink/blob/16496c07ac4f024e0262ef08176f072fbedcc8ba/src/SharpLink.Client/SharpLinkEndpointResolvers.cs#L375-L389)、[Builder](https://github.com/SunSi12138/SharpLink/blob/16496c07ac4f024e0262ef08176f072fbedcc8ba/src/SharpLink.Client/SharpClientBuilder.cs#L338-L358)。
 - 多集群 `MaxClusters/MaxTotalConfiguredConnections/MaxConcurrentClusterConnects` 默认 `16/64/4`，合法计数 `1..256`、`1..16384`、`1..64`；`AllowDynamicContracts` 默认 false。最后一项限制同时进行的物理拨号，不占已建立连接的名额。`AddCluster` 回调同步，coordinator Build 冻结/实例化，child 显式 timeout 优先；运行中的 Add/Replace/Remove 不重新修改旧 builder，按 [结构化 mutation](control-plane-results.md#multi-cluster-mutations) 和 [多集群](dynamic-modules-and-multicluster.md) 处理。来源：[Options](https://github.com/SunSi12138/SharpLink/blob/16496c07ac4f024e0262ef08176f072fbedcc8ba/src/SharpLink.Client/SharpLinkMultiClusterOptions.cs#L4-L47)、[捕获和覆盖用例](https://github.com/SunSi12138/SharpLink/blob/16496c07ac4f024e0262ef08176f072fbedcc8ba/test/SharpLink.UnitTests/Client/SharpLinkMultiClusterTimeoutPolicyTests.cs#L10-L79)。
 
@@ -117,7 +117,7 @@
 
 | 归属 | 范围 |
 | --- | --- |
-| 配置入口 | Server Builder：`UseAdmissionControl`、`UseConnectionAdmission`。拨号端反向服务：`UsePeerAdmissionControl`，按物理连接配置。 |
+| 配置入口 | Server Builder：`UseAdmissionControl`、`UseConnectionAdmission`。拨号端反向服务：`UsePeerAdmissionControl`，按物理连接配置。两端都可用 `UsePeerInboundConcurrency` 在构建时设置[按认证身份聚合的并发上限](peer-rpc.md#限制每个对端的入站并发)。 |
 | Options/Policy 实例属性 | `SharpLinkFlowControlOptions`：`MaxConcurrentCallsPerConnection`、`MaxConcurrentCallsPerServer`、`MaxConcurrentDecodesPerServer`、`MaxDecodedBytesInFlightPerServer`、`MaxPreAdmissionStreamBytesPerServer`、`MaxRetainedCompressedBytesPerServer`；`SharpLinkConnectionAdmissionOptions`（全部 2 项）；`SharpLinkAdmissionControlOptions`（全部 5 项）；`SharpLinkAdmissionRuleOptions`（全部 1 项）；`SharpLinkPartitionAdmissionOptions`（全部 2 项）；`SharpLinkConcurrencyLimitOptions`（全部 1 项）；`SharpLinkFixedWindowLimitOptions`（全部 3 项）；`SharpLinkTokenBucketLimitOptions`（全部 3 项）；`SharpLinkSlidingWindowLimitOptions`（全部 3 项） |
 | 在线能力接口 | `ISharpLinkServerCallCapacityControl`、`ISharpLinkServerConnectionAdmissionControl`、`ISharpLinkServerAdmissionControl` |
 
@@ -159,13 +159,13 @@
 
 | 归属 | 范围 |
 | --- | --- |
-| 配置入口 | 两端 Builder 均提供 `AddInterceptor(ISharpLinkInterceptor)` 与 `AddInterceptor(SharpLinkInterceptorRegistration)`。拨号端用 `AddPeerInterceptor` 为反向服务独立注册。 |
+| 配置入口 | 两端 Builder 均提供 `AddInterceptor(ISharpLinkInterceptor)` 与 `AddInterceptor(SharpLinkInterceptorRegistration)`。两端的 `AddPeerInterceptor` 提供相同的两个重载，监听端配置反向客户端，拨号端配置反向服务。 |
 | 代理选项 | `RpcProxyOptions` 的四项属性为 `Metadata`、`BalancePreparedEndpoints`、`RequireExplicitPreparation`、`AutoPrepareNewConnections`。 |
 | 在线能力 | `ISharpLinkClientInterceptorReplacementControl`、`ISharpLinkServerInterceptorReplacementControl` 和注册表发现能力 `ISharpLinkTypedInterceptorRegistryProvider`。 |
 
-- 每端一条有序链。`TryReplaceInterceptors` 按整链替换，包括移除现有的逐消息项和停用项。要保留其他项，用 `TryGetTypedInterceptors` 获取注册表按 ID 编辑。详见[生命周期与调用快照](configuration-lifetimes.md#三逻辑调用及物理尝试)和[整链替换结果](control-plane-results.md#live-replacement-of-the-original-interceptor-chain)。旧版双链的历史资料见 [#1254](https://github.com/SunSi12138/SharpLink/pull/1254)。
+- 每个调用方向独立维护一条有序链。反向管道在构建时配置。`TryReplaceInterceptors` 按整链替换，包括移除现有的逐消息项和停用项。要保留其他项，用 `TryGetTypedInterceptors` 获取注册表按 ID 编辑。详见[生命周期与调用快照](configuration-lifetimes.md#三逻辑调用及物理尝试)和[整链替换结果](control-plane-results.md#live-replacement-of-the-original-interceptor-chain)。旧版双链的历史资料见 [#1254](https://github.com/SunSi12138/SharpLink/pull/1254)。
 - 默认代理按需绑定，严格代理禁止调用时补做绑定。均衡代理可在首次成功准备后跟踪新连接，`AutoPrepareNewConnections` 要求同时启用 `BalancePreparedEndpoints`。代理请求元数据独立保留。详见[代理和准备](calls-and-streaming.md#获取代理与首次调用)。
-- 嵌套调用需显式传父期限。服务端通过注入的 `SharpLinkCallContextValue` 写响应元数据，客户端用 `next.Observe()` 取得观察对象。详见[显式调用上下文与子调用](calls-and-streaming.md#显式调用上下文与子调用)及[响应元数据](calls-and-streaming.md#响应元数据)。
+- 嵌套调用默认显式传父期限。Peer RPC 可选择[自动继承剩余时间](peer-rpc.md#让重入调用共享截止时间)。服务端通过注入的 `SharpLinkCallContextValue` 写响应元数据，客户端用 `next.Observe()` 取得观察对象。详见[显式调用上下文与子调用](calls-and-streaming.md#显式调用上下文与子调用)及[响应元数据](calls-and-streaming.md#响应元数据)。
 
 ## f10: 日志、Telemetry detail、支持快照
 

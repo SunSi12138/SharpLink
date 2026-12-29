@@ -182,11 +182,13 @@ namespace SharpLink.Runtime
         public const int MinMaxFramePayloadBytes = 1024;
         public SharpLinkProtocolOptions() { }
         public System.TimeSpan HandshakeTimeout { get; set; }
+        public int KnownPeerHandshakeFramePayloadBytes { get; set; }
         public int MaxConcurrentStreamsPerConnection { get; set; }
         public int MaxErrorMessageBytes { get; set; }
         public int MaxFramePayloadBytes { get; set; }
         public int MaxHandshakeBindEntries { get; set; }
         public int MaxMetadataBytes { get; set; }
+        public int MaxMethodRoutesPerConnection { get; set; }
         public int MaxPendingRequestsPerConnection { get; set; }
         public bool RequirePortableWireProfile { get; set; }
         public SharpLink.Runtime.SharpLinkProtocolOptions CloneValidated() { }

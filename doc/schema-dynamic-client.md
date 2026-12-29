@@ -120,7 +120,24 @@ Console.WriteLine(value.RootElement.GetProperty("Limit").GetInt32()); // 15
 
 同一条连接可以同时使用旧版生成代理和新版动态视图。如果旧代理只绑定了新版契约的一部分方法，动态视图会单独取得完整绑定。两份绑定都计入会话的绑定和方法路由上限。替换或卸载服务后，旧绑定按各自的生命周期退役。
 
-同一契约指纹的两代服务并存时，独立动态绑定默认使用主代。该连接上的 `PromoteCanaryAsync` 成功后，已有和新建的动态视图都按晋升目标取得完整绑定，已开始的调用和流仍由旧代完成。`DiscardCanaryAsync` 保留原主代的动态绑定。该选择只对当前物理连接有效，重连后需要重新执行灰度决策。若候选代的契约指纹发生变化，仍须使用与服务端公布的指纹一致的文档。
+### 在纯 Schema 客户端切换服务代次
+
+`BuildSchemaOnlyClient()` 创建的客户端可以在没有本地生成代理时独立绑定两代。以一条就绪连接为例，先在 R1 仍是当前服务时准备视图。下面的片段还需要导入 `SharpLink.Abstractions.Versioning`。
+
+```csharp
+await inventory.PrepareAsync(TimeSpan.FromSeconds(5), ct);
+var id = inventory.Schema.ContractId;
+var split = new SharpLinkWeightedGenerationRouter(5);
+client.WatchCanary(id, split);
+```
+
+服务端发布兼容的 R2 后，已订阅的客户端在后台尝试取得第二份授权。通知仅报告目录变化，服务端不能通过通知设置比例。需要自行决定绑定时机时，省略订阅，在发布后使用 `await client.PrepareCanaryAsync(id, split, ct)` 并检查布尔返回值。多条连接时将对应的 `client.GetVersionConnections()` 选择器传给每项操作。
+
+- 两代可用期间，`split.CanaryWeightPercent = 50` 调整后续请求的比例。调用 `split.RollbackToPrimary()` 即可把后续请求送回 R1，保留两份授权。在途调用和流继续由已选代次完成。
+- 确认稳定后执行 `await client.PromoteCanaryAsync(id, ct)` 保留 R2，或执行 `await client.DiscardCanaryAsync(id, ct)` 保留 R1，均需检查返回值。只想停止后台订阅时调用 `client.WatchCanary(id, null)`。已绑定的候选仍然有效。
+- 指纹变化时，已订阅且仍持有 R1 授权的连接可在检查 R2 期间继续调用 R1。R2 必须接受原视图的全部方法编号及签名。原视图仍只包含旧方法。要使用新增方法，请在晋升后重新发现并准备新视图，或在另一条连接上使用新文档。新绑定、重连均要求文档指纹与当前公布值一致。
+- 同一连接上若已有独立的强类型绑定，则由它管理该契约的灰度策略。独立的完整 Schema 授权不会借用生成代理的部分方法表。相同指纹下，晋升后动态视图随保留目标重新取得完整绑定。纯 Schema 视图正在订阅或双绑时，应先结束该流程，再为同一契约添加强类型绑定。
+- [服务端初始选路](generation-lifecycle.md#assigning-new-bindings-on-the-server)仅作用于未指定代次的新绑定。已有长连接上的逐请求比例、元数据选择和健康回滚均由本地客户端决定。
 
 ### 只读查询和多连接
 

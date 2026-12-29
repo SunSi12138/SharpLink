@@ -23,6 +23,8 @@ public sealed partial class SharpLinkClientBuilder
 
 internal sealed partial class SharpLinkClient
 {
+    private int _retiringPeers;
+
     internal IClientPeerHost? PeerHost { get; set; }
     internal PeerDeadlinePropagation? PeerDeadlines { get; set; }
     internal PeerTransportRole? TelemetryTransportRole { get; set; }
@@ -47,9 +49,63 @@ internal sealed partial class SharpLinkClient
         foreach (var connection in Volatile.Read(ref _readyConnections))
         {
             connection.MarkDraining();
-            while (connection.CallAdmissionReservationCount != 0 || connection.ActiveCallCount != 0)
-                await Task.Delay(1, ct).ConfigureAwait(false);
-            await connection.Session.FlushSendQueueAsync(ct).ConfigureAwait(false);
+            await DrainOutboundAsync(connection, ct).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task DrainOutboundAsync(ClientConnection connection, CancellationToken ct)
+    {
+        while (connection.CallAdmissionReservationCount != 0 || connection.ActiveCallCount != 0)
+            await Task.Delay(1, ct).ConfigureAwait(false);
+        await connection.Session.FlushSendQueueAsync(ct).ConfigureAwait(false);
+    }
+
+    private async Task DrainBeforeStopAsync(TimeSpan timeout)
+    {
+        using var grace = new CancellationTokenSource(timeout, _runtimeContext.TimeProvider);
+        ClientConnection[] connections;
+        if (_cluster is not null)
+            connections = _cluster.CaptureOwnedConnections();
+        else
+        {
+            lock (_poolGate)
+                connections = [.. _connections];
+        }
+
+        // Seal every route before sending the first GoAway. This includes retiring
+        // generations with pending calls that no longer appear in the ready snapshot.
+        foreach (var connection in connections)
+            connection.MarkDraining();
+        await Task.WhenAll(connections.Select(connection =>
+            DrainConnectionAsync(connection, grace.Token))).ConfigureAwait(false);
+
+        // A topology cut can already have detached a socket with no forward
+        // calls but live reverse work. Its cleanup owns the GoAway exchange.
+        // Do not cancel that owner until its fence or our shared deadline.
+        try
+        {
+            while (Volatile.Read(ref _retiringPeers) != 0)
+                await Task.Delay(1, grace.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (grace.IsCancellationRequested) { }
+    }
+
+    private static async Task DrainConnectionAsync(ClientConnection connection, CancellationToken grace)
+    {
+        var session = connection.Session;
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(grace, session.LifetimeToken);
+        try
+        {
+            // Send the reverse GoAway even if a forward stream is still waiting for
+            // its final frame. Legacy sessions have only the outbound fence.
+            var inbound = session.PeerTransport?.DrainAsync(stop.Token) ?? Task.CompletedTask;
+            await Task.WhenAll(inbound, DrainOutboundAsync(connection, stop.Token)).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        catch (Exception error) when (error is SharpLinkException or IOException or SocketException or ObjectDisposedException)
+        {
+            // A broken transport cannot deliver any further replies. The ordinary
+            // stop path still owns failing pending calls and disposing the session.
         }
     }
 

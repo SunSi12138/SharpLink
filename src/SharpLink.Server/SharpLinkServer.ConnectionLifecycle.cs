@@ -152,6 +152,9 @@ internal sealed partial class SharpLinkServer
             // Begin the first idle interval before publishing Ready. The
             // handshake timeout independently covers authentication.
             session.MarkActive();
+            if ((PeerOptions?.InboundConcurrency ?? ReverseInboundConcurrency) is { } concurrency)
+                connection.PeerPartition = concurrency.ForConnection(authResult.Context, connection.VersionSessionIdentity);
+
             if ((session.NegotiatedCapabilities & ProtocolV2Capabilities.ContractManifest) != 0)
             {
                 // Registry mutation, the Ready transition, and bootstrap-manifest enqueue share
@@ -191,6 +194,9 @@ internal sealed partial class SharpLinkServer
                 session.PeerDeadlines = peerTransport.Physical.PeerDeadlines;
                 peerTransport.BindRetirement(connection.DrainReverseServerAsync);
             }
+            // A negotiated physical session forwards replies for the reverse client.
+            // Its logical counterpart independently reads nested reverse requests.
+            connection.DispatchPeerCalls = session.PeerTransport is not null || session.ReverseTransport is not null;
             LogClientConnected(_logger);
             await ProcessRequestLoop(connection);
         }

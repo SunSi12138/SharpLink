@@ -70,7 +70,7 @@ internal sealed partial class PreAdmissionStreamDispatcher
         }
     }
 
-    private void DiscardAndFinalize(BufferedItem[] items, TaskCompletionSource? drained = null)
+    private void DiscardAndFinalize(Queue<BufferedItem>? items, TaskCompletionSource? drained = null)
     {
         try { DiscardBufferedItems(items); }
         finally
@@ -80,10 +80,10 @@ internal sealed partial class PreAdmissionStreamDispatcher
         }
     }
 
-    private void DiscardBufferedItems(BufferedItem[] items)
+    private void DiscardBufferedItems(Queue<BufferedItem>? items)
     {
         Exception? failure = null;
-        foreach (var item in items)
+        while (items is not null && items.TryDequeue(out var item))
         {
             try { ReleaseBufferedItem(item, notifyBytesConsumed: true); }
             catch (Exception error)
@@ -99,7 +99,7 @@ internal sealed partial class PreAdmissionStreamDispatcher
     {
         // Another route owns the proposed buffer. Leave its generation and
         // callback untouched, and let a live stream accept another receiver.
-        BufferedItem[] discarded = [];
+        Queue<BufferedItem>? discarded = null;
         lock (_gate)
         {
             _consumer = null;

@@ -6,6 +6,41 @@ namespace SharpLink.IntegrationTests;
 public sealed partial class JsonRpcGatewayTests
 {
     [Test]
+    public async Task StdioDiscoveryRequiresIdentityOrExplicitLocalTrustAndStillChecksPolicies()
+    {
+        await VerifyAsync(false, null, -32005);
+        await VerifyAsync(false, SharpLinkAuthenticationResult.Success, -32005);
+        await VerifyAsync(false, SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext("alice")), 0);
+        await VerifyAsync(true, null, 0);
+        await VerifyAsync(true, null, -32007, allow: false);
+
+        static async Task VerifyAsync(bool trust, SharpLinkAuthenticationResult? auth, int code, bool allow = true)
+        {
+            await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions
+            {
+                EnableSchemaIntrospection = true,
+                TrustStdioForSchemaIntrospection = trust,
+                Authenticator = auth is { } result
+                    ? SharpLinkAuthenticator.CreateServer((_, _) => ValueTask.FromResult(result)) : null,
+                Authorize = (_, method) => allow || method == "IJsonGateway.AddAsync"
+            });
+            gateway.RegisterService<IJsonGateway>(new JsonGateway());
+            const string list = """{"jsonrpc":"2.0","id":6,"method":"sharplink.schema.list"}""";
+            using var input = new MemoryStream(Encoding.UTF8.GetBytes($"[{Schema},{list},{Add}]"));
+            using var output = new MemoryStream();
+            await gateway.RunStdioAsync(input, output);
+            var replies = Parse(output.ToArray());
+            Check(replies.GetArrayLength() == 3 && replies[2].GetProperty("result").GetInt32() == 42);
+            if (code == 0)
+            {
+                Check(replies[0].GetProperty("result").ValueKind == System.Text.Json.JsonValueKind.Object);
+                Check(replies[1].GetProperty("result")[0].ValueEquals(nameof(IJsonGateway)));
+            }
+            else Check(Error(replies[0]) == code && Error(replies[1]) == code);
+        }
+    }
+
+    [Test]
     public async Task ContentLengthHandlesFragmentedUtf8AndRecoversAfterBadJson()
     {
         await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions

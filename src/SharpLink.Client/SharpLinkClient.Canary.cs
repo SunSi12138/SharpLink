@@ -2,7 +2,7 @@ namespace SharpLink.Client;
 
 /// <summary>Controls routing between compatible bindings on one authenticated session.</summary>
 /// <remarks>
-/// Prepare the ordinary proxy first. Omit the connection selector only for a single ready connection.
+/// Prepare the proxy or discovered schema view first. Omit the connection selector only for a single ready connection.
 /// Opting in authorizes the locally bound candidate to take over if the old generation is withdrawn.
 /// The peer cannot install a binding or supply a routing policy through a catalog notification.
 /// </remarks>
@@ -71,19 +71,24 @@ internal sealed partial class SharpLinkClient
     private ValueTask<bool> BindGenerationAsync(RpcSession session, ObservedVersionTarget observed,
         ISharpLinkGenerationRouter router, CancellationToken ct, CanaryWatch? watch = null)
     {
-        var primary = session.CapturePreparedRoute(observed.Contract);
+        var primary = session.CaptureGenerationSource(observed.Contract, out var discovered);
+        if (discovered is not null)
+            return session.PrepareCanaryAsync(observed, router, ct, primary, discovered, watch, schema: true);
         foreach (var registration in _assemblyRegistry.CaptureProxySnapshot().Values)
         {
             if (registration.Descriptor.ContractId != observed.Contract ||
                 registration.AssemblyFingerprint != primary.Hash ||
                 registration.Module is { State: not SharpLinkDynamicModuleState.Running })
                 continue;
-            var signatures = registration.Descriptor.Methods.Select(static method =>
-                new HandshakeMethod(method.MethodId, method.SignatureHash)).ToArray();
+            var signatures = CaptureMethodSignatures(registration);
             return session.PrepareCanaryAsync(observed, router, ct, primary, signatures, watch);
         }
         return ValueTask.FromResult(false);
     }
+
+    private static HandshakeMethod[] CaptureMethodSignatures(ClientProxyRegistration registration)
+        => registration.Descriptor.Methods.Select(static method =>
+            new HandshakeMethod(method.MethodId, method.SignatureHash)).ToArray();
 
     internal void WatchGeneration(SharpLinkVersionConnection? selector, long contractId, ISharpLinkGenerationRouter? router)
     {

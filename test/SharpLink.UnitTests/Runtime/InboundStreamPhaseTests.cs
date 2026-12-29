@@ -424,6 +424,8 @@ public sealed class InboundStreamPhaseTests
     public async Task AtomicCurrentMustRejectAnotherRentalAfterItPublishesData()
     {
         await Verify<int>(11, 12);
+        await Verify<WordItem>(new(11), new(12));
+        await Verify<PackedItem>(new(13, 0xff00, 14), new(15, 0x00ff, 16));
         await Verify<long>(long.MinValue, long.MaxValue);
         await Verify<string>("first", "second");
 
@@ -440,6 +442,7 @@ public sealed class InboundStreamPhaseTests
 
             var next = PooledAsyncStreamDispatcher<T>.Rent(default, new ConstantCodec<T>(second));
             Ensure(ReferenceEquals(buffer, next), "this test requires physical reuse");
+            Ensure(EqualityComparer<T>.Default.Equals(next.Current, default!), "the reused slot must start clear");
             var live = new PooledAsyncStreamDispatcher<T>.Reader(next, next.CapturePhysicalLeaseGeneration());
             live.Start(default);
             await next.DispatchAsync(Data);
@@ -453,6 +456,11 @@ public sealed class InboundStreamPhaseTests
             await live.DisposeAsync();
         }
     }
+
+    private readonly record struct WordItem(int Value);
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, Pack = 1)]
+    private readonly record struct PackedItem(byte First, ushort Middle, byte Last);
 
     private readonly record struct WideItem(long First, object Marker, long Last);
 

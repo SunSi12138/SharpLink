@@ -368,7 +368,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T>
         // before disposal left Active. Defer clearing to exclusive pool return
         // in that case, so disposal cannot tear a struct under the reader.
         if (Volatile.Read(ref _consumerOperations) == 0)
-            _current = default;
+            SetCurrent(default);
         try
         {
             if (Volatile.Read(ref _consumerTerminal) is ConsumerTerminalLocalAbort or ConsumerTerminalLocalReceiveFailure)

@@ -57,7 +57,8 @@ internal sealed partial class SharpLinkClient
     private ISharpLinkGeneratedAssemblyManifest FindOwningManifest(ClientProxyRegistration registration)
         => _assemblyRegistry.FindOwningManifest(registration);
 
-    private HandshakeMethod[]? ValidateRemoteContractOnConnection(ClientProxyRegistration registration, RpcSession session)
+    private HandshakeMethod[]? ValidateRemoteContractOnConnection(ClientProxyRegistration registration, RpcSession session,
+        bool pinnedSchema = false)
     {
         foreach (var binding in Volatile.Read(ref _remoteContractManifestSnapshot))
         {
@@ -65,10 +66,11 @@ internal sealed partial class SharpLinkClient
                 continue;
             if (registration.Descriptor.ContractType == typeof(DiscoveredContract))
             {
-                // The document came from discovery, not from a local assembly. Require the
-                // exact advertised owner on this physical session, including after reconnect.
+                // A new grant always requires the exact advertised owner, including after
+                // reconnect. Only an opted-in live view may retain its original generation.
                 if (!binding.Manifest.Contracts.TryGetValue(registration.Descriptor.ContractId, out var owner) ||
-                    owner != registration.AssemblyFingerprint)
+                    owner != registration.AssemblyFingerprint && (!pinnedSchema ||
+                        !session.HasPinnedSchemaGeneration(registration.Descriptor.ContractId, registration.AssemblyFingerprint, owner)))
                     throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition,
                         "The discovered contract changed. Fetch its current schema before invoking it.");
                 return null;

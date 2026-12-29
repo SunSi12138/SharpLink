@@ -129,7 +129,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T>
         Volatile.Write(ref _dispatchState, null);
 
         _error = null;
-        _current = default;
+        SetCurrent(default);
         _bytesConsumed = null;
         _consumerAbandoned = null;
         _consumerAbandonedAsync = null;
@@ -382,7 +382,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T>
 
         // 复位枚举器占用标记
         Volatile.Write(ref _enumeratorTaken, 0);
-        _current = default;
+        SetCurrent(default);
 
         if (_totalCapacity > ShrinkThreshold)
         {

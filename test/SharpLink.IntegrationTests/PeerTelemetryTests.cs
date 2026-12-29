@@ -72,19 +72,19 @@ public sealed class PeerTelemetryTests
             throw new InvalidOperationException("Meter sides must reflect callers and handlers in both directions.");
 
         foreach (var kind in new[] { nameof(RpcMethodKind.Unary), nameof(RpcMethodKind.ServerStreaming) })
-        foreach (var role in new[] { "dialer", "listener" })
-        foreach (var side in new[] { "client", "server" })
-        {
-            var span = spans.Single(activity =>
-                Equals(activity.GetTagItem("rpc.sharplink.method_kind"), kind) &&
-                Equals(activity.GetTagItem("rpc.sharplink.transport_role"), role) &&
-                Equals(activity.GetTagItem("rpc.side"), side));
-            if (span.Kind != (side == "client" ? ActivityKind.Client : ActivityKind.Server))
-                throw new InvalidOperationException("The trace kind must follow the RPC role.");
-            if (side == "server" && (span.GetTagItem("rpc.sharplink.request_id") is not long requestId ||
-                (requestId & 1) != (role == "listener" ? 1 : 0)))
-                throw new InvalidOperationException("Physical RPC direction does not match request ID parity.");
-        }
+            foreach (var role in new[] { "dialer", "listener" })
+                foreach (var side in new[] { "client", "server" })
+                {
+                    var span = spans.Single(activity =>
+                        Equals(activity.GetTagItem("rpc.sharplink.method_kind"), kind) &&
+                        Equals(activity.GetTagItem("rpc.sharplink.transport_role"), role) &&
+                        Equals(activity.GetTagItem("rpc.side"), side));
+                    if (span.Kind != (side == "client" ? ActivityKind.Client : ActivityKind.Server))
+                        throw new InvalidOperationException("The trace kind must follow the RPC role.");
+                    if (side == "server" && (span.GetTagItem("rpc.sharplink.request_id") is not long requestId ||
+                        (requestId & 1) != (role == "listener" ? 1 : 0)))
+                        throw new InvalidOperationException("Physical RPC direction does not match request ID parity.");
+                }
 
         async Task ExerciseAsync(IConnectionBehaviorService endpoint)
         {

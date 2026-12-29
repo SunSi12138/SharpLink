@@ -146,6 +146,9 @@ internal sealed partial class SharpLinkClient :
     public ValueTask DisposeAsync() => StopAsync();
 
     public ValueTask StopAsync(CancellationToken cancellationToken = default)
+        => StopWithGraceAsync(TimeSpan.Zero, cancellationToken);
+
+    internal ValueTask StopWithGraceAsync(TimeSpan gracefulTimeout, CancellationToken cancellationToken)
     {
         Task stopTask;
         lock (_stateGate)
@@ -157,7 +160,7 @@ internal sealed partial class SharpLinkClient :
                 // Publish the one joinable task before any cleanup callback runs.
                 var owner = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
                 _stopTask = owner.Task.Unwrap();
-                owner.SetResult(StopCoreAsync());
+                owner.SetResult(StopCoreAsync(gracefulTimeout));
             }
             stopTask = _stopTask;
         }
@@ -167,7 +170,7 @@ internal sealed partial class SharpLinkClient :
             : new ValueTask(stopTask);
     }
 
-    private async Task StopCoreAsync()
+    private async Task StopCoreAsync(TimeSpan gracefulTimeout)
     {
         _versions.SealVersionObservations();
         var cleanupFailures = new List<Exception>();
@@ -178,8 +181,18 @@ internal sealed partial class SharpLinkClient :
         lock (_poolGate)
         {
             _poolStopping = true;
-            // Serializes Seal with connection publication, retirement, and cleanup registration.
-            _frameworkTasks.Seal();
+            if (gracefulTimeout == TimeSpan.Zero)
+                _frameworkTasks.Seal();
+        }
+
+        // The topology now retains ownership even when the last call on a draining
+        // connection completes. Keep readers and stream cleanup alive until the fence.
+        if (gracefulTimeout > TimeSpan.Zero)
+        {
+            try { await DrainBeforeStopAsync(gracefulTimeout).ConfigureAwait(false); }
+            catch (Exception exception) { cleanupFailures.Add(exception); }
+            lock (_poolGate)
+                _frameworkTasks.Seal();
         }
         try { await _shutdownCts.CancelAsync().ConfigureAwait(false); }
         catch (Exception exception) { cleanupFailures.Add(exception); }

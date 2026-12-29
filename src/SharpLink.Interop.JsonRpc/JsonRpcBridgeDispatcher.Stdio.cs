@@ -22,7 +22,7 @@ public sealed partial class JsonRpcBridgeDispatcher
         var reader = PipeReader.Create(input, new StreamPipeReaderOptions(leaveOpen: true));
         try
         {
-            var session = new Session(this, id, identity, trusted: true, send: async (message, token) =>
+            var session = new Session(this, id, identity, _options.TrustStdioForSchemaIntrospection, send: async (message, token) =>
             {
                 if (framed)
                 {

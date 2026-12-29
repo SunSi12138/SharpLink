@@ -85,9 +85,9 @@ var orders = client.GetProxy<IOrders>();
 | 关闭隐式提前绑定 | `DisableImplicitContractBinding()` 保留显式声明和普通代理的首次调用绑定 |
 | 缺少路由时立即拒绝调用 | 创建代理时设置 `RpcProxyOptions.RequireExplicitPreparation = true`。该注册从后续隐式提议中排除，已共享的准备结果及显式声明仍有效 |
 | 预热一组契约 | `WaitForContractsReadyAsync` 在同一超时预算内等待指定契约并准备路由。只等待精确指纹时使用 `WaitForRemoteContractAsync` |
-| 跨连接均衡 | 设置 `BalancePreparedEndpoints`，在已准备集合内选择。扩容后可再次 `PrepareAsync`，或设置 `AutoPrepareNewConnections` 在成功准备后跟踪新连接 |
+| 跨连接均衡 | 设置 `BalancePreparedEndpoints`。按需绑定的代理可直接选用新连接的握手授权。缺少授权时可再次准备或启用 `AutoPrepareNewConnections` |
 
-首次调用的期限包含绑定等待。并发调用可以共享同一准备操作，单个等待者取消不会取消其他等待者。普通代理默认固定到一条连接。新连接拥有握手授权与代理将它纳入均衡集合是两个不同步骤。
+首次调用的期限包含绑定等待。并发调用可以共享同一准备操作，单个等待者取消不会取消其他等待者。普通代理默认固定到一条连接。严格代理和成功手动执行过 `PrepareAsync` 的代理仍按[已准备的连接集合](resilience.md#自动准备新连接)选路。
 
 ## 容量与大小限制
 
@@ -96,6 +96,9 @@ var orders = client.GetProxy<IOrders>();
 | 选项 | 默认值 | 约束与用途 |
 |---|---:|---|
 | `MaxFramePayloadBytes` | 4 MiB | 1 KiB 至 64 MiB，包含载荷内所有前缀，不计 16 字节帧头 |
+| `KnownPeerHandshakeFramePayloadBytes` | 1 KiB | 1 KiB 至 64 MiB，客户端确认所有目标都能接受的握手载荷预算 |
+| `MaxMethodRoutesPerConnection` | 65,536 | 1 至 16,777,215，服务端按会话方向限制活动方法路由总数 |
+| `RequirePortableWireProfile` | `false` | 要求 [PortableOnly](portable-wire-profile.md) 并验证可移植契约，不能与反向 RPC 组合 |
 | `MaxHandshakeBindEntries` | 256 | 0 至 65,535，分别限制握手契约总数和声明方法总数 |
 | `MaxMetadataBytes` | 16 KiB | 正数，限制单个元数据块和握手认证载荷 |
 | `MaxErrorMessageBytes` | 64 KiB | 正数，限制错误消息的 UTF-8 字节数 |
@@ -117,7 +120,7 @@ var orders = client.GetProxy<IOrders>();
 | 独立 Bind | 48 字节基础字段，可附加 `16 × N` 字节的方法 ID 与签名列表 |
 | 单个 BindAck | `116 + 16 × M`，每条映射含方法 ID 与路由句柄 |
 
-没有声明时省略请求扩展，没有回执时省略响应扩展。所需契约和反向服务摘要合计不得超过条目上限。所有所需契约的方法数之和、回执中的路由总数也分别受该上限约束。客户端优先放入必需契约，按请求和预计响应空间决定能放下的完整声明。剩余的所需契约可在初始清单到达后单独绑定。
+没有声明时省略请求扩展，没有回执时省略响应扩展。所需契约和反向服务摘要合计不得超过条目上限。所有所需契约的方法数之和、回执中的路由总数也分别受该上限约束。客户端优先放入必需契约，按请求和预计响应空间决定能放下的完整声明。协商前的[握手绑定预算](limits-and-tuning.md#握手绑定预算)取本机载荷上限与 `KnownPeerHandshakeFramePayloadBytes` 的较小值。只有确认所有目标都支持更大的帧时才提高默认预算。剩余的所需契约可在初始清单到达后单独绑定。
 
 将客户端的 `MaxHandshakeBindEntries` 设为 0 可让声明走握手后的绑定。该值不随连接协商。只降低服务端限制可能使对端的握手扩展超限，建议两端同步配置。独立 Bind 仍须在单帧内返回完整回执。
 
@@ -136,7 +139,7 @@ var orders = client.GetProxy<IOrders>();
 | 4 | 4 | `payloadLength` | 非负 int32，不得超过当前上限 |
 | 8 | 8 | `requestId` | uint64。连接级帧用零，调用和成对控制事务用非零值 |
 
-`RpcRouteId` 低 24 位为槽位，高 40 位为代次，二者均不能为零。当前服务端每个会话方向最多容纳 1,024 个绑定和 65,536 条活动方法路由。槽位位宽不代表可分配容量。
+`RpcRouteId` 低 24 位为槽位，高 40 位为代次，二者均不能为零。每个会话方向最多容纳 1,024 个绑定。服务端按 `MaxMethodRoutesPerConnection` 限制跨绑定的活动方法路由总数，默认 65,536，最大 16,777,215。单项 BindAck 的 65,536 条路由上限独立生效。
 
 独立 Bind 的基础字段为契约 ID、128 位程序集指纹和目标版本。目标版本占 24 字节，包含注册标识和发布序号，全零表示未指定目标。附加的方法列表按剩余长度解析，每项为 8 字节方法 ID 与 8 字节签名。握手声明在基础字段后另带 1 字节必需标志和 2 字节方法计数。
 

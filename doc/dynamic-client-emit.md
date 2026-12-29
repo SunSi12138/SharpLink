@@ -2,7 +2,7 @@
 
 `SharpLink.DynamicClient.Emit` 适用于已发现一个契约、准备在同一宿主中高频重复调用的场景。构造客户端时会生成一批可回收的本地类型与读写委托。调用期间直接读写原生二进制载荷，省去 JSON 转换。首次构造和首次调用都有成本，请按契约版本复用实例。
 
-需要小端序、支持动态代码编译的完整 .NET JIT 宿主。构造函数标有 `RequiresDynamicCode` 和 `RequiresUnreferencedCode`。NativeAOT、裁剪发布或流式调用请使用[解释型动态客户端](schema-dynamic-client.md)。该客户端及其依赖均无需引用 Emit 包。
+需要小端序、支持动态代码编译的完整 .NET JIT 宿主。构造函数和工厂方法均标有 `RequiresDynamicCode` 和 `RequiresUnreferencedCode`。NativeAOT、裁剪发布或流式调用请使用[解释型动态客户端](schema-dynamic-client.md)。该客户端及其依赖均无需引用 Emit 包。
 
 ```sh
 dotnet add package SharpLink.DynamicClient.Emit --version 4.1.0
@@ -44,7 +44,22 @@ static async Task<int> AddAsync(ISharpLinkClient client, CancellationToken ct)
 | Array、GeneratedArray | 元素类型匹配的数组 |
 | Struct、GeneratedStruct、GeneratedClass、Arguments | 本地只读 DTO，按槽位访问 |
 
-引用类型字段和数组元素遵循 Schema 的可空声明。标签对象按声明顺序和字段 ID 精确解码。整个类型表都必须在白名单内。例如，含有 Map、Nullable、DotNetDateTime 或 DotNetGuid 的契约会在生成前抛出 `NotSupportedException`，可以继续用原来的 `view` 调用。
+引用类型字段和数组元素遵循 Schema 的可空声明。标签对象按声明顺序和字段 ID 精确解码。默认构造器要求整个类型表都在白名单内。含有 Map、Nullable、DotNetDateTime 或 DotNetGuid 的契约会在生成前抛出 `NotSupportedException`。
+
+## 同一契约中只为部分方法生成代码
+
+若要对含有字典的 `ProductAsync()` 使用解释型调用，只为 `AddAsync` 和 `LabelAsync` 生成代码，可以在创建客户端时指定方法名。
+
+```csharp
+using var selected = SharpLinkEmitClient.ForMethods(view, "AddAsync", "LabelAsync");
+var addRequest = selected.Create(add.RequestTypeIndex, 19, 23);
+var sum = (int)(await selected.InvokeAsync(add.Name, addRequest, cancellationToken: ct))!;
+byte[] productJson = await view.InvokeAsync("ProductAsync", cancellationToken: ct);
+```
+
+方法名区分大小写，必须非空且不重复。工厂保留完整 Schema 的验证、资源限制、方法身份和类型下标。仅为所选一元或单向方法的参数和响应生成代码，嵌套字段与集合元素也必须在白名单内。未选中的方法即使参数和响应类型完全相同也会在发送前被拒绝。只供其他方法使用的类型不能通过 `Create` 或 `GetCodec` 访问。调用不会自动切换实现或重试。
+
+[同一服务的完整示例](../samples/SchemaModes/README.md)演示了嵌套 DTO、列表、二进制载荷和显式解释型调用。
 
 以下反例均在发出调用前被拒绝。
 
