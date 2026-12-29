@@ -117,6 +117,11 @@ public sealed partial class JsonRpcBridgeDispatcher
         {
             if (_peer is null) return;
             await _idle.Task.ConfigureAwait(false);
+            // No new close can start after this point. Join any committed close before
+            // disposing the writer, including when no caller remains to observe it.
+            Task drain;
+            lock (_peerGate) drain = _drain ??= Task.CompletedTask;
+            await drain.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             _peer.Detach();
             lock (Owner._publishedPeers) Owner._publishedPeers.Remove(this);
             _finished.TrySetResult();
@@ -157,7 +162,11 @@ public sealed partial class JsonRpcBridgeDispatcher
                 }
                 finally { _sendGate.Release(); }
             }
-            catch (Exception) { await StopAsync().ConfigureAwait(false); }
+            catch (Exception)
+            {
+                await StopAsync().ConfigureAwait(false);
+                throw;
+            }
         }
 
         private void RequirePermission(PeerContract contract)
@@ -207,8 +216,12 @@ public sealed partial class JsonRpcBridgeDispatcher
                 cancellationToken.ThrowIfCancellationRequested();
                 if (reason == SharpLinkErrorCode.Unknown || !Enum.IsDefined(reason))
                     throw new ArgumentOutOfRangeException(nameof(reason));
-                if (Volatile.Read(ref _target) is { } session)
-                    await session.DrainAsync().WaitAsync(cancellationToken).ConfigureAwait(false);
+                if (Volatile.Read(ref _target) is not { } session) return;
+                var drain = session.DrainAsync();
+                // A handler owns a slot through its final reply. Waiting on that slot
+                // here would deadlock. External waiters still join the same drain.
+                if (!JsonRpcPeer.IsHandling(this))
+                    await drain.WaitAsync(cancellationToken).ConfigureAwait(false);
             }
 
             public ValueTask DisposeAsync() => Volatile.Read(ref _target)?.StopAsync() ?? default;

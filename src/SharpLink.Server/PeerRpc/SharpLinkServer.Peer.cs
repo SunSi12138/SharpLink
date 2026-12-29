@@ -401,6 +401,7 @@ internal sealed partial class SharpLinkServer
             {
                 // The dialer may retire an idle transport immediately after receiving GoAway.
                 await active.Client.DrainPeerCallsAsync(lifetime.Token).ConfigureAwait(false);
+                await connection.WaitForPeerOneWayAsync(lifetime.Token).ConfigureAwait(false);
                 await connection.Session.SendGoAwayAsync(connection.LastAcceptedRequestId,
                     reason, message, lifetime.Token).ConfigureAwait(false);
             }

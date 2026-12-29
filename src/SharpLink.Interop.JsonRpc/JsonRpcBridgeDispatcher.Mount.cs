@@ -4,13 +4,35 @@ namespace SharpLink.Interop.JsonRpc;
 
 public sealed partial class JsonRpcBridgeDispatcher
 {
-    private sealed class Catalog(Catalog? source = null, Task? changed = null)
+    private sealed record Publication(byte[] Legacy, byte[] WithEnumMembers, SharpLinkSchemaEntry? Entry,
+        string[] Methods);
+
+    private sealed class Catalog(Catalog? source = null, Task? changed = null,
+        SharpLinkClient? client = null, SharpLinkVersionConnection? connection = null)
     {
         internal Task? Changed { get; } = changed;
         internal Dictionary<string, Route> Routes { get; } = source is null
             ? new(StringComparer.Ordinal) : new(source.Routes, StringComparer.Ordinal);
-        internal Dictionary<string, (byte[] Legacy, byte[] WithEnumMembers)> Schemas { get; } = source is null
+        internal Dictionary<string, Publication> Schemas { get; } = source is null
             ? new(StringComparer.Ordinal) : new(source.Schemas, StringComparer.Ordinal);
+
+        // A new list can revoke visibility even for the same wire identity. Intersect
+        // it with the old publication before downloading any individual documents.
+        private volatile HashSet<SharpLinkSchemaEntry>? _visible;
+
+        internal void RestrictTo(IReadOnlyList<SharpLinkSchemaEntry> entries)
+        {
+            var visible = entries.ToHashSet();
+            if (_visible is { } previous) visible.IntersectWith(previous);
+            _visible = visible;
+        }
+
+        internal bool IsCurrent(SharpLinkSchemaEntry? entry)
+            => entry is null || Changed is { IsCompleted: false } ||
+               (_visible?.Contains(entry) != false && client!.StillAdvertises(connection!, entry));
+
+        internal Route? Resolve(string name)
+            => Routes.TryGetValue(name, out var route) && IsCurrent(route.Entry) ? route : null;
     }
 
     private sealed class Mount(SharpLinkClient client, string[] rules)
@@ -35,9 +57,8 @@ public sealed partial class JsonRpcBridgeDispatcher
     private Mount? _mount;
     private volatile Catalog? _publishedCatalog;
 
-    // A signal immediately withdraws stale routes, even if the worker hasn't resumed.
-    // The selected Route owns its channel and descriptors for the entire call/stream.
-    private Catalog CurrentCatalog => _publishedCatalog is { Changed.IsCompleted: false } active ? active : _localCatalog;
+    // Capture once per operation. Routes hold their own channels through completion.
+    private Catalog CurrentCatalog => _publishedCatalog ?? _localCatalog;
 
     /// <summary>
     /// Mounts the selected fully qualified contract names on one connected, caller-owned native client.
@@ -45,7 +66,7 @@ public sealed partial class JsonRpcBridgeDispatcher
     /// </summary>
     /// <remarks>
     /// Call once after local registrations and before serving requests. The token covers initial discovery.
-    /// Subsequent catalog changes invalidate all mounted routes until a complete refresh succeeds.
+    /// During refresh, only routes with unchanged owners on the original connection remain available.
     /// Local routes are never replaced. Dispose this dispatcher before disposing the upstream client.
     /// </remarks>
     public async ValueTask MountSchemasAsync(ISharpLinkClient client, IReadOnlyCollection<string> allowedContracts,
@@ -118,15 +139,17 @@ public sealed partial class JsonRpcBridgeDispatcher
     private async Task<Catalog> ReadCatalogAsync(Mount mount, Task changed, CancellationToken token)
     {
         var client = mount.Client;
-        var entries = await client.ListSchemasAsync(token).ConfigureAwait(false);
-        var next = new Catalog(_localCatalog, changed);
+        var connection = client.CaptureSchemaConnection();
+        var entries = await client.ListSchemasAsync(connection, token).ConfigureAwait(false);
+        _publishedCatalog?.RestrictTo(entries);
+        var next = new Catalog(_localCatalog, changed, client, connection);
         var codec = new PayloadCodec(_options.MaxJsonPayloadBytes);
         var remaining = 16 * 1024 * 1024;
         foreach (var entry in entries)
         {
             if (changed.IsCompleted) break;
             if (!mount.Allows(entry.ContractName)) continue;
-            var document = await client.GetSchemaAsync(entry.ContractId, token).ConfigureAwait(false);
+            var document = await client.GetSchemaAsync(connection, entry.ContractId, token).ConfigureAwait(false);
             if (document.Entry != entry)
                 throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "Backend schema identity changed.");
             remaining -= document.Utf8Json.Length;
@@ -138,7 +161,7 @@ public sealed partial class JsonRpcBridgeDispatcher
             var channel = client.CreateSchemaChannel(entry, schema, out var descriptors);
             var methods = descriptors.ToDictionary(static item => item.Invocation.MethodId);
             Register(next, entry.ContractName, schema, document.Utf8Json.ToArray(),
-                method => Forward(channel, codec, methods[method.MethodId].Invocation), forwarded: true);
+                method => Forward(channel, codec, methods[method.MethodId].Invocation), forwarded: true, entry: entry);
         }
         return next;
     }
@@ -151,7 +174,6 @@ public sealed partial class JsonRpcBridgeDispatcher
             while (true)
             {
                 await changed.WaitAsync(token).ConfigureAwait(false);
-                _publishedCatalog = null;
                 var delay = 250;
                 while (true)
                 {
@@ -163,8 +185,14 @@ public sealed partial class JsonRpcBridgeDispatcher
                     }
                     catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException)
                     {
-                        // A partial or conflicting snapshot must never escape. Retry transient
-                        // changes (including a reconnect) even if no further signal arrives.
+                        // Fail closed on policy or validation failure. Registry churn and
+                        // control-slot contention may be retried with the same pinned owners.
+                        if (error is not SharpLinkException
+                            {
+                                Code: SharpLinkErrorCode.ResourceExhausted or
+                            SharpLinkErrorCode.Unavailable or SharpLinkErrorCode.NotFound
+                            })
+                            _publishedCatalog = null;
                         var retry = mount.Client.SchemaCatalogChanged;
                         try { await retry.WaitAsync(TimeSpan.FromMilliseconds(delay), token).ConfigureAwait(false); }
                         catch (TimeoutException) { }

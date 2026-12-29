@@ -513,20 +513,38 @@ internal sealed partial class SharpLinkServer
                 var request = ReadRequestEnvelope(connection.Session, payload, flags);
                 var preparation = connection.PreparedBindings.BorrowDispatch(request.RouteId, out bindingUse);
                 var admissionProgram = CaptureAdmissionProgram(requestId);
-                dispatchTask = (flags & ProtocolV2FrameFlags.OneWay) != 0
-                    ? DispatchOneWayRpc(
-                        connection,
-                        requestId,
-                        flags,
-                        payload,
-                        requestCancellationMap,
-                        serverLoopToken,
-                        admissionProgram,
-                        request,
-                        in preparation,
-                        bindingUse,
-                        oneWayInputCount)
-                    : DispatchRpcCore(
+                if ((flags & ProtocolV2FrameFlags.OneWay) != 0)
+                {
+                    var track = connection.Session.PeerTransport is not null;
+                    if (track)
+                        connection.BeginPeerOneWay();
+                    try
+                    {
+                        dispatchTask = DispatchOneWayRpc(
+                            connection,
+                            requestId,
+                            flags,
+                            payload,
+                            requestCancellationMap,
+                            serverLoopToken,
+                            admissionProgram,
+                            request,
+                            in preparation,
+                            bindingUse,
+                            oneWayInputCount);
+                    }
+                    catch
+                    {
+                        if (track)
+                            connection.EndPeerOneWay();
+                        throw;
+                    }
+                    if (track)
+                        dispatchTask = connection.JoinPeerOneWayAsync(dispatchTask);
+                }
+                else
+                {
+                    dispatchTask = DispatchRpcCore(
                         connection,
                         requestId,
                         flags,
@@ -538,6 +556,7 @@ internal sealed partial class SharpLinkServer
                         in preparation,
                         bindingUse,
                         ref handoff);
+                }
             }
             catch (SharpLinkException exception) when (
                 exception.Code == SharpLinkErrorCode.ProtocolViolation)

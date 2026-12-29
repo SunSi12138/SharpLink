@@ -355,6 +355,14 @@ internal sealed class ServerRequestPermit : IDisposable, IDispatchPermitCarrier
 
     internal bool IsActive => Volatile.Read(ref _state) == Active;
 
+    internal bool IsActiveFor(ServerConnectionState connection, long generation)
+    {
+        if (!_pooledDecode)
+            return generation == 0 && IsActive && ReferenceEquals(_connection, connection);
+        lock (_resourceGate!)
+            return generation == _generation && IsActive && ReferenceEquals(_connection, connection);
+    }
+
     internal bool IsReservedForGeneration(long expectedGeneration)
     {
         lock (_resourceGate!)

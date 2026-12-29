@@ -107,11 +107,17 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         finally { loader.Unload(); }
     }
 
-    private static SharpLinkClient NewSchemaCanaryClient(int port)
-        => (SharpLinkClient)SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", port)
+    private static SharpLinkClient NewSchemaCanaryClient(int port, NStudyHeldCompression? sender = null)
+    {
+        var builder = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", port)
             .DisableImplicitContractBinding().DisableRequestTimeout()
             .UseAuthenticator(SharpLinkAuthenticator.CreateClient(static _ =>
-                ValueTask.FromResult<ReadOnlyMemory<byte>>(NStudyAuthenticationPayload))).BuildSchemaOnlyClient();
+                ValueTask.FromResult<ReadOnlyMemory<byte>>(NStudyAuthenticationPayload)));
+        if (sender is not null)
+            builder.UseRuntime(options => options.Compression.Providers.Add(sender))
+                .UseRequestCompressionPolicy(new SharpLinkCompressionSendPolicy { MinimumPayloadBytes = 4096 });
+        return (SharpLinkClient)builder.BuildSchemaOnlyClient();
+    }
 
     private static async Task<int> ReadSchemaTouchAsync(SharpLinkDynamicClient api, CancellationToken ct)
     {

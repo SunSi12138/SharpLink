@@ -36,8 +36,8 @@ export class RpcClient {
     this.handlers = new Map();
   }
 
-  on(method, handler) {
-    this.handlers.set(method, handler);
+  on(method, handler, afterReply) {
+    this.handlers.set(method, { handler, afterReply });
   }
 
   notify(method, params) {
@@ -88,7 +88,7 @@ export class RpcClient {
       pending.reply = message;
       return;
     }
-    const handler = this.handlers.get(method);
+    const { handler, afterReply } = this.handlers.get(method) ?? {};
     if ('id' in message) {
       const reply = { jsonrpc: '2.0', id };
       if (!handler) {
@@ -103,6 +103,8 @@ export class RpcClient {
         }
       }
       this.transport.send(reply);
+      // Sending the parent cancellation before answering would cancel the callback too.
+      if ('result' in reply && afterReply) await afterReply();
     } else if (['$/stream/item', '$/stream/complete'].includes(method)) {
       const queue = this.streams.get(params.streamId);
       if (!queue || queue.length >= this.maxBuffered) throw new Error('Invalid stream or buffer full');

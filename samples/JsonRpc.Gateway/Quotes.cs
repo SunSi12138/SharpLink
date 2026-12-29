@@ -23,6 +23,9 @@ public interface IQuoteClient : IService
 {
     ValueTask<int> Discount(int subtotal, CancellationToken cancellationToken, SharpLinkParentDeadline parent = default);
     ValueTask Ready(CancellationToken cancellationToken, SharpLinkParentDeadline parent = default);
+
+    [Oneway, NonCancellable]
+    ValueTask Accepted(int cents);
 }
 
 [RpcService]

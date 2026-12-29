@@ -1,9 +1,22 @@
 namespace SharpLink.Runtime;
 
+// One local wakeup per opted-in client. A session can signal it without
+// retaining the client, invoking callbacks or publishing a remote catalog event.
+internal sealed class CanarySignal
+{
+    private TaskCompletionSource _changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    internal Task Changed => Volatile.Read(ref _changed).Task;
+
+    internal void Pulse() => Interlocked.Exchange(ref _changed,
+        new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).TrySetResult();
+}
+
 // Each registration is distinct, even when a stopped watch is restarted with the same router.
-internal sealed class CanaryWatch(ISharpLinkGenerationRouter router)
+internal sealed class CanaryWatch(ISharpLinkGenerationRouter router, CanarySignal signal)
 {
     internal ISharpLinkGenerationRouter Router { get; } = router;
+    internal CanarySignal Signal { get; } = signal;
 }
 
 // Sites hold weak references to this stable handle. Promotion changes the
@@ -99,7 +112,7 @@ internal sealed partial class RpcSession
         }
     }
 
-    internal void SetGenerationWatch(long contract, ISharpLinkGenerationRouter? router)
+    internal void SetGenerationWatch(long contract, ISharpLinkGenerationRouter? router, CanarySignal signal)
     {
         lock (_preparedBindingGate)
         {
@@ -110,7 +123,7 @@ internal sealed partial class RpcSession
                     primary.Generation.Watcher is null)
                     throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "A binding is pending for this contract.");
             }
-            primary.Generation.Watcher = router is null ? null : new CanaryWatch(router);
+            primary.Generation.Watcher = router is null ? null : new CanaryWatch(router, signal);
         }
     }
 
@@ -149,9 +162,10 @@ internal sealed partial class RpcSession
 
     // The session owns the exchange. The caller and watch can revoke only its publication.
     internal sealed class CanaryBind(PreparedContractRoute primary, ISharpLinkGenerationRouter router,
-        CanaryWatch? watch, CancellationToken caller, RpcHash128 owner)
+        CanaryWatch? watch, CancellationToken caller, RpcHash128 owner, PreparedContractRoute? requiredPair)
     {
         internal PreparedContractRoute Primary { get; } = primary;
+        internal PreparedContractRoute? RequiredPair { get; } = requiredPair;
         internal CancellationToken Caller { get; } = caller;
         internal bool Published { get; private set; }
 
@@ -169,14 +183,15 @@ internal sealed partial class RpcSession
         }
     }
 
-    internal async ValueTask<bool> PrepareCanaryAsync(ObservedVersionTarget observed,
+    private async ValueTask<bool> PrepareSingleGenerationAsync(ObservedVersionTarget observed,
         ISharpLinkGenerationRouter router, CancellationToken ct, PreparedContractRoute primary,
-        HandshakeMethod[] signatures, CanaryWatch? watch = null, bool schema = false)
+        HandshakeMethod[] signatures, CanaryWatch? watch, bool schema, PreparedContractRoute? requiredPair = null)
     {
         lock (_preparedBindingGate)
         {
             ct.ThrowIfCancellationRequested();
             if (_versionSessionAuthority != observed.Authority ||
+                requiredPair is not null && !MatchesTypedCandidateLocked(observed.Contract, requiredPair) ||
                 !TryGetBindingLocked(observed.Contract, schema, out var current) || !ReferenceEquals(current, primary) ||
                 !primary.IsOpenOn(this) || observed.Target.Publication <= primary.Target.Publication)
                 return false;
@@ -197,7 +212,7 @@ internal sealed partial class RpcSession
             ContractBindingWire.AckBytes + signatures.Length * ContractBindingWire.MethodRouteBytes > NegotiatedMaxFramePayloadBytes)
             return false;
         var bind = new ContractBind(observed.Contract, primary.Hash, observed.Target) { Methods = signatures };
-        var candidate = new CanaryBind(primary, router, watch, ct, observed.Hash);
+        var candidate = new CanaryBind(primary, router, watch, ct, observed.Hash, requiredPair);
         // Once the slot is acquired, only the session lifetime and its bounded Bind timer
         // can interrupt the exchange. A cancelled waiter need not wait for a late grant.
         var exchange = PrepareContractBindingAsync(bind, CancellationToken.None, canary: candidate, schema: schema);
@@ -231,53 +246,109 @@ internal sealed partial class RpcSession
     internal async ValueTask<bool> FinishCanaryAsync(long contract, bool promote, CancellationToken ct)
     {
         EnsureContractBindingReady(RpcSessionRole.Client);
-        using var timer = new CancellationTokenSource(ContractBindingTimeout, RuntimeContext.TimeProvider);
-        using var budget = CancellationTokenSource.CreateLinkedTokenSource(LifetimeToken, timer.Token);
-        PreparedContractRoute retiring;
-        long schemaToken = 0;
-        Task drained;
-        lock (_preparedBindingGate)
+        PreparedContractRoute? expected = null;
+        while (true)
         {
-            ct.ThrowIfCancellationRequested();
-            var schemaOnly = !_preparedBindings.TryGetValue(contract, out var primary);
-            if (schemaOnly && !TryGetBindingLocked(contract, schema: true, out primary) ||
-                primary.Candidate is not { } candidate)
-                return false;
-            if (_versionSourceFrozen || _versionCandidate is not null || _pendingContractBind is not null ||
-                _preparedBindingReleasePending)
-                throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Session binding control is busy.");
-            _preparedBindingReleasePending = true;
-            var keep = promote ? candidate : primary;
-            retiring = promote ? primary : candidate;
-            primary.Generation.Watcher = null;
-            // A full schema receipt can coexist with a generated subset. Close only the
-            // departing primary's receipt. A newer document may already be bound to R2.
-            Task? schemaDrained = null;
-            if (!schemaOnly && promote && _schemaBindings is { } bindings &&
-                bindings.TryGetValue(contract, out var schema) && schema.Route.Target == retiring.Target)
+            // Arm outside the gate. An overlapping or late schema Bind has its
+            // own budget and must not consume the irreversible release budget.
+            using var timer = new CancellationTokenSource(ContractBindingTimeout, RuntimeContext.TimeProvider);
+            using var budget = CancellationTokenSource.CreateLinkedTokenSource(LifetimeToken, timer.Token);
+            long retiringToken = 0;
+            long schemaToken = 0;
+            Task? drained = null;
+            SchemaBinding? prepare = null;
+            Task? settled = null;
+            lock (_preparedBindingGate)
             {
-                bindings.Remove(contract);
-                schemaToken = schema.Route.Token;
-                schemaDrained = schema.Route.Retire();
+                ct.ThrowIfCancellationRequested();
+                var schemaOnly = !_preparedBindings.TryGetValue(contract, out var primary);
+                if (schemaOnly && !TryGetBindingLocked(contract, schema: true, out primary) ||
+                    primary.Candidate is not { } candidate ||
+                    expected is not null && !ReferenceEquals(expected, candidate))
+                    return false;
+                expected = candidate;
+                var partner = schemaOnly ? null : SchemaOnPrimaryLocked(contract, primary);
+                if (_pendingContractBind is { Schema: true } pending && pending.Bind.Contract == contract)
+                {
+                    settled = (_bindingControlSettled ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+                }
+                else if (_versionSourceFrozen || _versionCandidate is not null || _pendingContractBind is not null ||
+                         _preparedBindingReleasePending)
+                    throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Session binding control is busy.");
+                else if (promote && partner is not null && partner.Route.Candidate is null)
+                    prepare = partner;
+                else
+                {
+                    if (partner?.Route.Candidate is { } alternate && alternate.Target != candidate.Target)
+                        return false;
+                    budget.Token.ThrowIfCancellationRequested();
+                    _preparedBindingReleasePending = true;
+                    var retiring = promote ? primary : candidate;
+                    retiringToken = retiring.Token;
+                    var keep = promote ? candidate : primary;
+                    primary.Generation.Watcher = null;
+                    Task? schemaDrained = null;
+                    if (partner?.Route.Candidate is not null)
+                    {
+                        var removed = CommitSchemaPartner(partner, promote);
+                        schemaToken = removed.Token;
+                        schemaDrained = removed.Retire();
+                    }
+                    primary.Generation.Keep(keep);
+                    if (schemaOnly)
+                        _schemaBindings![contract].Route = keep;
+                    else
+                        _preparedBindings[contract] = keep;
+                    drained = retiring.Retire();
+                    if (schemaDrained is not null)
+                        drained = Task.WhenAll(drained, schemaDrained);
+                }
             }
-            primary.Generation.Keep(keep);
-            if (schemaOnly)
-                _schemaBindings![contract].Route = keep;
-            else
-                _preparedBindings[contract] = keep;
-            drained = retiring.Retire();
-            if (schemaDrained is not null)
-                drained = Task.WhenAll(drained, schemaDrained);
-        }
 
+            if (drained is not null)
+                return await ReleaseCanaryCutAsync(drained, schemaToken, retiringToken, budget.Token).ConfigureAwait(false);
+
+            // A view may have appeared after preparation. Keep both old grants
+            // live during this exact Bind and revalidate ownership at the cut.
+            if (settled is not null)
+            {
+                await settled.WaitAsync(ct).ConfigureAwait(false);
+                continue;
+            }
+            try
+            {
+                if (!await PrepareSchemaPartnerAsync(contract, expected, prepare!, ct).ConfigureAwait(false))
+                    return false;
+            }
+            catch (SharpLinkException error) when (error.Code is SharpLinkErrorCode.ResourceExhausted or
+                SharpLinkErrorCode.Unavailable)
+            {
+                // A watch may have started or published this very same grant
+                // between leaving the gate and acquiring the Bind slot. Only
+                // join that race, never retry an unrelated rejection.
+                lock (_preparedBindingGate)
+                {
+                    var joining = _pendingContractBind is { Schema: true } pending &&
+                        pending.Bind.Contract == contract && pending.Bind.Expected == expected.Target;
+                    if (!MatchesTypedCandidateLocked(contract, expected) ||
+                        (!joining && prepare!.Route.Candidate?.Target != expected.Target))
+                        throw;
+                }
+            }
+        }
+    }
+
+    private async ValueTask<bool> ReleaseCanaryCutAsync(Task drained, long schemaToken, long retiringToken,
+        CancellationToken budget)
+    {
         // The local cut is irreversible. Complete this release under the
         // session's own deadline, even if the caller cancels after the cut.
         try
         {
-            await drained.WaitAsync(budget.Token).ConfigureAwait(false);
+            await drained.WaitAsync(budget).ConfigureAwait(false);
             if (schemaToken != 0)
-                await SendContractBindingReleaseAsync(schemaToken, budget.Token).ConfigureAwait(false);
-            await SendContractBindingReleaseAsync(retiring.Token, budget.Token).ConfigureAwait(false);
+                await SendContractBindingReleaseAsync(schemaToken, budget).ConfigureAwait(false);
+            await SendContractBindingReleaseAsync(retiringToken, budget).ConfigureAwait(false);
             return true;
         }
         catch (Exception error)
@@ -304,6 +375,10 @@ internal sealed partial class RpcSession
             {
                 route.Generation.Keep(route);
                 _ = candidate.Retire();
+                // R3 may have been advertised while R2 still occupied this
+                // watch. Reinspect inventory when the slot actually opens.
+                if (!retirePrimary)
+                    route.Generation.Watcher?.Signal.Pulse();
             }
             else if (retirePrimary)
             {
@@ -315,6 +390,7 @@ internal sealed partial class RpcSession
                 else
                     schema.Route = candidate;
                 _ = route.Retire();
+                candidate.Generation.Watcher?.Signal.Pulse();
                 return;
             }
         }

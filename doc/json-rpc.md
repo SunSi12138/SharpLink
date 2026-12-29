@@ -40,7 +40,8 @@ static async Task ServeAsync(WebApplicationBuilder builder,
         ExtractCredentials = ctx => Encoding.UTF8.GetBytes(ctx.Request.Headers.Authorization.ToString()),
         Authorize = (identity, method) => method switch
         {
-            "sharplink.schema.list" or "sharplink.schema.get" => identity?.HasScope("schema.read") == true,
+            "sharplink.schema.list" or "sharplink.schema.get" or "sharplink.schema.methods"
+                => identity?.HasScope("schema.read") == true,
             _ => identity?.HasScope("quotes.call") == true
         },
         EnableSchemaIntrospection = true,
@@ -93,7 +94,7 @@ await gateway.MountSchemasAsync(client, ["Trading.IQuotes", "Trading.Inventory.*
 ```
 
 - 普通调用、通知和服务端流沿用 `RegisterProxy` 的准入、元数据、剩余截止时间、取消和流控规则。后端看到的是原生连接的身份。
-- 网关在目录或连接变化时立即撤下旧的远程路由，校验完整目录后一次性发布新路由。刷新期间和撤下后，新请求会得到 `-32601`。已选定路由的调用保留原方法描述和通道，仍受后端的指纹校验及排空规则约束。
+- 网关在后端目录或连接变化时刷新。停止本地灰度观察不会触发刷新。刷新期间，原连接仍然公布且程序集指纹不变的契约可继续调用。原连接断开、契约撤下、指纹变化或新列表不再授权时，旧路由失效，新请求得到 `-32601`。新目录经完整校验后一次发布。已选定路由的调用保留原方法描述和通道，仍受后端的指纹校验及排空规则约束。
 - 保留方法名、重复名称、与本地注册冲突、文档越界或发现失败都会阻止发布整批远程路由。本地服务不受影响。首次挂载失败时调用方收到异常，可以更正规则后重试。运行中刷新失败后，网关从 250 毫秒开始退避，最长 30 秒，收到新推送可提前重试。
 - `ct` 只控制初次挂载。关闭 JSON 入口后，先释放网关停止监听，再释放调用方持有的原生客户端。
 
@@ -130,7 +131,7 @@ gateway.RegisterService<IQuotes>(quotes);
 
 本地工具可以直接运行 `await gateway.RunStdioAsync(Console.OpenStandardInput(), Console.OpenStandardOutput(), credentials, ct)`。`credentials` 是交给认证器的字节，日志应写入标准错误。输入结束时，网关仍会发送普通调用的最后一条响应，等待新信用或对端回调回复的操作则会结束。两个流仍归调用方所有。
 
-从 4.1 起，即使启用自省，stdio 在没有认证身份时也会对 `sharplink.schema.list` 和 `sharplink.schema.get` 返回 `-32005`。若宿主已通过操作系统权限限定管道两端，可显式设置 `TrustStdioForSchemaIntrospection = true` 保留 4.0 的本地访问方式。已配置的认证器、`Authorize` 和 `CanDiscover` 仍然生效。这项信任不适用于网络连接或会话级回调。
+从 4.1 起，即使启用自省，stdio 在没有认证身份时也会对 `sharplink.schema.list`、`sharplink.schema.get` 和 `sharplink.schema.methods` 返回 `-32005`。若宿主已通过操作系统权限限定管道两端，可显式设置 `TrustStdioForSchemaIntrospection = true` 保留 4.0 的本地访问方式。已配置的认证器、`Authorize` 和 `CanDiscover` 仍然生效。这项信任不适用于网络连接或会话级回调。
 
 默认的 `JsonRpcStdioFraming.Ndjson` 每行一个 JSON 值，接受 LF、CRLF 和未带换行的最后一行。若对端使用长度前缀，在创建分派器时设置 `StdioFraming = JsonRpcStdioFraming.ContentLength`。会话两端须预先约定相同的模式。请求、回复、流通知和反向请求都使用同一种分帧。
 
@@ -142,8 +143,8 @@ gateway.RegisterService<IQuotes>(quotes);
 
 - HTTP 在每次请求时验证凭据，WebSocket 在升级前验证。任一端地址不在回环范围或无法确定地址时，入口要求 HTTPS 和 `Authenticator`。未配置提取器时，认证器收到空载荷。
 - 浏览器的 WebSocket 请求通常带 `Origin`。默认 `AllowedOrigins` 为空，会拒绝带来源的连接。按需配置精确来源，例如 `AllowedOrigins = ["https://app.example.com"]`。无来源头的客户端仍需满足认证策略。
-- `Authorize` 根据认证身份和完整方法名判断调用权限。网络自省还要求显式打开 `EnableSchemaIntrospection`，且认证器须通过 `SharpLinkAuthenticationResult.Authenticate(context)` 返回身份。4.1 起，无身份的 `SharpLinkAuthenticationResult.Success` 仍可访问获准的业务方法，自省会收到 `-32005`。`CanDiscover` 同时过滤列表和单份文档。它只影响查询，对业务方法的直接调用仍由 `Authorize` 和服务本身检查。两项策略默认允许，任一策略抛出异常时，该请求返回 `-32007` 并隐藏异常内容。
-- 网关自省独立于原生服务端的自省开关。查询返回已注册的完整契约描述，其中可能包含网关不支持或没有绑定处理器的方法。公开前请检查整份契约。
+- `Authorize` 根据认证身份和完整方法名判断调用权限。网络自省还要求显式打开 `EnableSchemaIntrospection`，且认证器须通过 `SharpLinkAuthenticationResult.Authenticate(context)` 返回身份。4.1 起，无身份的 `SharpLinkAuthenticationResult.Success` 仍可访问获准的业务方法，自省会收到 `-32005`。`CanDiscover` 过滤契约列表、单份文档和可调用方法查询。它只影响查询，对业务方法的直接调用仍由 `Authorize` 和服务本身检查。两项策略默认允许，任一策略抛出异常时，该请求返回 `-32007` 并隐藏异常内容。
+- 网关自省独立于原生服务端的自省开关。`sharplink.schema.get` 返回已注册的完整契约描述，其中可能包含网关不支持或没有绑定处理器的方法。公开前请检查整份契约。
 
 客户端可以先列出可见的契约名，再读取类型表、参数和方法签名。
 
@@ -164,6 +165,22 @@ gateway.RegisterService<IQuotes>(quotes);
 ```
 
 只有已提供枚举声明的契约才会带上根字段 `enums`。若加入声明后超过单条响应字节上限，网关会回退到旧格式。客户端应检查是否存在这个字段。成员值使用十进制字符串表示，避免大整数丢失精度。这个开关只影响本次查询，同批次和同连接的其他查询仍按各自的参数决定返回内容。
+
+### 查询当前入口可以调用的方法
+
+从 4.1 起，`sharplink.schema.methods` 接受一个契约名，返回按名称排序的完整方法名数组。也可以使用 `"params":["IQuotes"]`。自动挂载的远程契约请传入完整名称，例如 `Trading.IQuotes`。
+
+```json
+{"jsonrpc":"2.0","id":4,"method":"sharplink.schema.methods","params":{"contract":"IQuotes"}}
+```
+
+网关先检查查询权限和契约可见性，再对每个已绑定方法调用 `Authorize`。例如，某个身份只获准调用报价和订阅报价流两个方法，通过 HTTP 查询时可收到下面的响应。
+
+```json
+{"jsonrpc":"2.0","id":4,"result":["IQuotes.TotalAsync"]}
+```
+
+通过 WebSocket 或标准输入输出查询时，结果还会包括 `IQuotes.WatchAsync`。服务端流必须单独请求。契约可见但没有适用方法时返回空数组，隐藏或未知契约返回 `-32601`。查询结果反映当时的注册和授权，每次业务请求仍独立执行授权和准入检查。旧版 `list` 和 `get` 的返回格式保持不变。
 
 ## 普通请求、通知和批次
 
@@ -229,7 +246,7 @@ static async Task<int> AskAsync(ISharpLinkPeerRegistry peers, string subject, Ca
 
 - 支持普通请求、单向通知和服务端流。反向流交换相同的确认、数据、信用和结束消息，发送方改为异构客户端。两个方向分别管理流 ID，合计受 `MaxActiveStreams` 限制。反向回调从发起到结束占用 `MaxPendingCallbacks` 配额。
 - 身份、入站元数据和取消令牌不会自动复制到另一条调用。传入取消令牌和 `call.ParentDeadline` 可以把等待时间限制在原调用的范围内。网关还检查方法超时、`RequestTimeout` 和凭据到期时间。提前结束枚举会发出流取消通知。
-- `InitiateGoAwayAsync` 先移除会话并停止接受新请求，等待双向在途调用完成后关闭 WebSocket 输出或停止 stdio 会话。直接释放会话会取消在途操作。断开的代理不会切换到另一条连接。
+- `InitiateGoAwayAsync` 先移除会话并停止接受新请求，等待双向在途调用完成后关闭 WebSocket 输出或停止 stdio 会话。在本连接的服务方法内调用该方法时，排空一经启动就返回，让当前方法先完成并发送回复。外部调用方仍可等待同一排空任务，取消等待不会撤销已启动的排空。直接释放会话会取消在途操作。断开的代理不会切换到另一条连接。
 
 ### 仅在当前请求内调用 JSON 方法
 

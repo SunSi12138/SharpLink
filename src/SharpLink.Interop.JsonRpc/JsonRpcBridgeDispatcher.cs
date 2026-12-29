@@ -21,7 +21,8 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
     internal delegate ValueTask<ReadOnlyMemory<byte>> Invoke(
         Call call, ReadOnlyMemory<byte> arguments, OutputStream? stream);
 
-    internal sealed record Route(SharpLinkContractSchema Schema, SchemaMethodDescriptor Method, Invoke Execute, bool Forwarded = false)
+    internal sealed record Route(SharpLinkContractSchema Schema, SchemaMethodDescriptor Method, Invoke Execute,
+        bool Forwarded = false, SharpLinkSchemaEntry? Entry = null)
     {
         internal RpcMethodKind Kind => Method.IsOneWay || Method.Kind == SchemaMethodKind.OneWay
             ? RpcMethodKind.OneWay
@@ -173,7 +174,7 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
     }
 
     private static void Register(Catalog catalog, string contract, SharpLinkContractSchema schema, byte[] bytes,
-        Func<SchemaMethodDescriptor, Invoke?> bind, bool forwarded)
+        Func<SchemaMethodDescriptor, Invoke?> bind, bool forwarded, SharpLinkSchemaEntry? entry = null)
     {
         var routes = new Dictionary<string, Route>(StringComparer.Ordinal);
         foreach (var method in schema.Methods)
@@ -183,12 +184,12 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
             if (name.StartsWith("$/", StringComparison.Ordinal) || name.StartsWith("sharplink.schema.", StringComparison.Ordinal)
                 || catalog.Routes.ContainsKey(name))
                 throw new ArgumentException("Reserved or duplicate JSON-RPC method name.", nameof(schema));
-            routes.Add(name, new Route(schema, method, invoke, forwarded));
+            routes.Add(name, new Route(schema, method, invoke, forwarded, entry));
         }
         // 4.0 readers reject unknown root members. Prepare both representations from the
         // validated snapshot once, sharing the same buffer when the manifest has no extension.
         var legacy = schema.Enums is null ? bytes : SharpLinkSchemaCodec.Encode(schema with { Enums = null });
-        catalog.Schemas.Add(contract, (legacy, bytes));
+        catalog.Schemas.Add(contract, new(legacy, bytes, entry, routes.Keys.Order(StringComparer.Ordinal).ToArray()));
         foreach (var pair in routes)
             catalog.Routes.Add(pair.Key, pair.Value);
     }
@@ -224,7 +225,7 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
         if (!session.Trusted && session.Authentication is null)
             throw new SharpLinkException(SharpLinkErrorCode.AuthenticationRejected, "Authentication required.");
 
-        var schemas = CurrentCatalog.Schemas;
+        var catalog = CurrentCatalog;
         bool Visible(string name) => CheckPolicy(_options.CanDiscover, session.Authentication, name);
         return Message(_options.MaxJsonPayloadBytes, id, writer =>
         {
@@ -232,15 +233,32 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
             {
                 if (!EmptyParameters(parameters)) throw Invalid();
                 writer.WriteStartArray("result");
-                foreach (var name in schemas.Keys.Order(StringComparer.Ordinal))
-                    if (Visible(name)) writer.WriteStringValue(name);
+                foreach (var name in catalog.Schemas.Keys.Order(StringComparer.Ordinal))
+                    if (catalog.IsCurrent(catalog.Schemas[name].Entry) && Visible(name)) writer.WriteStringValue(name);
                 writer.WriteEndArray();
                 return;
             }
 
-            var (requested, includeEnumMembers) = ReadSchemaQuery(parameters);
-            if (!schemas.TryGetValue(requested, out var documents) || !Visible(requested))
+            var methodsOnly = method == "sharplink.schema.methods";
+            var (requested, includeEnumMembers) = ReadSchemaQuery(parameters, methodsOnly);
+            if (!catalog.Schemas.TryGetValue(requested, out var documents) ||
+                !catalog.IsCurrent(documents.Entry) || !Visible(requested))
                 throw new SharpLinkException(SharpLinkErrorCode.NotFound, "Unknown contract.");
+            if (methodsOnly)
+            {
+                // The document can describe unbound methods. Only advertise real
+                // routes supported by this transport, with the caller's own policy.
+                writer.WriteStartArray("result");
+                foreach (var name in documents.Methods)
+                {
+                    if (catalog.Routes[name].Kind == RpcMethodKind.ServerStreaming && !session.SupportsStreams)
+                        continue;
+                    if (CheckPolicy(_options.Authorize, session.Authentication, name))
+                        writer.WriteStringValue(name);
+                }
+                writer.WriteEndArray();
+                return;
+            }
             writer.WritePropertyName("result");
             // Reserve the outer closing brace. Optional metadata must not make an otherwise
             // deliverable schema fail the per-response budget.
@@ -251,7 +269,7 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
         });
     }
 
-    private static (string Contract, bool IncludeEnumMembers) ReadSchemaQuery(JsonElement parameters)
+    private static (string Contract, bool IncludeEnumMembers) ReadSchemaQuery(JsonElement parameters, bool methodsOnly)
     {
         JsonElement contract;
         JsonElement include = default;
@@ -267,7 +285,7 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
         }
         else throw Invalid();
 
-        if (contract.ValueKind != JsonValueKind.String ||
+        if (contract.ValueKind != JsonValueKind.String || methodsOnly && include.ValueKind != JsonValueKind.Undefined ||
             include.ValueKind is not (JsonValueKind.Undefined or JsonValueKind.True or JsonValueKind.False))
             throw Invalid();
         return (contract.GetString()!, include.ValueKind == JsonValueKind.True);

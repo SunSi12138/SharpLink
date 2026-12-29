@@ -83,10 +83,7 @@ public sealed class ProtocolV3BindingCapacityTests
             }).Build();
         await client.ConnectAsync(timeout.Token);
 
-        var ready = (ClientConnection[])typeof(SharpLinkClient)
-            .GetField("_readyConnections", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client)!;
-        Ensure(ready.Length == 1, "one physical session ready");
-        var session = ready[0].Session;
+        var session = ReadySession(client);
         Ensure(session.NegotiatedMaxFramePayloadBytes == Math.Min(knownPeerLimit, clientLimit) &&
             session.ContractBindOperationForDiagnostics == (ulong)expectedBinds &&
             session.PreparedBindingCount == Math.Min(count, sessionCapacity), "only overflow uses post-handshake Bind");
@@ -100,6 +97,64 @@ public sealed class ProtocolV3BindingCapacityTests
             var id = route.GetRouteId(contract.Methods[0].MethodId);
             Ensure(id.IsValid && slots.Add(id.SlotIndex), "each method owns a distinct live slot");
         }
+    }
+
+    private static RpcSession ReadySession(SharpLinkClient client)
+    {
+        var ready = (ClientConnection[])typeof(SharpLinkClient)
+            .GetField("_readyConnections", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client)!;
+        Ensure(ready.Length == 1, "one physical session ready");
+        return ready[0].Session;
+    }
+
+    [Test]
+    [Arguments(1, 1)]
+    [Arguments(57, 65_536)]
+    public async Task ColdBindFullPreservesTheOriginalGrantAndReportsCapacityLimits(
+        int requestedMethods, int routeLimit)
+    {
+        // With one slot occupied, either the route quota is exhausted or the
+        // second receipt alone is 116 + 57 * 16 = 1028 bytes on a 1024-byte peer.
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var source = new FixedGeneratedManifestSource([new BindingManifest(2, requestedMethods)]);
+        var builder = SharpLinkServerBuilder.Create().UseGeneratedManifestSource(source)
+            .UseProtocol(options =>
+            {
+                options.MaxFramePayloadBytes = 1024;
+                options.MaxMethodRoutesPerConnection = routeLimit;
+            }).UseTcp(0, IPAddress.Loopback);
+        var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
+        await using var server = builder.Build();
+        await server.StartAsync(timeout.Token);
+        await using var client = (SharpLinkClient)SharpLinkClientBuilder.Create().UseGeneratedManifestSource(source)
+            .UseRequestTimeout().UseTcp("127.0.0.1", port).RequireContract<IProbe<int, byte>>().Build();
+        await client.ConnectAsync(timeout.Token);
+        var session = ReadySession(client);
+        var original = session.CapturePreparedRoute(2);
+        var channel = client.CreateContractChannel(client.GetLocalContract<IProbe<int, int>>());
+        try
+        {
+            await channel.PrepareAsync(TimeSpan.FromSeconds(5), timeout.Token);
+            throw new InvalidOperationException("The server must reject an oversized grant.");
+        }
+        catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.ResourceExhausted)
+        {
+            Ensure(error.DetailCode == SharpLinkErrorDetails.ResourceExhausted.PreparedBindingCapacity &&
+                !error.Message.Contains("slots are occupied", StringComparison.Ordinal),
+                "the wire status cannot establish that the binding slots are full");
+            if (requestedMethods == 57)
+                Ensure(error.Message.Contains("1028 bytes", StringComparison.Ordinal) &&
+                    error.Message.Contains("1024 bytes", StringComparison.Ordinal),
+                    "the client can prove that this receipt exceeds the negotiated frame");
+            else
+                Ensure(error.Message.Contains("method route capacity", StringComparison.Ordinal) &&
+                    error.Message.Contains("binding slots", StringComparison.Ordinal) &&
+                    error.Message.Contains("BindAck frame", StringComparison.Ordinal),
+                    "a route quota failure names all possible limits");
+        }
+        Ensure(session.ContractBindOperationForDiagnostics == 1 && session.PreparedBindingCount == 1 &&
+            ReferenceEquals(original, session.CapturePreparedRoute(2)) && original.IsOpenOn(session),
+            "one real cold Bind failed without changing the first grant");
     }
 
     [Test]

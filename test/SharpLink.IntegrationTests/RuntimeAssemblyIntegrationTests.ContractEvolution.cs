@@ -103,11 +103,53 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                await InvokeValueTaskAsync<int>(newProxy.Service, newCaller.ContractType, "AddedAsync", 41, ct) == 43,
             "both projections survive primary module retirement");
 
-        var legacy = await session.PrepareContractBindingAsync(new ContractBind(id, oldManifest.RpcAssemblyHash, default), ct);
+        var request = new ContractBind(id, oldManifest.RpcAssemblyHash, default);
+        var legacy = await session.PrepareContractBindingAsync(request, ct);
         Ensure(legacy.Status == ContractBindStatus.Bound && legacy.Target == target &&
                legacy.Routes is { } routes && routes.Length == required.Count &&
                routes.All(route => route.MethodId != added.MethodId),
             "a legacy fingerprint-only request cannot gain the added method");
+
+        // Publish a fresh service using R2's contract. Only the promoted R2 registration
+        // retains the retired R1 fingerprint and its exact original method set.
+        var loader = new SharedContractServiceLoadContext(candidate.ContractAssembly);
+        try
+        {
+            var third = loader.LoadFromAssemblyPath(candidate.ServiceAssembly.Location);
+            var restaged = await server.StageCanaryAsync(candidate.ServiceAssembly, third);
+            Ensure(restaged.Succeeded, $"stage R3 after R1 has retired: {restaged.Error}");
+            var thirdTarget = server.ReadVersionTarget(third, id);
+            var rebound = await session.PrepareContractBindingAsync(request, ct);
+            Ensure(rebound.Status == ContractBindStatus.Bound && rebound.Target == target &&
+                   rebound.BindingId != legacy.BindingId && rebound.Routes is { } retained && retained.Length == required.Count &&
+                   retained.Select(route => route.MethodId).ToHashSet().SetEquals(required.Select(item => item.MethodId)),
+                "a fresh R1 fingerprint-only Bind still selects R2 with exactly the R1 methods");
+
+            var exact = request with { Expected = thirdTarget };
+            var refused = await session.PrepareContractBindingAsync(exact, ct);
+            Ensure(refused.Status == ContractBindStatus.Incompatible &&
+                   session.CapturePreparedBinding(id) == rebound.BindingId,
+                "an exact R3 target cannot fall back to R2 or inherit R1's legacy grant");
+
+            var method = required.Single(item => item.Name == "UnaryAsync");
+            var invalid = await session.PrepareContractBindingAsync(request with
+            {
+                Methods = [new(method.MethodId, method.SignatureHash ^ 1UL)]
+            }, ct);
+            Ensure(invalid.Status == ContractBindStatus.Incompatible &&
+                   session.CapturePreparedBinding(id) == rebound.BindingId,
+                "a retained fingerprint does not excuse an incorrect method signature");
+            var projected = await session.PrepareContractBindingAsync(exact with
+            {
+                Methods = [new(method.MethodId, method.SignatureHash)]
+            }, ct);
+            Ensure(projected.Status == ContractBindStatus.Bound && projected.Target == thirdTarget &&
+                   projected.Routes is [var only] && only.MethodId == method.MethodId,
+                "an explicit method signature binds R3 with just the requested route");
+            Ensure((await server.UnregisterAssemblyAsync(third, TimeSpan.FromSeconds(5), ct)).ReferencesReleased,
+                "release the staged service before unloading its context");
+        }
+        finally { loader.Unload(); }
     }
 
     [Test]

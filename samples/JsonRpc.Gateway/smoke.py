@@ -55,6 +55,8 @@ def exercise(gateway, log, node):
         clients = [
             [sys.executable, "-B", "python/quickstart.py"],
             [node, "node/quickstart.mjs"],
+            [sys.executable, "-B", "python/peer.py"],
+            [node, "node/peer.mjs"],
             [sys.executable, "-B", "python/client.py"],
             [node, "node/client.mjs"],
             [sys.executable, "-B", "python/stdio.py", *command],

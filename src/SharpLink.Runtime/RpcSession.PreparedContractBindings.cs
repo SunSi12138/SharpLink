@@ -119,7 +119,8 @@ internal sealed partial class RpcSession
             lock (_preparedBindingGate)
             {
                 ct.ThrowIfCancellationRequested();
-                if (!queuePreparation || _pendingContractBind is not { QueuePreparation: true })
+                if (!queuePreparation || _pendingContractBind is not { QueuePreparation: true } &&
+                    !(schema && (_preparedBindingReleasePending || _pendingContractBind?.Bind.Contract == bind.Contract)))
                 {
                     // An unqualified same-hash Bind still selects R1 on the server. Only
                     // a retained candidate on this session can redirect a matching schema
@@ -128,7 +129,7 @@ internal sealed partial class RpcSession
                         _preparedBindings.TryGetValue(bind.Contract, out var primary) &&
                         primary.CanaryOwner == bind.Hash && !bind.Hash.IsEmpty)
                         bind = bind with { Expected = primary.Target };
-                    pending = new PendingContractBind(bind, queuePreparation);
+                    pending = new PendingContractBind(bind, queuePreparation, schema);
                     operation = BeginContractBindLocked(pending, resuming, localModule, canary, schema);
                     break;
                 }
@@ -169,7 +170,8 @@ internal sealed partial class RpcSession
                     if (canary is not null)
                     {
                         TryGetBindingLocked(ack.Contract, schema, out var source);
-                        if (canary.TryPublish(source, next))
+                        if ((canary.RequiredPair is null || MatchesTypedCandidateLocked(ack.Contract, canary.RequiredPair)) &&
+                            canary.TryPublish(source, next))
                         {
                             if (schema)
                                 _schemaBindings![ack.Contract].VerifiedOwner = next.CanaryOwner;
@@ -186,7 +188,11 @@ internal sealed partial class RpcSession
                     else
                     {
                         if (TryGetBindingLocked(ack.Contract, schema, out prior))
+                        {
+                            if (schema)
+                                LinkRediscoveredSchema(_schemaBindings![ack.Contract], next, schemaMethods);
                             drained = prior.Retire();
+                        }
                         if (schema)
                             (_schemaBindings ??= [])[ack.Contract] = new(next, schemaMethods ?? []);
                         else
@@ -248,7 +254,9 @@ internal sealed partial class RpcSession
         TryGetBindingLocked(bind.Contract, schema, out var current);
         if (current?.Candidate is not null ||
             schema && canary is null && current?.Generation.Watcher is not null ||
-            schema && canary is not null && _preparedBindings.TryGetValue(bind.Contract, out _) ||
+            schema && canary is not null && (canary.RequiredPair is { } partner
+                ? !MatchesTypedCandidateLocked(bind.Contract, partner)
+                : _preparedBindings.TryGetValue(bind.Contract, out _)) ||
             canary is not null && !ReferenceEquals(current, canary.Primary))
             throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "The current generation changed or already has a candidate.");
         // A contract ID selects one policy owner. Don't let a typed registration
@@ -273,6 +281,7 @@ internal sealed partial class RpcSession
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(LifetimeToken, timer.Token, cancellationToken);
         PreparedContractRoute route;
         PreparedContractRoute? candidate;
+        PreparedContractRoute? partner = null;
         Task drained;
         while (true)
         {
@@ -302,6 +311,12 @@ internal sealed partial class RpcSession
                     {
                         route.Generation.Keep(route);
                         drained = Task.WhenAll(drained, candidate.Retire());
+                        if (!schema && SchemaOnPrimaryLocked(contract, route) is { } full &&
+                            full.Route.Candidate?.Target == candidate.Target)
+                        {
+                            partner = CommitSchemaPartner(full, promote: false);
+                            drained = Task.WhenAll(drained, partner.Retire());
+                        }
                     }
                     _preparedBindingReleasePending = true;
                     break;
@@ -322,6 +337,8 @@ internal sealed partial class RpcSession
             await SendContractBindingReleaseAsync(route.Token, budget.Token).ConfigureAwait(false);
             if (candidate is not null)
                 await SendContractBindingReleaseAsync(candidate.Token, budget.Token).ConfigureAwait(false);
+            if (partner is not null)
+                await SendContractBindingReleaseAsync(partner.Token, budget.Token).ConfigureAwait(false);
             return true;
         }
         catch (Exception error)
@@ -555,9 +572,10 @@ internal sealed partial class RpcSession
     internal static SharpLinkException InvalidContractBindingFrame(string reason) =>
         new SharpLinkProtocolViolationException(ProtocolViolationReason.ProtocolState, reason);
 
-    private sealed class PendingContractBind(ContractBind bind, bool queuePreparation)
+    private sealed class PendingContractBind(ContractBind bind, bool queuePreparation, bool schema)
     {
         internal bool QueuePreparation { get; } = queuePreparation;
+        internal bool Schema { get; } = schema;
         internal ContractBind Bind { get; } = bind;
         internal TaskCompletionSource<ContractBindAck> Completion { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);

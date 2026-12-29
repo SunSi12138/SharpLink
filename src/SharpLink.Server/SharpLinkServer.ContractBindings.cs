@@ -87,13 +87,14 @@ internal sealed partial class SharpLinkServer
 
     // Under the registration gate: no new Bind can select the retiring group.
     // Separate scalar notices from physical module cleanup and send outside it.
-    private List<ServerConnectionState>? SealPreparedBindings(SharpLinkDynamicModule module)
+    private List<ServerConnectionState>? SealPreparedBindings(SharpLinkDynamicModule module,
+        List<Task>? canaryDrains = null)
     {
         var target = new VersionTarget(module.VersionRegistration, module.VersionPublication);
         List<ServerConnectionState>? workers = null;
         foreach (var connection in _connectionRegistry.SnapshotActive())
         {
-            if (connection.PreparedBindings.Seal(target))
+            if (connection.PreparedBindings.Seal(target, canaryDrains))
                 (workers ??= []).Add(connection);
         }
         return workers;
@@ -201,7 +202,16 @@ internal sealed class ServerPreparedBindings
         internal MethodTarget? LastRoute;
         internal int Users;
         internal bool Occupied;
-        internal bool DrainBorrowers;
+        internal bool FullMethodSet;
+        // Only a retiring grant needs a waiter. Existing physical
+        // borrowers pin the slot until Return, without a queued module lease.
+        internal TaskCompletionSource? BorrowersDrained;
+
+        internal void EndBorrowerDrain()
+        {
+            BorrowersDrained?.TrySetResult();
+            BorrowersDrained = null;
+        }
     }
 
     internal void ObserveOperation(ulong operation)
@@ -298,6 +308,7 @@ internal sealed class ServerPreparedBindings
             entry.Service = new(service);
             entry.Target = service.VersionTarget;
             entry.LastRoute = lastRoute;
+            entry.FullMethodSet = count == methods.Count;
             entry.Occupied = true;
             entry.Incarnation++;
             ref var word = ref OpenWord(index);
@@ -422,7 +433,7 @@ internal sealed class ServerPreparedBindings
         return new(facts, registration.ModuleCancellation, IsBound: true, registration.AcceptsCalls, hasMethod);
     }
 
-    internal void Release(long bindingId, SharpLinkDynamicModule? survivor = null)
+    internal void Release(long bindingId, SharpLinkDynamicModule? survivor = null, bool allowRefresh = false)
     {
         lock (_gate)
         {
@@ -430,22 +441,41 @@ internal sealed class ServerPreparedBindings
                 return;
             var slots = _slots!;
             ref var entry = ref slots[index];
-            if (survivor is not null && entry.Users != 0 && entry.Service.TryGetService(out var service))
+            if ((survivor is not null || allowRefresh) && entry.Users != 0 &&
+                entry.LastRoute is not null && entry.Service.TryGetService(out var service))
             {
-                // Other contracts, other peers and ordinary releases cannot authorize a drain.
                 for (var i = 0; i < slots.Length; i++)
                 {
-                    if (IsOpenUnderGate(i) && slots[i].Service.TryGetService(out var other) &&
-                        ReferenceEquals(other.Module, survivor) &&
+                    if (i == index || !IsOpenUnderGate(i) || !slots[i].Service.TryGetService(out var other))
+                        continue;
+                    // A schema refresh can replace a subset on the same service.
+                    // Executor slots are comparable only within that registration.
+                    if (allowRefresh && ReferenceEquals(service, other) && CoversMethods(in entry, in slots[i]) ||
+                        survivor is not null && ReferenceEquals(other.Module, survivor) &&
                         other.GenerationContractId == service.GenerationContractId)
                     {
-                        entry.DrainBorrowers = true;
+                        entry.BorrowersDrained = new(TaskCreationOptions.RunContinuationsAsynchronously);
                         break;
                     }
                 }
             }
             CloseSlot(index);
         }
+    }
+
+    private static bool CoversMethods(in Slot prior, in Slot next)
+    {
+        if (next.FullMethodSet)
+            return true;
+        if (prior.FullMethodSet)
+            return false;
+        var available = new HashSet<int>();
+        for (var route = next.LastRoute; route is not null; route = route.Previous)
+            available.Add(route.ExecutorSlot);
+        for (var route = prior.LastRoute; route is not null; route = route.Previous)
+            if (!available.Contains(route.ExecutorSlot))
+                return false;
+        return true;
     }
 
     internal void Close()
@@ -467,7 +497,7 @@ internal sealed class ServerPreparedBindings
                 // The closed peer cannot consume new invalidations. Physical borrowers
                 // still return their exact original slot through Return.
                 entry.PendingInvalidation = 0;
-                entry.DrainBorrowers = false;
+                entry.EndBorrowerDrain();
                 entry.LastRoute = null;
                 ReclaimRetiredIfIdle(ref entry);
             }
@@ -476,7 +506,7 @@ internal sealed class ServerPreparedBindings
 
     // The current worker, if any, also owns future notices. Keep at most the
     // newest retired incarnation of each slot, even when that slot is reused.
-    internal bool Seal(VersionTarget target)
+    internal bool Seal(VersionTarget target, List<Task>? canaryDrains = null)
     {
         lock (_gate)
         {
@@ -488,8 +518,19 @@ internal sealed class ServerPreparedBindings
                 ref var entry = ref slots[index];
                 if (entry.Target != target)
                     continue;
-                entry.DrainBorrowers = false;
-                if (!IsOpenUnderGate(index))
+                var open = IsOpenUnderGate(index);
+                // The client's ordered Release may already have closed this
+                // slot or may still be in flight. Join the same borrowers in
+                // either order. A previously revoked use must never reopen.
+                if (canaryDrains is not null && entry.Users != 0 &&
+                    (open || entry.BorrowersDrained is not null))
+                {
+                    entry.BorrowersDrained ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
+                    canaryDrains.Add(entry.BorrowersDrained.Task);
+                }
+                else
+                    entry.EndBorrowerDrain();
+                if (!open)
                     continue;
                 changed = true;
                 entry.PendingInvalidation = entry.Incarnation;
@@ -549,7 +590,7 @@ internal sealed class ServerPreparedBindings
     private bool CanDrainBorrowers(long bindingId)
     {
         lock (_gate)
-            return TryFind(bindingId, out var index) && _slots![index].DrainBorrowers;
+            return TryFind(bindingId, out var index) && _slots![index].BorrowersDrained is not null;
     }
 
     private bool TryEnterExecution(long bindingId, bool isStream, out ServiceRegistration registration,
@@ -571,7 +612,7 @@ internal sealed class ServerPreparedBindings
             if (TryFind(bindingId, out var index))
             {
                 ref var slot = ref _slots![index];
-                if ((IsOpenUnderGate(index) || slot.DrainBorrowers) && slot.Users != 0 &&
+                if ((IsOpenUnderGate(index) || slot.BorrowersDrained is not null) && slot.Users != 0 &&
                     slot.Service.TryGetService(out registration))
                 {
                     // Release/Close are ordered by this table gate. Registry retirement
@@ -631,7 +672,7 @@ internal sealed class ServerPreparedBindings
         {
             entry.Service = default;
             entry.Target = default;
-            entry.DrainBorrowers = false;
+            entry.EndBorrowerDrain();
             entry.Occupied = false;
         }
     }

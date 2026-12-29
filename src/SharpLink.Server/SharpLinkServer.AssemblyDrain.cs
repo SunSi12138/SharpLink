@@ -25,10 +25,14 @@ internal sealed partial class SharpLinkServer
                 });
             }
             EnsureNoDynamicDependants(module);
+            var canary = gracefulTimeout > TimeSpan.Zero && _canaries.ContainsKey(module);
             FinishCanaryLocked(module);
-            if (module.TryBeginDraining())
+            List<Task>? borrowers = canary ? [] : null;
+            if (canary || module.TryBeginDraining())
             {
-                invalidationWorkers = SealPreparedBindings(module);
+                // FinishCanaryLocked already removed this generation from
+                // selection. Seal lookup now, before waiting for borrowed heads.
+                invalidationWorkers = SealPreparedBindings(module, borrowers);
                 // Keep active RPC codecs alive, but invalidate admission candidates now.
                 _registryGeneration++;
                 _runtimeContext.InvalidateGeneratedCodecPublication();
@@ -38,7 +42,8 @@ internal sealed partial class SharpLinkServer
                 TaskCreationOptions.RunContinuationsAsynchronously);
             operation = completion.Task;
             _unregisterOperations.Add(assembly, operation);
-            _ = CompleteUnregisterOperationAsync(assembly, module, gracefulTimeout, completion);
+            _ = CompleteUnregisterOperationAsync(assembly, module, gracefulTimeout, completion,
+                borrowers is { Count: > 0 } ? Task.WhenAll(borrowers) : null);
             TrackFrameworkTask(
                 operation,
                 "DynamicAssemblyUnregister",
@@ -94,10 +99,48 @@ internal sealed partial class SharpLinkServer
         Assembly assembly,
         SharpLinkDynamicModule module,
         TimeSpan gracefulTimeout,
-        TaskCompletionSource<SharpLinkAssemblyUnregisterResult> completion)
+        TaskCompletionSource<SharpLinkAssemblyUnregisterResult> completion,
+        Task? canaryBorrowers = null)
     {
         try
         {
+            if (canaryBorrowers is { IsCompleted: false })
+            {
+                // One grace period covers both admission and execution. No
+                // queue entry owns the module. Caller cancellation only detaches
+                // its own waiter from the shared unregister operation.
+                var drained = false;
+                try
+                {
+                    var clock = _runtimeContext.TimeProvider;
+                    if (gracefulTimeout == TimeSpan.MaxValue)
+                        drained = await SharpLinkTimer.WaitAsync(canaryBorrowers, gracefulTimeout, clock)
+                            .ConfigureAwait(false);
+                    else
+                    {
+                        var deadline = RpcDeadline.Create(gracefulTimeout, clock);
+                        var completed = await SharpLinkTimer.WaitAsync(canaryBorrowers, deadline, clock)
+                            .ConfigureAwait(false);
+                        gracefulTimeout = completed ? deadline.GetRemaining(clock) : TimeSpan.Zero;
+                        drained = completed;
+                    }
+                }
+                finally
+                {
+                    // A timeout or clock failure closes both execution and
+                    // preparation. A late waiter cannot start new business.
+                    if (!drained)
+                    {
+                        List<ServerConnectionState>? workers;
+                        lock (_registryGate)
+                        {
+                            module.TryBeginDraining();
+                            workers = SealPreparedBindings(module);
+                        }
+                        PublishBindingRetirement(workers);
+                    }
+                }
+            }
             completion.TrySetResult(await UnregisterCoreAsync(
                 assembly, module, gracefulTimeout).ConfigureAwait(false));
         }

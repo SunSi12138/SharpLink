@@ -581,7 +581,7 @@ internal sealed partial class SharpLinkClient
                     logger: _client._logger, queuePreparation: true, schema: UsesSchemaGrant,
                     schemaMethods: UsesSchemaGrant ? CaptureMethodSignatures(_registration) : null).ConfigureAwait(false);
                 if (ack.Status == ContractBindStatus.Full)
-                    throw CreatePreparedBindingCapacityError();
+                    throw CreatePreparedBindingCapacityError(session, _registration.Descriptor.Methods.Count);
                 if (ack.Status == ContractBindStatus.Incompatible)
                     throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition,
                         $"Remote contract {contract} does not preserve the requested method signatures.");

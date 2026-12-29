@@ -314,6 +314,7 @@ internal sealed partial class SharpLinkClient :
             UpdateReadySignalLevelLocked();
         }
         changed?.TrySetResult();
+        if (changed is not null) PulseSchemaCatalog();
         PulseRemoteContractWaiters();
     }
 

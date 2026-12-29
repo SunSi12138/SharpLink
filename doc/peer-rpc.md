@@ -162,7 +162,7 @@ dialer.UsePeerInboundConcurrency(maxConcurrentCallsPerPeer: 4, maxActivePeers: 1
 
 两个方向共用一个物理写入者。反向发送分别为控制帧、Unary 回包、请求与流数据保留三个转发位置，每个位置最多有一个帧等待物理队列接纳或刷出。普通配额用尽时，控制帧和回包仍能使用各自的预留容量。取消可以越过无关请求，但要等本次请求和此前的窗口更新。流数据与流结束帧按顺序发送。排空会等待已提交的物理写入完成。
 
-Peer 端点的 `MaxSendQueueBytes` 小于 32 KiB 时，两份预留各为总上限的四分之一（向下取整，最多 4 KiB）。小队列为空时仍可单独接纳一个超限帧。预留放不下整帧、单个大帧占满队列或底层写入本身停滞时，其他帧仍需等待。应给预期回包和控制帧留足空间。
+Peer 端点的 [`MaxSendQueueBytes`](limits-and-tuning.md) 小于 32 KiB 时，两份预留各为总上限的四分之一（向下取整，最多 4 KiB）。小队列为空时仍可单独接纳一个超限帧。预留放不下整帧、单个大帧占满队列或底层写入本身停滞时，其他帧仍需等待。应给预期回包和控制帧留足空间。
 
 ## 区分调用角色和建连角色
 
@@ -177,10 +177,29 @@ Peer 端点的 `MaxSendQueueBytes` 小于 32 KiB 时，两份预留各为总上�
 
 需要保留响应时，先停止发起新请求，再按下表选择关闭方式。排空中的会话不会再被活跃会话查询选中。已经开始的流不会迁移到另一条连接。
 
+从 4.1 起，`SharpLink.Server` 包为内置客户端和监听端会话提供两个 `StopPeerGracefullyAsync` 扩展方法。按需要关闭的范围选择其中一个。
+
+拨号端要停止整个客户端时，使用 `SharpLink.Client` 命名空间下的扩展方法。固定连接池、静态集群和动态集群的所有连接共用同一个宽限期。停止后客户端不会重连。如果连接没有协商 Peer RPC，只等待拨号端发出的在途调用。
+
+```csharp
+await client.StopPeerGracefullyAsync(TimeSpan.FromSeconds(10), ct);
+```
+
+监听端要关闭一条物理连接时，使用 `SharpLink.Server` 命名空间下的扩展方法。通过会话 ID 指定连接，同身份的其他连接和监听器可以继续工作。拨号端仍可按重连策略重新接入。
+
+```csharp
+if (server.Peers.TryGetSessionById(sessionId, out var peer))
+    await peer!.StopPeerGracefullyAsync(TimeSpan.FromSeconds(10), ct);
+```
+
+两种操作都会停止接收新请求，给已准入的调用和流留下完成时间。排空期间，已准入的请求仍可创建或复用连接级服务。监听端会等已进入的正向 OneWay 处理器结束，再回复 GoAway。每次 OneWay 调用仍只表示本地发送完成，应用需要逐条确认时请使用有响应的方法。
+
+宽限期可设为零，表示立即断开。到期后会强制断开，剩余调用可能失败，清理资源还需要额外时间。拨号端首次调用 `StopAsync` 或 `StopPeerGracefullyAsync` 决定停机方式。监听端同一会话的首次 `StopPeerGracefullyAsync` 决定其宽限期。重复调用不会重新计时。启动后，取消 `ct` 只结束本次等待。传入已取消的令牌时，监听端不会启动新的会话排空，拨号端仍会启动客户端停机。
+
 | 操作 | 对在途调用的影响 |
 | --- | --- |
 | 监听端调用 `await server.StopAsync(TimeSpan.FromSeconds(5), ct)` | 两个方向已接收的工作共用传入的宽限期。超时后仍在处理的调用可能被取消或失去响应。`ct` 只取消本次等待。 |
-| 监听端调用 `await peer.InitiateGoAwayAsync(cancellationToken: ct)` | 停止本连接接收新调用，等待反向在途请求和发送队列，再发送 GoAway。方法返回时正向工作可能仍在收尾。拨号端可能重连。 |
+| 监听端调用 `await peer.InitiateGoAwayAsync(cancellationToken: ct)` | 停止本连接接收新调用，等待反向在途请求、发送队列和已进入的正向 OneWay 处理器，再发送 GoAway。方法返回时有响应的正向调用可能仍在收尾。拨号端可能重连。 |
 | 拨号端缩小固定连接池，或对固定、静态、动态拓扑进行滚动刷新 | 旧连接退出正向选路，等正向在途工作结束，再给反向排空最多 **5 秒**。这段时间包括尚未完成的反向握手、反向服务收尾、发送队列刷新和对端 GoAway 确认。超时后释放旧连接，剩余响应可能丢失。 |
 | `peer.DisposeAsync()` 或 `client.StopAsync()` | 前者断开这条物理连接，后者停止客户端及重连。两者都可能使在途调用失败。 |
 

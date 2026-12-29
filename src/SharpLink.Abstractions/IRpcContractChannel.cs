@@ -7,7 +7,7 @@ public interface IRpcContractChannel
     IRpcRuntimeContext RuntimeContext { get; }
 
     /// <summary>Prepares this channel on the current Ready connection within a finite timeout.</summary>
-    /// <exception cref="SharpLinkException">A full binding table returns
+    /// <exception cref="SharpLinkException">Exceeding a binding slot, method route or BindAck frame limit returns
     /// <see cref="SharpLinkErrorCode.ResourceExhausted"/> with
     /// <see cref="SharpLinkErrorDetails.ResourceExhausted.PreparedBindingCapacity"/>.</exception>
     ValueTask PrepareAsync(TimeSpan timeout, CancellationToken cancellationToken = default);

@@ -20,7 +20,7 @@ try {
   const discounted = await peer.call('IQuotes.DiscountAsync', [total]);
   assert.equal(discounted, 375);
   const waiting = peer.start('IQuotes.WaitAsync', []);
-  peer.on('Client.Ready', () => waiting.cancel());
+  peer.on('Client.Ready', () => null, waiting.cancel);
   await assert.rejects(waiting.result(), error => error.code === -32001 && error.data.code === 'Cancelled');
   console.log('Node quotes', prices, 'discounted total', discounted);
   await ws.close();

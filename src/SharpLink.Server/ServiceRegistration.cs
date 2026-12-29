@@ -331,7 +331,8 @@ internal sealed partial class ServiceRegistration : IAsyncDisposable
         ServerConnectionState connection,
         IRpcGeneratedServerBridge? generatedBridge,
         long requestId,
-        SharpLinkDynamicModuleLease moduleLease, SharpLinkCallContextSnapshot? callContext = null)
+        SharpLinkDynamicModuleLease moduleLease, SharpLinkCallContextSnapshot? callContext = null,
+        in ServerDispatchPermit requestOwner = default)
     {
         try
         {
@@ -342,7 +343,8 @@ internal sealed partial class ServiceRegistration : IAsyncDisposable
                     GetOrCreateSingleton(generatedBridge, requestId, callContext),
                     moduleLease: moduleLease));
             if (Lifetime == SharpLinkServiceLifetime.Connection)
-                return connection.AcquireServiceAsync(this, moduleLease, generatedBridge, requestId, callContext);
+                return connection.AcquireServiceAsync(this, moduleLease, generatedBridge, requestId, callContext,
+                    in requestOwner);
             return AcquirePerCallAsync(moduleLease, generatedBridge, requestId, callContext);
         }
         catch

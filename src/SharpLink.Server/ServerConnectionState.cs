@@ -238,9 +238,15 @@ internal sealed partial class ServerConnectionState
         ServiceRegistration registration,
         SharpLinkDynamicModuleLease moduleLease,
         IRpcGeneratedServerBridge? generatedBridge,
-        long requestId, SharpLinkCallContextSnapshot? callContext = null)
+        long requestId, SharpLinkCallContextSnapshot? callContext = null,
+        in ServerDispatchPermit requestOwner = default)
     {
-        if (LifecycleState != ServerConnectionLifecycleState.Ready)
+        // Dispatch retains the physical permit through activation and invocation.
+        // Close waits for its release before enumerating connection services.
+        var state = LifecycleState;
+        if (state != ServerConnectionLifecycleState.Ready &&
+            !(state == ServerConnectionLifecycleState.Draining && requestOwner.IsActiveFor(this) &&
+              Volatile.Read(ref _closeStarted) == 0))
         {
             moduleLease.Dispose();
             return ValueTask.FromException<ServiceLease>(new SharpLinkException(

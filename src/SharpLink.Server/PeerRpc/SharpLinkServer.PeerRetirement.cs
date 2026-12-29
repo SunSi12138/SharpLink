@@ -1,7 +1,41 @@
+using System.Runtime.CompilerServices;
+
 namespace SharpLink.Server;
 
 internal sealed partial class ServerConnectionState
 {
+    // Only the physical listener needs a separate OneWay fence. A normal
+    // response keeps the dialer's pending slot live. For OneWay the local
+    // dispatch receipt, including queued admission, is the only completion.
+    private int _peerOneWay;
+    private TaskCompletionSource? _peerOneWayDrained;
+
+    internal void BeginPeerOneWay() => Interlocked.Increment(ref _peerOneWay);
+
+    internal void EndPeerOneWay()
+    {
+        if (Interlocked.Decrement(ref _peerOneWay) == 0)
+            Volatile.Read(ref _peerOneWayDrained)?.TrySetResult();
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    internal async ValueTask JoinPeerOneWayAsync(ValueTask dispatch)
+    {
+        try { await dispatch.ConfigureAwait(false); }
+        finally { EndPeerOneWay(); }
+    }
+
+    internal Task WaitForPeerOneWayAsync(CancellationToken ct)
+    {
+        // MarkDraining has already sealed physical admission. Publish the
+        // signal before rechecking the count to cover a concurrent release.
+        if (Volatile.Read(ref _peerOneWay) == 0)
+            return Task.CompletedTask;
+        var drained = LazyInitializer.EnsureInitialized(ref _peerOneWayDrained,
+            static () => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        return Volatile.Read(ref _peerOneWay) == 0 ? Task.CompletedTask : drained.Task.WaitAsync(ct);
+    }
+
     // This is the reverse service host on the dialer. The forward client has
     // already stopped selecting the physical connection. Keep both read loops
     // running so streams, cancels and responses can finish in the meantime.

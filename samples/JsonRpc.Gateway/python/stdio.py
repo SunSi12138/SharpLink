@@ -51,7 +51,7 @@ def exercise(peer):
         if peer.call("IQuotes.TotalAsync", [6, 7]) != 42:
             raise RuntimeError("Unary during streaming failed")
     pending = peer.start("IQuotes.WaitAsync", [])
-    peer.on("Client.Ready", lambda _: pending.cancel())
+    peer.on("Client.Ready", lambda _: None, after_reply=pending.cancel)
     try:
         pending.result()
         raise RuntimeError("Expected cancellation")

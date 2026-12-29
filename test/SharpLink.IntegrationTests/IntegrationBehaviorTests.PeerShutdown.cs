@@ -5,6 +5,82 @@ namespace SharpLink.IntegrationTests;
 public partial class IntegrationBehaviorTests
 {
     [Test]
+    public async Task DialerGoAwayWaitsForAlreadyEnteredForwardOneWayHandlers()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        var ct = guard.Token;
+        var ready = new TaskCompletionSource<IPeerSession>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new HeldPeerNotifications();
+        var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
+            .AddService<IWirePeerProbe>(service)
+            .OnPeerConnected(peer => { ready.TrySetResult(peer); });
+        var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
+        await using var server = (SharpLinkServer)listener.Build();
+        await server.StartAsync(ct);
+        await using var client = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", port)
+            .UseRequestTimeout().AddService<IConnectionBehaviorService>(new ConnectionBehaviorService()).Build();
+        await client.ConnectAsync(ct);
+        var peer = await ready.Task.WaitAsync(ct);
+        var dialer = ReadCreditTestField<ClientConnection[]>(client, "_readyConnections").Single();
+        var physical = ServerRegistryTestAccessor.ActiveConnections(server).Values.Single();
+        var forward = client.GetProxy<IWirePeerProbe>();
+        try
+        {
+            // Local OneWay completion remains independent of remote business completion.
+            await forward.NotifyAsync(0).AsTask().WaitAsync(ct);
+            await forward.NotifyAsync(1).AsTask().WaitAsync(ct);
+            await Task.WhenAll(service.Entered.Select(signal => signal.Task)).WaitAsync(ct);
+            Ensure(dialer.ActiveCallCount == 0 && physical.ActiveCalls == 2, "unexpected OneWay ownership");
+
+            var stop = client.StopPeerGracefullyAsync(TimeSpan.FromSeconds(10), ct).AsTask();
+            await physical.Session.PeerTransport!.GoAwayReceived.WaitAsync(ct);
+            while (!stop.IsCompleted && ReadCreditTestField<TaskCompletionSource?>(physical, "_peerOneWayDrained") is null)
+                await Task.Delay(1, ct);
+            Ensure(!stop.IsCompleted && peer.State == PeerSessionState.Draining,
+                "the dialer retired a socket with only forward OneWay handlers active");
+            service.Release[1].TrySetResult();
+            while (physical.ActiveCalls == 2)
+                await Task.Delay(1, ct);
+            Ensure(physical.ActiveCalls == 1 && !dialer.Session.PeerTransport!.GoAwayReceived.IsCompleted,
+                "the first local completion released the entire OneWay drain");
+            service.Release[0].TrySetResult();
+            await stop.WaitAsync(ct);
+            Ensure(dialer.Session.PeerTransport!.GoAwayReceived.IsCompletedSuccessfully &&
+                   physical.ActiveCalls == 0 && Volatile.Read(ref service.Finished) == 2,
+                "shutdown did not wait for both notifications and the listener's GoAway");
+        }
+        finally
+        {
+            foreach (var signal in service.Release)
+                signal.TrySetResult();
+        }
+        await server.StopAsync(TimeSpan.FromSeconds(5), ct);
+        Ensure(server.Peers.ActiveSessionCount == 0 && server.ActiveCallCountForDiagnostics == 0,
+            "forward notifications retained a peer or physical permit");
+    }
+
+    private sealed class HeldPeerNotifications : IWirePeerProbe
+    {
+        internal readonly TaskCompletionSource[] Entered = [Signal(), Signal()];
+        internal readonly TaskCompletionSource[] Release = [Signal(), Signal()];
+        internal int Finished;
+        private static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async ValueTask NotifyAsync(int value)
+        {
+            Entered[value].TrySetResult();
+            await Release[value].Task.ConfigureAwait(false);
+            Interlocked.Increment(ref Finished);
+        }
+
+        public ValueTask<string> BounceAsync(SharpLinkCallContextValue context = default)
+            => throw new NotSupportedException();
+
+        public ValueTask<int> SumAsync(IAsyncEnumerable<byte[]> left, IAsyncEnumerable<byte[]> right,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
+    }
+
+    [Test]
     public async Task DialerGraceDrainsOutboundOnlyWhenPeerRpcWasNotNegotiated()
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));

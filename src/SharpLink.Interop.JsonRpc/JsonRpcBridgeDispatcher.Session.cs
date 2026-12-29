@@ -25,6 +25,7 @@ public sealed partial class JsonRpcBridgeDispatcher
         private Func<CancellationToken, Task>? CloseOutput => closeOutput;
         private static TimeSpan RemainingUntil(DateTimeOffset expires) => expires - DateTimeOffset.UtcNow;
         internal bool Trusted => trusted;
+        internal bool SupportsStreams => send is not null;
         internal SharpLinkAuthenticationContext? Authentication => authentication;
         private JsonRpcBridgeOptions Options => owner._options;
         private string NextCallbackId() => owner.AllocateServerCallbackId();
@@ -118,10 +119,10 @@ public sealed partial class JsonRpcBridgeDispatcher
                 counted = true;
                 if (Interlocked.Increment(ref _running) > Options.MaxConcurrentRequests) throw Limit();
                 call.Token.ThrowIfCancellationRequested();
-                owner.CurrentCatalog.Routes.TryGetValue(method, out var route);
+                var route = owner.CurrentCatalog.Resolve(method);
                 await owner.AdmitAsync(route, call, bytes).ConfigureAwait(false);
                 call.Token.ThrowIfCancellationRequested();
-                if (method is "sharplink.schema.get" or "sharplink.schema.list")
+                if (method is "sharplink.schema.get" or "sharplink.schema.list" or "sharplink.schema.methods")
                 {
                     if (!hasId) return null;
                     var response = owner.Discover(this, method, id, parameters);
@@ -140,7 +141,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                 call.Token.ThrowIfCancellationRequested();
                 var arguments = EncodeArguments(route, parameters);
                 using var scope = JsonRpcPeer.Enter(send is null ? null : new JsonRpcPeer(
-                    (callback, data, token) => InvokeCallbackAsync(callback, data, token, call.Token)));
+                    (callback, data, token) => InvokeCallbackAsync(callback, data, token, call.Token)), _peer);
                 if (route.Kind == RpcMethodKind.ServerStreaming)
                 {
                     if (!hasId) return null;

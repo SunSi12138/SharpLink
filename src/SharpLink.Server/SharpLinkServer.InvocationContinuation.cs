@@ -177,7 +177,7 @@ internal sealed partial class SharpLinkServer
             try
             {
                 var invokeTask = InvokeServiceWithResponseHandoffAsync(
-                    connection, session, facts, binding, callState, requestId,
+                    connection, session, facts, binding, callState, in requestOwner, requestId,
                     request.Arguments, output: null, invokeToken, callContext, in interceptors, out var acknowledgementHandoff,
                     allowResponseHandoff: false, request.RpcDeadline, request.Metadata,
                     allowScopedContinuation: handoff.Enabled && method.Kind == RpcMethodKind.Unary &&
@@ -301,7 +301,7 @@ internal sealed partial class SharpLinkServer
         try
         {
             var invokeTask = InvokeServiceWithResponseHandoffAsync(
-                connection, session, facts, binding, callState, requestId,
+                connection, session, facts, binding, callState, in requestOwner, requestId,
                 request.Arguments, writer, invokeToken, responseCallContext, in interceptors, out invocationHandoff,
                 allowResponseHandoff: true, request.RpcDeadline, request.Metadata,
                 allowScopedContinuation: handoff.Enabled &&

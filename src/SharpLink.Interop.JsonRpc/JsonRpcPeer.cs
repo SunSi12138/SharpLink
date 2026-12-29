@@ -25,20 +25,30 @@ public sealed class JsonRpcPeer
         return _invoke(method, parameters, cancellationToken);
     }
 
-    internal static IDisposable Enter(JsonRpcPeer? peer)
+    internal static bool IsHandling(IPeerSession target)
     {
-        var scope = new Scope(Active.Value, peer);
+        for (var scope = Active.Value; scope is not null; scope = scope.Previous)
+            if (ReferenceEquals(scope.Session, target)) return true;
+        return false;
+    }
+
+    internal static IDisposable Enter(JsonRpcPeer? peer, IPeerSession? session)
+    {
+        var scope = new Scope(Active.Value, peer, session);
         Active.Value = scope;
         return scope;
     }
 
-    private sealed class Scope(Scope? previous, JsonRpcPeer? peer) : IDisposable
+    private sealed class Scope(Scope? previous, JsonRpcPeer? peer, IPeerSession? session) : IDisposable
     {
+        internal Scope? Previous => previous;
         internal JsonRpcPeer? Peer { get; private set; } = peer;
+        internal IPeerSession? Session { get; private set; } = session;
 
         public void Dispose()
         {
             Peer = null;
+            Session = null;
             Active.Value = previous;
         }
     }

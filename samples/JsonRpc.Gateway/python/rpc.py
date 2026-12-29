@@ -40,7 +40,7 @@ class Pending:
 
     def result(self):
         while self.reply is None:
-            self.client._read()
+            self.client.read()
         return _result(self.reply, self.id)
 
 
@@ -54,8 +54,8 @@ class RpcClient:
         self.streams = {}
         self.handlers = {}
 
-    def on(self, method, handler):
-        self.handlers[method] = handler
+    def on(self, method, handler, *, after_reply=None):
+        self.handlers[method] = handler, after_reply
 
     def notify(self, method, params):
         self.transport.send(_message(method, params))
@@ -69,7 +69,8 @@ class RpcClient:
     def call(self, method, params):
         return self.start(method, params).result()
 
-    def _read(self):
+    def read(self):
+        """Process one message even when no local request is waiting for a result."""
         message = self.transport.receive()
         if message.get("jsonrpc") != "2.0":
             raise ValueError("Expected JSON-RPC 2.0")
@@ -79,22 +80,27 @@ class RpcClient:
         method = message["method"]
         params = message.get("params", {})
         if "id" in message:
+            after_reply = None
             reply = {"jsonrpc": "2.0", "id": message["id"]}
             if method not in self.handlers:
                 reply["error"] = {"code": -32601, "message": "Method not found"}
             else:
                 try:
-                    reply["result"] = self.handlers[method](params)
+                    handler, after_reply = self.handlers[method]
+                    reply["result"] = handler(params)
                 except Exception:
                     reply["error"] = {"code": -32603, "message": "Callback failed"}
             self.transport.send(reply)
+            # Finish this callback before allowing it to cancel its parent.
+            if "result" in reply and after_reply:
+                after_reply()
         elif method in ("$/stream/item", "$/stream/complete"):
             queue = self.streams[params["streamId"]]
             if len(queue) >= self.max_buffered:
                 raise BufferError("Too many unread stream messages")
             queue.append((method, params))
         elif method in self.handlers:
-            self.handlers[method](params)
+            self.handlers[method][0](params)
 
     def stream(self, method, params):
         stream_id = self.call(method, params)["streamId"]
@@ -104,7 +110,7 @@ class RpcClient:
         try:
             while True:
                 while not queue:
-                    self._read()
+                    self.read()
                 kind, frame = queue.popleft()
                 if kind == "$/stream/complete":
                     complete = True
@@ -124,7 +130,7 @@ class RpcClient:
                     self.notify("$/stream/cancel", {"streamId": stream_id})
                     while True:
                         if not queue:
-                            self._read()
+                            self.read()
                         elif queue.popleft()[0] == "$/stream/complete":
                             break
             finally:

@@ -50,7 +50,7 @@ public sealed class RpcProxy<TContract> where TContract : IService
     /// does not close its remote binding; the session can retain it for coordinated redeployment.</remarks>
     /// <param name="timeout">The maximum time to wait for preparation.</param>
     /// <param name="cancellationToken">Cancels this caller's preparation wait.</param>
-    /// <exception cref="SharpLinkException">A full binding table returns
+    /// <exception cref="SharpLinkException">Exceeding a binding slot, method route or BindAck frame limit returns
     /// <see cref="SharpLinkErrorCode.ResourceExhausted"/> with
     /// <see cref="SharpLinkErrorDetails.ResourceExhausted.PreparedBindingCapacity"/>.</exception>
     public ValueTask PrepareAsync(TimeSpan timeout, CancellationToken cancellationToken = default)

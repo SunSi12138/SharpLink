@@ -131,13 +131,15 @@ internal sealed partial class SharpLinkServer
             if (previous.GenerationContractId != bind.Contract)
                 continue;
 
-            // An older subset can have a third assembly fingerprint. Its first
-            // call must not bypass local rollout policy simply because R2 is
-            // advertised. Exact targets and R2-only declarations still reach R2.
+            // A promoted primary can still serve the legacy fingerprint of its
+            // retired predecessor. Preserve that selection for fixed-length Bind.
+            // Vector requests still use the caller's signatures and exact targets win.
             if (bind.Expected == previous.VersionTarget ||
-                bind.Expected == default && (previous.RegisteredContractFingerprint == bind.Hash ||
-                    service.RegisteredContractFingerprint != bind.Hash && !methods.IsEmpty &&
-                    previous.IsHandshakeCompatible(methods, sameFingerprint: false)))
+                bind.Expected == default && (methods.IsEmpty
+                    ? previous.AcceptsGenerationFingerprint(bind.Hash)
+                    : previous.RegisteredContractFingerprint == bind.Hash ||
+                        service.RegisteredContractFingerprint != bind.Hash &&
+                        previous.IsHandshakeCompatible(methods, sameFingerprint: false)))
                 service = previous;
             break;
         }
@@ -154,7 +156,7 @@ internal sealed partial class SharpLinkServer
             if (_canaries.Count != 0 && bindings.TryResolve(token, out var service) &&
                 service.Module is { } module && _canaries.TryGetValue(module, out var pair))
                 survivor = ReferenceEquals(module, pair.Primary) ? pair.Candidate : pair.Primary;
-            bindings.Release(token, survivor);
+            bindings.Release(token, survivor, allowRefresh: true);
         }
     }
 

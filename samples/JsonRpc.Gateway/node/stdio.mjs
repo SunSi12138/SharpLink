@@ -19,7 +19,7 @@ await withGateway(process.argv.slice(2), async wire => {
   }
   assert.deepEqual(prices, [110, 111]);
   const waiting = peer.start('IQuotes.WaitAsync', []);
-  peer.on('Client.Ready', () => waiting.cancel());
+  peer.on('Client.Ready', () => null, waiting.cancel);
   await assert.rejects(waiting.result(), error => error.code === -32001 && error.data.code === 'Cancelled');
 });
 console.log('Node', process.argv[2], 'passed (notification, nested callback, stream, credit, unary, cancellation)');

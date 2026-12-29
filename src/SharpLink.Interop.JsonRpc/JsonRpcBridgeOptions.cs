@@ -86,7 +86,7 @@ public sealed class JsonRpcBridgeOptions
     /// <remarks>Still requires EnableSchemaIntrospection and all configured policies. Does not affect HTTP or WebSocket.</remarks>
     public bool TrustStdioForSchemaIntrospection { get; init; }
 
-    /// <summary>Optional contract visibility policy applied to both schema methods.</summary>
+    /// <summary>Optional contract visibility policy applied to all schema queries.</summary>
     public Func<SharpLinkAuthenticationContext?, string, bool>? CanDiscover { get; init; }
 
     /// <summary>Includes exception messages in replies. Use only with trusted peers.</summary>

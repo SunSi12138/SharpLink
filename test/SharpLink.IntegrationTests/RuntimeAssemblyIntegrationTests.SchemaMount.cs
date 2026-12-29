@@ -25,6 +25,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         Ensure(SharpLinkAssemblyManifestLoader.TryLoad(typeof(IJsonGateway).Assembly, out var host).Succeeded,
             "load static host contracts");
         var service = new JsonGateway();
+        using var resume = new ManualResetEventSlim(initialState: true);
+        var paused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await using var harness = await DynamicHarness.CreateAsync(
             configureClient: client => client.UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
                 .UseAuthenticator(SharpLinkAuthenticator.CreateClient(
@@ -39,7 +41,15 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                         : SharpLinkAuthenticationResult.Reject())));
                 server.EnableSchemaIntrospection(options =>
                 {
-                    options.Authorize = static identity => identity.Subject == "reader";
+                    options.Authorize = identity =>
+                    {
+                        if (!resume.IsSet)
+                        {
+                            paused.TrySetResult();
+                            resume.Wait(ct);
+                        }
+                        return identity.Subject == "reader";
+                    };
                     options.Allow<IJsonGateway>();
                     options.Allow(id);
                 });
@@ -62,6 +72,13 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             """);
         Ensure(label.GetProperty("result").GetString() == "abc/7/reader/gateway",
             "the native hop carries its own identity and the external metadata");
+        // A local observer update is not a remote publication.
+        var native = (SharpLinkClient)harness.Client;
+        var before = native.SchemaCatalogChanged;
+        var quotesId = host!.Contracts.Single(c => c.ContractName == MountedQuotes).ContractId;
+        harness.Client.WatchCanary(quotesId, null);
+        Ensure(!before.IsCompleted && ReferenceEquals(before, native.SchemaCatalogChanged),
+            "stopping a canary must not revoke the schema catalog");
         var held = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         service.HeldLabel = held;
         var pending = SendAsync("""
@@ -70,7 +87,28 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         try
         {
             await service.Started.Task.WaitAsync(ct);
-            await AddPluginAsync(plugin);
+            // Pause the next upstream inventory reply while the gateway takes a
+            // second request for an unchanged owner on the original connection.
+            Task<JsonElement> unchanged;
+            resume.Reset();
+            var addition = AddPluginAsync(plugin);
+            try
+            {
+                await paused.Task.WaitAsync(ct);
+                Ensure(before.IsCompleted, "the server manifest must wake the gateway");
+                var listing = (await SendAsync("""
+                    {"jsonrpc":"2.0","id":8,"method":"sharplink.schema.list"}
+                    """)).GetProperty("result");
+                Ensure(listing.EnumerateArray().Any(name => name.ValueEquals(MountedQuotes)),
+                    "a pending refresh must not hide unrelated contracts");
+                unchanged = SendAsync("""
+                    {"jsonrpc":"2.0","id":7,"method":"SharpLink.IntegrationTests.IJsonGateway.AddAsync","params":[20,22]}
+                    """);
+            }
+            finally { resume.Set(); }
+            Ensure((await unchanged).GetProperty("result").GetInt32() == 42,
+                "a pending refresh must not revoke unrelated routes");
+            await addition;
             Ensure(Error(await SendAsync(MountedTouch)) == -32007, "mounted methods still pass gateway authorization");
             allow = true;
             Ensure((await SendAsync(MountedTouch)).GetProperty("result").GetInt32() == 42,

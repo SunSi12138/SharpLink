@@ -15,6 +15,7 @@ internal sealed partial class SharpLinkServer
         RpcGeneratedMethodExecutor execute,
         ServiceRegistration registration,
         ServerConnectionState connection,
+        ServerDispatchPermit requestOwner,
         long requestId,
         ReadOnlySequence<byte> arguments,
         bool ownsDecodedPayload,
@@ -65,7 +66,7 @@ internal sealed partial class SharpLinkServer
                     requestId, arguments, output, cancellationToken, context, method, out _, out _,
                     entryDeadline: entry).ConfigureAwait(false);
             else
-                await InvokeNonStaticServiceAsync(execute, registration, connection, requestId,
+                await InvokeNonStaticServiceAsync(execute, registration, connection, in requestOwner, requestId,
                     arguments, output, cancellationToken, context, method, oneWayInput, deferredInputs: true,
                     out _).ConfigureAwait(false);
         }

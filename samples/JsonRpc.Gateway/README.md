@@ -67,6 +67,19 @@ python3 -B python/client.py
 node node/client.mjs
 ```
 
+## 接收服务器主动发起的请求
+
+另开一条连接到样例专用的 `/rpc/peer`。下面两个客户端在升级后直接等待消息，无须先调用报价服务。
+
+```sh
+python3 -B python/peer.py
+node node/peer.mjs
+```
+
+服务器通过认证后从会话注册表找到连接，调用生成代理的 `Discount(750, ...)`。客户端处理收到的 `Client.Discount` 请求，返回 375。服务器读到该结果后，通过单向通知 `Client.Accepted` 将折扣价发回客户端确认。两个脚本都检查收到的价格。`smoke.py` 也会执行这组交互。
+
+每条演示连接使用独立的注册表，避免使用同一演示凭据的多个客户端之间串话。普通报价入口仍使用 `/rpc/ws`。
+
 ## 使用标准输入输出
 
 将前面的 `SHARPLINK_SAMPLE_TOKEN` 保留在环境中，替换下面的发布路径即可单独运行 [Python 子进程用例](python/stdio.py) 或 [Node.js 子进程用例](node/stdio.mjs)。Python 依次验证两种分帧。Node.js 用 `--stdio` 选择每行一条消息的 NDJSON，用 `--stdio-content-length` 选择按 UTF-8 字节数读取消息。使用 NativeAOT 时，把 `dotnet /path/to/JsonRpc.Gateway.dll` 换成可执行文件的路径。

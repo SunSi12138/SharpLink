@@ -4,17 +4,24 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 {
     [Test]
     [NotInParallel]
-    [Arguments("tcp", true)]
-    [Arguments("shared-memory", false)]
-    public Task CanaryDecisionKeepsAlreadyQueuedRequestsOnTheOriginalGrant(string transport, bool promote)
+    [Arguments("tcp", true, "release-only")]
+    [Arguments("shared-memory", false, "release-only")]
+    [Arguments("tcp", true, "before-release")]
+    [Arguments("tcp", true, "after-release")]
+    [Arguments("shared-memory", false, "before-release")]
+    [Arguments("shared-memory", false, "after-release")]
+    public Task CanaryDecisionKeepsAlreadyQueuedRequestsOnTheOriginalGrant(
+        string transport, bool promote, string unregister)
     {
-        var probe = new NStudyOutboundProbe();
+        var probe = new NStudyOutboundProbe(frame =>
+            unregister == "before-release" && frame.Header.Type == ContractBindingWire.Release);
         return WithNStudyCoordinationPeersAsync(transport, VersionCoordinationPolicy.Manual, twoPeers: false,
             async (fixture, _, ct) =>
             {
                 var (server, contracts, primary, candidate, before, after, first, _, _) = fixture;
                 var (client, session, peer, a, _, receiver, sibling) = first;
                 client.DisableRetry().RequirePublished();
+                var selector = client.GetVersionConnections().Single();
                 var policy = new SharpLinkWeightedGenerationRouter(promote ? 0 : 100);
                 Ensure((await server.StageCanaryAsync(primary, candidate)).Succeeded &&
                        await client.PrepareCanaryAsync(a.Contract, policy, ct), "bind a live pair");
@@ -41,15 +48,43 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                     await WaitForNStudyAsync(() => kernel.QueuedCalls == 1 &&
                         probe.Flushed.Count(frame => frame.BelongsTo(retiring.Acknowledgement.Routes)) == 2, ct);
                     policy.CanaryWeightPercent = promote ? 100 : 0;
-                    Ensure(promote ? await client.PromoteCanaryAsync(a.Contract, ct)
-                                   : await client.DiscardCanaryAsync(a.Contract, ct), "release the borrowed grant");
-                    Ensure(await sibling.TouchAsync(1, ct) == 101 && !queued.IsCompleted && !block.IsCompleted &&
+                    var decision = (promote ? client.PromoteCanaryAsync(a.Contract, ct)
+                        : client.DiscardCanaryAsync(a.Contract, ct)).AsTask();
+                    var assembly = promote ? primary : candidate;
+                    Task<SharpLinkAssemblyUnregisterResult>? retirement = null;
+                    if (unregister == "before-release")
+                    {
+                        await probe.FlushEntered.Task.WaitAsync(ct);
+                        Ensure(peer.PreparedBindings.HasOpenTarget(retiring.Target),
+                            "the server has not processed Release");
+                        retirement = server.UnregisterAssemblyAsync(assembly, TimeSpan.FromSeconds(10), ct).AsTask();
+                        probe.Release();
+                    }
+                    Ensure(await decision.WaitAsync(ct), "release the borrowed grant");
+                    if (unregister != "before-release")
+                        await client.QueryPeerVersionInventoryAsync(selector, ct);
+                    Ensure(!queued.IsCompleted && !block.IsCompleted &&
                            !peer.PreparedBindings.HasOpenTarget(retiring.Target) &&
                            peer.PreparedBindings.Snapshot(a.Contract) == (1, 1, 2),
                         "release closed lookup while both original requests were still borrowed");
+                    if (unregister == "after-release")
+                        retirement = server.UnregisterAssemblyAsync(assembly, TimeSpan.FromSeconds(10), ct).AsTask();
+                    Ensure(await sibling.TouchAsync(1, ct) == 101, "unrelated traffic still progresses");
+                    if (retirement is not null)
+                    {
+                        using var caller = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        var other = server.UnregisterAssemblyAsync(assembly, TimeSpan.Zero, caller.Token).AsTask();
+                        caller.Cancel();
+                        await ExpectNStudyCallerCancellation(other, caller.Token, ct);
+                        Ensure(!retirement.IsCompleted && GetDynamicModule(server, assembly).RemainingCalls == 1,
+                            "a second waiter cannot shorten the shared drain or add a queued execution lease");
+                    }
                     held.GetMethod("ReleaseBlock")!.Invoke(null, null);
                     Ensure(await block.WaitAsync(ct) == 42, "the executing call kept its physical lease");
                     await queued.WaitAsync(ct);
+                    if (retirement is not null)
+                        Ensure((await retirement.WaitAsync(ct)).ReferencesReleased,
+                            "the unregister waiter observes both original calls exit");
                     await WaitForNStudyAsync(() => peer.PreparedBindings.Snapshot(a.Contract) == (1, 0, 0), ct);
                     Ensure(NStudyCount(held, "Notifications") == 17 && NStudyCount(survivor, "Notifications") == 0 &&
                            probe.Flushed.Count(frame => frame.BelongsTo(retiring.Acknowledgement.Routes)) == 2,
@@ -57,7 +92,11 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                     await InvokeValueTaskAsync(service, contract, "NoReturnAsync", 3, ct);
                     Ensure(NStudyCount(survivor, "Notifications") == 3, "new calls use the surviving generation");
                 }
-                finally { held.GetMethod("ReleaseBlock")!.Invoke(null, null); }
+                finally
+                {
+                    probe.Release();
+                    held.GetMethod("ReleaseBlock")!.Invoke(null, null);
+                }
             }, factory => new NStudyFenceTransportFactory(factory, probe));
     }
 

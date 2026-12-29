@@ -54,6 +54,7 @@ public static class SharpLinkClientCanaryExtensions
 internal sealed partial class SharpLinkClient
 {
     private bool _catalogWorkerStarted;
+    private CanarySignal? _canarySignal;
 
     internal ClientConnection GenerationConnection(SharpLinkVersionConnection? connection)
         => connection is null ? RequireSingleVersionConnection() : RequireVersionConnection(connection);
@@ -93,31 +94,32 @@ internal sealed partial class SharpLinkClient
     internal void WatchGeneration(SharpLinkVersionConnection? selector, long contractId, ISharpLinkGenerationRouter? router)
     {
         var connection = GenerationConnection(selector);
-        connection.Session.SetGenerationWatch(contractId, router);
+        var signal = LazyInitializer.EnsureInitialized(ref _canarySignal, static () => new CanarySignal());
+        connection.Session.SetGenerationWatch(contractId, router, signal);
         lock (_poolGate)
         {
             if (!_catalogWorkerStarted && !_poolStopping && Volatile.Read(ref _stopStarted) == 0 && router is not null)
             {
                 _catalogWorkerStarted = true;
                 using var flow = ExecutionContext.IsFlowSuppressed() ? default : ExecutionContext.SuppressFlow();
-                TrackFrameworkTask(Task.Run(WatchRouteCatalogAsync), "RouteCatalogChanged");
+                TrackFrameworkTask(Task.Run(() => WatchRouteCatalogAsync(signal)), "RouteCatalogChanged");
                 return;
             }
         }
-        PulseRemoteContractWaiters();
+        signal.Pulse();
     }
 
     // The existing versioned manifest broadcast carries the advisory
     // RouteCatalogChanged signal. Capture the signal before inspecting inventory
     // so a concurrent publication cannot be lost. No work on the receive loop.
-    private async Task WatchRouteCatalogAsync()
+    private async Task WatchRouteCatalogAsync(CanarySignal signal)
     {
         var ct = _shutdownCts.Token;
         try
         {
             while (!ct.IsCancellationRequested && Volatile.Read(ref _stopStarted) == 0)
             {
-                var changed = Volatile.Read(ref _remoteContractChanged).Task;
+                var changed = signal.Changed;
                 var retry = await ReconcileCanariesAsync(ct).ConfigureAwait(false);
                 if (retry)
                     await Task.Delay(TimeSpan.FromMilliseconds(250), ct).ConfigureAwait(false);

@@ -127,7 +127,7 @@ OneWay 没有 response frame，因此不存在“远端业务成功”这一客�
 - 需要预热时，对 `CreateProxy<T>()` 的结果调用有时限的 `PrepareAsync`。默认选择一条物理连接，`BalancePreparedEndpoints` 选择一组已准备连接。相同本地注册和选择模式可以共享准备结果，代理的请求元数据仍各自独立。
 - `RequireExplicitPreparation = true` 禁止该代理自行补做绑定。远端调用缺少可用路由时以 `Unavailable` 失败。这个选项会将该注册从后续隐式握手声明中排除，已有共享授权和显式声明仍保留。它与要求连接就绪前必须绑定的 `RequireContract<T>()` 作用不同。
 - 同一准备操作的并发调用可以共享绑定。普通代理的不同准备操作在同一会话上串行使用 Bind 控制槽。当前内建客户端最多允许 64 个等待准备的调用，一个均衡集合最多含 64 条连接。超出限制可返回 `ResourceExhausted`，已准备的方法仍可并发调用。
-- 每个服务方向的会话绑定表上限为 1,024 个槽，活动方法路由总数默认上限为 65,536。服务端可用 `MaxMethodRoutesPerConnection` 提高至 16,777,215，单份绑定回执仍最多包含 65,536 条路由。排空中的绑定仍占槽。仅在客户端卸载契约不会立即归还远端绑定，协调换代可能仍需识别来源。表满时正常准备报告 `ResourceExhausted` 和 `SharpLinkErrorDetails.ResourceExhausted.PreparedBindingCapacity`，已有可用绑定不受影响。可在退役绑定排空后重新准备，或使用新的物理连接。
+- 每个服务方向的会话绑定表上限为 1,024 个槽，活动方法路由总数默认上限为 65,536。服务端可用 `MaxMethodRoutesPerConnection` 提高至 16,777,215，单份绑定回执仍最多包含 65,536 条路由。排空中的绑定仍占槽。仅在客户端卸载契约不会立即归还远端绑定，协调换代可能仍需识别来源。绑定槽已满、方法路由超限或回执无法装入协商帧时，正常准备报告 `ResourceExhausted` 和 `SharpLinkErrorDetails.ResourceExhausted.PreparedBindingCapacity`，已有可用绑定不受影响。配额耗尽时可在退役绑定排空后重新准备，或使用新的物理连接。回执过大时应检查帧上限及契约方法数。
 
 ### 4.1 Multi-cluster child replacement
 
@@ -143,11 +143,15 @@ Coordinator 的 `ReplaceClusterAsync` 先把 candidate child connect/validate �
 - `ReplaceAssemblyCoordinatedAsync` 替换整个程序集注册组。参与者须包含该组仍有打开绑定的所有支持协调的连接，即使它只绑定了同组另一个服务。已激活连接可在原连接准备同组其他代理；发布后未激活的跟随连接必须先换为新的物理连接，才能准备该组的新代。独立注册组不受影响。
 - 已取得执行租约的调用保持原注册、服务和 Codec，直到物理退出；旧代完成排空后才可回收。
 - 旧路由退役后，通过它发出的新调用不会被转到新代。本地契约注册未变时，可在满足上述连接条件后用同一代理执行 `PrepareAsync`；如果重建了客户端，需在新客户端创建代理。客户端 `Resumed` 才表示已恢复调用，服务端 `ActivationSent` 不等于这一步已完成。
-- 在准入队列里等待只保留原 registration 的身份，不等于持有执行租约，也不会阻止旧模块卸载。排队时若原注册退役，有响应的调用以 `Unavailable` 拒绝；OneWay 不执行 handler，并按原请求形态排空。即使两代契约相同，也不混用旧调用的取消令牌和新代的服务或 Codec。
+- 普通注销和替换时，在准入队列里等待只保留原 registration 的身份，不等于持有执行租约，也不会阻止旧模块卸载。排队时若原注册退役，有响应的调用以 `Unavailable` 拒绝；OneWay 不执行 handler，并按原请求形态排空。即使两代契约相同，也不混用旧调用的取消令牌和新代的服务或 Codec。
 
 如果替换的是 **客户端可卸载契约程序集**，旧代理、类型和 Codec 仍属于旧 AssemblyLoadContext。用新一代的契约类型创建并准备新代理，并释放对旧对象的强引用，才能让旧 ALC 回收。双端操作见[在现有连接上协调服务换代](coordinated-version-change.md)；历史恢复示例见 [3.0 迁移](rpc-channel-3.0-migration.md#换代中断后先查清单再重试)。
 
-同连接灰度通过 `StageCanaryAsync` 和客户端逐连接的 `PrepareCanaryAsync` 单独建立候选路由。两代并存时，改变选择权重或调用 `RollbackToPrimary()` 只影响之后的选择。选择参加灰度时，也允许主代撤回后由本地已绑定的候选代接管。晋升或撤销候选时，尚未取得发送队列准入的调用可改用同一连接保留的授权，沿用请求 ID 和已编码的载荷，无需开启重试。已经入队的调用和流仍归原路由，切换不会重放请求。4.1 服务端收到释放通知时，若同一连接仍持有同一契约的另一代灰度授权，已借用旧授权并等待准入的请求可以在旧代继续执行。晋升或撤销返回时，这些请求可能仍在排队。显式注销旧模块会关闭其业务准入，因此需要等旧代队列排空再注销。方法签名兼容性、回滚和退出边界见 [RFC-003](rfc/4.0/RFC-003-dynamic-capabilities-v2-and-schema-introspection.md)。
+同连接灰度通过 `StageCanaryAsync` 和客户端逐连接的 `PrepareCanaryAsync` 单独建立候选路由。两代并存时，改变选择权重或调用 `RollbackToPrimary()` 只影响之后的选择。选择参加灰度时，也允许主代撤回后由本地已绑定的候选代接管。晋升或撤销候选时，尚未取得发送队列准入的调用可改用同一连接保留的授权，沿用请求 ID 和已编码的载荷，无需开启重试。已经入队的调用和流仍归原路由，切换不会重放请求。
+
+4.1 服务端收到释放通知时，若同一连接仍持有同一契约的另一代灰度授权，已借用旧授权的请求可以在旧代继续等待准入。同一服务刷新授权时，新授权需覆盖旧授权的全部方法。晋升或撤销返回时，这些请求可能仍在排队。
+
+对灰度双代中要退出的程序集调用 `UnregisterAssemblyAsync` 并指定正的宽限期。服务器立即停止旧代的新绑定和新借用。无论释放通知刚刚处理还是仍在传输，服务器都会在同一宽限期内等待已借用旧授权的请求和正在执行的调用。到期后，排队请求不再具备执行资格，执行中的调用收到取消请求。队列本身不持有模块执行租约。普通注销、普通替换和零宽限期仍会立即关闭旧代准入。详见[迁移步骤](migration.md#在-40-内灰度替换动态服务)。方法签名兼容性、回滚和退出边界见 [RFC-003](rfc/4.0/RFC-003-dynamic-capabilities-v2-and-schema-introspection.md)。
 
 ### 4.3 Dynamic endpoint topology / selection policy
 
@@ -190,7 +194,7 @@ OneWay、ClientStreaming、ServerStreaming、DuplexStreaming 都不 retry。自�
 
 同一个顶层 `SharpLinkErrorCode.ResourceExhausted` 可以来自不同层。公开的 `SharpLinkErrorDetails.ResourceExhausted.*` 提供稳定 machine-readable detail code。例如：
 
-- 准备绑定表容量不足时检查 `PreparedBindingCapacity`；
+- 准备受绑定槽、路由数或回执帧大小限制时检查 `PreparedBindingCapacity`；
 - client-local `PendingRequestCapacity`：pending table 已满；
 - client-local `SendQueueCapacity`：session send queue 已满；
 - server-side `ServerCallCapacity` / `PerConnectionCallCapacity` / `AdmissionQueue` / `AdmissionRate` 等：远端容量或 admission rejection。

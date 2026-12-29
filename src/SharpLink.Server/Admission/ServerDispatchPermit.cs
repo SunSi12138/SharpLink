@@ -44,6 +44,14 @@ internal readonly struct ServerDispatchPermit : IDispatchPermitCarrier
             ? pooled.IsActiveForGeneration(_generation)
             : ((ServerConnectionState)_owner).IsPlainRequestPermitActive(_generation);
 
+    // A draining connection may still create a scoped service for its own
+    // admitted call. Neither another connection's permit nor a stale alias
+    // of a recycled slot proves ownership of that call.
+    internal bool IsActiveFor(ServerConnectionState connection)
+        => _owner is ServerRequestPermit heap
+            ? heap.IsActiveFor(connection, _generation)
+            : ReferenceEquals(_owner, connection) && connection.IsPlainRequestPermitActive(_generation);
+
     internal void Activate()
     {
         if (_generation == 0)

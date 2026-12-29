@@ -16,7 +16,7 @@ with websocket() as ws:
     discounted = peer.call("IQuotes.DiscountAsync", [total])
     require(discounted == 375, discounted)
     waiting = peer.start("IQuotes.WaitAsync", [])
-    peer.on("Client.Ready", lambda _: waiting.cancel())
+    peer.on("Client.Ready", lambda _: None, after_reply=waiting.cancel)
     try:
         waiting.result()
         raise RuntimeError("Expected cancellation")

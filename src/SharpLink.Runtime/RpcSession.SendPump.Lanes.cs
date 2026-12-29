@@ -17,7 +17,7 @@ internal sealed partial class RpcSession
             _ => _normalQueueLimit
         };
 
-        private bool AllowsSingleOversizedFrame => _maxQueuedBytes < 32 * 1024;
+        private bool AllowsSingleOversizedFrame => _maxQueuedBytes < SmallQueueThreshold;
 
         private bool ExceedsLaneCapacity(OwnedFrame frame)
         {

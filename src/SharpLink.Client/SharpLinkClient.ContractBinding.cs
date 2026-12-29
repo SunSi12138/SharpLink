@@ -33,6 +33,7 @@ internal sealed partial class SharpLinkClient
                 snapshot[index++] = new RemoteContractManifestBinding(pair.Key, pair.Value);
             Volatile.Write(ref _remoteContractManifestSnapshot, snapshot);
         }
+        PulseSchemaCatalog();
         PulseRemoteContractWaiters();
     }
 

@@ -16,6 +16,8 @@ internal sealed partial class RpcSession
         // releases capacity and the progress channel never observes empty).
         private const int NormalFramesPerInterleave = 64;
         private const int ProgressFramesPerDrain = 256;
+        private const int SmallQueueThreshold = 32 * 1024;
+        private const int OrdinarySmallQueueMinimum = 256;
         private const int ProgressReserveMinimumBytes = 4 * 1024;
         private const int ProgressReserveMaximumBytes = 64 * 1024;
         private const int ProgressReserveDivisor = 512;
@@ -90,17 +92,17 @@ internal sealed partial class RpcSession
 
         private static int ComputeProgressReserveBytes(int maxQueuedBytes, bool peer)
         {
-            // Tiny Peer queues still need both reserves. Preserve the historical
-            // empty-queue exception even for a frame larger than its normal lane.
-            if (maxQueuedBytes < 32 * 1024)
-                return peer ? Math.Min(ProgressReserveMinimumBytes, maxQueuedBytes / 4) : 0;
-            var reserve = Math.Clamp(
-                maxQueuedBytes / ProgressReserveDivisor,
-                ProgressReserveMinimumBytes,
-                ProgressReserveMaximumBytes);
-            // Keep at least three quarters of a small queue available to the
-            // normal class so a degenerate queue cannot become progress-only.
-            return Math.Min(reserve, maxQueuedBytes / 4);
+            if (maxQueuedBytes < SmallQueueThreshold)
+            {
+                // Peer keeps the larger reserves needed for bidirectional progress.
+                // Ordinary queues keep three quarters for new work. Below 256 bytes
+                // even an eighth cannot hold a 32-byte reply; preserve 4.0 packing.
+                if (peer)
+                    return Math.Min(ProgressReserveMinimumBytes, maxQueuedBytes / 4);
+                return maxQueuedBytes >= OrdinarySmallQueueMinimum ? maxQueuedBytes / 8 : 0;
+            }
+            return Math.Clamp(maxQueuedBytes / ProgressReserveDivisor,
+                ProgressReserveMinimumBytes, ProgressReserveMaximumBytes);
         }
 
         private bool HasProgressFrames() => _progressQueue.Reader.TryPeek(out _);

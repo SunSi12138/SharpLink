@@ -16,8 +16,8 @@ internal sealed partial class SharpLinkServer
         CancellationToken cancellationToken,
         SharpLinkCallContextSnapshot? context,
         in RpcServerInterceptorSnapshot interceptors,
-        RpcDeadline deadline = default, SharpLinkMetadata? metadata = null)
-        => InvokeServiceWithResponseHandoffAsync(connection, session, facts, binding, callState, requestId,
+        RpcDeadline deadline = default, SharpLinkMetadata? metadata = null, in ServerDispatchPermit requestOwner = default)
+        => InvokeServiceWithResponseHandoffAsync(connection, session, facts, binding, callState, in requestOwner, requestId,
             arguments, output, cancellationToken, context, in interceptors, out _, allowResponseHandoff: false, deadline, metadata);
 
     private ValueTask InvokeServiceWithResponseHandoffAsync(
@@ -26,6 +26,7 @@ internal sealed partial class SharpLinkServer
         in PreparedMethodFacts facts,
         ServerPreparedBindings.Use binding,
         ServerCallCancellationState? callState,
+        in ServerDispatchPermit requestOwner,
         long requestId,
         ReadOnlySequence<byte> arguments,
         IRpcByteBufferWriter? output,
@@ -79,7 +80,7 @@ internal sealed partial class SharpLinkServer
         // Admission and the exact execution lease stay with the existing call owner.
         // Even the first singleton factory can synchronously call back into this peer.
         if (connection.DispatchPeerCalls)
-            return InvokePeerServiceAsync(execute, registration, connection, requestId,
+            return InvokePeerServiceAsync(execute, registration, connection, requestOwner, requestId,
                 arguments, callState?.OwnsDecodedPayload == true, output,
                 cancellationToken, context, new InvocationMethod(methodDescriptor,
                     registration.GetPreparedMethodMetricIdentity(facts.ExecutorSlot), interceptors, facts.UsesCallContextValue),
@@ -131,7 +132,7 @@ internal sealed partial class SharpLinkServer
                         metadata, deadline, _runtimeContext.TimeProvider))
                     : new RpcGeneratedEntryDeadline(deadline, _runtimeContext.TimeProvider));
 
-        return InvokeNonStaticServiceAsync(execute, registration, connection, requestId,
+        return InvokeNonStaticServiceAsync(execute, registration, connection, in requestOwner, requestId,
             arguments, output, cancellationToken, context, invocationMethod, oneWayInput, deferredInputs,
             out handoff, allowScopedContinuation,
             allowRuntimeScopedContinuation && callState is not null && executionLease.IsAcquired);
@@ -141,6 +142,7 @@ internal sealed partial class SharpLinkServer
         RpcGeneratedMethodExecutor execute,
         ServiceRegistration registration,
         ServerConnectionState connection,
+        in ServerDispatchPermit requestOwner,
         long requestId,
         ReadOnlySequence<byte> arguments,
         IRpcByteBufferWriter? output,
@@ -211,7 +213,7 @@ internal sealed partial class SharpLinkServer
                 connection,
                 connection.GeneratedBridge,
                 requestId,
-                moduleLease: default, callContext: context); // Owned by the call, not by the service activation.
+                moduleLease: default, callContext: context, requestOwner: in requestOwner);
         }
         catch (Exception exception)
         {

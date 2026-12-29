@@ -43,7 +43,7 @@ public static class SharpLinkErrorDetails
         public const ushort ServerDecodeQueue = 13;
         /// <summary>The server pre-admission stream-byte budget was exhausted.</summary>
         public const ushort ServerPreAdmissionStreamBytes = 14;
-        /// <summary>The physical session's prepared-contract binding table was full.</summary>
+        /// <summary>A binding slot, method route or BindAck frame limit prevented preparation.</summary>
         public const ushort PreparedBindingCapacity = 15;
     }
 }

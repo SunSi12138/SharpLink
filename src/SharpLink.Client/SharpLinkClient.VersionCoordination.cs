@@ -148,7 +148,7 @@ internal sealed partial class SharpLinkClient
                 var binding = await session.PrepareContractBindingAsync(new(change.Contract, change.Hash, change.Target),
                     ct, resuming: change, logger: _logger).ConfigureAwait(false);
                 if (binding.Status == ContractBindStatus.Full)
-                    throw CreatePreparedBindingCapacityError();
+                    throw CreatePreparedBindingCapacityError(session, registration.Descriptor.Methods.Count);
                 if (binding.Status != ContractBindStatus.Bound || binding.Target != change.Target ||
                     binding.Authority != change.Authority)
                     throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "The exact activated target is no longer bindable.");

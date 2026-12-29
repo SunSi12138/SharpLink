@@ -193,7 +193,8 @@ internal sealed partial class SharpLinkServer
                     output: null,
                     invokeToken,
                     callContext,
-                    in interceptors);
+                    in interceptors,
+                    requestOwner: in requestOwner);
                 if (TryConsumeCompletedDispatch(invokeTask))
                 {
                     DrainCompletedOneWayStreams(session, requestId, descriptor.ClientStreamCount);

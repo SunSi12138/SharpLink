@@ -23,12 +23,12 @@ export async function post(message, status = 200, authenticated = true) {
   return data ? JSON.parse(data) : null;
 }
 
-export function websocket() {
+export function websocket(path = '/rpc/ws') {
   const key = randomBytes(16).toString('base64');
   const accept = createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
   return new Promise((resolve, reject) => {
     const upgrade = request({
-      host, port, path: '/rpc/ws', agent: false,
+      host, port, path, agent: false,
       headers: {
         Connection: 'Upgrade', Upgrade: 'websocket', Authorization: 'Bearer ' + token,
         'Sec-WebSocket-Key': key, 'Sec-WebSocket-Version': '13',

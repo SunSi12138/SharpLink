@@ -185,8 +185,12 @@ if (server.Peers.TryGetSessionById(sessionId, out var peer) && peer is not null)
    ```
 
 3. 观察错误率、延迟和在途流，再把权重调到 50、100。需要回滚时调用 `router.RollbackToPrimary()`，后续请求立即在本地选择主代，已经发出的请求继续使用原代。也可实现 `ISharpLinkGenerationRouter.UseCanary`，按元数据或本地健康信号选择。
-4. 确认各连接可以放弃旧代后，逐一检查 `await client.PromoteCanaryAsync(contractId, ct)` 的返回值。等旧代准入队列排空后，在服务端调用 `await server.UnregisterAssemblyAsync(primary, gracefulTimeout, ct)`。排空超过宽限期时框架会请求取消剩余调用。检查 `ReferencesReleased`、`RemainingCalls` 和 `RemainingStreams`，释放应用持有的旧实例、类型及程序集引用后，再卸载可回收的加载上下文。
+4. 确认各连接可以放弃旧代后，逐一检查 `await client.PromoteCanaryAsync(contractId, ct)` 的返回值。在服务端调用并等待 `await server.UnregisterAssemblyAsync(primary, gracefulTimeout, ct)`。使用正的宽限期，为已经到达旧代的排队请求和执行中的调用留出排空时间。检查 `ReferencesReleased`、`RemainingCalls` 和 `RemainingStreams`，释放应用持有的旧实例、类型及程序集引用后，再卸载可回收的加载上下文。
 5. 若决定放弃候选，在提升前将流量回滚，逐一调用并检查 `DiscardCanaryAsync`，再在服务端注销 `candidate`。提升或撤销旧代路由后，仅调整权重已无法恢复旧实现。
+
+晋升和撤销会发送旧授权释放通知，返回时服务器可能还没收到它。如果要确认服务器已读取同一连接上先前发送的请求头及释放通知，在切换成功后、通知服务器注销前，使用原连接选择器等待 `await client.QueryPeerVersionInventoryAsync(connection, ct)` 成功。不要把重连后的查询当作原连接的确认。查询不等待业务执行完成。
+
+4.1 服务端注销灰度组中的任一代时，立即拒绝新的旧代绑定和借用。释放通知在注销前或后到达都不会撤销已受理的灰度请求。排队和执行共用一个 `gracefulTimeout`。宽限期用尽，未获准入的请求不能再执行，运行中的调用收到取消请求。取消某个注销等待者不会中止已开始的退场操作。客户端取消、调用超时、断连以及普通模块的注销和替换仍沿用原规则。零宽限期会立即撤销旧代准入。
 
 需要在目录变化时自动尝试绑定，可提前对已准备的契约调用 `client.WatchCanary(contractId, router)`。通知只触发本地策略下的后台尝试，必要时用显式准备核对结果。主代被撤销时，已经由本地授权并绑定的候选可以接管，故应在各调用方确认切流后才注销主代。同一程序集提供多个服务时要覆盖所有相关契约。使用这条灰度流程时，客户端无需调用 `JoinVersionChangeAsync`。
 

@@ -211,8 +211,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                         "the real send pump supplies complete frames for this fixture");
                     var route = RpcRouteId.Invalid;
                     VersionCoordinationMessage? control = null;
-                    if (header.Type == ProtocolV2FrameType.Request &&
-                        !header.Flags.HasFlag(ProtocolV2FrameFlags.Compressed))
+                    // Compression starts after the plain v3 request route prefix.
+                    if (header.Type == ProtocolV2FrameType.Request)
                         Ensure(ProtocolV3FrameParser.TryReadRouteId(ref payload, out route), "expected a valid request route");
                     else if (header.Type == ContractBindingWire.Coordination)
                         control = ContractBindingWire.ReadCoordination(header.RequestId, payload);
