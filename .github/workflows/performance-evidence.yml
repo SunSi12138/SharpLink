@@ -6,11 +6,11 @@ on:
       mode:
         description: Select a performance or transport workload
         type: choice
-        options: [smoke, allocation, tcp-mixed, tls13, tls13-bulk, quic, quic-loopback, quic-controls, quic-windows, quic-compare, quic-mapping, quic-fanout, quic-workers, quic-cohort, quic-dedicated, quic-shards, quic-density, quic-initial, quic-batching]
+        options: [smoke, allocation, tcp-mixed, tls13, tls13-bulk, quic, quic-loopback, quic-lanes, quic-controls, quic-windows, quic-compare, quic-mapping, quic-fanout, quic-workers, quic-cohort, quic-dedicated, quic-shards, quic-density, quic-initial, quic-batching]
         default: smoke
         required: true
       repetitions:
-        description: Repetitions (allocation and quic-loopback 1, paired TLS 2–5, bulk 2/4, QUIC density/initial/batching 8, shards 4/8, compare/cohort 2/4/6, dedicated 2/4/6/8, mapping/fanout/workers 1/6, controls/windows 1–6, otherwise 1–5)
+        description: Repetitions (allocation and quic-loopback 1, paired TLS 2–5, bulk 2/4, QUIC density/initial/batching 8, shards 4/8, compare/cohort 2/4/6, dedicated 2/4/6/8, mapping/fanout/workers 1/6, lanes 1/2/4/6, controls/windows 1–6, otherwise 1–5)
         required: true
         default: '1'
       source_sha:
@@ -129,6 +129,8 @@ jobs:
             [[ -z "$SOURCE_SHA" && "$SHARPLINK_MATRIX_REPETITIONS" =~ ^[48]$ ]]
           elif [[ "$MODE" == quic-mapping || "$MODE" == quic-fanout || "$MODE" == quic-workers ]]; then
             [[ -z "$SOURCE_SHA" && "$SHARPLINK_MATRIX_REPETITIONS" =~ ^(1|6)$ ]]
+          elif [[ "$MODE" == quic-lanes ]]; then
+            [[ -z "$SOURCE_SHA" && "$SHARPLINK_MATRIX_REPETITIONS" =~ ^[1246]$ ]]
           elif [[ "$MODE" == quic-controls || "$MODE" == quic-windows ]]; then
             [[ -z "$SOURCE_SHA" && "$SHARPLINK_MATRIX_REPETITIONS" =~ ^[1-6]$ ]]
           elif [[ "$MODE" == tcp-mixed || "$MODE" == tls13 || "$MODE" == tls13-bulk || "$MODE" == quic ]]; then
@@ -233,8 +235,12 @@ jobs:
             dll="$project/bin/Release/$tfm/SharpLink.Transport.Quic.Tests.dll"
             sha256sum "$dll" >> "$SHARPLINK_MATRIX_OUTPUT/benchmark.sha256"
             dotnet "$dll" smoke | tee "$SHARPLINK_MATRIX_OUTPUT/smoke-$tfm.log"
+            if [[ "$MODE" == quic-lanes ]]; then
+              dotnet "$dll" lanes-smoke | tee "$SHARPLINK_MATRIX_OUTPUT/lanes-$tfm.log"
+              grep -Fxq QUIC_LANES_SMOKE_PASS "$SHARPLINK_MATRIX_OUTPUT/lanes-$tfm.log"
+            fi
           done
-          if [[ "$MODE" == quic-controls || "$MODE" == quic-windows || "$MODE" == quic-compare || "$MODE" == quic-cohort || "$MODE" == quic-dedicated || "$MODE" == quic-shards || "$MODE" == quic-density || "$MODE" == quic-initial || "$MODE" == quic-batching || "$MODE" == quic-mapping || "$MODE" == quic-fanout || "$MODE" == quic-workers ]]; then
+          if [[ "$MODE" == quic-lanes || "$MODE" == quic-controls || "$MODE" == quic-windows || "$MODE" == quic-compare || "$MODE" == quic-cohort || "$MODE" == quic-dedicated || "$MODE" == quic-shards || "$MODE" == quic-density || "$MODE" == quic-initial || "$MODE" == quic-batching || "$MODE" == quic-mapping || "$MODE" == quic-fanout || "$MODE" == quic-workers ]]; then
             runner=(python3 -B "$project/run-netem.py"
                 --dll "$GITHUB_WORKSPACE/$project/bin/Release/net10.0/SharpLink.Transport.Quic.Tests.dll"
                 --mode p99 --rounds "$SHARPLINK_MATRIX_REPETITIONS")
@@ -250,6 +256,20 @@ jobs:
                 exit "$rc"
               fi
             }
+            if [[ "$MODE" == quic-lanes ]]; then
+              python3 -B "$project/test_quic_lanes.py"
+              if [[ "$SHARPLINK_MATRIX_REPETITIONS" == 1 ]]; then
+                python3 -B "$project/run-netem.py" --scenario lanes --mode smoke \
+                  --dll "$GITHUB_WORKSPACE/$project/bin/Release/net10.0/SharpLink.Transport.Quic.Tests.dll" \
+                  --output "$SHARPLINK_MATRIX_OUTPUT/lanes-smoke"
+              else
+                for concurrency in 16 64; do
+                  run_control --scenario lanes --sessions 3 --concurrency "$concurrency" \
+                    --output "$SHARPLINK_MATRIX_OUTPUT/lanes-$concurrency"
+                done
+              fi
+              exit "$failed"
+            fi
             if [[ "$MODE" == quic-batching ]]; then
               run_control --scenario batching --sessions 8 --concurrency 64 --count 3000 --warmup 30 \
                 --delay-ms 20 --loss-pct 0 --output "$SHARPLINK_MATRIX_OUTPUT/batching-64"
