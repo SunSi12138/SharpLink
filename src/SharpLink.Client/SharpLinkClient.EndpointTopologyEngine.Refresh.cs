@@ -87,14 +87,6 @@ internal sealed partial class SharpLinkClient
                 var token = _owner._shutdownCts.Token;
                 try
                 {
-                    // An initial batch can still roll back the source. Recheck ownership
-                    // after the batch settles before opening a replacement.
-                    if (_engine is null && _owner.PendingInitialBatch is { } initial)
-                    {
-                        _owner._beforeInitialRefreshWaitTestHook?.Invoke(initial);
-                        await initial.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-                    }
-
                     while (!token.IsCancellationRequested)
                     {
                         ClientConnection? source = null;
@@ -131,6 +123,16 @@ internal sealed partial class SharpLinkClient
 
                         if (source is not null)
                         {
+                            // Both serial and parallel initialization can still roll
+                            // back this member. Recheck ownership after that attempt
+                            // settles, including retries picked up by the same worker.
+                            if (_engine is null && Volatile.Read(ref _owner._connectTask) is { IsCompleted: false } initial)
+                            {
+                                _owner._beforeInitialRefreshWaitTestHook?.Invoke(initial);
+                                await initial.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                                continue;
+                            }
+
                             var origin = _owner.BeginCredentialAttempt();
                             try
                             {

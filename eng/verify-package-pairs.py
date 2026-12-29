@@ -113,6 +113,9 @@ def build(folder, feed, version, manifest, deps, *, host=False):
     project = folder / "Fixture.csproj"
     shutil.copyfile(FIXTURE / "SharpLink.ProtocolV2CrossVersion.csproj", project)
     shutil.copyfile((ABI_HOST if host else FIXTURE) / "Program.cs", folder / "Program.cs")
+    # Compile the same discoverable contract into both API 6 binaries, never into the ABI host.
+    if not host and version in (BASELINE, "4.1.0"):
+        shutil.copyfile(ROOT / "eng/package-pairs/SchemaProbe.cs", folder / "SchemaProbe.cs")
     # The assembly simple name is part of RpcAssemblyHash. Only the packages change
     # between peers, while their build directories and global caches remain distinct.
     assembly = "Check.AbiHost" if host else "Check.Contracts"
@@ -237,15 +240,16 @@ def verify_abi(host, plugin, version, candidate):
                          stderr=subprocess.STDOUT, timeout=20, **TEXT)
     print(f"ABI exit={abi.returncode}\n{abi.stdout}")
     if version in (BASELINE, candidate):
-        expected = f"ABI Registered {version} {ABI}"
+        schema = "original portable=False" if version == BASELINE else "enriched portable=True"
+        expected = [f"ABI Registered {version} {ABI}", f"ABI Schema {version} {schema} rpc=42"]
     else:
         require(version in ROLES.values(), f"Unknown historical version {version}")
         api, identity = OLD_ABI[version.split(".")[0]]
-        expected = (f"ABI IncompatibleManifest: Manifest compatibility mismatch: API {api}/6, Protocol 2/3, "
+        expected = [f"ABI IncompatibleManifest: Manifest compatibility mismatch: API {api}/6, Protocol 2/3, "
                     f"ABI '{identity}'/{ABI}, Generator '{version}'. "
                     "Action: delete stale generated outputs, then regenerate and rebuild this assembly "
-                    "with the SharpLink SDK version that matches the current Runtime.")
-    require(abi.returncode == 0 and abi.stdout.splitlines() == [expected],
+                    "with the SharpLink SDK version that matches the current Runtime."]
+    require(abi.returncode == 0 and abi.stdout.splitlines() == expected,
             f"Expected exact generated ABI decision for {version} on {candidate}")
 
 

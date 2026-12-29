@@ -88,10 +88,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var producerStarts = 0;
 
         var abandoned = NewOutput(ct, out var unusedInput);
-        var unused = abandoned.GetAsyncEnumerator(ct);
-        await unused.DisposeAsync();
-        await unused.DisposeAsync();
-        Ensure(!await unused.MoveNextAsync(), "An unused, closed reader cannot start the call.");
+        var unused = await CloseUnusedAsync(abandoned, ct);
         await RejectDynamicReplayAsync(abandoned);
         if (unusedInput is not null)
         {
@@ -126,6 +123,19 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             "Early exit releases logical ownership.");
         EnsureUnregisterReleased(await harness.Client.UnregisterAssemblyAsync(
             plugin.ContractAssembly, TimeSpan.Zero, ct), "early output close");
+
+        // The first DisposeAsync ValueTask can reference the compiler iterator and its duplex input.
+        // The JIT may keep the awaiter live until this frame returns. Collect in the caller with
+        // both the public reader and the output still reachable.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static async Task<IAsyncEnumerator<int>> CloseUnusedAsync(IAsyncEnumerable<int> output, CancellationToken token)
+        {
+            var reader = output.GetAsyncEnumerator(token);
+            await reader.DisposeAsync();
+            await reader.DisposeAsync();
+            Ensure(!await reader.MoveNextAsync(), "An unused, closed reader cannot start the call.");
+            return reader;
+        }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
         IAsyncEnumerable<int> NewOutput(CancellationToken token, out WeakReference? captured)

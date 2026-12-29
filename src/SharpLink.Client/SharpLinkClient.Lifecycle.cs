@@ -35,7 +35,7 @@ internal sealed partial class SharpLinkClient
                 // The initialization attempt belongs to the client. A caller may cancel only its
                 // WaitAsync below; shutdown remains the operation's lifetime boundary.
                 var origin = BeginCredentialAttempt();
-                if (_connectionPoolOptions.MaxConcurrentInitialConnections > 1)
+                if (_connectionPoolOptions.MaxConcurrentInitialConnections > 1 || _connectionPoolOptions.MinConnections > 1)
                     launch = new(TaskCreationOptions.RunContinuationsAsynchronously);
                 var initial = ConnectInitialAsync(CancellationToken.None, origin, launch?.Task);
                 (_connectTask, _initialCredential) = (initial, origin);
@@ -47,7 +47,8 @@ internal sealed partial class SharpLinkClient
             (connectTask, credential) = (_connectTask, _initialCredential);
         }
 
-        // Publish the shared task before parallel handshakes can trigger recovery or refresh.
+        // Publish the shared task before a multi-connection pool can receive
+        // a refresh, even if its first serial handshake completes inline.
         launch?.SetResult();
         return cancellationToken.CanBeCanceled
             ? new ValueTask(connectTask.WaitAsync(cancellationToken))

@@ -30,6 +30,7 @@ public sealed class Input
 #endif
 }
 
+#if !COMPATIBLE_ONLY
 [RpcContract, SharpLinkDiscoverable]
 public interface IRows : IService
 {
@@ -90,22 +91,18 @@ public sealed class Upload : IUpload
     }
 }
 
+#endif
+
 // Both changes are safe for old clients. The candidate accepts a superset
 // of the input values and emits a subset of the original result values.
 [RpcContract, SharpLinkDiscoverable]
 public interface ICompatible : IService
 {
     [NonCancellable] ValueTask<Input> ConvertAsync(Row input);
-#if CANDIDATE
-    [NonCancellable] ValueTask<Row> AddedAsync();
-#endif
 }
 
 [RpcService]
 public sealed class Compatible : ICompatible
 {
     public ValueTask<Input> ConvertAsync(Row input) => ValueTask.FromResult(new Input());
-#if CANDIDATE
-    public ValueTask<Row> AddedAsync() => ValueTask.FromResult(new Row());
-#endif
 }

@@ -21,6 +21,13 @@ public partial class SharpLinkServerInvocationTests
     public async Task StaticOneWayClosesSiblingBeforeRefundAndJoinsActiveCodec(
         bool peer, bool scoped, bool handlerFault)
     {
+        await CheckStaticOneWayDrainAsync(peer, scoped, handlerFault, queueContinuation: false);
+        await CheckStaticOneWayDrainAsync(peer, scoped, handlerFault, queueContinuation: true);
+    }
+
+    private static async Task CheckStaticOneWayDrainAsync(
+        bool peer, bool scoped, bool handlerFault, bool queueContinuation)
+    {
         const long id = 27;
         var timeout = TimeSpan.FromSeconds(10);
         var input = new Pipe();
@@ -41,7 +48,7 @@ public partial class SharpLinkServerInvocationTests
         using var provider = new ServiceCollection().BuildServiceProvider();
         var service = new OneWayInputService();
         using var releaseCodec = new ManualResetEventSlim();
-        var stub = new TwoInputOneWayStub(releaseCodec);
+        var stub = new TwoInputOneWayStub(releaseCodec, queueContinuation);
         await using var registration = scoped
             ? ServiceRegistration.CreatePerCall(typeof(OneWayInputService), stub,
                 provider.GetRequiredService<IServiceScopeFactory>(), _ => service, disposeService: true)
@@ -49,9 +56,10 @@ public partial class SharpLinkServerInvocationTests
         var dispatch = new PreparedServerDispatchFixture(harness.Server, connection, registration, methodId: 1);
         var manager = session.StreamManager;
 
-        // The synchronous continuation reaches input 1's credit callback before
-        // joining input 2. Only this invocation inherits the meter gate.
+        // The producer may return from SetResult before its continuation runs.
+        // Gate the real refund callback, independently of that producer.
         var refund = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var refundExited = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var releaseRefund = new ManualResetEventSlim();
         var gate = new AsyncLocal<bool>();
         using var listener = new MeterListener();
@@ -62,8 +70,8 @@ public partial class SharpLinkServerInvocationTests
         };
         listener.SetMeasurementEventCallback<long>((_, bytes, _, _) =>
         {
-            if (gate.Value && bytes > 0 && refund.TrySetResult() && !releaseRefund.Wait(timeout))
-                throw new TimeoutException("The first input refund did not resume.");
+            if (gate.Value && bytes > 0 && refund.TrySetResult())
+                refundExited.SetResult(releaseRefund.Wait(timeout));
         });
         listener.Start();
         Task? finish = null;
@@ -84,11 +92,17 @@ public partial class SharpLinkServerInvocationTests
                 stub.Finish(handlerFault);
             });
             await refund.Task.WaitAsync(timeout);
+            if (queueContinuation)
+                await finish.WaitAsync(timeout);
             await manager.DispatchChunkAsync(id, 2, new ReadOnlySequence<byte>(new byte[4]));
-            Ensure(stub.First.Calls == 1 && stub.Second.Calls == 1 && !finish.IsCompleted,
-                "A late sibling frame reached the user codec during the first refund.");
+            Ensure(stub.First.Calls == 1 && stub.Second.Calls == 1,
+                $"A late sibling frame reached the user codec during the first refund (first={stub.First.Calls}, second={stub.Second.Calls}).");
+            Ensure(!refundExited.Task.IsCompleted && !request.IsCompleted && !decoding.IsCompleted,
+                "The first refund, the OneWay request and the original decode must still be pending.");
             releaseRefund.Set();
+            Ensure(await refundExited.Task.WaitAsync(timeout), "The first input refund timed out before release.");
             await finish.WaitAsync(timeout);
+            await stub.ContinuationReturned.Task.WaitAsync(timeout);
 
             // The handler's continuation has returned. Dispatch is still held by
             // the already-entered codec, independently of remote StreamComplete.
@@ -158,9 +172,10 @@ public partial class SharpLinkServerInvocationTests
         }
     }
 
-    private sealed class TwoInputOneWayStub(ManualResetEventSlim release) : IRpcStub, IValueTaskSource
+    private sealed class TwoInputOneWayStub(ManualResetEventSlim release, bool queueContinuation) : IRpcStub, IValueTaskSource
     {
-        private ManualResetValueTaskSourceCore<bool> _handler;
+        private ManualResetValueTaskSourceCore<bool> _handler = new() { RunContinuationsAsynchronously = queueContinuation };
+        internal TaskCompletionSource ContinuationReturned { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource Suspended { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal OneWayInputCodec First { get; } = new();
         internal OneWayInputCodec Second { get; } = new(release);
@@ -198,7 +213,11 @@ public partial class SharpLinkServerInvocationTests
         public void OnCompleted(Action<object?> continuation, object? state, short token,
             ValueTaskSourceOnCompletedFlags flags)
         {
-            _handler.OnCompleted(continuation, state, token, flags);
+            _handler.OnCompleted(arg =>
+            {
+                try { continuation(arg); }
+                finally { ContinuationReturned.TrySetResult(); }
+            }, state, token, flags);
             Suspended.TrySetResult();
         }
     }

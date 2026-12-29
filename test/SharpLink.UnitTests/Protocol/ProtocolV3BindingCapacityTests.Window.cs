@@ -5,6 +5,7 @@ using SharpLink.Client;
 using SharpLink.Sdk;
 using SharpLink.Server;
 using SharpLink.UnitTests.Runtime;
+using static SharpLink.Testing.BindingCapacityFixture;
 
 namespace SharpLink.UnitTests.Protocol;
 

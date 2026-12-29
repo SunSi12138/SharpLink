@@ -66,6 +66,7 @@ public sealed partial class DynamicEndpointIntegrationTests
             await VerifyInitialPeerRollbackAsync(parallel: false, stopping: true);
             await VerifyInitialPeerRollbackAsync(parallel: true, stopping: true);
             await VerifyInitialPeerRollbackAsync(parallel: true, stopping: false);
+            await VerifyInitialPeerRollbackAsync(parallel: true, stopping: true, beforePoolStop: true);
         }
 
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
@@ -179,7 +180,7 @@ public sealed partial class DynamicEndpointIntegrationTests
             "The surviving or replacement peer could not accept a new reverse call.");
     }
 
-    private static async Task VerifyInitialPeerRollbackAsync(bool parallel, bool stopping)
+    private static async Task VerifyInitialPeerRollbackAsync(bool parallel, bool stopping, bool beforePoolStop = false)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(25));
         var ct = guard.Token;
@@ -212,11 +213,14 @@ public sealed partial class DynamicEndpointIntegrationTests
                     return;
                 staged.TrySetResult();
                 await fail.Task.WaitAsync(token);
-                throw failure;
+                if (!beforePoolStop)
+                    throw failure;
             })
             .AddService<IConnectionBehaviorService>(device).Build();
 
         var connect = client.ConnectAsync(ct).AsTask();
+        using var resume = new ManualResetEventSlim();
+        Task blocker = Task.CompletedTask;
         Task<int>? call = null;
         try
         {
@@ -231,8 +235,31 @@ public sealed partial class DynamicEndpointIntegrationTests
             {
                 call = peer.GetProxy<IConnectionBehaviorService>().SlowAsync(73, ct).AsTask();
                 await device.SlowUnaryStarted!.Task.WaitAsync(ct);
-                stop = client.StopPeerGracefullyAsync(TimeSpan.FromSeconds(12), ct).AsTask();
-                await pair.Forward.Server.Session.PeerTransport!.GoAwayReceived.WaitAsync(ct);
+                var grace = TimeSpan.FromSeconds(12);
+                if (beforePoolStop)
+                {
+                    // Stop closes admission before acquiring the registry gate.
+                    // Let the second dial return normally in exactly that interval.
+                    var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    blocker = Task.Run(() =>
+                    {
+                        lock (RegistryGate(Registry(client)))
+                        {
+                            held.TrySetResult();
+                            resume.Wait(ct);
+                        }
+                    }, ct);
+                    await held.Task.WaitAsync(ct);
+                    stop = Task.Run(async () => await client.StopPeerGracefullyAsync(grace, ct), ct);
+                    while (Volatile.Read(ref StopStarted(client)) == 0)
+                        await Task.Delay(1, ct);
+                    Ensure(!Volatile.Read(ref PoolStopping(client)), "stop passed the held registry gate");
+                }
+                else
+                {
+                    stop = client.StopPeerGracefullyAsync(grace, ct).AsTask();
+                    await pair.Forward.Server.Session.PeerTransport!.GoAwayReceived.WaitAsync(ct);
+                }
             }
 
             fail.TrySetResult();
@@ -241,10 +268,20 @@ public sealed partial class DynamicEndpointIntegrationTests
                 await connect.WaitAsync(ct);
                 throw new InvalidOperationException("The failed initial pool was published.");
             }
-            catch (SharpLinkException error) when (ReferenceEquals(error, failure)) { }
+            catch (SharpLinkException error) when (beforePoolStop
+                ? error.Code == SharpLinkErrorCode.ConnectionClosed : ReferenceEquals(error, failure))
+            { }
 
             if (call is not null)
             {
+                if (beforePoolStop)
+                {
+                    Ensure(!Volatile.Read(ref PoolStopping(client)) && first.Session.IsConnected &&
+                           !call.IsCompleted && !stop.IsCompleted,
+                        "rollback lost the first peer between stop admission and the pool snapshot");
+                    resume.Set();
+                    await pair.Forward.Server.Session.PeerTransport!.GoAwayReceived.WaitAsync(ct);
+                }
                 Ensure(first.State == ClientConnectionState.Draining && first.Session.IsConnected &&
                        !call.IsCompleted && !stop.IsCompleted,
                     "initial rollback disposed a connection already owned by graceful stop");
@@ -260,10 +297,24 @@ public sealed partial class DynamicEndpointIntegrationTests
         }
         finally
         {
+            resume.Set();
             fail.TrySetResult();
             release.TrySetResult();
+            await blocker.WaitAsync(ct);
             if (call is not null)
                 await ((Task)call).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
     }
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_assemblyRegistry")]
+    private static extern ref ClientAssemblyRegistry Registry(SharpLinkClient client);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_gate")]
+    private static extern ref Lock RegistryGate(ClientAssemblyRegistry registry);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_stopStarted")]
+    private static extern ref int StopStarted(SharpLinkClient client);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_poolStopping")]
+    private static extern ref bool PoolStopping(SharpLinkClient client);
 }

@@ -214,7 +214,9 @@ internal sealed partial class SharpLinkClient
     {
         lock (_poolGate)
         {
-            if ((retainForStop && _poolStopping) || !_connections.Remove(connection))
+            // Stop closes admission before it can acquire the assembly registry
+            // and pool gates. Initial dials can already fail in that interval.
+            if ((retainForStop && Volatile.Read(ref _stopStarted) != 0) || !_connections.Remove(connection))
                 return false;
             PublishReadySnapshotLocked();
             return true;
@@ -228,7 +230,10 @@ internal sealed partial class SharpLinkClient
     {
         lock (_poolGate)
         {
-            if (_poolStopping || !_connections.Remove(connection))
+            // Orderly retirement also yields to the original stop budget.
+            // A transport failure can still release waiters until the pool seals.
+            if (_poolStopping || (failure is null && Volatile.Read(ref _stopStarted) != 0) ||
+                !_connections.Remove(connection))
                 return false;
 
             PublishReadySnapshotLocked();

@@ -139,7 +139,9 @@ class PackagePairTests(unittest.TestCase):
 
     def test_abi_requires_the_expected_identity_and_explicit_result(self):
         for version in ("4.1.0", "4.0.0", "3.3.0", "3.2.0", "3.1.0", "3.0.0", "2.0.3"):
-            accepted = f'ABI Registered {version} {pairs["ABI"]}\n'
+            registration = f'ABI Registered {version} {pairs["ABI"]}\n'
+            schema = "original portable=False" if version == "4.0.0" else "enriched portable=True"
+            accepted = registration + f"ABI Schema {version} {schema} rpc=42\n"
             old = version == "2.0.3"
             identity = ("sharplink-2.0-api4-rpcchannel-codec-provider-v1" if old
                         else "sharplink-3.0-api5-prepared-contract-v1")
@@ -153,6 +155,8 @@ class PackagePairTests(unittest.TestCase):
                 pairs["verify_abi"]("host", "plugin", version, "4.1.0")
                 for status, text in ((1, expected), (0, wrong), (0, expected.replace(pairs["ABI"], "other")),
                                      (0, expected.replace(version, "0.0.0")), (0, expected + "other\n"),
+                                     (0, registration), (0, accepted.replace("rpc=42", "rpc=17")),
+                                     (0, accepted.replace(schema, "original portable=True")),
                                      (0, "ABI IncompatibleManifest: unrelated\n")):
                     result.returncode, result.stdout = status, text
                     with self.subTest(version=version, status=status, text=text), self.assertRaises(ValueError):

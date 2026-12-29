@@ -160,9 +160,10 @@ internal sealed partial class SharpLinkClient
                 else if (enumerator is not null && replacement &&
                     (control.Deadline.HasValue || cancellationToken.CanBeCanceled))
                 {
-                    // User disposal may block before returning a ValueTask. The
-                    // original call budget covers both entry and completion.
-                    var disposal = DisposeReplacementAsync(enumerator);
+                    // A live static stream can finish EOF synchronously. Isolate
+                    // the entry to module code and any already-aborted cleanup.
+                    // A pending receipt always waits under the original budget.
+                    var disposal = DisposeReplacementAsync(enumerator, deferEntry: aborted || lifetime is not null);
                     try
                     {
                         if (!aborted)
@@ -218,9 +219,10 @@ internal sealed partial class SharpLinkClient
         throw CreateDeadlineExceededException();
     }
 
-    private static async Task<bool> DisposeReplacementAsync<T>(IAsyncEnumerator<T> enumerator)
+    private static async Task<bool> DisposeReplacementAsync<T>(IAsyncEnumerator<T> enumerator, bool deferEntry)
     {
-        await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+        if (deferEntry)
+            await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         await enumerator.DisposeAsync().ConfigureAwait(false);
         return false;
     }
