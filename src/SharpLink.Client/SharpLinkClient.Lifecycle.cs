@@ -218,6 +218,12 @@ internal sealed partial class SharpLinkClient
                 ? CreateConnectionClosedException("Transport closed.", ex)
                 : ex);
         }
+        finally
+        {
+            // A detached Peer is no longer in the topology that handles EOF.
+            // Wake its existing cleanup owner without disposing from the reader.
+            session.PeerTransport?.NotifyPhysicalReaderStopped();
+        }
     }
 
     private async Task<Exception?> ProcessHandshakeAsync(RpcSession session, CancellationToken ct, CredentialAttempt? credential)
@@ -248,6 +254,7 @@ internal sealed partial class SharpLinkClient
             enableSessionRefresh: session.SupportsSessionRefreshReplacement,
             enableVersionCoordination: session.HandshakeVersionCoordinationPolicy != VersionCoordinationPolicy.Disabled,
             enablePeerRpc: session.SupportsPeerRpc,
+            enableBootstrapBindWindow: session.SupportsBootstrapBindWindow,
             role: RpcSessionRole.Client,
             requirePortableWireProfile: _protocolOptions.RequirePortableWireProfile);
         var handshakePreference = CaptureResponseCompressionPreference();
@@ -378,7 +385,19 @@ internal sealed partial class SharpLinkClient
             if (handshakeCompleted)
             {
                 if (handshakeException is null && offer.Desired.Length < declarations.Length)
-                    await BindOverflowAsync(session, manifest!, declarations, offer.Desired.Length, ct).ConfigureAwait(false);
+                {
+                    try
+                    {
+                        await BindOverflowAsync(session, manifest!, declarations, offer.Desired.Length, ct).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException error) when (!ct.IsCancellationRequested)
+                    {
+                        // A private Bind deadline or a failed transport ends this
+                        // dial. Only the outer handshake token can cancel it.
+                        handshakeException = session.PublishedFailure ??
+                            CreateConnectionClosedException("Connection closed during handshake binding.", error);
+                    }
+                }
                 if (handshakeException is SharpLinkException { Code: SharpLinkErrorCode.ProtocolViolation })
                     SharpLinkTelemetry.RecordProtocolFailure("client");
                 return handshakeException;

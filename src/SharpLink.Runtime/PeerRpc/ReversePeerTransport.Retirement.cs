@@ -19,6 +19,14 @@ internal sealed partial class ReversePeerTransport
     private const int LocalRetirement = 1, RemoteRetirement = 2;
     private int _retirementOwner;
 
+    // Only the physical dialer needs this signal. Keep EOF observable even
+    // when it arrives before the detached cleanup task starts.
+    private TaskCompletionSource? _physicalReaderStopped;
+    private TaskCompletionSource PhysicalReaderStopped => LazyInitializer.EnsureInitialized(
+        ref _physicalReaderStopped, static () => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+
+    internal void NotifyPhysicalReaderStopped() => PhysicalReaderStopped.TrySetResult();
+
     internal Task GoAwayReceived => _goAway.Task;
     internal void BeginLocalRetirement()
         => Interlocked.CompareExchange(ref _retirementOwner, LocalRetirement, 0);
@@ -43,6 +51,9 @@ internal sealed partial class ReversePeerTransport
     // the socket. Local shutdown still interrupts either kind of detached wait.
     internal async Task RetireAsync(CancellationToken shutdown)
     {
+        var readerStopped = PhysicalReaderStopped.Task;
+        if (readerStopped.IsCompleted)
+            return;
         using var grace = Volatile.Read(ref _retirementOwner) == RemoteRetirement
             ? null
             : new CancellationTokenSource(TimeSpan.FromSeconds(5), Physical.RuntimeContext.TimeProvider);
@@ -51,7 +62,11 @@ internal sealed partial class ReversePeerTransport
             : CancellationTokenSource.CreateLinkedTokenSource(grace.Token, shutdown, Physical.LifetimeToken);
         try
         {
-            await DrainAsync(stop.Token).ConfigureAwait(false);
+            var drain = DrainAsync(stop.Token);
+            if (!drain.IsCompleted && await Task.WhenAny(drain, readerStopped).ConfigureAwait(false) == readerStopped)
+                await stop.CancelAsync().ConfigureAwait(false);
+            // Join the canceled drain before handing the session to disposal.
+            await drain.ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
         catch (Exception error) when (error is SharpLinkException or IOException or SocketException or ObjectDisposedException)

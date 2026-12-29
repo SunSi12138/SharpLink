@@ -7,6 +7,7 @@ internal sealed class ListenerPeerOptions
     internal SharpLinkServer.ListenerPeerRegistry Registry { get; } = new();
     internal PeerInboundConcurrency? InboundConcurrency { get; set; }
     internal PeerDeadlinePropagation? Deadlines { get; set; }
+    internal SharpLinkRetryOptions? Retry { get; set; }
     internal List<SharpLinkInterceptorRegistration>? Interceptors { get; set; }
     internal ISharpLinkClientAuthenticator? Authenticator { get; set; }
     internal Func<IPeerSession, ValueTask>? Connected { get; set; }
@@ -41,6 +42,36 @@ public sealed partial class SharpLinkServerBuilder
     public SharpLinkServerBuilder UsePeerDeadlinePropagation()
     {
         Configure(() => ConfigurePeer().Deadlines ??= new());
+        return this;
+    }
+
+    /// <summary>
+    /// Enables Peer RPC and built-in retries for explicitly idempotent reverse unary calls.
+    /// Retries are disabled by default. Each logical call keeps its selected session and deadline.
+    /// </summary>
+    public SharpLinkServerBuilder UsePeerRetry() => UsePeerRetry(static _ => { });
+
+    /// <summary>
+    /// Enables Peer RPC and configures the listener's built-in retry policy for explicitly
+    /// idempotent reverse unary calls. Forward calls retain the dialer's own policy.
+    /// </summary>
+    /// <param name="configure">Updates the current settings once. Validated values are copied
+    /// before this method returns. The attempt limit includes the initial request.</param>
+    /// <remarks>
+    /// Attempts share the original deadline and physical session. A retry never reconnects
+    /// or selects another peer. OneWay and streaming calls are never replayed.
+    /// </remarks>
+    public SharpLinkServerBuilder UsePeerRetry(Action<SharpLinkRetryOptions> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        Configure(() =>
+        {
+            var retry = _peerOptions?.Retry?.CloneValidated() ?? new SharpLinkRetryOptions();
+            configure(retry);
+            EnsureMutable();
+            var snapshot = retry.CloneValidated();
+            ConfigurePeer().Retry = snapshot;
+        });
         return this;
     }
 
@@ -126,6 +157,14 @@ internal sealed partial class SharpLinkServer
                 .UseRequestTimeout()
                 .UseRuntime(_runtimeContext.ConfigurePeerRuntime)
                 .UseProtocol(reverse.ConfigureProtocol);
+            if (options.Retry is { } retry)
+                builder.UseRetry(target =>
+                {
+                    target.MaxAttempts = retry.MaxAttempts;
+                    target.InitialBackoff = retry.InitialBackoff;
+                    target.MaxBackoff = retry.MaxBackoff;
+                    target.JitterRatio = retry.JitterRatio;
+                });
             if (options.Authenticator is not null)
                 builder.UseAuthenticator(options.Authenticator);
             if (options.Interceptors is { } registrations)

@@ -8,7 +8,7 @@ export function request(method, params, id) {
 function result(reply, id) {
   assert.equal(reply.jsonrpc, '2.0');
   assert.equal(reply.id, id);
-  assert('result' in reply, JSON.stringify(reply));
+  assert('result' in reply, reply.error?.message ?? 'Expected a successful JSON-RPC response');
   return reply.result;
 }
 

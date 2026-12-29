@@ -103,7 +103,7 @@
 
 | 归属 | 范围 |
 | --- | --- |
-| 配置入口 | Client Builder：`DisableRequestTimeout`、`UseCircuitBreaker`、`UseEndpointAdmission`、`UseHeartbeat`、`UseHeartbeatInterval`、`UseHeartbeatTimeout`、`UseReconnectPolicy`、`UseRequestTimeout` ×2、`UseRetry` ×3；Server Builder：`UseHeartbeat`、`UseHeartbeatCheckInterval`、`UseHeartbeatTimeout`；MultiCluster Builder：`DisableRequestTimeout`、`UseRequestTimeout` ×2 |
+| 配置入口 | Client Builder：`DisableRequestTimeout`、`UseCircuitBreaker`、`UseEndpointAdmission`、`UseHeartbeat`、`UseHeartbeatInterval`、`UseHeartbeatTimeout`、`UseReconnectPolicy`、`UseRequestTimeout` ×2、`UseRetry` ×3；Server Builder：`UseHeartbeat`、`UseHeartbeatCheckInterval`、`UseHeartbeatTimeout`、`UsePeerRetry` ×2；MultiCluster Builder：`DisableRequestTimeout`、`UseRequestTimeout` ×2 |
 | Options/Policy 实例属性 | `SharpLinkRetryOptions`（全部 4 项）；`SharpLinkCircuitBreakerOptions`（全部 5 项）；`SharpLinkReconnectPolicy`（全部 6 项） |
 | 在线能力接口 | `ISharpLinkClientCircuitBreakerControl`、`ISharpLinkClientEndpointAdmissionControl`、`ISharpLinkClientHeartbeatControl`、`ISharpLinkClientReconnectControl`、`ISharpLinkClientRequestTimeoutControl`、`ISharpLinkClientRetryControl` |
 

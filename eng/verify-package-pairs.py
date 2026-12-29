@@ -194,7 +194,8 @@ def verify_capabilities(line, profile):
         # Fail closed on those as well as on any named 4.1-only capability.
         require(flags <= common, f"Unexpected capabilities in a 4.0 session: {flags - common}")
     else:
-        require(profile == "4.1" and "GoAwayRequestBound" in flags, "Expected a negotiated 4.1 GoAway bound")
+        require(profile == "4.1" and {"GoAwayRequestBound", "BootstrapBindWindow"} <= flags,
+                "Expected the 4.1 GoAway bound and bootstrap Bind window on TCP")
 
 
 def verify_pair(server, client, *, rejection=None, profile=None):

@@ -78,7 +78,8 @@ public partial class IntegrationBehaviorTests
                 await Task.Delay(1, ct);
             var competingTimer = dialerClock.HasActiveTimerAt(TimeSpan.FromSeconds(5).Ticks);
             var elapsed = longGrace ? TimeSpan.FromSeconds(6) : grace - TimeSpan.FromMilliseconds(1);
-            dialerClock.Advance(elapsed);
+            if (mode != "expiry")
+                dialerClock.Advance(elapsed);
             clock.Advance(elapsed);
             Ensure(!competingTimer && dialer.Session.IsConnected && reverse.ActiveCalls == 1 &&
                    reverse.LifecycleState == ServerConnectionLifecycleState.Draining &&
@@ -104,11 +105,20 @@ public partial class IntegrationBehaviorTests
             }
             else if (mode == "expiry")
             {
-                // No new grace period may start after a successful GoAway flush.
+                var lifetime = dialer.Session.LifetimeToken;
+                Ensure(!lifetime.IsCancellationRequested && ReadCreditTestField<int>(client, "_retiringPeers") == 1,
+                    "the detached dialer must be waiting for the reverse handler");
+                // Freeze the dialer and leave the handler blocked. Only the
+                // listener's original deadline can terminate this socket.
                 clock.Advance(TimeSpan.FromMilliseconds(1));
                 await listenerStop.WaitAsync(ct);
                 Ensure(physical.SessionTask.IsCompleted && Volatile.Read(ref device.Finished) == 0,
                     "the listener must force disconnect at its original deadline");
+                await WaitUntilAsync(() => lifetime.IsCancellationRequested &&
+                    ReadCreditTestField<int>(client, "_retiringPeers") == 0);
+                Ensure(!dialer.Session.IsConnected && dialerClock.GetTimestamp() == 0 &&
+                       Volatile.Read(ref device.Finished) == 0,
+                    "EOF must release the original detached session without local stop or handler completion");
             }
             else
             {

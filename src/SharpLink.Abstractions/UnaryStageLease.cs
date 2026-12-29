@@ -19,7 +19,21 @@ internal static class UnaryTerminalObservation
 // larger or changing the immutable metadata visible to an earlier Around stage.
 internal sealed class OutputInterceptorState(IDeadlineClaimSink? deadline, SharpLinkMetadata? metadata) : IDeadlineClaimSink
 {
-    internal SharpLinkMetadata? Metadata = metadata;
+    // Null is a valid replacement. The state itself marks a closed opening and
+    // cannot be confused with a metadata snapshot or reused by a later call.
+    private object? _metadata = metadata;
+    internal SharpLinkMetadata? Metadata => Volatile.Read(ref _metadata) as SharpLinkMetadata;
+
+    internal void Replace(SharpLinkMetadata? value)
+    {
+        // InvokeNext serializes writers under the lease gate. Only Close can
+        // race this write when the caller stops waiting for an async stage.
+        var current = Volatile.Read(ref _metadata);
+        if (!ReferenceEquals(current, this))
+            Interlocked.CompareExchange(ref _metadata, value, current);
+    }
+
+    internal void Close() => Interlocked.Exchange(ref _metadata, this);
     void IDeadlineClaimSink.TryClaimDeadline() => deadline?.TryClaimDeadline();
 }
 
@@ -142,7 +156,7 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
                     throw new InvalidOperationException("Only an outbound interceptor can replace metadata.");
                 _context = _context.WithMetadata(metadata);
                 if (_context.DeadlineSink is OutputInterceptorState output)
-                    output.Metadata = _context.Call.Metadata;
+                    output.Replace(_context.Call.Metadata);
             }
             _nextStage++;
             _liveStages[stage + 1] = true;

@@ -11,7 +11,8 @@ internal static class ProtocolV2ContractManifestNegotiation
         bool enableVersionCoordination = false,
         bool enablePeerRpc = false,
         RpcSessionRole role = RpcSessionRole.Client,
-        bool requirePortableWireProfile = false)
+        bool requirePortableWireProfile = false,
+        bool enableBootstrapBindWindow = false)
     {
         ArgumentNullException.ThrowIfNull(compressionProviders);
         var capabilities = ProtocolV2Negotiator.AlwaysImplementedCapabilities |
@@ -27,6 +28,8 @@ internal static class ProtocolV2ContractManifestNegotiation
             capabilities |= ProtocolV2Capabilities.PortableOnly;
         if (enablePeerRpc)
             capabilities |= ProtocolV2Capabilities.PeerBidirectionalRpc;
+        if (enableBootstrapBindWindow && !enablePeerRpc)
+            capabilities |= ProtocolV2Capabilities.BootstrapBindWindow;
         if (enableSessionRefresh)
             capabilities |= ProtocolV2Capabilities.SessionRefresh;
         if (enableVersionCoordination)

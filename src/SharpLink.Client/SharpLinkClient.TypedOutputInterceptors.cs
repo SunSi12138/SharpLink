@@ -60,32 +60,37 @@ internal sealed partial class SharpLinkClient
             // reaching the transport. Capture each forwarded replacement at next.
             var output = chain.HasResponseMessages
                 ? new OutputInterceptorState(context.DeadlineSink, context.Call.Metadata) : null;
-            var terminal = new TypedOutputTerminal<TRequest, TResponse, TStreams>(
-                this, method, requestCodec, responseCodec, streams, control, token);
-            var opening = InvokeTypedGeneratedAsync<TRequest, IAsyncEnumerable<TResponse>, TypedOutputTerminal<TRequest, TResponse, TStreams>>(
-                chain, request, requestCodec, output is null ? context : context with { DeadlineSink = output }, terminal);
             IAsyncEnumerable<TResponse> source;
-            if (opening.IsCompleted || (!control.Deadline.HasValue && !token.CanBeCanceled))
+            try
             {
-                source = await opening.ConfigureAwait(false);
-            }
-            else
-            {
-                var task = opening.AsTask();
-                outstanding = task;
-                source = await WaitForTypedOutputBoundaryAsync(task, control, clock, token).ConfigureAwait(false);
-                outstanding = null;
-            }
+                var terminal = new TypedOutputTerminal<TRequest, TResponse, TStreams>(
+                    this, method, requestCodec, responseCodec, streams, control, token);
+                var opening = InvokeTypedGeneratedAsync<TRequest, IAsyncEnumerable<TResponse>, TypedOutputTerminal<TRequest, TResponse, TStreams>>(
+                    chain, request, requestCodec, output is null ? context : context with { DeadlineSink = output }, terminal);
+                if (opening.IsCompleted || (!control.Deadline.HasValue && !token.CanBeCanceled))
+                {
+                    source = await opening.ConfigureAwait(false);
+                }
+                else
+                {
+                    var task = opening.AsTask();
+                    outstanding = task;
+                    source = await WaitForTypedOutputBoundaryAsync(task, control, clock, token).ConfigureAwait(false);
+                    outstanding = null;
+                }
 
-            EnsureLogicalCallProgress(control);
-            token.ThrowIfCancellationRequested();
-            if (source is null)
-                throw new SharpLinkException(SharpLinkErrorCode.Internal, "An intercepted RPC output stream was null.");
-            if (output is not null)
+                EnsureLogicalCallProgress(control);
+                token.ThrowIfCancellationRequested();
+                if (source is null)
+                    throw new SharpLinkException(SharpLinkErrorCode.Internal, "An intercepted RPC output stream was null.");
+                if (output is not null)
+                    context = context.WithMetadata(output.Metadata);
+            }
+            finally
             {
-                context = context.WithMetadata(output.Metadata);
-                // An earlier stage may retain its own context beyond the call.
-                output.Metadata = null;
+                // A retained outer context must not keep a downstream replacement,
+                // even when the opening fails or the caller leaves before next.
+                output?.Close();
             }
 
             // The stock dispatcher already arbitrates deadlines and cancellation while it

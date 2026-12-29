@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { request } from 'node:http';
+import { parseJson, stringifyJson } from './json.mjs';
 
 const host = '127.0.0.1';
 const port = Number(process.env.SHARPLINK_SAMPLE_PORT ?? 5088);
@@ -14,13 +15,13 @@ export async function post(message, status = 200, authenticated = true) {
   const headers = { 'Content-Type': 'application/json' };
   if (authenticated) headers.Authorization = 'Bearer ' + token;
   const response = await fetch('http://' + host + ':' + port + '/rpc', {
-    method: 'POST', headers, body: JSON.stringify(message),
+    method: 'POST', headers, body: stringifyJson(message),
     redirect: 'error', signal: AbortSignal.timeout(timeout),
   });
   const data = await response.text();
   assert.equal(response.status, status);
   assert(Buffer.byteLength(data) <= limit);
-  return data ? JSON.parse(data) : null;
+  return data ? parseJson(data) : null;
 }
 
 export function websocket(path = '/rpc/ws') {
@@ -87,7 +88,7 @@ class Peer {
   }
 
   send(message) {
-    this.frame(1, Buffer.from(JSON.stringify(message)));
+    this.frame(1, Buffer.from(stringifyJson(message)));
   }
 
   async receive(closing = false) {
@@ -117,7 +118,7 @@ class Peer {
       assert(length <= limit);
       parts.push(await this.read(size));
       if (final) {
-        const message = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(parts)));
+        const message = parseJson(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(parts)));
         assert.equal(message.jsonrpc, '2.0');
         return message;
       }

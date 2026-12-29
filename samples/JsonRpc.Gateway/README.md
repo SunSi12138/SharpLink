@@ -67,6 +67,27 @@ python3 -B python/client.py
 node node/client.mjs
 ```
 
+## 64 位整数
+
+在 Node.js 22+ 上运行完整的 64 位整数用例。样例按运行时能力检查 `JSON.parse` 的 `context.source` 和 `JSON.rawJSON`。Node.js 20 仍可使用普通报价、通知、流和回调。缺少任一能力时，遇到超出安全整数范围的 64 位整数（包括 Schema 中的 ID 和签名）会显式报错。没有原始数字文本时，部分舍入为大整数的浮点数也会触发此保护。
+
+[编解码模块](node/json.mjs) 保留安全整数的 `Number` 类型。读取超出 ±(2⁵³ − 1) 的 64 位十进制整数时返回 `BigInt`，含小数点或指数的数字仍按浮点数读取。发送时请直接传 `BigInt`，模块会写成 JSON 数字。若传入的 `Number` 会写成超出安全范围的无小数点、无指数整数，模块会拒绝发送，以免把已经舍入的值当作 ID。
+
+启动上面的默认网关后，保留客户端终端设置的环境变量。将下面的代码保存到本目录的 `receipt.mjs`，用 `node receipt.mjs` 运行。
+
+```js
+import { httpCall } from './node/rpc.mjs';
+import { post } from './node/wire.mjs';
+
+const receipt = await httpCall(post, 'IQuotes.ReceiptAsync', {
+  orderId: -9223372036854775808n,
+  quoteId: 18446744073709551615n,
+});
+console.log(receipt.OrderId, receipt.QuoteId);
+```
+
+`smoke.py` 在 HTTP、WebSocket 和两种 stdio 分帧上检查回执。在支持上述能力的运行时还会检查完整的 64 位边界值和 Schema。旧运行时会检查对大整数的拒绝行为。可单独运行 `node --test node/json.test.mjs` 检查整数、回调和通知。在仓库内运行时还会对照可移植线格式的 UInt64 向量。
+
 ## 接收服务器主动发起的请求
 
 另开一条连接到样例专用的 `/rpc/peer`。下面两个客户端在升级后直接等待消息，无须先调用报价服务。

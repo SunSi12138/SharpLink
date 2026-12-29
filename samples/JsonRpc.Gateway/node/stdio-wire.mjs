@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { parseJson, stringifyJson } from './json.mjs';
 
 const limit = 1024 * 1024;
 const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -13,7 +14,7 @@ class Stdio {
   }
 
   send(message) {
-    const body = Buffer.from(JSON.stringify(message));
+    const body = Buffer.from(stringifyJson(message));
     assert(body.length <= limit);
     const prefix = Buffer.from(`Content-Length: ${body.length}\r\n\r\n`);
     this.writer.write(Buffer.concat(this.framed ? [prefix, body] : [body, Buffer.from('\n')]));
@@ -44,14 +45,14 @@ class Stdio {
   }
 
   async receive() {
-    if (!this.framed) return JSON.parse(decoder.decode(await this.until('\n', limit)));
+    if (!this.framed) return parseJson(decoder.decode(await this.until('\n', limit)));
     const header = await this.until('\r\n\r\n', 8192 - 4);
     const match = /^Content-Length: ([1-9][0-9]*)$/.exec(header.toString('latin1'));
     assert(match, 'Expected a server Content-Length header');
     const size = Number(match[1]);
     assert(size <= limit, 'Oversized stdio body');
     while (this.buffer.length < size) await this.more();
-    return JSON.parse(decoder.decode(this.take(size)));
+    return parseJson(decoder.decode(this.take(size)));
   }
 
   async finish() {

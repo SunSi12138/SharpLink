@@ -127,11 +127,13 @@ class PackagePairTests(unittest.TestCase):
         verify = pairs["verify_capabilities"]
         common = "CAPABILITIES FlowControl, HealthCheck, ContractManifest"
         verify(common, "4.0")
-        verify(common + ", GoAwayRequestBound", "4.1")
-        for flag in ("DotNetExtensions", "PortableOnly", "SchemaEnumMembers", "GoAwayRequestBound"):
+        verify(common + ", GoAwayRequestBound, BootstrapBindWindow", "4.1")
+        for flag in ("DotNetExtensions", "PortableOnly", "SchemaEnumMembers", "GoAwayRequestBound",
+                     "BootstrapBindWindow"):
             with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "Unexpected capabilities"):
                 verify(common + ", " + flag, "4.0")
-        for line, profile in ((common, "4.1"), ("CAPABILITIES 32812", "4.0"), ("", "4.0")):
+        for line, profile in ((common, "4.1"), (common + ", GoAwayRequestBound", "4.1"),
+                              (common + ", BootstrapBindWindow", "4.1"), ("CAPABILITIES 32812", "4.0"), ("", "4.0")):
             with self.subTest(line=line), self.assertRaises(ValueError):
                 verify(line, profile)
 

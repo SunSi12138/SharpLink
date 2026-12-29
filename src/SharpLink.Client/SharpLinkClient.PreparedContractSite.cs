@@ -333,12 +333,15 @@ internal sealed partial class SharpLinkClient
                         prepared = await completion.ConfigureAwait(false);
                     }
                     catch (TimeoutException) { throw CreateDeadlineExceededException(); }
-                    catch (Exception error) when (forCall && WaitForReconnect && !start && operation.LostMember &&
+                    catch (Exception error) when (forCall && !start && operation.LostMember &&
                         IsRetirementFailure(error, cancellationToken) &&
-                        (cohort is null || Array.TrueForAll(cohort, static peer => peer.CanAcceptCalls)))
+                        (cohort is null
+                            ? WaitForReconnect || _client.ReadyConnectionCount != 0
+                            : Array.TrueForAll(cohort, static peer => peer.CanAcceptCalls)))
                     {
-                        // Overlapping cohorts must finish rollback before sharing
-                        // their surviving peers. Re-enter on the original budget.
+                        // Rollback has released the shared peers. A follower can now
+                        // bind its own Ready selection within the original deadline.
+                        // Only BindAcrossReconnectAsync waits for a future connection.
                         continue;
                     }
                     catch (SharpLinkException error) when (!start && automaticManifest is not null &&

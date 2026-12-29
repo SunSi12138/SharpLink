@@ -205,6 +205,30 @@ public class ProtocolV2NegotiatorTests
     }
 
     [Test]
+    public void BootstrapBindWindowNeedsTwoSupportingEndpointsWithoutPeerRpc()
+    {
+        var socket = ProtocolV2ContractManifestNegotiation.CreateImplementedPolicy(
+            8192, 2048, 4096, [], enableBootstrapBindWindow: true);
+        var serial = ProtocolV2ContractManifestNegotiation.CreateImplementedPolicy(8192, 2048, 4096, []);
+        var peer = ProtocolV2ContractManifestNegotiation.CreateImplementedPolicy(
+            8192, 2048, 4096, [], enablePeerRpc: true, enableBootstrapBindWindow: true);
+        var legacy = CreatePolicy(ProtocolV2Capabilities.ContractManifest);
+        var policies = new[] { (socket, true), (serial, false), (peer, false), (legacy, false) };
+        foreach (var (dialer, offerWindow) in policies)
+            foreach (var (listener, acceptWindow) in policies)
+            {
+                var offer = ProtocolV2Negotiator.CreateClientOffer(dialer, ProtocolV2Capabilities.ContractManifest, default);
+                var server = ProtocolV2Negotiator.NegotiateServer(offer, listener);
+                var client = ProtocolV2Negotiator.ValidateServerResponse(offer, server.Response, dialer);
+                Ensure(offer.RequiredCapabilities == ProtocolV2Capabilities.ContractManifest &&
+                    client.Capabilities == server.Options.Capabilities &&
+                    ((client.Capabilities & ProtocolV2Capabilities.BootstrapBindWindow) != 0) ==
+                        (offerWindow && acceptWindow),
+                    "Only two opt-in endpoints may use ordered bootstrap windows.");
+            }
+    }
+
+    [Test]
     public void VersionPolicyDeferralRequiresBilateralNegotiation()
     {
         var current = ProtocolV2ContractManifestNegotiation.CreateImplementedPolicy(

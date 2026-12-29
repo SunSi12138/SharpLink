@@ -193,17 +193,8 @@ internal sealed partial class RpcSession
                 _versionSessionAuthority = ack.Authority;
                 if (ack.Status == ContractBindStatus.Bound)
                 {
-                    // Registry cut can reach the peer before the original BindAck.
-                    if (IsPreparedBindingRetired(ack.BindingId))
+                    if (!AcceptBindingIncarnationLocked(ack.BindingId))
                         return ack with { Status = ContractBindStatus.Superseded, BindingId = 0, Target = default };
-                    var incarnation = ContractBindingWire.Incarnation(ack.BindingId);
-                    if (incarnation > 1)
-                    {
-                        // Reuse itself confirms prior incarnations are closed,
-                        // even if the lightweight notice is still in flight.
-                        MarkPreparedBindingRetiredThrough(ContractBindingWire.SlotIndex(ack.BindingId), incarnation - 1);
-                        RetirePreparedRoutes();
-                    }
                     var next = new PreparedContractRoute(this, ack);
                     if (canary is not null)
                     {
@@ -551,6 +542,22 @@ internal sealed partial class RpcSession
                 MarkPreparedBindingRetiredThrough(ContractBindingWire.SlotIndex(token), ContractBindingWire.Incarnation(token));
             RetirePreparedRoutes();
         }
+    }
+
+    // A registry cut can reach the peer before the original BindAck.
+    // Reuse also confirms that earlier incarnations are closed even if
+    // the lightweight invalidation notice is still in flight.
+    private bool AcceptBindingIncarnationLocked(long token)
+    {
+        if (IsPreparedBindingRetired(token))
+            return false;
+        var incarnation = ContractBindingWire.Incarnation(token);
+        if (incarnation > 1)
+        {
+            MarkPreparedBindingRetiredThrough(ContractBindingWire.SlotIndex(token), incarnation - 1);
+            RetirePreparedRoutes();
+        }
+        return true;
     }
 
     private void MarkPreparedBindingRetiredThrough(int slot, uint incarnation)

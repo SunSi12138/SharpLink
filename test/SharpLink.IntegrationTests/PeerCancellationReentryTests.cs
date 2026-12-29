@@ -7,11 +7,17 @@ public sealed class PeerCancellationReentryTests
     [Arguments(true)]
     public async Task RemoteCancelAllowsSynchronousPeerCallbackAndUnrelatedTraffic(bool reverse)
     {
+        await CheckCancellationAsync(reverse, forceStop: false);
+        await CheckCancellationAsync(reverse, forceStop: true);
+    }
+
+    private static async Task CheckCancellationAsync(bool reverse, bool forceStop)
+    {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var ct = guard.Token;
         var ready = new TaskCompletionSource<IPeerSession>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var hub = new Endpoint(1, ct);
-        var worker = new Endpoint(2, ct);
+        var hub = new Endpoint(1, ct, forceStop);
+        var worker = new Endpoint(2, ct, forceStop);
         var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
             .AddService<IPeerCancellation>(hub)
             .OnPeerConnected(peer => { ready.TrySetResult(peer); });
@@ -36,6 +42,34 @@ public sealed class PeerCancellationReentryTests
             var request = receiver.LastAcceptedRequestId;
             if (!receiver.CallCancellations.TryGetValue(request, out var state))
                 throw new InvalidOperationException("Missing call cancellation state before the wire Cancel.");
+
+            if (forceStop)
+            {
+                // Stop may run the cancellation source synchronously before it
+                // returns a ValueTask. Keep the test's release gate independent.
+                var stop = Task.Run(async () =>
+                {
+                    if (reverse)
+                        await client.StopAsync();
+                    else
+                        await server.StopAsync(TimeSpan.Zero);
+                });
+                await target.Reply.Task.WaitAsync(ct);
+                var limit = ServerShutdownPlan.Default.CleanupBudget + TimeSpan.FromSeconds(2);
+                await stop.WaitAsync(limit, ct);
+                while (receiver.ActiveCalls != 0 || receiver.CallCancellations.TryGetValue(request, out _))
+                    await Task.Delay(1, ct);
+                if (target.Exited.Task.IsCompleted || state.RequestId != request ||
+                    !state.InvocationToken.IsCancellationRequested ||
+                    state.Reason is not (ServerCallCancellationReason.ServerStopping or ServerCallCancellationReason.ConnectionClosed))
+                    throw new InvalidOperationException("Forced stop lost the callback's call generation or terminal.");
+                target.Release.TrySetResult();
+                await target.Exited.Task.WaitAsync(ct);
+                await pending.WaitAsync(ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                if (pending.IsCompletedSuccessfully || !pending.IsCompleted)
+                    throw new InvalidOperationException("The interrupted call must terminate without a result.");
+                return;
+            }
 
             caller.Cancel();
             try
@@ -80,7 +114,7 @@ public sealed class PeerCancellationReentryTests
         }
     }
 
-    private sealed class Endpoint(int id, CancellationToken guard) : IPeerCancellation
+    private sealed class Endpoint(int id, CancellationToken guard, bool forceStop) : IPeerCancellation
     {
         internal IPeerCancellation Other = null!;
         internal readonly TaskCompletionSource Registered = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -105,7 +139,7 @@ public sealed class PeerCancellationReentryTests
             try
             {
                 // Never pass the already cancelled parent token to this independent call.
-                var value = Other.PingAsync(CancellationToken.None).AsTask()
+                var value = forceStop ? id : Other.PingAsync(CancellationToken.None).AsTask()
                     .WaitAsync(TimeSpan.FromSeconds(10), guard).GetAwaiter().GetResult();
                 Reply.TrySetResult(value);
                 Release.Task.WaitAsync(guard).GetAwaiter().GetResult();

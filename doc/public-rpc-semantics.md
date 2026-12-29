@@ -94,7 +94,7 @@ SendPump 按已接收的帧原样发送，不在 transport emission 重采样或
 ### 契约可用性与双向权限
 
 - `RequireContract<T>()` 使契约绑定成为每条物理连接进入 Ready 的条件。认证通过后，必需契约缺失或不兼容会导致 `FailedPrecondition`。可选的 `RegisterContract<T>()` 允许远端暂缺该服务。需要主动等待一组契约时，使用 `WaitForContractsReadyAsync(contracts, timeout, token)`。
-- 握手只捎带满足[条数和双向字节预算](limits-and-tuning.md#握手绑定预算)的声明前缀。其余前向声明在协商后、Ready 前按需串行 Bind。握手中取得的授权只在对应物理会话和方向有效。
+- 握手只捎带满足[条数和双向字节预算](limits-and-tuning.md#握手绑定预算)的声明前缀。其余前向声明在协商后、Ready 前按需发送 Bind。双方协商 `BootstrapBindWindow` 时可在[握手补绑窗口](protocol-v3.md#握手补绑窗口)内连续发送。握手中取得的授权只在对应物理会话和方向有效。
 - [Peer RPC](rfc/4.0/RFC-002-peer-rpc.md) 要求两端协商。监听端启用 `EnablePeerRpc()`，拨号端通过服务端包的 `AddService<TContract>(instance)` 主动公开回调。反向调用使用独立的认证、服务清单、路由、准入与拦截设置。正向 Ready 不证明反向服务已经可用。
 - 监听端从 `server.Peers` 查找 `IPeerSession` 后用 `peer.GetProxy<T>()` 发起调用。按 `SessionId` 指向一条物理连接，按 `PeerId` 在同一认证主体的活跃连接中选择。断线后重新查找，旧代理不会自动迁移。
 

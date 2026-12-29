@@ -11,7 +11,7 @@
 - Share a runtime between listeners and dialers, including endpoints managed by dependency injection. Opt in to peer deadline propagation or wait for a replacement connection during automatic binding.
 - Select a service generation with request metadata and use a health policy to revert traffic. Calls already in progress retain their original generation.
 - Discover enum members, pull C# contracts with the CLI and use the optional `SharpLink.DynamicClient.Emit` package for dynamic DTOs on JIT hosts.
-- Bind matching reverse contracts during the Peer handshake. Configure inbound limits per authenticated identity.
+- Bind matching reverse contracts during the Peer handshake. Configure inbound limits per authenticated identity. Use `UsePeerRetry` to opt in to retries for idempotent reverse unary calls on the original connection.
 - Negotiate the portable wire profile, use explicit UTC timestamp and UUID types and choose newline or length framing for JSON-RPC over standard I/O.
 
 ### Changed

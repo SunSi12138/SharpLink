@@ -111,7 +111,9 @@ internal enum ProtocolV2Capabilities : ulong
     /// <summary>Requires each granted contract to be proven portable.</summary>
     PortableOnly = 1UL << 13,
     /// <summary>Negotiates an enforced last-accepted request bound on GoAway.</summary>
-    GoAwayRequestBound = 1UL << 15
+    GoAwayRequestBound = 1UL << 15,
+    /// <summary>Allows bounded, ordered Bind windows before the dialer publishes the session.</summary>
+    BootstrapBindWindow = 1UL << 16
 }
 
 /// <summary>Identifies why a client abandoned an active RPC call.</summary>

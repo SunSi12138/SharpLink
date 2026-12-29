@@ -584,14 +584,37 @@ internal sealed partial class ServerCallCancellationState : IDisposable
             _externalUsers++;
         }
 
+        var releaseUse = true;
         try
         {
-            TryCancel(reason);
+            // A shutdown or disconnect must reach its cleanup budget even if
+            // an application callback blocks. Module drain stays synchronous.
+            var shutdown = reason is ServerCallCancellationReason.ServerStopping or ServerCallCancellationReason.ConnectionClosed;
+            TryCancel(reason, signalCancellation: !shutdown, out var notify);
+            if (notify)
+            {
+                // CancelAsync publishes the token synchronously. As on the peer
+                // reader, transfer this generation's existing use to the callbacks.
+                var callbacks = _invocationCancellation!.CancelAsync();
+                if (!callbacks.IsCompletedSuccessfully)
+                {
+                    releaseUse = false;
+                    _ = ReleaseAfterCancellationAsync(CaptureLease(RequestId), callbacks);
+                }
+            }
         }
         finally
         {
-            ReleaseUse();
+            if (releaseUse)
+                ReleaseUse();
         }
+    }
+
+    private static async Task ReleaseAfterCancellationAsync(ServerCallCancellationLease lease, Task callbacks)
+    {
+        // User callback failures cannot replace the terminal already selected.
+        try { await callbacks.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing); }
+        finally { lease.ReleaseUse(); }
     }
 
     private void ReturnCore()

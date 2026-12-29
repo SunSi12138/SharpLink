@@ -26,7 +26,7 @@ public partial class RpcGenerator
         private readonly HashSet<string> _referenced;
         private readonly Dictionary<string, SharpPackSidecarModel> _sidecars;
         private readonly List<Node> _types = [];
-        private readonly Dictionary<(string Name, bool SharpPack), int> _indices = [];
+        private readonly Dictionary<(string Name, bool SharpPack, bool GeneratedNullable), int> _indices = [];
         private readonly List<(int Index, INamedTypeSymbol Type)> _enums = [];
         private int _nesting;
 
@@ -81,12 +81,15 @@ public partial class RpcGenerator
             return _types.Count - 1;
         }
 
-        private int Resolve(ITypeSymbol type, bool sharpPack = false)
+        private int Resolve(ITypeSymbol type, bool sharpPack = false, bool inlineFixed = false)
         {
             _cancellation.ThrowIfCancellationRequested();
             var typeName = GetTypeName(type);
             GeneratedCodecModel? factory = null;
-            if (!sharpPack)
+            // Fixed DTO members are written directly under the field tag. A
+            // standalone factory for the same CLR type (e.g. UnsafeBlit for
+            // Nullable<enum>) applies only where a codec is actually invoked.
+            if (!sharpPack && !inlineFixed)
             {
                 if (_referenced.Contains(typeName))
                     throw Unsupported(type, "the referenced codec publishes only an opaque identity");
@@ -104,7 +107,9 @@ public partial class RpcGenerator
             // (List<string> vs List<string?>), which the CLR codec identity intentionally erases.
             var name = type.WithNullableAnnotation(NullableAnnotation.None).ToDisplayString(FullyQualifiedNullableFormat)
                 .Replace("global::", "");
-            var key = (name, sharpPack);
+            // Validate the selected factory before reusing an inline node. A
+            // generated nullable wrapper has distinct framing from a fixed one.
+            var key = (name, sharpPack, factory?.Kind == GeneratedCodecKind.Nullable);
             if (_indices.TryGetValue(key, out var existing))
             {
                 if (existing < 0)
@@ -114,7 +119,7 @@ public partial class RpcGenerator
             if (++_nesting > 32)
                 throw new SchemaError("the schema exceeds 32 levels of type nesting");
             _indices.Add(key, -1);
-            var index = Add(Describe(type, name, sharpPack, factory));
+            var index = Add(Describe(type, name, sharpPack, factory, inlineFixed));
             if (type is INamedTypeSymbol { TypeKind: TypeKind.Enum } enumeration)
                 _enums.Add((index, enumeration));
             _indices[key] = index;
@@ -122,7 +127,8 @@ public partial class RpcGenerator
             return index;
         }
 
-        private Node Describe(ITypeSymbol type, string name, bool sharpPack, GeneratedCodecModel? factory)
+        private Node Describe(ITypeSymbol type, string name, bool sharpPack, GeneratedCodecModel? factory,
+            bool inlineFixed)
         {
             Wire? primitive = type.SpecialType switch
             {
@@ -148,13 +154,13 @@ public partial class RpcGenerator
             if (primitive is { } kind)
                 return new Node(name, kind, Portable: kind is not (Wire.DotNetDateTime or Wire.DotNetGuid));
             if (type is INamedTypeSymbol { EnumUnderlyingType: { } underlying })
-                return new Node(name, Wire.Enum, Resolve(underlying, sharpPack));
+                return new Node(name, Wire.Enum, Resolve(underlying, sharpPack, inlineFixed));
 
             if (DtoAnalysisState.TryGetCollection(type, out var collection, out var element, out var key, out var value))
             {
                 if (collection == GeneratedCodecKind.Nullable)
                 {
-                    var inner = Resolve(element!, sharpPack);
+                    var inner = Resolve(element!, sharpPack, inlineFixed);
                     if (sharpPack && !element!.IsUnmanagedType)
                         throw Unsupported(type, "only aligned scalar SharpPack nullable values are supported");
                     return new Node(name, sharpPack ? Wire.Nullable :
@@ -198,7 +204,14 @@ public partial class RpcGenerator
                 // The factory is shared by Box<string> and Box<string?>. Read
                 // the annotation from this construction while keeping the wire plan.
                 var (symbol, memberType) = ResolveMember(type, member.Name);
-                fields.Add(new Field(member.Name, Resolve(memberType), DtoAnalysisState.IsNullable(symbol, memberType),
+                var inlineFixed = member.Kind is GeneratedMemberKind.Fixed or GeneratedMemberKind.NullableFixed;
+                var nullable = DtoAnalysisState.IsNullable(symbol, memberType);
+                // Required null rejection is part of CodecHash. One CLR codec cannot
+                // enforce opposite policies at two uses of the same constructed DTO.
+                var rejectsNull = memberType.IsReferenceType && !nullable;
+                if (member.Required && rejectsNull != member.NonNullableReference)
+                    RequiredConflict ??= (name + "." + member.Name, rejectsNull);
+                fields.Add(new Field(member.Name, Resolve(memberType, inlineFixed: inlineFixed), nullable,
                     member.FieldId, member.Kind == GeneratedMemberKind.Complex, member.Required));
             }
             return new Node(name, factory.IsReferenceType ? Wire.GeneratedClass : Wire.GeneratedStruct, Fields: fields);

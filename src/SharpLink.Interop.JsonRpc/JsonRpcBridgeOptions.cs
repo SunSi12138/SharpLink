@@ -14,8 +14,12 @@ public enum JsonRpcStdioFraming
 /// <summary>Limits and authorization policy for a JSON-RPC gateway.</summary>
 public sealed class JsonRpcBridgeOptions
 {
-    /// <summary>Maximum UTF-8 size of an incoming JSON message, a normal outgoing message or a batch, in bytes.</summary>
+    /// <summary>Maximum size in bytes of each JSON message or batch and each intermediate SharpPack payload.</summary>
     /// <remarks>
+    /// The gateway checks incoming and normal outgoing UTF-8 JSON independently of each binary argument list,
+    /// result or stream item it encodes or forwards. For example, a string may fit in UTF-8 JSON but exceed
+    /// the same limit when encoded as UTF-16LE in SharpPack.
+    /// <para/>
     /// Standalone errors have a separate 16 KiB budget. Stream control and completion messages use the larger of
     /// this limit and 16 KiB. Allow at least <c>Math.Max(MaxJsonPayloadBytes, 16384)</c> bytes per
     /// outgoing JSON document in transport and client limits, plus any framing such as an NDJSON newline.

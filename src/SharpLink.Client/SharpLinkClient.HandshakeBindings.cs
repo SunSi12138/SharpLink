@@ -199,8 +199,11 @@ internal sealed partial class SharpLinkClient
         HandshakeBinding[] declarations, int start, CancellationToken ct)
     {
         // This session is negotiated, but not in the ready pool. Only this
-        // continuation owns its reader. Bind serially through normal session
-        // control so subsequent operations share the correct operation counter.
+        // continuation owns its reader. A window never straddles the required
+        // and optional groups or bypasses the per-frame checks.
+        HandshakeBinding[]? batch = null;
+        var usedWindow = false;
+        var windowed = (session.NegotiatedCapabilities & ProtocolV2Capabilities.BootstrapBindWindow) != 0;
         for (var i = start; i < declarations.Length; i++)
         {
             var item = declarations[i];
@@ -214,6 +217,19 @@ internal sealed partial class SharpLinkClient
                 if (item.Required)
                     throw item.RequiredFailure(ContractBindStatus.Full);
                 continue;
+            }
+            if (windowed && i + 1 < declarations.Length)
+            {
+                batch ??= new HandshakeBinding[RpcSession.BootstrapBindWindow.MaxCount];
+                var count = CollectBootstrapWindow(declarations, i, manifest, batch, session, out var end);
+                if (count >= 2)
+                {
+                    var window = new RpcSession.BootstrapBindWindow(session, batch.AsMemory(0, count));
+                    await window.RunAsync(ReadOverflowReplyAsync, ct, _logger).ConfigureAwait(false);
+                    usedWindow = true;
+                    i = end - 1;
+                    continue;
+                }
             }
             using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct, session.LifetimeToken);
             var pending = session.PrepareContractBindingAsync(item.Bind with { Methods = item.Methods },
@@ -236,6 +252,8 @@ internal sealed partial class SharpLinkClient
             if (ack.Status == ContractBindStatus.Bound)
                 session.MarkHandshakeBinding(ack);
         }
+        if (usedWindow)
+            session.ValidateBootstrapGrants(ct);
         foreach (var item in declarations)
         {
             if (!item.Required)
@@ -243,6 +261,33 @@ internal sealed partial class SharpLinkClient
             if (!session.TryCaptureHandshakeRoute(item.Bind.Contract, item.Bind.Hash, out _))
                 throw item.RequiredFailure(ContractBindStatus.Superseded);
         }
+    }
+
+    private static int CollectBootstrapWindow(HandshakeBinding[] declarations, int start,
+        ProtocolV2ContractManifest manifest, HandshakeBinding[] batch, RpcSession session, out int end)
+    {
+        var count = 0;
+        var requestBytes = 0;
+        var replyBytes = 0;
+        var capacity = session.NormalFramePayloadCapacity;
+        for (end = start; end < declarations.Length && count < batch.Length; end++)
+        {
+            var item = declarations[end];
+            if (item.Required != declarations[start].Required)
+                break;
+            if (!item.Required && !manifest.Contracts.ContainsKey(item.Bind.Contract))
+                continue;
+            if (!ContractBindingWire.FitsColdBind(item.Methods.Length, capacity) ||
+                item.ResponseBytes > session.NegotiatedMaxFramePayloadBytes)
+                break;
+            requestBytes += ProtocolV3Constants.HeaderBytes + ContractBindingWire.BindBytes + item.Methods.Length * 16;
+            replyBytes += ProtocolV3Constants.HeaderBytes + item.ResponseBytes;
+            if (requestBytes > RpcSession.BootstrapBindWindow.MaxBytesPerDirection ||
+                replyBytes > RpcSession.BootstrapBindWindow.MaxBytesPerDirection)
+                break;
+            batch[count++] = item;
+        }
+        return count;
     }
 
     private SharpLinkException ReadBootstrapGoAway(RpcSession session, ProtocolV2FrameFlags flags,
@@ -256,7 +301,8 @@ internal sealed partial class SharpLinkClient
         return new SharpLinkException(error.Code, error.DetailCode, error.Message);
     }
 
-    private async Task ReadOverflowReplyAsync(RpcSession session, CancellationToken ct)
+    private async Task ReadOverflowReplyAsync(RpcSession session, CancellationToken ct,
+        RpcSession.BootstrapBindWindow? window = null)
     {
         var reader = session.Input;
         while (true)
@@ -274,7 +320,10 @@ internal sealed partial class SharpLinkClient
                     switch (header.Type)
                     {
                         case ContractBindingWire.BindAck:
-                            session.OnContractBindAck(header.RequestId, payload);
+                            if (window is null)
+                                session.OnContractBindAck(header.RequestId, payload);
+                            else
+                                window.Receive(header.RequestId, payload, ct);
                             received = true;
                             return;
                         case ContractBindingWire.InventoryQuery or ContractBindingWire.Coordination:

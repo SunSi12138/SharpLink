@@ -7,7 +7,7 @@ using SharpLink.Server;
 
 namespace SharpLink.UnitTests.Protocol;
 
-public sealed class ProtocolV3BindingCapacityTests
+public sealed partial class ProtocolV3BindingCapacityTests
 {
     [Test]
     public void BindingLimitsAreValidatedAndCopiedIndependently()

@@ -13,6 +13,15 @@ public partial class RpcGenerator
         defaultSeverity: DiagnosticSeverity.Error,
         isEnabledByDefault: true);
 
+    private static readonly DiagnosticDescriptor RequiredSchemaConflictRule = new(
+        id: "SHARPLINK069",
+        title: "Required member null policy conflicts with the generated codec",
+        messageFormat: "Schema omitted for '{0}' because required member '{1}' {2} null here but the shared CLR codec {3} it " +
+            "(use separate DTO types for different null policies)",
+        category: "SharpLink.Generator",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
     private static void RegisterSchemaOutput(
         IncrementalGeneratorInitializationContext context,
         IncrementalValuesProvider<RpcInterfaceModel?> interfaces,
@@ -56,6 +65,14 @@ public partial class RpcGenerator
                         throw new SchemaError("the interface must be a valid [RpcContract]");
                     var schema = new SchemaBuilder(generation, integration, spc.CancellationToken);
                     var document = schema.Encode(symbol, contract);
+                    if (schema.RequiredConflict is { } conflict)
+                    {
+                        spc.ReportDiagnostic(Diagnostic.Create(RequiredSchemaConflictRule,
+                            symbol.Locations.FirstOrDefault(), symbol.Name, conflict.Member,
+                            conflict.RejectsNull ? "rejects" : "accepts",
+                            conflict.RejectsNull ? "accepts" : "rejects"));
+                        continue;
+                    }
                     entries.Add((contract.FullName, document, schema.IsPortable));
                     if (schema.WithEnumMembers is { } detailed)
                         enriched.Add((contract.FullName, detailed));
@@ -121,6 +138,7 @@ public partial class RpcGenerator
         private const int MaximumBytes = 256 * 1024;
 
         internal bool IsPortable => _types.All(static type => type.Portable);
+        internal (string Member, bool RejectsNull)? RequiredConflict { get; private set; }
         internal string? WithEnumMembers { get; private set; }
 
         internal string Encode(INamedTypeSymbol symbol, RpcInterfaceModel contract)

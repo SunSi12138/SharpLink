@@ -19,6 +19,7 @@ internal sealed partial class SharpLinkServer
             enableSessionRefresh: session.SupportsSessionRefreshReplacement,
             enableVersionCoordination: session.HandshakeVersionCoordinationPolicy != VersionCoordinationPolicy.Disabled,
             enablePeerRpc: session.SupportsPeerRpc,
+            enableBootstrapBindWindow: session.SupportsBootstrapBindWindow,
             role: RpcSessionRole.Server,
             requirePortableWireProfile: _protocolOptions.RequirePortableWireProfile);
         var reader = session.Input;

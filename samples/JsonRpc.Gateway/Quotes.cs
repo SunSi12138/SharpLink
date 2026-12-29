@@ -9,6 +9,8 @@ public interface IQuotes : IService
 {
     ValueTask<int> TotalAsync(int units, int cents, CancellationToken cancellationToken);
 
+    ValueTask<QuoteReceipt> ReceiptAsync(long orderId, ulong quoteId, CancellationToken cancellationToken);
+
     [Oneway, NonCancellable]
     ValueTask MarkAsync(int marker);
 
@@ -28,6 +30,12 @@ public interface IQuoteClient : IService
     ValueTask Accepted(int cents);
 }
 
+public sealed class QuoteReceipt
+{
+    [RpcMember(1)] public long OrderId { get; set; }
+    [RpcMember(2)] public ulong QuoteId { get; set; }
+}
+
 [RpcService]
 public sealed class Quotes : IQuotes
 {
@@ -40,6 +48,9 @@ public sealed class Quotes : IQuotes
             throw new SharpLinkException(SharpLinkErrorCode.InvalidArgument, "Invalid units or price.");
         return ValueTask.FromResult(units * cents);
     }
+
+    public ValueTask<QuoteReceipt> ReceiptAsync(long orderId, ulong quoteId, CancellationToken cancellationToken)
+        => ValueTask.FromResult(new QuoteReceipt { OrderId = orderId, QuoteId = quoteId });
 
     public ValueTask MarkAsync(int marker)
     {

@@ -6,6 +6,97 @@ public sealed partial class DynamicEndpointIntegrationTests
 {
     [Test]
     [NotInParallel]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task FirstCallUsesReadyReplacementAfterOverlappingCohortRollsBack(bool balanced)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var clock = new ManualTimeProvider();
+        var closeStream = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gateway = new JsonGateway();
+        await using var stable = await TcpServerScope.StartAsync("a", clock);
+        var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback).UseTimeProvider(clock)
+            .ReplaceService<IConnectionBehaviorService>(new ConnectionBehaviorService { ContinueSlowRange = closeStream.Task })
+            .ReplaceService<IJsonGateway>(gateway);
+        var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
+        await using var server = listener.Build();
+        await server.StartAsync(ct);
+        await using var client = (SharpLinkClient)SharpLinkClientBuilder.Create().DisableRequestTimeout()
+            .UseTimeProvider(clock).RequireContract<IConnectionBehaviorService>()
+            .UseEndpoints([Endpoint("a", stable.Port, "blue"), Endpoint("b", port, "green")],
+                SharpLinkTransportFactories.Sockets())
+            .UseEndpointSelector(new IdSelector("b"))
+            .UseCluster(options =>
+            {
+                options.MinReadyEndpoints = 2;
+                options.MaxConnections = 2;
+                options.MaxConnectionsPerEndpoint = 1;
+            }).Build();
+        await client.ConnectAsync(ct);
+        await client.WaitForReadinessAsync(2, ct);
+        var peers = client.GetVersionConnections();
+        Ensure(peers.Single(p => p.EndpointId == "a").TryGetConnection(out var survivor), "stable session");
+        Ensure(peers.Single(p => p.EndpointId == "b").TryGetConnection(out var source), "source session");
+        var initialBindings = survivor.Session.PreparedBindingCount;
+        await using var stream = client.GetProxy<IConnectionBehaviorService>()
+            .SlowRangeAsync(2, 0, ct).GetAsyncEnumerator(ct);
+        Ensure(await stream.MoveNextAsync() && stream.Current == 0, "stream pinned on the source");
+
+        var old = client.CreateProxy<IJsonGateway>(new RpcProxyOptions
+        {
+            BalancePreparedEndpoints = true,
+            RequireExplicitPreparation = true
+        });
+        var staged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var receipts = 0;
+        ((SharpLinkClient.PreparedContractSite)old.Channel).BeforePublishingPreparationForTests = (_, token) =>
+        {
+            if (Interlocked.Increment(ref receipts) == 1)
+                return ValueTask.CompletedTask;
+            staged.TrySetResult();
+            return new ValueTask(release.Task.WaitAsync(token));
+        };
+        try
+        {
+            var original = old.PrepareAsync(TimeSpan.FromSeconds(5), ct).AsTask();
+            await staged.Task.WaitAsync(ct);
+            await server.PublishDesiredSessionAsync(new() { MaxFramePayloadBytes = 128 * 1024 },
+                SharpLinkSessionRolloutMode.RollingRefresh, ct);
+            await WaitUntilAsync(() => client.GetVersionConnections().Any(p => p.EndpointId == "b" &&
+                p.TryGetConnection(out var peer) && !ReferenceEquals(peer, source)), TimeSpan.FromSeconds(5));
+            var current = client.GetVersionConnections();
+            Ensure(current.Single(p => p.EndpointId == "a").TryGetConnection(out var same) &&
+                ReferenceEquals(survivor, same), "the old and new cohorts share one session");
+            Ensure(current.Single(p => p.EndpointId == "b").TryGetConnection(out var replacement) &&
+                !source.CanAcceptCalls && source.Session.IsConnected, "only the stream keeps the old session alive");
+
+            var service = balanced
+                ? client.CreateProxy<IJsonGateway>(new RpcProxyOptions { BalancePreparedEndpoints = true }).Service
+                : client.GetProxy<IJsonGateway>();
+            var first = service.AddAsync(20, 22).AsTask();
+            Ensure(client.ContractPrepareWaitersForDiagnostics == 2 && !first.IsCompleted &&
+                replacement.Session.ContractBindOperationForDiagnostics == 0, "the caller waits for rollback");
+            release.TrySetResult();
+            var failure = await CaptureSharpLinkException(original.WaitAsync(ct));
+            Ensure(failure.Code == SharpLinkErrorCode.Unavailable, "explicit preparation retains its original selection");
+            Ensure(await first.WaitAsync(ct) == 42 && gateway.AddCalls == 1, "one dispatch on the replacement");
+            Ensure(survivor.Session.PreparedBindingCount == initialBindings + (balanced ? 1 : 0) &&
+                replacement.Session.ContractBindOperationForDiagnostics == 1 &&
+                client.ContractPrepareWaitersForDiagnostics == 0, "only the new selection retains grants");
+        }
+        finally
+        {
+            release.TrySetResult();
+            closeStream.TrySetResult();
+        }
+        Ensure(await stream.MoveNextAsync() && stream.Current == 1 && !await stream.MoveNextAsync(),
+            "the original stream survives cohort rollback");
+    }
+
+    [Test]
+    [NotInParallel]
     [Arguments(false, false)]
     [Arguments(false, true)]
     [Arguments(true, false)]

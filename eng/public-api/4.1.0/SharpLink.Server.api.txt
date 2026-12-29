@@ -149,6 +149,8 @@ namespace SharpLink.Server
         public SharpLink.Server.SharpLinkServerBuilder UsePeerAuthenticator(SharpLink.Abstractions.ISharpLinkClientAuthenticator authenticator) { }
         public SharpLink.Server.SharpLinkServerBuilder UsePeerDeadlinePropagation() { }
         public SharpLink.Server.SharpLinkServerBuilder UsePeerInboundConcurrency(int maxConcurrentCallsPerPeer, int maxActivePeers = 1024) { }
+        public SharpLink.Server.SharpLinkServerBuilder UsePeerRetry() { }
+        public SharpLink.Server.SharpLinkServerBuilder UsePeerRetry(System.Action<SharpLink.Client.SharpLinkRetryOptions> configure) { }
         public SharpLink.Server.SharpLinkServerBuilder UseProtocol(System.Action<SharpLink.Runtime.SharpLinkProtocolOptions> configure) { }
         public SharpLink.Server.SharpLinkServerBuilder UseResponseCompressionPolicy(SharpLink.Abstractions.SharpLinkCompressionSendPolicy policy) { }
         public SharpLink.Server.SharpLinkServerBuilder UseRpcSessionFlush(int flushSizeThreshold, System.TimeSpan maxLatency) { }

@@ -32,6 +32,7 @@ public sealed class JsonGateway : IJsonGateway
     internal readonly TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal int Observed;
     internal int AddCalls;
+    internal int LabelCalls;
     internal TaskCompletionSource<string>? HeldLabel;
 
     public ValueTask<int> AddAsync(int left, int right)
@@ -42,6 +43,7 @@ public sealed class JsonGateway : IJsonGateway
 
     public ValueTask<string> LabelAsync(string value, int number, SharpLinkCallContextValue context = default)
     {
+        Interlocked.Increment(ref LabelCalls);
         if (HeldLabel is not { } held)
             return ValueTask.FromResult($"{value}/{number}/{context.Authentication?.Subject}/{context.Metadata?[0].Value}");
         Started.TrySetResult();
@@ -273,6 +275,25 @@ public sealed partial class JsonRpcGatewayTests
         Check(result.GetArrayLength() == 2);
         Check(result[0].GetProperty("id").GetInt32() == 8 && Error(result[0]) == -32001);
         Check(result[1].GetProperty("result").GetInt32() == 42 && service.Observed == 35);
+    }
+
+    [Test]
+    public async Task JsonAndBinaryArgumentBudgetsAreIndependent()
+    {
+        const int limit = 1024;
+        var service = new JsonGateway();
+        await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions { MaxJsonPayloadBytes = limit });
+        gateway.RegisterService<IJsonGateway>(service);
+
+        var oversized = Label.Replace("abc", new string('x', 600), StringComparison.Ordinal);
+        Check(Encoding.UTF8.GetByteCount(oversized) < limit);
+        Check(Error(await CallAsync(gateway, oversized)) == -32004);
+        Check(service.LabelCalls == 0);
+
+        // The JSON and the UTF-16LE argument each fit, though their combined size exceeds the limit.
+        var smaller = Label.Replace("abc", new string('x', 400), StringComparison.Ordinal);
+        Check((await CallAsync(gateway, smaller)).TryGetProperty("result", out _));
+        Check(service.LabelCalls == 1);
     }
 
     [Test]

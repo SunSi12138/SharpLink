@@ -158,6 +158,8 @@ gateway.RegisterService<IQuotes>(quotes);
 
 `list` 无参数，`get` 也接受 `"params":["IQuotes"]`。参数重复、缺失或多余时，查询返回 `-32602`。
 
+网关将 `contractId`、`methodId`、`signatureHash` 和业务 `Int64`、`UInt64` 值写成 JSON 数字。读取时应保留完整的 64 位整数。JavaScript 的 `Number` 只能保证 ±(2⁵³ − 1) 范围内的整数精确，先用普通 `JSON.parse` 再转 `BigInt` 可能已丢失低位。[Node.js 样例](../samples/JsonRpc.Gateway/README.md#64-位整数) 用 `JSON.parse` 的 `context.source` 读取原始整数，用 `JSON.rawJSON` 写回未加引号的十进制数字。
+
 默认返回 4.0 客户端可解码的文档。需要枚举成员名和值时，4.1 客户端可在本次 `get` 请求中指定 `includeEnumMembers`，或按位置发送 `"params":["IQuotes",true]`。
 
 ```json
@@ -262,7 +264,11 @@ static async Task<int> AskAsync(ISharpLinkPeerRegistry peers, string subject, Ca
 
 默认每条消息或整个批次上限为 1 MiB，深度 32，批次最多 32 项。每个双向会话默认最多有 64 个并发请求、8 条活动流和 32 个待完成回调，每条流的窗口为 16。未设置 `ConfigureAdmission` 时，分派器允许 256 个并发调用。自定义时可使用 [SharpLink 准入策略](admission-control.md)，网关默认独立计数。需要合并原生配额时请配置 [共享准入](#与原生调用共享准入配额)。
 
-`MaxJsonPayloadBytes` 按 UTF-8 字节数限制输入、普通输出和整个批次的 JSON 内容。为保证小额度下仍能报告失败，单独发送的错误响应（含批次级错误）有独立的 16 KiB 上限，`$/stream/complete`、`$/stream/cancel` 和 `$/stream/credit` 的上限取配置值和 16 KiB 中的较大值。批次内各项错误仍计入批次总量。
+`MaxJsonPayloadBytes` 分别限制两种表示的字节数。网关按 UTF-8 计算输入消息、普通输出消息和整个批次的 JSON 大小。同一上限还适用于网关编码或转发的每份 SharpPack 二进制载荷，包括参数、返回值和流项。两种表示各自检查，大小不相加。
+
+例如，传给 `LabelAsync(string value, int number)` 的 60 万个 ASCII 字符和一个整数可放进默认的 1 MiB JSON 消息。生成的字符串编码采用 UTF-16LE，仅字符内容就占 1,200,000 字节，因此网关会在调用业务方法前返回 `-32004`。
+
+为保证小额度下仍能报告失败，单独发送的错误响应（含批次级错误）有独立的 16 KiB 上限，`$/stream/complete`、`$/stream/cancel` 和 `$/stream/credit` 的上限取配置值和 16 KiB 中的较大值。批次内各项错误仍计入批次总量。
 
 请将代理和客户端接收单个 HTTP 响应体或重组后 WebSocket 文本消息的上限至少设为 `Math.Max(MaxJsonPayloadBytes, 16384)` 字节。若传输层还计入分帧开销，请另留相应空间。例如配置为 4 KiB 时，接收方应允许 16 KiB 的 JSON 内容。按整行计数的 NDJSON 读取器还需为网关写入的换行符预留 1 字节，共 16,385 字节。
 

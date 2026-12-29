@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { checkReceipts } from './receipts.mjs';
 import { RpcClient } from './rpc.mjs';
 import { withGateway } from './stdio-wire.mjs';
 
 await withGateway(process.argv.slice(2), async wire => {
   const peer = new RpcClient(wire);
+  await checkReceipts((method, params) => peer.call(method, params));
   peer.notify('IQuotes.MarkAsync', [123]);
   assert.equal(await peer.call('IQuotes.WaitForMarkAsync', [123]), 123);
   peer.on('Client.Discount', ({ subtotal }) => peer.call('IQuotes.TotalAsync', [1, Math.floor(subtotal / 2)]));

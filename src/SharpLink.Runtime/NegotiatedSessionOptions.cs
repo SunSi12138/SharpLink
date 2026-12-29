@@ -56,6 +56,7 @@ internal static class RpcSessionProtocolRules
         ProtocolV2Capabilities.DotNetExtensions |
         ProtocolV2Capabilities.PortableOnly |
         ProtocolV2Capabilities.GoAwayRequestBound |
+        ProtocolV2Capabilities.BootstrapBindWindow |
         ContractBindingWire.CoordinationCapability | ContractBindingWire.TargetDeclarationCapability |
         ContractBindingWire.OfferAdmissionCapability | ContractBindingWire.PolicyDeferralCapability;
 

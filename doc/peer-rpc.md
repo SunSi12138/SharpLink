@@ -23,7 +23,7 @@ dotnet run --project samples/PeerRpc/PeerRpc.csproj
 
 ## 启用双向调用
 
-拨号端用 `SharpLinkClientBuilder.AddService<ISensor>(sensor)` 注册反向服务。监听端用 `SharpLinkServerBuilder.AddService<IHub>(hub)` 注册正向服务，再调用 `EnablePeerRpc()` 或 `OnPeerConnected(...)`。监听端配置 `UsePeerAuthenticator(...)`、`AddPeerInterceptor(...)`、`UsePeerInboundConcurrency(...)` 或 `UsePeerDeadlinePropagation()` 也会启用 Peer 协商。只在监听端调用 `AddService` 不会开启反向调用。
+拨号端用 `SharpLinkClientBuilder.AddService<ISensor>(sensor)` 注册反向服务。监听端用 `SharpLinkServerBuilder.AddService<IHub>(hub)` 注册正向服务，再调用 `EnablePeerRpc()` 或 `OnPeerConnected(...)`。监听端配置 `UsePeerAuthenticator(...)`、`AddPeerInterceptor(...)`、`UsePeerInboundConcurrency(...)`、`UsePeerRetry(...)` 或 `UsePeerDeadlinePropagation()` 也会启用 Peer 协商。只在监听端调用 `AddService` 不会开启反向调用。
 
 双方都启用后，[Protocol v3](protocol-v3.md) 才会协商反向调用能力。拨号端至少要注册一个反向服务，单独配置验证器或拦截器不会发起协商。只有一端启用时，仍可使用正向 RPC。监听端没有启用 Peer 时，访问 `server.Peers` 会抛出 `NotSupportedException`。
 
@@ -121,6 +121,23 @@ dialer.AddPeerInterceptor(SharpLinkInterceptorRegistration.ResponseMessages<int>
 示例把正向调用的 `CancellationToken` 和 `call.ParentDeadline` 分别传给反向方法。前者传播取消，后者限制子调用的剩余时间。只传截止时间不会传递取消令牌。反向代理的单次请求响应调用（Unary）默认超时为 30 秒。方法上指定的超时会替代默认值，可以长于 30 秒。流式调用和 OneWay 默认不套用这个时长，需用方法超时、父调用截止时间或取消令牌限制等待。传入父调用截止时间后，子调用还受父调用剩余时间限制。
 
 反向调用支持单次响应、OneWay、输入流、输出流、双工流和多个具名输入流。用 `await foreach` 消费输出流，手动取得枚举器时应在提前退出时释放它。长时间运行的服务需要主动观察取消令牌。OneWay 没有业务完成确认。双向调用共享物理带宽和连接故障，避免让两个处理器持有同一把业务锁互相等待。
+
+## 为反向调用启用重试
+
+4.1 的 `SharpLinkServerBuilder.UsePeerRetry()` 让监听端对标记了 `[Idempotent]` 的反向 Unary 调用启用[内置重试](resilience.md)。默认关闭。启用后，遇到 `Unavailable` 或 `ConnectionClosed` 时最多尝试 3 次，包含首次请求。要调整次数和退避时间，可在构建监听端之前配置。
+
+```csharp
+listener.UsePeerRetry(options =>
+{
+    options.MaxAttempts = 2;
+    options.InitialBackoff = TimeSpan.FromMilliseconds(25);
+    options.MaxBackoff = TimeSpan.FromMilliseconds(100);
+});
+```
+
+- 参数在配置时校验并复制。`MaxAttempts` 的范围是 1 到 10。拨号端的正向调用单独用 `UseRetry` 配置。
+- 每次尝试和退避都消耗同一次调用的剩余时间。取消令牌可中止退避。流、OneWay 和未声明幂等的 Unary 只发送一次。
+- 通过 `IPeerEndpoint` 调用时只在开始时选择一次会话。重试不会切到同一身份的另一条连接，也不会新建连接。断连后原调用可能已经执行，只有业务允许重复执行时才应标记 `[Idempotent]`。
 
 ## 让重入调用共享截止时间
 
