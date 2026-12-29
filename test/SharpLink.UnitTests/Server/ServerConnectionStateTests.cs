@@ -11,6 +11,79 @@ namespace SharpLink.UnitTests.Server;
 public class ServerConnectionStateTests
 {
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task VersionControlWaitsOnlyForANegotiatedBootstrapManifest(bool manifest)
+    {
+        var state = CreateState(static () => { }, capabilities: manifest
+            ? ProtocolV2Capabilities.ContractManifest : ProtocolV2Capabilities.None);
+        try
+        {
+            Ensure(!state.VersionControlReady, "no version requests before authentication");
+            Ensure(state.MarkReady(new SharpLinkAuthenticationContext("peer")), "authenticated Ready transition");
+            Ensure(state.VersionControlReady == !manifest, "only negotiated manifests delay version requests");
+            if (manifest)
+                state.MarkBootstrapManifestQueued();
+            Ensure(state.VersionControlReady, "the bootstrap permits version requests");
+            state.MarkDraining();
+            Ensure(!state.VersionControlReady, "drain closes the same gate");
+        }
+        finally { await state.CloseAsync(); }
+    }
+
+    [Test]
+    public async Task EarlierIdleNotificationCannotCompleteANewerPeerOneWayDrain()
+    {
+        var state = CreateState(static () => { });
+        Ensure(state.MarkReady(null), "peer connection ready");
+        state.BeginPeerOneWay();
+        state.EndPeerOneWay();
+        // Replay just the notification following the first decrement. No
+        // waiter existed then, so the original notification had no effect.
+        Action delayed = state.TrySignalPeerOneWayDrained;
+        state.BeginPeerOneWay();
+        try
+        {
+            state.MarkDraining();
+            var drain = state.WaitForPeerOneWayAsync(CancellationToken.None);
+            Ensure(!drain.IsCompleted, "second notification must keep GoAway pending");
+            delayed();
+            Ensure(!drain.IsCompleted, "an earlier idle interval released a newer OneWay dispatch");
+            state.EndPeerOneWay();
+            await drain.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally { await state.CloseAsync(); }
+    }
+
+    [Test]
+    public async Task EarlierIdleNotificationCannotReleaseServicesOwnedByANewerCall()
+    {
+        var state = CreateState(static () => { });
+        Ensure(state.MarkReady(null), "peer connection ready");
+        Ensure(state.TryAcquireCall(1), "first dispatch");
+        state.ReleaseCall();
+        // The first zero was observed while Ready. Delay its signal until
+        // another physical owner has acquired the only slot and drain starts.
+        Action delayed = state.TrySignalCallsDrained;
+        Ensure(state.TryAcquireCall(1), "second dispatch");
+        try
+        {
+            state.MarkDraining();
+            delayed();
+            await state.CloseAsync();
+            Ensure(state.ActiveCalls == 1 && !state.ServiceCleanupTask.IsCompleted,
+                "a stale release completed the reverse drain and connection service cleanup");
+        }
+        finally
+        {
+            state.ReleaseCall();
+            await state.CloseAsync();
+        }
+        await state.ServiceCleanupTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(state.ActiveCalls == 0, "the final owner must complete the drain");
+    }
+
+    [Test]
     public async Task LifecycleShouldPublishAuthenticationAndCloseOnce()
     {
         var disconnectCount = 0;
@@ -504,7 +577,8 @@ public class ServerConnectionStateTests
 
     private static ServerConnectionState CreateState(
         Action disconnect,
-        CancellationToken serverToken = default)
+        CancellationToken serverToken = default,
+        ProtocolV2Capabilities capabilities = ProtocolV2Capabilities.None)
     {
         var input = new Pipe();
         var output = new Pipe();
@@ -518,7 +592,7 @@ public class ServerConnectionStateTests
                 return ValueTask.CompletedTask;
             });
         var session = new RpcSession(transport, RpcSessionTestFixture.ServerOptions());
-        RpcSessionTestFixture.CompleteHandshake(session);
+        RpcSessionTestFixture.CompleteHandshake(session, capabilities);
         return new ServerConnectionState(
             session,
             new RpcSessionGeneratedServerBridge(session),

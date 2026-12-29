@@ -111,7 +111,8 @@ internal sealed partial class SharpLinkClient
             : bytes > session.NegotiatedMaxFramePayloadBytes
                 ? $"A BindAck for {methodCount} methods requires {bytes} bytes, exceeding the negotiated " +
                     $"frame payload limit of {session.NegotiatedMaxFramePayloadBytes} bytes."
-                : "The server could not grant this binding. Check binding slots, method route capacity and the BindAck frame limit.";
+                : "The server could not grant this binding. Check binding slots, method route capacity, " +
+                    "the BindAck frame limit and the server send queue.";
         return SharpLinkResourceExhaustion.Create(SharpLinkResourceExhaustion.PreparedBindingCapacity, message);
     }
 

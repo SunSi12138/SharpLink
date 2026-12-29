@@ -22,15 +22,28 @@ internal sealed partial class SharpLinkServer
         {
             try
             {
+                var token = connection.ConnectionToken;
+                var physicalPeer = connection.Session.PeerTransport is not null;
                 if (connection.PeerSession is { } peer)
+                    await peer.InitiateGoAwayAsync(cancellationToken: token).ConfigureAwait(false);
+                else
                 {
-                    await peer.InitiateGoAwayAsync(cancellationToken: connection.ConnectionToken).ConfigureAwait(false);
-                    return;
+                    // The reverse handshake may still be running while the
+                    // listener already owns accepted forward notifications.
+                    if (physicalPeer)
+                        await connection.WaitForPeerOneWayAsync(token).ConfigureAwait(false);
+                    await connection.Session.SendGoAwayAsync(
+                        connection.LastAcceptedRequestId,
+                        SharpLinkErrorCode.Unavailable,
+                        "Server is draining.").ConfigureAwait(false);
                 }
-                await connection.Session.SendGoAwayAsync(
-                    connection.LastAcceptedRequestId,
-                    SharpLinkErrorCode.Unavailable,
-                    "Server is draining.").ConfigureAwait(false);
+
+                // A reverse OneWay has no wire reply. Even a simultaneous
+                // GoAway can precede its handler's completion. The dialer
+                // retires the socket after its own drain. Stop's existing
+                // deadline cancels this wait through the connection token.
+                if (physicalPeer)
+                    await connection.SessionTask.WaitAsync(token).ConfigureAwait(false);
             }
             catch (Exception exception) when (
                 exception is SharpLinkException or System.IO.IOException or ObjectDisposedException or OperationCanceledException)

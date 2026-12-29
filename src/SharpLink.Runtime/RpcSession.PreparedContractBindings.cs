@@ -38,7 +38,7 @@ internal sealed partial class RpcSession
     {
         internal PreparedContractRoute Route = route;
         internal readonly HandshakeMethod[] Methods = methods;
-        internal RpcHash128 VerifiedOwner;
+        internal readonly long OriginalToken = route.Token;
     }
     private uint[]? _preparedBindingRetiredThrough;
     private bool _preparedBindingReleasePending;
@@ -90,6 +90,23 @@ internal sealed partial class RpcSession
             throw new SharpLinkException(SharpLinkErrorCode.Unavailable,
                 "No prepared private binding on the selected physical Session.");
 
+    // An independent view can finish publishing after its own verified
+    // candidate has taken over. A normal rebind creates a new SchemaBinding
+    // and must never satisfy the earlier preparation, even for the same hash.
+    internal PreparedContractRoute? FindPublishedPreparation(ContractBindAck receipt, bool schema)
+    {
+        lock (_preparedBindingGate)
+        {
+            if (!TryGetBindingLocked(receipt.Contract, schema, out var route) ||
+                route.Hash != receipt.Hash || !route.IsOpenOn(this))
+                return null;
+            if (route.Token == receipt.BindingId && route.Target == receipt.Target)
+                return route;
+            return schema && _schemaBindings![receipt.Contract].OriginalToken == receipt.BindingId
+                ? route : null;
+        }
+    }
+
     internal PreparedContractRoute? FindSchemaRoute(long contract, RpcHash128 hash)
     {
         lock (_preparedBindingGate)
@@ -104,12 +121,19 @@ internal sealed partial class RpcSession
     {
         EnsureContractBindingReady(RpcSessionRole.Client);
         cancellationToken.ThrowIfCancellationRequested();
+        // No packet or operation has been published. An impossible declaration
+        // must not enter the ambiguous-send failure path that retires the peer.
+        if (bind.Methods is { Length: > 0 } declared &&
+            !ContractBindingWire.FitsColdBind(declared.Length, NormalFramePayloadCapacity))
+            throw SharpLinkResourceExhaustion.Create(SharpLinkResourceExhaustion.PreparedBindingCapacity,
+                "The method signatures exceed the Bind method, frame or ordinary send queue limit.");
         // A user-supplied clock can fail to create the timer. Acquire no binding
         // control until the cancellation budget is fully constructed.
         using var timer = new ContractBindingTimer(RuntimeContext.TimeProvider, logger);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(LifetimeToken, timer.Token, cancellationToken);
         var ct = timeout.Token;
         PendingContractBind pending;
+        PreparedContractRoute? upgrade;
         ulong operation;
         while (true)
         {
@@ -129,8 +153,9 @@ internal sealed partial class RpcSession
                         _preparedBindings.TryGetValue(bind.Contract, out var primary) &&
                         primary.CanaryOwner == bind.Hash && !bind.Hash.IsEmpty)
                         bind = bind with { Expected = primary.Target };
+                    upgrade = schema && canary is null ? CaptureSchemaUpgradeLocked(ref bind, schemaMethods) : null;
                     pending = new PendingContractBind(bind, queuePreparation, schema);
-                    operation = BeginContractBindLocked(pending, resuming, localModule, canary, schema);
+                    operation = BeginContractBindLocked(pending, resuming, localModule, canary, schema, upgrade);
                     break;
                 }
                 settled = (_bindingControlSettled ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
@@ -170,13 +195,8 @@ internal sealed partial class RpcSession
                     if (canary is not null)
                     {
                         TryGetBindingLocked(ack.Contract, schema, out var source);
-                        if ((canary.RequiredPair is null || MatchesTypedCandidateLocked(ack.Contract, canary.RequiredPair)) &&
-                            canary.TryPublish(source, next))
-                        {
-                            if (schema)
-                                _schemaBindings![ack.Contract].VerifiedOwner = next.CanaryOwner;
-                        }
-                        else
+                        if (canary.RequiredPair is { } pair && !MatchesTypedCandidateLocked(ack.Contract, pair) ||
+                            !canary.TryPublish(source, next))
                         {
                             // The primary, caller or watcher changed while the reply was
                             // in flight. Release only this grant before freeing the slot.
@@ -185,14 +205,18 @@ internal sealed partial class RpcSession
                             ack = ack with { Status = ContractBindStatus.Superseded, BindingId = 0, Target = default };
                         }
                     }
+                    else if (upgrade is not null && !TryLinkRediscoveredSchema(upgrade, next))
+                    {
+                        // A retirement invalidated the captured subset. Never overwrite
+                        // later local state. Return only the receipt from this exchange.
+                        prior = next;
+                        drained = next.Retire();
+                        ack = ack with { Status = ContractBindStatus.Superseded, BindingId = 0, Target = default };
+                    }
                     else
                     {
                         if (TryGetBindingLocked(ack.Contract, schema, out prior))
-                        {
-                            if (schema)
-                                LinkRediscoveredSchema(_schemaBindings![ack.Contract], next, schemaMethods);
                             drained = prior.Retire();
-                        }
                         if (schema)
                             (_schemaBindings ??= [])[ack.Contract] = new(next, schemaMethods ?? []);
                         else
@@ -225,7 +249,7 @@ internal sealed partial class RpcSession
     }
 
     private ulong BeginContractBindLocked(PendingContractBind pending, VersionCoordinationChange? resuming,
-        SharpLinkDynamicModule? localModule, CanaryBind? canary, bool schema)
+        SharpLinkDynamicModule? localModule, CanaryBind? canary, bool schema, PreparedContractRoute? upgrade)
     {
         canary?.Caller.ThrowIfCancellationRequested();
         var bind = pending.Bind;
@@ -253,7 +277,7 @@ internal sealed partial class RpcSession
             throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "A private Bind is already pending.");
         TryGetBindingLocked(bind.Contract, schema, out var current);
         if (current?.Candidate is not null ||
-            schema && canary is null && current?.Generation.Watcher is not null ||
+            schema && canary is null && upgrade is null && current?.Generation.Watcher is not null ||
             schema && canary is not null && (canary.RequiredPair is { } partner
                 ? !MatchesTypedCandidateLocked(bind.Contract, partner)
                 : _preparedBindings.TryGetValue(bind.Contract, out _)) ||

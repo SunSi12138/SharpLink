@@ -44,6 +44,7 @@ internal sealed partial class SharpLinkClient
         private readonly ClientProxyRegistration _schema;
         private readonly PreparedContractSite _binding;
         private readonly ContractPreparation _shared;
+        private WeakReference<PreparedGeneration>? _validated;
 
         // Leave the dispatcher's own pin empty. Every remote dispatch (including the first
         // read of a stream) checks the exact pin returned by the shared binding operation.
@@ -76,7 +77,7 @@ internal sealed partial class SharpLinkClient
             if (Volatile.Read(ref _shared.Ready) is { } ready &&
                 ready.TryGetReadyPinnedConnection(out var pinned) && _owner.IsPreparationConnectionCurrent(pinned))
             {
-                _owner.ValidateRemoteContractOnConnection(_schema, pinned.Session, pinnedSchema: true);
+                ValidatePinned(ready, pinned.Session);
                 return ready;
             }
 
@@ -89,8 +90,23 @@ internal sealed partial class SharpLinkClient
             var site = await _binding.BindForCallAsync(deadline, cancellationToken).ConfigureAwait(false);
             if (!site.TryGetReadyPinnedConnection(out var connection))
                 throw PreparedBindingSite.Unavailable();
-            _owner.ValidateRemoteContractOnConnection(_schema, connection.Session, pinnedSchema: true);
+            ValidatePinned(site, connection.Session);
             return site;
+        }
+
+        // Readiness can be shared with a static proxy or another discovered
+        // view. Only this view's own successful validation can cross a later
+        // catalog change. Reuse the site's weak generation handle.
+        private void ValidatePinned(PreparedBindingSite site, RpcSession session)
+        {
+            if (site.SchemaPin is not { } pin || !pin.TryGetTarget(out var generation))
+                throw PreparedBindingSite.Unavailable();
+            var prior = Volatile.Read(ref _validated);
+            var known = ReferenceEquals(pin, prior) ||
+                prior is not null && prior.TryGetTarget(out var original) && ReferenceEquals(original, generation);
+            _owner.ValidateRemoteContractOnConnection(_schema, session, known ? generation : null);
+            if (!known)
+                Volatile.Write(ref _validated, pin);
         }
     }
 

@@ -65,7 +65,12 @@ public sealed partial class JsonRpcBridgeDispatcher
 
             var hasId = request.TryGetProperty("id", out var id);
             if (!request.TryGetProperty("method", out var name))
-                return send is not null && TryCompleteCallback(id, request) ? null : InvalidRequest();
+            {
+                if (send is null || !TryCompleteCallback(id, request, out var cancelled)) return InvalidRequest();
+                if (cancelled is not null)
+                    await SendAsync(default, transport, () => PublishLateCancellation(cancelled)).ConfigureAwait(false);
+                return null;
+            }
             var key = hasId ? IdKey(id) : null;
             if (name.ValueKind != JsonValueKind.String || (hasId && key is null)
                 || request.TryGetProperty("result", out _) || request.TryGetProperty("error", out _))

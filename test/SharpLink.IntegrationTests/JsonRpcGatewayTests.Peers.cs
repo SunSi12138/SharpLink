@@ -332,12 +332,12 @@ public sealed partial class JsonRpcGatewayTests
         }
     }
 
-    private static JsonRpcBridgeDispatcher PeerGateway() => new(new JsonRpcBridgeOptions
+    private static JsonRpcBridgeDispatcher PeerGateway(int capacity = 1) => new(new JsonRpcBridgeOptions
     {
         Authenticator = SharpLinkAuthenticator.CreateServer((_, _) => ValueTask.FromResult(
             SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext("device", "fleet", ["read"])))),
-        MaxPendingCallbacks = 1,
-        MaxActiveStreams = 1,
+        MaxPendingCallbacks = capacity,
+        MaxActiveStreams = capacity,
         StreamWindow = 1
     });
 

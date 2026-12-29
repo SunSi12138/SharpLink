@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish or reuse a gateway, start it on an ephemeral port and exercise both clients."""
+"""Publish or reuse the gateway and exercise local registration and remote TCP mounting."""
 import argparse
 import os
 from pathlib import Path
@@ -42,17 +42,20 @@ def ready_port(server, log):
     raise TimeoutError("Gateway did not announce its loopback address")
 
 
-def exercise(gateway, log, node):
+def exercise(gateway, log, node, *, mount=False, require_aot=False):
     if not gateway.is_file():
         raise FileNotFoundError(gateway)
     command = (["dotnet"] if gateway.suffix.lower() == ".dll" else []) + [str(gateway)]
     token = secrets.token_urlsafe(32)
     env = dict(os.environ, SHARPLINK_SAMPLE_PORT="0", SHARPLINK_SAMPLE_TOKEN=token)
     with log.open("wb") as output:
-        server = subprocess.Popen(command, cwd=gateway.parent, stdout=output, stderr=subprocess.STDOUT, env=env)
+        server = subprocess.Popen([*command, "--mount"] if mount else command, cwd=gateway.parent,
+                                  stdout=output, stderr=subprocess.STDOUT, env=env)
     try:
         env["SHARPLINK_SAMPLE_PORT"] = ready_port(server, log)
-        clients = [
+        if require_aot and "JSONRPC_MOUNT DynamicCodeSupported=False" not in log.read_text(encoding="utf-8"):
+            raise RuntimeError("Expected the mounted gateway to run without dynamic code")
+        clients = [[sys.executable, "-B", "python/mounted.py"]] if mount else [
             [sys.executable, "-B", "python/quickstart.py"],
             [node, "node/quickstart.mjs"],
             [sys.executable, "-B", "python/peer.py"],
@@ -99,6 +102,7 @@ def main():
         root = Path(folder)
         gateway = args.gateway.resolve() if args.gateway else publish(root / "publish", args.aot, args.no_restore)
         exercise(gateway, root / "gateway.log", node)
+        exercise(gateway, root / "mount.log", node, mount=True, require_aot=args.aot)
     print("JSONRPC_SMOKE_OK")
 
 

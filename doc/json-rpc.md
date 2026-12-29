@@ -218,7 +218,7 @@ gateway.RegisterService<IQuotes>(quotes);
 服务端 → {"jsonrpc":"2.0","method":"$/stream/complete","params":{"streamId":"st:1","count":2}}
 ```
 
-- 打开流的请求得到确认后，原请求 ID 可以复用。后续只用 `streamId` 管理该流。检查从 0 开始的 `seq` 和最终 `count`，并检查完成通知中可选的 `params.error`。
+- 打开流的请求得到确认后，原请求 ID 可以复用。后续只用 `streamId` 管理该流。同一连接上的流发送方应为每条流分配新标识，避免延迟送达的取消或信用消息影响新流。检查从 0 开始的 `seq` 和最终 `count`，并检查完成通知中可选的 `params.error`。
 - `StreamWindow` 同时决定初始信用和未使用信用的上限。每发送一项扣减一个信用，客户端消费后再补充正整数额度。没有信用时暂停发送。超额补充会取消该流。
 - 要提前结束已确认的流，发送 `{"jsonrpc":"2.0","method":"$/stream/cancel","params":{"streamId":"st:1"}}`，继续读取完成通知。
 - 取消尚未返回的请求时，发送 `{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":8}}`。控制消息本身没有 ID。原请求通常返回 `-32001`。已经完成的请求不会回滚，复用 ID 后也不要再发送指向旧请求的取消消息。
@@ -245,6 +245,7 @@ static async Task<int> AskAsync(ISharpLinkPeerRegistry peers, string subject, Ca
 默认注册表归网关独立使用。若原生监听器已启用 Peer RPC，可设置 `PeerRegistry = server.Peers`，同一个服务实例即可按会话 ID 回调原生和异构客户端。两端的认证器必须使用相同的身份约定。共享注册表独立于 `AdmissionServer`，原生端点选择器 `GetEndpoint` 仍只选择原生连接。网关只关闭自己管理的会话。
 
 - 支持普通请求、单向通知和服务端流。反向流交换相同的确认、数据、信用和结束消息，发送方改为异构客户端。两个方向分别管理流 ID，合计受 `MaxActiveStreams` 限制。反向回调从发起到结束占用 `MaxPendingCallbacks` 配额。
+- 若取消反向流时尚未收到确认，网关先发送 `$/cancelRequest`。若随后收到有效确认，网关会按返回的 `streamId` 补发 `$/stream/cancel`。取消后最多在一个 `RequestTimeout` 内匹配迟到的回复。等待确认的反向流与这些已取消的请求 ID 合计上限为 `MaxPendingCallbacks`。达到上限时，新开的反向流会收到 `ResourceExhausted`，直到收到回复或记录过期。已取消的请求 ID 不占普通回调配额。
 - 身份、入站元数据和取消令牌不会自动复制到另一条调用。传入取消令牌和 `call.ParentDeadline` 可以把等待时间限制在原调用的范围内。网关还检查方法超时、`RequestTimeout` 和凭据到期时间。提前结束枚举会发出流取消通知。
 - `InitiateGoAwayAsync` 先移除会话并停止接受新请求，等待双向在途调用完成后关闭 WebSocket 输出或停止 stdio 会话。在本连接的服务方法内调用该方法时，排空一经启动就返回，让当前方法先完成并发送回复。外部调用方仍可等待同一排空任务，取消等待不会撤销已启动的排空。直接释放会话会取消在途操作。断开的代理不会切换到另一条连接。
 
@@ -261,7 +262,7 @@ static async Task<int> AskAsync(ISharpLinkPeerRegistry peers, string subject, Ca
 
 默认每条消息或整个批次上限为 1 MiB，深度 32，批次最多 32 项。每个双向会话默认最多有 64 个并发请求、8 条活动流和 32 个待完成回调，每条流的窗口为 16。未设置 `ConfigureAdmission` 时，分派器允许 256 个并发调用。自定义时可使用 [SharpLink 准入策略](admission-control.md)，网关默认独立计数。需要合并原生配额时请配置 [共享准入](#与原生调用共享准入配额)。
 
-`MaxJsonPayloadBytes` 按 UTF-8 字节数限制输入、普通输出和整个批次的 JSON 内容。为保证小额度下仍能报告失败，单独发送的错误响应（含批次级错误）有独立的 16 KiB 上限，`$/stream/complete` 的上限取配置值和 16 KiB 中的较大值。批次内各项错误仍计入批次总量。
+`MaxJsonPayloadBytes` 按 UTF-8 字节数限制输入、普通输出和整个批次的 JSON 内容。为保证小额度下仍能报告失败，单独发送的错误响应（含批次级错误）有独立的 16 KiB 上限，`$/stream/complete`、`$/stream/cancel` 和 `$/stream/credit` 的上限取配置值和 16 KiB 中的较大值。批次内各项错误仍计入批次总量。
 
 请将代理和客户端接收单个 HTTP 响应体或重组后 WebSocket 文本消息的上限至少设为 `Math.Max(MaxJsonPayloadBytes, 16384)` 字节。若传输层还计入分帧开销，请另留相应空间。例如配置为 4 KiB 时，接收方应允许 16 KiB 的 JSON 内容。按整行计数的 NDJSON 读取器还需为网关写入的换行符预留 1 字节，共 16,385 字节。
 

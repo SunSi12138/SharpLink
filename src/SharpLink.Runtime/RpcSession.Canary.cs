@@ -38,8 +38,25 @@ internal sealed class PreparedGeneration(PreparedContractRoute primary)
 
     private volatile Selection _selection = new(primary, null, null);
 
-    // Watch changes and candidate publication share the session binding gate.
-    internal CanaryWatch? Watcher { get; set; }
+    // Only opted-in generations need this state. The last verified owner
+    // remains known after a local rollback or discard until this grant retires.
+    private sealed class Rollout
+    {
+        internal CanaryWatch? Watcher;
+        internal RpcHash128 VerifiedOwner;
+    }
+
+    private Rollout? _rollout;
+    internal RpcHash128 VerifiedOwner => _rollout?.VerifiedOwner ?? default;
+    internal CanaryWatch? Watcher
+    {
+        get => _rollout?.Watcher;
+        set
+        {
+            if (value is not null || _rollout is not null)
+                (_rollout ??= new()).Watcher = value;
+        }
+    }
 
     internal PreparedContractRoute Primary => _selection.Primary;
     internal PreparedContractRoute? Candidate => _selection.Candidate;
@@ -64,6 +81,7 @@ internal sealed class PreparedGeneration(PreparedContractRoute primary)
     internal void Stage(PreparedContractRoute candidate, ISharpLinkGenerationRouter router)
     {
         candidate.ShareGeneration(this);
+        (_rollout ??= new()).VerifiedOwner = candidate.CanaryOwner;
         candidate.Sampler = router is SharpLinkHealthGenerationRouter health ? new CanarySampler(health) : null;
         _selection = new(Primary, candidate, router);
     }
@@ -147,16 +165,27 @@ internal sealed partial class RpcSession
     // grant may still dispatch to its original target while the candidate is
     // checked. Only a successful signature-checked Bind can route to the peer's
     // new fingerprint. Never use this exception to establish a fresh grant.
-    internal bool HasPinnedSchemaGeneration(long contract, RpcHash128 declared, RpcHash128 advertised)
+    internal bool HasPinnedSchemaGeneration(long contract, RpcHash128 declared, RpcHash128 advertised,
+        PreparedGeneration pin)
     {
         lock (_preparedBindingGate)
         {
-            if (_schemaBindings is not { } schemas || !schemas.TryGetValue(contract, out var entry))
+            var route = pin.Primary;
+            if (advertised.IsEmpty || route.Hash != declared || !route.IsOpenOn(this))
                 return false;
-            var route = entry.Route;
-            return !advertised.IsEmpty && route.Hash == declared && route.IsOpenOn(this) &&
-                (route.Candidate is null && route.Generation.Watcher is not null ||
-                 entry.VerifiedOwner == advertised || route.CanaryOwner == advertised);
+            var hasTyped = _preparedBindings.TryGetValue(contract, out var typed);
+            var shared = hasTyped && ReferenceEquals(typed, route);
+            if (!shared && (!TryGetBindingLocked(contract, schema: true, out var full) || !ReferenceEquals(full, route)))
+                return false;
+
+            if (route.CanaryOwner == advertised || pin.VerifiedOwner == advertised)
+                return true;
+            // A watch on the same original target protects an independent
+            // view while its own method list is being checked. It grants no
+            // authority to select the typed candidate or a different target.
+            return route.Candidate is null && (pin.Watcher is not null ||
+                !shared && hasTyped && typed.Target == route.Target && typed.IsOpenOn(this) &&
+                typed.Generation.Watcher is not null);
         }
     }
 
@@ -208,7 +237,8 @@ internal sealed partial class RpcSession
 
         // Reuse the client's declaration even when several successive additive
         // publications have changed the server's assembly-level hash.
-        if (schema && signatures.Length == 0 || signatures.Length > ContractBindingWire.MaxMethodRoutes ||
+        if (schema && signatures.Length == 0 ||
+            !ContractBindingWire.FitsColdBind(signatures.Length, NormalFramePayloadCapacity) ||
             ContractBindingWire.AckBytes + signatures.Length * ContractBindingWire.MethodRouteBytes > NegotiatedMaxFramePayloadBytes)
             return false;
         var bind = new ContractBind(observed.Contract, primary.Hash, observed.Target) { Methods = signatures };

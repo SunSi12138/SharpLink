@@ -43,14 +43,14 @@ internal sealed partial class SharpLinkServer
 
     private bool IsVersionPeerReady(ServerConnectionState connection)
         => CurrentState == ServerState.Running && connection.Session.CanAcceptCalls &&
-            connection.LifecycleState == ServerConnectionLifecycleState.Ready &&
+            connection.VersionControlReady &&
             connection.AuthenticationContext is { } auth && !auth.IsExpired() &&
             _connectionRegistry.TryGetValue(connection.Session.Id, out var current) && ReferenceEquals(current, connection);
 
     internal Task<WireVersionInventorySnapshot> QueryClientVersionInventoryCoreAsync(ServerConnectionState connection, CancellationToken ct)
     {
         if (!_connectionRegistry.TryGetValue(connection.Session.Id, out var current) || !ReferenceEquals(current, connection) ||
-            connection.LifecycleState != ServerConnectionLifecycleState.Ready ||
+            !connection.VersionControlReady ||
             connection.AuthenticationContext is not { } auth || auth.IsExpired())
             throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "No authenticated Ready peer for the private inventory query.");
         return connection.Session.QueryClientVersionInventoryCoreAsync(ReadVersionSessionAuthority(connection), ct);

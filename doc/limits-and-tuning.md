@@ -35,7 +35,13 @@
 
 必需契约排在可选契约之前。超出预算的前向声明在协商完成后、连接 Ready 前按协商帧上限串行处理，远端清单缺少的可选契约可跳过。将 `MaxHandshakeBindEntries` 设为 0 可让本端不捎带声明，但配置同样约束接收端解码，不能假定对端会预知本地更小的限制。仅需关闭静态契约隐式声明时，用 `DisableImplicitContractBinding()`。调整声明数量时也应评估额外 Bind 往返对 `HandshakeTimeout` 的影响。
 
-每个服务方向的会话绑定表最多 1,024 个绑定槽，活动方法路由总数默认最多 65,536。服务端可通过 `MaxMethodRoutesPerConnection` 将其提高至 16,777,215。路由按需分配，活跃路由和已退休槽位的代次记录均会消耗内存。提高上限前应按并发会话数评估内存预算。单份 BindAck 仍最多包含 65,536 条路由，并须放入协商后的帧。排空中的旧绑定仍占槽。正常准备遇到绑定槽、方法路由或回执帧大小限制时检查 `ResourceExhausted` 的 `PreparedBindingCapacity` 明细。握手必需契约未满足时连接无法进入 Ready。这些限制与单个握手的条目上限和业务请求 pending 表分开计量。
+独立 Bind 和 BindAck 使用普通发送队列。发送方同时检查协商帧上限和空队列中一帧可用的容量。反向 RPC 还要检查物理连接的发送队列。握手请求和响应使用控制队列，按上表的握手预算处理。
+
+当 `MaxSendQueueBytes` 为 32 KiB 时，普通队列最多容纳 24,576 字节，含 16 字节帧头。即使协商载荷上限为 4 MiB，客户端的独立 Bind 请求也最多携带 1,532 个方法签名，服务端的独立回执最多携带 1,527 条路由。低于 32 KiB 的队列在空闲时允许一帧超过队列预算，协商载荷上限仍然有效。
+
+客户端发现带签名的补绑请求无法发送时，会跳过可选声明。服务端发现回执无法发送时，会在分配路由前返回 `Full`。这两种情况下，可选声明不阻止连接就绪，必需声明会使连接以 `FailedPrecondition` 失败。
+
+每个服务方向的会话绑定表最多 1,024 个绑定槽，活动方法路由总数默认最多 65,536。服务端可通过 `MaxMethodRoutesPerConnection` 将其提高至 16,777,215。路由按需分配，活跃路由和已退休槽位的代次记录均会消耗内存。提高上限前应按并发会话数评估内存预算。单份 BindAck 仍最多包含 65,536 条路由，并须放入协商后的帧。排空中的旧绑定仍占槽。正常准备遇到绑定槽、方法路由、帧大小或发送队列容量限制时检查 `ResourceExhausted` 的 `PreparedBindingCapacity` 明细。握手必需契约未满足时连接无法进入 Ready。这些限制与单个握手的条目上限和业务请求 pending 表分开计量。
 
 计算依据见[客户端选取逻辑](../src/SharpLink.Client/SharpLinkClient.HandshakeBindings.cs)、[握手扩展编码](../src/SharpLink.Runtime/ProtocolV3/HandshakeOffer.cs)、[多声明与路由容量用例](../test/SharpLink.UnitTests/Protocol/ProtocolV3BindingCapacityTests.cs)和[握手集成用例](../test/SharpLink.IntegrationTests/ProtocolV3HandshakeBindingTests.cs)。
 

@@ -313,6 +313,14 @@ internal sealed partial class SharpLinkClient
                                 }
                             }
                         }
+                        else if (negotiated is not null &&
+                            header.Type is ContractBindingWire.InventoryQuery or ContractBindingWire.Coordination)
+                        {
+                            // A 4.0 server can expose the authenticated peer before
+                            // queuing its initial manifest. Still require that manifest.
+                            session.MarkActive();
+                            await HandleServerVersionControlAsync(session, header, payload, ct).ConfigureAwait(false);
+                        }
                         else if (header.Type == ProtocolV2FrameType.ContractManifest)
                         {
                             if (negotiated is null || manifest is not null)
@@ -437,19 +445,14 @@ internal sealed partial class SharpLinkClient
                             case ContractBindingWire.TargetDeclarationReply:
                                 session.OnVersionTargetDeclarationReply(header.RequestId, payload);
                                 break;
-                            case ContractBindingWire.InventoryQuery:
-                                await HandleVersionInventoryAsync(session, header.RequestId,
-                                    ContractBindingWire.ReadInventoryQueryAuthority(payload), ct).ConfigureAwait(false);
+                            case ContractBindingWire.InventoryQuery or ContractBindingWire.Coordination:
+                                await HandleServerVersionControlAsync(session, header, payload, ct).ConfigureAwait(false);
                                 break;
                             case ContractBindingWire.InventoryReply:
                                 session.OnVersionInventoryReply(header.RequestId, payload);
                                 break;
                             case ContractBindingWire.Invalidated:
                                 session.OnPreparedBindingInvalidated(payload);
-                                break;
-                            case ContractBindingWire.Coordination:
-                                if (session.OnVersionCoordination(header.RequestId, payload, () => VersionCoordinationMode) is { } offer)
-                                    TrackFrameworkTask(offer, "NStudyOfferAdmission");
                                 break;
                             case ProtocolV2FrameType.ResponseCompressionPreferenceAck:
                                 session.ApplyResponseCompressionPreferenceAck(

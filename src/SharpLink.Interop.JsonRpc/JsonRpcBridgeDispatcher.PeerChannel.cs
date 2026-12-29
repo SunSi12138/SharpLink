@@ -183,7 +183,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                         if (remaining <= TimeSpan.Zero) throw expiresFirst ? Expired() : Deadline();
                         var message = EncodeCallback(id, contract, schema, binary.WrittenMemory, metadata, remaining);
                         linked.Token.ThrowIfCancellationRequested();
-                        if (id is not null) _pending.TryAdd(id, pending);
+                        if (id is not null) PublishCallback(id, pending);
                         return message;
                     }).ConfigureAwait(false);
                     if (id is null) return default;
@@ -203,8 +203,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                 }
                 finally
                 {
-                    if (id is not null) _pending.TryRemove(id, out _);
-                    stream?.Close();
+                    if (id is not null) RetireCallback(id, stream);
                 }
             }
             finally

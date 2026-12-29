@@ -158,6 +158,117 @@ public sealed class ProtocolV3BindingCapacityTests
     }
 
     [Test]
+    [Arguments(1527, 32768, 65536, 1, 1, true)]
+    [Arguments(1528, 32768, 65536, 1, 1, false)]
+    [Arguments(1528, 32772, 65536, 1, 1, true)]
+    [Arguments(1532, 65536, 32768, 1, 1, true)]
+    [Arguments(1533, 65536, 32768, 1, 0, false)]
+    [Arguments(1533, 1, 1, 1, 1, true)]
+    [Arguments(2048, 32768, 32768, 2049, 0, true)]
+    public async Task OverflowBindRespectsEachSendLaneWithoutRetiringThePeer(
+        int width, int serverQueue, int clientQueue, int handshakeLimit, int expectedOperations, bool granted)
+    {
+        // A 32 KiB queue has 24,576 ordinary bytes including the 16-byte frame header.
+        // BindAck costs 116 + 16*N payload bytes, while signed Bind costs 48 + 16*N.
+        // Small queues admit one oversized frame. The handshake uses the control lane.
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = guard.Token;
+        var manifest = new BindingManifest(2, width);
+        var source = new FixedGeneratedManifestSource([manifest]);
+        var builder = SharpLinkServerBuilder.Create().UseGeneratedManifestSource(source)
+            .UseRuntime(options =>
+            {
+                options.FlowControl.MaxSendQueueBytes = serverQueue;
+                options.Protocol.MaxHandshakeBindEntries = handshakeLimit;
+            }).UseTcp(0, IPAddress.Loopback);
+        var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
+        await using var server = (SharpLinkServer)builder.Build();
+        await server.StartAsync(ct);
+        await using var client = (SharpLinkClient)SharpLinkClientBuilder.Create().UseGeneratedManifestSource(source)
+            .UseRequestTimeout().UseTcp("127.0.0.1", port).UseRuntime(options =>
+            {
+                options.FlowControl.MaxSendQueueBytes = clientQueue;
+                options.Protocol.MaxHandshakeBindEntries = handshakeLimit;
+                options.Protocol.KnownPeerHandshakeFramePayloadBytes = 64 * 1024;
+            }).RequireContract<IProbe<int, byte>>().RegisterContract<IProbe<int, int>>().Build();
+        await client.ConnectAsync(ct);
+        var session = ReadySession(client);
+        var registry = (ServerConnectionRegistry)typeof(SharpLinkServer)
+            .GetField("_connectionRegistry", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(server)!;
+        var peers = registry.SnapshotActive();
+        Ensure(peers.Length == 1, "one server session");
+        var grants = peers[0].PreparedBindings;
+        var count = granted ? 2 : 1;
+        Ensure(session.ContractBindOperationForDiagnostics == (ulong)expectedOperations &&
+            session.PreparedBindingCount == count && grants.Snapshot() == (count, 0, 0),
+            "only transmitted Binds consume an operation and only deliverable receipts own grants");
+        Ensure(session.TryCaptureHandshakeRoute(1, manifest.RpcAssemblyHash, out var wide) == granted &&
+            (!granted || wide.Acknowledgement.Routes?.Length == width), "the optional grant is complete or absent");
+
+        var original = session.CapturePreparedBinding(2);
+        var request = new ContractBind(1, manifest.RpcAssemblyHash, default);
+        if (!granted && expectedOperations == 0)
+        {
+            // A direct signature-based Bind must also stop before allocating an
+            // operation. A short fingerprint-only request can still succeed.
+            var methods = new HandshakeMethod[width];
+            for (var j = 0; j < width; j++)
+                methods[j] = new(j + 1, (ulong)j + 1);
+            try
+            {
+                await session.PrepareContractBindingAsync(request with { Methods = methods }, ct);
+                throw new InvalidOperationException("An impossible signature list was sent.");
+            }
+            catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.ResourceExhausted &&
+                error.DetailCode == SharpLinkErrorDetails.ResourceExhausted.PreparedBindingCapacity) { }
+            Ensure(session.ContractBindOperationForDiagnostics == 0, "local rejection consumes no operation");
+            var exact = await session.PrepareContractBindingAsync(request, ct);
+            Ensure(exact.Status == ContractBindStatus.Bound && exact.Routes?.Length == width,
+                "the response fits the remote queue even though a signed request would not fit locally");
+        }
+        else if (!granted)
+        {
+            var rejected = await session.PrepareContractBindingAsync(request, ct);
+            Ensure(rejected.Status == ContractBindStatus.Full && rejected.BindingId == 0 &&
+                grants.Snapshot() == (1, 0, 0), "server rejects an impossible receipt before granting routes");
+        }
+
+        Ensure(session.CapturePreparedBinding(2) == original, "the existing grant is untouched");
+        var retry = await session.PrepareContractBindingAsync(new(2, manifest.RpcAssemblyHash, default), ct);
+        Ensure(retry.Status == ContractBindStatus.Bound && retry.BindingId != original &&
+            ReferenceEquals(ReadySession(client), session), "a subsequent Bind uses the same healthy session");
+    }
+
+    [Test]
+    [Arguments(1528, 32768, 65536)]
+    [Arguments(1533, 65536, 32768)]
+    public async Task RequiredOverflowBindReportsFullBeforeReadiness(int width, int serverQueue, int clientQueue)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var source = new FixedGeneratedManifestSource([new BindingManifest(1, width)]);
+        var builder = SharpLinkServerBuilder.Create().UseGeneratedManifestSource(source)
+            .UseRuntime(options => options.FlowControl.MaxSendQueueBytes = serverQueue)
+            .UseTcp(0, IPAddress.Loopback);
+        var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
+        await using var server = builder.Build();
+        await server.StartAsync(guard.Token);
+        await using var client = (SharpLinkClient)SharpLinkClientBuilder.Create().UseGeneratedManifestSource(source)
+            .UseRequestTimeout().UseTcp("127.0.0.1", port)
+            .UseRuntime(options => options.FlowControl.MaxSendQueueBytes = clientQueue)
+            .RequireContract<IProbe<int, int>>().Build();
+        try
+        {
+            await client.ConnectAsync(guard.Token);
+            throw new InvalidOperationException("A required Bind that cannot fit became ready.");
+        }
+        catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.FailedPrecondition)
+        {
+            Ensure(client.ReadyConnectionCount == 0 && error.Message.Contains("Full", StringComparison.Ordinal),
+                "both peers report a required declaration failure before publishing readiness");
+        }
+    }
+
+    [Test]
     [Arguments(65_536)]
     [Arguments(65_537)]
     [Arguments(16_777_215)]

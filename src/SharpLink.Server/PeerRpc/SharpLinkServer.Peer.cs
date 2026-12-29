@@ -124,8 +124,8 @@ internal sealed partial class SharpLinkServer
                 .UseTransport(new ReverseFactory(reverse))
                 .UseTimeProvider(_runtimeContext.TimeProvider)
                 .UseRequestTimeout()
+                .UseRuntime(_runtimeContext.ConfigurePeerRuntime)
                 .UseProtocol(reverse.ConfigureProtocol);
-            builder.InheritPeerFlowControl(_runtimeContext.FlowControl);
             if (options.Authenticator is not null)
                 builder.UseAuthenticator(options.Authenticator);
             if (options.Interceptors is { } registrations)

@@ -75,31 +75,54 @@ internal sealed partial class RpcSession
         return promote ? original : next;
     }
 
-    // A full rediscovery on the same physical target can replace the promoted
-    // subset. Only forward a not-yet-appended head if the new grant covers the
-    // old declaration, including each exact nonzero signature. Existing views
-    // must still pass the ordinary fingerprint check on their next invocation.
-    private void LinkRediscoveredSchema(SchemaBinding source, PreparedContractRoute next,
-        HandshakeMethod[]? methods)
+    // A promoted subset may still have a watch (e.g. the server withdrew
+    // R1). Reacquire the same target and require the listener to verify the
+    // rediscovered declaration. The old grant remains usable until commit.
+    private PreparedContractRoute? CaptureSchemaUpgradeLocked(ref ContractBind bind, HandshakeMethod[]? methods)
     {
+        if (_schemaBindings is not { } bindings || !bindings.TryGetValue(bind.Contract, out var source))
+            return null;
         var prior = source.Route;
-        if (prior.Target != next.Target || prior.CanaryOwner.IsEmpty || prior.CanaryOwner != next.Hash ||
-            methods is null || source.Methods.Length == 0 || source.Methods.Length > methods.Length ||
-            next.Acknowledgement.Routes is not { } routes || !prior.IsOpenOn(this))
-            return;
+        if (prior.CanaryOwner.IsEmpty || prior.CanaryOwner != bind.Hash || prior.Hash == bind.Hash)
+            return null;
+        if (prior.Candidate is not null || !prior.IsOpenOn(this) ||
+            bind.Expected != default && bind.Expected != prior.Target)
+            throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "A different generation owns this schema.");
+        if (methods is null || methods.Length > ContractBindingWire.MaxMethodRoutes ||
+            ContractBindingWire.AckBytes + methods.Length * ContractBindingWire.MethodRouteBytes > NegotiatedMaxFramePayloadBytes ||
+            !CoversSchemaDeclaration(source.Methods, methods))
+            throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition,
+                "Rediscovery must preserve all previously approved method signatures.");
+        bind = bind with { Expected = prior.Target, Methods = methods };
+        return prior;
+    }
+
+    private static bool CoversSchemaDeclaration(HandshakeMethod[] previous, HandshakeMethod[] methods)
+    {
+        if (previous.Length == 0 || previous.Length > methods.Length)
+            return false;
         var available = new Dictionary<long, ulong>(methods.Length);
         foreach (var method in methods)
-            if (!available.TryAdd(method.MethodId, method.SignatureHash))
-                return;
-        foreach (var method in source.Methods)
-            if (method.SignatureHash == 0 || !available.TryGetValue(method.MethodId, out var hash) ||
-                hash != method.SignatureHash)
-                return;
-        foreach (var route in routes)
-            available.Remove(route.MethodId);
-        if (available.Count != 0)
-            return;
+            if (method.SignatureHash == 0 || !available.TryAdd(method.MethodId, method.SignatureHash))
+                return false;
+        foreach (var method in previous)
+            if (!available.TryGetValue(method.MethodId, out var hash) || hash != method.SignatureHash)
+                return false;
+        return true;
+    }
+
+    // Called under the same gate as WatchCanary after verification of the
+    // complete method list and exact target. Carry forward only the current
+    // watch, including replacement or cancellation during this exchange.
+    private bool TryLinkRediscoveredSchema(PreparedContractRoute prior, PreparedContractRoute next)
+    {
+        if (!TryGetBindingLocked(next.Acknowledgement.Contract, schema: true, out var current) ||
+            !ReferenceEquals(prior, current) || prior.Target != next.Target || prior.Candidate is not null ||
+            !prior.IsOpenOn(this) || prior.CanaryOwner != next.Hash)
+            return false;
         next.ShareGeneration(prior.Generation);
         prior.Generation.Keep(next);
+        prior.Generation.Watcher?.Signal.Pulse();
+        return true;
     }
 }

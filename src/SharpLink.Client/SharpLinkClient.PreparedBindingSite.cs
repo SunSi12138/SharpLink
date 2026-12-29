@@ -32,6 +32,7 @@ internal sealed partial class SharpLinkClient
         internal PreparedBindingSite(PreparedRoute[] cohort) => _cohort = cohort;
 
         internal bool IsBalanced => _cohort is not null;
+        internal WeakReference<PreparedGeneration>? SchemaPin => _single?.SchemaPin;
         internal ContractBindAck Ack => _single?.Ack ?? (_cohort is { Length: > 0 } cohort
             ? cohort[0].Ack : throw Unavailable());
 
@@ -128,6 +129,7 @@ internal sealed partial class SharpLinkClient
         // A prepared site is not an owner of a retired physical Session.
         private readonly WeakReference<ClientConnection> _connection = new(connection);
         private readonly WeakReference<PreparedGeneration> _route = new(route.Generation);
+        internal WeakReference<PreparedGeneration> SchemaPin => _route;
         internal ContractBindAck Ack => _route.TryGetTarget(out var current) ? current.Primary.Acknowledgement : ack;
 
         internal bool TryGetConnection(out ClientConnection connection) => _connection.TryGetTarget(out connection!);

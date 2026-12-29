@@ -55,9 +55,13 @@ On a 4.1 server, unregistering either member of a live canary pair closes its ro
 
 ### Mixed generated and discovered views
 
+A view validated on the original physical session can keep using its live primary while the watch checks a new fingerprint. A view sharing a static proxy's binding follows the proxy's routing policy. Creating another view from a stale document or reconnecting requires a fresh fingerprint check, even if a compatible generated proxy is already available.
+
 A separately prepared schema view can cover methods absent from the generated proxy. When both point to the original service on the same physical session, preparing the generated pair also requests an independent candidate binding using the schema view’s own signature list. This costs one additional Bind during preparation. The discovered view stays on its own primary until promotion. Weight changes and local rollback add no control round trips.
 
-Promotion checks both targets under the session binding gate. A view prepared later, or missed during a busy preparation, can require an exact Bind at that point. Failure to obtain the necessary grant leaves the old gates open. An independent view already bound to another target keeps its own authorization. After promotion, fetching a full document for that same target can supersede the old subset when all old signatures match.
+Promotion checks both targets under the session binding gate. A view prepared later, or missed during a busy preparation, can require an exact Bind at that point. Failure to obtain the necessary grant leaves the old gates open. An independent view already bound to another target keeps its own authorization. If promotion occurs between receiving an independent grant and publishing the view, the view can follow only the successor of that specific grant.
+
+When R1 is withdrawn and its verified R2 subset takes over automatically, a schema-only watch stays active. Preparing a fresh R2 document can expand the subset on that same target with one exact Bind. The new declaration must preserve all prior method IDs and signatures. The client retains the current watch policy at commit, including a change or cancellation made during that Bind. A successful upgrade invalidates the old document for future calls. If another candidate is already bound, finish that rollout before refreshing or use a separate connection.
 
 Only an unpublished request on the original session may move to a verified successor. Its method must still be granted. The send path patches the request header before its first append and retains its encoded body, cancellation and deadline. If no authorized successor exists, publication fails. A frame already handed to the transport is never replayed by this mechanism.
 

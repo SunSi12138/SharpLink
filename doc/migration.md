@@ -13,6 +13,7 @@
 | 双向调用 | 在[需要传播截止时间的端点](peer-rpc.md)显式启用 `UsePeerDeadlinePropagation`。调用预算随处理时间递减，认证、元数据和取消令牌仍分别配置。 |
 | 多端点进程 | [共享运行时](shared-runtime-context.md)由应用或宿主容器管理。先停用所有使用它的端点，再释放共享资源。未指定上下文的端点保持各自独立。 |
 | 动态调用 | 可继续使用[解释型客户端](schema-dynamic-client.md)。[Emit](dynamic-client-emit.md) 是独立的 JIT 扩展，NativeAOT 项目保留解释型路径。 |
+| JSON-RPC | 升级使用标准输入输出的工具时，检查[自省授权](json-rpc.md)。4.1 默认拒绝匿名自省。若操作系统已限制管道两端，可显式设定 `TrustStdioForSchemaIntrospection = true`。网络入口的认证要求保持不变。 |
 
 回滚时，先停止使用依赖新契约或必需能力的流量，撤销两端的严格模式要求。等新调用和在途流排空后，按端点恢复完整的 4.0 应用、配置和插件。保留新建的契约版本供仍在访问它的实例使用，待这些调用方回退后再撤下。
 

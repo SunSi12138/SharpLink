@@ -127,7 +127,7 @@ OneWay 没有 response frame，因此不存在“远端业务成功”这一客�
 - 需要预热时，对 `CreateProxy<T>()` 的结果调用有时限的 `PrepareAsync`。默认选择一条物理连接，`BalancePreparedEndpoints` 选择一组已准备连接。相同本地注册和选择模式可以共享准备结果，代理的请求元数据仍各自独立。
 - `RequireExplicitPreparation = true` 禁止该代理自行补做绑定。远端调用缺少可用路由时以 `Unavailable` 失败。这个选项会将该注册从后续隐式握手声明中排除，已有共享授权和显式声明仍保留。它与要求连接就绪前必须绑定的 `RequireContract<T>()` 作用不同。
 - 同一准备操作的并发调用可以共享绑定。普通代理的不同准备操作在同一会话上串行使用 Bind 控制槽。当前内建客户端最多允许 64 个等待准备的调用，一个均衡集合最多含 64 条连接。超出限制可返回 `ResourceExhausted`，已准备的方法仍可并发调用。
-- 每个服务方向的会话绑定表上限为 1,024 个槽，活动方法路由总数默认上限为 65,536。服务端可用 `MaxMethodRoutesPerConnection` 提高至 16,777,215，单份绑定回执仍最多包含 65,536 条路由。排空中的绑定仍占槽。仅在客户端卸载契约不会立即归还远端绑定，协调换代可能仍需识别来源。绑定槽已满、方法路由超限或回执无法装入协商帧时，正常准备报告 `ResourceExhausted` 和 `SharpLinkErrorDetails.ResourceExhausted.PreparedBindingCapacity`，已有可用绑定不受影响。配额耗尽时可在退役绑定排空后重新准备，或使用新的物理连接。回执过大时应检查帧上限及契约方法数。
+- 每个服务方向的会话绑定表上限为 1,024 个槽，活动方法路由总数默认上限为 65,536。服务端可用 `MaxMethodRoutesPerConnection` 提高至 16,777,215，单份绑定回执仍最多包含 65,536 条路由。排空中的绑定仍占槽。仅在客户端卸载契约不会立即归还远端绑定，协调换代可能仍需识别来源。绑定槽已满、方法路由超限或独立绑定帧超出载荷或发送队列限制时，正常准备报告 `ResourceExhausted` 和 `SharpLinkErrorDetails.ResourceExhausted.PreparedBindingCapacity`，已有可用绑定不受影响。配额耗尽时可在退役绑定排空后重新准备，或使用新的物理连接。绑定帧过大时应检查[帧上限、发送队列容量及契约方法数](limits-and-tuning.md#握手绑定预算)。
 
 ### 4.1 Multi-cluster child replacement
 
@@ -194,7 +194,7 @@ OneWay、ClientStreaming、ServerStreaming、DuplexStreaming 都不 retry。自�
 
 同一个顶层 `SharpLinkErrorCode.ResourceExhausted` 可以来自不同层。公开的 `SharpLinkErrorDetails.ResourceExhausted.*` 提供稳定 machine-readable detail code。例如：
 
-- 准备受绑定槽、路由数或回执帧大小限制时检查 `PreparedBindingCapacity`；
+- 准备受绑定槽、路由数、帧大小或发送队列容量限制时检查 `PreparedBindingCapacity`；
 - client-local `PendingRequestCapacity`：pending table 已满；
 - client-local `SendQueueCapacity`：session send queue 已满；
 - server-side `ServerCallCapacity` / `PerConnectionCallCapacity` / `AdmissionQueue` / `AdmissionRate` 等：远端容量或 admission rejection。

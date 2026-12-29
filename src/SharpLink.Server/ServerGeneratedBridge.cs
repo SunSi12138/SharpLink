@@ -5,6 +5,7 @@ namespace SharpLink.Server;
 internal abstract class ServerGeneratedInputOwner
 {
     internal ServerGeneratedInputOwner? Next { get; set; }
+    internal virtual void CloseAdmission() { }
     internal abstract ValueTask CloseAsync();
 }
 
@@ -103,6 +104,12 @@ internal sealed class ServerGeneratedBridge(
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask FinishTrackedGeneratedInputsAsync(long requestId, ServerGeneratedInputOwner? input)
     {
+        // A single DisposeAsync may synchronously return credit or wait for
+        // an in-flight codec. Close every sibling's ingress before either can run.
+        if (input?.Next is not null)
+            for (var current = input; current is not null; current = current.Next)
+                current.CloseAdmission();
+
         Exception? failure = null;
         while (input is not null)
         {
@@ -199,6 +206,7 @@ internal sealed class ServerGeneratedBridge(
         PooledAsyncStreamDispatcher<T>.Reader reader)
         : ServerGeneratedInputOwner, IAsyncEnumerable<T>, IAsyncEnumerator<T>
     {
+        internal override void CloseAdmission() => reader.CloseAdmission();
         internal override ValueTask CloseAsync() => reader.DisposeAsync();
 
         public IAsyncEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = default)

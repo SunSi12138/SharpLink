@@ -252,7 +252,7 @@ internal sealed partial class SharpLinkServer
         private bool _activationSent;
         internal bool Terminated { get; private set; }
         internal bool CanContinue => !Terminated && !ControlToken.IsCancellationRequested &&
-            offer.Peer.LifecycleState == ServerConnectionLifecycleState.Ready && Session.CanAcceptCalls &&
+            offer.Peer.VersionControlReady && Session.CanAcceptCalls &&
             offer.Peer.AuthenticationContext is { } authenticated && !authenticated.IsExpired();
         internal PeerVersionActivation Outcome => new(_change, _clientRegistration, _declineReason,
             _activationSent, Terminated);

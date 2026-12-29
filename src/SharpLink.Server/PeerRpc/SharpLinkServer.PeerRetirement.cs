@@ -15,7 +15,16 @@ internal sealed partial class ServerConnectionState
     internal void EndPeerOneWay()
     {
         if (Interlocked.Decrement(ref _peerOneWay) == 0)
-            Volatile.Read(ref _peerOneWayDrained)?.TrySetResult();
+            TrySignalPeerOneWayDrained();
+    }
+
+    internal void TrySignalPeerOneWayDrained()
+    {
+        // A zero observed before the drain may belong to an earlier idle
+        // interval. Pair this fresh count with the published drain waiter.
+        var drained = Volatile.Read(ref _peerOneWayDrained);
+        if (drained is not null && Volatile.Read(ref _peerOneWay) == 0)
+            drained.TrySetResult();
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]

@@ -15,7 +15,7 @@ python3 samples/JsonRpc.Gateway/smoke.py
 python3 samples/JsonRpc.Gateway/smoke.py --aot
 ```
 
-脚本将网关发布到临时目录，生成只供本次运行使用的随机凭据，让 Kestrel 在 IPv4 回环地址选择空闲端口。Python 和 Node.js 依次访问同一进程。随后两个客户端各自启动 NDJSON 和 `Content-Length` 子进程，验证双向 stdio 调用。脚本会关闭所有网关。全部通过时输出 `JSONRPC_SMOKE_OK`。启动失败、超时、错误码不符或回调顺序异常都会让脚本以非零状态退出。
+脚本将网关发布到临时目录，生成只供本次运行使用的随机凭据，让 Kestrel 在 IPv4 回环地址选择空闲端口。Python 和 Node.js 依次访问同一进程。随后两个客户端各自启动 NDJSON 和 `Content-Length` 子进程，验证双向 stdio 调用。脚本还会用同一发布产物启动一次 `--mount`，通过回环 TCP 自动挂载原生报价服务，验证成功后输出 `JSONRPC_TCP_MOUNT_OK`。使用 `--aot` 时，脚本还会检查该进程报告的 `RuntimeFeature.IsDynamicCodeSupported` 为 `false`。脚本会关闭所有网关。全部通过时输出 `JSONRPC_SMOKE_OK`。启动失败、超时、错误码不符或回调顺序异常都会让脚本以非零状态退出。
 
 已有发布产物时可跳过构建。把路径换成本机的 DLL 或 NativeAOT 可执行文件。
 
@@ -23,7 +23,7 @@ python3 samples/JsonRpc.Gateway/smoke.py --aot
 python3 samples/JsonRpc.Gateway/smoke.py --gateway /path/to/JsonRpc.Gateway.dll
 ```
 
-仓库内的项目使用源码引用。单独复制本目录时，项目默认使用 `SharpLink.Sdk` 和 `SharpLink.Interop.JsonRpc` 4.1.0 包，可用 MSBuild 属性 `SharpLinkPackageVersion` 指定同一批次的版本。已按目标配置还原依赖时可给脚本添加 `--no-restore`。
+仓库内的项目使用源码引用。单独复制本目录时，项目默认使用 `SharpLink.Sdk`、`SharpLink.DynamicClient` 和 `SharpLink.Interop.JsonRpc` 4.1.0 包，可用 MSBuild 属性 `SharpLinkPackageVersion` 指定同一批次的版本。已按目标配置还原依赖时可给脚本添加 `--no-restore`。
 
 ## 手动调用
 
@@ -79,6 +79,24 @@ node node/peer.mjs
 服务器通过认证后从会话注册表找到连接，调用生成代理的 `Discount(750, ...)`。客户端处理收到的 `Client.Discount` 请求，返回 375。服务器读到该结果后，通过单向通知 `Client.Accepted` 将折扣价发回客户端确认。两个脚本都检查收到的价格。`smoke.py` 也会执行这组交互。
 
 每条演示连接使用独立的注册表，避免使用同一演示凭据的多个客户端之间串话。普通报价入口仍使用 `/rpc/ws`。
+
+## 通过 TCP 自动挂载后端
+
+默认模式只注册本地报价服务。要单独验证 [自动挂载](MountedGateway.cs)，先退出之前的网关。在本目录保留两端相同的示例令牌与端口，然后在第一个终端运行以下命令。
+
+```sh
+dotnet run --project JsonRpc.Gateway.csproj -- --mount
+```
+
+看到 `JSONRPC_READY` 后，在第二个终端运行 [挂载验证脚本](python/mounted.py)。
+
+```sh
+python3 -B python/mounted.py
+```
+
+这个模式在同一进程内启动两个回环监听器。原生后端使用临时端口和独立的随机凭据，只发布 `JsonRpc.Gateway.IQuotes`。网关通过 `BuildSchemaOnlyClient()` 建立 TCP 连接，调用 `MountSchemasAsync` 从后端拉取契约，网关上没有本地报价处理器。
+
+脚本检查匿名发现被拒绝，并比较契约声明与当前可调用的方法。HTTP 只允许 `TotalAsync`，WebSocket 还允许 `WatchAsync`。两种入口都拒绝 `MarkAsync`。脚本验证两次报价和三笔流数据，完成后可按 Ctrl+C 关闭服务。
 
 ## 使用标准输入输出
 

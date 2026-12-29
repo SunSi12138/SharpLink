@@ -18,9 +18,12 @@ internal sealed partial class SharpLinkServer
         var table = connection.PreparedBindings;
         table.ObserveOperation(operation);
         var choice = ChooseCanaryBinding(connection, bind, bind.Methods);
+        // Resolve the pump outside the registry gate. Its initial construction
+        // may access the transport. A cold BindAck travels on the ordinary lane.
+        var capacity = session.NormalFramePayloadCapacity;
         ContractBindAck ack;
         lock (_registryGate)
-            ack = SelectContractBindingLocked(connection, bind, bind.Methods, choice);
+            ack = SelectContractBindingLocked(connection, bind, bind.Methods, choice, capacity);
 
         // The successful exact selection is captured before publication.
         // No external work or send-pump wait is part of the registry gate.
@@ -32,7 +35,7 @@ internal sealed partial class SharpLinkServer
     // Both handshake and cold binding use the same registry cut, including the
     // exact generation gate. No I/O or user code runs while holding the gate.
     private ContractBindAck SelectContractBindingLocked(ServerConnectionState connection, ContractBind bind,
-        ReadOnlySpan<HandshakeMethod> methods = default, BindingPolicy? choice = null)
+        ReadOnlySpan<HandshakeMethod> methods, BindingPolicy? choice, int receiptCapacity = int.MaxValue)
     {
         ContractBindAck ack = new(ContractBindStatus.Unavailable, bind.Contract, bind.Hash,
             ReadVersionSessionAuthority(connection), 0, default);
@@ -60,11 +63,10 @@ internal sealed partial class SharpLinkServer
             foreach (var method in methods)
                 requested.Add(method.MethodId);
         }
-        // Reject an oversized cold receipt before installing routes that the caller
-        // could never learn about. The handshake checks its complete envelope separately.
-        if (connection.LifecycleState == ServerConnectionLifecycleState.Ready &&
-            ContractBindingWire.AckBytes + (long)(requested?.Count ?? service.PreparedMethods.Count) *
-                ContractBindingWire.MethodRouteBytes > connection.Session.NegotiatedMaxFramePayloadBytes)
+        // The control-lane handshake checks its entire envelope separately.
+        // Never install a cold grant that cannot fit even an empty send queue.
+        if (ContractBindingWire.AckBytes + (long)(requested?.Count ?? service.PreparedMethods.Count) *
+                ContractBindingWire.MethodRouteBytes > receiptCapacity)
             return ack with { Status = ContractBindStatus.Full };
 
         return connection.PreparedBindings.TryInstall(service, out var token, out var routes, requested)

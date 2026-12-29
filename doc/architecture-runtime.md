@@ -62,9 +62,9 @@ Abstractions 提供的 `RpcGeneratedSnapshotPool` 同时限制单池槽位与共
 | `Request` | 普通请求和 OneWay 消息 |
 | `BulkStream` | 同一流的 `StreamData` 与 `StreamComplete` 共用 FIFO。正常结束、错误和流尾元数据都在已发数据之后交付 |
 
-`ITransportConnection` 提供 `PipeReader` 和 `PipeWriter`。发送泵探测 `IVectoredWriteTransport`，支持时按顺序提交分段缓冲并等待刷新，明文 Socket 和反向逻辑传输采用这条路径。普通自定义传输可继续使用管道。
+发送泵按连接选择写入方式。4.1 优先使用 `IMultiLaneTransport`，一次提交一帧或连续同优先级的一批帧。未提供多车道时，发送泵可通过 `IVectoredWriteTransport` 顺序提交分段缓冲。明文 Socket 会根据批次选择单帧直写、小帧合并或向量写入。普通自定义传输只需提供 `ITransportConnection` 的 `PipeReader` 和 `PipeWriter`。
 
-`IMultiLaneTransport` 声明了按优先级写入的可选接口。4.0 通用发送泵在内部队列调度优先级，尚未通过该接口分派，也未按优先级分配独立 QUIC 流。平台与传输限制见[传输说明](transports.md)。
+反向 Peer 使用逻辑管道。物理会话逐帧复制编码结果、写入方向标识、按物理队列限额入队并等待刷新。独立的 [QUIC 实验](../experiments/SharpLink.Transport.Quic/README.md)可将四个优先级分别映射到四条双向流。接收端仍按会话序号交付，先发的帧丢失时后续帧可能等待。实现约束见[传输说明](transports.md)。
 
 ## 控制与关闭
 

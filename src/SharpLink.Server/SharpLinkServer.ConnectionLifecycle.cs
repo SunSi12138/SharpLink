@@ -171,6 +171,7 @@ internal sealed partial class SharpLinkServer
                     if (!connection.MarkReady(authResult.Context))
                         return;
                     session.SendContractManifest(CreateContractManifestSnapshotLocked());
+                    connection.MarkBootstrapManifestQueued();
                 }
 
                 await session.FlushSendQueueAsync(ct).ConfigureAwait(false);

@@ -401,10 +401,13 @@ internal sealed partial class PreAdmissionStreamDispatcher(
                 Volatile.Write(ref _decodeCompressed, replacementDecoder);
             _retainUntilLocalCompletion |= replacementRetainUntilLocalCompletion;
             _configurationVersion++;
-            if (!_completed && _retainedBytes > replacementPolicy.MaxRetainedBytes)
+            // Peer EOF closes ingress, but its buffered prefix still has to fit
+            // the active mailbox. Discard an oversized prefix before replay,
+            // preserving any earlier failure and never reopening a drained route.
+            if (_retainedBytes > replacementPolicy.MaxRetainedBytes && !IsDrainingLocked)
             {
                 _completed = true;
-                _completion = CreateRetentionReconfigurationCapacityException(
+                _completion ??= CreateRetentionReconfigurationCapacityException(
                     replacementPolicy.MaxRetainedBytes);
                 rejected = TakeBufferedItemsLocked();
             }

@@ -24,6 +24,22 @@ internal sealed partial class PooledAsyncStreamDispatcher<T>
             finally { buffer.ReleaseReader(); }
         }
 
+        internal void CloseAdmission()
+        {
+            // Read the stable, non-pooled route before validating this rental.
+            // A delayed generated wrapper must never close a later user's route.
+            if (Volatile.Read(ref buffer._dispatchState) is not StreamManager.DispatcherEntry route ||
+                !IsSameLeaseGeneration(generation, Volatile.Read(ref buffer._leaseState)))
+                return;
+
+            // Neither branch can invoke the codec, release credit or wait for a
+            // dispatch. A deferred route remains available to refund late frames.
+            if (route is PreAdmissionStreamDispatcher mailbox)
+                mailbox.CloseChildAdmission(abandon: false);
+            else
+                route.Close();
+        }
+
         internal ValueTask DisposeAsync() => buffer.DisposeCapturedLeaseAsync(generation);
     }
 

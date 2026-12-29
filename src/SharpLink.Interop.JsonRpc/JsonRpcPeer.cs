@@ -106,7 +106,11 @@ public sealed partial class JsonRpcBridgeDispatcher
                 // flushed. Commit the count before the next frame can observe it.
                 item?.CommitItem();
             }
-            finally { _sendGate.Release(); }
+            finally
+            {
+                _writingCancellation = null;
+                _sendGate.Release();
+            }
         }
 
         private async ValueTask<JsonElement> InvokeCallbackAsync(string method, ReadOnlyMemory<byte> parameters,
@@ -141,22 +145,35 @@ public sealed partial class JsonRpcBridgeDispatcher
             }
         }
 
-        private bool TryCompleteCallback(JsonElement id, JsonElement request)
+        private bool TryCompleteCallback(JsonElement id, JsonElement request, out string? cancelStream)
         {
-            if (id.ValueKind != JsonValueKind.String
-                || !id.GetString()!.StartsWith("s:", StringComparison.Ordinal)) return false;
-            if (!_pending.TryRemove(id.GetString()!, out var pending)) return true;
-
+            cancelStream = null;
+            if (id.ValueKind != JsonValueKind.String || id.GetString() is not { } key ||
+                !key.StartsWith("s:", StringComparison.Ordinal)) return false;
             var success = request.TryGetProperty("result", out var result);
             var failed = request.TryGetProperty("error", out var error);
-            if (success && !failed)
+            lock (_peerGate)
             {
-                // Install the stream before the reader can dispatch an immediately following item.
-                if (pending.Stream is { } stream) stream.Open(result, pending.Reply);
-                else pending.Reply.TrySetResult(result.Clone());
+                if (!_pending.TryRemove(key, out var pending))
+                {
+                    // A cancelled opening still owns its ID for one reply. Do not let
+                    // unsolicited, duplicate or malformed ACKs target another stream.
+                    if (_openings is not null && _openings.Remove(key, out var expiry) &&
+                        expiry.HasValue && !expiry.IsExpired(TimeProvider.System) && success && !failed &&
+                        ReadStreamId(result) is { } streamId && !_incoming!.ContainsKey(streamId))
+                        cancelStream = streamId;
+                    return true;
+                }
+                if (pending.Stream is not null) _openings!.Remove(key);
+                if (success && !failed)
+                {
+                    // Install the stream before the reader can dispatch an immediately following item.
+                    if (pending.Stream is { } stream) stream.Open(result, pending.Reply);
+                    else pending.Reply.TrySetResult(result.Clone());
+                }
+                else pending.Reply.TrySetException(!success && failed ? CallbackError(error) : InvalidReply());
+                return true;
             }
-            else pending.Reply.TrySetException(!success && failed ? CallbackError(error) : InvalidReply());
-            return true;
         }
 
         private static SharpLinkException InvalidReply()

@@ -66,6 +66,16 @@ internal sealed partial class ServerConnectionState
     // Set once before any handshake, overflow or cold binding can install a route.
     internal bool PortableOnly { get; set; }
     internal Guid VersionSessionIdentity { get; } = Guid.NewGuid();
+
+    // The authenticated context is visible just before the bootstrap manifest
+    // enters the ordinary FIFO. Version queries and offers must follow that frame.
+    private bool _bootstrapManifestQueued;
+    internal bool VersionControlReady => LifecycleState == ServerConnectionLifecycleState.Ready &&
+        ((Session.NegotiatedCapabilities & ProtocolV2Capabilities.ContractManifest) == 0 ||
+         Volatile.Read(ref _bootstrapManifestQueued));
+
+    internal void MarkBootstrapManifestQueued() => Volatile.Write(ref _bootstrapManifestQueued, true);
+
     internal ServerPreparedBindings PreparedBindings { get; }
 
     internal IRpcGeneratedServerBridge GeneratedBridge { get; }
@@ -212,7 +222,15 @@ internal sealed partial class ServerConnectionState
         var remaining = Interlocked.Decrement(ref _activeCalls);
         if (remaining < 0)
             throw new InvalidOperationException("Server connection active call count underflowed.");
-        if (remaining == 0 && LifecycleState >= ServerConnectionLifecycleState.Draining)
+        if (remaining == 0)
+            TrySignalCallsDrained();
+    }
+
+    internal void TrySignalCallsDrained()
+    {
+        // A previous release may have seen zero before a newer call was
+        // admitted. Read the count only after observing sealed admission.
+        if (LifecycleState >= ServerConnectionLifecycleState.Draining && ActiveCalls == 0)
             _callsDrained.TrySetResult();
     }
 
@@ -342,8 +360,7 @@ internal sealed partial class ServerConnectionState
                     current) == current)
             {
                 Session.MarkDraining();
-                if (ActiveCalls == 0)
-                    _callsDrained.TrySetResult();
+                TrySignalCallsDrained();
                 return;
             }
         }
@@ -408,8 +425,7 @@ internal sealed partial class ServerConnectionState
         }
         finally
         {
-            if (ActiveCalls == 0)
-                _callsDrained.TrySetResult();
+            TrySignalCallsDrained();
             Interlocked.Exchange(ref _lifecycleState, (int)ServerConnectionLifecycleState.Closed);
             Volatile.Write(ref _authenticationContext, null);
             Volatile.Write(ref _defaultCallContext, null);

@@ -42,7 +42,7 @@ The `SharpLinkErrorCode.ResourceExhausted` namespace is:
 | 12 | `ServerDecodedBytes` | Server decoded-bytes budget. |
 | 13 | `ServerDecodeQueue` | Server decode queue capacity. |
 | 14 | `ServerPreAdmissionStreamBytes` | Server pre-admission stream-byte budget. |
-| 15 | `PreparedBindingCapacity` | `PrepareAsync` reached a binding slot, method route or BindAck frame limit. The wire status does not distinguish these causes. Existing bindings are unaffected. |
+| 15 | `PreparedBindingCapacity` | `PrepareAsync` reached a binding slot, method route, frame size or send queue limit. The remote Full status does not distinguish these causes. Existing bindings are unaffected. |
 
 The public constants live under `SharpLinkErrorDetails.ResourceExhausted`.
 

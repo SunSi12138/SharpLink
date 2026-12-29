@@ -16,7 +16,7 @@ public sealed class JsonRpcBridgeOptions
 {
     /// <summary>Maximum UTF-8 size of an incoming JSON message, a normal outgoing message or a batch, in bytes.</summary>
     /// <remarks>
-    /// Standalone errors have a separate 16 KiB budget. Stream completion messages use the larger of
+    /// Standalone errors have a separate 16 KiB budget. Stream control and completion messages use the larger of
     /// this limit and 16 KiB. Allow at least <c>Math.Max(MaxJsonPayloadBytes, 16384)</c> bytes per
     /// outgoing JSON document in transport and client limits, plus any framing such as an NDJSON newline.
     /// </remarks>
@@ -41,6 +41,8 @@ public sealed class JsonRpcBridgeOptions
     public int StreamWindow { get; init; } = 16;
 
     /// <summary>Maximum outstanding reverse requests per session.</summary>
+    /// <remarks>Also bounds pending stream acknowledgements, including cancelled openings
+    /// retained for up to RequestTimeout to match late stream IDs.</remarks>
     public int MaxPendingCallbacks { get; init; } = 32;
 
     /// <summary>Maximum duration of one call or stream, including admission and credit waits.</summary>

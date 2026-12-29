@@ -120,6 +120,13 @@ public sealed partial class SharpLinkRuntimeContext : IRpcRuntimeContext, IRpcCo
     internal SharpLinkCompressionOptions Compression => _options.Compression;
     internal SharpLinkPerformanceProfile PerformanceProfile => _options.PerformanceProfile;
 
+    // A reverse endpoint owns its codecs and pools. Copy the frozen limits only.
+    internal void ConfigurePeerRuntime(SharpLinkRuntimeOptions options)
+    {
+        FlowControl.CopySnapshotTo(options.FlowControl);
+        options.MaxPooledDtoSnapshotBytes = _options.MaxPooledDtoSnapshotBytes;
+    }
+
     internal RpcGeneratedManifestRegistration PrepareGeneratedManifest(
         ISharpLinkGeneratedAssemblyManifest manifest)
         => PrepareGeneratedManifest(manifest, validateReferencedDependencies: true);

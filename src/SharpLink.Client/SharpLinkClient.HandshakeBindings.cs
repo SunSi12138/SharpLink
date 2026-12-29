@@ -157,9 +157,9 @@ internal sealed partial class SharpLinkClient
             var item = declarations[i];
             if (!item.Required && !manifest.Contracts.ContainsKey(item.Bind.Contract))
                 continue;
-            // The response is larger than the corresponding Bind. Reject an
-            // impossible required declaration before sending either frame.
-            if (item.Methods.Length > ContractBindingWire.MaxMethodRoutes ||
+            // Only standalone Bind uses the ordinary queue. The remote side
+            // checks its own send capacity before granting any routes.
+            if (!ContractBindingWire.FitsColdBind(item.Methods.Length, session.NormalFramePayloadCapacity) ||
                 item.ResponseBytes > session.NegotiatedMaxFramePayloadBytes)
             {
                 if (item.Required)
@@ -209,6 +209,7 @@ internal sealed partial class SharpLinkClient
                 while (session.TryReadInboundFrame(ref buffer, _protocolOptions, out var header, out var payload))
                 {
                     SharpLinkTelemetry.RecordReceivedBytes(ProtocolV3Constants.HeaderBytes + payload.Length);
+                    session.MarkActive();
                     session.EnsureInboundFrameAllowed(header.Type);
                     switch (header.Type)
                     {
@@ -216,6 +217,9 @@ internal sealed partial class SharpLinkClient
                             session.OnContractBindAck(header.RequestId, payload);
                             received = true;
                             return;
+                        case ContractBindingWire.InventoryQuery or ContractBindingWire.Coordination:
+                            await HandleServerVersionControlAsync(session, header, payload, ct).ConfigureAwait(false);
+                            break;
                         case ContractBindingWire.Invalidated:
                             session.OnPreparedBindingInvalidated(payload);
                             break;

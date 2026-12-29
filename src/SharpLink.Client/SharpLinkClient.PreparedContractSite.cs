@@ -594,11 +594,10 @@ internal sealed partial class SharpLinkClient
                 if (deadline.IsExpired(_client._runtimeContext.TimeProvider))
                     throw CreateDeadlineExceededException();
                 EnsureLocalReady();
-                var route = session.CapturePreparedRoute(contract, UsesSchemaGrant);
-                if (route.Token != bound.BindingId || route.Target != bound.Target || route.Hash != _hash ||
-                    !route.IsOpenOn(session) || !_client.IsPreparationConnectionCurrent(connection))
+                if (session.FindPublishedPreparation(bound, UsesSchemaGrant) is not { } route ||
+                    !_client.IsPreparationConnectionCurrent(connection))
                     throw PreparedBindingSite.Unavailable();
-                return new PreparedRoute(connection, route, bound);
+                return new PreparedRoute(connection, route, route.Acknowledgement);
             }
             catch
             {

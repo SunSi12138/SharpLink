@@ -13,11 +13,13 @@ internal sealed partial class PreAdmissionStreamDispatcher
 
     // Phase one changes admission only. Do not request detach, take buffered items,
     // signal completions or invoke any child/credit callback until every sibling closes.
-    internal void CloseChildAdmission()
+    internal void CloseChildAdmission(bool abandon = true)
     {
         lock (_gate)
         {
-            _localAbandonRequested = true;
+            // Tracked generated readers own their own generation-specific
+            // disposal. Only a captured OneWay drain abandons the child here.
+            _localAbandonRequested |= abandon;
             BeginDrainLocked();
         }
     }

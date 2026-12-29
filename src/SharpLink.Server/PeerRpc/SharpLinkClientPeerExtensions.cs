@@ -133,7 +133,7 @@ internal sealed class ClientPeerHost : IClientPeerHost
             .UseTransport(new ReverseListener(transport))
             .DisableAutomaticServiceRegistration()
             .UseTimeProvider(transport.Physical.RuntimeContext.TimeProvider)
-            .UseRuntime(options => transport.Physical.RuntimeContext.FlowControl.CopySnapshotTo(options.FlowControl))
+            .UseRuntime(transport.Physical.RuntimeContext.ConfigurePeerRuntime)
             .UseProtocol(transport.ConfigureProtocol);
         if (Authenticator is not null)
             builder.UseAuthenticator(Authenticator).RequireAuthentication();

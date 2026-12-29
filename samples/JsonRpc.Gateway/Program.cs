@@ -27,6 +27,12 @@ var options = new JsonRpcBridgeOptions
     MaxBatchSize = 4,
     RequestTimeout = TimeSpan.FromSeconds(20)
 };
+if (args is ["--mount"])
+{
+    await MountedGateway.RunAsync(options, SamplePort());
+    return;
+}
+
 await using var bridge = new JsonRpcBridgeDispatcher(options);
 bridge.RegisterPeerContract<IQuoteClient>(static identity => identity.Subject == "sample", "Client");
 bridge.RegisterService<IQuotes>(new Quotes { Peers = bridge.Peers });
@@ -39,8 +45,10 @@ if (stdio)
     return;
 }
 
-var port = int.Parse(Environment.GetEnvironmentVariable("SHARPLINK_SAMPLE_PORT") ?? "5088",
+static int SamplePort() => int.Parse(Environment.GetEnvironmentVariable("SHARPLINK_SAMPLE_PORT") ?? "5088",
     System.Globalization.CultureInfo.InvariantCulture);
+
+var port = SamplePort();
 var builder = WebApplication.CreateSlimBuilder(args);
 builder.WebHost.ConfigureKestrel(server => server.Listen(IPAddress.Loopback, port));
 await using var app = builder.Build();

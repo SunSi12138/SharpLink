@@ -13,9 +13,6 @@ public sealed partial class SharpLinkClientBuilder
 {
     private IClientPeerHost? _peerHost;
 
-    internal void InheritPeerFlowControl(SharpLinkFlowControlOptions limits)
-        => Configure(() => _runtimeContextBuilder.Configure(runtime => limits.CopySnapshotTo(runtime.FlowControl)));
-
     internal void ConfigurePeerHost<THost>(Action<THost> configure)
         where THost : class, IClientPeerHost, new()
         => Configure(() => configure((THost)(_peerHost ??= new THost())));
