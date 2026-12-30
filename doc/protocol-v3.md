@@ -1,12 +1,12 @@
 # SharpLink Protocol v3
 
-SharpLink 4.0 使用 Protocol v3，当前 minor 为 0。本文说明如何配置连接、判断契约是否可用，以及排查帧解析、绑定和 Peer 回调问题。协议设计见 [RFC-001](rfc/4.0/RFC-001-protocol-v3-and-auto-binding.md)。
+SharpLink 4.0 和 4.1 使用 Protocol v3，当前 minor 为 0。本文说明如何配置连接、判断契约是否可用，以及排查帧解析、绑定和 Peer 回调问题。协议设计见 [RFC-001](rfc/4.0/RFC-001-protocol-v3-and-auto-binding.md)。
 
 实现其他语言的编解码器时，可按[可移植二进制规范](portable-wire-profile.md)核对帧头、Schema 和载荷字节。
 
 ## 版本边界
 
-| 项目 | SharpLink 3.x | SharpLink 4.0 |
+| 项目 | SharpLink 3.x | SharpLink 4.0 和 4.1 |
 |---|---|---|
 | 线协议 | [Protocol v2](protocol-v2.md) | Protocol v3 |
 | 帧首字节 | `0x89` | `0x8A` |
@@ -16,11 +16,11 @@ SharpLink 4.0 使用 Protocol v3，当前 minor 为 0。本文说明如何配置
 
 主版本由帧首字节区分。v3 服务端在握手阶段识别到旧版首字节时，在认证前尝试发送 v3 的 `Unimplemented` 握手错误并关闭连接。旧客户端可能只报告帧格式错误或连接关闭。其他无效首字节按协议错误处理。连接不会降级或扫描字节流寻找下一个帧头。
 
-升级时使用独立的 3.x 和 4.0 端点组，并重新生成双方的契约、服务和插件。4.0 内的同连接灰度无法跨越此协议边界。详见[迁移指南](migration.md)和 [RFC-005](rfc/4.0/RFC-005-v4-breaking-cleanup-and-architecture-refactor.md)。
+升级时使用独立的 3.x 和 4.x 端点组，并重新生成双方的契约、服务和插件。4.x 内的同连接灰度无法跨越此协议边界。详见[迁移指南](migration.md)和 [RFC-005](rfc/4.0/RFC-005-v4-breaking-cleanup-and-architecture-refactor.md)。
 
 ## 建连与就绪
 
-下面的客户端要求订单契约在所有新连接上都可用，同时尝试提前绑定可选的审计服务。示例假设这两个接口已由 4.0 SDK 生成，且应用已提供取消令牌 `ct`。
+下面的客户端要求订单契约在所有新连接上都可用，同时尝试提前绑定可选的审计服务。示例假设这两个接口已由 4.1 SDK 生成，且应用已提供取消令牌 `ct`。
 
 ```csharp
 using SharpLink.Client;
@@ -52,8 +52,8 @@ var orders = client.GetProxy<IOrders>();
 
 ### 协商规则
 
-- minor 取双方支持值的较小者。4.0 的服务端可接受较高的 minor 提议并选择 0。客户端拒绝高于本端支持值或本次提议的响应。
-- 必需能力必须包含在拨号端声明的支持集合中。4.0 客户端要求 `ContractManifest`。服务端无法满足必需能力时报 `Unimplemented`。响应选择了未声明能力、遗漏必需能力或扩大接收上限时，客户端按 `ProtocolViolation` 处理。
+- minor 取双方支持值的较小者。4.0 和 4.1 服务端可接受较高的 minor 提议并选择 0。客户端拒绝高于本端支持值或本次提议的响应。
+- 必需能力必须包含在拨号端声明的支持集合中。4.0 和 4.1 客户端要求 `ContractManifest`。服务端无法满足必需能力时报 `Unimplemented`。响应选择了未声明能力、遗漏必需能力或扩大接收上限时，客户端按 `ProtocolViolation` 处理。
 - 载荷上限、流窗口和连接窗口分别取双方值的较小者。两个窗口均须为正，连接窗口不得小于流窗口。握手尚未完成时，接收端按本地载荷上限检查入站帧。
 - 压缩列表最多包含 16 个不同的配置标识，每个最多 64 个 ASCII 字节。双方支持压缩时，按服务端优先级选择第一个与客户端完全匹配的标识。没有交集时，普通连接使用未压缩载荷。若要求必须压缩，协商失败。
 

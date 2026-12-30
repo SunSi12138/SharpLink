@@ -89,6 +89,8 @@ await server.WaitForShutdownAsync();
 
 ## 客户端连接和绑定
 
+4.1 客户端默认可与 4.0 服务端握手，并在获得自省授权后读取目录和文档。下例的独立 Schema 通道在 `PrepareAsync` 或首次调用时需要[严格指纹绑定](protocol-v3.md#严格指纹绑定)，请先将目标服务端升级到 4.1。若设置 `RequirePortableWireProfile = true`，握手阶段就需要 4.1 服务端。
+
 下面的 `credentials` 是与服务端认证器约定的 `ReadOnlyMemory<byte>`，`ct` 是调用方的取消令牌。把连接保留到所有请求和流结束，最后由创建方释放。
 
 ```csharp

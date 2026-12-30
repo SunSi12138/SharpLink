@@ -3,10 +3,10 @@
 ## Build 失败
 
 - 出现 `SHARPLINKxxx` 时，先按生成器诊断检查契约、DTO 和服务签名。发布项目的公开 API 缺少 XML 文档会触发 `CS1591`。
-- 生成类型找不到 Abstractions 时，确认契约项目使用匹配的 `SharpLink.Sdk` 4.0，且未排除其 Abstractions 依赖。可对照[独立契约项目](../demo/SeparatedContracts/SeparatedContracts.csproj)。直接使用 Runtime 类型的业务项目需显式引用 `SharpLink.Runtime` 或相应 Client、Server 应用包。
+- 生成类型找不到 Abstractions 时，确认契约项目使用匹配的 `SharpLink.Sdk` 4.1，且未排除其 Abstractions 依赖。可对照[独立契约项目](../demo/SeparatedContracts/SeparatedContracts.csproj)。直接使用 Runtime 类型的业务项目需显式引用 `SharpLink.Runtime` 或相应 Client、Server 应用包。
 - 找不到客户端构建器时，导入 `SharpLink.Client` 并使用 `SharpLinkClientBuilder`。构建前选择 `UseRequestTimeout()`、`UseRequestTimeout(timeout)` 或 `DisableRequestTimeout()`。
 - 找不到 `GetLocalContract<T>()`、`IRpcContractChannel` 或手写 Manifest 所需的类型时，导入 `SharpLink.Abstractions.Generated`。版本协调和灰度路由类型位于 `SharpLink.Abstractions.Versioning`。其他扩展请对照[高级扩展的命名空间](migration.md#检查高级扩展的命名空间)。
-- 遇到 `IncompatibleManifest` 或生成 API 不匹配时，检查实际加载的生成程序集和插件路径。4.0 要求 Generated API 6，ABI 标识必须精确匹配 `sharplink-4.0-api6-route64-schema-v1`。统一 SDK、Generator、Abstractions、Runtime 与应用包版本，清理旧构建和发布输出，重新生成契约、服务及插件。详见[迁移到 4.0](migration.md)。
+- 遇到 `IncompatibleManifest` 或生成 API 不匹配时，检查实际加载的生成程序集和插件路径。4.1 要求 Generated API 6，ABI 标识必须精确匹配 `sharplink-4.0-api6-route64-schema-v1`。统一 SDK、Generator、Abstractions、Runtime 与应用包版本，清理旧构建和发布输出，重新生成契约、服务及插件。详见[迁移到 4.1](migration.md)。
 
 ## Client 无法 Ready
 

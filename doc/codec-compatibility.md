@@ -1,6 +1,6 @@
 # SharpLink codec compatibility
 
-## SharpLink 4.0
+## SharpLink 4.1
 
 A working RPC deployment needs compatible generated code, matching method
 semantics and a representation that the actual producer and consumer can both
@@ -9,7 +9,9 @@ frame fields do not change the native memory layout of a raw payload.
 
 ### Generated codec identity
 
-Rebuild contract, service and plugin assemblies with the matching 4.0 SDK.
+Use the 4.1 SDK to rebuild contracts, services, plugins and applications.
+When upgrading from 4.0, account for the [public API changes](migration.md)
+even though the generated ABI is unchanged.
 Generated API 6 uses `sharplink-4.0-api6-route64-schema-v1`. The runtime checks
 this identity when loading the manifest. Changing a version attribute alone
 cannot update a codec factory or a generated method descriptor.
@@ -72,7 +74,7 @@ and [version migration](migration.md) separately.
 ## Historical SharpLink 3.0 evidence plan
 
 The remaining sections preserve the 3.0 matrix, workflow procedure and
-interpretation rules. They establish no pass status for 4.0. The historical
+interpretation rules. They establish no pass status for 4.0 or 4.1. The historical
 [UnsafeBlit migration guide](unsafe-blit-3.0-migration.md) describes the
 generated-factory transition in that release.
 

@@ -1,4 +1,5 @@
 using System.IO.Pipelines;
+using SharpLink.UnitTests.Runtime;
 
 namespace SharpLink.IntegrationTests;
 
@@ -31,14 +32,17 @@ public sealed class PeerReentryPressureTests
         var hub = new Endpoint(100);
         var worker = new Endpoint(200);
         var target = reverse ? worker : hub;
+        // Keep later periodic heartbeats out of this queue test. The guard uses wall time.
+        var clock = new ManualTimeProvider();
         var listener = new Listener();
         await using var server = SharpLinkServerBuilder.Create().UseTransport(listener)
-            .UseRuntime(SmallQueue).AddService<IPeerPressure>(hub)
+            .UseTimeProvider(clock).UseRuntime(SmallQueue).AddService<IPeerPressure>(hub)
             .OnPeerConnected(ready.CapturePeer).Build();
         await server.StartAsync(ct);
         var dialer = new Dialer(listener.LocalEndPoint!);
         await using var client = SharpLinkClientBuilder.Create().UseTransport(dialer)
-            .UseRuntime(SmallQueue).DisableRequestTimeout().AddService<IPeerPressure>(worker).Build();
+            .UseTimeProvider(clock).UseRuntime(SmallQueue).DisableRequestTimeout()
+            .AddService<IPeerPressure>(worker).Build();
         await client.ConnectAsync(ct);
         var peer = await ready.Task.WaitAsync(ct);
         var pair = await PeerFlowPair.CaptureAsync(client, peer, ct);
@@ -46,13 +50,16 @@ public sealed class PeerReentryPressureTests
         var proxy = reverse ? peer.GetProxy<IPeerPressure>() : client.GetProxy<IPeerPressure>();
         var wire = reverse ? listener.Wire : dialer.Wire;
         var gate = new Pause(blockRequest: true);
+        // Either startup Ping can be in flight while both queues look empty. Wait for
+        // both replies and their byte reservations before exercising an exclusive send.
+        await Task.WhenAll(listener.Wire.InitialPong.Task, dialer.Wire.InitialPong.Task).WaitAsync(ct);
         await UntilAsync(() => pair.Forward.Clean && pair.Reverse.Clean, "idle peer", ct);
         // A is already streaming when B occupies the entire send budget.
         var credit = returnCredit ? proxy.CreditAsync(ct).GetAsyncEnumerator() : null;
         var first = credit?.MoveNextAsync().AsTask();
         if (first is not null)
         {
-            await target.CreditReady.Task.WaitAsync(ct);
+            await AwaitStartAsync(target.CreditReady.Task, first, ct);
             await UntilAsync(() => direction.Client.Session.QueuedSendBytes == 0 &&
                 pair.Forward.Server.Session.QueuedSendBytes == 0, "first request flushed", ct);
         }
@@ -63,7 +70,7 @@ public sealed class PeerReentryPressureTests
             await using (var reader = proxy.WaitAsync(new byte[20 * KiB], stop.Token).GetAsyncEnumerator())
             {
                 var move = reader.MoveNextAsync().AsTask();
-                await Task.WhenAll(gate.Entered.Task, target.Waiting.Task).WaitAsync(ct);
+                await AwaitStartAsync(Task.WhenAll(gate.Entered.Task, target.Waiting.Task), move, ct);
                 var session = direction.Client.Session;
                 Require(session.RuntimeContext.FlowControl.MaxSendQueueBytes == 16 * KiB &&
                     session.QueuedSendBytes >= 20 * KiB, "The oversized request must still own its reservation.");
@@ -101,6 +108,16 @@ public sealed class PeerReentryPressureTests
         {
             gate.Resume.TrySetResult();
             wire.Disarm();
+        }
+
+        static async Task AwaitStartAsync(Task started, Task<bool> move, CancellationToken ct)
+        {
+            if (await Task.WhenAny(move, started).WaitAsync(ct) == move)
+            {
+                await move;
+                throw new InvalidOperationException("The stream completed before reaching its start barrier.");
+            }
+            await started;
         }
 
         static void SmallQueue(SharpLinkRuntimeOptions options)
@@ -519,8 +536,10 @@ public sealed class PeerReentryPressureTests
         }
     }
 
-    private sealed class Wire
+    private sealed class Wire(bool reversePong)
     {
+        internal readonly TaskCompletionSource InitialPong = Signal();
+        private readonly byte _pongType = (byte)((byte)ProtocolV2FrameType.Pong ^ (reversePong ? 0x40 : 0));
         private Pause? _pause;
         internal void Arm(Pause pause) => Volatile.Write(ref _pause, pause);
         internal void Disarm() => Volatile.Write(ref _pause, null);
@@ -528,6 +547,13 @@ public sealed class PeerReentryPressureTests
         internal async ValueTask<FlushResult> WriteAsync(IVectoredWriteTransport socket,
             ReadOnlyMemory<ReadOnlyMemory<byte>> frames, CancellationToken ct)
         {
+            for (var i = 0; !InitialPong.Task.IsCompleted && i < frames.Length; i++)
+            {
+                var frame = frames.Span[i].Span;
+                if (frame.Length >= ProtocolV3Constants.HeaderBytes && frame[1] == _pongType)
+                    InitialPong.TrySetResult();
+            }
+
             var pause = Volatile.Read(ref _pause);
             if (pause is null)
                 return await socket.WriteVectoredAsync(frames, ct);
@@ -564,7 +590,7 @@ public sealed class PeerReentryPressureTests
 
     private sealed class Listener : IServerTransportListener
     {
-        internal readonly Wire Wire = new();
+        internal readonly Wire Wire = new(reversePong: false);
         private readonly SocketServerTransportListener _inner = new(new IPEndPoint(IPAddress.Loopback, 0));
         public EndPoint? LocalEndPoint => _inner.LocalEndPoint;
         public async ValueTask<ITransportConnection> AcceptAsync(CancellationToken cancellationToken = default)
@@ -574,7 +600,7 @@ public sealed class PeerReentryPressureTests
 
     private sealed class Dialer(EndPoint endpoint) : IClientTransportFactory
     {
-        internal readonly Wire Wire = new();
+        internal readonly Wire Wire = new(reversePong: true);
         private readonly SocketClientTransportFactory _inner = new(endpoint);
         public async ValueTask<ITransportConnection> ConnectAsync(CancellationToken cancellationToken = default)
             => new Connection(await _inner.ConnectAsync(cancellationToken), Wire);

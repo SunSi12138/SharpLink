@@ -10,7 +10,9 @@ dotnet add package SharpLink.DynamicClient.Emit --version 4.1.0
 
 ## 从现有连接调用
 
-服务端先按[发现配置](schema-dynamic-client.md)启用认证、授权与契约白名单。以下示例假定已连接的 `client` 可见 `IJsonGateway.AddAsync(int left, int right)`。完整服务和连接过程见[原生 TCP 集成测试](../test/SharpLink.IntegrationTests/DynamicClientEmitTests.cs)。
+服务端先按[发现配置](schema-dynamic-client.md)启用认证、授权与契约白名单。4.1 客户端为独立 Schema 视图申请授权时使用[严格指纹绑定](protocol-v3.md#严格指纹绑定)。4.0 服务端会拒绝这种绑定，混合部署时请先将所有可能接收请求的服务端升级到 4.1。
+
+以下示例假定已连接的 `client` 可见 `IJsonGateway.AddAsync(int left, int right)`。完整服务和连接过程见[原生 TCP 集成测试](../test/SharpLink.IntegrationTests/DynamicClientEmitTests.cs)。
 
 ```csharp
 using System.Linq;
@@ -50,20 +52,32 @@ static async Task<int> AddAsync(ISharpLinkClient client, CancellationToken ct)
 
 ## 同一契约中只为部分方法生成代码
 
-若要对含有字典的 `ProductAsync()` 使用解释型调用，只为 `AddAsync` 和 `LabelAsync` 生成代码，可以在创建客户端时指定方法名。
+本例改用 [SchemaModes 的 IStore](../samples/SchemaModes/Contract.cs)，假设 `client` 已连接并获准读取该契约。只为 `TinyAsync` 生成代码。`TinyAsync` 接收一个 `TinyDto`，先按字段类型下标创建 DTO，再把它放进方法的参数向量。`ProductAsync` 返回的商品信息含字典和可空库存，直接用解释型客户端读取 JSON。
 
 ```csharp
-using var selected = SharpLinkEmitClient.ForMethods(view, "AddAsync", "LabelAsync");
-var addRequest = selected.Create(add.RequestTypeIndex, 19, 23);
-var sum = (int)(await selected.InvokeAsync(add.Name, addRequest, cancellationToken: ct))!;
-byte[] productJson = await view.InvokeAsync("ProductAsync", cancellationToken: ct);
+using System.Linq;
+using System.Runtime.CompilerServices;
+using SharpLink.DynamicClient;
+using SharpLink.DynamicClient.Emit;
+
+var store = await SharpLinkDynamicClient.CreateAsync(client, "SchemaModes.IStore", ct);
+var tiny = store.Schema.Methods.Single(m => m.Name == "TinyAsync");
+using var selected = SharpLinkEmitClient.ForMethods(store, tiny.Name);
+var request = store.Schema.Types[tiny.RequestTypeIndex];
+var value = selected.Create(request.Fields!.Single().TypeIndex, 19, 23, 100L);
+var arguments = selected.Create(tiny.RequestTypeIndex, value);
+var reply = (ITuple)(await selected.InvokeAsync(tiny.Name, arguments, cancellationToken: ct))!;
+Console.WriteLine($"{reply[0]}, {reply[1]}, {reply[2]}"); // 19, 23, 101
+
+byte[] productJson = await store.InvokeAsync("ProductAsync", cancellationToken: ct);
+Console.WriteLine(System.Text.Encoding.UTF8.GetString(productJson));
 ```
 
 方法名区分大小写，必须非空且不重复。工厂保留完整 Schema 的验证、资源限制、方法身份和类型下标。仅为所选一元或单向方法的参数和响应生成代码，嵌套字段与集合元素也必须在白名单内。未选中的方法即使参数和响应类型完全相同也会在发送前被拒绝。只供其他方法使用的类型不能通过 `Create` 或 `GetCodec` 访问。调用不会自动切换实现或重试。
 
 [同一服务的完整示例](../samples/SchemaModes/README.md)演示了嵌套 DTO、列表、二进制载荷和显式解释型调用。
 
-以下反例均在发出调用前被拒绝。
+以下两个反例沿用开头 `IJsonGateway` 示例中的变量，分别执行时均在发出调用前被拒绝。
 
 ```csharp
 // AddAsync 的第二个参数要求 Int32，传入 Int64 会得到 InvalidArgument。

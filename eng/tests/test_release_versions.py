@@ -1,5 +1,6 @@
 import importlib.util
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 spec = importlib.util.spec_from_file_location(
@@ -14,6 +15,53 @@ class ReleaseVersionsTests(unittest.TestCase):
             dict(name="entry", published=published, current=current, policy=policy, **extra),
             {"Protocol minor": 5},
         )
+
+    def test_check_only_install_commands_and_package_references(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "example.md"
+            path.write_text(
+                'Generated ABI sharplink-4.0-api6-route64-schema-v1\n'
+                'dotnet add App package SharpLink.Client --version 4.1.0\n'
+                'dotnet add package SharpLink.Server --version 4.1.0\n'
+                '<PackageReference Include="SharpLink.Sdk" Version="4.1.0" />\n'
+                '|`dotnet tool install --global SharpLink.Cli --version 4.1.0`|\n', encoding="utf-8")
+            versions.verify_install_examples(path, "4.1.0")
+
+    def test_stale_or_missing_install_version_is_rejected_even_after_a_correct_pin(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "example.md"
+            for line in ('<PackageReference Version="4.0.0" Include="SharpLink.Sdk" />',
+                         'dotnet add App package SharpLink.Sdk --version 4.0.0',
+                         'dotnet add package SharpLink.Sdk',
+                         '`dotnet tool install --global SharpLink.Cli --version 4.0.0`'):
+                with self.subTest(line=line), self.assertRaisesRegex(ValueError, "example.md:2: SharpLink"):
+                    path.write_text("dotnet add package SharpLink.Client --version 4.1.0\n" + line, encoding="utf-8")
+                    versions.verify_install_examples(path, "4.1.0")
+
+    def test_installation_guides_and_sample_defaults_are_checked_together(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "doc").mkdir()
+            install = "dotnet add package SharpLink.Sdk --version 4.1.0"
+            guides = ("README.md", "doc/getting-started.md", "doc/cli.md", "doc/dynamic-client-emit.md",
+                      "doc/json-rpc.md", "doc/schema-dynamic-client.md")
+            for guide in guides:
+                (root / guide).write_text(install, encoding="utf-8")
+            sample = root / "samples" / "App" / "App.csproj"
+            sample.parent.mkdir(parents=True)
+            project = ('<Project><PropertyGroup><SharpLinkPackageVersion>4.1.0</SharpLinkPackageVersion>'
+                       '</PropertyGroup><ItemGroup><PackageReference Include="SharpLink.Sdk" '
+                       'Version="$(SharpLinkPackageVersion)" /></ItemGroup></Project>')
+            sample.write_text(project, encoding="utf-8")
+            versions.verify_example_versions(root, "4.1.0")
+            for guide in guides:
+                (root / guide).write_text(install.replace("4.1.0", "4.0.0"), encoding="utf-8")
+                with self.subTest(guide=guide), self.assertRaisesRegex(ValueError, "expected 4.1.0"):
+                    versions.verify_example_versions(root, "4.1.0")
+                (root / guide).write_text(install, encoding="utf-8")
+            sample.write_text(project.replace("4.1.0", "4.0.0"), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "App.csproj: SharpLink.Sdk"):
+                versions.verify_example_versions(root, "4.1.0")
 
     def test_minor_reset_is_limited_to_the_first_revision_of_a_new_wire_major(self):
         entry = dict(name="Protocol minor", published=5, current=0, policy="major-reset")
