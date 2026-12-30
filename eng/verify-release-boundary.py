@@ -140,7 +140,8 @@ def verify(args):
         for version, commit, directory, pins in inputs:
             download_published(directory, version, pins, commit)
             restore_dependencies(work / version, feed, direct_dependencies(directory, version))
-        restore_dependencies(work / candidate, feed, direct_dependencies(packages, candidate))
+        # Isolate the candidate graph even while its version matches the published baseline.
+        restore_dependencies(work / "candidate", feed, direct_dependencies(packages, candidate))
         command = [sys.executable, "-B", GATE, "--candidate", packages, "--candidate-hashes", hashes,
                    "--commit", args.commit, "--dependencies", feed,
                    *options]

@@ -29,6 +29,17 @@ class PackagePairTests(unittest.TestCase):
                 path.write_text(content, encoding="utf-8")
                 pairs["check_pins"](path, manifest)
 
+    def test_read_pins_preserves_basenames_and_normalizes_sha256(self):
+        path = self.root / "pins"
+        filename = "SharpLink.Sdk.4.1.0.nupkg"
+        line = "AB" * 32 + f" *{filename}\n"
+        path.write_text(line, encoding="utf-8-sig")
+        self.assertEqual(pairs["read_pins"](path), {filename: "ab" * 32})
+        for content in (line + line, line[1:], line.replace("*", "*/"), line.replace("*", "*..\\")):
+            with self.subTest(content=content), self.assertRaises(ValueError):
+                path.write_text(content, encoding="utf-8")
+                pairs["read_pins"](path)
+
     def test_restored_archives_not_unsigned_content_hash_or_project(self):
         manifest, libraries = {}, {}
         version = "2.0.3"
@@ -56,11 +67,12 @@ class PackagePairTests(unittest.TestCase):
 
     def test_no_historical_control_can_be_omitted_or_reassigned(self):
         inputs = pairs["published_inputs"]
-        before = {"version": "4.0.0", "commit": pairs["PUBLISHED"]["4.0.0"]}
+        before = {"version": "4.1.0", "commit": "9843ec73ea195db8022a07ba0d90cbc73ca35ca6"}
+        self.assertNotIn("4.0.0", pairs["PUBLISHED"])
         ledger = {"publishedBaseline": before, "release": "4.1.0"}
         args = SimpleNamespace()
         expected = []
-        for role, version in (("baseline", "4.0.0"), ("v33", "3.3.0"), ("v32", "3.2.0"), ("previous", "3.1.0"),
+        for role, version in (("baseline", "4.1.0"), ("v33", "3.3.0"), ("v32", "3.2.0"), ("previous", "3.1.0"),
                               ("compatible", "3.0.0"), ("legacy", "2.0.3")):
             directory, hashes = self.root / role, self.root / f"{version}.sha256"
             setattr(args, role, directory)
@@ -70,11 +82,12 @@ class PackagePairTests(unittest.TestCase):
         for key in vars(args):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, "together"):
                 inputs(SimpleNamespace(**{**vars(args), key: None}), ledger)
-        for wrong in ({**before, "commit": "a" * 40}, {**before, "commit": "a" * 39}, {**before, "commit": "0" * 40},
+        for wrong in ({"version": "4.0.0", "commit": "ecf26a620201269f0486ecd824269093049faa6b"},
+                      {**before, "commit": "a" * 40}, {**before, "commit": "a" * 39}, {**before, "commit": "0" * 40},
                       {**before, "commit": pairs["PUBLISHED"]["3.2.0"]}, {**before, "version": "3.2.0"}):
             with self.subTest(baseline=wrong), self.assertRaisesRegex(ValueError, "baseline"):
                 inputs(args, {**ledger, "publishedBaseline": wrong})
-        for wrong in ("2.0.3", "3.3.0", "4.0.0", "4.1.0-rc1", "4.00.0", "4.0.1"):
+        for wrong in ("2.0.3", "3.3.0", "4.0.0", "4.1.0-rc1", "4.00.0", "4.0.1", "4.1.1", "4.2.0"):
             with self.subTest(candidate=wrong), self.assertRaisesRegex(ValueError, "candidate"):
                 inputs(args, {**ledger, "release": wrong})
 
@@ -105,42 +118,41 @@ class PackagePairTests(unittest.TestCase):
 
     def test_all_seven_self_pairs_and_distinct_abi_host_precede_mixed_checks(self):
         exercise = pairs["exercise"]
-        published = {v: "fixture-" + v for v in ("4.0.0", "3.3.0", "3.2.0", "3.1.0", "3.0.0", "2.0.3")}
+        published = {v: "fixture-" + v for v in ("4.1.0", "3.3.0", "3.2.0", "3.1.0", "3.0.0", "2.0.3")}
         rpc, abi = Mock(), Mock()
         with patch.dict(exercise.__globals__, verify_pair=rpc, verify_abi=abi):
             with self.assertRaisesRegex(ValueError, "Incomplete"):
-                exercise("new", "host", {"4.0.0": "baseline"}, "4.1.0")
+                exercise("new", "host", {"4.1.0": "baseline"}, "4.1.0")
+            with self.assertRaisesRegex(ValueError, "distinct"):
+                exercise(published["4.1.0"], "host", published, "4.1.0")
             exercise("new", "host", published, "4.1.0")
-        expected = [call("new", "new", profile="4.1")]
-        expected.extend(call(peer, peer, profile="4.0" if version == "4.0.0" else None)
+        expected = [call("new", "new", check_capabilities=True)]
+        expected.extend(call(peer, peer, check_capabilities=version == "4.1.0")
                         for version, peer in published.items())
         for version, peer in published.items():
-            if version == "4.0.0":
-                expected.extend([call(peer, "new", profile="4.0"), call("new", peer, profile="4.0")])
+            if version == "4.1.0":
+                expected.extend([call(peer, "new", check_capabilities=True), call("new", peer, check_capabilities=True)])
                 continue
             expected.extend([call(peer, "new", rejection="v2-server"), call("new", peer, rejection="v3-server")])
         self.assertEqual(rpc.call_args_list, expected)
         self.assertEqual(abi.call_args_list, [call("host", "new", "4.1.0", "4.1.0"),
                          *(call("host", peer, version, "4.1.0") for version, peer in published.items())])
 
-    def test_mixed_negotiation_cannot_use_4_1_flags(self):
+    def test_self_and_mixed_negotiation_require_4_1_flags(self):
         verify = pairs["verify_capabilities"]
-        common = "CAPABILITIES FlowControl, HealthCheck, ContractManifest"
-        verify(common, "4.0")
-        verify(common + ", GoAwayRequestBound, BootstrapBindWindow", "4.1")
-        for flag in ("DotNetExtensions", "PortableOnly", "SchemaEnumMembers", "GoAwayRequestBound",
-                     "BootstrapBindWindow"):
-            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "Unexpected capabilities"):
-                verify(common + ", " + flag, "4.0")
-        for line, profile in ((common, "4.1"), (common + ", GoAwayRequestBound", "4.1"),
-                              (common + ", BootstrapBindWindow", "4.1"), ("CAPABILITIES 32812", "4.0"), ("", "4.0")):
+        flags = ["FlowControl", "HealthCheck", "ContractManifest", "GoAwayRequestBound", "BootstrapBindWindow"]
+        verify("CAPABILITIES " + ", ".join(flags))
+        for flag in ("FlowControl", "ContractManifest", "GoAwayRequestBound", "BootstrapBindWindow"):
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "Missing 4.1"):
+                verify("CAPABILITIES " + ", ".join(value for value in flags if value != flag))
+        for line in ("CAPABILITIES 32812", "", ", ".join(flags)):
             with self.subTest(line=line), self.assertRaises(ValueError):
-                verify(line, profile)
+                verify(line)
 
     def test_abi_requires_the_expected_identity_and_explicit_result(self):
-        for version in ("4.1.0", "4.0.0", "3.3.0", "3.2.0", "3.1.0", "3.0.0", "2.0.3"):
+        for version in ("4.1.0", "3.3.0", "3.2.0", "3.1.0", "3.0.0", "2.0.3"):
             registration = f'ABI Registered {version} {pairs["ABI"]}\n'
-            schema = "original portable=False" if version == "4.0.0" else "enriched portable=True"
+            schema = "enriched portable=True"
             accepted = registration + f"ABI Schema {version} {schema} rpc=42\n"
             old = version == "2.0.3"
             identity = ("sharplink-2.0-api4-rpcchannel-codec-provider-v1" if old
@@ -149,14 +161,15 @@ class PackagePairTests(unittest.TestCase):
                         f"Protocol 2/3, ABI '{identity}'/sharplink-4.0-api6-route64-schema-v1, Generator '{version}'. "
                         "Action: delete stale generated outputs, then regenerate and rebuild this assembly "
                         "with the SharpLink SDK version that matches the current Runtime.\n")
-            expected, wrong = (accepted, rejected) if version in ("4.1.0", "4.0.0") else (rejected, accepted)
+            expected, wrong = (accepted, rejected) if version == "4.1.0" else (rejected, accepted)
             result = SimpleNamespace(returncode=0, stdout=expected)
             with patch.object(pairs["subprocess"], "run", return_value=result), patch("builtins.print"):
                 pairs["verify_abi"]("host", "plugin", version, "4.1.0")
                 for status, text in ((1, expected), (0, wrong), (0, expected.replace(pairs["ABI"], "other")),
                                      (0, expected.replace(version, "0.0.0")), (0, expected + "other\n"),
                                      (0, registration), (0, accepted.replace("rpc=42", "rpc=17")),
-                                     (0, accepted.replace(schema, "original portable=True")),
+                                     (0, accepted.replace(schema, "original portable=False")),
+                                     (0, accepted.replace(schema, "enriched portable=False")),
                                      (0, "ABI IncompatibleManifest: unrelated\n")):
                     result.returncode, result.stdout = status, text
                     with self.subTest(version=version, status=status, text=text), self.assertRaises(ValueError):

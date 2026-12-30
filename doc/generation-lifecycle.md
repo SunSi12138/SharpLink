@@ -1,6 +1,6 @@
 # Generation lifecycle contract
 
-SharpLink 4.0 uses the following lifecycle for ordinary replacement of a registration, cluster or endpoint.
+SharpLink 4.1 uses the following lifecycle for ordinary replacement of a registration, cluster or endpoint.
 
 ```text
 Prepare -> Validate -> Publish -> Retire -> Drain -> Reclaim

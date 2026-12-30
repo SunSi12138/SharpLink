@@ -7,10 +7,20 @@ Protocol v3 and the same local packages.
 
 ## Release checks
 
-The full gate builds each fixture with its own packages, output and cache. The
-five core packages are Abstractions, Client, Runtime, Sdk and Server. The gate
+[Release Gate](../../../.github/workflows/release-gate.yml) runs
+`eng/verify-release-boundary.py` with `--unsigned-candidate` and the frozen
+build's source commit and hash inventory before publication. The historical
+packages must always be signed. The signed post-publication check is described
+below.
+
+The 4.x compatibility baseline is the signed 4.1.0 release. Even when the local
+candidate also uses 4.1.0, each source gets a separate package feed, dependency
+restore, fixture output and cache. Both builds use the same contract assembly
+name so their RPC identities are comparable.
+
+The five core packages are Abstractions, Client, Runtime, Sdk and Server. The gate
 checks their source commits, package identities, archive hashes and signatures,
-then checks restored archives and output DLL bytes. The 4.0.0 source commit must
+then checks restored archives and output DLL bytes. The published 4.1.0 commit must
 match the published baseline in `eng/release-versions.json`.
 
 Every version must pass its own five RPCs across processes. These cover unary,
@@ -18,23 +28,27 @@ client streaming, server streaming, duplex streaming and one-way calls. The 2.x
 fixture uses `Get`, 3.x prepares a typed proxy, and 4.x uses `GetProxy` with
 automatic binding.
 
-Both 4.1.0 client → 4.0.0 server and 4.0.0 client → 4.1.0 server must
-complete all five RPCs. Check the client's negotiation snapshot in both
-directions. Only 4.0 capabilities may be selected. The 4.1 self-pair must
-negotiate the GoAway request bound as a positive control.
+Both the candidate and the signed 4.1.0 baseline must pass their own self-pairs
+and both mixed directions. All four combinations must complete the five RPCs
+and negotiate `ContractManifest`, `FlowControl`, `GoAwayRequestBound` and
+`BootstrapBindWindow` over TCP.
 
 Each Protocol v2 peer must reject mixed connections
-with 4.1.0 in both directions before any service dispatch.
+with the candidate in both directions before any service dispatch.
 
-* A 4.1 server returns a Protocol v3 error frame with `Unimplemented` for a v2
+* The candidate server returns a Protocol v3 error frame with `Unimplemented` for a v2
   handshake. A loopback relay checks the request header and error frame and
   forwards the original bytes. The published client must identify the v3 magic
   byte as a protocol violation.
 * A published v2 server must log the `invalid_magic` protocol violation and close
-  the connection. The 4.1 client must report disconnection during the handshake.
+  the connection. The candidate client must report disconnection during the handshake.
 
-A separate 4.1 client process registers the 4.0 and 4.1 fixtures using
-Generated API 6 and `sharplink-4.0-api6-route64-schema-v1`. Each 2.x or 3.x fixture must yield
+A separate host built from the candidate registers each fixture in a fresh
+process. Both 4.1.0 builds must pass client and server registration using
+Generated API 6 and the released ABI identity
+`sharplink-4.0-api6-route64-schema-v1`. The host verifies schema enum members,
+portability and a generated proxy call returning 42.
+Each 2.x or 3.x fixture must yield
 `IncompatibleManifest` with its own generator version, API, protocol and ABI.
 Timeouts, unsuccessful builds and unexpected exceptions fail the gate.
 
@@ -62,7 +76,7 @@ policy.
 
 | Signed version | Package directory | Trusted inventory |
 | --- | --- | --- |
-| 4.0.0 | `--baseline` | `--baseline-hashes eng/package-hashes/4.0.0.sha256` |
+| 4.1.0 | `--baseline` | `--baseline-hashes eng/package-hashes/4.1.0.sha256` |
 | 3.3.0 | `--v33` | `--v33-hashes eng/package-hashes/3.3.0.sha256` |
 | 3.2.0 | `--v32` | `--v32-hashes eng/package-hashes/3.2.0.sha256` |
 | 3.1.0 | `--previous` | `--previous-hashes eng/package-hashes/3.1.0.sha256` |

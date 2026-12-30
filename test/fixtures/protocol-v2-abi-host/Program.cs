@@ -28,7 +28,7 @@ try
     {
         "2.0.3" => 4,
         "3.0.0" or "3.1.0" or "3.2.0" or "3.3.0" => 5,
-        "4.0.0" or "4.1.0" => 6,
+        "4.1.0" => 6,
         _ => throw new ArgumentException("Unsupported source package.")
     };
     var expectedAbi = api switch
@@ -117,24 +117,17 @@ static string VerifySchema(Assembly assembly, Type manifestType, string version)
     using var document = JsonDocument.Parse(original);
     var root = document.RootElement;
     // Inspect the generated wire document without installing the optional schema interpreter.
-    const int enumWireKind = 18; // SchemaTypeKind.Enum on both API 6 wire profiles.
+    const int enumWireKind = 18; // SchemaTypeKind.Enum
     var state = root.GetProperty("types").EnumerateArray()
         .Single(type => type.GetProperty("kind").GetInt32() == enumWireKind);
     if (root.GetProperty("contractName").GetString() != contract.Name || root.TryGetProperty("enums", out _) ||
         state.GetProperty("name").GetString() != "SharpLink.ProtocolV2CrossVersion.AbiState")
         throw new InvalidOperationException("Expected a discoverable enum contract without declarations.");
 
-    if (version == "4.0.0")
-    {
-        if (portable || !original.AsSpan().SequenceEqual(effective))
-            throw new InvalidOperationException("API 6 defaults must retain all original bytes and supply no portability proof.");
-        return $"original portable={portable}";
-    }
-
     using var enhanced = JsonDocument.Parse(effective);
     var members = enhanced.RootElement.GetProperty("enums").EnumerateArray().Single().GetProperty("members");
     if (!portable || !members.EnumerateArray().Any(member =>
             member.GetProperty("name").GetString() == "Complete" && member.GetProperty("value").GetString() == "42"))
-        throw new InvalidOperationException("The candidate must prove portability and expose enum declarations.");
+        throw new InvalidOperationException("The generated manifest must prove portability and expose enum declarations.");
     return $"enriched portable={portable}";
 }

@@ -262,11 +262,11 @@ jobs:
             --candidate-hashes "$origin/packages.sha256" --commit "$GITHUB_SHA" --unsigned-candidate \
             | tee artifacts/release-evidence/package-boundary.log
 
-      - name: Compare actual published 4.0.0 package APIs
+      - name: Compare actual published 4.1.0 package APIs
         run: >-
           python3 eng/compare-published-api.py artifacts/nuget
           --current-commit "$(git rev-parse HEAD)"
-          --output artifacts/public-api/published-4.0.0
+          --output artifacts/public-api/published-4.1.0
 
       - name: Upload published API comparison evidence
         if: always()
@@ -274,7 +274,7 @@ jobs:
         with:
           name: published-api-comparison
           path: |
-            artifacts/public-api/published-4.0.0
+            artifacts/public-api/published-4.1.0
             artifacts/release-evidence
           if-no-files-found: warn
           retention-days: 30

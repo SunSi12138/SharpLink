@@ -1,6 +1,6 @@
 # Public RPC semantics
 
-本文是 SharpLink 4.0 公开 RPC 行为的 **code-review contract**。目标不是重复 API 参考，而是固定最容易被实现细节悄悄改变的边界。若实现、测试与本文出现冲突，应先判断公开语义是否真的要变化；语义变化必须在同一 PR 中更新测试和本文。
+从 SharpLink 4.1.0 起，代码评审按本文核对公开 RPC 行为。若实现、测试与本文出现冲突，先确认是否需要改变公开语义。语义变化必须在同一 PR 中更新测试和本文。
 
 ## Review quick reference
 
