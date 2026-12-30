@@ -50,6 +50,11 @@ internal sealed partial class SharpLinkClient
         }
     }
 
+    // A listener's reverse client owns one pinned connection. GoAway seals it
+    // synchronously but keeps it in the snapshot for DrainPeerCallsAsync.
+    internal ClientConnectionState ReversePeerState
+        => Volatile.Read(ref _readyConnections) is [var connection] ? connection.State : ClientConnectionState.Closed;
+
     internal async Task DrainPeerCallsAsync(CancellationToken ct)
     {
         foreach (var connection in Volatile.Read(ref _readyConnections))

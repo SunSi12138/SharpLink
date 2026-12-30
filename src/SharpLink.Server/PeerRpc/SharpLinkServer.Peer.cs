@@ -167,9 +167,10 @@ internal sealed partial class SharpLinkServer
                 foreach (var registration in registrations)
                     builder.AddInterceptor(registration);
             }
-            await using var client = builder.Build();
-            ((SharpLinkClient)client).PeerDeadlines = session.PeerDeadlines;
-            ((SharpLinkClient)client).TelemetryTransportRole = session.TransportRole;
+            await using var client = (SharpLinkClient)builder.Build();
+            client.PeerDeadlines = session.PeerDeadlines;
+            client.TelemetryTransportRole = session.TransportRole;
+            reverse.BindRetirement(connection.DrainUnpublishedPeerAsync);
             await client.ConnectAsync(ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
             if (connection.LifecycleState != ServerConnectionLifecycleState.Ready)
@@ -178,16 +179,22 @@ internal sealed partial class SharpLinkServer
                 return;
             }
 
-            var peer = new ListenerPeer(connection, (SharpLinkClient)client);
+            var peer = new ListenerPeer(connection, client);
             connection.PeerSession = peer;
             try
             {
                 try { options.Registry.Register(peer); }
                 catch (InvalidOperationException) when (peer.State != PeerSessionState.Active)
                 {
-                    // Shutdown can also win between the readiness check and registration.
-                    await PreserveForwardDrainAsync(connection, ct).ConfigureAwait(false);
-                    return;
+                    // A listener shutdown already owns the physical drain. If only
+                    // the reverse reader sealed admission, we still owe the dialer
+                    // the normal GoAway reply, even though no peer was published.
+                    if (connection.LifecycleState != ServerConnectionLifecycleState.Ready ||
+                        client.ReversePeerState != ClientConnectionState.Draining)
+                    {
+                        await PreserveForwardDrainAsync(connection, ct).ConfigureAwait(false);
+                        return;
+                    }
                 }
 
                 TrackFrameworkTask(RespondToPeerRetirementAsync(reverse, peer, ct), "PeerRetirement");
@@ -298,7 +305,12 @@ internal sealed partial class SharpLinkServer
             => attachment is null || !attachment.Connection.Session.IsConnected ? PeerSessionState.Closed :
             attachment.Connection.LifecycleState switch
             {
-                ServerConnectionLifecycleState.Ready => PeerSessionState.Active,
+                ServerConnectionLifecycleState.Ready => attachment.Client.ReversePeerState switch
+                {
+                    ClientConnectionState.Ready => PeerSessionState.Active,
+                    ClientConnectionState.Draining => PeerSessionState.Draining,
+                    _ => PeerSessionState.Closed
+                },
                 ServerConnectionLifecycleState.Draining => PeerSessionState.Draining,
                 ServerConnectionLifecycleState.Handshaking => PeerSessionState.Connecting,
                 _ => PeerSessionState.Closed

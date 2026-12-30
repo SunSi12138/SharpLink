@@ -60,6 +60,32 @@ public sealed class PeerEndpointTests
         });
 
     [Test]
+    public Task DialerGoAwayRoutesNewCallbacksToSiblingBeforeListenerDrainStarts()
+        => WithListenerAsync(async (pool, ct) =>
+        {
+            var first = await pool.AddAsync(1, ct);
+            var sibling = await pool.AddAsync(2, ct);
+            var pair = await PeerFlowPair.CaptureAsync(first.Client, first.Session, ct);
+            var endpoint = pool.Peers.GetEndpoint("worker", "north", "report");
+            var proxy = endpoint.GetProxy<IPeerPoolProbe>();
+            var stop = Task.CompletedTask;
+            await IntegrationBehaviorTests.WithPeerDrainHeldAsync(first.Session, ct, async () =>
+            {
+                stop = first.Client.StopPeerGracefullyAsync(TimeSpan.FromSeconds(10), ct).AsTask();
+                await pair.Forward.Server.Session.PeerTransport!.GoAwayReceived.WaitAsync(ct);
+                // A fresh cursor would select the first registration if it still appeared active.
+                Require(await proxy.IdentifyAsync(ct) == 2);
+                Require(endpoint.TryGetSession(out var selected) && selected == sibling.Session);
+                Require(pool.Peers.TryGetSession("worker", out var peer) && peer == sibling.Session);
+                Require(pool.Peers.GetSessions("worker").Single() == sibling.Session);
+                Require(pool.Peers.ActivePeerCount == 1 && pool.Peers.ActiveSessionCount == 1);
+                Require(first.Session.State == PeerSessionState.Draining && !stop.IsCompleted);
+            });
+            await stop.WaitAsync(ct);
+            Require(await proxy.IdentifyAsync(ct) == 2);
+        });
+
+    [Test]
     public Task DrainingSessionFinishesDuplexWhileNewCallsUseSiblingThenReplacement()
         => WithListenerAsync(async (pool, ct) =>
         {

@@ -84,6 +84,16 @@ internal sealed partial class ServerConnectionState
         }
     }
 
+    // A reverse GoAway can interrupt a pending Bind before a ListenerPeer
+    // exists. Join the same reply fence as Stop, then leave the socket to
+    // the dialer until it consumes its outstanding forward responses.
+    internal async Task DrainUnpublishedPeerAsync(CancellationToken ct)
+    {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, ConnectionToken);
+        await SendListenerGoAwayAsync(SharpLinkErrorCode.Unavailable, null, lifetime.Token).ConfigureAwait(false);
+        await Task.Delay(Timeout.InfiniteTimeSpan, lifetime.Token).ConfigureAwait(false);
+    }
+
     // This is the reverse service host on the dialer. The forward client has
     // already stopped selecting the physical connection. Keep both read loops
     // running so streams, cancels and responses can finish in the meantime.

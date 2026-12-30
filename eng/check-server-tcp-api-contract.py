@@ -57,6 +57,9 @@ POSITIVE = """
         _ = SharpLinkServerBuilder.Create().UseTcp(
             0, new SslServerAuthenticationOptions(), IPAddress.Loopback,
             tlsHandshakeTimeout: System.TimeSpan.FromSeconds(2));
+        _ = SharpLinkServerBuilder.Create().UseTransport(new SocketServerTransportListener(
+            new IPEndPoint(IPAddress.Loopback, 0), options: new SocketTransportOptions(),
+            tlsOptions: new SslServerAuthenticationOptions(), tlsHandshakeTimeout: System.TimeSpan.FromSeconds(2)));
         _ = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", 19090);
         _ = SharpLinkClientBuilder.Create().UseTcp(
             "127.0.0.1", 19090, new SslClientAuthenticationOptions());
@@ -263,6 +266,7 @@ def verify_builder_entry_points(folder: Path) -> None:
         ("typeof(RpcSessionFlushOptions)", "RpcSessionFlushOptions", "CS(?:0122|0246)"),
         ("SharpLinkClientBuilder.Create().UseRetry(policy: null!)", "policy", "CS1739"),
         ("SharpLinkServerBuilder.Create().UseTcp(0).ListenOn(IPAddress.Any)", "ListenOn", "CS1061"),
+        ("SharpLinkServerBuilder.Create().UseTcp(0).UseTls(new SslServerAuthenticationOptions())", "UseTls", "CS1061"),
         ("SharpLinkServerBuilder.Create().ListenOnLoopback()", "ListenOnLoopback", "CS1061"),
         ("SharpLinkServerBuilder.Create().ListenOnAnyAddress()", "ListenOnAnyAddress", "CS1061"),
         ("SharpLinkClientBuilder.Create().UseEndpoint(null!, null!)", "UseEndpoint", "CS1061"),

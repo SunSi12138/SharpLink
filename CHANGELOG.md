@@ -10,7 +10,8 @@
 
 - Rebuild applications, contracts, plugins and custom transports together. [Migrate 4.0 callers](doc/migration.md) before replacing packages. Protocol v3 interoperability does not imply .NET binary compatibility.
 - Use `Create()` for endpoint builders, `UseEndpoints` for static addresses and `UseRetryPolicy` for custom policies. Inspect cluster state with `TryGetClusterStatus`.
-- Bind TCP listeners once at the intended address with `UseTcp(port, address)`. The server builder rejects contracts that are both explicitly registered and excluded.
+- Bind TCP listeners at the final address with `UseTcp(port, address)`. Pass TLS settings to `UseTcp(port, tlsOptions, address)` or the `SocketServerTransportListener` constructor. The post-bind `UseTls` method has been removed.
+- Resolve conflicts between explicit service registrations and exclusions before `Build()`. Change multi-cluster settings inside `Configure` callbacks. Each successful callback publishes a copy.
 - Publish built-in retry settings with `UpdateRetry(options)`. Use `UpdateRetryPolicy(policy)` or `UpdateRetryPolicy(policy, limits)` to install a custom policy.
 - Discover module registration, runtime policy snapshots and interceptor registries through the relevant capabilities. Handle the result of `TryPublishDesiredSessionAsync`.
 - Reference `SharpLink.Schema` when reading interpreted schema models. Generated contracts can still use the SDK alone. Handwritten stubs identify methods through their prepared descriptors.
@@ -33,7 +34,8 @@
 
 ### Fixed
 
-- Recheck required grants before publishing a connection as ready. Skip draining sessions when waiting for an updated remote contract.
+- Recheck required grants before publishing a connection as ready. An optional declaration from an older empty interface can no longer block unrelated contracts when the interface gains its first method.
+- Exclude retiring Peer sessions from new calls as soon as the reverse reader receives GoAway. Preserve accepted forward calls when shutdown interrupts reverse binding. Skip draining sessions when waiting for an updated remote contract.
 - Let other endpoints refresh when one replacement repeatedly fails.
 - Keep streams, flushes and contract updates moving during sustained replies. Give reverse requests a turn on busy Peer connections.
 - Queue stream credit updates when a large write fills a small send queue. Keep later cancellations behind those updates. See [send limits](doc/limits-and-tuning.md).

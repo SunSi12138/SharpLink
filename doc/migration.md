@@ -12,6 +12,7 @@
 | `UseEndpoint(endpoint, factory)` | 调用 `UseEndpoints([endpoint], factory)`，多个地址传同一组端点 |
 | `new DelegateSharpLinkEndpointResolver(resolve, interval)` | 指定轮询间隔时改用 `new DelegateSharpLinkEndpointResolver(resolve, pollingInterval: interval)`。连续监听仍传入 `watch` 委托。省略它或传 `null` 时使用轮询 |
 | `ListenOn(address)` / `ListenOnLoopback()` / `ListenOnAnyAddress()` | 用 `UseTcp(port)` 监听环回。其他地址用 `UseTcp(port, address)`。自行提供 `SocketServerTransportListener` 时，构造时传入最终地址，避免再次绑定端口。跨主机使用 [TLS](security.md) |
+| `UseTcp(port, address).UseTls(tlsOptions, timeout)` | 改用 `UseTcp(port, tlsOptions, address, tlsHandshakeTimeout: timeout)`。监听环回时可省略 `address`。外部 `SocketServerTransportListener` 在构造时传入 `tlsOptions` 和 `tlsHandshakeTimeout`，不能对已创建的明文监听器追加 TLS |
 | 同时排除和显式注册同一服务 | `Build()` 会拒绝冲突的配置。要启用该契约，调用 `EnableService<TContract>()` 撤销排除。要排除它，移除相应的注册。如果移除最后一处 `AddService` 后仍需限制为显式注册，调用 `DisableAutomaticServiceRegistration()`。请在[构建之前](hosting-and-services.md#自动服务注册)处理冲突 |
 | `UpdateRetryPolicy(options)` | 内置重试改为 `UpdateRetry(options)`。自定义策略仍用 `UpdateRetryPolicy(policy)` 或 `UpdateRetryPolicy(policy, limits)`。同时实现两个接口的对象也按所选方法确定角色。实现 `ISharpLinkClientRetryControl` 的第三方客户端请同步更名 |
 | `UseRetry(policy)` | 自定义策略用 `UseRetryPolicy(policy)`。内置重试用 `UseRetry()` 或传入配置委托。`UseRetry(null)` 也会启用内置策略。按条件启用时，请把整个调用放在条件分支内。反向调用用 `UsePeerRetry()` 或传入配置委托 |
@@ -24,6 +25,8 @@
 | 预分配 JSON-RPC 回调 ID | 通过网关发起回调。网关统一分配并匹配回调 ID |
 
 原先把无参 `UseRetry` 或双参数 `AddCluster` 作为方法组传给委托的地方，改用 lambda 显式调用，例如 `Func<SharpLinkClientBuilder> enable = () => builder.UseRetry();`。直接调用仍可省略配置委托。
+
+`SharpLinkMultiClusterClientBuilder.Configure` 在回调正常返回时保存一份配置副本。请在回调内完成修改。后续调整时再次调用 `Configure`，不要修改此前回调留下的引用。开始构建后或释放后，构建器将拒绝继续设置选项。预检失败并恢复可编辑状态后可以重试。
 
 如果在配置阶段创建了传输资源，请用 `using` 保留构建器直到构建完成。注册 [Generic Host](hosting-and-services.md) 时，作用域要覆盖宿主启动。宿主从未启动时，容器可能根本没有创建负责清理的托管服务。释放构建器只回收尚未交付的资源。
 

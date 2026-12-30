@@ -81,6 +81,35 @@ public sealed partial class BuildPlanBuilderTests
     }
 
     [Test]
+    public async Task InvalidServerTlsTimeoutShouldFailBeforeBindingAndLeaveBuilderReusable()
+    {
+        var tlsOptions = new SslServerAuthenticationOptions
+        {
+            ServerCertificateSelectionCallback = static (_, _) => null!
+        };
+        using var supplied = CreateServerBuilder().UseTransport(new SocketServerTransportListener(
+            new IPEndPoint(IPAddress.Loopback, 0), tlsOptions: tlsOptions, tlsHandshakeTimeout: TimeSpan.FromSeconds(2)));
+        var occupied = (IPEndPoint)supplied.Transport!.LocalEndPoint!;
+        await using var owner = supplied.Build();
+
+        // Keep the port occupied so a premature bind would report a socket error instead.
+        using var builder = CreateServerBuilder();
+        var invalidTimeout = Capture(() =>
+            builder.UseTcp(occupied.Port, tlsOptions, tlsHandshakeTimeout: TimeSpan.Zero));
+        Ensure(invalidTimeout is ArgumentOutOfRangeException && builder.Transport is null,
+            "UseTcp must reject an invalid TLS timeout before binding or adopting a listener.");
+        var invalidExternalTimeout = Capture(() => _ = new SocketServerTransportListener(
+            occupied, tlsOptions: tlsOptions, tlsHandshakeTimeout: TimeSpan.MaxValue));
+        Ensure(invalidExternalTimeout is ArgumentOutOfRangeException,
+            "A supplied listener must validate the TLS timeout before binding.");
+
+        builder.UseTcp(0, tlsOptions);
+        Ensure(builder.Transport is SocketServerTransportListener { UsesTls: true },
+            "The same builder must accept a valid TLS listener after the rejected timeout.");
+        await using var server = builder.Build();
+    }
+
+    [Test]
     public void Ipv4MappedLoopbackShouldBeTreatedAsLoopback()
     {
         var isLoopback = typeof(SharpLinkServerBuilder).GetMethod(
@@ -133,8 +162,7 @@ public sealed partial class BuildPlanBuilderTests
             "A supplied non-loopback TLS listener must still require authentication or an explicit opt-in.");
 
         var builder = CreateServerBuilder()
-            .UseTcp(0, IPAddress.Any)
-            .UseTls(tlsOptions)
+            .UseTcp(0, tlsOptions, IPAddress.Any)
             .AllowUnauthenticated();
 
         await using var server = builder.Build();
@@ -152,8 +180,7 @@ public sealed partial class BuildPlanBuilderTests
         };
 
         var failure = Capture(() => CreateServerBuilder()
-            .UseTcp(0, IPAddress.Any)
-            .UseTls(tlsOptions)
+            .UseTcp(0, tlsOptions, IPAddress.Any)
             .AllowUnauthenticated()
             .Build());
 

@@ -195,6 +195,11 @@ internal sealed partial class SharpLinkClient
             desired[i].Verify(bindings[i]);
     }
 
+    // Only a validated reverse GoAway can transfer shutdown to the physical
+    // listener. An unrelated handshake failure can carry the same wire code.
+    private sealed class ReverseBootstrapGoAwayException(SharpLinkException reason)
+        : SharpLinkException(reason.Code, reason.DetailCode, reason.Message);
+
     private async Task BindOverflowAsync(RpcSession session, ProtocolV2ContractManifest manifest,
         HandshakeBinding[] declarations, int start, CancellationToken ct)
     {
@@ -240,10 +245,19 @@ internal sealed partial class SharpLinkClient
                 {
                     await ReadOverflowReplyAsync(session, budget.Token).ConfigureAwait(false);
                 }
-                catch
+                catch (Exception error)
                 {
                     await budget.CancelAsync().ConfigureAwait(false);
                     await ((Task)pending).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                    if (error is ReverseBootstrapGoAwayException && session.ReverseTransport is { } reverse)
+                    {
+                        if (session.PublishedFailure is { } failure)
+                            throw failure;
+                        // The reader and sender have both released the Bind. Disposing
+                        // this unpublished client would also close the shared socket.
+                        reverse.NotifyGoAway();
+                        await reverse.DrainAsync(reverse.Physical.LifetimeToken).ConfigureAwait(false);
+                    }
                     throw;
                 }
             }
@@ -360,7 +374,16 @@ internal sealed partial class SharpLinkClient
                                 .ConfigureAwait(false);
                             break;
                         case ProtocolV2FrameType.GoAway:
-                            throw ReadBootstrapGoAway(session, header.Flags, payload);
+                            var reason = ReadBootstrapGoAway(session, header.Flags, payload);
+                            // Reverse transports only negotiate serial Bind. Keep
+                            // standalone clients and their window failure path intact.
+                            if (window is not null || session.ReverseTransport is null)
+                                throw reason;
+                            // Retire the outstanding Bind before canceling its budget.
+                            // Otherwise an ambiguous send faults the physical session.
+                            session.ObserveVersionGoAway();
+                            session.MarkDraining();
+                            throw new ReverseBootstrapGoAwayException(reason);
                         default:
                             throw CreateProtocolViolationException("Unexpected frame while awaiting a handshake overflow Bind.");
                     }

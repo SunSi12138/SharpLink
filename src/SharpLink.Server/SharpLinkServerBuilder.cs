@@ -89,21 +89,6 @@ public sealed partial class SharpLinkServerBuilder : IDisposable
         return this;
     }
 
-    /// <summary>Configures TLS for the currently configured TCP listener.</summary>
-    public SharpLinkServerBuilder UseTls(
-        SslServerAuthenticationOptions tlsOptions,
-        TimeSpan? tlsHandshakeTimeout = null)
-    {
-        Configure(() =>
-        {
-            ArgumentNullException.ThrowIfNull(tlsOptions);
-            if (_transport is not SocketServerTransportListener socket)
-                throw new InvalidOperationException("TLS can only be configured for a TCP transport.");
-            socket.ConfigureTls(tlsOptions, tlsHandshakeTimeout);
-        });
-        return this;
-    }
-
     /// <summary>Configures an instance-scoped business exception mapper.</summary>
     public SharpLinkServerBuilder UseExceptionMapper(IRpcExceptionMapper exceptionMapper)
     {

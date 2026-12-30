@@ -150,7 +150,6 @@ namespace SharpLink.Server
         public SharpLink.Server.SharpLinkServerBuilder UseServiceProvider(System.IServiceProvider serviceProvider) { }
         public SharpLink.Server.SharpLinkServerBuilder UseStateStoreConcurrency(System.Action<SharpLink.Runtime.RuntimeConcurrencyOptions> configure) { }
         public SharpLink.Server.SharpLinkServerBuilder UseTimeProvider(System.TimeProvider timeProvider) { }
-        public SharpLink.Server.SharpLinkServerBuilder UseTls(System.Net.Security.SslServerAuthenticationOptions tlsOptions, System.TimeSpan? tlsHandshakeTimeout = default) { }
         public SharpLink.Server.SharpLinkServerBuilder UseTransport(SharpLink.Abstractions.IServerTransportListener transport) { }
         public static SharpLink.Server.SharpLinkServerBuilder Create() { }
     }

@@ -424,6 +424,13 @@ internal sealed partial class SharpLinkServer
                     session.TimeSinceLastActivity <= _heartbeatTimeout || !session.IsConnected)
                     continue;
 
+                // A reverse client can retire during binding, before starting its
+                // own Ping loop. During reverse drain the physical heartbeat and
+                // the caller's grace period still guard the shared connection.
+                if (connection.LifecycleState == ServerConnectionLifecycleState.Draining &&
+                    session.ReverseTransport is not null)
+                    continue;
+
                 using var sessionScope = BeginSessionLogScope(_logger, session.Id);
                 LogClientHeartbeatTimeout(_logger);
 

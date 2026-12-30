@@ -536,7 +536,8 @@
         "public SharpLink.Server.SharpLinkServerBuilder ListenOn(System.Net.IPAddress address) { }",
         "public SharpLink.Server.SharpLinkServerBuilder ListenOnAnyAddress() { }",
         "public SharpLink.Server.SharpLinkServerBuilder ListenOnLoopback() { }",
-        "public SharpLink.Server.SharpLinkServerBuilder OnPeerConnected(System.Action<SharpLink.Abstractions.IPeerSession> callback) { }"
+        "public SharpLink.Server.SharpLinkServerBuilder OnPeerConnected(System.Action<SharpLink.Abstractions.IPeerSession> callback) { }",
+        "public SharpLink.Server.SharpLinkServerBuilder UseTls(System.Net.Security.SslServerAuthenticationOptions tlsOptions, System.TimeSpan? tlsHandshakeTimeout = default) { }"
       ],
       "added": [
         "public sealed class SharpLinkServerBuilder : System.IDisposable",
@@ -548,7 +549,7 @@
         "public SharpLink.Server.SharpLinkServerBuilder UsePeerRetry(System.Action<SharpLink.Client.SharpLinkRetryOptions>? configure = null) { }",
         "public SharpLink.Server.SharpLinkServerBuilder UseRuntimeContext(SharpLink.Runtime.SharpLinkRuntimeContext context) { }"
       ],
-      "migration": "Use Create() and Build() directly. Use UseTcp(port) for loopback or UseTcp(port, address) for an explicit address. For an external SocketServerTransportListener, pass the final endpoint to its constructor. Dispose an abandoned builder. Return ValueTask.CompletedTask for a synchronous OnPeerConnected callback, or await a Task-returning method in an async callback. To disable inherited deadlines on negotiated Peer calls, set UsePeerDeadlinePropagation(false).",
+      "migration": "Use Create() and Build() directly. Use UseTcp(port) for loopback or UseTcp(port, address) for an explicit address. Configure TLS in UseTcp(port, tlsOptions, address, tlsHandshakeTimeout: timeout). For an external SocketServerTransportListener, pass the final endpoint, tlsOptions and tlsHandshakeTimeout to its constructor. Dispose an abandoned builder. Return ValueTask.CompletedTask for a synchronous OnPeerConnected callback, or await a Task-returning method in an async callback. To disable inherited deadlines on negotiated Peer calls, set UsePeerDeadlinePropagation(false).",
       "approved": true
     },
     {

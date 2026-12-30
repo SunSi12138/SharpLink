@@ -11,7 +11,7 @@ public sealed class SharpLinkMultiClusterClientBuilder : IDisposable
 
     private readonly Lock _childGate = new();
     private BuilderState _state;
-    private readonly SharpLinkMultiClusterOptions _options = new();
+    private SharpLinkMultiClusterOptions _options = new();
     private readonly Dictionary<SharpLinkClusterKey, ClusterConfiguration> _clusters = [];
     private IGeneratedManifestSource _manifestSource = GlobalCatalogManifestSource.Instance;
     private IGeneratedClusterRouteSource _routeSource = GlobalCatalogClusterRouteSource.Instance;
@@ -23,32 +23,52 @@ public sealed class SharpLinkMultiClusterClientBuilder : IDisposable
     /// <summary>Creates a multi-cluster client builder.</summary>
     public static SharpLinkMultiClusterClientBuilder Create() => new();
 
-    /// <summary>Configures global multi-cluster limits.</summary>
+    /// <summary>Configures a copy of the global limits. The limits are validated at Build.</summary>
+    /// <exception cref="InvalidOperationException">
+    /// The builder is building or consumed, or another Configure call published limits during the callback.
+    /// </exception>
     public SharpLinkMultiClusterClientBuilder Configure(Action<SharpLinkMultiClusterOptions> configure)
     {
         ArgumentNullException.ThrowIfNull(configure);
-        configure(_options);
+        SharpLinkMultiClusterOptions original;
+        lock (_childGate)
+        {
+            EnsureMutable();
+            original = _options;
+        }
+
+        // Run application code outside the gate. Neither the original nor the published copy escapes.
+        var draft = original.Clone();
+        configure(draft);
+        lock (_childGate)
+        {
+            EnsureMutable();
+            if (!ReferenceEquals(original, _options))
+                throw new InvalidOperationException("Another Configure call changed the multi-cluster limits.");
+            _options = draft.Clone();
+        }
         return this;
     }
 
     /// <summary>Uses the recommended 30-second request-timeout fallback for child clients unless a slot overrides it.</summary>
     public SharpLinkMultiClusterClientBuilder UseRequestTimeout()
-    {
-        _requestTimeoutPolicy = ClientRequestTimeoutPolicy.Recommended(TimeSpan.FromSeconds(30));
-        return this;
-    }
+        => SetRequestTimeoutPolicy(ClientRequestTimeoutPolicy.Recommended(TimeSpan.FromSeconds(30)));
 
     /// <summary>Uses a custom request-timeout fallback for child clients unless a slot overrides it.</summary>
     public SharpLinkMultiClusterClientBuilder UseRequestTimeout(TimeSpan timeout)
-    {
-        _requestTimeoutPolicy = ClientRequestTimeoutPolicy.Custom(timeout);
-        return this;
-    }
+        => SetRequestTimeoutPolicy(ClientRequestTimeoutPolicy.Custom(timeout));
 
     /// <summary>Explicitly disables the client-wide request-timeout fallback for child clients unless a slot overrides it.</summary>
     public SharpLinkMultiClusterClientBuilder DisableRequestTimeout()
+        => SetRequestTimeoutPolicy(ClientRequestTimeoutPolicy.Disabled);
+
+    private SharpLinkMultiClusterClientBuilder SetRequestTimeoutPolicy(ClientRequestTimeoutPolicy policy)
     {
-        _requestTimeoutPolicy = ClientRequestTimeoutPolicy.Disabled;
+        lock (_childGate)
+        {
+            EnsureMutable();
+            _requestTimeoutPolicy = policy;
+        }
         return this;
     }
 
@@ -60,8 +80,14 @@ public sealed class SharpLinkMultiClusterClientBuilder : IDisposable
         IGeneratedManifestSource manifestSource,
         IGeneratedClusterRouteSource routeSource)
     {
-        _manifestSource = manifestSource ?? throw new ArgumentNullException(nameof(manifestSource));
-        _routeSource = routeSource ?? throw new ArgumentNullException(nameof(routeSource));
+        ArgumentNullException.ThrowIfNull(manifestSource);
+        ArgumentNullException.ThrowIfNull(routeSource);
+        lock (_childGate)
+        {
+            EnsureMutable();
+            _manifestSource = manifestSource;
+            _routeSource = routeSource;
+        }
         return this;
     }
 
@@ -277,7 +303,12 @@ public sealed class SharpLinkMultiClusterClientBuilder : IDisposable
     /// <summary>Configures an application-owned coordinator logger. Unconfigured children inherit it at Build.</summary>
     public SharpLinkMultiClusterClientBuilder UseLoggerFactory(ILoggerFactory loggerFactory)
     {
-        _loggerFactory = loggerFactory ?? throw new ArgumentNullException(nameof(loggerFactory));
+        ArgumentNullException.ThrowIfNull(loggerFactory);
+        lock (_childGate)
+        {
+            EnsureMutable();
+            _loggerFactory = loggerFactory;
+        }
         return this;
     }
 
@@ -285,7 +316,11 @@ public sealed class SharpLinkMultiClusterClientBuilder : IDisposable
     internal void UseLoggerFactoryIfUnset(ILoggerFactory loggerFactory)
     {
         ArgumentNullException.ThrowIfNull(loggerFactory);
-        _loggerFactory ??= loggerFactory;
+        lock (_childGate)
+        {
+            EnsureMutable();
+            _loggerFactory ??= loggerFactory;
+        }
     }
 
 

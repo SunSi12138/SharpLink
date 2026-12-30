@@ -62,10 +62,11 @@ internal sealed partial class SharpLinkServer
             for (var i = 0; i < desired.Length; i++)
             {
                 ref readonly var entry = ref desired[i];
-                // A zero-length method list cannot request an entire nonempty
-                // contract through the legacy fixed-size Bind interpretation.
+                // An older empty contract can have a different fingerprint. Let normal
+                // selection report Incompatible for that entry. Only a known fingerprint
+                // could otherwise turn an empty offer into a fixed-size Bind for all routes.
                 if (entry.Methods.Length == 0 && TryResolveGenerationLocked(entry.Bind, out var service)
-                    && service.PreparedMethods.Count != 0)
+                    && service.PreparedMethods.Count != 0 && service.AcceptsGenerationFingerprint(entry.Bind.Hash))
                     throw ProtocolV2FrameParser.Violation("Missing handshake method declarations.");
                 var ack = SelectContractBindingLocked(connection, entry.Bind, entry.Methods, choices?[i]);
                 if (entry.Required)

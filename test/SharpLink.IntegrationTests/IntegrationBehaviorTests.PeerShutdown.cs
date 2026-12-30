@@ -38,28 +38,16 @@ public partial class IntegrationBehaviorTests
             await Task.WhenAll(service.Entered.Select(signal => signal.Task)).WaitAsync(ct);
             Ensure(dialer.ActiveCallCount == 0 && physical.ActiveCalls == 2, "unexpected OneWay ownership");
 
-            // Freeze the asynchronous reply at its first gate. Only the
-            // reverse reader can seal the cached proxy in this interval.
-            var attachment = ReadCreditTestField<object>(peer, "_attachment");
-            var gate = ReadCreditTestField<Lock>(attachment, "DrainGate");
-            var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            using var resume = new ManualResetEventSlim();
-            var blocker = Task.Run(() =>
+            var stop = Task.CompletedTask;
+            await WithPeerDrainHeldAsync(peer, ct, async () =>
             {
-                lock (gate)
-                {
-                    held.TrySetResult();
-                    resume.Wait(ct);
-                }
-            }, ct);
-            Task stop;
-            try
-            {
-                await held.Task.WaitAsync(ct);
                 stop = client.StopPeerGracefullyAsync(TimeSpan.FromSeconds(10), ct).AsTask();
                 await physical.Session.PeerTransport!.GoAwayReceived.WaitAsync(ct);
-                Ensure(peer.State == PeerSessionState.Active && !stop.IsCompleted,
+                Ensure(physical.LifecycleState == ServerConnectionLifecycleState.Ready && !stop.IsCompleted,
                     "the asynchronous listener reply escaped its gate");
+                Ensure(peer.State == PeerSessionState.Draining &&
+                       !server.Peers.TryGetSessionById(peer.SessionId, out _) && server.Peers.ActiveSessionCount == 0,
+                    "the reverse reader left a sealed session available for new calls");
                 try
                 {
                     await cached.NotifyAsync(1).AsTask().WaitAsync(ct);
@@ -69,12 +57,7 @@ public partial class IntegrationBehaviorTests
                     SharpLinkErrorCode.Unavailable or SharpLinkErrorCode.FailedPrecondition)
                 { }
                 Ensure(!device.Entered[1].Task.IsCompleted, "A rejected reverse notification reached the handler.");
-            }
-            finally
-            {
-                resume.Set();
-                await blocker.WaitAsync(ct);
-            }
+            });
             while (!stop.IsCompleted && ReadCreditTestField<TaskCompletionSource?>(physical, "_peerOneWayDrained") is null)
                 await Task.Delay(1, ct);
             Ensure(!stop.IsCompleted && peer.State == PeerSessionState.Draining,
@@ -98,6 +81,89 @@ public partial class IntegrationBehaviorTests
         await server.StopAsync(TimeSpan.FromSeconds(5), ct);
         Ensure(server.Peers.ActiveSessionCount == 0 && server.ActiveCallCountForDiagnostics == 0,
             "forward notifications retained a peer or physical permit");
+    }
+
+    [Test]
+    public async Task DialerGoAwayBeforeRegistrationStillDrainsForwardOneWay()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        var ct = guard.Token;
+        var ready = new TaskCompletionSource<IPeerSession>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hub = new HeldPeerNotifications();
+        var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
+            .AddService<IWirePeerProbe>(hub).OnPeerConnected(ready.CapturePeer);
+        var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
+        await using var server = (SharpLinkServer)listener.Build();
+        await server.StartAsync(ct);
+        await using var client = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", port)
+            .UseRequestTimeout().AddService<IWirePeerProbe>(new HeldPeerNotifications()).Build();
+        var stop = Task.CompletedTask;
+        Task? acknowledgement = null;
+        try
+        {
+            await WithPeerGateHeldAsync(RegistryGate((SharpLinkPeerRegistry)server.Peers), ct, async () =>
+            {
+                await client.ConnectAsync(ct);
+                var physical = ServerRegistryTestAccessor.ActiveConnections(server).Values.Single();
+                while (physical.PeerSession is null)
+                    await Task.Delay(1, ct);
+                await client.GetProxy<IWirePeerProbe>().NotifyAsync(0).AsTask().WaitAsync(ct);
+                await hub.Entered[0].Task.WaitAsync(ct);
+                var dialer = ReadCreditTestField<ClientConnection[]>(client, "_readyConnections").Single();
+                acknowledgement = dialer.Session.PeerTransport!.GoAwayReceived;
+                stop = client.StopPeerGracefullyAsync(TimeSpan.FromSeconds(10), ct).AsTask();
+                await physical.Session.PeerTransport!.GoAwayReceived.WaitAsync(ct);
+                Ensure(physical.PeerSession?.State == PeerSessionState.Draining && !ready.Task.IsCompleted,
+                    "a sealed session remained eligible before registration");
+            });
+            var owner = ServerRegistryTestAccessor.ActiveConnections(server).Values.Single();
+            while (!stop.IsCompleted && ReadCreditTestField<TaskCompletionSource?>(owner, "_peerOneWayDrained") is null)
+                await Task.Delay(1, ct);
+            Ensure(!stop.IsCompleted && owner.ActiveCalls == 1 && acknowledgement?.IsCompleted == false &&
+                   !ready.Task.IsCompleted,
+                "losing registration skipped the forward drain or announced the retiring session");
+            hub.Release[0].TrySetResult();
+            await stop.WaitAsync(ct);
+            await server.StopAsync(TimeSpan.FromSeconds(5), ct);
+            Ensure(Volatile.Read(ref hub.Finished) == 1 && acknowledgement?.IsCompletedSuccessfully == true &&
+                   !ready.Task.IsCompleted && server.Peers.ActiveSessionCount == 0,
+                "registration during retirement lost the accepted notification, skipped GoAway or published a peer");
+        }
+        finally { hub.Release[0].TrySetResult(); }
+    }
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_gate")]
+    private static extern ref Lock RegistryGate(SharpLinkPeerRegistry registry);
+
+    internal static Task WithPeerDrainHeldAsync(IPeerSession peer, CancellationToken ct, Func<Task> exercise)
+    {
+        var attachment = ReadCreditTestField<object>(peer, "_attachment");
+        return WithPeerGateHeldAsync(ReadCreditTestField<Lock>(attachment, "DrainGate"), ct, exercise);
+    }
+
+    // Freeze the listener while the independent reverse reader processes GoAway.
+    private static async Task WithPeerGateHeldAsync(Lock gate, CancellationToken ct, Func<Task> exercise)
+    {
+        var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var resume = new ManualResetEventSlim();
+        var blocker = Task.Run(() =>
+        {
+            lock (gate)
+            {
+                held.TrySetResult();
+                resume.Wait(ct);
+            }
+        }, ct);
+        try
+        {
+            await held.Task.WaitAsync(ct);
+            await exercise();
+        }
+        finally
+        {
+            resume.Set();
+            await blocker.WaitAsync(ct);
+        }
     }
 
     internal sealed class HeldPeerNotifications : IWirePeerProbe

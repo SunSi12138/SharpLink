@@ -37,6 +37,8 @@ The client normally offers eligible static contracts in the handshake. `Register
 | Client built from a discovered schema | The selected session must advertise the exact owning fingerprint. Fetch the current schema again if the owner changes, including after reconnect. |
 | Explicit version observation | The client verifies the observed authority, target and local identity. An exact observation can bypass the broadcast snapshot. The server still checks the selected target and its eligibility. |
 
+A handshake declaration with no methods can describe an older empty interface. If its fingerprint is unknown and the server now has methods, the server reports `Incompatible` for that declaration. Other optional or required declarations can still succeed. A required incompatible declaration fails the connection with `FailedPrecondition`. An empty declaration claiming a known fingerprint for a nonempty contract remains a protocol error.
+
 A staged candidate can retain the previous generation's fingerprint after verifying preservation of the primary's method set. A fixed-size Bind without method declarations therefore requires a fingerprint accepted by that registration. A method-list Bind checks all supplied signatures even if the fingerprint matches.
 
 For example, suppose R1 defines `QuoteAsync` and R2 adds `QuoteBatchAsync` under the same contract ID. R1 can bind to R2 if the original method signature still matches. R2 requesting both methods from R1 cannot obtain a partial grant. Changing a field's positional encoding, switching a stream to a scalar or changing the semantics of an existing codec requires a separate compatibility review.

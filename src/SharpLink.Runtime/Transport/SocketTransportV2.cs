@@ -138,8 +138,8 @@ public sealed class SocketServerTransportListener : IServerTransportListener
 {
     private readonly Socket _listener;
     private readonly SocketTransportOptions _options;
-    private SslServerAuthenticationOptions? _tlsOptions;
-    private TimeSpan _tlsHandshakeTimeout;
+    private readonly SslServerAuthenticationOptions? _tlsOptions;
+    private readonly TimeSpan _tlsHandshakeTimeout;
     private readonly CancellationTokenSource _disposeCts = new();
     private readonly string? _ownedUnixSocketPath;
     private readonly UnixSocketPathIdentity? _ownedUnixSocketIdentity;
@@ -230,19 +230,6 @@ public sealed class SocketServerTransportListener : IServerTransportListener
     internal bool UsesTls =>
         _tlsOptions is not null &&
         _tlsOptions.EncryptionPolicy == EncryptionPolicy.RequireEncryption;
-
-    internal void ConfigureTls(
-        SslServerAuthenticationOptions tlsOptions,
-        TimeSpan? tlsHandshakeTimeout)
-    {
-        ArgumentNullException.ThrowIfNull(tlsOptions);
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        if (LocalEndPoint is not IPEndPoint)
-            throw new InvalidOperationException("TLS can only be configured for TCP listeners.");
-
-        _tlsOptions = TlsAuthenticationOptionsSnapshot.Clone(tlsOptions);
-        _tlsHandshakeTimeout = TlsAuthenticationOptionsSnapshot.ValidateTimeout(tlsHandshakeTimeout);
-    }
 
     /// <inheritdoc />
     public async ValueTask<ITransportConnection> AcceptAsync(CancellationToken cancellationToken = default)
