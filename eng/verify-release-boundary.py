@@ -134,13 +134,14 @@ def verify(args):
             setattr(published, role, directory)
             setattr(published, role + "_hashes", pins)
             options.extend(["--" + role, directory, "--" + role + "-hashes", pins])
-        inputs = pairs["published_inputs"](published, ledger)
+        inputs = pairs["published_inputs"](published, ledger, ROOT)
         feed = work / "dependencies"
         feed.mkdir()
         for version, commit, directory, pins in inputs:
             download_published(directory, version, pins, commit)
             restore_dependencies(work / version, feed, direct_dependencies(directory, version))
-        restore_dependencies(work / candidate, feed, direct_dependencies(packages, candidate))
+        # Isolate the candidate graph even while its version matches the published baseline.
+        restore_dependencies(work / "candidate", feed, direct_dependencies(packages, candidate))
         command = [sys.executable, "-B", GATE, "--candidate", packages, "--candidate-hashes", hashes,
                    "--commit", args.commit, "--dependencies", feed,
                    *options]

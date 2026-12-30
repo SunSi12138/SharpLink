@@ -87,4 +87,4 @@ graph LR
 
 ## 版本与历史资料
 
-[4.1.0 公开 API 清单](../eng/public-api/4.1.0)记录当前包的公开接口。[迁移指南](migration.md)说明 4.0 和 3.x 应用升级步骤。[ADR 0001](adr/0001-2.0-public-api-and-packages.md)保留 2.0 对业务 API、扩展 SPI 和生成基础设施的分类依据。[3.0.0 清单](../eng/public-api/3.0.0)、[3.3.0 清单](../eng/public-api/3.3.0)和 [4.0.0 清单](../eng/public-api/4.0.0)供历史对照。
+[4.1.0 公开 API 清单](../eng/public-api/4.1.0)和同版签名包是后续 4.x 的[兼容基线](releasing.md#版本与兼容性)。[迁移指南](migration.md)说明 4.0 和 3.x 应用升级步骤。[ADR 0001](adr/0001-2.0-public-api-and-packages.md)保留 2.0 对业务 API、扩展 SPI 和生成基础设施的分类依据。[3.0.0 清单](../eng/public-api/3.0.0)、[3.3.0 清单](../eng/public-api/3.3.0)和 [4.0.0 清单](../eng/public-api/4.0.0)供历史对照。

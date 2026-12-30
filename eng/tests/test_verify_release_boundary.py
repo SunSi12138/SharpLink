@@ -17,15 +17,16 @@ boundary = runpy.run_path(str(Path(__file__).resolve().parents[1] / "verify-rele
 pairs = boundary["pairs"]
 COMMIT = "a" * 40
 DEPS = {"3.0.0": "11.0.0", "2.0.3": "10.0.12", "3.1.0": "11.0.1", "3.2.0": "11.0.2", "3.3.0": "11.0.3",
-        "4.0.0": "11.0.4", "4.1.0": "11.0.5"}
+        "4.1.0": "11.0.4", "candidate": "11.0.5"}
 
 
 def package(name, version, commit=COMMIT, dependency="Microsoft.Example"):
     buffer = io.BytesIO()
     deps = ""
     if version in DEPS:
+        source = "candidate" if version == "4.1.0" and commit == COMMIT else version
         deps = (f'<dependencies><group targetFramework="net10.0">'
-                f'<dependency id="{dependency}" version="{DEPS[version]}"/></group>'
+                f'<dependency id="{dependency}" version="{DEPS[source]}"/></group>'
                 '<group targetFramework="net11.0"><dependency id="Other.Target" version="1.0.0"/>'
                 '</group></dependencies>')
     with ZipFile(buffer, "w") as archive:
@@ -44,8 +45,10 @@ class ReleaseBoundaryTests(unittest.TestCase):
         eng = self.root / "eng"
         eng.mkdir()
         (self.root / "global.json").write_text("{}", encoding="utf-8")
+        (self.root / "Directory.Build.props").write_text(
+            "<Project><VersionPrefix>4.1.0</VersionPrefix></Project>", encoding="utf-8")
         (eng / "release-versions.json").write_text(json.dumps({
-            "release": "4.1.0", "publishedBaseline": {"version": "4.0.0", "commit": pairs["PUBLISHED"]["4.0.0"]}
+            "release": "4.1.0", "publishedBaseline": {"version": "4.1.0", "commit": pairs["PUBLISHED"]["4.1.0"]}
         }), encoding="utf-8")
         self.hashes = eng / "package-hashes"
         self.hashes.mkdir()
@@ -86,7 +89,7 @@ class ReleaseBoundaryTests(unittest.TestCase):
         if command[1] != "restore":
             self.assertEqual(command[2], boundary["GATE"])
             self.assertEqual("--unsigned-candidate" in command, self.args.unsigned_candidate)
-            for key, version in (("--baseline", "4.0.0"), ("--v33", "3.3.0"), ("--v32", "3.2.0"), ("--previous", "3.1.0"),
+            for key, version in (("--baseline", "4.1.0"), ("--v33", "3.3.0"), ("--v32", "3.2.0"), ("--previous", "3.1.0"),
                                  ("--compatible", "3.0.0"), ("--legacy", "2.0.3")):
                 directory = command[command.index(key) + 1]
                 self.assertEqual(command[command.index(key + "-hashes") + 1], self.hashes / f"{version}.sha256")
@@ -122,19 +125,40 @@ class ReleaseBoundaryTests(unittest.TestCase):
     def check_local_gate(self, command):
         # Parse the wrapper's actual CLI and recheck staged bytes without invoking the SDK.
         signatures = Mock()
+        builds = {}
+
+        def build(folder, feed, version, manifest, deps, *, host=False):
+            folder.mkdir()
+            for package in pairs["CORE"]:
+                name = f"{package}.{version}.nupkg"
+                self.assertEqual(pairs["digest"](feed / name).hex(), manifest[name]["sha256"])
+            builds[folder] = (feed, version, host)
+            return folder
+
+        exercise = Mock()
         with patch("sys.argv", list(map(str, command[2:]))), patch("builtins.print") as log, \
                 patch.dict(pairs["main"].__globals__, ROOT=self.root, verify_signatures=signatures,
-                           build=Mock(), exercise=Mock()):
+                           build=build, exercise=exercise):
             pairs["main"]()
+        exercise.assert_called_once()
+        current, host, peers, candidate = exercise.call_args.args
+        self.assertEqual(candidate, "4.1.0")
+        self.assertEqual(set(peers), set(pairs["PUBLISHED"]))
+        self.assertEqual(len({current, host, *peers.values()}), 8)
+        self.assertEqual(builds[current], (self.candidate, candidate, False))
+        self.assertEqual(builds[host], (self.candidate, candidate, True))
+        baseline = command[command.index("--baseline") + 1]
+        self.assertNotEqual(baseline, self.candidate)
+        self.assertEqual(builds[peers[candidate]], (baseline, candidate, False))
         unsigned = self.args.unsigned_candidate
         signed = [c.args[0] for c in signatures.call_args_list]
         expected = [command[command.index(key) + 1] for key in ("--baseline", "--v33", "--v32", "--previous", "--compatible", "--legacy")]
         self.assertEqual(signed, expected if unsigned else [self.candidate, *expected])
         label = "PRECHECK (unsigned candidate)" if unsigned else "Signed-package boundary"
-        log.assert_any_call(f"{label}: 4.1.0 self-pair passed")
-        log.assert_any_call(f"{label}: 4.0.0 self-pair passed, both mixed directions and generated ABI accepted")
+        log.assert_any_call(f"{label}: candidate 4.1.0 self-pair passed")
+        log.assert_any_call(f"{label}: published 4.1.0 self-pair passed, both mixed directions and generated ABI accepted")
         for version in ("3.3.0", "3.2.0", "3.1.0", "3.0.0", "2.0.3"):
-            log.assert_any_call(f"{label}: {version} self-pair passed, both mixed directions and generated ABI rejected")
+            log.assert_any_call(f"{label}: published {version} self-pair passed, both mixed directions and generated ABI rejected")
 
     def test_signed_and_unsigned_gate_invocations(self):
         for unsigned in (True, False):
@@ -156,19 +180,28 @@ class ReleaseBoundaryTests(unittest.TestCase):
 
     def test_signed_baseline_must_correspond_to_the_ledger_commit(self):
         ledger = self.root / "eng/release-versions.json"
-        ledger.write_text(ledger.read_text().replace(pairs["PUBLISHED"]["4.0.0"], "e" * 40), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "signed 4.0.0 baseline"):
+        ledger.write_text(ledger.read_text().replace(pairs["PUBLISHED"]["4.1.0"], "e" * 40), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "signed 4.1.0 baseline"):
             boundary["verify"](self.args)
         self.download.assert_not_called()
         self.run.assert_not_called()
 
-    def test_wrong_nuspec_commit_fails_even_when_archive_hashes_match(self):
-        filename = "SharpLink.Client.4.0.0.nupkg"
+    def test_signed_baseline_cannot_replace_a_same_version_candidate_package(self):
+        filename = "SharpLink.Client.4.1.0.nupkg"
+        url = next(url for url in self.published if url.endswith("/" + filename.lower()))
+        (self.candidate / filename).write_bytes(self.published[url])
+        with self.assertRaisesRegex(ValueError, "nuspec repository commit"):
+            boundary["verify"](self.args)
+        self.download.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_candidate_cannot_replace_the_signed_baseline_even_with_matching_hashes(self):
+        filename = "SharpLink.Client.4.1.0.nupkg"
         url = next(url for url in self.published if url.endswith("/" + filename.lower()))
         original = hashlib.sha256(self.published[url]).hexdigest()
-        changed = package("SharpLink.Client", "4.0.0", "e" * 40)
+        changed = (self.candidate / filename).read_bytes()
         self.published[url] = changed
-        pins = self.hashes / "4.0.0.sha256"
+        pins = self.hashes / "4.1.0.sha256"
         pins.write_text(pins.read_text().replace(original, hashlib.sha256(changed).hexdigest()), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "Wrong baseline nuspec"):
             boundary["verify"](self.args)
@@ -186,7 +219,7 @@ class ReleaseBoundaryTests(unittest.TestCase):
                 self.run.reset_mock()
                 path = self.hashes / f"{version}.sha256"
                 original = path.read_bytes()
-                path.write_bytes((self.hashes / "4.0.0.sha256").read_bytes())
+                path.write_bytes((self.hashes / "4.1.0.sha256").read_bytes())
                 with self.assertRaisesRegex(ValueError, "Hash inventory"):
                     boundary["verify"](self.args)
                 self.assertEqual([c.args[0][1] for c in self.run.call_args_list], ["restore"] * restores)
