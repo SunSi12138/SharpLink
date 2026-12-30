@@ -183,22 +183,19 @@ internal sealed partial class SharpLinkServer
             connection.PeerSession = peer;
             try
             {
-                try { options.Registry.Register(peer); }
-                catch (InvalidOperationException) when (peer.State != PeerSessionState.Active)
+                var registered = options.Registry.TryRegisterActive(peer);
+                if (!registered && (connection.LifecycleState != ServerConnectionLifecycleState.Ready ||
+                        client.ReversePeerState is not (ClientConnectionState.Ready or ClientConnectionState.Draining)))
                 {
-                    // A listener shutdown already owns the physical drain. If only
-                    // the reverse reader sealed admission, we still owe the dialer
-                    // the normal GoAway reply, even though no peer was published.
-                    if (connection.LifecycleState != ServerConnectionLifecycleState.Ready ||
-                        client.ReversePeerState != ClientConnectionState.Draining)
-                    {
-                        await PreserveForwardDrainAsync(connection, ct).ConfigureAwait(false);
-                        return;
-                    }
+                    await PreserveForwardDrainAsync(connection, ct).ConfigureAwait(false);
+                    return;
                 }
 
+                // Identity expiry can prevent publication while both directions are still
+                // ready. Keep the reverse client alive for accepted forward calls and for
+                // the dialer's GoAway, including one that already sealed reverse admission.
                 TrackFrameworkTask(RespondToPeerRetirementAsync(reverse, peer, ct), "PeerRetirement");
-                if (options.Connected is { } connected)
+                if (registered && options.Connected is { } connected)
                 {
                     var notification = InvokeConnectedAsync(connected, peer, ct);
                     try { await notification.WaitAsync(ct).ConfigureAwait(false); }

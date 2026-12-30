@@ -36,7 +36,7 @@
 
 - Allow directly registered JSON-RPC services to set response headers and stream trailers. Validate them locally and keep private metadata out of HTTP headers and JSON messages.
 - Recheck required grants before publishing a connection as ready. An optional declaration from an older empty interface can no longer block unrelated contracts when the interface gains its first method.
-- Exclude retiring Peer sessions from new calls as soon as the reverse reader receives GoAway. Preserve accepted forward calls when shutdown interrupts reverse binding. Skip draining sessions when waiting for an updated remote contract.
+- Exclude retiring Peer sessions from new calls as soon as the reverse reader receives GoAway. Preserve accepted forward calls and streams if shutdown starts or the caller’s identity expires during the reverse handshake. Skip draining sessions when waiting for an updated remote contract.
 - Let other endpoints refresh when one replacement repeatedly fails.
 - Keep streams, flushes and contract updates moving during sustained replies. Give reverse requests a turn on busy Peer connections.
 - Queue stream credit updates when a large write fills a small send queue. Keep later cancellations behind those updates. See [send limits](doc/limits-and-tuning.md).
