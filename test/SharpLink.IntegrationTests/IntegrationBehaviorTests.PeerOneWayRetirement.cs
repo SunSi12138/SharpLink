@@ -29,7 +29,7 @@ public partial class IntegrationBehaviorTests
         var builder = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
             .UseTimeProvider(clock)
             .AddService<IWirePeerProbe>(hub)
-            .OnPeerConnected(peer => { ready.TrySetResult(peer); });
+            .OnPeerConnected(ready.CapturePeer);
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         await using var server = (SharpLinkServer)builder.Build();
         await server.StartAsync(ct);

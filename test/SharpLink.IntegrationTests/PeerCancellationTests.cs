@@ -19,7 +19,7 @@ public sealed class PeerCancellationTests
         var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
             .UseTimeProvider(hub.Clock).UsePeerDeadlinePropagation()
             .AddService<IPeerCancellation>(hub)
-            .OnPeerConnected(peer => { ready.TrySetResult(peer); });
+            .OnPeerConnected(ready.CapturePeer);
         var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
         await using var server = listener.Build();
         await server.StartAsync(ct);

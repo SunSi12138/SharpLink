@@ -118,7 +118,7 @@ public sealed class PeerCallbackLifetimeTests
         var ready = new TaskCompletionSource<IPeerSession>(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var started = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var builder = Listener().OnPeerConnected(peer => { ready.TrySetResult(peer); });
+        var builder = Listener().OnPeerConnected(ready.CapturePeer);
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         await using var server = builder.Build();
         await server.StartAsync(ct);
@@ -179,6 +179,7 @@ public sealed class PeerCallbackLifetimeTests
             {
                 if (!first.TrySetResult(peer))
                     second.TrySetResult(peer);
+                return ValueTask.CompletedTask;
             });
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         ISharpLinkClient Dial(byte identity) =>

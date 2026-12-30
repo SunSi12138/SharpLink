@@ -41,6 +41,7 @@ dotnet run --project samples/PeerRpc/PeerRpc.csproj
 
 - 拨号端可以在正向契约补绑期间验证反向身份。等正向补绑完成、连接加入连接池或替换提交后，拨号端才发布反向服务清单并受理回调。发布前拨号失败或因停机中断时，该连接不会执行反向业务。等待连接发布计入反向握手超时。
 - 监听端在反向握手成功后登记会话，再异步执行通知。连接池会产生多次通知。连接在通知执行前已关闭或开始排空时，通知可能被跳过。
+- `OnPeerConnected` 接受 `Func<IPeerSession, ValueTask>`。示例只需同步通知等待方，调用 `ready.TrySetResult(peer)` 后返回 `ValueTask.CompletedTask`。异步通知应返回代表整个操作的 `ValueTask`。如果 `RegisterAsync` 返回 `Task`，可写成 `listener.OnPeerConnected(async peer => await RegisterAsync(peer))`。
 - 连接有效时，回调中未处理的异常会导致连接断开。断连后框架不等待回调完成。请自行管理回调启动的后台任务，避免长期持有旧会话。
 - 反向握手沿用本端的 `HandshakeTimeout`（默认 10 秒）和 `MaxHandshakeBindEntries`（默认 256），帧长受物理连接协商结果限制。
 

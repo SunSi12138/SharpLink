@@ -28,7 +28,7 @@ public sealed class PeerStreamCancellationTests
         var worker = new Endpoint(200);
         var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
             .UseTimeProvider(hub.Clock).UseRuntime(Configure)
-            .AddService<IPeerFlowProbe>(hub).OnPeerConnected(peer => { ready.TrySetResult(peer); });
+            .AddService<IPeerFlowProbe>(hub).OnPeerConnected(ready.CapturePeer);
         var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
         await using var server = listener.Build();
         await server.StartAsync(ct);

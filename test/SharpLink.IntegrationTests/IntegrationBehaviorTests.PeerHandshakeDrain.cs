@@ -20,7 +20,11 @@ public partial class IntegrationBehaviorTests
             .AddService<IConnectionBehaviorService>(hub)
             .UsePeerAuthenticator(SharpLinkAuthenticator.CreateClient(_ =>
                 ValueTask.FromResult<ReadOnlyMemory<byte>>(new byte[] { 7 })))
-            .OnPeerConnected(_ => { Interlocked.Increment(ref notifications); });
+            .OnPeerConnected(_ =>
+            {
+                Interlocked.Increment(ref notifications);
+                return ValueTask.CompletedTask;
+            });
         int port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         await using var server = (SharpLinkServer)builder.Build();
         await server.StartAsync(ct);

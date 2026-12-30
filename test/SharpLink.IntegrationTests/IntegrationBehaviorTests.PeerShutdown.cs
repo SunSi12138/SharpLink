@@ -16,7 +16,7 @@ public partial class IntegrationBehaviorTests
             signal.TrySetResult();
         var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
             .AddService<IWirePeerProbe>(service)
-            .OnPeerConnected(peer => { ready.TrySetResult(peer); });
+            .OnPeerConnected(ready.CapturePeer);
         var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
         await using var server = (SharpLinkServer)listener.Build();
         await server.StartAsync(ct);
@@ -170,7 +170,7 @@ public partial class IntegrationBehaviorTests
         var worker = GatedService(releaseReverse.Task);
         var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
             .AddService<IConnectionBehaviorService>(hub)
-            .OnPeerConnected(peer => { ready.TrySetResult(peer); });
+            .OnPeerConnected(ready.CapturePeer);
         var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
         await using var server = (SharpLinkServer)listener.Build();
         await server.StartAsync(ct);
@@ -278,7 +278,7 @@ public partial class IntegrationBehaviorTests
             ContinueSlowUnary = release.Task
         };
         var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
-            .UseTimeProvider(clock).OnPeerConnected(peer => { ready.TrySetResult(peer); });
+            .UseTimeProvider(clock).OnPeerConnected(ready.CapturePeer);
         var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
         await using var server = listener.Build();
         await server.StartAsync(ct);

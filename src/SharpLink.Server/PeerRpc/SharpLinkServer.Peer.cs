@@ -81,24 +81,18 @@ public sealed partial class SharpLinkServerBuilder
         return this;
     }
 
-    /// <summary>Invokes a callback once per fully authenticated and connected peer.</summary>
-    /// <remarks>Disconnecting the peer releases its resources even if the application callback is still running.</remarks>
+    /// <summary>Enables Peer RPC and invokes the callback after registering a peer if it is still active.</summary>
+    /// <param name="callback">Return a <see cref="ValueTask"/> representing the entire notification.
+    /// For synchronous work, return <see cref="ValueTask.CompletedTask"/>.</param>
+    /// <remarks>
+    /// An unhandled callback exception disconnects the peer. Disconnecting releases the
+    /// peer's resources even if the callback is still running.
+    /// </remarks>
     public SharpLinkServerBuilder OnPeerConnected(Func<IPeerSession, ValueTask> callback)
     {
         ArgumentNullException.ThrowIfNull(callback);
         Configure(() => ConfigurePeer().Connected = callback);
         return this;
-    }
-
-    /// <summary>Invokes a synchronous notification after the peer has been registered.</summary>
-    public SharpLinkServerBuilder OnPeerConnected(Action<IPeerSession> callback)
-    {
-        ArgumentNullException.ThrowIfNull(callback);
-        return OnPeerConnected(peer =>
-        {
-            callback(peer);
-            return ValueTask.CompletedTask;
-        });
     }
 
     /// <summary>Supplies this listener's own credentials for the reverse handshake.</summary>
@@ -239,7 +233,7 @@ internal sealed partial class SharpLinkServer
     private static async Task InvokeConnectedAsync(
         Func<IPeerSession, ValueTask> connected, IPeerSession peer, CancellationToken ct)
     {
-        // This yield isolates the synchronous prefix of a callback as well as Action handlers.
+        // Let disconnect proceed even if the callback blocks before returning its ValueTask.
         await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         if (!ct.IsCancellationRequested && peer.State == PeerSessionState.Active)
             await connected(peer).ConfigureAwait(false);

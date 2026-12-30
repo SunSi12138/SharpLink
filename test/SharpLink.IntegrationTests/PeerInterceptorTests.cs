@@ -22,7 +22,7 @@ public sealed class PeerInterceptorTests
             .AddPeerInterceptor(SharpLinkInterceptorRegistration.Response<int>(static (value, _) => value * 3))
             .AddPeerInterceptor(SharpLinkInterceptorRegistration.ResponseMessages<byte[]>(
                 static (item, _) => [(byte)(item[0] * 2)]))
-            .OnPeerConnected(peer => { ready.TrySetResult(peer); });
+            .OnPeerConnected(ready.CapturePeer);
         var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
         await using var server = listener.Build();
         await server.StartAsync(ct);

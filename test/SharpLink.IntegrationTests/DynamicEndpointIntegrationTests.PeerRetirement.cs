@@ -12,7 +12,7 @@ public sealed partial class DynamicEndpointIntegrationTests
         var ct = guard.Token;
         var ready = new TaskCompletionSource<IPeerSession>(TaskCreationOptions.RunContinuationsAsynchronously);
         var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
-            .OnPeerConnected(peer => { ready.TrySetResult(peer); });
+            .OnPeerConnected(ready.CapturePeer);
         var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
         await using var server = listener.Build();
         await server.StartAsync(ct);
@@ -73,7 +73,7 @@ public sealed partial class DynamicEndpointIntegrationTests
         var ct = timeout.Token;
         var connected = Channel.CreateUnbounded<IPeerSession>();
         var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
-            .OnPeerConnected(peer => { connected.Writer.TryWrite(peer); });
+            .OnPeerConnected(connected.Writer.CapturePeer);
         var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
         await using var server = listener.Build();
         await server.StartAsync(ct);
@@ -191,7 +191,7 @@ public sealed partial class DynamicEndpointIntegrationTests
         var failure = new SharpLinkException(SharpLinkErrorCode.Unavailable, "Second dial failed.");
         var arrivals = 0;
         var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
-            .OnPeerConnected(peer => { ready.TrySetResult(peer); });
+            .OnPeerConnected(ready.CapturePeer);
         var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
         await using var server = listener.Build();
         await server.StartAsync(ct);

@@ -14,7 +14,7 @@ public sealed class PeerTelemetryTests
         var ready = new TaskCompletionSource<IPeerSession>(TaskCreationOptions.RunContinuationsAsynchronously);
         var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
             .AddService<IConnectionBehaviorService>(new ConnectionBehaviorService())
-            .OnPeerConnected(peer => { ready.TrySetResult(peer); });
+            .OnPeerConnected(ready.CapturePeer);
         var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
         await using var server = listener.Build();
         await server.StartAsync(ct);

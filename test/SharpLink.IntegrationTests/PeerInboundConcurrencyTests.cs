@@ -19,7 +19,7 @@ public sealed class PeerInboundConcurrencyTests
         var ready = Channel.CreateUnbounded<IPeerSession>();
         var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
             .AddService<IPeerReentry>(new Endpoint())
-            .OnPeerConnected(peer => { ready.Writer.TryWrite(peer); });
+            .OnPeerConnected(ready.Writer.CapturePeer);
         if (scenario != "anonymous")
             listener.UsePeerAuthenticator(Credentials());
         var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
@@ -88,7 +88,7 @@ public sealed class PeerInboundConcurrencyTests
         var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
             .RequireAuthentication().UseAuthenticator(Identity("worker")).UsePeerAuthenticator(Credentials())
             .UsePeerInboundConcurrency(1, 1).AddService<IPeerReentry>(hub)
-            .OnPeerConnected(peer => { ready.Writer.TryWrite(peer); });
+            .OnPeerConnected(ready.Writer.CapturePeer);
         var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
         await using var server = listener.Build();
         await server.StartAsync(ct);

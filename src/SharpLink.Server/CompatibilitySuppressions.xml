@@ -38,6 +38,13 @@
   </Suppression>
   <Suppression>
     <DiagnosticId>CP0002</DiagnosticId>
+    <Target>M:SharpLink.Server.SharpLinkServerBuilder.OnPeerConnected(System.Action{SharpLink.Abstractions.IPeerSession})</Target>
+    <Left>lib/net10.0/SharpLink.Server.dll</Left>
+    <Right>lib/net10.0/SharpLink.Server.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0002</DiagnosticId>
     <Target>M:SharpLink.Server.SharpLinkServerRpcSessionFlushExtensions.GetRpcSessionFlushPolicySnapshot(SharpLink.Abstractions.ISharpLinkServer)</Target>
     <Left>lib/net10.0/SharpLink.Server.dll</Left>
     <Right>lib/net10.0/SharpLink.Server.dll</Right>
@@ -60,6 +67,13 @@
   <Suppression>
     <DiagnosticId>CP0002</DiagnosticId>
     <Target>M:SharpLink.Server.SharpLinkServerBuilder.ListenOnLoopback</Target>
+    <Left>lib/net11.0/SharpLink.Server.dll</Left>
+    <Right>lib/net11.0/SharpLink.Server.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0002</DiagnosticId>
+    <Target>M:SharpLink.Server.SharpLinkServerBuilder.OnPeerConnected(System.Action{SharpLink.Abstractions.IPeerSession})</Target>
     <Left>lib/net11.0/SharpLink.Server.dll</Left>
     <Right>lib/net11.0/SharpLink.Server.dll</Right>
     <IsBaselineSuppression>true</IsBaselineSuppression>

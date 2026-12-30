@@ -17,6 +17,13 @@
   </Suppression>
   <Suppression>
     <DiagnosticId>CP0002</DiagnosticId>
+    <Target>M:SharpLink.Client.DelegateSharpLinkEndpointResolver.#ctor(System.Func{System.Threading.CancellationToken,System.Threading.Tasks.ValueTask{SharpLink.Abstractions.SharpLinkEndpointSnapshot}},System.Nullable{System.TimeSpan})</Target>
+    <Left>lib/net10.0/SharpLink.Client.dll</Left>
+    <Right>lib/net10.0/SharpLink.Client.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0002</DiagnosticId>
     <Target>M:SharpLink.Client.SharpLinkClientBuilder.#ctor</Target>
     <Left>lib/net10.0/SharpLink.Client.dll</Left>
     <Right>lib/net10.0/SharpLink.Client.dll</Right>
@@ -69,6 +76,13 @@
     <Target>M:SharpLink.Client.SharpLinkMultiClusterClientBuilder.AddCluster(SharpLink.Abstractions.SharpLinkClusterKey,System.Action{SharpLink.Client.SharpLinkClientBuilder})</Target>
     <Left>lib/net10.0/SharpLink.Client.dll</Left>
     <Right>lib/net10.0/SharpLink.Client.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0002</DiagnosticId>
+    <Target>M:SharpLink.Client.DelegateSharpLinkEndpointResolver.#ctor(System.Func{System.Threading.CancellationToken,System.Threading.Tasks.ValueTask{SharpLink.Abstractions.SharpLinkEndpointSnapshot}},System.Nullable{System.TimeSpan})</Target>
+    <Left>lib/net11.0/SharpLink.Client.dll</Left>
+    <Right>lib/net11.0/SharpLink.Client.dll</Right>
     <IsBaselineSuppression>true</IsBaselineSuppression>
   </Suppression>
   <Suppression>

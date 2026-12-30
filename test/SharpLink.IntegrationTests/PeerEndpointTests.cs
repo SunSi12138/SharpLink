@@ -159,7 +159,7 @@ public sealed class PeerEndpointTests
                     [id == 4 ? "audit" : "report"], id == 8 ? expiresAt : null);
                 return ValueTask.FromResult(SharpLinkAuthenticationResult.Authenticate(identity));
             }))
-            .OnPeerConnected(peer => { ready.Writer.TryWrite(peer); });
+            .OnPeerConnected(ready.Writer.CapturePeer);
         var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
         await using var server = listener.Build();
         await server.StartAsync(guard.Token);

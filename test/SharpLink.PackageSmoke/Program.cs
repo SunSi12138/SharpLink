@@ -476,7 +476,7 @@ public static class Program
             await using var dynamicClient = SharpLinkClientBuilder.Create().DisableRequestTimeout()
                 .UseEndpointResolver(
                     new DelegateSharpLinkEndpointResolver(
-                        _ => ValueTask.FromResult(new SharpLinkEndpointSnapshot(1, endpoints))),
+                        _ => ValueTask.FromResult(new SharpLinkEndpointSnapshot(1, endpoints)), null),
                     SharpLinkTransportFactories.Sockets())
                 .UseLoadBalancing(SharpLinkLoadBalancingStrategy.RoundRobin)
                 .Build();

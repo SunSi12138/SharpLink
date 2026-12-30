@@ -19,7 +19,7 @@ public sealed class PeerUploadCancellationReentryTests
         var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
             .UseLoggerFactory(listenerLog)
             .AddService<IPeerUploadSignal>(new Endpoint(1, suspended.Task))
-            .OnPeerConnected(peer => { ready.TrySetResult(peer); });
+            .OnPeerConnected(ready.CapturePeer);
         var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
         await using var server = listener.Build();
         await server.StartAsync(ct);

@@ -29,7 +29,8 @@ public sealed class SharpLinkClientSessionRefreshInteractionTests
             ? ClientBuilderTestHelper.BuildStatic(
                 [new StaticEndpointConfiguration(a, first), new StaticEndpointConfiguration(b, second)], Configure)
             : ClientBuilderTestHelper.BuildDynamic(new DelegateSharpLinkEndpointResolver(
-                    _ => ValueTask.FromResult(new SharpLinkEndpointSnapshot(1, [a, b])), TimeSpan.FromHours(1)),
+                    _ => ValueTask.FromResult(new SharpLinkEndpointSnapshot(1, [a, b])),
+                    pollingInterval: TimeSpan.FromHours(1)),
                 endpoint => endpoint.Id == a.Id ? first : second, Configure);
         await client.ConnectAsync();
         await client.WaitForReadinessAsync(2).AsTask().WaitAsync(Timeout);
@@ -433,7 +434,8 @@ public sealed class SharpLinkClientSessionRefreshInteractionTests
                  new StaticEndpointConfiguration(Endpoint("interaction-spare", 7202), new RefreshFactory())],
                 Configure),
             "dynamic" => ClientBuilderTestHelper.BuildDynamic(new DelegateSharpLinkEndpointResolver(
-                    _ => ValueTask.FromResult(new SharpLinkEndpointSnapshot(1, [endpoint])), TimeSpan.FromHours(1)),
+                    _ => ValueTask.FromResult(new SharpLinkEndpointSnapshot(1, [endpoint])),
+                    pollingInterval: TimeSpan.FromHours(1)),
                 _ => factory, Configure),
             _ => ClientBuilderTestHelper.Build(factory, Configure)
         };

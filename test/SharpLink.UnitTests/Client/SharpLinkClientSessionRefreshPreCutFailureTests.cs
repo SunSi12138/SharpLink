@@ -54,7 +54,7 @@ public sealed class SharpLinkClientSessionRefreshPreCutFailureTests
         var endpoint = CreateEndpoint("precut-dynamic", 6601);
         var resolver = new DelegateSharpLinkEndpointResolver(
             _ => ValueTask.FromResult(new SharpLinkEndpointSnapshot(1, [endpoint])),
-            TimeSpan.FromHours(1));
+            pollingInterval: TimeSpan.FromHours(1));
         await using var client = ClientBuilderTestHelper.BuildDynamic(
             resolver,
             _ => factory,
@@ -119,7 +119,7 @@ public sealed class SharpLinkClientSessionRefreshPreCutFailureTests
         var endpoint = CreateEndpoint("post-reservation-dynamic", 6801);
         var resolver = new DelegateSharpLinkEndpointResolver(
             _ => ValueTask.FromResult(new SharpLinkEndpointSnapshot(1, [endpoint])),
-            TimeSpan.FromHours(1));
+            pollingInterval: TimeSpan.FromHours(1));
         await using var client = ClientBuilderTestHelper.BuildDynamic(
             resolver,
             _ => factory,

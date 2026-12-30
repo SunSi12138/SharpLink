@@ -158,7 +158,8 @@ public sealed class EndpointTopologyEngineTests
                  new StaticEndpointConfiguration(CreateEndpoint("spare", 7302), new NonConnectingFactory())],
                 ConfigureCluster),
             "dynamic" => ClientBuilderTestHelper.BuildDynamic(new DelegateSharpLinkEndpointResolver(
-                    _ => ValueTask.FromResult(new SharpLinkEndpointSnapshot(1, [endpoint])), TimeSpan.FromHours(1)),
+                    _ => ValueTask.FromResult(new SharpLinkEndpointSnapshot(1, [endpoint])),
+                    pollingInterval: TimeSpan.FromHours(1)),
                 _ => factory, ConfigureCluster),
             _ => throw new ArgumentOutOfRangeException(nameof(topology))
         };

@@ -21,7 +21,7 @@ public sealed partial class JsonRpcGatewayTests
             .AddService<IHub>(hub).RequireAuthentication()
             .UseAuthenticator(Verify("sensor", "device", "report"))
             .UsePeerAuthenticator(Present("hub"))
-            .OnPeerConnected(peer => { attached.TrySetResult(peer); });
+            .OnPeerConnected(attached.CapturePeer);
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         await using var server = builder.Build();
         hub.Peers = server.Peers;

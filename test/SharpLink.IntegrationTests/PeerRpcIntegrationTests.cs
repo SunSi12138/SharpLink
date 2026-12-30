@@ -28,6 +28,7 @@ public sealed class PeerRpcIntegrationTests
             {
                 Interlocked.Increment(ref registered);
                 (peer.PeerId == "worker-1" ? firstReady : secondReady).TrySetResult(peer);
+                return ValueTask.CompletedTask;
             });
         var port = Port(builder);
         await using var server = builder.Build();
@@ -98,7 +99,11 @@ public sealed class PeerRpcIntegrationTests
                 ValueTask.FromResult(SharpLinkAuthenticationResult.Authenticate(
                     new SharpLinkAuthenticationContext($"worker-{request.Payload.Span[0]}", "devices", ["worker"])))))
             .UsePeerAuthenticator(Credentials(42))
-            .OnPeerConnected(peer => { ready[peer.PeerId!].TrySetResult(peer); });
+            .OnPeerConnected(peer =>
+            {
+                ready[peer.PeerId!].TrySetResult(peer);
+                return ValueTask.CompletedTask;
+            });
         var port = Port(builder);
         await using var server = builder.Build();
         await server.StartAsync(ct);
@@ -220,7 +225,7 @@ public sealed class PeerRpcIntegrationTests
         var probe = new Probe();
         var builder = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
             .AddService<IConnectionBehaviorService>(new ConnectionBehaviorService())
-            .OnPeerConnected(peer => { ready.TrySetResult(peer); });
+            .OnPeerConnected(ready.CapturePeer);
         var port = Port(builder);
         await using var server = builder.Build();
         await server.StartAsync(ct);
@@ -291,7 +296,7 @@ public sealed class PeerRpcIntegrationTests
         };
         var builder = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
             .AddService<IConnectionBehaviorService>(hub)
-            .OnPeerConnected(peer => { ready.TrySetResult(peer); });
+            .OnPeerConnected(ready.CapturePeer);
         var port = Port(builder);
         await using var server = builder.Build();
         await server.StartAsync(ct);
@@ -331,7 +336,11 @@ public sealed class PeerRpcIntegrationTests
         var connected = 0;
         var builder = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
             .UsePeerAuthenticator(Credentials(7))
-            .OnPeerConnected(_ => { Interlocked.Increment(ref connected); });
+            .OnPeerConnected(_ =>
+            {
+                Interlocked.Increment(ref connected);
+                return ValueTask.CompletedTask;
+            });
         var port = Port(builder);
         await using var server = builder.Build();
         await server.StartAsync(ct);

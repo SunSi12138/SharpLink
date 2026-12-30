@@ -18,7 +18,7 @@ public partial class IntegrationBehaviorTests
         var worker = new BoundedSynchronousWorker(gate, ct);
         var builder = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
             .AddService<IConnectionBehaviorService>(hub)
-            .OnPeerConnected(session => { peerReady.TrySetResult(session); });
+            .OnPeerConnected(peerReady.CapturePeer);
         int port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         await using var server = builder.Build();
         await server.StartAsync(ct);

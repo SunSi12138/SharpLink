@@ -19,7 +19,7 @@ public partial class IntegrationBehaviorTests
         var ready = new TaskCompletionSource<IPeerSession>(TaskCreationOptions.RunContinuationsAsynchronously);
         var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
             .AddService<ICompressionService>(new CompressionService())
-            .OnPeerConnected(peer => { ready.TrySetResult(peer); })
+            .OnPeerConnected(ready.CapturePeer)
             .UseRuntime(options =>
             {
                 options.Compression.Providers.Add(decoder);
@@ -56,7 +56,7 @@ public partial class IntegrationBehaviorTests
         var builder = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
             .UseRuntime(options => options.FlowControl.MaxDecodedBytesInFlightPerServer = sizeof(int))
             .AddService<IConnectionBehaviorService>(reverse ? new ConnectionBehaviorService() : held)
-            .OnPeerConnected(session => { ready.TrySetResult(session); });
+            .OnPeerConnected(ready.CapturePeer);
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         await using var server = builder.Build();
         await server.StartAsync(ct);

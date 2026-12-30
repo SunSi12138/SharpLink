@@ -15,7 +15,7 @@ public sealed class PeerSynchronousReentryTests
         var worker = new Endpoint(200, 100, pair);
         var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
             .UseRuntime(Limit).AddService<ISynchronousPeer>(hub)
-            .OnPeerConnected(peer => { ready.TrySetResult(peer); });
+            .OnPeerConnected(ready.CapturePeer);
         if (intercept)
             listener.AddInterceptor(new CallbackInterceptor(hub));
         var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
@@ -94,7 +94,7 @@ public sealed class PeerSynchronousReentryTests
         var ct = guard.Token;
         var ready = new TaskCompletionSource<IPeerSession>(TaskCreationOptions.RunContinuationsAsynchronously);
         var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
-            .OnPeerConnected(peer => { ready.TrySetResult(peer); })
+            .OnPeerConnected(ready.CapturePeer)
             .ReplaceService<IConnectionBehaviorService>(_ =>
             {
                 var peer = ready.Task.WaitAsync(ct).GetAwaiter().GetResult();

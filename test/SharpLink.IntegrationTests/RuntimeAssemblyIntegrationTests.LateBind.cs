@@ -140,7 +140,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 new SocketServerTransportListener(new IPEndPoint(IPAddress.Loopback, 0)), probe, firstOnly: true))
             .AddService<IWirePeerProbe>(service)
             .AddService<IManifestReadinessControl>(new ManifestReadinessControl())
-            .OnPeerConnected(peer => { ready.TrySetResult(peer); });
+            .OnPeerConnected(ready.CapturePeer);
         var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
         await using var server = (SharpLinkServer)listener.Build();
         await server.StartAsync(ct);

@@ -22,7 +22,7 @@ public sealed partial class DynamicEndpointIntegrationTests
         var device = HeldService(reverseGate.Task);
         var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
             .AddService<IConnectionBehaviorService>(hub)
-            .OnPeerConnected(peer => { peers.Writer.TryWrite(peer); });
+            .OnPeerConnected(peers.Writer.CapturePeer);
         var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
         await using var server = listener.Build();
         await server.StartAsync(ct);

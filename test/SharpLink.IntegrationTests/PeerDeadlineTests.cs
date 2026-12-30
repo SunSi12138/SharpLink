@@ -17,7 +17,7 @@ public sealed class PeerDeadlineTests
         var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
             .UseTimeProvider(hub.Clock)
             .AddService<IPeerDeadlineHub>(hub)
-            .OnPeerConnected(peer => { hub.Ready.TrySetResult(peer); });
+            .OnPeerConnected(hub.Ready.CapturePeer);
         var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
         await using var server = listener.Build();
         await server.StartAsync(guard.Token);
@@ -62,6 +62,7 @@ public sealed class PeerDeadlineTests
             {
                 if (!first.TrySetResult(peer))
                     second.TrySetResult(peer);
+                return ValueTask.CompletedTask;
             });
         var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
         await using var server = listener.Build();
@@ -119,7 +120,7 @@ public sealed class PeerDeadlineTests
                     : new SharpLinkAuthenticationContext(subject, tenant, ["callback"]);
                 return ValueTask.FromResult(SharpLinkAuthenticationResult.Authenticate(identity));
             }))
-            .OnPeerConnected(peer => { ready.Writer.TryWrite(peer); });
+            .OnPeerConnected(ready.Writer.CapturePeer);
         var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
         await using var server = listener.Build();
         await server.StartAsync(ct);

@@ -34,7 +34,7 @@ public sealed class PeerReentryPressureTests
         var listener = new Listener();
         await using var server = SharpLinkServerBuilder.Create().UseTransport(listener)
             .UseRuntime(SmallQueue).AddService<IPeerPressure>(hub)
-            .OnPeerConnected(peer => { ready.TrySetResult(peer); }).Build();
+            .OnPeerConnected(ready.CapturePeer).Build();
         await server.StartAsync(ct);
         var dialer = new Dialer(listener.LocalEndPoint!);
         await using var client = SharpLinkClientBuilder.Create().UseTransport(dialer)
@@ -123,7 +123,7 @@ public sealed class PeerReentryPressureTests
         await using var server = SharpLinkServerBuilder.Create().UseTransport(listener)
             .UseRuntime(Limits).UseAdmissionControl(Admission).UsePeerDeadlinePropagation()
             .UseHeartbeat(TimeSpan.FromMilliseconds(250), TimeSpan.FromSeconds(10))
-            .AddService<IPeerPressure>(hub).OnPeerConnected(peer => { ready.TrySetResult(peer); }).Build();
+            .AddService<IPeerPressure>(hub).OnPeerConnected(ready.CapturePeer).Build();
         await server.StartAsync(token);
         var dialer = new Dialer(listener.LocalEndPoint!);
         await using var client = SharpLinkClientBuilder.Create().UseTransport(dialer)

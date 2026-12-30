@@ -15,7 +15,7 @@ public sealed class PeerOneWayInputFailureTests
         var endpoint = new Endpoint();
         var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
             .UsePeerInboundConcurrency(1).AddService<IPeerOneWayInputs>(endpoint)
-            .OnPeerConnected(peer => { ready.TrySetResult(peer); });
+            .OnPeerConnected(ready.CapturePeer);
         var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
         await using var server = listener.Build();
         await server.StartAsync(ct);

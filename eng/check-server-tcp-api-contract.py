@@ -66,6 +66,18 @@ POSITIVE = """
             .AddCluster("one", client => client.UseRetry())
             .AddCluster("two", client => client.UseRetry(null), slot => slot.AllowDynamicContracts = true);
         _ = SharpLinkServerBuilder.Create().UsePeerRetry().UsePeerRetry(null);
+        static System.Threading.Tasks.Task RegisterAsync(SharpLink.Abstractions.IPeerSession peer)
+            => System.Threading.Tasks.Task.CompletedTask;
+        _ = SharpLinkServerBuilder.Create().OnPeerConnected(peer => System.Threading.Tasks.ValueTask.CompletedTask);
+        _ = SharpLinkServerBuilder.Create().OnPeerConnected(async peer => await RegisterAsync(peer));
+        static System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkEndpointSnapshot> Resolve(
+            System.Threading.CancellationToken token) => throw new System.NotImplementedException();
+        static System.Collections.Generic.IAsyncEnumerable<SharpLink.Abstractions.SharpLinkEndpointSnapshot> Watch(
+            System.Threading.CancellationToken token) => throw new System.NotImplementedException();
+        _ = new DelegateSharpLinkEndpointResolver(Resolve);
+        _ = new DelegateSharpLinkEndpointResolver(Resolve, null);
+        _ = new DelegateSharpLinkEndpointResolver(Resolve, Watch);
+        _ = new DelegateSharpLinkEndpointResolver(Resolve, pollingInterval: System.TimeSpan.FromSeconds(2));
         _ = SharpLinkClientBuilder.Create().UseRetryPolicy(null!);
         _ = SharpLinkServerBuilder.Create().UseTcp(0).ListenOn(IPAddress.Loopback);
         SharpLink.Abstractions.SharpLinkEndpoint endpoint = null!;
@@ -265,6 +277,22 @@ def verify_builder_entry_points(folder: Path) -> None:
     print("PASS: legacy builder entry points rejected")
 
 
+def verify_peer_callback(folder: Path) -> None:
+    # An Action overload silently discards the task and any failure from RegisterAsync.
+    rejected = compile_project("""
+        static System.Threading.Tasks.Task RegisterAsync(SharpLink.Abstractions.IPeerSession peer)
+            => System.Threading.Tasks.Task.CompletedTask;
+        _ = SharpLinkServerBuilder.Create().OnPeerConnected(peer => RegisterAsync(peer));
+""", folder)
+    details = rejected.stdout + rejected.stderr
+    errors = re.findall(r"(?m)^.*\berror\s+[A-Z]+\d+.*$", details)
+    if (rejected.returncode == 0
+            or not any(re.search(r"error CS0029:.*\bTask\b.*\bValueTask\b", error) for error in errors)
+            or any(not re.search(r"Probe\.cs\(\d+,\d+\): error CS(?:0029|1662):", error) for error in errors)):
+        raise RuntimeError("Expected an unawaited peer callback to fail Task-to-ValueTask conversion:\n" + details)
+    print("PASS: a peer connection callback cannot silently discard a Task")
+
+
 def verify_host_only_logger_fallbacks(folder: Path) -> None:
     for builder in ("SharpLinkClientBuilder", "SharpLinkServerBuilder", "SharpLinkMultiClusterClientBuilder"):
         rejected = compile_project(
@@ -379,6 +407,7 @@ def run_consumer(tfm: str, options, manifest=None) -> None:
             print(f"PASS: Server {name} string IP rejected by C# compiler")
         verify_sealed_builders(folder)
         verify_builder_entry_points(folder)
+        verify_peer_callback(folder)
         verify_host_only_logger_fallbacks(folder)
         if manifest is not None:
             print("PASS: explicit context, authorization, parent deadlines and server bridge")

@@ -19,12 +19,16 @@ dialer.AddService<IWorkerControl>(worker)
 listener.EnablePeerRpc()
     .AddService<IJobService>(jobs)
     .UsePeerAuthenticator(listenerCredentials)
-    .OnPeerConnected(peer => { Console.WriteLine(peer.SessionId); });
+    .OnPeerConnected(peer =>
+    {
+        Console.WriteLine(peer.SessionId);
+        return ValueTask.CompletedTask;
+    });
 ```
 
 监听端启用 Peer 或使用 `AddService` 会关闭自动服务注册。调用方负责释放传入的服务实例。拨号端可通过 `UsePeerAdmissionControl` 和 `AddPeerInterceptor` 为反向调用单独设置准入与拦截器。
 
-反向客户端连接完成并确认物理会话仍然可用后，监听端将 `IPeerSession` 登记到 `server.Peers`，随后调用 `OnPeerConnected`。正向连接就绪与反向代理可用有先后顺序。
+反向客户端连接完成并确认物理会话仍然可用后，监听端将 `IPeerSession` 登记到 `server.Peers`，随后调用 `OnPeerConnected`。正向连接就绪与反向代理可用有先后顺序。示例中的通知同步完成。异步通知应返回代表整个操作的 `ValueTask`，连接有效时未处理的通知异常会导致断连。
 
 | 选择条件 | 注册表操作 | 范围 |
 |---|---|---|

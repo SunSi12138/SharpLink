@@ -19,7 +19,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 .AddService<IConnectionBehaviorService>(new ConnectionBehaviorService()),
             configureServer: builder => builder.AddService<IWirePeerProbe>(notifications)
                 .AddService<IConnectionBehaviorService>(new ConnectionBehaviorService { ContinueSlowRange = tail.Task })
-                .OnPeerConnected(peer => { ready.TrySetResult(peer); }));
+                .OnPeerConnected(ready.CapturePeer));
 
         async Task Run(NStudyCoordinationFixture fixture, NStudyTrace trace, CancellationToken ct)
         {

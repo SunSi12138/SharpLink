@@ -17,7 +17,7 @@ public sealed class PeerRetryTests
         var hub = new Probe(1);
         var worker = new Probe(2);
         var listener = SharpLinkServerBuilder.Create().UseRuntimeContext(runtime)
-            .AddService<IPeerRetryProbe>(hub).OnPeerConnected(peer => { ready.TrySetResult(peer); });
+            .AddService<IPeerRetryProbe>(hub).OnPeerConnected(ready.CapturePeer);
         if (attempts == 3)
             listener.UsePeerRetry();
         if (attempts == 2)

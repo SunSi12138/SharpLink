@@ -16,7 +16,7 @@ public sealed class PeerReentryTests
             .UseRuntime(Limits).UsePeerDeadlinePropagation()
             .UseHeartbeat(TimeSpan.FromMilliseconds(25), TimeSpan.FromSeconds(10))
             .AddService<IPeerReentry>(hub)
-            .OnPeerConnected(peer => { ready.TrySetResult(peer); });
+            .OnPeerConnected(ready.CapturePeer);
         if (!perConnection)
             listener.UseAdmissionControl(options => options.Global.UseConcurrency(4));
         var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;

@@ -313,6 +313,19 @@
     },
     {
       "package": "SharpLink.Client",
+      "type": "SharpLink.Client.DelegateSharpLinkEndpointResolver",
+      "removed": [
+        "public DelegateSharpLinkEndpointResolver(System.Func<System.Threading.CancellationToken, System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkEndpointSnapshot>> resolve, System.TimeSpan? pollingInterval = default) { }",
+        "public DelegateSharpLinkEndpointResolver(System.Func<System.Threading.CancellationToken, System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkEndpointSnapshot>> resolve, System.Func<System.Threading.CancellationToken, System.Collections.Generic.IAsyncEnumerable<SharpLink.Abstractions.SharpLinkEndpointSnapshot>>? watch, System.TimeSpan? pollingInterval = default) { }"
+      ],
+      "added": [
+        "public DelegateSharpLinkEndpointResolver(System.Func<System.Threading.CancellationToken, System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkEndpointSnapshot>> resolve, System.Func<System.Threading.CancellationToken, System.Collections.Generic.IAsyncEnumerable<SharpLink.Abstractions.SharpLinkEndpointSnapshot>>? watch = null, System.TimeSpan? pollingInterval = default) { }"
+      ],
+      "migration": "Pass the polling interval by name with pollingInterval: interval. Omit watch or use null for polling, or pass a watch delegate for continuous updates.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Client",
       "type": "SharpLink.Client.SharpLinkClientBuilder",
       "removed": [
         "public sealed class SharpLinkClientBuilder",
@@ -497,7 +510,8 @@
         "public sealed class SharpLinkServerBuilder : SharpLink.Server.ISharpLinkServerBuilder",
         "public SharpLinkServerBuilder() { }",
         "public SharpLink.Server.SharpLinkServerBuilder ListenOnAnyAddress() { }",
-        "public SharpLink.Server.SharpLinkServerBuilder ListenOnLoopback() { }"
+        "public SharpLink.Server.SharpLinkServerBuilder ListenOnLoopback() { }",
+        "public SharpLink.Server.SharpLinkServerBuilder OnPeerConnected(System.Action<SharpLink.Abstractions.IPeerSession> callback) { }"
       ],
       "added": [
         "public sealed class SharpLinkServerBuilder : System.IDisposable",
@@ -509,7 +523,7 @@
         "public SharpLink.Server.SharpLinkServerBuilder UsePeerRetry(System.Action<SharpLink.Client.SharpLinkRetryOptions>? configure = null) { }",
         "public SharpLink.Server.SharpLinkServerBuilder UseRuntimeContext(SharpLink.Runtime.SharpLinkRuntimeContext context) { }"
       ],
-      "migration": "Use Create() and Build() directly. Use UseTcp(port) for loopback, UseTcp(port, address) for an explicit address or ListenOn(address) for a configured TCP listener. Dispose an abandoned builder.",
+      "migration": "Use Create() and Build() directly. Use UseTcp(port) for loopback, UseTcp(port, address) for an explicit address or ListenOn(address) for a configured TCP listener. Dispose an abandoned builder. Return ValueTask.CompletedTask for a synchronous OnPeerConnected callback, or await a Task-returning method in an async callback.",
       "approved": true
     },
     {

@@ -195,7 +195,11 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             .UseRuntime(options => options.FlowControl.MaxSendQueueBytes = 32 * 1024)
             .AddService<IConnectionBehaviorService>(target)
             .AddService<ICompressionService>(new CompressionService())
-            .OnPeerConnected(_ => { ready.TrySetResult(); });
+            .OnPeerConnected(_ =>
+            {
+                ready.TrySetResult();
+                return ValueTask.CompletedTask;
+            });
         var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
         await using var server = (SharpLinkServer)listener.Build();
         await server.StartAsync(ct);

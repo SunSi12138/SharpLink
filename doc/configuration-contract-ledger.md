@@ -144,11 +144,11 @@
 
 | 归属 | 范围 |
 | --- | --- |
-| 配置入口 | Client Builder：`UseAuthenticator`、`AddService<TContract>`、`UsePeerAuthenticator`；Server Builder：`AddService<TContract>`、`EnablePeerRpc`、`UsePeerAuthenticator`、`OnPeerConnected` ×2、`AllowUnauthenticated`、`AllowUnencrypted`、`DisableAutomaticServiceRegistration`、`EnableDetailedErrors`、`EnableService`、`ExcludeService`、`ReplaceService` ×2、`RequireAuthentication`、`UseAuthenticator`、`UseExceptionMapper`、`UseServiceProvider`、`UseTls`；Hosting 扩展：`AddSharpLinkServer`、`AddSharpLinkClient`、`AddSharpLinkMultiClusterClient` |
+| 配置入口 | Client Builder：`UseAuthenticator`、`AddService<TContract>`、`UsePeerAuthenticator`；Server Builder：`AddService<TContract>`、`EnablePeerRpc`、`UsePeerAuthenticator`、`OnPeerConnected`、`AllowUnauthenticated`、`AllowUnencrypted`、`DisableAutomaticServiceRegistration`、`EnableDetailedErrors`、`EnableService`、`ExcludeService`、`ReplaceService` ×2、`RequireAuthentication`、`UseAuthenticator`、`UseExceptionMapper`、`UseServiceProvider`、`UseTls`；Hosting 扩展：`AddSharpLinkServer`、`AddSharpLinkClient`、`AddSharpLinkMultiClusterClient` |
 | Options/Policy 实例属性 | — |
 | 在线能力接口 | — |
 
-- [Peer RPC](rfc/4.0/RFC-002-peer-rpc.md) 由双方协商。监听端启用 Peer 或调用 `AddService` 后关闭自动服务注册。拨号端通过服务端包的扩展显式公开回调服务。两端传入的实例由应用持有。反向认证由拨号端验证监听端凭据，正向身份不自动授予反向调用权限。
+- [Peer RPC](rfc/4.0/RFC-002-peer-rpc.md) 由双方协商。监听端启用 Peer 或调用 `AddService` 后关闭自动服务注册。拨号端通过服务端包的扩展显式公开回调服务。4.1 的 `OnPeerConnected` 只保留返回 `ValueTask` 的通知回调，见[迁移指南](migration.md)。两端传入的实例由应用持有。反向认证由拨号端验证监听端凭据，正向身份不自动授予反向调用权限。
 - 保留 Hosting 的三入口；实例复用、预注册错误、Readiness、Startup、服务与根 provider 所有权以 [Hosting](hosting-and-services.md) 为准。显式 `UseServiceProvider` 优先，Host 仅在未指定时补充；不用一个可变全局 provider 跨调用/连接替换既有 scope。
 - 保留 `UseAuthenticator`、服务注册覆盖、`UseExceptionMapper`、`EnableDetailedErrors`、`UseTls` 以及明确的认证／加密策略入口，不把它们合并为同一个设置。地址和 bind 的 owner 见 F03；当前安全默认、认证负载／错误边界以 [安全合同](security.md) 为准。是否改变任何安全默认或公开例外另由 [#1215](https://github.com/SunSi12138/SharpLink/issues/1215) 裁决；此处不改变、不扩大范围。
 - 证据：[重复注册和不兼容 factory builder](https://github.com/SunSi12138/SharpLink/blob/16496c07ac4f024e0262ef08176f072fbedcc8ba/test/SharpLink.UnitTests/Hosting/HostingBuilderRegistrationTests.cs#L90-L154)、[已有真实 DI/lifetime 验证](https://github.com/SunSi12138/SharpLink/blob/16496c07ac4f024e0262ef08176f072fbedcc8ba/test/SharpLink.IntegrationTests/EnterpriseHostingIntegrationTests.cs#L7-L108)。外部容器与 factory 内部行为不宣称可冻结或已逐个验证。

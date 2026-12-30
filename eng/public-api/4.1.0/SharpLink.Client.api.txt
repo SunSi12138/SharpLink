@@ -2,8 +2,7 @@ namespace SharpLink.Client
 {
     public sealed class DelegateSharpLinkEndpointResolver : SharpLink.Abstractions.ISharpLinkEndpointResolver, System.IAsyncDisposable
     {
-        public DelegateSharpLinkEndpointResolver(System.Func<System.Threading.CancellationToken, System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkEndpointSnapshot>> resolve, System.TimeSpan? pollingInterval = default) { }
-        public DelegateSharpLinkEndpointResolver(System.Func<System.Threading.CancellationToken, System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkEndpointSnapshot>> resolve, System.Func<System.Threading.CancellationToken, System.Collections.Generic.IAsyncEnumerable<SharpLink.Abstractions.SharpLinkEndpointSnapshot>>? watch, System.TimeSpan? pollingInterval = default) { }
+        public DelegateSharpLinkEndpointResolver(System.Func<System.Threading.CancellationToken, System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkEndpointSnapshot>> resolve, System.Func<System.Threading.CancellationToken, System.Collections.Generic.IAsyncEnumerable<SharpLink.Abstractions.SharpLinkEndpointSnapshot>>? watch = null, System.TimeSpan? pollingInterval = default) { }
         public System.Threading.Tasks.ValueTask DisposeAsync() { }
         public System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkEndpointSnapshot> ResolveAsync(System.Threading.CancellationToken cancellationToken) { }
         public System.Collections.Generic.IAsyncEnumerable<SharpLink.Abstractions.SharpLinkEndpointSnapshot> WatchAsync([System.Runtime.CompilerServices.EnumeratorCancellation] System.Threading.CancellationToken cancellationToken) { }

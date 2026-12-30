@@ -10,8 +10,10 @@
 | --- | --- |
 | 直接构造客户端、多集群或服务端 Builder | 调用对应类型的 `Create()`。只需传递构建函数时，可用 `Func<ISharpLinkServer>` 代替 `ISharpLinkServerBuilder` |
 | `UseEndpoint(endpoint, factory)` | 调用 `UseEndpoints([endpoint], factory)`，多个地址传同一组端点 |
+| `new DelegateSharpLinkEndpointResolver(resolve, interval)` | 指定轮询间隔时改用 `new DelegateSharpLinkEndpointResolver(resolve, pollingInterval: interval)`。连续监听仍传入 `watch` 委托。省略它或传 `null` 时使用轮询 |
 | `ListenOnLoopback()` / `ListenOnAnyAddress()` | 默认 `UseTcp(port)` 监听环回。确需指定地址时，在创建监听器时传入该地址。已配置 `SocketServerTransportListener` 时可用 `ListenOn(address)` 改址。跨主机使用 [TLS](security.md) |
 | `UseRetry(policy)` | 自定义策略用 `UseRetryPolicy(policy)`。内置重试用 `UseRetry()` 或传入配置委托。`UseRetry(null)` 也会启用内置策略。按条件启用时，请把整个调用放在条件分支内。反向调用用 `UsePeerRetry()` 或传入配置委托 |
+| `OnPeerConnected(Action<IPeerSession>)` | 同步通知在末尾返回 `ValueTask.CompletedTask`。返回 `ValueTask` 的方法可直接传入。若 `RegisterAsync` 返回 `Task`，原来的 `peer => RegisterAsync(peer)` 会丢弃任务。改用 `OnPeerConnected(async peer => await RegisterAsync(peer))`，让监听端等待通知并处理失败 |
 | `GetClusterRuntimeState(key)` 和 `GetClusterReadiness(key)` | 先检查 `TryGetClusterStatus(key, out var status)`。返回 `true` 时读取 `status.RuntimeState` 与 `status.Readiness`，找不到集群时返回 `false` |
 | `PublishDesiredSessionAsync` | 等待 `TryPublishDesiredSessionAsync`，成功后读取 `Snapshot`，否则检查 `FailureCode`。参数无效、调用方取消仍会抛出异常 |
 | `RpcSessionFlushOptions` | 要沿用旧的显式 `Default`，调用 `UseRpcSessionFlush(16 * 1024, TimeSpan.FromMilliseconds(1))`。省略配置时，运行时按配置档选择策略，不启用显式定时批处理。字节阈值和最大延迟都必须为正，构建器和在线更新都会验证 |
@@ -194,7 +196,11 @@ dialer.AddService<IOrderEvents>(events)
 listener.EnablePeerRpc()
     .AddService<IOrders>(ordersService)
     .UsePeerAuthenticator(listenerCredentials)
-    .OnPeerConnected(peer => { Console.WriteLine(peer.SessionId); });
+    .OnPeerConnected(peer =>
+    {
+        Console.WriteLine(peer.SessionId);
+        return ValueTask.CompletedTask;
+    });
 ```
 
 启用 Peer 或使用监听端的 `AddService` 会关闭自动服务注册。逐一列出允许调用的服务，并由应用负责释放传入的实例。正反向认证和授权分别配置。不要把正向调用的身份或权限直接授予回调。可用 `UsePeerAdmissionControl` 和 `AddPeerInterceptor` 限制拨号端接收的反向调用。

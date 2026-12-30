@@ -103,7 +103,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             .AddService<IWirePeerProbe>(hub)
             .UsePeerAuthenticator(SharpLinkAuthenticator.CreateClient(_ =>
                 ValueTask.FromResult<ReadOnlyMemory<byte>>(new byte[] { 7 })))
-            .OnPeerConnected(peer => { ready.TrySetResult(peer); });
+            .OnPeerConnected(ready.CapturePeer);
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         await using var server = (SharpLinkServer)builder.Build();
         await server.StartAsync(ct);

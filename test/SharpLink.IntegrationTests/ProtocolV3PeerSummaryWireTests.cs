@@ -19,7 +19,7 @@ public sealed partial class GeneratedUnaryResultOwnerTests
             .RequireAuthentication()
             .UseAuthenticator(AuthenticatePeer("device"))
             .UsePeerAuthenticator(PeerCredential("hub"))
-            .OnPeerConnected(peer => { ready.TrySetResult(peer); })
+            .OnPeerConnected(ready.CapturePeer)
             .Build();
         await server.StartAsync(ct);
 
