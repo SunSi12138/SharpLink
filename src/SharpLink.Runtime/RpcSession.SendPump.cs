@@ -508,6 +508,7 @@ internal sealed partial class RpcSession
                     await SwitchLaneAsync(pending, frame).ConfigureAwait(false);
                 else
                     pending.Add(frame);
+                _controlsBeforeBulk.Charge(frame.Length);
                 ObserveGoAway(frame.OrderingType);
                 drainedCount++;
                 if (frame.IsWindowUpdate)

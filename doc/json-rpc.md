@@ -263,6 +263,8 @@ static async Task<int> AskAsync(ISharpLinkPeerRegistry peers, string subject, Ca
 默认注册表归网关独立使用。若原生监听器已启用 Peer RPC，可设置 `PeerRegistry = server.Peers`，同一个服务实例即可按会话 ID 回调原生和异构客户端。两端的认证器必须使用相同的身份约定。共享注册表独立于 `AdmissionServer`，原生端点选择器 `GetEndpoint` 仍只选择原生连接。网关只关闭自己管理的会话。
 
 - 支持普通请求、单向通知和服务端流。反向流交换相同的确认、数据、信用和结束消息，发送方改为异构客户端。两个方向分别管理流 ID，合计受 `MaxActiveStreams` 限制。反向回调从发起到结束占用 `MaxPendingCallbacks` 配额。
+- 通过 `GetProxy<T>()` 发起反向服务端流时，方法超时和 `RequestTimeout` 从调用代理方法时开始计算。首次读取才发送请求。每个返回的流只能取得一次枚举器，即使尚未读取就释放也一样。如需重试，请重新调用方法。
+- 网关收到回调结果和流数据时会检查取消状态与剩余时间。请求仍在写出时到达的有效回复可以完成调用。取消或超时后到达的数据不会交给业务代码。正在写出的消息会先写完，因此调用方可能稍后才收到取消或超时错误。
 - 若取消反向流时尚未收到确认，网关先发送 `$/cancelRequest`。若随后收到有效确认，网关会按返回的 `streamId` 补发 `$/stream/cancel`。取消后最多在一个 `RequestTimeout` 内匹配迟到的回复。等待确认的反向流与这些已取消的请求 ID 合计上限为 `MaxPendingCallbacks`。达到上限时，新开的反向流会收到 `ResourceExhausted`，直到收到回复或记录过期。已取消的请求 ID 不占普通回调配额。
 - 身份、入站元数据和取消令牌不会自动复制到另一条调用。传入取消令牌和 `call.ParentDeadline` 可以把等待时间限制在原调用的范围内。网关还检查方法超时、`RequestTimeout` 和凭据到期时间。提前结束枚举会发出流取消通知。
 - `InitiateGoAwayAsync` 先移除会话并停止接受新请求，等待双向在途调用完成后关闭 WebSocket 输出或停止 stdio 会话。在本连接的服务方法内调用该方法时，排空一经启动就返回，让当前方法先完成并发送回复。外部调用方仍可等待同一排空任务，取消等待不会撤销已启动的排空。直接释放会话会取消在途操作。断开的代理不会切换到另一条连接。

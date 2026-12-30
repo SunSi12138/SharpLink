@@ -207,7 +207,8 @@ public sealed partial class JsonRpcBridgeDispatcher
                 if (!session._allowed!.TryGetValue(typeof(TContract), out var contract))
                     throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Peer contract unavailable.");
                 session.RequirePermission(contract);
-                return (TContract)contract.CreateProxy(new PeerChannel(this, contract, session.Runtime));
+                return (TContract)contract.CreateProxy(new PeerChannel(this, contract, session.Runtime,
+                    session.Options.RequestTimeout));
             }
 
             public async ValueTask InitiateGoAwayAsync(SharpLinkErrorCode reason = SharpLinkErrorCode.Unavailable,

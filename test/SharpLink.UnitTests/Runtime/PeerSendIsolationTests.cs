@@ -185,6 +185,102 @@ public sealed class PeerSendIsolationTests
     }
 
     [Test]
+    [Arguments(false, false)]
+    [Arguments(true, false)]
+    [Arguments(false, true)]
+    public async Task StreamAndFenceAdvanceWhileRequestsAndWindowUpdatesRefill(bool reversed, bool ordinary)
+    {
+        using var guard = new CancellationTokenSource(Limit);
+        var ct = guard.Token;
+        using var context = Context(4096);
+        var output = new Pipe(new PipeOptions(pauseWriterThreshold: 1, resumeWriterThreshold: 1));
+        await using var physical = ordinary
+            ? RpcSessionTestFixture.CreateSessionOverTestTransport("ordinary-send", PipeReader.Create(Stream.Null),
+                output.Writer, RpcSessionTestFixture.ClientOptions(context))
+            : Physical(context, output.Writer);
+        await using var reverse = ordinary ? null : Reverse(physical, context);
+        var sender = reversed ? reverse! : physical;
+        var receiving = reversed ? 2 : 1;
+        const int depth = 4;
+        var sending = receiving + 2 * depth;
+        var requests = 0;
+        var updates = 0;
+        try
+        {
+            sender.SendPacket(Frame(context, FrameType.Request, (ulong)receiving));
+            var initial = await output.Reader.ReadAsync(ct);
+            Require(SingleFrame(initial.Buffer) == (FrameType.Request, receiving));
+            // Keep multiple credits queued even when one occupies the reverse
+            // control slot. The last of the older requests opens the other stream.
+            for (var i = 0; i < depth; i++)
+            {
+                SendRequest();
+                SendUpdate();
+            }
+            sender.SendPacket(Frame(context, FrameType.StreamData, (ulong)sending, 32));
+            sender.SendPacket(Frame(context, FrameType.StreamComplete, (ulong)sending, 32));
+            var fence = sender.FlushSendQueueAsync(ct);
+            output.Reader.AdvanceTo(initial.Buffer.End);
+
+            var seenRequests = 0;
+            var seenUpdates = 0;
+            var streamFrames = 0;
+            var advanced = false;
+            const int refillLimit = 4096;
+            for (var i = 0; i < requests + updates + 2; i++)
+            {
+                var read = await output.Reader.ReadAsync(ct);
+                try
+                {
+                    // Sample while this flush is still blocked. Replace only
+                    // the lane just consumed, regardless of the other lane's rate.
+                    if (fence.IsCompleted)
+                    {
+                        Require(seenRequests >= depth && seenUpdates >= depth && streamFrames == 2);
+                        advanced |= i < refillLimit && fence.IsCompletedSuccessfully;
+                    }
+                    var refill = !advanced && i < refillLimit;
+                    var (type, id) = SingleFrame(read.Buffer);
+                    if (type == FrameType.WindowUpdate)
+                    {
+                        var credit = ProtocolV2PayloadCodec.ReadWindowUpdate(
+                            read.Buffer.Slice(ProtocolV3Constants.HeaderBytes));
+                        seenUpdates++;
+                        Require(id == receiving && credit.StreamId == 0 && credit.Credit == seenUpdates);
+                        if (refill) SendUpdate();
+                    }
+                    else if (type == FrameType.Request)
+                    {
+                        seenRequests++;
+                        Require(id == receiving + 2 * seenRequests);
+                        if (refill) SendRequest();
+                    }
+                    else
+                    {
+                        Require(id == sending && seenRequests >= depth && !fence.IsCompleted);
+                        Require(type == (streamFrames == 0 ? FrameType.StreamData : FrameType.StreamComplete));
+                        streamFrames++;
+                    }
+                }
+                finally { output.Reader.AdvanceTo(read.Buffer.End); }
+            }
+            await fence;
+            await sender.FlushSendQueueAsync(ct);
+            Require(advanced && seenRequests == requests && seenUpdates == updates && streamFrames == 2);
+            Require(physical.QueuedSendBytes == 0 && (reverse?.QueuedSendBytes ?? 0) == 0);
+        }
+        finally { await output.Reader.CompleteAsync(); }
+
+        void SendRequest()
+        {
+            requests++;
+            sender.SendPacket(Frame(context, FrameType.Request, (ulong)(receiving + 2 * requests)));
+        }
+
+        void SendUpdate() => sender.SendWindowUpdate(receiving, 0, ++updates);
+    }
+
+    [Test]
     [Arguments(false)]
     [Arguments(true)]
     public async Task ImmediatelyForwardedRequestObservesThePhysicalReceipt(bool fail)
@@ -575,6 +671,44 @@ public sealed class PeerSendIsolationTests
             sender.SendCancelAsync(next, ProtocolV2CancelReason.UserCancellation);
             next += 2;
         }
+    }
+
+    [Test]
+    public async Task ReverseFenceWaitsForTheLastStagedCancelToFlush()
+    {
+        using var guard = new CancellationTokenSource(Limit);
+        var ct = guard.Token;
+        using var context = Context(4096);
+        var output = new Pipe(new PipeOptions(pauseWriterThreshold: 1, resumeWriterThreshold: 1));
+        await using var physical = Physical(context, output.Writer);
+        await using var reverse = Reverse(physical, context);
+        try
+        {
+            reverse.SendPacket(Frame(context, FrameType.Request, 2));
+            var first = await output.Reader.ReadAsync(ct);
+            Require(SingleFrame(first.Buffer) == (FrameType.Request, 2));
+            // This is the entire remaining request prefix. Its byte snapshot
+            // includes the Cancel, so the allowance outlasts the Request.
+            reverse.SendPacket(Frame(context, FrameType.Request, 4));
+            reverse.SendCancelAsync(4, ProtocolV2CancelReason.UserCancellation);
+            var fence = reverse.FlushSendQueueAsync(ct);
+            output.Reader.AdvanceTo(first.Buffer.End);
+
+            var second = await output.Reader.ReadAsync(ct);
+            Require(SingleFrame(second.Buffer) == (FrameType.Request, 4));
+            output.Reader.AdvanceTo(second.Buffer.End);
+            var cancel = await output.Reader.ReadAsync(ct);
+            Require(SingleFrame(cancel.Buffer) == (FrameType.Cancel, 4));
+            // Wait for the logical pump to finish its turn while the
+            // physical writer still lacks the receipt for this Cancel.
+            while (!reverse.HasPendingSendPumpIdleWait && !fence.IsCompleted)
+                await Task.Delay(1, ct);
+            Require(!fence.IsCompleted);
+            output.Reader.AdvanceTo(cancel.Buffer.End);
+            await fence;
+            Require(physical.QueuedSendBytes == 0 && reverse.QueuedSendBytes == 0);
+        }
+        finally { await output.Reader.CompleteAsync(); }
     }
 
     [Test]

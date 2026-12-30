@@ -58,10 +58,15 @@ public sealed partial class JsonRpcBridgeDispatcher
 {
     internal sealed partial class Session
     {
-        private sealed class Callback(ReverseStream? stream = null) : IDisposable
+        private sealed class Callback(RpcDeadline deadline, CancellationToken cancellation, ReverseStream? stream = null)
+            : IDisposable
         {
             internal TaskCompletionSource<JsonElement> Reply { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
             internal ReverseStream? Stream => stream;
+
+            // Decide on arrival. The writer can still be flushing when a reply
+            // arrives, so waiting with a token after SendAsync is too late.
+            internal bool CanReceive => !cancellation.IsCancellationRequested && !deadline.IsExpired(TimeProvider.System);
 
             public void Dispose()
             {
@@ -118,6 +123,7 @@ public sealed partial class JsonRpcBridgeDispatcher
         {
             if (parameters.Length > Options.MaxJsonPayloadBytes) throw Limit();
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, call, _closed, _inputEnded);
+            var deadline = RpcDeadline.Create(Options.RequestTimeout, TimeProvider.System);
             linked.CancelAfter(Options.RequestTimeout);
             var id = NextCallbackId();
             try
@@ -133,7 +139,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                     writer.WritePropertyName("params");
                     document.RootElement.WriteTo(writer);
                 });
-                using var pending = new Callback();
+                using var pending = new Callback(deadline, linked.Token);
                 _pending.TryAdd(id, pending);
                 await SendAsync(message, linked.Token).ConfigureAwait(false);
                 return await pending.Reply.Task.WaitAsync(linked.Token).ConfigureAwait(false);
@@ -165,13 +171,16 @@ public sealed partial class JsonRpcBridgeDispatcher
                     return true;
                 }
                 if (pending.Stream is not null) _openings!.Remove(key);
-                if (success && !failed)
+                // A late ACK still identifies the stream to cancel. Keep its
+                // route until cancellation is serialized with the writer, but
+                // never accept late items, terminal values or errors.
+                if (success && !failed && pending.Stream is { } stream)
+                    stream.Open(result, pending);
+                else if (pending.CanReceive)
                 {
-                    // Install the stream before the reader can dispatch an immediately following item.
-                    if (pending.Stream is { } stream) stream.Open(result, pending.Reply);
-                    else pending.Reply.TrySetResult(result.Clone());
+                    if (success && !failed) pending.Reply.TrySetResult(result.Clone());
+                    else pending.Reply.TrySetException(!success && failed ? CallbackError(error) : InvalidReply());
                 }
-                else pending.Reply.TrySetException(!success && failed ? CallbackError(error) : InvalidReply());
                 return true;
             }
         }

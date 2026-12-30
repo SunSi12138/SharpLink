@@ -1,4 +1,3 @@
-using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using static SharpLink.Interop.JsonRpc.JsonRpcWire;
 
@@ -9,7 +8,8 @@ public sealed partial class JsonRpcBridgeDispatcher
     internal sealed partial class Session
     {
         // The generated proxy retains only the detachable peer handle, never a WebSocket or pipe.
-        private sealed class PeerChannel(Peer peer, PeerContract contract, IRpcRuntimeContext runtime) : IRpcContractChannel
+        private sealed class PeerChannel(Peer peer, PeerContract contract, IRpcRuntimeContext runtime,
+            TimeSpan requestTimeout) : IRpcContractChannel
         {
             public IRpcRuntimeContext RuntimeContext => runtime;
 
@@ -60,15 +60,44 @@ public sealed partial class JsonRpcBridgeDispatcher
                 in TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
                 SharpLinkMetadata? metadata, CancellationToken cancellationToken = default,
                 SharpLinkParentDeadline parentDeadline = default)
-                => StreamAsync(method, request, requestCodec, responseCodec, metadata, parentDeadline, cancellationToken);
-
-            private async IAsyncEnumerable<TResponse> StreamAsync<TRequest, TResponse>(RpcMethodDescriptor method,
-                TRequest request, IRpcCodec<TRequest> encoder, IRpcCodec<TResponse> decoder, SharpLinkMetadata? metadata,
-                SharpLinkParentDeadline parent, [EnumeratorCancellation] CancellationToken token)
             {
+                // Freeze the budget here, but acquire no session or transport resources until the first move.
+                var deadline = ResolvePeerDeadline(requestTimeout, method, parentDeadline);
+                if (parentDeadline.Deadline.HasValue && deadline.IsExpired(TimeProvider.System))
+                    throw PeerDeadlineExceeded();
+                return new PeerOutput<TRequest, TResponse>(this, method, request, requestCodec, responseCodec,
+                    metadata, parentDeadline, deadline, cancellationToken);
+            }
+
+            private sealed class PeerOutput<TRequest, TResponse>(PeerChannel channel, RpcMethodDescriptor method,
+                TRequest request, IRpcCodec<TRequest> encoder, IRpcCodec<TResponse> decoder, SharpLinkMetadata? metadata,
+                SharpLinkParentDeadline parent, RpcDeadline deadline, CancellationToken callToken) : IAsyncEnumerable<TResponse>
+            {
+                private int _claimed;
+
+                public IAsyncEnumerator<TResponse> GetAsyncEnumerator(CancellationToken cancellationToken = default)
+                {
+                    if (Interlocked.Exchange(ref _claimed, 1) != 0)
+                        throw new InvalidOperationException("A logical RPC stream can only be enumerated once.");
+                    // Return an enumerator only. An async enumerable iterator could be cast back and cloned.
+                    return channel.StreamAsync(method, request, encoder, decoder, metadata, parent, deadline,
+                        callToken, cancellationToken);
+                }
+            }
+
+            private async IAsyncEnumerator<TResponse> StreamAsync<TRequest, TResponse>(RpcMethodDescriptor method,
+                TRequest request, IRpcCodec<TRequest> encoder, IRpcCodec<TResponse> decoder, SharpLinkMetadata? metadata,
+                SharpLinkParentDeadline parent, RpcDeadline deadline, CancellationToken callToken, CancellationToken readerToken)
+            {
+                callToken.ThrowIfCancellationRequested();
+                readerToken.ThrowIfCancellationRequested();
+                if (deadline.IsExpired(TimeProvider.System)) throw PeerDeadlineExceeded();
                 var session = peer.RequireActive();
                 var schema = Method(method);
-                using var reader = CancellationTokenSource.CreateLinkedTokenSource(token);
+                using var reader = callToken == readerToken
+                    ? CancellationTokenSource.CreateLinkedTokenSource(callToken)
+                    : CancellationTokenSource.CreateLinkedTokenSource(callToken, readerToken);
+                var token = reader.Token;
                 var stream = new ReverseStream(session);
                 // The producer owns all transport leases. Its timer and disconnect cleanup
                 // keep running even while the consumer has suspended after a yield.
@@ -96,7 +125,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                     try
                     {
                         await session.InvokePeerAsync(contract, schema, method, request, encoder, metadata,
-                            reader.Token, parent, stream).ConfigureAwait(false);
+                            token, parent, stream, deadline).ConfigureAwait(false);
                         return null;
                     }
                     // An abandoned enumerator must not leak an unobserved producer fault.
@@ -146,9 +175,34 @@ public sealed partial class JsonRpcBridgeDispatcher
             }
         }
 
+        private static SharpLinkException PeerDeadlineExceeded()
+            => new(SharpLinkErrorCode.DeadlineExceeded, "Peer call deadline exceeded.");
+
+        private static RpcDeadline ResolvePeerDeadline(TimeSpan budget, in RpcMethodDescriptor method,
+            in SharpLinkParentDeadline parent, RpcDeadline deadline = default)
+        {
+            var clock = TimeProvider.System;
+            if (!deadline.HasValue)
+            {
+                if (method.MethodTimeout is { } value && value > TimeSpan.Zero && value < budget) budget = value;
+                deadline = RpcDeadline.Create(budget, clock);
+            }
+            if (!parent.Deadline.HasValue || parent.Clock is not { } source) return deadline;
+
+            // Preserve a shared clock's absolute boundary. Another clock may have advanced independently
+            // since stream creation. Project its remaining time from before the sample, never extending the call.
+            var now = clock.GetTimestamp();
+            if (ReferenceEquals(source, clock))
+                return parent.Deadline.IsEarlierOrEqual(deadline, now) ? parent.Deadline : deadline;
+            var remaining = parent.Deadline.GetRemaining(source);
+            return remaining < deadline.GetRemainingAt(now, clock.TimestampFrequency)
+                ? RpcDeadline.Create(remaining, now, clock.TimestampFrequency) : deadline;
+        }
+
         private async ValueTask<JsonElement> InvokePeerAsync<T>(PeerContract contract, SchemaMethodDescriptor schema,
             RpcMethodDescriptor method, T request, IRpcCodec<T> codec, SharpLinkMetadata? metadata,
-            CancellationToken token, SharpLinkParentDeadline parent, ReverseStream? stream = null)
+            CancellationToken token, SharpLinkParentDeadline parent, ReverseStream? stream = null,
+            RpcDeadline streamDeadline = default)
         {
             token.ThrowIfCancellationRequested();
             if (!TryEnter()) throw PeerUnavailable();
@@ -159,24 +213,22 @@ public sealed partial class JsonRpcBridgeDispatcher
             {
                 if (callbacks > Options.MaxPendingCallbacks || streams > Options.MaxActiveStreams) throw Limit();
                 RequirePermission(contract);
-                var budget = Options.RequestTimeout;
-                if (method.MethodTimeout is { } value && value > TimeSpan.Zero && value < budget) budget = value;
-                if (parent.Clock is { } clock)
-                {
-                    var remaining = parent.Deadline.GetRemaining(clock);
-                    if (remaining < budget) budget = remaining;
-                }
-                if (budget <= TimeSpan.Zero) throw Deadline();
+                var clock = TimeProvider.System;
+                var deadline = ResolvePeerDeadline(Options.RequestTimeout, method, parent, streamDeadline);
+                var now = clock.GetTimestamp();
+                var budget = deadline.GetRemainingAt(now, clock.TimestampFrequency);
+                if (budget <= TimeSpan.Zero) throw PeerDeadlineExceeded();
                 var validity = Authentication!.ExpiresAt is { } expires ? RemainingUntil(expires) : TimeSpan.MaxValue;
                 if (validity <= TimeSpan.Zero) throw Expired();
                 var expiresFirst = validity <= budget;
-                if (expiresFirst) budget = validity;
-                var deadline = RpcDeadline.Create(budget, TimeProvider.System);
+                if (expiresFirst) deadline = RpcDeadline.Create(validity, now, clock.TimestampFrequency);
                 using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, _closed, _inputEnded);
-                linked.CancelAfter(budget);
+                var wait = deadline.GetRemaining(clock);
+                if (wait <= TimeSpan.Zero) throw expiresFirst ? Expired() : PeerDeadlineExceeded();
+                linked.CancelAfter(wait);
                 using var binary = new BoundedWriter(Options.MaxJsonPayloadBytes);
                 if (schema.RequestTypeIndex >= 0) codec.Serialize(request, binary);
-                using var pending = new Callback(stream);
+                using var pending = new Callback(deadline, linked.Token, stream);
                 var sent = false;
                 try
                 {
@@ -185,7 +237,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                         // Recheck permissions, expiry and parent budget after waiting for the writer.
                         RequirePermission(contract);
                         var remaining = deadline.GetRemaining(TimeProvider.System);
-                        if (remaining <= TimeSpan.Zero) throw expiresFirst ? Expired() : Deadline();
+                        if (remaining <= TimeSpan.Zero) throw expiresFirst ? Expired() : PeerDeadlineExceeded();
                         var message = EncodeCallback(id, contract, schema, binary.WrittenMemory, metadata, remaining);
                         linked.Token.ThrowIfCancellationRequested();
                         if (id is not null) PublishCallback(id, pending);
@@ -204,7 +256,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                         await CancelCallbackAsync(id!, stream).ConfigureAwait(false);
                     if (token.IsCancellationRequested) throw new OperationCanceledException(token);
                     if (_closed.IsCancellationRequested || _inputEnded.IsCancellationRequested) throw PeerUnavailable();
-                    throw expiresFirst ? Expired() : Deadline();
+                    throw expiresFirst ? Expired() : PeerDeadlineExceeded();
                 }
                 finally
                 {
@@ -220,8 +272,6 @@ public sealed partial class JsonRpcBridgeDispatcher
 
             static SharpLinkException Expired()
                 => new(SharpLinkErrorCode.AuthenticationExpired, "Authentication expired.");
-            static SharpLinkException Deadline()
-                => new(SharpLinkErrorCode.DeadlineExceeded, "Peer call deadline exceeded.");
         }
 
         private byte[] EncodeCallback(string? id, PeerContract contract, SchemaMethodDescriptor schema,

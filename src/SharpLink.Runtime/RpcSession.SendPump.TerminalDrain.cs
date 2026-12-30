@@ -64,7 +64,7 @@ internal sealed partial class RpcSession
             pending.Clear();
             try { DrainQueuedFrames(terminalException); }
             catch (Exception exception) { (failures ??= []).Add(exception); }
-            finally { _requestBytesBeforeBulk = 0; }
+            finally { ResetBulkPrefixes(); }
             PulseCapacityWaiters();
             ThrowTerminalFrameFailures(failures);
         }

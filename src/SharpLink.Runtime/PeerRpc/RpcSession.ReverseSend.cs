@@ -13,12 +13,13 @@ internal sealed partial class RpcSession
             var control = new ForwardSlot(this, reverse.Physical, lifetime.Token);
             var reply = new ForwardSlot(this, reverse.Physical, lifetime.Token);
             var normal = new ForwardSlot(this, reverse.Physical, lifetime.Token);
-            var prefix = default(ReplyPrefix);
+            var prefix = default(LanePrefix);
+            var stagedCancel = false;
             try
             {
                 while (true)
                 {
-                    control.Settle();
+                    _controlsBeforeBulk.Charge(control.Settle());
                     prefix.Charge(reply.Settle());
                     normal.Settle();
                     _sessionCancellation.ThrowIfCancellationRequested();
@@ -30,7 +31,7 @@ internal sealed partial class RpcSession
                             return;
                     }
 
-                    if (control.Free && TryReadReverseControl(normal.Current, out var update))
+                    if (control.Free && TryReadReverseControl(normal.Current, out var update, out stagedCancel))
                     {
                         if (update.IsWindowUpdate)
                             Volatile.Write(ref _consumedWindowUpdates, _consumedWindowUpdates + 1);
@@ -41,7 +42,7 @@ internal sealed partial class RpcSession
                         replies.Reader.TryRead(out var response))
                         reply.Begin(response);
 
-                    if (normal.Free && TryReadReverseNormal(control, reply.Free, ref prefix, out var frame))
+                    if (normal.Free && TryReadReverseNormal(control.Free, stagedCancel, reply.Free, ref prefix, out var frame))
                         normal.Begin(frame);
 
                     // New producers and physical receipts signal the same latch.
@@ -72,14 +73,16 @@ internal sealed partial class RpcSession
             }
         }
 
-        private bool TryReadReverseControl(OwnedFrame forwarding, out OwnedFrame control)
+        private bool TryReadReverseControl(OwnedFrame forwarding, out OwnedFrame control, out bool stagedCancel)
         {
-            if (forwarding.Length == 0 && _staged?.First?.Value.IsOrderedCancel == true)
+            stagedCancel = forwarding.Length == 0 && _staged?.First?.Value.IsOrderedCancel == true;
+            if (stagedCancel)
                 return TryReadRequest(out control);
             return TryReadProgress(forwarding, out control);
         }
 
-        private bool TryReadReverseNormal(ForwardSlot control, bool replyIdle, ref ReplyPrefix prefix, out OwnedFrame frame)
+        private bool TryReadReverseNormal(bool controlIdle, bool stagedCancel, bool replyIdle,
+            ref LanePrefix prefix, out OwnedFrame frame)
         {
             frame = default;
             if (_staged?.First?.Value.IsOrderedCancel == true)
@@ -89,18 +92,18 @@ internal sealed partial class RpcSession
             var bulk = Volatile.Read(ref _bulkQueue);
             OwnedFrame head = default;
             var hasBulk = bulk is not null && bulk.Reader.TryPeek(out head);
-            // Continuously pairing a new request with the previous Cancel
-            // can keep both the progress FIFO and the control slot busy.
-            // Let that Cancel flush before sampling or yielding this turn.
-            if (hasBulk && !control.Free && _requestBytesBeforeBulk <= 0 && control.Current.IsOrderedCancel)
+            // A staged Cancel belongs to the request prefix even if the
+            // control allowance is spent. Wait for its physical receipt
+            // before launching another pair or completing the fence.
+            if (hasBulk && stagedCancel)
                 return false;
-            if (hasBulk ? TryReadRequestBeforeBulk(control.Free, out frame) : TryReadRequest(out frame))
+            if (hasBulk ? TryReadRequestBeforeBulk(controlIdle, out frame) : TryReadRequest(out frame))
                 return true;
             if (!hasBulk)
                 return false;
             if (head.Length == 0)
             {
-                if (!control.Free || HasProgressFrames())
+                if (!EarlierControlsCovered(controlIdle))
                     return false;
                 // Include the outstanding physical receipt in the snapshot.
                 // Only successful settlements count, never slot admissions.

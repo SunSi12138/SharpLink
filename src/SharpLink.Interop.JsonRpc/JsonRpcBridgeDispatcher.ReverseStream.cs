@@ -62,13 +62,13 @@ public sealed partial class JsonRpcBridgeDispatcher
         {
             private readonly Lock _gate = new();
             private string? _id;
-            private TaskCompletionSource<JsonElement>? _reply;
+            private Callback? _callback;
             private long _next;
             private int _credit = session.Options.StreamWindow;
             private bool _closed;
             internal Channel<JsonElement> Items { get; } = Channel.CreateBounded<JsonElement>(session.Options.StreamWindow);
 
-            internal void Open(JsonElement result, TaskCompletionSource<JsonElement> reply)
+            internal void Open(JsonElement result, Callback callback)
             {
                 lock (_gate)
                 {
@@ -76,11 +76,11 @@ public sealed partial class JsonRpcBridgeDispatcher
                     if (ReadStreamId(result) is not { } id || session._writingCancellation == id ||
                         !session._incoming!.TryAdd(id, this))
                     {
-                        reply.TrySetException(InvalidReply());
+                        if (callback.CanReceive) callback.Reply.TrySetException(InvalidReply());
                         return;
                     }
                     _id = id;
-                    _reply = reply;
+                    _callback = callback;
                 }
             }
 
@@ -88,7 +88,8 @@ public sealed partial class JsonRpcBridgeDispatcher
             {
                 lock (_gate)
                 {
-                    if (_closed || _reply is not { } reply || reply.Task.IsCompleted) return;
+                    if (_closed || _callback is not { CanReceive: true } pending || pending.Reply.Task.IsCompleted) return;
+                    var reply = pending.Reply;
                     if (method == "$/stream/complete")
                     {
                         if (!Number(parameters, "count", _next))
@@ -128,7 +129,8 @@ public sealed partial class JsonRpcBridgeDispatcher
                 {
                     // A slow writer can let completion win or allow the peer to send
                     // uncredited data. Grant credit only at the frame publication boundary.
-                    if (_closed || _reply!.Task.IsCompleted) return default;
+                    if (_closed || _callback is not { CanReceive: true } pending || pending.Reply.Task.IsCompleted)
+                        return default;
                     var message = session.Control("$/stream/credit", _id!);
                     ++_credit;
                     return message;
@@ -141,6 +143,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                 {
                     if (_closed) return _id;
                     _closed = true;
+                    _callback = null;
                     if (_id is not null)
                         session._incoming!.TryRemove(new KeyValuePair<string, ReverseStream>(_id, this));
                     return _id;

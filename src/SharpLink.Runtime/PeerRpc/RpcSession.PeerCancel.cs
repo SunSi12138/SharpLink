@@ -30,6 +30,10 @@ internal sealed partial class RpcSession
                 if (!frame.IsOrderedCancel || !HoldBehindRequest(frame, forwarding))
                     return true;
             }
+            // All earlier controls are now selected or staged. Record this
+            // observation before a publisher can refill the FIFO.
+            if (_controlsBeforeBulk.Active)
+                _controlsBeforeBulk.Finish();
             return false;
         }
 
