@@ -157,6 +157,13 @@
   </Suppression>
   <Suppression>
     <DiagnosticId>CP0002</DiagnosticId>
+    <Target>M:SharpLink.Abstractions.Capabilities.ISharpLinkClientRetryControl.UpdateRetryPolicy(SharpLink.Abstractions.ISharpLinkRetryOptions)</Target>
+    <Left>lib/net10.0/SharpLink.Abstractions.dll</Left>
+    <Right>lib/net10.0/SharpLink.Abstractions.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0002</DiagnosticId>
     <Target>M:SharpLink.Abstractions.Generated.IRpcStub.get_InterfaceHash</Target>
     <Left>lib/net10.0/SharpLink.Abstractions.dll</Left>
     <Right>lib/net10.0/SharpLink.Abstractions.dll</Right>
@@ -311,6 +318,13 @@
   </Suppression>
   <Suppression>
     <DiagnosticId>CP0002</DiagnosticId>
+    <Target>M:SharpLink.Abstractions.Capabilities.ISharpLinkClientRetryControl.UpdateRetryPolicy(SharpLink.Abstractions.ISharpLinkRetryOptions)</Target>
+    <Left>lib/net11.0/SharpLink.Abstractions.dll</Left>
+    <Right>lib/net11.0/SharpLink.Abstractions.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0002</DiagnosticId>
     <Target>M:SharpLink.Abstractions.Generated.IRpcStub.get_InterfaceHash</Target>
     <Left>lib/net11.0/SharpLink.Abstractions.dll</Left>
     <Right>lib/net11.0/SharpLink.Abstractions.dll</Right>
@@ -459,6 +473,20 @@
   <Suppression>
     <DiagnosticId>CP0002</DiagnosticId>
     <Target>M:SharpLink.Abstractions.SharpLinkTelemetryDetailExtensions.GetTelemetryDetailPolicySnapshot(SharpLink.Abstractions.ISharpLinkServer)</Target>
+    <Left>lib/net11.0/SharpLink.Abstractions.dll</Left>
+    <Right>lib/net11.0/SharpLink.Abstractions.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0006</DiagnosticId>
+    <Target>M:SharpLink.Abstractions.Capabilities.ISharpLinkClientRetryControl.UpdateRetry(SharpLink.Abstractions.ISharpLinkRetryOptions)</Target>
+    <Left>lib/net10.0/SharpLink.Abstractions.dll</Left>
+    <Right>lib/net10.0/SharpLink.Abstractions.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0006</DiagnosticId>
+    <Target>M:SharpLink.Abstractions.Capabilities.ISharpLinkClientRetryControl.UpdateRetry(SharpLink.Abstractions.ISharpLinkRetryOptions)</Target>
     <Left>lib/net11.0/SharpLink.Abstractions.dll</Left>
     <Right>lib/net11.0/SharpLink.Abstractions.dll</Right>
     <IsBaselineSuppression>true</IsBaselineSuppression>

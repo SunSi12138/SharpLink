@@ -28,11 +28,11 @@ var value = await service.GetAsync(id, cancellationToken);
 
 ## 超时、RpcDeadline 与 TimeBudget
 
-Client 不再隐式选择请求超时 fallback。每个 `SharpLinkClientBuilder` 必须在 Build 前显式三选一：`UseRequestTimeout()` 使用推荐的 30 秒 Unary fallback，`UseRequestTimeout(timeout)` 使用自定义 fallback，`DisableRequestTimeout()` 明确关闭 Client-wide fallback；保持未指定状态会使 Build 失败。这个 Client-wide fallback 只自动应用于普通 Unary 调用；OneWay、ClientStreaming、ServerStreaming 和 Duplex 不自动继承它。流式/OneWay 调用若要携带本地 `TimeBudget`，应使用方法 `[Timeout]`，或显式传入父调用期限。方法 `[Timeout]` 是方法级策略，会覆盖 Client fallback；例如 Client custom fallback 为 30 秒、方法 `[Timeout(120)]` 时，该方法的本地策略为 120 秒，而不是两者取最小值。无参数 `[Timeout]` 继续表示使用 Client fallback，因此 Client 选择 `DisableRequestTimeout()` 时不能凭空产生一个 fallback。
+Client 不再隐式选择请求超时 fallback。每个 `SharpLinkClientBuilder` 必须在 Build 前显式三选一：`UseRequestTimeout()` 使用推荐的 30 秒 Unary fallback，`UseRequestTimeout(timeout)` 使用自定义 fallback，`DisableRequestTimeout()` 明确关闭 Client-wide fallback；保持未指定状态会使 Build 失败。这个 Client-wide fallback 只自动应用于普通 Unary 调用；OneWay、ClientStreaming、ServerStreaming 和 Duplex 不自动继承它。流式和 OneWay 调用可通过方法 `[Timeout]` 或继承父调用期限携带 `TimeBudget`。方法 `[Timeout]` 是方法级策略，会覆盖 Client fallback；例如 Client custom fallback 为 30 秒、方法 `[Timeout(120)]` 时，该方法的本地策略为 120 秒，而不是两者取最小值。无参数 `[Timeout]` 继续表示使用 Client fallback，因此 Client 选择 `DisableRequestTimeout()` 时不能凭空产生一个 fallback。
 
 Runtime 将选中的 `Timeout` 解析为进程本地、基于 monotonic clock 的 `RpcDeadline`。构造 Request 帧时采样剩余 `TimeBudget` 并写入 wire，帧准备完成后在入队前检查原 deadline；SendPump 不会在实际 emission 时重采样或改写 budget。Server 收到后用自己的 monotonic clock 解析新的本地 `RpcDeadline`，不依赖墙钟同步。Client 的原 deadline 独立约束本地等待；到期不等于撤回已入队的 Request，它仍可能到达 Server。详见 [TimeBudget 采样、入队与 emission](public-rpc-semantics.md#14-timebudget-采样入队与-emission)。
 
-当服务处理一个已有上游 `TimeBudget` 的 RPC 并显式传递父期限发起下游 RPC 时，上游剩余 lifetime 是真正的上限：先选择下游方法/Client 的本地 timeout policy，再用父调用的剩余 `TimeBudget` 做 cap。中间 hop 不会重启原始 timeout。到期错误为 `DeadlineExceeded`，调用方显式取消为 `Cancelled`。Client Activity 使用低基数 `rpc.sharplink.lifetime_source` 标识实际 lifetime 来源：`method_timeout`、`client_recommended_timeout`、`client_custom_timeout` 或 `inherited_time_budget`。`demo/Timeout` 和 `demo/Cancel` 展示两种终止路径。
+子调用继承上游期限时，框架先选择下游方法或客户端的本地超时，再用父调用的剩余 `TimeBudget` 限制等待时间。每次重入都消耗原有预算。到期错误为 `DeadlineExceeded`，调用方显式取消为 `Cancelled`。Client Activity 使用低基数 `rpc.sharplink.lifetime_source` 标识实际 lifetime 来源：`method_timeout`、`client_recommended_timeout`、`client_custom_timeout` 或 `inherited_time_budget`。`demo/Timeout` 和 `demo/Cancel` 展示两种终止路径。
 
 ## 显式调用上下文与子调用
 
@@ -50,7 +50,7 @@ return downstream.Fetch(id, ct, call.ParentDeadline);
 
 - **服务端注入**也可选择 `SharpLinkCallContextSnapshot? context = null`，与值型参数二选一。框架注入的快照用 `context.Call` 投影为值。自行构造的快照仅是数据，`.Call` 得到未绑定的默认值，不能用于鉴权。客户端传入非默认的服务端上下文会在本地被拒绝。
 - **出站控制** `SharpLinkParentDeadline parent = default` 用于所有 RPC 形态。如两者都需要，参数顺序为载荷、取消令牌、父期限、服务端注入，缺省项省略。父期限只在客户端使用，服务端收到该参数的默认值。上述两种控制均不进入请求包装、方法 ID 或 wire hash，不能用于区分重载。
-- **嵌套调用**不传父期限即独立调用。显式传递时，框架取本地策略和剩余父期限中更早者。不传递身份、会话、metadata 或取消令牌。取消仍需单独传入。延迟枚举的流在代理调用时确定预算，而非首次枚举时；过期时返回 `DeadlineExceeded`。重试共享原预算。
+- **嵌套调用**中，[Peer 重入调用](peer-rpc.md#让重入调用共享截止时间)默认继承父期限，其他调用需显式传入。框架取本地策略、自动继承和显式传入的期限中最早者。不传递身份、会话、metadata 或取消令牌。取消仍需单独传入。延迟枚举的流在代理调用时确定预算，而非首次枚举时；过期时返回 `DeadlineExceeded`。重试共享原预算。
 - **拦截器**通过 `SharpLinkUnaryCallContext.Call` 读取调用事实。服务端的 `RequestId`、`LocalEndPoint` 和 `RemoteEndPoint` 位于外层上下文。可留存值型调用事实，写响应元数据的权限随本次响应结束而失效。自定义时钟等应用引用仍可能影响可回收模块卸载。
 - **手写通道**可在 `IRpcContractChannel` 的五种 `Invoke*` 入口传末尾的 `parentDeadline`；既有 `InvokeChildUnaryAsync` 要求完整有效的父值，仍只应用其期限。
 

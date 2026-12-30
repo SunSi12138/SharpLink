@@ -73,7 +73,7 @@ internal sealed partial class SharpLinkServer
     // The detached observer already owns the request scope until the entire
     // dispatch completes. Reuse its bounded cache and its response continuation.
     private sealed class PeerDispatch(SharpLinkServer server, DetachedDispatchObserver observer)
-        : IThreadPoolWorkItem, IDisposable
+        : PeerStreamDispatchQueue.WorkItem, IDisposable
     {
         private static readonly ContextCallback Run = static state => ((PeerDispatch)state!).Dispatch();
         internal ExecutionContext? Context;
@@ -94,6 +94,13 @@ internal sealed partial class SharpLinkServer
             {
                 // No accesses after publication. A synchronous invocation may
                 // finish and return this item to another reader immediately.
+                if (Invocation.StreamState is not null && Environment.ProcessorCount >= 4 &&
+                    Invocation.Connection.Session.IsPlainTcp)
+                {
+                    LazyInitializer.EnsureInitialized(ref Invocation.Connection.PeerStreamQueue,
+                        static () => new PeerStreamDispatchQueue()).Enqueue(this);
+                    return;
+                }
                 if (ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false))
                     return;
                 throw new InvalidOperationException("The peer worker could not be scheduled.");
@@ -101,7 +108,8 @@ internal sealed partial class SharpLinkServer
             catch (Exception error)
             {
                 ref readonly var work = ref Invocation;
-                ReleaseArguments();
+                try { ReleaseArguments(); }
+                catch (Exception cleanup) { error = new AggregateException(error, cleanup); }
                 var failed = server.CompleteSyncInvocationFailure(error, work.Connection.Session,
                     work.RequestId, work.StreamState, work.CancellationMap, work.Connection, CallContext, default,
                     work.Facts.Descriptor, work.InvokeToken, work.LoopToken, work.Permit);
@@ -109,7 +117,7 @@ internal sealed partial class SharpLinkServer
             }
         }
 
-        void IThreadPoolWorkItem.Execute() => ExecutionContext.Run(Context!, Run, this);
+        public override void Execute() => ExecutionContext.Run(Context!, Run, this);
 
         private void Dispatch()
         {

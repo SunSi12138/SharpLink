@@ -51,6 +51,8 @@ internal sealed partial class ClientConnection :
         _timeProvider = runtimeContext.TimeProvider;
         _lateResponseLogLimiter = new LateResponseLogLimiter(_timeProvider.TimestampFrequency);
         _consumerAbandonedCallback = OnConsumerAbandonedAsync;
+        if (session.PeerTransport is not null && session.IsPlainTcp && Environment.ProcessorCount >= 4)
+            PeerReadProgress = new PeerStreamReadProgress();
         PendingCalls = new OutboundPendingTable(
             maxPendingCalls,
             runtimeContext.Codecs,
@@ -77,6 +79,7 @@ internal sealed partial class ClientConnection :
         _client.RemoveRemoteContractManifest(Session);
     }
 
+    internal PeerStreamReadProgress? PeerReadProgress { get; }
     public RpcSession Session { get; }
     public OutboundPendingTable PendingCalls { get; }
     public string? EndpointId { get; }

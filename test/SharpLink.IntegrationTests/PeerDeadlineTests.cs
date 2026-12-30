@@ -5,11 +5,52 @@ namespace SharpLink.IntegrationTests;
 public sealed class PeerDeadlineTests
 {
     [Test]
+    [Arguments(true, false)]
+    [Arguments(false, false)]
+    [Arguments(true, true)]
+    public async Task UnnegotiatedConnectionsKeepOrdinaryRpcAndServiceDiscovery(bool enabled, bool offerPeerRpc)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
+            .UsePeerDeadlinePropagation(enabled);
+        var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
+        await using var server = listener.Build();
+        await server.StartAsync(ct);
+        var dialer = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", port)
+            .UseRequestTimeout().UsePeerDeadlinePropagation(enabled);
+        if (offerPeerRpc)
+            dialer.AddService<IPeerDeadlineCallback>(new Callback());
+        await using var client = dialer.Build();
+        await client.ConnectAsync(ct);
+        var caller = (SharpLinkClient)client;
+        if (((SharpLinkServer)server).PeerPlan is not null || (caller.PeerHost is not null) != offerPeerRpc ||
+            caller.PeerDeadlines is not null)
+            throw new InvalidOperationException("Changing deadline propagation altered Peer negotiation.");
+        if (await client.GetProxy<IConnectionBehaviorService>().PingAsync(41).AsTask().WaitAsync(ct) != 42)
+            throw new InvalidOperationException("An automatically registered service stopped responding.");
+    }
+
+    [Test]
     [Arguments(20, 18, 15)]
     [Arguments(45, 30, 40)]
     [Arguments(0, 30, 0)]
-    public async Task ReverseCallsUseRemainingParentBudgetOnlyWhenSupplied(
+    public Task DisabledListenerUsesRemainingParentBudgetOnlyWhenSupplied(
         int parentSeconds, int expectedUnarySeconds, int expectedStreamSeconds)
+        => CheckProbeAsync(parentSeconds, disablePropagation: true,
+            [Ticks(expectedUnarySeconds), Ticks(30), Ticks(expectedStreamSeconds), NoDeadline]);
+
+    [Test]
+    [Arguments(20, 18, 15)]
+    [Arguments(45, 30, 40)]
+    [Arguments(0, 30, 0)]
+    public Task DefaultAppliesTheEarlierBudgetWithOrWithoutAnExplicitParent(
+        int parentSeconds, int expectedUnarySeconds, int expectedStreamSeconds)
+        => CheckProbeAsync(parentSeconds, disablePropagation: false,
+            [Ticks(expectedUnarySeconds), Ticks(expectedUnarySeconds),
+                Ticks(expectedStreamSeconds), Ticks(expectedStreamSeconds)]);
+
+    private static async Task CheckProbeAsync(int parentSeconds, bool disablePropagation, long[] expected)
     {
         // Only the guard observes real time. Each endpoint owns its own monotonic clock.
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(30));
@@ -18,6 +59,8 @@ public sealed class PeerDeadlineTests
             .UseTimeProvider(hub.Clock)
             .AddService<IPeerDeadlineHub>(hub)
             .OnPeerConnected(hub.Ready.CapturePeer);
+        if (disablePropagation)
+            listener.UsePeerDeadlinePropagation(false);
         var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
         await using var server = listener.Build();
         await server.StartAsync(guard.Token);
@@ -34,9 +77,6 @@ public sealed class PeerDeadlineTests
         await hub.Ready.Task.WaitAsync(guard.Token);
 
         var observed = await client.GetProxy<IPeerDeadlineHub>().ProbeAsync().AsTask().WaitAsync(guard.Token);
-        // Omitted parent arguments inside the very same handler must still produce
-        // the reverse client's 30-second unary fallback and an untimed stream.
-        long[] expected = [Ticks(expectedUnarySeconds), Ticks(30), Ticks(expectedStreamSeconds), NoDeadline];
         if (!observed.SequenceEqual(expected))
             throw new InvalidOperationException(
                 $"Expected unary with/without parent and stream with/without parent [{string.Join(", ", expected)}] ticks, " +
@@ -44,10 +84,16 @@ public sealed class PeerDeadlineTests
     }
 
     [Test]
+    public Task DefaultCapsEachHopWithoutLeakingToOtherPeersOrDetachedWork()
+        => CheckRelayAsync(null, 12);
+
+    [Test]
     [Arguments(true, 12)]
     [Arguments(false, 20)]
-    public async Task OptInCapsEachHopWithoutLeakingToOtherPeersOrDetachedWork(
-        bool enableDialer, int expectedLastHop)
+    public Task DialerControlsTheLastHop(bool enableDialer, int expectedLastHop)
+        => CheckRelayAsync(enableDialer, expectedLastHop);
+
+    private static async Task CheckRelayAsync(bool? enableDialer, int expectedLastHop)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var ct = guard.Token;
@@ -55,7 +101,7 @@ public sealed class PeerDeadlineTests
         var first = new TaskCompletionSource<IPeerSession>(TaskCreationOptions.RunContinuationsAsynchronously);
         var second = new TaskCompletionSource<IPeerSession>(TaskCreationOptions.RunContinuationsAsynchronously);
         var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
-            .UseTimeProvider(hub.Clock).UsePeerDeadlinePropagation()
+            .UseTimeProvider(hub.Clock)
             .AddService<IPeerDeadlineRelay>(hub)
             .AddService<IPeerDeadlineCallback>(new Callback())
             .OnPeerConnected(peer =>
@@ -64,6 +110,8 @@ public sealed class PeerDeadlineTests
                     second.TrySetResult(peer);
                 return ValueTask.CompletedTask;
             });
+        if (enableDialer.HasValue)
+            listener.UsePeerDeadlinePropagation(false).UsePeerDeadlinePropagation(true);
         var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
         await using var server = listener.Build();
         await server.StartAsync(ct);
@@ -72,8 +120,8 @@ public sealed class PeerDeadlineTests
         var dialer = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", port)
             .UseTimeProvider(relay.Clock).UseRequestTimeout(TimeSpan.FromSeconds(20))
             .AddService<IPeerDeadlineCallback>(relay);
-        if (enableDialer)
-            dialer.UsePeerDeadlinePropagation();
+        if (enableDialer is { } enabled)
+            dialer.UsePeerDeadlinePropagation(!enabled).UsePeerDeadlinePropagation(enabled);
         await using var client = dialer.Build();
         await client.ConnectAsync(ct);
         hub.Primary = (await first.Task.WaitAsync(ct)).GetProxy<IPeerDeadlineCallback>();
@@ -111,7 +159,7 @@ public sealed class PeerDeadlineTests
         var hub = new RelayHub();
         var ready = System.Threading.Channels.Channel.CreateUnbounded<IPeerSession>();
         var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
-            .UseTimeProvider(hub.Clock).UsePeerDeadlinePropagation()
+            .UseTimeProvider(hub.Clock)
             .AddService<IPeerDeadlineRelay>(hub)
             .RequireAuthentication().UseAuthenticator(SharpLinkAuthenticator.CreateServer((request, _) =>
             {
@@ -199,15 +247,15 @@ public sealed class PeerDeadlineTests
             var callback = peer.GetProxy<IPeerDeadlineCallback>();
             Clock.Advance(TimeSpan.FromSeconds(2));
             var inherited = await callback.UnaryAsync(call.ParentDeadline);
-            var independent = await callback.UnaryAsync();
+            var implicitUnary = await callback.UnaryAsync();
 
             // Opening an output stream is lazy. Delaying its first read must consume
             // three more seconds of the original budget without starting a new one.
             var stream = callback.StreamAsync(call.ParentDeadline);
             Clock.Advance(TimeSpan.FromSeconds(3));
             var inheritedStream = await ReadOneAsync(stream);
-            var independentStream = await ReadOneAsync(callback.StreamAsync());
-            return [inherited, independent, inheritedStream, independentStream];
+            var implicitStream = await ReadOneAsync(callback.StreamAsync());
+            return [inherited, implicitUnary, inheritedStream, implicitStream];
         }
 
         private static async Task<long> ReadOneAsync(IAsyncEnumerable<long> stream)

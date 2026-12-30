@@ -50,13 +50,14 @@ public static class SharpLinkClientPeerExtensions
     }
 
     /// <summary>
-    /// Caps calls made through this dialer inside a reverse handler by its remaining deadline.
-    /// Disabled by default. This does not expose services or propagate cancellation or metadata.
+    /// Controls whether calls made through this dialer inside a reverse handler inherit
+    /// its remaining deadline. Enabled by default. This setting alone does not enable
+    /// Peer RPC or expose services. Cancellation and metadata stay explicit.
     /// </summary>
-    public static SharpLinkClientBuilder UsePeerDeadlinePropagation(this SharpLinkClientBuilder builder)
+    public static SharpLinkClientBuilder UsePeerDeadlinePropagation(this SharpLinkClientBuilder builder, bool enabled)
     {
         ArgumentNullException.ThrowIfNull(builder);
-        builder.ConfigurePeerHost<ClientPeerHost>(host => host.Deadlines ??= new());
+        builder.ConfigurePeerHost<ClientPeerHost>(host => host.PropagateDeadlines = enabled);
         return builder;
     }
 
@@ -110,7 +111,8 @@ internal sealed class ClientPeerHost : IClientPeerHost
 {
     private readonly Dictionary<Type, Registration> _services = [];
     internal ISharpLinkServerAuthenticator? Authenticator { get; set; }
-    public PeerDeadlinePropagation? Deadlines { get; internal set; }
+    public bool HasServices => _services.Count != 0;
+    public bool PropagateDeadlines { get; internal set; } = true;
     internal PeerInboundConcurrency? InboundConcurrency { get; set; }
     internal Action<SharpLinkAdmissionControlOptions>? Admission { get; set; }
     internal List<SharpLinkInterceptorRegistration> Interceptors { get; } = [];

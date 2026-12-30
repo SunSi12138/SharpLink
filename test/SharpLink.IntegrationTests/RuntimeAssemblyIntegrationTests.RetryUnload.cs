@@ -30,7 +30,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         DynamicHarness harness, string mode)
     {
         var client = (SharpLinkClient)harness.Client;
-        client.UpdateRetryPolicy(new SharpLinkRetryOptions
+        client.UpdateRetry(new SharpLinkRetryOptions
         {
             MaxAttempts = 2,
             InitialBackoff = TimeSpan.Zero,

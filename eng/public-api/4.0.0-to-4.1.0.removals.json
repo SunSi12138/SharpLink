@@ -15,6 +15,18 @@
     },
     {
       "package": "SharpLink.Abstractions",
+      "type": "SharpLink.Abstractions.Capabilities.ISharpLinkClientRetryControl",
+      "removed": [
+        "SharpLink.SharpLinkRuntimeConfigurationUpdateResult UpdateRetryPolicy(SharpLink.Abstractions.ISharpLinkRetryOptions options);"
+      ],
+      "added": [
+        "SharpLink.SharpLinkRuntimeConfigurationUpdateResult UpdateRetry(SharpLink.Abstractions.ISharpLinkRetryOptions options);"
+      ],
+      "migration": "Implement UpdateRetry(options) to publish the built-in retry policy. Keep both UpdateRetryPolicy overloads for custom policies, with the default or explicit attempt limits.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Abstractions",
       "type": "SharpLink.Abstractions.Capabilities.ISharpLinkServerInterceptorReplacementControl",
       "removed": [
         "public interface ISharpLinkServerInterceptorReplacementControl",
@@ -357,6 +369,18 @@
     },
     {
       "package": "SharpLink.Client",
+      "type": "SharpLink.Client.SharpLinkClientRuntimeConfigurationExtensions",
+      "removed": [
+        "public static SharpLink.SharpLinkRuntimeConfigurationUpdateResult UpdateRetryPolicy(this SharpLink.Abstractions.ISharpLinkClient client, SharpLink.Abstractions.ISharpLinkRetryOptions options) { }"
+      ],
+      "added": [
+        "public static SharpLink.SharpLinkRuntimeConfigurationUpdateResult UpdateRetry(this SharpLink.Abstractions.ISharpLinkClient client, SharpLink.Abstractions.ISharpLinkRetryOptions options) { }"
+      ],
+      "migration": "Use client.UpdateRetry(options) for built-in retries. Use client.UpdateRetryPolicy(policy) or client.UpdateRetryPolicy(policy, limits) for a custom policy, including objects that implement both interfaces.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Client",
       "type": "SharpLink.Client.SharpLinkConnectionPoolSizingExtensions",
       "removed": [
         "public static class SharpLinkConnectionPoolSizingExtensions",
@@ -509,6 +533,7 @@
       "removed": [
         "public sealed class SharpLinkServerBuilder : SharpLink.Server.ISharpLinkServerBuilder",
         "public SharpLinkServerBuilder() { }",
+        "public SharpLink.Server.SharpLinkServerBuilder ListenOn(System.Net.IPAddress address) { }",
         "public SharpLink.Server.SharpLinkServerBuilder ListenOnAnyAddress() { }",
         "public SharpLink.Server.SharpLinkServerBuilder ListenOnLoopback() { }",
         "public SharpLink.Server.SharpLinkServerBuilder OnPeerConnected(System.Action<SharpLink.Abstractions.IPeerSession> callback) { }"
@@ -518,12 +543,12 @@
         "public SharpLink.Server.SharpLinkServerBuilder AddPeerInterceptor(SharpLink.Abstractions.ISharpLinkInterceptor interceptor) { }",
         "public SharpLink.Server.SharpLinkServerBuilder AddPeerInterceptor(SharpLink.Abstractions.SharpLinkInterceptorRegistration registration) { }",
         "public void Dispose() { }",
-        "public SharpLink.Server.SharpLinkServerBuilder UsePeerDeadlinePropagation() { }",
+        "public SharpLink.Server.SharpLinkServerBuilder UsePeerDeadlinePropagation(bool enabled) { }",
         "public SharpLink.Server.SharpLinkServerBuilder UsePeerInboundConcurrency(int maxConcurrentCallsPerPeer, int maxActivePeers = 1024) { }",
         "public SharpLink.Server.SharpLinkServerBuilder UsePeerRetry(System.Action<SharpLink.Client.SharpLinkRetryOptions>? configure = null) { }",
         "public SharpLink.Server.SharpLinkServerBuilder UseRuntimeContext(SharpLink.Runtime.SharpLinkRuntimeContext context) { }"
       ],
-      "migration": "Use Create() and Build() directly. Use UseTcp(port) for loopback, UseTcp(port, address) for an explicit address or ListenOn(address) for a configured TCP listener. Dispose an abandoned builder. Return ValueTask.CompletedTask for a synchronous OnPeerConnected callback, or await a Task-returning method in an async callback.",
+      "migration": "Use Create() and Build() directly. Use UseTcp(port) for loopback or UseTcp(port, address) for an explicit address. For an external SocketServerTransportListener, pass the final endpoint to its constructor. Dispose an abandoned builder. Return ValueTask.CompletedTask for a synchronous OnPeerConnected callback, or await a Task-returning method in an async callback. To disable inherited deadlines on negotiated Peer calls, set UsePeerDeadlinePropagation(false).",
       "approved": true
     },
     {

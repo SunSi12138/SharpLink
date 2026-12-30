@@ -48,7 +48,7 @@ namespace SharpLink.Abstractions.Capabilities
     {
         SharpLink.SharpLinkRuntimeConfigurationUpdateResult DisableRetry();
         SharpLink.Abstractions.SharpLinkRetryPolicySnapshot GetRetryPolicySnapshot();
-        SharpLink.SharpLinkRuntimeConfigurationUpdateResult UpdateRetryPolicy(SharpLink.Abstractions.ISharpLinkRetryOptions options);
+        SharpLink.SharpLinkRuntimeConfigurationUpdateResult UpdateRetry(SharpLink.Abstractions.ISharpLinkRetryOptions options);
         SharpLink.SharpLinkRuntimeConfigurationUpdateResult UpdateRetryPolicy(SharpLink.Abstractions.ISharpLinkRetryPolicy policy);
         SharpLink.SharpLinkRuntimeConfigurationUpdateResult UpdateRetryPolicy(SharpLink.Abstractions.ISharpLinkRetryPolicy policy, SharpLink.Abstractions.ISharpLinkRetryOptions limits);
     }

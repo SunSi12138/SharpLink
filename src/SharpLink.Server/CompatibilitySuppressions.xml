@@ -24,6 +24,13 @@
   </Suppression>
   <Suppression>
     <DiagnosticId>CP0002</DiagnosticId>
+    <Target>M:SharpLink.Server.SharpLinkServerBuilder.ListenOn(System.Net.IPAddress)</Target>
+    <Left>lib/net10.0/SharpLink.Server.dll</Left>
+    <Right>lib/net10.0/SharpLink.Server.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0002</DiagnosticId>
     <Target>M:SharpLink.Server.SharpLinkServerBuilder.ListenOnAnyAddress</Target>
     <Left>lib/net10.0/SharpLink.Server.dll</Left>
     <Right>lib/net10.0/SharpLink.Server.dll</Right>
@@ -53,6 +60,13 @@
   <Suppression>
     <DiagnosticId>CP0002</DiagnosticId>
     <Target>M:SharpLink.Server.SharpLinkServerBuilder.#ctor</Target>
+    <Left>lib/net11.0/SharpLink.Server.dll</Left>
+    <Right>lib/net11.0/SharpLink.Server.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0002</DiagnosticId>
+    <Target>M:SharpLink.Server.SharpLinkServerBuilder.ListenOn(System.Net.IPAddress)</Target>
     <Left>lib/net11.0/SharpLink.Server.dll</Left>
     <Right>lib/net11.0/SharpLink.Server.dll</Right>
     <IsBaselineSuppression>true</IsBaselineSuppression>

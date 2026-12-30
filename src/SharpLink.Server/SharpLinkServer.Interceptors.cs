@@ -116,7 +116,7 @@ internal sealed partial class SharpLinkServer
         if (isStaticSingleton && methodDescriptor.Kind == RpcMethodKind.Unary &&
             context is null && facts.CanOmitCallContext && !facts.UsesCallContextValue &&
             typed is null && authentication is null && !SharpLinkTelemetry.ServerCallsEnabled &&
-            session.PeerDeadlines is null)
+            (session.PeerDeadlines is null || !deadline.HasValue))
         {
             var entry = new RpcGeneratedEntryDeadline(deadline, _runtimeContext.TimeProvider);
             try

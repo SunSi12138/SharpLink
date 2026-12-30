@@ -122,8 +122,22 @@
         <Description Condition="'$(Description)' == ''">SharpLink high-performance RPC components for .NET.</Description>
     </PropertyGroup>
 
-    <ItemGroup Condition="'$(IsPackable)' == 'true' and Exists('$(MSBuildThisFileDirectory)README.md')">
-        <None Include="$(MSBuildThisFileDirectory)README.md" Pack="true" PackagePath="\" Visible="false" />
+    <!-- Generate a project-local copy before NuGet collects files, even when packing without a build. -->
+    <Target Name="PrepareSharpLinkPackageReadme" BeforeTargets="_GetPackageFiles" Condition="'$(IsPackable)' == 'true'">
+        <PropertyGroup>
+            <_SharpLinkReadmePath>$(IntermediateOutputPath)README.md</_SharpLinkReadmePath>
+            <_SharpLinkReadme>$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)README.md').TrimEnd())</_SharpLinkReadme>
+            <!-- Relative directory links end in /. Leave external URLs and fragments intact. -->
+            <_SharpLinkReadme>$([System.Text.RegularExpressions.Regex]::Replace('$(_SharpLinkReadme)', '\]\((?=[\w./-]+/\))', ']($(PackageProjectUrl)/tree/v$(PackageVersion)/'))</_SharpLinkReadme>
+            <_SharpLinkReadme>$([System.Text.RegularExpressions.Regex]::Replace('$(_SharpLinkReadme)', '\]\((?=[\w./-]+[#)])', ']($(PackageProjectUrl)/blob/v$(PackageVersion)/'))</_SharpLinkReadme>
+        </PropertyGroup>
+        <MakeDir Directories="$(IntermediateOutputPath)" />
+        <WriteLinesToFile File="$(_SharpLinkReadmePath)" Lines="$(_SharpLinkReadme)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+        <ItemGroup>
+            <None Include="$(_SharpLinkReadmePath)" Pack="true" PackagePath="\" Visible="false" />
+        </ItemGroup>
+    </Target>
+    <ItemGroup Condition="'$(IsPackable)' == 'true'">
         <None Include="$(MSBuildThisFileDirectory)assets/sharplink-icon.png" Pack="true" PackagePath="\" Visible="false" />
     </ItemGroup>
     <!-- 项目配置 -->

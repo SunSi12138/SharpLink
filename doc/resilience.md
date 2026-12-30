@@ -110,6 +110,8 @@ RPC 重试默认关闭。调用 `UseRetry()` 启用内置重试。它只适用�
 
 每次重试在本次调用已准备的候选中重新选路，等待和后续尝试共用原调用的截止时间。用 `UseRetryPolicy(policy)` 选择自定义策略，传入空策略会抛出 `ArgumentNullException`。再次调用 `UseRetry()` 或 `UseRetry(null)` 会切回内置策略并沿用当前重试参数。自定义 `ISharpLinkRetryPolicy` 应根据 `SharpLinkRetryContext` 同步返回决定，避免阻塞 I/O。服务可能在响应丢失前已完成业务操作，启用重试前请确认重复执行的结果符合预期。
 
+运行中用 `client.UpdateRetry(options)` 切换到内置策略，用 `client.UpdateRetryPolicy(policy)` 或 `client.UpdateRetryPolicy(policy, limits)` 发布自定义策略。检查[发布结果](control-plane-results.md#live-client-logical-rpc-retries)的 `Succeeded`，更新成功后只影响后续调用。
+
 ## 端点准入与熔断
 
 端点准入发生在选路之后、发起物理调用之前，适合按区域、容量或健康状态限制流量。内置熔断器按端点版本隔离，旧版本排空后对应状态一同退役。

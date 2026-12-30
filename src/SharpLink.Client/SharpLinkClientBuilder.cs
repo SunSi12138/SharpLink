@@ -387,11 +387,10 @@ public sealed partial class SharpLinkClientBuilder : IDisposable
         try
         {
             var client = ClientRuntimeMaterializer.Materialize(plan);
-            if (_peerHost is not null)
+            if (_peerHost is { HasServices: true })
             {
                 var dialer = (SharpLinkClient)client;
                 dialer.PeerHostPlan = new(_peerHost, plan.CreateStaticManifestSnapshot(), plan.LoggerFactory);
-                dialer.PeerDeadlines = _peerHost.Deadlines;
                 dialer.TelemetryTransportRole = PeerTransportRole.Dialer;
             }
             return client;

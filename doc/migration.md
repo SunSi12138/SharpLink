@@ -11,7 +11,9 @@
 | 直接构造客户端、多集群或服务端 Builder | 调用对应类型的 `Create()`。只需传递构建函数时，可用 `Func<ISharpLinkServer>` 代替 `ISharpLinkServerBuilder` |
 | `UseEndpoint(endpoint, factory)` | 调用 `UseEndpoints([endpoint], factory)`，多个地址传同一组端点 |
 | `new DelegateSharpLinkEndpointResolver(resolve, interval)` | 指定轮询间隔时改用 `new DelegateSharpLinkEndpointResolver(resolve, pollingInterval: interval)`。连续监听仍传入 `watch` 委托。省略它或传 `null` 时使用轮询 |
-| `ListenOnLoopback()` / `ListenOnAnyAddress()` | 默认 `UseTcp(port)` 监听环回。确需指定地址时，在创建监听器时传入该地址。已配置 `SocketServerTransportListener` 时可用 `ListenOn(address)` 改址。跨主机使用 [TLS](security.md) |
+| `ListenOn(address)` / `ListenOnLoopback()` / `ListenOnAnyAddress()` | 用 `UseTcp(port)` 监听环回。其他地址用 `UseTcp(port, address)`。自行提供 `SocketServerTransportListener` 时，构造时传入最终地址，避免再次绑定端口。跨主机使用 [TLS](security.md) |
+| 同时排除和显式注册同一服务 | `Build()` 会拒绝冲突的配置。要启用该契约，调用 `EnableService<TContract>()` 撤销排除。要排除它，移除相应的注册。如果移除最后一处 `AddService` 后仍需限制为显式注册，调用 `DisableAutomaticServiceRegistration()`。请在[构建之前](hosting-and-services.md#自动服务注册)处理冲突 |
+| `UpdateRetryPolicy(options)` | 内置重试改为 `UpdateRetry(options)`。自定义策略仍用 `UpdateRetryPolicy(policy)` 或 `UpdateRetryPolicy(policy, limits)`。同时实现两个接口的对象也按所选方法确定角色。实现 `ISharpLinkClientRetryControl` 的第三方客户端请同步更名 |
 | `UseRetry(policy)` | 自定义策略用 `UseRetryPolicy(policy)`。内置重试用 `UseRetry()` 或传入配置委托。`UseRetry(null)` 也会启用内置策略。按条件启用时，请把整个调用放在条件分支内。反向调用用 `UsePeerRetry()` 或传入配置委托 |
 | `OnPeerConnected(Action<IPeerSession>)` | 同步通知在末尾返回 `ValueTask.CompletedTask`。返回 `ValueTask` 的方法可直接传入。若 `RegisterAsync` 返回 `Task`，原来的 `peer => RegisterAsync(peer)` 会丢弃任务。改用 `OnPeerConnected(async peer => await RegisterAsync(peer))`，让监听端等待通知并处理失败 |
 | `GetClusterRuntimeState(key)` 和 `GetClusterReadiness(key)` | 先检查 `TryGetClusterStatus(key, out var status)`。返回 `true` 时读取 `status.RuntimeState` 与 `status.Readiness`，找不到集群时返回 `false` |
@@ -61,7 +63,7 @@ static SharpLinkAssemblyRegistrationResult Register(ISharpLinkServer server, Ass
 | 大量契约 | 双方启用有序补绑窗口时，普通 TCP、TLS 或 UDS 连接可在就绪前成批补绑。混合版本沿用串行方式。仅在所有目标都能接收更大握手帧时才提高 [`KnownPeerHandshakeFramePayloadBytes`](limits-and-tuning.md)。 |
 | 多连接均衡 | 启用 `BalancePreparedEndpoints` 并按需绑定时，在握手中已获同一契约授权的新连接就绪后可直接参与选路。严格代理和手动 `PrepareAsync` 的代理保留原准备快照。 |
 | 连接替换 | [WaitForReconnect](client-reconnect-policy.md#等待替代连接) 默认关闭。启用后，自动绑定等待替代连接也消耗原始调用预算。已发送的请求和已打开的流不会迁移。 |
-| 双向调用 | 在[需要传播截止时间的端点](peer-rpc.md)显式启用 `UsePeerDeadlinePropagation`。调用预算随处理时间递减，认证、元数据和取消令牌仍分别配置。 |
+| 双向调用 | [协商成功的 Peer](peer-rpc.md) 默认将剩余时间用于重入调用。需要单独计算调用超时时，在相应端点设置 `UsePeerDeadlinePropagation(false)`。取消令牌和元数据仍需显式传递。 |
 | 多端点进程 | [共享运行时](shared-runtime-context.md)由应用或宿主容器管理。先停用所有使用它的端点，再释放共享资源。未指定上下文的端点保持各自独立。 |
 | 同连接灰度 | [候选注册](generation-lifecycle.md)会检查新服务能否读旧请求、旧调用方能否读新响应。即使方法签名没有变化，也要核对嵌套字段和集合元素的可空性。 |
 | 动态契约发现 | 短名与全局命名空间中的同名契约冲突时，请改用契约 ID。向动态客户端传入不可变数组时，用 [`{"$default":true}`](schema-dynamic-client.md#区分不可变数组的默认值和空值) 表示默认值，空数组仍使用 `[]`，空字节序列使用空的 Base64 字符串。 |
@@ -417,7 +419,7 @@ Generated ABI 与网络 minor 是独立版本轴。SharpLink 2.0 以 Protocol v2
 2.0 不保留 `SharpLinkCallOptions` 或兼容 options bag。旧调用点按能力迁移：
 
 - `SharpLinkCallOptions.Metadata` → `client.GetWithMetadata<TContract>(metadata)`，用于调用方为单次/一组显式 invocation 选择 metadata；横切 metadata policy 仍可使用 Client interceptor。
-- `SharpLinkCallOptions.Timeout` → 契约方法 `[Timeout]`，或普通 Unary 调用的 Client `UseRequestTimeout` / `DisableRequestTimeout` fallback policy。OneWay 和三类 Streaming 不自动继承 Client-wide fallback；它们需要方法 `[Timeout]` 或显式传入父期限 才会携带对应 `TimeBudget`。timeout 不再是业务方法伪参数。
+- `SharpLinkCallOptions.Timeout` → 契约方法 `[Timeout]`，或普通 Unary 调用的 Client `UseRequestTimeout` / `DisableRequestTimeout` fallback policy。OneWay 和三类 Streaming 不自动继承 Client-wide fallback；它们可以从方法 `[Timeout]`、显式传入的父期限或 4.1 的 Peer 重入调用继承规则获得 `TimeBudget`。timeout 不再是业务方法伪参数。
 - `SharpLinkCallOptions.Deadline` → 删除。2.0 不再公开或重建跨机器 absolute UTC deadline，也没有新的 per-call absolute-deadline 替代项；使用相对 timeout policy，并由 runtime 解析本地 monotonic `RpcDeadline`、在 wire 上只传播剩余 `TimeBudget`。
 - 调用方取消仍使用业务方法原有的 `CancellationToken` 参数；它从来不是 `SharpLinkCallOptions` 字段。删除旧 options 伪参数时保留正常的 cancellation-token 参数；没有 token 的 RPC 必须明确审计 `[NonCancellable]`。
 - `WaitForReady` 不再有每调用兼容开关；连接/readiness 使用 Client readiness API 和拓扑策略表达。
@@ -441,7 +443,7 @@ builder.UseRequestTimeout(TimeSpan.FromSeconds(10));
 builder.DisableRequestTimeout();
 ```
 
-方法 `[Timeout]` 仍优先于 Client fallback；显式传入的父期限 仍是独立 hard cap。OneWay 和三类 Streaming 不会仅因为选择了 Client-wide fallback 就自动获得该 fallback，它们仍依赖方法 `[Timeout]` 或显式传入父期限。
+方法 `[Timeout]` 仍优先于 Client fallback；显式传入的父期限仍是超时上限。OneWay 和三类 Streaming 不会仅因为选择了 Client-wide fallback 就自动获得该 fallback，它们可以使用方法 `[Timeout]` 或父期限。4.1 中，Peer 重入调用默认继承剩余时间。
 
 MultiCluster coordinator 同样必须显式选择 policy。静态 child slot 以及运行时 Add/Replace child 在没有自行选择 timeout policy 时继承 coordinator 在 Build 后冻结的 policy；child 显式调用 `UseRequestTimeout(...)` 或 `DisableRequestTimeout()` 时覆盖 coordinator policy。迁移时应在 coordinator builder 上做一次明确选择，只在确有不同 lifetime 需求的 child 上覆盖。
 
@@ -549,7 +551,7 @@ SDK 中的 type forwards 也参与审计。下表补充上述专题，覆盖签�
 | MultiCluster Add/Replace 无返回值的 extension、Remove 旧结果 | 检查 operation-specific result；忽略返回值的 await 语句仍可编译，方法组/委托须更新返回类型。 |
 | `SharpLinkCircuitBreakerOptions` / `SharpLinkRetryOptions` | 保留具体配置类，并实现对应 Abstractions 接口；runtime update 使用 capability/result API，不操作内部 engine。 |
 | `NamedPipes()` / `UseNamedPipe(name)`、factory/listener 构造函数默认值 | 重新编译可选参数调用；默认启用 `CurrentUserOnly`。需要自定义策略时传 `NamedPipeTransportOptions`，参见 [传输](transports.md)。 |
-| Server `UseTcp(port, ip = "0.0.0.0", ...)` | port-only 现在只监听 loopback；对外监听显式传地址或使用 `ListenOn*`。非 loopback 必须配置 TLS 和 required authentication，或分别显式选择 `AllowUnencrypted()` / `AllowUnauthenticated()`；见 [安全配置](security.md)。TLS overload 同样显式选择监听范围。 |
+| Server `UseTcp(port, ip = "0.0.0.0", ...)` | port-only 现在只监听 loopback；对外监听用 `UseTcp(port, address)`。非 loopback 必须配置 TLS 和 required authentication，或分别显式选择 `AllowUnencrypted()` / `AllowUnauthenticated()`；见 [安全配置](security.md)。TLS overload 同样显式选择监听范围。 |
 | `ISharpLinkCompressionProvider.Compress` / `Decompress` 返回 `SharpLinkCompressionResult` | 实现 `TryCompress -> bool` 和 `Decompress -> void`，完整消费输入并遵守有界 writer；false 表示候选压缩不适用。 |
 | `SharpLinkCompressionOptions.MinimumPayloadBytes/MinimumSavingsBytes/MinimumSavingsRatio` | 删除手动阈值，使用 Runtime 自适应压缩策略；注册 provider 即可。 |
 | 内置 Brotli factory、`SharpLinkCompressionResult`、旧压缩 profile | 引用独立 `SharpLink.Compression.Zstd` 或实现 provider。不得复用不兼容的旧 profile identity。 |

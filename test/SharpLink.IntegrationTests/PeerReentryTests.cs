@@ -13,7 +13,7 @@ public sealed class PeerReentryTests
         var hub = new Endpoint(100);
         var worker = new Endpoint(200);
         var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
-            .UseRuntime(Limits).UsePeerDeadlinePropagation()
+            .UseRuntime(Limits)
             .UseHeartbeat(TimeSpan.FromMilliseconds(25), TimeSpan.FromSeconds(10))
             .AddService<IPeerReentry>(hub)
             .OnPeerConnected(ready.CapturePeer);
@@ -24,7 +24,7 @@ public sealed class PeerReentryTests
         await server.StartAsync(ct);
 
         var dialer = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", port)
-            .UseRuntime(Limits).UsePeerDeadlinePropagation().UseRequestTimeout()
+            .UseRuntime(Limits).UseRequestTimeout()
             .UseHeartbeat(TimeSpan.FromMilliseconds(25), TimeSpan.FromSeconds(10))
             .AddService<IPeerReentry>(worker);
         if (!perConnection)

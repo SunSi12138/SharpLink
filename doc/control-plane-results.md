@@ -115,7 +115,13 @@ Server 也使用生命周期边界：Stop 封口前成功提交完整代次，�
 
 ### Live client logical RPC retries
 
-可选的 `SharpLink.Abstractions.Capabilities.ISharpLinkClientRetryControl` 提供只读快照、三个 `UpdateRetryPolicy` 重载和 `DisableRetry`。扩展方法先检查空引用；未提供能力时返回 `UnsupportedByImplementation`，不读取应用自有 options 的属性。支持时，limits 的四个属性各读取一次，校验后以不可变快照分派；不会在能力调用时再读取调用方原 options。无效配置或属性 getter 抛出的异常照常传播。自定义策略对象仍保留其引用，不在发布时调用它。
+通过可选的 `SharpLink.Abstractions.Capabilities.ISharpLinkClientRetryControl` 可以读取策略快照、更新策略或调用 `DisableRetry()` 停用重试。4.1 起，方法名决定采用哪种策略，即使同一对象同时实现 `ISharpLinkRetryOptions` 和 `ISharpLinkRetryPolicy` 也无需转换类型。
+
+- `UpdateRetry(options)` 用传入的参数发布内置策略，替换当前策略。
+- `UpdateRetryPolicy(policy)` 发布自定义策略，默认最多尝试 3 次，包含首次调用。
+- `UpdateRetryPolicy(policy, limits)` 用 `limits.MaxAttempts` 限制自定义策略的总尝试次数。显式传入 `null` 会抛出 `ArgumentNullException`。每次重试的延迟由自定义策略决定。
+
+扩展方法先检查空引用。客户端未提供该能力时返回 `UnsupportedByImplementation`，不会读取调用方的配置属性。支持时，扩展方法只读取一次 `options` 或 `limits` 的每个属性，校验后将不可变快照传给能力接口。无效配置或属性 getter 抛出的异常照常传播。运行时保留自定义策略对象的引用，发布时不调用它。
 
 真正生命周期封口后返回 `LifecycleClosed`，瞬态连接 Faulted 不是单独的封口。设置相同完整配置或重复停用不推进代次；禁用是已支持能力的一种状态，不是“不支持”。只有后续符合条件的幂等 Unary 才捕获新代次，已开始的逻辑 RPC（即使挂起在拦截器或 retry delay 中）仍使用原策略与限额。既有默认重试边界、等待和取消语义不变。
 
@@ -178,7 +184,7 @@ Server 也使用生命周期边界：Stop 封口前成功提交完整代次，�
 - 未实现可选 `SharpLink.Abstractions.Capabilities.ISharpLinkServerDesiredSessionControl` 时返回 `UnsupportedByImplementation`；第三方实现可以通过该契约提供 typed 发布和 desired 快照，无需 concrete Server。
 - 非法 `MaxFramePayloadBytes`、非法 rollout mode、caller cancellation、generation overflow/invariant failure 继续抛异常。
 
-只读取当前配置时，先检查服务端是否实现 `ISharpLinkServerDesiredSessionControl`，再读取该接口的 `DesiredSession`。调用开始时 token 已取消则不写配置。发布被拒绝时，结果中的 `Snapshot` 为空，原配置保持不变。
+只读取当前配置时，先检查服务端是否实现 `ISharpLinkServerDesiredSessionControl`，再读取该接口的 `DesiredSession`。扩展方法先校验公共参数，再检查取消令牌。令牌已取消时返回已取消的 `ValueTask`，不会查找发布能力或写入配置。服务端实例自己的帧长上限在分派后校验。发布被拒绝时，结果中的 `Snapshot` 为空，原配置保持不变。
 
 Desired configuration generation 与 rolling-refresh intent 是两个不同的 control-plane state。`FutureOnly` 可以推进 desired generation，但不会创建 rolling intent；因此 accept 时固定在旧 generation、之后才完成 handshake 的 session 不会因为 FutureOnly publication 被 catch-up refresh。`RollingRefresh` 才会把当前 desired generation 标记为 rolling target。
 

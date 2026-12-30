@@ -10,13 +10,15 @@
 
 - Rebuild applications, contracts, plugins and custom transports together. [Migrate 4.0 callers](doc/migration.md) before replacing packages. Protocol v3 interoperability does not imply .NET binary compatibility.
 - Use `Create()` for endpoint builders, `UseEndpoints` for static addresses and `UseRetryPolicy` for custom policies. Inspect cluster state with `TryGetClusterStatus`.
+- Bind TCP listeners once at the intended address with `UseTcp(port, address)`. The server builder rejects contracts that are both explicitly registered and excluded.
+- Publish built-in retry settings with `UpdateRetry(options)`. Use `UpdateRetryPolicy(policy)` or `UpdateRetryPolicy(policy, limits)` to install a custom policy.
 - Discover module registration, runtime policy snapshots and interceptor registries through the relevant capabilities. Handle the result of `TryPublishDesiredSessionAsync`.
 - Reference `SharpLink.Schema` when reading interpreted schema models. Generated contracts can still use the SDK alone. Handwritten stubs identify methods through their prepared descriptors.
 
 ### Added
 
 - Dispose an unused endpoint builder to release its transport resources when you abandon configuration or the host never starts. Disposing the builder leaves an already built endpoint running.
-- Share a runtime between listeners and dialers, including endpoints managed by dependency injection. Opt in to peer deadline propagation or wait for a replacement connection during automatic binding.
+- Share a runtime between listeners and dialers, including endpoints managed by dependency injection. Nested Peer calls inherit the remaining deadline by default. Either endpoint can disable propagation with `UsePeerDeadlinePropagation(false)`. Automatic binding can wait for a replacement connection.
 - Select a service generation with request metadata and use a health policy to revert traffic. Calls already in progress retain their original generation.
 - Discover enum members, pull C# contracts with the CLI and use the optional `SharpLink.DynamicClient.Emit` package for dynamic DTOs on JIT hosts.
 - Bind matching reverse contracts during the Peer handshake. Configure inbound limits per authenticated identity. Use `UsePeerRetry` to opt in to retries for idempotent reverse unary calls on the original connection.

@@ -135,6 +135,26 @@ def tool_payload(archive, files, version):
     return actual
 
 
+def verify_package_readmes(root, version, paths):
+    """Compare the packed quick start and links to the same checkout that produced the packages."""
+    def published(match):
+        url = match[1]
+        if ":" in url or url.startswith("#"):
+            return match[0]
+        target = root / url.partition("#")[0]
+        require(target.exists(), f"Missing README target: {url}")
+        view = "tree" if target.is_dir() else "blob"
+        return f"]({REPOSITORY}/{view}/v{version}/{url})"
+
+    source = (root / "README.md").read_text(encoding="utf-8")
+    expected = re.sub(r"\]\(([^)]+)\)", published, source)
+    for path in paths:
+        with ZipFile(path) as archive:
+            require(archive.namelist().count("README.md") == 1, f"{path.name}: expected one README.md")
+            actual = archive.read("README.md").decode("utf-8-sig").replace("\r\n", "\n")
+            require(actual == expected, f"{path.name}: expected the quick start and links for v{version}")
+
+
 def verify_package(path, version, commit, expected_sha256=None):
     check_inputs(version, commit)
     require(path.name == f"{TOOL}.{version}.nupkg", "Unexpected package filename")
@@ -367,6 +387,7 @@ def main():
             print(f"Verified {TOOL} {args.version} commit={args.commit} sha256={digest}", flush=True)
             if not args.inspect_only:
                 verify_libraries(path, args.libraries, args.version, args.commit, work)
+                verify_package_readmes(ROOT, args.version, [path, *args.libraries.glob("*.nupkg")])
                 identity_hash = offline_roundtrip(work, path, args.version)
                 print(f"CLI_PACKAGE_OFFLINE_PASS assembly={identity_hash}")
     except (OSError, ValueError, KeyError, AttributeError, TypeError, BadZipFile, ET.ParseError,

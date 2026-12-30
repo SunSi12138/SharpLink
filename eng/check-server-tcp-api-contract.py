@@ -79,7 +79,8 @@ POSITIVE = """
         _ = new DelegateSharpLinkEndpointResolver(Resolve, Watch);
         _ = new DelegateSharpLinkEndpointResolver(Resolve, pollingInterval: System.TimeSpan.FromSeconds(2));
         _ = SharpLinkClientBuilder.Create().UseRetryPolicy(null!);
-        _ = SharpLinkServerBuilder.Create().UseTcp(0).ListenOn(IPAddress.Loopback);
+        _ = SharpLinkServerBuilder.Create().UseTransport(
+            new SocketServerTransportListener(new IPEndPoint(IPAddress.Loopback, 0)));
         SharpLink.Abstractions.SharpLinkEndpoint endpoint = null!;
         _ = SharpLinkClientBuilder.Create().UseEndpoints([endpoint], SharpLinkTransportFactories.Sockets());
         _ = SharpLinkClientBuilder.Create().UseRpcSessionFlush(16384, System.TimeSpan.FromMilliseconds(1));
@@ -261,6 +262,7 @@ def verify_builder_entry_points(folder: Path) -> None:
         ("typeof(ISharpLinkServerBuilder)", "ISharpLinkServerBuilder", "CS0246"),
         ("typeof(RpcSessionFlushOptions)", "RpcSessionFlushOptions", "CS(?:0122|0246)"),
         ("SharpLinkClientBuilder.Create().UseRetry(policy: null!)", "policy", "CS1739"),
+        ("SharpLinkServerBuilder.Create().UseTcp(0).ListenOn(IPAddress.Any)", "ListenOn", "CS1061"),
         ("SharpLinkServerBuilder.Create().ListenOnLoopback()", "ListenOnLoopback", "CS1061"),
         ("SharpLinkServerBuilder.Create().ListenOnAnyAddress()", "ListenOnAnyAddress", "CS1061"),
         ("SharpLinkClientBuilder.Create().UseEndpoint(null!, null!)", "UseEndpoint", "CS1061"),

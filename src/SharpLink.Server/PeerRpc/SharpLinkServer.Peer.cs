@@ -16,8 +16,10 @@ internal sealed class ListenerPeerOptions
 public sealed partial class SharpLinkServerBuilder
 {
     private ListenerPeerOptions? _peerOptions;
+    private bool _propagatePeerDeadlines = true;
 
     /// <summary>Exposes a caller-owned singleton and limits this listener to explicit service registrations.</summary>
+    /// <remarks>If this contract is excluded, call <c>EnableService&lt;TContract&gt;()</c> before building.</remarks>
     public SharpLinkServerBuilder AddService<TContract>(TContract instance) where TContract : class, IService
     {
         ArgumentNullException.ThrowIfNull(instance);
@@ -35,13 +37,14 @@ public sealed partial class SharpLinkServerBuilder
     }
 
     /// <summary>
-    /// Enables Peer RPC and caps callbacks to the requesting peer by the active handler's
-    /// remaining deadline. Connections to the same authenticated subject and tenant share
-    /// this scope. Anonymous scopes are per session. Cancellation and metadata stay explicit.
+    /// Controls whether callbacks to the requesting peer inherit the active handler's
+    /// remaining deadline. Enabled by default. Authenticated connections share a deadline
+    /// only for the same subject and tenant. Anonymous calls stay within their session.
+    /// This setting alone does not enable Peer RPC or change service registration.
     /// </summary>
-    public SharpLinkServerBuilder UsePeerDeadlinePropagation()
+    public SharpLinkServerBuilder UsePeerDeadlinePropagation(bool enabled)
     {
-        Configure(() => ConfigurePeer().Deadlines ??= new());
+        Configure(() => _propagatePeerDeadlines = enabled);
         return this;
     }
 

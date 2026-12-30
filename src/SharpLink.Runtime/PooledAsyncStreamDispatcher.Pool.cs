@@ -130,6 +130,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T>
 
         _error = null;
         SetCurrent(default);
+        PeerReadProgress = null;
         _bytesConsumed = null;
         _consumerAbandoned = null;
         _consumerAbandonedAsync = null;
@@ -357,6 +358,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T>
         _error = null;
         _codec = null;
         _payloadNullable = false;
+        PeerReadProgress = null;
         _bytesConsumed = null;
         _consumerAbandoned = null;
         _consumerAbandonedAsync = null;
@@ -447,7 +449,8 @@ internal sealed partial class PooledAsyncStreamDispatcher<T>
     {
         get
         {
-            if (_codec is not null || _physicalOwner is not null || _error is not null || Volatile.Read(ref _dispatchState) is not null ||
+            if (PeerReadProgress is not null || _codec is not null || _physicalOwner is not null ||
+                _error is not null || Volatile.Read(ref _dispatchState) is not null ||
                 _bytesConsumed is not null || _localAbortBytesConsumed is not null ||
                 _consumerAbandoned is not null || _consumerAbandonedAsync is not null ||
                 _current is not null || _enumerationToken.CanBeCanceled ||

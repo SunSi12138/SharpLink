@@ -53,7 +53,11 @@ Generator 为 `[RpcService]` 产生 Manifest，并在引用它的应用编译中
 - `ReplaceService<TContract>(instance)`
 - `ReplaceService<TContract>(factory, lifetime)`
 
-替换 instance 由调用方拥有，SharpLink 不释放；内部 factory 创建的 singleton/connection/call 实例按配置生命周期释放。
+服务端用 `AddService<TContract>(instance)` 显式注册实例时，会同时关闭自动服务注册。`ReplaceService` 保留当前自动注册设置。同一契约多次显式注册时使用最后指定的实例或工厂。
+
+**排除与显式注册冲突时，构建失败。** 同一个契约既通过 `ExcludeService<TContract>()` 排除，又通过 `AddService` 或 `ReplaceService` 注册，无论调用顺序如何，即使分散在不同的 `AddSharpLinkServer` 回调中，`Build()` 都会在创建服务前抛出包含契约名的 `InvalidOperationException`。要保留显式注册，在最后一次排除之后调用 `EnableService<TContract>()` 撤销该契约的排除。要保持排除，请移除该契约的显式注册。如果移除的是最后一处 `AddService`，请检查其他生成服务是否应当自动注册。只允许显式指定的服务时，调用 `DisableAutomaticServiceRegistration()`。
+
+请在 `Build()` 前解决冲突。构建失败后需要新建构建器，框架会释放已接收的监听器，不调用服务工厂。调用方持有传入的实例，SharpLink 不负责释放。构建成功后，框架按配置的生命周期释放工厂创建的实例。
 
 ## DI 与 scope
 

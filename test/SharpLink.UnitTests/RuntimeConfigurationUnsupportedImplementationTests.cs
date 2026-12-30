@@ -70,9 +70,9 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
                nullBreaker is ArgumentNullException && nullAdmission is ArgumentNullException,
             "optional endpoint groups validate null and never touch unsupported user getters");
 
-        var retry = client.UpdateRetryPolicy(new UnobservedRetryOptions());
+        var retry = client.UpdateRetry(new UnobservedRetryOptions());
         var disableRetry = client.DisableRetry();
-        var nullRetry = CaptureException(() => client.UpdateRetryPolicy((ISharpLinkRetryOptions)null!));
+        var nullRetry = CaptureException(() => client.UpdateRetry(null!));
         Ensure(retry.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
                disableRetry.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
                nullRetry is ArgumentNullException,

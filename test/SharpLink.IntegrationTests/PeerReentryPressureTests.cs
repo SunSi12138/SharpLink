@@ -121,13 +121,13 @@ public sealed class PeerReentryPressureTests
         var worker = new Endpoint(200);
         var listener = new Listener();
         await using var server = SharpLinkServerBuilder.Create().UseTransport(listener)
-            .UseRuntime(Limits).UseAdmissionControl(Admission).UsePeerDeadlinePropagation()
+            .UseRuntime(Limits).UseAdmissionControl(Admission)
             .UseHeartbeat(TimeSpan.FromMilliseconds(250), TimeSpan.FromSeconds(10))
             .AddService<IPeerPressure>(hub).OnPeerConnected(ready.CapturePeer).Build();
         await server.StartAsync(token);
         var dialer = new Dialer(listener.LocalEndPoint!);
         await using var client = SharpLinkClientBuilder.Create().UseTransport(dialer)
-            .UseRuntime(Limits).UsePeerAdmissionControl(Admission).UsePeerDeadlinePropagation()
+            .UseRuntime(Limits).UsePeerAdmissionControl(Admission)
             .UseHeartbeat(TimeSpan.FromMilliseconds(250), TimeSpan.FromSeconds(10))
             .UseRequestTimeout().AddService<IPeerPressure>(worker).Build();
         await client.ConnectAsync(token);

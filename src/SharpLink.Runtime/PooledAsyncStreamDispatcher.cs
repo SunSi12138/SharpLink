@@ -530,11 +530,19 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
     // Wait/Signal (async)
     // --------------------------
 
+    internal PeerStreamReadProgress? PeerReadProgress { get; set; }
+
     private ValueTask<bool> WaitForDataAsync()
     {
         // 快路径：已有 signal
         if (Interlocked.Exchange(ref _signalState, 0) == 1)
             return ValueTask.FromResult(true);
+
+        // A peer reader can be walking interleaved items for several streams.
+        // Only the pinned consumer rechecks a latched signal. No notification
+        // is deferred, and the lock below still closes the registration race.
+        if (PeerReadProgress is { } progress && Volatile.Read(ref _consumedItems) != 0)
+            progress.Recheck(ref _signalState);
 
         lock (_waitGate)
         {

@@ -30,7 +30,7 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private SharpLinkRuntimeConfigurationUpdateResult UpdateRetryPolicyCore(ISharpLinkRetryOptions options)
+    private SharpLinkRuntimeConfigurationUpdateResult UpdateRetryCore(ISharpLinkRetryOptions options)
     {
         var settings = ClientRetrySettings.CopyValidated(options);
         return TryPublishRetryGeneration(SharpLinkRetryPolicyKind.BuiltIn, settings, policy: null);
@@ -50,6 +50,7 @@ internal sealed partial class SharpLinkClient
         ISharpLinkRetryOptions limits)
     {
         ArgumentNullException.ThrowIfNull(policy);
+        ArgumentNullException.ThrowIfNull(limits);
         var settings = ClientRetrySettings.CopyValidated(limits);
         return TryPublishRetryGeneration(SharpLinkRetryPolicyKind.Custom, settings, policy);
     }

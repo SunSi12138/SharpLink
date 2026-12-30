@@ -59,6 +59,13 @@
   </Suppression>
   <Suppression>
     <DiagnosticId>CP0002</DiagnosticId>
+    <Target>M:SharpLink.Client.SharpLinkClientRuntimeConfigurationExtensions.UpdateRetryPolicy(SharpLink.Abstractions.ISharpLinkClient,SharpLink.Abstractions.ISharpLinkRetryOptions)</Target>
+    <Left>lib/net10.0/SharpLink.Client.dll</Left>
+    <Right>lib/net10.0/SharpLink.Client.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0002</DiagnosticId>
     <Target>M:SharpLink.Client.SharpLinkEndpointSelectionRuntimeExtensions.GetEndpointSelectionPolicySnapshot(SharpLink.Abstractions.ISharpLinkClient)</Target>
     <Left>lib/net10.0/SharpLink.Client.dll</Left>
     <Right>lib/net10.0/SharpLink.Client.dll</Right>
@@ -116,6 +123,13 @@
   <Suppression>
     <DiagnosticId>CP0002</DiagnosticId>
     <Target>M:SharpLink.Client.SharpLinkClientRpcSessionFlushExtensions.GetRpcSessionFlushPolicySnapshot(SharpLink.Abstractions.ISharpLinkClient)</Target>
+    <Left>lib/net11.0/SharpLink.Client.dll</Left>
+    <Right>lib/net11.0/SharpLink.Client.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0002</DiagnosticId>
+    <Target>M:SharpLink.Client.SharpLinkClientRuntimeConfigurationExtensions.UpdateRetryPolicy(SharpLink.Abstractions.ISharpLinkClient,SharpLink.Abstractions.ISharpLinkRetryOptions)</Target>
     <Left>lib/net11.0/SharpLink.Client.dll</Left>
     <Right>lib/net11.0/SharpLink.Client.dll</Right>
     <IsBaselineSuppression>true</IsBaselineSuppression>

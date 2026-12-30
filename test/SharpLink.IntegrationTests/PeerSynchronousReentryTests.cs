@@ -14,7 +14,7 @@ public sealed class PeerSynchronousReentryTests
         var hub = new Endpoint(100, 200, pair);
         var worker = new Endpoint(200, 100, pair);
         var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
-            .UseRuntime(Limit).AddService<ISynchronousPeer>(hub)
+            .UseRuntime(Limit).UsePeerDeadlinePropagation(false).AddService<ISynchronousPeer>(hub)
             .OnPeerConnected(ready.CapturePeer);
         if (intercept)
             listener.AddInterceptor(new CallbackInterceptor(hub));
@@ -22,7 +22,8 @@ public sealed class PeerSynchronousReentryTests
         await using var server = listener.Build();
         await server.StartAsync(ct);
         var dialer = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", port)
-            .UseRuntime(Limit).UseRequestTimeout().AddService<ISynchronousPeer>(worker);
+            .UseRuntime(Limit).UseRequestTimeout().UsePeerDeadlinePropagation(false)
+            .AddService<ISynchronousPeer>(worker);
         if (intercept)
             dialer.AddPeerInterceptor(new CallbackInterceptor(worker));
         await using var client = dialer.Build();
@@ -31,7 +32,7 @@ public sealed class PeerSynchronousReentryTests
         var forward = worker.Other = client.GetProxy<ISynchronousPeer>();
         var reverse = hub.Other = peer.GetProxy<ISynchronousPeer>();
 
-        // Leave optional deadline propagation disabled. A reader still has to
+        // Disable deadline propagation on both sides. A reader still has to
         // accept the opposite request and forward the reply on this same socket.
         await Task.WhenAll(CheckAsync(forward, hub, 200), CheckAsync(reverse, worker, 100)).WaitAsync(ct);
         if (pair.CurrentPhaseNumber != (intercept ? 14 : 7))

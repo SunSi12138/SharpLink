@@ -622,6 +622,8 @@ internal sealed partial class SharpLinkClient
                 terminalSignal?.StopObservingTerminal();
                 return default;
             }
+            if (kind == PendingCallKind.ServerStreaming)
+                dispatcher.PeerReadProgress = connection.PeerReadProgress;
             dispatcher.SetConsumerAbandonedCallback(connection.ConsumerAbandonedCallback, requestId);
             connection.Session.StreamManager.Register(requestId, 0, dispatcher);
             // A terminal owner can miss a route that Register is still installing.

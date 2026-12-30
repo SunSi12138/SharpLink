@@ -89,19 +89,6 @@ public sealed partial class SharpLinkServerBuilder : IDisposable
         return this;
     }
 
-    /// <summary>Changes a configured TCP listener to bind to the supplied address.</summary>
-    public SharpLinkServerBuilder ListenOn(IPAddress address)
-    {
-        Configure(() =>
-        {
-            ArgumentNullException.ThrowIfNull(address);
-            if (_transport is not SocketServerTransportListener socket)
-                throw new InvalidOperationException("A TCP transport must be configured before changing the listen address.");
-            socket.ConfigureListenAddress(address);
-        });
-        return this;
-    }
-
     /// <summary>Configures TLS for the currently configured TCP listener.</summary>
     public SharpLinkServerBuilder UseTls(
         SslServerAuthenticationOptions tlsOptions,
@@ -489,6 +476,8 @@ public sealed partial class SharpLinkServerBuilder : IDisposable
                 ServerShutdownPlan.Default,
                 SharpLinkServer.CreateFrameworkTaskSupervisor(logger))
             { UnaryInterceptors = plan.UnaryInterceptors };
+            if (_peerOptions is not null && _propagatePeerDeadlines)
+                _peerOptions.Deadlines = new();
             var server = new SharpLinkServer(composition)
             {
                 PeerPlan = _peerOptions is null ? null : new(_peerOptions, staticManifests, plan.LoggerFactory),

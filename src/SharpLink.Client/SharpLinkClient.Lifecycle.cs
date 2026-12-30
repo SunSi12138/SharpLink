@@ -91,7 +91,7 @@ internal sealed partial class SharpLinkClient
         CredentialAttempt? credential)
     {
         if (PeerHost is { } host)
-            ConfigurePeerSession(session, host);
+            session.OfferPeerRpc(host.Describe(this));
         using var handshakeTimeout = new CancellationTokenSource(
             _protocolOptions.HandshakeTimeout,
             _runtimeContext.TimeProvider);
@@ -425,12 +425,17 @@ internal sealed partial class SharpLinkClient
         {
             ReadResult result = await reader.ReadAsync(ct);
             var buffer = result.Buffer;
+            var progress = connection.PeerReadProgress;
+            if (progress is not null && session.StreamManager.ActiveStreamCount < 2)
+                progress = null;
             try
             {
                 while (session.IsConnected &&
                        !ct.IsCancellationRequested &&
                        session.TryReadInboundFrame(ref buffer, _protocolOptions, out var header, out var payload))
                 {
+                    progress?.Report(header.Type == ProtocolV2FrameType.StreamData &&
+                        buffer.Length >= ProtocolV3Constants.HeaderBytes ? buffer.Length : 0);
                     SharpLinkTelemetry.RecordReceivedBytes(ProtocolV3Constants.HeaderBytes + payload.Length);
                     session.MarkActive();
                     session.EnsureInboundFrameAllowed(header.Type);
@@ -517,7 +522,10 @@ internal sealed partial class SharpLinkClient
                                 {
                                     var dispatchTask = DispatchStreamChunkAsync(session, streamRequestId, payload);
                                     if (!dispatchTask.IsCompletedSuccessfully)
+                                    {
+                                        progress?.Report(0);
                                         await dispatchTask;
+                                    }
                                 }
                                 break;
                             case ProtocolV2FrameType.StreamComplete:
@@ -570,6 +578,7 @@ internal sealed partial class SharpLinkClient
             }
             finally
             {
+                progress?.Report(0);
                 try
                 {
                     reader.AdvanceTo(buffer.Start, buffer.End);

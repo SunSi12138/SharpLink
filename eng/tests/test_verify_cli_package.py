@@ -97,6 +97,23 @@ class CliPackageTests(unittest.TestCase):
                     files[prefix + "SharpLink.Generator.dll"] = "generator"
             zip_files(self.libraries / f"{name}.{VERSION}.nupkg", files)
 
+    def test_packed_readmes_preserve_code_and_resolve_release_links(self):
+        (self.root / "samples").mkdir()
+        (self.root / "guide.md").touch()
+        text = "[guide](guide.md#迁移) [samples](samples/) [link](https://example.org)\n    return a * b;\n"
+        (self.root / "README.md").write_text(text, encoding="utf-8")
+        expected = text.replace("](guide", f"]({REPOSITORY}/blob/v{VERSION}/guide").replace(
+            "](samples/", f"]({REPOSITORY}/tree/v{VERSION}/samples/")
+        other = self.root / "other.nupkg"
+        zip_files(self.path, {"README.md": expected.replace("\n", "\r\n")})
+        zip_files(other, {"README.md": expected})
+        VERIFY.verify_package_readmes(self.root, VERSION, [self.path, other])
+        for bad in (text, expected.replace(VERSION, "4.0.0"), expected.replace(";", "")):
+            with self.subTest(bad=bad):
+                zip_files(other, {"README.md": bad})
+                with self.assertRaisesRegex(ValueError, "other.nupkg"):
+                    VERIFY.verify_package_readmes(self.root, VERSION, [self.path, other])
+
     def test_portable_tool_with_explicit_digest_and_no_symbol_package(self):
         self.assertEqual(VERIFY.candidate(self.directory, VERSION), self.path)
         digest = hashlib.sha256(self.path.read_bytes()).hexdigest()

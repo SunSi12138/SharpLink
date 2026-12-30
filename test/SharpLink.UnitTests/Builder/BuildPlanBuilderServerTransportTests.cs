@@ -93,11 +93,10 @@ public sealed partial class BuildPlanBuilderTests
     }
 
     [Test]
-    public async Task NonLoopbackPlaintextShouldRequireExplicitOptIn()
+    public void NonLoopbackPlaintextShouldRequireExplicitOptIn()
     {
         var failure = Capture(() => CreateServerBuilder()
-            .UseTcp(0)
-            .ListenOn(IPAddress.Any)
+            .UseTcp(0, IPAddress.Any)
             .Build());
 
         Ensure(failure is InvalidOperationException &&
@@ -109,8 +108,7 @@ public sealed partial class BuildPlanBuilderTests
     public async Task NonLoopbackPlaintextShouldBuildAfterExplicitOptIn()
     {
         var unencryptedBuilder = CreateServerBuilder()
-            .UseTcp(0)
-            .ListenOn(IPAddress.Any)
+            .UseTcp(0, IPAddress.Any)
             .AllowUnencrypted()
             .AllowUnauthenticated();
         await using var unencryptedServer = unencryptedBuilder.Build();
@@ -127,9 +125,15 @@ public sealed partial class BuildPlanBuilderTests
             ServerCertificateSelectionCallback = static (_, _) => null!
         };
 
+        var failure = Capture(() => CreateServerBuilder()
+            .UseTransport(new SocketServerTransportListener(new IPEndPoint(IPAddress.Any, 0), tlsOptions: tlsOptions))
+            .Build());
+        Ensure(failure is InvalidOperationException &&
+               failure.Message.Contains("AllowUnauthenticated()", StringComparison.Ordinal),
+            "A supplied non-loopback TLS listener must still require authentication or an explicit opt-in.");
+
         var builder = CreateServerBuilder()
-            .UseTcp(0)
-            .ListenOn(IPAddress.Any)
+            .UseTcp(0, IPAddress.Any)
             .UseTls(tlsOptions)
             .AllowUnauthenticated();
 
@@ -139,7 +143,7 @@ public sealed partial class BuildPlanBuilderTests
 
     [Test]
 #pragma warning disable SYSLIB0040
-    public async Task NonLoopbackTlsWithNoEncryptionShouldRequireUnencryptedOptIn()
+    public void NonLoopbackTlsWithNoEncryptionShouldRequireUnencryptedOptIn()
     {
         var tlsOptions = new SslServerAuthenticationOptions
         {
@@ -148,8 +152,7 @@ public sealed partial class BuildPlanBuilderTests
         };
 
         var failure = Capture(() => CreateServerBuilder()
-            .UseTcp(0)
-            .ListenOn(IPAddress.Any)
+            .UseTcp(0, IPAddress.Any)
             .UseTls(tlsOptions)
             .AllowUnauthenticated()
             .Build());
@@ -161,25 +164,30 @@ public sealed partial class BuildPlanBuilderTests
 #pragma warning restore SYSLIB0040
 
     [Test]
-    public async Task EphemeralTcpShouldSupportChangingToAnyAddress()
+    public async Task EphemeralTcpShouldKeepTheOriginalAnyAddressEndpoint()
     {
         foreach (var external in new[] { false, true })
         {
-            var builder = CreateServerBuilder();
-            if (external)
-                builder.UseTransport(new SocketServerTransportListener(new IPEndPoint(IPAddress.Loopback, 0)));
-            else
-                builder.UseTcp(0);
-            var listener = builder.Transport!;
-            builder.ListenOn(IPAddress.Any).AllowUnencrypted().AllowUnauthenticated();
-
+            using var builder = CreateServerBuilder();
+            var listener = external
+                ? new SocketServerTransportListener(new IPEndPoint(IPAddress.Any, 0))
+                : builder.UseTcp(0, IPAddress.Any).Transport!;
             var bound = listener.LocalEndPoint as IPEndPoint;
-            Ensure(ReferenceEquals(listener, builder.Transport) && bound is not null && bound.Port != 0 &&
-                   bound.Address.Equals(IPAddress.Any),
-                "Both supplied and built-in TCP listeners must support rebinding an ephemeral port to Any.");
+            var port = bound?.Port ?? 0;
+            if (external)
+                builder.UseTransport(listener);
+            Ensure(bound is not null && port != 0 && bound.Address.Equals(IPAddress.Any),
+                "Both supplied and built-in TCP listeners must bind to Any immediately.");
+
+            builder.AllowUnencrypted().AllowUnauthenticated();
+            Ensure(ReferenceEquals(listener, builder.Transport),
+                "The builder must keep the configured listener.");
 
             await using var server = builder.Build();
             Ensure(server is not null, "ephemeral Any-address TCP must build after explicit opt-ins.");
+            Ensure(listener.LocalEndPoint is IPEndPoint endpoint &&
+                   endpoint.Port == port && endpoint.Address.Equals(IPAddress.Any),
+                "Building the server must preserve the original address and assigned port.");
         }
     }
 }

@@ -605,7 +605,7 @@ public sealed class SharpLinkClientRetryBehaviorTests
         Ensure(!await first.Connection.TryWaitForSentPacket(
             ProtocolV2FrameType.Request, TimeSpan.FromMilliseconds(100)), "rejected endpoint has no request");
 
-        client.UpdateRetryPolicy(RetryOptions(2, TimeSpan.Zero)).RequirePublished();
+        client.UpdateRetry(RetryOptions(2, TimeSpan.Zero)).RequirePublished();
         var deniesBothOnce = new RejectInitialAcquisitionsPolicy(denied: 2);
         client.UpdateEndpointAdmissionPolicy(deniesBothOnce).RequirePublished();
         var retry = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared: prepared).AsTask();
@@ -669,7 +669,7 @@ public sealed class SharpLinkClientRetryBehaviorTests
         Ensure(rejects.AcquireCount == 4 && rejects.ReportCount == 0,
             "rejected attempts never own a lease");
 
-        client.UpdateRetryPolicy(RetryOptions(2, TimeSpan.Zero)).RequirePublished();
+        client.UpdateRetry(RetryOptions(2, TimeSpan.Zero)).RequirePublished();
         var previousFailure = laterFailure;
         for (var i = 0; i < 2; i++)
         {

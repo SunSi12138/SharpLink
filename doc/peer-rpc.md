@@ -23,7 +23,7 @@ dotnet run --project samples/PeerRpc/PeerRpc.csproj
 
 ## 启用双向调用
 
-拨号端用 `SharpLinkClientBuilder.AddService<ISensor>(sensor)` 注册反向服务。监听端用 `SharpLinkServerBuilder.AddService<IHub>(hub)` 注册正向服务，再调用 `EnablePeerRpc()` 或 `OnPeerConnected(...)`。监听端配置 `UsePeerAuthenticator(...)`、`AddPeerInterceptor(...)`、`UsePeerInboundConcurrency(...)`、`UsePeerRetry(...)` 或 `UsePeerDeadlinePropagation()` 也会启用 Peer 协商。只在监听端调用 `AddService` 不会开启反向调用。
+拨号端用 `SharpLinkClientBuilder.AddService<ISensor>(sensor)` 注册反向服务。监听端用 `SharpLinkServerBuilder.AddService<IHub>(hub)` 注册正向服务，再调用 `EnablePeerRpc()` 或 `OnPeerConnected(...)`。监听端配置 `UsePeerAuthenticator(...)`、`AddPeerInterceptor(...)`、`UsePeerInboundConcurrency(...)` 或 `UsePeerRetry(...)` 也会启用 Peer 协商。只在监听端调用 `AddService` 不会开启反向调用。
 
 双方都启用后，[Protocol v3](protocol-v3.md) 才会协商反向调用能力。拨号端至少要注册一个反向服务，单独配置验证器或拦截器不会发起协商。只有一端启用时，仍可使用正向 RPC。监听端没有启用 Peer 时，访问 `server.Peers` 会抛出 `NotSupportedException`。
 
@@ -31,7 +31,7 @@ dotnet run --project samples/PeerRpc/PeerRpc.csproj
 
 监听端的反向客户端和拨号端的反向服务都按物理连接创建独立的运行时上下文，沿用本端的 `TimeProvider`、流控设置和 `MaxPooledDtoSnapshotBytes`。将预算设为 0 会同时关闭本端正向和反向的 DTO 快照留存。非零预算按上下文独立计算，池之间不共享额度。例如本端预算为 1 MiB，有两条反向连接时，正向上下文和两个反向上下文各有 1 MiB 的留存预算。正在使用的快照不计入留存预算。
 
-传给 `AddService(instance)` 的服务对象归应用所有。同一对象可能同时处理多条连接的回调。请确保它能并发使用，并在相关客户端停止、回调结束后再释放它。
+注册时请显式传入契约类型，例如 `AddService<ISensor>(new Sensor())`。省略类型参数时，编译器可能推断出实现类，运行时将找不到对应的生成契约。服务实例归应用所有。同一对象可能同时处理多条连接的回调。请确保它能并发使用，并在相关客户端停止、回调结束后再释放它。
 
 **先确认服务暴露范围。** 监听端使用 `AddService` 或启用 Peer 会关闭自动服务注册。以前依赖自动发现的服务需要逐个调用 `EnableService<T>()`、`ReplaceService<T>(...)` 或 `AddService<T>(...)`。拨号端只暴露显式添加的实例。传入的实例由应用管理，多个并发调用可能共享同一实例。
 
@@ -102,7 +102,7 @@ await foreach (var value in sensor.ReadAsync(cancellationToken))
 - 每次调用按顺序轮询符合条件的活跃会话。请复用端点或代理，多个代理共用同一端点的轮询位置。端点可以在设备连入前创建，服务契约需已收录在监听端启动时加载的生成清单中。
 - `peerId`、`tenantId` 和 `requiredScope` 与监听端验证的设备身份按大小写精确匹配。省略租户只匹配没有租户的身份。省略权限则不额外筛选 scope。同一身份的不同连接可能持有不同权限，需要特定权限时请明确指定。该筛选不代替设备端对中心身份的反向授权。
 - 每次选路都排除过期、排空和已关闭的连接。没有匹配项时，调用报 `Unavailable`。新连接就绪后，原代理可直接用于下一次调用。选择后如果绑定失败或连接断开，本次请求不会在其他连接上重试。
-- 输出流和双工流在调用方法时选定连接，延迟枚举也不改路。需要让多次调用固定在同一连接上时，用 `device.TryGetSession(out var session)` 选一次，再使用 `session.GetProxy<T>()`。必须回到发起请求的原会话时，仍按 `call.SessionId` 查找。跨连接传递父调用期限时，请显式传入 `call.ParentDeadline`。
+- 输出流和双工流在调用方法时选定连接，延迟枚举也不改路。需要让多次调用固定在同一连接上时，用 `device.TryGetSession(out var session)` 选一次，再使用 `session.GetProxy<T>()`。必须回到发起请求的原会话时，仍按 `call.SessionId` 查找。相同认证身份和租户的连接默认[共享父调用剩余时间](#让重入调用共享截止时间)。
 
 ## 元数据、取消与流
 
@@ -120,7 +120,7 @@ dialer.AddPeerInterceptor(SharpLinkInterceptorRegistration.ResponseMessages<int>
 
 物理会话代理与按身份选路的代理都使用选中连接的反向管道。多个连接可能并发使用同一个拦截器实例，实例中的可变状态需要同步。
 
-示例把正向调用的 `CancellationToken` 和 `call.ParentDeadline` 分别传给反向方法。前者传播取消，后者限制子调用的剩余时间。只传截止时间不会传递取消令牌。反向代理的单次请求响应调用（Unary）默认超时为 30 秒。方法上指定的超时会替代默认值，可以长于 30 秒。流式调用和 OneWay 默认不套用这个时长，需用方法超时、父调用截止时间或取消令牌限制等待。传入父调用截止时间后，子调用还受父调用剩余时间限制。
+示例把正向调用的 `CancellationToken` 和 `call.ParentDeadline` 分别传给反向方法。即使关闭自动继承，显式传入的父期限仍会限制子调用。取消令牌始终需要单独传递。反向代理的单次请求响应调用（Unary）默认超时为 30 秒。方法上指定的超时会替代默认值，可以长于 30 秒。流式调用和 OneWay 默认不套用这个时长，需用方法超时、父调用截止时间或取消令牌限制等待。
 
 反向调用支持单次响应、OneWay、输入流、输出流、双工流和多个具名输入流。用 `await foreach` 消费输出流，手动取得枚举器时应在提前退出时释放它。长时间运行的服务需要主动观察取消令牌。OneWay 没有业务完成确认。双向调用共享物理带宽和连接故障，避免让两个处理器持有同一把业务锁互相等待。
 
@@ -143,16 +143,17 @@ listener.UsePeerRetry(options =>
 
 ## 让重入调用共享截止时间
 
-4.1 新增 `UsePeerDeadlinePropagation()`。默认保持 4.0 的显式传递规则。端点可独立启用，只有本端处理器发出的嵌套调用受该选项约束。
+双向协商成功后，两端处理器发出的重入调用默认继承父调用的剩余时间。即使契约没有声明 `SharpLinkParentDeadline` 参数也会继承。入站请求未携带预算时，子调用沿用自己的超时策略。
+
+需要独立设置子调用的期限时，可在相应端点的 `Build` 之前关闭自动继承。再次传入 `true` 可恢复默认行为。此设置只影响本端发出的嵌套调用，单独配置不会启用 Peer 协商或改变服务注册。
 
 ```csharp
-// 在 Build 之前配置，双方仍需各自注册要暴露的服务。
-listener.UsePeerDeadlinePropagation();
-dialer.UsePeerDeadlinePropagation();
+listener.UsePeerDeadlinePropagation(false); // 中心处理请求时，反调设备不自动沿用父期限。
+dialer.UsePeerDeadlinePropagation(false);   // 设备处理回调时，再次调用中心不自动沿用父期限。
 ```
 
 - 监听端通过原会话反调时自动继承剩余时间。通过同一监听端的另一条连接反调时，只有双方都经过认证、`Subject` 非空白且 `Subject` 与 `TenantId` 分别完全相同才继承。身份比较区分大小写，取自连接认证结果。作用域仍由代理选路和服务授权分别检查。匿名会话互相隔离。
-- 拨号端的反向处理器通过同一个客户端实例发起新调用时，自动继承剩余时间。使用连接池时，普通代理仍按原策略选路。需要区分不同监听端的预算时，请使用独立的客户端实例。只配置此选项不会暴露拨号端服务。
+- 拨号端的反向处理器通过同一个客户端实例发起新调用时，自动继承剩余时间。使用连接池时，普通代理仍按原策略选路。需要区分不同监听端的预算时，请使用独立的客户端实例。
 - 运行时取自动继承的截止时间、显式 `call.ParentDeadline` 和本次调用选定超时中最早的期限。例如设备给请求 20 秒，中心处理 2 秒再反调，设备收到的预算最多 18 秒。设备又处理 3 秒再调用中心，最多剩 15 秒。延迟枚举输出流也消耗预算。根调用没有截止时间时，需设置方法或客户端超时才能保证有界等待。
 - 自动继承跟随 .NET 的 `ExecutionContext`，在处理器及其流执行结束后失效。手动切到不传递执行上下文的工作队列时，请继续显式传递 `call.ParentDeadline`。取消令牌、凭据和元数据始终由调用方单独处理。
 

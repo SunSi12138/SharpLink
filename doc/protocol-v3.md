@@ -197,7 +197,7 @@ var orders = client.GetProxy<IOrders>();
 
 ### 标志、元数据和错误
 
-- `HasTimeBudget (0x04)` 表示携带 int64 剩余时间，单位为 .NET tick。传递相对时长可以避免依赖两端时钟同步。嵌套调用要沿用父期限时，显式传递 `ParentDeadline`。
+- `HasTimeBudget (0x04)` 表示携带 int64 剩余时间，单位为 .NET tick。传递相对时长可以避免依赖两端时钟同步。普通调用可显式传递 `ParentDeadline`。4.1 中，[Peer 重入调用](peer-rpc.md)默认继承剩余时间，关闭自动继承后仍能显式传递。
 - `HasMetadata (0x08)` 表示存在元数据块。外层以 int32 指定块长度，块内条目数与每段 UTF-8 键值的长度使用 varuint32。服务端用 `SetResponseHeaders` 或 `SetResponseTrailers` 写入。客户端拦截器先调用 `next.Observe()`，在响应或输出流完成后分别读取对应字段。
 - `Cancellable (0x20)` 表示调用可取消。`OneWay (0x40)` 和 `HasReturn (0x80)` 互斥。OneWay 没有业务响应，本地提交成功不能证明远端已完成。
 - `Error (0x01)` 使用 `code:uint16 + detailCode:uint16 + messageLength:varuint32 + UTF-8 message`。发送端按 UTF-8 边界截断消息时设置 `Truncated (0x02)`。业务分支应读取错误码和细分码。详见[错误详情](error-details.md)。

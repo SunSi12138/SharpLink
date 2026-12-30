@@ -73,7 +73,7 @@
 
 | 归属 | 范围 |
 | --- | --- |
-| 配置入口 | Client Builder：`UseRpcSessionFlush`、`UseTransport`；Server Builder：`ListenOn`、`UseRpcSessionFlush`、`UseTransport`；Client transport 扩展：`UseNamedPipe`、`UseTcp` ×2、`UseUds`、`UseAnonymousPipe`、`UseSharedMemory`；Server transport 扩展：`UseNamedPipe`、`UseTcp` ×4、`UseUds`、`UseAnonymousPipe`、`UseSharedMemory`；Client endpoint factory：`NamedPipes`、`SharedMemory`、`Sockets` ×2 |
+| 配置入口 | Client Builder：`UseRpcSessionFlush`、`UseTransport`；Server Builder：`UseRpcSessionFlush`、`UseTransport`；Client transport 扩展：`UseNamedPipe`、`UseTcp` ×2、`UseUds`、`UseAnonymousPipe`、`UseSharedMemory`；Server transport 扩展：`UseNamedPipe`、`UseTcp` ×4、`UseUds`、`UseAnonymousPipe`、`UseSharedMemory`；Client endpoint factory：`NamedPipes`、`SharedMemory`、`Sockets` ×2 |
 | Options/Policy 实例属性 | `SharpLinkFlowControlOptions`：`MaxPreCreditSerializedBytes`、`MaxSendQueueBytes`；`SocketTransportOptions`（全部 7 项）；`NamedPipeTransportOptions`（全部 1 项）；`SharedMemoryTransportOptions`（全部 3 项） |
 | 在线能力接口 | `ISharpLinkRpcSessionFlushControl` |
 
@@ -165,7 +165,7 @@
 
 - 每个调用方向独立维护一条有序链。反向管道在构建时配置。`TryReplaceInterceptors` 按整链替换，包括移除现有的逐消息项和停用项。要保留其他项，通过 `ISharpLinkTypedInterceptorRegistryProvider.TypedInterceptors` 获取注册表按 ID 编辑。详见[生命周期与调用快照](configuration-lifetimes.md#三逻辑调用及物理尝试)和[整链替换结果](control-plane-results.md#live-replacement-of-the-original-interceptor-chain)。旧版双链的历史资料见 [#1254](https://github.com/SunSi12138/SharpLink/pull/1254)。
 - 默认代理按需绑定，严格代理禁止调用时补做绑定。均衡代理可在首次成功准备后跟踪新连接，`AutoPrepareNewConnections` 要求同时启用 `BalancePreparedEndpoints`。`WaitForReconnect` 默认关闭，仅适用于自动绑定。等待使用原调用预算，已经发出的请求不会重放。代理请求元数据独立保留。详见[代理和准备](calls-and-streaming.md#获取代理与首次调用)。
-- 嵌套调用默认显式传父期限。Peer RPC 可选择[自动继承剩余时间](peer-rpc.md#让重入调用共享截止时间)。服务端通过注入的 `SharpLinkCallContextValue` 写响应元数据，客户端用 `next.Observe()` 取得观察对象。详见[显式调用上下文与子调用](calls-and-streaming.md#显式调用上下文与子调用)及[响应元数据](calls-and-streaming.md#响应元数据)。
+- Peer 重入调用默认[自动继承剩余时间](peer-rpc.md#让重入调用共享截止时间)，其他嵌套调用需显式传入父期限。服务端通过注入的 `SharpLinkCallContextValue` 写响应元数据，客户端用 `next.Observe()` 取得观察对象。详见[显式调用上下文与子调用](calls-and-streaming.md#显式调用上下文与子调用)及[响应元数据](calls-and-streaming.md#响应元数据)。
 
 ## f10: 日志、Telemetry detail、支持快照
 

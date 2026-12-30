@@ -1,6 +1,6 @@
 # 传输与部署
 
-SharpLink 4.0 的内置传输共用 `SharpLink.Abstractions.ITransportConnection` 和 [Protocol v3](protocol-v3.md)。连接两端都要使用 v3，握手不会回退到旧协议。传输只负责交付有序字节，帧解析、心跳和 RPC 生命周期由框架处理。
+SharpLink 的内置传输共用 `SharpLink.Abstractions.ITransportConnection` 和 [Protocol v3](protocol-v3.md)。连接两端都要使用 v3，握手不会回退到旧协议。传输只负责交付有序字节，帧解析、心跳和 RPC 生命周期由框架处理。
 
 ## TCP 与 TLS
 
@@ -32,7 +32,9 @@ clientBuilder
     .UseAuthenticator(clientAuthenticator);
 ```
 
-`UseTcp(port)` 默认绑定 `IPAddress.Loopback`。已知地址时，服务端用 `UseTcp(port, address)` 直接绑定。需要调整已有 TCP 监听器的地址时，用 `ListenOn(IPAddress.Any)` 或 `ListenOn(IPAddress.Loopback)`。改址会重新绑定，端口设为 0 时请在最后一次改址后读取 `Transport.LocalEndPoint`。客户端的 `UseTcp(string ip, int port)` 及其 TLS 重载接收 IP 地址字符串。需要按 DNS 名解析时，请使用 [`UseDnsEndpoints`](resilience.md#动态解析器与-dns)。
+`UseTcp(port)` 默认监听 `IPAddress.Loopback`。监听其他地址时，用 `UseTcp(port, address)` 直接绑定最终地址。应用也可以用 `new SocketServerTransportListener(new IPEndPoint(address, port))` 创建监听器，再将它交给 `UseTransport`。构建器会沿用已绑定的套接字。端口传 0 时，系统在绑定时分配端口。请在 `Build()` 前从 `serverBuilder.Transport!.LocalEndPoint` 读取实际端点。
+
+客户端的 `UseTcp(string ip, int port)` 及其 TLS 重载接收 IP 地址字符串。需要按 DNS 名解析时，请使用 [`UseDnsEndpoints`](resilience.md#动态解析器与-dns)。
 
 非回环地址上的内置 TCP 监听器在 `Build()` 时分别检查强制 TLS 加密和必需应用认证。缺少强制加密时需要显式调用 `AllowUnencrypted()`，缺少必需应用认证时需要显式调用 `AllowUnauthenticated()`。跨主机部署请优先采用上面的配置。启用 [Peer RPC](peer-rpc.md) 时正反两个方向共享同一条 TLS 连接，应用身份分别认证。另见[安全配置](security.md)。
 

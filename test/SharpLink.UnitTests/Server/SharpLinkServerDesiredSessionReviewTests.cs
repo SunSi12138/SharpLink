@@ -154,6 +154,21 @@ public sealed class SharpLinkServerDesiredSessionReviewTests
                result.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation,
             "custom ISharpLinkServer should receive explicit unsupported result");
 
+        var cancelled = new CancellationToken(canceled: true);
+        var publication = server.TryPublishDesiredSessionAsync(valid, cancellationToken: cancelled);
+        Ensure(publication.IsCanceled, "a pre-cancelled publication should not require a server capability");
+        try
+        {
+            await publication;
+            throw new InvalidOperationException("Expected cancellation.");
+        }
+        catch (OperationCanceledException error)
+        {
+            Ensure(error.CancellationToken == cancelled, "publication should preserve the caller's cancellation token");
+        }
+        await EnsureThrows<ArgumentOutOfRangeException>(async () =>
+            await server.TryPublishDesiredSessionAsync(valid, (SharpLinkSessionRolloutMode)byte.MaxValue, cancelled));
+
         await EnsureThrows<ArgumentNullException>(async () => await server.TryPublishDesiredSessionAsync(null!));
         await EnsureThrows<ArgumentOutOfRangeException>(async () =>
             await server.TryPublishDesiredSessionAsync(valid, (SharpLinkSessionRolloutMode)byte.MaxValue));

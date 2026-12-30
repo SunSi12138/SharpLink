@@ -210,7 +210,7 @@ README 只负责把第一次 RPC 跑通。完整语义以这些文档为准：
 - 日志、Activity 与 Meter：[`doc/observability.md`](doc/observability.md)
 - 多集群与动态模块：[`doc/dynamic-modules-and-multicluster.md`](doc/dynamic-modules-and-multicluster.md)
 - 资源限制与调优：[`doc/limits-and-tuning.md`](doc/limits-and-tuning.md)、[容量与驻留](doc/resource-capacity-and-retention.md)
-- 故障排查 / 迁移：[`doc/troubleshooting.md`](doc/troubleshooting.md)、[`doc/migration.md`](https://github.com/SunSi12138/SharpLink/blob/main/doc/migration.md)
+- 故障排查 / 迁移：[`doc/troubleshooting.md`](doc/troubleshooting.md)、[`doc/migration.md`](doc/migration.md)
 - [架构](doc/architecture.md)、[Protocol v3](doc/protocol-v3.md)、[同一连接的双向回调](doc/peer-rpc.md)、[版本迁移](doc/migration.md)
 
 ## Developer / repository build

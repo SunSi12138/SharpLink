@@ -9,7 +9,7 @@ namespace SharpLink.Client
         public static System.Threading.Tasks.ValueTask StopPeerGracefullyAsync(this SharpLink.Abstractions.ISharpLinkClient client, System.TimeSpan gracefulTimeout, System.Threading.CancellationToken cancellationToken = default) { }
         public static SharpLink.Client.SharpLinkClientBuilder UsePeerAdmissionControl(this SharpLink.Client.SharpLinkClientBuilder builder, System.Action<SharpLink.Server.SharpLinkAdmissionControlOptions> configure) { }
         public static SharpLink.Client.SharpLinkClientBuilder UsePeerAuthenticator(this SharpLink.Client.SharpLinkClientBuilder builder, SharpLink.Abstractions.ISharpLinkServerAuthenticator authenticator) { }
-        public static SharpLink.Client.SharpLinkClientBuilder UsePeerDeadlinePropagation(this SharpLink.Client.SharpLinkClientBuilder builder) { }
+        public static SharpLink.Client.SharpLinkClientBuilder UsePeerDeadlinePropagation(this SharpLink.Client.SharpLinkClientBuilder builder, bool enabled) { }
         public static SharpLink.Client.SharpLinkClientBuilder UsePeerInboundConcurrency(this SharpLink.Client.SharpLinkClientBuilder builder, int maxConcurrentCallsPerPeer, int maxActivePeers = 1024) { }
     }
 }
@@ -123,7 +123,6 @@ namespace SharpLink.Server
             where TContract :  class, SharpLink.Sdk.IService { }
         public SharpLink.Server.SharpLinkServerBuilder ExcludeService<TContract>()
             where TContract :  class, SharpLink.Sdk.IService { }
-        public SharpLink.Server.SharpLinkServerBuilder ListenOn(System.Net.IPAddress address) { }
         public SharpLink.Server.SharpLinkServerBuilder OnPeerConnected(System.Func<SharpLink.Abstractions.IPeerSession, System.Threading.Tasks.ValueTask> callback) { }
         public SharpLink.Server.SharpLinkServerBuilder ReplaceService<TContract>(TContract instance)
             where TContract :  class, SharpLink.Sdk.IService { }
@@ -140,7 +139,7 @@ namespace SharpLink.Server
         public SharpLink.Server.SharpLinkServerBuilder UseHeartbeatTimeout(System.TimeSpan timeout) { }
         public SharpLink.Server.SharpLinkServerBuilder UseLoggerFactory(Microsoft.Extensions.Logging.ILoggerFactory loggerFactory) { }
         public SharpLink.Server.SharpLinkServerBuilder UsePeerAuthenticator(SharpLink.Abstractions.ISharpLinkClientAuthenticator authenticator) { }
-        public SharpLink.Server.SharpLinkServerBuilder UsePeerDeadlinePropagation() { }
+        public SharpLink.Server.SharpLinkServerBuilder UsePeerDeadlinePropagation(bool enabled) { }
         public SharpLink.Server.SharpLinkServerBuilder UsePeerInboundConcurrency(int maxConcurrentCallsPerPeer, int maxActivePeers = 1024) { }
         public SharpLink.Server.SharpLinkServerBuilder UsePeerRetry(System.Action<SharpLink.Client.SharpLinkRetryOptions>? configure = null) { }
         public SharpLink.Server.SharpLinkServerBuilder UseProtocol(System.Action<SharpLink.Runtime.SharpLinkProtocolOptions> configure) { }

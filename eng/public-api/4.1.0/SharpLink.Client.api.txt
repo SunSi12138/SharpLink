@@ -109,7 +109,7 @@ namespace SharpLink.Client
         public static SharpLink.SharpLinkRuntimeConfigurationUpdateResult UpdateReconnectPolicy(this SharpLink.Abstractions.ISharpLinkClient client, SharpLink.Abstractions.SharpLinkReconnectPolicy policy) { }
         public static SharpLink.SharpLinkRuntimeConfigurationUpdateResult UpdateRequestCompressionPolicy(this SharpLink.Abstractions.ISharpLinkClient client, SharpLink.Abstractions.SharpLinkCompressionSendPolicy policy) { }
         public static SharpLink.SharpLinkRuntimeConfigurationUpdateResult UpdateRequestTimeout(this SharpLink.Abstractions.ISharpLinkClient client, System.TimeSpan timeout) { }
-        public static SharpLink.SharpLinkRuntimeConfigurationUpdateResult UpdateRetryPolicy(this SharpLink.Abstractions.ISharpLinkClient client, SharpLink.Abstractions.ISharpLinkRetryOptions options) { }
+        public static SharpLink.SharpLinkRuntimeConfigurationUpdateResult UpdateRetry(this SharpLink.Abstractions.ISharpLinkClient client, SharpLink.Abstractions.ISharpLinkRetryOptions options) { }
         public static SharpLink.SharpLinkRuntimeConfigurationUpdateResult UpdateRetryPolicy(this SharpLink.Abstractions.ISharpLinkClient client, SharpLink.Abstractions.ISharpLinkRetryPolicy policy) { }
         public static SharpLink.SharpLinkRuntimeConfigurationUpdateResult UpdateRetryPolicy(this SharpLink.Abstractions.ISharpLinkClient client, SharpLink.Abstractions.ISharpLinkRetryPolicy policy, SharpLink.Abstractions.ISharpLinkRetryOptions limits) { }
     }

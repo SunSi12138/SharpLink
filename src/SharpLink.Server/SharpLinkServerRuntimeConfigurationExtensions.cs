@@ -7,7 +7,11 @@ namespace SharpLink.Server;
 /// </remarks>
 public static class SharpLinkServerRuntimeConfigurationExtensions
 {
-    /// <summary>Attempts to replace the server interceptor generation.</summary>
+    /// <summary>Attempts to replace the entire interceptor chain with Around interceptors.</summary>
+    /// <remarks>
+    /// On built-in endpoints this also removes request, response and per-message registrations.
+    /// To change one interceptor while preserving the other stages, edit the typed registry by ID.
+    /// </remarks>
     public static SharpLinkRuntimeConfigurationUpdateResult TryReplaceInterceptors(
         this ISharpLinkServer server,
         IEnumerable<ISharpLinkInterceptor> interceptors)
@@ -101,7 +105,8 @@ public static class SharpLinkServerRuntimeConfigurationExtensions
     /// <remarks>
     /// Lifecycle closure and unsupported custom implementations are structured outcomes. Invalid
     /// configuration, caller cancellation, generation exhaustion, and internal invariants remain exceptions.
-    /// Caller cancellation stops only this wait; it does not cancel an already-started server-owned rollout.
+    /// A pre-cancelled token cancels the wait after common argument validation and before capability lookup.
+    /// Later cancellation stops only this wait. A server-owned rollout already in progress continues.
     /// </remarks>
     public static ValueTask<SharpLinkServerDesiredSessionPublicationResult> TryPublishDesiredSessionAsync(
         this ISharpLinkServer server,
@@ -122,6 +127,9 @@ public static class SharpLinkServerRuntimeConfigurationExtensions
         }
 
         ArgumentNullException.ThrowIfNull(server);
+        if (cancellationToken.IsCancellationRequested)
+            return ValueTask.FromCanceled<SharpLinkServerDesiredSessionPublicationResult>(cancellationToken);
+
         return server is ISharpLinkServerDesiredSessionControl runtime
             ? runtime.TryPublishDesiredSessionAsync(configuration, rolloutMode, cancellationToken)
             : ValueTask.FromResult(SharpLinkServerDesiredSessionPublicationResult.Failure(

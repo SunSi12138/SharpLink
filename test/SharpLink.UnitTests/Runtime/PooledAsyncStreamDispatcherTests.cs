@@ -75,6 +75,96 @@ public class PooledAsyncStreamDispatcherTests
     }
 
     [Test]
+    public async Task PeerStreamWakeCannotWaitForNextCodecOrResumeOnTheReader()
+    {
+        PooledAsyncStreamDispatcher<ReferenceItem>.ClearPoolForTests();
+        using var delivered = new ManualResetEventSlim();
+        var decoded = 0;
+        var progress = new PeerStreamReadProgress();
+        var dispatcher = PooledAsyncStreamDispatcher<ReferenceItem>.Rent(default,
+            new ReferenceItemCodec(beforeDeserialize: () =>
+            {
+                if (++decoded == 3)
+                    Ensure(delivered.Wait(RaceCoordinationTimeout),
+                        "the previous item must wake its consumer even when the next codec blocks");
+            }));
+        dispatcher.PeerReadProgress = progress;
+        var reader = dispatcher.GetAsyncEnumerator();
+        progress.Report(256);
+        await dispatcher.DispatchAsync(Payload);
+        Ensure(await reader.MoveNextAsync(), "missing initial item");
+
+        var consumerThread = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await Task.Run(() =>
+        {
+            var pending = reader.MoveNextAsync().ConfigureAwait(false).GetAwaiter();
+            Ensure(!pending.IsCompleted, "a stale progress hint must fall back to an actual wait");
+            pending.UnsafeOnCompleted(() =>
+            {
+                try
+                {
+                    Ensure(pending.GetResult(), "unexpected EOF");
+                    consumerThread.SetResult(Environment.CurrentManagedThreadId);
+                }
+                catch (Exception failure) { consumerThread.SetException(failure); }
+                finally { delivered.Set(); }
+            });
+        }).WaitAsync(RaceCoordinationTimeout);
+
+        var producerThread = await Task.Factory.StartNew(async () =>
+        {
+            var thread = Environment.CurrentManagedThreadId;
+            progress.Report(192);
+            await dispatcher.DispatchAsync(Payload);
+            progress.Report(128);
+            await dispatcher.DispatchAsync(Payload);
+            return thread;
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default).Unwrap()
+            .WaitAsync(RaceCoordinationTimeout);
+        Ensure(await consumerThread.Task != producerThread, "the reader ran the consumer inline");
+        dispatcher.Complete(exception: null);
+        Ensure(await reader.MoveNextAsync() && !await reader.MoveNextAsync(), "tail delivery changed");
+        await reader.DisposeAsync();
+        Ensure(!dispatcher.HasRetainedReferencesForTests, "a pooled dispatcher retained the progress hint");
+        PooledAsyncStreamDispatcher<ReferenceItem>.ClearPoolForTests();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task StalePeerReadProgressCannotMaskCancellationOrRemoteError(bool cancel)
+    {
+        PooledAsyncStreamDispatcher<ReferenceItem>.ClearPoolForTests();
+        using var source = new CancellationTokenSource();
+        var dispatcher = PooledAsyncStreamDispatcher<ReferenceItem>.Rent(default, new ReferenceItemCodec());
+        var progress = new PeerStreamReadProgress();
+        progress.Report(4096);
+        dispatcher.PeerReadProgress = progress;
+        var reader = dispatcher.GetAsyncEnumerator(source.Token);
+        await dispatcher.DispatchAsync(Payload);
+        Ensure(await reader.MoveNextAsync(), "missing initial item");
+        var pending = reader.MoveNextAsync().AsTask();
+        Ensure(!pending.IsCompleted, "a read hint is not an item");
+        var error = new InvalidOperationException("remote error");
+        if (cancel)
+            source.Cancel();
+        else
+            dispatcher.Complete(error);
+        var failure = await CaptureFailureAsync(pending.WaitAsync(RaceCoordinationTimeout));
+        Ensure(cancel ? failure is OperationCanceledException : ReferenceEquals(failure, error),
+            "the waiter lost its original terminal cause");
+        await reader.DisposeAsync();
+        Ensure(!dispatcher.HasRetainedReferencesForTests, "pool return must drop all progress references");
+
+        var next = PooledAsyncStreamDispatcher<ReferenceItem>.Rent(default, new ReferenceItemCodec());
+        Ensure(ReferenceEquals(dispatcher, next) && next.PeerReadProgress is null,
+            "a fresh lease inherited its previous connection's progress hint");
+        next.Complete(exception: null);
+        await next.DisposeAsync();
+        PooledAsyncStreamDispatcher<ReferenceItem>.ClearPoolForTests();
+    }
+
+    [Test]
     public async Task ConsumerCancellationTokenShouldNotMaskLeaseCancellation()
     {
         PooledAsyncStreamDispatcher<ReferenceItem>.ClearPoolForTests();

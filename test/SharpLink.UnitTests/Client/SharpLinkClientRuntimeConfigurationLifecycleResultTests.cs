@@ -95,7 +95,7 @@ public sealed class SharpLinkClientRuntimeConfigurationLifecycleResultTests
                 "heartbeat partial publication uses the same open lifecycle and preserves the other value");
 
             var retry = (ISharpLinkClientRetryControl)client;
-            client.UpdateRetryPolicy(new SharpLinkRetryOptions { MaxAttempts = 2 }).RequirePublished();
+            client.UpdateRetry(new SharpLinkRetryOptions { MaxAttempts = 2 }).RequirePublished();
             Ensure(retry.GetRetryPolicySnapshot().Kind == SharpLinkRetryPolicyKind.BuiltIn &&
                    retry.DisableRetry().Succeeded &&
                    retry.GetRetryPolicySnapshot().Kind == SharpLinkRetryPolicyKind.Disabled,

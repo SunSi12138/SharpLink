@@ -11,6 +11,7 @@ internal enum ServerConnectionLifecycleState : byte
 /// <summary>Owns all mutable server state associated with one physical RPC connection.</summary>
 internal sealed partial class ServerConnectionState
 {
+    internal PeerStreamDispatchQueue? PeerStreamQueue;
     private readonly CancellationTokenSource _connectionCancellation;
     private readonly CancellationToken _connectionToken;
     private readonly TimeProvider _timeProvider;

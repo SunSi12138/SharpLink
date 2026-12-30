@@ -14,7 +14,8 @@ internal sealed class PeerEndpointPlan<TOptions>(
 // never load a server assembly or construct a listener, admission controller or registry.
 internal interface IClientPeerHost
 {
-    PeerDeadlinePropagation? Deadlines { get; }
+    bool HasServices { get; }
+    bool PropagateDeadlines { get; }
     ContractBind[] Describe(ISharpLinkClient client);
     Task ServeAsync(ReversePeerTransport transport, FixedGeneratedManifestSource manifests,
         ILoggerFactory loggerFactory, CancellationToken cancellationToken);
@@ -35,22 +36,18 @@ internal sealed partial class SharpLinkClient
 
     internal PeerEndpointPlan<IClientPeerHost>? PeerHostPlan { get; set; }
     internal IClientPeerHost? PeerHost => PeerHostPlan?.Options;
-    internal PeerDeadlinePropagation? PeerDeadlines { get; set; }
+    internal PeerDeadlinePropagation? PeerDeadlines;
     internal PeerTransportRole? TelemetryTransportRole { get; set; }
-
-    private void ConfigurePeerSession(RpcSession session, IClientPeerHost host)
-    {
-        var services = host.Describe(this);
-        if (services.Length == 0)
-            return;
-        session.PeerDeadlines = host.Deadlines;
-        session.OfferPeerRpc(services);
-    }
 
     private void StartPeerHost(RpcSession session)
     {
         if (PeerHostPlan is { } plan && session.OpenReverseTransport() is { } reverse)
+        {
+            if (plan.Options.PropagateDeadlines)
+                session.PeerDeadlines = LazyInitializer.EnsureInitialized(
+                    ref PeerDeadlines, static () => new PeerDeadlinePropagation());
             TrackFrameworkTask(RunPeerHostAsync(plan, reverse), "ReversePeerServer");
+        }
     }
 
     internal async Task DrainPeerCallsAsync(CancellationToken ct)

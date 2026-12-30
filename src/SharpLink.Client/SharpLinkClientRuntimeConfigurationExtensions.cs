@@ -7,7 +7,11 @@ namespace SharpLink.Client;
 /// </remarks>
 public static class SharpLinkClientRuntimeConfigurationExtensions
 {
-    /// <summary>Attempts to replace the runtime interceptor generation.</summary>
+    /// <summary>Attempts to replace the entire interceptor chain with Around interceptors.</summary>
+    /// <remarks>
+    /// On built-in endpoints this also removes request, response and per-message registrations.
+    /// To change one interceptor while preserving the other stages, edit the typed registry by ID.
+    /// </remarks>
     public static SharpLinkRuntimeConfigurationUpdateResult TryReplaceInterceptors(
         this ISharpLinkClient client,
         IEnumerable<ISharpLinkInterceptor> interceptors)
@@ -40,19 +44,19 @@ public static class SharpLinkClientRuntimeConfigurationExtensions
             : Unsupported(nameof(DisableRequestTimeout));
     }
 
-    /// <summary>Attempts to publish the built-in retry policy.</summary>
-    public static SharpLinkRuntimeConfigurationUpdateResult UpdateRetryPolicy(
+    /// <summary>Attempts to publish the built-in retry policy using a copy of the supplied options.</summary>
+    public static SharpLinkRuntimeConfigurationUpdateResult UpdateRetry(
         this ISharpLinkClient client,
         ISharpLinkRetryOptions options)
     {
         ArgumentNullException.ThrowIfNull(client);
         ArgumentNullException.ThrowIfNull(options);
         return client is ISharpLinkClientRetryControl runtime
-            ? runtime.UpdateRetryPolicy(SharpLinkClient.ClientRetrySettings.CopyValidated(options))
-            : Unsupported(nameof(UpdateRetryPolicy));
+            ? runtime.UpdateRetry(SharpLinkClient.ClientRetrySettings.CopyValidated(options))
+            : Unsupported(nameof(UpdateRetry));
     }
 
-    /// <summary>Attempts to publish a custom retry policy with default limits.</summary>
+    /// <summary>Attempts to publish a custom retry policy with the default limit of three attempts.</summary>
     public static SharpLinkRuntimeConfigurationUpdateResult UpdateRetryPolicy(
         this ISharpLinkClient client,
         ISharpLinkRetryPolicy policy)
@@ -64,7 +68,10 @@ public static class SharpLinkClientRuntimeConfigurationExtensions
             : Unsupported(nameof(UpdateRetryPolicy));
     }
 
-    /// <summary>Attempts to publish a custom retry policy with explicit limits.</summary>
+    /// <summary>Attempts to publish a custom retry policy with an explicit attempt limit.</summary>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="client"/>, <paramref name="policy"/> or <paramref name="limits"/> is null.
+    /// </exception>
     public static SharpLinkRuntimeConfigurationUpdateResult UpdateRetryPolicy(
         this ISharpLinkClient client,
         ISharpLinkRetryPolicy policy,
