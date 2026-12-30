@@ -241,6 +241,73 @@ public sealed class SharpLinkClientLifecycleReadinessDrainTests
     }
 
     [Test]
+    public async Task LegacyGoAwayIsOnlyAnArrivalHintAndMustDrainAllRegisteredCalls()
+    {
+        var transport = new TestClientTransportFactory();
+        await using var client = ClientBuilderTestHelper.Build(transport);
+        await client.ConnectAsync();
+        var ready = (ClientConnection[])typeof(SharpLinkClient)
+            .GetField("_readyConnections", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client)!;
+        var peer = ready[0];
+        Ensure((peer.Session.NegotiatedCapabilities & ProtocolV2Capabilities.GoAwayRequestBound) == 0,
+            "legacy peer did not negotiate an enforced upper bound");
+        var result = peer.PendingCalls.Rent<int>(out var id).AsValueTask().AsTask();
+        await InjectGoAwayAsync(transport.Connection);
+        await transport.Connection.InjectInt32ResponseAsync(id, 42);
+        Ensure(await result.WaitAsync(TimeSpan.FromSeconds(3)) == 42,
+            "an arrival hint of zero cannot discard the subsequent response");
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task LegacyManifestAfterGoAwayIsValidatedWithoutPublishing(bool malformed)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ct = guard.Token;
+        var transport = new SequenceClientTransportFactory();
+        await using var client = ClientBuilderTestHelper.Build(transport);
+        await client.ConnectAsync(ct);
+        var wire = await transport.WaitForConnectionAsync(0);
+        const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
+        var ready = (ClientConnection[])typeof(SharpLinkClient).GetField("_readyConnections", fields)!
+            .GetValue(client)!;
+        var peer = ready[0];
+        var pending = peer.PendingCalls.Rent<int>(out var id).AsValueTask().AsTask();
+        await InjectGoAwayAsync(wire);
+        using var payload = new PooledByteBufferWriter();
+        ProtocolV2ContractManifestCodec.Write(payload,
+            new ProtocolV2ContractManifest(1, [new(8101, new RpcHash128(3, 4))]), new SharpLinkProtocolOptions());
+        if (malformed)
+            payload.WrittenSpan[^16..].Clear(); // Keep the frame shape valid but erase its assembly hash.
+        await wire.InjectFrameAsync(ProtocolV2FrameType.ContractManifest, ProtocolV2FrameFlags.None,
+            0, payload.WrittenMemory, ct);
+        if (malformed)
+        {
+            var failure = await CaptureSharpLinkExceptionAsync(pending.WaitAsync(ct));
+            Ensure(failure.Code == SharpLinkErrorCode.ProtocolViolation,
+                "the original reader must still reject an invalid manifest entry");
+            return;
+        }
+
+        // The pong proves the reader processed the update while the registered
+        // call still pins this session, even if a replacement has connected.
+        await wire.InjectFrameAsync(ProtocolV2FrameType.Ping, ProtocolV2FrameFlags.None, 0,
+            new byte[sizeof(long)], ct);
+        await wire.WaitForSentPacket(ProtocolV2FrameType.Pong).WaitAsync(ct);
+        var gate = (Lock)typeof(SharpLinkClient).GetField("_remoteContractManifestGate", fields)!.GetValue(client)!;
+        lock (gate)
+        {
+            var manifests = (Dictionary<RpcSession, ProtocolV2ContractManifest>)typeof(SharpLinkClient)
+                .GetField("_remoteContractManifests", fields)!.GetValue(client)!;
+            Ensure(peer.Session.IsDraining && manifests[peer.Session].Generation == 0,
+                "a validated late snapshot cannot change published contract readiness");
+        }
+        await wire.InjectInt32ResponseAsync(id, 42, ct);
+        Ensure(await pending.WaitAsync(ct) == 42, "the earlier registered call still receives its response");
+    }
+
+    [Test]
     public async Task GoAwayShouldDrainOnlyItsConnectionAndRefillMinimumPool()
     {
         var transport = new SequenceClientTransportFactory();

@@ -326,6 +326,84 @@ public sealed partial class DynamicEndpointIntegrationTests
 
     [Test]
     [NotInParallel]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task AutoPrepareShouldFollowASharedBalancedRoute(bool createAfterFirstCall)
+    {
+        var clock = new ManualTimeProvider();
+        await using var first = await TcpServerScope.StartAsync("first", clock);
+        await using var second = await TcpServerScope.StartAsync("second", clock);
+        var one = Endpoint("first", first.Port, "blue");
+        var resolver = new ControllableResolver(new SharpLinkEndpointSnapshot(1, [one]));
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout().UseTimeProvider(clock)
+            .UseReconnectPolicy(RefillPolicy)
+            .DisableImplicitContractBinding()
+            .UseEndpointResolver(resolver, SharpLinkTransportFactories.Sockets())
+            .UseEndpointSelector(new IdSelector("second"))
+            .Build();
+        var implementation = (SharpLinkClient)client;
+        var timeout = TimeSpan.FromSeconds(4);
+        var options = new RpcProxyOptions { BalancePreparedEndpoints = true, AutoPrepareNewConnections = true };
+        var plain = client.CreateProxy<IConnectionBehaviorService>(new RpcProxyOptions { BalancePreparedEndpoints = true });
+        var automatic = createAfterFirstCall ? null : client.CreateProxy<IConnectionBehaviorService>(options);
+        await client.ConnectAsync();
+        Ensure(implementation.GetAutomaticSiteForTesting<IConnectionBehaviorService>() is null,
+            "creating a proxy and connecting do not prepare the contract");
+        Ensure(await plain.Service.GetEndpointIdAsync().AsTask().WaitAsync(timeout) == "first",
+            "the ordinary proxy publishes the shared route");
+        if (createAfterFirstCall)
+            Ensure(implementation.GetAutomaticSiteForTesting<IConnectionBehaviorService>() is null,
+                "ordinary balancing does not opt in");
+        automatic ??= client.CreateProxy<IConnectionBehaviorService>(options);
+        Ensure(await automatic.Service.GetEndpointIdAsync().AsTask().WaitAsync(timeout) == "first" &&
+            first.OpenBindings == 1, "the opted-in proxy reuses the first route");
+        Ensure(implementation.GetAutomaticSiteForTesting<IConnectionBehaviorService>() is not null,
+            "reusing a shared route must not skip automatic preparation");
+
+        // No further call or explicit Prepare can supply the missing grant on B.
+        await PublishAdditionAsync(resolver, clock, new(2, [one, Endpoint("second", second.Port, "green")]));
+        await WaitUntilAsync(() => second.OpenBindings == 1 && implementation.ContractPrepareWaitersForDiagnostics == 0,
+            timeout);
+        Ensure(first.OpenBindings == 1 && await automatic.Service.GetEndpointIdAsync().AsTask().WaitAsync(timeout) == "second" &&
+            await plain.Service.GetEndpointIdAsync().AsTask().WaitAsync(timeout) == "second",
+            "both proxies share the expanded cohort while the first route remains healthy");
+    }
+
+    [Test]
+    [NotInParallel]
+    public async Task StrictChannelOptInShouldWaitForSharedBalancedPreparation()
+    {
+        await using var first = await TcpServerScope.StartAsync("first", TimeProvider.System);
+        var resolver = new ControllableResolver(new SharpLinkEndpointSnapshot(1, [Endpoint("first", first.Port, "blue")]));
+        await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
+            .DisableImplicitContractBinding()
+            .UseEndpointResolver(resolver, SharpLinkTransportFactories.Sockets())
+            .Build();
+        var implementation = (SharpLinkClient)client;
+        var strict = client.CreateProxy<IConnectionBehaviorService>(new RpcProxyOptions
+        {
+            BalancePreparedEndpoints = true,
+            RequireExplicitPreparation = true
+        });
+        _ = client.CreateContractChannel(client.GetLocalContract<IConnectionBehaviorService>(), new RpcProxyOptions
+        {
+            BalancePreparedEndpoints = true,
+            RequireExplicitPreparation = true,
+            AutoPrepareNewConnections = true
+        });
+        await client.ConnectAsync();
+        var timeout = TimeSpan.FromSeconds(4);
+        await client.CreateProxy<IConnectionBehaviorService>().PrepareAsync(timeout);
+        await EnsureUnpreparedRouteAsync(strict.Service).WaitAsync(timeout);
+        Ensure(implementation.GetAutomaticSiteForTesting<IConnectionBehaviorService>() is null,
+            "a pin cannot activate automatic balancing or satisfy a strict balanced proxy");
+        await strict.PrepareAsync(timeout);
+        Ensure(implementation.GetAutomaticSiteForTesting<IConnectionBehaviorService>() is not null,
+            "a successful balanced Prepare activates the registration's channel opt-in");
+    }
+
+    [Test]
+    [NotInParallel]
     public async Task AutoPrepareShouldRequireAnExplicitBalancedPrepareAndDrainOnStop()
     {
         await using var first = await TcpServerScope.StartAsync("first");

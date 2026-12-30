@@ -10,10 +10,11 @@ public sealed class SharpLinkServerDesiredSessionRolloutEpochTests
     [Test]
     [Arguments(false)]
     [Arguments(true)]
-    public async Task RollingPublicationShouldReturnNewerDesiredSnapshotAfterItsWait(bool structuredApi)
+    public async Task RollingPublicationShouldReturnNewerDesiredSnapshotAfterItsWait(bool throughExtension)
     {
         await using var server = CreateServer();
-        var initial = server.DesiredSession;
+        var control = (ISharpLinkServerDesiredSessionControl)server;
+        var initial = control.DesiredSession;
         var firstConfiguration = new SharpLinkServerDesiredSessionConfiguration
         {
             MaxFramePayloadBytes = initial.Configuration.MaxFramePayloadBytes / 2
@@ -28,29 +29,27 @@ public sealed class SharpLinkServerDesiredSessionRolloutEpochTests
 
         async Task<SharpLinkServerDesiredSessionSnapshot> PublishFirstAsync()
         {
-            if (!structuredApi)
-                return await server.PublishDesiredSessionAsync(firstConfiguration, SharpLinkSessionRolloutMode.RollingRefresh);
-            var result = await ((ISharpLinkServer)server).TryPublishDesiredSessionAsync(
-                firstConfiguration, SharpLinkSessionRolloutMode.RollingRefresh);
-            Ensure(result.Succeeded && result.Snapshot.HasValue, "structured publication succeeds with a snapshot");
-            return result.Snapshot!.Value;
+            var result = throughExtension
+                ? await server.TryPublishDesiredSessionAsync(firstConfiguration, SharpLinkSessionRolloutMode.RollingRefresh)
+                : await control.TryPublishDesiredSessionAsync(firstConfiguration, SharpLinkSessionRolloutMode.RollingRefresh);
+            return result.RequirePublished();
         }
 
         var first = PublishFirstAsync();
         try
         {
             await scanEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            var newer = await server.PublishDesiredSessionAsync(new SharpLinkServerDesiredSessionConfiguration
+            var newer = (await server.TryPublishDesiredSessionAsync(new SharpLinkServerDesiredSessionConfiguration
             {
                 MaxFramePayloadBytes = firstConfiguration.MaxFramePayloadBytes / 2
-            });
+            })).RequirePublished();
             Ensure(!first.IsCompleted && newer.Generation == initial.Generation + 2,
                 "a newer FutureOnly generation becomes current while the earlier RollingRefresh still waits");
 
             releaseScan.TrySetResult();
             var returned = await first.WaitAsync(TimeSpan.FromSeconds(5));
-            Ensure(returned == newer && returned == server.DesiredSession,
-                "both publication APIs return the snapshot current after their rollout wait");
+            Ensure(returned == newer && returned == control.DesiredSession,
+                "the control and extension return the snapshot current after their rollout wait");
         }
         finally
         {
@@ -64,16 +63,14 @@ public sealed class SharpLinkServerDesiredSessionRolloutEpochTests
     public async Task SameGenerationRollingRequestDuringActiveScanShouldForceAnotherScan()
     {
         await using var server = CreateServer();
-        var current = server.DesiredSession;
+        var current = ((ISharpLinkServerDesiredSessionControl)server).DesiredSession;
         var configuration = new SharpLinkServerDesiredSessionConfiguration
         {
             MaxFramePayloadBytes = Math.Max(
                 SharpLinkProtocolOptions.MinMaxFramePayloadBytes,
                 current.Configuration.MaxFramePayloadBytes / 2)
         };
-        await ((ISharpLinkServer)server).TryPublishDesiredSessionAsync(
-            configuration,
-            SharpLinkSessionRolloutMode.FutureOnly);
+        (await server.TryPublishDesiredSessionAsync(configuration, SharpLinkSessionRolloutMode.FutureOnly)).RequirePublished();
 
         var firstScanEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseFirstScan = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -88,12 +85,12 @@ public sealed class SharpLinkServerDesiredSessionRolloutEpochTests
 
         try
         {
-            var first = ((ISharpLinkServer)server).TryPublishDesiredSessionAsync(
+            var first = server.TryPublishDesiredSessionAsync(
                 configuration,
                 SharpLinkSessionRolloutMode.RollingRefresh).AsTask();
             await firstScanEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
 
-            var second = ((ISharpLinkServer)server).TryPublishDesiredSessionAsync(
+            var second = server.TryPublishDesiredSessionAsync(
                 configuration,
                 SharpLinkSessionRolloutMode.RollingRefresh).AsTask();
             await Task.Yield();

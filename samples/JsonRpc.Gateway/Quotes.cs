@@ -1,7 +1,5 @@
 using System.Runtime.CompilerServices;
-using System.Text;
 using SharpLink.Abstractions;
-using SharpLink.Interop.JsonRpc;
 using SharpLink.Sdk;
 
 namespace JsonRpc.Gateway;
@@ -11,18 +9,42 @@ public interface IQuotes : IService
 {
     ValueTask<int> TotalAsync(int units, int cents, CancellationToken cancellationToken);
 
+    ValueTask<QuoteReceipt> ReceiptAsync(long orderId, ulong quoteId, CancellationToken cancellationToken);
+
+    IAsyncEnumerable<QuoteReceipt> ReviewAsync(QuoteReceipt receipt, CancellationToken cancellationToken,
+        SharpLinkCallContextValue call = default);
+
     [Oneway, NonCancellable]
     ValueTask MarkAsync(int marker);
 
     ValueTask<int> WaitForMarkAsync(int marker, CancellationToken cancellationToken);
     IAsyncEnumerable<int> WatchAsync(int start, int count, CancellationToken cancellationToken);
-    ValueTask<int> DiscountAsync(int subtotal, CancellationToken cancellationToken);
-    ValueTask<int> WaitAsync(CancellationToken cancellationToken);
+    ValueTask<int> DiscountAsync(int subtotal, CancellationToken cancellationToken, SharpLinkCallContextValue call = default);
+    ValueTask<int> WaitAsync(CancellationToken cancellationToken, SharpLinkCallContextValue call = default);
+}
+
+[RpcContract, SharpLinkDiscoverable]
+public interface IQuoteClient : IService
+{
+    ValueTask<int> Discount(int subtotal, CancellationToken cancellationToken, SharpLinkParentDeadline parent = default);
+    ValueTask<QuoteReceipt> Revise(QuoteReceipt receipt, CancellationToken cancellationToken,
+        SharpLinkParentDeadline parent = default);
+    ValueTask Ready(CancellationToken cancellationToken, SharpLinkParentDeadline parent = default);
+
+    [Oneway, NonCancellable]
+    ValueTask Accepted(int cents);
+}
+
+public sealed class QuoteReceipt
+{
+    [RpcMember(1)] public long OrderId { get; set; }
+    [RpcMember(2)] public ulong QuoteId { get; set; }
 }
 
 [RpcService]
 public sealed class Quotes : IQuotes
 {
+    public ISharpLinkPeerRegistry? Peers { get; init; }
     private int _marker;
 
     public ValueTask<int> TotalAsync(int units, int cents, CancellationToken cancellationToken)
@@ -30,6 +52,16 @@ public sealed class Quotes : IQuotes
         if (units is < 1 or > 1000 || cents is < 0 or > 1_000_000)
             throw new SharpLinkException(SharpLinkErrorCode.InvalidArgument, "Invalid units or price.");
         return ValueTask.FromResult(units * cents);
+    }
+
+    public ValueTask<QuoteReceipt> ReceiptAsync(long orderId, ulong quoteId, CancellationToken cancellationToken)
+        => ValueTask.FromResult(new QuoteReceipt { OrderId = orderId, QuoteId = quoteId });
+
+    public async IAsyncEnumerable<QuoteReceipt> ReviewAsync(QuoteReceipt receipt,
+        [EnumeratorCancellation] CancellationToken cancellationToken, SharpLinkCallContextValue call = default)
+    {
+        yield return receipt;
+        yield return await Client(call).Revise(receipt, cancellationToken, call.ParentDeadline);
     }
 
     public ValueTask MarkAsync(int marker)
@@ -59,19 +91,22 @@ public sealed class Quotes : IQuotes
         }
     }
 
-    public async ValueTask<int> DiscountAsync(int subtotal, CancellationToken cancellationToken)
-    {
-        var json = FormattableString.Invariant($"{{\"subtotal\":{subtotal}}}");
-        var result = await JsonRpcPeer.Current.InvokeAsync(
-            "Client.Discount", Encoding.UTF8.GetBytes(json), cancellationToken);
-        return result.GetInt32();
-    }
+    public ValueTask<int> DiscountAsync(int subtotal, CancellationToken cancellationToken,
+        SharpLinkCallContextValue call = default)
+        => Client(call).Discount(subtotal, cancellationToken, call.ParentDeadline);
 
-    public async ValueTask<int> WaitAsync(CancellationToken cancellationToken)
+    public async ValueTask<int> WaitAsync(CancellationToken cancellationToken, SharpLinkCallContextValue call = default)
     {
-        // The callback lets the client cancel a known in-flight request.
-        await JsonRpcPeer.Current.InvokeAsync("Client.Ready", "{}"u8.ToArray(), cancellationToken);
+        await Client(call).Ready(cancellationToken, call.ParentDeadline);
         await Task.Delay(Timeout.Infinite, cancellationToken);
         return 0;
+    }
+
+    private IQuoteClient Client(SharpLinkCallContextValue call)
+    {
+        if (call.SessionId is null || Peers is null ||
+            !Peers.TryGetSessionById(call.SessionId, out var peer) || peer is null)
+            throw new SharpLinkException(SharpLinkErrorCode.Unimplemented, "A connected peer is required.");
+        return peer.GetProxy<IQuoteClient>();
     }
 }

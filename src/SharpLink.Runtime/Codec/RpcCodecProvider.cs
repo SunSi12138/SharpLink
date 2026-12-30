@@ -571,6 +571,10 @@ internal static class BuiltinRpcCodecs
         Add(codecs, Int128Codec.Instance); Add(codecs, NullableInt128Codec.Instance);
         Add(codecs, UInt128Codec.Instance); Add(codecs, NullableUInt128Codec.Instance);
         Add(codecs, GuidCodec.Instance); Add(codecs, NullableGuidCodec.Instance);
+        Add(codecs, PortableUuidCodec.Instance);
+        Add(codecs, new NullablePortableCodec<PortableUuid>(PortableUuidCodec.Instance, 16));
+        Add(codecs, PortableTimestampCodec.Instance);
+        Add(codecs, new NullablePortableCodec<PortableTimestamp>(PortableTimestampCodec.Instance, sizeof(long)));
         Add(codecs, DecimalCodec.Instance); Add(codecs, NullableDecimalCodec.Instance);
         Add(codecs, DateTimeCodec.Instance); Add(codecs, NullableDateTimeCodec.Instance);
         Add(codecs, DateTimeOffsetCodec.Instance); Add(codecs, NullableDateTimeOffsetCodec.Instance);

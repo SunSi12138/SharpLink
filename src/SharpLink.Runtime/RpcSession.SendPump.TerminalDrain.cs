@@ -64,8 +64,21 @@ internal sealed partial class RpcSession
             pending.Clear();
             try { DrainQueuedFrames(terminalException); }
             catch (Exception exception) { (failures ??= []).Add(exception); }
+            finally { ResetBulkPrefixes(); }
             PulseCapacityWaiters();
             ThrowTerminalFrameFailures(failures);
+        }
+
+        // Queues are sealed. A scheduling yield here would look like the
+        // end of the drain and strand later replies and flush completions.
+        private readonly struct TerminalReplies : IReplyPolicy
+        {
+            public bool TryRead(SendPump pump, ChannelReader<OwnedFrame> reader, bool hasBulk, bool fence,
+                out OwnedFrame frame, out bool deferred)
+            {
+                deferred = false;
+                return reader.TryRead(out frame);
+            }
         }
 
         private void DrainQueuedFrames(Exception terminalException)
@@ -73,7 +86,8 @@ internal sealed partial class RpcSession
             List<Exception>? failures = null;
             while (_progressQueue.Reader.TryRead(out var frame))
                 CompleteTerminalFrame(frame, terminalException, ref failures);
-            while (TryReadApplicationFrame(out var frame))
+            var replies = default(TerminalReplies);
+            while (TryReadApplicationFrame(ref replies, out var frame))
                 CompleteTerminalFrame(frame, terminalException, ref failures);
             ThrowTerminalFrameFailures(failures);
         }

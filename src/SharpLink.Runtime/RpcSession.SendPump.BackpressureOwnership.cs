@@ -39,7 +39,8 @@ internal sealed partial class RpcSession
         // own frame and completion. No second maintenance census is maintained.
         private ValueTask<SendEnqueueResult> EnqueueWhenFull(
             OwnedFrame frame,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            bool forwarded)
         {
             Exception? failure = null;
             lock (_admissionGate)
@@ -53,7 +54,8 @@ internal sealed partial class RpcSession
                     failure = new OperationCanceledException(cancellationToken);
                 else if (RejectingCapacity)
                     failure = _session.GetTerminalException();
-                else if (!TryReserve(frame.Length, frame.Priority, deferQueueMeasurement: true))
+                else if ((frame.Priority == RpcFramePriority.UnaryResponse && DeferReply(frame.Length)) ||
+                    !TryReserve(frame.Length, frame.Priority, deferQueueMeasurement: true))
                 {
                     if (queue is null)
                     {
@@ -63,6 +65,10 @@ internal sealed partial class RpcSession
                     }
                     var pending = new PendingEnqueue(this, queue, frame, cancellationToken);
                     queue.Add(pending);
+                    // A small-queue oversized frame still requires an empty queue.
+                    if (forwarded && frame.Length <= _normalQueueLimit &&
+                        frame.Priority is RpcFramePriority.Request or RpcFramePriority.BulkStream)
+                        Volatile.Write(ref queue.ForwardedNormal, pending);
                     pending.RegisterCancellation();
                     return new ValueTask<SendEnqueueResult>(pending.Task);
                 }
@@ -95,7 +101,7 @@ internal sealed partial class RpcSession
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private void ResumePendingEnqueues()
+        private void ResumePendingEnqueues(int replyCredit = 0)
         {
             PendingEnqueue? measured = null;
             while (true)
@@ -136,7 +142,11 @@ internal sealed partial class RpcSession
                         else
                         {
                             var frame = pending.Frame;
-                            if (!TryReserve(frame.Length, frame.Priority, deferQueueMeasurement: true))
+                            var limit = QueueLimit(frame.Priority);
+                            if (replyCredit > 0 && ReferenceEquals(queue!.ForwardedNormal, pending))
+                                limit += replyCredit;
+                            if ((frame.Priority == RpcFramePriority.UnaryResponse && DeferReply(frame.Length)) ||
+                                !TryReserveWithin(frame.Length, limit, deferQueueMeasurement: true))
                             {
                                 pending = pending.Next;
                                 continue;
@@ -255,14 +265,41 @@ internal sealed partial class RpcSession
                 pending.TrySetResult(pending.Accepted ? SendEnqueueResult.Accepted : SendEnqueueResult.Closed);
         }
 
+        // A delayed credit and the Cancels behind it can own writers and
+        // timers before capacity registration. Join their exact snapshot too.
+        private HashSet<Task>? _creditAdmissions;
+
+        internal bool TryBeginControlAdmission(Task admission)
+        {
+            lock (_admissionGate)
+            {
+                if (RejectingCapacity)
+                    return false;
+                (_creditAdmissions ??= []).Add(admission);
+                return true;
+            }
+        }
+
+        internal void EndControlAdmission(Task admission)
+        {
+            lock (_admissionGate)
+            {
+                if (_creditAdmissions!.Remove(admission) && _creditAdmissions.Count == 0)
+                    _creditAdmissions = null;
+            }
+        }
+
         internal Task CaptureBackpressuredSendDrain()
         {
             lock (_admissionGate)
             {
-                if (_pumpLifetime is not PendingEnqueueQueue queue)
+                var queue = _pumpLifetime as PendingEnqueueQueue;
+                if (queue is null && _creditAdmissions is null)
                     return Task.CompletedTask;
                 var completions = new List<Task>();
-                for (var pending = queue.Head; pending is not null; pending = pending.Next)
+                if (_creditAdmissions is not null)
+                    completions.AddRange(_creditAdmissions);
+                for (var pending = queue?.Head; pending is not null; pending = pending.Next)
                     completions.Add(pending.Task);
                 return ObserveEnqueueCompletionAsync(Task.WhenAll(completions));
             }
@@ -286,6 +323,8 @@ internal sealed partial class RpcSession
             internal readonly Task PumpTask = pumpTask;
             internal PendingEnqueue? Head;
             internal PendingEnqueue? LastWaiting;
+            // One normal slot on the logical pump can await this physical queue.
+            internal PendingEnqueue? ForwardedNormal;
             private PendingEnqueue? _tail;
 
             // One ownership list: waiting prefix, retiring suffix. The same
@@ -310,6 +349,11 @@ internal sealed partial class RpcSession
             internal void Retire(PendingEnqueue pending)
             {
                 pending.Completing = true;
+                if (ReferenceEquals(ForwardedNormal, pending))
+                {
+                    pending.RecheckReplies = pending.Failure is OperationCanceledException;
+                    Volatile.Write(ref ForwardedNormal, null);
+                }
                 if (ReferenceEquals(LastWaiting, pending))
                     LastWaiting = pending.Previous;
                 if (ReferenceEquals(_tail, pending))
@@ -344,6 +388,7 @@ internal sealed partial class RpcSession
         {
             internal readonly PendingEnqueueQueue Queue = queue;
             internal readonly CancellationToken CancellationToken = cancellationToken;
+            internal readonly int Length = frame.Length;
             internal OwnedFrame Frame = frame;
             internal PendingEnqueue? Previous;
             internal PendingEnqueue? Next;
@@ -352,6 +397,7 @@ internal sealed partial class RpcSession
             internal bool Reserved;
             internal bool Accepted;
             internal bool CancellationRegistered;
+            internal bool RecheckReplies;
             internal Exception? Failure;
             internal CancellationTokenRegistration CancellationRegistration;
 
@@ -384,7 +430,14 @@ internal sealed partial class RpcSession
 
             private void Cancel() => pump.CancelPendingEnqueue(this);
 
-            public void Execute() => pump.CompletePendingEnqueue(this);
+            public void Execute()
+            {
+                // The registration callback may run inline under the admission
+                // gate. Recheck newly eligible replies only on the cleanup worker.
+                pump.CompletePendingEnqueue(this);
+                if (RecheckReplies)
+                    pump.PulseCapacityWaiters();
+            }
         }
     }
 }

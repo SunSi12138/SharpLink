@@ -133,7 +133,7 @@ internal sealed partial class SharpLinkClient
                     else
                         outcome = CreateAttemptOutcome(method, control.RetryGeneration!);
                 }
-                var attemptScope = StartClientAttemptTelemetry(control, method, attempt, metricIdentity);
+                var attemptScope = StartClientAttemptTelemetry(control, method, attempt, metricIdentity, TelemetryTransportRole);
                 var canReportWireFailure = outcome is not null && control.RetryGeneration!.Policy is null &&
                     ReferenceEquals(_runtimeContext.TimeProvider, TimeProvider.System);
                 var eligibleBuiltinDeferral = canReportWireFailure && attempt < control.RetryGeneration!.Settings.MaxAttempts;
@@ -251,9 +251,10 @@ internal sealed partial class SharpLinkClient
         in ResolvedCallControl control,
         RpcMethodDescriptor method,
         int attempt,
-        RpcMetricIdentity? metricIdentity = null)
+        RpcMetricIdentity? metricIdentity = null,
+        PeerTransportRole? transportRole = null)
         => control.TelemetryDetailMode == SharpLinkTelemetryDetailMode.Detailed
-            ? SharpLinkTelemetry.StartClientAttempt(method, attempt, metricIdentity)
+            ? SharpLinkTelemetry.StartClientAttempt(method, attempt, metricIdentity, transportRole)
             : default;
 
     internal static void EnsureLogicalCallProgress(in ResolvedCallControl control)
@@ -396,11 +397,8 @@ internal sealed partial class SharpLinkClient
             EnsureLogicalCallProgress(control);
             var selectionState = new Span<EndpointRetrySelectionState>(ref selection);
             // A prepared fixed or balanced call may defer only the ordinary admission denial.
-            connection = deferAdmissionDenial && _cluster is { } cluster
-                ? cluster.GetReadyConnection(method, selectionState, outcome, prepared: control.SiteForDispatch,
-                    deferAdmissionDenial: true)
-                : GetReadyConnectionOrAdmissionDenial(
-                    method, selectionState, outcome, control.SiteForDispatch, deferAdmissionDenial);
+            connection = GetReadyConnectionOrAdmissionDenial(
+                method, selectionState, outcome, control.SiteForDispatch, deferAdmissionDenial);
             if (connection is null)
             {
                 EnsureLogicalCallProgress(control);

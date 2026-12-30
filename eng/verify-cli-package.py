@@ -135,6 +135,26 @@ def tool_payload(archive, files, version):
     return actual
 
 
+def verify_package_readmes(root, version, paths):
+    """Compare the packed quick start and links to the same checkout that produced the packages."""
+    def published(match):
+        url = match[1]
+        if ":" in url or url.startswith("#"):
+            return match[0]
+        target = root / url.partition("#")[0]
+        require(target.exists(), f"Missing README target: {url}")
+        view = "tree" if target.is_dir() else "blob"
+        return f"]({REPOSITORY}/{view}/v{version}/{url})"
+
+    source = (root / "README.md").read_text(encoding="utf-8")
+    expected = re.sub(r"\]\(([^)]+)\)", published, source)
+    for path in paths:
+        with ZipFile(path) as archive:
+            require(archive.namelist().count("README.md") == 1, f"{path.name}: expected one README.md")
+            actual = archive.read("README.md").decode("utf-8-sig").replace("\r\n", "\n")
+            require(actual == expected, f"{path.name}: expected the quick start and links for v{version}")
+
+
 def verify_package(path, version, commit, expected_sha256=None):
     check_inputs(version, commit)
     require(path.name == f"{TOOL}.{version}.nupkg", "Unexpected package filename")
@@ -225,17 +245,46 @@ CONTRACT = """using SharpLink.Abstractions;
 using SharpLink.Sdk;
 namespace Offline;
 
+public enum State : ulong { Ready = 1, Legacy = 1, Complete = ulong.MaxValue }
+
+public sealed class TinyDto
+{
+    [RpcMember(1)] public int A { get; set; }
+    [RpcMember(2)] public int B { get; set; }
+    [RpcMember(3)] public long Timestamp { get; set; }
+}
+
+public sealed class OrderDto
+{
+    [RpcMember(1)] public long Id { get; set; }
+    [RpcMember(2)] public string Customer { get; set; } = "";
+    [RpcMember(3)] public double Total { get; set; }
+    [RpcMember(4)] public string[] Items { get; set; } = [];
+}
+
+public sealed class BulkDto
+{
+    [RpcMember(1)] public long Seq { get; set; }
+    [RpcMember(2)] public string Tag { get; set; } = "";
+    [RpcMember(3)] public byte[] Payload { get; set; } = [];
+}
+
 public sealed class Product
 {
     [RpcMember(3)] public int? Count { get; set; }
     [RpcMember(9), RpcRequired] public string Label { get; set; } = "";
     [RpcMember(12)] public byte[]? Data { get; set; }
     [RpcMember(15)] public Dictionary<string, string?>? Tags { get; set; }
+    [RpcMember(16)] public State State { get; set; }
 }
 
 [RpcContract, SharpLinkDiscoverable]
 public interface IStore : IService
 {
+    [NonCancellable] ValueTask<TinyDto> TinyAsync(TinyDto data);
+    [NonCancellable] ValueTask<OrderDto> OrderAsync(OrderDto data);
+    [NonCancellable] ValueTask<BulkDto> BulkAsync(BulkDto data);
+    [NonCancellable] ValueTask<State> EchoAsync(State state);
     [Idempotent, SharpLink.Sdk.Timeout(1.25)]
     Task<Product?> GetAsync(int id, CancellationToken cancellationToken);
     [Oneway, NonCancellable] ValueTask NotifyAsync(Product product);
@@ -250,7 +299,7 @@ using SharpLink.Abstractions;
 var manifest = SharpLinkGeneratedAssemblyCatalog.CreateSnapshot()
     .Single(x => x.OwnerAssembly == typeof(IStore).Assembly);
 var contract = manifest.Contracts.Single(c => c.ContractType == typeof(IStore));
-if (manifest.RpcAssemblyHash.IsEmpty || contract.Methods.Count != 3)
+if (manifest.RpcAssemblyHash.IsEmpty || contract.Methods.Count != 7)
     throw new InvalidOperationException("No complete generated manifest");
 Console.WriteLine(manifest.RpcAssemblyHash.ToString());
 if (args.Length != 0)
@@ -304,6 +353,8 @@ def offline_roundtrip(work, path, version):
     run(cli, "pull", "--schema", schema, "--output", source)
     text = source.read_text(encoding="utf-8")
     require("public interface IStore " in text and "public sealed class Product" in text, "No pulled declarations")
+    require(all(token in text for token in ("class TinyDto", "class OrderDto", "class BulkDto", "enum State : ulong",
+                                            "Complete = 18446744073709551615,")), "Incomplete generated DTOs or enum")
     require(build(consumer) == original, "Pulled contract changed the generated assembly identity")
     run(cli, "pull", "--schema", schema, "--output", source, expect=1)
     invalid = json.loads(schema.read_bytes())
@@ -336,6 +387,7 @@ def main():
             print(f"Verified {TOOL} {args.version} commit={args.commit} sha256={digest}", flush=True)
             if not args.inspect_only:
                 verify_libraries(path, args.libraries, args.version, args.commit, work)
+                verify_package_readmes(ROOT, args.version, [path, *args.libraries.glob("*.nupkg")])
                 identity_hash = offline_roundtrip(work, path, args.version)
                 print(f"CLI_PACKAGE_OFFLINE_PASS assembly={identity_hash}")
     except (OSError, ValueError, KeyError, AttributeError, TypeError, BadZipFile, ET.ParseError,

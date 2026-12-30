@@ -16,6 +16,8 @@ internal sealed partial class RpcSession
         // releases capacity and the progress channel never observes empty).
         private const int NormalFramesPerInterleave = 64;
         private const int ProgressFramesPerDrain = 256;
+        private const int SmallQueueThreshold = 32 * 1024;
+        private const int OrdinarySmallQueueMinimum = 256;
         private const int ProgressReserveMinimumBytes = 4 * 1024;
         private const int ProgressReserveMaximumBytes = 64 * 1024;
         private const int ProgressReserveDivisor = 512;
@@ -52,8 +54,8 @@ internal sealed partial class RpcSession
         internal bool IsStopRequested => Volatile.Read(ref _stopped) != 0;
         internal bool HasPendingIdleWait => _wakeup.HasPendingIdleWait;
 
-        // Without a progress reserve, an empty queue admits one oversized frame.
-        internal int MaxNormalFrameBytes => _normalQueueLimit == _maxQueuedBytes ? int.MaxValue : _normalQueueLimit;
+        // Small queues admit one oversized frame while empty.
+        internal int MaxNormalFrameBytes => AllowsSingleOversizedFrame ? int.MaxValue : _normalQueueLimit;
 
         public SendPump(
             PipeWriter output,
@@ -71,7 +73,7 @@ internal sealed partial class RpcSession
             _output = output;
             _flushPolicyState = flushPolicyState;
             _maxQueuedBytes = maxQueuedBytes;
-            var reserve = ComputeProgressReserveBytes(maxQueuedBytes);
+            var reserve = ComputeProgressReserveBytes(maxQueuedBytes, session.SupportsPeerRpc || session.ReverseTransport is not null);
             _responseQueueLimit = maxQueuedBytes - reserve;
             _normalQueueLimit = _responseQueueLimit - reserve;
             _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
@@ -85,24 +87,11 @@ internal sealed partial class RpcSession
 
             _progressQueue = CreateFrameQueue();
             _normalQueue = CreateFrameQueue();
-            _pumpLifetime = RunAsync(namedPipe && !_useTransportLanes);
-        }
-
-        private static int ComputeProgressReserveBytes(int maxQueuedBytes)
-        {
-            // The headroom applies to production-sized queues. Below this
-            // floor the queue is smaller than realistic frames and reserving a
-            // slice would change the single-frame admission semantics that the
-            // runtime's own small-queue tests rely on.
-            if (maxQueuedBytes < 32 * 1024)
-                return 0;
-            var reserve = Math.Clamp(
-                maxQueuedBytes / ProgressReserveDivisor,
-                ProgressReserveMinimumBytes,
-                ProgressReserveMaximumBytes);
-            // Keep at least three quarters of a small queue available to the
-            // normal class so a degenerate queue cannot become progress-only.
-            return Math.Min(reserve, maxQueuedBytes / 4);
+            // Specialize the reader once. Ordinary connections keep the direct
+            // response dequeue with no peer bookkeeping or per-frame mode test.
+            _pumpLifetime = session.SupportsPeerRpc
+                ? RunAsync<PeerReplies>(namedPipe && !_useTransportLanes)
+                : RunAsync<OrdinaryReplies>(namedPipe && !_useTransportLanes);
         }
 
         private bool HasProgressFrames() => _progressQueue.Reader.TryPeek(out _);
@@ -147,6 +136,8 @@ internal sealed partial class RpcSession
 
         private SendEnqueueResult TryEnqueue(OwnedFrame frame, bool returnFrameWhenFull)
         {
+            if (!returnFrameWhenFull && frame.Priority == RpcFramePriority.UnaryResponse && DeferReply(frame.Length))
+                return SendEnqueueResult.Full;
             var result = TryAppend(frame, pending: false);
             if (result == SendEnqueueResult.Closed || result == SendEnqueueResult.Full && returnFrameWhenFull)
                 ReturnRejectedFrame(frame, result, reserved: false);
@@ -183,7 +174,8 @@ internal sealed partial class RpcSession
 
         public ValueTask<SendEnqueueResult> EnqueueAsync(
             OwnedFrame frame,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            bool forwarded = false)
         {
             bool reserved;
             try
@@ -191,7 +183,8 @@ internal sealed partial class RpcSession
                 cancellationToken.ThrowIfCancellationRequested();
                 if (Volatile.Read(ref _stopped) != 0)
                     return FailUnreservedEnqueue(frame, _session.GetTerminalException());
-                reserved = TryReserve(frame.Length, frame.Priority);
+                reserved = (frame.Priority != RpcFramePriority.UnaryResponse || !DeferReply(frame.Length)) &&
+                    TryReserve(frame.Length, frame.Priority);
             }
             catch (Exception exception)
             {
@@ -210,7 +203,7 @@ internal sealed partial class RpcSession
                         ReturnRejectedFrame(frame, SendEnqueueResult.Full, reserved: false);
                         return ValueTask.FromResult(SendEnqueueResult.Full);
                     }
-                    return EnqueueWhenFull(frame, cancellationToken);
+                    return EnqueueWhenFull(frame, cancellationToken, forwarded);
                 }
 
                 if (Volatile.Read(ref _stopped) == 0 &&
@@ -237,9 +230,11 @@ internal sealed partial class RpcSession
             return timerFailure || (error is OperationCanceledException && _sessionCancellation.IsCancellationRequested);
         }
 
-        private async Task RunAsync(bool namedPipe)
+        private async Task RunAsync<TReplies>(bool namedPipe) where TReplies : struct, IReplyPolicy
         {
-            var pending = new List<OwnedFrame>(32);
+            // Most connections send one frame at a time. Grow only when a real
+            // batch arrives, independently of the configured byte threshold.
+            var pending = new List<OwnedFrame>(2);
             var pipeFlush = namedPipe ? new NamedPipeFlush(this, pending) : null;
             var terminalException = CreateTransportClosedException();
             Exception? flushCleanupFailure = null;
@@ -248,7 +243,10 @@ internal sealed partial class RpcSession
 
             try
             {
-                while (true)
+                var replies = default(TReplies);
+                if (_session.ReverseTransport is { } reverse)
+                    await ForwardReverseAsync(reverse, pending).ConfigureAwait(false);
+                else while (true)
                 {
                     if (!HasProgressFrames() && !HasNormalFrames())
                     {
@@ -289,7 +287,7 @@ internal sealed partial class RpcSession
                     }
 
                     var normalFramesSinceInterleave = 0;
-                    while (TryReadApplicationFrame(out var frame))
+                    while (TryReadApplicationFrame(ref replies, out var frame))
                     {
                         // Terminal cleanup must own this frame before inspecting its
                         // memory or attempting any writes that could fail.
@@ -504,12 +502,14 @@ internal sealed partial class RpcSession
         {
             var drainedCount = 0;
             while (drainedCount < ProgressFramesPerDrain &&
-                   _progressQueue.Reader.TryRead(out var frame))
+                   TryReadProgress(default, out var frame))
             {
                 if (StartsNewLane(pending, in frame))
                     await SwitchLaneAsync(pending, frame).ConfigureAwait(false);
                 else
                     pending.Add(frame);
+                _controlsBeforeBulk.Charge(frame.Length);
+                ObserveGoAway(frame.OrderingType);
                 drainedCount++;
                 if (frame.IsWindowUpdate)
                     Volatile.Write(ref _consumedWindowUpdates, _consumedWindowUpdates + 1);
@@ -588,6 +588,9 @@ internal sealed partial class RpcSession
         }
 
         private bool TryReserve(int bytes, RpcFramePriority priority, bool deferQueueMeasurement = false)
+            => TryReserveWithin(bytes, QueueLimit(priority), deferQueueMeasurement);
+
+        private bool TryReserveWithin(int bytes, int limit, bool deferQueueMeasurement)
         {
             if (bytes < 0)
                 return false;
@@ -595,18 +598,12 @@ internal sealed partial class RpcSession
                 return true;
 
             // Protocol-progress frames may use the full queue budget; normal
-            // frames may not occupy the reserved progress headroom. A normal
-            // frame larger than its limit is rejected, even on an empty queue,
-            // so it cannot consume the reserve and break liveness isolation
-            // under transport saturation. When the queue is too small to hold
-            // any reserve the headroom does not exist and the base single-frame
-            // oversized exception is preserved; progress frames keep the base
-            // oversized semantics (admitted once when the queue is empty).
-            var limit = QueueLimit(priority);
+            // frames leave two reserves. Small queues and controls retain the
+            // historical single oversized frame exception on an empty queue.
             var maxCurrent = limit - bytes;
             if (maxCurrent < 0)
             {
-                if (limit != _maxQueuedBytes)
+                if (limit != _maxQueuedBytes && !AllowsSingleOversizedFrame)
                     return false;
                 maxCurrent = 0;
             }

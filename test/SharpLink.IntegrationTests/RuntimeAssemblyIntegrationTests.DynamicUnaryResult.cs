@@ -93,6 +93,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         bool observeClient, bool intercepted, CancellationToken ct)
     {
         var clientContext = new PluginLoadContext("dynamic-unary-result-client", directory);
+        var registry = ((ISharpLinkTypedInterceptorRegistryProvider)harness.Server).TypedInterceptors;
         var hold = new DynamicUnaryResultHold();
         Guid? holdId = null;
         var interceptor = new QualificationClientInterceptor(observeClient);
@@ -124,7 +125,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             if (collectibleResult)
             {
                 // Keep the server payload hooks installed while the collectible result is pending.
-                holdId = harness.Server.TypedInterceptors.Add(SharpLinkInterceptorRegistration.Around(hold));
+                holdId = registry.Add(SharpLinkInterceptorRegistration.Around(hold));
                 var read = (Task<int>)typeof(RuntimeAssemblyIntegrationTests)
                     .GetMethod(nameof(ReadDynamicUnaryEchoAsync), BindingFlags.Static | BindingFlags.NonPublic)!
                     .MakeGenericMethod(payload).Invoke(null, [proxy, contract, Activator.CreateInstance(payload, 37)!, ct])!;
@@ -168,7 +169,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                     {
                         hold.Release.TrySetResult();
                         if (holdId is { } id)
-                            Ensure(harness.Server.TypedInterceptors.Remove(id), "the server released the pending interceptor");
+                            Ensure(registry.Remove(id), "the server released the pending interceptor");
                     }
                     else
                     {

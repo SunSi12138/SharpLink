@@ -222,7 +222,7 @@ public sealed class SharpLinkClientDeadlinePublicationTests
             stall.Set();
             var published = await transport.Connection.TryReadNextSentFrameAsync(TimeSpan.FromSeconds(5));
             Ensure(published?.Header.Type == ContractBindingWire.OneWayInputRequest,
-                "the accepted Request still reaches the peer after the deadline stopped the caller");
+                $"expected an accepted OneWay input after the deadline, got {published?.Header.Type}:{published?.Header.RequestId}");
             var tail = await ReadSentFramesAsync(transport, TimeSpan.FromMilliseconds(200));
             var requestId = published!.Value.Header.RequestId;
             var cancels = tail.FindAll(static frame => frame.Header.Type == ProtocolV2FrameType.Cancel);
@@ -574,9 +574,6 @@ public sealed class SharpLinkClientDeadlinePublicationTests
             transport,
             builder => builder.UseTimeProvider(timeProvider));
         await client.ConnectAsync();
-        // The startup heartbeat and Bind use different send queues.
-        Ensure(await transport.Connection.TryWaitForSentPacket(ProtocolV2FrameType.Ping, TimeSpan.FromSeconds(5)),
-            "consume the startup heartbeat before preparing the request-only stall");
         var prepared = await PrepareCallAsync(client, transport);
 
         var timeout = TimeSpan.FromSeconds(useSystemClock ? 1 : 5);
@@ -760,9 +757,16 @@ public sealed class SharpLinkClientDeadlinePublicationTests
         return entered.Task;
     }
 
-    private static Task<SharpLinkClient.PreparedBindingSite> PrepareCallAsync(
+    private static async Task<SharpLinkClient.PreparedBindingSite> PrepareCallAsync(
         SharpLinkClient client, TestClientTransportFactory transport)
-        => transport.Connection.PrepareInvocationRouteAsync(GetOnlyReadyConnection(client), FixtureContractId);
+    {
+        // Ping and Bind use different lanes. If Bind overtakes the startup
+        // heartbeat, a test reading the next frame could mistake Ping for the
+        // request. Consume it before binding, never while observing the call.
+        Ensure(await transport.Connection.TryWaitForSentPacket(ProtocolV2FrameType.Ping, TimeSpan.FromSeconds(5)),
+            "consume the startup heartbeat before preparing the invocation route");
+        return await transport.Connection.PrepareInvocationRouteAsync(GetOnlyReadyConnection(client), FixtureContractId);
+    }
 
     private static ClientConnection GetOnlyReadyConnection(SharpLinkClient client)
     {

@@ -1,20 +1,25 @@
 namespace SharpLink.Client;
 
 internal sealed partial class SharpLinkClient :
-    ISharpLinkClientInterceptorReplacementControl,
-    ISharpLinkTypedInterceptorRegistryProvider
+    ISharpLinkInterceptorReplacementControl,
+    ISharpLinkTypedInterceptorRegistryProvider,
+    IInterceptorRegistryOwner
 {
     // Test-only handshake used to order lifecycle races without relying on lock waiter fairness.
     private Action? _replacementStateGateEnteredForTesting = null;
 
-    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientInterceptorReplacementControl.TryReplaceInterceptors(
-        IEnumerable<ISharpLinkInterceptor> interceptors)
-        => TryReplaceInterceptorsCore(interceptors);
-
-    private SharpLinkRuntimeConfigurationUpdateResult TryReplaceInterceptorsCore(
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkInterceptorReplacementControl.TryReplaceInterceptors(
         IEnumerable<ISharpLinkInterceptor> interceptors)
     {
-        var candidate = CreateInterceptorSnapshot(interceptors);
+        var result = TypedInterceptors.TryReplaceInterceptors(interceptors);
+        // Enumeration can trigger collection. Only this invocation owns the
+        // runtime strongly when the caller does not retain the endpoint.
+        GC.KeepAlive(this);
+        return result;
+    }
+
+    SharpLinkRuntimeConfigurationUpdateResult IInterceptorRegistryOwner.TryPublishInterceptorEdit(Action publish)
+    {
         lock (_stateGate)
         {
             Volatile.Read(ref _replacementStateGateEnteredForTesting)?.Invoke();
@@ -32,17 +37,9 @@ internal sealed partial class SharpLinkClient :
                     return LifecycleClosed($"Client state '{state}' does not accept runtime interceptor replacement.");
                 }
 
-                TypedInterceptors.Replace(candidate);
+                publish();
                 return SharpLinkRuntimeConfigurationUpdateResult.Success();
             }
         }
-    }
-
-    private static SharpLinkInterceptorRegistration[] CreateInterceptorSnapshot(
-        IEnumerable<ISharpLinkInterceptor> interceptors)
-    {
-        ArgumentNullException.ThrowIfNull(interceptors);
-        return interceptors.Select(static interceptor => SharpLinkInterceptorRegistration.Around(
-            interceptor ?? throw new ArgumentException("An interceptor cannot be null.", nameof(interceptors)))).ToArray();
     }
 }

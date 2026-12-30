@@ -2,7 +2,7 @@ using System.Reflection;
 
 namespace SharpLink.Server;
 
-internal sealed partial class SharpLinkServer
+internal sealed partial class SharpLinkServer : ISharpLinkAssemblyRegistry
 {
     private const int MaximumDynamicModules = 4_096;
 
@@ -53,7 +53,8 @@ internal sealed partial class SharpLinkServer
                     currentModules = [.. _dynamicModules.Values.Where(module => !_detachedModuleServices.TryGetValue(module, out _))];
                 }
 
-                codecRegistration = _runtimeContext.PrepareGeneratedManifest(manifest!);
+                codecRegistration = _runtimeContext.PrepareEndpointManifest(manifest!);
+                manifest = codecRegistration.Manifest;
                 var module = new SharpLinkDynamicModule(assembly, manifest!, codecRegistration);
                 var candidate = BuildRegistrationCandidate(
                     manifest!, module, currentServices, currentModules, currentCodecs: null, out var error);
@@ -102,7 +103,7 @@ internal sealed partial class SharpLinkServer
 
                         var nextNPublication = checked(_bindingPublicationGeneration + 1);
                         if (generation != _registryGeneration ||
-                            !_runtimeContext.TryPublishGeneratedCodecs(candidate.Codecs, codecRegistration))
+                            !_runtimeContext.TryPublishEndpointCodecs(candidate.Codecs, pending: codecRegistration))
                         {
                             retry = true;
                         }
@@ -262,7 +263,8 @@ internal sealed partial class SharpLinkServer
                     retainedCodecs = stageCanary ? _runtimeContext.CreateGeneratedCodecSnapshot() : CreateCodecSnapshotWithout(oldModule);
                 }
 
-                codecRegistration = _runtimeContext.PrepareGeneratedManifest(manifest!);
+                codecRegistration = _runtimeContext.PrepareEndpointManifest(manifest!);
+                manifest = codecRegistration.Manifest;
                 newModule = new SharpLinkDynamicModule(newAssembly, manifest!, codecRegistration);
                 var candidate = BuildRegistrationCandidate(
                     manifest!, newModule, retainedServices, currentModules, retainedCodecs, out var error);
@@ -276,19 +278,20 @@ internal sealed partial class SharpLinkServer
                 if (stageCanary && !ValidateCanary(detachedServices, newModule, candidate.Services))
                 {
                     rollbackError = CreateError(SharpLinkAssemblyRegistrationErrorCode.MethodConflict,
-                        "A canary must preserve every existing service and method signature.", newAssembly);
+                        "A canary must preserve every existing service, method signature and generated schema input and output nullability contract.", newAssembly);
                     return SharpLinkAssemblyReplacementResult.Failure(rollbackError);
                 }
 
                 if (coordinated is not null)
                 {
+                    var stageTime = coordinated.HasExpiringCredential ? SampleVersionAuthenticationTime() : null;
                     lock (_registryGate)
                     {
                         // Reserve the exact candidate's identity; it will not be
                         // substituted or reused if this preparation is abandoned.
                         newModule.VersionPublication = _bindingPublicationGeneration = checked(_bindingPublicationGeneration + 1);
                         if (generation != _registryGeneration ||
-                            !coordinated.TryStage(Volatile.Read(ref _services), candidate.Services, oldModule, newModule))
+                            !coordinated.TryStage(Volatile.Read(ref _services), candidate.Services, oldModule, newModule, stageTime))
                         {
                             rollbackError = CreateError(SharpLinkAssemblyRegistrationErrorCode.InvalidObjectState,
                                 "The compatible group could not be staged on this Session.", newAssembly);
@@ -304,6 +307,7 @@ internal sealed partial class SharpLinkServer
                 }
 
                 var retry = false;
+                var commitTime = coordinated?.HasExpiringCredential == true ? SampleVersionAuthenticationTime() : null;
                 lock (_registryGate)
                 {
                     if (generation != _registryGeneration)
@@ -334,7 +338,7 @@ internal sealed partial class SharpLinkServer
                             return SharpLinkAssemblyReplacementResult.Failure(dependencyError);
                         }
 
-                        if (coordinated is not null && !coordinated.CanCommit)
+                        if (coordinated is not null && !coordinated.CanCommit(commitTime))
                         {
                             rollbackError = CreateError(SharpLinkAssemblyRegistrationErrorCode.InvalidObjectState,
                                 "The negotiated Session is no longer ready to commit.", newAssembly);
@@ -343,7 +347,7 @@ internal sealed partial class SharpLinkServer
                         var nextNPublication = coordinated is null
                             ? checked(_bindingPublicationGeneration + 1) : newModule.VersionPublication;
                         if (generation != _registryGeneration ||
-                            !_runtimeContext.TryPublishGeneratedCodecs(candidate.Codecs, codecRegistration))
+                            !_runtimeContext.TryPublishEndpointCodecs(candidate.Codecs, pending: codecRegistration))
                         {
                             retry = true;
                         }
@@ -454,29 +458,15 @@ internal sealed partial class SharpLinkServer
         if (error is not null)
             return default;
 
-        var contractOwners = EnumerateRegisteredManifests(currentModules)
-            .SelectMany(static manifest => manifest.Contracts.Select(contract => (Contract: contract, Manifest: manifest)))
-            .ToDictionary(static item => item.Contract.ContractId, static item => item);
-        foreach (var contract in incoming.Contracts)
-        {
-            if (contractOwners.TryGetValue(contract.ContractId, out var existing))
-            {
-                error = Conflict(
-                    SharpLinkAssemblyRegistrationErrorCode.ContractConflict,
-                    "Contract",
-                    incoming,
-                    contract.ContractName,
-                    contract.ContractId,
-                    contract.Fingerprint,
-                    existing.Manifest,
-                    existing.Contract.Fingerprint);
-                return default;
-            }
-        }
+        error = ValidateContractRevisions(incoming, currentModules);
+        if (error is not null)
+            return default;
 
-        var allContracts = new Dictionary<long, (SharpLinkGeneratedContractDescriptor Contract, ISharpLinkGeneratedAssemblyManifest Manifest)>(contractOwners);
-        foreach (var contract in incoming.Contracts)
-            allContracts.Add(contract.ContractId, (contract, incoming));
+        // Two compatible declarations can have the same wire ID. Stubs,
+        // codec factories and the CLR interface belong to one exact assembly.
+        var allContracts = EnumerateRegisteredManifests(currentModules).Append(incoming)
+            .SelectMany(static manifest => manifest.Contracts.Select(contract => (Contract: contract, Manifest: manifest)))
+            .ToDictionary(static item => item.Contract.ContractType);
 
         var factories = currentCodecs ?? _runtimeContext.CreateGeneratedCodecSnapshot();
         var nextFactories = factories.ToDictionary(static pair => pair.Key, static pair => pair.Value);
@@ -522,7 +512,8 @@ internal sealed partial class SharpLinkServer
                     DisposeCreatedServices(createdServices);
                     return default;
                 }
-                if (!allContracts.TryGetValue(service.ContractId, out var contract) ||
+                if (!allContracts.TryGetValue(service.ContractType, out var contract) ||
+                    contract.Contract.ContractId != service.ContractId ||
                     !ReferenceEquals(contract.Contract.ContractType, service.ContractType))
                 {
                     error = CreateError(
@@ -544,7 +535,7 @@ internal sealed partial class SharpLinkServer
                 }
                 var stubCodecs = ReferenceEquals(contract.Manifest.OwnerAssembly, incoming.OwnerAssembly)
                     ? RpcGeneratedCodecResolver.GetProvider(module.CodecRegistration, contract.Contract.ContractType)
-                    : RpcGeneratedCodecResolver.GetProvider(_runtimeContext, contract.Contract.ContractType);
+                    : RpcGeneratedCodecResolver.GetProvider(_runtimeContext, contract.Contract.ContractType.Assembly);
                 var stub = contract.Contract.StubFactory(stubCodecs);
                 var definition = new ServiceRegistrationDefinition(
                     service.ContractType,
@@ -608,7 +599,7 @@ internal sealed partial class SharpLinkServer
             throw new AggregateException(failures);
     }
 
-    private static void DisposeRegistrationCandidate(
+    private void DisposeRegistrationCandidate(
         IReadOnlyDictionary<long, ServiceRegistration>? candidateServices,
         IReadOnlyDictionary<long, ServiceRegistration>? retainedServices,
         RpcGeneratedManifestRegistration? codecRegistration)
@@ -627,7 +618,7 @@ internal sealed partial class SharpLinkServer
         }
         try
         {
-            codecRegistration?.Dispose();
+            _runtimeContext.AbandonEndpointManifest(codecRegistration);
         }
         catch (Exception exception)
         {

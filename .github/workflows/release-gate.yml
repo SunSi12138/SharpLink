@@ -99,6 +99,8 @@ jobs:
         run: dotnet test --project test/SharpLink.StreamLoadTest.Tests/SharpLink.StreamLoadTest.Tests.csproj -c Release --no-build
 
       - name: Integration Tests
+        env:
+          SHARPLINK_PORTABLE_PYTHON: ${{ runner.os == 'Windows' && 'python' || 'python3' }}
         # TUnit's timeout caps the entire serial session, not each test.
         run: >-
           dotnet run -c Release --no-build
@@ -251,7 +253,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B -m unittest eng.tests.test_release_versions eng.tests.test_compare_published_api \
-            eng.tests.test_package_pairs eng.tests.test_verify_release_boundary eng.tests.test_dependency_reports
+            eng.tests.test_package_pairs eng.tests.test_publication_order eng.tests.test_verify_release_boundary eng.tests.test_dependency_reports
           origin="$RUNNER_TEMP/pack-origin"
           unzip -q "$RUNNER_TEMP/pack-origin.zip" -d "$origin"
           python3 -B eng/verify-public-api.py artifacts/nuget --audit-hashes "$origin/packages.sha256" \
@@ -260,11 +262,11 @@ jobs:
             --candidate-hashes "$origin/packages.sha256" --commit "$GITHUB_SHA" --unsigned-candidate \
             | tee artifacts/release-evidence/package-boundary.log
 
-      - name: Compare actual published 3.3.0 package APIs
+      - name: Compare actual published 4.0.0 package APIs
         run: >-
           python3 eng/compare-published-api.py artifacts/nuget
           --current-commit "$(git rev-parse HEAD)"
-          --output artifacts/public-api/published-3.3.0
+          --output artifacts/public-api/published-4.0.0
 
       - name: Upload published API comparison evidence
         if: always()
@@ -272,7 +274,7 @@ jobs:
         with:
           name: published-api-comparison
           path: |
-            artifacts/public-api/published-3.3.0
+            artifacts/public-api/published-4.0.0
             artifacts/release-evidence
           if-no-files-found: warn
           retention-days: 30
@@ -327,6 +329,7 @@ jobs:
         run: >-
           python3 -B eng/verify-package-batch.py artifacts/nuget
           --hashes "$RUNNER_TEMP/pack-origin/packages.sha256" --commit "$GITHUB_SHA"
+          --publish-list "$RUNNER_TEMP/library-order.txt"
 
       - name: Upload NuGet artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -466,7 +469,8 @@ jobs:
           ./eng/verify-packages.sh artifacts/nuget "$TAG_VERSION"
           unzip -p "$RUNNER_TEMP/origin/pack-origin.zip" packages.sha256 > "$RUNNER_TEMP/original.sha256"
           python3 -B eng/verify-package-batch.py artifacts/nuget \
-            --hashes "$RUNNER_TEMP/original.sha256" --commit "$GITHUB_SHA"
+            --hashes "$RUNNER_TEMP/original.sha256" --commit "$GITHUB_SHA" \
+            --publish-list "$RUNNER_TEMP/library-order.txt"
 
           [[ "$CLI_SHA256" =~ ^[a-f0-9]{64}$ ]]
           python3 -B eng/verify-cli-package.py artifacts/cli --version "$TAG_VERSION" \
@@ -484,12 +488,11 @@ jobs:
           NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
         run: |
           set -euo pipefail
-          python3 -B eng/package_inventory.py > "$RUNNER_TEMP/library-ids"
-          mapfile -t packages < "$RUNNER_TEMP/library-ids"
-          [[ "${#packages[@]}" == 11 ]]
+          mapfile -t libraries < "$RUNNER_TEMP/library-order.txt"
+          (( ${#libraries[@]} > 0 ))
           version="${GITHUB_REF_NAME#v}"
-          for package_id in "${packages[@]}"; do
-            dotnet nuget push "artifacts/nuget/$package_id.$version.nupkg" \
+          for archive in "${libraries[@]}"; do
+            dotnet nuget push "artifacts/nuget/$archive" \
               --api-key "$NUGET_API_KEY" \
               --source https://api.nuget.org/v3/index.json \
               --skip-duplicate

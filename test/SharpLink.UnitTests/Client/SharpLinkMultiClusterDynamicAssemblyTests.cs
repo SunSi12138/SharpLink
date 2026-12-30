@@ -9,6 +9,28 @@ namespace SharpLink.UnitTests.Client;
 public sealed class SharpLinkMultiClusterDynamicAssemblyTests : SharpLinkMultiClusterClientTestBase
 {
     [Test]
+    public async Task ChildWithoutAssemblyRegistryRejectsDynamicOperationsBeforeManifestLoading()
+    {
+        ISharpLinkClient child = new SharpLinkClientReadinessStateSupport.LegacyThirdPartyClient();
+        Ensure(child is not ISharpLinkAssemblyRegistry, "ordinary clients can opt out of dynamic assemblies");
+        SharpLinkClusterKey cluster = "plugins";
+        var slot = new SharpLinkClusterSlot(cluster, child, AllowDynamicContracts: true);
+        await using var client = new SharpLinkMultiClusterClient(
+            new SharpLinkMultiClusterOptions(),
+            new Dictionary<SharpLinkClusterKey, SharpLinkClusterSlot> { [cluster] = slot }.ToFrozenDictionary(),
+            FrozenDictionary<Type, SharpLinkClusterRouteRegistration>.Empty,
+            []);
+
+        var registered = client.RegisterAssembly(cluster, typeof(string).Assembly);
+        var replaced = await client.ReplaceAssemblyAsync(cluster, TestManifestAssembly, typeof(string).Assembly, TimeSpan.Zero);
+        var removed = await client.UnregisterAssemblyAsync(cluster, TestManifestAssembly, TimeSpan.Zero);
+        Ensure(!registered.Succeeded && registered.Error?.Code == SharpLinkAssemblyRegistrationErrorCode.InvalidObjectState &&
+               !replaced.Succeeded && replaced.Error?.Code == SharpLinkAssemblyRegistrationErrorCode.InvalidObjectState &&
+               !removed.ReferencesReleased,
+            "a child without a registry cannot load, publish, or report a successful retirement");
+    }
+
+    [Test]
     public async Task DynamicRegistrationShouldPreserveStructuredNullAndMissingUnregisterResults()
     {
         await using var client = CreateDynamicBuilder()

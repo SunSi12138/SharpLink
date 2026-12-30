@@ -174,6 +174,40 @@ public static class RpcGeneratedCodecWire
         return value;
     }
 
+    /// <summary>Writes UTC ticks without CLR kind bits.</summary>
+    public static void WritePortableTimestamp(IBufferWriter<byte> writer, PortableTimestamp value)
+    {
+        ArgumentNullException.ThrowIfNull(writer);
+        BinaryPrimitives.WriteInt64LittleEndian(writer.GetSpan(sizeof(long)), value.Value.Ticks);
+        writer.Advance(sizeof(long));
+    }
+
+    /// <summary>Reads a UTC tick count and validates its calendar range.</summary>
+    public static PortableTimestamp ReadPortableTimestamp(ref SequenceReader<byte> reader)
+    {
+        if (!reader.TryReadLittleEndian(out long ticks) || (ulong)ticks > (ulong)DateTime.MaxValue.Ticks)
+            throw DataLoss("Invalid or truncated portable timestamp.");
+        return new PortableTimestamp(new DateTime(ticks, DateTimeKind.Utc));
+    }
+
+    /// <summary>Writes all 16 UUID bytes in RFC 4122 network order.</summary>
+    public static void WritePortableUuid(IBufferWriter<byte> writer, PortableUuid value)
+    {
+        ArgumentNullException.ThrowIfNull(writer);
+        value.Value.TryWriteBytes(writer.GetSpan(16), bigEndian: true, out _);
+        writer.Advance(16);
+    }
+
+    /// <summary>Reads one UUID in RFC 4122 network order across any number of segments.</summary>
+    public static PortableUuid ReadPortableUuid(ref SequenceReader<byte> reader)
+    {
+        Span<byte> bytes = stackalloc byte[16];
+        if (!reader.TryCopyTo(bytes))
+            throw DataLoss("Truncated portable UUID.");
+        reader.Advance(bytes.Length);
+        return new PortableUuid(new Guid(bytes, bigEndian: true));
+    }
+
     /// <summary>Writes one DateTime using its fixed native representation.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void WriteDateTime(IBufferWriter<byte> writer, DateTime value) => WriteUnmanaged(writer, value);

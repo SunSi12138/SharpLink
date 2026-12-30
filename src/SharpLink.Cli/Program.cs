@@ -21,6 +21,7 @@ internal static partial class Program
 
         Use a fully qualified contract name or decimal contract ID.
         Network options include --auth-env NAME and --tls HOSTNAME.
+        --portable-only requires a PortableOnly handshake for list, get, pull or call.
         --assembly pulls and verifies the full visible contract assembly.
         --timeout SECONDS defaults to 30. --force permits replacing --output.
         """;
@@ -97,6 +98,8 @@ internal static partial class Program
     private static ISharpLinkClient Connect(Options options)
     {
         var builder = SharpLinkClientBuilder.Create().UseRequestTimeout(TimeSpan.FromSeconds(options.Timeout));
+        if (options.PortableOnly)
+            builder.UseProtocol(static protocol => protocol.RequirePortableWireProfile = true);
         var endpoint = options.Endpoint!;
         var ip = endpoint.Address.ToString();
         var port = endpoint.Port;
@@ -155,7 +158,7 @@ internal static partial class Program
 
     private sealed record Options(
         string Command, IPEndPoint? Endpoint, string? Contract, string? Method, string? SchemaFile,
-        string? Output, bool Force, bool Assembly, string? AuthEnv, string? TlsHost,
+        string? Output, bool Force, bool Assembly, bool PortableOnly, string? AuthEnv, string? TlsHost,
         string? Json, string? Streams, int Timeout)
     {
         public static Options Parse(string[] args)
@@ -170,16 +173,16 @@ internal static partial class Program
                     positional.Add(arg);
                     continue;
                 }
-                var flag = arg is "--force" or "--assembly";
-                if (arg is not ("--force" or "--assembly" or "--schema" or "--auth-env" or "--tls" or
-                    "--output" or "--json" or "--streams" or "--timeout") ||
-                    !flag && (++i >= args.Length || string.IsNullOrWhiteSpace(args[i]) ||
-                        args[i].StartsWith("--", StringComparison.Ordinal)) ||
+                var flag = arg is "--force" or "--assembly" or "--portable-only";
+                if ((!flag && (arg is not ("--schema" or "--auth-env" or "--tls" or "--output" or
+                        "--json" or "--streams" or "--timeout") || ++i >= args.Length ||
+                        string.IsNullOrWhiteSpace(args[i]) || args[i].StartsWith("--", StringComparison.Ordinal))) ||
                     !values.TryAdd(arg, flag ? "" : args[i]))
                     throw new UsageException("Invalid, missing or duplicate command option.");
             }
 
             var offline = values.GetValueOrDefault("--schema");
+            var portableOnly = values.ContainsKey("--portable-only");
             var command = positional.FirstOrDefault();
             var expected = command switch
             {
@@ -192,7 +195,8 @@ internal static partial class Program
             var timeout = 30;
             IPEndPoint? endpoint = null;
             if (positional.Count != expected ||
-                (offline is not null && (command != "pull" || values.ContainsKey("--auth-env") || values.ContainsKey("--tls"))) ||
+                (offline is not null && (command != "pull" || portableOnly ||
+                    values.ContainsKey("--auth-env") || values.ContainsKey("--tls"))) ||
                 (values.ContainsKey("--assembly") && (command != "pull" || offline is not null)) ||
                 (values.ContainsKey("--force") && !values.ContainsKey("--output")) ||
                 (values.ContainsKey("--output") && command is not ("pull" or "get")) ||
@@ -205,8 +209,9 @@ internal static partial class Program
 
             return new Options(command!, endpoint, positional.ElementAtOrDefault(2), positional.ElementAtOrDefault(3),
                 offline, values.GetValueOrDefault("--output"), values.ContainsKey("--force"),
-                values.ContainsKey("--assembly"), values.GetValueOrDefault("--auth-env"), values.GetValueOrDefault("--tls"),
-                values.GetValueOrDefault("--json"), values.GetValueOrDefault("--streams"), timeout);
+                values.ContainsKey("--assembly"), portableOnly, values.GetValueOrDefault("--auth-env"),
+                values.GetValueOrDefault("--tls"), values.GetValueOrDefault("--json"),
+                values.GetValueOrDefault("--streams"), timeout);
         }
     }
 }

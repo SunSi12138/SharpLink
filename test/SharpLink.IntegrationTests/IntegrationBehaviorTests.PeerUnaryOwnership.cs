@@ -3,55 +3,96 @@ namespace SharpLink.IntegrationTests;
 public partial class IntegrationBehaviorTests
 {
     [Test]
-    public async Task ReverseUnaryRejectsOnlyTheOverBudgetCallAndReturnsBytesOnCancellationAndFailure()
+    public Task ReverseUnaryRejectsOnlyTheOverBudgetCallAndReturnsBytesOnCancellationAndFailure()
+        => CheckPeerArgumentOwnershipAsync(reverse: true);
+
+    [Test]
+    public Task ForwardUnaryRejectsOnlyTheOverBudgetCallAndReturnsBytesOnCancellationAndFailure()
+        => CheckPeerArgumentOwnershipAsync(reverse: false);
+
+    [Test]
+    public async Task CompressedPeerArgumentsKeepTheirSingleDecodedReservation()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = timeout.Token;
+        var decoder = new CountingCompressionProvider(new TestCompressionProvider());
+        var ready = new TaskCompletionSource<IPeerSession>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
+            .AddService<ICompressionService>(new CompressionService())
+            .OnPeerConnected(ready.CapturePeer)
+            .UseRuntime(options =>
+            {
+                options.Compression.Providers.Add(decoder);
+                // The decoded request and its envelope fit once, but not twice.
+                options.FlowControl.MaxDecodedBytesInFlightPerServer = 40 * 1024;
+            });
+        var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
+        await using var server = listener.Build();
+        await server.StartAsync(ct);
+        await using var client = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", port)
+            .UseRequestTimeout().RequireContract<ICompressionService>()
+            .UseRuntime(options => options.Compression.Providers.Add(new TestCompressionProvider()))
+            .AddService<IConnectionBehaviorService>(new ConnectionBehaviorService()).Build();
+        await client.ConnectAsync(ct);
+        await ready.Task.WaitAsync(ct);
+        var payload = Enumerable.Repeat((byte)0x41, 32 * 1024).ToArray();
+        var response = await client.GetProxy<ICompressionService>().EchoBytesAsync(payload).AsTask().WaitAsync(ct);
+        Ensure(decoder.DecompressCount == 1 && response.SequenceEqual(payload),
+            "peer scheduling should retain the decoded argument owner without copying or charging it again");
+    }
+
+    private static async Task CheckPeerArgumentOwnershipAsync(bool reverse)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var ct = timeout.Token;
         var ready = new TaskCompletionSource<IPeerSession>(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var device = new ConnectionBehaviorService
+        var held = new ConnectionBehaviorService
         {
-            EndpointId = "worker",
+            EndpointId = "held",
             SlowUnaryStarted = new(TaskCreationOptions.RunContinuationsAsynchronously),
             ContinueSlowUnary = release.Task
         };
         var builder = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
-            .AddService<IConnectionBehaviorService>(new ConnectionBehaviorService())
-            .OnPeerConnected(session => { ready.TrySetResult(session); });
+            .UseRuntime(options => options.FlowControl.MaxDecodedBytesInFlightPerServer = sizeof(int))
+            .AddService<IConnectionBehaviorService>(reverse ? new ConnectionBehaviorService() : held)
+            .OnPeerConnected(ready.CapturePeer);
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         await using var server = builder.Build();
         await server.StartAsync(ct);
         await using var client = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", port)
             .UseRequestTimeout().RequireContract<IConnectionBehaviorService>()
             .UseRuntime(options => options.FlowControl.MaxDecodedBytesInFlightPerServer = sizeof(int))
-            .AddService<IConnectionBehaviorService>(device).Build();
+            .AddService<IConnectionBehaviorService>(reverse ? held : new ConnectionBehaviorService()).Build();
         await client.ConnectAsync(ct);
         var peer = await ready.Task.WaitAsync(ct);
-        var reverse = peer.GetProxy<IConnectionBehaviorService>();
+        var callback = peer.GetProxy<IConnectionBehaviorService>();
         var forward = client.GetProxy<IConnectionBehaviorService>();
+        var target = reverse ? callback : forward;
+        var opposite = reverse ? forward : callback;
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(ct);
         try
         {
             // SlowAsync and PingAsync each have exactly one fixed-width int argument.
-            var first = reverse.SlowAsync(17, cancel.Token).AsTask();
-            await device.SlowUnaryStarted!.Task.WaitAsync(ct);
+            var first = target.SlowAsync(17, cancel.Token).AsTask();
+            await held.SlowUnaryStarted!.Task.WaitAsync(ct);
             try
             {
-                await reverse.PingAsync(1).AsTask().WaitAsync(ct);
-                throw new InvalidOperationException("Two reverse calls held the same four-byte budget.");
+                await target.PingAsync(1).AsTask().WaitAsync(ct);
+                throw new InvalidOperationException("Two same-direction calls held the same four-byte budget.");
             }
-            catch (SharpLinkException error) when (IsReverseArgumentLimit(error)) { }
+            catch (SharpLinkException error) when (IsPeerArgumentLimit(error)) { }
 
-            Ensure(await reverse.GetEndpointIdAsync().AsTask().WaitAsync(ct) == "worker",
+            Ensure(await target.GetEndpointIdAsync().AsTask().WaitAsync(ct) == "held",
                 "a call with no arguments must not consume the payload budget");
-            Ensure(await forward.PingAsync(2).AsTask().WaitAsync(ct) == 3,
-                "reverse rejection must not interrupt forward calls");
+            Ensure(await opposite.PingAsync(2).AsTask().WaitAsync(ct) == 3,
+                "rejection must not interrupt the opposite direction");
 
             cancel.Cancel();
             try
             {
                 await first.WaitAsync(ct);
-                throw new InvalidOperationException("The held reverse call ignored cancellation.");
+                throw new InvalidOperationException("The held peer call ignored cancellation.");
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
             catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.Cancelled) { }
@@ -62,11 +103,11 @@ public partial class IntegrationBehaviorTests
             {
                 try
                 {
-                    Ensure(await reverse.PingAsync(4).AsTask().WaitAsync(ct) == 5,
-                        "cancelled reverse invocation did not release its payload");
+                    Ensure(await target.PingAsync(4).AsTask().WaitAsync(ct) == 5,
+                        "cancelled peer invocation did not release its payload");
                     break;
                 }
-                catch (SharpLinkException error) when (IsReverseArgumentLimit(error))
+                catch (SharpLinkException error) when (IsPeerArgumentLimit(error))
                 {
                     await Task.Delay(5, ct);
                 }
@@ -74,14 +115,14 @@ public partial class IntegrationBehaviorTests
 
             // Task.Delay rejects -2 synchronously inside the service. Its fault
             // must not pin the only available int argument owner.
-            device.ContinueSlowUnary = null;
+            held.ContinueSlowUnary = null;
             try
             {
-                await reverse.SlowAsync(-2, ct);
+                await target.SlowAsync(-2, ct);
                 throw new InvalidOperationException("The service failure was lost.");
             }
             catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.Internal) { }
-            Ensure(await reverse.PingAsync(6).AsTask().WaitAsync(ct) == 7 &&
+            Ensure(await target.PingAsync(6).AsTask().WaitAsync(ct) == 7 &&
                 peer.State == PeerSessionState.Active, "the failed handler leaked its byte reservation");
         }
         finally
@@ -90,7 +131,7 @@ public partial class IntegrationBehaviorTests
             release.TrySetResult();
         }
 
-        static bool IsReverseArgumentLimit(SharpLinkException error) =>
+        static bool IsPeerArgumentLimit(SharpLinkException error) =>
             error.Code == SharpLinkErrorCode.ResourceExhausted &&
             error.DetailCode == SharpLinkErrorDetails.ResourceExhausted.ServerDecodedBytes;
     }

@@ -19,7 +19,7 @@ internal sealed partial class SharpLinkClient
         UnaryModuleLifetime? unaryLifetime)
     {
         var detailMode = control.TelemetryDetailMode;
-        var scope = SharpLinkTelemetry.StartClientCall(method, metricIdentity);
+        var scope = SharpLinkTelemetry.StartClientCall(method, metricIdentity, TelemetryTransportRole);
         TagLifetimeSource(scope, control.LifetimeSource, detailMode);
         try
         {
@@ -60,7 +60,7 @@ internal sealed partial class SharpLinkClient
         where TStreams : struct, IRpcClientStreamWriter
     {
         var detailMode = control.TelemetryDetailMode;
-        var scope = SharpLinkTelemetry.StartClientCall(method, metricIdentity);
+        var scope = SharpLinkTelemetry.StartClientCall(method, metricIdentity, TelemetryTransportRole);
         TagLifetimeSource(scope, control.LifetimeSource, detailMode);
         try
         {
@@ -89,7 +89,7 @@ internal sealed partial class SharpLinkClient
         where TStreams : struct, IRpcClientStreamWriter
     {
         var detailMode = control.TelemetryDetailMode;
-        var scope = SharpLinkTelemetry.StartClientCall(method, metricIdentity);
+        var scope = SharpLinkTelemetry.StartClientCall(method, metricIdentity, TelemetryTransportRole);
         TagLifetimeSource(scope, control.LifetimeSource, detailMode);
         try
         {
@@ -136,7 +136,10 @@ internal sealed partial class SharpLinkClient
         var detailMode = control.TelemetryDetailMode;
         var stream = InvokeDuplexStreamingCore(
                 method, request, requestCodec, responseCodec, streams, control, cancellationToken);
-        return ObserveStream(method, stream, control.LifetimeSource, detailMode, metricIdentity);
+        return TelemetryTransportRole is { } role
+            ? new ObservedStream<TResponse>(method, stream, control.LifetimeSource, detailMode, metricIdentity,
+                role, logicalOwner: null)
+            : ObserveStream(method, stream, control.LifetimeSource, detailMode, metricIdentity);
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
@@ -196,7 +199,7 @@ internal sealed partial class SharpLinkClient
         ClientCallLifetimeSource lifetimeSource,
         SharpLinkTelemetryDetailMode detailMode,
         RpcMetricIdentity? metricIdentity)
-        => new ObservedStream<T>(method, stream, lifetimeSource, detailMode, metricIdentity, logicalOwner: null);
+        => new ObservedStream<T>(method, stream, lifetimeSource, detailMode, metricIdentity, null, logicalOwner: null);
 
     private IAsyncEnumerable<T> ObserveLogicalStream<T>(
         RpcMethodDescriptor method,
@@ -204,7 +207,7 @@ internal sealed partial class SharpLinkClient
         ClientCallLifetimeSource lifetimeSource,
         SharpLinkTelemetryDetailMode detailMode,
         RpcMetricIdentity? metricIdentity)
-        => new ObservedStream<T>(method, stream, lifetimeSource, detailMode, metricIdentity, this);
+        => new ObservedStream<T>(method, stream, lifetimeSource, detailMode, metricIdentity, TelemetryTransportRole, this);
 
     // A logical RPC output stream is single-use. Keep enumeration, metric completion and
     // (for ServerStreaming only) logical ownership in one object. Duplex still releases
@@ -215,6 +218,7 @@ internal sealed partial class SharpLinkClient
         ClientCallLifetimeSource lifetimeSource,
         SharpLinkTelemetryDetailMode detailMode,
         RpcMetricIdentity? metricIdentity,
+        PeerTransportRole? transportRole,
         SharpLinkClient? logicalOwner) : IAsyncEnumerable<T>, IAsyncEnumerator<T>
     {
         private IAsyncEnumerator<T>? _enumerator;
@@ -230,7 +234,7 @@ internal sealed partial class SharpLinkClient
             try
             {
                 // As before, start observation at enumeration, not stream construction.
-                _scope = SharpLinkTelemetry.StartClientCall(method, metricIdentity);
+                _scope = SharpLinkTelemetry.StartClientCall(method, metricIdentity, transportRole);
                 TagLifetimeSource(_scope, lifetimeSource, detailMode);
                 _enumerator = stream.GetAsyncEnumerator(cancellationToken);
                 return this;

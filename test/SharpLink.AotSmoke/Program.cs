@@ -8,6 +8,7 @@ using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using SharpLink.Abstractions;
+using SharpLink.Abstractions.Capabilities;
 using SharpLink.AotContracts;
 using SharpLink.Client;
 using SharpLink.Compression.Zstd;
@@ -406,7 +407,9 @@ public static class Program
     {
         if (RuntimeFeature.IsDynamicCodeSupported)
             return;
-        var result = client.RegisterAssembly(typeof(Program).Assembly);
+        if (client is not ISharpLinkAssemblyRegistry clientRegistry)
+            throw new InvalidOperationException("Built-in endpoint has no assembly registry.");
+        var result = clientRegistry.RegisterAssembly(typeof(Program).Assembly);
         if (result.Succeeded || result.Error?.Code != SharpLinkAssemblyRegistrationErrorCode.PlatformNotSupported)
             throw new Exception($"unexpected NativeAOT client registration result: {result.Error}");
     }
@@ -424,7 +427,9 @@ public static class Program
     {
         if (RuntimeFeature.IsDynamicCodeSupported)
             return;
-        var result = server.RegisterAssembly(typeof(Program).Assembly);
+        if (server is not ISharpLinkAssemblyRegistry serverRegistry)
+            throw new InvalidOperationException("Built-in endpoint has no assembly registry.");
+        var result = serverRegistry.RegisterAssembly(typeof(Program).Assembly);
         if (result.Succeeded || result.Error?.Code != SharpLinkAssemblyRegistrationErrorCode.PlatformNotSupported)
             throw new Exception($"unexpected NativeAOT server registration result: {result.Error}");
     }

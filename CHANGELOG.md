@@ -1,8 +1,51 @@
 # 更新日志
 
-本文档记录项目的重要变更，格式参考 Keep a Changelog，并遵循语义化版本。
+本文档记录项目的重要变更，格式参考 Keep a Changelog。4.1.0 含破坏性 API 调整，升级时请按[迁移指南](doc/migration.md)重新编译。
 
 ## [Unreleased]
+
+## [4.1.0] - 2026-12-30
+
+### Breaking changes
+
+- Rebuild applications, contracts, plugins and custom transports together. [Migrate 4.0 callers](doc/migration.md) before replacing packages. Protocol v3 interoperability does not imply .NET binary compatibility.
+- Use `Create()` for endpoint builders, `UseEndpoints` for static addresses and `UseRetryPolicy` for custom policies. Inspect cluster state with `TryGetClusterStatus`.
+- Bind TCP listeners at the final address with `UseTcp(port, address)`. Pass TLS settings to `UseTcp(port, tlsOptions, address)` or the `SocketServerTransportListener` constructor. The post-bind `UseTls` method has been removed.
+- Resolve conflicts between explicit service registrations and exclusions before `Build()`. Change multi-cluster settings inside `Configure` callbacks. Each successful callback publishes a copy.
+- Publish built-in retry settings with `UpdateRetry(options)`. Use `UpdateRetryPolicy(policy)` or `UpdateRetryPolicy(policy, limits)` to install a custom policy.
+- Discover module registration, runtime policy snapshots and interceptor registries through the relevant capabilities. Handle the result of `TryPublishDesiredSessionAsync`.
+- Reference `SharpLink.Schema` when reading interpreted schema models. Generated contracts can still use the SDK alone. Handwritten stubs identify methods through their prepared descriptors.
+
+### Added
+
+- Dispose an unused endpoint builder to release its transport resources when you abandon configuration or the host never starts. Disposing the builder leaves an already built endpoint running.
+- Share a runtime between listeners and dialers, including endpoints managed by dependency injection. Nested Peer calls inherit the remaining deadline by default. Either endpoint can disable propagation with `UsePeerDeadlinePropagation(false)`. Automatic binding can wait for a replacement connection.
+- Select a service generation with request metadata and use a health policy to revert traffic. Calls already in progress retain their original generation.
+- Discover enum members, pull C# contracts with the CLI and use the optional `SharpLink.DynamicClient.Emit` package for dynamic DTOs on JIT hosts.
+- Bind matching reverse contracts during the Peer handshake. Configure inbound limits per authenticated identity. Use `UsePeerRetry` to opt in to retries for idempotent reverse unary calls on the original connection.
+- Negotiate the portable wire profile, use explicit UTC timestamp and UUID types and choose newline or length framing for JSON-RPC over standard I/O.
+
+### Changed
+
+- Keep Protocol v3 and Generated API 6 with optional capabilities negotiated per connection. See the [4.1 upgrade guide](doc/migration.md).
+- Group overflow bindings into ordered windows when both socket endpoints support them. A 4.0 peer retains serial binding.
+- Validate request and result nullability before staging a canary. Ambiguous short names in dynamic discovery now require an explicit contract ID or a qualified name.
+- Allocate pending request storage and dispatch tables on demand. Reclaim inactive storage and bound large buffer reuse.
+
+### Fixed
+
+- Allow directly registered JSON-RPC services to set response headers and stream trailers. Validate them locally and keep private metadata out of HTTP headers and JSON messages.
+- Recheck required grants before publishing a connection as ready. An optional declaration from an older empty interface can no longer block unrelated contracts when the interface gains its first method.
+- Exclude retiring Peer sessions from new calls as soon as the reverse reader receives GoAway. Preserve accepted forward calls when shutdown interrupts reverse binding. Skip draining sessions when waiting for an updated remote contract.
+- Let other endpoints refresh when one replacement repeatedly fails.
+- Keep streams, flushes and contract updates moving during sustained replies. Give reverse requests a turn on busy Peer connections.
+- Queue stream credit updates when a large write fills a small send queue. Keep later cancellations behind those updates. See [send limits](doc/limits-and-tuning.md).
+- Stop sibling uploads on a producer failure and return output credit when cancellation races the first response item.
+- Let individual callers cancel their wait for hosted client shutdown while shared cleanup continues.
+- Publish reverse services after the dialer owns the connection and keep accepted peer calls alive during graceful shutdown.
+- Preserve the original stream error during cancellation and shutdown. Record failures that happen after a canary stream has started returning items.
+- Keep accepted streams running while a connection drains with pending binding or version operations. When rolling from 4.0, [finish cold binds and version changes before shutdown](doc/migration.md).
+- Prevent stale preparation results from replacing routes on a new connection and keep shared endpoint resources alive until their owners release them.
 
 ## [4.0.0] - 2026-12-28
 

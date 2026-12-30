@@ -7,7 +7,7 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Pack tool and verify the offline round trip
+    - name: Pack tool and verify offline regeneration and run live schema clients
       id: cli
       shell: bash
       run: |
@@ -18,4 +18,5 @@ runs:
         digest="$(sha256sum artifacts/cli/SharpLink.Cli.*.nupkg | cut -d' ' -f1)"
         python3 -B eng/verify-cli-package.py artifacts/cli --commit "$GITHUB_SHA" \
           --libraries artifacts/nuget --sha256 "$digest"
+        python3 -B samples/SchemaModes/run.py --libraries artifacts/nuget --tools artifacts/cli --sha256 "$digest"
         echo "sha256=$digest" >> "$GITHUB_OUTPUT"

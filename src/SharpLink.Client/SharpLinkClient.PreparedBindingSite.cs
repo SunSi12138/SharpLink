@@ -32,6 +32,7 @@ internal sealed partial class SharpLinkClient
         internal PreparedBindingSite(PreparedRoute[] cohort) => _cohort = cohort;
 
         internal bool IsBalanced => _cohort is not null;
+        internal WeakReference<PreparedGeneration>? SchemaPin => _single?.SchemaPin;
         internal ContractBindAck Ack => _single?.Ack ?? (_cohort is { Length: > 0 } cohort
             ? cohort[0].Ack : throw Unavailable());
 
@@ -49,25 +50,25 @@ internal sealed partial class SharpLinkClient
 
         internal PreparedRoute? Find(ClientConnection connection) => Find(connection, out _);
 
-        private PreparedRoute? Find(ClientConnection connection, out PreparedContractRoute? route)
+        private PreparedRoute? Find(ClientConnection connection, out PreparedGeneration.Selection? selection)
         {
             if (_cohort is null)
             {
-                route = _single?.ReadReadyRouteOn(connection);
-                return route is not null ? _single : null;
+                selection = _single?.ReadReadySelectionOn(connection);
+                return selection is not null ? _single : null;
             }
             foreach (var member in _cohort)
-                if ((route = member.ReadReadyRouteOn(connection)) is not null)
+                if ((selection = member.ReadReadySelectionOn(connection)) is not null)
                     return member;
-            route = null;
+            selection = null;
             return null;
         }
 
         internal PreparedContractRoute RequireRoute(ClientConnection connection, long methodId = 0,
             SharpLinkMetadata? metadata = null)
         {
-            _ = Find(connection, out var route);
-            return route?.Generation.Select(methodId, metadata) ?? throw Unavailable();
+            _ = Find(connection, out var selection);
+            return selection?.Select(methodId, metadata) ?? throw Unavailable();
         }
 
         internal bool ContainsReceipt(ClientConnection connection, ContractBindAck receipt)
@@ -128,29 +129,25 @@ internal sealed partial class SharpLinkClient
         // A prepared site is not an owner of a retired physical Session.
         private readonly WeakReference<ClientConnection> _connection = new(connection);
         private readonly WeakReference<PreparedGeneration> _route = new(route.Generation);
+        internal WeakReference<PreparedGeneration> SchemaPin => _route;
         internal ContractBindAck Ack => _route.TryGetTarget(out var current) ? current.Primary.Acknowledgement : ack;
 
         internal bool TryGetConnection(out ClientConnection connection) => _connection.TryGetTarget(out connection!);
         internal bool TryGetReadyConnection(out ClientConnection connection)
-            => TryGetConnection(out connection) && ReadOpenRouteOn(connection) is not null;
+            => TryGetConnection(out connection) && ReadOpenSelectionOn(connection) is not null;
 
         // During coordinated resume the old business gate is already closed.
         // Match the exact earlier publication even though it is no longer callable.
         internal bool MatchesReceipt(ClientConnection connection, ContractBindAck receipt)
             => Ack == receipt && _connection.TryGetTarget(out var original) && ReferenceEquals(original, connection);
-        internal PreparedContractRoute? ReadReadyRouteOn(ClientConnection connection)
+        internal PreparedGeneration.Selection? ReadReadySelectionOn(ClientConnection connection)
             => _connection.TryGetTarget(out var original) && ReferenceEquals(original, connection)
-                ? ReadOpenRouteOn(connection) : null;
+                ? ReadOpenSelectionOn(connection) : null;
 
-        internal bool IsReadyOn(ClientConnection connection) => ReadReadyRouteOn(connection) is not null;
+        internal bool IsReadyOn(ClientConnection connection) => ReadReadySelectionOn(connection) is not null;
 
-        private PreparedContractRoute? ReadOpenRouteOn(ClientConnection connection)
-        {
-            if (!_route.TryGetTarget(out var generation))
-                return null;
-            var route = generation.Primary;
-            return route.IsOpenOn(connection.Session) ? route : null;
-        }
+        private PreparedGeneration.Selection? ReadOpenSelectionOn(ClientConnection connection)
+            => _route.TryGetTarget(out var generation) ? generation.ReadOpenSelectionOn(connection.Session) : null;
 
     }
 }

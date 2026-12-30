@@ -77,6 +77,12 @@ internal sealed partial class SharpLinkClient
             ApplyParentDeadline(parent.Deadline, parentClock, timeProvider, ref deadline,
                 ref validationTimestamp, ref lifetimeSource);
 
+        // The automatic cap is independent of an explicitly supplied parent. A
+        // different, longer explicit parent cannot extend the active peer call.
+        if (PeerDeadlines is { } propagation && propagation.Current is { HasValue: true } inbound)
+            ApplyParentDeadline(inbound, timeProvider, timeProvider, ref deadline,
+                ref validationTimestamp, ref lifetimeSource);
+
         if (deadline.HasValue && deadline.IsExpired(validationTimestamp))
             throw CreateDeadlineExceededException();
         return new ResolvedCallControl(
@@ -282,5 +288,6 @@ internal sealed partial class SharpLinkClient
         internal bool HasTimedInterceptedRetry =>
             TypedInterceptors is not null && Deadline.HasValue && RetryGeneration is { Enabled: true };
         internal StaticOneWayPath OneWayPath { get; init; }
+        internal int LocalMethodSlot { get; init; }
     }
 }

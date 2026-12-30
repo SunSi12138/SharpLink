@@ -1,7 +1,74 @@
+using SharpLink.UnitTests.Runtime;
+
 namespace SharpLink.IntegrationTests;
 
 public sealed partial class DynamicEndpointIntegrationTests
 {
+    [Test]
+    [NotInParallel]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task FirstHandshakeCallDoesNotNeedAColdPreparationWaiter(bool balanced)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var clock = new ManualTimeProvider();
+        await using var first = await TcpServerScope.StartAsync("first", clock);
+        await using var second = await TcpServerScope.StartAsync("second", clock);
+        await using var client = (SharpLinkClient)SharpLinkClientBuilder.Create().DisableRequestTimeout()
+            .UseTimeProvider(clock).RequireContract<IConnectionBehaviorService>()
+            .UseEndpoints([Endpoint("first", first.Port, "blue"), Endpoint("second", second.Port, "green")],
+                SharpLinkTransportFactories.Sockets())
+            .UseEndpointSelector(new IdSelector("second"))
+            .UseCluster(options =>
+            {
+                options.MinReadyEndpoints = 2;
+                options.MaxConnections = 2;
+                options.MaxConnectionsPerEndpoint = 1;
+            }).Build();
+        await client.ConnectAsync(ct);
+        await client.WaitForReadinessAsync(2, ct);
+        var cold = client.CreateProxy<ITestService>();
+        var staged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ((SharpLinkClient.PreparedContractSite)cold.Channel).BeforePublishingPreparationForTests = (_, token) =>
+        {
+            staged.TrySetResult();
+            return new ValueTask(release.Task.WaitAsync(token));
+        };
+        var waiters = Enumerable.Range(0, 64).Select(i => cold.Service.AddAsync(i, 1).AsTask()).ToArray();
+        try
+        {
+            await staged.Task.WaitAsync(ct);
+            Ensure(client.ContractPrepareWaitersForDiagnostics == 64, "all cold waiters are occupied");
+            var grants = client.GetVersionConnections().Select(CaptureHandshakeGrant).ToArray();
+            var full = await CaptureSharpLinkException(client.GetProxy<IJsonGateway>().AddAsync(0, 0).AsTask().WaitAsync(ct));
+            Ensure(full.Code == SharpLinkErrorCode.ResourceExhausted, "a new Bind still needs a waiter");
+            var strict = client.CreateProxy<IConnectionBehaviorService>(new RpcProxyOptions
+            {
+                RequireExplicitPreparation = true,
+                BalancePreparedEndpoints = balanced
+            });
+            await EnsureUnpreparedRouteAsync(strict.Service);
+            var service = balanced
+                ? client.CreateProxy<IConnectionBehaviorService>(new RpcProxyOptions { BalancePreparedEndpoints = true }).Service
+                : client.GetProxy<IConnectionBehaviorService>();
+            Ensure(await service.GetEndpointIdAsync().AsTask().WaitAsync(ct) == "second",
+                "the first automatic call selects a handshake grant");
+            client.UpdateEndpointSelector(new IdSelector("first")).RequirePublished();
+            Ensure(await strict.Service.GetEndpointIdAsync().AsTask().WaitAsync(ct) == (balanced ? "first" : "second"),
+                "the shared publication preserves the selected pin or the whole balanced cohort");
+            foreach (var grant in grants)
+                grant.AssertReused();
+            Ensure(client.ContractPrepareWaitersForDiagnostics == 64 && waiters.All(static call => !call.IsCompleted),
+                "grant reuse leaves the unrelated preparation intact");
+        }
+        finally { release.TrySetResult(); }
+
+        Ensure((await Task.WhenAll(waiters).WaitAsync(ct)).SequenceEqual(Enumerable.Range(1, 64)) &&
+            client.ContractPrepareWaitersForDiagnostics == 0, "all original waiters complete");
+    }
+
     [Test]
     [NotInParallel]
     [Arguments(false)]

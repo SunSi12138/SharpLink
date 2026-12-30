@@ -5,6 +5,7 @@ namespace SharpLink.Server;
 internal sealed partial class SharpLinkServer : ISharpLinkTelemetryDetailControl
 {
     private SharpLinkTelemetryDetailGeneration? _telemetryDetailGeneration;
+    internal PeerTransportRole? TelemetryTransportRole { get; set; }
 
     SharpLinkTelemetryDetailPolicySnapshot ISharpLinkTelemetryDetailControl.GetTelemetryDetailPolicySnapshot()
     {
@@ -56,7 +57,7 @@ internal sealed partial class SharpLinkServer : ISharpLinkTelemetryDetailControl
         return SharpLinkTelemetry.StartServerCall(
             method,
             detail == SharpLinkTelemetryDetailMode.Detailed ? requestId : 0,
-            metricIdentity);
+            metricIdentity, PeerOptions is null ? TelemetryTransportRole : PeerTransportRole.Listener);
     }
 
     // The old observer had its own async ExecutionContext boundary. Keep that isolation

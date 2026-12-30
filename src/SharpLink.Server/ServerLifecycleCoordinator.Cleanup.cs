@@ -22,15 +22,14 @@ internal sealed partial class SharpLinkServer
         {
             try
             {
-                if (connection.PeerSession is { } peer)
-                {
-                    await peer.InitiateGoAwayAsync(cancellationToken: connection.ConnectionToken).ConfigureAwait(false);
-                    return;
-                }
-                await connection.Session.SendGoAwayAsync(
-                    connection.LastAcceptedRequestId,
-                    SharpLinkErrorCode.Unavailable,
-                    "Server is draining.").ConfigureAwait(false);
+                var token = connection.ConnectionToken;
+                await connection.SendListenerGoAwayAsync(SharpLinkErrorCode.Unavailable, null, token)
+                    .ConfigureAwait(false);
+
+                // A reverse OneWay has no reply. During stop, let the dialer
+                // finish its own drain and retire the socket within grace.
+                if (connection.Session.PeerTransport is not null)
+                    await connection.SessionTask.WaitAsync(token).ConfigureAwait(false);
             }
             catch (Exception exception) when (
                 exception is SharpLinkException or System.IO.IOException or ObjectDisposedException or OperationCanceledException)
@@ -75,12 +74,12 @@ internal sealed partial class SharpLinkServer
             }
         }
 
-        private async Task DisposeServicesWhenDrainedAsync(Task callsDrained)
+        private async Task DisposeServicesWhenDrainedAsync(Task callsDrained, Task frameworkCleanup)
         {
             try
             {
                 await callsDrained.ConfigureAwait(false);
-                await DisposeRegisteredServicesAsync().ConfigureAwait(false);
+                await DisposeRegisteredServicesAsync(frameworkCleanup).ConfigureAwait(false);
             }
             catch (Exception exception)
             {
@@ -88,7 +87,7 @@ internal sealed partial class SharpLinkServer
             }
         }
 
-        private async Task DisposeRegisteredServicesAsync()
+        private async Task DisposeRegisteredServicesAsync(Task frameworkCleanup)
         {
             List<Exception>? failures = null;
             try
@@ -123,7 +122,11 @@ internal sealed partial class SharpLinkServer
 
             try
             {
-                _server._runtimeContext.Dispose();
+                // Stop may have exhausted its budget while a transport still owns a session.
+                // Its failures are reported by the existing framework cleanup observer.
+                if (_server._runtimeContext.IsShared && !frameworkCleanup.IsCompleted)
+                    await frameworkCleanup.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                _server._runtimeContext.ReleaseEndpoint();
             }
             catch (Exception exception)
             {

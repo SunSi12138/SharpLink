@@ -195,7 +195,7 @@ public partial class SharpLinkServerInvocationTests
 
     private sealed class DirectPayloadCancellationStub : IRpcStub
     {
-        public long InterfaceHash => 8;
+        private const long ContractId = 8;
         internal int Calls { get; private set; }
         internal bool TokenCanBeCanceled { get; private set; }
         internal SharpLinkCallContextSnapshot? Snapshot { get; private set; }
@@ -203,7 +203,7 @@ public partial class SharpLinkServerInvocationTests
         public bool TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)
         {
             method = methodId == 1
-                ? new(new RpcMethodDescriptor(InterfaceHash, methodId, RpcMethodKind.Unary, true, false, false, null)
+                ? new(new RpcMethodDescriptor(ContractId, methodId, RpcMethodKind.Unary, true, false, false, null)
                 { SupportsCancellation = true }, Execute)
                 { CanOmitCallContext = true }
                 : default;

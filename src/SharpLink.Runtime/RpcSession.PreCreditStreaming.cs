@@ -12,7 +12,8 @@ internal sealed partial class RpcSession
         IRpcCodec<T> codec,
         CancellationToken cancellationToken,
         RpcDeadline deadline = default,
-        TimeProvider? deadlineTimeProvider = null)
+        TimeProvider? deadlineTimeProvider = null,
+        IGeneratedOutputStop? outputStop = null)
     {
         ArgumentNullException.ThrowIfNull(codec);
         return SerializeUnsizedStreamChunk(
@@ -22,7 +23,8 @@ internal sealed partial class RpcSession
             codec,
             cancellationToken,
             deadline,
-            deadlineTimeProvider);
+            deadlineTimeProvider,
+            outputStop);
     }
 
     internal long PreCreditSerializedBytes
@@ -41,6 +43,42 @@ internal sealed partial class RpcSession
         => Volatile.Read(ref _preCreditSerializedBudget)?
             .CompleteStream(requestId, streamId, exception);
 
+    private const int StreamPrefixBytes = ProtocolV3Constants.HeaderBytes + sizeof(ushort);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void WriteStreamPrefix(
+        IRpcByteBufferWriter writer, long requestId, ushort streamId, int? encodedBytes = null)
+    {
+        // A sized codec gets four scratch bytes and its exact wire length. For
+        // other codecs reserve only the prefix and fill in the length afterwards.
+        var reservation = StreamPrefixBytes;
+        var payloadLength = 0;
+        if (encodedBytes is { } size)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(size);
+            reservation = checked(StreamPrefixBytes + size + 4);
+            payloadLength = sizeof(ushort) + size;
+        }
+
+        var span = writer.GetSpan(reservation);
+        ProtocolV3FrameWriter.WriteHeader(span, ProtocolV2FrameType.StreamData, ProtocolV2FrameFlags.None,
+            RpcFramePriorityClassifier.Classify(ProtocolV2FrameType.StreamData),
+            payloadLength, unchecked((ulong)requestId));
+        BinaryPrimitives.WriteUInt16LittleEndian(span[ProtocolV3Constants.HeaderBytes..], streamId);
+        writer.Advance(StreamPrefixBytes);
+    }
+
+    private static int WriteUnsizedStreamItem<T>(
+        IRpcByteBufferWriter writer, long requestId, ushort streamId, in T item, IRpcCodec<T> codec)
+    {
+        WriteStreamPrefix(writer, requestId, streamId);
+        codec.Serialize(in item, writer);
+        // Serialization can grow the writer. Backfill through its current storage.
+        var frame = writer.WrittenSpan;
+        BinaryPrimitives.WriteInt32LittleEndian(frame[4..], frame.Length - ProtocolV3Constants.HeaderBytes);
+        return Math.Max(1, frame.Length - StreamPrefixBytes);
+    }
+
     private ValueTask SerializeUnsizedStreamChunk<T>(
         long requestId,
         ushort streamId,
@@ -48,7 +86,8 @@ internal sealed partial class RpcSession
         IRpcCodec<T> codec,
         CancellationToken cancellationToken,
         RpcDeadline deadline,
-        TimeProvider? deadlineTimeProvider)
+        TimeProvider? deadlineTimeProvider,
+        IGeneratedOutputStop? outputStop)
     {
         IRpcByteBufferWriter? writer = null;
         var ownsWriter = true;
@@ -60,24 +99,11 @@ internal sealed partial class RpcSession
             cancellationToken.ThrowIfCancellationRequested();
 
             writer = RentFrameWriter();
-            using (writer.BeginPacketScope(
-                       ProtocolV2FrameType.StreamData,
-                       ProtocolV2FrameFlags.None,
-                       unchecked((ulong)requestId)))
-            {
-                var idSpan = writer.GetSpan(sizeof(ushort));
-                BinaryPrimitives.WriteUInt16LittleEndian(idSpan, streamId);
-                writer.Advance(sizeof(ushort));
-                codec.Serialize(item, writer);
-            }
-
-            var encodedBytes = Math.Max(
-                1,
-                writer.WrittenCount - ProtocolV3Constants.HeaderBytes - sizeof(ushort));
+            var encodedBytes = WriteUnsizedStreamItem(writer, requestId, streamId, in item, codec);
             cancellationToken.ThrowIfCancellationRequested();
 
             if (!HasStreamFlowControl ||
-                TryAcquireStreamSendCredit(requestId, streamId, encodedBytes))
+                TryAcquireStreamSendCredit(requestId, streamId, encodedBytes, outputStop))
             {
                 creditAcquired = HasStreamFlowControl;
                 try
@@ -103,7 +129,8 @@ internal sealed partial class RpcSession
                 requestId,
                 streamId,
                 encodedBytes,
-                cancellationToken);
+                cancellationToken,
+                outputStop);
             ownsWriter = false;
             return AwaitPreCreditBudgetAndFlowCreditAsync(
                 pendingBudget,
@@ -114,7 +141,8 @@ internal sealed partial class RpcSession
                 budget,
                 cancellationToken,
                 deadline,
-                deadlineTimeProvider);
+                deadlineTimeProvider,
+                outputStop);
         }
         finally
         {
@@ -135,7 +163,8 @@ internal sealed partial class RpcSession
         PreCreditSerializedBudget budget,
         CancellationToken cancellationToken,
         RpcDeadline deadline,
-        TimeProvider? deadlineTimeProvider)
+        TimeProvider? deadlineTimeProvider,
+        IGeneratedOutputStop? outputStop)
     {
         var ownsWriter = true;
         var ownsBudget = false;
@@ -149,7 +178,8 @@ internal sealed partial class RpcSession
                 requestId,
                 streamId,
                 encodedBytes,
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken,
+                outputStop: outputStop).ConfigureAwait(false);
             creditAcquired = true;
 
             budget.Release(encodedBytes);
@@ -174,10 +204,11 @@ internal sealed partial class RpcSession
         }
     }
 
-    private bool TryAcquireStreamSendCredit(long requestId, ushort streamId, int encodedBytes)
+    private bool TryAcquireStreamSendCredit(long requestId, ushort streamId, int encodedBytes,
+        IGeneratedOutputStop? outputStop = null)
     {
         var controller = Volatile.Read(ref _protocolState).FlowController;
-        return controller is null || controller.TryAcquireSendCredit(requestId, streamId, encodedBytes);
+        return controller is null || controller.TryAcquireSendCredit(requestId, streamId, encodedBytes, outputStop);
     }
 
     private PreCreditSerializedBudget GetOrCreatePreCreditSerializedBudget()

@@ -12,7 +12,9 @@ internal sealed partial class SharpLinkClient
         var connected = new List<ClientConnection>(_connectionPoolOptions.MinConnections);
         try
         {
-            if (launch is null)
+            if (launch is not null)
+                await launch.ConfigureAwait(false);
+            if (_connectionPoolOptions.MaxConcurrentInitialConnections == 1)
             {
                 for (var index = 0; index < _connectionPoolOptions.MinConnections; index++)
                     if (await ConnectOneAsync(cancellationToken, credential).ConfigureAwait(false) is { } connection)
@@ -20,7 +22,6 @@ internal sealed partial class SharpLinkClient
             }
             else
             {
-                await launch.ConfigureAwait(false);
                 await ConnectInitialBatchesAsync(connected, cancellationToken, credential).ConfigureAwait(false);
             }
             PublishReadyState();
@@ -30,7 +31,10 @@ internal sealed partial class SharpLinkClient
             List<Exception>? cleanupExceptions = null;
             for (var index = 0; index < connected.Count; index++)
             {
-                RemoveReadyConnection(connected[index]);
+                // A published member may already belong to graceful stop or
+                // a detached retirement. Only its removal transfers disposal.
+                if (!RemoveReadyConnection(connected[index], retainForStop: true))
+                    continue;
                 try
                 {
                     await connected[index].DisposeAsync().ConfigureAwait(false);

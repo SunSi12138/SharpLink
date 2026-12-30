@@ -1,13 +1,11 @@
 namespace SharpLink.Runtime;
 
-internal readonly partial record struct ContractBind
-{
-    internal HandshakeMethod[]? Methods { get; init; }
-}
-
 internal static partial class ContractBindingWire
 {
     private const int SignatureBytes = 2 * sizeof(long);
+
+    internal static bool FitsColdBind(int methodCount, int payloadCapacity) =>
+        (uint)methodCount <= MaxMethodRoutes && BindBytes + methodCount * SignatureBytes <= payloadCapacity;
 
     // A fixed-size Bind remains the exact fingerprint form. The optional
     // signature list uses the containing frame length, with no extra count.
@@ -34,7 +32,7 @@ internal static partial class ContractBindingWire
             return null;
         var methods = new HandshakeMethod[checked((int)(input.Length / SignatureBytes))];
         var reader = new SequenceReader<byte>(input);
-        var seen = new HashSet<long>();
+        var seen = new BindingIdentitySet<long>();
         for (var index = 0; index < methods.Length; index++)
         {
             if (!reader.TryReadLittleEndian(out long method) || !reader.TryReadLittleEndian(out long hash) ||

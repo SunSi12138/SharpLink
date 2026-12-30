@@ -1,15 +1,16 @@
 # Runtime interceptor replacement
 
-SharpLink 4.0 has one ordered interceptor registry per built client or server. Both builders accept `AddInterceptor(ISharpLinkInterceptor)` for an around stage and `AddInterceptor(SharpLinkInterceptorRegistration)` for a selected stage. Call, request, response and stream-item registrations share that order. See the [typed examples](observability.md#全局强类型拦截器).
+SharpLink has one ordered interceptor registry per built client or server. Both builders accept `AddInterceptor(ISharpLinkInterceptor)` for an around stage and `AddInterceptor(SharpLinkInterceptorRegistration)` for a selected stage. Call, request, response and stream-item registrations share that order. See the [typed examples](observability.md#全局强类型拦截器).
 
 ## Edit one registration
 
-Use `TryGetTypedInterceptors` when the implementation may be a decorator or a third-party runtime. The built-in client and server also expose the same registry through `TypedInterceptors`.
+Check for `ISharpLinkTypedInterceptorRegistryProvider` to access a client or server registry. A decorator can forward the same registry as its underlying runtime.
 
 ```csharp
 using SharpLink.Abstractions;
+using SharpLink.Abstractions.Capabilities;
 
-if (client.TryGetTypedInterceptors(out var registry))
+if (client is ISharpLinkTypedInterceptorRegistryProvider { TypedInterceptors: var registry })
 {
     var id = registry.Add(SharpLinkInterceptorRegistration.Request<string?>(
         static (text, _) => text?.Trim()));
@@ -36,7 +37,7 @@ static SharpLinkRuntimeConfigurationUpdateResult Install(
     => client.TryReplaceInterceptors([audit]);
 ```
 
-The extension checks for the corresponding client or server replacement capability. An unsupported implementation returns `UnsupportedByImplementation` without enumerating the sequence. Built-in runtimes validate and copy the sequence before entering the lifecycle lock. Null inputs, null elements and enumeration failures throw without publishing a partial chain. A closed lifecycle returns `LifecycleClosed`. Direct registry edits have their own lock and do not perform this lifecycle check. See [control-plane results](control-plane-results.md#live-replacement-of-the-original-interceptor-chain).
+Both extensions check for `ISharpLinkInterceptorReplacementControl`. An unsupported implementation returns `UnsupportedByImplementation` without enumerating the sequence. Built-in runtimes validate and copy the sequence before entering the lifecycle lock. Null inputs, null elements and enumeration failures throw without publishing a partial chain. A closed lifecycle returns `LifecycleClosed`. Direct registry edits check the same lifecycle at publication. They throw `InvalidOperationException` if the runtime has closed, including when shutdown starts while the caller is supplying registrations. A retained registry still exposes its last snapshot through `GetSnapshot()`. See [control-plane results](control-plane-results.md#live-replacement-of-the-original-interceptor-chain).
 
 ## In-flight calls and ownership
 

@@ -4,6 +4,7 @@ using System.Runtime.Loader;
 using System.Threading.Channels;
 using Microsoft.Extensions.DependencyInjection;
 using SharpLink.Abstractions;
+using SharpLink.Abstractions.Capabilities;
 using SharpLink.Abstractions.Generated;
 using SharpLink.Abstractions.Versioning;
 using SharpLink.Client;
@@ -69,9 +70,9 @@ internal static partial class CoordinationSmoke
         server.ObserveVersionChanges(serverNotices.ObserveAsync);
         if (followerNotices is not null)
             follower!.ObserveVersionChanges(followerNotices.ObserveAsync);
-        RequireRegistration(server.RegisterAssembly(contract), "server contract");
-        RequireRegistration(server.RegisterAssembly(original), "server R1");
-        RequireRegistration(client.RegisterAssembly(contract), "client contract");
+        RequireRegistration(RequireRegistry(server).RegisterAssembly(contract), "server contract");
+        RequireRegistration(RequireRegistry(server).RegisterAssembly(original), "server R1");
+        RequireRegistration(RequireRegistry(client).RegisterAssembly(contract), "client contract");
         await server.StartAsync(ct);
         await client.ConnectAsync(ct);
 
@@ -97,7 +98,7 @@ internal static partial class CoordinationSmoke
 
         if (name == "redeploy")
         {
-            var removed = await client.UnregisterAssemblyAsync(contract, timeout, ct);
+            var removed = await RequireRegistry(client).UnregisterAssemblyAsync(contract, timeout, ct);
             Check(removed.ReferencesReleased &&
                   client.GetLocalVersionInventory().Registrations.All(r => r.ContractId != contractId) &&
                   await sibling.Service.IncrementAsync(5, ct) == 6,
@@ -105,7 +106,7 @@ internal static partial class CoordinationSmoke
 
             using var installedLoader = new PluginContext("coordination-redeployed", pluginDirectory);
             var installed = installedLoader.LoadFromAssemblyPath(Path.Combine(pluginDirectory, "SharpLink.DynamicPlugin.Contracts.dll"));
-            RequireRegistration(client.RegisterAssembly(installed), "explicitly redeployed client contract");
+            RequireRegistration(RequireRegistry(client).RegisterAssembly(installed), "explicitly redeployed client contract");
             var installedType = installed.GetType(contractType.FullName!, throwOnError: true)!;
             var installedFactory = typeof(CoordinationSmoke)
                 .GetMethod(nameof(PreparePlugin), BindingFlags.Static | BindingFlags.NonPublic)!.MakeGenericMethod(installedType);
@@ -138,7 +139,7 @@ internal static partial class CoordinationSmoke
         SharpLinkVersionDeclarationResult followerDeclaration = default;
         if (follower is not null)
         {
-            RequireRegistration(follower.RegisterAssembly(contract), "follower client contract");
+            RequireRegistration(RequireRegistry(follower).RegisterAssembly(contract), "follower client contract");
             await follower.ConnectAsync(ct);
             followerPlugin = (PluginProbe)factory.Invoke(null, [follower, null])!;
             await followerPlugin.Prepare(timeout, ct);
@@ -369,6 +370,10 @@ internal static partial class CoordinationSmoke
         Func<int, CancellationToken, ValueTask<int>> Unary, Func<CancellationToken, ValueTask<int>> Block);
 
     private static int Count(Type plugin, string property) => (int)plugin.GetProperty(property)!.GetValue(null)!;
+
+    private static ISharpLinkAssemblyRegistry RequireRegistry(IAsyncDisposable endpoint)
+        => endpoint as ISharpLinkAssemblyRegistry ??
+            throw new InvalidOperationException("The endpoint must support dynamic assemblies for coordination.");
 
     private static void RequireRegistration(SharpLinkAssemblyRegistrationResult result, string stage)
         => Check(result.Succeeded, $"{stage} registered: {result.Error}");

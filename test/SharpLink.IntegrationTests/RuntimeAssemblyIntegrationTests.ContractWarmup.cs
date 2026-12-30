@@ -4,6 +4,139 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 {
     [Test]
     [NotInParallel]
+    [Arguments(1)]
+    [Arguments(2)]
+    public async Task GroupWarmupFollowsTheReplacementOfAPinnedConnection(int poolSize)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = guard.Token;
+        using var second = PluginBundle.Load($"warmup-pool-{poolSize}");
+        await using var harness = await DynamicHarness.CreateAsync(configureClient: builder => builder
+            .DisableImplicitContractBinding()
+            .UseReconnectPolicy(new SharpLinkReconnectPolicy(TimeSpan.FromMilliseconds(10),
+                TimeSpan.FromMilliseconds(10), 1, 1, 1, TimeSpan.Zero))
+            .UseConnectionPool(pool => pool.MinConnections = pool.MaxConnections = poolSize));
+        var client = (SharpLinkClient)harness.Client;
+        Ensure(client.RegisterAssembly(second.ContractAssembly).Succeeded, "declare B locally");
+        await WaitForNStudyAsync(() => client.ReadyConnectionCount == poolSize, ct);
+        var registry = GetClientAssemblyRegistry(client).CaptureProxySnapshot();
+        var firstCell = registry[typeof(IShutdownCleanupProbe)].ContractPreparationState.Get();
+        var secondCell = registry[second.ContractType].ContractPreparationState.Get();
+        var warmup = client.WaitForContractsReadyAsync([typeof(IShutdownCleanupProbe), second.ContractType],
+            TimeSpan.FromSeconds(15), ct).AsTask();
+        await WaitForNStudyAsync(() => Volatile.Read(ref firstCell.Ready)?.HasLiveRoute() == true, ct);
+        var first = Volatile.Read(ref firstCell.Ready)!;
+        Ensure(first.TryGetReadyPinnedConnection(out var old), "A pinned the first ready session");
+        old.Session.NotifyDisconnected();
+        await WaitForNStudyAsync(() =>
+        {
+            var connections = client.GetVersionConnections();
+            return connections.Count == poolSize && connections.All(item =>
+                item.TryGetConnection(out var current) && !ReferenceEquals(current, old));
+        }, ct);
+        Ensure(!warmup.IsCompleted, "B is still absent after restoring the pool");
+        Ensure(harness.Server.RegisterAssembly(second.ContractAssembly).Succeeded &&
+            harness.Server.RegisterAssembly(second.ServiceAssembly).Succeeded, "publish B to the replacement pool");
+        await warmup.WaitAsync(ct);
+        Ensure(!first.HasLiveRoute() &&
+            Volatile.Read(ref firstCell.Ready)?.HasLiveRoute() == true &&
+            Volatile.Read(ref secondCell.Ready)?.HasLiveRoute() == true,
+            "both pinned routes are available on the current pool, even when its size is unchanged");
+    }
+
+    [Test]
+    [NotInParallel]
+    [Arguments("restore")]
+    [Arguments("deadline")]
+    [Arguments("local")]
+    [Arguments("retire")]
+    public async Task GroupWarmupRechecksEarlierGrantsWhenTheLastServiceArrives(string change)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = guard.Token;
+        var clock = new SharpLink.UnitTests.Runtime.ManualTimeProvider();
+        using var first = PluginBundle.Load($"warmup-a-{change}");
+        var directory = GetProjectOutputDirectory("SharpLink.CodecPublicationDrainProvider");
+        var path = Path.Combine(directory, "SharpLink.CodecPublicationDrainProvider.dll");
+        var local = new PluginLoadContext($"warmup-b-client-{change}", directory);
+        var remote = new PluginLoadContext($"warmup-b-server-{change}", directory);
+        try
+        {
+            var second = local.LoadFromAssemblyPath(path);
+            var secondType = FeedType(second, "IDrainService");
+            await using var harness = await DynamicHarness.CreateAsync(clientTimeProvider: clock,
+                configureClient: static builder => builder.DisableImplicitContractBinding());
+            var client = (SharpLinkClient)harness.Client;
+            await RegisterAllAsync(harness, first);
+            Ensure(client.RegisterAssembly(second).Succeeded, "register the second local contract");
+            var session = NStudyClientSession(client);
+            var registry = GetClientAssemblyRegistry(client);
+            var firstId = registry.CaptureProxySnapshot()[first.ContractType].Descriptor.ContractId;
+            var firstCell = registry.CaptureProxySnapshot()[first.ContractType].ContractPreparationState.Get();
+            var secondCell = registry.CaptureProxySnapshot()[secondType].ContractPreparationState.Get();
+            var warmup = client.WaitForContractsReadyAsync([first.ContractType, secondType],
+                TimeSpan.FromMilliseconds(100), ct).AsTask();
+            await WaitForNStudyAsync(() => Volatile.Read(ref firstCell.Ready)?.HasLiveRoute() == true, ct);
+            var original = session.CapturePreparedRoute(firstId);
+            Ensure(!warmup.IsCompleted && session.PreparedBindingCount == 1, "only A was available");
+            clock.Advance(TimeSpan.FromMilliseconds(70));
+
+            if (change == "local")
+            {
+                Ensure((await client.UnregisterAssemblyAsync(first.ContractAssembly, TimeSpan.FromSeconds(3), ct))
+                    .ReferencesReleased, "remove A locally while B is missing");
+            }
+            else
+            {
+                if (change == "retire")
+                    Ensure(await client.ReleasePreparedContractAsync(firstId, ct), "retire only the grant for A");
+                else
+                    Ensure((await harness.Server.UnregisterAssemblyAsync(first.ServiceAssembly, TimeSpan.FromSeconds(3), ct))
+                        .ReferencesReleased, "withdraw service A before publishing B");
+                await WaitForNStudyAsync(() => !original.IsOpenOn(session), ct);
+            }
+
+            Ensure(harness.Server.RegisterAssembly(remote.LoadFromAssemblyPath(path)).Succeeded, "publish B");
+            await WaitForNStudyAsync(() => Volatile.Read(ref secondCell.Ready)?.HasLiveRoute() == true, ct);
+            if (change == "deadline")
+            {
+                clock.Advance(TimeSpan.FromMilliseconds(30));
+                try
+                {
+                    await warmup.WaitAsync(ct);
+                    throw new InvalidOperationException("A and B were never available together.");
+                }
+                catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.DeadlineExceeded) { }
+                Ensure(session.PreparedBindingCount == 1 && session.ContractBindOperationForDiagnostics == 2,
+                    "the original deadline applies and an absent A is not repeatedly bound");
+                return;
+            }
+
+            if (change != "retire")
+            {
+                Ensure(!warmup.IsCompleted, "a retired registration or grant cannot count toward the group");
+                var restored = change == "local"
+                    ? client.RegisterAssembly(first.ContractAssembly)
+                    : harness.Server.RegisterAssembly(first.ServiceAssembly);
+                Ensure(restored.Succeeded, $"restore A: {restored.Error}");
+            }
+            await warmup.WaitAsync(ct);
+            var current = registry.CaptureProxySnapshot()[first.ContractType].ContractPreparationState.Get();
+            Ensure(Volatile.Read(ref current.Ready)?.HasLiveRoute() == true &&
+                Volatile.Read(ref secondCell.Ready)?.HasLiveRoute() == true &&
+                session.PreparedBindingCount == 2 && session.ContractBindOperationForDiagnostics == 3 &&
+                session.CapturePreparedBinding(firstId) != original.Token,
+                "both current grants are usable without binding B twice");
+        }
+        finally
+        {
+            remote.Unload();
+            local.Unload();
+        }
+    }
+
+    [Test]
+    [NotInParallel]
     [Arguments(false)]
     [Arguments(true)]
     public async Task TypeWarmupAndFirstCallAgreeAcrossAssemblyRevisions(bool newerClient)

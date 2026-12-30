@@ -14,21 +14,7 @@ public partial class SharpLinkClientBuilder
         return this;
     }
 
-    /// <summary>Uses one static endpoint and an endpoint-specific transport factory.</summary>
-    public SharpLinkClientBuilder UseEndpoint(
-        SharpLinkEndpoint endpoint,
-        SharpLinkEndpointTransportFactory transportFactory)
-    {
-        Configure(() =>
-        {
-            ArgumentNullException.ThrowIfNull(endpoint);
-            ArgumentNullException.ThrowIfNull(transportFactory);
-            SetTopology(new StaticEndpointsTopologyDraft([endpoint], transportFactory));
-        });
-        return this;
-    }
-
-    /// <summary>Uses a static endpoint collection and an endpoint-specific transport factory.</summary>
+    /// <summary>Uses one or more static endpoints and an endpoint-specific transport factory.</summary>
     public SharpLinkClientBuilder UseEndpoints(
         IEnumerable<SharpLinkEndpoint> endpoints,
         SharpLinkEndpointTransportFactory transportFactory)
@@ -121,23 +107,12 @@ public partial class SharpLinkClientBuilder
     }
 
     /// <summary>Enables the built-in retry policy for explicitly idempotent unary calls.</summary>
-    public SharpLinkClientBuilder UseRetry()
+    /// <param name="configure">Optional changes to the current retry settings. Omit to keep them.</param>
+    public SharpLinkClientBuilder UseRetry(Action<SharpLinkRetryOptions>? configure = null)
     {
         Configure(() =>
         {
-            _retryConfigured = true;
-            _retryPolicy = null;
-        });
-        return this;
-    }
-
-    /// <summary>Enables and configures the built-in retry policy for explicitly idempotent unary calls.</summary>
-    public SharpLinkClientBuilder UseRetry(Action<SharpLinkRetryOptions> configure)
-    {
-        Configure(() =>
-        {
-            ArgumentNullException.ThrowIfNull(configure);
-            configure(_retry);
+            configure?.Invoke(_retry);
             _retryConfigured = true;
             _retryPolicy = null;
         });
@@ -145,7 +120,7 @@ public partial class SharpLinkClientBuilder
     }
 
     /// <summary>Enables a custom retry policy for explicitly idempotent unary calls.</summary>
-    public SharpLinkClientBuilder UseRetry(ISharpLinkRetryPolicy policy)
+    public SharpLinkClientBuilder UseRetryPolicy(ISharpLinkRetryPolicy policy)
     {
         Configure(() =>
         {
@@ -404,7 +379,7 @@ public partial class SharpLinkClientBuilder
         if (_topology.Kind != kind)
         {
             throw new InvalidOperationException(
-                "UseTransport, UseEndpoint(s), and UseEndpointResolver are mutually exclusive.");
+                "UseTransport, UseEndpoints, and UseEndpointResolver are mutually exclusive.");
         }
 
         throw new InvalidOperationException("A Client topology has already been configured for this builder.");

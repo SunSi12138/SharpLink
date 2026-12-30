@@ -20,7 +20,11 @@ var listener = SharpLinkServerBuilder.Create()
     .RequireAuthentication()
     .UseAuthenticator(Verify(deviceKey, "sensor-7", "report"))
     .UsePeerAuthenticator(Present(hubKey))
-    .OnPeerConnected(peer => { ready.TrySetResult(peer); });
+    .OnPeerConnected(peer =>
+    {
+        ready.TrySetResult(peer);
+        return ValueTask.CompletedTask;
+    });
 var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
 await using var server = listener.Build();
 hub.Peers = server.Peers;

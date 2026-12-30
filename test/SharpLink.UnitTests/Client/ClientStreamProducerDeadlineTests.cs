@@ -190,8 +190,17 @@ public partial class ClientStreamProducerDeadlineTests
     [Arguments(false, false)]
     [Arguments(true, false)]
     [Arguments(false, true)]
-    public async Task DuplexProducerReentrantDisposalPreservesLocalAbortAndSendsOneCancel(
+    public Task DuplexProducerReentrantDisposalPreservesLocalAbortAndSendsOneCancel(
         bool expired, bool callerCanceled)
+        => VerifyReentrantDuplexDisposalAsync(expired, callerCanceled, rejection: null);
+
+    [Test]
+    public Task GoAwayWinsBeforeProducerDisposesPublishedDuplexAndSendsNoCancel()
+        => VerifyReentrantDuplexDisposalAsync(false, false,
+            new SharpLinkException(SharpLinkErrorCode.Unavailable, "draining"));
+
+    private static async Task VerifyReentrantDuplexDisposalAsync(
+        bool expired, bool callerCanceled, SharpLinkException? rejection)
     {
         var clock = new ManualTimeProvider();
         await using var owner = ClientBuilderTestHelper.Build(
@@ -231,6 +240,8 @@ public partial class ClientStreamProducerDeadlineTests
                 clock.AdvanceWithoutRunningTimers(TimeSpan.FromSeconds(1));
             if (callerCanceled)
                 caller.Cancel();
+            if (rejection is not null)
+                table.ApplyGoAway(0, rejection);
             var missing = await CaptureDisposalFailureAsync(
                 connection.SendClientStreamAsync(id, 2, null!, codec, admission.ProducerToken));
             Ensure(missing is ArgumentNullException { ParamName: "stream" }, "sink must reject the missing input");
@@ -238,12 +249,13 @@ public partial class ClientStreamProducerDeadlineTests
                 .WaitAsync(TimeSpan.FromSeconds(5));
 
             var frames = await FlushAndReadDisposalFramesAsync(session, output);
-            Ensure(frames.Count == 2 && frames[0].Type == ProtocolV2FrameType.Request &&
-                frames[1].Type == ProtocolV2FrameType.Cancel &&
+            Ensure(frames.Count == (rejection is null ? 2 : 1) && frames[0].Type == ProtocolV2FrameType.Request &&
+                (rejection is not null || frames[1].Type == ProtocolV2FrameType.Cancel) &&
                 frames.TrueForAll(frame => frame.RequestId == unchecked((ulong)id)),
-                "the published duplex request must have exactly one Cancel");
+                "only local failures should send exactly one Cancel");
             var terminal = await CaptureDisposalFailureAsync(move);
-            Ensure(expired ? terminal is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded } :
+            Ensure(rejection is not null ? ReferenceEquals(terminal, rejection) :
+                expired ? terminal is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded } :
                 callerCanceled ? terminal is OperationCanceledException canceled && canceled.CancellationToken == caller.Token :
                 ReferenceEquals(terminal, missing), "reentrant disposal must preserve the selected output failure");
             Ensure(!table.Contains(id) && session.StreamManager.ActiveStreamCount == 0 &&

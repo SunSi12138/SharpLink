@@ -4,18 +4,39 @@ internal sealed partial class SharpLinkClient
 {
     private bool _automaticPreparationStarted;
 
-    private void EnableAutomaticPreparation(ClientProxyRegistration registration)
+    // Only a successfully constructed proxy or channel can change shared options.
+    private void ApplyContractOptions(ClientProxyRegistration registration, RpcProxyOptions? options)
+    {
+        if (options?.RequireExplicitPreparation == true)
+            ExcludeImplicitContract(registration);
+        if (options?.AutoPrepareNewConnections == true)
+            TryEnableAutomaticPreparation(registration, optIn: true);
+    }
+
+    private void TryEnableAutomaticPreparation(ClientProxyRegistration registration, bool optIn = false)
     {
         var cell = registration.ContractPreparationState;
         if (Volatile.Read(ref cell.Automatic) is not null)
             return;
 
+        // A different handle may publish the first cohort before or after opt-in.
+        // Pair the two events under the publication gate, never on a hot call.
+        var preparation = cell.Get();
+        lock (preparation.Gate)
+        {
+            if (optIn)
+                preparation.AutomaticPreparationRequested = true;
+            if (!preparation.AutomaticPreparationRequested || preparation.BalancedReady is null || preparation.Coordinating)
+                return;
+        }
+
         // Keep neither the user's generated service nor its per-call metadata alive.
         // A new local registration gets a different cell, even if its hash is unchanged.
-        var site = new PreparedContractSite(this, registration, null, cell.Get(), balancePreparedEndpoints: true);
+        var site = new PreparedContractSite(this, registration, null, preparation, balancePreparedEndpoints: true);
         lock (_poolGate)
         {
-            if (_poolStopping || Volatile.Read(ref _stopStarted) != 0 || cell.Automatic is not null)
+            if (_poolStopping || Volatile.Read(ref _stopStarted) != 0 || cell.Automatic is not null ||
+                registration.Module is { State: not SharpLinkDynamicModuleState.Running })
                 return;
             Volatile.Write(ref cell.Automatic, new AutomaticPreparation(site));
             if (!_automaticPreparationStarted)
@@ -26,7 +47,7 @@ internal sealed partial class SharpLinkClient
                 return;
             }
         }
-        // Include any arrivals between the explicit Prepare snapshot and this opt-in.
+        // Include arrivals since the shared preparation snapshot.
         PulseRemoteContractWaiters();
     }
 

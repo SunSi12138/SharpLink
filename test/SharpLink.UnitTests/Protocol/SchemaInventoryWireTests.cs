@@ -53,6 +53,45 @@ public sealed class SchemaInventoryWireTests
     }
 
     [Test]
+    public void EnumDeclarationsRequireBilateralSupportWithoutChangingOrdinaryInventory()
+    {
+        var current = ProtocolV2ContractManifestNegotiation.CreateImplementedPolicy(8192, 2048, 4096, []);
+        var legacy = ProtocolV2NegotiationPolicy.Create(ProtocolV3Constants.MinorVersion,
+            ProtocolV2Capabilities.ContractManifest, 8192, 2048, 4096, []);
+        Check(current, current, true);
+        Check(legacy, current, false);
+        Check(current, legacy, false);
+
+        static void Check(ProtocolV2NegotiationPolicy client, ProtocolV2NegotiationPolicy server, bool expected)
+        {
+            var offer = ProtocolV2Negotiator.CreateClientOffer(client, ProtocolV2Capabilities.ContractManifest, default);
+            var negotiated = ProtocolV2Negotiator.NegotiateServer(offer, server);
+            var reply = ProtocolV2Negotiator.ValidateServerResponse(offer, negotiated.Response, client);
+            if (reply.Capabilities != negotiated.Options.Capabilities ||
+                (reply.Capabilities & ProtocolV2Capabilities.ContractManifest) == 0 ||
+                ((reply.Capabilities & ProtocolV2Capabilities.SchemaEnumMembers) != 0) != expected)
+                throw new InvalidOperationException("Unexpected schema capability intersection.");
+        }
+    }
+
+    [Test]
+    public void SingleSchemaBudgetIncludesUtf8NameBytesAndReplyAlignment()
+    {
+        var entry = Entry with { ContractName = "库存.服务" };
+        for (var capacity = 1024; capacity < 1040; capacity++)
+        {
+            var budget = ContractBindingWire.GetSchemaDocumentCapacity(entry.ContractName, capacity);
+            var fits = Encode(new(default, [entry], new byte[budget]), capacity);
+            var exceeds = Encode(new(default, [entry], new byte[budget + 1]), capacity);
+            var ok = ContractBindingWire.ReadSchemaResult(new ReadOnlySequence<byte>(fits), entry.ContractId);
+            var denied = ContractBindingWire.ReadSchemaResult(new ReadOnlySequence<byte>(exceeds), entry.ContractId);
+            if (ok.Status != default || ok.Document.Length != budget || fits.Length > capacity ||
+                denied.Status != SharpLinkErrorCode.ResourceExhausted)
+                throw new InvalidOperationException("Document capacity disagrees with the aligned wire encoder.");
+        }
+    }
+
+    [Test]
     public void NegotiatedCapacityMustYieldAnExplicitFailureWithoutPartialData()
     {
         var bytes = Encode(new(default, [Entry], new byte[1024]), 1024);

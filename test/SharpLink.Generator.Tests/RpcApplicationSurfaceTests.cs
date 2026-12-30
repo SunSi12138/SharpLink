@@ -18,9 +18,12 @@ public partial class RpcAnalyzerTests
                     SharpLinkClientReadinessSnapshot snapshot = client.GetReadinessSnapshot();
                     _ = client.WaitForReadinessAsync(1);
                     _ = client.WaitForRemoteContractAsync(1, hash);
-                    _ = client.TryGetTypedInterceptors(out var clientRegistry);
-                    _ = server.TryGetTypedInterceptors(out var serverRegistry);
-                    _ = client.GetTelemetryDetailPolicySnapshot();
+                    if (client is SharpLink.Abstractions.Capabilities.ISharpLinkTypedInterceptorRegistryProvider typed)
+                        _ = typed.TypedInterceptors.GetSnapshot();
+                    if (server is SharpLink.Abstractions.Capabilities.ISharpLinkInterceptorReplacementControl replacement)
+                        _ = replacement.TryReplaceInterceptors([]);
+                    if (client is SharpLink.Abstractions.Capabilities.ISharpLinkTelemetryDetailControl telemetry)
+                        _ = telemetry.GetTelemetryDetailPolicySnapshot();
                     _ = server.UpdateTelemetryDetailPolicy(SharpLinkTelemetryDetailMode.Basic);
                 }
             }
@@ -30,7 +33,8 @@ public partial class RpcAnalyzerTests
 
         foreach (var name in new[] { "ISharpLinkClientTopologyReadiness", "ISharpLinkRemoteContractReadiness",
                      "ISharpLinkClientRequestTimeoutControl", "ISharpLinkServerCallCapacityControl",
-                     "ISharpLinkTypedInterceptorRegistryProvider", "ISharpLinkTelemetryDetailControl" })
+                     "ISharpLinkTypedInterceptorRegistryProvider", "ISharpLinkInterceptorReplacementControl",
+                     "ISharpLinkTelemetryDetailControl" })
             RequireOptIn("Capabilities", name);
         foreach (var name in new[] { "SharpLinkVersionInventory", "SharpLinkVersionCoordinationMode",
                      "SharpLinkVersionParticipant", "ISharpLinkGenerationRouter", "SharpLinkWeightedGenerationRouter" })

@@ -80,7 +80,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T>
     {
         try
         {
-            _current = value;
+            SetCurrent(value);
             NotifyBytesConsumed(encodedByteCount);
         }
         finally
@@ -105,7 +105,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T>
                     segment.Items[index] = default!;
                 segment.EncodedByteCounts[index] = 0;
                 _consumerIndex = index + 1;
-                Interlocked.Decrement(ref _bufferedCount);
+                Volatile.Write(ref _consumedItems, unchecked(_consumedItems + 1));
                 return true;
             }
 
@@ -127,7 +127,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T>
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private bool IsEmpty()
-        => Volatile.Read(ref _bufferedCount) == 0;
+        => Volatile.Read(ref _reservedItems) == Volatile.Read(ref _consumedItems);
 
     private BufferSegment? TakeFreeSegment()
     {

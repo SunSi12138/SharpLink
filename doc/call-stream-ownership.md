@@ -53,10 +53,11 @@ There is no `InboundStreamChildDispatchState` allocation and no child route to r
 typed consumer closes only the mailbox's consumption window; the mailbox itself remains installed
 so late peer frames are discarded without recreating a child or targeting a pooled object.
 
-`StreamManager` still invokes attachment in two method calls, but this is no longer an ownership
-protocol. `TryBeginAttach` performs state-only publication while the per-request registry lock is
-held; `FinishAttach` runs callbacks/decode replay after that lock is released. There is no
-attachment `TaskCompletionSource`, second attaching owner, or barrier object.
+`StreamManager` acquires a dispatch lease on the existing route before calling
+`TryBeginAttach`. The mailbox records the consumer while that lease protects the route.
+The manager releases the lease before `FinishAttach` replays buffered data or invokes
+callbacks. The mailbox owns attachment throughout replay, so a synchronous terminal
+callback can join the parent request without waiting for its own dispatch lease.
 
 ### Authority count
 
@@ -115,7 +116,7 @@ the separate `ActivePreInvocationStreamRetention` counter.
 
 ### Client
 
-`PendingRequestTable` remains the authoritative client call terminal owner. `PendingCall` slot
+In 4.1 the dialer and listener both use `OutboundPendingTable` for outgoing calls. `PendingCall` slot
 removal is a single CAS boundary for response, remote error/stream complete, caller cancellation,
 deadline, consumer abandonment, send failure, connection close and GoAway. Response-stream
 cleanup is subordinate to that terminal decision and late frames cannot republish a removed slot.

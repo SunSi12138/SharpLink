@@ -274,7 +274,7 @@ internal sealed partial class SharpLinkServer
                 _terminalFailure ??= failure;
                 if (state != ServerState.Faulted)
                     _server.TransitionTo(ServerState.Faulted);
-                return _stopTask ??= CompleteFaultedStopAsync();
+                return BeginStopLocked(TimeSpan.Zero, faulted: true);
             }
         }
 
@@ -346,10 +346,19 @@ internal sealed partial class SharpLinkServer
         private Task GetOrCreateStopTask(TimeSpan gracefulTimeout)
         {
             lock (_stateGate)
-            {
-                _stopTask ??= StopCoreAsync(gracefulTimeout);
+                return BeginStopLocked(gracefulTimeout, faulted: false);
+        }
+
+        // Both normal and faulted cleanup can synchronously re-enter StopAsync via the
+        // listener. A nested waiter must always join the original shutdown operation.
+        private Task BeginStopLocked(TimeSpan gracefulTimeout, bool faulted)
+        {
+            if (_stopTask is not null)
                 return _stopTask;
-            }
+            var owner = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _stopTask = owner.Task.Unwrap();
+            owner.SetResult(faulted ? CompleteFaultedStopAsync() : StopCoreAsync(gracefulTimeout));
+            return _stopTask;
         }
 
         private async Task StopCoreAsync(TimeSpan gracefulTimeout)
@@ -369,7 +378,7 @@ internal sealed partial class SharpLinkServer
 
             lock (_server._registryGate)
                 _server.TransitionTo(ServerState.Draining);
-            _server._runtimeContext.SealVersionObservations();
+            _server._versions.SealVersionObservations();
             _server._admissionController?.StopAccepting();
             _server.BeginDrainDynamicModules();
             _server._frameworkTasks.Seal();
@@ -392,7 +401,9 @@ internal sealed partial class SharpLinkServer
                 if (callsDrained)
                 {
                     flushTask = FlushAllSessionsAsync();
-                    if (_server.PeerOptions is not null)
+                    // A listener can defer GoAway until its first manifest has
+                    // flushed, even when no reverse calls were negotiated.
+                    if (!goAwayTask.IsCompleted)
                         flushTask = Task.WhenAll(goAwayTask, flushTask);
                     // Released calls can still have accepted responses in the send pump.
                     // Give the flush barrier the remainder of the original grace before
@@ -426,11 +437,6 @@ internal sealed partial class SharpLinkServer
                         SharpLinkServer.LogForcedCallsRemaining(_server._logger, unfinishedCalls);
                         SharpLinkTelemetry.RecordForcedStopCalls(unfinishedCalls);
                     }
-
-                    // Pending admission is not a user-call metric, but it retains the service graph
-                    // until the provisional local/global ownership transfer is fully resolved.
-                    _deferredServiceCleanupTask ??=
-                        DisposeServicesWhenDrainedAsync(_callsDrained.Task);
                 }
 
                 CancelForShutdown(_forceStopCts, "CallCancellation");
@@ -443,6 +449,10 @@ internal sealed partial class SharpLinkServer
                     closeSessionsTask,
                     WaitForAcceptRuntimeShutdownAsync(),
                     frameworkTasksTask);
+                // Pending admission also retains the service graph until drain completes.
+                if (!callsDrained)
+                    _deferredServiceCleanupTask ??=
+                        DisposeServicesWhenDrainedAsync(_callsDrained.Task, frameworkCleanupTask);
 
                 var frameworkCleanupCompleted = false;
                 try
@@ -475,7 +485,7 @@ internal sealed partial class SharpLinkServer
 
                 if (callsDrained)
                 {
-                    var serviceCleanupTask = DisposeRegisteredServicesAsync();
+                    var serviceCleanupTask = DisposeRegisteredServicesAsync(frameworkCleanupTask);
                     try
                     {
                         if (!await WaitUntilWithRuntimeTimeAsync(
@@ -536,7 +546,7 @@ internal sealed partial class SharpLinkServer
                 _server._shutdownPlan.CleanupBudget,
                 timeProvider.TimestampFrequency);
 
-            _server._runtimeContext.SealVersionObservations();
+            _server._versions.SealVersionObservations();
             CancelForShutdown(_acceptCts, "AcceptCancellation");
             _server._admissionController?.StopAccepting();
             _server.BeginDrainDynamicModules();
@@ -552,9 +562,6 @@ internal sealed partial class SharpLinkServer
                     SharpLinkServer.LogForcedCallsRemaining(_server._logger, unfinishedCalls);
                     SharpLinkTelemetry.RecordForcedStopCalls(unfinishedCalls);
                 }
-
-                _deferredServiceCleanupTask ??=
-                    DisposeServicesWhenDrainedAsync(_callsDrained.Task);
             }
 
             var frameworkCleanupTask = Task.WhenAll(
@@ -562,6 +569,9 @@ internal sealed partial class SharpLinkServer
                 DisposeAllSessionsAsync(),
                 WaitForAcceptRuntimeShutdownAsync(),
                 DrainFrameworkAndQueueAsync());
+            if (!callsDrained)
+                _deferredServiceCleanupTask ??=
+                    DisposeServicesWhenDrainedAsync(_callsDrained.Task, frameworkCleanupTask);
             var frameworkCleanupCompleted = false;
             try
             {
@@ -590,7 +600,7 @@ internal sealed partial class SharpLinkServer
 
             if (callsDrained)
             {
-                var serviceCleanupTask = DisposeRegisteredServicesAsync();
+                var serviceCleanupTask = DisposeRegisteredServicesAsync(frameworkCleanupTask);
                 try
                 {
                     if (!await WaitUntilWithRuntimeTimeAsync(

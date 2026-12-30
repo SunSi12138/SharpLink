@@ -124,6 +124,7 @@ internal sealed partial class SharpLinkServer
         private readonly DetachedDispatchObserver?[] _cache;
         private readonly Action _resume;
         private ValueTask _dispatch;
+        internal PeerDispatch? Peer;
         private ServerPreparedBindings.Use _binding;
         private IDisposable? _scope;
 

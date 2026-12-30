@@ -47,6 +47,8 @@ internal sealed partial class SharpLinkClient
         IAsyncEnumerator<TResponse>? enumerator = null;
         Task? outstanding = null;
         var handedOff = false;
+        var replacement = false;
+        var reading = false;
         var clock = _runtimeContext.TimeProvider;
         try
         {
@@ -56,38 +58,58 @@ internal sealed partial class SharpLinkClient
                 deadlineCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             var token = deadlineCancellation?.Token ?? cancellationToken;
             var context = CreateTypedStreamingContext(method, control, token);
-            var terminal = new TypedOutputTerminal<TRequest, TResponse, TStreams>(
-                this, method, requestCodec, responseCodec, streams, control, token);
-            var opening = InvokeTypedGeneratedAsync<TRequest, IAsyncEnumerable<TResponse>, TypedOutputTerminal<TRequest, TResponse, TStreams>>(
-                chain, request, requestCodec, context, terminal);
+            // An Around stage can wrap the returned source or short-circuit before
+            // reaching the transport. Capture each forwarded replacement at next.
+            var output = chain.HasResponseMessages
+                ? new OutputInterceptorState(context.DeadlineSink, context.Call.Metadata) : null;
             IAsyncEnumerable<TResponse> source;
-            if (opening.IsCompleted || (!control.Deadline.HasValue && !token.CanBeCanceled))
+            try
             {
-                source = await opening.ConfigureAwait(false);
+                var terminal = new TypedOutputTerminal<TRequest, TResponse, TStreams>(
+                    this, method, requestCodec, responseCodec, streams, control, token);
+                var opening = InvokeTypedGeneratedAsync<TRequest, IAsyncEnumerable<TResponse>, TypedOutputTerminal<TRequest, TResponse, TStreams>>(
+                    chain, request, requestCodec, output is null ? context : context with { DeadlineSink = output }, terminal);
+                if (opening.IsCompleted || (!control.Deadline.HasValue && !token.CanBeCanceled))
+                {
+                    source = await opening.ConfigureAwait(false);
+                }
+                else
+                {
+                    var task = opening.AsTask();
+                    outstanding = task;
+                    source = await WaitForTypedOutputBoundaryAsync(task, control, clock, token).ConfigureAwait(false);
+                    outstanding = null;
+                }
+
+                EnsureLogicalCallProgress(control);
+                token.ThrowIfCancellationRequested();
+                if (source is null)
+                    throw new SharpLinkException(SharpLinkErrorCode.Internal, "An intercepted RPC output stream was null.");
+                if (output is not null)
+                    context = context.WithMetadata(output.Metadata);
             }
-            else
+            finally
             {
-                var task = opening.AsTask();
-                outstanding = task;
-                source = await WaitForTypedOutputBoundaryAsync(task, control, clock, token).ConfigureAwait(false);
-                outstanding = null;
+                // A retained outer context must not keep a downstream replacement,
+                // even when the opening fails or the caller leaves before next.
+                output?.Close();
             }
 
-            EnsureLogicalCallProgress(control);
-            token.ThrowIfCancellationRequested();
-            if (source is null)
-                throw new SharpLinkException(SharpLinkErrorCode.Internal, "An intercepted RPC output stream was null.");
             // The stock dispatcher already arbitrates deadlines and cancellation while it
             // waits for frames. Only a replacement source can need a separate wait.
-            var transportOwnsWait = source is TypedOutputTerminal<TRequest, TResponse, TStreams>.DeferredOutput;
-            enumerator = chain.InterceptResponseMessages(source, context).GetAsyncEnumerator(token);
+            replacement = source is not TypedOutputTerminal<TRequest, TResponse, TStreams>.DeferredOutput;
+            // The normal message iterator disposes its source inside MoveNext at EOF.
+            // Keep replacement disposal here, including its synchronous prefix.
+            var stages = replacement ? chain.ResponseMessageStages<TResponse>() : default;
+            enumerator = (replacement ? source : chain.InterceptResponseMessages(source, context)).GetAsyncEnumerator(token);
             while (true)
             {
+                reading = true;
                 EnsureLogicalCallProgress(control);
                 token.ThrowIfCancellationRequested();
                 var pending = enumerator.MoveNextAsync();
                 bool moved;
-                if (transportOwnsWait || pending.IsCompleted || (!control.Deadline.HasValue && !token.CanBeCanceled))
+                if (!replacement || pending.IsCompleted || (!control.Deadline.HasValue && !token.CanBeCanceled))
                 {
                     moved = await pending.ConfigureAwait(false);
                 }
@@ -101,10 +123,22 @@ internal sealed partial class SharpLinkClient
                 EnsureLogicalCallProgress(control);
                 token.ThrowIfCancellationRequested();
                 if (!moved)
+                {
+                    reading = false;
                     yield break;
+                }
                 var item = enumerator.Current;
+                if (!stages.IsEmpty)
+                {
+                    context.EnsureProgress(recheckAuthentication: false);
+                    for (var i = 0; i < stages.Length; i++)
+                        item = stages.Span[i].Transform(item, context);
+                    EnsureLogicalCallProgress(control);
+                    token.ThrowIfCancellationRequested();
+                }
                 if (!method.ResponseNullable && default(TResponse) is null && item is null)
                     throw new SharpLinkException(SharpLinkErrorCode.Internal, "An intercepted RPC output item was null.");
+                reading = false;
                 yield return item;
             }
         }
@@ -123,6 +157,30 @@ internal sealed partial class SharpLinkClient
                     handedOff = true;
                     _ = DrainTypedOutputAsync(outstanding, enumerator, default, deadlineCancellation, lifetime);
                 }
+                else if (enumerator is not null && replacement &&
+                    (control.Deadline.HasValue || cancellationToken.CanBeCanceled))
+                {
+                    // A live static stream can finish EOF synchronously. Isolate
+                    // the entry to module code and any already-aborted cleanup.
+                    // A pending receipt always waits under the original budget.
+                    var disposal = DisposeReplacementAsync(enumerator, deferEntry: aborted || lifetime is not null);
+                    try
+                    {
+                        if (!aborted)
+                            await WaitForTypedOutputBoundaryAsync(disposal, control, clock, cancellationToken)
+                                .ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        if (!disposal.IsCompletedSuccessfully)
+                        {
+                            if (!disposal.IsCompleted)
+                                CancelTypedOutput(deadlineCancellation);
+                            handedOff = true;
+                            _ = DrainTypedOutputAsync<TResponse>(disposal, null, default, deadlineCancellation, lifetime);
+                        }
+                    }
+                }
                 else if (enumerator is not null)
                 {
                     var dispose = enumerator.DisposeAsync();
@@ -135,9 +193,9 @@ internal sealed partial class SharpLinkClient
                         await dispose.ConfigureAwait(false);
                 }
             }
-            catch when (aborted)
+            catch when (aborted || (replacement && reading))
             {
-                // Cleanup cannot replace an already-selected logical cancellation or deadline.
+                // Preserve a selected read failure, cancellation or deadline.
             }
             finally
             {
@@ -161,6 +219,14 @@ internal sealed partial class SharpLinkClient
         throw CreateDeadlineExceededException();
     }
 
+    private static async Task<bool> DisposeReplacementAsync<T>(IAsyncEnumerator<T> enumerator, bool deferEntry)
+    {
+        if (deferEntry)
+            await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+        await enumerator.DisposeAsync().ConfigureAwait(false);
+        return false;
+    }
+
     private static async Task DrainTypedOutputAsync<T>(Task? outstanding, IAsyncEnumerator<T>? enumerator,
         ValueTask dispose, CancellationTokenSource? cancellation, PreparedServerOutputLifetime? lifetime)
     {
@@ -172,7 +238,11 @@ internal sealed partial class SharpLinkClient
                 catch { }
             }
             if (enumerator is not null)
+            {
+                // The abandoned move may already be complete at handoff.
+                await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
                 await enumerator.DisposeAsync().ConfigureAwait(false);
+            }
             else
                 await dispose.ConfigureAwait(false);
         }

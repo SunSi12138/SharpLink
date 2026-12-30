@@ -17,6 +17,46 @@ public class CodecSafetyTests
             new ReadOnlySequence<byte>(new byte[] { 0xA5 })));
     }
 
+    [Test]
+    [Arguments(128 * 1024 - 1, 2)]
+    [Arguments(128 * 1024, 2)]
+    [Arguments(128 * 1024 + 1, 17)]
+    [Arguments(1024 * 1024, 4096)]
+    public void LargeByteArraysShouldFullyCopyAndDetachFromEverySegment(int length, int split)
+    {
+        var expected = new byte[length];
+        for (var i = 0; i < expected.Length; i++)
+            expected[i] = (byte)(1 + i % 251);
+        var encoded = CreateLengthPrefixedPayload(length, expected);
+        var first = new TestSequenceSegment(encoded.AsMemory(0, split));
+        var empty = new TestSequenceSegment(ReadOnlyMemory<byte>.Empty);
+        var last = new TestSequenceSegment(encoded.AsMemory(split));
+        first.Append(empty);
+        empty.Append(last);
+        var segmented = new ReadOnlySequence<byte>(first, 0, last, last.Memory.Length);
+        var copied = Deserialize<byte[]>(segmented);
+        var contiguous = Deserialize<byte[]>(new ReadOnlySequence<byte>(encoded));
+        ExpectDataLoss(() => Deserialize<byte[]>(segmented.Slice(0, segmented.Length - 1)));
+        encoded.AsSpan().Clear();
+        Ensure(copied.AsSpan().SequenceEqual(expected) && contiguous.AsSpan().SequenceEqual(expected),
+            "a large byte array must own every byte after decoding");
+    }
+
+    [Test]
+    [Arguments(-1)]
+    [Arguments(1)]
+    public void LargeByteArraysRejectInconsistentSegmentOffsets(int gap)
+    {
+        const int length = 128 * 1024;
+        var encoded = CreateLengthPrefixedPayload(length, new byte[length - gap]);
+        var first = new TestSequenceSegment(encoded.AsMemory(0, 17));
+        var last = new TestSequenceSegment(encoded.AsMemory(17));
+        first.Append(last, gap);
+        var segmented = new ReadOnlySequence<byte>(first, 0, last, last.Memory.Length);
+        Ensure(segmented.Length == length + sizeof(int), "the reported length must pass initial validation");
+        ExpectDataLoss(() => Deserialize<byte[]>(segmented));
+    }
+
     private static IRpcCodecProvider SCodecs => RpcSessionTestFixture.RuntimeContext.Codecs;
 
     [Test]
@@ -72,6 +112,56 @@ public class CodecSafetyTests
         AssertFixedRoundTrip<Range?>(new Range(new Index(3), new Index(4)));
         AssertFixedRoundTrip(new Rune('界'));
         AssertFixedRoundTrip<Rune?>(new Rune('Z'));
+    }
+
+    [Test]
+    public void PortableScalarsUseCanonicalBytesWithoutChangingClrCodecs()
+    {
+        var instant = new PortableTimestamp(DateTime.UnixEpoch);
+        var uuid = new PortableUuid(Guid.Parse("00112233-4455-6677-8899-aabbccddeeff"));
+        AssertWire(instant, "0080B5F7F57F9F08");
+        AssertWire(uuid, "00112233445566778899AABBCCDDEEFF");
+        AssertWire(instant.Value, "0080B5F7F57F9F48");
+        AssertWire(uuid.Value, "33221100554477668899AABBCCDDEEFF");
+        AssertWire<PortableTimestamp?>(instant, "010080B5F7F57F9F08");
+        AssertWire<PortableUuid?>(uuid, "0100112233445566778899AABBCCDDEEFF");
+        AssertWire<PortableTimestamp?>(null, "000000000000000000");
+        AssertWire<PortableUuid?>(null, "0000000000000000000000000000000000");
+        AssertFixedRoundTrip(new PortableTimestamp(DateTime.SpecifyKind(DateTime.MaxValue, DateTimeKind.Utc)));
+        AssertFixedRoundTrip(default(PortableTimestamp));
+        Ensure(default(PortableTimestamp).Value.Kind == DateTimeKind.Utc, "default must be UTC");
+
+        static void AssertWire<T>(T value, string hex)
+        {
+            var writer = new ArrayBufferWriter<byte>();
+            Serialize(value, writer);
+            Ensure(writer.WrittenSpan.SequenceEqual(Convert.FromHexString(hex)), $"golden vector {typeof(T)}");
+            AssertFixedRoundTrip(value);
+        }
+    }
+
+    [Test]
+    public void PortableScalarsRejectInvalidKindsTicksAndNullableEncodings()
+    {
+        foreach (var kind in new[] { DateTimeKind.Unspecified, DateTimeKind.Local })
+        {
+            try
+            {
+                _ = new PortableTimestamp(new DateTime(0, kind));
+                throw new InvalidOperationException("Only explicit UTC timestamps are supported.");
+            }
+            catch (ArgumentException error) when (error.ParamName == "value") { }
+        }
+        foreach (var ticks in new[] { -1L, DateTime.MaxValue.Ticks + 1, 1L << 62 })
+        {
+            ExpectDataLoss(() => Deserialize<PortableTimestamp>(Int64Sequence(ticks)));
+            ExpectDataLoss(() => Deserialize<PortableTimestamp?>(
+                CreateSegmentedSequence([1, .. Int64Sequence(ticks).ToArray()])));
+        }
+        AssertRejectsInvalidNullableMarker<PortableTimestamp?>(new PortableTimestamp(DateTime.UnixEpoch));
+        AssertRejectsInvalidNullableMarker<PortableUuid?>(new PortableUuid(Guid.Empty));
+        AssertRejectsNonCanonicalNull<PortableTimestamp?>();
+        AssertRejectsNonCanonicalNull<PortableUuid?>();
     }
 
     [Test]
@@ -507,9 +597,9 @@ public class CodecSafetyTests
             Memory = memory;
         }
 
-        public void Append(TestSequenceSegment next)
+        public void Append(TestSequenceSegment next, int gap = 0)
         {
-            next.RunningIndex = RunningIndex + Memory.Length;
+            next.RunningIndex = RunningIndex + Memory.Length + gap;
             Next = next;
         }
     }

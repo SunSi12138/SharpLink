@@ -15,14 +15,14 @@ public sealed partial class BuildPlanBuilderTests
     [Test]
     public async Task ServerBuilderShouldStayConsumedAfterSuccessAndFailure()
     {
-        // Issue #805: public Fluent builders are not third-party subclassing SPIs.
-        // A sealed CLR type also forbids compilation of derived classes (CS0509).
-        if (!typeof(SharpLinkClientBuilder).IsPublic || !typeof(SharpLinkClientBuilder).IsSealed ||
-            !typeof(SharpLinkServerBuilder).IsPublic || !typeof(SharpLinkServerBuilder).IsSealed ||
-            !typeof(ISharpLinkServerBuilder).IsAssignableFrom(typeof(SharpLinkServerBuilder)))
+        foreach (var builder in new[]
+                 {
+                     typeof(SharpLinkClientBuilder), typeof(SharpLinkMultiClusterClientBuilder),
+                     typeof(SharpLinkServerBuilder)
+                 })
         {
-            throw new Exception(
-                "Public Client/Server builders must remain configurable without allowing inheritance.");
+            Ensure(builder.IsPublic && builder.IsSealed && builder.GetConstructors().Length == 0,
+                $"{builder.Name} must be sealed and publicly created through Create().");
         }
 
         var successfulTransport = new TrackingServerListener();
@@ -81,6 +81,35 @@ public sealed partial class BuildPlanBuilderTests
     }
 
     [Test]
+    public async Task InvalidServerTlsTimeoutShouldFailBeforeBindingAndLeaveBuilderReusable()
+    {
+        var tlsOptions = new SslServerAuthenticationOptions
+        {
+            ServerCertificateSelectionCallback = static (_, _) => null!
+        };
+        using var supplied = CreateServerBuilder().UseTransport(new SocketServerTransportListener(
+            new IPEndPoint(IPAddress.Loopback, 0), tlsOptions: tlsOptions, tlsHandshakeTimeout: TimeSpan.FromSeconds(2)));
+        var occupied = (IPEndPoint)supplied.Transport!.LocalEndPoint!;
+        await using var owner = supplied.Build();
+
+        // Keep the port occupied so a premature bind would report a socket error instead.
+        using var builder = CreateServerBuilder();
+        var invalidTimeout = Capture(() =>
+            builder.UseTcp(occupied.Port, tlsOptions, tlsHandshakeTimeout: TimeSpan.Zero));
+        Ensure(invalidTimeout is ArgumentOutOfRangeException && builder.Transport is null,
+            "UseTcp must reject an invalid TLS timeout before binding or adopting a listener.");
+        var invalidExternalTimeout = Capture(() => _ = new SocketServerTransportListener(
+            occupied, tlsOptions: tlsOptions, tlsHandshakeTimeout: TimeSpan.MaxValue));
+        Ensure(invalidExternalTimeout is ArgumentOutOfRangeException,
+            "A supplied listener must validate the TLS timeout before binding.");
+
+        builder.UseTcp(0, tlsOptions);
+        Ensure(builder.Transport is SocketServerTransportListener { UsesTls: true },
+            "The same builder must accept a valid TLS listener after the rejected timeout.");
+        await using var server = builder.Build();
+    }
+
+    [Test]
     public void Ipv4MappedLoopbackShouldBeTreatedAsLoopback()
     {
         var isLoopback = typeof(SharpLinkServerBuilder).GetMethod(
@@ -93,11 +122,10 @@ public sealed partial class BuildPlanBuilderTests
     }
 
     [Test]
-    public async Task NonLoopbackPlaintextShouldRequireExplicitOptIn()
+    public void NonLoopbackPlaintextShouldRequireExplicitOptIn()
     {
         var failure = Capture(() => CreateServerBuilder()
-            .UseTcp(0)
-            .ListenOnAnyAddress()
+            .UseTcp(0, IPAddress.Any)
             .Build());
 
         Ensure(failure is InvalidOperationException &&
@@ -109,8 +137,7 @@ public sealed partial class BuildPlanBuilderTests
     public async Task NonLoopbackPlaintextShouldBuildAfterExplicitOptIn()
     {
         var unencryptedBuilder = CreateServerBuilder()
-            .UseTcp(0)
-            .ListenOnAnyAddress()
+            .UseTcp(0, IPAddress.Any)
             .AllowUnencrypted()
             .AllowUnauthenticated();
         await using var unencryptedServer = unencryptedBuilder.Build();
@@ -127,10 +154,15 @@ public sealed partial class BuildPlanBuilderTests
             ServerCertificateSelectionCallback = static (_, _) => null!
         };
 
+        var failure = Capture(() => CreateServerBuilder()
+            .UseTransport(new SocketServerTransportListener(new IPEndPoint(IPAddress.Any, 0), tlsOptions: tlsOptions))
+            .Build());
+        Ensure(failure is InvalidOperationException &&
+               failure.Message.Contains("AllowUnauthenticated()", StringComparison.Ordinal),
+            "A supplied non-loopback TLS listener must still require authentication or an explicit opt-in.");
+
         var builder = CreateServerBuilder()
-            .UseTcp(0)
-            .ListenOnAnyAddress()
-            .UseTls(tlsOptions)
+            .UseTcp(0, tlsOptions, IPAddress.Any)
             .AllowUnauthenticated();
 
         await using var server = builder.Build();
@@ -139,7 +171,7 @@ public sealed partial class BuildPlanBuilderTests
 
     [Test]
 #pragma warning disable SYSLIB0040
-    public async Task NonLoopbackTlsWithNoEncryptionShouldRequireUnencryptedOptIn()
+    public void NonLoopbackTlsWithNoEncryptionShouldRequireUnencryptedOptIn()
     {
         var tlsOptions = new SslServerAuthenticationOptions
         {
@@ -148,9 +180,7 @@ public sealed partial class BuildPlanBuilderTests
         };
 
         var failure = Capture(() => CreateServerBuilder()
-            .UseTcp(0)
-            .ListenOnAnyAddress()
-            .UseTls(tlsOptions)
+            .UseTcp(0, tlsOptions, IPAddress.Any)
             .AllowUnauthenticated()
             .Build());
 
@@ -161,19 +191,30 @@ public sealed partial class BuildPlanBuilderTests
 #pragma warning restore SYSLIB0040
 
     [Test]
-    public async Task EphemeralTcpShouldSupportChangingToAnyAddress()
+    public async Task EphemeralTcpShouldKeepTheOriginalAnyAddressEndpoint()
     {
-        var builder = CreateServerBuilder()
-            .UseTcp(0)
-            .ListenOnAnyAddress()
-            .AllowUnencrypted()
-            .AllowUnauthenticated();
+        foreach (var external in new[] { false, true })
+        {
+            using var builder = CreateServerBuilder();
+            var listener = external
+                ? new SocketServerTransportListener(new IPEndPoint(IPAddress.Any, 0))
+                : builder.UseTcp(0, IPAddress.Any).Transport!;
+            var bound = listener.LocalEndPoint as IPEndPoint;
+            var port = bound?.Port ?? 0;
+            if (external)
+                builder.UseTransport(listener);
+            Ensure(bound is not null && port != 0 && bound.Address.Equals(IPAddress.Any),
+                "Both supplied and built-in TCP listeners must bind to Any immediately.");
 
-        var bound = builder.Transport!.LocalEndPoint as IPEndPoint;
-        Ensure(bound is not null && bound.Port != 0 && !bound.Address.Equals(IPAddress.Loopback),
-            "ephemeral TCP must rebind to Any without overlapping the original loopback listener.");
+            builder.AllowUnencrypted().AllowUnauthenticated();
+            Ensure(ReferenceEquals(listener, builder.Transport),
+                "The builder must keep the configured listener.");
 
-        await using var server = builder.Build();
-        Ensure(server is not null, "ephemeral Any-address TCP must build after explicit opt-ins.");
+            await using var server = builder.Build();
+            Ensure(server is not null, "ephemeral Any-address TCP must build after explicit opt-ins.");
+            Ensure(listener.LocalEndPoint is IPEndPoint endpoint &&
+                   endpoint.Port == port && endpoint.Address.Equals(IPAddress.Any),
+                "Building the server must preserve the original address and assigned port.");
+        }
     }
 }

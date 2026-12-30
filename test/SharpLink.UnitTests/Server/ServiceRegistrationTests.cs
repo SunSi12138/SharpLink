@@ -788,10 +788,8 @@ public partial class ServiceRegistrationTests
         }
 
         internal RpcMethodDescriptor DeclareMethod(long methodId)
-            => new(InterfaceHash, methodId, descriptorKind ?? throw new InvalidOperationException("no method declaration"),
+            => new(1, methodId, descriptorKind ?? throw new InvalidOperationException("no method declaration"),
                 HasResponsePayload: false, HasClientStreams: false, HasMethodTimeout: false, MethodTimeout: null);
-
-        public long InterfaceHash => 1;
 
         private static ValueTask Execute(object service, IRpcGeneratedServerBridge bridge, in RpcMethodDescriptor method,
             long requestId, ReadOnlySequence<byte> args, IBufferWriter<byte>? output, CancellationToken cancellationToken, in RpcGeneratedEntryDeadline entryDeadline)

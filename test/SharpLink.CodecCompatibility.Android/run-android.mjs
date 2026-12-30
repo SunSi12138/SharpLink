@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { writeProbeInput } from './probe-input.mjs';
 import { loadEnvelopes, writeCorpus } from '../SharpLink.CodecCompatibility.Browser/portable-artifacts.mjs';
 
 const packageName = 'com.sharplink.codeccompat';
@@ -85,7 +86,7 @@ async function runAndroid(mode, producerRoot, outputPath, commit, sdkVersion, ru
     adbTry(['logcat', '-c']);
 
     if (input !== null) {
-        adb(['shell', 'run-as', packageName, 'tee', inputFile], { input });
+        await writeProbeInput(adbTry, packageName, inputFile, input);
     }
 
     const launchOutput = adb([

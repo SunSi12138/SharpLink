@@ -18,6 +18,7 @@ internal sealed partial class SharpLinkServer : ISharpLinkServer
     private readonly TimeSpan _heartbeatCheckInterval;
     private readonly TimeSpan _heartbeatTimeout;
     private readonly SharpLinkRuntimeContext _runtimeContext;
+    private readonly EndpointVersionServices _versions;
     private readonly ServerServiceModuleRegistry _serviceModuleRegistry;
     private readonly ServerConnectionRegistry _connectionRegistry = new();
     private readonly IServiceProvider _serviceProvider;
@@ -74,11 +75,12 @@ internal sealed partial class SharpLinkServer : ISharpLinkServer
         _heartbeatTimeout = composition.HeartbeatTimeout;
         _logger = composition.Logger;
         _runtimeContext = composition.RuntimeContext;
+        _versions = _runtimeContext.CreateEndpointVersions();
         _responseCompressionPolicy = CompressionSendPolicyState.CreateInitial(composition.ResponseCompressionPolicy);
         _authentication = composition.Authentication;
         _protocolOptions = composition.ProtocolOptions;
         _rpcSessionFlushOptions = composition.RpcSessionFlushOptions;
-        TypedInterceptors = new(composition.UnaryInterceptors);
+        TypedInterceptors = new(composition.UnaryInterceptors, owner: this);
         _exceptionMapper = composition.ExceptionMapper;
         _serviceProvider = composition.ServiceProvider;
         _staticManifests = composition.StaticManifests;
@@ -229,6 +231,10 @@ internal sealed partial class SharpLinkServer : ISharpLinkServer
                 SharpLinkResourceExhaustion.PerConnectionCallCapacity,
             ServerCallAdmissionResult.ServerCapacityExhausted =>
                 SharpLinkResourceExhaustion.ServerCallCapacity,
+            ServerCallAdmissionResult.PeerConcurrencyExhausted =>
+                SharpLinkResourceExhaustion.AdmissionConcurrency,
+            ServerCallAdmissionResult.PeerPartitionCapacityExhausted =>
+                SharpLinkResourceExhaustion.AdmissionPartitionCapacity,
             _ => throw new ArgumentOutOfRangeException(nameof(result), result, "A capacity result is required.")
         };
 
@@ -237,8 +243,7 @@ internal sealed partial class SharpLinkServer : ISharpLinkServer
         long requestId,
         ServerCallAdmissionResult admission)
     {
-        if (admission is not (ServerCallAdmissionResult.PerConnectionCapacityExhausted or
-                              ServerCallAdmissionResult.ServerCapacityExhausted))
+        if (admission == ServerCallAdmissionResult.Unavailable)
         {
             return connection.Session.SendRpcErrorWithBackpressureAsync(
                 requestId, SharpLinkErrorCode.Unavailable, SharpLinkErrorDetails.Unspecified,
@@ -253,8 +258,15 @@ internal sealed partial class SharpLinkServer : ISharpLinkServer
         SharpLinkTelemetry.RecordResourceExhausted("server", reason);
         return connection.Session.SendRpcErrorWithBackpressureAsync(
             requestId, SharpLinkErrorCode.ResourceExhausted, SharpLinkResourceExhaustion.GetDetailCode(reason),
-            admission == ServerCallAdmissionResult.PerConnectionCapacityExhausted ? connectionMessage : serverMessage,
-            connection.ConnectionToken);
+            admission switch
+            {
+                ServerCallAdmissionResult.PerConnectionCapacityExhausted => connectionMessage,
+                ServerCallAdmissionResult.PeerConcurrencyExhausted =>
+                    SharpLinkResourceExhaustion.FormatAdmissionRejectionMessage(reason, "partition", "concurrency"),
+                ServerCallAdmissionResult.PeerPartitionCapacityExhausted =>
+                    SharpLinkResourceExhaustion.FormatAdmissionRejectionMessage(reason, "partition", "partition_capacity"),
+                _ => serverMessage
+            }, connection.ConnectionToken);
     }
 
     private bool TryAcceptRequest(ServerConnectionState connection, long requestId)

@@ -2,6 +2,8 @@
 
 `run-netem.py` 仅用于独立、临时的 Ubuntu runner。它对同一构建的双进程 [SharpLink 实验探针](../SharpLink.Transport.Quic/README.md) 运行固定并发混合负载。正式统计按 Unary、双 Named 输入和 Duplex 分开，计量单位为微秒。
 
+会话内优先级四流使用 `--scenario lanes`，另有[独立回环试验与双进程对照](../SharpLink.Transport.Quic/README.md#四流实验)。本脚本的 `mapping` 在多个会话间分派 RPC，无法验证同一会话内的跨流提交顺序。
+
 ## 环境与运行
 
 需要普通 runner 用户、非交互式 `sudo -n`、Python 3.10+ 标准库、`iproute2`、`ethtool`、`util-linux`（`setpriv`）、`coreutils`、启用 netns、veth 和 `sch_netem` 的 Linux 内核，以及 PATH 中的 `dotnet`、目标运行时和系统 `libmsquic`。使用支持网络命名空间的虚拟机。脚本拒绝以 root 运行，也不会尝试安装软件、提权修改系统策略或加载内核模块。
@@ -31,6 +33,25 @@ python3 "$project/run-netem.py" --dll "$dll" --mode p99 --output artifacts/quic-
 | `--loss-pct` | 0.1 | 0.1 | 每方向独立随机丢包百分比，0.01–1。仅 `batching` 固定为 0 并禁用种子 |
 | `--timeout-seconds` | 180 | 180 | 每个客户端 10–1800 秒 |
 | `--seed` | 7331 | 7331 | 取值 1–2147483598。轮次 r 的两个方向分别使用 seed + 2(r−1) 和 seed + 2(r−1) + 1，同轮两种传输复用方向种子。内核与 tc 必须支持设置并读回 netem seed |
+
+## 同一会话的优先级四流对照
+
+GitHub Actions 的 **Performance Matrix Smoke** 可手动选 `mode=quic-lanes`，`source_sha` 留空。工作流在 Ubuntu 上对 .NET 10 和 11 执行原 `smoke` 与独立 `lanes-smoke`，再用 .NET 10 做以下弱网对照。
+
+- `repetitions=1` 验证一次三会话、六并发、24 次混合调用，保留结果，不计算正式 P99 比值。
+- `repetitions=2`、`4` 或 `6` 分别在并发 16 和 64 下执行指定轮数，每组固定 3 会话、30 次预热和 3000 次混合调用，两个方向各加 20 ms 延时和 0.1% 随机丢包。
+- `quic-split` 和 `quic-lanes` 使用同一构建，每个会话独占一条物理连接。奇数轮先单流，偶数轮先四流。正式测量要求偶数轮。脚本核对两端的会话覆盖与父连接分布、客户端开流数、四流各方向实际收发的批次、应用认证、服务端业务记录、二进制摘要及 TLS 套件。客户端各会话的 `laneBatches` 包含握手、首调与预热。
+- `summary.json` 的 `comparisons["quic-lanes/quic-split"]` 给出同轮四流除以单流的比值与跨轮中位数，覆盖吞吐、CPU、托管分配、建连、准备、首调及三类操作的 P99。保留两组原始指标，结合 `receiveBufferOverflows` 分析本机丢包。全局有序读和串行提交会限制性能收益。
+
+在上述独立 runner 中也可以手动执行。对照脚本复用相同的凭据管道和网络配置。首行仅离线校验结果规则。
+
+```bash
+python3 -B "$project/test_quic_lanes.py"
+python3 -B "$project/run-netem.py" --dll "$dll" --scenario lanes --mode smoke \
+    --output artifacts/quic-lanes-smoke
+python3 -B "$project/run-netem.py" --dll "$dll" --scenario lanes --mode p99 --rounds 4 \
+    --sessions 3 --concurrency 16 --output artifacts/quic-lanes-16
+```
 
 ## 区分连接共享、CPU 和链路卸载
 
@@ -62,7 +83,7 @@ python3 "$project/run-netem.py" --dll "$dll" --mode p99 --output artifacts/quic-
 ## 结果与边界
 
 - 可在仓库根目录执行 `python3 -B experiments/SharpLink.Transport.Quic.Tests/test_netem.py` 离线检查结果校验逻辑。
-- `manifest.json`（`batching` 为 schema 13，另含 `quic_batching.py` 摘要，其余为 schema 12）保留生效参数、传输顺序、系统与工具版本、脚本和程序集 SHA-256。丢包种子在运行前后均从队列读回核对。即使使用相同种子，TCP 和 QUIC 的分包也可能不同。
+- `manifest.json`（`lanes` 为 schema 14，另含 `quic_lanes.py` 摘要，`batching` 为 schema 13，另含 `quic_batching.py` 摘要，其余为 schema 12）保留生效参数、传输顺序、系统与工具版本、脚本和程序集 SHA-256。丢包种子在运行前后均从队列读回核对。即使使用相同种子，TCP 和 QUIC 的分包也可能不同。
 - `summary.json` 包含各次运行统计。仅 `status=passed` 且退出码为 0 时有效。任一 RPC 错误、超时、平台不支持、拓扑不符、实测未覆盖全部会话或环境配置失败都会中止，保留已写入的证据。失败轮次可查 `round-*/client.stderr`、`server.stderr` 和 stdout。
 - 每个 `round-*` 子目录包含探针原始 JSON、按类型分开的操作序号与延迟、建连及首调时间、每个服务端会话成功数、网络配置与计数器、清理记录。逐项验证操作顺序和样本总数。共享 QUIC 组额外核对两端各一个父连接且流 ID 集合完全相同。
 - 服务端在 `server.stdout` 最后一行独立记录首调（ID −1）、预热（从 −2 递减）和测量（从 0 递增）的完成记录。两种传输都在处理方法中登记 ID、方法、会话和实际消息条数。登记开销计入延迟，报告序列化在关停后执行。脚本逐项核验全部 ID、方法和流长度，并把测量阶段的每条记录与客户端 `serverSessionIds` 及会话合计交叉核对。

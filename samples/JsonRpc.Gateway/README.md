@@ -1,6 +1,8 @@
 # 用 Python 和 Node.js 调用 SharpLink 报价服务
 
-这个 SharpLink 4.0 样例把 `IQuotes` 注册到 JSON-RPC 网关。Python 和 Node.js 客户端都只用标准库，分别通过 HTTP 和 WebSocket 验证报价、通知、流控、反向折扣计算和取消。网关只监听本机回环地址。
+这个 SharpLink 4.1 样例把 `IQuotes` 注册到 JSON-RPC 网关。Python 和 Node.js 客户端都只用标准库，通过 HTTP、WebSocket 和标准输入输出验证报价、通知、流控、反向折扣计算和取消。网关只监听本机回环地址。
+
+先看 [Python 业务调用](python/quickstart.py) 或 [Node.js 业务调用](node/quickstart.mjs)。两个入口都从 HTTP 获取 750 分的总价，通过 WebSocket 标记订单、收取三笔报价，并在服务端反向请求时给出 375 分的折扣价。收到 `Client.Ready` 后，客户端取消正在等待的请求。每个入口都少于 30 行，协议处理和传输代码单独放在可复用模块中。
 
 接入自己的服务时，请看 [JSON-RPC 网关指南](../../doc/json-rpc.md)。需要从 .NET 发送客户端流或双工流时，请看 [原生 Schema 与 DynamicClient](../../doc/schema-dynamic-client.md)。
 
@@ -13,7 +15,7 @@ python3 samples/JsonRpc.Gateway/smoke.py
 python3 samples/JsonRpc.Gateway/smoke.py --aot
 ```
 
-脚本将网关发布到临时目录，生成只供本次运行使用的随机凭据，让 Kestrel 在 IPv4 回环地址选择空闲端口。Python 和 Node.js 依次访问同一进程，随后脚本关闭网关。两个客户端全部通过时输出 `JSONRPC_SMOKE_OK`。启动失败、超时、错误码不符或回调顺序异常都会让脚本以非零状态退出。
+脚本将网关发布到临时目录，生成只供本次运行使用的随机凭据，让 Kestrel 在 IPv4 回环地址选择空闲端口。Python 和 Node.js 依次访问同一进程。随后两个客户端各自启动 NDJSON 和 `Content-Length` 子进程，验证双向 stdio 调用。脚本还会用同一发布产物启动一次 `--mount`，通过回环 TCP 自动挂载原生报价服务，验证成功后输出 `JSONRPC_TCP_MOUNT_OK`。使用 `--aot` 时，脚本还会检查该进程报告的 `RuntimeFeature.IsDynamicCodeSupported` 为 `false`。脚本会关闭所有网关。全部通过时输出 `JSONRPC_SMOKE_OK`。启动失败、超时、错误码不符或回调顺序异常都会让脚本以非零状态退出。
 
 已有发布产物时可跳过构建。把路径换成本机的 DLL 或 NativeAOT 可执行文件。
 
@@ -21,7 +23,7 @@ python3 samples/JsonRpc.Gateway/smoke.py --aot
 python3 samples/JsonRpc.Gateway/smoke.py --gateway /path/to/JsonRpc.Gateway.dll
 ```
 
-仓库内的项目使用源码引用。单独复制本目录时，项目默认使用 `SharpLink.Sdk` 和 `SharpLink.Interop.JsonRpc` 4.0.0 包，可用 MSBuild 属性 `SharpLinkPackageVersion` 指定同一批次的版本。已按目标配置还原依赖时可给脚本添加 `--no-restore`。
+仓库内的项目使用源码引用。单独复制本目录时，项目默认使用 `SharpLink.Sdk`、`SharpLink.DynamicClient` 和 `SharpLink.Interop.JsonRpc` 4.1.0 包，可用 MSBuild 属性 `SharpLinkPackageVersion` 指定同一批次的版本。已按目标配置还原依赖时可给脚本添加 `--no-restore`。
 
 ## 手动调用
 
@@ -42,8 +44,8 @@ curl -sS "http://127.0.0.1:$SHARPLINK_SAMPLE_PORT/rpc" \
   -H "Authorization: Bearer $SHARPLINK_SAMPLE_TOKEN" \
   -H 'Content-Type: application/json' \
   --data '{"jsonrpc":"2.0","id":1,"method":"IQuotes.TotalAsync","params":{"units":3,"cents":250}}'
-python3 -B python/client.py
-node node/client.mjs
+python3 -B python/quickstart.py
+node node/quickstart.mjs
 ```
 
 报价以分为单位。3 件商品每件 250 分，curl 应收到下面的响应。
@@ -58,7 +60,88 @@ node node/client.mjs
 {"jsonrpc":"2.0","id":2,"method":"sharplink.schema.get","params":{"contract":"IQuotes"}}
 ```
 
-两个客户端分别输出 HTTP 和 WebSocket 通过信息后，在网关终端按 Ctrl+C 退出。
+要验证完整的错误码、准入和流控交互，可以继续运行原有的逐帧检查。完成后在网关终端按 Ctrl+C 退出。
+
+```sh
+python3 -B python/client.py
+node node/client.mjs
+```
+
+## 64 位整数
+
+[Python 回执用例](python/receipts.py) 直接用标准库的 `int` 接收和发送 `Int64`、`UInt64`。例如，`IQuotes.ReceiptAsync` 接受命名参数 `{"quoteId":18446744073709551615,"orderId":-9223372036854775808}`，也接受按声明顺序排列的 `[-9223372036854775808,18446744073709551615]`。返回的 `QuoteReceipt` 保留 C# 字段名 `OrderId` 和 `QuoteId`。不要把这些数字转换为浮点数。
+
+在 Node.js 22+ 上运行完整的 64 位整数用例。样例按运行时能力检查 `JSON.parse` 的 `context.source` 和 `JSON.rawJSON`。Node.js 20 仍可使用普通报价、通知、流和回调。缺少任一能力时，遇到超出安全整数范围的 64 位整数（包括 Schema 中的 ID 和签名）会显式报错。没有原始数字文本时，部分舍入为大整数的浮点数也会触发此保护。
+
+[编解码模块](node/json.mjs) 保留安全整数的 `Number` 类型。读取超出 ±(2⁵³ − 1) 的 64 位十进制整数时返回 `BigInt`，含小数点或指数的数字仍按浮点数读取。发送时请直接传 `BigInt`，模块会写成 JSON 数字。若传入的 `Number` 会写成超出安全范围的无小数点、无指数整数，模块会拒绝发送，以免把已经舍入的值当作 ID。
+
+浮点数也可能触发这项保护。例如 `1E16` 在支持原始数字文本的运行时可读为 `Number`，但标准序列化会将它写成 `10000000000000000`，已经无法与不安全的整数区分。若契约明确要求 `Float64`，可在支持 `JSON.rawJSON` 的运行时对有限数值显式传入 `JSON.rawJSON(value.toExponential())`。回调返回值无法序列化时，样例客户端会用原请求 ID 回复 `-32603`，网关无需等到超时。连接写入失败仍会向调用方抛出错误。
+
+启动上面的默认网关后，保留客户端终端设置的环境变量。将下面的代码保存到本目录的 `receipt.mjs`，用 `node receipt.mjs` 运行。
+
+```js
+import { httpCall } from './node/rpc.mjs';
+import { post } from './node/wire.mjs';
+
+const receipt = await httpCall(post, 'IQuotes.ReceiptAsync', {
+  orderId: -9223372036854775808n,
+  quoteId: 18446744073709551615n,
+});
+console.log(receipt.OrderId, receipt.QuoteId);
+```
+
+`smoke.py` 在 HTTP、WebSocket 和两种 stdio 分帧上检查回执。在支持上述能力的运行时还会检查完整的 64 位边界值和 Schema。旧运行时会检查对大整数的拒绝行为。可单独运行 `node --test node/json.test.mjs` 检查整数、回调和通知。在仓库内运行时还会对照可移植线格式的 UInt64 向量。
+
+### 通过同一连接修订回执
+
+[Python](python/receipts.py) 和 [Node.js](node/receipts.mjs) 客户端还在 WebSocket 和两种 stdio 连接上调用 `IQuotes.ReviewAsync`。该方法接收一份回执，发出原件作为第一个流项，再反向调用 `Client.Revise`。客户端检查收到的 `params.receipt`，返回修改后的回执。网关通过生成的 C# 代理读取回调结果，作为第二个流项发回。两端按字段核对两个不同的对象。
+
+传入 `[null]` 会在开流前收到 `-32602`。若客户端给 `Client.Revise` 返回 `null`，流在第一项后以 `DataLoss` 结束，`count` 为 1。以上用例使用默认网关。自动挂载模式仍然只允许总价查询和报价流。
+
+## 接收服务器主动发起的请求
+
+另开一条连接到样例专用的 `/rpc/peer`。下面两个客户端在升级后直接等待消息，无须先调用报价服务。
+
+```sh
+python3 -B python/peer.py
+node node/peer.mjs
+```
+
+服务器通过认证后从会话注册表找到连接，调用生成代理的 `Discount(750, ...)`。客户端处理收到的 `Client.Discount` 请求，返回 375。服务器读到该结果后，通过单向通知 `Client.Accepted` 将折扣价发回客户端确认。两个脚本都检查收到的价格。`smoke.py` 也会执行这组交互。
+
+每条演示连接使用独立的注册表，避免使用同一演示凭据的多个客户端之间串话。普通报价入口仍使用 `/rpc/ws`。
+
+## 通过 TCP 自动挂载后端
+
+默认模式只注册本地报价服务。要单独验证 [自动挂载](MountedGateway.cs)，先退出之前的网关。在本目录保留两端相同的示例令牌与端口，然后在第一个终端运行以下命令。
+
+```sh
+dotnet run --project JsonRpc.Gateway.csproj -- --mount
+```
+
+看到 `JSONRPC_READY` 后，在第二个终端运行 [挂载验证脚本](python/mounted.py)。
+
+```sh
+python3 -B python/mounted.py
+```
+
+这个模式在同一进程内启动两个回环监听器。原生后端使用临时端口和独立的随机凭据，只发布 `JsonRpc.Gateway.IQuotes`。网关通过 `BuildSchemaOnlyClient()` 建立 TCP 连接，调用 `MountSchemasAsync` 从后端拉取契约，网关上没有本地报价处理器。
+
+脚本检查匿名发现被拒绝，并比较契约声明与当前可调用的方法。HTTP 只允许 `TotalAsync`，WebSocket 还允许 `WatchAsync`。两种入口都拒绝 `MarkAsync`。脚本验证两次报价和三笔流数据，完成后可按 Ctrl+C 关闭服务。
+
+## 使用标准输入输出
+
+将前面的 `SHARPLINK_SAMPLE_TOKEN` 保留在环境中，替换下面的发布路径即可单独运行 [Python 子进程用例](python/stdio.py) 或 [Node.js 子进程用例](node/stdio.mjs)。Python 依次验证两种分帧。Node.js 用 `--stdio` 选择每行一条消息的 NDJSON，用 `--stdio-content-length` 选择按 UTF-8 字节数读取消息。使用 NativeAOT 时，把 `dotnet /path/to/JsonRpc.Gateway.dll` 换成可执行文件的路径。
+
+```sh
+python3 -B python/stdio.py dotnet /path/to/JsonRpc.Gateway.dll
+node node/stdio.mjs --stdio dotnet /path/to/JsonRpc.Gateway.dll
+node node/stdio.mjs --stdio-content-length dotnet /path/to/JsonRpc.Gateway.dll
+```
+
+脚本把本次调用凭据通过子进程环境变量 `SHARPLINK_STDIO_TOKEN` 传入。网关从 `SHARPLINK_SAMPLE_TOKEN` 读取期望值。标准输出仅发送协议消息，这两种模式都不启动 HTTP 监听器。
+
+Node.js 复用 WebSocket 的 RPC 客户端，在折扣回调内向同一子进程请求报价。收到 110、111 两笔报价后，客户端在流仍打开时发起一次普通调用，确认结果为 42，随后取消流和另一个等待中的请求。最后关闭标准输入，检查网关正常退出。
 
 ## 客户端验证了什么
 
@@ -85,5 +168,7 @@ node node/client.mjs
 
 - [Program.cs](Program.cs) 显式配置凭据提取、SharpLink 认证、契约可见范围、准入和窗口。仅监听 `127.0.0.1`。示例令牌只适合本机开发。
 - [Quotes.cs](Quotes.cs) 使用 `[RpcContract]`、`[SharpLinkDiscoverable]` 和生成的服务桩。项目关闭了默认的 JSON 反射序列化。
-- [Python 入口](python/client.py) 和 [Node.js 入口](node/client.mjs) 展示调用顺序。各自的 `quotes` 文件负责核对 ID、流序号和结构化错误，`wire` 文件实现带认证头的本机 HTTP 与 WebSocket 文本传输。
-- 这两个演示客户端只对受控场景的消息顺序作断言。生产客户端还需按请求 ID 和流 ID 分派任意交错的消息，并使用支持 TLS 的完整 WebSocket 库。
+- [Python RPC 模块](python/rpc.py) 和 [Node.js RPC 模块](node/rpc.mjs) 接收实现 `send` 和 `receive` 的 JSON 传输对象。它们按请求 ID 和流 ID 分派消息，管理信用、取消和反向回调。可分别传入同步或异步的 `post` 函数进行 HTTP 调用。
+- 在等待调用结果和迭代流时，模块会读取并处理回调。Node.js 的 `Client.Discount` 在同一连接上再次请求 `TotalAsync`，得到折扣价后才答复网关。外层和内层请求各占一个准入名额。Node.js 默认最多允许 64 个尚未结束的回调。Python 客户端使用单线程阻塞读取。每条流默认最多缓存 64 条未读消息，服务端信用窗口应小于这个上限。
+- [Python 嵌套回调用例](python/reentry.py) 使用一对本地套接字和现有分帧模块，验证回调等待内层报价期间收到的开流确认和首项。客户端在收到确认时就为流建立队列。可单独运行 `python3 -B python/reentry.py`，也可通过 `smoke.py` 一并检查。
+- [Python 逐帧检查](python/client.py) 和 [Node.js 逐帧检查](node/client.mjs) 保留固定顺序的协议断言。各自的 `wire` 文件提供带认证头的本机 HTTP 与 WebSocket 文本传输。生产环境应替换成支持 TLS 的完整传输库。

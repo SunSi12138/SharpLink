@@ -42,7 +42,7 @@ public sealed class SharpLinkServerDesiredSessionBackpressureTests
             "reused-id", newInput.Reader, newOutput.Writer, RpcSessionTestFixture.ServerOptions(context),
             completeHandshake: false);
         RpcSessionTestFixture.CompleteHandshake(newSession, ProtocolV2Capabilities.SessionRefresh);
-        var pinned = server.DesiredSession;
+        var pinned = ((ISharpLinkServerDesiredSessionControl)server).DesiredSession;
         bind.Invoke(server, [oldSession, pinned]);
         var connection = new ServerConnectionState(newSession, new RpcSessionGeneratedServerBridge(newSession),
             new StripedLongMap<ServerCallCancellationState>(context.Concurrency),
@@ -71,10 +71,10 @@ public sealed class SharpLinkServerDesiredSessionBackpressureTests
 
             typeof(SharpLinkServer).GetField("_state", BindingFlags.Instance | BindingFlags.NonPublic)!
                 .SetValue(server, 2);
-            var desired = await server.PublishDesiredSessionAsync(new SharpLinkServerDesiredSessionConfiguration
+            var desired = (await server.TryPublishDesiredSessionAsync(new SharpLinkServerDesiredSessionConfiguration
             {
                 MaxFramePayloadBytes = pinned.Configuration.MaxFramePayloadBytes / 2
-            }, SharpLinkSessionRolloutMode.RollingRefresh).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            }, SharpLinkSessionRolloutMode.RollingRefresh).AsTask().WaitAsync(TimeSpan.FromSeconds(5))).RequirePublished();
             var refresh = await ReadRefreshAsync(newOutput.Reader, context.Protocol);
             Ensure(refresh.ServerInstanceId == desired.ServerInstanceId &&
                    refresh.DesiredGeneration == desired.Generation && newSession.IsConnected,
@@ -110,7 +110,7 @@ public sealed class SharpLinkServerDesiredSessionBackpressureTests
         var registry = GetField<ServerConnectionRegistry>(server, "_connectionRegistry");
         var snapshots = GetField<ConcurrentDictionary<RpcSession, SharpLinkServerDesiredSessionSnapshot>>(
             server, "_sessionDesiredSnapshots");
-        var pinned = server.DesiredSession;
+        var pinned = ((ISharpLinkServerDesiredSessionControl)server).DesiredSession;
         var pipes = new Dictionary<string, (Pipe Input, Pipe Output)>();
         for (var index = 0; index < 2; index++)
         {
@@ -154,11 +154,13 @@ public sealed class SharpLinkServerDesiredSessionBackpressureTests
             {
                 MaxFramePayloadBytes = pinned.Configuration.MaxFramePayloadBytes / 2
             };
-            publication = stopServer
-                ? ((ValueTask)typeof(SharpLinkServer).GetMethod(
+            Task<SharpLinkServerDesiredSessionPublicationResult>? rollout = null;
+            if (stopServer)
+                publication = ((ValueTask)typeof(SharpLinkServer).GetMethod(
                     "RequestRollingSessionRefreshAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
-                    .Invoke(server, [pinned.Generation + 1, cancellation.Token])!).AsTask()
-                : server.PublishDesiredSessionAsync(
+                    .Invoke(server, [pinned.Generation + 1, cancellation.Token])!).AsTask();
+            else
+                publication = rollout = server.TryPublishDesiredSessionAsync(
                     configuration, SharpLinkSessionRolloutMode.RollingRefresh).AsTask();
             await WaitUntilAsync(() => clock.ActiveTimerCount > baselineTimers);
             Ensure(!publication.IsCompleted && !healthyOutput.TryRead(out _),
@@ -181,8 +183,9 @@ public sealed class SharpLinkServerDesiredSessionBackpressureTests
             }
 
             clock.Advance(TimeSpan.FromSeconds(1));
-            await publication.WaitAsync(TimeSpan.FromSeconds(5));
-            var result = server.DesiredSession;
+            var result = (await rollout!.WaitAsync(TimeSpan.FromSeconds(5))).RequirePublished();
+            Ensure(result == ((ISharpLinkServerDesiredSessionControl)server).DesiredSession,
+                "the bounded rollout returns the current desired generation");
             var refresh = await ReadRefreshAsync(healthyOutput, context.Protocol);
             Ensure(refresh.ServerInstanceId == result.ServerInstanceId &&
                    refresh.DesiredGeneration == result.Generation,
@@ -197,9 +200,9 @@ public sealed class SharpLinkServerDesiredSessionBackpressureTests
             var pending = await stalledOutput.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
             stalledOutput.AdvanceTo(pending.Buffer.End);
             await WaitUntilAsync(() => stalled.QueuedSendBytes == 0 && healthy.QueuedSendBytes == 0);
-            var retry = await server.PublishDesiredSessionAsync(
+            var retry = (await server.TryPublishDesiredSessionAsync(
                 configuration, SharpLinkSessionRolloutMode.RollingRefresh).AsTask()
-                .WaitAsync(TimeSpan.FromSeconds(5));
+                .WaitAsync(TimeSpan.FromSeconds(5))).RequirePublished();
             var retriedRefresh = await ReadRefreshAsync(stalledOutput, context.Protocol);
             Ensure(retry == result && retriedRefresh.DesiredGeneration == result.Generation,
                 "same-generation retry reaches the formerly stalled session");

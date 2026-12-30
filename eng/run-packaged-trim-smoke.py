@@ -97,6 +97,8 @@ def verify_assets(assets, cache, manifest, version):
         name, resolved_version = identity.split("/")
         if not name.casefold().startswith("sharplink."):
             continue
+        if name.casefold() == "sharplink.dynamicclient.emit":
+            raise ValueError("The JIT-only Emit package must not enter Trim or NativeAOT consumers")
         filename = f"{name}.{resolved_version}.nupkg"
         if resolved_version != version or filename not in manifest:
             raise ValueError(f"Consumer resolved a non-candidate package: {identity}")

@@ -40,6 +40,13 @@ internal sealed partial class RpcSession
                     out payload);
             if (!read)
                 return false;
+            // Negotiated reverse requests have already been forwarded to the
+            // reverse server. A plain connection has no such demultiplexer.
+            // Bind transactions have their own ID space and never enter this gate.
+            if ((header.RequestId & 1) == 0 && ContractBindingWire.IsRequestFrame(header.Type) &&
+                _transport is not ReversePeerTransport)
+                throw new SharpLinkProtocolViolationException(ProtocolViolationReason.ProtocolState,
+                    "A dialer request must use an odd request ID.");
             if (header.Type != ProtocolV2FrameType.SessionRefreshRequested)
                 return true;
 

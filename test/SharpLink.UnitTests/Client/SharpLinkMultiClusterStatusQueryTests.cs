@@ -31,16 +31,20 @@ public sealed class SharpLinkMultiClusterStatusQueryTests : SharpLinkMultiCluste
 
         await client.ConnectAsync();
 
-        Ensure(client.GetClusterRuntimeState("orders") == SharpLinkClusterState.Ready,
-            "explicit ConnectAsync establishes connectivity, independently of local startup");
-        Ensure(client.GetClusterReadiness("orders") == SharpLinkReadinessState.NotReady,
-            "legacy ConnectAsync must not implicitly start the child lifecycle or publish canonical readiness");
         Ensure(client.TryGetClusterStatus("orders", out var status),
             "configured cluster status query should succeed after legacy ConnectAsync");
-        Ensure(status.RuntimeState == client.GetClusterRuntimeState("orders"),
-            "status should preserve the canonical cluster runtime-state domain");
-        Ensure(status.Readiness == client.GetClusterReadiness("orders"),
-            "status readiness must match the canonical child readiness getter rather than legacy connection state");
+        Ensure(status.RuntimeState == SharpLinkClusterState.Ready,
+            "explicit ConnectAsync establishes connectivity independently of local startup");
+        Ensure(status.Readiness == SharpLinkReadinessState.NotReady,
+            "legacy ConnectAsync must not implicitly start the child lifecycle");
+        var child = GetChildClient(client, "orders");
+        Ensure(status.RuntimeState == child.ClusterState && status.Readiness == child.Readiness,
+            "status matches both canonical state domains of the selected child");
+        await client.StopAsync();
+        Ensure(!client.TryGetClusterStatus("orders", out var stopped) && stopped == default,
+            "shutdown releases all configured slots");
+        Ensure(status.RuntimeState == SharpLinkClusterState.Ready && status.Readiness == SharpLinkReadinessState.NotReady,
+            "the value captured before shutdown remains unchanged");
     }
 
     [Test]
@@ -94,8 +98,8 @@ public sealed class SharpLinkMultiClusterStatusQueryTests : SharpLinkMultiCluste
         orders.ReleaseConnect();
         await survivor.WaitAsync(RaceCoordinationTimeout);
 
-        Ensure(client.GetClusterReadiness("orders") == SharpLinkReadinessState.Ready &&
-               client.GetClusterReadiness("other") == SharpLinkReadinessState.NotReady &&
+        Ensure(RequireStatus(client, "orders").Readiness == SharpLinkReadinessState.Ready &&
+               RequireStatus(client, "other").Readiness == SharpLinkReadinessState.NotReady &&
                client.Readiness == SharpLinkReadinessState.Degraded,
             "the scoped wait must not wait for another child or claim the aggregate is ready");
         await client.StopAsync();

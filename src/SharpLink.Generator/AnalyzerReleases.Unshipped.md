@@ -69,4 +69,5 @@
  SHARPLINK066 | SharpLink.Generator | Error | RPC overloads share a wire identity
  SHARPLINK067 | SharpLink.Generator | Error | Discoverable RPC contract has no supported schema
  SHARPLINK068 | SharpLink.Generator | Error | Referenced assembly uses a legacy SharpLink generated ABI
+ SHARPLINK069 | SharpLink.Generator | Warning | Required member null policy conflicts with the generated codec
  SLSP0001     | SharpLink.Serializer.SharpPack.Generator | Error | Final SharpPack payload has no authoritative or generated formatter

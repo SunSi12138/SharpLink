@@ -14,7 +14,7 @@ PATH = Path(__file__).resolve().parents[1] / "verify-cli-package.py"
 SPEC = importlib.util.spec_from_file_location("verify_cli_package", PATH)
 VERIFY = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(VERIFY)
-VERSION = "4.0.0-preview.3"
+VERSION = "4.1.0-preview.3"
 COMMIT = "a" * 40
 PREFIX = "tools/net10.0/any/"
 RUNTIME = ".NETCoreApp,Version=v10.0"
@@ -97,6 +97,23 @@ class CliPackageTests(unittest.TestCase):
                     files[prefix + "SharpLink.Generator.dll"] = "generator"
             zip_files(self.libraries / f"{name}.{VERSION}.nupkg", files)
 
+    def test_packed_readmes_preserve_code_and_resolve_release_links(self):
+        (self.root / "samples").mkdir()
+        (self.root / "guide.md").touch()
+        text = "[guide](guide.md#迁移) [samples](samples/) [link](https://example.org)\n    return a * b;\n"
+        (self.root / "README.md").write_text(text, encoding="utf-8")
+        expected = text.replace("](guide", f"]({REPOSITORY}/blob/v{VERSION}/guide").replace(
+            "](samples/", f"]({REPOSITORY}/tree/v{VERSION}/samples/")
+        other = self.root / "other.nupkg"
+        zip_files(self.path, {"README.md": expected.replace("\n", "\r\n")})
+        zip_files(other, {"README.md": expected})
+        VERIFY.verify_package_readmes(self.root, VERSION, [self.path, other])
+        for bad in (text, expected.replace(VERSION, "4.0.0"), expected.replace(";", "")):
+            with self.subTest(bad=bad):
+                zip_files(other, {"README.md": bad})
+                with self.assertRaisesRegex(ValueError, "other.nupkg"):
+                    VERIFY.verify_package_readmes(self.root, VERSION, [self.path, other])
+
     def test_portable_tool_with_explicit_digest_and_no_symbol_package(self):
         self.assertEqual(VERIFY.candidate(self.directory, VERSION), self.path)
         digest = hashlib.sha256(self.path.read_bytes()).hexdigest()
@@ -125,7 +142,7 @@ class CliPackageTests(unittest.TestCase):
             run.assert_not_called()
 
     def test_reject_malformed_source_commit_and_version(self):
-        for version, commit in ((VERSION, "a" * 8), ("../bad", COMMIT), ("4.0", COMMIT), ("4.0.0+", COMMIT)):
+        for version, commit in ((VERSION, "a" * 8), ("../bad", COMMIT), ("4.0", COMMIT), ("4.1.0+", COMMIT)):
             with self.subTest(version=version, commit=commit), self.assertRaises(ValueError):
                 VERIFY.check_inputs(version, commit)
 
@@ -167,7 +184,8 @@ class CliPackageTests(unittest.TestCase):
             self.check()
 
     def test_reject_generators_unlisted_files_and_path_aliases(self):
-        for name in (PREFIX + "SharpLink.Generator.dll", PREFIX + "Microsoft.CodeAnalysis.CSharp.dll",
+        for name in (PREFIX + "SharpLink.Generator.dll", PREFIX + "SharpLink.DynamicClient.Emit.dll",
+                     PREFIX + "Microsoft.CodeAnalysis.CSharp.dll",
                      PREFIX + "Extra.dll", PREFIX + "SharpLink.Cli.DLL", PREFIX + "../unexpected",
                      "tools/net11.0/any/SharpLink.Cli.dll", "build/SharpLink.Cli.targets"):
             with self.subTest(name=name):

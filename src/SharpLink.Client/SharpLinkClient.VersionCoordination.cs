@@ -16,7 +16,7 @@ internal sealed partial class SharpLinkClient
 
     internal VersionObservationQueue ConfigureVersionObserverCore(
         Func<VersionNotice, CancellationToken, ValueTask> observer)
-        => _runtimeContext.ConfigureVersionObserverCore(observer, _logger);
+        => _versions.ConfigureVersionObserverCore(observer, _logger);
 
     internal async Task<ClientVersionActivation?> NegotiateVersionReplacementAsync(
         WireVersionInitiator localChoice,
@@ -45,6 +45,19 @@ internal sealed partial class SharpLinkClient
             VersionCoordinationProjection.ToDeclineReason(outcome.DeclineReason), outcome.Activation?.LocalRegistration);
     }
 
+    // A group warmup can observe either the session's pending candidate or
+    // the registration's reserved pin. Release both before waking it, including
+    // when a declined transition has no new catalog or receipt to publish.
+    private readonly struct VersionBindingScope(SharpLinkClient client, RpcSession.VersionCoordinationScope ownership)
+        : IDisposable
+    {
+        public void Dispose()
+        {
+            ownership.Dispose();
+            client.PulseContractReadiness();
+        }
+    }
+
     private async Task<ClientVersionCoordinationOutcome> NegotiateVersionReplacementCoreAsync(
         WireVersionInitiator localChoice,
         Func<VersionCoordinationChange, CancellationToken, ValueTask<SharpLinkVersionDecision>>? approveLocally,
@@ -57,14 +70,16 @@ internal sealed partial class SharpLinkClient
             throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "Local policy disabled version coordination.");
         var connection = expectedSession is { } peer ? RequireVersionConnection(peer) : RequireSingleVersionConnection();
         var session = connection.Session;
-        using var ownership = session.EnterVersionCoordination(mode, localChoice, approveLocally,
-            requirePolicyDeferral: expectedSession.HasValue);
+        var ownership = session.EnterVersionCoordination(mode, localChoice, approveLocally,
+            requirePolicyDeferral: expectedSession.HasValue, versions: _versions);
+        using var bindingScope = new VersionBindingScope(this, ownership);
         var clock = _runtimeContext.TimeProvider;
         var controlDeadline = RpcDeadline.Create(VersionApprovalScheduler.ControlTimeout, clock);
         using var timer = new CancellationTokenSource(controlDeadline.GetRemaining(clock), clock);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timer.Token, session.LifetimeToken);
         var ct = budget.Token;
-        ContractPreparation? reserved = null;
+        CancellationToken voteToken = default;
+        ClientProxyRegistration? reserved = null;
         VersionCoordinationChange? observedChange = null;
         var observation = VersionNoticeKind.Failed;
         var declineReason = WireVersionDeclineReason.None;
@@ -72,19 +87,16 @@ internal sealed partial class SharpLinkClient
         try
         {
             var availability = await session.ReadVersionCoordinationAsync(ct).ConfigureAwait(false);
-            if (availability.Phase == VersionCoordinationPhase.Declined && session.SupportsVersionOfferAdmission &&
-                ownership.MatchesAdmittedOffer(availability.Change))
+            if (availability.Phase == VersionCoordinationPhase.Declined)
             {
                 observedChange = availability.Change;
                 return Declined(availability.Change, availability.DeclineReason);
             }
-            if (availability.Phase != VersionCoordinationPhase.Candidate)
-                throw RpcSession.InvalidContractBindingFrame("A version transition must first declare an actual prepared candidate.");
             var change = availability.Change;
             if (change.Initiator != localChoice)
                 throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "The announced candidate has a different initiator.");
             observedChange = change;
-            _runtimeContext.PublishVersionNotice(new(VersionNoticeKind.Proposed, change, false));
+            _versions.PublishVersionNotice(new(VersionNoticeKind.Proposed, change, false));
             if (localChoice == WireVersionInitiator.Client)
                 await session.SendVersionCoordinationAsync(new(VersionCoordinationPhase.Propose, change), ct).ConfigureAwait(false);
             else
@@ -114,7 +126,11 @@ internal sealed partial class SharpLinkClient
                 // install them, and the local registry is rechecked after policy awaits.
                 if (module.Manifest.RpcAssemblyHash != change.Hash)
                     return await RefuseAsync(change, WireVersionDeclineReason.LocalAssetIncompatible).ConfigureAwait(false);
-                var decision = await ownership.DecideAsync(change, _logger, controlDeadline, ct).ConfigureAwait(false);
+                // Cancel only waits that cannot settle through the inbox. An already
+                // admitted physical send must retain its own flush receipt.
+                using var voting = CancellationTokenSource.CreateLinkedTokenSource(ct, ownership.DrainToken);
+                voteToken = voting.Token;
+                var decision = await ownership.DecideAsync(change, _logger, controlDeadline, voteToken).ConfigureAwait(false);
                 if (decision != SharpLinkVersionDecision.Approve)
                     return await RefuseAsync(change, VersionCoordinationProjection.FromNonApproval(decision)).ConfigureAwait(false);
                 if (!IsStillLocalVersionRegistration(change.Contract, registration))
@@ -126,11 +142,11 @@ internal sealed partial class SharpLinkClient
                 lock (preparation.Gate)
                 {
                     if (preparation.TryReserveResume(connection, sourceReceipt, soleReadyConnection, out establishPin))
-                        reserved = preparation;
+                        reserved = registration;
                 }
                 if (reserved is null)
                     return await RefuseAsync(change, WireVersionDeclineReason.SourceUnavailable).ConfigureAwait(false);
-                if (!await session.FreezeVersionSourceAsync(change, ct).ConfigureAwait(false))
+                if (!await session.FreezeVersionSourceAsync(change, voteToken).ConfigureAwait(false))
                     return await RefuseAsync(change, WireVersionDeclineReason.SourceUnavailable).ConfigureAwait(false);
                 await session.SendVersionCoordinationAsync(new(VersionCoordinationPhase.Ready, change, module.VersionRegistration),
                     ct).ConfigureAwait(false);
@@ -148,7 +164,7 @@ internal sealed partial class SharpLinkClient
                 var binding = await session.PrepareContractBindingAsync(new(change.Contract, change.Hash, change.Target),
                     ct, resuming: change, logger: _logger).ConfigureAwait(false);
                 if (binding.Status == ContractBindStatus.Full)
-                    throw CreatePreparedBindingCapacityError();
+                    throw CreatePreparedBindingCapacityError(session, registration.Descriptor.Methods.Count);
                 if (binding.Status != ContractBindStatus.Bound || binding.Target != change.Target ||
                     binding.Authority != change.Authority)
                     throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "The exact activated target is no longer bindable.");
@@ -168,30 +184,44 @@ internal sealed partial class SharpLinkClient
         }
         catch (Exception error)
         {
-            // Check the original lifetime before abort cleanup can disconnect the Session.
-            var endedSession = expectedSession.HasValue && error is OperationCanceledException &&
-                !cancellationToken.IsCancellationRequested && !timer.IsCancellationRequested &&
-                session.LifetimeToken.IsCancellationRequested;
+            if (session.EndsVersionControlDuringDrain(error))
+            {
+                await session.SettleDrainingVersionAsync().ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (timer.IsCancellationRequested && error is OperationCanceledException interrupted &&
+                    interrupted.CancellationToken == ct)
+                    throw;
+                throw new SharpLinkException(SharpLinkErrorCode.Unavailable,
+                    "The selected connection is draining during version coordination.", error);
+            }
+            // Resolve the original cause before abort cleanup can disconnect the Session.
+            var retirement = expectedSession.HasValue && error is OperationCanceledException canceled
+                ? ownership.GetRetirementFailure(canceled, voteToken, cancellationToken, timer.Token)
+                : null;
             // Before accepting an offer there is no ambiguous remote transition to unwind.
             // Atomically close that enrollment so a racing offer cannot claim an exiting scope.
             if (!session.SupportsVersionOfferAdmission || ownership.CloseEnrollmentForAbort() ||
                 error is not OperationCanceledException)
                 session.NotifyDisconnected(error);
-            if (endedSession)
-                throw new SharpLinkException(SharpLinkErrorCode.Unavailable,
-                    "The selected connection ended during version coordination.", error);
+            if (error is OperationCanceledException readCanceled && readCanceled.CancellationToken == ct)
+                cancellationToken.ThrowIfCancellationRequested();
+            if (retirement is not null)
+                throw retirement;
             throw;
         }
         finally
         {
             if (reserved is not null)
             {
-                lock (reserved.Gate)
-                    reserved.ReleaseResume(connection);
+                var preparation = reserved.ContractPreparationState.Get();
+                lock (preparation.Gate)
+                    preparation.ReleaseResume(connection);
+                // A resumed receipt can be this registration's first balanced route.
+                TryEnableAutomaticPreparation(reserved);
             }
             if (observedChange is { } change)
             {
-                _runtimeContext.PublishVersionNotice(new(observation, change,
+                _versions.PublishVersionNotice(new(observation, change,
                     observation == VersionNoticeKind.Completed, declineReason));
             }
         }

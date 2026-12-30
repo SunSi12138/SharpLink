@@ -36,7 +36,9 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             builder.UseSharedMemory(shm);
         var port = shm is null ? ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port : 0;
         await using var server = (SharpLinkServer)builder.Build();
-        await using var client = NewNStudyClient(src, port, shm);
+        var originalWriter = new NStudyOutboundProbe();
+        await using var client = NewNStudyClient(src, port, shm,
+            decorateTransport: inner => new NStudyFenceTransportFactory(inner, originalWriter, firstOnly: true));
         server.SetVersionCoordinationMode(SharpLinkVersionCoordinationMode.Manual);
         client.SetVersionCoordinationMode(SharpLinkVersionCoordinationMode.Manual);
         Ensure(server.RegisterAssembly(contract.ContractAssembly).Succeeded &&
@@ -76,6 +78,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         }
 
         var participant = new SharpLinkVersionParticipant(original, SharpLinkVersionInitiator.Server);
+        originalWriter.StartRecording();
         var pendingJoin = client.JoinVersionChangeAsync(localLoad.Proxy.Local, participant, WaitOriginalDecisionAsync, ct).AsTask();
         var pendingReplace = server.ReplaceAssemblyCoordinatedAsync(sourceService.Assembly, abandoned.Assembly, aId,
             [participant], bound, (_, _) => { Interlocked.Increment(ref firstServerVotes); return ValueTask.FromResult(SharpLinkVersionDecision.Approve); },
@@ -109,8 +112,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 approvalActive = old.Session.RuntimeContext.VersionApprovals.ActiveCount,
                 counts = initial
             });
-            var desired = await server.PublishDesiredSessionAsync(new() { MaxFramePayloadBytes = 128 * 1024 },
-                SharpLinkSessionRolloutMode.RollingRefresh, ct);
+            var desired = (await server.TryPublishDesiredSessionAsync(new() { MaxFramePayloadBytes = 128 * 1024 },
+                SharpLinkSessionRolloutMode.RollingRefresh, ct)).RequirePublished();
             await WaitForNStudyAsync(() => client.ReadyConnectionCount == 1 &&
                 !ReferenceEquals(old, NStudyClientConnection(client)) && !old.Session.IsConnected &&
                 NStudyServerRegistry(server).SnapshotActive().All(p => !ReferenceEquals(p, oldPeer)), ct);
@@ -143,14 +146,35 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             var decisionElapsed = Stopwatch.GetElapsedTime(callbackStart);
             await WaitForNStudyAsync(() => old.Session.RuntimeContext.VersionApprovals.ActiveCount == 0 &&
                                            oldPeer.Session.RuntimeContext.VersionApprovals.ActiveCount == 0, ct);
-            Ensure(decisionElapsed < TimeSpan.FromSeconds(3) && !ct.IsCancellationRequested && decisionCancelled && !stopped.Replacement.Succeeded &&
-                   stopped.Replacement.Error?.Code == SharpLinkAssemblyRegistrationErrorCode.InvalidObjectState &&
-                   report.DeclineReason == SharpLinkVersionDeclineReason.None && !report.ActivationSent && report.Session == original && report.Change == proposed &&
-                   report.PreparedClientRegistrationId is null && !old.Session.VersionOfferPendingForDiagnostics &&
-                   NStudyCount(abandoned.ServiceType, "Created") == 0 &&
+            Ensure(decisionElapsed < TimeSpan.FromSeconds(3) && !ct.IsCancellationRequested && decisionCancelled,
+                $"The retired peer must cancel the application before approval expiry (elapsed={decisionElapsed}, canceled={decisionCancelled}).");
+            Ensure(!stopped.Replacement.Succeeded &&
+                   stopped.Replacement.Error?.Code == SharpLinkAssemblyRegistrationErrorCode.InvalidObjectState,
+                $"The uncommitted replacement must abort with InvalidObjectState (observed {stopped.Replacement.Error}).");
+            Ensure(report.Session == original && report.Change == proposed && !report.ActivationSent &&
+                   report.PreparedClientRegistrationId is null && !old.Session.VersionOfferPendingForDiagnostics,
+                $"Retirement must end only the original offer without preparation or activation (report={report}).");
+            await oldPeer.SessionTask.WaitAsync(ct);
+            Ensure(!old.Session.IsConnected && !oldPeer.Session.IsConnected && oldPeer.ConnectionToken.IsCancellationRequested,
+                "The original physical connection has ended on both sides.");
+            var votes = originalWriter.Flushed.Where(frame => frame.Control.HasValue)
+                .Select(frame => frame.Control!.Value).ToArray();
+            Ensure(votes.Length is 1 or 2 && votes[0].Phase == VersionCoordinationPhase.Enrolled &&
+                   VersionCoordinationProjection.ToChange(votes[0].Change) == proposed,
+                "The original client joined exactly the proposed change.");
+            // At Prepare, local drain can settle the exchange with one exact refusal.
+            // Closing the transport may win before the listener processes that receipt.
+            if (votes.Length == 2)
+                Ensure(votes[1] == new VersionCoordinationMessage(VersionCoordinationPhase.Declined, votes[0].Change,
+                    DeclineReason: WireVersionDeclineReason.CandidateChanged),
+                    $"Only a retirement refusal may follow enrollment, observed {votes[1]}.");
+            if (report.DeclineReason != SharpLinkVersionDeclineReason.None)
+                Ensure(votes.Length == 2 && report.DeclineReason == SharpLinkVersionDeclineReason.CandidateChanged,
+                    $"A reported {report.DeclineReason} must match a flushed refusal on the original connection.");
+            Ensure(NStudyCount(abandoned.ServiceType, "Created") == 0 &&
                    SamePrecommitInventory(serverOriginal, server.GetLocalVersionInventory()) &&
                    SamePrecommitInventory(clientOriginal, client.GetLocalVersionInventory()),
-                "refresh and source retirement cancel the actual callback before its approval timeout, no publication or activation");
+                "The abandoned service remains unconstructed and both registries retain the original generation.");
             PrecommitEvent(new
             {
                 edge = "OriginalAborted",
@@ -159,6 +183,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 clientOutcome,
                 serverError = stopped.Replacement.Error!.Code.ToString(),
                 serverDecline = report.DeclineReason.ToString(),
+                clientPhases = votes.Select(vote => vote.Phase.ToString()).ToArray(),
                 activation = report.ActivationSent,
                 cancelled = decisionCancelled,
                 elapsedWithinApproval = true,

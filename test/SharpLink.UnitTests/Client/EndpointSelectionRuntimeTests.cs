@@ -11,43 +11,43 @@ public sealed class EndpointSelectionRuntimeTests
         await using var client = CreateStaticClient();
         var control = (ISharpLinkClientEndpointSelectionControl)client;
         Ensure(control.TryGetEndpointSelectionPolicySnapshot(out var initial) &&
-               client.GetEndpointSelectionPolicySnapshot() == initial,
-            "explicit and legacy reads discover the same immutable policy");
+               client.TryGetEndpointSelectionPolicySnapshot(out var observed) && observed == initial,
+            "control and extension reads discover the same immutable policy");
         EnsureBuiltIn(initial, generation: 0, SharpLinkLoadBalancingStrategy.PowerOfTwoChoices);
 
         Ensure(client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.Random).Succeeded,
             "the typed strategy change publishes for future attempts");
         EnsureBuiltIn(
-            client.GetEndpointSelectionPolicySnapshot(),
+            ReadSelection(client),
             generation: 1,
             SharpLinkLoadBalancingStrategy.Random);
 
         client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.RoundRobin).RequirePublished();
         EnsureBuiltIn(
-            client.GetEndpointSelectionPolicySnapshot(),
+            ReadSelection(client),
             generation: 2,
             SharpLinkLoadBalancingStrategy.RoundRobin);
 
         client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.LeastPending).RequirePublished();
         EnsureBuiltIn(
-            client.GetEndpointSelectionPolicySnapshot(),
+            ReadSelection(client),
             generation: 3,
             SharpLinkLoadBalancingStrategy.LeastPending);
 
         var firstSelector = new FixedIndexSelector(0);
         Ensure(control.UpdateEndpointSelector(firstSelector).Succeeded,
             "an explicit typed caller can publish a custom selector");
-        EnsureCustom(client.GetEndpointSelectionPolicySnapshot(), generation: 4);
+        EnsureCustom(ReadSelection(client), generation: 4);
 
         client.UpdateEndpointSelector(firstSelector).RequirePublished();
-        EnsureCustom(client.GetEndpointSelectionPolicySnapshot(), generation: 4);
+        EnsureCustom(ReadSelection(client), generation: 4);
 
         client.UpdateEndpointSelector(new FixedIndexSelector(1)).RequirePublished();
-        EnsureCustom(client.GetEndpointSelectionPolicySnapshot(), generation: 5);
+        EnsureCustom(ReadSelection(client), generation: 5);
 
         client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.PowerOfTwoChoices).RequirePublished();
         EnsureBuiltIn(
-            client.GetEndpointSelectionPolicySnapshot(),
+            ReadSelection(client),
             generation: 6,
             SharpLinkLoadBalancingStrategy.PowerOfTwoChoices);
     }
@@ -73,7 +73,7 @@ public sealed class EndpointSelectionRuntimeTests
         Ensure(counter.Count == 0,
             "publishing endpoint-selection policy before ConnectAsync must not start transport work");
         EnsureBuiltIn(
-            client.GetEndpointSelectionPolicySnapshot(),
+            ReadSelection(client),
             generation: 3,
             SharpLinkLoadBalancingStrategy.LeastPending);
     }
@@ -87,7 +87,7 @@ public sealed class EndpointSelectionRuntimeTests
             .Build();
         await using var singleStaticClient = SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
-            .UseEndpoint(Endpoint("single", 6251), _ => new NeverUsedTransportFactory())
+            .UseEndpoints([Endpoint("single", 6251)], _ => new NeverUsedTransportFactory())
             .Build();
 
         foreach (var client in new[] { fixedClient, singleStaticClient })
@@ -98,7 +98,9 @@ public sealed class EndpointSelectionRuntimeTests
                    client.UpdateEndpointSelector(new FixedIndexSelector(0)).FailureCode ==
                        SharpLinkRuntimeConfigurationUpdateFailureCode.ModeConflict,
                 "fixed endpoint reports absent snapshot and distinct mode conflict without throwing");
-            EnsureThrows<NotSupportedException>(() => client.GetEndpointSelectionPolicySnapshot());
+            var control = (ISharpLinkClientEndpointSelectionControl)client;
+            Ensure(!control.TryGetEndpointSelectionPolicySnapshot(out var direct) && direct == default,
+                "the control also reports an absent selection for the fixed topology");
             await client.StopAsync();
             Ensure(client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.Random).FailureCode ==
                    SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
@@ -110,12 +112,12 @@ public sealed class EndpointSelectionRuntimeTests
     public async Task InvalidBuiltInCandidateShouldRollbackWithoutPublishing()
     {
         await using var client = CreateStaticClient();
-        var before = client.GetEndpointSelectionPolicySnapshot();
+        Ensure(client.TryGetEndpointSelectionPolicySnapshot(out var before), "static cluster selection");
 
         EnsureThrows<ArgumentOutOfRangeException>(() =>
             client.UpdateLoadBalancing((SharpLinkLoadBalancingStrategy)int.MaxValue).RequirePublished());
 
-        Ensure(client.GetEndpointSelectionPolicySnapshot() == before,
+        Ensure(client.TryGetEndpointSelectionPolicySnapshot(out var after) && after == before,
             "invalid built-in strategy must not advance or partially replace the published generation");
     }
 
@@ -123,7 +125,7 @@ public sealed class EndpointSelectionRuntimeTests
     public async Task StopShouldSealFurtherSelectionPolicyPublication()
     {
         await using var client = CreateStaticClient();
-        var prior = client.GetEndpointSelectionPolicySnapshot();
+        Ensure(client.TryGetEndpointSelectionPolicySnapshot(out var prior), "selection before Stop");
         await client.StopAsync();
         Ensure(client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.Random).FailureCode ==
                    SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
@@ -203,6 +205,12 @@ public sealed class EndpointSelectionRuntimeTests
         start.TrySetResult();
         await Task.WhenAll(writers);
         await Task.WhenAll(readers);
+    }
+
+    private static SharpLinkEndpointSelectionPolicySnapshot ReadSelection(ISharpLinkClient client)
+    {
+        Ensure(client.TryGetEndpointSelectionPolicySnapshot(out var snapshot), "a cluster must expose its selection policy");
+        return snapshot;
     }
 
     private static ISharpLinkClient CreateStaticClient()

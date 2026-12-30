@@ -111,10 +111,12 @@ internal sealed partial class ServiceRegistration : IAsyncDisposable
     internal SharpLinkServiceLifetime Lifetime { get; }
     internal SharpLinkDynamicModule? Module { get; }
     private readonly Guid _nStaticRegistration = Guid.NewGuid();
-    private FrozenDictionary<long, PreparedMethodFacts> _preparedMethods = FrozenDictionary<long, PreparedMethodFacts>.Empty;
+    private FrozenDictionary<long, int> _preparedMethods = FrozenDictionary<long, int>.Empty;
+    private PreparedMethodFacts[] _preparedFacts = [];
     private RpcGeneratedMethodExecutor[] _preparedExecutors = [];
     private RpcMetricIdentity[] _preparedMetricIdentities = [];
     internal RpcHash128 RegisteredContractFingerprint { get; private set; }
+    internal bool IsPortableContract { get; private set; }
     internal VersionTarget VersionTarget => Module is { } module
         ? new(module.VersionRegistration, module.VersionPublication)
         : new(_nStaticRegistration, 1);
@@ -122,7 +124,8 @@ internal sealed partial class ServiceRegistration : IAsyncDisposable
     internal void PrepareContractMethods(ISharpLinkGeneratedAssemblyManifest manifest,
         SharpLinkGeneratedContractDescriptor contract)
     {
-        var methods = new Dictionary<long, PreparedMethodFacts>(contract.Methods.Count);
+        var methods = new Dictionary<long, int>(contract.Methods.Count);
+        var facts = new PreparedMethodFacts[contract.Methods.Count];
         var executors = new RpcGeneratedMethodExecutor[contract.Methods.Count];
         var metricIdentities = new RpcMetricIdentity[contract.Methods.Count];
         var slot = 0;
@@ -132,32 +135,43 @@ internal sealed partial class ServiceRegistration : IAsyncDisposable
             if (!Stub.TryPrepareMethod(declared.MethodId, out var prepared) || prepared.Execute is null ||
                 prepared.Descriptor != method)
                 throw new InvalidOperationException("The private registration needs exact generated method facts.");
-            methods.Add(method.MethodId, new(method, slot, !HasModule && Lifetime == SharpLinkServiceLifetime.Singleton &&
+            methods.Add(method.MethodId, slot);
+            facts[slot] = new(method, slot, !HasModule && Lifetime == SharpLinkServiceLifetime.Singleton &&
                 method.Kind == RpcMethodKind.Unary && prepared.CanOmitCallContext,
-                prepared.UsesCallContextValue, prepared.SupportsUnaryInterception));
+                prepared.UsesCallContextValue, prepared.SupportsUnaryInterception);
             metricIdentities[slot] = new RpcMetricIdentity(method);
             executors[slot++] = prepared.Execute;
         }
+        _preparedFacts = facts;
         _preparedExecutors = executors;
         _preparedMetricIdentities = metricIdentities;
         _preparedMethods = methods.ToFrozenDictionary();
         RegisteredContractFingerprint = manifest.RpcAssemblyHash;
         _contractDescriptor = contract;
         _schemaSource = manifest as ISharpLinkGeneratedSchemaManifest;
+        IsPortableContract = _schemaSource?.IsPortableContract(ContractType) == true;
     }
 
-    internal FrozenDictionary<long, PreparedMethodFacts> PreparedMethods => _preparedMethods;
+    internal FrozenDictionary<long, int> PreparedMethods => _preparedMethods;
 
-    internal PreparedMethodFacts ForDispatch(PreparedMethodFacts facts)
-        => facts.CanOmitCallContext && Volatile.Read(ref _singleton) is null
+    // Executors and facts share the exact registration's immutable slot numbering.
+    // Session routes retain only that index, never a service, stub or generated delegate.
+    internal PreparedMethodFacts ForDispatch(int executorSlot)
+    {
+        var facts = _preparedFacts[executorSlot];
+        return facts.CanOmitCallContext && Volatile.Read(ref _singleton) is null
             ? facts with { CanOmitCallContext = false } : facts;
+    }
 
     internal bool TryGetPreparedMethod(long method, out PreparedMethodFacts facts)
     {
-        if (!_preparedMethods.TryGetValue(method, out facts))
+        if (!_preparedMethods.TryGetValue(method, out var executorSlot))
+        {
+            facts = default;
             return false;
+        }
         // A lazy factory is application code too. Keep its entry guard and snapshot until it publishes the singleton.
-        facts = ForDispatch(facts);
+        facts = ForDispatch(executorSlot);
         return true;
     }
 
@@ -317,7 +331,8 @@ internal sealed partial class ServiceRegistration : IAsyncDisposable
         ServerConnectionState connection,
         IRpcGeneratedServerBridge? generatedBridge,
         long requestId,
-        SharpLinkDynamicModuleLease moduleLease, SharpLinkCallContextSnapshot? callContext = null)
+        SharpLinkDynamicModuleLease moduleLease, SharpLinkCallContextSnapshot? callContext = null,
+        in ServerDispatchPermit requestOwner = default)
     {
         try
         {
@@ -328,7 +343,8 @@ internal sealed partial class ServiceRegistration : IAsyncDisposable
                     GetOrCreateSingleton(generatedBridge, requestId, callContext),
                     moduleLease: moduleLease));
             if (Lifetime == SharpLinkServiceLifetime.Connection)
-                return connection.AcquireServiceAsync(this, moduleLease, generatedBridge, requestId, callContext);
+                return connection.AcquireServiceAsync(this, moduleLease, generatedBridge, requestId, callContext,
+                    in requestOwner);
             return AcquirePerCallAsync(moduleLease, generatedBridge, requestId, callContext);
         }
         catch

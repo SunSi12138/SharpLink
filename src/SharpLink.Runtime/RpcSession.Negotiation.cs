@@ -54,9 +54,9 @@ internal sealed partial class RpcSession
         }
 
         if (RpcSessionProtocolRules.IsFrameAllowed(phase, frameType) ||
-            (allowRequestWhileDraining &&
-             phase == RpcSessionProtocolPhase.Draining &&
-             ContractBindingWire.IsRequestFrame(frameType)))
+            (phase == RpcSessionProtocolPhase.Draining &&
+             ((allowRequestWhileDraining && ContractBindingWire.IsRequestFrame(frameType)) ||
+              CanReceiveControlDuringDrain(frameType))))
         {
             return;
         }
@@ -64,6 +64,29 @@ internal sealed partial class RpcSession
         throw new SharpLinkProtocolViolationException(
             ProtocolViolationReason.ProtocolState,
             $"Frame {frameType} is not allowed while the session is {phase}.");
+    }
+
+    // GoAway can cross a control already in flight. Only allow the inbound
+    // half of an existing protocol exchange here. The receiver still checks
+    // the entire payload, operation number and any negotiated sub-capability.
+    private bool CanReceiveControlDuringDrain(ProtocolV2FrameType type)
+    {
+        if (type == ProtocolV2FrameType.ContractManifest)
+            return Role == RpcSessionRole.Client && (NegotiatedCapabilities & ProtocolV2Capabilities.ContractManifest) != 0;
+        if (type == ProtocolV2FrameType.HealthCheck)
+            return Role == RpcSessionRole.Server && (NegotiatedCapabilities & ProtocolV2Capabilities.HealthCheck) != 0;
+        if (NegotiatedOptions?.ProtocolMinorVersion != ContractBindingWire.Minor)
+            return false;
+        return type switch
+        {
+            ContractBindingWire.Bind or ContractBindingWire.Release => Role == RpcSessionRole.Server,
+            ContractBindingWire.BindAck => Role == RpcSessionRole.Client,
+            ContractBindingWire.InventoryQuery or ContractBindingWire.InventoryReply => true,
+            ContractBindingWire.TargetDeclaration => Role == RpcSessionRole.Server && SupportsVersionTargetDeclaration,
+            ContractBindingWire.TargetDeclarationReply => Role == RpcSessionRole.Client && SupportsVersionTargetDeclaration,
+            ContractBindingWire.Coordination => SupportsVersionCoordination,
+            _ => false
+        };
     }
 
     private StreamFlowController? ValidateAndCreateNegotiatedFlowController(
@@ -154,11 +177,17 @@ internal sealed partial class RpcSession
             message,
             innerException);
 
-    private static void EnsureOutboundFrameAllowed(
+    private void EnsureOutboundFrameAllowed(
         RpcSessionProtocolPhase phase,
-        ProtocolV2FrameType frameType)
+        ProtocolV2FrameType frameType,
+        IRpcByteBufferWriter packet)
     {
         if (RpcSessionProtocolRules.IsFrameAllowed(phase, frameType))
+            return;
+        if (phase == RpcSessionProtocolPhase.Draining &&
+            NegotiatedOptions?.ProtocolMinorVersion == ContractBindingWire.Minor &&
+            (Role == RpcSessionRole.Server && IsDrainingServerControlReply(frameType, packet) ||
+             Role == RpcSessionRole.Client && IsDrainingClientControlReply(frameType, packet)))
             return;
         if (phase == RpcSessionProtocolPhase.Draining && ContractBindingWire.IsRequestFrame(frameType))
         {
@@ -169,23 +198,27 @@ internal sealed partial class RpcSession
         throw new OutboundFramePhaseException(phase, frameType);
     }
 
-    private void TransitionProtocolPhase(
-        RpcSessionProtocolPhase expected,
-        RpcSessionProtocolPhase next)
+    internal void MarkDraining()
     {
-        while (true)
+        // A grant must never be installed between publishing Draining and
+        // detaching the last control operation. Serialize with the same gate
+        // used to validate replies. Terminal transitions can still win the CAS.
+        lock (_preparedBindingGate)
         {
             var current = Volatile.Read(ref _protocolState);
-            if (current.Phase != expected)
+            if (current.Phase != RpcSessionProtocolPhase.Ready)
                 return;
-            var replacement = current.WithPhase(next);
-            if (ReferenceEquals(
-                    Interlocked.CompareExchange(ref _protocolState, replacement, current),
-                    current))
-            {
+            var draining = current.WithPhase(RpcSessionProtocolPhase.Draining);
+            if (!ReferenceEquals(Interlocked.CompareExchange(ref _protocolState, draining, current), current))
                 return;
-            }
+
+            if (Role == RpcSessionRole.Client)
+                DrainPendingContractBindLocked();
+            DrainPendingVersionReadsLocked();
         }
+        // Coordination observes the phase through a separate gate and may
+        // inspect prepared grants. Do not nest those locks in the opposite order.
+        DrainVersionCoordination();
     }
 
     private void TransitionProtocolPhaseToStopping()

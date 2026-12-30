@@ -22,6 +22,7 @@ import tempfile
 import time
 
 import quic_batching as batching
+import quic_lanes as lanes
 
 
 KINDS = ("unary", "named", "duplex")
@@ -54,11 +55,11 @@ def options():
     parser.add_argument("--mode", choices=("smoke", "p99"), required=True)
     parser.add_argument("--scenario", choices=("paired", "connections", "offloads", "windows", "builds", "mapping",
                                               "fanout", "workers", *POOL_TRANSPORTS, "shards", "density", "initial",
-                                              "openings", "batching"),
+                                              "openings", "batching", "lanes"),
                         default="paired",
                         help="Compare transports, topology, virtual offloads, receive windows, QUIC builds, session "
                              "mapping, pool size, worker assignment, prepared pools across builds, QUIC parent counts, "
-                             "session density, initial connections or client batching and offloads")
+                             "session density, initial connections, batching, offloads or QUIC priority lanes")
     parser.add_argument("--baseline-dll", type=Path, help="Reference probe from a compatible build")
     parser.add_argument("--clean-link", action="store_true", help="Compare builds without netem delay or loss")
     parser.add_argument("--measure-pressure", action="store_true",
@@ -76,6 +77,8 @@ def options():
     smoke = args.mode == "smoke"
     defaults = dict(rounds=1 if smoke else 3, count=24 if smoke else 3000,
                     warmup=3 if smoke else 30, concurrency=6 if smoke else 16, sessions=3, loss_pct=0.1, seed=7331)
+    if args.scenario == "lanes" and not smoke:
+        defaults.update(rounds=4)
     if args.scenario == "dedicated":
         defaults.update(rounds=4, sessions=8)
     if args.scenario == "shards":
@@ -105,6 +108,8 @@ def options():
         parser.error("workers requires 2-64 sessions and as many concurrent callers")
     if args.scenario == "fanout" and not 2 <= args.sessions < args.concurrency <= min(64, args.count):
         parser.error("fanout needs 2-16 intermediate sessions, fewer than concurrency (at most 64 and count)")
+    if args.scenario == "lanes" and not smoke and args.rounds % 2:
+        parser.error("lanes needs an even number of p99 rounds")
     if args.scenario == "mapping" and args.sessions != 3:
         parser.error("session mapping requires exactly three sessions")
     if args.scenario == "cohort" and not (2 <= args.sessions <= 64 and args.rounds % 2 == 0):
@@ -529,7 +534,7 @@ def validate_server(report, data, args):
 def validate_streams(client, server, transport, count, parents=None):
     if parents is None:
         parents = 1 if transport == "quic" else count
-    require(1 <= parents <= count and (transport == "quic" or (transport == "quic-split" and parents == count)),
+    require(1 <= parents <= count and (transport == "quic" or (transport in lanes.ARMS and parents == count)),
             "invalid QUIC topology")
     size, extra = divmod(count, parents)
     expected = [size] * (parents - extra) + [size + 1] * extra
@@ -638,6 +643,8 @@ def validate_topology(data, args, transport):
     expected = dict(transport=transport, count=args.count, sessions=args.sessions, concurrency=args.concurrency,
                     warmup=args.warmup, workload="mixed", errors=0, topologyValid=True, authenticated=True,
                     physicalConnections=parents)
+    if args.scenario == "lanes":
+        expected.update(lanes.topology(data, transport, args.sessions))
     if args.scenario == "dedicated":
         require(transport == "quic-split" and args.sessions == 8, "wrong dedicated topology")
         expected.update(dialAttempts=8, streamsOpened=8, mapping=None, workers=None, initial=None)
@@ -909,14 +916,17 @@ def measure(dotnet, args, number, arm, builds):
     result = validate(data, args, transport, folder, window) | dict(round=number, arm=arm, network=delta)
     if builds:
         result["transportSha256"] = builds[arm.rsplit(":", 1)[-1]][1]["SharpLink.Transport.Quic.dll"]
-    if args.scenario in ("fanout", "workers", *POOL_TRANSPORTS, "shards", "density", "initial", "batching"):
+    if args.scenario == "lanes":
+        result.update(laneBatches=data.get("laneBatches"),
+                      transportSha256=digest(args.dll.with_name("SharpLink.Transport.Quic.dll")))
+    if args.scenario in ("fanout", "workers", "lanes", *POOL_TRANSPORTS, "shards", "density", "initial", "batching"):
         result["pool"] = pool_load(data)
         if mode == "owned":
             require(result["pool"]["peakCallsPerSession"] == 1, "worker failed to isolate concurrent calls")
     result["receiveBufferOverflows"] = sum(v["protocol"]["UdpRcvbufErrors"] for v in delta.values())
-    if args.scenario in (*BUILD_SCENARIOS, "shards", "density", "initial", "batching"):
+    if args.scenario in (*BUILD_SCENARIOS, "shards", "density", "initial", "batching", "lanes"):
         result["probeSha256"] = digest(args.dll)
-    if args.scenario in ("density", "initial", "batching"):
+    if args.scenario in ("density", "initial", "batching", "lanes"):
         result.update(concurrency=data["concurrency"], dialAttempts=data["dialAttempts"],
                       streamsOpened=data["streamsOpened"])
     save(folder / "result.json", result)
@@ -925,6 +935,8 @@ def measure(dotnet, args, number, arm, builds):
 
 
 def run_order(scenario, rounds, concurrency=None):
+    if scenario == "lanes":
+        return lanes.order(rounds)
     if scenario == "paired":
         return [["tcp", "quic"] if i % 2 == 0 else ["quic", "tcp"] for i in range(rounds)]
 
@@ -1004,7 +1016,10 @@ def ratio(top, bottom):
 
 def controls(rows, plan, scenario):
     require(len(rows) == sum(map(len, plan)), "missing observations")
-    if scenario == "connections":
+    if scenario == "lanes":
+        lanes.check_results(rows, plan)
+        comparisons = [("quic-lanes", "quic-split")]
+    elif scenario == "connections":
         comparisons = [("quic", "tcp"), ("quic-split", "tcp"), ("quic-split", "quic")]
     elif scenario == "mapping":
         comparisons = [(f"{arm}:{top}", f"{arm}:{bottom}") for arm in ("quic", "quic-split")
@@ -1082,12 +1097,12 @@ def controls(rows, plan, scenario):
                 require(a["cipherSuite"] == b["cipherSuite"], "cipher changed within controlled comparison")
             ratios = dict(throughput=ratio(a["throughput"], b["throughput"]),
                           cpu=ratio(a["cpu"]["totalUsPerRpc"], b["cpu"]["totalUsPerRpc"]))
-            if scenario in ("density", "initial", "openings", "batching"):
+            if scenario in ("density", "initial", "openings", "batching", "lanes"):
                 ratios["connect"] = ratio(a["connectUs"], b["connectUs"])
                 ratios["firstCall"] = ratio(a["firstCallUs"], b["firstCallUs"])
-            if scenario in (*POOL_TRANSPORTS, "shards", "density", "initial", "openings", "batching"):
+            if scenario in (*POOL_TRANSPORTS, "shards", "density", "initial", "openings", "batching", "lanes"):
                 ratios["preparation"] = ratio(a["prepareUs"], b["prepareUs"])
-            if scenario in (*BUILD_SCENARIOS, "shards", "density", "initial", "batching"):
+            if scenario in (*BUILD_SCENARIOS, "shards", "density", "initial", "batching", "lanes"):
                 ratios["allocated"] = ratio(a["cpu"]["allocatedBytesPerRpc"], b["cpu"]["allocatedBytesPerRpc"])
             if scenario == "batching":
                 denominator = batching.cost_metrics(b)
@@ -1147,12 +1162,13 @@ def main():
     baseline = binary_hashes(args.baseline_dll) if args.baseline_dll else None
     builds = {"head": (args.dll, binaries), "base": (args.baseline_dll, baseline)} if baseline else {}
     save(args.output / "manifest.json", dict(
-        schema=13 if args.scenario == "batching" else 12, parameters=params, order=plan,
+        schema={"batching": 13, "lanes": 14}.get(args.scenario, 12), parameters=params, order=plan,
         load="closed-loop-mixed", latencyUnit="us",
         utcStart=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), runnerUid=os.getuid(),
         kernel=platform.release(), architecture=platform.machine(), python=platform.python_version(),
         workflowSha=os.environ.get("GITHUB_SHA"), scriptSha256=digest(Path(__file__)),
         **({"batchingSha256": digest(Path(batching.__file__))} if args.scenario == "batching" else {}),
+        **({"lanesSha256": digest(Path(lanes.__file__))} if args.scenario == "lanes" else {}),
         binaries=binaries, baselineBinaries=baseline,
         **({"identicalBinaries": binaries == baseline} if builds else {}),
         dotnet=str(dotnet), runtimes=run(str(dotnet), "--list-runtimes"), cpuCount=os.cpu_count(),
@@ -1169,6 +1185,8 @@ def main():
                 check_signal()
                 try:
                     row = measure(dotnet, args, number, arm, builds)
+                    if args.scenario == "lanes":
+                        require(binary_hashes(args.dll) == binaries, "lane comparison binaries changed")
                 except FailedCalls as exc:
                     # Complete the other independent controls, but never score a partial set.
                     print(str(exc), file=sys.stderr, flush=True)

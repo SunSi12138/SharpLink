@@ -272,7 +272,7 @@ internal sealed partial class SharpLinkServer : ISharpLinkServerAdmissionControl
         return SharpLinkRuntimeConfigurationUpdateResult.Success();
     }
 
-    private AdmissionProgram? CaptureAdmissionProgram(long requestId)
+    internal AdmissionProgram? CaptureAdmissionProgram(long requestId)
     {
         while (true)
         {

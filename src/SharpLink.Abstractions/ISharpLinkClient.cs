@@ -1,15 +1,8 @@
 namespace SharpLink.Abstractions;
 
 /// <summary>Owns the SharpLink client runtime, remote connections, and generated contract proxies.</summary>
-public interface ISharpLinkClient : ISharpLinkAssemblyRegistry, IAsyncDisposable
+public interface ISharpLinkClient : IAsyncDisposable
 {
-    /// <summary>Gets the typed interceptor registry for this Client instance.</summary>
-    /// <remarks>Use <c>TryGetTypedInterceptors</c> to discover capability before reading the registry.</remarks>
-    SharpLinkInterceptorRegistry TypedInterceptors
-        => this.TryGetTypedInterceptors(out var registry)
-            ? registry
-            : throw new NotSupportedException("This Client does not expose a typed interceptor registry.");
-
     /// <summary>Gets the lifecycle of the local client runtime.</summary>
     SharpLinkClientLifecycleState LifecycleState { get; }
 
@@ -18,39 +11,6 @@ public interface ISharpLinkClient : ISharpLinkAssemblyRegistry, IAsyncDisposable
 
     /// <summary>Gets current connectivity state of this client's configured cluster.</summary>
     SharpLinkClusterState ClusterState { get; }
-
-    /// <summary>Gets the currently published immutable reconnect policy.</summary>
-    SharpLinkReconnectPolicy GetReconnectPolicy()
-        => throw new NotSupportedException(
-            "This ISharpLinkClient implementation does not expose runtime reconnect policy state.");
-
-    /// <summary>Gets the currently published heartbeat scheduling and liveness configuration.</summary>
-    SharpLinkHeartbeatConfigurationSnapshot GetHeartbeatConfigurationSnapshot()
-        => throw new NotSupportedException(
-            "This ISharpLinkClient implementation does not expose runtime heartbeat configuration state.");
-
-    /// <summary>
-    /// Gets the currently published client-wide request-timeout fallback generation.
-    /// Method-level timeout policy and inherited deadlines can still impose a different effective call lifetime.
-    /// </summary>
-    SharpLinkRequestTimeoutPolicySnapshot GetRequestTimeoutPolicySnapshot()
-        => throw new NotSupportedException(
-            "This ISharpLinkClient implementation does not expose runtime request-timeout policy state.");
-
-    /// <summary>Gets the currently published retry-policy generation.</summary>
-    SharpLinkRetryPolicySnapshot GetRetryPolicySnapshot()
-        => throw new NotSupportedException(
-            "This ISharpLinkClient implementation does not expose runtime retry policy state.");
-
-    /// <summary>Gets the currently published endpoint-admission generation and mode.</summary>
-    SharpLinkEndpointAdmissionPolicySnapshot GetEndpointAdmissionPolicySnapshot()
-        => throw new NotSupportedException(
-            "This ISharpLinkClient implementation does not expose runtime endpoint admission policy state.");
-
-    /// <summary>Gets the currently published built-in endpoint circuit-breaker configuration.</summary>
-    SharpLinkCircuitBreakerPolicySnapshot GetCircuitBreakerPolicySnapshot()
-        => throw new NotSupportedException(
-            "This ISharpLinkClient implementation does not expose runtime circuit-breaker state.");
 
     /// <summary>
     /// Starts locally owned client supervisors and returns without waiting for remote readiness.
@@ -97,7 +57,11 @@ public interface ISharpLinkClient : ISharpLinkAssemblyRegistry, IAsyncDisposable
     TContract GetProxy<TContract>() where TContract : IService => CreateProxy<TContract>().Service;
 
     /// <summary>Waits for the registered contracts to become available and prepares their routes within one timeout.</summary>
-    /// <remarks>Canceling the wait leaves shared binding operations running for other callers.</remarks>
+    /// <remarks>
+    /// Rechecks the group's local registrations, advertisements on every ready connection and
+    /// a live pinned route per contract before returning. Changes during the wait use the original
+    /// timeout. Canceling the wait leaves shared binding operations running for other callers.
+    /// </remarks>
     ValueTask WaitForContractsReadyAsync(IReadOnlyList<Type> contracts, TimeSpan timeout,
         CancellationToken cancellationToken = default)
         => ValueTask.FromException(new NotSupportedException("This client does not support contract readiness."));

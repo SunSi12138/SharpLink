@@ -24,7 +24,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                     await channel.PrepareAsync(budget, ct);
                     // Drive the independent schema channel with the real generated request and response codecs.
                     return descriptor.ProxyFactory(channel,
-                        RpcGeneratedCodecResolver.GetProvider(channel.RuntimeContext, contracts.ContractType));
+                        RpcGeneratedCodecResolver.GetProvider(channel.RuntimeContext, contracts.ContractType.Assembly));
                 }
 
                 var existing = warm ? await OpenViewAsync() : null;

@@ -35,7 +35,7 @@ dotnet format whitespace Sharplink.slnx --no-restore --verify-no-changes --verbo
 python3 -m unittest discover -s eng/tests -p 'test_performance_matrix_*.py' -v
 python3 eng/tests/test_regression_full_suite_counts.py
 python3 -m unittest discover -s eng/tests -p 'test_generated_abi_evidence_batch.py' -v
-python3 -m unittest discover -s eng/tests -p 'test_package_pairs.py' -v
+python3 -B -m unittest -v eng.tests.test_package_pairs eng.tests.test_publication_order
 python3 -m unittest discover -s eng/tests -p 'test_compare_published_api.py' -v
 python3 -m unittest discover -s eng/tests -p 'test_api_decision_ledger.py' -v
 python3 eng/tests/test_admitted_dispatch_parity.py

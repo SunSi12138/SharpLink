@@ -24,32 +24,16 @@ public readonly record struct SharpLinkTelemetryDetailPolicySnapshot(
 /// <summary>Runtime helpers for replacing SharpLink-owned optional telemetry detail.</summary>
 public static class SharpLinkTelemetryDetailExtensions
 {
-    /// <summary>Gets the currently published Client telemetry-detail generation.</summary>
-    public static SharpLinkTelemetryDetailPolicySnapshot GetTelemetryDetailPolicySnapshot(this ISharpLinkClient client)
-    {
-        ArgumentNullException.ThrowIfNull(client);
-        return client is ISharpLinkTelemetryDetailControl runtime
-            ? runtime.GetTelemetryDetailPolicySnapshot()
-            : throw new NotSupportedException("This ISharpLinkClient implementation does not support runtime telemetry-detail policy updates.");
-    }
-
     /// <summary>Publishes the telemetry-detail mode captured by future Client logical calls.</summary>
+    /// <seealso cref="ISharpLinkTelemetryDetailControl.GetTelemetryDetailPolicySnapshot"/>
     public static SharpLinkRuntimeConfigurationUpdateResult UpdateTelemetryDetailPolicy(this ISharpLinkClient client, SharpLinkTelemetryDetailMode mode)
     {
         ArgumentNullException.ThrowIfNull(client);
         return TryPublishTelemetryDetailPolicy(client, mode);
     }
 
-    /// <summary>Gets the currently published Server telemetry-detail generation.</summary>
-    public static SharpLinkTelemetryDetailPolicySnapshot GetTelemetryDetailPolicySnapshot(this ISharpLinkServer server)
-    {
-        ArgumentNullException.ThrowIfNull(server);
-        return server is ISharpLinkTelemetryDetailControl runtime
-            ? runtime.GetTelemetryDetailPolicySnapshot()
-            : throw new NotSupportedException("This ISharpLinkServer implementation does not support runtime telemetry-detail policy updates.");
-    }
-
     /// <summary>Publishes the telemetry-detail mode captured by future Server call dispatches.</summary>
+    /// <seealso cref="ISharpLinkTelemetryDetailControl.GetTelemetryDetailPolicySnapshot"/>
     public static SharpLinkRuntimeConfigurationUpdateResult UpdateTelemetryDetailPolicy(this ISharpLinkServer server, SharpLinkTelemetryDetailMode mode)
     {
         ArgumentNullException.ThrowIfNull(server);

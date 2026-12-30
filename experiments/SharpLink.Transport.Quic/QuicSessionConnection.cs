@@ -286,6 +286,7 @@ public sealed class QuicSessionConnection : ITransportConnection, IVectoredWrite
         private WriteBuffer Buffer =>
             Volatile.Read(ref _buffer) ?? throw new ObjectDisposedException(nameof(SessionWriter));
 
+        internal CancellationToken Stopping => _stop.Token;
         internal int RetainedBufferCapacityForTests => Volatile.Read(ref _buffer)?.Capacity ?? 0;
         public override bool CanGetUnflushedBytes => true;
         public override long UnflushedBytes => Math.Max(

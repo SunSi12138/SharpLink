@@ -2,7 +2,7 @@ namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkServer
 {
-    private async Task<SharpLinkAuthenticationResult> ProcessHandshakeAsync(
+    private async Task<(SharpLinkAuthenticationResult Authentication, RequiredHandshakeGrants Required)> ProcessHandshakeAsync(
         ServerConnectionState connection,
         SharpLinkServerDesiredSessionSnapshot desiredSession,
         CancellationToken ct)
@@ -18,9 +18,13 @@ internal sealed partial class SharpLinkServer
             compressionProviders,
             enableSessionRefresh: session.SupportsSessionRefreshReplacement,
             enableVersionCoordination: session.HandshakeVersionCoordinationPolicy != VersionCoordinationPolicy.Disabled,
-            enablePeerRpc: session.SupportsPeerRpc);
+            enablePeerRpc: session.SupportsPeerRpc,
+            enableBootstrapBindWindow: session.SupportsBootstrapBindWindow,
+            role: RpcSessionRole.Server,
+            requirePortableWireProfile: _protocolOptions.RequirePortableWireProfile);
         var reader = session.Input;
         SharpLinkAuthenticationResult? handshakeResult = null;
+        RequiredHandshakeGrants required = default;
 
         while (session.IsConnected && !ct.IsCancellationRequested)
         {
@@ -66,7 +70,15 @@ internal sealed partial class SharpLinkServer
                             if (authResult.IsAuthenticated)
                             {
                                 ct.ThrowIfCancellationRequested();
-                                bindings = BindHandshakeContracts(connection, negotiation.Response, offer.Desired.Span);
+                                // The bootstrap is mandatory once negotiated. Resolve the pump
+                                // before taking the registry gate or issuing any grants.
+                                if ((negotiation.Options.Capabilities & ProtocolV2Capabilities.ContractManifest) != 0 &&
+                                    !ProtocolV2ContractManifestCodec.Fits(Volatile.Read(ref _services).Count,
+                                        Math.Min(negotiation.Options.MaxFramePayloadBytes, session.NormalFramePayloadCapacity)))
+                                    throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, ManifestCapacityError);
+                                connection.PortableOnly =
+                                    (negotiation.Options.Capabilities & ProtocolV2Capabilities.PortableOnly) != 0;
+                                bindings = BindHandshakeContracts(connection, negotiation.Response, offer.Desired, out required);
                                 if ((negotiation.Options.Capabilities & ProtocolV2Capabilities.PeerBidirectionalRpc) != 0)
                                     session.PeerContracts = offer.Exposed.ToArray();
                             }
@@ -151,14 +163,14 @@ internal sealed partial class SharpLinkServer
             }
 
             if (handshakeResult.HasValue)
-                return handshakeResult.Value;
+                return (handshakeResult.Value, required);
 
             if (result.IsCompleted)
                 break;
         }
 
-        return SharpLinkAuthenticationResult.Reject(
+        return (SharpLinkAuthenticationResult.Reject(
             SharpLinkErrorCode.ConnectionClosed,
-            "Client disconnected during handshake.");
+            "Client disconnected during handshake."), default);
     }
 }

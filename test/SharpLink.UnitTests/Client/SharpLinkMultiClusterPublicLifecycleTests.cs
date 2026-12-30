@@ -25,9 +25,9 @@ public sealed class SharpLinkMultiClusterPublicLifecycleTests : SharpLinkMultiCl
 
         Ensure(client.LifecycleState == SharpLinkClientLifecycleState.Running,
             "partial remote availability must not fault the local coordinator");
-        Ensure(client.GetClusterReadiness("orders") == SharpLinkReadinessState.Ready,
+        Ensure(RequireStatus(client, "orders").Readiness == SharpLinkReadinessState.Ready,
             "healthy cluster should remain independently ready");
-        Ensure(client.GetClusterReadiness("offline") == SharpLinkReadinessState.NotReady,
+        Ensure(RequireStatus(client, "offline").Readiness == SharpLinkReadinessState.NotReady,
             "failed cluster should remain independently not ready");
 
         var compatibilityFailure = await CaptureExceptionAsync(client.ConnectAsync().AsTask());
@@ -35,7 +35,7 @@ public sealed class SharpLinkMultiClusterPublicLifecycleTests : SharpLinkMultiCl
             "legacy all-cluster ConnectAsync should still report the unavailable required slot");
         Ensure(client.LifecycleState == SharpLinkClientLifecycleState.Running,
             "failed compatibility ConnectAsync after StartAsync must not stop the coordinator");
-        Ensure(client.GetClusterReadiness("orders") == SharpLinkReadinessState.Ready,
+        Ensure(RequireStatus(client, "orders").Readiness == SharpLinkReadinessState.Ready,
             "failed compatibility ConnectAsync must not tear down an already-ready child");
 
         await client.StopAsync();
@@ -66,12 +66,12 @@ public sealed class SharpLinkMultiClusterPublicLifecycleTests : SharpLinkMultiCl
         Ensure(client.LifecycleState == SharpLinkClientLifecycleState.Running,
             "adding a cluster must not change the coordinator lifecycle");
         Ensure(GetChildClient(client, "payments").LifecycleState == SharpLinkClientLifecycleState.Running &&
-            client.GetClusterReadiness("payments") == SharpLinkReadinessState.Ready,
+            RequireStatus(client, "payments").Readiness == SharpLinkReadinessState.Ready,
             "runtime-added child must be running and have a usable connection after the readiness wait");
         // WaitForReadyAsync observes the usable connection; the separate connectivity state
         // is published after that connection and need not already be visible to this continuation.
         await WaitForConditionAsync(
-            () => client.GetClusterRuntimeState("payments") == SharpLinkClusterState.Ready,
+            () => RequireStatus(client, "payments").RuntimeState == SharpLinkClusterState.Ready,
             "runtime-added child's connectivity state should converge to Ready");
 
         await client.ReplaceClusterAsync(
@@ -83,7 +83,7 @@ public sealed class SharpLinkMultiClusterPublicLifecycleTests : SharpLinkMultiCl
 
         Ensure(client.LifecycleState == SharpLinkClientLifecycleState.Running,
             "replacing a cluster must not change the coordinator lifecycle");
-        Ensure(client.GetClusterReadiness("payments") == SharpLinkReadinessState.Ready,
+        Ensure(RequireStatus(client, "payments").Readiness == SharpLinkReadinessState.Ready,
             "replacement child should enter the running/readiness lifecycle before publication");
     }
 

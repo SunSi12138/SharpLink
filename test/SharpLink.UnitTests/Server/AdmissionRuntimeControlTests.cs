@@ -1,6 +1,5 @@
 using System.Linq;
 using System.Net;
-using System.Reflection;
 using System.Threading;
 using SharpLink.Server;
 using SharpLink.Sdk;
@@ -446,22 +445,6 @@ public sealed class AdmissionRuntimeControlTests
         public SharpLinkServerLifecycleState LifecycleState => default;
 
         public SharpLinkHealthStatus HealthStatus => default;
-
-        public SharpLinkAssemblyRegistrationResult RegisterAssembly(Assembly assembly)
-            => throw new NotSupportedException();
-
-        public ValueTask<SharpLinkAssemblyUnregisterResult> UnregisterAssemblyAsync(
-            Assembly assembly,
-            TimeSpan gracefulTimeout,
-            CancellationToken cancellationToken = default)
-            => throw new NotSupportedException();
-
-        public ValueTask<SharpLinkAssemblyReplacementResult> ReplaceAssemblyAsync(
-            Assembly oldAssembly,
-            Assembly newAssembly,
-            TimeSpan gracefulTimeout,
-            CancellationToken cancellationToken = default)
-            => throw new NotSupportedException();
 
         public ValueTask StartAsync(CancellationToken cancellationToken = default)
             => ValueTask.CompletedTask;

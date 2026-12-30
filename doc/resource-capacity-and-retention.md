@@ -7,13 +7,14 @@
 | Owner / 配置入口 | 当前默认与作用 | 不包含什么 |
 | --- | --- | --- |
 | 每个 RuntimeContext 的 [writer 池](../src/SharpLink.Runtime/BufferWriterPoolOptions.cs)，`UseBufferWriterPool` | `InitialCapacity=1 KiB`，空闲最多 512 个 writer，每个最多保留 64 KiB backing array；三个配置值都须为正，配置的空闲 backing 上限最多 64 MiB。 | 默认 **32 MiB 是空闲数组容量上限，不是预分配**。不含活跃 writer、对象壳或还回 `ArrayPool<byte>.Shared` 后由共享池持有的数组。 |
+| 每份已加载的 Runtime 程序集的[大帧数组缓存](../src/SharpLink.Runtime/LargeFrameBufferCache.cs) | 64 位进程中的非可卸载 Runtime 在 writer 归还时清零并临时保留最多 8 个 2 MiB 数组，共 16 MiB，按需使用。每隔 250 ms 检查一次，连续两个检查点间未被租出的数组交还共享池，清空后停表。 | 单独计入进程驻留，不计入 RuntimeContext 的闲置 writer 预算。计时器调度可延迟，交还共享池也不保证立即降低 RSS。 |
 | 每个状态映射的 [分条配置](../src/SharpLink.Runtime/RuntimeConcurrencyOptions.cs)，`UseStateStoreConcurrency` | 默认 32 条、请求每条初始容量 8；同一个配置可被多个映射采用。初始容量 0 合法，只是不预留字典条目；锁和字典仍存在。 | 这是初始化与并发形态，不是请求、流或进程内存上限。字典实际槽数也不是简单的 32 × 8。 |
 | 每个物理 Client 连接的 [PendingRequests](../src/SharpLink.Runtime/SharpLinkProtocolOptions.cs)，`UseProtocol` | `MaxPendingRequestsPerConnection` 默认 65,536，正的 2 次幂、最多 1,048,576；物理连接构造时捕获，始终是逻辑并发上限。 | 首次重叠前只用内联槽，之后按需分页。不包含活动请求对象、payload 或全局操作池。 |
 | 每个 Session 或流的[协议容量](../src/SharpLink.Runtime/SharpLinkRuntimeOptions.cs)，`UseProtocol` / `UseRuntime` | `MaxConcurrentStreamsPerConnection` 默认 1,024；接收窗口默认 1 MiB/流、16 MiB/连接，正数且连接窗口不小于流窗口。| 流数与 credit 不是等量数组或缓冲预分配。帧、metadata、错误消息大小是报文边界，也不是内存池设置。 |
 | 每个 Session 的[本机发送预算](../src/SharpLink.Runtime/SharpLinkRuntimeOptions.cs)，`UseRuntime` | `MaxSendQueueBytes` 默认按 LowLatency / Balanced / Throughput 取 1 / 8 / 32 MiB，显式值优先；`MaxPreCreditSerializedBytes` 固定默认 4 MiB，不随 profile 或协商窗口变化。两个值都须为正。 | 发送队列额度指已取得额度的编码帧，不包括所有仍在等额度的 writer；pre-credit 预算只管自己的 serialized item owner 和有界等待队列，不是协议 credit。 |
 | Server 的连接／握手与活跃调用，[连接准入](../src/SharpLink.Server/Admission/SharpLinkConnectionAdmissionOptions.cs) / [FlowControl](../src/SharpLink.Runtime/SharpLinkRuntimeOptions.cs) | 默认 1,024 连接、64 握手（未显式设置时约束至连接上限）；显式握手值 0 表示无独立上限。默认 1,024 活跃调用/连接、65,536/Server，须同时满足两层。 | 这些是获取许可的 target，不是对象预分配。用 `UpdateConnectionAdmission` 或 `UpdateCallCapacity` 更新相应 target；降低不抢回已取得的资源。 |
 | Server 的[业务 admission](admission-control.md) 和 [byte governor](../src/SharpLink.Server/ServerResourceGovernor.cs) | `UseAdmissionControl` 的排队 count、bytes、delay 默认都为 0（不排队），启用时三项均设正值；OneWay 排队需显式开启；分区默认最多 1,024 个。独立的 `FlowControl` 默认最多 32 个并发解压，以及压缩请求保留、解压后请求在途、准入前流缓冲各自 64 MiB/Server。 | 业务排队额度不涵盖所有流缓冲；稳定的 server-wide 预算不因发布业务 admission 规则而重置。三笔按不同阶段计量，不能不看 ownership 就当成 RSS。 |
-| Client 的物理连接和 topology，[固定连接池](../src/SharpLink.Client/SharpLinkConnectionPoolOptions.cs) / [Cluster](../src/SharpLink.Client/SharpLinkClusterOptions.cs) / [MultiCluster](../src/SharpLink.Client/SharpLinkMultiClusterOptions.cs) | 固定单端点 `UseConnectionPool` 默认 min=max=1，范围 1–64；`UseCluster` 默认 64 endpoint、2 个 Ready endpoint 目标、4 个 Ready/Connecting 总预算、每 endpoint 2、另有 4 个 retiring 连接额度。多集群默认 16 slots、64 configured connections 额度、4 个同时物理拨号。 | 已建立连接不占用拨号许可；配置预算不是实际已开连接数，更不是 per-connection 内存上限。固定连接池与集群的 `TryUpdate…ConnectionPoolSizing` 更新入口不同。 |
+| Client 的物理连接和 topology，[固定连接池](../src/SharpLink.Client/SharpLinkConnectionPoolOptions.cs) / [Cluster](../src/SharpLink.Client/SharpLinkClusterOptions.cs) / [MultiCluster](../src/SharpLink.Client/SharpLinkMultiClusterOptions.cs) | 固定单端点 `UseConnectionPool` 默认 min=max=1，范围 1–64；`UseCluster` 默认 64 endpoint、2 个 Ready endpoint 目标、4 个 Ready/Connecting 总预算、每 endpoint 2、另有 4 个 retiring 连接额度。多集群默认 16 slots、64 configured connections 额度、4 个同时物理拨号。 | 已建立连接不占用拨号许可；配置预算不是实际已开连接数，更不是 per-connection 内存上限。更新固定连接池用 `UpdateFixedConnectionPoolSizing`，更新集群用 `UpdateClusterConnectionPoolSizing`。两者都返回结构化结果。 |
 | 物理 SharedMemory 连接，[传输选项](../src/SharpLink.Runtime/Transport/SharedMemoryTransportOptions.cs) | `CapacityPerDirectionBytes=null` 随 profile：1 / 8 / 32 MiB；显式容量为 64 KiB–256 MiB 的 2 次幂。连接采用双端请求的较小值 C；[映射长度](../src/SharpLink.Runtime/Transport/SharedMemoryMapping.cs) **2 × C + 4 KiB 头部**。 | 映射大小不等于进程独占驻留；两端映射同一份共享数据。单独测 native、共享页、临时 staging/spill 和共享 byte pool，不以 RSS 求两端简单总和。 |
 
 对于 unsized item，当前[预算实现](../src/SharpLink.Runtime/RpcSession.PreCreditStreaming.cs)还有等待 writer 的成本。设本机 owner 预算为 B、协商最大帧 payload 为 F、本端配置最大流数为 S，则等待名额为 `W = min(S, max(1, floor(B / F)))`。这是活动 payload 的局部预算：sole owner 可以借用一份合法超预算 item；预算和等候 writer 合看为 `max(B, F) + W × F`，不含帧头、实际数组桶取整、其余发送阶段的活跃资源。当 B=F=4 MiB 时这部分至多 8 MiB payload，不是 4 MiB 总内存。
@@ -30,13 +31,31 @@
 
 归还前先释放子快照，再清空全部字段。池满、并发激活、额度不足或所有者已退出时可以直接丢弃空壳。快照仍能按需创建，精确尺寸写入和 getter 单次取值语义保持不变。预算只约束激活池的预留估算值，另计在途快照、未激活的 codec 句柄及上下文管理对象。实际堆占用和 RSS 需独立测量。下文 3.0 的 Bag 观测仅适用于当时的生成代码。
 
-## 3.3 PendingRequests 按需分页（M02）
+## TCP 空闲连接的接收缓冲
 
-[每条物理连接的请求表](../src/SharpLink.Client/PendingRequestTable.Storage.cs)在首次重叠时才建立页目录，原请求留在内联槽。新请求按完整 ID 的低位定位，每页最多 256 个引用槽。容量小于 256 时只开一张等于容量的页。默认容量下目录有 256 项，每项包括一个数组引用、一个占用计数和一个待归还计数，分别存入三个等长数组。按 x64 每项 8 + 4 + 4 B 估算，目录载荷为 4 KiB，每张页的引用载荷为 2 KiB。请求分散时会涉及更多页，满载仍可能触及全部 65,536 个槽，并另有目录和数组头开销。
+4.1 的[内建明文 TCP 读取器](../src/SharpLink.Runtime/Transport/TcpReadStream.cs)在连接初期先用空缓冲等待套接字可读，再让管道租用 16 KiB 的接收缓冲。连续 32 次探测之间的间隔都小于 100 ms 时，后续读取跳过额外的就绪等待。下次探测发现间隔已达 100 ms，就重新启用等待。TLS、UDS 和命名管道保留各自的读取方式。
 
-登记、在途调用和全表扫描会临时占用页。热页可累积至多 255 次调用归还，在换页或关闭时批量扣减。计数达到上限或有争用时直接扣减。普通连接排空后最多保留一张已挂载热页和一张备用空页，供后续 ID 跨页时复用。按默认容量估算，目录和页载荷合计最多约 8 KiB。
+空闲时间由读取器在下次工作时检查。繁忙连接转为空闲时，已开始的读取仍可能持有一块缓冲，直到有数据或心跳到达、取消读取或关闭连接。应用还未消费的数据依然由管道持有。估算内存时，应分别观察冷连接、突发后的连接和完整心跳周期后的驻留量，并将操作系统套接字缓冲与托管内存分开。
 
-为复用反复出现的 1,024 请求突发，容量大于 512 且开页时已预留的请求数超过 256 的连接会额外缓存最多六张空页，默认容量下目录和页载荷合计最多约 20 KiB。连续 16 次开页时预留数均不超过 256 就释放额外缓存。客户端还会在现有心跳发送后检查空闲状态。连续两次检查均无未决请求且请求序号未变时，尝试释放备用页和额外缓存，只留热页与目录，默认容量下约 6 KiB。若开页锁正忙，留待下次心跳重试。此检查不增加计时器，回收时机取决于心跳间隔。关闭时释放所有缓存页，目录随请求表退出。上述估算不含表对象、数组头、缓存索引、活动请求和操作池，实际托管堆和 RSS 需单独测量。
+客户端从连接池移除连接后，排空中的连接仍拥有其清单。实际断开或拨号失败清理时，客户端按会话身份从目录和快照中删除该条目，无需等待其他连接发布新目录。
+
+## PendingRequests 按需分页（M02）
+
+[每条物理连接的请求表](../src/SharpLink.Runtime/Pending/OutboundPendingTable.Storage.cs)在首次重叠时才建立页目录，原请求留在内联槽。新请求先将 ID 右移一位，再用掩码定位并核对完整 ID，每页最多 256 个引用槽。容量小于 256 时只开一张等于容量的页。4.1 将目录按每组 16 张页拆分。首次重叠建立根数组，注册首次触及某组时才建立该组的页引用、占用计数和待归还计数三个等长数组。容量不足一组时数组长度取实际页数。空组不会因迟到响应或超时扫描而创建。已发布的组一直保留到请求表退出，以保证并发扫描和登记使用相同的引用计数。请求分散时会涉及更多页，满载仍可能触及全部 65,536 个槽，并另有目录和数组头开销。
+
+登记、在途调用和全表扫描会临时占用页。热页可累积至多 255 次调用归还，在换页、空闲回收或关闭时批量扣减。计数达到上限或有争用时直接扣减。普通连接排空后最多保留一张已挂载热页和一张备用空页，供后续 ID 跨页时复用。按默认容量估算，全部目录组已启用时，目录和页的数组载荷合计最多约 8.125 KiB。
+
+为复用反复出现的 1,024 请求突发，容量大于 512 且开页时已预留的请求数超过 256 的连接会额外缓存最多六张空页，默认容量下全部目录组与页的数组载荷合计最多约 20.125 KiB。连续 16 次开页时预留数均不超过 256 就释放额外缓存。客户端还会在现有心跳发送后检查空闲状态。4.1 起，连续两次检查均无未决请求且期间没有新的入表登记时，若有备用页或额外缓存，先释放这些缓存，只留热页与目录。仅有热页时，同样两次空闲检查就尝试释放热页。并发登记与扫描持有的页仍受引用计数保护。若开页锁正忙，留待下次心跳重试。检查复用原有心跳，默认间隔 10 秒。普通单向调用只取请求序号，不重置空闲采样。需要登记未决请求的单向客户端流调用会重置采样。关闭时释放所有缓存页，目录随请求表退出。上述估算不含表对象、数组头、缓存索引、活动请求和操作池，实际托管堆和 RSS 需单独测量。
+
+按 64 位进程和默认容量，根数组有 16 项，每个已启用的组有 16 项，热页有 256 项。以下静态估算只统计数组内容，不计对象头、分组对象及其他字段。
+
+| 已触及的目录范围 | 目录数组内容 | 1,000 条连接各留一张热页 | 1,000 条连接空页全部释放 |
+| --- | --- | --- | --- |
+| 4.0 已分页的表 | 256 × (8 + 4 + 4) = 4,096 B | 5.859 MiB | 4.0 保留热页 |
+| 4.1 仅触及第一组 | 16 × 8 + 16 × (8 + 4 + 4) = 384 B | 2.319 MiB | 0.366 MiB |
+| 4.1 全部组都已触及 | 16 × 8 + 256 × (8 + 4 + 4) = 4,224 B | 5.981 MiB | 4.028 MiB |
+
+跨越全部组后，比原来多一个根数组和分组开销。空页全部释放后，下一次调用将按需重新申请一张页，逻辑并发上限和完整请求 ID 校验保持不变。
 
 ## 历史版本的两条已测驻留边界
 

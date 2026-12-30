@@ -23,9 +23,20 @@ internal static class ExternalApiBoundaryProbe
     private static void VerifySchemaPackages()
     {
         var version = typeof(SharpLinkException).Assembly.GetName().Version;
+        Verify(typeof(SharpLinkDiscoverableAttribute), "SharpLink.Abstractions");
+        Verify(typeof(SharpLinkSchemaDocument), "SharpLink.Abstractions");
         Verify(typeof(global::SharpLink.Schema.SharpLinkSchemaCodec), "SharpLink.Schema");
+        Verify(typeof(global::SharpLink.Schema.SharpLinkContractSchema), "SharpLink.Schema");
+        Verify(typeof(global::SharpLink.Schema.SchemaMethodDescriptor), "SharpLink.Schema");
         Verify(typeof(global::SharpLink.DynamicClient.SharpLinkDynamicClient), "SharpLink.DynamicClient");
+        Verify(typeof(global::SharpLink.DynamicClient.Emit.SharpLinkEmitClient), "SharpLink.DynamicClient.Emit");
         Verify(typeof(global::SharpLink.Interop.JsonRpc.JsonRpcBridgeDispatcher), "SharpLink.Interop.JsonRpc");
+
+        var bytes = global::SharpLink.SdkOnlyPackageSmoke.EchoSchema.Read();
+        var schema = global::SharpLink.Schema.SharpLinkSchemaCodec.Decode(bytes);
+        if (schema.ContractName != nameof(global::SharpLink.SdkOnlyPackageSmoke.IEchoService) ||
+            schema.Methods is not [{ Name: "EchoAsync" }])
+            throw new InvalidOperationException("Unexpected contract schema from the SDK-only assembly.");
 
         void Verify(Type type, string package)
         {
@@ -69,9 +80,8 @@ internal static class ExternalApiBoundaryProbe
         var context = new ConsumerResolverContext(owner, expected, otherOwner, otherExpected);
 
         AssertForwarded(RpcGeneratedCodecResolver.GetProvider(context, owner), expected, context, owner, 1);
-        AssertForwarded(RpcGeneratedCodecResolver.GetProvider(context, typeof(ExternalApiBoundaryProbe)), expected, context, owner, 2);
-        AssertForwarded(RpcGeneratedCodecResolver.GetProvider(context, typeof(ConsumerAddress)), expected, context, owner, 3);
-        AssertForwarded(RpcGeneratedCodecResolver.GetProvider(context, typeof(SharpLinkException)), otherExpected, context, otherOwner, 4);
+        AssertForwarded(RpcGeneratedCodecResolver.GetProvider(context, typeof(ConsumerAddress).Assembly), expected, context, owner, 2);
+        AssertForwarded(RpcGeneratedCodecResolver.GetProvider(context, otherOwner), otherExpected, context, otherOwner, 3);
     }
 
     private static void AssertForwarded(
@@ -87,11 +97,8 @@ internal static class ExternalApiBoundaryProbe
         var context = new ContextWithoutResolver();
         var owner = typeof(ExternalApiBoundaryProbe).Assembly;
         ExpectNull(() => RpcGeneratedCodecResolver.GetProvider(null!, owner), "runtimeContext");
-        ExpectNull(() => RpcGeneratedCodecResolver.GetProvider(context, (Assembly)null!), "ownerAssembly");
-        ExpectNull(() => RpcGeneratedCodecResolver.GetProvider(context, (Type)null!), "contractType");
-        ExpectNull(() => RpcGeneratedCodecResolver.GetProvider(null!, typeof(ExternalApiBoundaryProbe)), "runtimeContext");
+        ExpectNull(() => RpcGeneratedCodecResolver.GetProvider(context, null!), "ownerAssembly");
         ExpectUnsupported(() => RpcGeneratedCodecResolver.GetProvider(context, owner));
-        ExpectUnsupported(() => RpcGeneratedCodecResolver.GetProvider(context, typeof(ExternalApiBoundaryProbe)));
     }
 
     private static void ExpectNull(Action resolve, string parameter)

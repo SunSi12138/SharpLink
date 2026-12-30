@@ -6,7 +6,7 @@ internal sealed partial class SharpLinkClient
         in TRequest request, IRpcCodec<TRequest> requestCodec, in TStreams streams, SharpLinkMetadata? metadata,
         CancellationToken cancellationToken, PreparedBindingSite prepared, RpcMetricIdentity? metricIdentity = null,
         SharpLinkClientStreamModuleLeaseOwner? typedLifetime = null, TypedInterceptorSelection typedSelection = default,
-        in SharpLinkParentDeadline parent = default, StaticOneWayPath oneWayPath = default)
+        in SharpLinkParentDeadline parent = default, StaticOneWayPath oneWayPath = default, int localMethodSlot = 0)
         where TStreams : struct, IRpcClientStreamWriter
     {
         ArgumentNullException.ThrowIfNull(requestCodec);
@@ -15,7 +15,7 @@ internal sealed partial class SharpLinkClient
         var control = ResolveCallControlForInvocation(
             method, metadata, includeClientDefault: false, in parent, metricIdentity,
             typedSelection: typedSelection) with
-        { PreparedSite = prepared, InputLifetime = typedLifetime, OneWayPath = oneWayPath };
+        { PreparedSite = prepared, InputLifetime = typedLifetime, OneWayPath = oneWayPath, LocalMethodSlot = localMethodSlot };
         Interlocked.Increment(ref _activeLogicalInvocations);
         try
         {
@@ -52,7 +52,7 @@ internal sealed partial class SharpLinkClient
         SharpLinkMetadata? metadata, CancellationToken cancellationToken, PreparedBindingSite prepared,
         SharpLinkClientStreamModuleLeaseOwner? producerLifetime, RpcMetricIdentity? metricIdentity = null,
         TypedInterceptorSelection typedSelection = default,
-        in SharpLinkParentDeadline parent = default)
+        in SharpLinkParentDeadline parent = default, int localMethodSlot = 0)
         where TStreams : struct, IRpcClientStreamWriter
     {
         ArgumentNullException.ThrowIfNull(requestCodec);
@@ -62,7 +62,7 @@ internal sealed partial class SharpLinkClient
         var control = ResolveCallControlForInvocation(
             method, metadata, includeClientDefault: false, in parent, metricIdentity,
             typedSelection: typedSelection) with
-        { PreparedSite = prepared, InputLifetime = producerLifetime };
+        { PreparedSite = prepared, InputLifetime = producerLifetime, LocalMethodSlot = localMethodSlot };
         Interlocked.Increment(ref _activeLogicalInvocations);
         try
         {
@@ -295,7 +295,7 @@ internal sealed partial class SharpLinkClient
                 _ = SendRpcCall(
                     connection.Session,
                     control.SiteForDispatch.RequireRoute(connection, methodId, control.Metadata),
-                    methodId,
+                    methodId, control.LocalMethodSlot,
                     requestId,
                     flags,
                     request,
@@ -378,7 +378,7 @@ internal sealed partial class SharpLinkClient
                 await SendRpcCall(
                     connection.Session,
                     control.SiteForDispatch.RequireRoute(connection, method.MethodId, control.Metadata),
-                    method.MethodId,
+                    method.MethodId, control.LocalMethodSlot,
                     requestId,
                     flags,
                     request,
@@ -433,13 +433,15 @@ internal sealed partial class SharpLinkClient
                 cancellationToken,
                 captureTerminalSignal: control.Deadline.HasValue);
             connection = registration.Connection;
+            if (connection is null)
+                return;
             requestId = registration.RequestId;
             try
             {
                 await SendRpcCall(
                     connection.Session,
                     control.SiteForDispatch.RequireRoute(connection, method.MethodId, control.Metadata),
-                    method.MethodId,
+                    method.MethodId, control.LocalMethodSlot,
                     requestId,
                     ProtocolV2FrameFlags.Cancellable,
                     request,
@@ -492,6 +494,8 @@ internal sealed partial class SharpLinkClient
                 var registration = PrepareGeneratedServerStream(
                     dispatcher, PendingCallKind.DuplexStreaming, method, control, cancellationToken);
                 connection = registration.Connection;
+                if (connection is null)
+                    return;
                 requestId = registration.RequestId;
                 admission = connection.PendingCalls.RetainInputProducer(requestId);
                 if (admission is null)
@@ -508,7 +512,7 @@ internal sealed partial class SharpLinkClient
                 var emission = SendRpcCall(
                     connection.Session,
                     control.SiteForDispatch.RequireRoute(connection, method.MethodId, control.Metadata),
-                    method.MethodId,
+                    method.MethodId, control.LocalMethodSlot,
                     requestId,
                     ProtocolV2FrameFlags.Cancellable,
                     request,
@@ -613,16 +617,23 @@ internal sealed partial class SharpLinkClient
             reservationOwned = false;
             if (!connection.PendingCalls.Contains(requestId))
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                _ = control.LogicalCall?.TryClaimDeadline();
-                throw CreateDeadlineExceededException();
+                // Removal only tells us another owner claimed this call. It may
+                // still be publishing a transport failure to this exact rental.
+                terminalSignal?.StopObservingTerminal();
+                return default;
             }
+            if (kind == PendingCallKind.ServerStreaming)
+                dispatcher.PeerReadProgress = connection.PeerReadProgress;
             dispatcher.SetConsumerAbandonedCallback(connection.ConsumerAbandonedCallback, requestId);
             connection.Session.StreamManager.Register(requestId, 0, dispatcher);
-            // Cancellation or deadline expiry may already have completed the
-            // dispatcher while Register was installing it. Preserve that result.
+            // A terminal owner can miss a route that Register is still installing.
+            // The registration lease pins this dispatcher until its entry is detached.
             if (dispatcher.TryCloseAbortedRegistration())
-                connection.Session.StreamManager.Unregister(requestId, 0);
+            {
+                connection.Session.StreamManager.UnregisterAbortedOutput(requestId, dispatcher);
+                terminalSignal?.StopObservingTerminal();
+                return default;
+            }
             return new StreamCallRegistration(connection, requestId, terminalSignal);
         }
         catch (Exception exception)
@@ -661,7 +672,7 @@ internal sealed partial class SharpLinkClient
     }
 
     private readonly record struct StreamCallRegistration(
-        ClientConnection Connection,
+        ClientConnection? Connection,
         long RequestId,
         PendingCallTerminalSignal? TerminalSignal);
 }

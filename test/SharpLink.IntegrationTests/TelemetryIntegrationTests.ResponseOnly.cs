@@ -10,7 +10,7 @@ public partial class TelemetryIntegrationTests
     {
         await using var harness = await InterceptorHarness.CreateAsync();
         var response = new RejectFirstResponse();
-        harness.Server.TypedInterceptors.Add(SharpLinkInterceptorRegistration.Response<int>(response.OnResponse));
+        ((ISharpLinkTypedInterceptorRegistryProvider)harness.Server).TypedInterceptors.Add(SharpLinkInterceptorRegistration.Response<int>(response.OnResponse));
         var service = harness.Service;
         using var meter = new ResponseMeter();
 

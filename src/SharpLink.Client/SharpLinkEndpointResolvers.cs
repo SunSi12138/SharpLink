@@ -29,23 +29,13 @@ public sealed class DelegateSharpLinkEndpointResolver :
     private int _disposed;
     private int _timeProviderBound;
 
-    /// <summary>Initializes a polling delegate resolver.</summary>
-    /// <param name="resolve">Returns the latest complete endpoint snapshot.</param>
-    /// <param name="pollingInterval">The positive delay between resolve calls after the initial resolution.</param>
-    public DelegateSharpLinkEndpointResolver(
-        Func<CancellationToken, ValueTask<SharpLinkEndpointSnapshot>> resolve,
-        TimeSpan? pollingInterval = null)
-        : this(resolve, watch: null, pollingInterval)
-    {
-    }
-
     /// <summary>Initializes a delegate resolver with an optional continuous watch.</summary>
     /// <param name="resolve">Returns the latest complete endpoint snapshot.</param>
     /// <param name="watch">Optionally returns subsequent snapshots. When null, <paramref name="resolve"/> is polled.</param>
-    /// <param name="pollingInterval">The positive polling delay used when <paramref name="watch"/> is null.</param>
+    /// <param name="pollingInterval">The positive delay between polls when <paramref name="watch"/> is null. Defaults to 30 seconds.</param>
     public DelegateSharpLinkEndpointResolver(
         Func<CancellationToken, ValueTask<SharpLinkEndpointSnapshot>> resolve,
-        Func<CancellationToken, IAsyncEnumerable<SharpLinkEndpointSnapshot>>? watch,
+        Func<CancellationToken, IAsyncEnumerable<SharpLinkEndpointSnapshot>>? watch = null,
         TimeSpan? pollingInterval = null)
     {
         _resolve = resolve ?? throw new ArgumentNullException(nameof(resolve));

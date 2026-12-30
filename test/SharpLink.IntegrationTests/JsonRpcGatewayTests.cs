@@ -32,6 +32,7 @@ public sealed class JsonGateway : IJsonGateway
     internal readonly TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal int Observed;
     internal int AddCalls;
+    internal int LabelCalls;
     internal TaskCompletionSource<string>? HeldLabel;
 
     public ValueTask<int> AddAsync(int left, int right)
@@ -42,6 +43,7 @@ public sealed class JsonGateway : IJsonGateway
 
     public ValueTask<string> LabelAsync(string value, int number, SharpLinkCallContextValue context = default)
     {
+        Interlocked.Increment(ref LabelCalls);
         if (HeldLabel is not { } held)
             return ValueTask.FromResult($"{value}/{number}/{context.Authentication?.Subject}/{context.Metadata?[0].Value}");
         Started.TrySetResult();
@@ -80,7 +82,7 @@ public sealed class JsonGateway : IJsonGateway
 }
 
 [NotInParallel]
-public sealed class JsonRpcGatewayTests
+public sealed partial class JsonRpcGatewayTests
 {
     private const string Add = """{"jsonrpc":"2.0","id":1,"method":"IJsonGateway.AddAsync","params":[19,23]}""";
     private const string Label = """
@@ -276,6 +278,67 @@ public sealed class JsonRpcGatewayTests
     }
 
     [Test]
+    public async Task JsonAndBinaryArgumentBudgetsAreIndependent()
+    {
+        const int limit = 1024;
+        var service = new JsonGateway();
+        await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions { MaxJsonPayloadBytes = limit });
+        gateway.RegisterService<IJsonGateway>(service);
+
+        var oversized = Label.Replace("abc", new string('x', 600), StringComparison.Ordinal);
+        Check(Encoding.UTF8.GetByteCount(oversized) < limit);
+        Check(Error(await CallAsync(gateway, oversized)) == -32004);
+        Check(service.LabelCalls == 0);
+
+        // The JSON and the UTF-16LE argument each fit, though their combined size exceeds the limit.
+        var smaller = Label.Replace("abc", new string('x', 400), StringComparison.Ordinal);
+        Check((await CallAsync(gateway, smaller)).TryGetProperty("result", out _));
+        Check(service.LabelCalls == 1);
+        await CheckBinaryResultBudgetAsync();
+    }
+
+    private static async Task CheckBinaryResultBudgetAsync()
+    {
+        const int limit = 128;
+        await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions { MaxJsonPayloadBytes = limit });
+        var schema = new SharpLinkContractSchema("Values", "1", 11, [new("string", SchemaTypeKind.String)],
+            [new("Required", 21, 31, -1, 0), new("Delayed", 22, 32, -1, 0),
+             new("Notify", 23, 33, -1, -1, IsOneWay: true, Kind: SchemaMethodKind.OneWay)]);
+        var payload = Encode(70); // 144 binary bytes, but the entire JSON reply fits in 128.
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var delayed = new TaskCompletionSource<ReadOnlyMemory<byte>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        gateway.RegisterContract(schema, new Dictionary<string,
+            Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask<ReadOnlyMemory<byte>>>>
+        {
+            ["Required"] = (_, _) => ValueTask.FromResult(payload),
+            ["Delayed"] = (_, _) => { entered.TrySetResult(); return new(delayed.Task); },
+            ["Notify"] = (_, _) => ValueTask.FromResult(payload)
+        });
+
+        var immediate = await CallAsync(gateway, """{"jsonrpc":"2.0","id":1,"method":"Values.Required"}""");
+        Check(immediate.GetProperty("id").GetInt32() == 1 && immediate.TryGetProperty("error", out _) &&
+              Error(immediate) == -32004);
+        var pending = CallAsync(gateway, """{"jsonrpc":"2.0","id":2,"method":"Values.Delayed"}""");
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        delayed.SetResult(payload);
+        Check(Error(await pending) == -32004);
+        var oneWay = await CallAsync(gateway, """{"jsonrpc":"2.0","id":3,"method":"Values.Notify"}""");
+        Check(oneWay.GetProperty("result").ValueKind == JsonValueKind.Null);
+        Check(await gateway.HandleMessageAsync("""{"jsonrpc":"2.0","method":"Values.Notify"}"""u8.ToArray()) is null);
+        payload = Encode(62);
+        var exact = await CallAsync(gateway, """{"jsonrpc":"2.0","id":4,"method":"Values.Required"}""");
+        Check(payload.Length == limit && exact.GetProperty("result").ValueEquals(new string('x', 62)));
+
+        static ReadOnlyMemory<byte> Encode(int characters)
+        {
+            var bytes = new byte[4 + 2 * characters];
+            BinaryPrimitives.WriteInt32LittleEndian(bytes, characters);
+            Encoding.Unicode.GetBytes(new string('x', characters), bytes.AsSpan(4));
+            return bytes;
+        }
+    }
+
+    [Test]
     public async Task BatchOverflowShouldPreserveIdsAndContinueExecutingNotifications()
     {
         var service = new JsonGateway();
@@ -345,6 +408,7 @@ public sealed class JsonRpcGatewayTests
             EnableSchemaIntrospection = true,
             MaxConcurrentRequests = 2,
             MaxActiveStreams = 1,
+            MaxPendingCallbacks = 1,
             StreamWindow = 1,
             MaxJsonPayloadBytes = 8192,
             ExtractCredentials = static context => Encoding.UTF8.GetBytes(context.Request.Headers.Authorization.ToString()),
@@ -413,14 +477,10 @@ public sealed class JsonRpcGatewayTests
         await SendAsync(other, Cancel, token);
         await SendAsync(other, Add, token);
         Check((await ReceiveAsync(other, token)).GetProperty("result").GetInt32() == 42);
+        await CheckCreditOverflowAsync(other, token);
 
-        await SendAsync(socket, """{"jsonrpc":"2.0","id":3,"method":"IJsonGateway.CallbackAsync"}""", token);
-        var callback = await ReceiveAsync(socket, token);
-        Check(callback.GetProperty("method").GetString() == "Client.Apply");
-        var callbackId = callback.GetProperty("id").GetString()!;
-        Check(callbackId.StartsWith("s:", StringComparison.Ordinal));
-        await SendAsync(socket, $$"""{"jsonrpc":"2.0","id":"{{callbackId}}","result":42}""", token);
-        Check((await ReceiveAsync(socket, token)).GetProperty("result").GetInt32() == 42);
+        await CheckCallbackIdsAcrossSessionsAsync(socket, other, token);
+        await CheckPeerErrorMappingAsync(socket, token);
         foreach (var code in new[] { -32600, -32700, -32603 })
         {
             await SendAsync(socket, """{"jsonrpc":"2.0","id":3,"method":"IJsonGateway.CallbackAsync"}""", token);
@@ -433,6 +493,7 @@ public sealed class JsonRpcGatewayTests
         }
         await SendAsync(socket, Cancel, token);
         Check(Error(await ReceiveAsync(socket, token)) == -32001);
+        await CheckPendingCallbackLimitAsync(socket, token);
 
         await SendAsync(socket, """{"jsonrpc":"2.0","id":4,"method":"IJsonGateway.RangeAsync","params":[4]}""", token);
         var open = await ReceiveAsync(socket, token);
@@ -528,7 +589,7 @@ public sealed class JsonRpcGatewayTests
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         await CheckTerminalQueuedBehindItemAsync(guard.Token);
-        using var output = new PausedItemOutput();
+        using var output = new PausedFrameOutput(2);
         using var input = new CancelDuringFlushInput(output);
         await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions
         {
@@ -599,21 +660,21 @@ public sealed class JsonRpcGatewayTests
         }
     }
 
-    private sealed class PausedItemOutput : MemoryStream
+    private sealed class PausedFrameOutput(int pauseAt) : MemoryStream
     {
-        internal readonly TaskCompletionSource ItemWritten = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource FrameWritten = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource Resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _flushes;
 
         public override Task FlushAsync(CancellationToken cancellationToken)
         {
-            if (++_flushes != 2) return Task.CompletedTask;
-            ItemWritten.SetResult();
+            if (++_flushes != pauseAt) return Task.CompletedTask;
+            FrameWritten.SetResult();
             return Resume.Task.WaitAsync(cancellationToken);
         }
     }
 
-    private sealed class CancelDuringFlushInput(PausedItemOutput output) : MemoryStream
+    private sealed class CancelDuringFlushInput(PausedFrameOutput output) : MemoryStream
     {
         private int _reads;
 
@@ -628,7 +689,7 @@ public sealed class JsonRpcGatewayTests
                     frame = """{"jsonrpc":"2.0","id":7,"method":"IJsonGateway.RangeAsync","params":[1]}""";
                     break;
                 case 2:
-                    await output.ItemWritten.Task.WaitAsync(cancellationToken);
+                    await output.FrameWritten.Task.WaitAsync(cancellationToken);
                     var ack = Encoding.UTF8.GetString(output.ToArray()).Split('\n')[0];
                     var id = Parse(Encoding.UTF8.GetBytes(ack)).GetProperty("result").GetProperty("streamId").GetString();
                     frame = $$$"""{"jsonrpc":"2.0","method":"$/stream/cancel","params":{"streamId":"{{{id}}}"}}""";

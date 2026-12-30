@@ -23,6 +23,7 @@ public sealed partial class DynamicPluginService : IDynamicPluginService, IAsync
     private static int _inputItemsConsumed;
     private static int _notifiedBatchBytes;
     private static int _failNextUnary;
+    private static volatile TaskCompletionSource? _streamFailure;
     private static int _failNextRetryPayload;
 
     public DynamicPluginService(TimeProvider timeProvider)
@@ -74,6 +75,7 @@ public sealed partial class DynamicPluginService : IDynamicPluginService, IAsync
         Volatile.Write(ref _inputItemsConsumed, 0);
         Volatile.Write(ref _notifiedBatchBytes, 0);
         Volatile.Write(ref _failNextUnary, 0);
+        _streamFailure = null;
         Volatile.Write(ref _failNextRetryPayload, 0);
     }
 
@@ -84,6 +86,9 @@ public sealed partial class DynamicPluginService : IDynamicPluginService, IAsync
 
     public static void ReleaseRejectResponse()
         => Volatile.Read(ref _rejectResponseRelease).TrySetResult();
+
+    public static void HoldStreamFailureAfterFirst() => _streamFailure = NewSignal();
+    public static void ReleaseStreamFailure() => _streamFailure?.TrySetResult();
 
     public static void FailNextUnary() => Volatile.Write(ref _failNextUnary, 1);
 
@@ -198,6 +203,8 @@ public sealed partial class DynamicPluginService : IDynamicPluginService, IAsync
         {
             cancellationToken.ThrowIfCancellationRequested();
             yield return 1;
+            if (_streamFailure is { } failure)
+                await failure.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
             await Task.Yield();
             throw new InvalidOperationException("Dynamic service stream failure.");
         }
@@ -217,6 +224,11 @@ public sealed partial class DynamicPluginService : IDynamicPluginService, IAsync
             {
                 Interlocked.Increment(ref _inputItemsConsumed);
                 yield return value * 2;
+                if (_streamFailure is { } failure)
+                {
+                    await failure.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    throw new InvalidOperationException("Dynamic duplex stream failure.");
+                }
             }
         }
         finally { Interlocked.Increment(ref _inputStreamExits); }
@@ -377,7 +389,7 @@ public sealed class FlakyConnectionService : IFlakyConnectionService, IAsyncDisp
 }
 
 [RpcService(Lifetime = SharpLinkServiceLifetime.Connection)]
-public sealed class RetiredConnectionService : IRetiredConnectionService, IAsyncDisposable
+public sealed partial class RetiredConnectionService : IRetiredConnectionService, IAsyncDisposable
 {
     private static TaskCompletionSource _disposeStarted = NewSignal();
     private static TaskCompletionSource _disposeRelease = NewSignal();
@@ -386,6 +398,7 @@ public sealed class RetiredConnectionService : IRetiredConnectionService, IAsync
     public static Task DisposeStarted => Volatile.Read(ref _disposeStarted).Task;
 
     public static int Disposed => Volatile.Read(ref _disposed);
+    public static int TouchOffset { get; set; } = 40;
 
     public static void Reset()
     {
@@ -397,7 +410,7 @@ public sealed class RetiredConnectionService : IRetiredConnectionService, IAsync
     public static void ReleaseDispose() => Volatile.Read(ref _disposeRelease).TrySetResult();
 
     public ValueTask<int> TouchAsync(int value, CancellationToken cancellationToken)
-        => ValueTask.FromResult(value + 40);
+        => ValueTask.FromResult(value + TouchOffset);
 
     public async ValueTask DisposeAsync()
     {

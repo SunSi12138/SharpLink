@@ -198,7 +198,8 @@ public sealed class SharpLinkClientRuntimeCircuitBreakerTests
         Ensure(rejection.Code == SharpLinkErrorCode.Unavailable, "open breaker rejection code");
 
         client.DisableCircuitBreaker().RequirePublished();
-        var disabled = client.GetCircuitBreakerPolicySnapshot();
+        var breakerControl = (ISharpLinkClientCircuitBreakerControl)client;
+        var disabled = breakerControl.GetCircuitBreakerPolicySnapshot();
         Ensure(!disabled.Enabled, "runtime disable must publish disabled breaker state");
 
         var bypassed = ClientInvokerTestHelper.InvokeUnaryAsync(client, prepared).AsTask();
@@ -216,7 +217,7 @@ public sealed class SharpLinkClientRuntimeCircuitBreakerTests
         };
         client.UpdateCircuitBreaker(options).RequirePublished();
         options.MinimumThroughput = 100;
-        var enabled = client.GetCircuitBreakerPolicySnapshot();
+        var enabled = breakerControl.GetCircuitBreakerPolicySnapshot();
         Ensure(enabled.Enabled && enabled.MinimumThroughput == 1,
             "runtime publication must copy options instead of retaining the mutable caller object");
 
@@ -254,7 +255,7 @@ public sealed class SharpLinkClientRuntimeCircuitBreakerTests
         var beforeStop = breakerControl.GetCircuitBreakerPolicySnapshot();
         settings.MinimumThroughput = 8;
         Ensure(beforeStop.Enabled && beforeStop.MinimumThroughput == 1 &&
-               client.GetCircuitBreakerPolicySnapshot() == beforeStop &&
+               breakerControl.GetCircuitBreakerPolicySnapshot() == beforeStop &&
                endpointControl.GetEndpointAdmissionPolicySnapshot().Generation == beforeStop.Generation,
             "the consumer cannot mutate the active breaker and both capabilities observe one generation");
         breakerControl.UpdateCircuitBreaker(BreakerOptions(1, 1)).RequirePublished();
@@ -270,7 +271,7 @@ public sealed class SharpLinkClientRuntimeCircuitBreakerTests
         Exception? observed = null;
         try { client.UpdateCircuitBreaker(failed); }
         catch (Exception error) { observed = error; }
-        Ensure(ReferenceEquals(observed, getterFailure) && client.GetCircuitBreakerPolicySnapshot() == beforeStop,
+        Ensure(ReferenceEquals(observed, getterFailure) && breakerControl.GetCircuitBreakerPolicySnapshot() == beforeStop,
             "application getter exceptions propagate unmodified without publishing");
 
         await client.StopAsync();
@@ -278,7 +279,7 @@ public sealed class SharpLinkClientRuntimeCircuitBreakerTests
                SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
                breakerControl.DisableCircuitBreaker().FailureCode ==
                SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
-               client.GetCircuitBreakerPolicySnapshot() == beforeStop,
+               breakerControl.GetCircuitBreakerPolicySnapshot() == beforeStop,
             "valid operations rejected by Stop must leave the published generation unchanged");
     }
 

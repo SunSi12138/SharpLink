@@ -7,8 +7,13 @@ internal sealed class ClientProxyLookup
 {
     private FrozenDictionary<Type, SharpLinkClient.ClientProxyRegistration> _snapshot;
 
-    internal ClientProxyLookup(FrozenDictionary<Type, SharpLinkClient.ClientProxyRegistration> snapshot)
-        => _snapshot = snapshot ?? throw new ArgumentNullException(nameof(snapshot));
+    private readonly Action _changed;
+
+    internal ClientProxyLookup(FrozenDictionary<Type, SharpLinkClient.ClientProxyRegistration> snapshot, Action changed)
+    {
+        _snapshot = snapshot ?? throw new ArgumentNullException(nameof(snapshot));
+        _changed = changed;
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool TryGetValue(Type contractType, out SharpLinkClient.ClientProxyRegistration registration)
@@ -18,7 +23,10 @@ internal sealed class ClientProxyLookup
         => Volatile.Read(ref _snapshot);
 
     internal void Publish(FrozenDictionary<Type, SharpLinkClient.ClientProxyRegistration> snapshot)
-        => Volatile.Write(ref _snapshot, snapshot);
+    {
+        Volatile.Write(ref _snapshot, snapshot);
+        _changed();
+    }
 }
 
 /// <summary>
@@ -39,6 +47,8 @@ internal sealed partial class ClientAssemblyRegistry
         new(ReferenceEqualityComparer.Instance);
     private readonly Dictionary<Assembly, Task<SharpLinkAssemblyUnregisterResult>> _unregisterOperations =
         new(ReferenceEqualityComparer.Instance);
+    // A timed-out public operation can finish while its generation still owns codecs.
+    private Dictionary<SharpLinkDynamicModule, Task>? _deferredReleases;
     private long _generation;
     private bool _shutdownStarted;
 
@@ -124,7 +134,8 @@ internal sealed partial class ClientAssemblyRegistry
                     currentModules = [.. _dynamicModules.Values];
                 }
 
-                codecRegistration = _runtimeContext.PrepareGeneratedManifest(manifest!);
+                codecRegistration = _runtimeContext.PrepareEndpointManifest(manifest!);
+                manifest = codecRegistration.Manifest;
                 var module = new SharpLinkDynamicModule(assembly, manifest!, codecRegistration);
                 var candidate = BuildRegistrationCandidate(
                     manifest!, module, currentProxies, currentModules, currentCodecs: null, out var error);
@@ -166,7 +177,7 @@ internal sealed partial class ClientAssemblyRegistry
                             return SharpLinkAssemblyRegistrationResult.Failure(dependencyError);
                         }
                         if (generation != _generation ||
-                            !_runtimeContext.TryPublishGeneratedCodecs(candidate.Codecs, codecRegistration))
+                            !_runtimeContext.TryPublishEndpointCodecs(candidate.Codecs, pending: codecRegistration))
                         {
                             retry = true;
                         }
@@ -186,7 +197,7 @@ internal sealed partial class ClientAssemblyRegistry
                 {
                     var abandonedRegistration = codecRegistration;
                     codecRegistration = null;
-                    abandonedRegistration.Dispose();
+                    _runtimeContext.AbandonEndpointManifest(abandonedRegistration);
                 }
             }
         }
@@ -204,7 +215,7 @@ internal sealed partial class ClientAssemblyRegistry
             {
                 try
                 {
-                    codecRegistration?.Dispose();
+                    _runtimeContext.AbandonEndpointManifest(codecRegistration);
                 }
                 catch (Exception cleanupException)
                 {
@@ -298,7 +309,8 @@ internal sealed partial class ClientAssemblyRegistry
                     retainedCodecs = CreateCodecSnapshotWithout(oldModule);
                 }
 
-                codecRegistration = _runtimeContext.PrepareGeneratedManifest(manifest!);
+                codecRegistration = _runtimeContext.PrepareEndpointManifest(manifest!);
+                manifest = codecRegistration.Manifest;
                 newModule = new SharpLinkDynamicModule(newAssembly, manifest!, codecRegistration);
                 var candidate = BuildRegistrationCandidate(
                     manifest!, newModule, retainedProxies, currentModules, retainedCodecs, out var error);
@@ -348,7 +360,7 @@ internal sealed partial class ClientAssemblyRegistry
                         }
 
                         if (generation != _generation ||
-                            !_runtimeContext.TryPublishGeneratedCodecs(candidate.Codecs, codecRegistration))
+                            !_runtimeContext.TryPublishEndpointCodecs(candidate.Codecs, pending: codecRegistration))
                         {
                             retry = true;
                         }
@@ -375,7 +387,7 @@ internal sealed partial class ClientAssemblyRegistry
                     var abandonedRegistration = codecRegistration;
                     codecRegistration = null;
                     newModule = null;
-                    abandonedRegistration.Dispose();
+                    _runtimeContext.AbandonEndpointManifest(abandonedRegistration);
                 }
             }
         }
@@ -394,7 +406,7 @@ internal sealed partial class ClientAssemblyRegistry
             {
                 try
                 {
-                    codecRegistration?.Dispose();
+                    _runtimeContext.AbandonEndpointManifest(codecRegistration);
                 }
                 catch (Exception cleanupException)
                 {
@@ -456,7 +468,16 @@ internal sealed partial class ClientAssemblyRegistry
         {
             try
             {
-                await UnregisterAssemblyAsync(dynamicAssemblies[index], TimeSpan.Zero).ConfigureAwait(false);
+                var (assembly, module) = dynamicAssemblies[index];
+                await UnregisterAssemblyAsync(assembly, TimeSpan.Zero).ConfigureAwait(false);
+
+                // Drain completion alone can race the removal from _dynamicModules.
+                // Join the actual release before unregistering any of its providers.
+                if (GetDeferredRelease(module) is { } release)
+                {
+                    // The framework supervisor owns and reports this task's failures.
+                    await release.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                }
             }
             catch (Exception exception)
             {
@@ -498,7 +519,7 @@ internal sealed partial class ClientAssemblyRegistry
                 registrations.Add(contract.ContractType, new SharpLinkClient.ClientProxyRegistration(
                     contract,
                     null,
-                    RpcGeneratedCodecResolver.GetProvider(runtimeContext, contract.ContractType),
+                    RpcGeneratedCodecResolver.GetProvider(runtimeContext, contract.ContractType.Assembly),
                     manifest.RpcAssemblyHash));
             }
         }
@@ -546,10 +567,7 @@ internal sealed partial class ClientAssemblyRegistry
                 if (!drainTask.IsCompleted)
                 {
                     module.MarkDrainTimedOut();
-                    _trackFrameworkTask(
-                        CompleteTimedOutUnregisterAsync(assembly, module, drainTask),
-                        "DynamicAssemblyTimedOutUnregisterCleanup",
-                        TaskObservationMode.FrameworkOwned);
+                    ScheduleDeferredRelease(assembly, module, drainTask);
                     return new SharpLinkAssemblyUnregisterResult
                     {
                         ReferencesReleased = false,
@@ -559,7 +577,11 @@ internal sealed partial class ClientAssemblyRegistry
                 }
             }
         }
-        ReleaseModule(assembly, module);
+        // A retry can observe the last lease exiting before an earlier cleanup runs.
+        if (GetDeferredRelease(module) is { } release)
+            await release.ConfigureAwait(false);
+        else
+            ReleaseModule(assembly, module);
         return new SharpLinkAssemblyUnregisterResult { ReferencesReleased = true };
     }
 
@@ -585,10 +607,39 @@ internal sealed partial class ClientAssemblyRegistry
         }
     }
 
+    private Task? GetDeferredRelease(SharpLinkDynamicModule module)
+    {
+        lock (_gate)
+            return _deferredReleases?.GetValueOrDefault(module);
+    }
+
+    private void ScheduleDeferredRelease(Assembly assembly, SharpLinkDynamicModule module, Task drainTask)
+    {
+        Task release;
+        lock (_gate)
+        {
+            _deferredReleases ??= new(ReferenceEqualityComparer.Instance);
+            if (_deferredReleases.ContainsKey(module))
+                return;
+            release = CompleteTimedOutUnregisterAsync(assembly, module, drainTask);
+            _deferredReleases.Add(module, release);
+        }
+        _trackFrameworkTask(release, "DynamicAssemblyTimedOutUnregisterCleanup", TaskObservationMode.FrameworkOwned);
+    }
+
     private async Task CompleteTimedOutUnregisterAsync(Assembly assembly, SharpLinkDynamicModule module, Task drainTask)
     {
-        await drainTask.ConfigureAwait(false);
-        ReleaseModule(assembly, module);
+        try
+        {
+            // Even if the last lease just exited, publish the cleanup task under _gate first.
+            await drainTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+            ReleaseModule(assembly, module);
+        }
+        finally
+        {
+            lock (_gate)
+                _deferredReleases!.Remove(module);
+        }
     }
 
     private void ReleaseModule(Assembly assembly, SharpLinkDynamicModule module)
@@ -617,7 +668,7 @@ internal sealed partial class ClientAssemblyRegistry
                     else
                         nextFactories[codecType] = replacement;
                 }
-                if (!_runtimeContext.TryPublishGeneratedCodecs(nextFactories))
+                if (!_runtimeContext.TryPublishEndpointCodecs(nextFactories, retiring: codecRegistration))
                     continue;
                 _proxyLookup.Publish(nextProxies);
                 _dynamicModules.Remove(assembly);
@@ -627,7 +678,7 @@ internal sealed partial class ClientAssemblyRegistry
         }
         try
         {
-            _runtimeContext.ReleaseGeneratedManifest(codecRegistration);
+            _runtimeContext.ReleaseEndpointManifest(codecRegistration);
         }
         finally
         {

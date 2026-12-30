@@ -38,7 +38,7 @@ internal sealed partial class SharpLinkClient
             if (SharpLinkTelemetry.ClientCallsEnabled)
             {
                 var detailMode = CaptureTelemetryDetailGeneration().Mode;
-                var scope = SharpLinkTelemetry.StartClientCall(method, metricIdentity);
+                var scope = SharpLinkTelemetry.StartClientCall(method, metricIdentity, TelemetryTransportRole);
                 TagLifetimeSource(scope, lifetimeSource, detailMode);
                 scope.Complete(exception);
             }

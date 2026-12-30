@@ -53,6 +53,12 @@ internal sealed partial class SharpLinkClient
                 return _connections.CaptureReadyConnections();
         }
 
+        public ClientConnection[] CaptureOwnedConnections()
+        {
+            lock (_gate)
+                return _connections.CaptureOwnedConnections();
+        }
+
         public void BeginStop() => _lifecycle.BeginStop();
 
         public ValueTask ConnectAsync(CancellationToken cancellationToken, out CredentialAttempt? credential)
@@ -504,6 +510,10 @@ internal sealed partial class SharpLinkClient
         protected override string TaskPrefix => "DynamicCluster";
         protected override int RetiringConnectionCountLocked => _connections.RetiringConnectionCount;
         protected override IReadOnlyList<DynamicEndpointState> OwnedEndpointsLocked => _current.States;
+        protected override IReadOnlyCollection<ClientConnection> GetOwnedConnectionsLocked(DynamicEndpointState endpoint)
+            => _connections.GetOwnedConnections(endpoint);
+        protected override bool IsCurrentForRefreshLocked(DynamicEndpointState endpoint)
+            => !endpoint.Retiring && IsCurrentLocked(endpoint);
         protected override int NonRetiringCountLocked(DynamicEndpointState endpoint)
             => _connections.NonRetiringConnectionCount(endpoint);
         protected override bool CanPublishLocked(DynamicEndpointState endpoint)

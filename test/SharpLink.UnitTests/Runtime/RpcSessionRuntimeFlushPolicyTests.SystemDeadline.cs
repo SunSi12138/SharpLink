@@ -13,7 +13,7 @@ public sealed partial class RpcSessionRuntimeFlushPolicyTests
     public async Task LatencyIncreaseShouldIgnoreParkedSystemDeadline(bool switchToFlushEveryFrame)
     {
         var clock = TimeProvider.System;
-        var initial = RpcSessionFlushOptions.Default;
+        var initial = RpcSessionFlushOptions.Create(16 * 1024, TimeSpan.FromMilliseconds(1));
         using var context = new SharpLinkRuntimeContextBuilder()
             .UseTimeProvider(clock)
             .Build(includeGeneratedAssemblyCatalog: false);

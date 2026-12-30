@@ -6,6 +6,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <CompilerVisibleProperty Include="SharpLinkGenerateContractSchemas" />
     <CompilerVisibleProperty Include="SharpLinkContractBaseline" />
     <CompilerVisibleProperty Include="SharpLinkContractManifestOutput" />
     <AdditionalFiles Include="$(SharpLinkContractBaseline)"

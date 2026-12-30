@@ -10,6 +10,11 @@ public sealed partial class RpcGeneratedUnaryInterceptors
     internal bool HasRequestMessages => _requestMessages is not null;
     internal bool HasResponseMessages => _responseMessages is not null;
 
+    // A client-owned replacement enumerator must arbitrate its own disposal.
+    // Give it the same immutable, type-filtered plan without a second iterator.
+    internal ReadOnlyMemory<UnaryInterceptorStage> ResponseMessageStages<T>()
+        => _responseMessages?.For(typeof(T));
+
     /// <summary>Applies request-item hooks in registration order, without buffering items ahead.</summary>
     public IAsyncEnumerable<T> InterceptRequestMessages<T>(IAsyncEnumerable<T> source, SharpLinkUnaryCallContext context,
         bool payloadNullable)
@@ -19,7 +24,7 @@ public sealed partial class RpcGeneratedUnaryInterceptors
             ? EnumerateMessages(source, context, stages, response: false, payloadNullable) : source!;
 
     /// <summary>Applies response-item hooks in reverse registration order, without buffering items ahead.</summary>
-    public IAsyncEnumerable<T> InterceptResponseMessages<T>(IAsyncEnumerable<T> source, SharpLinkUnaryCallContext context)
+    internal IAsyncEnumerable<T> InterceptResponseMessages<T>(IAsyncEnumerable<T> source, SharpLinkUnaryCallContext context)
         => _responseMessages?.For(typeof(T)) is { Length: > 0 } stages
             ? EnumerateMessages(source, context, stages, response: true, payloadNullable: context.Method.ResponseNullable) : source;
 

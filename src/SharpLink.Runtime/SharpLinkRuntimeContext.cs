@@ -1,11 +1,9 @@
 using System.Linq;
 
-using Microsoft.Extensions.Logging;
-
 namespace SharpLink.Runtime;
 
-/// <summary>Immutable, instance-scoped runtime services for one SharpLink client or server.</summary>
-public sealed class SharpLinkRuntimeContext : IRpcRuntimeContext, IRpcContractCodecProviderResolver, IDisposable
+/// <summary>Immutable, instance-scoped runtime services for one or more SharpLink endpoints.</summary>
+public sealed partial class SharpLinkRuntimeContext : IRpcRuntimeContext, IRpcContractCodecProviderResolver, IDisposable
 {
     private readonly SharpLinkRuntimeOptions _options;
     private readonly Lock _registrationGate = new();
@@ -15,10 +13,6 @@ public sealed class SharpLinkRuntimeContext : IRpcRuntimeContext, IRpcContractCo
     // Completed unrelated manifest cleanup alone does not.
     private long _publicationRevision;
     private int _disposed;
-    private VersionApprovalScheduler? _versionApprovals;
-    private readonly Lock _versionObservationGate = new();
-    private VersionObservationQueue? _versionObservations;
-    private bool _versionObservationsSealed;
 
     internal SharpLinkRuntimeContext(
         SharpLinkRuntimeOptions options,
@@ -105,38 +99,15 @@ public sealed class SharpLinkRuntimeContext : IRpcRuntimeContext, IRpcContractCo
     IRpcBufferWriterPool IRpcRuntimeContext.Buffers => Buffers;
     internal RuntimeConcurrencyOptions Concurrency { get; }
 
-    // An endpoint owns application work even when a physical Session is replaced.
-    internal VersionApprovalScheduler VersionApprovals
-        => LazyInitializer.EnsureInitialized(ref _versionApprovals, static () => new());
+    private EndpointVersionServices? _privateVersions;
 
-    internal VersionObservationQueue ConfigureVersionObserverCore(
-        Func<VersionNotice, CancellationToken, ValueTask> callback, ILogger logger)
-    {
-        ArgumentNullException.ThrowIfNull(callback);
-        lock (_versionObservationGate)
-        {
-            ObjectDisposedException.ThrowIf(_versionObservationsSealed, this);
-            if (_versionObservations is not null)
-                throw new InvalidOperationException("The endpoint already owns a version observer.");
-            var queue = new VersionObservationQueue(callback, TimeProvider, logger);
-            Volatile.Write(ref _versionObservations, queue);
-            return queue;
-        }
-    }
+    internal EndpointVersionServices CreateEndpointVersions()
+        => _sharing is null ? PrivateVersions : new(TimeProvider);
 
-    internal void PublishVersionNotice(VersionNotice notice)
-        => Volatile.Read(ref _versionObservations)?.TryPublish(notice);
+    private EndpointVersionServices PrivateVersions
+        => _privateVersions ??= new(TimeProvider);
 
-    internal void SealVersionObservations()
-    {
-        lock (_versionObservationGate)
-        {
-            _versionObservationsSealed = true;
-            var queue = _versionObservations;
-            Volatile.Write(ref _versionObservations, null);
-            queue?.Seal();
-        }
-    }
+    internal VersionApprovalScheduler VersionApprovals => PrivateVersions.VersionApprovals;
 
     /// <summary>
     /// Gets the application-owned time source used for monotonic runtime scheduling.
@@ -148,6 +119,13 @@ public sealed class SharpLinkRuntimeContext : IRpcRuntimeContext, IRpcContractCo
     internal SharpLinkFlowControlOptions FlowControl => _options.FlowControl;
     internal SharpLinkCompressionOptions Compression => _options.Compression;
     internal SharpLinkPerformanceProfile PerformanceProfile => _options.PerformanceProfile;
+
+    // A reverse endpoint owns its codecs and pools. Copy the frozen limits only.
+    internal void ConfigurePeerRuntime(SharpLinkRuntimeOptions options)
+    {
+        FlowControl.CopySnapshotTo(options.FlowControl);
+        options.MaxPooledDtoSnapshotBytes = _options.MaxPooledDtoSnapshotBytes;
+    }
 
     internal RpcGeneratedManifestRegistration PrepareGeneratedManifest(
         ISharpLinkGeneratedAssemblyManifest manifest)
@@ -346,31 +324,43 @@ public sealed class SharpLinkRuntimeContext : IRpcRuntimeContext, IRpcContractCo
         {
             // Close candidate publication before cleanup can yield or run Adapter callbacks.
             registration.BeginRetirement();
-            _manifestRegistrations.Remove(registration);
-            if (_manifestCodecProviders.TryGetValue(registration.OwnerAssembly, out var providers))
-            {
-                for (var index = providers.Count - 1; index >= 0; index--)
-                {
-                    if (ReferenceEquals(providers[index].Registration, registration))
-                        providers.RemoveAt(index);
-                }
-                if (providers.Count == 0)
-                    _manifestCodecProviders.Remove(registration.OwnerAssembly);
-            }
+            DetachManifestLocked(registration);
         }
         ((RpcCodecProvider)Codecs).RemoveResolvedCodecs(registration);
         registration.Dispose();
     }
 
-    /// <summary>Releases context-owned Codec registrations, Adapter scopes, and pooled buffers.</summary>
-    public void Dispose()
+    private void DetachManifestLocked(RpcGeneratedManifestRegistration registration)
+    {
+        _manifestRegistrations.Remove(registration);
+        if (_manifestCodecProviders.TryGetValue(registration.OwnerAssembly, out var providers))
+        {
+            for (var index = providers.Count - 1; index >= 0; index--)
+            {
+                if (ReferenceEquals(providers[index].Registration, registration))
+                    providers.RemoveAt(index);
+            }
+            if (providers.Count == 0)
+                _manifestCodecProviders.Remove(registration.OwnerAssembly);
+        }
+    }
+
+    private void DisposeResources()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
-        SealVersionObservations();
+        _privateVersions?.SealVersionObservations();
         RpcGeneratedManifestRegistration[] registrations;
         lock (_registrationGate)
         {
+            // A failed endpoint cleanup can leave a reserved or withdrawn generation
+            // outside the published set. The final owner must release those scopes too.
+            if (_sharing is { } owner)
+            {
+                foreach (var entry in owner.Dynamic.Values)
+                    _manifestRegistrations.Add(entry.Registration);
+                owner.Dynamic.Clear();
+            }
             registrations = [.. _manifestRegistrations];
             foreach (var registration in registrations)
                 registration.BeginRetirement();
@@ -400,7 +390,7 @@ internal sealed class RpcCodecPublicationChangedException()
     : InvalidOperationException("The generated Codec catalog changed during publication validation.");
 
 /// <summary>Builds and validates an immutable <see cref="SharpLinkRuntimeContext"/>.</summary>
-public sealed class SharpLinkRuntimeContextBuilder
+public sealed partial class SharpLinkRuntimeContextBuilder
 {
     private readonly SharpLinkRuntimeOptions _options = new();
     private readonly RuntimeConcurrencyOptions _concurrency = new();
@@ -412,6 +402,7 @@ public sealed class SharpLinkRuntimeContextBuilder
     public SharpLinkRuntimeContextBuilder Configure(Action<SharpLinkRuntimeOptions> configure)
     {
         ArgumentNullException.ThrowIfNull(configure);
+        ConfigurePrivateRuntime();
         configure(_options);
         return this;
     }
@@ -420,6 +411,7 @@ public sealed class SharpLinkRuntimeContextBuilder
     public SharpLinkRuntimeContextBuilder ConfigureBufferPool(Action<BufferWriterPoolOptions> configure)
     {
         ArgumentNullException.ThrowIfNull(configure);
+        ConfigurePrivateRuntime();
         configure(_bufferPool);
         return this;
     }
@@ -428,6 +420,7 @@ public sealed class SharpLinkRuntimeContextBuilder
     public SharpLinkRuntimeContextBuilder ConfigureStateStores(Action<RuntimeConcurrencyOptions> configure)
     {
         ArgumentNullException.ThrowIfNull(configure);
+        ConfigurePrivateRuntime();
         configure(_concurrency);
         return this;
     }
@@ -438,6 +431,7 @@ public sealed class SharpLinkRuntimeContextBuilder
     /// </summary>
     public SharpLinkRuntimeContextBuilder UseTimeProvider(TimeProvider timeProvider)
     {
+        ConfigurePrivateRuntime();
         _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
         return this;
     }
@@ -448,6 +442,7 @@ public sealed class SharpLinkRuntimeContextBuilder
     /// </summary>
     internal SharpLinkRuntimeContextBuilder UseGeneratedManifestSource(IGeneratedManifestSource source)
     {
+        ConfigurePrivateRuntime();
         _generatedManifestSource = source ?? throw new ArgumentNullException(nameof(source));
         return this;
     }
@@ -466,7 +461,8 @@ public sealed class SharpLinkRuntimeContextBuilder
     internal SharpLinkRuntimeContext Build(IReadOnlyList<ISharpLinkGeneratedAssemblyManifest> generatedManifests)
         => MaterializeStandalone(Compile(new FixedGeneratedManifestSource(generatedManifests)));
 
-    internal SharpLinkRuntimeContextBuildPlan Compile() => Compile(_generatedManifestSource);
+    internal SharpLinkRuntimeContextBuildPlan Compile()
+        => _sharedContext?.GetSharedPlan() ?? Compile(_generatedManifestSource);
 
     /// <summary>
     /// Validates and freezes the Context inputs without allocating Context-owned resources. Builders
@@ -475,6 +471,16 @@ public sealed class SharpLinkRuntimeContextBuilder
     internal SharpLinkRuntimeContextBuildPlan Compile(IGeneratedManifestSource manifestSource)
     {
         ArgumentNullException.ThrowIfNull(manifestSource);
+        if (_hosted && _sharedContext is null)
+            throw new InvalidOperationException("The shared runtime must be resolved by the SharpLink hosted service.");
+        if (_sharedContext is not null)
+        {
+            var shared = _sharedContext.GetSharedPlan();
+            var requested = manifestSource.CreateSnapshot();
+            if (!shared.GeneratedManifests.SequenceEqual(requested, ReferenceEqualityComparer.Instance))
+                throw new InvalidOperationException("The cluster and the shared context require the same generated manifest snapshot.");
+            return shared;
+        }
         var options = _options.CloneValidated();
         var concurrency = _concurrency.CloneValidated();
         var bufferPool = _bufferPool.CloneValidated();
@@ -497,6 +503,7 @@ public sealed class SharpLinkRuntimeContextBuilder
                 plan.Materialize(),
                 static value => value.Dispose(),
                 SynchronousBuildResourceMetadata.FrameworkOwned("Standalone RuntimeContext"));
+            context.EnableSharing(plan);
             transaction.Commit();
             return context;
         }

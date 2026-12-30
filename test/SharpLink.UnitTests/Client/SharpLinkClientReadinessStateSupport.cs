@@ -1,5 +1,4 @@
 using System.Collections.Generic;
-using System.Reflection;
 using SharpLink.Client;
 using SharpLink.Sdk;
 using SharpLink.UnitTests.Runtime;
@@ -136,23 +135,6 @@ internal static class SharpLinkClientReadinessStateSupport
 
     internal sealed class LegacyThirdPartyClient : SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient
     {
-
-        public SharpLinkAssemblyRegistrationResult RegisterAssembly(Assembly assembly)
-            => throw new NotSupportedException();
-
-        public ValueTask<SharpLinkAssemblyUnregisterResult> UnregisterAssemblyAsync(
-            Assembly assembly,
-            TimeSpan gracefulTimeout,
-            CancellationToken cancellationToken = default)
-            => ValueTask.FromException<SharpLinkAssemblyUnregisterResult>(new NotSupportedException());
-
-        public ValueTask<SharpLinkAssemblyReplacementResult> ReplaceAssemblyAsync(
-            Assembly oldAssembly,
-            Assembly newAssembly,
-            TimeSpan gracefulTimeout,
-            CancellationToken cancellationToken = default)
-            => ValueTask.FromException<SharpLinkAssemblyReplacementResult>(new NotSupportedException());
-
         public ValueTask ConnectAsync(CancellationToken cancellationToken = default)
             => ValueTask.CompletedTask;
 

@@ -30,13 +30,15 @@ public sealed class SharpLinkMultiClusterOptions
         if (MaxConcurrentClusterConnects is < 1 or > 64)
             throw new ArgumentOutOfRangeException(nameof(MaxConcurrentClusterConnects));
 
-        return new SharpLinkMultiClusterOptions
-        {
-            MaxClusters = MaxClusters,
-            MaxTotalConfiguredConnections = MaxTotalConfiguredConnections,
-            MaxConcurrentClusterConnects = MaxConcurrentClusterConnects
-        };
+        return Clone();
     }
+
+    internal SharpLinkMultiClusterOptions Clone() => new()
+    {
+        MaxClusters = MaxClusters,
+        MaxTotalConfiguredConnections = MaxTotalConfiguredConnections,
+        MaxConcurrentClusterConnects = MaxConcurrentClusterConnects
+    };
 }
 
 /// <summary>Configures one cluster slot in a multi-cluster client.</summary>

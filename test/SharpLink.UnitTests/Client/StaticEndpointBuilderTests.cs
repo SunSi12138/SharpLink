@@ -61,13 +61,13 @@ public class StaticEndpointBuilderTests
         SharpLinkEndpoint? received = null;
         var factory = new TrackingFactory();
         var client = CreateClientBuilder()
-            .UseEndpoint(
-                new SharpLinkEndpoint
+            .UseEndpoints(
+                [new SharpLinkEndpoint
                 {
                     Id = "one",
                     Address = new SharpLinkTcpAddress("127.0.0.1", 5001),
                     Attributes = attributes
-                },
+                }],
                 endpoint =>
                 {
                     received = endpoint;
@@ -88,7 +88,7 @@ public class StaticEndpointBuilderTests
     {
         var factory = new TrackingFactory();
         var builder = CreateClientBuilder()
-            .UseEndpoint(Endpoint("one", 5001), _ => factory)
+            .UseEndpoints([Endpoint("one", 5001)], _ => factory)
             .UseConnectionPool(static options => options.MaxConnections = 0);
         await EnsureThrows<ArgumentOutOfRangeException>(() =>
         {
@@ -106,7 +106,7 @@ public class StaticEndpointBuilderTests
         var factory = new TrackingFactory(throwOnDispose: true);
 
         var failure = CaptureFailure(() => CreateClientBuilder()
-            .UseEndpoint(Endpoint("one", 5001), _ => factory)
+            .UseEndpoints([Endpoint("one", 5001)], _ => factory)
             .UseConnectionPool(static options => options.MaxConnections = 0)
             .Build());
 
@@ -161,12 +161,12 @@ public class StaticEndpointBuilderTests
         await EnsureThrows<InvalidOperationException>(() =>
         {
             _ = CreateClientBuilder()
-                .UseEndpoint(
-                    new SharpLinkEndpoint
+                .UseEndpoints(
+                    [new SharpLinkEndpoint
                     {
                         Id = "pipe",
                         Address = new SharpLinkAnonymousPipeAddress("in-handle", "out-handle")
-                    },
+                    }],
                     _ => new AnonymousPipeClientTransportFactory("in-handle", "out-handle"))
                 .UseConnectionPool(options => options.MaxConnections = 2)
                 .Build();
@@ -221,7 +221,7 @@ public class StaticEndpointBuilderTests
     public void ClientMaterializeRollbackShouldPreserveBuildAndRuntimeContextCleanupFailures()
     {
         var builder = CreateClientBuilder()
-            .UseEndpoint(Endpoint("one", 5001), _ => new ProfileBindingFailureFactory());
+            .UseEndpoints([Endpoint("one", 5001)], _ => new ProfileBindingFailureFactory());
         var plan = builder.CompileForMultiCluster([new ThrowingScopeManifest()]);
 
         var failure = CaptureFailure(() => builder.MaterializeCompiledPlan(plan));

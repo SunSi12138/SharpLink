@@ -16,6 +16,7 @@ public sealed class QuicClientTransportFactory : IClientTransportFactory
     }
 
     private readonly Slot[] _slots;
+    private readonly bool _lanes;
     private readonly Lock _admission = new();
     private readonly CancellationTokenSource _stop = new();
     private int _dialing;
@@ -41,7 +42,18 @@ public sealed class QuicClientTransportFactory : IClientTransportFactory
     /// <param name="physicalConnections">Maximum concurrent connection slots (1–16), opened on demand.</param>
     public QuicClientTransportFactory(IPEndPoint endpoint, string targetHost, X509Certificate2? privateRoot = null,
         QuicReceiveWindowSizes? initialWindows = null, int physicalConnections = 1)
+        : this(endpoint, targetHost, privateRoot, initialWindows, physicalConnections, lanes: false) { }
+
+    /// <summary>Opt in to one dedicated physical connection with four streams per session.</summary>
+    /// <remarks>The dial slots bound concurrent handshakes. The SharpLink pool bounds active sessions.</remarks>
+    public static QuicClientTransportFactory CreateLanes(IPEndPoint endpoint, string targetHost,
+        X509Certificate2? privateRoot = null, QuicReceiveWindowSizes? initialWindows = null, int dialSlots = 1)
+        => new(endpoint, targetHost, privateRoot, initialWindows, dialSlots, lanes: true);
+
+    private QuicClientTransportFactory(IPEndPoint endpoint, string targetHost, X509Certificate2? privateRoot,
+        QuicReceiveWindowSizes? initialWindows, int physicalConnections, bool lanes)
     {
+        _lanes = lanes;
         ArgumentNullException.ThrowIfNull(endpoint);
         ArgumentOutOfRangeException.ThrowIfZero(endpoint.Port);
         ArgumentException.ThrowIfNullOrWhiteSpace(targetHost);
@@ -67,7 +79,7 @@ public sealed class QuicClientTransportFactory : IClientTransportFactory
             ClientAuthenticationOptions = new SslClientAuthenticationOptions
             {
                 TargetHost = targetHost,
-                ApplicationProtocols = [QuicTransport.Protocol],
+                ApplicationProtocols = [lanes ? QuicLaneConnection.Protocol : QuicTransport.Protocol],
                 CertificateChainPolicy = privateRoot is null ? null : new X509ChainPolicy
                 {
                     TrustMode = X509ChainTrustMode.CustomRootTrust,
@@ -113,6 +125,28 @@ public sealed class QuicClientTransportFactory : IClientTransportFactory
                     var connection = await QuicConnection.ConnectAsync(slot.Options, token).ConfigureAwait(false);
                     var finished = Stopwatch.GetTimestamp();
                     slot.LastOpening = new Opening(processor, started, finished);
+                    if (_lanes)
+                    {
+                        var bound = await QuicLaneConnection.BindAsync(connection, client: true, token)
+                            .ConfigureAwait(false);
+                        try
+                        {
+                            lock (_admission)
+                            {
+                                ThrowIfCancelled(cancellationToken, token);
+                                slot.Pending--;
+                                attached = true;
+                                Interlocked.Increment(ref _connections);
+                                Interlocked.Add(ref _streams, QuicLaneStream.LaneCount);
+                                return bound;
+                            }
+                        }
+                        catch
+                        {
+                            await bound.DisposeAsync().ConfigureAwait(false);
+                            throw;
+                        }
+                    }
                     current = new SharedConnection(connection);
                     lock (_admission)
                         slot.Current = current;

@@ -1,6 +1,7 @@
 using System.Net;
 using System.Runtime.CompilerServices;
 using SharpLink.Abstractions;
+using SharpLink.Abstractions.Capabilities;
 using SharpLink.Abstractions.Generated;
 using SharpLink.Abstractions.Versioning;
 using SharpLink.Client;
@@ -78,8 +79,12 @@ internal static class NativeVersionInventoryProbe
         {
             // The static contract remains callable; there is no installed dynamic registration.
         }
-        var clientRegistration = client.RegisterAssembly(typeof(IPackageAotContract).Assembly);
-        var serverRegistration = server.RegisterAssembly(typeof(IPackageAotContract).Assembly);
+        if (client is not ISharpLinkAssemblyRegistry clientRegistry)
+            throw new InvalidOperationException("Built-in endpoint has no assembly registry.");
+        var clientRegistration = clientRegistry.RegisterAssembly(typeof(IPackageAotContract).Assembly);
+        if (server is not ISharpLinkAssemblyRegistry serverRegistry)
+            throw new InvalidOperationException("Built-in endpoint has no assembly registry.");
+        var serverRegistration = serverRegistry.RegisterAssembly(typeof(IPackageAotContract).Assembly);
         Require(!clientRegistration.Succeeded && !serverRegistration.Succeeded &&
                 clientRegistration.Error?.Code == SharpLinkAssemblyRegistrationErrorCode.PlatformNotSupported &&
                 serverRegistration.Error?.Code == SharpLinkAssemblyRegistrationErrorCode.PlatformNotSupported,

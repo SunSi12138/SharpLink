@@ -28,7 +28,8 @@ builder.UseEndpointSelector(mySelector);
 A running multi-endpoint Client can observe and replace the current generation through the `SharpLink.Client` extension methods on `ISharpLinkClient`:
 
 ```csharp
-var before = client.GetEndpointSelectionPolicySnapshot();
+if (client.TryGetEndpointSelectionPolicySnapshot(out var before))
+    Console.WriteLine(before.Generation);
 
 var builtIn = client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.LeastPending);
 if (!builtIn.Succeeded)

@@ -15,6 +15,7 @@ public partial class RpcAnalyzerTests
     public void SharpPackRouteShouldGenerateTypedSidecarsForExternalManagedGraph()
     {
         var vendor = CreateSharpPackVendorReference("""
+#nullable enable
 using System.Collections.Generic;
 
 namespace Vendor;
@@ -80,17 +81,51 @@ public sealed class ExternalRequest
                 StringComparison.Ordinal),
             "unmanaged payload keeps SharpPack raw-copy semantics");
         Ensure(generated.Contains(
-                "writer.WriteValue<global::System.Collections.Generic.List<global::Vendor.ExternalChild>>",
+                "writer.WriteValue<global::System.Collections.Generic.List<global::Vendor.ExternalChild>?>",
                 StringComparison.Ordinal),
             "nested collection uses typed SharpPack writer API");
         Ensure(generated.Contains(
-                "reader.ReadValue<global::System.Collections.Generic.Dictionary<string, global::Vendor.ExternalManagedStruct>>",
+                "reader.ReadValue<global::System.Collections.Generic.Dictionary<string, global::Vendor.ExternalManagedStruct>?>",
                 StringComparison.Ordinal),
             "nested dictionary uses typed SharpPack reader API");
         Ensure(generated.Contains(
                 "builder.Register<global::Vendor.ExternalRequest>",
                 StringComparison.Ordinal),
             "sidecar is registered into the generated scope context");
+    }
+
+    [Test]
+    public void NestedReferenceAnnotationsSurviveSidecarGenerationWithoutChangingTheCodecHash()
+    {
+        const string declaration = """
+            #nullable enable
+            namespace Vendor;
+            public sealed class Item
+            {
+                public System.Collections.Generic.Dictionary<string, string?> Tags { get; set; } = new();
+                public string?[] Labels { get; set; } = [];
+            }
+            """;
+        var contract = BuildSharpPackContractSource("""
+            global::System.Threading.Tasks.Task<Vendor.Item> EchoAsync(
+                Vendor.Item item, global::System.Threading.CancellationToken token);
+            """);
+        var annotated = RunSharpPackAndCompile("NullableMembers", contract, [CreateSharpPackVendorReference(declaration)]);
+        var original = RunSharpPackAndCompile("NullableMembers", contract,
+            [CreateSharpPackVendorReference(declaration.Replace("string?", "string", StringComparison.Ordinal))]);
+        EnsureNoSharpPackErrors(annotated);
+        EnsureNoSharpPackErrors(original);
+        var warnings = annotated.OutputCompilation.GetDiagnostics().Where(static d =>
+            d.Id is "CS8619" or "CS8620").ToArray();
+        Ensure(warnings.Length == 0, FormatDiagnostics(warnings));
+        var source = GetSharpPackGeneratedSource(annotated.DriverRunResult);
+        foreach (var name in new[] { "global::System.Collections.Generic.Dictionary<string, string?>", "string?[]" })
+            Ensure(source.Contains($"writer.WriteValue<{name}>", StringComparison.Ordinal) &&
+                   source.Contains($"reader.ReadValue<{name}>", StringComparison.Ordinal) &&
+                   source.Contains($"{name} __slsp_", StringComparison.Ordinal), name);
+        Ensure(GetSharpPackCodecHash(annotated.DriverRunResult, "global::Vendor.Item") ==
+               GetSharpPackCodecHash(original.DriverRunResult, "global::Vendor.Item"),
+            "Changing nested reference annotations must preserve sidecar wire identity.");
     }
 
     [Test]

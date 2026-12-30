@@ -1,7 +1,7 @@
 namespace SharpLink.Server;
 
 /// <summary>Configures transports, services, security, limits, and runtime behavior for a SharpLink server.</summary>
-public sealed partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
+public sealed partial class SharpLinkServerBuilder : IDisposable
 {
     private const string ConsumedBuilderMessage = "This SharpLink builder has already been consumed.";
 
@@ -28,6 +28,8 @@ public sealed partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
     private bool _includeExceptionDetails;
     private SharpLinkAdmissionControlOptions? _admissionControlOptions;
     private SharpLinkConnectionAdmissionOptions? _connectionAdmissionOptions;
+
+    private SharpLinkServerBuilder() { }
 
     /// <summary>Creates a server builder with safe runtime and heartbeat defaults.</summary>
     public static SharpLinkServerBuilder Create() => new();
@@ -84,42 +86,6 @@ public sealed partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
     public SharpLinkServerBuilder AllowUnauthenticated()
     {
         Configure(() => _allowUnauthenticated = true);
-        return this;
-    }
-
-    /// <summary>Changes a configured TCP listener to bind to <see cref="IPAddress.Any"/>.</summary>
-    public SharpLinkServerBuilder ListenOnAnyAddress()
-        => ListenOn(IPAddress.Any);
-
-    /// <summary>Changes a configured TCP listener to bind to <see cref="IPAddress.Loopback"/>.</summary>
-    public SharpLinkServerBuilder ListenOnLoopback()
-        => ListenOn(IPAddress.Loopback);
-
-    /// <summary>Changes a configured TCP listener to bind to the supplied address.</summary>
-    public SharpLinkServerBuilder ListenOn(IPAddress address)
-    {
-        Configure(() =>
-        {
-            ArgumentNullException.ThrowIfNull(address);
-            if (_transport is not SocketServerTransportListener socket)
-                throw new InvalidOperationException("A TCP transport must be configured before changing the listen address.");
-            socket.ConfigureListenAddress(address);
-        });
-        return this;
-    }
-
-    /// <summary>Configures TLS for the currently configured TCP listener.</summary>
-    public SharpLinkServerBuilder UseTls(
-        SslServerAuthenticationOptions tlsOptions,
-        TimeSpan? tlsHandshakeTimeout = null)
-    {
-        Configure(() =>
-        {
-            ArgumentNullException.ThrowIfNull(tlsOptions);
-            if (_transport is not SocketServerTransportListener socket)
-                throw new InvalidOperationException("TLS can only be configured for a TCP transport.");
-            socket.ConfigureTls(tlsOptions, tlsHandshakeTimeout);
-        });
         return this;
     }
 
@@ -301,7 +267,8 @@ public sealed partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
         return this;
     }
 
-    /// <inheritdoc />
+    /// <summary>Validates configuration, freezes generated services, and creates the server.</summary>
+    /// <returns>A server that owns its configured transport and internal runtime resources.</returns>
     public ISharpLinkServer Build() => Materialize(CompileForBuild());
 
     // Hosting observes the same frozen listener as the build, before ownership transfer or rollback.
@@ -418,7 +385,7 @@ public sealed partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
             plan.Resources.RegisterWith(transaction);
             var runtimeContext = transaction.Own(
                 plan.RuntimeContext.Materialize(),
-                static context => context.Dispose(),
+                static context => context.ReleaseEndpoint(),
                 SynchronousBuildResourceMetadata.FrameworkOwned("Server runtime context"));
             if (plan.Resources.Transport is IPerformanceProfileAwareTransport profileAwareTransport)
                 profileAwareTransport.BindPerformanceProfile(runtimeContext.PerformanceProfile);
@@ -461,7 +428,7 @@ public sealed partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
                 entry.Registration.ValidateDependencies(serviceProvider);
                 var registration = transaction.Own(
                     entry.Registration.Materialize(
-                        RpcGeneratedCodecResolver.GetProvider(runtimeContext, entry.Registration.ContractType))
+                        RpcGeneratedCodecResolver.GetProvider(runtimeContext, entry.Registration.ContractType.Assembly))
                         .Build(serviceProvider),
                     static value => SharpLinkAsyncCleanup.DisposeSynchronously(value),
                     SynchronousBuildResourceMetadata.FrameworkOwned("Server service registration"));
@@ -494,7 +461,14 @@ public sealed partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
                 ServerShutdownPlan.Default,
                 SharpLinkServer.CreateFrameworkTaskSupervisor(logger))
             { UnaryInterceptors = plan.UnaryInterceptors };
-            var server = new SharpLinkServer(composition) { PeerOptions = _peerOptions, SchemaPolicy = _schemaPublication };
+            if (_peerOptions is not null && _propagatePeerDeadlines)
+                _peerOptions.Deadlines = new();
+            var server = new SharpLinkServer(composition)
+            {
+                PeerPlan = _peerOptions is null ? null : new(_peerOptions, staticManifests, plan.LoggerFactory),
+                SchemaPolicy = _schemaPublication
+            };
+            _peerOptions?.Registry.Attach(server);
             transaction.Commit();
             plan.Resources.MarkTransferred();
             CompleteBuild();
@@ -521,16 +495,27 @@ public sealed partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
             ? NullLogger<SharpLinkServer>.Instance
             : factory.CreateLogger<SharpLinkServer>();
 
-    private void DisposeUnbuiltResources()
+    /// <summary>Abandons this builder and releases its configured listener before a build starts.</summary>
+    /// <remarks>Repeated calls and calls during or after a build have no effect. Dispose the built server separately.</remarks>
+    /// <exception cref="InvalidOperationException">Called inside this builder's configuration callback.</exception>
+    public void Dispose()
+    {
+        EnsureOutsideConfiguration();
+        DisposeUnbuiltResources(onlyIfMutable: true);
+    }
+
+    internal void DisposeUnbuiltResources() => DisposeUnbuiltResources(onlyIfMutable: false);
+
+    private void DisposeUnbuiltResources(bool onlyIfMutable)
     {
         ServerRuntimeResources? resources;
         lock (_configurationGate)
         {
-            if (_state == BuilderState.Consumed)
+            if (_state == BuilderState.Consumed || (onlyIfMutable && _state != BuilderState.Mutable))
                 return;
 
             resources = _pendingResources ?? (_transport is null ? null : new ServerRuntimeResources(_transport));
-            _pendingResources = resources;
+            _pendingResources = null;
             _transport = null;
             _state = BuilderState.Consumed;
         }
@@ -547,8 +532,17 @@ public sealed partial class SharpLinkServerBuilder : ISharpLinkServerBuilder
         }
     }
 
+    // Lock permits same-thread reentry. Do not start a transfer or synchronous
+    // rollback while an outer options callback still holds the gate.
+    private void EnsureOutsideConfiguration()
+    {
+        if (System.Threading.Monitor.IsEntered(_configurationGate))
+            throw new InvalidOperationException("The builder cannot be built or disposed inside its configuration callback.");
+    }
+
     private void BeginBuild()
     {
+        EnsureOutsideConfiguration();
         lock (_configurationGate)
         {
             EnsureMutable();

@@ -10,8 +10,12 @@ public interface ISharpLinkServerDesiredSessionControl
     /// <remarks>
     /// Invalid input, cancellation and unexpected failures remain exceptions. An already-cancelled caller
     /// token is rejected before publication. After a server-owned rolling refresh starts, caller cancellation
-    /// only stops this caller's wait.
+    /// only stops this caller's wait. A repeated rolling request for the same generation requests another
+    /// scan without advancing the desired generation.
     /// </remarks>
+    /// <returns>The current snapshot after the requested scan, or a structured rejection without a snapshot.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="configuration"/> is null.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">The rollout mode is invalid or a value exceeds the server's build-time limits.</exception>
     ValueTask<SharpLinkServerDesiredSessionPublicationResult> TryPublishDesiredSessionAsync(
         SharpLinkServerDesiredSessionConfiguration configuration,
         SharpLinkSessionRolloutMode rolloutMode = SharpLinkSessionRolloutMode.FutureOnly,

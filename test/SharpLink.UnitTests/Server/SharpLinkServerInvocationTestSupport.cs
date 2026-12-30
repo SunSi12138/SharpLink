@@ -281,12 +281,12 @@ public partial class SharpLinkServerInvocationTests
 
     private sealed class ThrowingStub : IRpcStub
     {
-        public long InterfaceHash => 1;
+        private const long ContractId = 1;
 
         public bool TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)
         {
             method = methodId == 1
-                ? new(new RpcMethodDescriptor(InterfaceHash, methodId, RpcMethodKind.Unary, false, false, false, null)
+                ? new(new RpcMethodDescriptor(ContractId, methodId, RpcMethodKind.Unary, false, false, false, null)
                 { SupportsCancellation = true }, Execute)
                 : default;
             return methodId == 1;
@@ -302,12 +302,12 @@ public partial class SharpLinkServerInvocationTests
 
     private sealed class SynchronouslyThrowingStub : IRpcStub
     {
-        public long InterfaceHash => 7;
+        private const long ContractId = 7;
 
         public bool TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)
         {
             method = methodId == 1
-                ? new(new RpcMethodDescriptor(InterfaceHash, methodId, RpcMethodKind.Unary, false, false, false, null)
+                ? new(new RpcMethodDescriptor(ContractId, methodId, RpcMethodKind.Unary, false, false, false, null)
                 { SupportsCancellation = true }, Execute)
                 : default;
             return methodId == 1;
@@ -326,12 +326,12 @@ public partial class SharpLinkServerInvocationTests
         int responseBytes = 1) : IRpcStub
     {
         internal const byte ResponseByte = 0x2A;
-        public long InterfaceHash => 8;
+        private const long ContractId = 8;
 
         public bool TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)
         {
             method = methodId == 1
-                ? new(new RpcMethodDescriptor(InterfaceHash, methodId, RpcMethodKind.Unary, hasResponsePayload, false, false, null)
+                ? new(new RpcMethodDescriptor(ContractId, methodId, RpcMethodKind.Unary, hasResponsePayload, false, false, null)
                 { SupportsCancellation = true }, Execute)
                 { CanOmitCallContext = canOmitCallContext }
                 : default;
@@ -359,12 +359,12 @@ public partial class SharpLinkServerInvocationTests
 
         internal int InvocationCount => Volatile.Read(ref _invocationCount);
 
-        public long InterfaceHash => 9;
+        private const long ContractId = 9;
 
         public bool TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)
         {
             method = methodId == 1
-                ? new(new RpcMethodDescriptor(InterfaceHash, methodId, RpcMethodKind.Unary, false, false, false, null)
+                ? new(new RpcMethodDescriptor(ContractId, methodId, RpcMethodKind.Unary, false, false, false, null)
                 { SupportsCancellation = true }, Execute)
                 : default;
             return methodId == 1;
@@ -475,7 +475,7 @@ public partial class SharpLinkServerInvocationTests
                 .GetValue(Server)!;
             Volatile.Write(ref serviceRegistry.ServicesStorage, new Dictionary<long, ServiceRegistration>
             {
-                [stub.InterfaceHash] = registration
+                [_dispatch.Method.ContractId] = registration
             }.ToFrozenDictionary());
             const int running = 2;
             SetServerState(Server, running);
@@ -484,6 +484,7 @@ public partial class SharpLinkServerInvocationTests
         internal SharpLinkServer Server { get; }
         internal RpcSession Session { get; }
         internal ServerConnectionState Connection { get; }
+        internal RpcMethodDescriptor Method => _dispatch.Method;
         internal int GlobalActiveCalls
             => (int)GlobalActiveCallsField.GetValue(CallAdmissionField.GetValue(Server))!;
 

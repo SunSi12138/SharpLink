@@ -1,8 +1,14 @@
 using System.Reflection;
 
-namespace SharpLink.Abstractions;
+namespace SharpLink.Abstractions.Capabilities;
 
-/// <summary>Controls the lifecycle of source-generated runtime assembly registrations.</summary>
+/// <summary>Optional capability for managing source-generated assemblies on a single endpoint.</summary>
+/// <remarks>
+/// Built-in clients and servers implement this interface. Check for it on the endpoint that
+/// owns the registration, for example <c>if (client is ISharpLinkAssemblyRegistry registry)</c>.
+/// Wrappers can expose it independently of ordinary RPC support. A platform such as NativeAOT
+/// can still reject dynamic registration with <see cref="SharpLinkAssemblyRegistrationErrorCode.PlatformNotSupported"/>.
+/// </remarks>
 public interface ISharpLinkAssemblyRegistry
 {
     /// <summary>Atomically registers the source-generated artifacts owned by an already loaded assembly.</summary>

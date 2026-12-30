@@ -61,6 +61,8 @@ public partial class RpcGenerator
         return Hashing.GetIdentifierHash(string.Join("|", parts));
     }
 
+    // Nullable annotations belong to the C# signatures. Configuration and wire identities
+    // above use the original CLR type name, where reference annotations are erased.
     private static void AppendSharpPackSidecar(StringBuilder sb, SharpPackSidecarModel sidecar)
     {
         var nullableSuffix = sidecar.IsReferenceType ? "?" : string.Empty;
@@ -81,7 +83,7 @@ public partial class RpcGenerator
         sb.AppendLine($"        writer.WriteObjectHeader({sidecar.Members.Length});");
         foreach (var member in sidecar.Members)
         {
-            sb.AppendLine($"        writer.WriteValue<{member.TypeName}>(value{(sidecar.IsReferenceType ? "!" : string.Empty)}.{member.Identifier});");
+            sb.AppendLine($"        writer.WriteValue<{member.DisplayTypeName}>(value{(sidecar.IsReferenceType ? "!" : string.Empty)}.{member.Identifier});");
         }
         sb.AppendLine("    }");
         sb.AppendLine();
@@ -100,9 +102,9 @@ public partial class RpcGenerator
         for (var index = 0; index < sidecar.Members.Length; index++)
         {
             var member = sidecar.Members[index];
-            sb.AppendLine($"        {member.TypeName} __slsp_{index} = default!;");
+            sb.AppendLine($"        {member.DisplayTypeName} __slsp_{index} = default!;");
             sb.AppendLine($"        if (count > {index})");
-            sb.AppendLine($"            __slsp_{index} = reader.ReadValue<{member.TypeName}>();");
+            sb.AppendLine($"            __slsp_{index} = reader.ReadValue<{member.DisplayTypeName}>();");
         }
         if (sidecar.Members.Length != 0)
             sb.AppendLine();

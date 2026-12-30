@@ -23,9 +23,9 @@ internal class StreamTransportConnection : ITransportConnection, IQuiescentPumpF
         Id = Guid.NewGuid().ToString("N");
         LocalEndPoint = localEndPoint;
         RemoteEndPoint = remoteEndPoint;
-        Input = new ReadOwnershipPipeReader(PipeReader.Create(
-            stream,
-            new StreamPipeReaderOptions(bufferSize: ReadBufferBytes, leaveOpen: true)));
+        Input = new ReadOwnershipPipeReader(stream is NetworkStream socket && localEndPoint is IPEndPoint
+            ? TcpReadStream.CreateReader(socket)
+            : PipeReader.Create(stream, new StreamPipeReaderOptions(bufferSize: ReadBufferBytes, leaveOpen: true)));
         Output = IsWindowsNamedPipe
             ? new WindowsNamedPipeWriter(stream)
             : PipeWriter.Create(stream, new StreamPipeWriterOptions(leaveOpen: true));

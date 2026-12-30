@@ -6,6 +6,48 @@ namespace SharpLink.UnitTests.Server;
 public partial class SharpLinkServerInvocationTests
 {
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public void StreamProgressValidatesGenerationDeadlineAndTerminalBeforeDelivery(bool timed)
+    {
+        const long requestId = 9083;
+        var deadline = timed ? RpcDeadline.Create(TimeSpan.FromHours(1), TimeProvider.System) : default;
+        using var state = ServerCallCancellationState.Rent(requestId, deadline, TimeProvider.System,
+            default, default, supportsCooperativeCancellation: true);
+        var lease = state.CaptureLease(requestId);
+        Ensure(state.CaptureLease(requestId + 1).BeginStreamProgress() == StreamProgressClaim.Stale,
+            "a mismatched request cannot authorize delivery");
+        Ensure(lease.BeginStreamProgress() == StreamProgressClaim.Accepted,
+            "ordinary progress must not retain an external use");
+        Ensure(state.TryCancel(ServerCallCancellationReason.RemoteCancel), "cancel the active request");
+        Ensure(lease.BeginStreamProgress() == StreamProgressClaim.LeaseAcquired,
+            "terminal handling must retain the exact generation");
+        try { Ensure(!state.TryAcceptStreamData(), "cancelled delivery was accepted"); }
+        finally { lease.ReleaseUse(); }
+    }
+
+    [Test]
+    public void ExpiredStreamProgressRetainsTheCallThroughDeferredCancellation()
+    {
+        const long requestId = 9084;
+        using var state = ServerCallCancellationState.Rent(requestId,
+            RpcDeadline.Create(TimeSpan.Zero, TimeProvider.System), TimeProvider.System,
+            default, default, supportsCooperativeCancellation: true);
+        var lease = state.CaptureLease(requestId);
+        Ensure(lease.BeginStreamProgress() == StreamProgressClaim.LeaseAcquired,
+            "an expired deadline needs terminal arbitration");
+        try
+        {
+            Ensure(!state.TryAcceptStreamDataDeferredCancellation(out var notify) && notify &&
+                state.Reason == ServerCallCancellationReason.DeadlineExceeded &&
+                !state.InvocationToken.IsCancellationRequested, "deadline should defer callbacks");
+            state.NotifyInvocationCancellation();
+            Ensure(state.InvocationToken.IsCancellationRequested, "missing cancellation notification");
+        }
+        finally { lease.ReleaseUse(); }
+    }
+
+    [Test]
     [NotInParallel]
     [Arguments(false)]
     [Arguments(true)]

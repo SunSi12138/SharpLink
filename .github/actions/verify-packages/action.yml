@@ -10,6 +10,12 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Check package inventory and dependency boundaries
+      shell: bash
+      run: |
+        python3 -B -m unittest eng.tests.test_verify_package_identities eng.tests.test_packaged_trim_smoke
+        python3 -B eng/test-project-reference-boundaries.py
+
     - name: Verify SDK Contains Generator
       shell: bash
       run: |

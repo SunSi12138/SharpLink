@@ -14,7 +14,8 @@ public sealed class SharpLinkClientRuntimeConfigurationResultTests
         var transport = new TestClientTransportFactory();
         await using var client = ClientBuilderTestHelper.Build(transport);
 
-        var initial = client.GetRequestTimeoutPolicySnapshot();
+        var timeoutControl = (ISharpLinkClientRequestTimeoutControl)client;
+        var initial = timeoutControl.GetRequestTimeoutPolicySnapshot();
         Ensure(initial.Generation == 0 && !initial.Enabled,
             "builder-disabled timeout policy should start at generation zero");
 
@@ -22,7 +23,7 @@ public sealed class SharpLinkClientRuntimeConfigurationResultTests
         Ensure(published.Succeeded &&
                published.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.None,
             "valid runtime timeout update should succeed");
-        var enabled = client.GetRequestTimeoutPolicySnapshot();
+        var enabled = timeoutControl.GetRequestTimeoutPolicySnapshot();
         Ensure(enabled.Generation == 1 && enabled.Enabled &&
                enabled.Timeout == TimeSpan.FromSeconds(7),
             "successful Try update should publish exactly one complete generation");
@@ -30,7 +31,7 @@ public sealed class SharpLinkClientRuntimeConfigurationResultTests
         var invalid = CaptureException(() => client.UpdateRequestTimeout(TimeSpan.Zero));
         Ensure(invalid is ArgumentOutOfRangeException,
             "invalid timeout remains a programmer/configuration exception");
-        Ensure(client.GetRequestTimeoutPolicySnapshot() == enabled,
+        Ensure(timeoutControl.GetRequestTimeoutPolicySnapshot() == enabled,
             "invalid candidate must not mutate the published generation");
 
         await client.StopAsync();
@@ -38,7 +39,7 @@ public sealed class SharpLinkClientRuntimeConfigurationResultTests
         Ensure(!rejected.Succeeded &&
                rejected.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
             "post-Stop update should be a structured lifecycle rejection");
-        Ensure(client.GetRequestTimeoutPolicySnapshot() == enabled,
+        Ensure(timeoutControl.GetRequestTimeoutPolicySnapshot() == enabled,
             "lifecycle rejection must leave the published generation unchanged");
     }
 
@@ -85,7 +86,8 @@ public sealed class SharpLinkClientRuntimeConfigurationResultTests
             transport,
             builder => builder.UseEndpointAdmission(new AllowAllAdmissionPolicy()));
 
-        var before = client.GetCircuitBreakerPolicySnapshot();
+        var breakerControl = (ISharpLinkClientCircuitBreakerControl)client;
+        var before = breakerControl.GetCircuitBreakerPolicySnapshot();
         var result = client.UpdateCircuitBreaker(new SharpLinkCircuitBreakerOptions
         {
             MinimumThroughput = 1,
@@ -98,7 +100,7 @@ public sealed class SharpLinkClientRuntimeConfigurationResultTests
         Ensure(!result.Succeeded &&
                result.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.ModeConflict,
             "custom endpoint admission and built-in breaker conflict should be machine-readable");
-        Ensure(client.GetCircuitBreakerPolicySnapshot() == before,
+        Ensure(breakerControl.GetCircuitBreakerPolicySnapshot() == before,
             "mode-conflict rejection must not publish a breaker generation");
     }
 

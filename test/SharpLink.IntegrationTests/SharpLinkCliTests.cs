@@ -6,9 +6,13 @@ using CliProgram = SharpLink.Cli.Program;
 
 namespace SharpLink.IntegrationTests;
 
+public enum CliState : ulong { Ready = 1, Legacy = 1, Complete = ulong.MaxValue }
+
 [RpcContract, SharpLinkDiscoverable]
 public interface ICliCalculator : IService
 {
+    [NonCancellable] ValueTask<CliState> EchoStateAsync(CliState state);
+
     [Idempotent, SharpLink.Sdk.Timeout(1.25)]
     ValueTask<int> AddAsync(int left, int right, CancellationToken cancellationToken);
 
@@ -19,6 +23,8 @@ public interface ICliCalculator : IService
 
 public sealed class CliCalculator : ICliCalculator
 {
+    public ValueTask<CliState> EchoStateAsync(CliState state) => ValueTask.FromResult(state);
+
     public ValueTask<int> AddAsync(int left, int right, CancellationToken cancellationToken)
         => ValueTask.FromResult(left + right);
 
@@ -39,6 +45,7 @@ public sealed class CliProduct
     [RpcMember(8), RpcRequired] public string Label { get; set; } = "";
     [RpcMember(12)] public byte[]? Bytes { get; set; }
     [RpcMember(21)] public Dictionary<string, string?>? Tags { get; set; }
+    [RpcMember(22)] public CliState? State { get; set; }
 }
 
 [RpcContract, SharpLinkDiscoverable(Version = "ignored\n#error ignored")]
@@ -50,9 +57,40 @@ public interface ICliProducts : IService
         CancellationToken cancellationToken);
 }
 
+[RpcContract, SharpLinkDiscoverable]
+public interface ICliUploads : IService
+{
+    [NonCancellable] ValueTask UploadAsync(byte[] file);
+    ValueTask<int> ImportAsync(IAsyncEnumerable<int> record, int required, CancellationToken cancellationToken);
+}
+
 [NotInParallel]
 public sealed class SharpLinkCliTests
 {
+    [Test]
+    public void PullEscapesContextualParameterNamesWithoutChangingSchemaNames()
+    {
+        var schema = Read<ICliUploads>();
+        var upload = schema.Methods.Single(m => m.Name == nameof(ICliUploads.UploadAsync));
+        var import = schema.Methods.Single(m => m.Name == nameof(ICliUploads.ImportAsync));
+        var source = ContractSource.Generate(schema);
+        Check(source.Contains("UploadAsync(byte[] @file);", StringComparison.Ordinal));
+        Check(source.Contains("IAsyncEnumerable<int> @record, int @required,", StringComparison.Ordinal));
+        Check(schema.Types[upload.RequestTypeIndex].Fields!.Single().Name == "file");
+        Check(import.Streams!.Single().Name == "record");
+        Check(schema.Types[import.RequestTypeIndex].Fields!.Single().Name == "required");
+
+        var types = schema.Types.ToArray();
+        var request = types[import.RequestTypeIndex];
+        var field = request.Fields!.Single();
+        foreach (var invalid in new[] { "class", "__arglist", "@file", "record", "0file", "file;", "文件", new string('a', 129) })
+        {
+            // The stream already owns the unescaped name "record".
+            types[import.RequestTypeIndex] = request with { Fields = [field with { Name = invalid }] };
+            Reject(schema with { Types = types });
+        }
+    }
+
     [Test]
     public void PullReconstructsActualGeneratedShapesAndCodecIdentities()
     {
@@ -79,10 +117,51 @@ public sealed class SharpLinkCliTests
         Check(source == ContractSource.Generate(SharpLinkSchemaCodec.Decode(SharpLinkSchemaCodec.Encode(schema))));
 
         var calculator = ContractSource.Generate(Read<ICliCalculator>());
+        Check(calculator.Contains("public enum CliState : ulong", StringComparison.Ordinal));
+        Check(calculator.Contains("Complete = 18446744073709551615,", StringComparison.Ordinal));
+        Check(calculator.Contains("Legacy = 1,", StringComparison.Ordinal));
         Check(calculator.Contains("[global::SharpLink.Sdk.Timeout(1.25d)]", StringComparison.Ordinal));
         Check(calculator.Contains("[global::SharpLink.Sdk.Idempotent]", StringComparison.Ordinal));
         Check(calculator.Contains("global::System.Threading.CancellationToken cancellationToken = default",
             StringComparison.Ordinal));
+    }
+
+    [Test]
+    public void PullChecksNullableEnumFramingAndItsFixedMemberSignature()
+    {
+        var schema = Read<ICliProducts>();
+        var dto = schema.Types.Single(t => t.Name == typeof(CliProduct).FullName);
+        var state = dto.Fields!.Single(f => f.FieldId == 22);
+        var nullable = schema.Types[state.TypeIndex];
+        Check(state.IsNullable && !state.IsLengthDelimited && nullable.Kind == SchemaTypeKind.BuiltInNullable);
+        Check(schema.Types[nullable.ElementTypeIndex].Kind == SchemaTypeKind.Enum);
+        var text = ContractSource.Generate(schema);
+        Check(text.Contains("[global::SharpLink.Sdk.RpcMember(22)]", StringComparison.Ordinal));
+        Check(text.Contains("public global::SharpLink.IntegrationTests.CliState? State", StringComparison.Ordinal));
+        Check(text.Contains("Complete = 18446744073709551615,", StringComparison.Ordinal));
+        Reject(schema with { Enums = null });
+        var declaration = schema.Enums!.Single();
+        Reject(schema with { Enums = [declaration with { Members = [new("Ready", "2")] }] });
+        foreach (var invalid in new[] { state with { IsNullable = false }, state with { IsLengthDelimited = true } })
+        {
+            var fields = dto.Fields!.Select(f => f.FieldId == 22 ? invalid : f).ToArray();
+            Reject(schema with { Types = schema.Types.Select(t => t == dto ? t with { Fields = fields } : t).ToArray() });
+        }
+    }
+
+    [Test]
+    public void PullDoesNotReuseATaggedNullableEnumAsAStandaloneCodec()
+    {
+        var schema = Read<ICliRoundTrip>();
+        var dto = schema.Types.Single(t => t.Name == typeof(CliProduct).FullName);
+        var state = dto.Fields!.Single(f => f.FieldId == 22);
+        // ProductAsync resolves its request DTO first. Reuse the very same
+        // index as its response to exercise the already-populated type cache.
+        var methods = schema.Methods.Select(m => m.Name == nameof(ICliRoundTrip.ProductAsync)
+            ? m with { ResponseTypeIndex = state.TypeIndex, ResponseNullable = true } : m).ToArray();
+        try { ContractSource.Generate(schema with { Methods = methods }); }
+        catch (InvalidDataException error) when (error.Message == "Inconsistent nullable codec.") { return; }
+        throw new InvalidOperationException("Expected a standalone nullable enum codec rejection.");
     }
 
     [Test]
@@ -91,6 +170,11 @@ public sealed class SharpLinkCliTests
         var schema = Read<ICliProducts>();
         Reject(schema with { ContractName = "ICliProducts\n#error rejected" });
         Reject(schema with { ContractId = schema.ContractId ^ 1 });
+        var calculator = Read<ICliCalculator>();
+        Reject(calculator with { Enums = null });
+        var declaration = calculator.Enums!.Single();
+        Reject(calculator with { Enums = [declaration with { Members = [new("Substituted", "1")] }] });
+        Reject(calculator with { Enums = [declaration with { Members = [new("A; #error", "1")] }] });
         Reject(schema with { AssemblyName = "Contracts\n#error rejected" });
         var methods = schema.Methods.ToArray();
         methods[0] = methods[0] with { SignatureHash = methods[0].SignatureHash ^ 1 };
@@ -116,6 +200,34 @@ public sealed class SharpLinkCliTests
         types = schema.Types.Select(t => t.Kind == SchemaTypeKind.Bytes
             ? t with { Kind = SchemaTypeKind.String, Name = "string" } : t).ToArray();
         Reject(schema with { Types = types });
+    }
+
+    [Test]
+    public void SharedEnumAcrossNativeAndSharpPackIndicesMustHaveOneIdenticalDeclaration()
+    {
+        var schema = Read<ICliRoundTrip>();
+        var declarations = schema.Enums!.ToArray();
+        Check(declarations.Length == 2);
+        Check(declarations.All(item => schema.Types[item.TypeIndex].Name == typeof(CliState).FullName));
+        var text = ContractSource.Generate(schema);
+        Check(text.Split("public enum CliState", StringSplitOptions.None).Length == 2);
+        var packed = schema.Types.Single(item => item.Kind == SchemaTypeKind.Struct);
+        var state = packed.Fields!.Single(field => field.Name == nameof(CliSidecar.State));
+        var reordered = declarations.Select(item => item.TypeIndex == state.TypeIndex
+            ? item with { Members = item.Members.Reverse().ToArray() } : item).ToArray();
+        Check(ContractSource.Generate(schema with { Enums = reordered }) == text);
+        var invalid = schema with
+        {
+            Enums = declarations.Select(item => item.TypeIndex == state.TypeIndex
+                ? item with { Members = [new("Ready", "2")] } : item).ToArray()
+        };
+        Reject(invalid);
+        // A changed sidecar member declaration cannot be detected from its CLR name alone.
+        var assembly = new ContractSource.AssemblySource(new RpcHash128(1, 1));
+        assembly.Add(Read<ICliCalculator>());
+        try { assembly.Add(invalid); }
+        catch (InvalidDataException) { return; }
+        throw new InvalidOperationException("An incompatible enum was accepted by assembly pull.");
     }
 
     [Test]
@@ -148,12 +260,27 @@ public sealed class SharpLinkCliTests
     }
 
     [Test]
-    public async Task AuthenticatedTcpCommandsUseTheRemoteSchemaAndInvokeWithoutLocalProxies()
+    public async Task PortableOnlyIsASingleNetworkFlag()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        Check((await Command(["--help"], guard.Token)).Contains("--portable-only", StringComparison.Ordinal));
+        await Command(["pull", "--schema", "local.json", "--portable-only"], guard.Token, 2);
+        await Command(["list", "127.0.0.1:1", "--portable-only", "--portable-only"], guard.Token, 2);
+        await Command(["list", "127.0.0.1:1", "--portable-only", "true"], guard.Token, 2);
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task AuthenticatedTcpCommandsUseTheRemoteSchemaAndInvokeWithoutLocalProxies(bool portableOnly)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var gateway = new JsonGateway();
         var builder = SharpLinkServerBuilder.Create()
             .DisableAutomaticServiceRegistration()
             .ReplaceService<ICliCalculator>(new CliCalculator())
+            .ReplaceService<IJsonGateway>(gateway)
+            .UseProtocol(options => options.RequirePortableWireProfile = portableOnly)
             .RequireAuthentication()
             .UseAuthenticator(SharpLinkAuthenticator.CreateServer(static (request, _) =>
                 ValueTask.FromResult(request.Payload.Span.SequenceEqual("cli-test"u8)
@@ -162,6 +289,7 @@ public sealed class SharpLinkCliTests
             .EnableSchemaIntrospection(options =>
             {
                 options.Allow<ICliCalculator>();
+                options.Allow<IJsonGateway>();
                 options.Authorize = identity => identity.Subject == "cli";
             })
             .UseTcp(0);
@@ -173,21 +301,37 @@ public sealed class SharpLinkCliTests
         try
         {
             string[] auth = ["--auth-env", variable];
+            if (portableOnly)
+            {
+                // The identical authenticated client without the flag cannot pass this listener's handshake.
+                await Command(["list", endpoint, .. auth], guard.Token, 1);
+                auth = [.. auth, "--portable-only"];
+            }
             var contract = typeof(ICliCalculator).FullName!;
             var listing = await Command(["list", endpoint, .. auth], guard.Token);
             using var json = JsonDocument.Parse(listing);
-            Check(json.RootElement.GetArrayLength() == 1);
-            Check(json.RootElement[0].GetProperty("contractName").GetString() == contract);
-            var id = json.RootElement[0].GetProperty("contractId").GetString()!;
+            Check(json.RootElement.GetArrayLength() == 2);
+            var entry = json.RootElement.EnumerateArray().Single(e => e.GetProperty("contractName").GetString() == contract);
+            var id = entry.GetProperty("contractId").GetString()!;
             var document = await Command(["get", endpoint, id, .. auth], guard.Token);
             var schema = SharpLinkSchemaCodec.Decode(Encoding.UTF8.GetBytes(document));
             Check(schema.ContractId == Read<ICliCalculator>().ContractId);
             var source = await Command(["pull", endpoint, contract, .. auth], guard.Token);
             Check(source == ContractSource.Generate(schema));
+            Check(source.Contains("Complete = 18446744073709551615,", StringComparison.Ordinal));
+            var state = await Command(["call", endpoint, contract, "EchoStateAsync", "--json",
+                """{"state":18446744073709551615}""", .. auth], guard.Token);
+            Check(state.Trim() == "18446744073709551615");
             // This test assembly includes other, deliberately undisclosed contracts.
             await Command(["pull", endpoint, contract, "--assembly", .. auth], guard.Token, 1);
             var sum = await Command(["call", endpoint, contract, "AddAsync", "--json", "[19,23]", .. auth], guard.Token);
             Check(sum.Trim() == "42");
+
+            // AddAsync itself is portable but LabelAsync in the same contract uses a generated CLR string.
+            var mixed = await Command(["call", endpoint, typeof(IJsonGateway).FullName!, "AddAsync", "--json",
+                "[19,23]", .. auth], guard.Token, portableOnly ? 1 : 0);
+            Check(gateway.AddCalls == (portableOnly ? 0 : 1));
+            if (!portableOnly) Check(mixed.Trim() == "42");
             var streamed = await Command(["call", endpoint, contract, "SumAsync", "--json", "[2]",
                 "--streams", """{"rows":[18,22]}""", .. auth], guard.Token);
             Check(streamed.Trim() == "42");

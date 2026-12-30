@@ -21,14 +21,14 @@ public static class SharpLinkAuthorization
 
     /// <summary>Requires a current authentication context whose credential has not expired.</summary>
     /// <param name="call">The server-supplied invocation facts.</param>
-    /// <param name="now">The comparison instant, or <see langword="null"/> to use UTC now.</param>
+    /// <param name="now">The comparison instant, or <see langword="null"/> to use the receiving endpoint's UTC clock.</param>
     /// <param name="message">An optional peer-facing rejection message.</param>
     /// <returns>The active authentication context.</returns>
     /// <exception cref="SharpLinkException">Authentication is absent or expired.</exception>
     public static SharpLinkAuthenticationContext RequireActiveToken(in SharpLinkCallContextValue call, DateTimeOffset? now = null, string? message = null)
     {
         var authentication = GetRequiredAuthentication(in call, message);
-        if (!authentication.IsExpired(now))
+        if (!authentication.IsExpiredOn(call.Clock, now))
             return authentication;
 
         throw new SharpLinkException(

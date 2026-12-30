@@ -21,7 +21,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var proxy = await PrepareGeneratedServiceAsync(harness.Client, plugin.ContractType);
         var module = GetDynamicModule(harness.Client, plugin.ContractAssembly);
         var held = new HeldTypedOutput();
-        var id = harness.Client.TypedInterceptors.Add(SharpLinkInterceptorRegistration.Around<int, IAsyncEnumerable<int>>(new LocalTypedStream(held).InvokeAsync));
+        var registry = ((ISharpLinkTypedInterceptorRegistryProvider)harness.Client).TypedInterceptors;
+        var id = registry.Add(SharpLinkInterceptorRegistration.Around<int, IAsyncEnumerable<int>>(new LocalTypedStream(held).InvokeAsync));
         // Streaming has no implicit Unary timeout; the alternate method declares a deadline.
         var method = deadline ? "TimedServerStreamAsync" : "ServerStreamAsync";
         await using var enumerator = InvokeStream(proxy, plugin.ContractType, method, 1,
@@ -44,7 +45,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             catch (SharpLinkException failure) when (deadline && failure.Code == SharpLinkErrorCode.DeadlineExceeded) { }
             catch (OperationCanceledException) when (!deadline && callCancellation.IsCancellationRequested) { }
 
-            harness.Client.TypedInterceptors.Remove(id);
+            registry.Remove(id);
             var before = await harness.Client.UnregisterAssemblyAsync(plugin.ContractAssembly, TimeSpan.Zero, guard.Token);
             Ensure(!before.ReferencesReleased && module.RemainingStreams == 1 &&
                    held.Consumptions == 0 && held.DisposeCalls == 0 &&
@@ -106,15 +107,17 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             BindingFlags.Static | BindingFlags.NonPublic)!;
         Ensure(payloadType.IsCollectible && proxy.GetType().IsCollectible, "uses generated collectible payloads on real TCP");
         var entry = (SharpLinkInterceptorRegistration)factory.MakeGenericMethod(payloadType).Invoke(null, [subjects])!;
-        var cid = harness.Client.TypedInterceptors.Add(entry);
-        var sid = harness.Server.TypedInterceptors.Add(entry);
+        var clientRegistry = ((ISharpLinkTypedInterceptorRegistryProvider)harness.Client).TypedInterceptors;
+        var serverRegistry = ((ISharpLinkTypedInterceptorRegistryProvider)harness.Server).TypedInterceptors;
+        var cid = clientRegistry.Add(entry);
+        var sid = serverRegistry.Add(entry);
 
         // Keep nonempty, unrelated plans when the exact registrations are removed.
-        harness.Client.TypedInterceptors.Add(SharpLinkInterceptorRegistration.Around(new LocalDiagnosticForward()));
-        harness.Server.TypedInterceptors.Add(SharpLinkInterceptorRegistration.Around(new LocalDiagnosticForward()));
+        clientRegistry.Add(SharpLinkInterceptorRegistration.Around(new LocalDiagnosticForward()));
+        serverRegistry.Add(SharpLinkInterceptorRegistration.Around(new LocalDiagnosticForward()));
         Ensure(await InvokeValueTaskAsync<int>(proxy, plugin.ContractType, "UsePayloadAsync", payload, CancellationToken.None) == 9 &&
               subjects.Count == 2, "the exact collectible entry really matches once on each endpoint");
-        Ensure(harness.Client.TypedInterceptors.Remove(cid) && harness.Server.TypedInterceptors.Remove(sid),
+        Ensure(clientRegistry.Remove(cid) && serverRegistry.Remove(sid),
             "only the targeted registrations are retired");
         EnsureUnregisterReleased(await harness.Server.UnregisterAssemblyAsync(plugin.ServiceAssembly, TimeSpan.FromSeconds(5)), "typed service");
         EnsureUnregisterReleased(await harness.Server.UnregisterAssemblyAsync(plugin.ContractAssembly, TimeSpan.FromSeconds(5)), "typed server contract");

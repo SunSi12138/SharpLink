@@ -2,18 +2,35 @@ using Microsoft.AspNetCore.Http;
 
 namespace SharpLink.Interop.JsonRpc;
 
+/// <summary>Message boundaries for both directions of a JSON-RPC standard I/O session.</summary>
+public enum JsonRpcStdioFraming
+{
+    /// <summary>One UTF-8 JSON value per line, compatible with SharpLink 4.0.</summary>
+    Ndjson = 0,
+    /// <summary>ASCII headers terminated by CRLF CRLF, followed by Content-Length bytes of UTF-8 JSON.</summary>
+    ContentLength = 1
+}
+
 /// <summary>Limits and authorization policy for a JSON-RPC gateway.</summary>
 public sealed class JsonRpcBridgeOptions
 {
-    /// <summary>Maximum UTF-8 size of an incoming JSON message, a normal outgoing message or a batch, in bytes.</summary>
+    /// <summary>Maximum size in bytes of each JSON message or batch and each intermediate SharpPack payload.</summary>
     /// <remarks>
-    /// Standalone errors have a separate 16 KiB budget. Stream completion messages use the larger of
+    /// The gateway checks incoming and normal outgoing UTF-8 JSON independently of each binary argument list,
+    /// result or stream item it encodes or forwards. For example, a string may fit in UTF-8 JSON but exceed
+    /// the same limit when encoded as UTF-16LE in SharpPack.
+    /// <para/>
+    /// Standalone errors have a separate 16 KiB budget. Stream control and completion messages use the larger of
     /// this limit and 16 KiB. Allow at least <c>Math.Max(MaxJsonPayloadBytes, 16384)</c> bytes per
     /// outgoing JSON document in transport and client limits, plus any framing such as an NDJSON newline.
     /// </remarks>
     public int MaxJsonPayloadBytes { get; init; } = 1024 * 1024;
 
-    /// <summary>Maximum JSON nesting depth.</summary>
+    /// <summary>Standard I/O framing. Defaults to newline-delimited JSON.</summary>
+    public JsonRpcStdioFraming StdioFraming { get; init; } = JsonRpcStdioFraming.Ndjson;
+
+    /// <summary>Maximum nesting depth when parsing incoming JSON, including callback replies.</summary>
+    /// <remarks>Outgoing documents can be deeper, for example a schema response.</remarks>
     public int MaxJsonDepth { get; init; } = 32;
 
     /// <summary>Maximum requests in one batch.</summary>
@@ -29,12 +46,16 @@ public sealed class JsonRpcBridgeOptions
     public int StreamWindow { get; init; } = 16;
 
     /// <summary>Maximum outstanding reverse requests per session.</summary>
+    /// <remarks>Also bounds pending stream acknowledgements, including cancelled openings
+    /// retained for up to RequestTimeout to match late stream IDs.</remarks>
     public int MaxPendingCallbacks { get; init; } = 32;
 
     /// <summary>Maximum duration of one call or stream, including admission and credit waits.</summary>
     public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromMinutes(2);
 
-    /// <summary>Maximum combined encoded metadata size in bytes.</summary>
+    /// <summary>Maximum combined request metadata size in bytes.</summary>
+    /// <remarks>The same limit separately bounds response metadata written by a directly registered
+    /// service. The gateway validates those writes locally and omits them from JSON responses.</remarks>
     public int MaxMetadataBytes { get; init; } = 8192;
 
     /// <summary>Maximum size in bytes of the opaque authentication payload.</summary>
@@ -55,10 +76,26 @@ public sealed class JsonRpcBridgeOptions
     /// <summary>Configures the gateway's SharpLink admission controller. The default permits 256 concurrent calls.</summary>
     public Action<SharpLinkAdmissionControlOptions>? ConfigureAdmission { get; init; }
 
-    /// <summary>Enables schema methods. Network discovery also requires a successful server authenticator.</summary>
+    /// <summary>Optionally shares the live admission policy of a caller-owned SharpLink server.</summary>
+    /// <remarks>
+    /// Direct services, binary handlers and discovery first pass the gateway's own limits, then the
+    /// server's current policy. Forwarded proxies pass only the gateway and their upstream server.
+    /// The gateway never starts, reconfigures or stops this server.
+    /// </remarks>
+    public ISharpLinkServer? AdmissionServer { get; init; }
+
+    /// <summary>Optional built-in registry shared with a SharpLink listener. The default is gateway-local.</summary>
+    /// <remarks>Only authenticated sessions with at least one authorized reverse contract are published.</remarks>
+    public ISharpLinkPeerRegistry? PeerRegistry { get; init; }
+
+    /// <summary>Enables schema methods. Network discovery also requires an authenticated identity context.</summary>
     public bool EnableSchemaIntrospection { get; init; }
 
-    /// <summary>Optional contract visibility policy applied to both schema methods.</summary>
+    /// <summary>Allows schema discovery without an identity on an explicitly trusted local pipe.</summary>
+    /// <remarks>Still requires EnableSchemaIntrospection and all configured policies. Does not affect HTTP or WebSocket.</remarks>
+    public bool TrustStdioForSchemaIntrospection { get; init; }
+
+    /// <summary>Optional contract visibility policy applied to all schema queries.</summary>
     public Func<SharpLinkAuthenticationContext?, string, bool>? CanDiscover { get; init; }
 
     /// <summary>Includes exception messages in replies. Use only with trusted peers.</summary>
@@ -68,6 +105,7 @@ public sealed class JsonRpcBridgeOptions
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxJsonPayloadBytes);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(MaxJsonPayloadBytes, int.MaxValue / 8);
+        if (!Enum.IsDefined(StdioFraming)) throw new ArgumentOutOfRangeException(nameof(StdioFraming));
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxJsonDepth);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(MaxJsonDepth, 128);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxBatchSize);
@@ -80,6 +118,8 @@ public sealed class JsonRpcBridgeOptions
         ArgumentOutOfRangeException.ThrowIfLessThan(RequestTimeout, TimeSpan.FromMilliseconds(1));
         ArgumentOutOfRangeException.ThrowIfGreaterThan(RequestTimeout, TimeSpan.FromMilliseconds(int.MaxValue));
         ArgumentNullException.ThrowIfNull(AllowedOrigins);
+        if (AdmissionServer is not null and not SharpLinkServer)
+            throw new ArgumentException("A server built by SharpLinkServerBuilder is required.", nameof(AdmissionServer));
     }
 }
 

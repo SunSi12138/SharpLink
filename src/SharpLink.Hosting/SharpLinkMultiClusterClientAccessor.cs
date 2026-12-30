@@ -48,19 +48,14 @@ internal sealed class SharpLinkMultiClusterClientAccessor : ISharpLinkMultiClust
         {
             _stopped = true;
             _client = null;
-            _ready.TrySetException(exception);
+            // The host owns the readiness signal even when nobody requested a client
+            // or all waiters cancelled. Awaiting callers still receive the original error.
+            if (_ready.TrySetException(exception))
+                _ = _ready.Task.Exception;
         }
     }
 
-    internal void Stop()
-    {
-        lock (_gate)
-        {
-            _stopped = true;
-            _client = null;
-            _ready.TrySetException(Unavailable());
-        }
-    }
+    internal void Stop() => Fail(Unavailable());
 
     private static InvalidOperationException Unavailable()
         => new("SharpLink multi-cluster client is not available because the host has already stopped.");

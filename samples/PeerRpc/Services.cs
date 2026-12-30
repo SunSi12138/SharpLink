@@ -4,13 +4,13 @@ using SharpLink.Sdk;
 
 namespace PeerRpc;
 
-[RpcContract]
+[RpcContract, SharpLinkDiscoverable]
 public interface IHub : IService
 {
     ValueTask<string> ReportAsync(CancellationToken cancellationToken, SharpLinkCallContextValue call = default);
 }
 
-[RpcContract]
+[RpcContract, SharpLinkDiscoverable]
 public interface ISensor : IService
 {
     IAsyncEnumerable<int> ReadAsync(CancellationToken cancellationToken,

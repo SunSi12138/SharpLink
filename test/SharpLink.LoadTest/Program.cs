@@ -230,7 +230,7 @@ public static class Program
             }
             else if (endpoints.Length == 1)
             {
-                clientBuilder.UseEndpoint(endpoints[0], SharpLinkTransportFactories.Sockets());
+                clientBuilder.UseEndpoints([endpoints[0]], SharpLinkTransportFactories.Sockets());
             }
             else
             {

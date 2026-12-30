@@ -87,11 +87,11 @@ internal static partial class CoordinationSmoke
         target.SetVersionCoordinationMode(automatic);
         untouched.SetVersionCoordinationMode(automatic);
         client.SetVersionCoordinationMode(automatic);
-        RequireRegistration(target.RegisterAssembly(contract), "target contracts");
-        RequireRegistration(target.RegisterAssembly(targetOld), "target R1");
-        RequireRegistration(untouched.RegisterAssembly(contract), "untouched contracts");
-        RequireRegistration(untouched.RegisterAssembly(untouchedAssembly), "untouched implementation");
-        RequireRegistration(client.RegisterAssembly(contract), "client contracts");
+        RequireRegistration(RequireRegistry(target).RegisterAssembly(contract), "target contracts");
+        RequireRegistration(RequireRegistry(target).RegisterAssembly(targetOld), "target R1");
+        RequireRegistration(RequireRegistry(untouched).RegisterAssembly(contract), "untouched contracts");
+        RequireRegistration(RequireRegistry(untouched).RegisterAssembly(untouchedAssembly), "untouched implementation");
+        RequireRegistration(RequireRegistry(client).RegisterAssembly(contract), "client contracts");
         await target.StartAsync(ct);
         await untouched.StartAsync(ct);
         await client.WaitForReadinessAsync(2, ct);
@@ -169,8 +169,10 @@ internal static partial class CoordinationSmoke
               outcome.Peers.Single().ActivationSent && outcome.Peers.Single().Session == targetSession &&
               Count(oldService, "Disposed") == 1, "target publication and drain affect only the selected server");
 
-        await target.PublishDesiredSessionAsync(new() { MaxFramePayloadBytes = 128 * 1024 },
+        var rollout = await target.TryPublishDesiredSessionAsync(new() { MaxFramePayloadBytes = 128 * 1024 },
             SharpLinkSessionRolloutMode.RollingRefresh, ct);
+        Check(rollout.Succeeded && rollout.Snapshot?.Configuration.MaxFramePayloadBytes == 128 * 1024,
+            $"rolling refresh publication failed with {rollout.FailureCode}");
         SharpLinkVersionConnection? freshSelector;
         do
         {

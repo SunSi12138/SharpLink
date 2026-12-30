@@ -1,3 +1,4 @@
+using SharpLink.DynamicClient;
 using SharpLink.Schema;
 
 namespace SharpLink.IntegrationTests;
@@ -9,7 +10,7 @@ public interface ISchemaDiscoveryProbe : IService
     ValueTask<int> EchoAsync(int value);
 }
 
-public sealed class SchemaDiscoveryTests
+public sealed partial class SchemaDiscoveryTests
 {
     private sealed class Probe : ISchemaDiscoveryProbe
     {
@@ -140,6 +141,60 @@ public sealed class SchemaDiscoveryTests
     }
 
     [Test]
+    [Arguments("document", "enriched", 0, "enriched")]
+    [Arguments("document", "enriched", -1, "original")]
+    [Arguments("document", "original", 0, "original")]
+    [Arguments("document", "original", -1, "reject")]
+    [Arguments("frame", "enriched", 0, "enriched")]
+    [Arguments("frame", "enriched", -1, "original")]
+    [Arguments("frame", "original", 0, "original")]
+    [Arguments("frame", "original", -1, "reject")]
+    public async Task OptionalEnumDeclarationsRespectDocumentAndNegotiatedFrameCapacity(
+        string limit, string boundary, int adjustment, string expected)
+    {
+        using var timer = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = timer.Token;
+        var contract = typeof(ICliCalculator);
+        var manifest = SharpLinkGeneratedAssemblyCatalog.CreateSnapshot().OfType<ISharpLinkGeneratedSchemaManifest>()
+            .Single(item => item.OwnerAssembly == contract.Assembly);
+        var original = manifest.GetSchema(contract).ToArray();
+        var enriched = manifest.GetSchemaWithEnumMembers(contract).ToArray();
+        var id = SharpLinkSchemaCodec.Decode(original).ContractId;
+        Check(original.Length >= SharpLinkProtocolOptions.MinMaxFramePayloadBytes && enriched.Length > original.Length + 8,
+            "The fixture needs two distinct response capacities.");
+        var length = boundary == "enriched" ? enriched.Length : original.Length;
+        var content = 28 + System.Text.Encoding.UTF8.GetByteCount(contract.FullName!) + length;
+        var frame = 20 + ((content + 7) & ~7);
+        var builder = Server().ReplaceService<ICliCalculator>(new CliCalculator())
+            .EnableSchemaIntrospection(options =>
+            {
+                options.Allow<ICliCalculator>();
+                options.Authorize = static auth => auth.HasScope("schema.read");
+                if (limit == "document") options.MaxSchemaBytes = length + adjustment;
+            });
+        var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
+        await using var server = builder.Build();
+        var dialer = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", port).UseRequestTimeout()
+            .UseAuthenticator(SharpLinkAuthenticator.CreateClient(static _ =>
+                ValueTask.FromResult<ReadOnlyMemory<byte>>("reader"u8.ToArray())));
+        if (limit == "frame") dialer.UseProtocol(options => options.MaxFramePayloadBytes = frame + adjustment);
+        await using var client = dialer.BuildSchemaOnlyClient();
+        await server.StartAsync(ct);
+        await client.ConnectAsync(ct);
+        if (expected == "reject")
+        {
+            await ExpectAsync(client.ListSchemasAsync(ct).AsTask(), SharpLinkErrorCode.ResourceExhausted, ct);
+            await ExpectAsync(client.GetSchemaAsync(id, ct).AsTask(), SharpLinkErrorCode.ResourceExhausted, ct);
+            return;
+        }
+
+        var entry = (await client.ListSchemasAsync(ct)).Single();
+        var document = await client.GetSchemaAsync(id, ct);
+        Check(document.Entry == entry && document.Utf8Json.Span.SequenceEqual(expected == "enriched" ? enriched : original),
+            "List and Get must select the same complete schema within both capacity limits.");
+    }
+
+    [Test]
     public async Task ListCapacityShouldRejectPartialInventoriesButAllowDirectGetById()
     {
         using var timer = new CancellationTokenSource(TimeSpan.FromSeconds(20));
@@ -160,5 +215,27 @@ public sealed class SchemaDiscoveryTests
         await ExpectAsync(client.ListSchemasAsync(ct).AsTask(), SharpLinkErrorCode.ResourceExhausted, ct);
         var result = await client.GetSchemaAsync(id, ct);
         Check(result.Entry.ContractId == id, "Get did not match the authorized numeric contract identity.");
+
+        var variable = "SL_SCHEMA_" + Guid.NewGuid().ToString("N");
+        try
+        {
+            Environment.SetEnvironmentVariable(variable, "reader");
+            var endpoint = $"127.0.0.1:{port}";
+            var contract = id.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            using var output = new StringWriter();
+            using var errors = new StringWriter();
+            var exit = await SharpLink.Cli.Program.RunAsync(["pull", endpoint, contract, "--auth-env", variable],
+                output, errors, ct);
+            Check(exit == 0 && output.ToString().Contains("interface ISchemaDiscoveryProbe", StringComparison.Ordinal),
+                $"Pull by ID must not require space for a complete listing. {errors}");
+            output.GetStringBuilder().Clear();
+            exit = await SharpLink.Cli.Program.RunAsync(["call", endpoint, contract, "EchoAsync", "--json",
+                """{"value":37}""", "--auth-env", variable], output, errors, ct);
+            Check(exit == 0 && output.ToString().Trim() == "37", $"Direct call by ID failed. {errors}");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(variable, null);
+        }
     }
 }

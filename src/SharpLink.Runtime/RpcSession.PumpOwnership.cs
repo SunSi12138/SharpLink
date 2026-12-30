@@ -19,6 +19,19 @@ internal sealed partial class RpcSession
             ObserveTransportDispose(StartTransportDispose());
     }
 
+    // Permanent ceiling for a single ordinary frame, independent of momentary
+    // occupancy. Reverse RPC enqueues the same encoded frame on both pumps.
+    internal int NormalFramePayloadCapacity
+    {
+        get
+        {
+            var bytes = GetOrCreatePump().MaxNormalFrameBytes;
+            if (ReverseTransport is { } reverse)
+                bytes = Math.Min(bytes, reverse.Physical.GetOrCreatePump().MaxNormalFrameBytes);
+            return Math.Min(NegotiatedMaxFramePayloadBytes, bytes - ProtocolV3Constants.HeaderBytes);
+        }
+    }
+
     private SendPump GetOrCreatePump()
     {
         var pump = Volatile.Read(ref _pump);

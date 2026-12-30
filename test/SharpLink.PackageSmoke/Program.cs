@@ -152,6 +152,8 @@ public static class Program
         await RunTransportSmokeAsync(useSharedMemory: true, timeout.Token);
         await RunStaticEndpointSmokeAsync(timeout.Token);
         await RunReferencedAssemblyPackageSmokeAsync(timeout.Token);
+        await AssemblyRegistryProbe.RunAsync(FindReferenceRootingAssembly(
+            "SharpLink.ReferenceRooting.PackageClient", "SharpLink.ReferenceRooting.PackageContracts.dll"), timeout.Token);
     }
 
     private static void ConfigureZstd(SharpLinkRuntimeOptions options)
@@ -474,7 +476,7 @@ public static class Program
             await using var dynamicClient = SharpLinkClientBuilder.Create().DisableRequestTimeout()
                 .UseEndpointResolver(
                     new DelegateSharpLinkEndpointResolver(
-                        _ => ValueTask.FromResult(new SharpLinkEndpointSnapshot(1, endpoints))),
+                        _ => ValueTask.FromResult(new SharpLinkEndpointSnapshot(1, endpoints)), null),
                     SharpLinkTransportFactories.Sockets())
                 .UseLoadBalancing(SharpLinkLoadBalancingStrategy.RoundRobin)
                 .Build();
@@ -724,7 +726,7 @@ public static class Program
                 .UseAuthenticator(clientAuthenticator)
                 .AddInterceptor(clientInterceptor)
                 .UseEndpointSelector(endpointSelector)
-                .UseRetry(retryPolicy)
+                .UseRetryPolicy(retryPolicy)
                 .UseEndpointAdmission(admissionPolicy),
             "SharpLinkClientBuilder direct transport and policy SPI configuration");
 

@@ -9,7 +9,7 @@ public partial class RpcGenerator
             Bool = 1, Int32 = 2, Int64 = 3, Float64 = 4, String = 5, Bytes = 6,
             Struct = 7, Array = 8, Nullable = 9, Arguments = 10,
             Int8 = 11, UInt8 = 12, Int16 = 13, UInt16 = 14, UInt32 = 15, UInt64 = 16,
-            Float32 = 17, Enum = 18, Map = 19,
+            Float32 = 17, Enum = 18, Map = 19, Timestamp = 20, Uuid = 21,
             GeneratedStruct = 22, GeneratedClass = 23, GeneratedString = 24,
             GeneratedArray = 25, GeneratedMap = 26, GeneratedNullable = 27,
             DotNetDateTime = 28, DotNetGuid = 29, BuiltInNullable = 30
@@ -26,7 +26,8 @@ public partial class RpcGenerator
         private readonly HashSet<string> _referenced;
         private readonly Dictionary<string, SharpPackSidecarModel> _sidecars;
         private readonly List<Node> _types = [];
-        private readonly Dictionary<(string Name, bool SharpPack), int> _indices = [];
+        private readonly Dictionary<(string Name, bool SharpPack, bool GeneratedNullable), int> _indices = [];
+        private readonly List<(int Index, INamedTypeSymbol Type)> _enums = [];
         private int _nesting;
 
         internal SchemaBuilder(
@@ -57,7 +58,7 @@ public partial class RpcGenerator
                 throw new SchemaError("the schema exceeds 512 types");
 
             var depth = 1;
-            var portable = node.Portable;
+            var portable = node.Portable && (int)node.Kind is >= 1 and <= 21;
             void Include(int index)
             {
                 if (index < 0)
@@ -80,12 +81,15 @@ public partial class RpcGenerator
             return _types.Count - 1;
         }
 
-        private int Resolve(ITypeSymbol type, bool sharpPack = false)
+        private int Resolve(ITypeSymbol type, bool sharpPack = false, bool inlineFixed = false)
         {
             _cancellation.ThrowIfCancellationRequested();
             var typeName = GetTypeName(type);
             GeneratedCodecModel? factory = null;
-            if (!sharpPack)
+            // Fixed DTO members are written directly under the field tag. A
+            // standalone factory for the same CLR type (e.g. UnsafeBlit for
+            // Nullable<enum>) applies only where a codec is actually invoked.
+            if (!sharpPack && !inlineFixed)
             {
                 if (_referenced.Contains(typeName))
                     throw Unsupported(type, "the referenced codec publishes only an opaque identity");
@@ -103,7 +107,9 @@ public partial class RpcGenerator
             // (List<string> vs List<string?>), which the CLR codec identity intentionally erases.
             var name = type.WithNullableAnnotation(NullableAnnotation.None).ToDisplayString(FullyQualifiedNullableFormat)
                 .Replace("global::", "");
-            var key = (name, sharpPack);
+            // Validate the selected factory before reusing an inline node. A
+            // generated nullable wrapper has distinct framing from a fixed one.
+            var key = (name, sharpPack, factory?.Kind == GeneratedCodecKind.Nullable);
             if (_indices.TryGetValue(key, out var existing))
             {
                 if (existing < 0)
@@ -113,13 +119,16 @@ public partial class RpcGenerator
             if (++_nesting > 32)
                 throw new SchemaError("the schema exceeds 32 levels of type nesting");
             _indices.Add(key, -1);
-            var index = Add(Describe(type, name, sharpPack, factory));
+            var index = Add(Describe(type, name, sharpPack, factory, inlineFixed));
+            if (type is INamedTypeSymbol { TypeKind: TypeKind.Enum } enumeration)
+                _enums.Add((index, enumeration));
             _indices[key] = index;
             _nesting--;
             return index;
         }
 
-        private Node Describe(ITypeSymbol type, string name, bool sharpPack, GeneratedCodecModel? factory)
+        private Node Describe(ITypeSymbol type, string name, bool sharpPack, GeneratedCodecModel? factory,
+            bool inlineFixed)
         {
             Wire? primitive = type.SpecialType switch
             {
@@ -137,18 +146,21 @@ public partial class RpcGenerator
                 SpecialType.System_String => sharpPack ? Wire.String : Wire.GeneratedString,
                 SpecialType.System_DateTime => Wire.DotNetDateTime,
                 _ when name == "System.Guid" => Wire.DotNetGuid,
+                // SharpPack can copy unmanaged fields by layout, bypassing the portable codecs.
+                _ when !sharpPack && name == PortableTimestampType => Wire.Timestamp,
+                _ when !sharpPack && name == PortableUuidType => Wire.Uuid,
                 _ => null
             };
             if (primitive is { } kind)
                 return new Node(name, kind, Portable: kind is not (Wire.DotNetDateTime or Wire.DotNetGuid));
             if (type is INamedTypeSymbol { EnumUnderlyingType: { } underlying })
-                return new Node(name, Wire.Enum, Resolve(underlying, sharpPack));
+                return new Node(name, Wire.Enum, Resolve(underlying, sharpPack, inlineFixed));
 
             if (DtoAnalysisState.TryGetCollection(type, out var collection, out var element, out var key, out var value))
             {
                 if (collection == GeneratedCodecKind.Nullable)
                 {
-                    var inner = Resolve(element!, sharpPack);
+                    var inner = Resolve(element!, sharpPack, inlineFixed);
                     if (sharpPack && !element!.IsUnmanagedType)
                         throw Unsupported(type, "only aligned scalar SharpPack nullable values are supported");
                     return new Node(name, sharpPack ? Wire.Nullable :
@@ -166,10 +178,12 @@ public partial class RpcGenerator
                 if (!sharpPack && !framed &&
                     !global::SharpLink.RpcBuiltinCollectionWireCatalog.TryGet(GetTypeName(element!), out _))
                     throw Unsupported(type, "the collection has no resolved wire layout");
+                // ImmutableArray<T> uses the absent collection marker for a distinct CLR default value.
+                var portable = collection != GeneratedCodecKind.ImmutableArray;
                 if (!framed && element!.SpecialType == SpecialType.System_Byte)
-                    return new Node(name, Wire.Bytes);
+                    return new Node(name, Wire.Bytes, Portable: portable);
                 return new Node(name, framed ? Wire.GeneratedArray : Wire.Array, Resolve(element!, sharpPack),
-                    ElementNullable: IsNullablePayload(element!));
+                    ElementNullable: IsNullablePayload(element!), Portable: portable);
             }
 
             if (type is INamedTypeSymbol named)
@@ -189,8 +203,17 @@ public partial class RpcGenerator
             var fields = new List<Field>(factory.Members.Length);
             foreach (var member in factory.Members)
             {
-                var memberType = ResolveMemberType(type, member.Name);
-                fields.Add(new Field(member.Name, Resolve(memberType), member.Nullable,
+                // The factory is shared by Box<string> and Box<string?>. Read
+                // the annotation from this construction while keeping the wire plan.
+                var (symbol, memberType) = ResolveMember(type, member.Name);
+                var inlineFixed = member.Kind is GeneratedMemberKind.Fixed or GeneratedMemberKind.NullableFixed;
+                var nullable = DtoAnalysisState.IsNullable(symbol, memberType);
+                // Required null rejection is part of CodecHash. One CLR codec cannot
+                // enforce opposite policies at two uses of the same constructed DTO.
+                var rejectsNull = memberType.IsReferenceType && !nullable;
+                if (member.Required && rejectsNull != member.NonNullableReference)
+                    RequiredConflict ??= (name + "." + member.Name, rejectsNull);
+                fields.Add(new Field(member.Name, Resolve(memberType, inlineFixed: inlineFixed), nullable,
                     member.FieldId, member.Kind == GeneratedMemberKind.Complex, member.Required));
             }
             return new Node(name, factory.IsReferenceType ? Wire.GeneratedClass : Wire.GeneratedStruct, Fields: fields);
@@ -201,7 +224,7 @@ public partial class RpcGenerator
             var fields = new List<Field>(sidecar.Members.Length);
             foreach (var member in sidecar.Members)
             {
-                var memberType = ResolveMemberType(type, member.Name);
+                var (_, memberType) = ResolveMember(type, member.Name);
                 fields.Add(new Field(member.Name, Resolve(memberType, sharpPack: true), IsNullablePayload(memberType)));
             }
             return new Node(name, Wire.Struct, Fields: fields);
@@ -247,12 +270,12 @@ public partial class RpcGenerator
             return new Node(name, Wire.Struct, Fields: fields);
         }
 
-        private static ITypeSymbol ResolveMemberType(INamedTypeSymbol owner, string member)
+        private static (ISymbol Symbol, ITypeSymbol Type) ResolveMember(INamedTypeSymbol owner, string member)
         {
             var symbol = SharpPackSidecarAnalysis.FindMember(owner, member);
             if (symbol is null || GetMemberType(symbol) is not { } type)
                 throw Unsupported(owner, $"member '{member}' could not be resolved");
-            return type;
+            return (symbol, type);
         }
 
         private static SchemaError Unsupported(ITypeSymbol type, string reason)

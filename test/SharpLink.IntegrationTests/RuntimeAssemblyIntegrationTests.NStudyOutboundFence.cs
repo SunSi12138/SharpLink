@@ -128,9 +128,10 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         }
     }
 
-    private sealed class NStudyOutboundProbe(Func<NStudyWriterFrame, bool>? holdControl = null)
+    internal sealed class NStudyOutboundProbe(Func<NStudyWriterFrame, bool>? holdControl = null)
     {
         private RpcMethodRoute[]? _blockingRoutes;
+        internal Action<ReadOnlyMemory<byte>>? ObserveBatch { get; init; }
         private int _recording;
         internal bool IsRecording => Volatile.Read(ref _recording) != 0;
         internal TaskCompletionSource FlushEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -148,7 +149,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             frame.BelongsTo(Volatile.Read(ref _blockingRoutes)) || holdControl?.Invoke(frame) == true;
     }
 
-    private readonly record struct NStudyWriterFrame(
+    internal readonly record struct NStudyWriterFrame(
         ProtocolV2FrameHeader Header, RpcRouteId Route, VersionCoordinationMessage? Control)
     {
         internal bool BelongsTo(RpcMethodRoute[]? routes)
@@ -160,21 +161,33 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         }
     }
 
-    private sealed class NStudyFenceTransportFactory(IClientTransportFactory inner, NStudyOutboundProbe probe)
+    private sealed class NStudyFenceTransportFactory(
+        IClientTransportFactory inner, NStudyOutboundProbe probe, bool firstOnly = false)
         : IClientTransportFactory
     {
+        private int _observed;
         public async ValueTask<ITransportConnection> ConnectAsync(CancellationToken cancellationToken = default)
-            => new NStudyFenceConnection(await inner.ConnectAsync(cancellationToken), probe);
+        {
+            var connection = await inner.ConnectAsync(cancellationToken);
+            return firstOnly && Interlocked.Exchange(ref _observed, 1) != 0
+                ? connection : new NStudyFenceConnection(connection, probe);
+        }
 
         public ValueTask DisposeAsync() => inner.DisposeAsync();
     }
 
-    private sealed class NStudyFenceListener(IServerTransportListener inner, NStudyOutboundProbe probe)
+    internal sealed class NStudyFenceListener(
+        IServerTransportListener inner, NStudyOutboundProbe probe, bool firstOnly = false, int skip = 0)
         : IServerTransportListener
     {
+        private int _observed;
         public EndPoint? LocalEndPoint => inner.LocalEndPoint;
         public async ValueTask<ITransportConnection> AcceptAsync(CancellationToken cancellationToken = default)
-            => new NStudyFenceConnection(await inner.AcceptAsync(cancellationToken), probe);
+        {
+            var connection = await inner.AcceptAsync(cancellationToken);
+            var index = Interlocked.Increment(ref _observed) - 1;
+            return index < skip || firstOnly && index > skip ? connection : new NStudyFenceConnection(connection, probe);
+        }
         public ValueTask DisposeAsync() => inner.DisposeAsync();
     }
 
@@ -202,6 +215,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
 
         public override void Advance(int bytes)
         {
+            probe.ObserveBatch?.Invoke(_writeBuffer[..bytes]);
             if (probe.IsRecording)
             {
                 var buffer = new ReadOnlySequence<byte>(_writeBuffer[..bytes]);
@@ -211,8 +225,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                         "the real send pump supplies complete frames for this fixture");
                     var route = RpcRouteId.Invalid;
                     VersionCoordinationMessage? control = null;
-                    if (header.Type == ProtocolV2FrameType.Request &&
-                        !header.Flags.HasFlag(ProtocolV2FrameFlags.Compressed))
+                    // Compression starts after the plain v3 request route prefix.
+                    if (header.Type == ProtocolV2FrameType.Request)
                         Ensure(ProtocolV3FrameParser.TryReadRouteId(ref payload, out route), "expected a valid request route");
                     else if (header.Type == ContractBindingWire.Coordination)
                         control = ContractBindingWire.ReadCoordination(header.RequestId, payload);

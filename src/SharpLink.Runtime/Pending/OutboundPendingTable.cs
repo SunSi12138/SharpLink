@@ -32,7 +32,19 @@ internal readonly record struct PendingCallCompletion(
     PendingCallCompletionReason Reason,
     IStreamDispatcher? Dispatcher,
     Exception? Exception,
-    bool RequestPublished);
+    bool RequestPublished,
+    ushort? FailedInput = null)
+{
+    // Before publication a stream may not have a route yet. Only its captured
+    // physical rental can receive the result. GoAway rejects the whole request
+    // even if a duplex producer has already started.
+    internal static bool RequiresStreamAbort(PendingCallCompletionReason reason, bool published, PendingCallKind kind)
+        => reason != PendingCallCompletionReason.ConsumerAbandoned &&
+           (!published || (kind == PendingCallKind.DuplexStreaming && reason == PendingCallCompletionReason.SendFailure) ||
+               reason is PendingCallCompletionReason.GoAway or
+               PendingCallCompletionReason.InvalidClientInput or PendingCallCompletionReason.StreamDecodeFailure or
+               PendingCallCompletionReason.UserCancellation or PendingCallCompletionReason.DeadlineExceeded);
+}
 
 // A direct invocation hands its counter to the operation before publishing a slot.
 // Only the terminal winner may release it after publication.
@@ -58,6 +70,7 @@ internal interface IPendingCallOwner
     void OnResponseStreamCompleted(
         in PendingCallCompletion completion, long dispatcherGeneration, StreamLocalAbortResult localAbort)
         => OnPendingCallCompleted(in completion);
+    bool DeferProducerCancellationCallbacks => false;
     void OnProducerCancellationCallbackFailed(Exception exception);
 
     void OnDeadlineCompletionFailed(Exception exception)
@@ -114,8 +127,8 @@ internal sealed partial class OutboundPendingTable : IDisposable, IRequestEmissi
     private readonly object _slotsInitializationGate = new();
     // The two references can only point to the same array. _slots is published
     // after the inline cell is empty and can no longer accept new calls.
-    private PageEntry[]? _slots;
-    private PageEntry[]? _transitionSlots;
+    private PageGroup?[]? _slots;
+    private PageGroup?[]? _transitionSlots;
     private PendingCall? _inlineSlot;
     private long _inlineRequestId;
     private readonly IRpcCodecProvider _codecProvider;
@@ -646,26 +659,42 @@ internal sealed partial class OutboundPendingTable : IDisposable, IRequestEmissi
         return NextRequestId();
     }
 
+    private sealed record GoAwayBound(ulong LastAccepted, SharpLinkException Reason);
+    private GoAwayBound? _goAway;
+
+    // One session reader publishes the bound. Earlier reservations may still
+    // enter OnRegistered after this scan has passed their page.
+    internal void ApplyGoAway(ulong lastAccepted, SharpLinkException reason)
+    {
+        var bound = new GoAwayBound(lastAccepted, reason);
+        if (Volatile.Read(ref _goAway) is { } previous && previous.LastAccepted < lastAccepted)
+            throw ProtocolV2FrameParser.Violation("GoAway cannot increase the accepted request bound.");
+        Interlocked.Exchange(ref _goAway, bound);
+        FailPendingRequests(reason, bound);
+    }
+
     public void FailAllPendingRequests(Exception exception)
+        => FailPendingRequests(exception, null);
+
+    private void FailPendingRequests(Exception exception, GoAwayBound? bound)
     {
         ArgumentNullException.ThrowIfNull(exception);
         List<Exception>? failures = null;
         var slots = Volatile.Read(ref _slots);
         if (slots is null)
         {
-            FailPendingSlot(ref _inlineSlot, exception, ref failures);
+            FailPendingSlot(ref _inlineSlot, exception, ref failures, bound);
             slots = Volatile.Read(ref _transitionSlots);
         }
         if (slots is not null)
         {
-            for (var index = 0; index < slots.Length; index++)
+            var index = -1;
+            while (TryPinNextPage(slots, ref index, out var cells))
             {
-                if (!TryPinForScan(ref _pagePins[index]))
-                    continue;
                 try
                 {
-                    foreach (ref var cell in slots[index].Cells!.AsSpan())
-                        FailPendingSlot(ref cell, exception, ref failures);
+                    foreach (ref var cell in cells.AsSpan())
+                        FailPendingSlot(ref cell, exception, ref failures, bound);
                 }
                 finally { ReleasePageDuringDrain(index, ref failures); }
             }
@@ -674,15 +703,16 @@ internal sealed partial class OutboundPendingTable : IDisposable, IRequestEmissi
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void FailPendingSlot(ref PendingCall? slot, Exception exception, ref List<Exception>? failures)
+    private void FailPendingSlot(ref PendingCall? slot, Exception exception, ref List<Exception>? failures,
+        GoAwayBound? bound, long? expectedId = null)
     {
-        if (TryTakeTransportFailure(ref slot, expectedId: null, out var call, out var deadlineExpired, ref failures))
+        if (TryTakeTransportFailure(ref slot, expectedId, out var call, out var deadlineExpired, ref failures, bound))
         {
             CompleteTransportFailureCall(
                 call!,
                 deadlineExpired
                     ? PendingCallCompletionReason.DeadlineExceeded
-                    : PendingCallCompletionReason.ConnectionClosed,
+                    : bound is null ? PendingCallCompletionReason.ConnectionClosed : PendingCallCompletionReason.GoAway,
                 deadlineExpired ? null : exception,
                 ref failures);
         }

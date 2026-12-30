@@ -25,7 +25,7 @@ public sealed class SharpLinkClientRetryOutcomeReuseTests
             {
                 builder.UseTimeProvider(provider);
                 ConfigureRetry(builder, RetryOptions(3, TimeSpan.Zero));
-                builder.UseRetry(retryPolicy);
+                builder.UseRetryPolicy(retryPolicy);
                 builder.UseEndpointAdmission(admission);
             });
         await client.ConnectAsync();
@@ -94,7 +94,7 @@ public sealed class SharpLinkClientRetryOutcomeReuseTests
             Endpoint("retry-pooled-outcome", 5001), transport, builder =>
             {
                 ConfigureRetry(builder, RetryOptions(2, TimeSpan.Zero));
-                builder.UseRetry(retry);
+                builder.UseRetryPolicy(retry);
             });
         await client.ConnectAsync();
         var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);

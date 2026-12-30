@@ -158,7 +158,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         }
     }
 
-    private sealed class ControlledDynamicAssemblyClient : SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient, IDynamicAssemblyRegistrationInspector
+    private sealed class ControlledDynamicAssemblyClient : SharpLink.Testing.UnobservedClientLifecycle,
+        ISharpLinkClient, ISharpLinkAssemblyRegistry, IDynamicAssemblyRegistrationInspector
     {
         private readonly Lock _gate = new();
         private readonly HashSet<Assembly> _registeredAssemblies = new(ReferenceEqualityComparer.Instance);
@@ -327,24 +328,6 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             => ValueTask.FromResult(new SharpLinkHealthCheckResult(SharpLinkHealthStatus.Ready));
 
         public TContract Get<TContract>() where TContract : IService => throw new NotSupportedException();
-
-
-
-        public SharpLinkAssemblyRegistrationResult RegisterAssembly(Assembly assembly)
-            => throw new NotSupportedException();
-
-        public ValueTask<SharpLinkAssemblyUnregisterResult> UnregisterAssemblyAsync(
-            Assembly assembly,
-            TimeSpan gracefulTimeout,
-            CancellationToken cancellationToken = default)
-            => throw new NotSupportedException();
-
-        public ValueTask<SharpLinkAssemblyReplacementResult> ReplaceAssemblyAsync(
-            Assembly oldAssembly,
-            Assembly newAssembly,
-            TimeSpan gracefulTimeout,
-            CancellationToken cancellationToken = default)
-            => throw new NotSupportedException();
 
         public ValueTask DisposeAsync() => StopAsync();
 

@@ -2,7 +2,7 @@ using System.Reflection;
 
 namespace SharpLink.Client;
 
-internal sealed partial class SharpLinkClient
+internal sealed partial class SharpLinkClient : ISharpLinkAssemblyRegistry
 {
     public SharpLinkAssemblyRegistrationResult RegisterAssembly(Assembly assembly)
         => _assemblyRegistry.RegisterAssembly(assembly);

@@ -46,8 +46,15 @@ internal sealed partial class StreamManager
 
         internal bool PeerTerminalReceived => (Volatile.Read(ref _signals) & PeerTerminal) != 0;
 
-        internal void MarkPeerTerminalReceived()
-            => Interlocked.Or(ref _signals, PeerTerminal);
+        internal bool MarkPeerTerminalReceived()
+            => (Interlocked.Or(ref _signals, PeerTerminal) & PeerTerminal) == 0;
+
+        internal bool HasOtherDispatches => (Volatile.Read(ref _state) & CountMask) > 1;
+
+        // The caller still owns one lookup. Its release or a later release
+        // will see the callback, even if the other ingress has just finished.
+        internal void DeferPeerTerminal(Action publish)
+            => GetOrCreateCompletions().SetPendingPeerTerminal(publish);
 
         public bool TryClaimCancellation()
             => (Interlocked.Or(ref _signals, CancellationClaimed) & CancellationClaimed) == 0;
@@ -80,7 +87,9 @@ internal sealed partial class StreamManager
             var state = Interlocked.Decrement(ref _state);
             if ((state & CountMask) == CountMask)
                 throw new InvalidOperationException("Stream dispatcher lease underflowed.");
-            if ((state & ClosedMask) != 0 && (state & CountMask) == 0)
+            if (state == 0)
+                Volatile.Read(ref _completions)?.PublishPendingPeerTerminal(this);
+            else if (state == ClosedMask)
                 FinishLastDispatch();
         }
 
@@ -89,7 +98,7 @@ internal sealed partial class StreamManager
             var signaled = false;
             try
             {
-                Volatile.Read(ref _completions)?.SignalDispatchesDrained();
+                Volatile.Read(ref _completions)?.SignalClosedAndDrained();
                 signaled = true;
             }
             finally
@@ -191,8 +200,27 @@ internal sealed partial class StreamManager
             private int _dispatchesDrainedSignaled;
             private int _detachedSignaled;
             private Action? _afterDispatchesDrained;
+            private Action? _pendingPeerTerminal;
             private TaskCompletionSource? _dispatchesDrainedCompletion;
             private TaskCompletionSource? _detachedCompletion;
+
+            internal void SetPendingPeerTerminal(Action publish)
+                => Volatile.Write(ref _pendingPeerTerminal, publish);
+
+            internal void PublishPendingPeerTerminal(DispatcherEntry entry)
+            {
+                // A release that observed zero before the callback was installed
+                // can resume late. Confirm idle *after* observing the callback.
+                if (Volatile.Read(ref _pendingPeerTerminal) is not null && !entry.HasActiveDispatches)
+                    Interlocked.Exchange(ref _pendingPeerTerminal, null)?.Invoke();
+            }
+
+            internal void SignalClosedAndDrained()
+            {
+                // A concurrent local removal took responsibility for this route.
+                Volatile.Write(ref _pendingPeerTerminal, null);
+                SignalDispatchesDrained();
+            }
 
             internal void SignalDispatchesDrained()
             {

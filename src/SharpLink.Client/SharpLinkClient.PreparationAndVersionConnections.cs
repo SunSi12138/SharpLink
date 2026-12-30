@@ -100,9 +100,21 @@ internal sealed partial class SharpLinkClient
         return ready;
     }
 
-    private static SharpLinkException CreatePreparedBindingCapacityError()
-        => SharpLinkResourceExhaustion.Create(SharpLinkResourceExhaustion.PreparedBindingCapacity,
-            $"The connection's {ContractBindingWire.BindingLimit} prepared binding slots are occupied.");
+    private static SharpLinkException CreatePreparedBindingCapacityError(RpcSession session, int methodCount)
+    {
+        // Full carries no reason on the wire. Report locally provable limits
+        // without inferring the server's slot occupancy or configured quota.
+        var bytes = ContractBindingWire.AckBytes + (long)ContractBindingWire.MethodRouteBytes * methodCount;
+        var message = methodCount > ContractBindingWire.MaxMethodRoutes
+            ? $"The local contract declares {methodCount} methods, exceeding the BindAck limit of " +
+                $"{ContractBindingWire.MaxMethodRoutes} routes."
+            : bytes > session.NegotiatedMaxFramePayloadBytes
+                ? $"A BindAck for {methodCount} methods requires {bytes} bytes, exceeding the negotiated " +
+                    $"frame payload limit of {session.NegotiatedMaxFramePayloadBytes} bytes."
+                : "The server could not grant this binding. Check binding slots, method route capacity, " +
+                    "the BindAck frame limit and the server send queue.";
+        return SharpLinkResourceExhaustion.Create(SharpLinkResourceExhaustion.PreparedBindingCapacity, message);
+    }
 
     internal Task<bool> ReleasePreparedContractAsync(long contract, CancellationToken ct)
     {

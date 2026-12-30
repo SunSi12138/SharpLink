@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify isolated 4.0 and historical package self-pairs, mixed wire rejection and generated ABI admission."""
+"""Verify isolated 4.1 and historical package self-pairs, mixed wire compatibility and generated ABI admission."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -19,8 +19,8 @@ from zipfile import ZipFile
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "test/fixtures/protocol-v2-cross-version"
 ABI_HOST = ROOT / "test/fixtures/protocol-v2-abi-host"
-BASELINE = "3.3.0"
-ROLES = {"baseline": BASELINE, "v32": "3.2.0", "previous": "3.1.0", "compatible": "3.0.0", "legacy": "2.0.3"}
+BASELINE = "4.0.0"
+ROLES = {"baseline": BASELINE, "v33": "3.3.0", "v32": "3.2.0", "previous": "3.1.0", "compatible": "3.0.0", "legacy": "2.0.3"}
 # Cross-check the version ledger with the actual release commits before fetching packages.
 PUBLISHED = {
     "2.0.3": "4f9295ffb37ce68985051c11bfd9afc0e23166f3",
@@ -28,6 +28,7 @@ PUBLISHED = {
     "3.1.0": "de394a5bc5ab996c6d53462eb5f6a56d641cd5c5",
     "3.2.0": "c549dbce3131400aa7c4e2de63ee7b5656efea59",
     "3.3.0": "a21e0a4ef2da74cc54bdf19fa9ed173e3b34b867",
+    "4.0.0": "ecf26a620201269f0486ecd824269093049faa6b",
 }
 ABI = "sharplink-4.0-api6-route64-schema-v1"
 OLD_ABI = {
@@ -112,6 +113,9 @@ def build(folder, feed, version, manifest, deps, *, host=False):
     project = folder / "Fixture.csproj"
     shutil.copyfile(FIXTURE / "SharpLink.ProtocolV2CrossVersion.csproj", project)
     shutil.copyfile((ABI_HOST if host else FIXTURE) / "Program.cs", folder / "Program.cs")
+    # Compile the same discoverable contract into both API 6 binaries, never into the ABI host.
+    if not host and version in (BASELINE, "4.1.0"):
+        shutil.copyfile(ROOT / "eng/package-pairs/SchemaProbe.cs", folder / "SchemaProbe.cs")
     # The assembly simple name is part of RpcAssemblyHash. Only the packages change
     # between peers, while their build directories and global caches remain distinct.
     assembly = "Check.AbiHost" if host else "Check.Contracts"
@@ -181,7 +185,23 @@ def run_client(client, port, rejection):
         return result
 
 
-def verify_pair(server, client, *, rejection=None):
+def verify_capabilities(line, profile):
+    prefix = "CAPABILITIES "
+    require(line.startswith(prefix), "Missing negotiated capability evidence")
+    flags = set(line[len(prefix):].split(", "))
+    common = {"Metadata", "Compression", "FlowControl", "HealthCheck", "CancellationReason",
+              "ContractManifest", "SessionRefresh", "PeerBidirectionalRpc"}
+    require({"ContractManifest", "FlowControl"} <= flags, "Expected negotiated v3 capabilities")
+    if profile == "4.0":
+        # A 4.0 client renders unknown flag combinations as decimal strings.
+        # Fail closed on those as well as on any named 4.1-only capability.
+        require(flags <= common, f"Unexpected capabilities in a 4.0 session: {flags - common}")
+    else:
+        require(profile == "4.1" and {"GoAwayRequestBound", "BootstrapBindWindow"} <= flags,
+                "Expected the 4.1 GoAway bound and bootstrap Bind window on TCP")
+
+
+def verify_pair(server, client, *, rejection=None, profile=None):
     require(rejection in (None, "v2-server", "v3-server"), "Unknown rejection direction")
     print(f"server={server} client={client} rejection={rejection}", flush=True)
     mode = "reject-server" if rejection else "server"
@@ -204,7 +224,11 @@ def verify_pair(server, client, *, rejection=None):
                 require(peer.returncode == 12 and peer.stdout.splitlines() == [f"CONNECT_REJECT {expected}"],
                         "Expected a version-specific connection rejection")
             else:
-                require(peer.returncode == 0 and peer.stdout.splitlines() == ["CONNECT_OK", "CLIENT_PASS"],
+                lines = peer.stdout.splitlines()
+                if profile is not None:
+                    require(len(lines) == 3, "Expected negotiated capability evidence")
+                    verify_capabilities(lines.pop(1), profile)
+                require(peer.returncode == 0 and lines == ["CONNECT_OK", "CLIENT_PASS"],
                         "Expected a successful connection and all five RPCs")
         finally:
             if process.poll() is None:
@@ -215,16 +239,17 @@ def verify_abi(host, plugin, version, candidate):
     abi = subprocess.run([DOTNET, host, plugin, version, candidate], stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, timeout=20, **TEXT)
     print(f"ABI exit={abi.returncode}\n{abi.stdout}")
-    if version == candidate:
-        expected = f"ABI Registered {candidate} {ABI}"
+    if version in (BASELINE, candidate):
+        schema = "original portable=False" if version == BASELINE else "enriched portable=True"
+        expected = [f"ABI Registered {version} {ABI}", f"ABI Schema {version} {schema} rpc=42"]
     else:
         require(version in ROLES.values(), f"Unknown historical version {version}")
         api, identity = OLD_ABI[version.split(".")[0]]
-        expected = (f"ABI IncompatibleManifest: Manifest compatibility mismatch: API {api}/6, Protocol 2/3, "
+        expected = [f"ABI IncompatibleManifest: Manifest compatibility mismatch: API {api}/6, Protocol 2/3, "
                     f"ABI '{identity}'/{ABI}, Generator '{version}'. "
                     "Action: delete stale generated outputs, then regenerate and rebuild this assembly "
-                    "with the SharpLink SDK version that matches the current Runtime.")
-    require(abi.returncode == 0 and abi.stdout.splitlines() == [expected],
+                    "with the SharpLink SDK version that matches the current Runtime."]
+    require(abi.returncode == 0 and abi.stdout.splitlines() == expected,
             f"Expected exact generated ABI decision for {version} on {candidate}")
 
 
@@ -234,7 +259,7 @@ def published_inputs(args, ledger):
     require(before["version"] == BASELINE and re.fullmatch("[a-f0-9]{40}", commit)
             and commit == PUBLISHED[BASELINE],
             f"Expected the signed {BASELINE} baseline and its own published source commit")
-    require(ledger["release"] == "4.0.0", "Expected the stable 4.0.0 candidate")
+    require(ledger["release"] == "4.1.0", "Expected the stable 4.1.0 candidate")
     inputs = []
     for role, version in ROLES.items():
         directory = getattr(args, role, None)
@@ -251,13 +276,17 @@ def verify_signatures(directory, inventory):
 
 def exercise(current, host, published, candidate):
     require(set(published) == set(ROLES.values()), "Incomplete historical package matrix")
-    verify_pair(current, current)
+    verify_pair(current, current, profile="4.1")
     verify_abi(host, current, candidate, candidate)
-    for peer in published.values():
-        verify_pair(peer, peer)
     for version, peer in published.items():
-        verify_pair(peer, current, rejection="v2-server")
-        verify_pair(current, peer, rejection="v3-server")
+        verify_pair(peer, peer, profile="4.0" if version == BASELINE else None)
+    for version, peer in published.items():
+        if version == BASELINE:
+            verify_pair(peer, current, profile="4.0")
+            verify_pair(current, peer, profile="4.0")
+        else:
+            verify_pair(peer, current, rejection="v2-server")
+            verify_pair(current, peer, rejection="v3-server")
         verify_abi(host, peer, version, candidate)
 
 
@@ -303,7 +332,8 @@ def main():
         exercise(current, host, peers, candidate)
     print(f"{label}: {candidate} self-pair passed")
     for version in published:
-        print(f"{label}: {version} self-pair passed, both mixed directions and generated ABI rejected")
+        decision = "accepted" if version == BASELINE else "rejected"
+        print(f"{label}: {version} self-pair passed, both mixed directions and generated ABI {decision}")
 
 
 if __name__ == "__main__":

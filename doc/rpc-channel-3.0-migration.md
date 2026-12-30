@@ -10,6 +10,8 @@
 
 ## 手写 Manifest 或 Stub 迁移到 API 5
 
+> 下文记录 3.0 的迁移步骤。当前的 `IRpcStub` 只要求实现 `TryPrepareMethod`。删除手写的 `IRpcStub.InterfaceHash` 显式实现，改从所属契约的 `SharpLinkGeneratedContractDescriptor.ContractId` 读取标识。已解析的方法使用 `method.Descriptor.ContractId`。
+
 使用 SDK 生成代理和 Stub 的项目只需重新生成。只有自行实现这些接口，才需要同步调整以下三处：
 
 1. **Manifest：让代理绑定契约，让方法携带完整描述符。** `SharpLinkGeneratedContractDescriptor` 第六项 `ProxyFactory` 现在是 `Func<IRpcContractChannel, IRpcCodecProvider, object>`；用传入的契约通道构造代理，第七项 `StubFactory` 不变。`SharpLinkGeneratedMethodDescriptor` 改用五参数 `new SharpLinkGeneratedMethodDescriptor(name, requestSchema, responseSchema, fingerprint, invocation)`。`MethodId`、`Kind` 和 `SupportsCancellation` 从 `Invocation` 派生，仍可读取，不再单独设置。正式 2.0.3/API 4 的七参数构造没有 `Invocation`；第八参数仅存在于未发布的早期 API 5 草案。不要用旧参数填造缺失的调用事实。见[当前 Manifest 声明](../src/SharpLink.Abstractions/SharpLinkGeneratedAssemblyManifest.cs)。

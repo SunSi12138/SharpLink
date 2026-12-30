@@ -1,7 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
-using SharpLink.Abstractions;
-using K = SharpLink.Abstractions.SchemaTypeKind;
+using SharpLink.Schema;
+using K = SharpLink.Schema.SchemaTypeKind;
 
 namespace SharpLink.Cli;
 
@@ -22,12 +22,18 @@ internal sealed partial class ContractSource
         }
     }
 
-    private Payload Resolve(int index)
+    private Payload Resolve(int index, bool taggedNullableFixed = false)
     {
+        var type = schema.Types[index];
+        // The native generator inlines a fixed enum member without selecting
+        // a standalone Nullable<T> codec. Its schema can still say BuiltInNullable.
+        // Guard each use before consulting the cache, including a later root
+        // or collection element that shares the member's type index.
+        if (type.Kind == K.BuiltInNullable && schema.Types[type.ElementTypeIndex].Kind == K.Enum)
+            Require(taggedNullableFixed, "Inconsistent nullable codec.");
         if (_payloads.TryGetValue(index, out var known))
             return known;
 
-        var type = schema.Types[index];
         var payload = type.Kind switch
         {
             K.Bool => Scalar("bool", "bool", 1, "bool1"),
@@ -41,6 +47,13 @@ internal sealed partial class ContractSource
             K.UInt64 => Scalar("ulong", "u64", 8),
             K.Float32 => Scalar("float", "f32", 4),
             K.Float64 => Scalar("double", "f64", 8),
+            // Portable scalars use their codec for arguments and generated collection elements.
+            K.Timestamp => Scalar("global::SharpLink.Abstractions.PortableTimestamp",
+                "timestamp-utc-ticks-le", 8, inline: false) with
+            { Physical = null },
+            K.Uuid => Scalar("global::SharpLink.Abstractions.PortableUuid",
+                "uuid-rfc4122", 16, inline: false) with
+            { Physical = null },
             K.DotNetGuid => Scalar("global::System.Guid", "guid", 16, "guid128"),
             K.DotNetDateTime => Scalar("global::System.DateTime", "datetime", 8, "datetime64", inline: false),
             K.GeneratedString => new Payload("string", "string",
@@ -48,6 +61,8 @@ internal sealed partial class ContractSource
             K.BuiltInNullable or K.GeneratedNullable => Nullable(type),
             K.GeneratedMap => Dictionary(type),
             K.Bytes or K.Array or K.GeneratedArray => Collection(type),
+            K.Struct => Sidecar(index, type),
+            K.Enum => Enumeration(index, type),
             K.GeneratedClass or K.GeneratedStruct => Dto(type),
             _ => throw new InvalidDataException($"No verified C# declaration for schema kind {type.Kind}.")
         };
@@ -69,7 +84,9 @@ internal sealed partial class ContractSource
     {
         var item = Resolve(type.ElementTypeIndex);
         var builtin = type.Kind == K.BuiltInNullable;
-        Require(!item.Reference && !item.NullableValue && builtin == (item.Fixed is not null),
+        var enumeration = schema.Types[type.ElementTypeIndex].Kind == K.Enum;
+        Require(!item.Reference && !item.NullableValue &&
+            (enumeration ? item.Fixed is not null : builtin == (item.Fixed is not null)),
             "Inconsistent nullable codec.");
         var codec = builtin ? Hash(["codec/v1", "nullable", item.Codec])
             : Hash(["codec/v1", "collection", "Nullable", item.Codec]);
@@ -122,7 +139,8 @@ internal sealed partial class ContractSource
         var managed = false;
         foreach (var field in type.Fields!.OrderBy(f => f.FieldId))
         {
-            var payload = Resolve(field.TypeIndex);
+            var payload = Resolve(field.TypeIndex,
+                taggedNullableFixed: field.IsNullable && !field.IsLengthDelimited);
             managed |= payload.Reference || payload.ManagedStruct;
             var kind = payload.Fixed is not null ? payload.NullableValue ? "NullableFixed" : "Fixed"
                 : payload.Source == "string" ? "String" : "Complex";

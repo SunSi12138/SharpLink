@@ -184,6 +184,51 @@ public class ProtocolV2NegotiatorTests
     }
 
     [Test]
+    public void GoAwayRequestBoundRequiresBilateralSupport()
+    {
+        var current = ProtocolV2ContractManifestNegotiation.CreateImplementedPolicy(8192, 2048, 4096, []);
+        var legacy = CreatePolicy(ProtocolV2Capabilities.ContractManifest);
+        Check(current, current, true);
+        Check(legacy, current, false);
+        Check(current, legacy, false);
+
+        static void Check(ProtocolV2NegotiationPolicy dialer, ProtocolV2NegotiationPolicy listener, bool expected)
+        {
+            var offer = ProtocolV2Negotiator.CreateClientOffer(dialer, ProtocolV2Capabilities.ContractManifest, default);
+            var server = ProtocolV2Negotiator.NegotiateServer(offer, listener);
+            var client = ProtocolV2Negotiator.ValidateServerResponse(offer, server.Response, dialer);
+            Ensure(offer.RequiredCapabilities == ProtocolV2Capabilities.ContractManifest &&
+                client.Capabilities == server.Options.Capabilities &&
+                ((client.Capabilities & ProtocolV2Capabilities.GoAwayRequestBound) != 0) == expected,
+                "A legacy peer must be able to omit the optional GoAway bound.");
+        }
+    }
+
+    [Test]
+    public void BootstrapBindWindowNeedsTwoSupportingEndpointsWithoutPeerRpc()
+    {
+        var socket = ProtocolV2ContractManifestNegotiation.CreateImplementedPolicy(
+            8192, 2048, 4096, [], enableBootstrapBindWindow: true);
+        var serial = ProtocolV2ContractManifestNegotiation.CreateImplementedPolicy(8192, 2048, 4096, []);
+        var peer = ProtocolV2ContractManifestNegotiation.CreateImplementedPolicy(
+            8192, 2048, 4096, [], enablePeerRpc: true, enableBootstrapBindWindow: true);
+        var legacy = CreatePolicy(ProtocolV2Capabilities.ContractManifest);
+        var policies = new[] { (socket, true), (serial, false), (peer, false), (legacy, false) };
+        foreach (var (dialer, offerWindow) in policies)
+            foreach (var (listener, acceptWindow) in policies)
+            {
+                var offer = ProtocolV2Negotiator.CreateClientOffer(dialer, ProtocolV2Capabilities.ContractManifest, default);
+                var server = ProtocolV2Negotiator.NegotiateServer(offer, listener);
+                var client = ProtocolV2Negotiator.ValidateServerResponse(offer, server.Response, dialer);
+                Ensure(offer.RequiredCapabilities == ProtocolV2Capabilities.ContractManifest &&
+                    client.Capabilities == server.Options.Capabilities &&
+                    ((client.Capabilities & ProtocolV2Capabilities.BootstrapBindWindow) != 0) ==
+                        (offerWindow && acceptWindow),
+                    "Only two opt-in endpoints may use ordered bootstrap windows.");
+            }
+    }
+
+    [Test]
     public void VersionPolicyDeferralRequiresBilateralNegotiation()
     {
         var current = ProtocolV2ContractManifestNegotiation.CreateImplementedPolicy(
@@ -471,22 +516,25 @@ public class ProtocolV2NegotiatorTests
     }
 
     [Test]
-    public void ServerResultShouldValidateToEquivalentClientSnapshot()
+    [Arguments(false)]
+    [Arguments(true)]
+    public void ServerResultShouldValidateToEquivalentClientSnapshot(bool portableOnly)
     {
         var clientProviders = Bindings("client-only", "shared");
         var serverProviders = Bindings("server-only", "shared");
-        var offeredCapabilities = RpcSessionProtocolRules.RecognizedCapabilities;
+        var offeredCapabilities = MaximalOffer(portableOnly);
         var offer = new ProtocolV2HandshakeRequest(
             ProtocolV3Constants.MinorVersion,
             offeredCapabilities,
-            ProtocolV2Capabilities.Metadata | ProtocolV2Capabilities.FlowControl,
+            ProtocolV2Capabilities.Metadata | ProtocolV2Capabilities.FlowControl |
+                (offeredCapabilities & ProtocolV2Capabilities.PortableOnly),
             16384,
             8192,
             16384,
             new byte[] { 7, 8 },
             clientProviders.Select(static binding => binding.WireProfile).ToArray());
         var serverPolicy = CreatePolicy(
-            offeredCapabilities,
+            RpcSessionProtocolRules.RecognizedCapabilities,
             serverProviders,
             minorVersion: ProtocolV3Constants.MinorVersion,
             maxFramePayloadBytes: 8192,
@@ -501,6 +549,7 @@ public class ProtocolV2NegotiatorTests
             clientPolicy);
 
         Ensure(server.Options.ProtocolMinorVersion == client.ProtocolMinorVersion &&
+               server.Options.Capabilities == offeredCapabilities &&
                server.Options.Capabilities == client.Capabilities &&
                server.Options.MaxFramePayloadBytes == client.MaxFramePayloadBytes &&
                server.Options.StreamReceiveWindowBytes == client.StreamReceiveWindowBytes &&
@@ -520,14 +569,16 @@ public class ProtocolV2NegotiatorTests
     }
 
     [Test]
-    public void RepeatedInputsShouldProduceEquivalentResultsAndErrors()
+    [Arguments(false)]
+    [Arguments(true)]
+    public void RepeatedInputsShouldProduceEquivalentResultsAndErrors(bool portableOnly)
     {
         var clientProviders = Bindings("client-only", "shared");
         var serverProviders = Bindings("server-only", "shared");
-        var offer = CreateOffer(
-            RpcSessionProtocolRules.RecognizedCapabilities,
+        var offer = ProtocolV2Negotiator.CreateClientOffer(
+            CreatePolicy(MaximalOffer(portableOnly), clientProviders),
             ProtocolV2Capabilities.Metadata,
-            clientProviders);
+            ReadOnlyMemory<byte>.Empty);
         var policy = CreatePolicy(
             RpcSessionProtocolRules.RecognizedCapabilities,
             serverProviders,
@@ -538,8 +589,9 @@ public class ProtocolV2NegotiatorTests
         var first = ProtocolV2Negotiator.NegotiateServer(offer, policy);
         var second = ProtocolV2Negotiator.NegotiateServer(offer, policy);
 
-        Ensure(first.Response == second.Response,
-            "the same offer and policy must produce the same wire response");
+        Ensure(first.Response == second.Response &&
+               first.Response.NegotiatedCapabilities == MaximalOffer(portableOnly),
+            "the same offer and policy must produce the same wire response with every offered capability");
         Ensure(first.Options.ProtocolMinorVersion == second.Options.ProtocolMinorVersion &&
                first.Options.Capabilities == second.Options.Capabilities &&
                first.Options.MaxFramePayloadBytes == second.Options.MaxFramePayloadBytes &&
@@ -561,6 +613,24 @@ public class ProtocolV2NegotiatorTests
 
         Ensure(firstFailure.Code == secondFailure.Code && firstFailure.Message == secondFailure.Message,
             "the same invalid offer and policy must produce the same structured error");
+    }
+
+    // A listener may support both profiles. A dialer must choose one, even in a full-capability test.
+    private static ProtocolV2Capabilities MaximalOffer(bool portableOnly) =>
+        RpcSessionProtocolRules.RecognizedCapabilities & ~(portableOnly
+            ? ProtocolV2Capabilities.DotNetExtensions | ProtocolV2Capabilities.PeerBidirectionalRpc
+            : ProtocolV2Capabilities.PortableOnly);
+
+    [Test]
+    public void AllRecognizedCapabilitiesCannotBeCombinedInOneOffer()
+    {
+        var providers = Bindings("shared");
+        var policy = CreatePolicy(RpcSessionProtocolRules.RecognizedCapabilities, providers);
+        var offer = CreateOffer(RpcSessionProtocolRules.RecognizedCapabilities,
+            ProtocolV2Capabilities.Metadata, providers);
+        var error = CaptureSharpLinkException(() => ProtocolV2Negotiator.NegotiateServer(offer, policy));
+        Ensure(error.Code == SharpLinkErrorCode.ProtocolViolation,
+            "a contradictory offer must not silently disable the strict profile");
     }
 
     private static ProtocolV2HandshakeRequest CreateOffer(

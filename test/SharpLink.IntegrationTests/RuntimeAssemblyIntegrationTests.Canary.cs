@@ -104,34 +104,17 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 "both endpoints register the shared contract");
             var proxy = CreatePreparedGeneratedProxy(client, contracts.ContractType);
             var weak = await ExerciseCanaryAsync(server, client, contracts, candidate, proxy, watchCatalog, ct);
-            for (var attempt = 0; weak.IsAlive && attempt < 30; attempt++)
-            {
-                GC.Collect();
-                GC.WaitForPendingFinalizers();
-                GC.Collect();
-                if (weak.IsAlive)
-                    await Task.Delay(25, ct);
-            }
-            Ensure(!weak.IsAlive, "the primary ALC is collectible while the candidate serves the same proxy");
+            await VerifyCanaryCollectionAsync(weak, ct);
             Ensure(await InvokeValueTaskAsync<int>(proxy.Service, contracts.ContractType, "UnaryAsync", 5, ct) == 6,
                 "the promoted binding still works after collection");
 
-            var discardContext = new SharedContractServiceLoadContext(contracts.ContractAssembly);
-            try
-            {
-                var discarded = discardContext.LoadFromAssemblyPath(path);
-                var original = NStudyClientSession(client).CapturePreparedBinding(proxy.ContractId);
-                Ensure((await server.StageCanaryAsync(candidate, discarded)).Succeeded &&
-                       await client.PrepareCanaryAsync(proxy.ContractId, new SharpLinkWeightedGenerationRouter(), ct),
-                    "the promoted binding can be paired with another generation");
-                Ensure(await client.DiscardCanaryAsync(proxy.ContractId, ct) &&
-                       (await server.UnregisterAssemblyAsync(discarded, TimeSpan.FromSeconds(5), ct)).ReferencesReleased,
-                    "an abandoned candidate is released without retiring the primary");
-                Ensure(NStudyClientSession(client).CapturePreparedBinding(proxy.ContractId) == original &&
-                       await InvokeValueTaskAsync<int>(proxy.Service, contracts.ContractType, "UnaryAsync", 6, ct) == 7,
-                    "discard preserves the original grant");
-            }
-            finally { discardContext.Unload(); }
+            var original = NStudyClientSession(client).CapturePreparedBinding(proxy.ContractId);
+            var discarded = await DiscardCollectibleCandidateAsync(server, client, contracts.ContractAssembly,
+                candidate, proxy, ct);
+            await VerifyCanaryCollectionAsync(discarded, ct);
+            Ensure(NStudyClientSession(client).CapturePreparedBinding(proxy.ContractId) == original &&
+                   await InvokeValueTaskAsync<int>(proxy.Service, contracts.ContractType, "UnaryAsync", 6, ct) == 7,
+                "discard preserves the original grant even after candidate collection");
         }
         finally { candidateContext.Unload(); }
     }

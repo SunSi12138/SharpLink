@@ -4,7 +4,19 @@ SharpLink keeps desired session configuration separate from active-session mutat
 
 ## Publication and rollout intent
 
-`ISharpLinkServer.PublishDesiredSessionAsync(...)` is the throwing convenience API. `TryPublishDesiredSessionAsync(...)` is the canonical structured control-plane path when lifecycle closure or implementation support are expected outcomes. A complete candidate is validated before publication. The first supported runtime target is `MaxFramePayloadBytes`; runtime values must remain inside the server's immutable build-time protocol ceiling.
+Use the `TryPublishDesiredSessionAsync` extension in `SharpLink.Server` to publish a complete configuration. The server validates `MaxFramePayloadBytes` against its build-time protocol limits. Unsupported servers return `UnsupportedByImplementation` and servers closed to publication return `LifecycleClosed`. Both rejections leave the snapshot empty.
+
+```csharp
+var result = await server.TryPublishDesiredSessionAsync(
+    new SharpLinkServerDesiredSessionConfiguration { MaxFramePayloadBytes = 128 * 1024 },
+    SharpLinkSessionRolloutMode.RollingRefresh, cancellationToken);
+if (result.Succeeded && result.Snapshot is { } published)
+    Console.WriteLine(published.Generation);
+else
+    Console.Error.WriteLine(result.FailureCode);
+```
+
+To inspect the current snapshot without publishing, check whether the server implements `SharpLink.Abstractions.Capabilities.ISharpLinkServerDesiredSessionControl` and read its `DesiredSession` property. The publication result reports the snapshot current when the wait completes. A concurrent publisher may have advanced the generation by then.
 
 Desired configuration generation and rollout intent are distinct state:
 
@@ -44,6 +56,8 @@ With `MaxRetiringConnections = 0`, an admitted source is hidden from new selecti
 ## Bounded replacement
 
 The client stores refresh debt per source physical connection rather than only per generation. This preserves rollout cardinality for pools with more than one old session. A supervised coordinator processes that debt with bounded jitter and one planned replacement at a time per child. Rapid duplicate/stale requests from the same server instance coalesce on that source connection.
+
+If a replacement attempt fails, the coordinator moves that source behind the other waiting connections and retains its latest request. Retries keep the configured backoff and jitter. Progress depends on each dial returning and on capacity becoming available to retire the old connections.
 
 Worker ownership is explicit. The worker's “queue is empty” decision and release of worker ownership occur under the same topology/pool lock, and an old worker only clears ownership if it still owns the matching token. A request arriving at hand-off therefore either belongs to the current worker or starts a successor; accepted refresh debt cannot be stranded with no worker.
 

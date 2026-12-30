@@ -4,6 +4,7 @@
     <IsAotCompatible>true</IsAotCompatible>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../SharpLink.Shared/ImmutableArraySchema.cs" Link="ImmutableArraySchema.cs" />
     <ProjectReference Include="../SharpLink.Abstractions/SharpLink.Abstractions.csproj" />
   </ItemGroup>
 </Project>

@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using SharpLink.Abstractions;
 using SharpLink.Client;
 using SharpLink.DynamicClient;
@@ -97,6 +98,7 @@ internal static class Program
         await foreach (var bytes in remote.InvokeDuplexStreamingAsync("DoubleAsync", inputs, cancellationToken: ct))
             values.Add(Number(bytes));
         Check(values.SequenceEqual(new[] { 4, 6 }));
+        await ExerciseNodesAsync(remote, ct);
         using var canceled = new CancellationTokenSource();
         canceled.Cancel();
         try
@@ -106,6 +108,48 @@ internal static class Program
         }
         catch (OperationCanceledException) when (canceled.IsCancellationRequested) { }
         Console.WriteLine("DYNAMIC_CLIENT_AOT_SMOKE_PASS");
+    }
+
+    private static async Task ExerciseNodesAsync(SharpLinkDynamicClient remote, CancellationToken ct)
+    {
+        var tree = JsonNode.Parse("""{"line":{"Limit":null,"Quantities":[2,3],"Name":"茶"},"multiplier":3}""")!;
+        var result = await remote.InvokeNodeAsync("QuoteAsync", tree, cancellationToken: ct);
+        Check(result!["Name"]!.GetValue<string>() == "茶" && result["Limit"]!.GetValue<int>() == 15);
+
+        var args = new Dictionary<string, JsonNode?>
+        {
+            ["multiplier"] = 7,
+            ["line"] = tree["line"]
+        };
+        var named = await remote.InvokeNamedAsync("QuoteAsync", args, cancellationToken: ct);
+        Check(ReferenceEquals(args["line"]!.Parent, tree) && named!["Limit"]!.GetValue<int>() == 35);
+        args.Remove("line");
+        args.Add("Line", tree["line"]);
+        await RejectAsync(SharpLinkErrorCode.InvalidArgument, () =>
+            remote.InvokeNamedAsync("QuoteAsync", args, cancellationToken: ct).AsTask());
+        Check((await remote.InvokeNodeAsync("CountAsync", cancellationToken: ct))!.GetValue<int>() == 3);
+        Check(await remote.InvokeNodeAsync("NotifyAsync", new JsonArray(9), cancellationToken: ct) is null);
+
+        var results = new List<int>();
+        await foreach (var item in remote.InvokeNodeServerStreamingAsync("RangeAsync", new JsonArray(3), cancellationToken: ct))
+            results.Add(item!.GetValue<int>());
+        Check(results.SequenceEqual(new[] { 0, 1, 2 }));
+        var streams = new Dictionary<string, IAsyncEnumerable<JsonNode?>> { ["right"] = Nodes(), ["left"] = Nodes() };
+        var total = await remote.InvokeNodeClientStreamingAsync("SumAsync", streams,
+            new JsonObject { ["offset"] = 5 }, cancellationToken: ct);
+        Check(total!.GetValue<int>() == 25);
+        streams.Remove("right");
+        results.Clear();
+        await foreach (var item in remote.InvokeNodeDuplexStreamingAsync("DoubleAsync", streams, cancellationToken: ct))
+            results.Add(item!.GetValue<int>());
+        Check(results.SequenceEqual(new[] { 4, 6 }));
+
+        static async IAsyncEnumerable<JsonNode?> Nodes()
+        {
+            yield return 2;
+            await Task.Yield();
+            yield return 3;
+        }
     }
 
     private static async IAsyncEnumerable<ReadOnlyMemory<byte>> Items()

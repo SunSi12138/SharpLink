@@ -108,12 +108,36 @@ internal sealed partial class OutboundPendingTable
 
         List<Exception>? failures = null;
         CompleteTransportFailureCall(call, PendingCallCompletionReason.SendFailure, failure, ref failures);
+        ReportSecondaryFailures(failures);
+    }
+
+    // A named writer joins all inputs. A failed input must stop its siblings before
+    // that join can finish. OneWay still sends its wire tails on physical writer exit.
+    // For a two-way call claim the pending entry before publishing any error tail.
+    // Only the winning producer carries its stream ID to the cancellation owner.
+    internal bool TryCompletePublishedInputFailure(
+        long id, Exception exception, ushort? failedInput, out Task? callbacks)
+    {
+        callbacks = null;
+        List<Exception>? failures = null;
+        if (!TryTakeTransportFailure(ref ReadSlot(id), id, out var call, out var expired, ref failures,
+                oneWayInput: failedInput is null))
+            return false;
+        callbacks = CompleteTransportFailureCall(call!,
+            expired ? PendingCallCompletionReason.DeadlineExceeded : PendingCallCompletionReason.SendFailure,
+            expired ? null : exception, ref failures, expired ? null : failedInput);
+        ReportSecondaryFailures(failures);
+        return true;
+    }
+
+    private void ReportSecondaryFailures(List<Exception>? failures)
+    {
         if (failures is null)
             return;
         foreach (var cleanup in failures)
         {
             try { _owner.OnDeadlineCompletionFailed(cleanup); }
-            catch { /* Preserve the original registration failure. */ }
+            catch { /* Preserve the original registration or producer failure. */ }
         }
     }
 
@@ -131,10 +155,10 @@ internal sealed partial class OutboundPendingTable
         ThrowTerminalCleanupFailures(failures);
     }
 
-    // Only transport-terminal paths use this fallback. Normal response/cancel/deadline races
+    // Send and transport failures use this fallback. Normal response/cancel/deadline races
     // retain their authoritative clock sample before entering the shared drain.
     private bool TryTakeTransportFailure(ref PendingCall? slot, long? expectedId, out PendingCall? call,
-        out bool deadlineExpired, ref List<Exception>? failures)
+        out bool deadlineExpired, ref List<Exception>? failures, GoAwayBound? bound = null, bool? oneWayInput = null)
     {
         while (true)
         {
@@ -147,6 +171,17 @@ internal sealed partial class OutboundPendingTable
                     expectedId is { } requestId && current.Id != requestId)
                     continue;
 
+                if (oneWayInput is { } oneWay && (!current.RequestPublished ||
+                    (oneWay ? current.Kind != PendingCallKind.OneWayClientStreaming ||
+                              current.InputProducer is not { HasOneWaySiblings: true }
+                            : current.Kind is not (PendingCallKind.ClientStreaming or PendingCallKind.DuplexStreaming))))
+                    break;
+
+                // Inspect the complete ID under the terminal gate. Health checks
+                // have their own frame type and do not contribute to this bound.
+                if (bound is not null && (current.Kind == PendingCallKind.Health ||
+                    unchecked((ulong)current.Id) <= bound.LastAccepted))
+                    break;
                 Exception? clockFailure = null;
                 deadlineExpired = false;
                 var sampledId = current.Id;
@@ -175,15 +210,18 @@ internal sealed partial class OutboundPendingTable
         return false;
     }
 
-    private void CompleteTransportFailureCall(PendingCall call, PendingCallCompletionReason reason,
-        Exception? exception, ref List<Exception>? failures)
+    private Task? CompleteTransportFailureCall(PendingCall call, PendingCallCompletionReason reason,
+        Exception? exception, ref List<Exception>? failures, ushort? failedInput = null)
     {
         var emptyPayload = ReadOnlySequence<byte>.Empty;
-        DrainTakenCall(call, reason, exception, ref emptyPayload, ref failures);
+        return DrainTakenCall(call, reason, exception, ref emptyPayload, ref failures, failedInput: failedInput);
     }
 
-    private void DrainTakenCall(PendingCall call, PendingCallCompletionReason reason, Exception? exception,
-        ref ReadOnlySequence<byte> payload, ref List<Exception>? failures, IBuiltinWireRetryObserver? retry = null)
+    // Only a failed input can return a callback task. Its own writer joins that
+    // task after the remote terminal has been started, outside the slot lifetime.
+    private Task? DrainTakenCall(PendingCall call, PendingCallCompletionReason reason, Exception? exception,
+        ref ReadOnlySequence<byte> payload, ref List<Exception>? failures, IBuiltinWireRetryObserver? retry = null,
+        ushort? failedInput = null)
     {
         // Once the slot is claimed, no other terminal path can rescue it.
         // Wait outside the completion gate and defer interruptions until the
@@ -200,24 +238,24 @@ internal sealed partial class OutboundPendingTable
         // Claim the duplex terminal and its dispatch retention before that callback
         // can report abandonment. The owner still drains and sends Cancel afterwards.
         if (call.Kind == PendingCallKind.DuplexStreaming &&
-            reason is (PendingCallCompletionReason.InvalidClientInput or PendingCallCompletionReason.StreamDecodeFailure or
-                PendingCallCompletionReason.UserCancellation or PendingCallCompletionReason.DeadlineExceeded) &&
+            PendingCallCompletion.RequiresStreamAbort(reason, call.RequestPublished, call.Kind) &&
             call.Dispatcher is IStreamLocalAbortDispatcher dispatcher)
         {
             exception ??= CreateCompletionException(call, reason);
             try { localAbort = _owner.OnDuplexLocalAbort(dispatcher, call.DispatcherGeneration, exception); }
             catch (Exception failure) { (failures ??= []).Add(failure); }
         }
-        try
-        {
-            var producerFailure = call.CancelProducer(reason);
-            if (producerFailure is not null)
-            {
-                try { _owner.OnProducerCancellationCallbackFailed(producerFailure); }
-                catch { /* Preserve the existing diagnostic-isolation contract. */ }
-            }
-        }
+        // Reading Exception.Message can resume another input. Mark the shared
+        // token cancelled before encoding an error or waking a consumer.
+        Task? callbacks = null;
+        try { callbacks = call.CancelProducer(reason, _owner, failedInput.HasValue); }
         catch (Exception failure) { (failures ??= []).Add(failure); }
+        if (failedInput.HasValue)
+        {
+            var failureNotice = new PendingCallCompletion(call.Id, call.Kind, reason,
+                call.Dispatcher, exception, call.RequestPublished, failedInput);
+            NotifyCompletionOwner(in failureNotice, call.DispatcherGeneration, localAbort, ref failures);
+        }
 
         // Decode before reporting the attempt so a malformed response is never reported as a success.
         var publishResponse = reason is
@@ -229,7 +267,14 @@ internal sealed partial class OutboundPendingTable
                 reason = PendingCallCompletionReason.RemoteError;
         }
         exception ??= CreateCompletionException(call, reason);
-        var completion = new PendingCallCompletion(call.Id, call.Kind, reason, call.Dispatcher, exception, call.RequestPublished);
+        // Record a physical attempt before retry or inline user continuations
+        // can make the next selection. Local cancellation is not a remote error.
+        if (call.Observation is CanarySampler.Sample sample)
+        {
+            call.Observation = null;
+            sample.Finish(reason, exception);
+        }
+        var completion = new PendingCallCompletion(call.Id, call.Kind, reason, call.Dispatcher, exception, call.RequestPublished, failedInput);
         // AttemptOutcomeState can fail while sampling elapsed time before its policy catch.
         // An observer owns diagnostics, not permission to strand an already-removed operation.
         try { call.CompletionObserver?.OnPendingCallCompleted(in completion); }
@@ -262,19 +307,27 @@ internal sealed partial class OutboundPendingTable
                     "A pending request completed without a result."));
         }
         catch (Exception failure) { (failures ??= []).Add(failure); }
+        if (!failedInput.HasValue)
+            NotifyCompletionOwner(in completion, call.DispatcherGeneration, localAbort, ref failures);
+        try { call.ReturnCompleted(reusable); }
+        catch (Exception failure) { (failures ??= []).Add(failure); }
+        try { ReleaseSlot(); }
+        catch (Exception failure) { (failures ??= []).Add(failure); }
+        return callbacks;
+    }
+
+    private void NotifyCompletionOwner(in PendingCallCompletion completion, long generation,
+        StreamLocalAbortResult localAbort, ref List<Exception>? failures)
+    {
         try
         {
             // Only a response-stream owner uses the physical rental and drain decision.
             // Keep those details out of ordinary completions and attempt observers.
             if (completion.Kind is PendingCallKind.ServerStreaming or PendingCallKind.DuplexStreaming)
-                _owner.OnResponseStreamCompleted(in completion, call.DispatcherGeneration, localAbort);
+                _owner.OnResponseStreamCompleted(in completion, generation, localAbort);
             else
                 _owner.OnPendingCallCompleted(in completion);
         }
-        catch (Exception failure) { (failures ??= []).Add(failure); }
-        try { call.ReturnCompleted(reusable); }
-        catch (Exception failure) { (failures ??= []).Add(failure); }
-        try { ReleaseSlot(); }
         catch (Exception failure) { (failures ??= []).Add(failure); }
     }
 

@@ -1,6 +1,7 @@
 using System.IO.Pipelines;
 using System.Net;
 using System.Net.Security;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 
@@ -157,6 +158,59 @@ public class ReadOwnershipPipeReaderTransportTests
         {
             reader.AdvanceTo(result.Buffer.End);
         }
+    }
+
+    [Test]
+    public void TcpProbesResumeAfterAQuietInterval()
+    {
+        var cadence = new TcpReadStream.ProbePolicy();
+        for (var i = 0; i < 32; i++)
+            Ensure(cadence.ShouldWait(i), "initial and short exchanges should probe before renting");
+        Ensure(!cadence.ShouldWait(32), "sustained reads can receive directly");
+        Ensure(!cadence.ShouldWait(131), "a short gap should keep the direct path");
+        Ensure(cadence.ShouldWait(231), "a quiet exchange must rearm deferred rental");
+        for (var i = 1; i <= 64; i++)
+            Ensure(cadence.ShouldWait(231 + i * 500), "heartbeats alone cannot activate direct reads");
+    }
+
+    [Test]
+    public async Task IdleTcpWaitsForDataBeforeRentingItsFirstBlock()
+    {
+        using var deadline = new CancellationTokenSource(Timeout);
+        var ct = deadline.Token;
+        using var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        listener.Listen(1);
+        using var sender = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        await sender.ConnectAsync(listener.LocalEndPoint!, ct);
+        using var receiver = await listener.AcceptAsync(ct);
+        await using var stream = new NetworkStream(receiver, ownsSocket: false);
+        using var pool = new TrackingMemoryPool();
+        var reader = TcpReadStream.CreateReader(stream, pool);
+        try
+        {
+            var pending = reader.ReadAsync(ct);
+            var heldWhileIdle = pool.Rented - pool.Returned;
+            await sender.SendAsync(new byte[] { 0x36 }, SocketFlags.None, ct);
+            var result = await pending;
+            try
+            {
+                Ensure(heldWhileIdle == 0, "an idle TCP read must not hold a 16 KiB block");
+                Ensure(result.Buffer.Length == 1 && result.Buffer.FirstSpan[0] == 0x36,
+                    "a readiness probe must not consume the first byte");
+                Ensure(pool.Rented > pool.Returned, "a delivered read must retain its owner");
+            }
+            finally
+            {
+                reader.AdvanceTo(result.Buffer.End);
+            }
+        }
+        finally
+        {
+            await reader.CompleteAsync();
+        }
+        Ensure(pool.Returned == pool.Rented, "all receive blocks must be returned after completion");
+        Ensure(stream.CanRead, "the transport owns the underlying socket stream");
     }
 
     [Test]

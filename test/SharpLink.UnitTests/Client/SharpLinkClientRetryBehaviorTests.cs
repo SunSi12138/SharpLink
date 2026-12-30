@@ -24,7 +24,7 @@ public sealed class SharpLinkClientRetryBehaviorTests
         await using var client = ClientBuilderTestHelper.Build(transport, builder =>
         {
             ConfigureRetry(builder, RetryOptions(2, TimeSpan.Zero));
-            builder.UseRetry(policy);
+            builder.UseRetryPolicy(policy);
             builder.DisableRequestTimeout();
         });
         await client.ConnectAsync();
@@ -144,7 +144,7 @@ public sealed class SharpLinkClientRetryBehaviorTests
         {
             builder.UseTimeProvider(deadlineProvider);
             ConfigureRetry(builder, RetryOptions(2, TimeSpan.Zero));
-            builder.UseRetry(deadlinePolicy);
+            builder.UseRetryPolicy(deadlinePolicy);
             builder.UseRequestTimeout(TimeSpan.FromSeconds(5));
         });
         await deadlineClient.ConnectAsync();
@@ -205,7 +205,7 @@ public sealed class SharpLinkClientRetryBehaviorTests
                 builder.UseTimeProvider(clock);
                 builder.DisableRequestTimeout();
                 ConfigureRetry(builder, RetryOptions(2, TimeSpan.Zero));
-                builder.UseRetry(policy);
+                builder.UseRetryPolicy(policy);
             });
             await client.ConnectAsync();
             var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);
@@ -483,7 +483,7 @@ public sealed class SharpLinkClientRetryBehaviorTests
         {
             builder.UseTimeProvider(provider);
             ConfigureRetry(builder, RetryOptions(2, TimeSpan.Zero));
-            builder.UseRetry(policy);
+            builder.UseRetryPolicy(policy);
             builder.UseRequestTimeout(TimeSpan.FromSeconds(5));
         });
         await client.ConnectAsync();
@@ -511,7 +511,7 @@ public sealed class SharpLinkClientRetryBehaviorTests
         {
             builder.AddInterceptor(interceptor);
             ConfigureRetry(builder, RetryOptions(2, TimeSpan.Zero));
-            builder.UseRetry(invalidPolicy);
+            builder.UseRetryPolicy(invalidPolicy);
         });
         await client.ConnectAsync();
         var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);
@@ -605,7 +605,7 @@ public sealed class SharpLinkClientRetryBehaviorTests
         Ensure(!await first.Connection.TryWaitForSentPacket(
             ProtocolV2FrameType.Request, TimeSpan.FromMilliseconds(100)), "rejected endpoint has no request");
 
-        client.UpdateRetryPolicy(RetryOptions(2, TimeSpan.Zero)).RequirePublished();
+        client.UpdateRetry(RetryOptions(2, TimeSpan.Zero)).RequirePublished();
         var deniesBothOnce = new RejectInitialAcquisitionsPolicy(denied: 2);
         client.UpdateEndpointAdmissionPolicy(deniesBothOnce).RequirePublished();
         var retry = ClientInvokerTestHelper.InvokeIdempotentUnaryAsync(client, prepared: prepared).AsTask();
@@ -669,7 +669,7 @@ public sealed class SharpLinkClientRetryBehaviorTests
         Ensure(rejects.AcquireCount == 4 && rejects.ReportCount == 0,
             "rejected attempts never own a lease");
 
-        client.UpdateRetryPolicy(RetryOptions(2, TimeSpan.Zero)).RequirePublished();
+        client.UpdateRetry(RetryOptions(2, TimeSpan.Zero)).RequirePublished();
         var previousFailure = laterFailure;
         for (var i = 0; i < 2; i++)
         {

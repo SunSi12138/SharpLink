@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Diagnostics.Metrics;
 using System.IO.Pipelines;
 using System.Linq;
 using Microsoft.Extensions.Logging;
@@ -9,6 +10,7 @@ namespace SharpLink.UnitTests.Server;
 public partial class SharpLinkServerInvocationTests
 {
     [Test]
+    [NotInParallel]
     [Arguments(false)]
     [Arguments(true)]
     public async Task DetachedAdmissionIsolatesQueuedAndRejectedRequestContexts(bool oneWay)
@@ -17,6 +19,23 @@ public partial class SharpLinkServerInvocationTests
         using var logs = new SharpLinkServerRequestScopeReviewTests.ScopeCaptureLoggerFactory();
         var serviceLogger = logs.CreateLogger("queued-dispatch");
         var ambient = new AsyncLocal<int>();
+        var measurements = 0;
+        using var listener = new MeterListener();
+        listener.InstrumentPublished = static (instrument, meter) =>
+        {
+            if (instrument.Meter.Name == "SharpLink" && instrument.Name == "sharplink.admission.queue.duration")
+                meter.EnableMeasurementEvents(instrument);
+        };
+        listener.SetMeasurementEventCallback<double>((_, _, _, _) =>
+        {
+            if (ambient.Value != 2)
+                return;
+            Interlocked.Increment(ref measurements);
+            // This runs immediately before publication. The resumed handler must
+            // still see the context captured when it registered its wait.
+            ambient.Value = -2;
+        });
+        listener.Start();
         var stub = new AdmissionProbeStub(oneWay, () =>
         {
             serviceLogger.LogWarning("handler context {Ambient}", ambient.Value);
@@ -57,6 +76,7 @@ public partial class SharpLinkServerInvocationTests
         var timeout = TimeSpan.FromSeconds(5);
         Ensure(SpinWait.SpinUntil(() => logs.Snapshot().DisposeCount == 3, timeout),
             "all detached observers must release their request scopes");
+        Ensure(Volatile.Read(ref measurements) == 1, "the follower must report one wait in its own context");
         var entries = logs.Logs.Where(entry => entry.Message.StartsWith("handler context ", StringComparison.Ordinal)).ToArray();
         Ensure(entries.Length == 2 && ambient.Value == 42 && logs.Snapshot().MaxDepth == 1,
             "the queue-full request must neither enter a handler nor inherit a sibling scope");
@@ -336,7 +356,8 @@ public partial class SharpLinkServerInvocationTests
             interceptedEndpoint: () => armed ? throw failure : null);
         harness.Server.EnableAdmissionControl(options => options.Global.UseConcurrency(1)).RequirePublished();
         var program = harness.Server.CurrentAdmissionProgramForTests!;
-        var context = new AdmissionRequestContext(stub.InterfaceHash, 1, RpcMethodKind.Unary, "test", null, null);
+        var context = new AdmissionRequestContext(harness.Method.ContractId, harness.Method.MethodId, harness.Method.Kind,
+            "test", null, null);
         var decision = await program.Controller.AcquireAsync(context, ProtocolV3Constants.RequestPrefixBytes, false, default, default);
         // The harness installs its only method in the first slot of a fresh session.
         var route = RpcRouteId.Pack(1, 1);
@@ -493,14 +514,14 @@ public partial class SharpLinkServerInvocationTests
 
     private sealed class QueuedStreamCapacityStub : IRpcStub
     {
-        public long InterfaceHash => 803;
+        private const long ContractId = 803;
         internal int Invocations { get; private set; }
         internal TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public bool TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)
         {
             method = methodId == 1
-                ? new(new RpcMethodDescriptor(InterfaceHash, methodId, RpcMethodKind.ClientStreaming,
+                ? new(new RpcMethodDescriptor(ContractId, methodId, RpcMethodKind.ClientStreaming,
                     false, true, false, null, ClientStreamCount: 1)
                 { SupportsCancellation = true }, Execute)
                 : default;
@@ -534,7 +555,7 @@ public partial class SharpLinkServerInvocationTests
 
     private sealed class AdmissionProbeStub(bool oneWay, Action? onInvoke = null, bool hasInput = false) : IRpcStub
     {
-        public long InterfaceHash => 802;
+        private const long ContractId = 802;
         internal int Invocations { get; private set; }
         internal CancellationToken FirstToken { get; private set; }
         internal CancellationToken SecondToken { get; private set; }
@@ -544,7 +565,7 @@ public partial class SharpLinkServerInvocationTests
         public bool TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)
         {
             method = methodId == 1
-                ? new(new RpcMethodDescriptor(InterfaceHash, methodId,
+                ? new(new RpcMethodDescriptor(ContractId, methodId,
                     oneWay ? RpcMethodKind.OneWay : RpcMethodKind.Unary, false, hasInput, false, null,
                     ClientStreamCount: hasInput ? 1 : 0)
                 { SupportsCancellation = true }, Execute)

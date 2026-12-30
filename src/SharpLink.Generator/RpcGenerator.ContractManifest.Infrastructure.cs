@@ -151,6 +151,8 @@ public partial class RpcGenerator
         return type switch
         {
             "System.Void" => "None",
+            PortableTimestampType => "Fixed8",
+            PortableUuidType => "Fixed16",
             "bool" or "byte" or "sbyte" or "System.Boolean" or "System.Byte" or "System.SByte" => "Fixed1",
             "short" or "ushort" or "char" or "System.Int16" or "System.UInt16" or "System.Char" or "System.Half" => "Fixed2",
             "int" or "uint" or "float" or "System.Int32" or "System.UInt32" or "System.Single" or

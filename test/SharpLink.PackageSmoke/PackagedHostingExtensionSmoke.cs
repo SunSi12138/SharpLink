@@ -15,6 +15,7 @@ internal static class PackagedHostingExtensionSmoke
 {
     internal static async Task RunAsync(CancellationToken cancellationToken)
     {
+        PackagedBuilderDisposalProbe.Run();
         var serverTransport = new ConsumerServerTransport(
             new SocketServerTransportListener(new IPEndPoint(IPAddress.Loopback, 0)));
         var endpoint = serverTransport.LocalEndPoint
@@ -52,7 +53,7 @@ internal static class PackagedHostingExtensionSmoke
 
             // Keep the generator's argument envelope and wrap only the owner-selected value codec.
             var codecs = new ConsumerCodecProvider(
-                RpcGeneratedCodecResolver.GetProvider(channel.RuntimeContext, typeof(IPackageSmokeService)));
+                RpcGeneratedCodecResolver.GetProvider(channel.RuntimeContext, typeof(IPackageSmokeService).Assembly));
             var proxy = (IPackageSmokeService)contract.ProxyFactory(channel, codecs);
             var request = new PackageSmokeEnvelope
             {

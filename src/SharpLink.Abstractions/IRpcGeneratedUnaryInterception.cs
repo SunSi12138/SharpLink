@@ -337,15 +337,4 @@ public sealed partial class RpcGeneratedUnaryInterceptors
     /// <summary>Consumes the completion marker without serializing it.</summary>
     public static async ValueTask WriteCompletionAsync(ValueTask<SharpLinkNoResponse> completion)
         => _ = await completion.ConfigureAwait(false);
-
-    /// <summary>Projects an acknowledgement into the Unary result slot without adding a wire payload.</summary>
-    public static async ValueTask<byte> ReadAcknowledgementAsync(ValueTask completion)
-    {
-        await completion.ConfigureAwait(false);
-        return 0;
-    }
-
-    /// <summary>Consumes the projected acknowledgement without serializing it.</summary>
-    public static async ValueTask WriteAcknowledgementAsync(ValueTask<byte> completion)
-        => _ = await completion.ConfigureAwait(false);
 }

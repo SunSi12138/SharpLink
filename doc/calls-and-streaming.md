@@ -16,8 +16,9 @@ var value = await service.GetAsync(id, cancellationToken);
 | --- | --- |
 | 要求连接就绪前具备指定契约 | 在 `SharpLinkClientBuilder` 上调用 `RequireContract<T>()`。可选契约使用 `RegisterContract<T>()`。只关闭静态清单的隐式声明可用 `DisableImplicitContractBinding()`，显式声明和按需绑定仍有效。 |
 | 主动预热 | 用 `WaitForContractsReadyAsync(contracts, timeout, cancellationToken)` 等待一组契约，或对具体代理调用 `PrepareAsync`。连接就绪不保证每个可选服务都可用。 |
+| 在断线重连期间等待替代连接 | 使用 [`RpcProxyOptions.WaitForReconnect`](client-reconnect-policy.md#等待替代连接)，仅适用于自动绑定，默认关闭。 |
 | 禁止代理首次调用时补做绑定 | 设置 `RpcProxyOptions.RequireExplicitPreparation = true`。缺少可用路由时远端调用以 `Unavailable` 失败。同一注册和选择模式已共享的准备结果、显式声明仍有效，该注册会从后续隐式声明中排除。 |
-| 在多条连接之间选择 | 默认代理固定一条连接。设置 `BalancePreparedEndpoints = true` 时在已准备的连接中选择。要把新增连接纳入集合，可再次准备，或同时设置 `AutoPrepareNewConnections = true`，首次准备成功后在后台跟踪。 |
+| 在多条连接之间选择 | 默认代理固定一条连接。设置 `BalancePreparedEndpoints = true` 时在已准备的连接中选择。自动均衡代理可直接选用新连接的握手授权。若新连接还需绑定，或代理采用显式准备，可再次准备，或启用[后台准备](resilience.md#自动准备新连接)。 |
 
 监听端向拨号端发起调用需要单独配置 [Peer RPC](rfc/4.0/RFC-002-peer-rpc.md)。监听端使用 `EnablePeerRpc()`，拨号端通过服务端包提供的 `AddService<TContract>(instance)` 显式公开回调服务。监听端通过目标 `IPeerSession.GetProxy<TContract>()` 调用。反向服务有独立的身份验证、准入和拦截配置。
 
@@ -27,11 +28,11 @@ var value = await service.GetAsync(id, cancellationToken);
 
 ## 超时、RpcDeadline 与 TimeBudget
 
-Client 不再隐式选择请求超时 fallback。每个 `SharpLinkClientBuilder` 必须在 Build 前显式三选一：`UseRequestTimeout()` 使用推荐的 30 秒 Unary fallback，`UseRequestTimeout(timeout)` 使用自定义 fallback，`DisableRequestTimeout()` 明确关闭 Client-wide fallback；保持未指定状态会使 Build 失败。这个 Client-wide fallback 只自动应用于普通 Unary 调用；OneWay、ClientStreaming、ServerStreaming 和 Duplex 不自动继承它。流式/OneWay 调用若要携带本地 `TimeBudget`，应使用方法 `[Timeout]`，或显式传入父调用期限。方法 `[Timeout]` 是方法级策略，会覆盖 Client fallback；例如 Client custom fallback 为 30 秒、方法 `[Timeout(120)]` 时，该方法的本地策略为 120 秒，而不是两者取最小值。无参数 `[Timeout]` 继续表示使用 Client fallback，因此 Client 选择 `DisableRequestTimeout()` 时不能凭空产生一个 fallback。
+Client 不再隐式选择请求超时 fallback。每个 `SharpLinkClientBuilder` 必须在 Build 前显式三选一：`UseRequestTimeout()` 使用推荐的 30 秒 Unary fallback，`UseRequestTimeout(timeout)` 使用自定义 fallback，`DisableRequestTimeout()` 明确关闭 Client-wide fallback；保持未指定状态会使 Build 失败。这个 Client-wide fallback 只自动应用于普通 Unary 调用；OneWay、ClientStreaming、ServerStreaming 和 Duplex 不自动继承它。流式和 OneWay 调用可通过方法 `[Timeout]` 或继承父调用期限携带 `TimeBudget`。方法 `[Timeout]` 是方法级策略，会覆盖 Client fallback；例如 Client custom fallback 为 30 秒、方法 `[Timeout(120)]` 时，该方法的本地策略为 120 秒，而不是两者取最小值。无参数 `[Timeout]` 继续表示使用 Client fallback，因此 Client 选择 `DisableRequestTimeout()` 时不能凭空产生一个 fallback。
 
 Runtime 将选中的 `Timeout` 解析为进程本地、基于 monotonic clock 的 `RpcDeadline`。构造 Request 帧时采样剩余 `TimeBudget` 并写入 wire，帧准备完成后在入队前检查原 deadline；SendPump 不会在实际 emission 时重采样或改写 budget。Server 收到后用自己的 monotonic clock 解析新的本地 `RpcDeadline`，不依赖墙钟同步。Client 的原 deadline 独立约束本地等待；到期不等于撤回已入队的 Request，它仍可能到达 Server。详见 [TimeBudget 采样、入队与 emission](public-rpc-semantics.md#14-timebudget-采样入队与-emission)。
 
-当服务处理一个已有上游 `TimeBudget` 的 RPC 并显式传递父期限发起下游 RPC 时，上游剩余 lifetime 是真正的上限：先选择下游方法/Client 的本地 timeout policy，再用父调用的剩余 `TimeBudget` 做 cap。中间 hop 不会重启原始 timeout。到期错误为 `DeadlineExceeded`，调用方显式取消为 `Cancelled`。Client Activity 使用低基数 `rpc.sharplink.lifetime_source` 标识实际 lifetime 来源：`method_timeout`、`client_recommended_timeout`、`client_custom_timeout` 或 `inherited_time_budget`。`demo/Timeout` 和 `demo/Cancel` 展示两种终止路径。
+子调用继承上游期限时，框架先选择下游方法或客户端的本地超时，再用父调用的剩余 `TimeBudget` 限制等待时间。每次重入都消耗原有预算。到期错误为 `DeadlineExceeded`，调用方显式取消为 `Cancelled`。Client Activity 使用低基数 `rpc.sharplink.lifetime_source` 标识实际 lifetime 来源：`method_timeout`、`client_recommended_timeout`、`client_custom_timeout` 或 `inherited_time_budget`。`demo/Timeout` 和 `demo/Cancel` 展示两种终止路径。
 
 ## 显式调用上下文与子调用
 
@@ -49,7 +50,7 @@ return downstream.Fetch(id, ct, call.ParentDeadline);
 
 - **服务端注入**也可选择 `SharpLinkCallContextSnapshot? context = null`，与值型参数二选一。框架注入的快照用 `context.Call` 投影为值。自行构造的快照仅是数据，`.Call` 得到未绑定的默认值，不能用于鉴权。客户端传入非默认的服务端上下文会在本地被拒绝。
 - **出站控制** `SharpLinkParentDeadline parent = default` 用于所有 RPC 形态。如两者都需要，参数顺序为载荷、取消令牌、父期限、服务端注入，缺省项省略。父期限只在客户端使用，服务端收到该参数的默认值。上述两种控制均不进入请求包装、方法 ID 或 wire hash，不能用于区分重载。
-- **嵌套调用**不传父期限即独立调用。显式传递时，框架取本地策略和剩余父期限中更早者。不传递身份、会话、metadata 或取消令牌。取消仍需单独传入。延迟枚举的流在代理调用时确定预算，而非首次枚举时；过期时返回 `DeadlineExceeded`。重试共享原预算。
+- **嵌套调用**中，[Peer 重入调用](peer-rpc.md#让重入调用共享截止时间)默认继承父期限，其他调用需显式传入。框架取本地策略、自动继承和显式传入的期限中最早者。不传递身份、会话、metadata 或取消令牌。取消仍需单独传入。延迟枚举的流在代理调用时确定预算，而非首次枚举时；过期时返回 `DeadlineExceeded`。重试共享原预算。
 - **拦截器**通过 `SharpLinkUnaryCallContext.Call` 读取调用事实。服务端的 `RequestId`、`LocalEndPoint` 和 `RemoteEndPoint` 位于外层上下文。可留存值型调用事实，写响应元数据的权限随本次响应结束而失效。自定义时钟等应用引用仍可能影响可回收模块卸载。
 - **手写通道**可在 `IRpcContractChannel` 的五种 `Invoke*` 入口传末尾的 `parentDeadline`；既有 `InvokeChildUnaryAsync` 要求完整有效的父值，仍只应用其期限。
 
@@ -87,6 +88,21 @@ await tenantProxy.Service.GetAsync(id, cancellationToken);
 
 每次响应最多写入一份非空元数据。空集合不占用线字节，超过 `MaxMetadataBytes` 会触发 `ResourceExhausted`。形态不匹配、重复写入或在响应关闭后写入会抛出 `InvalidOperationException`。帧布局见[协议 v3](protocol-v3.md)。
 
+元数据大小按编码后的字节数计算，包含条目数、键值长度和 UTF-8 内容，外层 4 字节长度前缀另计。接收端也会执行本地上限检查，即使没有安装观察器，读到超限元数据仍会以 `ProtocolViolation` 断开连接。下面的服务端方法在输出流正常结束前写入一条尾部元数据。
+
+```csharp
+public async IAsyncEnumerable<int> DownloadAsync(SharpLinkCallContextValue call = default)
+{
+    yield return 11;
+    await Task.Yield();
+    yield return 22;
+    call.SetResponseTrailers(new SharpLinkMetadata(
+        new KeyValuePair<string, string>("status", "done")));
+}
+```
+
+带有错误的响应或流结束帧也可携带元数据。处理异常时可从本次调用的观察对象读取已收到的响应头或尾部。调用被本地取消或连接提前关闭时，可能收不到结束帧。
+
 ## Streaming
 
 流式 item 逐项编码，受 stream 和 connection 两级字节窗口约束。消费者只有实际取走 item 后才归还 credit；慢消费者因此限制发送方，而不是无限缓冲。每个接收 dispatcher 最多缓存 4096 个元素，此外仍受字节窗口和 frame 上限约束。
@@ -105,11 +121,17 @@ await tenantProxy.Service.GetAsync(id, cancellationToken);
 
 处理器可以不读完输入就返回。调用结束时框架会释放剩余输入并归还额度；不要在处理器返回后继续读它的输入流。
 
+多个输入共享调用的取消令牌。某个输入的异常先结束调用时，客户端先标记其余输入已取消，并向调用方保留原异常。若该输入的错误结束帧已入队，客户端等它实际写出后再发送整次调用的 `Cancel`。队列放不下错误帧时，仍会使用控制帧预留容量发送 `Cancel`。服务端收到取消后会停止为新输出分配流控额度，即使应用的取消回调仍在执行。
+
+同一会话中，等待写出输入错误帧和等待取消帧入队的操作合计受 `MaxPendingRequestsPerConnection` 限制。每个阶段分别最多等待 30 秒。超限或超时会关闭该会话，避免对端一直占用调用名额。
+
 请求和流使用同一物理连接。重连不会迁移已开始的流，Streaming 和 OneWay 也不自动重试。
 
 ## OneWay
 
 普通、无 deadline 的非 streaming OneWay 成功只表示 Request 已被本地 SendPump 接收/入队；带 deadline 的 OneWay 还在原预算内等待本地 emission/flush。带输入流的 OneWay 在达到同样的本地发送边界且未取消时即可开始生产，成功还需完成本地生产者生命周期。这些成功都不证明 Server 已收到、admission 已接受或业务已完成；到期也不会撤回已入队字节。
+
+多输入 OneWay 中，某个输入生产失败会通知其余输入停止，写入器退出时按各流的发送顺序补齐结束帧。业务代码应及时响应取消并退出枚举。
 
 服务端接入控制默认不排队 OneWay；超限时丢弃并记录指标。只有明确设置 `QueueOneWayCalls` 才允许等待。业务失败只能通过服务端日志、Activity、指标或应用补偿观察；需要远端结果确认时使用有响应的 RPC。
 

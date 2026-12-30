@@ -18,7 +18,7 @@ internal static class ClientRuntimeMaterializer
             plan.Resources.RegisterWith(transaction);
             var runtimeContext = transaction.Own(
                 plan.RuntimeContext.Materialize(),
-                static context => context.Dispose(),
+                static context => context.ReleaseEndpoint(),
                 SynchronousBuildResourceMetadata.FrameworkOwned("Client runtime context"));
             var client = MaterializeClient(plan, runtimeContext, transaction);
             transaction.Commit();

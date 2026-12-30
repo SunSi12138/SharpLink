@@ -85,14 +85,16 @@ public sealed class SharpLinkAuthenticationContext
         return Scopes.Contains(scope);
     }
 
+    internal static DateTimeOffset GetComparisonInstant(TimeProvider? clock)
+        => (clock ?? TimeProvider.System).GetUtcNow();
+
+    // The same identity can be returned to more than one receiver. Use its
+    // current caller's clock without retaining the provider on the identity.
+    internal bool IsExpiredOn(TimeProvider? clock, DateTimeOffset? now = null)
+        => ExpiresAt is { } expiresAt && expiresAt <= (now ?? GetComparisonInstant(clock));
+
     /// <summary>Determines whether the credential has expired.</summary>
     /// <param name="now">The comparison instant, or <see langword="null"/> to use UTC now.</param>
     /// <returns><see langword="true"/> when an expiration exists and is not later than the comparison instant.</returns>
-    public bool IsExpired(DateTimeOffset? now = null)
-    {
-        if (ExpiresAt is not { } expiresAt)
-            return false;
-
-        return expiresAt <= (now ?? DateTimeOffset.UtcNow);
-    }
+    public bool IsExpired(DateTimeOffset? now = null) => IsExpiredOn(TimeProvider.System, now);
 }

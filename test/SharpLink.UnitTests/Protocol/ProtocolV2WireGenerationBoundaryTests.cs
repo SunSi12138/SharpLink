@@ -42,12 +42,12 @@ public class ProtocolV2WireGenerationBoundaryTests
     [Test]
     public void ProtocolV3FeaturesShouldRoundTrip()
     {
-        VerifyProtocolV3FramingHandshakeAutoBindAndCanary();
+        VerifyProtocolV3FramingAndHandshake();
         VerifySymmetricPeerRpcChaosAndIsolationAsync().GetAwaiter().GetResult();
         VerifySchemaIntrospectionTranscodingAndJsonRpcAsync().GetAwaiter().GetResult();
     }
 
-    private static void VerifyProtocolV3FramingHandshakeAutoBindAndCanary()
+    private static void VerifyProtocolV3FramingAndHandshake()
     {
         var limits = new SharpLinkProtocolOptions();
         var writer = new ArrayBufferWriter<byte>();
@@ -133,59 +133,6 @@ public class ProtocolV2WireGenerationBoundaryTests
 
         // 4. Production handshake frames, capabilities and contract bindings.
         VerifyHandshakeBindings(limits);
-
-        // 5. CoalescedRouteBinder: 16 concurrent callers coalesce into 1 bind, independent caller cancellation.
-        var binder = new CoalescedRouteBinder();
-        var bindCalls = 0;
-        var bindGate = new TaskCompletionSource<RpcRouteId[]>(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var cancelOne = new CancellationTokenSource();
-        var canceledTask = binder.EnsureRouteAsync(
-            500, 0,
-            _ => { Interlocked.Increment(ref bindCalls); return new ValueTask<RpcRouteId[]>(bindGate.Task); },
-            cancelOne.Token).AsTask();
-        var peerTasks = Enumerable.Range(0, 15).Select(_ => binder.EnsureRouteAsync(
-            500, 0,
-            _ => { Interlocked.Increment(ref bindCalls); return new ValueTask<RpcRouteId[]>(bindGate.Task); }).AsTask()).ToArray();
-
-        cancelOne.Cancel();
-        var canceledObserved = false;
-        try { canceledTask.GetAwaiter().GetResult(); }
-        catch (OperationCanceledException) { canceledObserved = true; }
-        Ensure(canceledObserved, "canceling one caller must cancel only that waiter");
-
-        var expectedAutoRoute = RpcRouteId.Pack(5, 9);
-        bindGate.SetResult([expectedAutoRoute]);
-        var resolved = Task.WhenAll(peerTasks).GetAwaiter().GetResult();
-        Ensure(Volatile.Read(ref bindCalls) == 1 && resolved.All(r => r == expectedAutoRoute) &&
-               binder.TryGetRoute(500, 0, out var cached) && cached == expectedAutoRoute,
-            "16 concurrent cold-path callers must coalesce into 1 bind and populate hot-path cache");
-
-        // 6. DualGenerationCanaryRouter: weighted split, atomic rollback, promotion, and additive compatibility.
-        var r1 = RpcRouteId.Pack(1, 1);
-        var r2 = RpcRouteId.Pack(2, 2);
-        var router = new DualGenerationCanaryRouter(r1);
-        router.SetCanarySplit(r2, canaryWeightPercent: 25);
-        var r2Hits = 0;
-        for (var i = 0; i < 100; i++)
-        {
-            if (router.SelectRoute() == r2)
-                r2Hits++;
-        }
-        Ensure(r2Hits == 25, "canary router must honor 25% R2 traffic split deterministically");
-        router.RollbackToPrimary();
-        Ensure(router.CanaryWeightPercent == 0 && router.SelectRoute() == r1,
-            "atomic rollback must route 100% back to R1 immediately");
-        router.SetCanarySplit(r2, 100);
-        var retired = router.PromoteCanaryToPrimary();
-        Ensure(retired == r1 && router.PrimaryRoute == r2 && router.SelectRoute() == r2,
-            "promoting canary must make R2 primary and return retired R1 handle");
-
-        var clientMethods = new Dictionary<long, ulong> { [1] = 0xAA, [2] = 0xBB };
-        var serverAdditive = new Dictionary<long, ulong> { [1] = 0xAA, [2] = 0xBB, [3] = 0xCC };
-        var serverBreaking = new Dictionary<long, ulong> { [1] = 0xAA, [2] = 0xFF };
-        Ensure(DualGenerationCanaryRouter.IsAdditiveMethodCompatible(clientMethods, serverAdditive) &&
-               !DualGenerationCanaryRouter.IsAdditiveMethodCompatible(clientMethods, serverBreaking),
-            "additive method compatibility must accept new methods and reject signature drift");
     }
 
     private static void VerifyHandshakeBindings(SharpLinkProtocolOptions limits)
@@ -572,7 +519,7 @@ public class ProtocolV2WireGenerationBoundaryTests
         Ensure(deniedIntrospect is not null && Encoding.UTF8.GetString(deniedIntrospect).Contains("-32601", StringComparison.Ordinal),
             "schema introspection must be disabled by default");
 
-        // Enabled introspection + Unary + OneWay + Batch + $/cancelRequest + server callback ID domain separation.
+        // Enabled introspection + Unary + OneWay + Batch + $/cancelRequest.
         await using var bridge = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions { EnableSchemaIntrospection = true, MaxBatchSize = 2 });
         bridge.RegisterContract(schema, handlers);
 
@@ -608,12 +555,10 @@ public class ProtocolV2WireGenerationBoundaryTests
                Encoding.UTF8.GetString(canceledResp).Contains("\"Cancelled\"", StringComparison.Ordinal),
             "$/cancelRequest must cancel active request and map to -32001 Cancelled");
 
-        Ensure(bridge.AllocateServerCallbackId() == "s:1" &&
-               bridge.AllocateServerCallbackId() == "s:2" &&
-               JsonRpcErrorCodeMapper.ToJsonRpcCode(SharpLinkErrorCode.DeadlineExceeded) == -32002 &&
+        Ensure(JsonRpcErrorCodeMapper.ToJsonRpcCode(SharpLinkErrorCode.DeadlineExceeded) == -32002 &&
                JsonRpcErrorCodeMapper.ToJsonRpcCode(SharpLinkErrorCode.AuthenticationRejected) == -32005 &&
                JsonRpcErrorCodeMapper.ToJsonRpcCode(SharpLinkErrorCode.AuthorizationDenied) == -32007,
-            "server callback IDs must be domain-separated and SharpLinkErrorCode mappings must match RFC-004");
+            "SharpLinkErrorCode mappings must match RFC-004");
     }
 
     private static SharpLinkException Capture(Action action)

@@ -13,7 +13,7 @@ internal sealed record ProbeInitial(int? MaxConcurrentInitialConnections, int[]?
     public QuicClientTransportFactory.Opening?[]? Openings { get; init; }
 }
 
-// Keep the built-in profiles' queue-drain behavior. Explicit RpcSessionFlushOptions
+// Keep the built-in profiles' queue-drain behavior. An explicit UseRpcSessionFlush call
 // would introduce a timer even if the size threshold matched the requested profile.
 internal sealed record ProbeBatching(string Profile, SharpLinkRpcSessionFlushPolicySnapshot Flush,
     SharpLinkSupportConfigurationSnapshot Configuration)
@@ -37,7 +37,9 @@ internal sealed record ProbeBatching(string Profile, SharpLinkRpcSessionFlushPol
     internal static ProbeBatching Capture(ISharpLinkClient client, SharpLinkPerformanceProfile expected)
     {
         var snapshot = client.GetDiagnosticSnapshot();
-        var flush = client.GetRpcSessionFlushPolicySnapshot();
+        if (client is not ISharpLinkRpcSessionFlushControl control)
+            throw new NotSupportedException("The batching probe requires session flush policy snapshots.");
+        var flush = control.GetRpcSessionFlushPolicySnapshot();
         var threshold = expected == SharpLinkPerformanceProfile.Balanced ? 16 * 1024 : 64 * 1024;
         if (snapshot.Runtime.PerformanceProfile != expected ||
             snapshot.Configuration.MaxSendQueueBytes != QueueBytes ||

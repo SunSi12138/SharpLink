@@ -125,6 +125,34 @@ Remove 的 `Succeeded = true` 表示 slot/route 已从 public snapshot 撤销；
 
 ## 动态程序集注册
 
+4.1 将单端动态注册放在可选接口 `SharpLink.Abstractions.Capabilities.ISharpLinkAssemblyRegistry` 上。内建客户端和服务端都提供该接口。第三方实现和包装器只需实现自己支持的能力。即使包装了内建端点，也要由包装器明确选择是否开放动态注册。
+
+以下示例在同一个服务端依次注册、替换和注销两个已加载的程序集。客户端采用相同的检查方式。
+
+```csharp
+using SharpLink.Abstractions.Capabilities;
+
+if (server is not ISharpLinkAssemblyRegistry registry)
+    throw new NotSupportedException("This server does not support dynamic assemblies.");
+
+var added = registry.RegisterAssembly(original);
+if (!added.Succeeded)
+    throw new InvalidOperationException(added.Error?.Message);
+
+var grace = TimeSpan.FromSeconds(30);
+var replaced = await registry.ReplaceAssemblyAsync(original, replacement, grace, ct);
+if (!replaced.Succeeded)
+    throw new InvalidOperationException(replaced.Error?.Message);
+
+// 在应用确认替代版本也可以退场后执行。
+var removed = await registry.UnregisterAssemblyAsync(replacement, grace, ct);
+Console.WriteLine($"Original released = {replaced.ReferencesReleased}, replacement released = {removed.ReferencesReleased}");
+```
+
+保留注册时使用的确切 `Assembly` 实例。替换成功后，即使原代仍在排空，新代也已经发布。只有对应的 `ReferencesReleased` 为真且应用释放自身引用后，才能回收该代加载上下文。NativeAOT 下内建端点的动态注册会返回 `PlatformNotSupported`。
+
+多集群协调器仍按集群键调用 `clusters.RegisterAssembly(cluster, assembly)` 等方法。子客户端未提供注册能力时，注册和替换返回 `InvalidObjectState`，注销不存在的注册会返回 `ReferencesReleased = false`。
+
 动态模块由 generated Manifest 描述 contract、service、Codec 和 cluster route。注册流程先验证版本、依赖闭包、contract id、schema/wire identity 和路由所有权，再原子发布 snapshot。
 
 替换时先验证并发布新一代，旧一代进入排空。已获准执行的调用继续使用旧服务和 Codec。已有客户端绑定不会自动改指向新一代。保留本地契约时，可以重新准备代理，或用[原生版本协调](coordinated-version-change.md)在同一物理连接恢复获准路由。若客户端也替换了契约程序集，须用新代类型重新创建代理。注销等待活动调用、流和 adapter scope 释放；超时单独报告。
@@ -177,6 +205,6 @@ NativeAOT 不支持运行时加载未知插件，动态模块只适用于 JIT �
 
 ## 生成代码与部署兼容性
 
-4.0 要求 Generated API 6，精确 ABI 标识为 `sharplink-4.0-api6-route64-schema-v1`。请用匹配的 4.0 SDK 重新生成契约、服务和插件。在构造 Manifest 前，运行时会校验生成代码的版本和标识。手写生成器接口、Manifest 或 Stub 时导入 `SharpLink.Abstractions.Generated`。业务代码用 `SharpLink.Abstractions.ISharpLinkAssemblyRegistry` 注册、替换和注销动态程序集。
+4.0 要求 Generated API 6，精确 ABI 标识为 `sharplink-4.0-api6-route64-schema-v1`。请用匹配的 4.0 SDK 重新生成契约、服务和插件。在构造 Manifest 前，运行时会校验生成代码的版本和标识。手写生成器接口、Manifest 或 Stub 时导入 `SharpLink.Abstractions.Generated`。4.1 的业务代码通过[可选注册接口](#动态程序集注册)管理本地动态程序集。
 
 `ReferencesReleased` 仅表示框架持有的引用已释放。卸载 ALC 前还要释放应用自身持有的程序集、类型和代理引用。部署和兼容性要求见[迁移到 4.0](migration.md)。

@@ -1,5 +1,3 @@
-using System.Collections.Frozen;
-
 namespace SharpLink.Runtime;
 
 // The local publisher boundary is the actual prepared-frame append. Retire
@@ -11,33 +9,73 @@ internal sealed partial class PreparedContractRoute(RpcSession session, Contract
     private int _state;
     private TaskCompletionSource? _drained;
 
-    // A single-method contract needs no dictionary lookup. Larger contracts get one
-    // immutable index per receipt, shared by every proxy using the physical session.
-    private readonly FrozenDictionary<long, RpcRouteId>? _methods = ack.Routes is { Length: > 1 } routes
-        ? routes.ToFrozenDictionary(static r => r.MethodId, static r => r.RouteId) : null;
+    // The decoded receipt owns its array until installation. Establish the
+    // same signed MethodId order as the local declaration once, before the
+    // session publishes this route. Never rely on the listener's wire order.
+    private readonly ContractBindAck _ack = IndexReceipt(ack);
+
+    private static ContractBindAck IndexReceipt(ContractBindAck receipt)
+    {
+        if (receipt.Routes is { Length: > 1 } routes)
+            routes.AsSpan().Sort(static (a, b) => a.MethodId.CompareTo(b.MethodId));
+        return receipt;
+    }
 
     internal bool FromHandshake { get; set; }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal RpcRouteId GetRouteId(long methodId)
+    internal RpcRouteId GetRouteId(long methodId, int localMethodSlot = 0)
     {
-        if (_methods is { } methods && methods.TryGetValue(methodId, out var route))
-            return route;
-        if (ack.Routes is [var single] && single.MethodId == methodId)
-            return single.RouteId;
+        var routes = _ack.Routes;
+        if (routes is not null && (uint)localMethodSlot < (uint)routes.Length &&
+            routes[localMethodSlot].MethodId == methodId)
+            return routes[localMethodSlot].RouteId;
+        return FindMethod(routes, methodId);
+    }
+
+    // A different projection may contain additional methods or omit some.
+    // A local ordinal is only a hint. A grant for the exact method is required.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static RpcRouteId FindMethod(ReadOnlySpan<RpcMethodRoute> routes, long methodId)
+    {
+        var lo = 0;
+        var hi = routes.Length - 1;
+        while (lo <= hi)
+        {
+            var index = (lo + hi) >>> 1;
+            ref readonly var route = ref routes[index];
+            if (route.MethodId == methodId)
+                return route.RouteId;
+            if (route.MethodId < methodId)
+                lo = index + 1;
+            else
+                hi = index - 1;
+        }
         throw new SharpLinkException(SharpLinkErrorCode.Unimplemented,
             "The peer did not bind the requested method on this physical session.");
     }
 
-    internal long Token => ack.BindingId;
-    internal VersionTarget Target => ack.Target;
-    internal RpcHash128 Hash => ack.Hash;
-    internal ContractBindAck Acknowledgement => ack;
+    internal long Token => _ack.BindingId;
+    internal VersionTarget Target => _ack.Target;
+    internal RpcHash128 Hash => _ack.Hash;
+    internal ContractBindAck Acknowledgement => _ack;
 
     // Selection checks a snapshot; only TryEnter grants authority to append.
     // Retire closes that gate and drains the publishers admitted before its cut.
     internal bool IsOpenOn(RpcSession owner)
         => ReferenceEquals(owner, session) && Volatile.Read(ref _state) >= 0;
+
+    // A router or codec can outlive a promotion or rollback. Only the same
+    // generation handle can authorize a replacement on the original session.
+    // Never invoke a user router a second time, even if a new pair was staged.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal PreparedContractRoute RequireKeptRoute(RpcSession owner)
+    {
+        var kept = Volatile.Read(ref _generation)?.ReadOpenSelectionOn(owner)?.Primary;
+        if (kept is null || ReferenceEquals(kept, this))
+            throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "This private binding is retired.");
+        return kept;
+    }
 
     internal bool TryEnter(RpcSession owner)
     {

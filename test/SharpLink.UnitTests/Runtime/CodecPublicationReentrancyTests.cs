@@ -235,13 +235,13 @@ public sealed class CodecPublicationReentrancyTests
         if (!server)
         {
             var client = SharpLinkClientBuilder.Create().DisableRequestTimeout().UseTcp("127.0.0.1", 1).Build();
-            return new Endpoint(client, client.RuntimeContext);
+            return new Endpoint(client.RequireRegistry(), client.RuntimeContext);
         }
         var instance = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback).Build();
         // Observe the server's existing context; all mutations still use the public registry.
         var context = (IRpcRuntimeContext)(instance.GetType().GetField("_runtimeContext", BindingFlags.Instance | BindingFlags.NonPublic)!
             .GetValue(instance)!);
-        return new Endpoint(instance, context);
+        return new Endpoint(instance.RequireRegistry(), context);
     }
 
     private static void Register(ISharpLinkAssemblyRegistry registry, Assembly assembly)

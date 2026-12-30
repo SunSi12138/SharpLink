@@ -32,6 +32,7 @@ internal sealed partial class SharpLinkClient
     private readonly int _maximumReadinessWaitThreshold;
     private ClientReadinessFacts _readinessFacts;
     private ClientReadinessPublication _readinessPublication;
+    private bool _hasReachedReady;
 
     public SharpLinkClientReadinessSnapshot GetReadinessSnapshot()
         => Volatile.Read(ref _readinessPublication).Snapshot;
@@ -65,11 +66,13 @@ internal sealed partial class SharpLinkClient
         TaskCompletionSource? changed;
         lock (_readinessGate)
         {
+            Volatile.Write(ref _readyConnectionVersion, _readyConnectionVersion + 1);
             _readinessFacts = facts;
             changed = PublishReadinessLocked();
             UpdateReadySignalLevelLocked();
         }
         changed?.TrySetResult();
+        PulseSchemaCatalog();
         PulseRemoteContractWaiters();
     }
 
@@ -150,6 +153,8 @@ internal sealed partial class SharpLinkClient
             return null;
 
         var next = new ClientReadinessPublication(phase, _readinessFacts);
+        if (phase == ClientDialPhase.Ready && _readinessFacts.ReadyConnections > 0)
+            Volatile.Write(ref _hasReachedReady, true);
         Volatile.Write(ref _readinessPublication, next);
         return current.Changed;
     }

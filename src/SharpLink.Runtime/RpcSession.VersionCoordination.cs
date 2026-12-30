@@ -34,7 +34,7 @@ internal sealed partial class RpcSession
 
     internal VersionCoordinationScope EnterVersionCoordination(VersionCoordinationPolicy mode, WireVersionInitiator initiator,
         Func<VersionCoordinationChange, CancellationToken, ValueTask<SharpLinkVersionDecision>>? manualDecision,
-        bool requirePolicyDeferral = false)
+        bool requirePolicyDeferral = false, EndpointVersionServices? versions = null)
     {
         EnsureVersionCoordinationAvailable();
         if (requirePolicyDeferral && mode == VersionCoordinationPolicy.Manual && !SupportsVersionPolicyDeferral)
@@ -42,6 +42,7 @@ internal sealed partial class RpcSession
                 "Manual version policy requires both peers to support deferral.");
         lock (_versionCoordinationGate)
         {
+            RequireVersionControlReady(Role);
             if (_versionCoordinationScope is not null)
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "This Session is already coordinating a version.");
             if (_keepVersionTargetBlocked)
@@ -52,7 +53,7 @@ internal sealed partial class RpcSession
                 ArgumentNullException.ThrowIfNull(manualDecision);
             else if (manualDecision is not null)
                 throw new ArgumentException("An application approval callback is used only in Manual mode.", nameof(manualDecision));
-            var scope = new VersionCoordinationScope(this, mode, initiator, manualDecision);
+            var scope = new VersionCoordinationScope(this, mode, initiator, manualDecision, versions);
             _versionCoordinationScope = scope;
             _incomingVersionOffer?.EnrollmentChanged.TrySetResult();
             return scope;
@@ -73,6 +74,17 @@ internal sealed partial class RpcSession
         _versionTransitionId = id;
     }
 
+    private static void ValidateCoordinationDirection(VersionCoordinationMessage message, bool sentByClient)
+    {
+        var fromClient = message.Phase is VersionCoordinationPhase.Ready or VersionCoordinationPhase.Declined or VersionCoordinationPhase.Enrolled ||
+            (message.Phase == VersionCoordinationPhase.Propose && message.Change.Initiator == WireVersionInitiator.Client);
+        var fromServer = message.Phase is VersionCoordinationPhase.Candidate or VersionCoordinationPhase.Prepare or VersionCoordinationPhase.Activated or
+            VersionCoordinationPhase.Declined or VersionCoordinationPhase.Offer ||
+            (message.Phase == VersionCoordinationPhase.Propose && message.Change.Initiator == WireVersionInitiator.Server);
+        if (!(sentByClient ? fromClient : fromServer))
+            throw InvalidContractBindingFrame("Version coordination exceeded the Session's role or inbox.");
+    }
+
     internal Task? OnVersionCoordination(ulong id, ReadOnlySequence<byte> payload,
         Func<VersionCoordinationPolicy>? readLivePolicy = null)
     {
@@ -80,60 +92,58 @@ internal sealed partial class RpcSession
         var message = ContractBindingWire.ReadCoordination(id, payload);
         ValidateVersionCoordinationCapabilities(message);
 
-        var fromClient = message.Phase is VersionCoordinationPhase.Ready or VersionCoordinationPhase.Declined or VersionCoordinationPhase.Enrolled ||
-            (message.Phase == VersionCoordinationPhase.Propose && message.Change.Initiator == WireVersionInitiator.Client);
-        var fromServer = message.Phase is VersionCoordinationPhase.Candidate or VersionCoordinationPhase.Prepare or VersionCoordinationPhase.Activated or
-            VersionCoordinationPhase.Declined or VersionCoordinationPhase.Offer ||
-            (message.Phase == VersionCoordinationPhase.Propose && message.Change.Initiator == WireVersionInitiator.Server);
-        if (!(Role == RpcSessionRole.Server ? fromClient : fromServer))
-            throw InvalidContractBindingFrame("Version coordination exceeded the Session's role or inbox.");
+        ValidateCoordinationDirection(message, Role == RpcSessionRole.Server);
         if (message.Phase == VersionCoordinationPhase.Offer)
             return ObserveVersionOffer(message.Change, readLivePolicy!);
 
-        if (message.Phase == VersionCoordinationPhase.Candidate)
-        {
-            var change = message.Change;
-            lock (_versionCoordinationGate)
+        lock (_versionCoordinationGate)
+            lock (_preparedBindingGate)
             {
-                if (SupportsVersionOfferAdmission)
+                if (ProtocolPhase == RpcSessionProtocolPhase.Draining)
                 {
-                    if (_versionCoordinationScope?.AdmittedOffer != change)
-                        throw InvalidContractBindingFrame("A candidate did not match the enrolled offer.");
+                    ObserveDrainingVersionPhase(message);
+                    ScheduleServerVersionDeclineLocked();
                 }
                 else
                 {
-                    ObserveVersionTransitionId(change.Id);
-                }
-
-                lock (_preparedBindingGate)
-                {
-                    if (_versionCandidate.HasValue || _versionSessionAuthority != change.Authority)
-                        throw InvalidContractBindingFrame("A candidate did not belong to this Session's negotiated authority.");
-                    _versionCandidate = change;
-                    // Capture on the ordered reader, before Invalidate can remove a lagging peer's old route.
-                    if (_preparedBindings.TryGetValue(change.Contract, out var route) &&
-                        route.Candidate is null && route.Target == change.Original && route.Hash == change.Hash)
-                        _versionCandidateSource = route;
+                    if (message.Phase == VersionCoordinationPhase.Candidate)
+                        ObserveVersionCandidate(message.Change);
+                    RecordVersionPhase(message);
+                    if (!GetVersionCoordinationInbox().Writer.TryWrite(message))
+                        throw InvalidContractBindingFrame("The bounded version coordination inbox was full.");
+                    return null;
                 }
             }
+        return Role == RpcSessionRole.Client ? SettleDrainingVersionAsync() : null;
+    }
+
+    private void ObserveVersionCandidate(VersionCoordinationChange change)
+    {
+        if (SupportsVersionOfferAdmission)
+        {
+            if (_versionCoordinationScope?.AdmittedOffer != change)
+                throw InvalidContractBindingFrame("A candidate did not match the enrolled offer.");
         }
-        if (!GetVersionCoordinationInbox().Writer.TryWrite(message))
-            throw InvalidContractBindingFrame("The bounded version coordination inbox was full.");
-        return null;
+        else
+        {
+            ObserveVersionTransitionId(change.Id);
+        }
+
+        if (_versionCandidate.HasValue || _versionSessionAuthority != change.Authority)
+            throw InvalidContractBindingFrame("A candidate did not belong to this Session's negotiated authority.");
+        _versionCandidate = change;
+        // Capture on the ordered reader, before Invalidate can remove a lagging peer's old route.
+        if (_preparedBindings.TryGetValue(change.Contract, out var route) &&
+            route.Candidate is null && route.Target == change.Original && route.Hash == change.Hash)
+            _versionCandidateSource = route;
     }
 
     internal ValueTask<VersionCoordinationMessage> ReadVersionCoordinationAsync(CancellationToken cancellationToken)
-        => GetVersionCoordinationInbox().Reader.ReadAsync(cancellationToken);
+        => ReadCoordinationReceiptAsync(cancellationToken);
 
-    internal async ValueTask<VersionCoordinationMessage> ReadVersionCoordinationAsync(VersionCoordinationChange change,
+    internal ValueTask<VersionCoordinationMessage> ReadVersionCoordinationAsync(VersionCoordinationChange change,
         VersionCoordinationPhase expected, CancellationToken ct, bool allowDecline = false)
-    {
-        var response = await ReadVersionCoordinationAsync(ct).ConfigureAwait(false);
-        if (response.Change != change ||
-            (response.Phase != expected && (!allowDecline || response.Phase != VersionCoordinationPhase.Declined)))
-            throw InvalidContractBindingFrame("Unexpected phase or identity in this version transition.");
-        return response;
-    }
+        => ReadCoordinationReceiptAsync(ct, change, expected, allowDecline);
 
     private Channel<VersionCoordinationMessage> GetVersionCoordinationInbox() =>
         LazyInitializer.EnsureInitialized(ref _versionCoordinationInbox, static () =>
@@ -170,39 +180,64 @@ internal sealed partial class RpcSession
     {
         EnsureVersionCoordinationAvailable();
         ValidateVersionCoordinationCapabilities(message);
+        ValidateCoordinationDirection(message, Role == RpcSessionRole.Client);
         ct.ThrowIfCancellationRequested();
-        var writer = RentFrameWriter();
+        if (Role == RpcSessionRole.Server)
+        {
+            var packet = EncodeServerCoordination(message);
+            await SendServerVersionControlAsync(packet, message, ct).ConfigureAwait(false);
+            return;
+        }
+        VersionCoordinationPhase previous;
+        ClientVoteAdmission admission;
+        lock (_versionCoordinationGate)
+        {
+            RequireVersionControlReady(Role);
+            admission = _clientVoteAdmission = new(ct);
+            previous = RecordVersionPhase(message);
+        }
+        IRpcByteBufferWriter? writer = null;
+        PooledFlushCompletion? flush = null;
         var transferred = false;
+        var admitted = false;
         try
         {
+            writer = RentFrameWriter();
             using (writer.BeginPacketScope(ContractBindingWire.Coordination, ProtocolV2FrameFlags.None, message.Change.Id))
                 ContractBindingWire.WriteCoordination(writer, message);
 
-            if (message.Phase != VersionCoordinationPhase.Activated)
-            {
-                transferred = true;
-                await SendPacketAndFlushAsync(writer, ct).ConfigureAwait(false);
-                return;
-            }
-
-            ValueTask emitted;
-            lock (_versionCoordinationGate)
-            {
-                if (_versionActivationNotSent != message.Change)
-                    throw InvalidContractBindingFrame("Activation does not match the one prepared target.");
-                transferred = true;
-                if (!TryEnqueuePreparedFrame(writer, true, ct, null, out emitted, out var rejection))
-                    throw rejection!;
-                // R2 Bind may pass only after the activation was queued in this
-                // physical Session's ordinary FIFO. A racing receiver sees this cut.
-                _versionActivationNotSent = null;
-                _keepVersionTargetBlocked = false;
-            }
-            await emitted.ConfigureAwait(false);
+            // A cancelled capacity wait withdraws this vote. Cancellation of
+            // the physical flush wait cannot recall a vote already in the FIFO.
+            flush = RentFlushCompletion();
+            transferred = true;
+            writer = PrepareOutboundFrame(writer, ct);
+            var pump = GetOrCreatePumpOrReturn(writer);
+            var frame = CreateFrameOrReturn(writer, forceFlush: true, null, directCompletion: flush);
+            var result = await pump.EnqueueAsync(frame, admission.Source.Token).ConfigureAwait(false);
+            if (result != SendEnqueueResult.Accepted)
+                throw CreateSendEnqueueFailure(result);
+            admitted = true;
+            await flush.WaitAsync(ct).ConfigureAwait(false);
+        }
+        catch (OutboundFramePhaseException error) when (error.Phase == RpcSessionProtocolPhase.Draining)
+        {
+            throw VersionControlDraining();
         }
         finally
         {
-            if (!transferred)
+            lock (_versionCoordinationGate)
+            {
+                if (ReferenceEquals(_clientVoteAdmission, admission))
+                    _clientVoteAdmission = null;
+                // Never overwrite a newer receipt from the ordered reader.
+                if (!admitted && _lastVersionExchange is { } exchange &&
+                    exchange.Change == message.Change && exchange.Phase == message.Phase)
+                    exchange.Phase = previous;
+            }
+            await admission.DisposeAsync().ConfigureAwait(false);
+            if (!admitted)
+                flush?.AbandonUnaccepted();
+            if (!transferred && writer is not null)
                 RuntimeContext.Buffers.Return(writer);
         }
     }
@@ -219,6 +254,7 @@ internal sealed partial class RpcSession
         long schemaToken = 0;
         lock (_preparedBindingGate)
         {
+            RequireVersionControlReady(Role);
             if (_versionCandidate != change || _versionCandidateSource is not { } route ||
                 (_preparedBindings.TryGetValue(change.Contract, out var current)
                     ? !ReferenceEquals(current, route) : !IsPreparedBindingRetired(route.Token)) ||
@@ -235,8 +271,8 @@ internal sealed partial class RpcSession
             // Only the generated source resumes through the exact version vote.
             if (_schemaBindings is { } bindings && bindings.Remove(change.Contract, out var schema))
             {
-                schemaToken = schema.Token;
-                drained = Task.WhenAll(drained, schema.Retire());
+                schemaToken = schema.Route.Token;
+                drained = Task.WhenAll(drained, schema.Route.Retire());
             }
         }
         await drained.WaitAsync(ct).ConfigureAwait(false);
@@ -261,7 +297,7 @@ internal sealed partial class RpcSession
 
     private void EnsureVersionCoordinationAvailable()
     {
-        EnsureContractBindingReady(Role);
+        EnsureBindingRetirementPhase(Role);
         if (!SupportsVersionCoordination)
             throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "Version coordination was not negotiated by both peers.");
     }
@@ -275,18 +311,43 @@ internal sealed partial class RpcSession
     }
 
     internal sealed class VersionCoordinationScope(RpcSession session, VersionCoordinationPolicy mode,
-        WireVersionInitiator initiator, Func<VersionCoordinationChange, CancellationToken, ValueTask<SharpLinkVersionDecision>>? manualDecision) : IDisposable
+        WireVersionInitiator initiator, Func<VersionCoordinationChange, CancellationToken, ValueTask<SharpLinkVersionDecision>>? manualDecision,
+        EndpointVersionServices? versions) : IDisposable
     {
+        // An active vote may be awaiting a manual decision or a frozen
+        // source rather than its inbox. Wake those waits without running a
+        // cancellation callback inline under the topology owner's locks.
+        private readonly CancellationTokenSource _drain = new();
+        private Task? _drainCallbacks;
+        internal CancellationToken DrainToken => _drain.Token;
+        internal void BeginDrain() => _drainCallbacks ??= _drain.CancelAsync();
+
+        internal SharpLinkException? GetRetirementFailure(OperationCanceledException error,
+            CancellationToken vote, CancellationToken caller, CancellationToken timeout)
+        {
+            if (caller.IsCancellationRequested || timeout.IsCancellationRequested)
+                return null;
+
+            // Shutdown can advance past Draining before it cancels the physical lifetime.
+            // Only the vote and source-freeze waits use this scope's linked drain token.
+            var drainedVote = _drain.IsCancellationRequested && vote.IsCancellationRequested &&
+                error.CancellationToken == vote;
+            return drainedVote || session.LifetimeToken.IsCancellationRequested
+                ? new SharpLinkException(SharpLinkErrorCode.Unavailable,
+                    "The selected connection ended during version coordination.", error)
+                : null;
+        }
+
+        private async Task DisposeAfterCancellationAsync(Task callbacks)
+        {
+            await callbacks.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            _drain.Dispose();
+        }
+
         internal VersionCoordinationPolicy Mode => mode;
         internal WireVersionInitiator Initiator => initiator;
         internal VersionCoordinationChange? AdmittedOffer { get; set; }
         internal bool EnrollmentClosed { get; private set; }
-
-        internal bool MatchesAdmittedOffer(VersionCoordinationChange change)
-        {
-            lock (session._versionCoordinationGate)
-                return AdmittedOffer == change;
-        }
 
         internal bool CloseEnrollmentForAbort()
         {
@@ -303,8 +364,9 @@ internal sealed partial class RpcSession
             RpcDeadline controlDeadline, CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
+            session.RequireVersionControlReady(session.Role);
             return mode == VersionCoordinationPolicy.Manual
-                ? session.RuntimeContext.VersionApprovals.DecideAsync(change, manualDecision!, logger,
+                ? (versions?.VersionApprovals ?? session.RuntimeContext.VersionApprovals).DecideAsync(change, manualDecision!, logger,
                     session.RuntimeContext.TimeProvider, controlDeadline, ct)
                 : ValueTask.FromResult(mode == VersionCoordinationPolicy.Automatic
                     ? SharpLinkVersionDecision.Approve : SharpLinkVersionDecision.Reject);
@@ -328,6 +390,10 @@ internal sealed partial class RpcSession
                     session._versionActivationNotSent = null;
                 session._versionCoordinationScope = null;
             }
+            if (_drainCallbacks is { } callbacks)
+                _ = DisposeAfterCancellationAsync(callbacks);
+            else
+                _drain.Dispose();
         }
     }
 }
