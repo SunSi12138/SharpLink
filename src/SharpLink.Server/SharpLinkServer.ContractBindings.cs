@@ -476,15 +476,6 @@ internal sealed class ServerPreparedBindings
         ReclaimRetiredIfIdle(ref entry);
     }
 
-    internal SharpLinkServer.DispatchPreparation BorrowDispatch(long bindingId, long method, out Use use)
-    {
-        if (!TryBorrow(bindingId, out var registration, out use))
-            return default;
-
-        var hasMethod = registration.TryGetPreparedMethod(method, out var facts);
-        return new(facts, registration.ModuleCancellation, IsBound: true, registration.AcceptsCalls, hasMethod);
-    }
-
     internal void Release(long bindingId, SharpLinkDynamicModule? survivor = null, bool allowRefresh = false)
     {
         lock (_gate)

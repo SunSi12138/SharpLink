@@ -24,67 +24,6 @@ internal sealed partial class RpcSession
     internal void ReleaseResponseMetadata(long requestId)
         => Volatile.Read(ref _responseMetadata)?.Release(requestId);
 
-    // Retaining a context must not retain a session, service, or pending call. The
-    // handle points only at a slot and can never modify a subsequent rental.
-    private sealed class ResponseMetadataSlot(int limit) : IResponseMetadataWriter
-    {
-        private readonly Lock _gate = new();
-        private bool _trailers;
-        private bool _active;
-        private ReadOnlyMemory<byte> _prefix;
-        internal long Generation { get; private set; }
-
-        internal void Open(bool trailers)
-        {
-            lock (_gate)
-            {
-                Generation++;
-                _trailers = trailers;
-                _active = true;
-            }
-        }
-
-        public void Write(long generation, bool trailers, SharpLinkMetadata metadata)
-        {
-            lock (_gate)
-            {
-                if (!_active || generation != Generation)
-                    throw new InvalidOperationException("The response metadata writer is closed.");
-                if (trailers != _trailers)
-                    throw new InvalidOperationException(_trailers
-                        ? "An output stream carries response trailers."
-                        : "A scalar response carries response headers.");
-                if (!_prefix.IsEmpty)
-                    throw new InvalidOperationException("Response metadata was already set.");
-                if (metadata.Count == 0)
-                    return;
-                var length = ProtocolV2PayloadCodec.GetMetadataPayloadLength(metadata);
-                if (length > limit)
-                    throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
-                        $"Response metadata exceeds {limit} bytes.");
-
-                var writer = new ArrayBufferWriter<byte>(checked(sizeof(int) + length));
-                BinaryPrimitives.WriteInt32LittleEndian(writer.GetSpan(sizeof(int)), length);
-                writer.Advance(sizeof(int));
-                ProtocolV2PayloadCodec.WriteMetadata(writer, metadata);
-                _prefix = writer.WrittenMemory;
-            }
-        }
-
-        internal ReadOnlyMemory<byte> Close(bool? trailers)
-        {
-            lock (_gate)
-            {
-                if (trailers.HasValue && trailers.Value != _trailers)
-                    return default;
-                _active = false;
-                var prefix = _prefix;
-                _prefix = default;
-                return prefix;
-            }
-        }
-    }
-
     private sealed class ResponseMetadataStore(int limit, int maxRetainedSlots)
     {
         private readonly Lock _gate = new();

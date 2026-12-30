@@ -52,7 +52,12 @@ internal sealed partial class ServiceRegistration
             return false;
         var required = primary.Methods.ToDictionary(static method => method.MethodId, static method => method.SignatureHash);
         var available = candidate.Methods.ToDictionary(static method => method.MethodId, static method => method.SignatureHash);
-        return DualGenerationCanaryRouter.IsAdditiveMethodCompatible(required, available);
+        foreach (var (methodId, expectedHash) in required)
+        {
+            if (!available.TryGetValue(methodId, out var actualHash) || actualHash != expectedHash)
+                return false;
+        }
+        return true;
     }
 
     // Only scalar wire identities may survive the previous registration's release.

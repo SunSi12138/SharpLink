@@ -74,6 +74,41 @@ public sealed class PeerStreamDispatchQueueTests
     }
 
     [Test]
+    public void RetiringASurplusCallbackKeepsOnePostedCallbackPerWaitingCall()
+    {
+        var queue = CreateQueue(out var callbacks);
+        var seen = new List<int>();
+        queue.Enqueue(new Call(_ => seen.Add(1)));
+        queue.Enqueue(new Call(_ =>
+        {
+            seen.Add(2);
+            // Hold the cooperation hint open regardless of timer resolution or
+            // scheduling delays. The queue still owns two tickets for one call.
+            typeof(PeerStreamDispatchQueue).GetField("_turnStarted",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+                .SetValue(queue, long.MaxValue);
+            callbacks.Dequeue().Execute();
+            Require(seen is [1, 2] && callbacks.Count == 1);
+
+            // With just enough callbacks, the next enqueue needs a new ticket
+            // and a sibling must be able to run before this handler returns.
+            queue.Enqueue(new Call(_ => seen.Add(4)));
+            Require(callbacks.Count == 2);
+            callbacks.Dequeue().Execute();
+            Require(seen is [1, 2, 3, 4]);
+        }));
+        queue.Enqueue(new Call(_ => seen.Add(3)));
+        callbacks.Dequeue().Execute();
+        Drain(callbacks);
+        Require(seen is [1, 2, 3, 4]);
+
+        queue.Enqueue(new Call(_ => seen.Add(5)));
+        Require(callbacks.Count == 1);
+        Drain(callbacks);
+        Require(seen is [1, 2, 3, 4, 5]);
+    }
+
+    [Test]
     public void OneCallbackLeavesRoomForOtherConnectionsDuringASustainedBurst()
     {
         var queue = CreateQueue(out var callbacks);

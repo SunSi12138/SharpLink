@@ -53,7 +53,9 @@ public sealed class JsonRpcBridgeOptions
     /// <summary>Maximum duration of one call or stream, including admission and credit waits.</summary>
     public TimeSpan RequestTimeout { get; init; } = TimeSpan.FromMinutes(2);
 
-    /// <summary>Maximum combined encoded metadata size in bytes.</summary>
+    /// <summary>Maximum combined request metadata size in bytes.</summary>
+    /// <remarks>The same limit separately bounds response metadata written by a directly registered
+    /// service. The gateway validates those writes locally and omits them from JSON responses.</remarks>
     public int MaxMetadataBytes { get; init; } = 8192;
 
     /// <summary>Maximum size in bytes of the opaque authentication payload.</summary>

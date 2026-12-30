@@ -284,12 +284,18 @@ public sealed partial class DynamicEndpointIntegrationTests
                 await newStaged.Task.WaitAsync(ct);
                 Ensure(!first.IsCompleted, "the replacement bind is suspended");
             }
+            else
+            {
+                // Publish B before the late receipt from A. The old continuation
+                // must leave the replacement available to the next callers.
+                Ensure(await first.WaitAsync(ct) == 42, "the replacement publishes independently");
+            }
             Ensure(!original.IsCompleted, "the old preparation is still suspended");
             releaseOld.TrySetResult();
             var retired = await CaptureSharpLinkException(original.WaitAsync(ct));
             Ensure(retired.Code == SharpLinkErrorCode.Unavailable, "explicit Prepare remains bound to its original selection");
 
-            // The old continuation must not clear B's in-flight operation.
+            // Followers must reuse B whether its preparation is pending or published.
             var followers = Enumerable.Range(0, 15).Select(i => service.AddAsync(i, 10).AsTask()).ToArray();
             if (waitForReconnect)
             {

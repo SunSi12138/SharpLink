@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { writeProbeInput } from './probe-input.mjs';
 import { loadLayoutEnvelopes, writeLayoutCorpus } from '../SharpLink.CodecCompatibility.Browser/layout-artifacts.mjs';
 
 const packageName = 'com.sharplink.codeccompat';
@@ -52,7 +53,7 @@ async function run(mode, producerRoot, outputPath, profile, commit, sdk, runtime
     adb(['shell','run-as',packageName,'mkdir','-p','files']);
     adbTry(['shell','run-as',packageName,'rm','-f',inputFile,resultFile]);
     adbTry(['logcat','-c']);
-    if (input !== null) adb(['shell','run-as',packageName,'tee',inputFile], { input });
+    if (input !== null) await writeProbeInput(adbTry, packageName, inputFile, input);
     const launchArgs = ['shell','am','start','-n',`${packageName}/${activityName}`,'--es','mode',mode === 'produce' ? 'layout-produce' : 'layout-verify','--es','commit',commit,'--es','sdk',sdk,'--es','runtimeFamily',runtimeFamily];
     if (profile) launchArgs.push('--es','profile',profile);
     const launchOutput = adb(launchArgs);

@@ -54,10 +54,18 @@ public sealed class LocalMethodSlotTests
         var slot = local[70].LocalMethodSlot;
         var primary = Bind(session, 1, 70, 30);
         var candidate = Bind(session, 2, 30, 10, 70);
-        var policy = new SharpLinkWeightedGenerationRouter(100);
+        var policy = new SharpLinkWeightedGenerationRouter(25);
         var pair = primary.Generation;
         pair.Stage(candidate, policy);
         var staged = pair.ReadOpenSelectionOn(session)!;
+        var candidateHits = 0;
+        for (var i = 0; i < 100; i++)
+        {
+            if (ReferenceEquals(staged.Select(70, null), candidate))
+                candidateHits++;
+        }
+        await Assert.That(candidateHits).IsEqualTo(25);
+        policy.CanaryWeightPercent = 100;
         await Assert.That(staged.Select(70, null).GetRouteId(70, slot)).IsEqualTo(RpcRouteId.Pack(3, 2));
         policy.RollbackToPrimary();
         await Assert.That(pair.ReadOpenSelectionOn(session)!.Select(70, null).GetRouteId(70, slot)).IsEqualTo(RpcRouteId.Pack(1, 1));

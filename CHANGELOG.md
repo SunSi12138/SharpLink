@@ -34,6 +34,7 @@
 
 ### Fixed
 
+- Allow directly registered JSON-RPC services to set response headers and stream trailers. Validate them locally and keep private metadata out of HTTP headers and JSON messages.
 - Recheck required grants before publishing a connection as ready. An optional declaration from an older empty interface can no longer block unrelated contracts when the interface gains its first method.
 - Exclude retiring Peer sessions from new calls as soon as the reverse reader receives GoAway. Preserve accepted forward calls when shutdown interrupts reverse binding. Skip draining sessions when waiting for an updated remote contract.
 - Let other endpoints refresh when one replacement repeatedly fails.

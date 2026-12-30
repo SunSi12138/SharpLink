@@ -100,6 +100,12 @@ await gateway.MountSchemasAsync(client, ["Trading.IQuotes", "Trading.Inventory.*
 - 保留方法名、重复名称、与本地注册冲突、文档越界或发现失败都会阻止发布整批远程路由。本地服务不受影响。首次挂载失败时调用方收到异常，可以更正规则后重试。运行中刷新失败后，网关从 250 毫秒开始退避，最长 30 秒，收到新推送可提前重试。
 - `ct` 只控制初次挂载。关闭 JSON 入口后，先释放网关停止监听，再释放调用方持有的原生客户端。
 
+### 复用写入响应元数据的服务
+
+通过 `RegisterService<T>` 直接注册的服务可以在注入的 `SharpLinkCallContextValue` 上调用 `SetResponseHeaders`（标量结果或空确认）或 `SetResponseTrailers`（服务端输出流）。每次调用可写入一组非空元数据，空集合不占用这次机会。OneWay 没有响应写入端。响应关闭后，保留的上下文也不能再写入。
+
+网关按原生二进制编码计算响应元数据的大小。请求和响应各自受 `MaxMetadataBytes` 限制，默认各 8 KiB。响应写入超限会抛出 `ResourceExhausted`。网关只在服务端校验这些写入。HTTP 响应头、JSON-RPC 结果和流结束通知都不会携带这些内部字段。需要向 JSON 客户端提供的业务信息请放进结果契约。
+
 ### 与原生调用共享准入配额
 
 如果同一实例同时接受原生调用和 JSON 调用，可以把原生服务端传给 `AdmissionServer`。下面的片段在本机使用同一个报价实例，服务实现无需修改。实际部署时请沿用上面的认证和授权设置。

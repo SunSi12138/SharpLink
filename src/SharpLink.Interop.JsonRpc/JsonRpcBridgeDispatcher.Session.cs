@@ -1,3 +1,4 @@
+using SharpLink.Runtime;
 using static SharpLink.Interop.JsonRpc.JsonRpcWire;
 
 namespace SharpLink.Interop.JsonRpc;
@@ -298,6 +299,7 @@ public sealed partial class JsonRpcBridgeDispatcher
         private readonly CancellationTokenSource _source;
         private readonly bool _expiresFirst;
         private Task<ReadOnlyMemory<byte>>? _execution;
+        private ResponseMetadataSlot? _responseMetadata;
         internal AdmissionLease? Lease { private get; set; }
         internal AdmissionProgram? Program { private get; set; }
         internal AdmissionLease? SharedLease { private get; set; }
@@ -316,6 +318,20 @@ public sealed partial class JsonRpcBridgeDispatcher
             _deadline = new CancellationTokenSource(budget);
             _source = CancellationTokenSource.CreateLinkedTokenSource(transport, _deadline.Token);
             Token = _source.Token;
+        }
+
+        internal RpcGeneratedEntryDeadline CreateGeneratedEntry(in RpcGeneratedPreparedMethod method, int metadataLimit)
+        {
+            var entry = new RpcGeneratedEntryDeadline(Context, default);
+            if (!method.UsesCallContextValue || method.Descriptor.Kind == RpcMethodKind.OneWay)
+                return entry;
+
+            // Match native validation without forwarding private response metadata
+            // to a JSON peer. A retained context holds only this detached slot.
+            var slot = new ResponseMetadataSlot(metadataLimit, encode: false);
+            slot.Open(method.Descriptor.Kind == RpcMethodKind.ServerStreaming);
+            _responseMetadata = slot;
+            return entry.WithResponseWriter(slot, slot.Generation);
         }
 
         internal ValueTask<ReadOnlyMemory<byte>> ExecuteAsync(Route route, ReadOnlyMemory<byte> arguments, OutputStream? stream)
@@ -364,6 +380,8 @@ public sealed partial class JsonRpcBridgeDispatcher
 
         public void Dispose()
         {
+            // A timed-out method may still be running when its response closes.
+            _responseMetadata?.Close(null);
             if (_execution is { IsCompleted: false } pending)
             {
                 _ = DrainAsync(pending);

@@ -54,7 +54,8 @@ internal sealed class PeerStreamDispatchQueue(Func<IThreadPoolWorkItem, bool>? s
 
     void IThreadPoolWorkItem.Execute()
     {
-        PreferCurrentProducer();
+        if (RetireSurplusCallback())
+            return;
         long started = 0;
         try
         {
@@ -95,21 +96,34 @@ internal sealed class PeerStreamDispatchQueue(Func<IThreadPoolWorkItem, bool>? s
     }
 
     // A short output often finishes before a competing producer would start
-    // sending interleaved items. Only this pool callback can wait. Stop as soon
-    // as the queue empties or the current invocation stops making progress.
-    private void PreferCurrentProducer()
+    // interleaving items. While it is making progress, a surplus callback can
+    // leave instead of spinning. Recheck coverage under the enqueue lock.
+    private bool RetireSurplusCallback()
     {
         if (Volatile.Read(ref _turnStarted) == 0)
-            return;
+            return false;
         var now = Stopwatch.GetTimestamp();
         var limit = now + MaximumCooperation;
         do
         {
             var started = Volatile.Read(ref _turnStarted);
             if (started == 0 || Volatile.Read(ref _head) is null || now - started >= ShortTurn)
-                return;
+                return false;
+            if (Volatile.Read(ref _scheduled) > Volatile.Read(ref _waiting) && _gate.TryEnter())
+            {
+                try
+                {
+                    if (_scheduled > _waiting)
+                    {
+                        _scheduled--;
+                        return true;
+                    }
+                }
+                finally { _gate.Exit(); }
+            }
             Thread.SpinWait(16);
             now = Stopwatch.GetTimestamp();
         } while (now < limit);
+        return false;
     }
 }

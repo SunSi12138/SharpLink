@@ -72,7 +72,7 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
             {
                 using var output = new BoundedWriter(_options.MaxJsonPayloadBytes);
                 var bridge = new GeneratedBridge(call, stream);
-                var entry = new RpcGeneratedEntryDeadline(call.Context, default);
+                var entry = call.CreateGeneratedEntry(in prepared, _options.MaxMetadataBytes);
                 await prepared.Execute(service, bridge, prepared.Descriptor, Interlocked.Increment(ref _invocationSequence),
                     new ReadOnlySequence<byte>(request), output, call.Token, in entry).ConfigureAwait(false);
                 return output.WrittenMemory;
