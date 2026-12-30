@@ -1,7 +1,87 @@
+using System.Net.Security;
+
 namespace SharpLink.IntegrationTests;
 
 public class TransportFactoryLifecycleTests
 {
+    [Test]
+    [NotInParallel]
+    [Arguments(false, false)]
+    [Arguments(false, true)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public async Task RejectedTcpExtensionReleasesOnlyItsNewPort(bool tls, bool explicitAddress)
+    {
+        await using var original = new SocketServerTransportListener(new IPEndPoint(IPAddress.Loopback, 0));
+        var builder = SharpLinkServerBuilder.Create().UseTransport(original);
+        var options = new SslServerAuthenticationOptions
+        {
+            ServerCertificateSelectionCallback = static (_, _) => throw new Exception("No handshake expected.")
+        };
+        var port = GetFreePort();
+        ExpectDuplicateTransport(() =>
+        {
+            if (tls && explicitAddress)
+                builder.UseTcp(port, options, IPAddress.Loopback);
+            else if (tls)
+                builder.UseTcp(port, options);
+            else if (explicitAddress)
+                builder.UseTcp(port, IPAddress.Loopback);
+            else
+                builder.UseTcp(port);
+        });
+        await using var rebound = new SocketServerTransportListener(new IPEndPoint(IPAddress.Loopback, port));
+        Ensure(ReferenceEquals(builder.Transport, original), "The original transport must remain registered.");
+    }
+
+    [Test]
+    public async Task RejectedUdsExtensionReleasesItsNewPath()
+    {
+        if (!Socket.OSSupportsUnixDomainSockets)
+            return;
+
+        await using var original = new SocketServerTransportListener(new IPEndPoint(IPAddress.Loopback, 0));
+        var builder = SharpLinkServerBuilder.Create().UseTransport(original);
+        var path = Path.Combine(Path.GetTempPath(), $"sl-reject-{Guid.NewGuid():N}.sock");
+        try
+        {
+            ExpectDuplicateTransport(() => builder.UseUds(path));
+            Ensure(!File.Exists(path), "A rejected Unix-domain socket must release its path immediately.");
+            await using var rebound = new SocketServerTransportListener(new UnixDomainSocketEndPoint(path));
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Test]
+    public async Task RejectedCallerProvidedListenerIsStillOwnedByItsCaller()
+    {
+        await using var original = new SocketServerTransportListener(new IPEndPoint(IPAddress.Loopback, 0));
+        await using var supplied = new SocketServerTransportListener(new IPEndPoint(IPAddress.Loopback, 0));
+        var builder = SharpLinkServerBuilder.Create().UseTransport(original);
+        ExpectDuplicateTransport(() => builder.UseTransport(supplied));
+        Ensure(ReferenceEquals(builder.Transport, original), "The original transport must remain registered.");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        foreach (var listener in new[] { original, supplied })
+        {
+            await using var factory = new SocketClientTransportFactory(listener.LocalEndPoint!);
+            var accept = listener.AcceptAsync(timeout.Token);
+            await using var client = await factory.ConnectAsync(timeout.Token);
+            await using var server = await accept;
+        }
+    }
+
+    private static void ExpectDuplicateTransport(Action configure)
+    {
+        try
+        {
+            configure();
+            throw new Exception("A second transport must be rejected.");
+        }
+        catch (InvalidOperationException error) when (
+            error.Message.Contains("transport has already been configured", StringComparison.Ordinal))
+        { }
+    }
+
     [Test]
     public async Task SocketClientFactoryShouldCreateFreshSocketAfterFailedAttempt()
     {

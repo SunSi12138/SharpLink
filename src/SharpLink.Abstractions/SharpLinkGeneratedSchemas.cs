@@ -17,7 +17,7 @@ public static class SharpLinkGeneratedSchemas
         foreach (var manifest in SharpLinkGeneratedAssemblyCatalog.CreateSnapshot())
         {
             if (manifest is ISharpLinkGeneratedSchemaManifest schemas && manifest.OwnerAssembly == contractType.Assembly)
-                return schemas.GetSchema(contractType);
+                return schemas.GetSchemaWithEnumMembers(contractType);
         }
 
         return default;

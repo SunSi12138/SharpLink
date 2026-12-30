@@ -158,13 +158,53 @@ internal sealed partial class SharpLinkServer
             ? callState!.InvocationToken
             : serverLoopToken;
 
+        // Even a server stream without a user CancellationToken is cancellable
+        // on the wire. Its existing active state must be visible to the reader
+        // before it can advance to a Cancel in this same batch.
+        if (connection.DispatchPeerCalls && handoff.Enabled && !method.HasClientStreams &&
+            !request.RpcDeadline.HasValue && request.Metadata is null && connection.AuthenticationContext is null &&
+            _exceptionMapper is DefaultRpcExceptionMapper &&
+            (hasReturnPayload && method.Kind == RpcMethodKind.Unary && facts.CanOmitCallContext &&
+                callState is null && !isCancellable && !method.SupportsCancellation ||
+             !hasReturnPayload && method.Kind == RpcMethodKind.ServerStreaming &&
+                callState is not null && supportsCooperativeCancellation))
+        {
+            try
+            {
+                handoff.Peer = PreparePeerDispatch(connection, requestId, request, facts, binding,
+                    requestCancellationMap, serverLoopToken, requestOwner, callState);
+                if (handoff.Peer is not null)
+                    return default;
+            }
+            catch (Exception error)
+            {
+                return CompleteSyncInvocationFailure(error, session, requestId, callState,
+                    requestCancellationMap, connection, null, request, method, invokeToken, serverLoopToken, requestOwner);
+            }
+        }
+
+        return DispatchActivatedRpc(connection, requestId, request, moduleCancellation, facts, binding,
+            requestCancellationMap, serverLoopToken, callState, requestOwner, invokeToken,
+            supportsCooperativeCancellation, hasReturnPayload, ref handoff);
+    }
+
+    private ValueTask DispatchActivatedRpc(
+        ServerConnectionState connection, long requestId, in ServerRequestEnvelope request,
+        CancellationToken moduleCancellation, in PreparedMethodFacts facts, ServerPreparedBindings.Use binding,
+        StripedLongMap<ServerCallCancellationState> requestCancellationMap, CancellationToken serverLoopToken,
+        ServerCallCancellationState? callState, ServerDispatchPermit requestOwner, CancellationToken invokeToken,
+        bool supportsCooperativeCancellation, bool hasReturnPayload, ref DetachedResponseHandoff handoff,
+        PeerDispatch? admittedPeer = null)
+    {
+        var method = facts.Descriptor;
+        var session = connection.Session;
         RpcServerInterceptorSnapshot interceptors;
         if (!hasReturnPayload)
         {
             SharpLinkCallContextSnapshot? callContext;
             try
             {
-                callContext = CreateCallContext(
+                callContext = admittedPeer is not null ? admittedPeer.GetContext(out interceptors) : CreateCallContext(
                     connection, method, requestId,
                     request.RpcDeadline, request.Metadata, out interceptors, facts.CanOmitCallContext, facts.UsesCallContextValue);
             }
@@ -177,14 +217,16 @@ internal sealed partial class SharpLinkServer
             try
             {
                 var invokeTask = InvokeServiceWithResponseHandoffAsync(
-                    connection, session, facts, binding, callState, requestId,
+                    connection, session, facts, binding, callState, in requestOwner, requestId,
                     request.Arguments, output: null, invokeToken, callContext, in interceptors, out var acknowledgementHandoff,
                     allowResponseHandoff: false, request.RpcDeadline, request.Metadata,
                     allowScopedContinuation: handoff.Enabled && method.Kind == RpcMethodKind.Unary &&
                         callContext is not null,
                     allowRuntimeScopedContinuation: handoff.MayDeferRuntimeScope &&
                         method.Kind == RpcMethodKind.Unary &&
-                        callContext is not null);
+                        callContext is not null, admittedPeer: admittedPeer?.Invocation.Registration);
+                if (admittedPeer is not null)
+                    invokeTask = admittedPeer.FinishInvocation(invokeTask);
                 var scope = acknowledgementHandoff.DeferredServiceScope;
                 if (scope.Context is not null || !invokeTask.IsCompleted)
                 {
@@ -272,6 +314,7 @@ internal sealed partial class SharpLinkServer
             }
             catch (Exception exception)
             {
+                admittedPeer?.ReleaseArguments();
                 return CompleteSyncInvocationFailure(
                     exception, session, requestId, callState, requestCancellationMap,
                     connection, callContext, request, method, invokeToken, serverLoopToken, requestOwner);
@@ -286,7 +329,7 @@ internal sealed partial class SharpLinkServer
             writer = session.RentFrameWriter();
             token = writer.BeginPacket(
                 ProtocolV2FrameType.Response, ProtocolV2FrameFlags.None, unchecked((ulong)requestId));
-            responseCallContext = CreateCallContext(
+            responseCallContext = admittedPeer is not null ? admittedPeer.GetContext(out interceptors) : CreateCallContext(
                 connection, method, requestId,
                 request.RpcDeadline, request.Metadata, out interceptors, facts.CanOmitCallContext, facts.UsesCallContextValue);
         }
@@ -301,14 +344,16 @@ internal sealed partial class SharpLinkServer
         try
         {
             var invokeTask = InvokeServiceWithResponseHandoffAsync(
-                connection, session, facts, binding, callState, requestId,
+                connection, session, facts, binding, callState, in requestOwner, requestId,
                 request.Arguments, writer, invokeToken, responseCallContext, in interceptors, out invocationHandoff,
                 allowResponseHandoff: true, request.RpcDeadline, request.Metadata,
                 allowScopedContinuation: handoff.Enabled &&
                     responseCallContext is not null,
                 allowRuntimeScopedContinuation: handoff.MayDeferRuntimeScope &&
                     method.Kind == RpcMethodKind.Unary &&
-                    responseCallContext is not null);
+                    responseCallContext is not null, admittedPeer: admittedPeer?.Invocation.Registration);
+            if (admittedPeer is not null)
+                invokeTask = admittedPeer.FinishInvocation(invokeTask);
             // Inline execution has no receipt, including when the tracked invocation
             // caught a synchronous failure. Consume any actual source before handing off the frame.
             var syncFailure = invocationHandoff.SynchronousFailure;
@@ -419,6 +464,7 @@ internal sealed partial class SharpLinkServer
         }
         catch (Exception exception)
         {
+            admittedPeer?.ReleaseArguments();
             CompleteDeferredServerMetrics(ref invocationHandoff.DeferredMetrics, exception);
             callState?.CompleteDeferredMetrics(exception);
             if (ownsWriter)

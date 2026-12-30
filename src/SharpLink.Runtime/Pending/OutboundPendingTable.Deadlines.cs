@@ -46,13 +46,12 @@ internal sealed partial class OutboundPendingTable
         }
         if (slots is not null)
         {
-            for (var index = 0; index < slots.Length; index++)
+            var index = -1;
+            while (TryPinNextPage(slots, ref index, out var cells))
             {
-                if (!TryPinForScan(ref _pagePins[index]))
-                    continue;
                 try
                 {
-                    foreach (ref var cell in slots[index].Cells!.AsSpan())
+                    foreach (ref var cell in cells.AsSpan())
                         ScanSlotDeadline(ref cell, ref clockFailure);
                 }
                 finally

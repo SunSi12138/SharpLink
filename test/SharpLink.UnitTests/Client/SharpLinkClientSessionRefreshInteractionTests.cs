@@ -1,5 +1,6 @@
 using System.Linq;
 using System.Reflection;
+using System.Threading.Channels;
 using SharpLink.Client;
 
 namespace SharpLink.UnitTests.Client;
@@ -7,6 +8,71 @@ namespace SharpLink.UnitTests.Client;
 [NotInParallel]
 public sealed class SharpLinkClientSessionRefreshInteractionTests
 {
+    [Test]
+    [Arguments("static")]
+    [Arguments("dynamic")]
+    public async Task RejectedRefreshHandshakeShouldYieldToAnotherReadyEndpoint(string pool)
+    {
+        var retries = Channel.CreateUnbounded<TestTransportConnection>();
+        var first = new RefreshFactory(retries.Writer);
+        var second = new RefreshFactory();
+        var a = Endpoint("a", 7201);
+        var b = Endpoint("b", 7202);
+        static void Configure(SharpLinkClientBuilder builder) => builder.UseCluster(options =>
+        {
+            options.MinReadyEndpoints = 2;
+            options.MaxConnections = 2;
+            options.MaxConnectionsPerEndpoint = 1;
+            options.MaxRetiringConnections = 1;
+        });
+        await using var client = pool == "static"
+            ? ClientBuilderTestHelper.BuildStatic(
+                [new StaticEndpointConfiguration(a, first), new StaticEndpointConfiguration(b, second)], Configure)
+            : ClientBuilderTestHelper.BuildDynamic(new DelegateSharpLinkEndpointResolver(
+                    _ => ValueTask.FromResult(new SharpLinkEndpointSnapshot(1, [a, b])),
+                    pollingInterval: TimeSpan.FromHours(1)),
+                endpoint => endpoint.Id == a.Id ? first : second, Configure);
+        await client.ConnectAsync();
+        await client.WaitForReadinessAsync(2).AsTask().WaitAsync(Timeout);
+        var peers = client.GetVersionConnections();
+        Ensure(peers.Single(p => p.EndpointId == a.Id).TryGetConnection(out var oldA), "original A");
+        Ensure(peers.Single(p => p.EndpointId == b.Id).TryGetConnection(out var oldB), "original B");
+        var queued = Signal();
+        oldB.Session.SessionRefreshRequested += _ => queued.TrySetResult();
+        var released = Signal();
+        client._beforeSessionRefreshWorkerReleaseTestHook = () => released.TrySetResult();
+
+        async Task<TestTransportConnection> NextHandshake()
+        {
+            var transport = await retries.Reader.ReadAsync().AsTask().WaitAsync(Timeout);
+            await transport.WaitForSentPacket(ProtocolV2FrameType.HandshakeRequest).WaitAsync(Timeout);
+            return transport;
+        }
+
+        using var payload = new PooledByteBufferWriter();
+        ProtocolV2PayloadCodec.WriteError(payload, SharpLinkErrorCode.Unavailable, "A unavailable", 128, out _);
+        await InjectRefresh(first.Get(0), Guid.NewGuid(), 2);
+        var rejected = await NextHandshake();
+        await rejected.InjectFrameAsync(ProtocolV2FrameType.HandshakeResponse, ProtocolV2FrameFlags.Error,
+            0, payload.WrittenMemory);
+
+        // Hold A's retry until the client has handled B's request. The next A dial
+        // then gives us a deterministic bound independent of the randomized backoff.
+        var retry = await NextHandshake();
+        await InjectRefresh(second.Get(0), Guid.NewGuid(), 2);
+        await queued.Task.WaitAsync(Timeout);
+        await retry.InjectFrameAsync(ProtocolV2FrameType.HandshakeResponse, ProtocolV2FrameFlags.Error,
+            0, payload.WrittenMemory);
+        var recovered = await NextHandshake();
+        Ensure(second.Count == 2 && !oldB.CanAcceptCalls && oldA.CanAcceptCalls && client.ReadyConnectionCount == 2,
+            "B must have replaced its session before A retries again, with A still serving calls");
+
+        await recovered.InjectSuccessfulHandshakeAsync(ProtocolV2Capabilities.SessionRefresh);
+        await released.Task.WaitAsync(Timeout);
+        Ensure(!oldA.CanAcceptCalls && first.Count == 4 && second.Count == 2 && client.ReadyConnectionCount == 2,
+            "A's pending refresh completes on recovery without another server notification");
+    }
+
     [Test]
     [Arguments("fixed", false)]
     [Arguments("fixed", true)]
@@ -74,8 +140,8 @@ public sealed class SharpLinkClientSessionRefreshInteractionTests
             var owner = GetOwner(client, pool);
             lock (GetGate(owner, pool))
             {
-                var debt = GetField<Dictionary<ClientConnection, ProtocolV2SessionRefreshRequested>>(
-                    owner, "_sessionRefreshDebt");
+                var debt = GetField<IDictionary<ClientConnection, ProtocolV2SessionRefreshRequested>>(
+                    client, "_sessionRefreshDebt");
                 Ensure(advance
                         ? debt.TryGetValue(replacement, out var pending) &&
                           pending == new ProtocolV2SessionRefreshRequested(instance, 3)
@@ -368,7 +434,8 @@ public sealed class SharpLinkClientSessionRefreshInteractionTests
                  new StaticEndpointConfiguration(Endpoint("interaction-spare", 7202), new RefreshFactory())],
                 Configure),
             "dynamic" => ClientBuilderTestHelper.BuildDynamic(new DelegateSharpLinkEndpointResolver(
-                    _ => ValueTask.FromResult(new SharpLinkEndpointSnapshot(1, [endpoint])), TimeSpan.FromHours(1)),
+                    _ => ValueTask.FromResult(new SharpLinkEndpointSnapshot(1, [endpoint])),
+                    pollingInterval: TimeSpan.FromHours(1)),
                 _ => factory, Configure),
             _ => ClientBuilderTestHelper.Build(factory, Configure)
         };
@@ -400,7 +467,8 @@ public sealed class SharpLinkClientSessionRefreshInteractionTests
             throw new InvalidOperationException(message);
     }
 
-    private sealed class RefreshFactory : IClientTransportFactory
+    private sealed class RefreshFactory(ChannelWriter<TestTransportConnection>? replacements = null)
+        : IClientTransportFactory
     {
         private readonly Lock _gate = new();
         private readonly List<TestTransportConnection> _connections = [];
@@ -409,7 +477,15 @@ public sealed class SharpLinkClientSessionRefreshInteractionTests
         public async ValueTask<ITransportConnection> ConnectAsync(CancellationToken cancellationToken = default)
         {
             var connection = new TestTransportConnection();
-            lock (_gate) _connections.Add(connection);
+            lock (_gate)
+            {
+                _connections.Add(connection);
+                if (_connections.Count > 1 && replacements is not null)
+                {
+                    Ensure(replacements.TryWrite(connection), "replacement handshake delivered to test");
+                    return connection;
+                }
+            }
             await connection.InjectSuccessfulHandshakeAsync(ProtocolV2Capabilities.SessionRefresh,
                 cancellationToken: cancellationToken);
             return connection;

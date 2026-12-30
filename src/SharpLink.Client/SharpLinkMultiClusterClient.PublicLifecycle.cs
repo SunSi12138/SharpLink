@@ -143,12 +143,6 @@ internal sealed partial class SharpLinkMultiClusterClient
         => GetSlot(cluster).Client.WaitForRemoteContractAsync(
             contractId, rpcAssemblyHash, previousRpcAssemblyHash, cancellationToken);
 
-    public SharpLinkClusterState GetClusterRuntimeState(SharpLinkClusterKey cluster)
-        => GetSlot(cluster).Client.ClusterState;
-
-    public SharpLinkReadinessState GetClusterReadiness(SharpLinkClusterKey cluster)
-        => GetSlot(cluster).Client.Readiness;
-
     private async Task StartRuntimeCoreAsync()
     {
         var ownsMutationGate = false;

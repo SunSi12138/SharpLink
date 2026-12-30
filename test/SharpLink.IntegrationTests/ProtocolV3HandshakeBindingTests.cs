@@ -80,6 +80,51 @@ public partial class IntegrationBehaviorTests
     }
 
     [Test]
+    [Arguments(false, false)]
+    [Arguments(true, false)]
+    [Arguments(false, true)]
+    public async Task EmptyHandshakeDeclarationsMustNotGrantUndeclaredRoutes(bool required, bool sameFingerprint)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var builder = SharpLinkServerBuilder.Create().DisableAutomaticServiceRegistration()
+            .EnableService<ITestService>().EnableService<ICompressionService>().UseTcp(0, IPAddress.Loopback);
+        var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
+        await using var server = builder.Build();
+        await server.StartAsync(guard.Token);
+        await using var client = (SharpLinkClient)SharpLinkClientBuilder.Create().UseRequestTimeout()
+            .UseTcp("127.0.0.1", port)
+            .RequireContract<ITestService>().RegisterContract<ICompressionService>().Build();
+
+        // Model the offer from an older assembly where the second interface had no
+        // methods. The current assembly cannot contain both revisions of that type.
+        var offers = ReadCreditTestField<HandshakeBinding[]>(client, "_handshakeBindings");
+        var index = Array.FindIndex(offers, static item => !item.Required);
+        var entry = offers[index];
+        var hash = entry.Bind.Hash;
+        offers[index] = entry with
+        {
+            Bind = entry.Bind with { Hash = sameFingerprint ? hash : new RpcHash128(hash.High ^ 1UL, hash.Low | 1UL) },
+            Methods = [],
+            Required = required
+        };
+
+        if (required || sameFingerprint)
+        {
+            var failure = await CaptureExceptionAsync(client.ConnectAsync(guard.Token).AsTask());
+            var expected = sameFingerprint ? SharpLinkErrorCode.ProtocolViolation : SharpLinkErrorCode.FailedPrecondition;
+            Ensure(failure is SharpLinkException error && error.Code == expected && client.ReadyConnectionCount == 0,
+                "a missing declaration for a known fingerprint differs from an incompatible required contract");
+            return;
+        }
+
+        await client.ConnectAsync(guard.Token);
+        var session = ReadCreditTestField<ClientConnection[]>(client, "_readyConnections").Single().Session;
+        Ensure(session.PreparedBindingCount == 1 && await client.GetProxy<ITestService>().AddAsync(17, 25) == 42 &&
+            session.ContractBindOperationForDiagnostics == 0,
+            "an optional empty declaration cannot discard another grant or acquire new methods");
+    }
+
+    [Test]
     [Arguments(600, SharpLinkProtocolOptions.MinMaxFramePayloadBytes, 1)]
     [Arguments(1536, SharpLinkProtocolOptions.DefaultMaxFramePayloadBytes, 2)]
     public async Task AuthenticationAndRequiredBindingsShareTheBootstrapBudget(

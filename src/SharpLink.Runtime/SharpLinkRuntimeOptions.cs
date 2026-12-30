@@ -12,7 +12,7 @@ public enum SharpLinkPerformanceProfile
     /// <summary>Uses larger bounded queues and a larger batching threshold. The batch is
     /// flushed as soon as the outbound queue drains, so frames of an active pipeline leave
     /// immediately; callers that want deadline-bounded batching configure an explicit
-    /// <c>RpcSessionFlushOptions.MaxLatency</c> instead.</summary>
+    /// <c>UseRpcSessionFlush(flushSizeThreshold, maxLatency)</c> on the endpoint builder.</summary>
     Throughput
 }
 
@@ -256,6 +256,9 @@ public sealed class SharpLinkRuntimeOptions
     {
         destination.MaxFramePayloadBytes = source.MaxFramePayloadBytes;
         destination.MaxHandshakeBindEntries = source.MaxHandshakeBindEntries;
+        destination.KnownPeerHandshakeFramePayloadBytes = source.KnownPeerHandshakeFramePayloadBytes;
+        destination.MaxMethodRoutesPerConnection = source.MaxMethodRoutesPerConnection;
+        destination.RequirePortableWireProfile = source.RequirePortableWireProfile;
         destination.MaxMetadataBytes = source.MaxMetadataBytes;
         destination.MaxErrorMessageBytes = source.MaxErrorMessageBytes;
         destination.HandshakeTimeout = source.HandshakeTimeout;

@@ -4,7 +4,11 @@ namespace SharpLink.Runtime;
 // per-method route handle travels on ordinary v3 requests.
 internal readonly record struct VersionSessionAuthority(Guid Server, Guid RegistryEpoch, Guid PhysicalSession);
 internal readonly record struct VersionTarget(Guid Registration, long Publication);
-internal readonly partial record struct ContractBind(long Contract, RpcHash128 Hash, VersionTarget Expected);
+internal readonly record struct ContractBind(long Contract, RpcHash128 Hash, VersionTarget Expected)
+{
+    internal HandshakeMethod[]? Methods { get; init; }
+    internal bool RequireRegisteredFingerprint { get; init; }
+}
 internal enum ContractBindStatus : long { Bound, Missing, Incompatible, Superseded, Full, Unavailable }
 internal readonly record struct RpcMethodRoute(long MethodId, RpcRouteId RouteId);
 internal readonly record struct ContractBindAck(
@@ -121,13 +125,19 @@ internal static partial class ContractBindingWire
         writer.Advance(sizeof(long));
     }
 
+    // Cold fixed-size Bind only. Guid.NewGuid never issues this UUID variant.
+    // A legacy listener treats it as an unreachable exact registration and fails closed.
+    private static readonly VersionTarget RegisteredFingerprintOnly = new(Guid.AllBitsSet, long.MaxValue);
+
     internal static void WriteBind(IBufferWriter<byte> output, in ContractBind bind)
     {
         ValidateContract(bind.Contract, bind.Hash);
         ValidateTarget(bind.Expected);
+        if (bind.RequireRegisteredFingerprint && (bind.Expected != default || bind.Methods is { Length: > 0 }))
+            throw Invalid("A registered fingerprint requires a fixed Bind without an exact registration.");
         var bytes = output.GetSpan(BindBytes)[..BindBytes];
         WriteContract(bytes, bind.Contract, bind.Hash);
-        WriteTarget(bytes[24..], bind.Expected);
+        WriteTarget(bytes[24..], bind.RequireRegisteredFingerprint ? RegisteredFingerprintOnly : bind.Expected);
         output.Advance(BindBytes);
         if (bind.Methods is { Length: > 0 } methods)
             WriteMethodSignatures(output, methods);
@@ -140,7 +150,9 @@ internal static partial class ContractBindingWire
         Span<byte> bytes = stackalloc byte[BindBytes];
         ReadFixed(input.Slice(0, BindBytes), bytes);
         var (cid, hash) = ReadContract(bytes);
-        var expected = ReadTarget(bytes[24..]);
+        var expected = ReadTarget(bytes[24..], allowRegisteredFingerprint: input.Length == BindBytes);
+        if (expected == RegisteredFingerprintOnly)
+            return new(cid, hash, default) { RequireRegisteredFingerprint = true };
         return new(cid, hash, expected) { Methods = ReadMethodSignatures(input.Slice(BindBytes)) };
     }
 
@@ -190,8 +202,8 @@ internal static partial class ContractBindingWire
         if (count > 0)
         {
             routes = new RpcMethodRoute[count];
-            var methods = new HashSet<long>();
-            var slots = new HashSet<uint>();
+            var methods = new BindingIdentitySet<long>();
+            var slots = new BindingIdentitySet<uint>();
             for (var i = 0; i < count; i++)
             {
                 if (!reader.TryReadLittleEndian(out long method) || !reader.TryReadLittleEndian(out long raw))
@@ -253,16 +265,17 @@ internal static partial class ContractBindingWire
         BinaryPrimitives.WriteInt64LittleEndian(bytes[16..], target.Publication);
     }
 
-    private static VersionTarget ReadTarget(ReadOnlySpan<byte> bytes)
+    private static VersionTarget ReadTarget(ReadOnlySpan<byte> bytes, bool allowRegisteredFingerprint = false)
     {
         var target = new VersionTarget(new Guid(bytes[..16]), BinaryPrimitives.ReadInt64LittleEndian(bytes[16..]));
-        ValidateTarget(target);
+        if (!allowRegisteredFingerprint || target != RegisteredFingerprintOnly)
+            ValidateTarget(target);
         return target;
     }
 
     private static void ValidateTarget(VersionTarget target)
     {
-        if (target != default && (target.Registration == Guid.Empty || target.Publication <= 0))
+        if (target == RegisteredFingerprintOnly || target != default && (target.Registration == Guid.Empty || target.Publication <= 0))
             throw Invalid("Invalid exact registration in private Bind.");
     }
 

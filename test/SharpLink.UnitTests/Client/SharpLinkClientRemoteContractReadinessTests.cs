@@ -1,4 +1,6 @@
 using System.Buffers.Binary;
+using System.Linq;
+using System.Threading.Channels;
 using SharpLink.Client;
 using SharpLink.Sdk;
 
@@ -142,6 +144,81 @@ public sealed class SharpLinkClientRemoteContractReadinessTests : SharpLinkMulti
         Ensure(!waiter.IsCompleted, "an older generation must not restore an unregistered identity");
         await PublishAndFenceAsync(transport.Connection, 3, [new(OrdersContractId, MatchingHash)]);
         await waiter.WaitAsync(RaceCoordinationTimeout);
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ExactAndReplacementWaitsShouldObserveOnlyPublishedReadySessions(bool incompatible)
+    {
+        var matching = new TestClientTransportFactory();
+        var candidate = new TestClientTransportFactory(
+            contractManifest: incompatible ? [new(OrdersContractId, WrongHash)] : []);
+        var first = Endpoint("first", 5001);
+        var updates = Channel.CreateUnbounded<SharpLinkEndpointSnapshot>();
+        var resolver = new DelegateSharpLinkEndpointResolver(
+            _ => ValueTask.FromResult(new SharpLinkEndpointSnapshot(1, [first])), updates.Reader.ReadAllAsync);
+        var staged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var arrivals = 0;
+        await using var client = CreateBuilder().DisableImplicitContractBinding()
+            .UseEndpointResolver(resolver, endpoint => endpoint.Id == first.Id ? matching : candidate)
+            .UseCluster(options =>
+            {
+                options.MinReadyEndpoints = options.MaxConnections = 2;
+                options.MaxConnectionsPerEndpoint = 1;
+            })
+            .UseBeforeReadyPublicationTestHook(token =>
+            {
+                if (Interlocked.Increment(ref arrivals) == 1)
+                    return ValueTask.CompletedTask;
+                staged.TrySetResult();
+                return new ValueTask(release.Task.WaitAsync(token));
+            }).Build();
+        using var guard = new CancellationTokenSource(RaceCoordinationTimeout);
+        var ct = guard.Token;
+        await client.WaitForRemoteContractAsync(OrdersContractId, MatchingHash, ct);
+        await updates.Writer.WriteAsync(new(2, [first, Endpoint("candidate", 5002)]), ct);
+        var previous = new RpcHash128(3, 4);
+        try
+        {
+            await staged.Task.WaitAsync(ct);
+            Ensure(client.GetReadinessSnapshot().ReadyConnections == 1, "the second handshake is still staged");
+            var current = client.WaitForRemoteContractAsync(OrdersContractId, MatchingHash, ct).AsTask();
+            var replacing = client.WaitForRemoteContractAsync(OrdersContractId, MatchingHash, previous, ct).AsTask();
+            Ensure(current.IsCompletedSuccessfully && replacing.IsCompletedSuccessfully,
+                "an unpublished catalog must neither block the first peer nor report a mismatch");
+        }
+        finally { release.TrySetResult(); }
+
+        await client.WaitForReadinessAsync(2, ct);
+        var exact = client.WaitForRemoteContractAsync(OrdersContractId, MatchingHash, ct).AsTask();
+        var replacement = client.WaitForRemoteContractAsync(OrdersContractId, MatchingHash, previous, ct).AsTask();
+        if (incompatible)
+        {
+            Ensure(await CaptureExceptionAsync(exact) is SharpLinkException { Code: SharpLinkErrorCode.FailedPrecondition } &&
+                await CaptureExceptionAsync(replacement) is SharpLinkException { Code: SharpLinkErrorCode.FailedPrecondition },
+                "both barriers must reject a third hash once the candidate is Ready");
+        }
+        else
+            Ensure(!exact.IsCompleted && !replacement.IsCompleted, "a missing Ready declaration must block both barriers");
+
+        var rollover = client.WaitForRemoteContractAsync(OrdersContractId, MatchingHash, WrongHash, ct).AsTask();
+        Ensure(!rollover.IsCompleted, "the known previous hash or an absent declaration must wait");
+        Ensure(client.GetVersionConnections().Single(peer => peer.EndpointId == "candidate")
+            .TryGetConnection(out var retiring) && retiring.TryReserveExactCallAdmission() && retiring.TryBeginUntrackedCall(),
+            "keep the second session physically alive during removal");
+        try
+        {
+            await updates.Writer.WriteAsync(new(3, [first]), ct);
+            await rollover;
+            if (!incompatible)
+                await Task.WhenAll(exact, replacement);
+            Ensure(retiring.Session.IsConnected && !retiring.CanAcceptCalls &&
+                client.GetReadinessSnapshot().ReadyConnections == 1,
+                "removal wakes the barriers before the draining session closes");
+        }
+        finally { retiring.EndUntrackedCall(); }
     }
 
     [Test]
@@ -364,7 +441,7 @@ public sealed class SharpLinkClientRemoteContractReadinessTests : SharpLinkMulti
         await client.WaitForRemoteContractAsync("orders", OrdersContractId, MatchingHash)
             .AsTask().WaitAsync(RaceCoordinationTimeout);
 
-        Ensure(client.GetClusterRuntimeState("unrelated") != SharpLinkClusterState.Ready,
+        Ensure(RequireStatus(client, "unrelated").RuntimeState != SharpLinkClusterState.Ready,
             "a selected cluster's exact identity must not depend on unrelated cluster connectivity");
         Ensure(client.CreateProxy<IOrdersContract>().Service is OrdersProxy orders &&
                ReferenceEquals(orders.Channel.RuntimeContext, GetChildClient(client, "orders").RuntimeContext),

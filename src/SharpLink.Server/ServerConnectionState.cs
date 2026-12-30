@@ -11,6 +11,7 @@ internal enum ServerConnectionLifecycleState : byte
 /// <summary>Owns all mutable server state associated with one physical RPC connection.</summary>
 internal sealed partial class ServerConnectionState
 {
+    internal PeerStreamDispatchQueue? PeerStreamQueue;
     private readonly CancellationTokenSource _connectionCancellation;
     private readonly CancellationToken _connectionToken;
     private readonly TimeProvider _timeProvider;
@@ -47,6 +48,7 @@ internal sealed partial class ServerConnectionState
     {
         _plainRequestPermitAdmission = plainRequestPermitAdmission;
         Session = session ?? throw new ArgumentNullException(nameof(session));
+        PreparedBindings = new(Session.RuntimeContext.Protocol.MaxMethodRoutesPerConnection);
         GeneratedBridge = generatedBridge ?? throw new ArgumentNullException(nameof(generatedBridge));
         CallCancellations = callCancellations ?? throw new ArgumentNullException(nameof(callCancellations));
         _timeProvider = timeProvider ?? throw new ArgumentNullException(nameof(timeProvider));
@@ -62,8 +64,45 @@ internal sealed partial class ServerConnectionState
     }
 
     internal RpcSession Session { get; }
+    // Set once before any handshake, overflow or cold binding can install a route.
+    internal bool PortableOnly { get; set; }
     internal Guid VersionSessionIdentity { get; } = Guid.NewGuid();
-    internal ServerPreparedBindings PreparedBindings { get; } = new();
+
+    // The authenticated context is visible just before the bootstrap manifest
+    // enters the ordinary FIFO. Version queries and offers must follow that frame.
+    private long _bootstrapManifestGeneration = -1;
+    private int _bootstrapPending;
+    private TaskCompletionSource? _bootstrapWaiter;
+
+    internal void BeginBootstrapManifest() => Volatile.Write(ref _bootstrapPending, 1);
+
+    internal void EndBootstrapManifest()
+    {
+        Interlocked.Exchange(ref _bootstrapPending, 0);
+        Volatile.Read(ref _bootstrapWaiter)?.TrySetResult();
+    }
+
+    // Only the elected GoAway sender waits. Publish its signal before
+    // rechecking completion so an ordinary handshake allocates no waiter.
+    private Task WaitForBootstrapManifestAsync(CancellationToken ct)
+    {
+        if (Volatile.Read(ref _bootstrapPending) == 0)
+            return Task.CompletedTask;
+        var waiter = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Interlocked.Exchange(ref _bootstrapWaiter, waiter);
+        return Volatile.Read(ref _bootstrapPending) == 0 ? Task.CompletedTask : waiter.Task.WaitAsync(ct);
+    }
+
+    internal long BootstrapManifestGeneration => Volatile.Read(ref _bootstrapManifestGeneration);
+    internal ProtocolV2ContractManifest? PendingContractManifest;
+    internal bool VersionControlReady => LifecycleState == ServerConnectionLifecycleState.Ready &&
+        ((Session.NegotiatedCapabilities & ProtocolV2Capabilities.ContractManifest) == 0 ||
+         BootstrapManifestGeneration >= 0);
+
+    internal void MarkBootstrapManifestQueued(long generation)
+        => Volatile.Write(ref _bootstrapManifestGeneration, generation);
+
+    internal ServerPreparedBindings PreparedBindings { get; }
 
     internal IRpcGeneratedServerBridge GeneratedBridge { get; }
 
@@ -170,7 +209,17 @@ internal sealed partial class ServerConnectionState
         if (LifecycleState != ServerConnectionLifecycleState.Ready)
             return false;
 
-        Volatile.Write(ref _lastAcceptedRequestId, requestId);
+        // Concurrent callers can allocate their IDs in a different order from
+        // publication. GoAway must never exclude an already accepted request.
+        // Publish before rechecking the drain cut, even across the sign bit.
+        var seen = Volatile.Read(ref _lastAcceptedRequestId);
+        while (unchecked((ulong)requestId) > unchecked((ulong)seen))
+        {
+            var previous = Interlocked.CompareExchange(ref _lastAcceptedRequestId, requestId, seen);
+            if (previous == seen)
+                break;
+            seen = previous;
+        }
         return LifecycleState == ServerConnectionLifecycleState.Ready;
     }
 
@@ -181,14 +230,16 @@ internal sealed partial class ServerConnectionState
 
         if (Interlocked.Increment(ref _activeCalls) > maxConcurrentCalls)
         {
-            Interlocked.Decrement(ref _activeCalls);
+            ReleaseCall();
             return false;
         }
 
         if (LifecycleState == ServerConnectionLifecycleState.Ready)
             return true;
 
-        Interlocked.Decrement(ref _activeCalls);
+        // MarkDraining may have observed this provisional slot as the last
+        // outstanding call. Signal the same drain fence as a normal completion.
+        ReleaseCall();
         return false;
     }
 
@@ -197,7 +248,15 @@ internal sealed partial class ServerConnectionState
         var remaining = Interlocked.Decrement(ref _activeCalls);
         if (remaining < 0)
             throw new InvalidOperationException("Server connection active call count underflowed.");
-        if (remaining == 0 && LifecycleState >= ServerConnectionLifecycleState.Draining)
+        if (remaining == 0)
+            TrySignalCallsDrained();
+    }
+
+    internal void TrySignalCallsDrained()
+    {
+        // A previous release may have seen zero before a newer call was
+        // admitted. Read the count only after observing sealed admission.
+        if (LifecycleState >= ServerConnectionLifecycleState.Draining && ActiveCalls == 0)
             _callsDrained.TrySetResult();
     }
 
@@ -223,9 +282,15 @@ internal sealed partial class ServerConnectionState
         ServiceRegistration registration,
         SharpLinkDynamicModuleLease moduleLease,
         IRpcGeneratedServerBridge? generatedBridge,
-        long requestId, SharpLinkCallContextSnapshot? callContext = null)
+        long requestId, SharpLinkCallContextSnapshot? callContext = null,
+        in ServerDispatchPermit requestOwner = default)
     {
-        if (LifecycleState != ServerConnectionLifecycleState.Ready)
+        // Dispatch retains the physical permit through activation and invocation.
+        // Close waits for its release before enumerating connection services.
+        var state = LifecycleState;
+        if (state != ServerConnectionLifecycleState.Ready &&
+            !(state == ServerConnectionLifecycleState.Draining && requestOwner.IsActiveFor(this) &&
+              Volatile.Read(ref _closeStarted) == 0))
         {
             moduleLease.Dispose();
             return ValueTask.FromException<ServiceLease>(new SharpLinkException(
@@ -321,8 +386,7 @@ internal sealed partial class ServerConnectionState
                     current) == current)
             {
                 Session.MarkDraining();
-                if (ActiveCalls == 0)
-                    _callsDrained.TrySetResult();
+                TrySignalCallsDrained();
                 return;
             }
         }
@@ -387,8 +451,7 @@ internal sealed partial class ServerConnectionState
         }
         finally
         {
-            if (ActiveCalls == 0)
-                _callsDrained.TrySetResult();
+            TrySignalCallsDrained();
             Interlocked.Exchange(ref _lifecycleState, (int)ServerConnectionLifecycleState.Closed);
             Volatile.Write(ref _authenticationContext, null);
             Volatile.Write(ref _defaultCallContext, null);

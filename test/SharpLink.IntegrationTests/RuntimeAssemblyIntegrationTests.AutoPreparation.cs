@@ -36,8 +36,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         clock.Arm(client);
         try
         {
-            await harness.Server.PublishDesiredSessionAsync(new() { MaxFramePayloadBytes = 128 * 1024 },
-                SharpLinkSessionRolloutMode.RollingRefresh, ct);
+            (await harness.Server.TryPublishDesiredSessionAsync(new() { MaxFramePayloadBytes = 128 * 1024 },
+                SharpLinkSessionRolloutMode.RollingRefresh, ct)).RequirePublished();
             await clock.Paused.Task.WaitAsync(ct);
             var fresh = NStudyClientSession(client);
             Ensure(!ReferenceEquals(initial, fresh), "the rolling refresh published a replacement Session");

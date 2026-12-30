@@ -20,14 +20,19 @@ DEPENDENCIES = {
     "SharpLink.Schema": ("SharpLink.Abstractions",),
     "SharpLink.DynamicClient": ("SharpLink.Client", "SharpLink.Schema"),
     "SharpLink.Interop.JsonRpc": ("SharpLink.Schema", "SharpLink.Server"),
+    "SharpLink.DynamicClient.Emit": ("SharpLink.DynamicClient",),
 }
 PACKAGES = tuple(DEPENDENCIES)
 LEGACY_PACKAGES = PACKAGES[:8]
+V40_PACKAGES = PACKAGES[:11]
 TARGETS = ("net10.0", "net11.0")
 
 
 def packages_for_version(version):
-    return LEGACY_PACKAGES if int(version.split(".", 1)[0]) < 4 else PACKAGES
+    major, minor, _ = version.split(".", 2)
+    if int(major) < 4:
+        return LEGACY_PACKAGES
+    return V40_PACKAGES if (int(major), int(minor)) == (4, 0) else PACKAGES
 
 
 def dependency_groups(metadata, name, section):
@@ -50,6 +55,8 @@ def verify_dependencies(metadata, name, version):
         actual = []
         for dependency in group.findall("./{*}dependency"):
             product = dependency.get("id", "")
+            if name == "SharpLink.DynamicClient.Emit" and product != "SharpLink.DynamicClient":
+                raise ValueError(f"{name}/{target}: unexpected dependency {product}")
             if product.casefold().startswith("sharplink."):
                 if dependency.get("version") not in (version, f"[{version}]"):
                     raise ValueError(f"{name}/{target}: wrong dependency version for {product}")

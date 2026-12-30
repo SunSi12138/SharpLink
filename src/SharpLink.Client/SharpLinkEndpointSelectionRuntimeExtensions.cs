@@ -40,13 +40,6 @@ public interface ISharpLinkClientEndpointSelectionControl
 /// </remarks>
 public static class SharpLinkEndpointSelectionRuntimeExtensions
 {
-    /// <summary>Gets the currently published endpoint-selection policy generation.</summary>
-    public static SharpLinkEndpointSelectionPolicySnapshot GetEndpointSelectionPolicySnapshot(
-        this ISharpLinkClient client)
-        => client.TryGetEndpointSelectionPolicySnapshot(out var snapshot)
-            ? snapshot
-            : throw new NotSupportedException("This Client does not expose a runtime endpoint-selection policy.");
-
     /// <summary>Gets a policy snapshot without requiring the implementation or active topology to own a selector.</summary>
     public static bool TryGetEndpointSelectionPolicySnapshot(
         this ISharpLinkClient client,

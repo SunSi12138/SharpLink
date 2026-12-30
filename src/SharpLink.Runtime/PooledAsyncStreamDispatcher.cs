@@ -36,7 +36,12 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
     private int _consumerIndex;
     private int _producerIndex;
     private int _totalCapacity = 16;
-    private int _bufferedCount;
+    // The producer reserves before publishing the slot. Only the consumer
+    // advances the read count (including disposal after delivery has closed).
+    // Their unsigned distance is bounded by MaxBufferedElements across wrap.
+    private int _writingItem;
+    private uint _reservedItems;
+    private uint _consumedItems;
 
     // 0 = 无信号，1 = 有信号（WaitForData 的快路径）
     private int _signalState;
@@ -80,6 +85,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
     private CancellationTokenRegistration _additionalEnumerationCancellationRegistration;
 
     private T? _current;
+    private int _currentWord;
     private IRpcCodec<T>? _codec;
     private IDisposable? _physicalOwner;
     private bool _payloadNullable;
@@ -139,19 +145,49 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
     private ValueTask DispatchAcquiredAsync(ReadOnlySequence<byte> payload, int encodedByteCount)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(encodedByteCount);
-        T? item;
+        // Wire ingress is serial per stream. A dispatch lease pins the rental
+        // but does not exclude a second writer (including codec reentry).
+        if (Interlocked.CompareExchange(ref _writingItem, 1, 0) != 0)
+            return HandleOverlappingDispatch(payload, encodedByteCount);
+
+        try { AppendItem(payload, encodedByteCount); }
+        finally { Volatile.Write(ref _writingItem, 0); }
+        return ValueTask.CompletedTask;
+    }
+
+    private ValueTask HandleOverlappingDispatch(ReadOnlySequence<byte> payload, int encodedByteCount)
+    {
         try
         {
-            // 反序列化可能很重：尽量让队列/锁不要挡它（这里本来就无锁）
-            item = (_codec ?? throw new InvalidOperationException("Stream dispatcher has no codec."))
-                .Deserialize(payload);
-            if (!_payloadNullable && default(T) is null && item is null)
-            {
-                throw new SharpLinkException(
-                    SharpLinkErrorCode.DataLoss,
-                    "A non-nullable RPC stream item was null.");
-            }
+            if (!Volatile.Read(ref _completed) && !Volatile.Read(ref _disposed))
+                throw new InvalidOperationException("Only one stream item can be written at a time.");
+
+            // Producers that observed Active before disposal can still own a
+            // retiring generation together. Preserve their decode and refund
+            // contract, without allowing a second path to either SPSC cursor.
+            _ = DecodeItem(payload);
+            return ValueTask.CompletedTask;
         }
+        finally { NotifyBytesConsumed(encodedByteCount); }
+    }
+
+    private T? DecodeItem(ReadOnlySequence<byte> payload)
+    {
+        var item = (_codec ?? throw new InvalidOperationException("Stream dispatcher has no codec."))
+            .Deserialize(payload);
+        if (!_payloadNullable && default(T) is null && item is null)
+        {
+            throw new SharpLinkException(
+                SharpLinkErrorCode.DataLoss,
+                "A non-nullable RPC stream item was null.");
+        }
+        return item;
+    }
+
+    private void AppendItem(ReadOnlySequence<byte> payload, int encodedByteCount)
+    {
+        T? item;
+        try { item = DecodeItem(payload); }
         catch
         {
             NotifyBytesConsumed(encodedByteCount);
@@ -162,24 +198,24 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
         if (Volatile.Read(ref _completed) || Volatile.Read(ref _disposed))
         {
             NotifyBytesConsumed(encodedByteCount);
-            return ValueTask.CompletedTask;
+            return;
         }
 
-        if (Interlocked.Increment(ref _bufferedCount) > MaxBufferedElements)
+        var reserved = _reservedItems;
+        if (unchecked(reserved - Volatile.Read(ref _consumedItems)) >= MaxBufferedElements)
         {
-            Interlocked.Decrement(ref _bufferedCount);
             CompleteLocalReceiveFailure(new SharpLinkException(
                 SharpLinkErrorCode.ResourceExhausted,
                 $"Stream receive buffer exceeded {MaxBufferedElements} elements."));
             NotifyBytesConsumed(encodedByteCount);
-            return ValueTask.CompletedTask;
+            return;
         }
 
+        Volatile.Write(ref _reservedItems, unchecked(reserved + 1));
         Enqueue(item!, encodedByteCount);
 
         // 审核 #2：扩容路径不再内部 Signal，统一在外层一次
         Signal();
-        return ValueTask.CompletedTask;
     }
 
     long IInboundStreamBuffer.Generation => CapturePhysicalLeaseGeneration();
@@ -303,8 +339,32 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
         return this;
     }
 
+    // A small struct can have byte alignment (or several fields). Store its
+    // bits in a naturally aligned word instead of assuming a volatile read
+    // through a cast of the struct field would be atomic on every platform.
+    private static bool UsesCurrentWord
+        => Unsafe.SizeOf<T>() == sizeof(int) && !RuntimeHelpers.IsReferenceOrContainsReferences<T>();
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void SetCurrent(T? value)
+    {
+        if (UsesCurrentWord)
+            Volatile.Write(ref _currentWord, Unsafe.ReadUnaligned<int>(ref Unsafe.As<T?, byte>(ref value)));
+        else
+            _current = value;
+    }
+
     /// <inheritdoc />
-    public T Current => _current!;
+    public T Current
+    {
+        get
+        {
+            if (!UsesCurrentWord)
+                return _current!;
+            var bits = Volatile.Read(ref _currentWord);
+            return Unsafe.As<int, T>(ref bits);
+        }
+    }
 
     /// <inheritdoc />
     public ValueTask<bool> MoveNextAsync()
@@ -332,10 +392,11 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
             }
 
             // Terminal path: completed with nothing left to drain finishes synchronously too.
+            // Check the producer pins before sampling the final reservation:
+            // a decode already in progress can finish during these checks.
             if (Volatile.Read(ref _completed) &&
-                Volatile.Read(ref _bufferedCount) == 0 &&
                 Volatile.Read(ref _producerOperations) == 0 &&
-                Volatile.Read(ref _dispatchState)?.HasActiveDispatches != true)
+                Volatile.Read(ref _dispatchState)?.HasActiveDispatches != true && IsEmpty())
             {
                 var err = _error;
                 return err is not null
@@ -388,9 +449,8 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
                 // 没取到：如果已完成则结束（并抛错误）
                 if (Volatile.Read(ref _completed))
                 {
-                    if (Volatile.Read(ref _bufferedCount) != 0 ||
-                        Volatile.Read(ref _producerOperations) != 0 ||
-                        Volatile.Read(ref _dispatchState)?.HasActiveDispatches == true)
+                    if (Volatile.Read(ref _producerOperations) != 0 ||
+                        Volatile.Read(ref _dispatchState)?.HasActiveDispatches == true || !IsEmpty())
                     {
                         EnsureSlowConsumerOperation(consumerLeaseState, ref ownsConsumerOperation);
                         await Task.Yield();
@@ -470,11 +530,19 @@ internal sealed partial class PooledAsyncStreamDispatcher<T> :
     // Wait/Signal (async)
     // --------------------------
 
+    internal PeerStreamReadProgress? PeerReadProgress { get; set; }
+
     private ValueTask<bool> WaitForDataAsync()
     {
         // 快路径：已有 signal
         if (Interlocked.Exchange(ref _signalState, 0) == 1)
             return ValueTask.FromResult(true);
+
+        // A peer reader can be walking interleaved items for several streams.
+        // Only the pinned consumer rechecks a latched signal. No notification
+        // is deferred, and the lock below still closes the registration race.
+        if (PeerReadProgress is { } progress && Volatile.Read(ref _consumedItems) != 0)
+            progress.Recheck(ref _signalState);
 
         lock (_waitGate)
         {

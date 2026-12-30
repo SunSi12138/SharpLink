@@ -42,8 +42,6 @@ public sealed class SharpLinkServerInvocationContext : SharpLinkCallContextSnaps
     public RpcMethodDescriptor Method { get; }
     /// <summary>Gets the request identifier.</summary>
     public long RequestId { get; }
-    /// <summary>Gets the transport connection identifier.</summary>
-    public string ConnectionId => SessionId;
     /// <summary>Gets the local transport endpoint when available.</summary>
     public EndPoint? LocalEndPoint { get; }
     /// <summary>Gets the remote transport endpoint when available.</summary>

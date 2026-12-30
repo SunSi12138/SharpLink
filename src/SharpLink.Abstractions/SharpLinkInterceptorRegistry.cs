@@ -5,15 +5,32 @@ namespace SharpLink.Abstractions;
 /// <summary>A single registration in the current ordered typed interceptor configuration.</summary>
 public readonly record struct SharpLinkInterceptorEntry(Guid Id, SharpLinkInterceptorRegistration Registration, bool Enabled);
 
+// The built-in runtime serializes all edits with its own shutdown and fault transitions.
+// Only registry code may supply the action. User sequences must already be materialized.
+internal interface IInterceptorRegistryOwner
+{
+    SharpLinkRuntimeConfigurationUpdateResult TryPublishInterceptorEdit(Action publish);
+}
+
 /// <summary>Publishes whole immutable configurations for subsequent calls.</summary>
+/// <remarks>
+/// Reads remain available after shutdown. A write to a registry whose owner no longer
+/// accepts configuration throws <see cref="InvalidOperationException"/>.
+/// </remarks>
 public sealed class SharpLinkInterceptorRegistry
 {
-    private readonly Lock _gate = new();
+    private readonly Lock? _standaloneGate;
+    private readonly WeakReference<IInterceptorRegistryOwner>? _owner;
     private readonly bool _detachedResults;
     private Generation _current;
 
-    internal SharpLinkInterceptorRegistry(UnaryInterceptorStage[] initial, bool detachedResults = false)
+    internal SharpLinkInterceptorRegistry(UnaryInterceptorStage[] initial, bool detachedResults = false,
+        IInterceptorRegistryOwner? owner = null)
     {
+        if (owner is null)
+            _standaloneGate = new Lock();
+        else
+            _owner = new(owner);
         _detachedResults = detachedResults;
         var entries = initial.Select(static stage => new SharpLinkInterceptorEntry(Guid.NewGuid(),
             SharpLinkInterceptorRegistration.FromStage(stage), true)).ToArray();
@@ -30,15 +47,14 @@ public sealed class SharpLinkInterceptorRegistry
     {
         ArgumentNullException.ThrowIfNull(registration);
         var entry = new SharpLinkInterceptorEntry(Guid.NewGuid(), registration, true);
-        lock (_gate)
-            Publish([.. _current.Entries, entry]);
+        Edit(() => Publish([.. _current.Entries, entry]));
         return entry.Id;
     }
 
     /// <summary>Removes the entry when it exists.</summary>
     public bool Remove(Guid id)
     {
-        lock (_gate)
+        return EditEntry(() =>
         {
             var entries = _current.Entries.ToList();
             var index = entries.FindIndex(entry => entry.Id == id);
@@ -47,13 +63,13 @@ public sealed class SharpLinkInterceptorRegistry
             entries.RemoveAt(index);
             Publish(entries.ToArray());
             return true;
-        }
+        });
     }
 
     /// <summary>Enables or disables the entry without changing its position.</summary>
     public bool SetEnabled(Guid id, bool enabled)
     {
-        lock (_gate)
+        return EditEntry(() =>
         {
             var entries = _current.Entries.ToArray();
             var index = Array.FindIndex(entries, entry => entry.Id == id);
@@ -65,13 +81,13 @@ public sealed class SharpLinkInterceptorRegistry
                 Publish(entries);
             }
             return true;
-        }
+        });
     }
 
     /// <summary>Moves the entry to a zero-based position in the whole order, including disabled registrations.</summary>
     public bool Move(Guid id, int index)
     {
-        lock (_gate)
+        return EditEntry(() =>
         {
             var entries = _current.Entries.ToList();
             var previous = entries.FindIndex(entry => entry.Id == id);
@@ -87,14 +103,14 @@ public sealed class SharpLinkInterceptorRegistry
                 Publish(entries.ToArray());
             }
             return true;
-        }
+        });
     }
 
     /// <summary>Replaces one entry without changing its ID, position, or enabled state.</summary>
     public bool Replace(Guid id, SharpLinkInterceptorRegistration registration)
     {
         ArgumentNullException.ThrowIfNull(registration);
-        lock (_gate)
+        return EditEntry(() =>
         {
             var entries = _current.Entries.ToArray();
             var index = Array.FindIndex(entries, entry => entry.Id == id);
@@ -103,7 +119,7 @@ public sealed class SharpLinkInterceptorRegistry
             entries[index] = entries[index] with { Registration = registration };
             Publish(entries);
             return true;
-        }
+        });
     }
 
     /// <summary>Replaces the complete typed chain in the supplied order, with new registration IDs.</summary>
@@ -113,15 +129,48 @@ public sealed class SharpLinkInterceptorRegistry
         // Enumeration can call user code; do it before acquiring the configuration gate.
         var entries = registrations.Select(static registration => new SharpLinkInterceptorEntry(Guid.NewGuid(),
             registration ?? throw new ArgumentException("A registration cannot be null.", nameof(registrations)), true)).ToArray();
-        lock (_gate)
-            Publish(entries);
+        Edit(() => Publish(entries));
     }
 
     /// <summary>Removes all typed interceptors from subsequent calls.</summary>
-    public void Clear()
+    public void Clear() => Edit(() => Publish([]));
+
+    internal SharpLinkRuntimeConfigurationUpdateResult TryReplaceInterceptors(IEnumerable<ISharpLinkInterceptor> interceptors)
     {
-        lock (_gate)
-            Publish([]);
+        ArgumentNullException.ThrowIfNull(interceptors);
+        var entries = interceptors.Select(static interceptor => new SharpLinkInterceptorEntry(Guid.NewGuid(),
+            SharpLinkInterceptorRegistration.Around(interceptor ??
+                throw new ArgumentException("An interceptor cannot be null.", nameof(interceptors))), true)).ToArray();
+        return TryEdit(() => Publish(entries));
+    }
+
+    private bool EditEntry(Func<bool> edit)
+    {
+        var found = false;
+        Edit(() => found = edit());
+        return found;
+    }
+
+    private void Edit(Action edit)
+    {
+        var result = TryEdit(edit);
+        if (!result.Succeeded)
+            throw new InvalidOperationException(result.Message);
+    }
+
+    private SharpLinkRuntimeConfigurationUpdateResult TryEdit(Action edit)
+    {
+        // A retained registry must not keep a stopped runtime or its connection graph alive.
+        if (_owner is not null)
+            return _owner.TryGetTarget(out var owner)
+                ? owner.TryPublishInterceptorEdit(edit)
+                : SharpLinkRuntimeConfigurationUpdateResult.Failure(
+                    SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
+                    "The interceptor registry owner is no longer available.");
+
+        lock (_standaloneGate!)
+            edit();
+        return SharpLinkRuntimeConfigurationUpdateResult.Success();
     }
 
     private void Publish(SharpLinkInterceptorEntry[] entries)

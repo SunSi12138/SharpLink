@@ -21,6 +21,46 @@ public class SendStreamChunkKnownSizeTests
     }
 
     [Test]
+    [Arguments(false, false)]
+    [Arguments(false, true)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public async Task NamedFrameMatchesProtocolHeaderAndItemBytes(bool client, bool sized)
+    {
+        const long request = 731;
+        const ushort stream = 0x0123;
+        const int value = 0x12345678;
+        var (session, input, output) = CreateFlowControlledSession(64, 256);
+        await using var _ = session;
+        var codec = new SizedIntCodec();
+        if (client)
+            await session.SendClientStreamChunkAsync(request, stream, value, codec, sized ? codec : null,
+                default, TimeProvider.System, CancellationToken.None);
+        else if (sized)
+            await session.SendStreamChunkKnownSizeAsync(request, stream, value, codec, sizeof(int),
+                null, CancellationToken.None);
+        else
+            await session.SendUnsizedStreamChunkAsync(request, stream, value, codec, CancellationToken.None);
+
+        await session.FlushSendQueueAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        var read = await output.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        var bytes = read.Buffer.ToArray();
+        output.Reader.AdvanceTo(read.Buffer.End);
+        Ensure(bytes.Length == ProtocolV3Constants.HeaderBytes + 6 &&
+            bytes[0] == ProtocolV3Constants.Magic &&
+            bytes[1] == (byte)ProtocolV2FrameType.StreamData &&
+            bytes[2] == (byte)ProtocolV2FrameFlags.None &&
+            bytes[3] == (byte)RpcFramePriority.BulkStream &&
+            BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(4)) == 6 &&
+            BinaryPrimitives.ReadInt64LittleEndian(bytes.AsSpan(8)) == request &&
+            BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(16)) == stream &&
+            BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(18)) == value,
+            "the frame must include the stream prefix exactly once and exclude scratch bytes");
+        await output.Reader.CompleteAsync();
+        await input.Writer.CompleteAsync();
+    }
+
+    [Test]
     public async Task SizeMismatchShouldFailSafelyAndRefundCreditExactlyOnce()
     {
         const int streamWindow = 16;

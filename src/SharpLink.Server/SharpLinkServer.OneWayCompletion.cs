@@ -19,8 +19,7 @@ internal sealed partial class SharpLinkServer
                     ReleaseAdmissionCallState(requestCancellationMap, requestId, callState);
             }
             Interlocked.Increment(ref _rejectedOneWayCalls);
-            if (admission is ServerCallAdmissionResult.PerConnectionCapacityExhausted or
-                ServerCallAdmissionResult.ServerCapacityExhausted)
+            if (admission != ServerCallAdmissionResult.Unavailable)
             {
                 var reason = GetCallCapacityExhaustionReason(admission);
                 SharpLinkTelemetry.RecordResourceExhausted("server", reason);

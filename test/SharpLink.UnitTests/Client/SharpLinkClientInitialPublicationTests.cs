@@ -52,8 +52,15 @@ public sealed class SharpLinkClientInitialPublicationTests
     [Test]
     public async Task RefreshShouldDropItsSourceWhenTheSharedInitialBatchRollsBack()
     {
-        var transport = new GatedTransport(3);
-        await using var client = Build(transport);
+        await VerifyRefreshDuringInitialDialsAsync(concurrency: 2, failSecond: true);
+        await VerifyRefreshDuringInitialDialsAsync(concurrency: 1, failSecond: true);
+        await VerifyRefreshDuringInitialDialsAsync(concurrency: 1, failSecond: false);
+    }
+
+    private static async Task VerifyRefreshDuringInitialDialsAsync(int concurrency, bool failSecond)
+    {
+        var transport = new GatedTransport(4);
+        await using var client = Build(transport, concurrency: concurrency);
         var waiting = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
         var released = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         client._beforeInitialRefreshWaitTestHook = initial => waiting.TrySetResult(initial);
@@ -61,9 +68,9 @@ public sealed class SharpLinkClientInitialPublicationTests
         try
         {
             var connect = client.ConnectAsync().AsTask();
-            await transport.WaitForDialAsync(1);
             var peer = await transport.StartHandshakeAsync(0);
             await peer.InjectSuccessfulHandshakeAsync(ProtocolV2Capabilities.SessionRefresh);
+            await transport.WaitForDialAsync(1);
             await peer.WaitForSentPacket(ProtocolV2FrameType.Ping).WaitAsync(Guard);
             var source = GetOnlyReadyConnection(client);
             using var payload = new PooledByteBufferWriter();
@@ -71,10 +78,36 @@ public sealed class SharpLinkClientInitialPublicationTests
             await peer.InjectFrameAsync(ProtocolV2FrameType.SessionRefreshRequested,
                 ProtocolV2FrameFlags.None, 0, payload.WrittenMemory);
 
-            // Observe the worker's actual dependency before releasing the sibling dial.
-            var dependency = await waiting.Task.WaitAsync(Guard);
-            Ensure(ReferenceEquals(dependency, connect) && !connect.IsCompleted && transport.Count == 2,
-                "refresh must wait for the same unfinished initial batch that published the source");
+            // An unguarded refresh can dial and commit the replacement while
+            // the second factory call is blocked. Join that cut before failing it.
+            var third = transport.WaitForDialAsync(2);
+            if (await Task.WhenAny(waiting.Task, third) == third)
+            {
+                await third;
+                Ensure(failSecond, "refresh advanced before the second dial finished");
+                await transport.CompleteBatchAsync(2, 1);
+                await released.Task.WaitAsync(Guard);
+            }
+            else
+            {
+                Ensure(ReferenceEquals(await waiting.Task, connect) && !connect.IsCompleted && transport.Count == 2,
+                    "refresh must wait for the same unfinished initial batch that published the source");
+            }
+
+            if (!failSecond)
+            {
+                await transport.CompleteBatchAsync(1, 1);
+                await connect.WaitAsync(Guard);
+                await third;
+                await transport.CompleteBatchAsync(2, 1);
+                await released.Task.WaitAsync(Guard);
+                await WaitUntilAsync(() => peer.OutputCompletion.IsCompleted);
+                Ensure(transport.Count == 3 && client.ReadyConnectionCount == 2 &&
+                       source.SessionRefreshRedirect is not null,
+                    "a successful initial pool must apply its buffered refresh exactly once");
+                return;
+            }
+
             var primary = new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "second dial failed");
             transport.Fail(1, primary);
             var failure = await CaptureSharpLinkExceptionAsync(connect.WaitAsync(Guard));
@@ -85,6 +118,15 @@ public sealed class SharpLinkClientInitialPublicationTests
             Ensure(transport.Count == 2 && client.ReadyConnectionCount == 0 &&
                    client.ClusterState == SharpLinkClusterState.Unavailable,
                 "the refresh worker must discard the retired source without dialing a replacement");
+
+            var retry = client.ConnectAsync().AsTask();
+            await third;
+            await transport.CompleteBatchAsync(2, 1);
+            await transport.CompleteBatchAsync(3, 1);
+            await retry.WaitAsync(Guard);
+            Ensure(transport.Count == 4 && client.ReadyConnectionCount == 2 &&
+                   client.ClusterState == SharpLinkClusterState.Ready,
+                "retry after rollback must acquire two fresh connections");
         }
         finally
         {
@@ -93,7 +135,8 @@ public sealed class SharpLinkClientInitialPublicationTests
         }
     }
 
-    private static SharpLinkClient Build(GatedTransport transport, Func<CancellationToken, ValueTask>? beforeReady = null)
+    private static SharpLinkClient Build(GatedTransport transport,
+        Func<CancellationToken, ValueTask>? beforeReady = null, int concurrency = 2)
         => ClientBuilderTestHelper.Build(transport, builder =>
         {
             builder.UseTimeProvider(new ManualTimeProvider());
@@ -102,7 +145,7 @@ public sealed class SharpLinkClientInitialPublicationTests
             builder.UseConnectionPool(pool =>
             {
                 pool.MinConnections = pool.MaxConnections = 2;
-                pool.MaxConcurrentInitialConnections = 2;
+                pool.MaxConcurrentInitialConnections = concurrency;
             });
         });
 }

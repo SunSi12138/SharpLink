@@ -50,8 +50,13 @@ internal static class RpcSessionProtocolRules
         ProtocolV2Capabilities.HealthCheck |
         ProtocolV2Capabilities.CancellationReason |
         ProtocolV2Capabilities.ContractManifest |
+        ProtocolV2Capabilities.SchemaEnumMembers |
         ProtocolV2Capabilities.SessionRefresh |
         ProtocolV2Capabilities.PeerBidirectionalRpc |
+        ProtocolV2Capabilities.DotNetExtensions |
+        ProtocolV2Capabilities.PortableOnly |
+        ProtocolV2Capabilities.GoAwayRequestBound |
+        ProtocolV2Capabilities.BootstrapBindWindow |
         ContractBindingWire.CoordinationCapability | ContractBindingWire.TargetDeclarationCapability |
         ContractBindingWire.OfferAdmissionCapability | ContractBindingWire.PolicyDeferralCapability;
 

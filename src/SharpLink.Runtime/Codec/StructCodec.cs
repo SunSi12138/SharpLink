@@ -81,6 +81,9 @@ internal sealed class BlitArrayCodec<T> : IRpcCodec<T[]?> where T : unmanaged
                 return [];
         }
 
+        if (typeof(T) == typeof(byte) && length >= 128 * 1024)
+            return ReadLargeBytes(buffer, length);
+
         var array = new T[length];
 
         var destBytes = MemoryMarshal.AsBytes(array.AsSpan());
@@ -112,10 +115,33 @@ internal sealed class BlitArrayCodec<T> : IRpcCodec<T[]?> where T : unmanaged
         if (length == -1) return null;
         if (length == 0) return [];
 
+        if (typeof(T) == typeof(byte) && length >= 128 * 1024)
+            return ReadLargeBytes(buffer, length);
+
         var array = new T[length];
         buffer.Slice(sizeof(int), byteCount).CopyTo(MemoryMarshal.AsBytes(array.AsSpan()));
         if (RequiresSemanticValidation())
             CodecHelpers.ValidateBlitElements(array);
+        return array;
+    }
+
+    // Both callers validate the wire length before allocating. A custom
+    // sequence can still report inconsistent segment offsets, so account
+    // for actual bytes copied before publishing an uninitialized allocation.
+    private static T[] ReadLargeBytes(in ReadOnlySequence<byte> buffer, int length)
+    {
+        var payload = buffer.Slice(sizeof(int));
+        var array = GC.AllocateUninitializedArray<T>(length);
+        var remaining = MemoryMarshal.AsBytes(array.AsSpan());
+        foreach (var segment in payload)
+        {
+            var bytes = segment.Span;
+            if (!bytes.TryCopyTo(remaining))
+                throw new SharpLinkException(SharpLinkErrorCode.DataLoss, "Byte array segments exceed the declared length.");
+            remaining = remaining[bytes.Length..];
+        }
+        if (!remaining.IsEmpty)
+            throw new SharpLinkException(SharpLinkErrorCode.DataLoss, "Byte array segments do not fill the declared length.");
         return array;
     }
 

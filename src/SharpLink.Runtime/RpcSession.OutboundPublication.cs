@@ -5,30 +5,124 @@ internal sealed partial class RpcSession
     internal void SendPacket(
         IRpcByteBufferWriter packet,
         IRequestEmissionFailureObserver? failureObserver = null)
-        => SendPacketCore(packet, failureObserver, default);
-
-    internal void SendStreamControl(IRpcByteBufferWriter packet, ProtocolV2FrameType type)
-        => SendPacketCore(packet, null, type);
-
-    private void SendPacketCore(
-        IRpcByteBufferWriter packet,
-        IRequestEmissionFailureObserver? failureObserver,
-        ProtocolV2FrameType streamControl)
     {
         packet = PrepareOutboundFrame(packet, CancellationToken.None);
         var pump = GetOrCreatePumpOrReturn(packet);
-        var frame = streamControl is ProtocolV2FrameType.WindowUpdate or ProtocolV2FrameType.Cancel
-            ? CreateControlFrameOrReturn(packet, streamControl, pump)
-            : CreateFrameOrReturn(packet, forceFlush: false, flushCompletion: null, failureObserver);
+        var frame = CreateFrameOrReturn(packet, forceFlush: false, flushCompletion: null, failureObserver);
         var result = pump.TryEnqueue(frame);
-        if (result == SendEnqueueResult.Full)
-        {
-            throw SharpLinkResourceExhaustion.Create(
-                SharpLinkResourceExhaustion.SendQueueCapacity,
-                $"Session send queue exceeded its {RuntimeContext.FlowControl.MaxSendQueueBytes}-byte limit (send_queue_capacity).");
-        }
+        if (result != SendEnqueueResult.Accepted)
+            throw CreateSendEnqueueFailure(result);
+    }
+
+    private int _waitingCancels;
+    private int _waitingUpdates;
+    private Task? _updateTail;
+
+    internal void SendStreamControl(IRpcByteBufferWriter packet, ProtocolV2FrameType type)
+    {
+        // The receive path has no caller-owned task. Admission failure faults
+        // this session and the pump joins the pending writers at shutdown.
+        if (EnqueueStreamControl(packet, type) is { } admission)
+            ObserveAbandonedFlushCompletion(admission);
+    }
+
+    internal Task? EnqueueCancel(long requestId, ProtocolV2CancelReason reason)
+        => EnqueueStreamControl(this.CreateCancelPacket(requestId, reason), ProtocolV2FrameType.Cancel);
+
+    private Task? EnqueueStreamControl(IRpcByteBufferWriter packet, ProtocolV2FrameType type)
+    {
+        packet = PrepareOutboundFrame(packet, CancellationToken.None);
+        var pump = GetOrCreatePumpOrReturn(packet);
+        // An older credit may still have no published sequence number. Never
+        // reserve space for a shorter Cancel ahead of it, or stall the reader
+        // waiting for an update that cannot yet enter the progress FIFO.
+        if (type == ProtocolV2FrameType.Cancel && Volatile.Read(ref _updateTail) is { } prior)
+            return WaitForControlCapacityAsync(pump, default, packet, prior, null);
+
+        var frame = CreateControlFrameOrReturn(packet, type, pump);
+        var result = pump.TryEnqueueForBackpressure(frame);
+        if (result == SendEnqueueResult.Accepted)
+            return null;
         if (result == SendEnqueueResult.Closed)
             throw GetTerminalException();
+        if (!frame.IsWindowUpdate)
+            return WaitForControlCapacityAsync(pump, frame, null, null, null);
+
+        // Only a rejected credit needs a publication receipt. Every Cancel
+        // snapshots a fixed prefix, independent of credits arriving later.
+        var published = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var previous = Interlocked.Exchange(ref _updateTail, published.Task);
+        return WaitForControlCapacityAsync(pump, frame, null, previous, published);
+    }
+
+    private async Task WaitForControlCapacityAsync(SendPump pump, OwnedFrame frame,
+        IRpcByteBufferWriter? deferredCancel, Task? previous, TaskCompletionSource? published)
+    {
+        var waiting = published is null
+            ? Interlocked.Increment(ref _waitingCancels)
+            : Interlocked.Increment(ref _waitingUpdates);
+        IRpcByteBufferWriter? owned = deferredCancel ?? frame.Owner;
+        var registration = published ?? (previous is null ? null :
+            new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        var registered = registration is not null && pump.TryBeginControlAdmission(registration.Task);
+        SharpLinkException? publishedFailure = null;
+        try
+        {
+            if (registration is not null && !registered)
+                throw GetTerminalException();
+            if (waiting > RuntimeContext.Protocol.MaxPendingRequestsPerConnection)
+                throw CreateSendEnqueueFailure(SendEnqueueResult.Full);
+
+            using var timer = new CancellationTokenSource(TimeSpan.FromSeconds(30), RuntimeContext.TimeProvider);
+            try
+            {
+                if (previous is not null)
+                    await previous.WaitAsync(timer.Token).ConfigureAwait(false);
+                if (Volatile.Read(ref _terminal) is { } terminal)
+                    throw terminal.Exception;
+                // Capture the ordinary pump's WindowUpdate fence only after
+                // publication. Both construction and admission own rejection.
+                owned = null;
+                if (deferredCancel is not null)
+                    frame = CreateControlFrameOrReturn(deferredCancel, ProtocolV2FrameType.Cancel, pump);
+                await AwaitBackpressureEnqueueAsync(pump, frame, timer.Token, responseRequestId: 0)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException error) when (timer.IsCancellationRequested)
+            {
+                throw new TimeoutException("Timed out waiting for stream control send capacity.", error);
+            }
+        }
+        catch (Exception failure)
+        {
+            var error = owned is null ? failure : ReturnRejectedWriter(owned, failure);
+            if (!ReferenceEquals(error, Volatile.Read(ref _terminal)?.Exception))
+            {
+                // Publish before unblocking dependent senders, but release our
+                // drain registration before a disconnect callback can join it.
+                var terminal = error as SharpLinkException ??
+                    new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "Stream control admission failed.", error);
+                if (TryPublishFault(terminal, SessionTerminalState.Faulted))
+                    publishedFailure = terminal;
+                if (error is not (TimeoutException or SharpLinkException { Code: SharpLinkErrorCode.ResourceExhausted }))
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw();
+            }
+        }
+        finally
+        {
+            if (published is null)
+                Interlocked.Decrement(ref _waitingCancels);
+            else
+            {
+                Interlocked.Decrement(ref _waitingUpdates);
+                _ = Interlocked.CompareExchange(ref _updateTail, null, published.Task);
+            }
+            registration?.TrySetResult();
+            if (registered)
+                pump.EndControlAdmission(registration!.Task);
+            if (publishedFailure is not null)
+                CompletePublishedFault(publishedFailure);
+        }
     }
 
     private OwnedFrame CreateControlFrameOrReturn(
@@ -138,7 +232,7 @@ internal sealed partial class RpcSession
             return false;
         }
 
-        rejection = request.TryAppend(binding: null, pending: false);
+        rejection = request.TryAppend(pending: false);
         if (rejection is not null)
         {
             rejection = request.ReturnRejected(rejection);
@@ -218,18 +312,12 @@ internal sealed partial class RpcSession
 
         internal void SignalAfterQueued() => _pump.SignalAfterQueued();
 
-        internal Exception? TryAppend(PreparedContractRoute? binding, bool pending)
+        internal Exception? TryAppend(bool pending)
         {
-            if (binding is not null && !binding.TryEnter(_session))
-                return new SharpLinkException(SharpLinkErrorCode.Unavailable, "This private binding is retired.");
-            try
-            {
-                if (Volatile.Read(ref _session._terminal) is { } terminal)
-                    return terminal.Exception;
-                var result = _pump.TryAppend(_frame, pending);
-                return result == SendEnqueueResult.Accepted ? null : _session.CreateSendEnqueueFailure(result);
-            }
-            finally { binding?.Leave(); }
+            if (Volatile.Read(ref _session._terminal) is { } terminal)
+                return terminal.Exception;
+            var result = _pump.TryAppend(_frame, pending);
+            return result == SendEnqueueResult.Accepted ? null : _session.CreateSendEnqueueFailure(result);
         }
 
         internal Exception ReturnRejected(Exception rejection)

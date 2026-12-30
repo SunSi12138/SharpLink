@@ -1,64 +1,64 @@
 {
   "schemaVersion": 1,
-  "release": "4.0.0",
+  "release": "4.1.0",
   "publishedBaseline": {
-    "version": "3.3.0",
-    "commit": "a21e0a4ef2da74cc54bdf19fa9ed173e3b34b867"
+    "version": "4.0.0",
+    "commit": "ecf26a620201269f0486ecd824269093049faa6b"
   },
   "versions": [
     {
       "name": "Generated ABI",
       "path": "src/SharpLink.Abstractions/SharpLinkGeneratedAssemblyManifest.cs",
       "pattern": "const int Api = (\\d+);",
-      "published": 5,
+      "published": 6,
       "current": 6,
-      "policy": "increment",
-      "reason": "Protocol v3 uses method routes and requires generated API 6 on both endpoints."
+      "policy": "unchanged",
+      "reason": "Protocol v3 and the generated manifest ABI stay at the 4.0.0 versions. Recompile applications for the public .NET API changes."
     },
     {
       "name": "Generator emitted ABI",
       "path": "src/SharpLink.Generator/RpcGenerator.ManifestEmitter.cs",
       "pattern": "const int GeneratedManifestApi = (\\d+);",
-      "published": 5,
+      "published": 6,
       "current": 6,
-      "policy": "increment",
-      "reason": "Protocol v3 uses method routes and requires generated API 6 on both endpoints."
+      "policy": "unchanged",
+      "reason": "Protocol v3 and the generated manifest ABI stay at the 4.0.0 versions. Recompile applications for the public .NET API changes."
     },
     {
       "name": "Protocol major",
       "path": "src/SharpLink.Abstractions/SharpLinkGeneratedAssemblyManifest.cs",
       "pattern": "const int Protocol = (\\d+);",
-      "published": 2,
+      "published": 3,
       "current": 3,
-      "policy": "increment",
-      "reason": "Protocol v3 uses method routes and requires generated API 6 on both endpoints."
+      "policy": "unchanged",
+      "reason": "Protocol v3 and the generated manifest ABI stay at the 4.0.0 versions. Recompile applications for the public .NET API changes."
     },
     {
       "name": "Generator emitted protocol",
       "path": "src/SharpLink.Generator/RpcGenerator.ManifestEmitter.cs",
       "pattern": "const int GeneratedProtocolVersion = (\\d+);",
-      "published": 2,
+      "published": 3,
       "current": 3,
-      "policy": "increment",
-      "reason": "Protocol v3 uses method routes and requires generated API 6 on both endpoints."
+      "policy": "unchanged",
+      "reason": "Protocol v3 and the generated manifest ABI stay at the 4.0.0 versions. Recompile applications for the public .NET API changes."
     },
     {
       "name": "Protocol minor",
       "path": "src/SharpLink.Abstractions/ProtocolV3.cs",
       "pattern": "const ushort MinorVersion = (\\d+);",
-      "published": 5,
+      "published": 0,
       "current": 0,
-      "policy": "major-reset",
-      "reason": "The first Protocol v3 revision starts at zero. Protocol v2 uses a separate frame magic."
+      "policy": "unchanged",
+      "reason": "Protocol v3 and the generated manifest ABI stay at the 4.0.0 versions. Recompile applications for the public .NET API changes."
     },
     {
       "name": "Minimum compatible minor",
       "path": "src/SharpLink.Abstractions/ProtocolV3.cs",
       "pattern": "const ushort MinimumCompatibleMinorVersion = (\\d+);",
-      "published": 5,
+      "published": 0,
       "current": 0,
-      "policy": "major-reset",
-      "reason": "The first Protocol v3 revision starts at zero. Protocol v2 uses a separate frame magic."
+      "policy": "unchanged",
+      "reason": "Protocol v3 and the generated manifest ABI stay at the 4.0.0 versions. Recompile applications for the public .NET API changes."
     },
     {
       "name": "Contract Manifest JSON",
@@ -67,7 +67,7 @@
       "published": 2,
       "current": 2,
       "policy": "unchanged",
-      "reason": "Unchanged from the published 3.3.0 release."
+      "reason": "Unchanged from the published 4.0.0 release."
     },
     {
       "name": "Runtime ABI identity",
@@ -94,7 +94,7 @@
       "published": 2,
       "current": 2,
       "policy": "unchanged",
-      "reason": "Unchanged from the published 3.3.0 release."
+      "reason": "Unchanged from the published 4.0.0 release."
     },
     {
       "name": "Formal performance report",
@@ -103,7 +103,7 @@
       "published": 1,
       "current": 1,
       "policy": "unchanged",
-      "reason": "Unchanged from the published 3.3.0 release."
+      "reason": "Unchanged from the published 4.0.0 release."
     },
     {
       "name": "Padding evidence report",
@@ -112,7 +112,7 @@
       "published": 1,
       "current": 1,
       "policy": "unchanged",
-      "reason": "Unchanged from the published 3.3.0 release."
+      "reason": "Unchanged from the published 4.0.0 release."
     },
     {
       "name": "Maintainability report",
@@ -121,7 +121,7 @@
       "published": 1,
       "current": 1,
       "policy": "unchanged",
-      "reason": "Unchanged from the published 3.3.0 release."
+      "reason": "Unchanged from the published 4.0.0 release."
     },
     {
       "name": "SharedMemoryMapping",
@@ -130,7 +130,7 @@
       "published": 1,
       "current": 1,
       "policy": "unchanged",
-      "reason": "Unchanged from the published 3.3.0 release."
+      "reason": "Unchanged from the published 4.0.0 release."
     },
     {
       "name": "SharedMemoryTransport",
@@ -139,7 +139,7 @@
       "published": 3,
       "current": 3,
       "policy": "unchanged",
-      "reason": "Unchanged from the published 3.3.0 release."
+      "reason": "Unchanged from the published 4.0.0 release."
     }
   ]
 }

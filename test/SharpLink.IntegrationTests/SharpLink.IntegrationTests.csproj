@@ -6,6 +6,9 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="../../samples/PeerRpc/Services.cs" Link="Testing/PeerRpcServices.cs" />
+    <Compile Include="../Shared/AssemblyRegistryTestExtensions.cs" Link="Testing/AssemblyRegistryTestExtensions.cs" />
+    <Compile Include="../Shared/BindingCapacityFixture.cs" Link="Testing/BindingCapacityFixture.cs" />
     <Compile Include="../Shared/RuntimeControlPublicationAssertions.cs" Link="Testing/RuntimeControlPublicationAssertions.cs" />
     <Compile Include="../Shared/UnobservedClientLifecycle.cs" Link="Testing/UnobservedClientLifecycle.cs" />
   </ItemGroup>
@@ -17,6 +20,7 @@
     <ProjectReference Include="..\..\src\SharpLink.Cli\SharpLink.Cli.csproj" />
     <ProjectReference Include="..\..\src\SharpLink.Server\SharpLink.Server.csproj" />
     <ProjectReference Include="..\..\src\SharpLink.Schema\SharpLink.Schema.csproj" />
+    <ProjectReference Include="..\..\src\SharpLink.DynamicClient.Emit\SharpLink.DynamicClient.Emit.csproj" />
     <ProjectReference Include="..\..\src\SharpLink.Interop.JsonRpc\SharpLink.Interop.JsonRpc.csproj" />
     <ProjectReference Include="..\..\src\SharpLink.Hosting\SharpLink.Hosting.csproj" />
     <ProjectReference Include="..\..\src\SharpLink.Sdk\SharpLink.Sdk.csproj" />
@@ -25,6 +29,11 @@
     <ProjectReference Include="../SharpLink.CodecPublicationProbe/SharpLink.CodecPublicationProbe.csproj" />
     <ProjectReference Include="../SharpLink.CodecPublicationDrainConsumer/SharpLink.CodecPublicationDrainConsumer.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\SharpLink.AotSmoke\SharpLink.AotSmoke.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\SharpLink.BreakingContracts\SharpLink.BreakingContracts.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\SharpLink.CanarySchemaAlias\SharpLink.CanarySchemaAlias.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\SharpLink.CanarySchemaPrimary\SharpLink.CanarySchemaPrimary.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\SharpLink.CanarySchemaV1\SharpLink.CanarySchemaV1.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\SharpLink.CanarySchemaV2\SharpLink.CanarySchemaV2.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\SharpLink.DynamicContracts\SharpLink.DynamicContracts.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\SharpLink.ReplacementServices\SharpLink.ReplacementServices.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\SharpLink.DynamicServices\SharpLink.DynamicServices.csproj" ReferenceOutputAssembly="false" />
@@ -36,6 +45,7 @@
   <ItemGroup>
     <PackageReference Include="SharpPack" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
+    <PackageReference Include="Microsoft.Extensions.Hosting" />
     <PackageReference Include="TUnit" />
   </ItemGroup>
 

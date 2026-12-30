@@ -9,13 +9,20 @@ internal static class Program
 {
     public static async Task<int> Main(string[] args)
     {
-        if ((args is ["smoke"] || args is [_, "quic" or "quic-split", ..]) &&
+        if ((args is ["smoke" or "lanes-smoke"] || args is [_, "quic" or "quic-split" or "quic-lanes", ..]) &&
             (!QuicConnection.IsSupported || !QuicListener.IsSupported))
         {
             Console.Error.WriteLine("UNSUPPORTED QUIC requires MsQuic and TLS 1.3.");
             return 77;
         }
 
+        if (args is ["lanes-smoke"])
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+            await Smoke.RunLanesAsync(timeout.Token).WaitAsync(timeout.Token);
+            Console.WriteLine("QUIC_LANES_SMOKE_PASS");
+            return 0;
+        }
         if (args is ["smoke"])
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(90));
@@ -24,8 +31,8 @@ internal static class Program
             Console.WriteLine("QUIC_SMOKE_PASS");
             return 0;
         }
-        if (args.Length < 5 || args[1] is not ("quic" or "quic-split" or "tcp"))
-            throw new ArgumentException("Expected smoke, server or client with quic|quic-split|tcp (see README).");
+        if (args.Length < 5 || args[1] is not ("quic" or "quic-split" or "quic-lanes" or "tcp"))
+            throw new ArgumentException("Expected smoke, lanes-smoke, server or client with quic|quic-split|quic-lanes|tcp (see README).");
 
         var endpoint = new IPEndPoint(IPAddress.Parse(args[2]), int.Parse(args[3]));
         if (args[0] == "server" && args.Length is 5 or 6)
@@ -86,7 +93,14 @@ internal static class Program
         else if (!IPAddress.IsLoopback(endpoint.Address))
             throw new InvalidOperationException("Missing non-loopback server authentication.");
         var io = CreateIoObserver();
-        if (transport is "quic" or "quic-split")
+        if (transport == "quic-lanes")
+        {
+            if (io is not null)
+                throw new ArgumentException("The single-stream IO observer cannot wrap QUIC lanes.");
+            builder.UseTransport(await QuicServerTransportListener.ListenLanesAsync(
+                endpoint, certificate, token, ProbeWindow.Selected?.Create()));
+        }
+        else if (transport is "quic" or "quic-split")
         {
             var listener = await QuicServerTransportListener.ListenAsync(
                 endpoint, certificate, token, ProbeWindow.Selected?.Create());
@@ -122,6 +136,8 @@ internal static class Program
         private int _disposed;
         internal readonly System.Collections.Concurrent.ConcurrentQueue<(string Id, string? Suite)> Connected = new();
 
+        internal readonly System.Collections.Concurrent.ConcurrentQueue<QuicLaneConnection> Lanes = new();
+
         internal int DialAttempts => Volatile.Read(ref _attempts);
         internal Action<int>? OnDial { get; set; }
         internal int? StreamsOpened => (factory as QuicClientTransportFactory)?.StreamsOpened;
@@ -140,7 +156,18 @@ internal static class Program
             var session = await factory.ConnectAsync(cancellationToken);
             try
             {
-                var suite = session is QuicSessionConnection q ? q.NegotiatedCipherSuite.ToString() : null;
+                var suite = session switch
+                {
+                    QuicSessionConnection q => q.NegotiatedCipherSuite.ToString(),
+                    QuicLaneConnection lanes => lanes.NegotiatedCipherSuite.ToString(),
+                    _ => null
+                };
+                if (session is QuicLaneConnection bound)
+                {
+                    if (!Enum.GetValues<RpcFramePriority>().Select(bound.GetStreamId).SequenceEqual([0L, 4, 8, 12]))
+                        throw new InvalidDataException("Unexpected QUIC priority mapping.");
+                    Lanes.Enqueue(bound);
+                }
                 Connected.Enqueue((session.Id, suite));
                 return io?.Wrap(session) ?? session;
             }
@@ -175,13 +202,15 @@ internal static class Program
             warmup is < 0 or > 1_000_000 || workload is not ("unary" or "named" or "duplex" or "mixed"))
             throw new ArgumentException("Invalid workload or bounds (see README).");
         // This probe uses one client pool and the default listener capacity, both limited to 16 connections.
-        if (transport == "quic-split" && sessions > 16)
-            throw new ArgumentException("quic-split supports at most 16 sessions.");
+        if ((transport is "quic-split" or "quic-lanes") && sessions > 16)
+            throw new ArgumentException("Dedicated QUIC modes support at most 16 sessions.");
 
         using var trace = new ProbeTlsLog();
         if (credential is null && !IPAddress.IsLoopback(endpoint.Address))
             throw new InvalidOperationException("Missing non-loopback client authentication.");
         var io = CreateIoObserver();
+        if (transport == "quic-lanes" && (io is not null || mapping is not null))
+            throw new ArgumentException("Lane runs cannot use single-stream IO or mapping controls.");
         var expectedConnections = transport == "quic" ? 1 : sessions;
         int? initialConcurrency = initial switch
         {
@@ -212,6 +241,9 @@ internal static class Program
         }
         await using var factory = new ObservedFactory(sessions, transport == "tcp"
             ? new SocketClientTransportFactory(endpoint, tlsOptions: TestCertificates.ClientTls(root))
+            : transport == "quic-lanes"
+            ? QuicClientTransportFactory.CreateLanes(endpoint, "localhost", root, ProbeWindow.Selected?.Create(),
+                dialSlots: expectedConnections)
             : new QuicClientTransportFactory(endpoint, "localhost", root, ProbeWindow.Selected?.Create(),
                 physicalConnections: expectedConnections), io);
         await using var clients = new ProbeClients(mapping);
@@ -300,19 +332,24 @@ internal static class Program
         var physicalConnections = factory.PhysicalConnections;
         var dialAttempts = factory.DialAttempts;
         var streamsOpened = factory.StreamsOpened;
+        var laneBatches = transport != "quic-lanes" ? null : factory.Lanes
+            .Select(lane => new { lane.Id, lane.Sent, lane.Received }).ToArray();
         var topologyValid = dialAttempts == sessions && finalReady == sessions && sessionIds.Length == sessions &&
             sessionIds.Distinct().Count() == sessions && physicalConnections == expectedConnections &&
             callsPerServerSession.Count == sessions && callsPerServerSession.Values.Sum() == sample.Length &&
             setupSessions.IsSubsetOf(callsPerServerSession.Keys) &&
             (mapping is null || mapping.Verify(transport, sessionIds, serverSessionIds, workers)) &&
-            (transport == "tcp" || (streamsOpened == sessions &&
+            (laneBatches is null || (laneBatches.Length == sessions &&
+                (workload != "mixed" || count < 3 || Enumerable.Range(0, 4).All(i =>
+                    laneBatches.Any(lane => lane.Sent[i] > 0 || lane.Received[i] > 0))))) &&
+            (transport == "tcp" || (streamsOpened == sessions * (transport == "quic-lanes" ? 4 : 1) &&
                 ValidStreams(sessionIds, sessions, expectedConnections) &&
                 ValidStreams(callsPerServerSession.Keys, sessions, expectedConnections)));
         Console.WriteLine(JsonSerializer.Serialize(new
         {
             transport, runtime = Environment.Version.ToString(), pid = Environment.ProcessId, sessions, authenticated,
             physicalConnections, dialAttempts, streamsOpened, sessionIds, callsPerServerSession, topologyValid,
-            concurrency, workload, warmup, count, errors,
+            concurrency, workload, warmup, count, errors, laneBatches,
             initial = initialConcurrency is null ? null : new ProbeInitial(initialConcurrency, readyBeforeDial,
                 connectStarted, connectedAt, preparedAt, firstCallFinished, cpuStart.Timestamp, measuredFinished)
                 { Batching = policy, Openings = policy is null ? factory.Openings : null },

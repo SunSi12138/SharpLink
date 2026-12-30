@@ -30,14 +30,14 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         DynamicHarness harness, string mode)
     {
         var client = (SharpLinkClient)harness.Client;
-        client.UpdateRetryPolicy(new SharpLinkRetryOptions
+        client.UpdateRetry(new SharpLinkRetryOptions
         {
             MaxAttempts = 2,
             InitialBackoff = TimeSpan.Zero,
             MaxBackoff = TimeSpan.Zero,
             JitterRatio = 0
         }).RequirePublished();
-        Ensure(client.GetRetryPolicySnapshot().Kind == SharpLinkRetryPolicyKind.BuiltIn,
+        Ensure(((ISharpLinkClientRetryControl)client).GetRetryPolicySnapshot().Kind == SharpLinkRetryPolicyKind.BuiltIn,
             "R01 collectible fixture must enable built-in retry");
         using var plugin = PluginBundle.Load($"retry-unload-{mode}");
         await RegisterAllAsync(harness, plugin);

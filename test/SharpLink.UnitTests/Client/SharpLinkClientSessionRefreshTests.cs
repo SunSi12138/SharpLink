@@ -115,7 +115,7 @@ public sealed class SharpLinkClientSessionRefreshTests
         var secondEndpoint = CreateEndpoint("second", 5002);
         var resolver = new DelegateSharpLinkEndpointResolver(
             _ => ValueTask.FromResult(new SharpLinkEndpointSnapshot(1, [firstEndpoint, secondEndpoint])),
-            TimeSpan.FromHours(1));
+            pollingInterval: TimeSpan.FromHours(1));
         var factories = new Dictionary<string, RefreshTransportFactory>(StringComparer.Ordinal)
         {
             [firstEndpoint.Id] = firstFactory,

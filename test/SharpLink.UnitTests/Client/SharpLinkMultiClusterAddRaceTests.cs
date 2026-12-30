@@ -83,11 +83,7 @@ public sealed class SharpLinkMultiClusterAddRaceTests : SharpLinkMultiClusterCli
             "parent Stop must make the post-Start publication revalidation return LifecycleClosed");
         Ensure(candidateTransport.DisposeCount == 1,
             "the started but unpublished candidate must be stopped and disposed exactly once");
-        await EnsureThrows<ArgumentException>(() =>
-        {
-            _ = client.GetClusterRuntimeState("candidate");
-            return Task.CompletedTask;
-        });
+        Ensure(!client.TryGetClusterStatus("candidate", out _), "the slot must be absent from the published snapshot");
 
         await (stop ?? throw new Exception("parent Stop was not started"))
             .WaitAsync(RaceCoordinationTimeout);

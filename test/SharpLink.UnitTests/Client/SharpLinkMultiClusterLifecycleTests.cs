@@ -35,12 +35,17 @@ public sealed class SharpLinkMultiClusterLifecycleTests : SharpLinkMultiClusterC
         await client.WaitForReadyAsync().AsTask().WaitAsync(RaceCoordinationTimeout);
         // Let tiered PGO finish its instrumented warm-up before measuring the steady-state path.
         for (var index = 0; index < 100_000; index++)
+        {
             _ = client.Readiness;
+            _ = client.TryGetClusterStatus("orders", out _);
+        }
 
         var before = GC.GetAllocatedBytesForCurrentThread();
         var readyReads = 0;
         for (var index = 0; index < 100_000; index++)
-            readyReads += client.Readiness == SharpLinkReadinessState.Ready ? 1 : 0;
+            readyReads += client.Readiness == SharpLinkReadinessState.Ready &&
+                          client.TryGetClusterStatus("orders", out var status) &&
+                          status.Readiness == SharpLinkReadinessState.Ready ? 1 : 0;
         var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
 
         Ensure(readyReads == 100_000, "every state read should preserve Ready semantics");
@@ -65,19 +70,11 @@ public sealed class SharpLinkMultiClusterLifecycleTests : SharpLinkMultiClusterC
             cluster,
             TimeSpan.FromSeconds(5),
             cancellation.Token).AsTask();
-        await EnsureThrows<ArgumentException>(() =>
-        {
-            _ = client.GetClusterRuntimeState(cluster);
-            return Task.CompletedTask;
-        });
+        Ensure(!client.TryGetClusterStatus(cluster, out _), "the slot must be absent from the published snapshot");
         cancellation.Cancel();
 
         await EnsureThrows<OperationCanceledException>(async () => await removal);
-        await EnsureThrows<ArgumentException>(() =>
-        {
-            _ = client.GetClusterRuntimeState(cluster);
-            return Task.CompletedTask;
-        });
+        Ensure(!client.TryGetClusterStatus(cluster, out _), "the slot must be absent from the published snapshot");
 
         var coordinatorStop = client.StopAsync().AsTask();
         await child.StopStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));

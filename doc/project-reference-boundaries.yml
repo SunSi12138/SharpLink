@@ -55,6 +55,7 @@ projects:
   serializer_sharppack: src/SharpLink.Serializer.SharpPack/SharpLink.Serializer.SharpPack.csproj
   schema: src/SharpLink.Schema/SharpLink.Schema.csproj
   dynamic_client: src/SharpLink.DynamicClient/SharpLink.DynamicClient.csproj
+  dynamic_client_emit: src/SharpLink.DynamicClient.Emit/SharpLink.DynamicClient.Emit.csproj
   interop_jsonrpc: src/SharpLink.Interop.JsonRpc/SharpLink.Interop.JsonRpc.csproj
   cli: src/SharpLink.Cli/SharpLink.Cli.csproj
 
@@ -112,6 +113,10 @@ allowed_references:
     mode: assembly
   - from: dynamic_client
     to: schema
+    mode: assembly
+
+  - from: dynamic_client_emit
+    to: dynamic_client
     mode: assembly
 
   - from: interop_jsonrpc

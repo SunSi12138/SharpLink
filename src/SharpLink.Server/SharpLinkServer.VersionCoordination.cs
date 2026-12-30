@@ -27,7 +27,7 @@ internal sealed partial class SharpLinkServer
 
     internal VersionObservationQueue ConfigureVersionObserverCore(
         Func<VersionNotice, CancellationToken, ValueTask> observer)
-        => _runtimeContext.ConfigureVersionObserverCore(observer, _logger);
+        => _versions.ConfigureVersionObserverCore(observer, _logger);
 
     internal async ValueTask<SharpLinkServerVersionChangeResult> ReplaceAssemblyCoordinatedAsync(
         Assembly oldAssembly, Assembly newAssembly, long contract, IReadOnlyList<SharpLinkVersionParticipant> participants,
@@ -104,11 +104,11 @@ internal sealed partial class SharpLinkServer
                     throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "The selected data Session is no longer a server peer.");
                 var authority = ReadVersionSessionAuthority(peer);
                 participants.Add(VersionCoordinationParticipant.Acquire(offer, authority, mode, _logger, controlDeadline,
-                    controlBudget.Token, requirePolicyDeferral: publicPolicy));
+                    controlBudget.Token, _versions, requirePolicyDeferral: publicPolicy));
             }
             // The application names the first peer as the commit authorizer.
             // The other selected data Sessions authorize only their own resume.
-            preparation = new(participants, seen, _connectionRegistry, contract, _runtimeContext);
+            preparation = new(participants, seen, _connectionRegistry, contract, _versions);
             var replacement = await ReplaceAssemblyCoreAsync(oldAssembly, newAssembly, gracefulTimeout,
                 cancellationToken, preparation).ConfigureAwait(false);
             if (!replacement.Succeeded)
@@ -134,13 +134,14 @@ internal sealed partial class SharpLinkServer
 
     private sealed class ServerVersionPreparation(
         IReadOnlyList<VersionCoordinationParticipant> peers, HashSet<ServerConnectionState> enrolled,
-        ServerConnectionRegistry registry, long contract, SharpLinkRuntimeContext context)
+        ServerConnectionRegistry registry, long contract, EndpointVersionServices versions)
     {
         private VersionTarget _original;
         private bool _aborted;
         internal bool Published { get; private set; }
 
-        internal bool CanCommit => peers[0].CanContinue && IsCohortStillComplete();
+        internal bool HasExpiringCredential => peers.Any(static peer => peer.HasExpiringCredential);
+        internal bool CanCommit(DateTimeOffset? now) => peers[0].CanContinueAt(now) && IsCohortStillComplete();
 
         private bool IsCohortStillComplete() => registry.SnapshotActive().All(peer =>
             !peer.Session.SupportsVersionCoordination || enrolled.Contains(peer) ||
@@ -148,14 +149,14 @@ internal sealed partial class SharpLinkServer
 
         internal bool TryStage(FrozenDictionary<long, ServiceRegistration> current,
             FrozenDictionary<long, ServiceRegistration> candidate,
-            SharpLinkDynamicModule oldModule, SharpLinkDynamicModule newModule)
+            SharpLinkDynamicModule oldModule, SharpLinkDynamicModule newModule, DateTimeOffset? now)
         {
             if (!current.TryGetValue(contract, out var before) ||
                 !ReferenceEquals(before.Module, oldModule) || !candidate.TryGetValue(contract, out var after) ||
                 !ReferenceEquals(after.Module, newModule))
                 return false;
             _original = before.VersionTarget;
-            if (!IsCohortStillComplete() || peers.Any(static peer => !peer.CanContinue))
+            if (!IsCohortStillComplete() || peers.Any(peer => !peer.CanContinueAt(now)))
                 return false;
             var count = 0;
             foreach (var (id, service) in current)
@@ -178,7 +179,7 @@ internal sealed partial class SharpLinkServer
         {
             foreach (var peer in peers)
                 if (peer.Outcome.Change is { } change)
-                    context.PublishVersionNotice(new(VersionNoticeKind.Proposed, change, false));
+                    versions.PublishVersionNotice(new(VersionNoticeKind.Proposed, change, false));
             // Enroll without handing any peer a Candidate. A primary refusal cannot
             // leave another participant with an abandoned full transaction.
             await Task.WhenAll(peers.Select(static peer => peer.AdmitOfferAsync())).ConfigureAwait(false);
@@ -207,7 +208,7 @@ internal sealed partial class SharpLinkServer
             // This runs after the registry publication and outside its lock.
             foreach (var peer in peers)
                 if (peer.Outcome.Change is { } change)
-                    context.PublishVersionNotice(new(VersionNoticeKind.Published, change, true));
+                    versions.PublishVersionNotice(new(VersionNoticeKind.Published, change, true));
             return Task.WhenAll(peers.Select(static peer => peer.ActivateWhenReadyAsync()));
         }
 
@@ -223,7 +224,7 @@ internal sealed partial class SharpLinkServer
                     : outcome.DeclineReason != WireVersionDeclineReason.None
                         ? VersionNoticeKind.Declined
                         : VersionNoticeKind.Failed;
-                context.PublishVersionNotice(new(kind, change, Published, outcome.DeclineReason));
+                versions.PublishVersionNotice(new(kind, change, Published, outcome.DeclineReason));
             }
         }
 
@@ -251,17 +252,21 @@ internal sealed partial class SharpLinkServer
         private WireVersionDeclineReason _declineReason;
         private bool _activationSent;
         internal bool Terminated { get; private set; }
-        internal bool CanContinue => !Terminated && !ControlToken.IsCancellationRequested &&
-            offer.Peer.LifecycleState == ServerConnectionLifecycleState.Ready && Session.CanAcceptCalls &&
-            offer.Peer.AuthenticationContext is { } authenticated && !authenticated.IsExpired();
+        internal bool HasExpiringCredential => offer.Peer.AuthenticationContext?.ExpiresAt.HasValue == true;
+        private bool IsReady => !Terminated && !ControlToken.IsCancellationRequested &&
+            offer.Peer.VersionControlReady && Session.CanAcceptCalls;
+        internal bool CanContinueAt(DateTimeOffset? now) => IsReady &&
+            offer.Peer.AuthenticationContext is { } authenticated && !authenticated.IsExpired(now);
+        private bool CanContinue => IsReady && offer.Peer.AuthenticationContext is { } authenticated &&
+            !authenticated.IsExpiredOn(Session.RuntimeContext.TimeProvider);
         internal PeerVersionActivation Outcome => new(_change, _clientRegistration, _declineReason,
             _activationSent, Terminated);
 
         internal static VersionCoordinationParticipant Acquire(PeerVersionOffer offer, VersionSessionAuthority authority,
             VersionCoordinationPolicy mode, ILogger logger, RpcDeadline controlDeadline, CancellationToken ct,
-            bool requirePolicyDeferral)
+            EndpointVersionServices versions, bool requirePolicyDeferral)
         {
-            var scope = offer.Peer.Session.EnterVersionCoordination(mode, offer.Initiator, offer.DecideLocally, requirePolicyDeferral);
+            var scope = offer.Peer.Session.EnterVersionCoordination(mode, offer.Initiator, offer.DecideLocally, requirePolicyDeferral, versions);
             try
             {
                 var budget = CancellationTokenSource.CreateLinkedTokenSource(ct,
@@ -331,7 +336,8 @@ internal sealed partial class SharpLinkServer
                 else
                     await SendAsync(VersionCoordinationPhase.Propose).ConfigureAwait(false);
 
-                var localDecision = await scope.DecideAsync(change, logger, controlDeadline, ControlToken).ConfigureAwait(false);
+                using var voting = CancellationTokenSource.CreateLinkedTokenSource(ControlToken, scope.DrainToken);
+                var localDecision = await scope.DecideAsync(change, logger, controlDeadline, voting.Token).ConfigureAwait(false);
                 if (localDecision != SharpLinkVersionDecision.Approve)
                 {
                     await DeclineAsync(VersionCoordinationProjection.FromNonApproval(localDecision)).ConfigureAwait(false);
@@ -433,7 +439,8 @@ internal sealed partial class SharpLinkServer
         private void Terminate(Exception error)
         {
             Terminated = true;
-            Session.NotifyDisconnected(error);
+            if (!Session.EndsVersionControlDuringDrain(error))
+                Session.NotifyDisconnected(error);
         }
 
         public void Dispose()

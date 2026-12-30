@@ -2,14 +2,25 @@
 
 ## Generic Host
 
-`AddSharpLinkServer` 和 `AddSharpLinkClient` 注册 builder、HostedService 与 readiness health check：
+用 `AddSharpLinkServer` 和 `AddSharpLinkClient` 注册构建器、托管服务与就绪检查。配置阶段已经创建的监听器、传输工厂或解析器由构建器持有。保留返回值直至宿主运行结束，可以在宿主构建失败或从未启动时释放这些资源。
 
 ```csharp
-services.AddSharpLinkServer(builder => builder.UseTcp(19090));
-services.AddSharpLinkClient(builder => builder
+using Microsoft.Extensions.Hosting;
+using SharpLink.Client;
+using SharpLink.Hosting;
+using SharpLink.Server;
+
+var app = Host.CreateApplicationBuilder(args);
+using var serverBuilder = app.Services.AddSharpLinkServer(builder => builder.UseTcp(19090));
+using var clientBuilder = app.Services.AddSharpLinkClient(builder => builder
     .UseTcp("127.0.0.1", 19090)
     .UseRequestTimeout());
+await app.Build().RunAsync();
 ```
+
+`AddSharpLinkMultiClusterClient` 返回的构建器遵守相同约定。依赖注入容器按需创建托管服务。如果宿主没有解析它，销毁宿主本身不会释放预先注册的构建器实例。请把 `using` 放在持有宿主的外层作用域。只负责注册服务的方法应将构建器交回宿主所有者，不要在该方法返回时就释放。
+
+直接使用 `Create()` 时也可用 `using` 管理构建器。在选项回调返回后调用 `Build()` 或 `Dispose()`。构建成功后，释放构建器不会关闭已经交付的端点。独立构建的端点应另行调用 `DisposeAsync()`。多集群预检查失败时可以修正配置后重试，放弃重试时释放构建器会一并清理未构建的子客户端。
 
 重复调用同一种 `AddSharpLinkServer`、`AddSharpLinkClient` 或
 `AddSharpLinkMultiClusterClient` 会复用 **DI 中实际注册的 Builder 实例**，
@@ -42,7 +53,11 @@ Generator 为 `[RpcService]` 产生 Manifest，并在引用它的应用编译中
 - `ReplaceService<TContract>(instance)`
 - `ReplaceService<TContract>(factory, lifetime)`
 
-替换 instance 由调用方拥有，SharpLink 不释放；内部 factory 创建的 singleton/connection/call 实例按配置生命周期释放。
+服务端用 `AddService<TContract>(instance)` 显式注册实例时，会同时关闭自动服务注册。`ReplaceService` 保留当前自动注册设置。同一契约多次显式注册时使用最后指定的实例或工厂。
+
+**排除与显式注册冲突时，构建失败。** 同一个契约既通过 `ExcludeService<TContract>()` 排除，又通过 `AddService` 或 `ReplaceService` 注册，无论调用顺序如何，即使分散在不同的 `AddSharpLinkServer` 回调中，`Build()` 都会在创建服务前抛出包含契约名的 `InvalidOperationException`。要保留显式注册，在最后一次排除之后调用 `EnableService<TContract>()` 撤销该契约的排除。要保持排除，请移除该契约的显式注册。如果移除的是最后一处 `AddService`，请检查其他生成服务是否应当自动注册。只允许显式指定的服务时，调用 `DisableAutomaticServiceRegistration()`。
+
+请在 `Build()` 前解决冲突。构建失败后需要新建构建器，框架会释放已接收的监听器，不调用服务工厂。调用方持有传入的实例，SharpLink 不负责释放。构建成功后，框架按配置的生命周期释放工厂创建的实例。
 
 ## DI 与 scope
 

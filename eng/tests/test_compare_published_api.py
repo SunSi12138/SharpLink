@@ -150,7 +150,7 @@ class PublishedApiEvidenceTests(unittest.TestCase):
 
     def test_breaking_api_and_forwarder_changes_are_reported_without_failure(self):
         for label in ("published", "candidate"):
-            packages = COMPARE.PUBLISHED_PACKAGES if label == "published" else COMPARE.PACKAGES
+            packages = COMPARE.HISTORICAL_PUBLISHED_PACKAGES if label == "published" else COMPARE.PACKAGES
             self.inventory(self.root / label, "3.0.0.0", packages)
         (self.root / "published" / f"{PACKAGE}.api.txt").write_text("public class Removed {}\n", encoding="utf-8")
         (self.root / "candidate" / f"{PACKAGE}.api.txt").write_text("public sealed class Added {}\n", encoding="utf-8")
@@ -198,7 +198,7 @@ class PublishedApiEvidenceTests(unittest.TestCase):
     def test_added_package_is_validated_and_reported_without_fabricated_history(self):
         # Keep exercising the generic added-package case independently of the current release.
         added = "SharpLink.ExampleNewPackage"
-        self.assertEqual(len(COMPARE.PUBLISHED_PACKAGES), 8)
+        self.assertEqual(len(COMPARE.HISTORICAL_PUBLISHED_PACKAGES), 8)
         self.assertEqual(len(COMPARE.HISTORICAL_PACKAGES), 8)
         self.assertNotIn("SharpLink.GenerationControl", COMPARE.PACKAGES)
         with patch.object(COMPARE, "HISTORICAL_PACKAGES", (*COMPARE.HISTORICAL_PACKAGES, added)):
@@ -213,7 +213,7 @@ class PublishedApiEvidenceTests(unittest.TestCase):
             (self.root / f"{package}.{VERSION}.nupkg").write_bytes(package_bytes(package, VERSION))
 
         def download(url, timeout):
-            package = next(package for package in COMPARE.PUBLISHED_PACKAGES if f"/{package.lower()}/" in url)
+            package = next(package for package in COMPARE.HISTORICAL_PUBLISHED_PACKAGES if f"/{package.lower()}/" in url)
             response = io.BytesIO(package_bytes(package, COMPARE.PUBLISHED_VERSION))
             response.url = url
             return response
@@ -282,9 +282,86 @@ class PublishedApiEvidenceTests(unittest.TestCase):
         self.assertEqual(list(self.root.glob("sharplink-published-api-*")), [])
 
 
-class MajorReleaseGateTests(unittest.TestCase):
-    version = "4.0.0"
-    baseline = "3.3.0"
+class RemovalInventoryTests(unittest.TestCase):
+    def test_checked_in_ledger_matches_both_reviewed_surfaces(self):
+        root = COMPARE.ROOT / "eng/public-api"
+        old = COMPARE.reviewed["read_inventory"](root / COMPARE.BASELINE, COMPARE.PUBLISHED_PACKAGES)
+        new = COMPARE.reviewed["read_inventory"](root / COMPARE.REVIEWED_CANDIDATE)
+        expected = COMPARE.approved_removals((root / COMPARE.REMOVALS_FILE).read_bytes(),
+                                             COMPARE.REVIEWED_CANDIDATE)
+        for package in COMPARE.PUBLISHED_PACKAGES:
+            name = f"{package}.api.txt"
+            with self.subTest(package=package):
+                self.assertEqual(COMPARE.removal_groups(old[name], new[name]), expected.get(package, {}))
+        self.assertEqual(old["SharpLink.Sdk.forwarders.txt"], new["SharpLink.Sdk.forwarders.txt"])
+
+    def test_exact_owner_overload_base_attributes_constraints_and_multiline_parameters(self):
+        old = """namespace N
+{
+    public class Outer<T> : Base
+        where T : IService
+    {
+        public class Inner
+        {
+            [Marker]
+            public void Run(int x = 0) { }
+            public void Run(string x) { }
+            public Inner(
+                        string value,
+                        bool option = false) { }
+        }
+    }
+    public class Other
+    {
+        public void Run(int x = 0) { }
+    }
+}
+"""
+        new = old.replace(" : Base", " : Next").replace(" : IService", " : IOther").replace(
+            "            [Marker]\n            public void Run(int x = 0) { }\n", "").replace(
+            "bool option = false", "bool option = true")
+        self.assertEqual(COMPARE.removal_groups(old, new), {
+            "N.Outer<T>": dict(removed=["public class Outer<T> : Base\n    where T : IService"],
+                               added=["public class Outer<T> : Next\n    where T : IOther"]),
+            "N.Outer<T>+Inner": dict(removed=["[Marker]\npublic void Run(int x = 0) { }",
+                                             "public Inner(\n            string value,\n            bool option = false) { }"],
+                                     added=["public Inner(\n            string value,\n            bool option = true) { }"]),
+        })
+        # Moving an identical overload to another type still removes the original.
+        moved = old.replace("            public void Run(string x) { }\n", "").replace(
+            "    public class Other\n    {", "    public class Other\n    {\n        public void Run(string x) { }")
+        self.assertEqual(COMPARE.removal_groups(old, moved), {
+            "N.Outer<T>+Inner": dict(removed=["public void Run(string x) { }"], added=[])})
+
+    def test_removed_type_includes_every_member_and_extension_receiver(self):
+        old = """namespace N
+{
+    public static class Extensions
+    {
+        extension(IClient client)
+        {
+            public int Count { get; }
+            public T Get<T>()
+                where T : IService { }
+        }
+    }
+}
+"""
+        self.assertEqual(COMPARE.removal_groups(old, "\n"), {
+            "N.Extensions": dict(removed=["public static class Extensions"], added=[]),
+            "N.Extensions::extension(IClient client)": dict(
+                removed=["extension(IClient client)", "public int Count { get; }",
+                         "public T Get<T>()\n    where T : IService { }"], added=[])})
+        with self.assertRaisesRegex(ValueError, "Unclosed"):
+            COMPARE.removal_groups(old[:-2], old)
+        with self.assertRaisesRegex(ValueError, "changed order"):
+            COMPARE.removal_groups("public class A {}\npublic class B {}\npublic class C {}\n",
+                                   "public class B {}\npublic class A {}\n")
+
+
+class MinorReleaseGateTests(unittest.TestCase):
+    version = "4.1.0"
+    baseline = "4.0.0"
     published_commit = "b" * 40
 
     def setUp(self):
@@ -321,11 +398,17 @@ class MajorReleaseGateTests(unittest.TestCase):
         self.identity_override = {}
         self.metadata_override = {}
         self.runtimes = []
+        self.removals = self.inventory / COMPARE.REMOVALS_FILE
+        self.write_approvals([])
+
+    def write_approvals(self, changes):
+        self.removals.write_text(json.dumps(dict(published=self.baseline, candidate=self.version, changes=changes)),
+                                 encoding="utf-8")
 
     def download(self, url, timeout):
         package = next(name for name in COMPARE.PUBLISHED_PACKAGES if f"/{name.lower()}/" in url)
-        self.assertEqual(url, f"https://api.nuget.org/v3-flatcontainer/{package.lower()}/3.3.0/"
-                              f"{package.lower()}.3.3.0.nupkg")
+        self.assertEqual(url, f"https://api.nuget.org/v3-flatcontainer/{package.lower()}/4.0.0/"
+                              f"{package.lower()}.4.0.0.nupkg")
         response = io.BytesIO(package_bytes(package, *self.download_identity))
         response.url = url
         return response
@@ -349,9 +432,7 @@ class MajorReleaseGateTests(unittest.TestCase):
         runtime = json.loads(Path(command[3]).read_text(encoding="utf-8"))["runtimeOptions"]
         tfm = destination.parent.name
         self.assertEqual(runtime["tfm"], tfm)
-        frameworks = ["Microsoft.NETCore.App"]
-        if destination.name == "candidate":
-            frameworks.append("Microsoft.AspNetCore.App")
+        frameworks = ["Microsoft.NETCore.App", "Microsoft.AspNetCore.App"]
         self.assertEqual(runtime["frameworks"], [
             {"name": name, "version": tfm[3:] + ".0"} for name in frameworks])
         self.runtimes.append((destination.name, tfm))
@@ -387,7 +468,7 @@ class MajorReleaseGateTests(unittest.TestCase):
                 patch.object(COMPARE.subprocess, "run", side_effect=self.emit), \
                 patch.object(COMPARE.subprocess, "check_output", side_effect=lambda _: json.dumps(self.rows)):
             COMPARE.compare(self.root, self.output, self.version, COMMIT, self.tool)
-        self.assertEqual(downloads.call_count, 8)
+        self.assertEqual(downloads.call_count, 11)
 
     def test_both_runtimes_compare_actual_packages_with_expected_assembly_versions(self):
         self.compare()
@@ -403,21 +484,22 @@ class MajorReleaseGateTests(unittest.TestCase):
                                                         for tfm in ("net10.0", "net11.0")})
         self.assertEqual(report["unreviewed_inventories"], {"net10.0": [], "net11.0": []})
         summary = (self.output / "README.md").read_text(encoding="utf-8")
-        self.assertIn("Checked assembly versions 3.3.0.0 → 4.0.0.0.", summary)
+        self.assertIn("Checked assembly versions 4.0.0.0 → 4.1.0.0.", summary)
         for target in ("net10.0", "net11.0"):
             detail = (self.output / target / "README.md").read_text(encoding="utf-8")
-            self.assertIn(f"Published 3.3.0 → candidate 4.0.0 ({target})", detail)
-            self.assertEqual(len(list((self.output / target / "diffs").glob("*.diff"))), 22)
+            self.assertIn(f"Published 4.0.0 → candidate 4.1.0 ({target})", detail)
+            self.assertEqual(len(list((self.output / target / "diffs").glob("*.diff"))), 24)
             for label, version, commit in (("published", self.baseline, self.published_commit),
                                            ("candidate", self.version, COMMIT)):
                 records = report["packages"][label][target]
-                self.assertEqual(len(records), 8 if label == "published" else 11)
+                self.assertEqual(len(records), 11 if label == "published" else 12)
                 for record in records:
                     self.assertEqual((record["version"], record["repository_commit"]), (version, commit))
                     self.assertEqual(record["assembly_identity"]["Version"], version + ".0")
                     self.assertEqual(record["assembly_path"], f"lib/{target}/{record['id']}.dll")
 
     def test_new_packages_have_no_published_files_and_must_match_their_reviewed_surfaces(self):
+        self.assertEqual(self.added, ["SharpLink.DynamicClient.Emit.api.txt"])
         self.drift = {("net11.0", name): "unexpected\n" for name in self.added}
         with self.assertRaisesRegex(ValueError, "API or forwarder drift"):
             self.compare()
@@ -429,29 +511,112 @@ class MajorReleaseGateTests(unittest.TestCase):
             diff = self.output / "net11.0/diffs" / f"{name}.diff"
             self.assertIn("--- /dev/null\n", diff.read_text(encoding="utf-8"))
 
-    def test_major_transition_is_bound_to_both_surfaces(self):
+    def test_replacing_a_member_cannot_be_authorized_by_a_reviewed_minor_release_inventory(self):
         filename = "SharpLink.Runtime.api.txt"
-        old = "public class Api {}\nremoved\n"
-        new = "public class Api {}\n" + self.addition
-        (self.inventory / self.baseline / filename).write_text(old, encoding="utf-8")
+        previous = "public class Api {}\npublic class Removed {}\n"
+        (self.inventory / self.baseline / filename).write_text(previous, encoding="utf-8")
         for tfm in ("net10.0", "net11.0"):
-            self.published_drift[(tfm, filename)] = "removed\n"
-        with patch.dict(COMPARE.MAJOR_TRANSITIONS, {filename: COMPARE.transition_digest(old, new)}):
+            self.published_drift[(tfm, filename)] = "public class Removed {}\n"
+        with self.assertRaisesRegex(ValueError, "API or forwarder drift"):
             self.compare()
-            self.output = self.root / "stale"
-            self.addition = "different\n"
-            (self.inventory / self.version / filename).write_text("public class Api {}\ndifferent\n", encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "API or forwarder drift"):
-                self.compare()
+
+    def review_example(self):
+        filename = "SharpLink.Runtime.api.txt"
+        old = "public class Removed {}\n"
+        with (self.inventory / self.baseline / filename).open("a", encoding="utf-8") as file:
+            file.write(old)
+        for target in COMPARE.CANDIDATE_FRAMEWORKS:
+            self.published_drift[target, filename] = old
+        return dict(package="SharpLink.Runtime", type="Removed", removed=[old.strip()], added=[],
+                    migration="Replace Removed with Added.", approved=True)
+
+    def test_draft_is_offline_unapproved_exclusive_and_outside_checkout(self):
+        change = self.review_example()
+        with tempfile.TemporaryDirectory() as directory, patch.object(COMPARE, "ROOT", self.root), \
+                patch.object(COMPARE.urllib.request, "urlopen", side_effect=AssertionError("unexpected download")):
+            draft = Path(directory) / "draft.json"
+            with self.assertRaisesRegex(ValueError, "outside"):
+                COMPARE.draft_removals(self.root / "draft.json")
+            COMPARE.draft_removals(draft)
+            with self.assertRaises(FileExistsError):
+                COMPARE.draft_removals(draft)
+            data = draft.read_bytes()
+            self.assertEqual(json.loads(data), dict(published=self.baseline, candidate=self.version,
+                                                     changes=[dict(change, migration="", approved=False)]))
+            with self.assertRaisesRegex(ValueError, "unapproved"):
+                COMPARE.approved_removals(data, self.version)
+            self.assertEqual(json.loads(self.removals.read_bytes())["changes"], [])
+
+    def test_exact_approved_removal_passes_on_both_targets_and_keeps_evidence(self):
+        change = self.review_example()
+        self.write_approvals([change])
+        self.compare()
+        ledger = self.removals.read_bytes()
+        self.assertEqual((self.output / COMPARE.REMOVALS_FILE).read_bytes(), ledger)
+        report = json.loads((self.output / "provenance.json").read_bytes())
+        self.assertEqual(report["removal_ledger_sha256"], COMPARE.sha256(ledger))
+        group = {"Removed": dict(removed=["public class Removed {}"], added=[])}
+        for target in COMPARE.CANDIDATE_FRAMEWORKS:
+            details = json.loads((self.output / target / "removals.json").read_bytes())
+            self.assertEqual(details, {"SharpLink.Runtime": dict(actual=group, approved=group)})
+
+    def test_approval_does_not_cover_other_members_packages_or_replacements(self):
+        change = self.review_example()
+        for index, override in enumerate((dict(type="*"), dict(package=PACKAGE), dict(removed=["public class *"]),
+                                          dict(added=["public class Added {}"]), dict(type="Wrong"),
+                                          dict(removed=change["removed"] + ["public class Stale {}"]))):
+            with self.subTest(override=override):
+                self.write_approvals([dict(change, **override)])
+                self.output = self.root / f"mismatch-{index}"
+                with self.assertRaisesRegex(ValueError, "API or forwarder drift"):
+                    self.compare()
+
+    def test_approval_expires_when_removal_is_reverted(self):
+        change = self.review_example()
+        self.write_approvals([change])
+        self.published_drift.clear()
+        (self.inventory / self.baseline / "SharpLink.Runtime.api.txt").write_text(
+            "public class Api {}\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "API or forwarder drift"):
+            self.compare()
+
+    def test_approval_never_excuses_forwarders_or_single_target_drift(self):
+        self.write_approvals([self.review_example()])
+        self.drift["net10.0", "SharpLink.Runtime.api.txt"] = "public class Extra {}\n"
+        self.drift["net11.0", "SharpLink.Sdk.forwarders.txt"] = "A -> B\n"
+        with self.assertRaisesRegex(ValueError, "API or forwarder drift"):
+            self.compare()
+        report = json.loads((self.output / "provenance.json").read_bytes())
+        self.assertEqual(report["unreviewed_inventories"], {
+            "net10.0": ["SharpLink.Runtime.api.txt"], "net11.0": ["SharpLink.Sdk.forwarders.txt"]})
+
+    def test_ledger_rejects_ambiguous_incomplete_or_unapproved_entries_and_wrong_versions(self):
+        change = self.review_example()
+        ledger = dict(published=self.baseline, candidate=self.version, changes=[change])
+        for override in (dict(approved=1), dict(approved=False), dict(migration="  "), dict(migration="TODO"),
+                         dict(removed=[]), dict(removed=change["removed"] * 2), dict(added=["a", "a"]),
+                         dict(extra=True), dict(package="SharpLink.DynamicClient.Emit")):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                COMPARE.approved_removals(json.dumps(dict(ledger, changes=[dict(change, **override)])), self.version)
+        for override in (dict(published="3.3.0"), dict(candidate="4.2.0"), dict(changes=[change] * 2),
+                         dict(changes=[{}]), dict(changes=None), dict(extra=True)):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                COMPARE.approved_removals(json.dumps(dict(ledger, **override)), self.version)
+        for version in ("4.1.0-rc.1", "4.1.1", "4.2.0"):
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                COMPARE.approved_removals(json.dumps(ledger), version)
+        with self.assertRaisesRegex(ValueError, "Duplicate field"):
+            COMPARE.approved_removals(json.dumps(ledger).replace('"approved":', '"approved": false, "approved":'),
+                                      self.version)
 
     def test_only_3_0_candidates_use_the_review_only_boundary(self):
         with patch.object(COMPARE, "ROOT", self.root):
             for suffix in ("", "-rc.1"):
                 self.assertEqual(COMPARE.release_boundary("3.0.0" + suffix), ("2.0.3", None))
-                for stale in ("3.1.0", "3.2.0", "3.3.0"):
+                for stale in ("3.1.0", "3.2.0", "3.3.0", "4.0.0"):
                     with self.assertRaisesRegex(ValueError, "reviewed candidate"):
                         COMPARE.release_boundary(stale + suffix)
-                self.assertEqual(COMPARE.release_boundary("4.0.0" + suffix), (self.baseline, self.published_commit))
+                self.assertEqual(COMPARE.release_boundary("4.1.0" + suffix), (self.baseline, self.published_commit))
             self.ledger.write_text(self.ledger.read_text(encoding="utf-8").replace(self.version, self.baseline),
                                    encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "reviewed candidate"):
@@ -460,7 +625,7 @@ class MajorReleaseGateTests(unittest.TestCase):
     def test_reject_old_baseline_even_with_its_original_commit(self):
         self.ledger.write_text(json.dumps({"release": self.version, "publishedBaseline": {
             "version": "3.0.0", "commit": "9b081c916e062c252767a556a8eda52b38ed8913"}}), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "published 3.3.0 source commit"):
+        with self.assertRaisesRegex(ValueError, "published 4.0.0 source commit"):
             self.compare()
         self.assertFalse(self.runtimes)
         self.assertFalse(self.output.exists())
@@ -494,7 +659,7 @@ class MajorReleaseGateTests(unittest.TestCase):
                     self.compare()
                 diff = self.output / tfm / "diffs" / f"{filename}.diff"
                 self.assertIn("+added line", diff.read_text(encoding="utf-8"))
-                self.assertEqual(len(list(self.output.glob("*/diffs/*.diff"))), 44)
+                self.assertEqual(len(list(self.output.glob("*/diffs/*.diff"))), 48)
 
     def test_missing_reviewed_addition_is_not_a_clean_comparison(self):
         self.addition = ""
@@ -526,8 +691,8 @@ class MajorReleaseGateTests(unittest.TestCase):
                                                            for tfm in ("net10.0", "net11.0")})
 
     def test_reject_stale_assembly_or_wrong_target_without_publishing_evidence(self):
-        for identity, metadata in (({"Version": "3.0.0.0"}, {}), ({"Version": "4.0.0.0"}, {}),
-                                   ({"InformationalVersion": f"3.3.0+{COMMIT}"}, {}),
+        for identity, metadata in (({"Version": "3.0.0.0"}, {}), ({"Version": "4.1.0.0"}, {}),
+                                   ({"InformationalVersion": f"4.0.0+{COMMIT}"}, {}),
                                    ({"FullName": "Unexpected"}, {}), ({}, {"Sha256": "0" * 64}),
                                    ({}, {"TargetFramework": ".NETCoreApp,Version=v10.0"})):
             with self.subTest(identity=identity, metadata=metadata):
@@ -542,7 +707,7 @@ class MajorReleaseGateTests(unittest.TestCase):
             self.compare()
         self.ledger.write_text(self.ledger.read_text(encoding="utf-8").replace(self.published_commit, COMMIT),
                                encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "published 3.3.0 source commit"):
+        with self.assertRaisesRegex(ValueError, "published 4.0.0 source commit"):
             self.compare()
         self.assertFalse(self.runtimes)
 

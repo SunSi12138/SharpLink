@@ -323,7 +323,7 @@ public sealed class DirectionalCreditIntegrationTests
 
     private static Waiter? FirstWaiter(StreamFlowController flow) => ReadWaiting(flow).FirstOrDefault();
 
-    private static List<Waiter> ReadWaiting(StreamFlowController flow)
+    internal static List<Waiter> ReadWaiting(StreamFlowController flow)
     {
         var gate = (Lock)typeof(StreamFlowController).GetField("_gate", PrivateInstance)!.GetValue(flow)!;
         using var hold = gate.EnterScope();
@@ -372,7 +372,7 @@ public sealed class DirectionalCreditIntegrationTests
             throw new InvalidOperationException(message);
     }
 
-    private sealed record Waiter(long Request, ushort Direction, object Owner);
+    internal sealed record Waiter(long Request, ushort Direction, object Owner);
     private sealed record Scenario(bool EarlyOutput = false)
     {
         internal TaskCompletionSource Proceed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);

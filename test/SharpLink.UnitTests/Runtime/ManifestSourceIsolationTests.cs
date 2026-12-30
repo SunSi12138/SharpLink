@@ -68,7 +68,7 @@ public sealed class ManifestSourceIsolationTests
                 Ensure(provider.GetCodec<CodecValueB>() is TestCodec<CodecValueB>,
                     "the Server service plan and Runtime must consume the same combined manifest snapshot");
                 Interlocked.Increment(ref serverStubFactoryCount);
-                return new TestStub(8_304);
+                return new TestStub();
             });
         var clientSource = new CountingManifestSource(
             [clientManifest]);
@@ -562,7 +562,7 @@ public sealed class ManifestSourceIsolationTests
                     contractType,
                     contractId,
                     (channel, _) => proxyFactory(channel),
-                    static _ => new TestStub(8_301)),
+                    static _ => new TestStub()),
                 service: null,
                 new TestCodecFactory<TCodec>());
 
@@ -702,9 +702,8 @@ public sealed class ManifestSourceIsolationTests
         internal int ScopeDisposeCount;
     }
 
-    private sealed class TestStub(long interfaceHash) : IRpcStub
+    private sealed class TestStub : IRpcStub
     {
-        public long InterfaceHash { get; } = interfaceHash;
         public bool TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)
         {
             method = default;

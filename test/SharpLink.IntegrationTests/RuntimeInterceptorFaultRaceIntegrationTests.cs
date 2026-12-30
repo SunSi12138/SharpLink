@@ -54,6 +54,7 @@ public class RuntimeInterceptorFaultRaceIntegrationTests
         Ensure(client.TryReplaceInterceptors([new PassThroughClientInterceptor()]).FailureCode ==
                SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
             "typed replacement must now report the same Created/first-dial rejection");
+        AssertRegistryClosed((ISharpLinkTypedInterceptorRegistryProvider)client);
     }
 
     [Test]
@@ -96,10 +97,24 @@ public class RuntimeInterceptorFaultRaceIntegrationTests
         Ensure(server.TryReplaceInterceptors([new PassThroughServerInterceptor()]).FailureCode ==
                SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
             "typed replacement must share the same terminal Server seal");
+        AssertRegistryClosed((ISharpLinkTypedInterceptorRegistryProvider)server);
 
         var disposeFailure = await CaptureAsync(server.DisposeAsync().AsTask());
         Ensure(disposeFailure is InvalidOperationException { Message: "server accept failed" },
             "server disposal after terminal fault must expose the same failure");
+    }
+
+    private static void AssertRegistryClosed(ISharpLinkTypedInterceptorRegistryProvider provider)
+    {
+        var registry = provider.TypedInterceptors;
+        var prior = registry.GetSnapshot();
+        try { registry.Clear(); }
+        catch (InvalidOperationException)
+        {
+            Ensure(ReferenceEquals(prior, registry.GetSnapshot()), "a rejected edit preserves the current generation");
+            return;
+        }
+        throw new InvalidOperationException("A direct registry edit bypassed fault publication.");
     }
 
     private static void SetPrivateField<T>(object target, string fieldName, T value)

@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("packaged_trim_smoke", ROOT / "eng/run-packaged-trim-smoke.py")
 smoke = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(smoke)
-VERSION = "4.0.0"
+VERSION = "4.1.0"
 COMMIT = "a" * 40
 
 
@@ -64,10 +64,20 @@ class PackagedTrimSmokeTests(unittest.TestCase):
                                "TreatWarningsAsErrors": "true", "ILLinkTreatWarningsAsErrors": "true",
                                "IlcTreatWarningsAsErrors": "true"}, "Items": {"ProjectReference": []}}
 
-    def test_complete_eleven_package_closure_and_exact_bytes(self):
-        self.assertEqual(22, len(self.manifest()))
+    def test_complete_twelve_package_closure_and_exact_bytes(self):
+        self.assertEqual(24, len(self.manifest()))
         assets, cache = self.assets()
         self.assertEqual(3, len(smoke.verify_assets(assets, cache, self.manifest(), VERSION)))
+
+    def test_4_0_line_keeps_eleven_pairs_without_emit(self):
+        for path in self.feed.iterdir():
+            path.unlink()
+        for name in smoke.packages_for_version("4.0.0"):
+            self.package(name, version="4.0.0")
+        self.assertEqual(22, len(smoke.package_manifest(self.feed, "4.0.0", COMMIT)))
+        self.package("SharpLink.DynamicClient.Emit", version="4.0.0")
+        with self.assertRaisesRegex(ValueError, "closure mismatch"):
+            smoke.package_manifest(self.feed, "4.0.0", COMMIT)
 
     def test_legacy_lines_keep_eight_pairs(self):
         for path in self.feed.iterdir():
@@ -118,7 +128,7 @@ class PackagedTrimSmokeTests(unittest.TestCase):
 
     def test_candidate_internal_dependency_accepted(self):
         self.package("SharpLink.Client", dependency=f'<dependency id="SharpLink.Runtime" version="{VERSION}" />')
-        self.assertEqual(22, len(self.manifest()))
+        self.assertEqual(24, len(self.manifest()))
 
     def test_stale_cache_bytes_rejected(self):
         assets, cache = self.assets()
@@ -136,6 +146,12 @@ class PackagedTrimSmokeTests(unittest.TestCase):
         assets, cache = self.assets()
         assets["libraries"]["SharpLink.Runtime/2.0.3"] = assets["libraries"].pop(f"SharpLink.Runtime/{VERSION}")
         with self.assertRaisesRegex(ValueError, "non-candidate"):
+            smoke.verify_assets(assets, cache, self.manifest(), VERSION)
+
+    def test_jit_only_emit_is_rejected_even_from_the_candidate_feed(self):
+        assets, cache = self.assets()
+        assets["libraries"][f"SharpLink.DynamicClient.Emit/{VERSION}"] = {"type": "package"}
+        with self.assertRaisesRegex(ValueError, "JIT-only Emit"):
             smoke.verify_assets(assets, cache, self.manifest(), VERSION)
 
     def test_project_dependency_rejected(self):

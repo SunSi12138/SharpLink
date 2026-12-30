@@ -145,8 +145,8 @@ internal sealed partial class SharpLinkClient
                 {
                     var binding = control.SiteForDispatch.RequireRoute(connection, method.MethodId, control.Metadata);
                     emission = CanSendSmallOneWay(requestCodec, control.OneWayPath, timed, control.Metadata)
-                        ? SendSmallOneWay(connection.Session, binding, method.MethodId, requestId, request, requestCodec)
-                        : SendRpcCall(connection.Session, binding, method.MethodId, requestId, flags, request,
+                        ? SendSmallOneWay(connection.Session, binding, method.MethodId, control.LocalMethodSlot, requestId, request, requestCodec)
+                        : SendRpcCall(connection.Session, binding, method.MethodId, control.LocalMethodSlot, requestId, flags, request,
                             requestCodec, control.Deadline, control.Metadata, observeEmission: timed, directCompletion: waiter);
                 }
                 catch
@@ -262,17 +262,23 @@ internal sealed partial class SharpLinkClient
         var table = connection!.PendingCalls;
         PendingInputProducer? admission = null;
         var sentEof = false;
+        var supervised = false;
         try
         {
             admission = table.RetainInputProducer(requestId);
             if (admission is not null)
             {
+                if (admission.Peer)
+                {
+                    BeginFrameworkOperation(admission, "OneWayStreamingProducer");
+                    supervised = true;
+                }
                 var streamCancellationToken = admission.ProducerToken;
                 // The pending call owns producer cancellation and request publication.
                 var emission = SendRpcCall(
                     connection.Session,
                     control.SiteForDispatch.RequireRoute(connection, method.MethodId, control.Metadata),
-                    method.MethodId,
+                    method.MethodId, control.LocalMethodSlot,
                     requestId,
                     flags,
                     request,
@@ -292,6 +298,7 @@ internal sealed partial class SharpLinkClient
                     : 0;
                 if (table.TryStartInputProducer(requestId, admission, pooledInputs))
                 {
+                    admission.HasOneWaySiblings = method.ClientStreamCount > 1;
                     await streams.WriteAsync(connection, requestId, streamCancellationToken).ConfigureAwait(false);
                     sentEof = true;
                     table.TryComplete(requestId, PendingCallCompletionReason.LocalStreamComplete);
@@ -309,10 +316,20 @@ internal sealed partial class SharpLinkClient
             {
                 try
                 {
+                    if (admission.WaitForOneWayNotification() is { } notification)
+                        await notification.ConfigureAwait(false);
                     if (!sentEof && admission.RequestPublished)
                         CompleteOneWayInputProducer(connection.Session, requestId, method.ClientStreamCount);
                 }
-                finally { table.ReleaseInputProducer(admission); }
+                finally
+                {
+                    try { table.ReleaseInputProducer(admission); }
+                    finally
+                    {
+                        if (supervised)
+                            CompleteFrameworkOperation(admission);
+                    }
+                }
             }
         }
 

@@ -35,7 +35,8 @@ internal sealed class PreCreditSerializedBudget
         long requestId,
         ushort streamId,
         int bytes,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IGeneratedOutputStop? outputStop = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(bytes);
         if (cancellationToken.IsCancellationRequested)
@@ -60,14 +61,16 @@ internal sealed class PreCreditSerializedBudget
             requestId,
             streamId,
             bytes,
-            cancellationToken);
+            cancellationToken,
+            outputStop);
     }
 
     private ValueTask AcquireContendedAsync(
         long requestId,
         ushort streamId,
         int bytes,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IGeneratedOutputStop? outputStop)
     {
         Interlocked.Increment(ref _contendedAcquires);
         Waiter waiter;
@@ -77,6 +80,13 @@ internal sealed class PreCreditSerializedBudget
             {
                 ExitContendedAcquire();
                 return ValueTask.FromException(terminal);
+            }
+
+            if (outputStop?.IsStopped == true)
+            {
+                ExitContendedAcquire();
+                return ValueTask.FromException(
+                    StreamFlowController.CreateRemoteCancellationException(ProtocolV2CancelReason.Unspecified));
             }
 
             if (_head is null && TryReserveAtomic(bytes))
@@ -111,6 +121,12 @@ internal sealed class PreCreditSerializedBudget
         long requestId,
         ushort streamId,
         Exception? exception = null)
+        => CompleteMatching(requestId, streamId, exception, default);
+
+    internal void AbortRequest(long requestId, ProtocolV2CancelReason reason)
+        => CompleteMatching(requestId, null, null, reason);
+
+    private void CompleteMatching(long requestId, ushort? streamId, Exception? exception, ProtocolV2CancelReason reason)
     {
         List<Waiter>? rejected = null;
         lock (_gate)
@@ -119,7 +135,7 @@ internal sealed class PreCreditSerializedBudget
             while (current is not null)
             {
                 var next = current.Next;
-                if (current.RequestId == requestId && current.StreamId == streamId)
+                if (current.RequestId == requestId && (streamId is null || current.StreamId == streamId))
                 {
                     Remove(current);
                     current.State = WaiterState.Terminal;
@@ -130,9 +146,10 @@ internal sealed class PreCreditSerializedBudget
             DrainWaiters();
         }
 
-        CompleteRejectedWaiters(
-            rejected,
-            exception ?? new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "The stream is closed."));
+        if (rejected is not null)
+            CompleteRejectedWaiters(rejected, exception ?? (streamId is null
+                ? StreamFlowController.CreateRemoteCancellationException(reason)
+                : new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "The stream is closed.")));
     }
 
     internal void Complete(Exception exception)

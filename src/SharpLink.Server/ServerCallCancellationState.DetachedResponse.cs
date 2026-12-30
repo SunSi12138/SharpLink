@@ -109,6 +109,7 @@ internal sealed partial class SharpLinkServer
         internal ServerCallCancellationState? State;
         internal bool ReadyInvocation;
         internal bool QueuedAdmission;
+        internal PeerDispatch? Peer;
     }
 
     internal void CompleteDetachedResponse(ValueTask response, ServerPreparedBindings.Use binding, IDisposable? requestScope)

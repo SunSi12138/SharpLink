@@ -38,7 +38,7 @@ internal sealed partial class SharpLinkClient
 
     private async ValueTask WaitForRemoteContractCoreAsync(
         long contractId,
-        RpcHash128? rpcAssemblyHash,
+        RpcHash128 rpcAssemblyHash,
         RpcHash128? previousRpcAssemblyHash,
         CancellationToken cancellationToken)
     {
@@ -46,49 +46,86 @@ internal sealed partial class SharpLinkClient
         while (true)
         {
             // Capture the signal BEFORE inspecting facts so publication cannot lose a wakeup.
-            var changed = Volatile.Read(ref _remoteContractChanged);
+            var changed = Volatile.Read(ref _remoteContractChanged).Task;
             cancellationToken.ThrowIfCancellationRequested();
-            if (Volatile.Read(ref _stopStarted) != 0)
-                throw CreateConnectionClosedException("Client stopped before remote contract readiness was observed.");
-            var publication = Volatile.Read(ref _readinessPublication);
-            ThrowIfReadinessWaitCannotContinue(publication.Phase);
-            var readyConnections = 0;
-            var missing = false;
-            var bindings = Volatile.Read(ref _remoteContractManifestSnapshot);
-            for (var index = 0; index < bindings.Length; index++)
+            if (IsRemoteContractReady(contractId, rpcAssemblyHash, previousRpcAssemblyHash, cancellationToken))
+                return;
+            await changed.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    // Keep physical sessions and catalogs out of the suspended wait. A handshake
+    // can publish a catalog before admission, and a draining peer can retain one.
+    private bool IsRemoteContractReady(long contractId, RpcHash128 expected, RpcHash128? previous,
+        CancellationToken cancellationToken)
+    {
+        if (Volatile.Read(ref _stopStarted) != 0)
+            throw CreateConnectionClosedException("Client stopped before remote contract readiness was observed.");
+        var version = Volatile.Read(ref _readyConnectionVersion);
+        var publication = Volatile.Read(ref _readinessPublication);
+        ThrowIfReadinessWaitCannotContinue(publication.Phase);
+        if (!IsReadinessSatisfied(publication.Snapshot, 1))
+            return false;
+
+        var bindings = Volatile.Read(ref _remoteContractManifestSnapshot);
+        var peers = CaptureReadyPreparationConnections();
+        if (peers.Length != publication.Facts.ReadyConnections)
+            return false;
+
+        var matched = 0;
+        foreach (var peer in peers)
+        {
+            foreach (var binding in bindings)
             {
-                var binding = bindings[index];
-                if (!binding.Session.IsConnected || binding.Session.ProtocolPhase != RpcSessionProtocolPhase.Ready)
+                if (!ReferenceEquals(binding.Session, peer.Session))
                     continue;
-                readyConnections++;
                 if (!binding.Manifest.Contracts.TryGetValue(contractId, out var remoteHash))
+                    break;
+                if (remoteHash == expected)
+                    matched++;
+                else if (remoteHash != previous)
                 {
-                    missing = true;
-                    continue;
-                }
-                if (rpcAssemblyHash is { } expected && remoteHash != expected)
-                {
-                    if (remoteHash == previousRpcAssemblyHash)
-                    {
-                        missing = true;
-                        continue;
-                    }
+                    if (!StillCurrent())
+                        return false;
                     throw new SharpLinkException(
                         SharpLinkErrorCode.FailedPrecondition,
                         $"RPC assembly compatibility mismatch for contract {contractId}. " +
                         $"Local RpcAssemblyHash='{expected}', remote RpcAssemblyHash='{remoteHash}', " +
                         $"session='{binding.Session.Id}', remote manifest generation={binding.Manifest.Generation}.");
                 }
+                break;
             }
+        }
+        return matched == peers.Length && StillCurrent();
 
-            if (!missing && readyConnections > 0 && publication.Phase == ClientDialPhase.Ready &&
-                readyConnections >= publication.Facts.ReadyConnections)
-                return;
-            await changed.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        // A refresh can change membership without changing the published counts.
+        // Both success and incompatibility must describe the same live snapshot.
+        bool StillCurrent()
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return version == Volatile.Read(ref _readyConnectionVersion) &&
+                ReferenceEquals(publication, Volatile.Read(ref _readinessPublication)) &&
+                ReferenceEquals(bindings, Volatile.Read(ref _remoteContractManifestSnapshot)) &&
+                Array.TrueForAll(peers, static peer => peer.CanAcceptCalls) &&
+                Volatile.Read(ref _stopStarted) == 0;
         }
     }
 
-    private void PulseRemoteContractWaiters()
-        => Interlocked.Exchange(ref _remoteContractChanged,
+    internal long GetRemoteManifestGenerationForDiagnostics(RpcSession session)
+    {
+        foreach (var binding in Volatile.Read(ref _remoteContractManifestSnapshot))
+            if (ReferenceEquals(binding.Session, session))
+                return binding.Manifest.Generation;
+        return -1;
+    }
+
+    private void PulseContractReadiness() =>
+        Interlocked.Exchange(ref _remoteContractChanged,
             new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).TrySetResult();
+
+    private void PulseRemoteContractWaiters()
+    {
+        PulseContractReadiness();
+        Volatile.Read(ref _canarySignal)?.Pulse();
+    }
 }

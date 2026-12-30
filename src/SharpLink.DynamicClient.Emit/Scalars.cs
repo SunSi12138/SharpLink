@@ -1,0 +1,118 @@
+using System.Buffers;
+using System.Runtime.CompilerServices;
+using System.Text;
+using SharpLink.Abstractions;
+using SharpLink.Abstractions.Generated;
+using Wire = SharpLink.Abstractions.Generated.RpcGeneratedCodecWire;
+
+namespace SharpLink.DynamicClient.Emit;
+
+internal static class Scalars
+{
+    private static readonly UTF8Encoding Utf8 = new(false, true);
+    private static readonly UnicodeEncoding Utf16 = new(false, false, true);
+
+    internal static Codec Fixed<T>() where T : unmanaged
+        => new Codec<T>(static (output, value) => Wire.WriteUnmanaged(output, value),
+            Wire.ReadUnmanaged<T>, Wire.GetFixedWireType(Unsafe.SizeOf<T>()));
+
+    internal static Codec Floating<T>() where T : unmanaged, System.Numerics.IFloatingPointIeee754<T>
+        => new Codec<T>(static (output, value) =>
+        {
+            if (!T.IsFinite(value)) throw Codec.Invalid("Expected a finite floating-point value.");
+            Wire.WriteUnmanaged(output, value);
+        }, static (ref SequenceReader<byte> input) =>
+        {
+            var value = Wire.ReadUnmanaged<T>(ref input);
+            return T.IsFinite(value) ? value : throw Wire.DataLoss("Nonfinite floating-point value.");
+        }, Wire.GetFixedWireType(Unsafe.SizeOf<T>()));
+
+    internal static Codec Timestamp() => new Codec<PortableTimestamp>(
+        static (output, value) => Wire.WriteUnmanaged(output, value.Value.Ticks),
+        static (ref SequenceReader<byte> input) =>
+        {
+            var ticks = Wire.ReadUnmanaged<long>(ref input);
+            if ((ulong)ticks > (ulong)DateTime.MaxValue.Ticks) throw Wire.DataLoss("Invalid UTC ticks.");
+            return new PortableTimestamp(new DateTime(ticks, DateTimeKind.Utc));
+        }, RpcGeneratedWireType.Fixed8);
+
+    internal static Codec Uuid() => new Codec<PortableUuid>(static (output, value) =>
+    {
+        value.Value.TryWriteBytes(output.GetSpan(16), true, out _);
+        output.Advance(16);
+    }, static (ref SequenceReader<byte> input) =>
+    {
+        Span<byte> bytes = stackalloc byte[16];
+        if (!input.TryCopyTo(bytes)) throw Wire.DataLoss("Truncated UUID.");
+        input.Advance(16);
+        return new PortableUuid(new Guid(bytes, true));
+    }, RpcGeneratedWireType.Fixed16);
+
+    internal static Codec Text(bool generated) => new Codec<string?>(
+        (output, value) => WriteString(output, value, generated),
+        (ref SequenceReader<byte> input) => ReadString(ref input, generated));
+
+    private static void WriteString(IBufferWriter<byte> output, string? value, bool generated)
+    {
+        if (value is null) { Wire.WriteUnmanaged(output, -1); return; }
+        if (value.Length == 0) { Wire.WriteUnmanaged(output, 0); return; }
+        try
+        {
+            Encoding encoding = generated ? Utf16 : Utf8;
+            var length = encoding.GetByteCount(value);
+            CheckWrite(length);
+            Wire.WriteUnmanaged(output, generated ? length : ~length);
+            if (!generated) Wire.WriteUnmanaged(output, value.Length);
+            encoding.GetBytes(value, output.GetSpan(length));
+            output.Advance(length);
+        }
+        catch (EncoderFallbackException) { throw Codec.Invalid("Invalid Unicode text."); }
+    }
+
+    private static string? ReadString(ref SequenceReader<byte> input, bool generated)
+    {
+        var length = Wire.ReadUnmanaged<int>(ref input);
+        if (length == -1) return null;
+        if (length == 0) return "";
+        var utf8 = !generated && length < 0;
+        var chars = utf8 ? Wire.ReadUnmanaged<int>(ref input) : -1;
+        var size = utf8 ? ~length : generated ? length :
+            length <= Wire.MaximumStringPayloadBytes / 2 ? length * 2 : throw Wire.DataLoss("String is too large.");
+        var payload = Take(ref input, size);
+        try
+        {
+            Encoding encoding = utf8 ? Utf8 : Utf16;
+            var result = encoding.GetString(payload.IsSingleSegment ? payload.FirstSpan : payload.ToArray());
+            if (utf8 && chars != result.Length) throw Wire.DataLoss("Invalid SharpPack character count.");
+            return result;
+        }
+        catch (DecoderFallbackException) { throw Wire.DataLoss("Invalid encoded text."); }
+    }
+
+    internal static Codec Bytes() => new Codec<byte[]?>(static (output, value) =>
+    {
+        var length = value?.Length ?? -1;
+        CheckWrite(length);
+        Wire.WriteUnmanaged(output, length);
+        if (value is not null) output.Write(value);
+    }, static (ref SequenceReader<byte> input) =>
+    {
+        var length = Wire.ReadUnmanaged<int>(ref input);
+        return length == -1 ? null : Take(ref input, length).ToArray();
+    });
+
+    private static void CheckWrite(int length)
+    {
+        if (length > Wire.MaximumStringPayloadBytes)
+            throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Payload is too large.");
+    }
+
+    private static ReadOnlySequence<byte> Take(ref SequenceReader<byte> input, int size)
+    {
+        if ((uint)size > Wire.MaximumStringPayloadBytes || size > input.Remaining)
+            throw Wire.DataLoss("Invalid length or truncated scalar payload.");
+        var payload = input.Sequence.Slice(input.Position, size);
+        input.Advance(size);
+        return payload;
+    }
+}

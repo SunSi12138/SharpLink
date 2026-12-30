@@ -35,7 +35,7 @@ public class RpcMethodDescriptorTests
     }
 
     [Test]
-    public async Task FlagsMustRemainPackedAndBothDeconstructionShapesMustRemainCompatible()
+    public async Task NamedPropertiesShouldReportEveryFlagAndKeepTheDescriptorPacked()
     {
         var timeout = TimeSpan.FromSeconds(3);
         var descriptor = new RpcMethodDescriptor(
@@ -53,20 +53,21 @@ public class RpcMethodDescriptorTests
             SupportsCancellation = true
         };
 
-        var (contractId, methodId, kind, hasResponse, hasStreams, hasTimeout,
-            oldTimeout, idempotent, streamCount) = descriptor;
-        descriptor.Deconstruct(
-            out _, out _, out _, out _, out _, out _, out _, out _, out _, out var nullable);
         var changed = descriptor with { ResponseNullable = false, HasClientStreams = false };
 
         await Assert.That(Unsafe.SizeOf<RpcMethodDescriptor>()).IsEqualTo(32);
         await Assert.That(Marshal.SizeOf<RpcMethodDescriptor>()).IsEqualTo(32);
-        await Assert.That(contractId).IsEqualTo(11);
-        await Assert.That(methodId).IsEqualTo(22);
-        await Assert.That(kind).IsEqualTo(RpcMethodKind.DuplexStreaming);
-        await Assert.That(hasResponse && hasStreams && hasTimeout && idempotent && nullable).IsTrue();
-        await Assert.That(oldTimeout).IsEqualTo(timeout);
-        await Assert.That(streamCount).IsEqualTo(2);
+        await Assert.That(descriptor.ContractId).IsEqualTo(11L);
+        await Assert.That(descriptor.MethodId).IsEqualTo(22L);
+        await Assert.That(descriptor.Kind).IsEqualTo(RpcMethodKind.DuplexStreaming);
+        await Assert.That(descriptor.HasResponsePayload).IsTrue();
+        await Assert.That(descriptor.HasClientStreams).IsTrue();
+        await Assert.That(descriptor.HasMethodTimeout).IsTrue();
+        await Assert.That(descriptor.IsIdempotent).IsTrue();
+        await Assert.That(descriptor.ResponseNullable).IsTrue();
+        await Assert.That(descriptor.SupportsCancellation).IsTrue();
+        await Assert.That(descriptor.MethodTimeout).IsEqualTo(timeout);
+        await Assert.That(descriptor.ClientStreamCount).IsEqualTo(2);
         await Assert.That(changed.ResponseNullable || changed.HasClientStreams).IsFalse();
         await Assert.That(changed.SupportsCancellation).IsTrue();
         await Assert.That(descriptor == (descriptor with { SupportsCancellation = false })).IsFalse();

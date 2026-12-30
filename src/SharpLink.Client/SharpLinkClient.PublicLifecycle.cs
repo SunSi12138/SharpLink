@@ -20,7 +20,8 @@ internal sealed partial class SharpLinkClient
     }
 
     public SharpLinkReadinessState Readiness =>
-        LifecycleState == SharpLinkClientLifecycleState.Running && ReadyConnectionCount != 0
+        LifecycleState == SharpLinkClientLifecycleState.Running &&
+        (_cluster?.HasReadyConnection ?? ReadyConnectionCount != 0)
             ? SharpLinkReadinessState.Ready
             : SharpLinkReadinessState.NotReady;
 

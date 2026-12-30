@@ -2,6 +2,7 @@ namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkServer
 {
+    private const string ManifestCapacityError = "The complete contract manifest exceeds the connection frame or send queue limit.";
     private int _contractManifestPublishScheduled;
 
     // Instance-scoped test barrier: delay only asynchronous broadcasts, never the handshake or
@@ -59,28 +60,21 @@ internal sealed partial class SharpLinkServer
                 publishedGeneration = snapshot.Generation;
                 foreach (var connection in _connectionRegistry.SnapshotActive())
                 {
-                    if (connection.LifecycleState != ServerConnectionLifecycleState.Ready ||
-                        (connection.Session.NegotiatedCapabilities & ProtocolV2Capabilities.ContractManifest) == 0)
-                    {
+                    var bootstrap = connection.BootstrapManifestGeneration;
+                    if (bootstrap < 0 || bootstrap >= snapshot.Generation ||
+                        connection.LifecycleState != ServerConnectionLifecycleState.Ready)
                         continue;
-                    }
                     if (ContractManifestSendBarrierForTesting is { } sendBarrier)
                         await sendBarrier().ConfigureAwait(false);
 
-                    try
+                    // The shared scan never waits for one peer's send queue. A non-null
+                    // slot has one owner. Overwrite pending work with the latest full
+                    // snapshot rather than accumulating frames for a stalled peer.
+                    if (Interlocked.Exchange(ref connection.PendingContractManifest, snapshot) is null)
                     {
-                        connection.Session.SendContractManifest(snapshot);
-                    }
-                    catch (Exception exception) when (
-                        IsExpectedSessionShutdownException(exception) ||
-                        exception is OutboundFramePhaseException
-                        {
-                            Phase: RpcSessionProtocolPhase.Draining,
-                            FrameType: ProtocolV2FrameType.ContractManifest
-                        })
-                    {
-                        // A connection may enter drain after the Ready check. This update
-                        // is advisory; losing it must not fault the framework shutdown.
+                        var publish = PublishManifestToPeerAsync(connection, snapshot);
+                        if (!publish.IsCompletedSuccessfully)
+                            TrackFrameworkTask(publish, "ContractManifestPeer");
                     }
                 }
 
@@ -97,6 +91,80 @@ internal sealed partial class SharpLinkServer
             {
                 ScheduleContractManifestPublish();
             }
+        }
+    }
+
+    private async Task PublishManifestToPeerAsync(ServerConnectionState connection, ProtocolV2ContractManifest snapshot)
+    {
+        var session = connection.Session;
+        try
+        {
+            while (connection.LifecycleState == ServerConnectionLifecycleState.Ready && session.CanAcceptCalls)
+            {
+                var capacity = Math.Min(session.NormalFramePayloadCapacity, _protocolOptions.MaxFramePayloadBytes);
+                if (!ProtocolV2ContractManifestCodec.Fits(snapshot.OrderedContracts.Count, capacity))
+                {
+                    await RetireManifestPeerAsync(connection, ManifestCapacityError).ConfigureAwait(false);
+                    break;
+                }
+                try
+                {
+                    session.SendContractManifest(snapshot);
+                }
+                catch (SharpLinkException full) when (full.Code == SharpLinkErrorCode.ResourceExhausted)
+                {
+                    // The complete frame fits an empty queue. Wait for temporary
+                    // pressure to clear on this connection alone.
+                    using var timer = new CancellationTokenSource(RpcSession.ContractBindingTimeout, _runtimeContext.TimeProvider);
+                    using var budget = CancellationTokenSource.CreateLinkedTokenSource(
+                        connection.ConnectionToken, session.LifetimeToken, timer.Token);
+                    try
+                    {
+                        await session.SendContractManifestWithBackpressureAsync(snapshot, budget.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (timer.IsCancellationRequested &&
+                        connection.LifecycleState == ServerConnectionLifecycleState.Ready && session.CanAcceptCalls)
+                    {
+                        await RetireManifestPeerAsync(connection, "Contract manifest send queue timed out.").ConfigureAwait(false);
+                        break;
+                    }
+                }
+                var next = Interlocked.CompareExchange(ref connection.PendingContractManifest, null, snapshot);
+                if (ReferenceEquals(next, snapshot))
+                    return;
+                snapshot = next!;
+            }
+        }
+        catch (Exception error) when (IsExpectedSessionShutdownException(error) ||
+            error is OutboundFramePhaseException { Phase: RpcSessionProtocolPhase.Draining })
+        {
+            // A connection may enter drain after selection. Never tear down an
+            // accepted call for a notification lost during ordinary shutdown.
+        }
+        catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException)
+        {
+            session.NotifyDisconnected(error);
+        }
+        Interlocked.Exchange(ref connection.PendingContractManifest, null);
+    }
+
+    private async Task RetireManifestPeerAsync(ServerConnectionState connection, string message,
+        SharpLinkErrorCode code = SharpLinkErrorCode.ResourceExhausted)
+    {
+        if (connection.LifecycleState is ServerConnectionLifecycleState.Draining or ServerConnectionLifecycleState.Closed)
+            return;
+
+        try
+        {
+            using var timer = new CancellationTokenSource(RpcSession.ContractBindingTimeout, _runtimeContext.TimeProvider);
+            using var budget = CancellationTokenSource.CreateLinkedTokenSource(connection.ConnectionToken, timer.Token);
+            await connection.SendListenerGoAwayAsync(code, message, budget.Token).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException)
+        {
+            // Cancelling a peer drain stops only this waiter. A missed
+            // deadline must still terminate the obsolete physical session.
+            connection.Session.NotifyDisconnected(error);
         }
     }
 }

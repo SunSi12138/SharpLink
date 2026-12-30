@@ -39,8 +39,8 @@ public sealed partial class GlobalUnaryInterceptorTests
             "neither endpoint constructs or reads a projection for nonmatching policies");
 
         var match = SharpLinkInterceptorRegistration.Request<ProjectionOperands>(new ExactRequest<ProjectionOperands>(static x => x).OnRequest);
-        client.TypedInterceptors.Add(match);
-        server.TypedInterceptors.Add(match);
+        ((ISharpLinkTypedInterceptorRegistryProvider)client).TypedInterceptors.Add(match);
+        ((ISharpLinkTypedInterceptorRegistryProvider)server).TypedInterceptors.Add(match);
         Check(await proxy.Service.AddAsync(7, 12, guard.Token) == 19 &&
               ProjectionOperands.Created == 2 && ProjectionOperands.MemberReads == 4,
             "a matching route still constructs its declared type and reads each replacement member on both endpoints");

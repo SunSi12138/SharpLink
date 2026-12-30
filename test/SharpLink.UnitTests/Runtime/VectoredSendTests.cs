@@ -9,6 +9,50 @@ namespace SharpLink.UnitTests.Runtime;
 public sealed class VectoredSendTests
 {
     [Test]
+    public async Task SingleFrameAndGatherHonorPipeOwnershipAndPreserveSocketOrder()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await using var listener = new SocketServerTransportListener(new IPEndPoint(IPAddress.Loopback, 0));
+        await using var factory = new SocketClientTransportFactory(listener.LocalEndPoint!);
+        await using var client = await factory.ConnectAsync(timeout.Token);
+        await using var server = await listener.AcceptAsync(timeout.Token);
+        var sender = (SocketTransportConnection)client;
+        var payload = new byte[] { 0xff, 2, 3, 0xff }.AsMemory(1, 2);
+        var cancelled = new CancellationToken(canceled: true);
+        try
+        {
+            await sender.WriteFrameAsync(payload, cancelled);
+            throw new Exception("A pre-cancelled frame must not reach the socket.");
+        }
+        catch (OperationCanceledException error) when (error.CancellationToken == cancelled) { }
+
+        sender.Output.GetMemory(1).Span[0] = 1;
+        sender.Output.Advance(1);
+        await Assert.That(sender.Output.UnflushedBytes).IsEqualTo(1L);
+        try
+        {
+            await sender.WriteFrameAsync(payload, timeout.Token);
+            throw new Exception("Buffered pipe output must be flushed before the direct frame.");
+        }
+        catch (InvalidOperationException) { }
+
+        await sender.Output.FlushAsync(timeout.Token);
+        await sender.WriteFrameAsync(payload, timeout.Token);
+        ReadOnlyMemory<byte>[] slices = [new byte[] { 4 }, new byte[] { 5 }];
+        await sender.WriteVectoredAsync(slices, timeout.Token);
+        await sender.WriteFrameAsync(new byte[] { 6 }, timeout.Token);
+        var result = await server.Input.ReadAtLeastAsync(6, timeout.Token);
+        try
+        {
+            await Assert.That(result.Buffer.ToArray().SequenceEqual(new byte[] { 1, 2, 3, 4, 5, 6 })).IsTrue();
+        }
+        finally
+        {
+            server.Input.AdvanceTo(result.Buffer.End);
+        }
+    }
+
+    [Test]
     public async Task SocketPartialWritesAdvanceAcrossSlicesAndEmptySegments()
     {
         ReadOnlyMemory<byte>[] segments = [new byte[10].AsMemory(3, 5), default, new byte[7], new byte[3]];

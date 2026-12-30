@@ -5,11 +5,85 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using SharpLink.Sdk;
 using SharpLink.Server;
+using SharpLink.UnitTests.Runtime;
 
 namespace SharpLink.UnitTests.Server;
 
 public class ServerConnectionStateTests
 {
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task VersionControlWaitsOnlyForANegotiatedBootstrapManifest(bool manifest)
+    {
+        var state = CreateState(static () => { }, capabilities: manifest
+            ? ProtocolV2Capabilities.ContractManifest : ProtocolV2Capabilities.None);
+        try
+        {
+            Ensure(!state.VersionControlReady, "no version requests before authentication");
+            Ensure(state.MarkReady(new SharpLinkAuthenticationContext("peer")), "authenticated Ready transition");
+            Ensure(state.VersionControlReady == !manifest, "only negotiated manifests delay version requests");
+            if (manifest)
+                state.MarkBootstrapManifestQueued(0);
+            Ensure(state.VersionControlReady, "the bootstrap permits version requests");
+            state.MarkDraining();
+            Ensure(!state.VersionControlReady, "drain closes the same gate");
+        }
+        finally { await state.CloseAsync(); }
+    }
+
+    [Test]
+    public async Task EarlierIdleNotificationCannotCompleteANewerPeerOneWayDrain()
+    {
+        var state = CreateState(static () => { });
+        Ensure(state.MarkReady(null), "peer connection ready");
+        state.BeginPeerOneWay();
+        state.EndPeerOneWay();
+        // Replay just the notification following the first decrement. No
+        // waiter existed then, so the original notification had no effect.
+        Action delayed = state.TrySignalPeerOneWayDrained;
+        state.BeginPeerOneWay();
+        try
+        {
+            state.MarkDraining();
+            var drain = state.WaitForPeerOneWayAsync(CancellationToken.None);
+            Ensure(!drain.IsCompleted, "second notification must keep GoAway pending");
+            delayed();
+            Ensure(!drain.IsCompleted, "an earlier idle interval released a newer OneWay dispatch");
+            state.EndPeerOneWay();
+            await drain.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally { await state.CloseAsync(); }
+    }
+
+    [Test]
+    public async Task EarlierIdleNotificationCannotReleaseServicesOwnedByANewerCall()
+    {
+        var state = CreateState(static () => { });
+        Ensure(state.MarkReady(null), "peer connection ready");
+        Ensure(state.TryAcquireCall(1), "first dispatch");
+        state.ReleaseCall();
+        // The first zero was observed while Ready. Delay its signal until
+        // another physical owner has acquired the only slot and drain starts.
+        Action delayed = state.TrySignalCallsDrained;
+        Ensure(state.TryAcquireCall(1), "second dispatch");
+        try
+        {
+            state.MarkDraining();
+            delayed();
+            await state.CloseAsync();
+            Ensure(state.ActiveCalls == 1 && !state.ServiceCleanupTask.IsCompleted,
+                "a stale release completed the reverse drain and connection service cleanup");
+        }
+        finally
+        {
+            state.ReleaseCall();
+            await state.CloseAsync();
+        }
+        await state.ServiceCleanupTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Ensure(state.ActiveCalls == 0, "the final owner must complete the drain");
+    }
+
     [Test]
     public async Task LifecycleShouldPublishAuthenticationAndCloseOnce()
     {
@@ -50,7 +124,11 @@ public class ServerConnectionStateTests
         Ensure(!ReferenceEquals(callContext, metadataContext), "metadata calls must not reuse the default context");
         Ensure(ReferenceEquals(metadata, metadataContext.Metadata), "metadata call context");
         Ensure(state.TryRecordAcceptedRequest(42), "ready connection should accept request IDs");
-        Ensure(state.LastAcceptedRequestId == 42, "last accepted request ID");
+        Ensure(state.TryRecordAcceptedRequest(40) && state.LastAcceptedRequestId == 42,
+            "an older arrival cannot move the GoAway upper bound backwards");
+        const long unsignedHigh = long.MinValue + 2;
+        Ensure(state.TryRecordAcceptedRequest(unsignedHigh) && state.TryRecordAcceptedRequest(44) &&
+            state.LastAcceptedRequestId == unsignedHigh, "request ID ordering is unsigned");
 
         state.MarkDraining();
         state.Session.AssertStateInvariant();
@@ -166,6 +244,98 @@ public class ServerConnectionStateTests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task RetiringAGrantShouldNotFaultServerDrainAfterTheSessionTerminates(bool disconnect)
+    {
+        await using var server = (SharpLinkServer)SharpLinkServerBuilder.Create()
+            .UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+            .DisableAutomaticServiceRegistration()
+            .UseTcp(0, System.Net.IPAddress.Loopback)
+            .Build();
+        var state = CreateState(static () => { });
+        await using var registration = CreateConnectionRegistration(new ThrowingService("never activated"));
+        try
+        {
+            Ensure(state.MarkReady(null) && state.PreparedBindings.TryInstall(registration, out _), "grant installed");
+            Ensure(state.PreparedBindings.Seal(registration.VersionTarget), "a notice was pending at retirement");
+
+            // The physical session can stop before connection cleanup cancels the worker token.
+            if (disconnect)
+                state.Session.NotifyDisconnected();
+            else
+                state.Session.BeginShutdown();
+            Ensure(!state.Session.IsConnected && !state.ConnectionToken.IsCancellationRequested, "close is still pending");
+            await PublishRetirementAsync(server, state).WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(state.PreparedBindings.TakeInvalidated(new long[ContractBindingWire.BindingLimit]) == 0,
+                "the worker retired the obsolete notice");
+        }
+        finally
+        {
+            await state.CloseAsync();
+        }
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task RetiringAGrantDuringDisconnectPreservesIndependentFlushFailures(bool failFlush)
+    {
+        await using var server = (SharpLinkServer)SharpLinkServerBuilder.Create()
+            .UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+            .DisableAutomaticServiceRegistration()
+            .UseTcp(0, System.Net.IPAddress.Loopback)
+            .Build();
+        var output = new SendPumpPooledFlushTests.ControlledFlushWriter(asynchronousContinuations: true);
+        var state = CreateState(static () => { }, output: output);
+        await using var registration = CreateConnectionRegistration(new ThrowingService("never activated"));
+        var timeout = TimeSpan.FromSeconds(5);
+        try
+        {
+            Ensure(state.MarkReady(null) && state.PreparedBindings.TryInstall(registration, out _), "grant installed");
+            Ensure(state.PreparedBindings.Seal(registration.VersionTarget), "retirement queued a notice");
+            output.Arm();
+            var publishing = PublishRetirementAsync(server, state);
+            await output.Registered.WaitAsync(timeout);
+
+            // Peer disposal wins publication while the transport still owns the notice.
+            state.Session.NotifyDisconnected();
+            var terminal = state.Session.PublishedFailure;
+            Ensure(terminal is SharpLinkException { Code: SharpLinkErrorCode.ConnectionClosed, InnerException: null } &&
+                   output.FlushCancellation.IsCancellationRequested && !state.ConnectionToken.IsCancellationRequested &&
+                   !publishing.IsCompleted, "only the physical session has closed");
+
+            if (failFlush)
+            {
+                var failure = new InvalidOperationException("late binding notice flush failure");
+                output.Fail(failure);
+                var reported = await CaptureFailureAsync(publishing.WaitAsync(timeout));
+                Ensure(reported is SharpLinkException { Code: SharpLinkErrorCode.ConnectionClosed } &&
+                       ReferenceEquals(reported.InnerException, failure), "the worker must report the actual flush fault");
+            }
+            else
+            {
+                output.Fail(new OperationCanceledException(output.FlushCancellation));
+                await publishing.WaitAsync(timeout);
+            }
+            Ensure(ReferenceEquals(terminal, state.Session.PublishedFailure) && output.GetResultCount == 1,
+                "the earlier disconnect remains published and the flush is consumed once");
+        }
+        finally
+        {
+            output.Abort();
+            await state.CloseAsync();
+        }
+    }
+
+    private static Task PublishRetirementAsync(SharpLinkServer server, ServerConnectionState state)
+    {
+        var publish = typeof(SharpLinkServer).GetMethod("PublishBindingRetirementAsync",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        return (Task)publish.Invoke(server, [state])!;
+    }
+
+    [Test]
     public async Task CloseShouldReleaseIdleGrantsAndKeepEachBorrowReturnable()
     {
         var state = CreateState(static () => { });
@@ -232,6 +402,40 @@ public class ServerConnectionStateTests
             Ensure(!nextUse.CanPrepareDispatch() && !nextUse.TryEnterExecution(isStream: false, out _, out _),
                 "single-binding release prevents subsequent preparation and execution claims");
         }
+    }
+
+    [Test]
+    public async Task FirstBindingWordStaysInlineAndBothSidesOfTheBoundaryCloseWithOutstandingUses()
+    {
+        var table = new ServerPreparedBindings();
+        await using var service = CreateConnectionRegistration(new ThrowingService("never activated"));
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance |
+                                                     System.Reflection.BindingFlags.NonPublic;
+        var words = typeof(ServerPreparedBindings).GetField("_additionalOpenSlots", flags)!;
+        var slots = typeof(ServerPreparedBindings).GetField("_slots", flags)!;
+        Ensure(table.TryInstall(service, out _), "install the first grant");
+        Ensure(slots.GetValue(table) is Array { Length: 1 }, "one grant needs only one binding slot");
+        long lower = 0;
+        for (var i = 1; i < 64; i++)
+            Ensure(table.TryInstall(service, out lower), "fill the first word");
+        Ensure(words.GetValue(table) is null, "the first 64 grants need no separate bitmap");
+        Ensure(table.TryBorrow(lower, out _, out var lowUse), "borrow the last inline bit");
+        using (lowUse)
+        {
+            Ensure(table.TryInstall(service, out var upper), "allocate the second word");
+            Ensure(table.TryBorrow(upper, out _, out var highUse), "borrow the first overflow bit");
+            using (highUse)
+            {
+                Ensure(lowUse.CanPrepareDispatch() && highUse.CanPrepareDispatch(), "both words are open");
+                table.Release(lower);
+                Ensure(!lowUse.CanPrepareDispatch() && highUse.CanPrepareDispatch(),
+                    "releasing bit 63 must preserve bit 64");
+                await Task.Run(table.Close);
+                Ensure(!lowUse.CanPrepareDispatch() && !highUse.CanPrepareDispatch() &&
+                       table.Snapshot() == (0, 2, 2), "close denies both starts without losing either lease");
+            }
+        }
+        Ensure(table.Snapshot() == (0, 0, 0), "both pinned slots drain on return");
     }
 
     [Test]
@@ -466,21 +670,22 @@ public class ServerConnectionStateTests
 
     private static ServerConnectionState CreateState(
         Action disconnect,
-        CancellationToken serverToken = default)
+        CancellationToken serverToken = default,
+        ProtocolV2Capabilities capabilities = ProtocolV2Capabilities.None,
+        PipeWriter? output = null)
     {
         var input = new Pipe();
-        var output = new Pipe();
         var transport = RpcSessionTestFixture.Transport(
             Guid.NewGuid().ToString("N"),
             input.Reader,
-            output.Writer,
+            output ?? new Pipe().Writer,
             () =>
             {
                 disconnect();
                 return ValueTask.CompletedTask;
             });
         var session = new RpcSession(transport, RpcSessionTestFixture.ServerOptions());
-        RpcSessionTestFixture.CompleteHandshake(session);
+        RpcSessionTestFixture.CompleteHandshake(session, capabilities);
         return new ServerConnectionState(
             session,
             new RpcSessionGeneratedServerBridge(session),
@@ -619,7 +824,6 @@ public class ServerConnectionStateTests
 
     private sealed class StubMarker : IRpcStub
     {
-        public long InterfaceHash => 1;
         public bool TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)
         {
             method = default;

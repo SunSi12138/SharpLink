@@ -1,7 +1,7 @@
 namespace SharpLink.Hosting;
 
 /// <summary>Registers SharpLink servers, clients, health checks, and lifecycle services with a generic host.</summary>
-public static class HostExtensions
+public static partial class HostExtensions
 {
     extension(IServiceCollection services)
     {
@@ -86,14 +86,35 @@ public static class HostExtensions
                     "AddSharpLink* cannot configure a builder that is not an existing singleton instance.");
             }
 
+            ReserveHostedRuntime(services, existing);
             configure?.Invoke(existing);
             return existing;
         }
 
         var builder = create();
-        configure?.Invoke(builder);
-        services.AddSingleton(builder);
-        return builder;
+        try
+        {
+            ReserveHostedRuntime(services, builder);
+            configure?.Invoke(builder);
+            services.AddSingleton(builder);
+            return builder;
+        }
+        catch (Exception failure)
+        {
+            // Configuration may already have bound a port or accepted a factory.
+            // Only this unpublished builder lacks an owner to release it later.
+            try
+            {
+                if (builder is SharpLinkServerBuilder server)
+                    server.DisposeUnbuiltResources();
+                else if (builder is SharpLinkClientBuilder client)
+                    client.DisposeUnbuiltResources();
+                else if (builder is SharpLinkMultiClusterClientBuilder coordinator)
+                    coordinator.DisposeUnbuiltResources();
+            }
+            catch (Exception cleanup) { throw new AggregateException(failure, cleanup); }
+            throw;
+        }
     }
 
     private static void AddHealthCheckOnce<THealthCheck>(IServiceCollection services, string name)

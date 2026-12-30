@@ -51,6 +51,16 @@ with its own codec policy uses its owning provider, available through
 `RpcGeneratedCodecResolver.GetProvider(context, ownerAssembly)`. Test the same
 provider and payload types used by the application, including segmented input.
 
+### Handwritten codec resolution
+
+Pass the exact assembly that owns the contract to
+`RpcGeneratedCodecResolver.GetProvider(context, typeof(TContract).Assembly)`.
+For a dynamically loaded contract, use `contractType.Assembly` from the active
+registration. The former `Type` overload performed the same conversion.
+Assemblies with the same name in different load contexts can own different
+providers. Custom contexts implement `IRpcContractCodecProviderResolver` to
+resolve each assembly instance.
+
 ### Evaluating a release
 
 Record the exact revision, runtime, platform, compilation mode, producer,

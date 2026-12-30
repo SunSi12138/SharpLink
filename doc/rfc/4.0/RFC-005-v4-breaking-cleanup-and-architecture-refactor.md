@@ -43,6 +43,8 @@ Generated API 为 6，ABI 标识为 `sharplink-4.0-api6-route64-schema-v1`。生
 
 ## 3. 传输能力与实现范围
 
+本节记录 4.0 的实现。4.1 的反向 Peer 将完整帧提交给物理会话，由物理发送泵选择写入方式，见[发送顺序与传输扩展](../../architecture-runtime.md#发送顺序与传输扩展)。独立的 [QUIC 四流实验](../../../experiments/SharpLink.Transport.Quic/README.md#四流实验)通过会话序号恢复交付顺序，需要两端显式启用。
+
 `ITransportConnection` 继续通过 `PipeReader` 和 `PipeWriter` 暴露输入输出。普通自定义传输无需实现以下扩展。
 
 - **已采用分段写入。** 发送泵检测 `IVectoredWriteTransport`，按顺序提交多段缓冲区并等待刷新结果。明文 Socket 和反向 Peer 逻辑传输提供相应实现。其他传输可继续使用普通管道。

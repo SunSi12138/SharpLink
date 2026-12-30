@@ -96,6 +96,13 @@ public abstract class SharpLinkMultiClusterClientTestBase
             new FixedGeneratedManifestSource(manifests ?? [Manifest.Instance]),
             new FixedGeneratedClusterRouteSource(routes ?? [RouteManifest.Instance]));
 
+    protected static SharpLinkClusterStatusSnapshot RequireStatus(
+        ISharpLinkMultiClusterClient client, SharpLinkClusterKey key)
+    {
+        Ensure(client.TryGetClusterStatus(key, out var status), $"Missing cluster '{key}'.");
+        return status;
+    }
+
     protected static void Ensure(bool condition, string message)
     {
         if (!condition)
@@ -394,7 +401,7 @@ public abstract class SharpLinkMultiClusterClientTestBase
     }
 
     protected sealed class BlockingRetiredClient :
-        SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient,
+        SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient, ISharpLinkAssemblyRegistry,
         ISharpLinkClientDrainInspector,
         ISharpLinkClientTimeProvider
     {
@@ -472,7 +479,8 @@ public abstract class SharpLinkMultiClusterClientTestBase
         internal void ReleaseCalls() => Volatile.Write(ref _activeCalls, 0);
     }
 
-    protected sealed class FaultingRetiredClient : SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient, ISharpLinkClientDrainInspector
+    protected sealed class FaultingRetiredClient : SharpLink.Testing.UnobservedClientLifecycle,
+        ISharpLinkClient, ISharpLinkAssemblyRegistry, ISharpLinkClientDrainInspector
     {
         private readonly TaskCompletionSource _stopRelease =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -537,7 +545,8 @@ public abstract class SharpLinkMultiClusterClientTestBase
         }
     }
 
-    protected sealed class CoordinatedUnregisterClient : SharpLink.Testing.UnobservedClientLifecycle, ISharpLinkClient, IDynamicAssemblyRegistrationInspector
+    protected sealed class CoordinatedUnregisterClient : SharpLink.Testing.UnobservedClientLifecycle,
+        ISharpLinkClient, ISharpLinkAssemblyRegistry, IDynamicAssemblyRegistrationInspector
     {
         private readonly TaskCompletionSource<SharpLinkAssemblyUnregisterResult> _unregister =
             new(TaskCreationOptions.RunContinuationsAsynchronously);

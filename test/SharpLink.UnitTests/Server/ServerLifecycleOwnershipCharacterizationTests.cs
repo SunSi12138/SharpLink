@@ -450,8 +450,6 @@ public class ServerLifecycleOwnershipCharacterizationTests
 
     private sealed class StubMarker : IRpcStub
     {
-        public long InterfaceHash => 1;
-
         public bool TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)
         {
             method = default;

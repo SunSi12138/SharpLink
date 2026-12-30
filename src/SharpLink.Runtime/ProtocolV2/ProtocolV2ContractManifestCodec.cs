@@ -5,6 +5,9 @@ internal static class ProtocolV2ContractManifestCodec
     private const int HeaderBytes = sizeof(long) + sizeof(int);
     private const int EntryBytes = sizeof(long) + sizeof(ulong) + sizeof(ulong);
 
+    internal static bool Fits(int count, int payloadCapacity)
+        => HeaderBytes + (long)count * EntryBytes <= payloadCapacity;
+
     internal static void Write(
         IBufferWriter<byte> writer,
         ProtocolV2ContractManifest manifest,

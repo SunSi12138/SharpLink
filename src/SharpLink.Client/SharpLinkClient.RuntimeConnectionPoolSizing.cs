@@ -43,7 +43,7 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientConnectionPoolSi
         int minConnections,
         int maxConnections)
     {
-        SharpLinkConnectionPoolSizingExtensions.ValidateFixed(minConnections, maxConnections);
+        ConnectionPoolSizingValidation.ValidateFixed(minConnections, maxConnections);
         lock (_stateGate)
         {
             var state = DialPhase;
@@ -74,7 +74,7 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientConnectionPoolSi
         int maxConnections,
         int maxConnectionsPerEndpoint)
     {
-        SharpLinkConnectionPoolSizingExtensions.ValidateCluster(maxConnections, maxConnectionsPerEndpoint);
+        ConnectionPoolSizingValidation.ValidateCluster(maxConnections, maxConnectionsPerEndpoint);
         lock (_stateGate)
         {
             var state = DialPhase;
@@ -172,7 +172,8 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientConnectionPoolSi
             var surplus = ready.Length - _connectionPoolOptions.MaxConnections;
             for (var index = 0; surplus > 0 && index < ready.Length; index++)
             {
-                if (!ready[index].MarkDraining())
+                // A selection may still be transferring its reservation into pending work.
+                if (ready[index].CallAdmissionReservationCount != 0 || !ready[index].MarkDraining())
                     continue;
                 (marked ??= []).Add(ready[index]);
                 surplus--;

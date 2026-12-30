@@ -13,6 +13,15 @@ public partial class RpcGenerator
         defaultSeverity: DiagnosticSeverity.Error,
         isEnabledByDefault: true);
 
+    private static readonly DiagnosticDescriptor RequiredSchemaConflictRule = new(
+        id: "SHARPLINK069",
+        title: "Required member null policy conflicts with the generated codec",
+        messageFormat: "Schema omitted for '{0}' because required member '{1}' {2} null here but the shared CLR codec {3} it " +
+            "(use separate DTO types for different null policies)",
+        category: "SharpLink.Generator",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+
     private static void RegisterSchemaOutput(
         IncrementalGeneratorInitializationContext context,
         IncrementalValuesProvider<RpcInterfaceModel?> interfaces,
@@ -23,8 +32,19 @@ public partial class RpcGenerator
             "SharpLink.Abstractions.SharpLinkDiscoverableAttribute",
             static (node, _) => node is InterfaceDeclarationSyntax,
             static (attribute, _) => (INamedTypeSymbol)attribute.TargetSymbol);
-        var schemas = marked.Collect()
-            .Combine(interfaces.Collect()).Combine(codecs).Combine(sharpPack);
+        var enabled = context.AnalyzerConfigOptionsProvider.Select(static (options, _) =>
+            options.GlobalOptions.TryGetValue("build_property.SharpLinkGenerateContractSchemas", out var value) &&
+            string.Equals(value, "true", StringComparison.OrdinalIgnoreCase));
+        var project = context.SyntaxProvider.ForAttributeWithMetadataName(
+            RpcContractAttributeMetadataName,
+            static (node, _) => node is InterfaceDeclarationSyntax,
+            static (attribute, _) => (INamedTypeSymbol)attribute.TargetSymbol)
+            .Combine(enabled).Where(static pair => pair.Right).Select(static (pair, _) => pair.Left);
+        var targets = marked.Collect().Combine(project.Collect()).Select(static (pair, _) =>
+            pair.Right.IsEmpty ? pair.Left : pair.Left.Concat(pair.Right)
+                .GroupBy(static symbol => GetTypeName(symbol), StringComparer.Ordinal)
+                .Select(static group => group.First()).ToImmutableArray());
+        var schemas = targets.Combine(interfaces.Collect()).Combine(codecs).Combine(sharpPack);
         context.RegisterSourceOutput(schemas, static (spc, value) =>
         {
             var (((symbols, models), generation), integration) = value;
@@ -32,8 +52,9 @@ public partial class RpcGenerator
                 !integration.Diagnostics.IsDefaultOrEmpty)
                 return;
 
+            var enriched = new List<(string Contract, string Data)>();
             var contracts = GetContractModels(models);
-            var entries = new List<(string Contract, string Data)>();
+            var entries = new List<(string Contract, string Data, bool Portable)>();
             foreach (var symbol in symbols.OrderBy(static item => GetTypeName(item), StringComparer.Ordinal))
             {
                 spc.CancellationToken.ThrowIfCancellationRequested();
@@ -43,7 +64,18 @@ public partial class RpcGenerator
                     if (contract is null)
                         throw new SchemaError("the interface must be a valid [RpcContract]");
                     var schema = new SchemaBuilder(generation, integration, spc.CancellationToken);
-                    entries.Add((contract.FullName, schema.Encode(symbol, contract)));
+                    var document = schema.Encode(symbol, contract);
+                    if (schema.RequiredConflict is { } conflict)
+                    {
+                        spc.ReportDiagnostic(Diagnostic.Create(RequiredSchemaConflictRule,
+                            symbol.Locations.FirstOrDefault(), symbol.Name, conflict.Member,
+                            conflict.RejectsNull ? "rejects" : "accepts",
+                            conflict.RejectsNull ? "accepts" : "rejects"));
+                        continue;
+                    }
+                    entries.Add((contract.FullName, document, schema.IsPortable));
+                    if (schema.WithEnumMembers is { } detailed)
+                        enriched.Add((contract.FullName, detailed));
                 }
                 catch (SchemaError error)
                 {
@@ -64,6 +96,18 @@ public partial class RpcGenerator
             source.AppendLine("namespace SharpLink.Generated;");
             source.AppendLine($"public sealed partial class {name} : global::SharpLink.Abstractions.Generated.ISharpLinkGeneratedSchemaManifest");
             source.AppendLine("{");
+            if (enriched.Count != 0)
+            {
+                source.AppendLine("    global::System.ReadOnlySpan<byte> global::SharpLink.Abstractions.Generated.ISharpLinkGeneratedSchemaManifest.GetSchemaWithEnumMembers(global::System.Type contractType)");
+                source.AppendLine("    {");
+                foreach (var entry in enriched)
+                {
+                    var literal = Microsoft.CodeAnalysis.CSharp.SymbolDisplay.FormatLiteral(entry.Data, quote: true);
+                    source.AppendLine($"        if (contractType == typeof({entry.Contract})) return {literal}u8;");
+                }
+                source.AppendLine("        return ((global::SharpLink.Abstractions.Generated.ISharpLinkGeneratedSchemaManifest)this).GetSchema(contractType);");
+                source.AppendLine("    }");
+            }
             source.AppendLine("    global::System.ReadOnlySpan<byte> global::SharpLink.Abstractions.Generated.ISharpLinkGeneratedSchemaManifest.GetSchema(global::System.Type contractType)");
             source.AppendLine("    {");
             foreach (var entry in entries)
@@ -73,6 +117,13 @@ public partial class RpcGenerator
             }
             source.AppendLine("        return default;");
             source.AppendLine("    }");
+            source.AppendLine("    bool global::SharpLink.Abstractions.Generated.ISharpLinkGeneratedSchemaManifest.IsPortableContract(global::System.Type contractType)");
+            source.AppendLine("    {");
+            foreach (var entry in entries)
+                if (entry.Portable)
+                    source.AppendLine($"        if (contractType == typeof({entry.Contract})) return true;");
+            source.AppendLine("        return false;");
+            source.AppendLine("    }");
             source.AppendLine("}");
             spc.AddSource("SharpLink.GeneratedSchemas.g.cs", SourceText.From(source.ToString(), Encoding.UTF8));
         });
@@ -81,16 +132,20 @@ public partial class RpcGenerator
     private sealed class SchemaError(string reason) : Exception(reason) { }
 
     // The analyzer runs in the compiler process, which must not reference application assemblies
-    // or load SharpLink.Schema. Keep the JSON field names and wire codes aligned with Abstractions.
+    // or load SharpLink.Schema. Keep the JSON field names and wire codes aligned with its model.
     private sealed partial class SchemaBuilder
     {
         private const int MaximumBytes = 256 * 1024;
 
+        internal bool IsPortable => _types.All(static type => type.Portable);
+        internal (string Member, bool RejectsNull)? RequiredConflict { get; private set; }
+        internal string? WithEnumMembers { get; private set; }
+
         internal string Encode(INamedTypeSymbol symbol, RpcInterfaceModel contract)
         {
-            var marker = symbol.GetAttributes().First(static attribute =>
+            var marker = symbol.GetAttributes().FirstOrDefault(static attribute =>
                 IsAttribute(attribute, "SharpLink.Abstractions", "SharpLinkDiscoverableAttribute"));
-            var version = marker.NamedArguments.FirstOrDefault(static pair => pair.Key == "Version").Value.Value as string ?? "";
+            var version = marker?.NamedArguments.FirstOrDefault(static pair => pair.Key == "Version").Value.Value as string ?? "";
             if (contract.Methods.Length > 256)
                 throw new SchemaError("the schema exceeds 256 methods");
             if (version.Length > MaximumBytes)
@@ -110,14 +165,31 @@ public partial class RpcGenerator
                 routes.Add(DescribeMethod(method, methods[method.Name]));
             }
 
+            var original = Document(symbol, contract, version, routes, false);
+            if (_enums.Count != 0)
+            {
+                // Preserve the valid legacy document if the optional declarations exceed its budget.
+                try { WithEnumMembers = Document(symbol, contract, version, routes, true); }
+                catch (SchemaError) { WithEnumMembers = null; }
+            }
+            return original;
+        }
+
+        private string Document(INamedTypeSymbol symbol, RpcInterfaceModel contract, string version,
+            List<Route> routes, bool includeEnumMembers)
+        {
             using var stream = new MemoryStream();
             using var json = new Utf8JsonWriter(stream);
+            // The discovery entry and contract ID use the complete manifest name.
+            // Keep containing types in the scope so joining the two fields reproduces it.
+            var fullName = RemoveGlobalPrefix(contract.FullName);
+            var separator = fullName.LastIndexOf('.');
             json.WriteStartObject();
-            json.WriteString("contractName", symbol.Name);
+            json.WriteString("contractName", fullName.Substring(separator + 1));
             json.WriteString("version", version);
             json.WriteNumber("contractId", contract.Hash);
-            if (contract.Namespace.Length != 0)
-                json.WriteString("namespace", contract.Namespace);
+            if (separator >= 0)
+                json.WriteString("namespace", fullName.Substring(0, separator));
             json.WriteString("assemblyName", symbol.ContainingAssembly.Identity.Name);
             json.WriteStartArray("types");
             foreach (var type in _types)
@@ -142,6 +214,29 @@ public partial class RpcGenerator
                 CheckSize(json);
             }
             json.WriteEndArray();
+            if (includeEnumMembers)
+            {
+                json.WriteStartArray("enums");
+                foreach (var (index, type) in _enums)
+                {
+                    json.WriteStartObject();
+                    json.WriteNumber("typeIndex", index);
+                    json.WriteStartArray("members");
+                    foreach (var member in type.GetMembers().OfType<IFieldSymbol>()
+                        .Where(static field => field.HasConstantValue)
+                        .OrderBy(static field => field.Name, StringComparer.Ordinal))
+                    {
+                        json.WriteStartObject();
+                        json.WriteString("name", member.Name);
+                        json.WriteString("value", Convert.ToString(member.ConstantValue, System.Globalization.CultureInfo.InvariantCulture));
+                        json.WriteEndObject();
+                        CheckSize(json);
+                    }
+                    json.WriteEndArray();
+                    json.WriteEndObject();
+                }
+                json.WriteEndArray();
+            }
             json.WriteEndObject();
             CheckSize(json);
             json.Flush();

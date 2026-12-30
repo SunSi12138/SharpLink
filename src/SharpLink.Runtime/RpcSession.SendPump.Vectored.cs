@@ -56,8 +56,18 @@ internal sealed partial class RpcSession
                 return WriteLaneBatch(pending);
             if (_vectoredTransport is not null)
             {
-                if (pending.Count > 1 && _vectoredTransport is SocketTransportConnection socket)
+                if (_vectoredTransport is SocketTransportConnection socket)
                 {
+                    // No gather descriptors or additional async frame are needed
+                    // when the only owner spans the whole socket submission.
+                    if (pending.Count == 1)
+                    {
+                        var frame = pending[0];
+                        if (frame.Length == 0)
+                            return ValueTask.FromResult(new FlushResult(isCanceled: false, isCompleted: false));
+                        SharpLinkTelemetry.RecordSentBytes(frame.Length);
+                        return socket.WriteFrameAsync(frame.Memory, _sessionCancellation);
+                    }
                     var length = SocketBatchCopyLength(CollectionsMarshal.AsSpan(pending), socket.IsPlainTcp, out var tail);
                     if (tail >= 0)
                         return WriteSocketPrefixAsync(pending, length, tail);
@@ -159,7 +169,7 @@ internal sealed partial class RpcSession
                 : _vectoredSegments;
             if (segments is null || segments.Length < count)
             {
-                var nextSize = Math.Max(16, (int)BitOperations.RoundUpToPowerOf2((uint)count));
+                var nextSize = Math.Max(2, (int)BitOperations.RoundUpToPowerOf2((uint)count));
                 segments = _vectoredSegments = new ReadOnlyMemory<byte>[nextSize];
             }
 
@@ -177,10 +187,7 @@ internal sealed partial class RpcSession
                 }
                 if (writtenCount == 0)
                     return new FlushResult(isCanceled: false, isCompleted: false);
-                // A reverse session forwards each segment through the physical pump.
-                // Only that pump submits it to the wire and owns its byte count.
-                if (_vectoredTransport is not ReversePeerTransport)
-                    SharpLinkTelemetry.RecordSentBytes(totalBytes);
+                SharpLinkTelemetry.RecordSentBytes(totalBytes);
                 var batch = segments.AsMemory(0, writtenCount);
                 var write = _useTransportLanes
                     ? ((IMultiLaneTransport)_session._transport).WriteLaneVectoredAsync(

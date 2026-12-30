@@ -10,21 +10,22 @@ public sealed class SharpLinkServerDesiredSessionTests
     public async Task FutureOnlyPublicationShouldAdvanceImmutableDesiredGeneration()
     {
         await using var server = CreateServer();
-        var initial = server.DesiredSession;
+        var control = (ISharpLinkServerDesiredSessionControl)server;
+        var initial = control.DesiredSession;
 
-        var published = await server.PublishDesiredSessionAsync(
+        var published = (await server.TryPublishDesiredSessionAsync(
             new SharpLinkServerDesiredSessionConfiguration
             {
                 MaxFramePayloadBytes = Math.Max(
                     SharpLinkProtocolOptions.MinMaxFramePayloadBytes,
                     initial.Configuration.MaxFramePayloadBytes / 2)
-            });
+            })).RequirePublished();
 
         Ensure(published.ServerInstanceId == initial.ServerInstanceId,
             "one server instance should retain one desired-generation authority");
         Ensure(published.Generation == initial.Generation + 1,
             "a changed desired session should advance generation exactly once");
-        Ensure(server.DesiredSession == published,
+        Ensure(control.DesiredSession == published,
             "the published snapshot should become the server desired session");
     }
 
@@ -32,18 +33,21 @@ public sealed class SharpLinkServerDesiredSessionTests
     public async Task InvalidDesiredCandidateShouldNotAdvanceGeneration()
     {
         await using var server = CreateServer();
-        var initial = server.DesiredSession;
+        var control = (ISharpLinkServerDesiredSessionControl)server;
+        var initial = control.DesiredSession;
 
         await EnsureThrows<ArgumentOutOfRangeException>(async () =>
         {
-            await server.PublishDesiredSessionAsync(
+            await server.TryPublishDesiredSessionAsync(
                 new SharpLinkServerDesiredSessionConfiguration
                 {
                     MaxFramePayloadBytes = SharpLinkProtocolOptions.MaxMaxFramePayloadBytes
                 });
         });
 
-        Ensure(server.DesiredSession == initial,
+        await EnsureThrows<ArgumentOutOfRangeException>(async () =>
+            await control.TryPublishDesiredSessionAsync(initial.Configuration, (SharpLinkSessionRolloutMode)byte.MaxValue));
+        Ensure(control.DesiredSession == initial,
             "an invalid desired candidate must leave the current generation unchanged");
     }
 

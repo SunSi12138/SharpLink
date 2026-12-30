@@ -36,6 +36,12 @@ internal sealed partial class SharpLinkClient
             SharpLinkTelemetry.AddClientActiveEndpoints(_endpoints.Length);
         }
 
+        public ClientConnection[] CaptureOwnedConnections()
+        {
+            lock (_gate)
+                return _endpoints.SelectMany(static endpoint => endpoint.Connections).ToArray();
+        }
+
         public void BeginStop()
         {
             lock (_gate)
@@ -286,6 +292,8 @@ internal sealed partial class SharpLinkClient
         protected override string TaskPrefix => "StaticCluster";
         protected override int RetiringConnectionCountLocked => _retiringConnections.Count;
         protected override IReadOnlyList<EndpointState> OwnedEndpointsLocked => _endpoints;
+        protected override IReadOnlyCollection<ClientConnection> GetOwnedConnectionsLocked(EndpointState endpoint)
+            => endpoint.Connections;
         protected override int NonRetiringCountLocked(EndpointState endpoint) => endpoint.NonRetiringConnectionCount;
         protected override void AddLocked(EndpointState endpoint, ClientConnection connection)
             => endpoint.Connections.Add(connection);

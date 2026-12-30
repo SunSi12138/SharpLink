@@ -73,7 +73,8 @@ internal sealed partial class StreamFlowController
     /// Tries to reserve send credit without allocating or joining the waiter queue.
     /// Returns false when the caller must enter the ordered asynchronous admission path.
     /// </summary>
-    public bool TryAcquireSendCredit(long requestId, ushort streamId, int encodedBytes)
+    public bool TryAcquireSendCredit(long requestId, ushort streamId, int encodedBytes,
+        IGeneratedOutputStop? outputStop = null)
     {
         ValidateEncodedBytes(encodedBytes);
         var key = new StreamKey(requestId, streamId);
@@ -83,6 +84,7 @@ internal sealed partial class StreamFlowController
             ThrowIfTerminated();
             if (!_sendStates.TryGetValue(key, out state))
             {
+                ThrowIfOutputStopped(outputStop);
                 // Do not publish a send state for a probe that cannot reserve synchronously.
                 // The caller may subsequently be rejected by pre-credit byte admission; leaving
                 // an unused state here would consume concurrent-stream capacity without a send.
@@ -129,10 +131,11 @@ internal sealed partial class StreamFlowController
         int encodedBytes,
         CancellationToken cancellationToken,
         bool allowSizedCreditSlot,
-        IGeneratedOutputCreditRegistration? outputRegistration)
+        IGeneratedOutputCreditRegistration? outputRegistration,
+        IGeneratedOutputStop? outputStop = null)
     {
         var waiter = AcquireSendCredit(requestId, streamId, encodedBytes, cancellationToken,
-            allowSizedCreditSlot, outputRegistration, returnOnCancel: false, out _);
+            allowSizedCreditSlot, outputRegistration, outputStop, returnOnCancel: false, out _);
         return waiter is null ? ValueTask.CompletedTask : waiter.WaitAsync(cancellationToken);
     }
 
@@ -143,14 +146,14 @@ internal sealed partial class StreamFlowController
         bool allowSizedCreditSlot = false)
     {
         var waiter = AcquireSendCredit(requestId, streamId, encodedBytes, cancellationToken,
-            allowSizedCreditSlot, null, returnOnCancel: true, out var granted);
+            allowSizedCreditSlot, null, null, returnOnCancel: true, out var granted);
         return waiter is null ? ValueTask.FromResult(granted) : waiter.WaitResultAsync(cancellationToken);
     }
 
     private CreditWaiter? AcquireSendCredit(
         long requestId, ushort streamId, int encodedBytes, CancellationToken cancellationToken,
         bool allowSizedCreditSlot, IGeneratedOutputCreditRegistration? outputRegistration,
-        bool returnOnCancel, out bool granted)
+        IGeneratedOutputStop? outputStop, bool returnOnCancel, out bool granted)
     {
         ValidateEncodedBytes(encodedBytes);
         granted = false;
@@ -169,6 +172,7 @@ internal sealed partial class StreamFlowController
             ThrowIfTerminated();
             if (!_sendStates.TryGetValue(key, out state))
             {
+                ThrowIfOutputStopped(outputStop);
                 if (_sendStates.Count < _maxConcurrentStreams)
                 {
                     state = AddSendState(key);
@@ -196,7 +200,7 @@ internal sealed partial class StreamFlowController
 
         return AcquireContendedSendCreditAsync(
             key, state, expectedLease, encodedBytes, cancellationToken, allowSizedCreditSlot, outputRegistration,
-            returnOnCancel, out granted);
+            outputStop, returnOnCancel, out granted);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -208,6 +212,7 @@ internal sealed partial class StreamFlowController
         CancellationToken cancellationToken,
         bool allowSizedCreditSlot,
         IGeneratedOutputCreditRegistration? outputRegistration,
+        IGeneratedOutputStop? outputStop,
         bool returnOnCancel,
         out bool granted)
     {
@@ -230,6 +235,9 @@ internal sealed partial class StreamFlowController
         lock (_gate)
         {
             ThrowIfTerminated();
+            // A cancellation may have swept the queue between the first probe
+            // and this retry, even when we had no state to find on that probe.
+            ThrowIfOutputStopped(outputStop);
             SendState? state = null;
             if (_sendStates.TryGetValue(key, out var existingState))
             {
@@ -640,7 +648,13 @@ internal sealed partial class StreamFlowController
     private static SharpLinkException CreateStreamClosedException()
         => new(SharpLinkErrorCode.ConnectionClosed, "The stream is closed.");
 
-    private static SharpLinkException CreateRemoteCancellationException(ProtocolV2CancelReason reason)
+    private static void ThrowIfOutputStopped(IGeneratedOutputStop? outputStop)
+    {
+        if (outputStop?.IsStopped == true)
+            throw CreateRemoteCancellationException(ProtocolV2CancelReason.Unspecified);
+    }
+
+    internal static SharpLinkException CreateRemoteCancellationException(ProtocolV2CancelReason reason)
         => reason switch
         {
             ProtocolV2CancelReason.DeadlineExceeded => new SharpLinkException(

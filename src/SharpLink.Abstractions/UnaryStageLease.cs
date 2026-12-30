@@ -14,6 +14,29 @@ internal static class UnaryTerminalObservation
         => await pending.ConfigureAwait(false);
 }
 
+// Generated projections pass the stage context by value. Share only the outbound
+// state needed after the opening chain returns, without making every call context
+// larger or changing the immutable metadata visible to an earlier Around stage.
+internal sealed class OutputInterceptorState(IDeadlineClaimSink? deadline, SharpLinkMetadata? metadata) : IDeadlineClaimSink
+{
+    // Null is a valid replacement. The state itself marks a closed opening and
+    // cannot be confused with a metadata snapshot or reused by a later call.
+    private object? _metadata = metadata;
+    internal SharpLinkMetadata? Metadata => Volatile.Read(ref _metadata) as SharpLinkMetadata;
+
+    internal void Replace(SharpLinkMetadata? value)
+    {
+        // InvokeNext serializes writers under the lease gate. Only Close can
+        // race this write when the caller stops waiting for an async stage.
+        var current = Volatile.Read(ref _metadata);
+        if (!ReferenceEquals(current, this))
+            Interlocked.CompareExchange(ref _metadata, value, current);
+    }
+
+    internal void Close() => Interlocked.Exchange(ref _metadata, this);
+    void IDeadlineClaimSink.TryClaimDeadline() => deadline?.TryClaimDeadline();
+}
+
 internal abstract class UnaryStageOwner<TRequest, TResponse>
 {
     internal abstract bool CanPoolLogicalObservations { get; }
@@ -132,6 +155,8 @@ internal sealed partial class UnaryStageLease<TRequest, TResponse, TTerminal>(in
                 if (!_detachedResults || _context.Call.SessionId is not null)
                     throw new InvalidOperationException("Only an outbound interceptor can replace metadata.");
                 _context = _context.WithMetadata(metadata);
+                if (_context.DeadlineSink is OutputInterceptorState output)
+                    output.Replace(_context.Call.Metadata);
             }
             _nextStage++;
             _liveStages[stage + 1] = true;

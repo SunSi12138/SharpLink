@@ -149,7 +149,7 @@ internal sealed partial class SharpLinkServer
             {
                 invocation = ValueTask.FromException(exception);
             }
-            return CompleteDynamicOneWayInputAsync(invocation, lease, inputDrain);
+            return CompleteOneWayInputAsync(invocation, lease, inputDrain);
         }
         // Only the typed payload fallback. Ready owners and status-only callers
         // keep their existing paths; no stream ownership is moved here.

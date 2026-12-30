@@ -141,8 +141,9 @@ public static class SharpLinkTelemetry
     private static readonly Histogram<double> MultiClusterMutationDuration =
         Meter.CreateHistogram<double>("sharplink.client.multicluster.mutation.duration", unit: "ms");
 
-    internal static CallScope StartClientCall(RpcMethodDescriptor method, RpcMetricIdentity? metricIdentity = null)
-        => StartCall(ClientActivitySource, ActivityKind.Client, "client", method, requestId: 0, metricIdentity);
+    internal static CallScope StartClientCall(RpcMethodDescriptor method, RpcMetricIdentity? metricIdentity = null,
+        PeerTransportRole? transportRole = null)
+        => StartCall(ClientActivitySource, ActivityKind.Client, "client", method, requestId: 0, metricIdentity, transportRole);
 
     /// <summary>Starts telemetry for one physical attempt within a logical client call.</summary>
     /// <remarks>
@@ -150,7 +151,8 @@ public static class SharpLinkTelemetry
     /// diagnostics show every network attempt while the normal call metrics remain one-per-call.
     /// </remarks>
     internal static AttemptScope StartClientAttempt(
-        RpcMethodDescriptor method, int attempt, RpcMetricIdentity? metricIdentity = null)
+        RpcMethodDescriptor method, int attempt, RpcMetricIdentity? metricIdentity = null,
+        PeerTransportRole? transportRole = null)
     {
         if (!ClientActivitySource.HasListeners())
             return default;
@@ -165,7 +167,7 @@ public static class SharpLinkTelemetry
         {
             var attemptNumbers = AttemptNumberTags.Values;
             var attemptIndex = unchecked((uint)(attempt - 1));
-            SetActivityTags(activity, method, metricIdentity, "rpc.sharplink.attempt",
+            SetActivityTags(activity, method, metricIdentity, "client", transportRole, "rpc.sharplink.attempt",
                 attemptIndex < (uint)attemptNumbers.Length ? attemptNumbers[attemptIndex] : attempt);
         }
         return new AttemptScope(activity);
@@ -178,8 +180,9 @@ public static class SharpLinkTelemetry
         internal static readonly object[] Values = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
     }
 
-    internal static CallScope StartServerCall(RpcMethodDescriptor method, long requestId, RpcMetricIdentity? metricIdentity = null)
-        => StartCall(ServerActivitySource, ActivityKind.Server, "server", method, requestId, metricIdentity);
+    internal static CallScope StartServerCall(RpcMethodDescriptor method, long requestId,
+        RpcMetricIdentity? metricIdentity = null, PeerTransportRole? transportRole = null)
+        => StartCall(ServerActivitySource, ActivityKind.Server, "server", method, requestId, metricIdentity, transportRole);
 
     internal static bool ClientCallsEnabled =>
         ClientActivitySource.HasListeners() || CallMetricsEnabled;
@@ -438,7 +441,8 @@ public static class SharpLinkTelemetry
         string side,
         RpcMethodDescriptor method,
         long requestId,
-        RpcMetricIdentity? metricIdentity)
+        RpcMetricIdentity? metricIdentity,
+        PeerTransportRole? transportRole)
     {
         if (!source.HasListeners() && !CallMetricsEnabled)
             return default;
@@ -452,7 +456,7 @@ public static class SharpLinkTelemetry
                 kind);
             if (activity is not null && activity.IsAllDataRequested)
             {
-                SetActivityTags(activity, method, metricIdentity, "rpc.sharplink.request_id",
+                SetActivityTags(activity, method, metricIdentity, side, transportRole, "rpc.sharplink.request_id",
                     requestId == 0 ? null : requestId);
             }
         }
@@ -461,12 +465,18 @@ public static class SharpLinkTelemetry
     }
 
     private static void SetActivityTags(Activity activity, RpcMethodDescriptor method,
-        RpcMetricIdentity? metricIdentity, string extraKey, object? extraValue)
+        RpcMetricIdentity? metricIdentity, string side, PeerTransportRole? transportRole,
+        string extraKey, object? extraValue)
     {
         // Appending distinct keys avoids repeatedly searching a new span. Sampling
         // and ActivityStarted callbacks can already have populated any of these keys.
         var append = !activity.EnumerateTagObjects().MoveNext();
         Tag("rpc.system", "sharplink");
+        if (transportRole is { } role)
+        {
+            Tag("rpc.side", side);
+            Tag("rpc.sharplink.transport_role", role == PeerTransportRole.Dialer ? "dialer" : "listener");
+        }
         Tag("rpc.sharplink.contract_id", metricIdentity?.ContractTag ?? (object)method.ContractId);
         Tag("rpc.sharplink.method_id", metricIdentity?.MethodTag ?? (object)method.MethodId);
         Tag("rpc.sharplink.method_kind", GetActivityMethodKindName(method.Kind));

@@ -99,10 +99,10 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 "same-hash replacement changes the exact client registration without changing unaffected B");
             Record("ClientReplacementAdvancesExactRegistrationWithoutChangingB", r2, a2);
 
-            await server.PublishDesiredSessionAsync(new SharpLinkServerDesiredSessionConfiguration
+            (await server.TryPublishDesiredSessionAsync(new SharpLinkServerDesiredSessionConfiguration
             {
                 MaxFramePayloadBytes = 128 * 1024
-            }, SharpLinkSessionRolloutMode.RollingRefresh, ct);
+            }, SharpLinkSessionRolloutMode.RollingRefresh, ct)).RequirePublished();
             await WaitForNStudyAsync(() => client.ReadyConnectionCount == 1 &&
                 !ReferenceEquals(session, NStudyClientSession(client)), ct);
             var fresh = NStudyClientSession(client);

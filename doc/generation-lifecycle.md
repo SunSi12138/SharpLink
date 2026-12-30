@@ -38,12 +38,86 @@ The internal `SharpLinkRetirementHandle` lets callers observe retirement after p
 
 Use this flow to split traffic for a contract on one physical connection. Staging on the server, choosing a route on the client and releasing a server assembly are separate operations.
 
+For assembly operations, import `SharpLink.Abstractions.Capabilities` and check `server is ISharpLinkAssemblyRegistry registry`. The built-in server provides this capability. A wrapper can expose ordinary RPC operations without granting access to its assembly registry.
+
+With separate contract and service assemblies, 4.1 servers can register compatible revisions of the same dynamic contract side by side. Register the primary contract and service first. Call `registry.RegisterAssembly(candidateContracts)` before staging the candidate service. Its load context must resolve the exact candidate contract assembly. Registration alone leaves the active service unchanged. Duplicate fingerprints still conflict. A missing or incompatible method yields `MethodConflict` with the affected method ID. When retiring a revision, unregister its service before removing its contract assembly.
+
+For a primary with a generated Schema, staging also requires a candidate Schema. Optional reference annotations can change without changing the native codec hash. The server checks the generated declarations of the original methods, including nested fields, collection elements and stream items. A candidate must accept every primary input and keep its results readable by the original client. If the fingerprints match, both directions must remain safe because an unqualified bind can reach the primary with the candidate document. In that case both generations must also agree on Schema availability.
+
+Changing a result field from `string` to `string?` or its elements from `List<string>` to `List<string?>` fails staging with `MethodConflict` before any publication. Keep the original method and add a separate method returning the new shape. Migrate callers before removing the old method.
+
 1. Bind the primary on the intended client connection. The handshake, a normal first call with implicit binding enabled, or explicit proxy preparation can establish the route. With multiple Ready connections, choose a current selector from `client.GetVersionConnections()` and pass it to the client operations below. Reacquire the selector and bindings after reconnecting.
-2. On the server call `await server.StageCanaryAsync(primary, candidate)` with the registered dynamic assembly and the locally loaded candidate. Check `Succeeded`. The candidate must preserve every primary service. When a contract fingerprint differs, the candidate must retain the primary's method IDs and matching nonzero signature hashes. Compatible additions are allowed. Publication advertises the candidate and keeps existing routes live. An ordinary bind with the primary fingerprint and no explicit version target still selects the primary.
+2. On the server call `await server.StageCanaryAsync(primary, candidate)` with the registered dynamic assembly and the locally loaded candidate. Check `Succeeded`. The candidate must preserve every primary service. When a contract fingerprint differs, the candidate must retain the primary's method IDs and matching nonzero signature hashes. Compatible additions are allowed. Publication advertises the candidate and keeps existing routes live. By default, an ordinary bind with the primary fingerprint and no explicit version target still selects the primary. A client with a different fingerprint from both generations also starts on the primary when all its declared methods have matching nonzero signatures there. An exact candidate target, a distinct candidate fingerprint or declarations that only the candidate satisfies can select the candidate directly.
 3. On the client call `await client.PrepareCanaryAsync(contractId, router, cancellationToken, connection)`. A `false` result can indicate that no newer generation is available or that binding was rejected. To request best-effort binding on catalog changes, call `client.WatchCanary(contractId, router, connection)`. Pass a null router to stop watching. A catalog notification cannot install assemblies or choose a local policy.
 4. While both routes are open, `ISharpLinkGenerationRouter.UseCanary` runs concurrently for new requests. Keep it nonblocking. A custom policy can use method identity, request metadata and locally observed health. `SharpLinkWeightedGenerationRouter` defaults to 0 percent. Adjust `CanaryWeightPercent` from 0 through 100. `RollbackToPrimary()` sets it to zero and retains both bindings.
-5. Call `PromoteCanaryAsync` to keep the candidate or `DiscardCanaryAsync` to keep the primary. Check the returned boolean. With a bound pair, either operation stops watching, switches new work to the retained route, waits for admitted work on the other route to drain and sends its release. Cancellation is checked before the switch. Once switched, release uses the session lifetime and its own deadline. Failure during drain or release disconnects the session.
-6. After the affected clients have moved, call `server.UnregisterAssemblyAsync` for the unwanted generation. If the primary is withdrawn first, only a candidate already bound through local opt-in can take over on that pair. Check `ReferencesReleased`, `RemainingCalls` and `RemainingStreams` before attempting to unload the retired generation.
+5. Call `PromoteCanaryAsync` to keep the candidate or `DiscardCanaryAsync` to keep the primary. Check the returned boolean. With a bound pair, either operation stops watching, switches new work to the retained route, waits for request heads already entering the send queue on the other route to finish enqueueing, then sends its release. Cancellation is checked before the switch. Once switched, release uses the session lifetime and its own deadline. Failure during drain or release disconnects the session.
+6. After the affected clients have moved, await `registry.UnregisterAssemblyAsync` with a positive grace period for the unwanted generation. If the primary is withdrawn first, only a candidate already bound through local opt-in can take over on that pair. Check `ReferencesReleased`, `RemainingCalls` and `RemainingStreams` before attempting to unload the retired generation.
+
+The send queue determines which route owns a call during promotion or discard. A client that has selected a retiring route but has yet to obtain permission to enqueue can use the surviving grant on the same session. It preserves the request ID and any encoded body, including compressed data. The switch does not invoke the router, codec or compressor again and works with retries disabled.
+
+Once admitted to the send queue, the request keeps its original route. The client never replays it as part of the switch. A 4.1 server receiving the release closes that grant to new requests. When the peer still holds the other grant for the same canary pair and contract, requests already waiting for server admission may execute on the original generation. Promotion and discard can return before those requests finish. For a delivery check before retiring the assembly, await `client.QueryPeerVersionInventoryAsync(connection, ct)` on the same physical selector after the switch. A successful reply confirms that the server processed earlier request heads and the release. It can arrive while those calls are still queued.
+
+On a 4.1 server, unregistering either member of a live canary pair closes its routes to new work immediately. The server waits for previously borrowed requests, including admission waiters, whether the release arrived before or after unregister started. The same grace period covers those requests and ongoing executions. When it expires, outstanding waiters lose admission and active executions receive cancellation. A caller cancelling its wait does not cancel retirement. Ordinary unregister, replacement and zero grace still close admission immediately. Requests remain subject to their original deadlines, cancellation and connection lifetime.
+
+### Inventory capacity while watching
+
+The bootstrap catalog and the version inventory have different sizes. With a 1,024-byte negotiated payload, the catalog can advertise 42 contracts, while a complete inventory fits 19 entries (80 bytes plus 48 per entry). The sender’s queue may impose a lower limit. A successful connection can therefore have too little room for automatic candidate discovery.
+
+An inventory capacity refusal leaves existing routes usable. Background discovery waits for a new catalog generation on that connection or a new watch registration. An explicit `PrepareCanaryAsync` makes a fresh query and reports `ResourceExhausted` if the inventory still exceeds the limit. A temporary local conflict with an outstanding query or Bind is retried on the affected connection.
+
+### Mixed generated and discovered views
+
+A view validated on the original physical session can keep using its live primary while the watch checks a new fingerprint. If the next catalog arrives before an earlier candidate’s retirement notice, calls rolled back to the primary can still use it. Calls selecting the withdrawn candidate may fail until that notice arrives. A view sharing a static proxy’s binding follows the proxy’s routing policy. Creating another view from a stale document or reconnecting requires a fresh fingerprint check, even if a compatible generated proxy is already available.
+
+A separately prepared schema view can cover methods absent from the generated proxy. When both point to the original service on the same physical session, preparing the generated pair also requests an independent candidate binding using the schema view’s own signature list. This costs one additional Bind during preparation. The discovered view stays on its own primary until promotion. Weight changes and local rollback add no control round trips.
+
+Promotion checks both targets under the session binding gate. A view prepared later, or missed during a busy preparation, can require an exact Bind at that point. If a connection lacks enough method slots for the independent grant, promotion fails. The independent view can keep using its own primary even after the generated candidate is discarded. An independent view already bound to another target keeps its own authorization. If promotion occurs between receiving an independent grant and publishing the view, the view can follow only the successor of that specific grant.
+
+When R1 is withdrawn and its verified R2 subset takes over automatically, a schema-only watch stays active. Preparing a fresh R2 document can expand the subset on that same target with one exact Bind. The new declaration must preserve all prior method IDs and signatures. The client retains the current watch policy at commit, including a change or cancellation made during that Bind. A successful upgrade invalidates the old document for future calls. If another candidate is already bound, finish that rollout before refreshing or use a separate connection.
+
+Only an unpublished request on the original session may move to a verified successor. Its method must still be granted. The send path patches the request header before its first append and retains its encoded body, cancellation and deadline. If no authorized successor exists, publication fails. A frame already handed to the transport is never replayed by this mechanism.
+
+### Assigning new bindings on the server
+
+After a successful stage, the server can choose a starting generation for new compatible bindings. This covers handshake declarations and cold binding. The following policy assigns 5 percent of eligible **bindings** to R2. Request volumes can differ between bindings.
+
+```csharp
+var initialSplit = new SharpLinkWeightedGenerationRouter(5);
+server.SetCanaryRouter(contractId, initialSplit);
+// Change future unqualified binding decisions.
+initialSplit.RollbackToPrimary();
+server.SetCanaryRouter(contractId, null);
+```
+
+Import `SharpLink.Server` and `SharpLink.Abstractions.Versioning`. The server calls the policy outside the registry lock with method ID zero and null metadata. Keep callbacks nonblocking. Neither an exact target nor a declaration requiring a method exclusive to R2 is redirected. Removing either generation detaches the policy. Changing the policy leaves already issued route IDs intact. For immediate rollback on long-lived sessions, request metadata or per-request health sampling, use a client-side pair.
+
+### Choosing a local policy
+
+Import `SharpLink.Abstractions.Versioning` and `SharpLink.Client`. Make the decision on the caller before it encodes the request. The listener dispatches the exact route it granted. A request already launched keeps that route through stream completion.
+
+| Rollout goal | Router |
+| --- | --- |
+| Send 5 out of every 100 selections to the candidate at a fixed weight | `new SharpLinkWeightedGenerationRouter(5)` |
+| Include requests with exactly one `canary=true` entry | `new SharpLinkStickyGenerationRouter("canary", requiredValue: "true")` |
+| Keep each tenant on one generation as traffic increases | `new SharpLinkStickyGenerationRouter("tenant", 5)` |
+| Automatically roll back on candidate errors or slow responses | Wrap the selected router in `SharpLinkHealthGenerationRouter` and pass the wrapper directly to `PrepareCanaryAsync` or `WatchCanary` |
+
+For example, prepare a proxy on a single connection, stage the candidate, then install the following policy for its contract.
+
+```csharp
+var tenants = new SharpLinkStickyGenerationRouter("tenant", 5);
+var rollout = new SharpLinkHealthGenerationRouter(tenants,
+    sampleSize: 100, failurePercent: 5, maxLatency: TimeSpan.FromMilliseconds(250));
+
+if (!await client.PrepareCanaryAsync(contractId, rollout, cancellationToken))
+    throw new InvalidOperationException("Candidate unavailable.");
+```
+
+The sticky router compares metadata keys and values ordinally. Missing, empty or duplicate values stay on the primary, even at 100 percent. Set trusted request metadata in `RpcProxyOptions.Metadata`. Always authorize the operation separately. FNV-1a over the UTF-16LE bytes of the value assigns a stable bucket from 0 to 99 across processes. Raising `tenants.CanaryWeightPercent` from 5 to 50 retains every previously selected tenant. The fraction of requests depends on traffic per tenant.
+
+The health router closes each window after 100 eligible candidate attempts in this example. Five failures or slow successes in that window set `rollout.IsRolledBack`. Each retry counts as a separate physical attempt. Timing runs from successful request enqueue through local completion, including response decoding and the full lifetime of a response stream. Omit `maxLatency` for long-lived streams. Remote errors, response decoding failures and expired deadlines count as failures. One-way traffic, local cancellation, abandoned readers, invalid local input, transport failures and attempts that never entered the send queue contribute no samples. No failed request is replayed by the router.
+
+Reuse a wrapper across bindings only to share their health decisions. Call `rollout.RollbackToPrimary()` for an immediate manual stop. After investigating, call `rollout.Reset()` to resume at the inner policy's current weight with a fresh window. Late completions from earlier windows cannot affect it. Neither action exchanges control frames. Explicit promotion or withdrawal of the primary ends the split, including when the health policy has rolled back. Keep the primary available until you are ready to commit.
 
 ## Ordinary replacement and retirement
 
@@ -84,6 +158,9 @@ The following tests exercise the lifecycle boundaries.
 - `StaticEndpointIntegrationTests` covers GoAway removing a draining connection from new selection while existing work drains.
 - `RuntimeAssemblyIntegrationTests` covers collectible dynamic assembly generations and final ALC release.
 - [RuntimeAssemblyIntegrationTests.Canary](../test/SharpLink.IntegrationTests/RuntimeAssemblyIntegrationTests.Canary.cs) covers additive binding, signature drift, traffic selection, promotion, discard and unloading the drained generation.
+- [CanaryPolicyTests](../test/SharpLink.UnitTests/Runtime/CanaryPolicyTests.cs) covers stable metadata cohorts, cancellation, concurrent window boundaries and resets.
+- [CanaryPolicies](../test/SharpLink.IntegrationTests/RuntimeAssemblyIntegrationTests.CanaryPolicies.cs) covers automatic rollback on a real candidate error and a slow call, along with collection after discard.
+- [CanaryFingerprint](../test/SharpLink.IntegrationTests/RuntimeAssemblyIntegrationTests.CanaryFingerprint.cs) checks first binding by an older generated client during a rollout.
 - [ProtocolV3HandshakeBindingTests](../test/SharpLink.IntegrationTests/ProtocolV3HandshakeBindingTests.cs) exercises handshake bindings.
 - [PeerRpcIntegrationTests](../test/SharpLink.IntegrationTests/PeerRpcIntegrationTests.cs) and [DynamicEndpointIntegrationTests.PeerRetirement](../test/SharpLink.IntegrationTests/DynamicEndpointIntegrationTests.PeerRetirement.cs) cover bidirectional sessions and retirement.
 

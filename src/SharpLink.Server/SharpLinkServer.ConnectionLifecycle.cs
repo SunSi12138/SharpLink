@@ -120,9 +120,14 @@ internal sealed partial class SharpLinkServer
                 _runtimeContext.TimeProvider);
             using var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(ct, handshakeTimeoutCts.Token);
             SharpLinkAuthenticationResult authResult;
+            RequiredHandshakeGrants required;
             try
             {
-                authResult = await ProcessHandshakeAsync(connection, desiredSession, handshakeCts.Token);
+                (authResult, required) = await ProcessHandshakeAsync(connection, desiredSession, handshakeCts.Token);
+                // Acknowledge reverse authentication immediately, but withhold
+                // the manifest and dispatch loop until forward publication.
+                if (authResult.IsAuthenticated && session.ReverseTransport is { } callback)
+                    await callback.WaitForDialerPublicationAsync(handshakeCts.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (handshakeTimeoutCts.IsCancellationRequested && !ct.IsCancellationRequested)
             {
@@ -149,25 +154,38 @@ internal sealed partial class SharpLinkServer
                 return;
             }
 
+            // Begin the first idle interval before publishing Ready. The
+            // handshake timeout independently covers authentication.
+            session.MarkActive();
+            if ((PeerOptions?.InboundConcurrency ?? ReverseInboundConcurrency) is { } concurrency)
+                connection.PeerPartition = concurrency.ForConnection(authResult.Context, connection.VersionSessionIdentity);
+
             if ((session.NegotiatedCapabilities & ProtocolV2Capabilities.ContractManifest) != 0)
             {
-                // Registry mutation, the Ready transition, and bootstrap-manifest enqueue share
-                // one ordering boundary. A register/replace/drain either happens before this
-                // lock (and is represented by the bootstrap snapshot) or after Ready (and is
-                // published as a later manifest generation). The request loop is still stopped.
-                lock (_registryGate)
+                SharpLinkException? failure = null;
+                connection.BeginBootstrapManifest();
+                try
                 {
-                    if (CurrentState != ServerState.Running)
-                    {
-                        connection.MarkDraining();
+                    if (!TryQueueBootstrapManifest(connection, authResult.Context, required))
                         return;
-                    }
-                    if (!connection.MarkReady(authResult.Context))
-                        return;
-                    session.SendContractManifest(CreateContractManifestSnapshotLocked());
+                    required = default; // Drop both handshake arrays before entering the long-lived session loop.
+                    await session.FlushSendQueueAsync(ct).ConfigureAwait(false);
                 }
-
-                await session.FlushSendQueueAsync(ct).ConfigureAwait(false);
+                catch (SharpLinkException error) when (error.Code is
+                    SharpLinkErrorCode.ResourceExhausted or SharpLinkErrorCode.FailedPrecondition)
+                {
+                    failure = error;
+                }
+                finally
+                {
+                    // Release the sender before reporting any bootstrap failure on this path.
+                    connection.EndBootstrapManifest();
+                }
+                if (failure is not null)
+                {
+                    await RetireManifestPeerAsync(connection, failure.Message, failure.Code).ConfigureAwait(false);
+                    return;
+                }
             }
             else if (!connection.MarkReady(authResult.Context))
             {
@@ -180,11 +198,17 @@ internal sealed partial class SharpLinkServer
 
             FlushDeferredInvalidations(connection);
             hasConnected = true;
-            if (PeerOptions is { } peers && session.OpenReverseTransport() is { } reverse)
+            if (PeerPlan is { } peers && session.OpenReverseTransport() is { } reverse)
                 TrackFrameworkTask(RunPeerAsync(connection, peers, reverse), "ReversePeerClient");
             session.NotifyConnected();
             if (session.ReverseTransport is { } peerTransport)
+            {
+                session.PeerDeadlines = peerTransport.Physical.PeerDeadlines;
                 peerTransport.BindRetirement(connection.DrainReverseServerAsync);
+            }
+            // A negotiated physical session forwards replies for the reverse client.
+            // Its logical counterpart independently reads nested reverse requests.
+            connection.DispatchPeerCalls = session.PeerTransport is not null || session.ReverseTransport is not null;
             LogClientConnected(_logger);
             await ProcessRequestLoop(connection);
         }
@@ -226,6 +250,35 @@ internal sealed partial class SharpLinkServer
                 LogClientDisconnected(_logger);
             await DisconnectConnectionAsync(connection).ConfigureAwait(false);
         }
+    }
+
+    private bool TryQueueBootstrapManifest(
+        ServerConnectionState connection, SharpLinkAuthenticationContext? authentication, RequiredHandshakeGrants required)
+    {
+        var session = connection.Session;
+        var capacity = Math.Min(session.NormalFramePayloadCapacity, _protocolOptions.MaxFramePayloadBytes);
+        // Publish Ready and the registry snapshot together. A registration
+        // after this boundary publishes a later generation independently.
+        lock (_registryGate)
+        {
+            if (CurrentState != ServerState.Running)
+            {
+                connection.MarkDraining();
+                return false;
+            }
+            // Registration can race the successful handshake response.
+            if (!ProtocolV2ContractManifestCodec.Fits(Volatile.Read(ref _services).Count, capacity))
+                throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, ManifestCapacityError);
+            // Replacement may preserve both the contract ID and fingerprint.
+            // Check the exact grants under the same gate that seals them.
+            required.VerifyLocked(connection.PreparedBindings);
+            if (!connection.MarkReady(authentication))
+                return false;
+            var snapshot = CreateContractManifestSnapshotLocked();
+            session.SendContractManifest(snapshot);
+            connection.MarkBootstrapManifestQueued(snapshot.Generation);
+        }
+        return true;
     }
 
     /// <summary>
@@ -367,7 +420,15 @@ internal sealed partial class SharpLinkServer
             foreach (var (id, connection) in _connectionRegistry.EnumerateActiveEntries())
             {
                 var session = connection.Session;
-                if (session.TimeSinceLastActivity <= _heartbeatTimeout || !session.IsConnected)
+                if (connection.LifecycleState == ServerConnectionLifecycleState.Handshaking ||
+                    session.TimeSinceLastActivity <= _heartbeatTimeout || !session.IsConnected)
+                    continue;
+
+                // A reverse client can retire during binding, before starting its
+                // own Ping loop. During reverse drain the physical heartbeat and
+                // the caller's grace period still guard the shared connection.
+                if (connection.LifecycleState == ServerConnectionLifecycleState.Draining &&
+                    session.ReverseTransport is not null)
                     continue;
 
                 using var sessionScope = BeginSessionLogScope(_logger, session.Id);

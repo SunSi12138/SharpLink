@@ -229,6 +229,7 @@ public sealed class SharpLinkReconnectPolicyStateTests
             .UseTransport(new NeverUsedTransportFactory())
             .Build();
         var implementation = (SharpLinkClient)client;
+        var reconnect = (ISharpLinkClientReconnectControl)client;
         var readyTimestamp = time.GetTimestamp();
         Ensure(readyTimestamp == 0, "the regression requires a valid zero monotonic timestamp");
         time.Advance(TimeSpan.FromSeconds(5));
@@ -236,17 +237,17 @@ public sealed class SharpLinkReconnectPolicyStateTests
         Ensure(client.UpdateReconnectPolicy(Policy(1_000, 8_000, 2d, 1d, 1d, 4_000)).Succeeded, "reconnect policy publication should succeed");
         Ensure(
             implementation.HasReachedReconnectStableWindow(
-                readyTimestamp, hasReadyTimestamp: true, client.GetReconnectPolicy()),
+                readyTimestamp, hasReadyTimestamp: true, reconnect.GetReconnectPolicy()),
             "decreasing StableResetWindow must evaluate a preserved Ready timestamp even when its valid value is zero");
 
         Ensure(client.UpdateReconnectPolicy(Policy(1_000, 8_000, 2d, 1d, 1d, 6_000)).Succeeded, "reconnect policy publication should succeed");
         Ensure(
             !implementation.HasReachedReconnectStableWindow(
-                readyTimestamp, hasReadyTimestamp: true, client.GetReconnectPolicy()),
+                readyTimestamp, hasReadyTimestamp: true, reconnect.GetReconnectPolicy()),
             "increasing StableResetWindow must evaluate the same zero-valued Ready history against the new threshold");
         Ensure(
             !implementation.HasReachedReconnectStableWindow(
-                readyTimestamp, hasReadyTimestamp: false, client.GetReconnectPolicy()),
+                readyTimestamp, hasReadyTimestamp: false, reconnect.GetReconnectPolicy()),
             "history absence must be represented separately from the monotonic timestamp value");
     }
 
@@ -320,7 +321,7 @@ public sealed class SharpLinkReconnectPolicyStateTests
                 Ensure(client.UpdateReconnectPolicy(last).Succeeded, "reconnect policy publication should succeed");
             }
 
-            Ensure(last is not null && client.GetReconnectPolicy() == last,
+            Ensure(last is not null && ((ISharpLinkClientReconnectControl)client).GetReconnectPolicy() == last,
                 "rapid updates must atomically expose only the latest complete policy");
             Ensure(time.CreatedTimerCount == 0,
                 "policy publication before connectivity must not manufacture reconnect timers");

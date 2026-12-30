@@ -539,7 +539,7 @@ public sealed partial class DynamicEndpointIntegrationTests
         Ensure(failure.Code == SharpLinkErrorCode.Unavailable, "no prepared route is available in the current topology");
     }
 
-    private static SharpLinkEndpoint Endpoint(string id, int port, string zone) => new()
+    internal static SharpLinkEndpoint Endpoint(string id, int port, string zone) => new()
     {
         Id = id,
         Address = new SharpLinkTcpAddress(IPAddress.Loopback.ToString(), port),
@@ -582,7 +582,7 @@ public sealed partial class DynamicEndpointIntegrationTests
             $"{scenario}: expected MeetsTarget={meetsTarget}, actual {actual.MeetsTarget}");
     }
 
-    private static async Task<SharpLinkException> CaptureSharpLinkException(Task task)
+    internal static async Task<SharpLinkException> CaptureSharpLinkException(Task task)
     {
         try
         {
@@ -802,7 +802,7 @@ public sealed partial class DynamicEndpointIntegrationTests
         }
     }
 
-    private sealed class IdSelector(string id) : ISharpLinkEndpointSelector
+    internal sealed class IdSelector(string id) : ISharpLinkEndpointSelector
     {
         public int Select(in SharpLinkEndpointSelectionContext context)
         {

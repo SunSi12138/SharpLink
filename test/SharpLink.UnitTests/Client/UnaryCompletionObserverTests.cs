@@ -641,7 +641,7 @@ public sealed class UnaryCompletionObserverTests
         await using var client = ClientBuilderTestHelper.Build(transport, builder =>
         {
             ConfigureRetry(builder, RetryOptions(2, TimeSpan.Zero));
-            builder.UseRetry(policy);
+            builder.UseRetryPolicy(policy);
         });
         await client.ConnectAsync();
         var site = await ClientInvokerTestHelper.PrepareAsync(client, transport);

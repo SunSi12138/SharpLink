@@ -44,10 +44,47 @@ public sealed class ResponseMetadataTests
     }
 
     [Test]
-    public void LocalReadLimitRejectsOversizeMetadataEvenWhenNoClientObserverIsInstalled()
+    public async Task ContextOnlyCallsReuseEverySlotAfterWarmup()
+    {
+        var input = new Pipe();
+        var output = new Pipe();
+        await using var session = RpcSessionTestFixture.CreateSessionOverTestTransport(
+            "response-slots", input.Reader, output.Writer, RpcSessionTestFixture.ServerOptions());
+        try
+        {
+            var facts = new SharpLinkCallContextValue(session.Id, null, null, default, TimeProvider.System);
+            var entry = new RpcGeneratedEntryDeadline(in facts);
+            RentAndReturn(session, in entry);
+            RentAndReturn(session, in entry);
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            RentAndReturn(session, in entry);
+            Require(GC.GetAllocatedBytesForCurrentThread() == before);
+        }
+        finally
+        {
+            await input.Writer.CompleteAsync();
+            await output.Reader.CompleteAsync();
+        }
+
+        static void RentAndReturn(RpcSession session, in RpcGeneratedEntryDeadline entry)
+        {
+            for (var id = 1; id <= 64; id++)
+                _ = session.BindResponseMetadata(id, RpcMethodKind.Unary, in entry);
+            for (var id = 1; id <= 64; id++)
+                session.ReleaseResponseMetadata(id);
+        }
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public void LocalReadLimitRejectsOversizeMetadataEvenWhenNoClientObserverIsInstalled(bool trailers)
     {
         var frame = new ArrayBufferWriter<byte>();
-        ProtocolV3FrameWriter.WriteResponseFrame(frame, 1, new byte[] { 42 }, responseMetadata: Label("too big"));
+        if (trailers)
+            ProtocolV3FrameWriter.WriteStreamCompleteFrame(frame, 1, 0, Label("too big"));
+        else
+            ProtocolV3FrameWriter.WriteResponseFrame(frame, 1, new byte[] { 42 }, responseMetadata: Label("too big"));
         var buffer = new ReadOnlySequence<byte>(frame.WrittenMemory);
         try
         {

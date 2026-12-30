@@ -11,7 +11,7 @@ public sealed class JsonRpcPeer
     internal JsonRpcPeer(Func<string, ReadOnlyMemory<byte>, CancellationToken, ValueTask<JsonElement>> invoke)
         => _invoke = invoke;
 
-    /// <summary>Gets the current WebSocket or NDJSON peer, or throws when no bidirectional call is active.</summary>
+    /// <summary>Gets the current WebSocket or standard I/O peer, or throws when no bidirectional call is active.</summary>
     public static JsonRpcPeer Current => Active.Value?.Peer
         ?? throw new SharpLinkException(SharpLinkErrorCode.Unimplemented, "No bidirectional JSON-RPC peer.");
 
@@ -25,20 +25,30 @@ public sealed class JsonRpcPeer
         return _invoke(method, parameters, cancellationToken);
     }
 
-    internal static IDisposable Enter(JsonRpcPeer? peer)
+    internal static bool IsHandling(IPeerSession target)
     {
-        var scope = new Scope(Active.Value, peer);
+        for (var scope = Active.Value; scope is not null; scope = scope.Previous)
+            if (ReferenceEquals(scope.Session, target)) return true;
+        return false;
+    }
+
+    internal static IDisposable Enter(JsonRpcPeer? peer, IPeerSession? session)
+    {
+        var scope = new Scope(Active.Value, peer, session);
         Active.Value = scope;
         return scope;
     }
 
-    private sealed class Scope(Scope? previous, JsonRpcPeer? peer) : IDisposable
+    private sealed class Scope(Scope? previous, JsonRpcPeer? peer, IPeerSession? session) : IDisposable
     {
+        internal Scope? Previous => previous;
         internal JsonRpcPeer? Peer { get; private set; } = peer;
+        internal IPeerSession? Session { get; private set; } = session;
 
         public void Dispose()
         {
             Peer = null;
+            Session = null;
             Active.Value = previous;
         }
     }
@@ -48,7 +58,25 @@ public sealed partial class JsonRpcBridgeDispatcher
 {
     internal sealed partial class Session
     {
-        private readonly ConcurrentDictionary<string, TaskCompletionSource<JsonElement>> _pending = new(StringComparer.Ordinal);
+        private sealed class Callback(RpcDeadline deadline, CancellationToken cancellation, ReverseStream? stream = null)
+            : IDisposable
+        {
+            internal TaskCompletionSource<JsonElement> Reply { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            internal ReverseStream? Stream => stream;
+
+            // Decide on arrival. The writer can still be flushing when a reply
+            // arrives, so waiting with a token after SendAsync is too late.
+            internal bool CanReceive => !cancellation.IsCancellationRequested && !deadline.IsExpired(TimeProvider.System);
+
+            public void Dispose()
+            {
+                // A reply may race cancellation after the reader removed this ID.
+                Reply.TrySetCanceled();
+                _ = Reply.Task.Exception;
+            }
+        }
+
+        private readonly ConcurrentDictionary<string, Callback> _pending = new(StringComparer.Ordinal);
         private readonly SemaphoreSlim _sendGate = new(1, 1);
         private int _callbackCount;
         private CancellationToken _closed;
@@ -63,7 +91,11 @@ public sealed partial class JsonRpcBridgeDispatcher
             {
                 token.ThrowIfCancellationRequested();
                 _closed.ThrowIfCancellationRequested();
-                if (publish is not null) data = publish();
+                if (publish is not null)
+                {
+                    data = publish();
+                    if (data.IsEmpty) return; // The stream ended while credit was waiting to be sent.
+                }
                 // A single request may not interrupt a partially written frame. A stalled
                 // transport, on the other hand, must terminate the whole session.
                 using var write = CancellationTokenSource.CreateLinkedTokenSource(_closed);
@@ -79,7 +111,11 @@ public sealed partial class JsonRpcBridgeDispatcher
                 // flushed. Commit the count before the next frame can observe it.
                 item?.CommitItem();
             }
-            finally { _sendGate.Release(); }
+            finally
+            {
+                _writingCancellation = null;
+                _sendGate.Release();
+            }
         }
 
         private async ValueTask<JsonElement> InvokeCallbackAsync(string method, ReadOnlyMemory<byte> parameters,
@@ -87,6 +123,7 @@ public sealed partial class JsonRpcBridgeDispatcher
         {
             if (parameters.Length > Options.MaxJsonPayloadBytes) throw Limit();
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, call, _closed, _inputEnded);
+            var deadline = RpcDeadline.Create(Options.RequestTimeout, TimeProvider.System);
             linked.CancelAfter(Options.RequestTimeout);
             var id = NextCallbackId();
             try
@@ -102,10 +139,10 @@ public sealed partial class JsonRpcBridgeDispatcher
                     writer.WritePropertyName("params");
                     document.RootElement.WriteTo(writer);
                 });
-                var pending = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var pending = new Callback(deadline, linked.Token);
                 _pending.TryAdd(id, pending);
                 await SendAsync(message, linked.Token).ConfigureAwait(false);
-                return await pending.Task.WaitAsync(linked.Token).ConfigureAwait(false);
+                return await pending.Reply.Task.WaitAsync(linked.Token).ConfigureAwait(false);
             }
             finally
             {
@@ -114,17 +151,46 @@ public sealed partial class JsonRpcBridgeDispatcher
             }
         }
 
-        private bool TryCompleteCallback(JsonElement id, JsonElement request)
+        private bool TryCompleteCallback(JsonElement id, JsonElement request, out string? cancelStream)
         {
-            if (id.ValueKind != JsonValueKind.String
-                || !id.GetString()!.StartsWith("s:", StringComparison.Ordinal)) return false;
-            if (!_pending.TryGetValue(id.GetString()!, out var pending)) return true;
-
+            cancelStream = null;
+            if (id.ValueKind != JsonValueKind.String || id.GetString() is not { } key ||
+                !key.StartsWith("s:", StringComparison.Ordinal)) return false;
             var success = request.TryGetProperty("result", out var result);
             var failed = request.TryGetProperty("error", out var error);
-            if (success && !failed)
-                pending.TrySetResult(result.Clone());
-            else if (!success && failed && error.ValueKind == JsonValueKind.Object &&
+            lock (_peerGate)
+            {
+                if (!_pending.TryRemove(key, out var pending))
+                {
+                    // A cancelled opening still owns its ID for one reply. Do not let
+                    // unsolicited, duplicate or malformed ACKs target another stream.
+                    if (_openings is not null && _openings.Remove(key, out var expiry) &&
+                        expiry.HasValue && !expiry.IsExpired(TimeProvider.System) && success && !failed &&
+                        ReadStreamId(result) is { } streamId && !_incoming!.ContainsKey(streamId))
+                        cancelStream = streamId;
+                    return true;
+                }
+                if (pending.Stream is not null) _openings!.Remove(key);
+                // A late ACK still identifies the stream to cancel. Keep its
+                // route until cancellation is serialized with the writer, but
+                // never accept late items, terminal values or errors.
+                if (success && !failed && pending.Stream is { } stream)
+                    stream.Open(result, pending);
+                else if (pending.CanReceive)
+                {
+                    if (success && !failed) pending.Reply.TrySetResult(result.Clone());
+                    else pending.Reply.TrySetException(!success && failed ? CallbackError(error) : InvalidReply());
+                }
+                return true;
+            }
+        }
+
+        private static SharpLinkException InvalidReply()
+            => new(SharpLinkErrorCode.ProtocolViolation, "Invalid callback reply.");
+
+        private static SharpLinkException CallbackError(JsonElement error)
+        {
+            if (error.ValueKind == JsonValueKind.Object && Unique(error) &&
                 error.TryGetProperty("code", out var code) && code.ValueKind == JsonValueKind.Number
                 && code.TryGetInt32(out var number) && error.TryGetProperty("message", out var message)
                 && message.ValueKind == JsonValueKind.String)
@@ -147,19 +213,19 @@ public sealed partial class JsonRpcBridgeDispatcher
                 ushort detail = 0;
                 if (error.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object)
                 {
+                    if (!Unique(data)) return InvalidReply();
                     if (data.TryGetProperty("code", out var value) && value.ValueKind == JsonValueKind.String
                         && Enum.TryParse<SharpLinkErrorCode>(value.GetString(), out var reported)
-                        && reported != SharpLinkErrorCode.Unknown && Enum.IsDefined(reported)
+                        && reported != SharpLinkErrorCode.Unknown && Enum.IsDefined(reported) && value.ValueEquals(reported.ToString())
                         && (JsonRpcErrorCodeMapper.ToJsonRpcCode(reported) == number ||
                             reported == SharpLinkErrorCode.ProtocolViolation && number == -32700))
                         status = reported;
                     if (data.TryGetProperty("detailCode", out var detailCode) && detailCode.ValueKind == JsonValueKind.Number)
                         detailCode.TryGetUInt16(out detail);
                 }
-                pending.TrySetException(new SharpLinkException(status, detail, "JSON-RPC peer rejected the callback."));
+                return new SharpLinkException(status, detail, "JSON-RPC peer rejected the callback.");
             }
-            else pending.TrySetException(new SharpLinkException(SharpLinkErrorCode.ProtocolViolation, "Invalid callback reply."));
-            return true;
+            return InvalidReply();
         }
 
         internal async Task RunAsync(Func<CancellationToken, ValueTask<byte[]?>> read, CancellationToken cancellationToken,
@@ -173,6 +239,7 @@ public sealed partial class JsonRpcBridgeDispatcher
             var workers = new List<Task>();
             try
             {
+                Publish();
                 while (await read(_closed).ConfigureAwait(false) is { } frame)
                 {
                     for (var i = workers.Count - 1; i >= 0; i--)
@@ -191,6 +258,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                     else
                         workers.Add(pending);
                 }
+                if (_peer is not null) BeginDrain();
                 if (drainOnEof)
                 {
                     // A local pipe may half-close after its final request. Finish ordinary replies,
@@ -205,12 +273,14 @@ public sealed partial class JsonRpcBridgeDispatcher
             }
             finally
             {
+                if (_peer is not null) BeginDrain();
                 try { await closed.CancelAsync().ConfigureAwait(false); }
                 finally
                 {
                     try { await Task.WhenAll(workers).ConfigureAwait(false); }
                     finally
                     {
+                        await FinishAsync().ConfigureAwait(false);
                         _lifetime = null;
                         // A detached handler may still be unwinding a transport write.
                         await _sendGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
@@ -222,6 +292,7 @@ public sealed partial class JsonRpcBridgeDispatcher
 
         private async Task DispatchAndReplyAsync(byte[] message, CancellationTokenSource closed, bool controlsOnly)
         {
+            var entered = _peer is not null && TryEnter();
             try
             {
                 var response = await DispatchAsync(message, _closed, controlsOnly).ConfigureAwait(false);
@@ -234,6 +305,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                 await closed.CancelAsync().ConfigureAwait(false);
                 throw;
             }
+            finally { if (entered) Leave(); }
         }
     }
 }

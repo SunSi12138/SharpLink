@@ -137,6 +137,8 @@ internal static class ProtocolV2Negotiator
         ulong responseCompressionPreferenceGeneration = 0,
         bool allowResponseCompression = true)
     {
+        // PortableOnly must never fall back to an unclassified 4.0 connection.
+        requiredCapabilities |= policy.SupportedCapabilities & ProtocolV2Capabilities.PortableOnly;
         if ((requiredCapabilities & ~policy.SupportedCapabilities) != 0)
         {
             throw new ArgumentException(
@@ -171,6 +173,11 @@ internal static class ProtocolV2Negotiator
         in ProtocolV2NegotiationPolicy serverPolicy)
     {
         ValidatePeerOffer(offer);
+
+        const ProtocolV2Capabilities profiles = ProtocolV2Capabilities.PortableOnly | ProtocolV2Capabilities.DotNetExtensions;
+        if ((serverPolicy.SupportedCapabilities & profiles) == ProtocolV2Capabilities.PortableOnly &&
+            (offer.RequiredCapabilities & ProtocolV2Capabilities.PortableOnly) == 0)
+            throw Failure(SharpLinkErrorCode.Unimplemented, "The server requires a PortableOnly handshake.");
 
         var unsupportedRequired = offer.RequiredCapabilities & ~serverPolicy.SupportedCapabilities;
         if (unsupportedRequired != ProtocolV2Capabilities.None)
@@ -309,6 +316,13 @@ internal static class ProtocolV2Negotiator
                 SharpLinkErrorCode.ProtocolViolation,
                 "Required handshake capabilities were not included in the supported capability set.");
         }
+
+        if ((offer.SupportedCapabilities & ProtocolV2Capabilities.PortableOnly) != 0 &&
+            ((offer.RequiredCapabilities & ProtocolV2Capabilities.PortableOnly) == 0 ||
+             (offer.SupportedCapabilities & (ProtocolV2Capabilities.DotNetExtensions |
+                                             ProtocolV2Capabilities.PeerBidirectionalRpc)) != 0))
+            throw Failure(SharpLinkErrorCode.ProtocolViolation,
+                "PortableOnly must be required and excludes .NET extensions and reverse RPC.");
 
         ValidatePeerCompressionProfiles(offer.CompressionProfiles.Span);
         var compressionSupported =

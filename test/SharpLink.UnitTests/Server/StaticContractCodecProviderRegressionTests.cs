@@ -69,7 +69,7 @@ public class StaticContractCodecProviderRegressionTests
                     provider =>
                     {
                         CapturedA = provider.GetCodec<SharedPayload>();
-                        return new StubMarker(910001);
+                        return new StubMarker();
                     }),
                 new SharpLinkGeneratedContractDescriptor(
                     typeof(IContractB),
@@ -81,7 +81,7 @@ public class StaticContractCodecProviderRegressionTests
                     provider =>
                     {
                         CapturedB = provider.GetCodec<SharedPayload>();
-                        return new StubMarker(910002);
+                        return new StubMarker();
                     })
             ];
             _services =
@@ -151,10 +151,8 @@ public class StaticContractCodecProviderRegressionTests
         public SharedPayload Deserialize(in ReadOnlySequence<byte> buffer) => default;
     }
 
-    private sealed class StubMarker(long interfaceHash) : IRpcStub
+    private sealed class StubMarker : IRpcStub
     {
-        public long InterfaceHash => interfaceHash;
-
         public bool TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)
         {
             method = default;

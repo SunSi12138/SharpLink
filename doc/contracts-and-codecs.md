@@ -33,7 +33,9 @@
 
 ## 生成和读取 Schema
 
-为允许发现的接口同时添加 `[RpcContract]` 和 `[SharpLinkDiscoverable]`。以下示例使用 `SharpLink.Sdk`、`SharpLink.Abstractions` 和 `SharpLink.Schema`，其中 `SharpLink.Schema` 用于把 UTF-8 文档解码成可检查的模型。
+为允许发现的接口同时添加 `[RpcContract]` 和 `[SharpLinkDiscoverable]`。契约项目只需引用 `SharpLink.Sdk`。标记特性和读取原始 UTF-8 文档的 `SharpLinkGeneratedSchemas` 都在 `SharpLink.Abstractions` 中。
+
+以下示例还要解码文档，因此读取方需要引用 `SharpLink.Schema` 包并导入同名命名空间。使用 `SharpLinkContractSchema`、类型和方法描述符、枚举成员或校验选项的代码也应从该命名空间引用这些模型。
 
 ```csharp
 using System.Threading;
@@ -61,6 +63,10 @@ public static class ProductSchema
 ```
 
 `Version` 是应用提供的标签。文档记录方法形态、参数、返回值、字段编号、可空性和编解码布局。未标记或未注册的契约查询结果为空。标记后如有同名重载、递归类型图或无法验证布局的自定义 Codec，生成器会报告 `SHARPLINK067`。默认解码上限包括 256 KiB 文档、512 个类型、256 个方法和 32 层嵌套。
+
+启用自省时，若必填成员的使用点与生成的 Codec 对空值的处理冲突，生成器会报告警告 `SHARPLINK069`，并跳过该契约的整份 Schema。其他契约仍可发布，原生代理和 Codec 仍按原规则生成。将警告视为错误的项目可以在迁移期间将 `SHARPLINK069` 加入 `WarningsNotAsErrors`。关闭警告也不会生成冲突文档。
+
+例如，`Box<T>` 声明 `[RpcRequired] public T Value { get; set; }` 或 `public required T Value { get; set; }`，同时使用 `Box<string>` 和 `Box<string?>` 时，两个使用点对 `null` 的要求相反。它们在 CLR 中共享同一个 Codec，必填成员的拒空规则又属于 Codec 哈希。请拆分为两个 DTO，分别声明必填的 `string Value` 和 `string? Value`，并按契约变更发布。如果两处都应允许显式传入 `null`，可统一声明必填的 `T? Value`。必填仍要求字段出现。非必填成员或拒空规则一致的使用点不受此警告影响。
 
 远程发现默认关闭。服务端需先配置认证并注册服务，再显式允许查询。例如，可以在构建服务端之前设置以下规则。
 
@@ -97,6 +103,8 @@ DTO 演进规则：
 - 使用空集合时按内容判断，不要依赖每次解码都创建新数组。详见[生成的空集合解码](generated-empty-collections.md)。
 
 ### 跨时区传递日期和时间
+
+跨语言契约可显式选用 [`PortableTimestamp` 和 `PortableUuid`](portable-scalars.md)，分别按 UTC ticks 和 RFC 4122 网络序传输。
 
 内置 `DateTime` 编解码保留 `Ticks` 和 `Kind`，标量、可空值与集合元素遵循相同规则。
 例如，东京发送的 `09:00 Local` 在 UTC 主机上读出仍是 `09:00 Local`，而不是 `00:00 UTC`。

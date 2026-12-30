@@ -9,6 +9,7 @@
             '$(MSBuildProjectName)' == 'SharpLink.Hosting' or
             '$(MSBuildProjectName)' == 'SharpLink.Schema' or
             '$(MSBuildProjectName)' == 'SharpLink.DynamicClient' or
+            '$(MSBuildProjectName)' == 'SharpLink.DynamicClient.Emit' or
             '$(MSBuildProjectName)' == 'SharpLink.Interop.JsonRpc' or
             '$(MSBuildProjectName)' == 'SharpLink.Runtime' or
             '$(MSBuildProjectName)' == 'SharpLink.Sdk' or
@@ -67,10 +68,12 @@
 
     <!-- Nuget包信息 -->
     <PropertyGroup>
-        <VersionPrefix>4.0.0</VersionPrefix>
+        <VersionPrefix>4.1.0</VersionPrefix>
         <!-- After the first release of a major, validate shipping packages against
              its published binary baseline as well as the reviewed API inventory. -->
         <PackageValidationBaselineVersion Condition="'$(PackageValidationBaselineVersion)' == '' and $([MSBuild]::VersionGreaterThan('$(VersionPrefix)', '2.0.0')) and $([MSBuild]::VersionLessThan('$(VersionPrefix)', '3.0.0'))">2.0.0</PackageValidationBaselineVersion>
+        <!-- Emit first ships in 4.1. No prior Emit package exists on the 4.0 line. -->
+        <PackageValidationBaselineVersion Condition="'$(SharpLinkShippingLibrary)' == 'true' and '$(MSBuildProjectName)' != 'SharpLink.DynamicClient.Emit' and '$(PackageValidationBaselineVersion)' == '' and $([MSBuild]::VersionGreaterThan('$(VersionPrefix)', '4.0.0')) and $([MSBuild]::VersionLessThan('$(VersionPrefix)', '5.0.0'))">4.0.0</PackageValidationBaselineVersion>
         <PackageValidationBaselineVersion Condition="'$(SharpLinkShippingLibrary)' == 'true' and '$(PackageValidationBaselineVersion)' == '' and $([MSBuild]::VersionGreaterThan('$(VersionPrefix)', '3.2.0')) and $([MSBuild]::VersionLessThan('$(VersionPrefix)', '4.0.0'))">3.2.0</PackageValidationBaselineVersion>
         <PackageValidationBaselineVersion Condition="'$(SharpLinkShippingLibrary)' == 'true' and '$(PackageValidationBaselineVersion)' == '' and $([MSBuild]::VersionGreaterThan('$(VersionPrefix)', '3.1.0')) and $([MSBuild]::VersionLessThan('$(VersionPrefix)', '4.0.0'))">3.1.0</PackageValidationBaselineVersion>
         <PackageValidationBaselineVersion Condition="'$(SharpLinkShippingLibrary)' == 'true' and '$(PackageValidationBaselineVersion)' == '' and $([MSBuild]::VersionGreaterThan('$(VersionPrefix)', '3.0.0')) and $([MSBuild]::VersionLessThan('$(VersionPrefix)', '4.0.0'))">3.0.0</PackageValidationBaselineVersion>
@@ -80,6 +83,7 @@
         <PackageReadmeFile>README.md</PackageReadmeFile>
         <PackageIcon>sharplink-icon.png</PackageIcon>
         <PackageTags>rpc;dotnet;source-generator;streaming;ipc;tcp;shared-memory;nativeaot</PackageTags>
+        <PackageTags Condition="'$(MSBuildProjectName)' == 'SharpLink.DynamicClient.Emit'">rpc;dotnet;jit;reflection-emit;schema;dynamic-client</PackageTags>
         <RepositoryUrl>https://github.com/SunSi12138/SharpLink</RepositoryUrl>
         <PackageProjectUrl>https://github.com/SunSi12138/SharpLink</PackageProjectUrl>
         <RepositoryType>git</RepositoryType>
@@ -118,8 +122,22 @@
         <Description Condition="'$(Description)' == ''">SharpLink high-performance RPC components for .NET.</Description>
     </PropertyGroup>
 
-    <ItemGroup Condition="'$(IsPackable)' == 'true' and Exists('$(MSBuildThisFileDirectory)README.md')">
-        <None Include="$(MSBuildThisFileDirectory)README.md" Pack="true" PackagePath="\" Visible="false" />
+    <!-- Generate a project-local copy before NuGet collects files, even when packing without a build. -->
+    <Target Name="PrepareSharpLinkPackageReadme" BeforeTargets="_GetPackageFiles" Condition="'$(IsPackable)' == 'true'">
+        <PropertyGroup>
+            <_SharpLinkReadmePath>$(IntermediateOutputPath)README.md</_SharpLinkReadmePath>
+            <_SharpLinkReadme>$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)README.md').TrimEnd())</_SharpLinkReadme>
+            <!-- Relative directory links end in /. Leave external URLs and fragments intact. -->
+            <_SharpLinkReadme>$([System.Text.RegularExpressions.Regex]::Replace('$(_SharpLinkReadme)', '\]\((?=[\w./-]+/\))', ']($(PackageProjectUrl)/tree/v$(PackageVersion)/'))</_SharpLinkReadme>
+            <_SharpLinkReadme>$([System.Text.RegularExpressions.Regex]::Replace('$(_SharpLinkReadme)', '\]\((?=[\w./-]+[#)])', ']($(PackageProjectUrl)/blob/v$(PackageVersion)/'))</_SharpLinkReadme>
+        </PropertyGroup>
+        <MakeDir Directories="$(IntermediateOutputPath)" />
+        <WriteLinesToFile File="$(_SharpLinkReadmePath)" Lines="$(_SharpLinkReadme)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+        <ItemGroup>
+            <None Include="$(_SharpLinkReadmePath)" Pack="true" PackagePath="\" Visible="false" />
+        </ItemGroup>
+    </Target>
+    <ItemGroup Condition="'$(IsPackable)' == 'true'">
         <None Include="$(MSBuildThisFileDirectory)assets/sharplink-icon.png" Pack="true" PackagePath="\" Visible="false" />
     </ItemGroup>
     <!-- 项目配置 -->

@@ -35,7 +35,7 @@ internal sealed partial class SharpLinkClient
                 // The initialization attempt belongs to the client. A caller may cancel only its
                 // WaitAsync below; shutdown remains the operation's lifetime boundary.
                 var origin = BeginCredentialAttempt();
-                if (_connectionPoolOptions.MaxConcurrentInitialConnections > 1)
+                if (_connectionPoolOptions.MaxConcurrentInitialConnections > 1 || _connectionPoolOptions.MinConnections > 1)
                     launch = new(TaskCreationOptions.RunContinuationsAsynchronously);
                 var initial = ConnectInitialAsync(CancellationToken.None, origin, launch?.Task);
                 (_connectTask, _initialCredential) = (initial, origin);
@@ -47,100 +47,15 @@ internal sealed partial class SharpLinkClient
             (connectTask, credential) = (_connectTask, _initialCredential);
         }
 
-        // Publish the shared task before parallel handshakes can trigger recovery or refresh.
+        // Publish the shared task before a multi-connection pool can receive
+        // a refresh, even if its first serial handshake completes inline.
         launch?.SetResult();
         return cancellationToken.CanBeCanceled
             ? new ValueTask(connectTask.WaitAsync(cancellationToken))
             : new ValueTask(connectTask);
     }
 
-    private async Task<ClientConnection?> ConnectOneAsync(
-        CancellationToken cancellationToken,
-        CredentialAttempt? credential,
-        bool initialBatch = false)
-    {
-        var dial = new EndpointDial(this);
-        ClientConnection? unpublished = null;
-        try
-        {
-            var clientConnection = await dial.OpenAsync(null, cancellationToken, credential).ConfigureAwait(false);
-            unpublished = clientConnection;
-            var readySession = clientConnection.Session;
-            readySession.OnDisconnected += exception => HandleDisconnected(
-                clientConnection,
-                exception ?? CreateConnectionClosedException("Transport closed."));
-
-            Exception? poolException = null;
-            TaskCompletionSource<bool>? published = null;
-            var surplus = false;
-            lock (_poolGate)
-            {
-                if (_poolStopping || _shutdownCts.IsCancellationRequested || Volatile.Read(ref _stopStarted) != 0)
-                {
-                    poolException = CreateConnectionClosedException("Client stopped while connecting.");
-                }
-                else if (CountReadyConnectionsLocked() >= _connectionPoolOptions.MaxConnections)
-                {
-                    // Runtime sizing can lower the cap while the batch is handshaking.
-                    if (initialBatch)
-                        surplus = true;
-                    else
-                        poolException = new InvalidOperationException("The connection pool is already at capacity.");
-                }
-                else
-                {
-                    _connections.Add(clientConnection);
-                    try
-                    {
-                        PublishReadySnapshotLocked();
-                        ReconcileResponseCompressionPreferenceAfterReadyPublication(readySession);
-                        if (initialBatch)
-                            published = new(TaskCreationOptions.RunContinuationsAsynchronously);
-                        dial.StartSessionLoops(clientConnection, published?.Task);
-                    }
-                    catch
-                    {
-                        published?.TrySetResult(false);
-                        _connections.Remove(clientConnection);
-                        PublishReadySnapshotLocked();
-                        throw;
-                    }
-                }
-            }
-            if (published is not null)
-            {
-                try
-                {
-                    readySession.NotifyConnected();
-                }
-                catch (Exception error)
-                {
-                    RemoveReadyConnection(clientConnection);
-                    poolException = error;
-                }
-                finally
-                {
-                    published.SetResult(poolException is null);
-                }
-            }
-            if (poolException is not null)
-                throw poolException;
-            unpublished = null;
-            if (surplus)
-            {
-                await clientConnection.DisposeAsync().ConfigureAwait(false);
-                return null;
-            }
-            return clientConnection;
-        }
-        catch (Exception exception)
-        {
-            await dial.RethrowAsync(exception, unpublished).ConfigureAwait(false);
-            throw new UnreachableException();
-        }
-    }
-
-    private static async Task RethrowAfterFailedConnectionCleanupAsync(
+    private async Task RethrowAfterFailedConnectionCleanupAsync(
         Exception primaryException,
         ITransportConnection? transport,
         ClientConnection? clientConnection,
@@ -153,7 +68,12 @@ internal sealed partial class SharpLinkClient
             if (clientConnection is not null)
                 await clientConnection.DisposeAsync().ConfigureAwait(false);
             else if (session is not null)
-                await session.DisposeAsync().ConfigureAwait(false);
+            {
+                // Initial publication precedes overflow binds and the Ready
+                // hook. A failed dial has no ClientConnection subscriber yet.
+                try { await session.DisposeAsync().ConfigureAwait(false); }
+                finally { RemoveRemoteContractManifest(session); }
+            }
         }
         catch (Exception cleanupException)
         {
@@ -171,7 +91,7 @@ internal sealed partial class SharpLinkClient
         CredentialAttempt? credential)
     {
         if (PeerHost is { } host)
-            ConfigurePeerSession(session, host);
+            session.OfferPeerRpc(host.Describe(this));
         using var handshakeTimeout = new CancellationTokenSource(
             _protocolOptions.HandshakeTimeout,
             _runtimeContext.TimeProvider);
@@ -275,6 +195,14 @@ internal sealed partial class SharpLinkClient
         var session = connection.Session;
         try
         {
+            if (session.TakeBootstrapRefresh() is { } refresh)
+            {
+                // Loop registration may still hold the topology gate. Let
+                // publication commit or roll back before looking up this exact
+                // session, and preserve wire order with later refresh frames.
+                await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+                HandleSessionRefreshRequest(session, refresh);
+            }
             await ProcessRequestLoop(connection, ct);
         }
         catch (Exception ex) when (IsExpectedCancellation(ex, ct))
@@ -290,6 +218,12 @@ internal sealed partial class SharpLinkClient
             HandleDisconnected(connection, IsTransportFault(ex)
                 ? CreateConnectionClosedException("Transport closed.", ex)
                 : ex);
+        }
+        finally
+        {
+            // A detached Peer is no longer in the topology that handles EOF.
+            // Wake its existing cleanup owner without disposing from the reader.
+            session.PeerTransport?.NotifyPhysicalReaderStopped();
         }
     }
 
@@ -320,7 +254,10 @@ internal sealed partial class SharpLinkClient
             compressionProviders,
             enableSessionRefresh: session.SupportsSessionRefreshReplacement,
             enableVersionCoordination: session.HandshakeVersionCoordinationPolicy != VersionCoordinationPolicy.Disabled,
-            enablePeerRpc: session.SupportsPeerRpc);
+            enablePeerRpc: session.SupportsPeerRpc,
+            enableBootstrapBindWindow: session.SupportsBootstrapBindWindow,
+            role: RpcSessionRole.Client,
+            requirePortableWireProfile: _protocolOptions.RequirePortableWireProfile);
         var handshakePreference = CaptureResponseCompressionPreference();
         var handshakeRequest = ProtocolV2Negotiator.CreateClientOffer(
             negotiationPolicy,
@@ -328,8 +265,7 @@ internal sealed partial class SharpLinkClient
             authPayload,
             handshakePreference.Generation,
             handshakePreference.Allowed);
-        var declarations = Volatile.Read(ref _handshakeBindings);
-        var offer = CreateHandshakeOffer(session, handshakeRequest, declarations);
+        var offer = CreateHandshakeOffer(session, handshakeRequest, out var declarations);
         await session.SendHandshakeRequestAndFlushAsync(handshakeRequest, _protocolOptions, ct, offer)
             .ConfigureAwait(false);
 
@@ -397,6 +333,18 @@ internal sealed partial class SharpLinkClient
                                 }
                             }
                         }
+                        else if (negotiated is not null && header.Type == ProtocolV2FrameType.GoAway)
+                        {
+                            handshakeException = ReadBootstrapGoAway(session, header.Flags, payload);
+                        }
+                        else if (negotiated is not null &&
+                            header.Type is ContractBindingWire.InventoryQuery or ContractBindingWire.Coordination)
+                        {
+                            // A 4.0 server can expose the authenticated peer before
+                            // queuing its initial manifest. Still require that manifest.
+                            session.MarkActive();
+                            await HandleServerVersionControlAsync(session, header, payload, ct).ConfigureAwait(false);
+                        }
                         else if (header.Type == ProtocolV2FrameType.ContractManifest)
                         {
                             if (negotiated is null || manifest is not null)
@@ -438,7 +386,21 @@ internal sealed partial class SharpLinkClient
             if (handshakeCompleted)
             {
                 if (handshakeException is null && offer.Desired.Length < declarations.Length)
-                    await BindOverflowAsync(session, manifest!, declarations, offer.Desired.Length, ct).ConfigureAwait(false);
+                {
+                    try
+                    {
+                        await BindOverflowAsync(session, manifest!, declarations, offer.Desired.Length, ct).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException error) when (!ct.IsCancellationRequested)
+                    {
+                        // A private Bind deadline or a failed transport ends this
+                        // dial. Only the outer handshake token can cancel it.
+                        handshakeException = session.PublishedFailure ??
+                            CreateConnectionClosedException("Connection closed during handshake binding.", error);
+                    }
+                }
+                if (handshakeException is null)
+                    VerifyRequiredHandshakeBindings(session, declarations);
                 if (handshakeException is SharpLinkException { Code: SharpLinkErrorCode.ProtocolViolation })
                     SharpLinkTelemetry.RecordProtocolFailure("client");
                 return handshakeException;
@@ -463,12 +425,17 @@ internal sealed partial class SharpLinkClient
         {
             ReadResult result = await reader.ReadAsync(ct);
             var buffer = result.Buffer;
+            var progress = connection.PeerReadProgress;
+            if (progress is not null && session.StreamManager.ActiveStreamCount < 2)
+                progress = null;
             try
             {
                 while (session.IsConnected &&
                        !ct.IsCancellationRequested &&
                        session.TryReadInboundFrame(ref buffer, _protocolOptions, out var header, out var payload))
                 {
+                    progress?.Report(header.Type == ProtocolV2FrameType.StreamData &&
+                        buffer.Length >= ProtocolV3Constants.HeaderBytes ? buffer.Length : 0);
                     SharpLinkTelemetry.RecordReceivedBytes(ProtocolV3Constants.HeaderBytes + payload.Length);
                     session.MarkActive();
                     session.EnsureInboundFrameAllowed(header.Type);
@@ -521,19 +488,14 @@ internal sealed partial class SharpLinkClient
                             case ContractBindingWire.TargetDeclarationReply:
                                 session.OnVersionTargetDeclarationReply(header.RequestId, payload);
                                 break;
-                            case ContractBindingWire.InventoryQuery:
-                                await HandleVersionInventoryAsync(session, header.RequestId,
-                                    ContractBindingWire.ReadInventoryQueryAuthority(payload), ct).ConfigureAwait(false);
+                            case ContractBindingWire.InventoryQuery or ContractBindingWire.Coordination:
+                                await HandleServerVersionControlAsync(session, header, payload, ct).ConfigureAwait(false);
                                 break;
                             case ContractBindingWire.InventoryReply:
                                 session.OnVersionInventoryReply(header.RequestId, payload);
                                 break;
                             case ContractBindingWire.Invalidated:
                                 session.OnPreparedBindingInvalidated(payload);
-                                break;
-                            case ContractBindingWire.Coordination:
-                                if (session.OnVersionCoordination(header.RequestId, payload, () => VersionCoordinationMode) is { } offer)
-                                    TrackFrameworkTask(offer, "NStudyOfferAdmission");
                                 break;
                             case ProtocolV2FrameType.ResponseCompressionPreferenceAck:
                                 session.ApplyResponseCompressionPreferenceAck(
@@ -560,7 +522,10 @@ internal sealed partial class SharpLinkClient
                                 {
                                     var dispatchTask = DispatchStreamChunkAsync(session, streamRequestId, payload);
                                     if (!dispatchTask.IsCompletedSuccessfully)
+                                    {
+                                        progress?.Report(0);
                                         await dispatchTask;
+                                    }
                                 }
                                 break;
                             case ProtocolV2FrameType.StreamComplete:
@@ -573,20 +538,23 @@ internal sealed partial class SharpLinkClient
                                     ProtocolV2PayloadCodec.ReadWindowUpdate(payload));
                                 break;
                             case ProtocolV2FrameType.GoAway:
-                                if (payload.Length < sizeof(ulong))
-                                    throw CreateProtocolViolationException("GoAway last accepted request ID is truncated.");
+                                var lastAccepted = ReadGoAwayBound(payload);
                                 var goAwayError = ProtocolV2PayloadCodec.ReadError(
                                     payload.Slice(sizeof(ulong)),
                                     header.Flags | ProtocolV2FrameFlags.Error,
                                     _protocolOptions.MaxErrorMessageBytes);
+                                var rejection = new SharpLinkException(goAwayError.Code, goAwayError.DetailCode, goAwayError.Message);
+                                var bounded = (session.NegotiatedCapabilities & ProtocolV2Capabilities.GoAwayRequestBound) != 0;
+                                if (bounded && lastAccepted != 0 &&
+                                    ((lastAccepted & 1) != 0) != (session.TransportRole == PeerTransportRole.Dialer))
+                                    throw CreateProtocolViolationException("GoAway has the wrong request ID parity.");
                                 MarkConnectionDraining(connection);
+                                // Older peers reported arrival order, which can fall
+                                // below the ID of a still-running accepted call.
+                                if (bounded)
+                                    connection.PendingCalls.ApplyGoAway(lastAccepted, rejection);
                                 using (BeginRequestLogScope(_logger, unchecked((long)header.RequestId)))
-                                    LogClientDisconnectedWithError(
-                                        _logger,
-                                        new SharpLinkException(
-                                            goAwayError.Code,
-                                            goAwayError.DetailCode,
-                                            goAwayError.Message));
+                                    LogClientDisconnectedWithError(_logger, rejection);
                                 break;
                             case ProtocolV2FrameType.HandshakeRequest:
                             case ProtocolV2FrameType.HandshakeResponse:
@@ -610,6 +578,7 @@ internal sealed partial class SharpLinkClient
             }
             finally
             {
+                progress?.Report(0);
                 try
                 {
                     reader.AdvanceTo(buffer.Start, buffer.End);
@@ -641,7 +610,6 @@ internal sealed partial class SharpLinkClient
         var timeProvider = _runtimeContext.TimeProvider;
         using var sessionScope = BeginSessionLogScope(_logger, session.Id);
         var lastPingTimestamp = timeProvider.GetTimestamp();
-        long previousIdleId = 0;
         var sendImmediately = true;
 
         while (!ct.IsCancellationRequested)
@@ -677,7 +645,7 @@ internal sealed partial class SharpLinkClient
 
             await session.SendPingWithBackpressureAsync(ct).ConfigureAwait(false);
             lastPingTimestamp = timeProvider.GetTimestamp();
-            previousIdleId = connection.PendingCalls.TrimIdlePageReserve(previousIdleId);
+            connection.PendingCalls.TrimIdlePageReserve();
             sendImmediately = false;
         }
     }
@@ -726,6 +694,14 @@ internal sealed partial class SharpLinkClient
 
         using var requestScope = BeginRequestLogScope(_logger, requestId);
         LogUnknownOrTimedOutResponse(_logger, suppressedCount);
+    }
+
+    private static ulong ReadGoAwayBound(ReadOnlySequence<byte> payload)
+    {
+        var reader = new SequenceReader<byte>(payload);
+        if (!reader.TryReadLittleEndian(out long lastAccepted))
+            throw CreateProtocolViolationException("GoAway last accepted request ID is truncated.");
+        return unchecked((ulong)lastAccepted);
     }
 
     private static long ReadMonotonicTimestamp(ReadOnlySequence<byte> payload)

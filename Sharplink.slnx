@@ -5,6 +5,7 @@
     <Project Path="src/SharpLink.Schema/SharpLink.Schema.csproj" />
     <Project Path="src/SharpLink.Interop.JsonRpc/SharpLink.Interop.JsonRpc.csproj" />
     <Project Path="src/SharpLink.DynamicClient/SharpLink.DynamicClient.csproj" />
+    <Project Path="src/SharpLink.DynamicClient.Emit/SharpLink.DynamicClient.Emit.csproj" />
     <Project Path="src/SharpLink.Cli/SharpLink.Cli.csproj" />
     <Project Path="test/SharpLink.DynamicClient.AotSmoke/SharpLink.DynamicClient.AotSmoke.csproj" />
     <Project Path="samples/JsonRpc.Gateway/JsonRpc.Gateway.csproj" />
@@ -52,6 +53,11 @@
     <Project Path="test/SharpLink.ChaosTests/SharpLink.ChaosTests.csproj" />
     <Project Path="test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj" />
     <Project Path="test/SharpLink.VersionInventorySmoke/SharpLink.VersionInventorySmoke.csproj" />
+    <Project Path="test/SharpLink.BreakingContracts/SharpLink.BreakingContracts.csproj" />
+    <Project Path="test/SharpLink.CanarySchemaAlias/SharpLink.CanarySchemaAlias.csproj" />
+    <Project Path="test/SharpLink.CanarySchemaPrimary/SharpLink.CanarySchemaPrimary.csproj" />
+    <Project Path="test/SharpLink.CanarySchemaV1/SharpLink.CanarySchemaV1.csproj" />
+    <Project Path="test/SharpLink.CanarySchemaV2/SharpLink.CanarySchemaV2.csproj" />
     <Project Path="test/SharpLink.ReplacementContracts/SharpLink.ReplacementContracts.csproj" />
     <Project Path="test/SharpLink.ReplacementServices/SharpLink.ReplacementServices.csproj" />
     <Project Path="test/SharpLink.DynamicContracts/SharpLink.DynamicContracts.csproj" />

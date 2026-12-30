@@ -99,7 +99,7 @@ public sealed class SharpLinkClientSessionRefreshReviewTests
         var endpoint = CreateEndpoint("dynamic", 6201);
         var resolver = new DelegateSharpLinkEndpointResolver(
             _ => ValueTask.FromResult(new SharpLinkEndpointSnapshot(1, [endpoint])),
-            TimeSpan.FromHours(1));
+            pollingInterval: TimeSpan.FromHours(1));
         await using var client = ClientBuilderTestHelper.BuildDynamic(
             resolver,
             _ => factory,
@@ -164,7 +164,7 @@ public sealed class SharpLinkClientSessionRefreshReviewTests
         var endpoint = CreateEndpoint("dynamic-disconnect", 6401);
         var resolver = new DelegateSharpLinkEndpointResolver(
             _ => ValueTask.FromResult(new SharpLinkEndpointSnapshot(1, [endpoint])),
-            TimeSpan.FromHours(1));
+            pollingInterval: TimeSpan.FromHours(1));
         await using var client = ClientBuilderTestHelper.BuildDynamic(
             resolver,
             _ => factory,

@@ -30,7 +30,7 @@ public sealed class SharpLinkClientRuntimeConnectionPoolSizingTests
                 () => client.ReadyConnectionCount == 3,
                 () => $"fixed pool did not grow to three connections; ready={client.ReadyConnectionCount}, connects={transport.ConnectCount}");
 
-            var snapshot = ((ISharpLinkClient)client).GetConnectionPoolSizingSnapshot();
+            var snapshot = control.GetConnectionPoolSizingSnapshot();
             Ensure(snapshot.Generation == 1 &&
                    snapshot.Kind == SharpLinkConnectionPoolSizingKind.FixedEndpoint &&
                    snapshot.MinConnections == 3 && snapshot.MaxConnections == 3,
@@ -142,7 +142,7 @@ public sealed class SharpLinkClientRuntimeConnectionPoolSizingTests
             await WaitUntilAsync(
                 () => client.ReadyConnectionCount == 2,
                 () => $"static cluster did not converge after active work drained; ready={client.ReadyConnectionCount}");
-            var snapshot = ((ISharpLinkClient)client).GetConnectionPoolSizingSnapshot();
+            var snapshot = ((ISharpLinkClientConnectionPoolSizingControl)client).GetConnectionPoolSizingSnapshot();
             Ensure(snapshot.MaxConnections == 2 && snapshot.MaxConnectionsPerEndpoint == 1,
                 "static cluster converged sizing snapshot");
         }
@@ -224,13 +224,14 @@ public sealed class SharpLinkClientRuntimeConnectionPoolSizingTests
     {
         var client = ClientBuilderTestHelper.Build(new SequenceClientTransportFactory());
         var runtime = (ISharpLinkClient)client;
+        var control = (ISharpLinkClientConnectionPoolSizingControl)runtime;
         try
         {
-            var initial = runtime.GetConnectionPoolSizingSnapshot();
+            var initial = control.GetConnectionPoolSizingSnapshot();
             Ensure(initial.Generation == 0, "initial sizing generation");
 
             EnsureThrows<ArgumentException>(() => runtime.UpdateFixedConnectionPoolSizing(2, 1).RequirePublished());
-            var afterInvalid = runtime.GetConnectionPoolSizingSnapshot();
+            var afterInvalid = control.GetConnectionPoolSizingSnapshot();
             Ensure(afterInvalid == initial, "invalid sizing candidate must not publish");
 
             Ensure(runtime.UpdateClusterConnectionPoolSizing(2, 1).FailureCode ==
@@ -239,7 +240,7 @@ public sealed class SharpLinkClientRuntimeConnectionPoolSizingTests
             await client.StopAsync();
             Ensure(runtime.UpdateFixedConnectionPoolSizing(1, 2).FailureCode ==
                    SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
-                   runtime.GetConnectionPoolSizingSnapshot() == initial,
+                   control.GetConnectionPoolSizingSnapshot() == initial,
                 "Stop must seal both sizing callers without changing the last generation");
         }
         finally
@@ -267,8 +268,9 @@ public sealed class SharpLinkClientRuntimeConnectionPoolSizingTests
         try
         {
             var runtime = (ISharpLinkClient)staticClient;
+            var control = (ISharpLinkClientConnectionPoolSizingControl)runtime;
             runtime.UpdateClusterConnectionPoolSizing(3, 1).RequirePublished();
-            var snapshot = runtime.GetConnectionPoolSizingSnapshot();
+            var snapshot = control.GetConnectionPoolSizingSnapshot();
             Ensure(snapshot.Generation == 1 &&
                    snapshot.Kind == SharpLinkConnectionPoolSizingKind.EndpointCluster &&
                    snapshot.MinConnections == 0 &&
@@ -279,7 +281,7 @@ public sealed class SharpLinkClientRuntimeConnectionPoolSizingTests
                    SharpLinkRuntimeConfigurationUpdateFailureCode.ModeConflict,
                 "cluster must reject fixed-only sizing without changing its generation");
             EnsureThrows<ArgumentException>(() => runtime.UpdateClusterConnectionPoolSizing(1, 1));
-            Ensure(runtime.GetConnectionPoolSizingSnapshot() == snapshot,
+            Ensure(control.GetConnectionPoolSizingSnapshot() == snapshot,
                 "cluster maximum below the Ready target is an invalid candidate, not a runtime result");
         }
         finally
@@ -300,8 +302,9 @@ public sealed class SharpLinkClientRuntimeConnectionPoolSizingTests
         try
         {
             var runtime = (ISharpLinkClient)dynamicClient;
+            var control = (ISharpLinkClientConnectionPoolSizingControl)runtime;
             runtime.UpdateClusterConnectionPoolSizing(2, 1).RequirePublished();
-            var snapshot = runtime.GetConnectionPoolSizingSnapshot();
+            var snapshot = control.GetConnectionPoolSizingSnapshot();
             Ensure(snapshot.Generation == 1 &&
                    snapshot.Kind == SharpLinkConnectionPoolSizingKind.EndpointCluster &&
                    snapshot.MaxConnections == 2 &&

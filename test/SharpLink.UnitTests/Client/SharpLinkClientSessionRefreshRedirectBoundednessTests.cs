@@ -42,7 +42,8 @@ public sealed class SharpLinkClientSessionRefreshRedirectBoundednessTests
         var spareFactory = new RepeatedRefreshTransportFactory();
         var endpoint = CreateEndpoint("budget-active", 7101);
         var resolver = new DelegateSharpLinkEndpointResolver(
-            _ => ValueTask.FromResult(new SharpLinkEndpointSnapshot(1, [endpoint])), TimeSpan.FromHours(1));
+            _ => ValueTask.FromResult(new SharpLinkEndpointSnapshot(1, [endpoint])),
+            pollingInterval: TimeSpan.FromHours(1));
         Action<SharpLinkClusterOptions> configure = options =>
         {
             options.MinReadyEndpoints = 1;
@@ -195,7 +196,7 @@ public sealed class SharpLinkClientSessionRefreshRedirectBoundednessTests
         var endpoint = CreateEndpoint("bounded-dynamic", 7001);
         var resolver = new DelegateSharpLinkEndpointResolver(
             _ => ValueTask.FromResult(new SharpLinkEndpointSnapshot(1, [endpoint])),
-            TimeSpan.FromHours(1));
+            pollingInterval: TimeSpan.FromHours(1));
         await using var client = ClientBuilderTestHelper.BuildDynamic(
             resolver,
             _ => factory,

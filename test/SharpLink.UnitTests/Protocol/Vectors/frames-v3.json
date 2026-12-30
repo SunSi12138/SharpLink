@@ -119,6 +119,22 @@
       "hex": "8af400024000000001000000000000000807060504030201ffeeddccbbaa9988807060504030201033221130554477468899aabbccddeeff1100000000000000eb32a4f8ffffffff1032547698badcfe"
     },
     {
+      "name": "bind-registered-fingerprint",
+      "type": 244,
+      "flags": 0,
+      "priority": 2,
+      "requestId": "1",
+      "payloadLength": 48,
+      "payload": {
+        "contractId": "72623859790382856",
+        "hashHigh": "9843086184167632639",
+        "hashLow": "1161981756646125696",
+        "requireRegisteredFingerprint": true,
+        "methods": []
+      },
+      "hex": "8af400023000000001000000000000000807060504030201ffeeddccbbaa99888070605040302010ffffffffffffffffffffffffffffffffffffffffffffff7f"
+    },
+    {
       "name": "bind-ack",
       "type": 245,
       "flags": 0,

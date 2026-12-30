@@ -125,7 +125,10 @@ public sealed class SharpLinkClientSupportSnapshotTests
         Ensure(connection.Resources.PendingRequestCapacity > 0, "pending request capacity");
         Ensure(connection.Resources.SendQueueLimitBytes > 0, "send queue limit");
         Ensure(connection.Resources.StreamLimit > 0, "stream limit");
-        Ensure(connection.Negotiation.ProtocolMajor == 2, "protocol major");
+        Ensure(connection.Negotiation.ProtocolMajor == 3 &&
+               root.GetProperty("topology").GetProperty("connections")[0].GetProperty("negotiation")
+                   .GetProperty("protocolMajor").GetInt32() == 3,
+            "both the snapshot and its schema-v2 JSON report wire protocol v3");
         Ensure(connection.Negotiation.ProtocolMinor is not null, "protocol minor negotiated");
         Ensure(snapshot.Resources.ReadyConnections == 1, "aggregate ready connection count");
         Ensure(snapshot.Resources.PendingRequests == 0, "aggregate pending requests");

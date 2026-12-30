@@ -29,7 +29,7 @@ internal static class ClientBuilderTestHelper
         ArgumentNullException.ThrowIfNull(endpoint);
         ArgumentNullException.ThrowIfNull(transport);
         var builder = CreateDefaultBuilder();
-        builder.UseEndpoint(endpoint, _ => transport);
+        builder.UseEndpoints([endpoint], _ => transport);
         configure?.Invoke(builder);
         return Materialize(builder);
     }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gate both 4.0 targets against signed NuGet 3.3.0. Retain review-only 2.0.3 evidence for 3.0.0 candidates."""
+"""Gate both 4.1 targets against signed NuGet 4.0.0. Retain review-only 2.0.3 evidence for 3.0.0 candidates."""
 
 import argparse
 from datetime import datetime, timezone
@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import runpy
 import subprocess
+import sys
 import tempfile
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -23,27 +24,19 @@ PACKAGES = reviewed["PACKAGES"]
 CANDIDATE_FRAMEWORKS = tuple(reviewed["FRAMEWORKS"])
 COMPARISON_FRAMEWORK = "net10.0"  # The only shipping target in the published 2.0.3 packages.
 # Keep the historical shipping set independent of newly introduced packages.
-PUBLISHED_PACKAGES = (
+HISTORICAL_PUBLISHED_PACKAGES = (
     "SharpLink.Abstractions", "SharpLink.Runtime", "SharpLink.Client", "SharpLink.Server",
     "SharpLink.Hosting", "SharpLink.Sdk", "SharpLink.Serializer.SharpPack", "SharpLink.Compression.Zstd",
 )
 PUBLISHED_VERSION = "2.0.3"  # Historical review only.
 HISTORICAL_CANDIDATE = "3.0.0"
-BASELINE = "3.3.0"
-REVIEWED_CANDIDATE = "4.0.0"
-NEW_PACKAGES = ("SharpLink.Schema", "SharpLink.DynamicClient", "SharpLink.Interop.JsonRpc")
+BASELINE = "4.0.0"
+REVIEWED_CANDIDATE = "4.1.0"
+PUBLISHED_PACKAGES = (*HISTORICAL_PUBLISHED_PACKAGES, "SharpLink.Schema", "SharpLink.DynamicClient",
+                      "SharpLink.Interop.JsonRpc")
+NEW_PACKAGES = ("SharpLink.DynamicClient.Emit",)
 HISTORICAL_PACKAGES = reviewed["LEGACY_PACKAGES"]
 
-# Reviewed breaking transitions in doc/migration.md, bound to BOTH complete surfaces.
-# Recreate a pair digest using transition_digest on the frozen and proposed UTF-8 files.
-# Ordinary additions still have to match the candidate inventory exactly.
-MAJOR_TRANSITIONS = {
-    "SharpLink.Abstractions.api.txt": "d44108832f7b4527a7c4c3525ce2a902fb9b880ccee233ae17b18365bb872fa7",
-    "SharpLink.Client.api.txt": "fca2f65b78599b1796a66e352b9ae099d59415b750d7350db18ce6da5ebee1b3",
-    "SharpLink.Hosting.api.txt": "1c4c0a1a6bd80d77b44e61395672fc6793a1177feaeb3ecab73fe4da46ef895f",
-    "SharpLink.Runtime.api.txt": "efe393b29ad6f2cda9f77ca6e2f81cb286fbd0cb26f4a940c557b9fad9179830",
-    "SharpLink.Server.api.txt": "45f1d94e39462af51055e54e092671ba6086a7e713779af481fd63e48171748e",
-}
 NUGET_SOURCE = "https://api.nuget.org/v3-flatcontainer"
 
 
@@ -51,8 +44,8 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def transition_digest(previous, current):
-    return sha256((previous + "\0" + current).encode("utf-8"))
+def published_packages(version):
+    return HISTORICAL_PUBLISHED_PACKAGES if version == PUBLISHED_VERSION else PUBLISHED_PACKAGES
 
 
 def candidate_packages(version):
@@ -144,6 +137,7 @@ def generate_inventory(assemblies, output, records, version, tool, expected_comm
 def write_differences(output, current_version, target=None):
     shipping = candidate_packages(current_version)
     previous_version = BASELINE if target else PUBLISHED_VERSION
+    previous = published_packages(previous_version)
     differences = output / "diffs"
     differences.mkdir()
     changed = []
@@ -160,8 +154,8 @@ def write_differences(output, current_version, target=None):
                  "each candidate target against the reviewed 3.0 API and SDK forwarder inventory.", ""]
     lines.extend(["| Assembly | Package status | API removed / added lines | Forwarders removed / added lines |",
                   "| --- | --- | ---: | ---: |"])
-    for package in sorted(set(PUBLISHED_PACKAGES) | set(shipping)):
-        added_package = package not in PUBLISHED_PACKAGES
+    for package in sorted(set(previous) | set(shipping)):
+        added_package = package not in previous
         removed_package = package not in shipping
         status = f"Added package (no {previous_version} release)" if added_package else "Removed package" if removed_package else "Existing package"
         counts = []
@@ -185,7 +179,7 @@ def write_differences(output, current_version, target=None):
                       "Each release's actual inventories are retained beside this report; no historical",
                       "inventory is fabricated for an added package. Its complete API and forwarders",
                       "are retained in candidate/ and represented as additions from /dev/null.", "",
-                      f"Scope: {len(PUBLISHED_PACKAGES)} published and {len(shipping)} candidate net10.0 shipping assemblies.",
+                      f"Scope: {len(previous)} published and {len(shipping)} candidate net10.0 shipping assemblies.",
                       "The SDK's analyzer implementation,",
                       "generated consumer compatibility, behavioral/wire compatibility, symbol classification,",
                       "and human approval of each breaking change remain separate release checks.", ""])
@@ -193,8 +187,151 @@ def write_differences(output, current_version, target=None):
     return changed
 
 
-def unreviewed_changes(output, frozen, candidate):
+def declarations(text):
+    """Read PublicApiGenerator's indented inventory, preserving complete declarations in file order."""
+    # Only a line containing a lone brace opens/closes a scope. Braces in
+    # attributes, default strings, properties and empty bodies are literal.
+    rows = text.splitlines()
+    stack = []
+    result = {}
+    index = 0
+    while index < len(rows):
+        if rows[index] == "" and len(rows) == 1:  # Empty SDK surface
+            break
+        if stack and rows[index] == "    " * (len(stack) - 1) + "}":
+            stack.pop()
+            index += 1
+            continue
+        start = index
+        prefix = "    " * len(stack)
+        while index < len(rows) and rows[index].startswith(prefix + "["):
+            index += 1
+        if index == len(rows) or not rows[index].startswith(prefix):
+            raise ValueError(f"Missing declaration at inventory line {start + 1}")
+        head = rows[index][len(prefix):]
+        if not head or head[0] in " {}\t":
+            raise ValueError(f"Unexpected declaration at inventory line {index + 1}")
+        index += 1
+        # Type and method constraints and wrapped constructor parameters
+        # are indented relative to the first line of their declaration.
+        while index < len(rows) and rows[index].startswith(prefix + " "):
+            index += 1
+        signature = "\n".join(row[len(prefix):] for row in rows[start:index])
+        opens = index < len(rows) and rows[index] == prefix + "{"
+        if opens:
+            index += 1
+
+        parent, scope = stack[-1] if stack else ("", "namespace")
+        if head.startswith("namespace ") and opens and not stack:
+            stack.append((head.removeprefix("namespace "), "namespace"))
+            continue
+        owner = parent
+        type_name = re.match(r"(?:public|protected)(?: \w+)*? (?:class|interface|struct|enum) "
+                             r"(@?\w+(?:<[^>]+>)?)(?= |$)", head)
+        delegate = re.match(r"(?:public|protected) delegate .+? (@?\w+(?:<[^>]+>)?)\(", head)
+        if type_name or delegate:
+            separator = "." if scope == "namespace" else "+"
+            owner = (parent + separator if parent else "") + (type_name or delegate)[1]
+            if not opens and not (delegate or re.search(r" \{ ?\}$", signature)):
+                raise ValueError(f"Missing body of {owner}")
+        elif head.startswith("extension(") and opens and scope == "type":
+            owner = parent + "::" + head
+        elif opens or scope == "namespace" or not signature.endswith((";", "}", ",")):
+            raise ValueError(f"Unsupported inventory declaration at line {start + 1}: {head}")
+        if opens:
+            stack.append((owner, "type"))
+        key = (owner, signature)
+        if key in result:
+            raise ValueError(f"Duplicate declaration in {owner}: {signature}")
+        result[key] = None
+    if stack:
+        raise ValueError(f"Unclosed inventory scope {stack[-1][0]}")
+    return result
+
+
+def removal_groups(old, new):
+    """Bind replacements (including a changed base list) to the removed signatures of that type."""
+    before, after = declarations(old), declarations(new)
+    if [key for key in before if key in after] != [key for key in after if key in before]:
+        raise ValueError("Retained API declarations changed order")
+    groups = {}
+    for owner, signature in before:
+        if (owner, signature) not in after:
+            groups.setdefault(owner, {"removed": [], "added": []})["removed"].append(signature)
+    for owner, signature in after:
+        if owner in groups and (owner, signature) not in before:
+            groups[owner]["added"].append(signature)
+    if not groups:
+        # Keep the original additive-only line check for all untouched surfaces.
+        remaining = iter(new.splitlines(keepends=True))
+        if not all(line in remaining for line in old.splitlines(keepends=True)):
+            raise ValueError("Non-additive change without a removed declaration")
+    return groups
+
+
+REMOVALS_FILE = "4.0.0-to-4.1.0.removals.json"
+
+
+def draft_removals(destination):
+    """Produce unapproved review input only. Never update the ledger or either inventory."""
+    destination = destination.resolve()
+    if destination.is_relative_to(ROOT.resolve()):
+        raise ValueError("Write the draft outside the checkout")
+    release_boundary(REVIEWED_CANDIDATE)
+    frozen = reviewed["read_inventory"](ROOT / "eng/public-api" / BASELINE, PUBLISHED_PACKAGES)
+    candidate = reviewed["read_inventory"](ROOT / "eng/public-api" / REVIEWED_CANDIDATE)
+    changes = []
+    for package in sorted(PUBLISHED_PACKAGES):
+        name = f"{package}.api.txt"
+        for owner, group in removal_groups(frozen[name], candidate[name]).items():
+            changes.append(dict(package=package, type=owner, **group, migration="", approved=False))
+    draft = dict(published=BASELINE, candidate=REVIEWED_CANDIDATE, changes=changes)
+    with destination.open("x", encoding="utf-8") as output:
+        json.dump(draft, output, ensure_ascii=False, indent=2)
+        output.write("\n")
+
+
+def unique_fields(entries):
+    obj = dict(entries)
+    if len(obj) != len(entries):
+        raise ValueError("Duplicate field in API removal ledger")
+    return obj
+
+
+def approved_removals(data, current_version):
+    ledger = json.loads(data, object_pairs_hook=unique_fields)
+    if (not isinstance(ledger, dict) or set(ledger) != {"published", "candidate", "changes"}
+            or (ledger["published"], ledger["candidate"]) != ("4.0.0", "4.1.0")
+            or (BASELINE, REVIEWED_CANDIDATE) != (ledger["published"], ledger["candidate"])
+            or not isinstance(ledger["changes"], list)
+            or (ledger["changes"] and current_version != ledger["candidate"])):
+        raise ValueError("Expected a 4.0.0 to 4.1.0 API removal ledger")
+    approvals = {}
+    for change in ledger["changes"]:
+        if (not isinstance(change, dict)
+                or set(change) != {"package", "type", "removed", "added", "migration", "approved"}
+                or change["approved"] is not True or not isinstance(change["migration"], str)
+                or not change["migration"].strip() or change["migration"].strip().lower() in {"todo", "tbd", "*"}
+                or change["package"] not in PUBLISHED_PACKAGES or not isinstance(change["type"], str)
+                or not change["type"].strip()):
+            raise ValueError(f"Invalid or unapproved API migration: {change!r}")
+        package, owner = change["package"], change["type"]
+        groups = approvals.setdefault(package, {})
+        if owner in groups:
+            raise ValueError(f"Duplicate API removal group: {package}/{owner}")
+        for field in ("removed", "added"):
+            values = change[field]
+            if (not isinstance(values, list) or (field == "removed" and not values)
+                    or not all(isinstance(item, str) and item.strip() for item in values)
+                    or len(set(values)) != len(values)):
+                raise ValueError(f"Invalid or duplicate {field} declarations: {package}/{owner}")
+        groups[owner] = {key: change[key] for key in ("removed", "added")}
+    return approvals
+
+
+def unreviewed_changes(output, frozen, candidate, approvals):
     unexpected = []
+    details = {}
     for package in sorted(PACKAGES):
         for suffix in ("api.txt", "forwarders.txt"):
             name = f"{package}.{suffix}"
@@ -204,18 +341,28 @@ def unreviewed_changes(output, frozen, candidate):
             new = (output / "candidate" / name).read_text(encoding="utf-8")
             if old != frozen.get(name, "") or new != candidate.get(name, ""):
                 unexpected.append(name)
-            elif old != new:
-                remaining = iter(new.splitlines(keepends=True))
-                additive = all(line in remaining for line in old.splitlines(keepends=True))
-                if suffix == "forwarders.txt" or (
-                        not additive and MAJOR_TRANSITIONS.get(name) != transition_digest(old, new)):
+            elif suffix == "forwarders.txt":
+                if old != new:
                     unexpected.append(name)
+            elif package in PUBLISHED_PACKAGES:
+                try:
+                    actual = removal_groups(old, new)
+                except ValueError as error:
+                    details[package] = {"error": str(error)}
+                    unexpected.append(name)
+                    continue
+                approved = approvals.get(package, {})
+                if actual or approved:
+                    details[package] = {"actual": actual, "approved": approved}
+                if actual != approved:
+                    unexpected.append(name)
+    (output / "removals.json").write_text(json.dumps(details, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return unexpected
 
 
 def download_published(staging, version):
     paths = {}
-    for package in PUBLISHED_PACKAGES:
+    for package in published_packages(version):
         filename = f"{package.lower()}.{version}.nupkg"
         source = f"{NUGET_SOURCE}/{package.lower()}/{version}/{filename}"
         path = staging / filename
@@ -238,7 +385,7 @@ def release_boundary(current_version):
         raise ValueError(f"Expected the reviewed candidate and published {BASELINE} source commit")
     if (sorted(PACKAGES) != sorted(PUBLISHED_PACKAGES + NEW_PACKAGES)
             or CANDIDATE_FRAMEWORKS != ("net10.0", "net11.0")):
-        raise ValueError("Expected eight historical and three new package IDs on both reviewed targets")
+        raise ValueError("Expected all reviewed published and candidate package IDs on both targets")
     return BASELINE, baseline["commit"]
 
 
@@ -283,6 +430,7 @@ def compare(packages, output, current_version, current_commit, tool):
         raise ValueError(f"Build eng/SharpLink.PublicApi in Release first: {tool}")
     published_version, published_commit = release_boundary(current_version)
     shipping = candidate_packages(current_version)
+    previous = published_packages(published_version)
     strict = published_version == BASELINE
     if strict:
         expected = {f"{package}.{current_version}.nupkg" for package in PACKAGES}
@@ -299,9 +447,9 @@ def compare(packages, output, current_version, current_commit, tool):
                       "candidate_version": current_version, "candidate_source_commit": current_commit,
                       "generator": "eng/SharpLink.PublicApi (PublicApiGenerator)",
                       "generator_sha256": sha256(tool.read_bytes()),
-                      "package_sets": {"published": list(PUBLISHED_PACKAGES), "candidate": list(shipping),
-                                       "added": sorted(set(shipping) - set(PUBLISHED_PACKAGES)),
-                                       "removed": sorted(set(PUBLISHED_PACKAGES) - set(shipping))},
+                      "package_sets": {"published": list(previous), "candidate": list(shipping),
+                                       "added": sorted(set(shipping) - set(previous)),
+                                       "removed": sorted(set(previous) - set(shipping))},
                       "packages": {}}
         for label, version, commit in (("candidate", current_version, current_commit),
                                        ("published", published_version, published_commit)):
@@ -312,7 +460,12 @@ def compare(packages, output, current_version, current_commit, tool):
             changes = {tfm: write_differences(report / tfm, current_version, tfm) for tfm in CANDIDATE_FRAMEWORKS}
             frozen = reviewed["read_inventory"](ROOT / "eng/public-api" / BASELINE, PUBLISHED_PACKAGES)
             candidate = reviewed["read_inventory"](ROOT / "eng/public-api" / REVIEWED_CANDIDATE)
-            unexpected = {tfm: unreviewed_changes(report / tfm, frozen, candidate) for tfm in CANDIDATE_FRAMEWORKS}
+            ledger = (ROOT / "eng/public-api" / REMOVALS_FILE).read_bytes()
+            approvals = approved_removals(ledger, current_version)
+            (report / REMOVALS_FILE).write_bytes(ledger)
+            provenance["removal_ledger_sha256"] = sha256(ledger)
+            unexpected = {tfm: unreviewed_changes(report / tfm, frozen, candidate, approvals)
+                          for tfm in CANDIDATE_FRAMEWORKS}
             provenance.update(published_source_commit=published_commit, changed_inventories=changes,
                               unreviewed_inventories=unexpected)
             lines = [f"# Published {published_version} → candidate {current_version}", "",
@@ -330,13 +483,19 @@ def compare(packages, output, current_version, current_commit, tool):
     if strict:
         if any(unexpected.values()):
             raise ValueError(f"Published API or forwarder drift: {unexpected}. Inspect {output}")
-        print(f"Verified eight signed {published_version} package APIs and forwarders against {current_version} on both targets.")
+        print(f"Verified {len(previous)} signed {published_version} package APIs and forwarders against {current_version} on both targets.")
     else:
         print(f"Recorded historical {published_version} API and forwarder inventories in {output}. Differences require human review.")
 
 
 def main():
+    if sys.argv[1:2] == ["--draft-removals"]:
+        parser = argparse.ArgumentParser(description=draft_removals.__doc__, allow_abbrev=False)
+        parser.add_argument("--draft-removals", type=Path, required=True, metavar="NEW_FILE")
+        draft_removals(parser.parse_args().draft_removals)
+        return
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.epilog = "Draft removal groups separately with --draft-removals NEW_FILE outside this checkout."
     parser.add_argument("packages", type=Path, help="Directory containing every candidate nupkg from the reviewed package inventory")
     parser.add_argument("--version", default=ET.parse(ROOT / "Directory.Build.props").findtext(".//VersionPrefix"))
     parser.add_argument("--current-commit", required=True, help="Full source SHA embedded in candidate nuspecs")

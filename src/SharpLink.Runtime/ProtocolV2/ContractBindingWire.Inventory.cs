@@ -73,6 +73,7 @@ internal static partial class ContractBindingWire
         var offset = InventoryHeaderBytes;
         foreach (var entry in snapshot.Entries)
         {
+            ValidateTarget(entry.Target);
             WriteContract(bytes[offset..], entry.Contract, entry.Hash);
             WriteTarget(bytes[(offset + 24)..], entry.Target);
             offset += InventoryEntryBytes;

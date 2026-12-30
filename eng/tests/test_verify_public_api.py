@@ -43,12 +43,12 @@ class PackedApiGateTests(unittest.TestCase):
             with patch("sys.argv", args), self.assertRaises(FileNotFoundError):
                 main()
             self.assertEqual(extract.call_args.args[1], "3.1.0")
-            for version in (None, "3.0.0", "3.3.0", "4.0.0"):
+            for version in (None, "3.0.0", "3.3.0", "4.0.0", "4.1.0"):
                 target = ["--baseline", str(script.parent / "public-api" / version)] if version else []
                 with self.subTest(baseline=version), patch("sys.argv", args + ["--update"] + target), \
                         patch("sys.stderr", new_callable=io.StringIO) as error, self.assertRaises(SystemExit):
                     main()
-                self.assertIn("published 3.0.0 baseline is frozen", error.getvalue())
+                self.assertIn("API baselines are frozen", error.getvalue())
             extract.assert_called_once()
 
     def test_json_rpc_inventory_uses_the_matching_aspnet_runtime(self):
@@ -75,7 +75,8 @@ class PackedApiGateTests(unittest.TestCase):
         self.compare(dict(self.inventory))
 
     def test_net11_only_api_and_forwarder_drift_fail(self):
-        for name in ("SharpLink.Runtime.api.txt", "SharpLink.Interop.JsonRpc.api.txt", FORWARDERS):
+        for name in ("SharpLink.Runtime.api.txt", "SharpLink.Interop.JsonRpc.api.txt",
+                     "SharpLink.DynamicClient.Emit.api.txt", FORWARDERS):
             with self.subTest(name=name):
                 with self.assertRaisesRegex(ValueError, "Unreviewed public API"):
                     self.compare(self.inventory | {name: "Changed\n"})
@@ -129,18 +130,19 @@ class PackedApiGateTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 check(row | change)
 
-    def test_new_libraries_allow_only_the_json_rpc_integration_test_grant_on_both_targets(self):
+    def test_optional_libraries_allow_only_reviewed_grants_on_both_targets(self):
         commit, digest = "a" * 40, "b" * 64
-        expected = {"SharpLink.Schema": [], "SharpLink.DynamicClient": [],
+        expected = {"SharpLink.Schema": [], "SharpLink.DynamicClient.Emit": [],
+                    "SharpLink.DynamicClient": ["SharpLink.DynamicClient.Emit"],
                     "SharpLink.Interop.JsonRpc": ["SharpLink.IntegrationTests"]}
         self.assertEqual(set(expected), set(PACKAGES) - set(TOOLS["LEGACY_PACKAGES"]))
         for assembly, friends in expected.items():
             for tfm in ("net10.0", "net11.0"):
                 with self.subTest(assembly=assembly, tfm=tfm):
-                    row = dict(Name=assembly, Version="4.0.0.0", InformationalVersion=f"4.0.0+{commit}",
+                    row = dict(Name=assembly, Version="4.1.0.0", InformationalVersion=f"4.1.0+{commit}",
                                ModuleVersionId="5e67b9c7-2c70-4188-8a1d-9911908932e0", Sha256=digest,
                                TargetFramework=f".NETCoreApp,Version=v{tfm[3:]}", Grants=friends, Forwarders=[])
-                    args = (assembly, tfm, "4.0.0", commit, digest)
+                    args = (assembly, tfm, "4.1.0", commit, digest)
                     validate = TOOLS["validate_metadata"]
                     validate(row, *args)
                     wrong = [] if friends else ["SharpLink.IntegrationTests"]
@@ -150,9 +152,21 @@ class PackedApiGateTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "forwarder"):
                         validate(row | {"Forwarders": ["Example -> SharpLink.Abstractions"]}, *args)
 
+    def test_4_0_dynamic_client_grants_no_emit_access(self):
+        commit, digest = "a" * 40, "b" * 64
+        for tfm in ("net10.0", "net11.0"):
+            row = dict(Name="SharpLink.DynamicClient", Version="4.0.0.0", InformationalVersion=f"4.0.0+{commit}",
+                       ModuleVersionId="5e67b9c7-2c70-4188-8a1d-9911908932e0", Sha256=digest,
+                       TargetFramework=f".NETCoreApp,Version=v{tfm[3:]}", Grants=[], Forwarders=[])
+            args = (row["Name"], tfm, "4.0.0", commit, digest)
+            TOOLS["validate_metadata"](row, *args)
+            with self.assertRaisesRegex(ValueError, "friend"):
+                TOOLS["validate_metadata"](row | {"Grants": ["SharpLink.DynamicClient.Emit"]}, *args)
+
     def test_4_0_friend_changes_are_scoped_to_the_new_line(self):
         commit, digest = "a" * 40, "b" * 64
-        for version, grants in (("3.3.0", TOOLS["LEGACY_FRIENDS"]), ("4.0.0", TOOLS["FRIENDS"])):
+        for version, grants in (("3.3.0", TOOLS["LEGACY_FRIENDS"]), ("4.0.0", TOOLS["V40_FRIENDS"]),
+                                ("4.1.0", TOOLS["FRIENDS"])):
             for name in ("Abstractions", "Client", "Server"):
                 with self.subTest(version=version, assembly=name):
                     assembly = "SharpLink." + name
@@ -171,9 +185,9 @@ class PackedApiGateTests(unittest.TestCase):
 
 
 class BuildArchiveTests(unittest.TestCase):
-    version = "4.0.0"
-    assembly_count = 23
-    package_files = 22
+    version = "4.1.0"
+    assembly_count = 25
+    package_files = 24
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -239,6 +253,12 @@ class BuildArchiveTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "closure mismatch"):
             self.capture()
         self.assertFalse(self.output.exists())
+
+
+class V40BuildArchiveTests(BuildArchiveTests):
+    version = "4.0.0"
+    assembly_count = 23
+    package_files = 22
 
 
 class LegacyBuildArchiveTests(BuildArchiveTests):

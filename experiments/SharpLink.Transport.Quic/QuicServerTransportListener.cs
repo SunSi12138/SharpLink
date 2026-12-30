@@ -6,9 +6,10 @@ namespace SharpLink.Transport.Quic;
 public sealed class QuicServerTransportListener : IServerTransportListener
 {
     private const int SessionLimitPerConnection = 64;
-    private readonly Channel<QuicSessionConnection> _ready =
-        Channel.CreateBounded<QuicSessionConnection>(SessionLimitPerConnection);
+    private readonly Channel<ITransportConnection> _ready =
+        Channel.CreateBounded<ITransportConnection>(SessionLimitPerConnection);
     private readonly QuicListener _listener;
+    private readonly bool _lanes;
     private readonly CancellationTokenSource _stop = new();
     private readonly Lock _disposeGate = new();
     private readonly Task _acceptLoop;
@@ -16,9 +17,10 @@ public sealed class QuicServerTransportListener : IServerTransportListener
     private int _accepted;
     private int _rejected;
 
-    private QuicServerTransportListener(QuicListener listener, int maxPhysicalConnections)
+    private QuicServerTransportListener(QuicListener listener, int maxPhysicalConnections, bool lanes)
     {
         _listener = listener;
+        _lanes = lanes;
         LocalEndPoint = listener.LocalEndPoint;
         _acceptLoop = AcceptConnectionsAsync(maxPhysicalConnections, _stop.Token);
     }
@@ -35,9 +37,20 @@ public sealed class QuicServerTransportListener : IServerTransportListener
     /// <paramref name="maxPhysicalConnections"/> (1–256) bounds active connections and sets the separate
     /// listen backlog. When full, new peers wait for a slot even if TLS has completed.
     /// </remarks>
-    public static async ValueTask<QuicServerTransportListener> ListenAsync(
+    public static ValueTask<QuicServerTransportListener> ListenAsync(
         IPEndPoint endpoint, X509Certificate2 certificate, CancellationToken cancellationToken = default,
         QuicReceiveWindowSizes? initialWindows = null, int maxPhysicalConnections = 16)
+        => ListenCoreAsync(endpoint, certificate, cancellationToken, initialWindows, maxPhysicalConnections, lanes: false);
+
+    /// <summary>Accept only the experimental four-stream ALPN, with one session per physical connection.</summary>
+    public static ValueTask<QuicServerTransportListener> ListenLanesAsync(
+        IPEndPoint endpoint, X509Certificate2 certificate, CancellationToken cancellationToken = default,
+        QuicReceiveWindowSizes? initialWindows = null, int maxPhysicalConnections = 16)
+        => ListenCoreAsync(endpoint, certificate, cancellationToken, initialWindows, maxPhysicalConnections, lanes: true);
+
+    private static async ValueTask<QuicServerTransportListener> ListenCoreAsync(
+        IPEndPoint endpoint, X509Certificate2 certificate, CancellationToken cancellationToken,
+        QuicReceiveWindowSizes? initialWindows, int maxPhysicalConnections, bool lanes)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
         ArgumentNullException.ThrowIfNull(certificate);
@@ -48,28 +61,29 @@ public sealed class QuicServerTransportListener : IServerTransportListener
         if (!QuicListener.IsSupported)
             throw new PlatformNotSupportedException("QUIC requires MsQuic and TLS 1.3.");
 
+        var protocol = lanes ? QuicLaneConnection.Protocol : QuicTransport.Protocol;
         var listener = await QuicListener.ListenAsync(new QuicListenerOptions
         {
             ListenEndPoint = endpoint,
             ListenBacklog = maxPhysicalConnections,
-            ApplicationProtocols = [QuicTransport.Protocol],
+            ApplicationProtocols = [protocol],
             ConnectionOptionsCallback = (_, _, _) => ValueTask.FromResult(new QuicServerConnectionOptions
             {
                 DefaultCloseErrorCode = 0,
                 DefaultStreamErrorCode = QuicTransport.StreamError,
                 InitialReceiveWindowSizes = initialWindows ?? new(),
-                MaxInboundBidirectionalStreams = SessionLimitPerConnection,
+                MaxInboundBidirectionalStreams = lanes ? QuicLaneStream.LaneCount : SessionLimitPerConnection,
                 MaxInboundUnidirectionalStreams = 0,
                 HandshakeTimeout = QuicTransport.HandshakeTimeout,
                 IdleTimeout = QuicTransport.IdleTimeout,
                 ServerAuthenticationOptions = new SslServerAuthenticationOptions
                 {
                     ServerCertificate = certificate,
-                    ApplicationProtocols = [QuicTransport.Protocol]
+                    ApplicationProtocols = [protocol]
                 }
             })
         }, cancellationToken).ConfigureAwait(false);
-        return new QuicServerTransportListener(listener, maxPhysicalConnections);
+        return new QuicServerTransportListener(listener, maxPhysicalConnections, lanes);
     }
 
     public async ValueTask<ITransportConnection> AcceptAsync(CancellationToken cancellationToken = default)
@@ -121,6 +135,11 @@ public sealed class QuicServerTransportListener : IServerTransportListener
     {
         try
         {
+            if (_lanes)
+            {
+                await ReceiveLanesAsync(connection, token).ConfigureAwait(false);
+                return;
+            }
             await using var shared = new SharedConnection(connection);
             QuicTransport.Verify(connection);
             Interlocked.Increment(ref _accepted);
@@ -150,6 +169,38 @@ public sealed class QuicServerTransportListener : IServerTransportListener
         {
             await HandleFailureAsync(ex, token).ConfigureAwait(false);
         }
+    }
+
+    private async Task ReceiveLanesAsync(QuicConnection connection, CancellationToken token)
+    {
+        QuicLaneConnection session;
+        try
+        {
+            using var attempt = CancellationTokenSource.CreateLinkedTokenSource(token);
+            attempt.CancelAfter(QuicTransport.HandshakeTimeout);
+            session = await QuicLaneConnection.BindAsync(connection, client: false, attempt.Token)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is EndOfStreamException or InvalidDataException ||
+            ex is OperationCanceledException && !token.IsCancellationRequested)
+        {
+            // Invalid or incomplete prefaces consume only this peer's admission slot.
+            Interlocked.Increment(ref _rejected);
+            return;
+        }
+        Interlocked.Increment(ref _accepted);
+        try
+        {
+            await _ready.Writer.WriteAsync(session, token).ConfigureAwait(false);
+        }
+        catch
+        {
+            await session.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+        // Bound the number of live physical connections without taking ownership
+        // back from the channel or preempting a handed-off session during shutdown.
+        await session.Closed.WaitAsync(token).ConfigureAwait(false);
     }
 
     private Task HandleFailureAsync(Exception error, CancellationToken token)

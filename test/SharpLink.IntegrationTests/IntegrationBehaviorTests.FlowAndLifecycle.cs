@@ -480,10 +480,18 @@ public partial class IntegrationBehaviorTests
         try
         {
             await TestService.WaitForBlockingAddStartedAsync().WaitAsync(TimeSpan.FromSeconds(3));
-            var stopTask = harness.DisposeServerOnlyAsync(TimeSpan.FromSeconds(2)).AsTask();
+            Ensure(harness.Client.GetVersionConnections().Single().TryGetConnection(out var peer) &&
+                (peer.Session.NegotiatedCapabilities & ProtocolV2Capabilities.GoAwayRequestBound) != 0,
+                "both physical endpoints negotiated the GoAway request bound");
+            // Hold a real registration between request ID assignment and publication.
+            // The listener has accepted the lower ID and cannot know about this one.
+            var beyond = peer.PendingCalls.Rent<int>(out _).AsValueTask().AsTask();
+            var stopTask = harness.DisposeServerOnlyAsync(TimeSpan.FromSeconds(5)).AsTask();
             await WaitUntilAsync(() => harness.Client.GetReadinessSnapshot() is
             { ClusterState: SharpLinkClusterState.Reconnecting, ReadyConnections: 0 });
 
+            await EnsureThrowsSharpLinkFast(beyond, "request above GoAway bound", SharpLinkErrorCode.Unavailable);
+            Ensure(!acceptedCall.IsCompleted && !stopTask.IsCompleted, "the accepted request still owns its response");
             await EnsureThrowsSharpLinkFast(
                 svc.AddAsync(1, 1).AsTask(),
                 "new call after GoAway",

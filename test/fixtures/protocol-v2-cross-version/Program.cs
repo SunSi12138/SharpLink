@@ -116,6 +116,9 @@ public static class Program
             await proxy.PrepareAsync(TimeSpan.FromSeconds(5), timeout.Token).ConfigureAwait(false);
             var service = proxy.Service;
 #else
+            var connections = client.GetDiagnosticSnapshot().Topology.Connections;
+            var capabilities = connections.Select(connection => connection.Negotiation.Capabilities).Distinct().Single();
+            Console.WriteLine($"CAPABILITIES {capabilities}");
             var service = client.GetProxy<ICrossVersionService>();
 #endif
             var result = await service.AddAsync(20, 22).ConfigureAwait(false);

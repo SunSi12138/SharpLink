@@ -50,6 +50,8 @@ public interface ISharpLinkMultiClusterClient : IAsyncDisposable
 
     /// <summary>Attempts to capture the current status values for a configured cluster slot.</summary>
     /// <remarks>
+    /// Both values come from one selected child. A replacement cannot mix two children in one result.
+    /// Connectivity and local readiness are separate observations and may change after the query.
     /// Built-in SharpLink coordinators return <see langword="false"/> for a valid cluster key that is not currently
     /// configured, including one concurrently removed before the lookup. Invalid or default keys remain programmer
     /// errors and throw <see cref="ArgumentException"/>. Implementations must distinguish an absent slot from an invalid key.
@@ -59,12 +61,6 @@ public interface ISharpLinkMultiClusterClient : IAsyncDisposable
     /// <returns><see langword="true"/> when the cluster is currently configured; otherwise <see langword="false"/>.</returns>
     /// <exception cref="ArgumentException"><paramref name="cluster"/> is the default or otherwise invalid.</exception>
     bool TryGetClusterStatus(SharpLinkClusterKey cluster, out SharpLinkClusterStatusSnapshot status);
-
-    /// <summary>Gets the connectivity state of one configured cluster runtime.</summary>
-    SharpLinkClusterState GetClusterRuntimeState(SharpLinkClusterKey cluster);
-
-    /// <summary>Gets the readiness of one configured cluster slot.</summary>
-    SharpLinkReadinessState GetClusterReadiness(SharpLinkClusterKey cluster);
 
     /// <summary>Runs a health check only against the specified cluster slot.</summary>
     ValueTask<SharpLinkHealthCheckResult> CheckHealthAsync(

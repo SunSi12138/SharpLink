@@ -1,5 +1,82 @@
 # SharpLink 迁移指南
 
+## 从 4.0 升级到 4.1
+
+**4.1.0 改变了公共 .NET API。** 升级时先调整应用代码，将同一进程中的 SharpLink 包统一到 4.1.0，再重建契约、代理、插件与宿主。下表列出常见调用的替换方式。[按程序集和声明类型列出的完整变更](../eng/public-api/4.0.0-to-4.1.0.removals.json)可用于核对自定义组件。
+
+### 应用代码
+
+| 原有调用 | 4.1 写法 |
+| --- | --- |
+| 直接构造客户端、多集群或服务端 Builder | 调用对应类型的 `Create()`。只需传递构建函数时，可用 `Func<ISharpLinkServer>` 代替 `ISharpLinkServerBuilder` |
+| `UseEndpoint(endpoint, factory)` | 调用 `UseEndpoints([endpoint], factory)`，多个地址传同一组端点 |
+| `new DelegateSharpLinkEndpointResolver(resolve, interval)` | 指定轮询间隔时改用 `new DelegateSharpLinkEndpointResolver(resolve, pollingInterval: interval)`。连续监听仍传入 `watch` 委托。省略它或传 `null` 时使用轮询 |
+| `ListenOn(address)` / `ListenOnLoopback()` / `ListenOnAnyAddress()` | 用 `UseTcp(port)` 监听环回。其他地址用 `UseTcp(port, address)`。自行提供 `SocketServerTransportListener` 时，构造时传入最终地址，避免再次绑定端口。跨主机使用 [TLS](security.md) |
+| `UseTcp(port, address).UseTls(tlsOptions, timeout)` | 改用 `UseTcp(port, tlsOptions, address, tlsHandshakeTimeout: timeout)`。监听环回时可省略 `address`。外部 `SocketServerTransportListener` 在构造时传入 `tlsOptions` 和 `tlsHandshakeTimeout`，不能对已创建的明文监听器追加 TLS |
+| 同时排除和显式注册同一服务 | `Build()` 会拒绝冲突的配置。要启用该契约，调用 `EnableService<TContract>()` 撤销排除。要排除它，移除相应的注册。如果移除最后一处 `AddService` 后仍需限制为显式注册，调用 `DisableAutomaticServiceRegistration()`。请在[构建之前](hosting-and-services.md#自动服务注册)处理冲突 |
+| `UpdateRetryPolicy(options)` | 内置重试改为 `UpdateRetry(options)`。自定义策略仍用 `UpdateRetryPolicy(policy)` 或 `UpdateRetryPolicy(policy, limits)`。同时实现两个接口的对象也按所选方法确定角色。实现 `ISharpLinkClientRetryControl` 的第三方客户端请同步更名 |
+| `UseRetry(policy)` | 自定义策略用 `UseRetryPolicy(policy)`。内置重试用 `UseRetry()` 或传入配置委托。`UseRetry(null)` 也会启用内置策略。按条件启用时，请把整个调用放在条件分支内。反向调用用 `UsePeerRetry()` 或传入配置委托 |
+| `OnPeerConnected(Action<IPeerSession>)` | 同步通知在末尾返回 `ValueTask.CompletedTask`。返回 `ValueTask` 的方法可直接传入。若 `RegisterAsync` 返回 `Task`，原来的 `peer => RegisterAsync(peer)` 会丢弃任务。改用 `OnPeerConnected(async peer => await RegisterAsync(peer))`，让监听端等待通知并处理失败 |
+| `GetClusterRuntimeState(key)` 和 `GetClusterReadiness(key)` | 先检查 `TryGetClusterStatus(key, out var status)`。返回 `true` 时读取 `status.RuntimeState` 与 `status.Readiness`，找不到集群时返回 `false` |
+| `PublishDesiredSessionAsync` | 等待 `TryPublishDesiredSessionAsync`，成功后读取 `Snapshot`，否则检查 `FailureCode`。参数无效、调用方取消仍会抛出异常 |
+| `RpcSessionFlushOptions` | 要沿用旧的显式 `Default`，调用 `UseRpcSessionFlush(16 * 1024, TimeSpan.FromMilliseconds(1))`。省略配置时，运行时按配置档选择策略，不启用显式定时批处理。字节阈值和最大延迟都必须为正，构建器和在线更新都会验证 |
+| 在 Abstractions 中引用 `SharpLinkContractSchema`、`Schema*Descriptor` 或校验选项 | 添加 `SharpLink.Schema` 包并导入 `SharpLink.Schema`。只声明契约和 `[SharpLinkDiscoverable]` 的项目仍可只引用 SDK |
+| `SharpLinkServerInvocationContext.ConnectionId` | 读取继承的 `SessionId`。认证和准入上下文自己的 `ConnectionId` 不变 |
+| 预分配 JSON-RPC 回调 ID | 通过网关发起回调。网关统一分配并匹配回调 ID |
+
+原先把无参 `UseRetry` 或双参数 `AddCluster` 作为方法组传给委托的地方，改用 lambda 显式调用，例如 `Func<SharpLinkClientBuilder> enable = () => builder.UseRetry();`。直接调用仍可省略配置委托。
+
+`SharpLinkMultiClusterClientBuilder.Configure` 在回调正常返回时保存一份配置副本。请在回调内完成修改。后续调整时再次调用 `Configure`，不要修改此前回调留下的引用。开始构建后或释放后，构建器将拒绝继续设置选项。预检失败并恢复可编辑状态后可以重试。
+
+如果在配置阶段创建了传输资源，请用 `using` 保留构建器直到构建完成。注册 [Generic Host](hosting-and-services.md) 时，作用域要覆盖宿主启动。宿主从未启动时，容器可能根本没有创建负责清理的托管服务。释放构建器只回收尚未交付的资源。
+
+### 可选能力与自定义端点
+
+普通业务调用仍用 `client.GetProxy<T>()`。动态加载程序集、读取运行时配置或修改拦截器时，先检查端点是否提供对应能力。自定义包装器只实现它实际支持的接口。例如，需要在服务端注册动态模块时，可以这样验证能力。
+
+```csharp
+using System.Reflection;
+using SharpLink.Abstractions;
+using SharpLink.Abstractions.Capabilities;
+
+static SharpLinkAssemblyRegistrationResult Register(ISharpLinkServer server, Assembly assembly)
+{
+    if (server is not ISharpLinkAssemblyRegistry modules)
+        throw new NotSupportedException("This server does not support dynamic modules.");
+
+    return modules.RegisterAssembly(assembly);
+}
+```
+
+- `ISharpLinkAssemblyRegistry` 位于 `SharpLink.Abstractions.Capabilities`。客户端和服务端都可以提供。多集群仍按集群键管理程序集。外部实现用 `SharpLinkAssemblyRegistrationResult.Success()` 报告发布成功，用 `Failure(error)` 返回拒绝原因。
+- 在同一命名空间中，通过 `ISharpLinkTypedInterceptorRegistryProvider.TypedInterceptors` 获取现有注册表。只含 Around 的整链可通过两端共用的 `ISharpLinkInterceptorReplacementControl.TryReplaceInterceptors` 替换。含请求、响应转换或逐消息钩子的链要用注册表的 `Replace(registrations)`。只更新一个注册并保留 ID 时用 `Replace(id, registration)`。端点关闭后仍可读快照，直接编辑会失败。
+- 客户端的重连、心跳、超时、重试、准入及熔断快照通过各自的 `ISharpLinkClient…Control` 能力读取。连接池容量用 `SharpLink.Client.ISharpLinkClientConnectionPoolSizingControl`，端点选择策略用 `TryGetEndpointSelectionPolicySnapshot`。服务端期望配置从 `ISharpLinkServerDesiredSessionControl.DesiredSession` 读取。两端读取遥测详情和发送刷新快照时，分别检查 `ISharpLinkTelemetryDetailControl` 与 `SharpLink.Runtime.ISharpLinkRpcSessionFlushControl`。
+- 手写 Stub 在 `TryPrepareMethod` 返回的完整描述符中声明 `ContractId`、`MethodId` 和方法特征。移除 `IRpcStub.InterfaceHash`。读取 `RpcMethodDescriptor` 的具名属性，旧的九项和十项解构均遗漏取消能力。查找生成 Codec 时向 `RpcGeneratedCodecResolver.GetProvider` 传入契约所属程序集。
+- 自行封装 ACK 时，用 `SharpLinkNoResponse` 代替中间占位字节，调用 `ReadCompletionAsync` 和 `WriteCompletionAsync`。手写服务端 Stub 若需要拦截响应消息，使用本次调用的 `entryDeadline.InterceptResponseMessages(source, in method, cancellationToken)`。
+- 内建多集群协调器仍会读取生成的路由目录。外部工具不再能枚举整个进程的目录，需要自行持有路由声明或清单。
+
+### 分批部署
+
+两版使用 Protocol v3 和 Generated API 6。保留原有契约和线格式的生成代理可分批升级。先在少量实例上验证双向调用、发现权限、重连和在途流排空。使用动态 Schema 视图时先升级服务端，再启用 4.1 的精确绑定。
+
+| 使用场景 | 升级与回滚要点 |
+| --- | --- |
+| 4.0 和 4.1 混跑 | [握手](protocol-v3.md)只启用双方支持的可选能力。旧端仍使用原有的 Schema 和 GoAway 布局。保持兼容模式，等两端都升级后再要求[严格可移植模式](portable-wire-profile.md)。 |
+| 跨语言数据 | 新契约可使用 [PortableTimestamp 和 PortableUuid](portable-scalars.md)。改动原契约的字段类型会改变线格式，需并行提供旧契约，直到旧调用方全部退出。 |
+| 大量契约 | 双方启用有序补绑窗口时，普通 TCP、TLS 或 UDS 连接可在就绪前成批补绑。混合版本沿用串行方式。仅在所有目标都能接收更大握手帧时才提高 [`KnownPeerHandshakeFramePayloadBytes`](limits-and-tuning.md)。 |
+| 多连接均衡 | 启用 `BalancePreparedEndpoints` 并按需绑定时，在握手中已获同一契约授权的新连接就绪后可直接参与选路。严格代理和手动 `PrepareAsync` 的代理保留原准备快照。 |
+| 连接替换 | [WaitForReconnect](client-reconnect-policy.md#等待替代连接) 默认关闭。启用后，自动绑定等待替代连接也消耗原始调用预算。已发送的请求和已打开的流不会迁移。 |
+| 双向调用 | [协商成功的 Peer](peer-rpc.md) 默认将剩余时间用于重入调用。需要单独计算调用超时时，在相应端点设置 `UsePeerDeadlinePropagation(false)`。取消令牌和元数据仍需显式传递。 |
+| 多端点进程 | [共享运行时](shared-runtime-context.md)由应用或宿主容器管理。先停用所有使用它的端点，再释放共享资源。未指定上下文的端点保持各自独立。 |
+| 同连接灰度 | [候选注册](generation-lifecycle.md)会检查新服务能否读旧请求、旧调用方能否读新响应。即使方法签名没有变化，也要核对嵌套字段和集合元素的可空性。 |
+| 动态契约发现 | 短名与全局命名空间中的同名契约冲突时，请改用契约 ID。向动态客户端传入不可变数组时，用 [`{"$default":true}`](schema-dynamic-client.md#区分不可变数组的默认值和空值) 表示默认值，空数组仍使用 `[]`，空字节序列使用空的 Base64 字符串。 |
+| 动态调用 | 可继续使用[解释型客户端](schema-dynamic-client.md)。[Emit](dynamic-client-emit.md) 是独立的 JIT 扩展，NativeAOT 项目保留解释型路径。 |
+| JSON-RPC | 升级使用标准输入输出的工具时，检查[自省授权](json-rpc.md)。4.1 默认拒绝匿名自省。若操作系统已限制管道两端，可显式设定 `TrustStdioForSchemaIntrospection = true`。网络入口的认证要求保持不变。 |
+
+**长流和滚动停机。** 混跑期间，先从服务发现摘除待停实例，停止向相关连接发起新调用、按需补绑、库存查询和版本协调。等在途控制操作与业务流结束，核对已启动的换代结果后再停机。可以提前准备要用的契约。4.0 服务端可能拒绝在停机边界到达的补绑请求，4.0 客户端也可能在补绑超时后关闭连接。若[版本审批](coordinated-version-change.md)尚未结束，任一端仍在用 4.0 时，停机也可能在宽限期内中断同一物理连接上的其他流。双方升级到 4.1 后，[排空期的回执处理](limits-and-tuning.md)会隔离这些控制操作。网络中断或超出优雅停机时限仍可能终止流。
+
+回滚时，先停止使用依赖新契约或必需能力的流量，撤销两端的严格模式要求。等新调用和在途流排空后，按端点恢复完整的 4.0 应用、配置和插件。保留新建的契约版本供仍在访问它的实例使用，待这些调用方回退后再撤下。
+
 ## 从 3.x 升级到 4.0
 
 **3.x 和 4.0 需要分组部署。** 先在独立地址上部署一组 4.0 客户端和服务端，再把业务流量逐步切到新组。保留原来的 3.x 组用于回滚。4.0 的同连接双代灰度适用于已经运行 4.0 的服务，不能用来跨越这次主版本升级。
@@ -124,7 +201,11 @@ dialer.AddService<IOrderEvents>(events)
 listener.EnablePeerRpc()
     .AddService<IOrders>(ordersService)
     .UsePeerAuthenticator(listenerCredentials)
-    .OnPeerConnected(peer => { Console.WriteLine(peer.SessionId); });
+    .OnPeerConnected(peer =>
+    {
+        Console.WriteLine(peer.SessionId);
+        return ValueTask.CompletedTask;
+    });
 ```
 
 启用 Peer 或使用监听端的 `AddService` 会关闭自动服务注册。逐一列出允许调用的服务，并由应用负责释放传入的实例。正反向认证和授权分别配置。不要把正向调用的身份或权限直接授予回调。可用 `UsePeerAdmissionControl` 和 `AddPeerInterceptor` 限制拨号端接收的反向调用。
@@ -147,9 +228,13 @@ if (server.Peers.TryGetSessionById(sessionId, out var peer) && peer is not null)
 
 客户端的 `ListSchemasAsync`、`GetSchemaAsync` 需要有效认证和查询授权。接口返回纯数据，业务调用仍需单独授权。不要从对端下载、加载或执行 DLL。需要 HTTP、WebSocket 或标准输入输出上的 JSON-RPC 时，单独配置 `SharpLink.Interop.JsonRpc`，原生 TCP 监听端口不会自动接受 JSON 请求。
 
-### 在 4.0 内灰度替换动态服务
+### 在 4.x 内灰度替换动态服务
 
 在相同契约 ID 下，旧调用方声明的方法 ID 和签名哈希都匹配时，新服务可以增加方法。已生成的签名包含载荷 Codec 身份。删除方法、改变调用形态或更改原有 DTO 的位置编码不能靠灰度兼容。需要改变数据布局时，引入新 DTO 和新方法，或显式设计兼容 Codec 并重新生成。
+
+从 4.1 起，若契约和服务分开部署，服务端可先保留 R1 的纯契约程序集，再通过 `server is ISharpLinkAssemblyRegistry modules` 取得能力，调用 `modules.RegisterAssembly(candidateContracts)` 注册 R2 的纯契约程序集。两者使用不同的程序集指纹。让候选服务在自己的加载上下文中解析到 R2 契约，再用下列步骤发布服务。单独注册契约不会改变已有服务的路由。重复加载同一指纹仍会返回 `ContractConflict`。共享契约删除方法或改变方法签名时，注册会返回 `MethodConflict`，可通过 `Error.MethodId` 和 `Error.MethodName` 定位。
+
+例如，R2 为同一接口新增批量方法后，旧代理仍只能使用原有方法，R2 代理可以同时调用原方法和批量方法。两套服务分别释放时，先注销对应服务程序集，待依赖方释放后再注销其契约程序集。可参考[跨指纹演进测试](../test/SharpLink.IntegrationTests/RuntimeAssemblyIntegrationTests.ContractEvolution.cs)。
 
 以下步骤针对已注册的动态服务程序集，使用 `SharpLink.Server` 和 `SharpLink.Client` 命名空间中的扩展方法。新实现来自本地可信部署，服务依赖必须仍可解析。同一个服务组只能同时保留主代和一个候选代。普通 `ReplaceAssemblyAsync` 仍会在发布时开始排空原代。
 
@@ -165,8 +250,12 @@ if (server.Peers.TryGetSessionById(sessionId, out var peer) && peer is not null)
    ```
 
 3. 观察错误率、延迟和在途流，再把权重调到 50、100。需要回滚时调用 `router.RollbackToPrimary()`，后续请求立即在本地选择主代，已经发出的请求继续使用原代。也可实现 `ISharpLinkGenerationRouter.UseCanary`，按元数据或本地健康信号选择。
-4. 确认各连接可以放弃旧代后，逐一检查 `await client.PromoteCanaryAsync(contractId, ct)` 的返回值。然后在服务端调用 `await server.UnregisterAssemblyAsync(primary, gracefulTimeout, ct)`。排空超过宽限期时框架会请求取消剩余调用。检查 `ReferencesReleased`、`RemainingCalls` 和 `RemainingStreams`，释放应用持有的旧实例、类型及程序集引用后，再卸载可回收的加载上下文。
+4. 确认各连接可以放弃旧代后，逐一检查 `await client.PromoteCanaryAsync(contractId, ct)` 的返回值。在服务端调用并等待 `await modules.UnregisterAssemblyAsync(primary, gracefulTimeout, ct)`。使用正的宽限期，为已经到达旧代的排队请求和执行中的调用留出排空时间。检查 `ReferencesReleased`、`RemainingCalls` 和 `RemainingStreams`，释放应用持有的旧实例、类型及程序集引用后，再卸载可回收的加载上下文。
 5. 若决定放弃候选，在提升前将流量回滚，逐一调用并检查 `DiscardCanaryAsync`，再在服务端注销 `candidate`。提升或撤销旧代路由后，仅调整权重已无法恢复旧实现。
+
+晋升和撤销会发送旧授权释放通知，返回时服务器可能还没收到它。如果要确认服务器已读取同一连接上先前发送的请求头及释放通知，在切换成功后、通知服务器注销前，使用原连接选择器等待 `await client.QueryPeerVersionInventoryAsync(connection, ct)` 成功。不要把重连后的查询当作原连接的确认。查询不等待业务执行完成。
+
+4.1 服务端注销灰度组中的任一代时，立即拒绝新的旧代绑定和借用。释放通知在注销前或后到达都不会撤销已受理的灰度请求。排队和执行共用一个 `gracefulTimeout`。宽限期用尽，未获准入的请求不能再执行，运行中的调用收到取消请求。取消某个注销等待者不会中止已开始的退场操作。客户端取消、调用超时、断连以及普通模块的注销和替换仍沿用原规则。零宽限期会立即撤销旧代准入。
 
 需要在目录变化时自动尝试绑定，可提前对已准备的契约调用 `client.WatchCanary(contractId, router)`。通知只触发本地策略下的后台尝试，必要时用显式准备核对结果。主代被撤销时，已经由本地授权并绑定的候选可以接管，故应在各调用方确认切流后才注销主代。同一程序集提供多个服务时要覆盖所有相关契约。使用这条灰度流程时，客户端无需调用 `JoinVersionChangeAsync`。
 
@@ -211,7 +300,7 @@ SharpLink 3.0 是破坏性 major 升级，不承诺与 2.0.3 的源代码、进�
 
 **从 2.x 迁移启动配置时，先改这四处：**
 
-- **Builder 子类**：`SharpClientBuilder`、`SharpLinkServerBuilder` 已是 `sealed`。把子类中的配置改成接收 Builder 的方法或扩展方法；需要持有状态时，用组合代替继承。Server 的扩展接口 `ISharpLinkServerBuilder` 保留。
+- **Builder 子类**：`SharpClientBuilder`、`SharpLinkServerBuilder` 已是 `sealed`。把子类中的配置改成接收 Builder 的方法或扩展方法；需要持有状态时，用组合代替继承。4.1 使用具体的 `SharpLinkServerBuilder` 或构建委托。
 - **Server 监听地址**：普通 TCP 改用 `server.UseTcp(port, IPAddress.Parse(ip))`；TLS 改用 `server.UseTcp(port, tlsOptions, IPAddress.Parse(ip))`。原有 backlog 和 TLS 握手超时可照传。Client 的 `UseTcp(ip, port, …)` 仍接受字符串。
 - **日志**：应用显式调用 `UseLoggerFactory`；若使用 Host 默认日志，则交给 Hosting，不再调用 `UseLoggerFactoryIfUnset`。见[多集群与 Host 的优先级](3.0-builder-logger-migration.md)。
 - **自定义序列化**：移除 Server 的 `UseSerializer` 和独立 RuntimeContext Builder 的 `AddCodec` / `UseCodecResolver`。RPC 契约改用编译期 `[RpcCodec(typeof(MyCodec))]` 或 Codec/Adapter 策略绑定并重新生成；仅在应用内独立序列化时，可直接持有和使用自己的 `IRpcCodec<T>`。见[生成式 Codec 与 UnsafeBlit 迁移](unsafe-blit-3.0-migration.md)。
@@ -238,7 +327,7 @@ Generated ABI 与网络协议是独立版本轴：3.0 使用 **Protocol v2 / min
 全局注册不必逐方法改契约。单个非流业务参数保留原类型；多个非流业务参数由声明契约的程序集生成两端共用的只读结构体。
 例如 `AddAsync(int x, int y, CancellationToken ct)` 的请求包含 `X`、`Y`，不包含取消令牌。
 需要让多个方法共用一种请求类型时，在这些方法上显式标注 `[RpcRequest(typeof(Operands))]`，生成器会校验映射。
-只匹配某种请求或响应类型时，用 `AddTypedInterceptorRegistration`；运行时通过 `TryGetTypedInterceptors` 增删、启停或调整顺序，已受理的调用保留原快照。
+只匹配某种请求或响应类型时，用 `AddTypedInterceptorRegistration`；4.1 运行时通过 `ISharpLinkTypedInterceptorRegistryProvider.TypedInterceptors` 增删、启停或调整顺序，已受理的调用保留原快照。
 
 生成式 Unary、ACK、OneWay 和三种流式 RPC 都可拦截。流的整次调用与逐条消息分开：
 要转换流元素，分别注册 `RequestMessages` 或 `ResponseMessages`。OneWay 的本地完成不表示远端已执行。
@@ -333,7 +422,7 @@ Generated ABI 与网络 minor 是独立版本轴。SharpLink 2.0 以 Protocol v2
 2.0 不保留 `SharpLinkCallOptions` 或兼容 options bag。旧调用点按能力迁移：
 
 - `SharpLinkCallOptions.Metadata` → `client.GetWithMetadata<TContract>(metadata)`，用于调用方为单次/一组显式 invocation 选择 metadata；横切 metadata policy 仍可使用 Client interceptor。
-- `SharpLinkCallOptions.Timeout` → 契约方法 `[Timeout]`，或普通 Unary 调用的 Client `UseRequestTimeout` / `DisableRequestTimeout` fallback policy。OneWay 和三类 Streaming 不自动继承 Client-wide fallback；它们需要方法 `[Timeout]` 或显式传入父期限 才会携带对应 `TimeBudget`。timeout 不再是业务方法伪参数。
+- `SharpLinkCallOptions.Timeout` → 契约方法 `[Timeout]`，或普通 Unary 调用的 Client `UseRequestTimeout` / `DisableRequestTimeout` fallback policy。OneWay 和三类 Streaming 不自动继承 Client-wide fallback；它们可以从方法 `[Timeout]`、显式传入的父期限或 4.1 的 Peer 重入调用继承规则获得 `TimeBudget`。timeout 不再是业务方法伪参数。
 - `SharpLinkCallOptions.Deadline` → 删除。2.0 不再公开或重建跨机器 absolute UTC deadline，也没有新的 per-call absolute-deadline 替代项；使用相对 timeout policy，并由 runtime 解析本地 monotonic `RpcDeadline`、在 wire 上只传播剩余 `TimeBudget`。
 - 调用方取消仍使用业务方法原有的 `CancellationToken` 参数；它从来不是 `SharpLinkCallOptions` 字段。删除旧 options 伪参数时保留正常的 cancellation-token 参数；没有 token 的 RPC 必须明确审计 `[NonCancellable]`。
 - `WaitForReady` 不再有每调用兼容开关；连接/readiness 使用 Client readiness API 和拓扑策略表达。
@@ -357,7 +446,7 @@ builder.UseRequestTimeout(TimeSpan.FromSeconds(10));
 builder.DisableRequestTimeout();
 ```
 
-方法 `[Timeout]` 仍优先于 Client fallback；显式传入的父期限 仍是独立 hard cap。OneWay 和三类 Streaming 不会仅因为选择了 Client-wide fallback 就自动获得该 fallback，它们仍依赖方法 `[Timeout]` 或显式传入父期限。
+方法 `[Timeout]` 仍优先于 Client fallback；显式传入的父期限仍是超时上限。OneWay 和三类 Streaming 不会仅因为选择了 Client-wide fallback 就自动获得该 fallback，它们可以使用方法 `[Timeout]` 或父期限。4.1 中，Peer 重入调用默认继承剩余时间。
 
 MultiCluster coordinator 同样必须显式选择 policy。静态 child slot 以及运行时 Add/Replace child 在没有自行选择 timeout policy 时继承 coordinator 在 Build 后冻结的 policy；child 显式调用 `UseRequestTimeout(...)` 或 `DisableRequestTimeout()` 时覆盖 coordinator policy。迁移时应在 coordinator builder 上做一次明确选择，只在确有不同 lifetime 需求的 child 上覆盖。
 
@@ -398,7 +487,7 @@ Build 成功或失败，后续的 `Build()` 或 `Use*`/`Add*` 调用都会抛出
 `InvalidOperationException("This SharpLink builder has already been consumed.")`。需要另一个
 Client 或 Server 时，创建新 Builder，不要修改或复用已经 Build 过的实例。
 
-Client topology 也必须在第一次配置时确定。`UseTransport`、`UseEndpoint`/`UseEndpoints` 和
+Client topology 也必须在第一次配置时确定。`UseTransport`、`UseEndpoints` 和
 `UseEndpointResolver` 不能混用，也不能重复配置同一种 topology；第二次调用会立即失败。静态
 endpoint 与 manifest source 只在 Compile 时取一次快照，随后修改原 collection、attribute 字典或
 options 不会影响已经编译的 plan。多集群会用同一个 child plan 同时执行预算检查和 materialize，
@@ -456,7 +545,7 @@ SDK 中的 type forwards 也参与审计。下表补充上述专题，覆盖签�
 | Client/Server `UseCodec<T>`、Client `UseSerializer` | Generated RPC 在契约中用 `[RpcCodec]`/`[RpcCodecImplementation]` 或 adapter attribute 绑定；不能用运行时 resolver 覆盖冻结的 generated Codec。Standalone Context 的 `AddCodec`/resolver 仍供独立 codec 使用（2.0 的历史行为；3.0 已退役，见 [3.0 UnsafeBlit/Codec 迁移](unsafe-blit-3.0-migration.md)）。 |
 | `SharpLinkGeneratedAssemblyManifestAttribute(Type)` | 重新生成携带 API、Protocol、Generator version 和 ABI identity 的 locator。 |
 | `SharpLinkGeneratedContractDescriptor` 旧构造函数和 factories | 重新生成 provider-aware proxy/stub factory；无 legacy 构造函数或 adapter。 |
-| `ISharpLinkClient` / `ISharpLinkServer` 直接声明的 assembly registry 方法 | 统一继承 `ISharpLinkAssemblyRegistry`；普通调用语法不变，显式接口实现需要重编译并调整所属接口。 |
+| `ISharpLinkClient` / `ISharpLinkServer` 直接声明的 assembly registry 方法 | 4.1 的内建端点提供 `SharpLink.Abstractions.Capabilities.ISharpLinkAssemblyRegistry`。使用前先检查此能力。 |
 | Server `RunAsync` | `await StartAsync()` 后由应用等待 `WaitForShutdownAsync()`；关闭时等待 `StopAsync()`，最终 `DisposeAsync()`。Generic Host 使用 Hosting 集成。 |
 | `SharpLinkCallContextSnapshot.Deadline`、Server invocation `Deadline`、Client invocation `Options` | 删除 absolute UTC deadline；使用 cancellation、metadata 与相对 timeout policy，详见本页调用选项章节。 |
 | `ProtocolV2FrameFlags.HasDeadline` | `HasTimeBudget`；禁止把旧 deadline 字节当作新字段。双方整体升级至 minor 4。 |
@@ -465,7 +554,7 @@ SDK 中的 type forwards 也参与审计。下表补充上述专题，覆盖签�
 | MultiCluster Add/Replace 无返回值的 extension、Remove 旧结果 | 检查 operation-specific result；忽略返回值的 await 语句仍可编译，方法组/委托须更新返回类型。 |
 | `SharpLinkCircuitBreakerOptions` / `SharpLinkRetryOptions` | 保留具体配置类，并实现对应 Abstractions 接口；runtime update 使用 capability/result API，不操作内部 engine。 |
 | `NamedPipes()` / `UseNamedPipe(name)`、factory/listener 构造函数默认值 | 重新编译可选参数调用；默认启用 `CurrentUserOnly`。需要自定义策略时传 `NamedPipeTransportOptions`，参见 [传输](transports.md)。 |
-| Server `UseTcp(port, ip = "0.0.0.0", ...)` | port-only 现在只监听 loopback；对外监听显式传地址或使用 `ListenOn*`。非 loopback 必须配置 TLS 和 required authentication，或分别显式选择 `AllowUnencrypted()` / `AllowUnauthenticated()`；见 [安全配置](security.md)。TLS overload 同样显式选择监听范围。 |
+| Server `UseTcp(port, ip = "0.0.0.0", ...)` | port-only 现在只监听 loopback；对外监听用 `UseTcp(port, address)`。非 loopback 必须配置 TLS 和 required authentication，或分别显式选择 `AllowUnencrypted()` / `AllowUnauthenticated()`；见 [安全配置](security.md)。TLS overload 同样显式选择监听范围。 |
 | `ISharpLinkCompressionProvider.Compress` / `Decompress` 返回 `SharpLinkCompressionResult` | 实现 `TryCompress -> bool` 和 `Decompress -> void`，完整消费输入并遵守有界 writer；false 表示候选压缩不适用。 |
 | `SharpLinkCompressionOptions.MinimumPayloadBytes/MinimumSavingsBytes/MinimumSavingsRatio` | 删除手动阈值，使用 Runtime 自适应压缩策略；注册 provider 即可。 |
 | 内置 Brotli factory、`SharpLinkCompressionResult`、旧压缩 profile | 引用独立 `SharpLink.Compression.Zstd` 或实现 provider。不得复用不兼容的旧 profile identity。 |
@@ -513,7 +602,7 @@ if (!update.Succeeded)
 ```
 
 未提供可选能力时，写入返回 `UnsupportedByImplementation`，不试探旧 throwing 成员。
-3.0 的 typed 拦截器注册表用 `TryGetTypedInterceptors(out var registry)` 发现已有实例，
+在 4.1 中，用 `client is ISharpLinkTypedInterceptorRegistryProvider { TypedInterceptors: var registry }` 查找已有注册表，
 装饰器可转发而不构造新 registry。版本库存和版本协调不同：两端的
 `VersionInventoryExtensions` / `VersionCoordinationExtensions` 要求真实内建端点。
 本地库存、连接与 peer 列表只读取本地状态；远端库存查询绑定确切物理会话，跨端协商还需
@@ -532,7 +621,7 @@ registration 和 adapter scopes；传入的 `TimeProvider` 仍属调用方，框
 Client/Server 持有的 Context 随 owner 关闭释放，不由业务代码提前释放。
 
 `SharpLinkGeneratedAssemblyCatalog` 是 generated bootstrap 基础设施（隐藏于 IntelliSense），
-不是应用动态注册入口。动态模块用 client/server 的 `ISharpLinkAssemblyRegistry`；等待返回的
+不是应用动态注册入口。动态模块通过 client/server 提供的 `SharpLink.Abstractions.Capabilities.ISharpLinkAssemblyRegistry` 管理；等待返回的
 references-released 结果之后，应用才释放自身 Assembly/Type/proxy 引用并请求卸载 ALC。
 Catalog 保留弱引用不代表应用引用已经释放。详见 [边界 ADR](adr/0001-2.0-public-api-and-packages.md)。
 

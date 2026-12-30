@@ -1,6 +1,6 @@
 # 传输与部署
 
-SharpLink 4.0 的内置传输共用 `SharpLink.Abstractions.ITransportConnection` 和 [Protocol v3](protocol-v3.md)。连接两端都要使用 v3，握手不会回退到旧协议。传输只负责交付有序字节，帧解析、心跳和 RPC 生命周期由框架处理。
+SharpLink 的内置传输共用 `SharpLink.Abstractions.ITransportConnection` 和 [Protocol v3](protocol-v3.md)。连接两端都要使用 v3，握手不会回退到旧协议。传输只负责交付有序字节，帧解析、心跳和 RPC 生命周期由框架处理。
 
 ## TCP 与 TLS
 
@@ -32,7 +32,9 @@ clientBuilder
     .UseAuthenticator(clientAuthenticator);
 ```
 
-`UseTcp(port)` 默认绑定 `IPAddress.Loopback`。服务端直接传 `IPAddress`，也可以使用 `UseTcp(port).ListenOn(IPAddress.Parse(ip))`。客户端的 `UseTcp(string ip, int port)` 及其 TLS 重载接收 IP 地址字符串。需要按 DNS 名解析时，请使用 [`UseDnsEndpoints`](resilience.md#动态解析器与-dns)。
+`UseTcp(port)` 默认监听 `IPAddress.Loopback`。监听其他地址时，用 `UseTcp(port, address)` 直接绑定最终地址。应用也可以用 `new SocketServerTransportListener(new IPEndPoint(address, port))` 创建监听器，再将它交给 `UseTransport`。构建器会沿用已绑定的套接字。端口传 0 时，系统在绑定时分配端口。请在 `Build()` 前从 `serverBuilder.Transport!.LocalEndPoint` 读取实际端点。
+
+客户端的 `UseTcp(string ip, int port)` 及其 TLS 重载接收 IP 地址字符串。需要按 DNS 名解析时，请使用 [`UseDnsEndpoints`](resilience.md#动态解析器与-dns)。
 
 非回环地址上的内置 TCP 监听器在 `Build()` 时分别检查强制 TLS 加密和必需应用认证。缺少强制加密时需要显式调用 `AllowUnencrypted()`，缺少必需应用认证时需要显式调用 `AllowUnauthenticated()`。跨主机部署请优先采用上面的配置。启用 [Peer RPC](peer-rpc.md) 时正反两个方向共享同一条 TLS 连接，应用身份分别认证。另见[安全配置](security.md)。
 
@@ -73,6 +75,10 @@ SharedMemory 是显式选择的同用户、同机器传输，数据走两个有�
 - `IMultiLaneTransport.WriteLaneAsync` 和 `WriteLaneVectoredAsync` 接收单帧或连续同优先级的帧。两种能力都提供时，发送端优先使用 `IMultiLaneTransport`。
 
 发送端串行提交，接收端的单个 `Input` 必须按提交顺序交付，即使优先级发生变化也要保持顺序。若底层有多条独立流，必须先实现跨流保序才能声明该能力。同一 RPC 流的 `StreamData` 和 `StreamComplete` 都走 `BulkStream` 队列，结束帧不能越过数据帧。提交完成后不得保留借用的缓冲，写入失败或取消时不要自行重发整批数据。接口约定见[传输能力定义](../src/SharpLink.Abstractions/TransportCapabilities.cs)。
+
+明文 TCP 按 16 KiB 块接收。建立连接和低频通信时，先等待套接字可读，再租用接收块。连续 32 次探测间隔均小于 100 毫秒时，后续读取跳过额外探测。下次请求读取空缓冲区时，如果间隔已达 100 毫秒，就恢复先等可读、再租用缓冲区的方式。
+
+默认读取器共用的接收缓存最多保留 64 个空闲块，合计 1 MiB。缓存不足时从 `ArrayPool<byte>.Shared` 租用数组。首次交给读取器和跨读取器复用前均清零。缓存放不下的数组会清零并归还共享池。估算内存时，还需另计共享池的留存、正在读取或等待消费者调用 `AdvanceTo` 的块。100 毫秒是下次读取时判断的间隔。一次突发后，已经发起的直接读取仍可能持有 16 KiB 直至下一次数据、心跳、取消或关闭。
 
 内置明文 TCP 传输不会为凑批延迟发送。单帧直接发送。一次刷新中有多个帧且总长度不超过 16 KiB 时，发送端会把它们合并成一次连续写入。空刷新标记不计入帧数。
 

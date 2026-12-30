@@ -37,7 +37,7 @@ public sealed class ObserveCall : ISharpLinkInterceptor
 
 服务端在准入后的调用准备阶段捕获配置。可从 `context.Method` 取方法，从 `context.Call` 取会话、认证和请求元数据，从 `context.RequestId`、`context.LocalEndPoint`、`context.RemoteEndPoint` 取请求和传输信息。鉴权失败时可抛出对端可见的 `SharpLinkException`。需要短路时返回符合方法形态和可空性约束的结果。服务端不能通过 `next` 替换入站请求元数据。
 
-拨号端接受 Peer RPC 时，使用服务端包提供的 `clientBuilder.AddPeerInterceptor(interceptor)` 配置反向服务拦截，出站注册不会自动应用于入站回调。
+监听端发起 Peer RPC 回调时，用 `serverBuilder.AddPeerInterceptor(interceptor)` 在反向客户端观察响应头和流尾部元数据。拨号端用服务端包提供的 `clientBuilder.AddPeerInterceptor(interceptor)` 配置反向服务拦截。两端的反向注册与正向管道相互独立。
 
 ## 全局强类型拦截器
 
@@ -102,11 +102,13 @@ RPC 签名、编解码顺序及方法标识不变；不标注的方法不会按�
 分别固定请求、响应或两者。注册仍是全局的：所有使用 `Operands` 的生成方法都复用同一项。
 
 ~~~csharp
+using SharpLink.Abstractions.Capabilities;
+
 var transform = SharpLinkInterceptorRegistration.Request<Operands>(
     static (request, _) => request with { X = Math.Max(0, request.X) });
 serverBuilder.AddInterceptor(transform);
 
-if (client.TryGetTypedInterceptors(out var registry))
+if (client is ISharpLinkTypedInterceptorRegistryProvider { TypedInterceptors: var registry })
 {
     var id = registry.Add(transform);
     registry.SetEnabled(id, false);
@@ -124,6 +126,8 @@ if (client.TryGetTypedInterceptors(out var registry))
 - 整次调用的请求值包含非流业务参数。请求流仍由原来的 producer 和 transport 持有。
 - Client Streaming 的结果是服务方法返回的值。Server Streaming 与 Duplex 的整次结果是 `IAsyncEnumerable<T>`，
   可包装或替换；这一步不代表消息已发完。Client 上调用 `next` 得到未枚举的下游结果；替换它不会启动无人消费的远端流。
+- 客户端拦截器替换静态契约的输出流后，只要调用尚未取消或超时，读完或提前退出时就会同步调用 `DisposeAsync`。
+  请让它尽快返回 `ValueTask`。调用期限和取消令牌可以结束后续等待，无法中断返回前的同步代码。动态模块会保留到实际释放完成。
 - `RequestMessages` 和 `ResponseMessages` 分别注册请求项和响应项转换，可以开放泛型，也可以只匹配一个确切项类型。
   前者按注册顺序，后者按逆序。它们不取得 `next`，只在原 producer 或 consumer 取到该项时运行，不单独缓冲。
   逐消息 hook 仍受调用的期限和取消约束，但不会对已受理的流重新做认证；过期凭据仍无法发起新调用。
@@ -191,9 +195,9 @@ ActivitySource：
 
 Client 和 Server 都可以通过 `UpdateTelemetryDetailPolicy(mode)` 原子发布 SharpLink 自己拥有的可选 trace detail；根据结果的 `Succeeded` 或 `FailureCode` 处理发布结果。默认 `Detailed` 保持历史行为；`Basic` 保留逻辑调用 activity、稳定 RPC identity 和全部核心 metrics，但省略现有的诊断性 detail，例如 Server request id、Client lifetime-source enrichment 和 retry-attempt 子 activity。
 
-运行时发布是可选能力 `ISharpLinkTelemetryDetailControl`。对于未实现该能力的 Client 或 Server，合法的 `UpdateTelemetryDetailPolicy(mode)` 返回 `UnsupportedByImplementation`；无效 mode 仍抛出参数异常。读取 `GetTelemetryDetailPolicySnapshot()` 时，未实现能力会抛出 `NotSupportedException`，不会提供默认快照。参见[运行时控制面结果](control-plane-results.md#live-telemetry-detail-policy)。
+引入 `SharpLink.Abstractions.Capabilities` 后，用 `endpoint is ISharpLinkTelemetryDetailControl telemetry` 检查端点能力。支持时可调用 `telemetry.GetTelemetryDetailPolicySnapshot()` 读取当前代次和模式。未实现该能力的 Client 或 Server 没有可读快照，合法的 `UpdateTelemetryDetailPolicy(mode)` 返回 `UnsupportedByImplementation`，无效的模式仍抛出参数异常。参见[运行时控制面结果](control-plane-results.md#live-telemetry-detail-policy)。
 
-Client 在逻辑调用创建边界捕获一次 detail generation，因此 interceptor suspension、延迟开始的流式枚举和 retry attempts 不会在同一 logical RPC 中混用不同 generation。Server 在 call telemetry 启动边界捕获当前 generation。更新只影响后续调用/事件；`GetTelemetryDetailPolicySnapshot()` 可读取当前 generation 和 mode。
+Client 在逻辑调用创建边界捕获一次 detail generation，因此 interceptor suspension、延迟开始的流式枚举和 retry attempts 不会在同一 logical RPC 中混用不同 generation。Server 在 call telemetry 启动边界捕获当前 generation。更新只影响后续调用和事件。
 
 这套 API **不**替代 OpenTelemetry 配置。采样率/`Sampler`、exporter、processor/provider、resource、listener 生命周期仍由应用的 OpenTelemetry / Hosting 配置负责；SharpLink 不动态替换或重命名 `ActivitySource`、`Meter` 或 metric instrument。当前代码没有 SharpLink 自有的可选 `ActivityEvent` 发射点，因此 detail policy 不人为创建新的事件流。
 

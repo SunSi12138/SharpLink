@@ -10,6 +10,7 @@ internal sealed partial class SharpLinkClient
         bool HasInFlightConnections();
         bool TryBeginResizeRetirement(ClientConnection connection);
         int ReadyConnectionCount { get; }
+        bool HasReadyConnection { get; }
         int PendingCallCount { get; }
         int ActiveCallCount { get; }
         int ActiveStreamCount { get; }
@@ -17,6 +18,7 @@ internal sealed partial class SharpLinkClient
         void UpdateLoadBalancing(SharpLinkLoadBalancingStrategy strategy);
         void UpdateEndpointSelector(ISharpLinkEndpointSelector selector);
         ClientConnection[] CaptureReadyConnections();
+        ClientConnection[] CaptureOwnedConnections();
         SupportTopologyCapture CaptureSupportTopology(
             SharpLinkClientSupportSnapshotOptions options,
             long? failureEndpointKey);

@@ -21,7 +21,8 @@ public partial class SharpLinkServerBuilder
         return this;
     }
 
-    /// <summary>Requires and enables the generated service for a contract on this builder.</summary>
+    /// <summary>Requires a service for this contract and cancels its previous exclusion.</summary>
+    /// <remarks>The last explicit instance or factory takes precedence over the generated service.</remarks>
     public SharpLinkServerBuilder EnableService<TContract>()
         where TContract : class, IService
     {
@@ -34,6 +35,10 @@ public partial class SharpLinkServerBuilder
     }
 
     /// <summary>Excludes the generated service for a contract from this builder.</summary>
+    /// <remarks>
+    /// <see cref="Build"/> rejects an exclusion combined with AddService or ReplaceService for the same
+    /// contract in either order. Use <c>EnableService&lt;TContract&gt;()</c> to cancel the exclusion.
+    /// </remarks>
     public SharpLinkServerBuilder ExcludeService<TContract>()
         where TContract : class, IService
     {
@@ -46,6 +51,7 @@ public partial class SharpLinkServerBuilder
     }
 
     /// <summary>Replaces an automatically generated service with a caller-owned singleton instance.</summary>
+    /// <remarks>If this contract is excluded, call <c>EnableService&lt;TContract&gt;()</c> before building.</remarks>
     public SharpLinkServerBuilder ReplaceService<TContract>(TContract instance)
         where TContract : class, IService
     {
@@ -62,6 +68,7 @@ public partial class SharpLinkServerBuilder
     }
 
     /// <summary>Replaces an automatically generated service with a provider-aware factory.</summary>
+    /// <remarks>If this contract is excluded, call <c>EnableService&lt;TContract&gt;()</c> before building.</remarks>
     public SharpLinkServerBuilder ReplaceService<TContract>(
         Func<IServiceProvider, TContract> factory,
         SharpLinkServiceLifetime lifetime = SharpLinkServiceLifetime.Singleton)
@@ -90,7 +97,18 @@ public partial class SharpLinkServerBuilder
     {
         var replacementTypes = new HashSet<Type>(replacementServices.Count);
         for (var replacementIndex = 0; replacementIndex < replacementServices.Count; replacementIndex++)
-            replacementTypes.Add(replacementServices[replacementIndex].Key);
+        {
+            var contractType = replacementServices[replacementIndex].Key;
+            if (excludedServices.Contains(contractType))
+            {
+                throw new InvalidOperationException(
+                    $"Contract '{contractType.FullName}' is both excluded by ExcludeService and explicitly registered " +
+                    $"by AddService or ReplaceService. Call EnableService<{contractType.Name}>() to cancel the exclusion " +
+                    "or remove the explicit registration.");
+            }
+            replacementTypes.Add(contractType);
+        }
+
         var contracts = new Dictionary<long, (SharpLinkGeneratedContractDescriptor Descriptor, ISharpLinkGeneratedAssemblyManifest Manifest)>();
         var services = new Dictionary<long, (SharpLinkGeneratedServiceDescriptor Descriptor, ISharpLinkGeneratedAssemblyManifest Manifest)>();
         for (var manifestIndex = 0; manifestIndex < manifests.Count; manifestIndex++)

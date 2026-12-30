@@ -28,7 +28,7 @@
 
 - 回到当前请求的原连接时，用 `TryGetSessionById(call.SessionId, out var peer)`，先检查 `SessionId` 是否存在。
 - 按设备身份发起新请求时，`TryGetSession(peerId, out var peer)` 在同一身份的活跃连接中轮询。`GetSessions(peerId)` 给出该身份的活跃连接。身份取自正向认证结果的 `Subject`，按大小写精确匹配。匿名会话只能按连接定位。
-- 代理锁定该物理会话。断连后需重新获取会话和代理。嵌套调用按需要显式传递 `ParentDeadline` 和取消令牌。反向调用独立认证，不自动继承正向身份和请求元数据。
+- 代理锁定该物理会话。断连后需重新获取会话和代理。重入调用默认[继承剩余时间](peer-rpc.md#让重入调用共享截止时间)，取消令牌需单独传递。反向调用独立认证，不自动继承正向身份和请求元数据。
 
 ## 准入与统一中间件
 
@@ -49,7 +49,7 @@
 
 ## 注册更新与只读发现
 
-`StageCanaryAsync(primary, candidate)` 可在主代继续服务时发布候选代。客户端分别准备两代路由并控制新请求的选择。确认相关连接都已切换后，再通过 `UnregisterAssemblyAsync` 让退出的程序集排空。普通 `ReplaceAssemblyAsync` 会直接开始排空原代。需要参与协调切换时使用 [`JoinVersionChangeAsync`](coordinated-version-change.md)。
+`StageCanaryAsync(primary, candidate)` 可在主代继续服务时发布候选代。服务端可在发布后用 `SetCanaryRouter(contractId, router)` 为未指定代次且两代均兼容的新绑定选择起始代次。已有绑定的目标保持不变。长连接上的逐请求切流和即时回滚由客户端控制，见[双代选路](generation-lifecycle.md#assigning-new-bindings-on-the-server)。确认相关连接都已切换后，再通过[可选注册接口](dynamic-modules-and-multicluster.md#动态程序集注册)的 `UnregisterAssemblyAsync` 让退出的程序集排空。普通 `ReplaceAssemblyAsync` 会直接开始排空原代。需要参与协调切换时使用 [`JoinVersionChangeAsync`](coordinated-version-change.md)。
 
 生成器为 `[SharpLinkDiscoverable]` 契约生成静态 Schema。服务端还需注册服务、启用认证，通过 `EnableSchemaIntrospection` 配置授权与白名单。`Allow<TContract>()` 限定类型，`Allow(contractId)` 跟随该 ID 的当前注册代次。客户端通过 `ListSchemasAsync` 和 `GetSchemaAsync` 获取描述数据。方法调用权限另行校验。[JSON-RPC 网关](json-rpc.md)独立控制可发现的路由。
 

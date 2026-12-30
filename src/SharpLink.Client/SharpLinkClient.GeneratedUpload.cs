@@ -33,7 +33,7 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private sealed class GeneratedStreamProducer<TResponse, TStreams> : IThreadPoolWorkItem
+    private sealed class GeneratedStreamProducer<TResponse, TStreams> : IThreadPoolWorkItem, IPeerInputProducerExit
         where TStreams : struct, IRpcClientStreamWriter
     {
         private const int PoolSize = 16;
@@ -56,6 +56,7 @@ internal sealed partial class SharpLinkClient
         private ValueTask _pending;
         private int _pooledSizedCreditInputCount;
         private ExecutionContext? _context;
+        private Exception? _supervisorFault;
 
         private GeneratedStreamProducer()
         {
@@ -162,6 +163,19 @@ internal sealed partial class SharpLinkClient
                     return;
                 }
 
+                if (admission.Peer && _dispatcher is { } dispatcher)
+                {
+                    // The published route and pending ID now own response dispatch.
+                    // This registration pin also blocks MoveNext from seeing EOF.
+                    // Drop it before any application writer or token callback can
+                    // wait for that EOF. A late writer fault must use its original
+                    // request ID, never touch a potentially re-rented dispatcher.
+                    var generation = _registrationLease;
+                    _dispatcher = null;
+                    _registrationLease = 0;
+                    dispatcher.ReleaseRegistrationRetention(generation);
+                }
+
                 var write = _streams.WriteAsync(connection, _requestId, admission.ProducerToken);
                 if (write.IsCompleted)
                 {
@@ -217,7 +231,25 @@ internal sealed partial class SharpLinkClient
             }
         }
 
+        OutboundPendingTable IPeerInputProducerExit.Table => _connection!.PendingCalls;
+
         private void Finish(Exception? supervisorFault = null)
+        {
+            if (_admission is { Peer: true, Started: true } admission)
+            {
+                // The application may keep a token registration beyond iterator
+                // disposal. Retain the module and supervisor, not the input itself.
+                _streams = default;
+                _supervisorFault = supervisorFault;
+                if (admission.TryHandOff(this))
+                    return;
+            }
+            FinishCore(supervisorFault);
+        }
+
+        void IPeerInputProducerExit.FinishAfterNotification() => FinishCore(_supervisorFault);
+
+        private void FinishCore(Exception? supervisorFault)
         {
             var client = _client!;
             var dispatcher = _dispatcher;
@@ -226,6 +258,7 @@ internal sealed partial class SharpLinkClient
             var admission = _admission;
             var lease = _producerLease;
 
+            _supervisorFault = null;
             _client = null;
             _dispatcher = null;
             _registrationLease = 0;

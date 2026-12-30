@@ -5,7 +5,9 @@ internal enum ServerCallAdmissionResult : byte
     Acquired,
     Unavailable,
     PerConnectionCapacityExhausted,
-    ServerCapacityExhausted
+    ServerCapacityExhausted,
+    PeerConcurrencyExhausted,
+    PeerPartitionCapacityExhausted
 }
 
 /// <summary>
@@ -89,8 +91,15 @@ internal sealed class ServerCallAdmission
             {
                 // The provisional global increment remains owned until the paired local slot is
                 // released so drain cannot observe zero global calls while local ownership remains.
-                ReleaseCall(connection);
+                ReleasePhysicalCall(connection);
                 return ServerCallAdmissionResult.ServerCapacityExhausted;
+            }
+
+            if (connection.PeerPartition is { } peer)
+            {
+                var result = TryAcquirePeer(connection, peer);
+                if (result != ServerCallAdmissionResult.Acquired)
+                    return result;
             }
 
             if (_server.IsRunningForCallAdmission)
@@ -221,9 +230,27 @@ internal sealed class ServerCallAdmission
         }
     }
 
+    private ServerCallAdmissionResult TryAcquirePeer(
+        ServerConnectionState connection, PeerInboundConcurrency.Partition peer)
+    {
+        var result = ServerCallAdmissionResult.Unavailable;
+        try { return result = peer.TryAcquire(); }
+        finally
+        {
+            if (result != ServerCallAdmissionResult.Acquired)
+                ReleasePhysicalCall(connection);
+        }
+    }
+
     internal void ReleaseCall(ServerConnectionState connection)
     {
         ArgumentNullException.ThrowIfNull(connection);
+        connection.PeerPartition?.Release();
+        ReleasePhysicalCall(connection);
+    }
+
+    private void ReleasePhysicalCall(ServerConnectionState connection)
+    {
         connection.ReleaseCall();
         ReleaseGlobalCall();
         if (!_server.IsRunningForCallAdmission)
@@ -327,6 +354,14 @@ internal sealed class ServerRequestPermit : IDisposable, IDispatchPermitCarrier
     internal bool IsReserved => Volatile.Read(ref _state) == Reserved;
 
     internal bool IsActive => Volatile.Read(ref _state) == Active;
+
+    internal bool IsActiveFor(ServerConnectionState connection, long generation)
+    {
+        if (!_pooledDecode)
+            return generation == 0 && IsActive && ReferenceEquals(_connection, connection);
+        lock (_resourceGate!)
+            return generation == _generation && IsActive && ReferenceEquals(_connection, connection);
+    }
 
     internal bool IsReservedForGeneration(long expectedGeneration)
     {

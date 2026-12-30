@@ -89,8 +89,8 @@ public class SharpLinkServerRequestScopeTests
         const long firstRequestId = 301;
         const long secondRequestId = 302;
         var loggerFactory = new ScopeCaptureLoggerFactory();
-        var firstStub = new ControlledStub(RpcMethodKind.OneWay, asynchronous: true, interfaceHash: 301);
-        var secondStub = new ControlledStub(RpcMethodKind.OneWay, asynchronous: true, interfaceHash: 302);
+        var firstStub = new ControlledStub(RpcMethodKind.OneWay, asynchronous: true, contractId: 301);
+        var secondStub = new ControlledStub(RpcMethodKind.OneWay, asynchronous: true, contractId: 302);
         await using var firstHarness = new DispatchHarness(loggerFactory, firstStub);
         await using var secondHarness = new DispatchHarness(loggerFactory, secondStub);
 
@@ -347,7 +347,7 @@ public class SharpLinkServerRequestScopeTests
                 .GetValue(Server)!;
             Volatile.Write(ref serviceRegistry.ServicesStorage, new Dictionary<long, ServiceRegistration>
             {
-                [stub.InterfaceHash] = registration
+                [_dispatch.Method.ContractId] = registration
             }.ToFrozenDictionary());
             typeof(SharpLinkServer).GetField(
                     "_state", BindingFlags.Instance | BindingFlags.NonPublic)!
@@ -383,7 +383,7 @@ public class SharpLinkServerRequestScopeTests
     private sealed class ControlledStub(
         RpcMethodKind kind,
         bool asynchronous,
-        long interfaceHash = 248) : IRpcStub
+        long contractId = 248) : IRpcStub
     {
         internal const long MethodHash = 1;
         private readonly TaskCompletionSource? _completion = asynchronous
@@ -391,13 +391,12 @@ public class SharpLinkServerRequestScopeTests
             : null;
         private int _invocationCount;
 
-        public long InterfaceHash { get; } = interfaceHash;
         internal int InvocationCount => Volatile.Read(ref _invocationCount);
 
         public bool TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)
         {
             method = methodId == MethodHash
-                ? new(new RpcMethodDescriptor(InterfaceHash, methodId, kind, false, false, false, null)
+                ? new(new RpcMethodDescriptor(contractId, methodId, kind, false, false, false, null)
                 { SupportsCancellation = true }, Execute)
                 : default;
             return methodId == MethodHash;

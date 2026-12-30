@@ -15,3 +15,8 @@ public partial interface IDynamicPluginService
 {
     ValueTask<int> AddedAsync(int value, CancellationToken cancellationToken);
 }
+
+public partial interface IRetiredConnectionService
+{
+    ValueTask<int> AddedAsync(int value, CancellationToken cancellationToken);
+}

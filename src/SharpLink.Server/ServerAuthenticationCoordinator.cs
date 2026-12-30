@@ -47,7 +47,7 @@ internal sealed partial class ServerAuthenticationCoordinator
                     SharpLinkErrorCode.AuthenticationRejected,
                     "Authentication provider returned a contradictory result.");
             }
-            if (result.IsAuthenticated && result.Context?.IsExpired() == true)
+            if (result.IsAuthenticated && result.Context?.IsExpiredOn(_timeProvider) == true)
             {
                 return SharpLinkAuthenticationResult.Reject(
                     SharpLinkErrorCode.AuthenticationExpired,

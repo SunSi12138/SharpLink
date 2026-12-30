@@ -18,21 +18,59 @@ internal sealed class SocketTransportConnection(Socket socket, NetworkStream str
         Interlocked.Exchange(ref _idle, null)?.Dispose();
     }
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    public async ValueTask<FlushResult> WriteVectoredAsync(
-        ReadOnlyMemory<ReadOnlyMemory<byte>> segments, CancellationToken cancellationToken = default)
+    private void BeginWrite(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _closed) != 0, this);
         if (Interlocked.CompareExchange(ref _writing, 1, 0) != 0)
             throw new InvalidOperationException("A socket batch is already in flight.");
+    }
 
+    private void RequireEmptyPipe()
+    {
+        if (Output.CanGetUnflushedBytes && Output.UnflushedBytes != 0)
+            throw new InvalidOperationException("Flush buffered pipe bytes before submitting a socket batch.");
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    internal async ValueTask<FlushResult> WriteFrameAsync(ReadOnlyMemory<byte> frame, CancellationToken cancellationToken)
+    {
+        BeginWrite(cancellationToken);
+        try
+        {
+            RequireEmptyPipe();
+            while (!frame.IsEmpty)
+            {
+                var sent = await socket.SendAsync(frame, SocketFlags.None, cancellationToken).ConfigureAwait(false);
+                if (sent == frame.Length)
+                    break;
+                if (sent <= 0)
+                    throw new IOException("Socket closed before the frame was written.");
+                frame = frame[sent..];
+            }
+            return new FlushResult(isCanceled: false, isCompleted: false);
+        }
+        catch (Exception error) when (cancellationToken.IsCancellationRequested &&
+            error is SocketException or ObjectDisposedException)
+        {
+            throw new OperationCanceledException("Socket write interrupted.", error, cancellationToken);
+        }
+        finally
+        {
+            Volatile.Write(ref _writing, 0);
+        }
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    public async ValueTask<FlushResult> WriteVectoredAsync(
+        ReadOnlyMemory<ReadOnlyMemory<byte>> segments, CancellationToken cancellationToken = default)
+    {
+        BeginWrite(cancellationToken);
         GatherSend? gather = null;
         CancellationTokenRegistration interrupt = default;
         try
         {
-            if (Output.CanGetUnflushedBytes && Output.UnflushedBytes != 0)
-                throw new InvalidOperationException("Flush buffered pipe bytes before submitting a socket batch.");
+            RequireEmptyPipe();
 
             var index = 0;
             var offset = 0;

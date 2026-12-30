@@ -210,7 +210,7 @@ public sealed class DynamicEndpointResolverTests
     {
         await using var @delegate = new DelegateSharpLinkEndpointResolver(
             static _ => ValueTask.FromResult(new SharpLinkEndpointSnapshot(0, [])),
-            TimeSpan.MaxValue);
+            pollingInterval: TimeSpan.MaxValue);
         await using var dns = new SharpLinkDnsEndpointResolver(
             "service.example",
             5001,
@@ -250,7 +250,7 @@ public sealed class DynamicEndpointResolverTests
                 var version = Interlocked.Increment(ref resolveCount);
                 return ValueTask.FromResult(new SharpLinkEndpointSnapshot(version, []));
             },
-            TimeSpan.FromSeconds(5));
+            pollingInterval: TimeSpan.FromSeconds(5));
         var providerAware = (ISharpLinkRuntimeTimeProviderAwareResolver)resolver;
         providerAware.BindTimeProvider(provider);
         var duplicateBind = CaptureFailure(() => providerAware.BindTimeProvider(provider));

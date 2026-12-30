@@ -51,6 +51,8 @@ internal sealed partial class ClientConnection :
         _timeProvider = runtimeContext.TimeProvider;
         _lateResponseLogLimiter = new LateResponseLogLimiter(_timeProvider.TimestampFrequency);
         _consumerAbandonedCallback = OnConsumerAbandonedAsync;
+        if (session.PeerTransport is not null && session.IsPlainTcp && Environment.ProcessorCount >= 4)
+            PeerReadProgress = new PeerStreamReadProgress();
         PendingCalls = new OutboundPendingTable(
             maxPendingCalls,
             runtimeContext.Codecs,
@@ -61,6 +63,23 @@ internal sealed partial class ClientConnection :
         EndpointGeneration = endpointGeneration;
     }
 
+    internal void OnTransportDisconnected(Exception? exception)
+    {
+        try
+        {
+            _client.HandleConnectionFatalFailure(this,
+                exception ?? new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "Transport closed."));
+        }
+        finally { DetachTransport(); }
+    }
+
+    private void DetachTransport()
+    {
+        Session.OnDisconnected -= OnTransportDisconnected;
+        _client.RemoveRemoteContractManifest(Session);
+    }
+
+    internal PeerStreamReadProgress? PeerReadProgress { get; }
     public RpcSession Session { get; }
     public OutboundPendingTable PendingCalls { get; }
     public string? EndpointId { get; }
@@ -297,6 +316,9 @@ internal sealed partial class ClientConnection :
 
     public bool MarkDraining()
     {
+        // A received GoAway has already claimed retirement. Otherwise a
+        // concurrent last-call completion must observe the local budget.
+        Session.PeerTransport?.BeginLocalRetirement();
         if (Interlocked.CompareExchange(
                 ref _state,
                 (int)ClientConnectionState.Draining,
@@ -432,6 +454,8 @@ internal sealed partial class ClientConnection :
         if (!PendingCalls.TryGetProducerDeadline(requestId, streamId, out var deadline, out var poolPendingSizedCredit))
             throw new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "The owning RPC call is no longer active.");
 
+        Task? callbacks;
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo failureToRethrow;
         try
         {
             var exactSizeCodec = codec as IRpcSizedCodec<T>;
@@ -468,6 +492,7 @@ internal sealed partial class ClientConnection :
                     SharpLinkErrorCode.DeadlineExceeded,
                     "RPC deadline exceeded before client stream completion.");
             Session.SendClientStreamComplete(requestId, streamId, deadline, _timeProvider, cancellationToken);
+            return;
         }
         catch (Exception exception)
         {
@@ -475,28 +500,35 @@ internal sealed partial class ClientConnection :
             // when publishing StreamComplete is no longer possible.
             var protocolError = exception as SharpLinkException ?? new SharpLinkException(
                 SharpLinkErrorCode.Internal, "Internal client stream error.", exception);
-            var notified = false;
-            try
+            // A token callback can immediately start another upload. Release this
+            // stream's active slot before the winning terminal invokes any callbacks.
+            Session.CompleteSendStream(requestId, streamId, protocolError);
+            if (!PendingCalls.TryCompletePublishedInputFailure(requestId, exception, streamId, out callbacks))
             {
-                if (!cancellationToken.IsCancellationRequested && Session.IsConnected &&
-                    PendingCalls.Contains(requestId) && !deadline.IsExpired(_timeProvider))
+                // OneWay still owns per-stream tails, including its final discard cleanup.
+                try
                 {
-                    Session.SendClientStreamError(requestId, streamId, protocolError, deadline, _timeProvider, cancellationToken);
-                    notified = true;
+                    if (!cancellationToken.IsCancellationRequested && Session.IsConnected &&
+                        PendingCalls.Contains(requestId) && !deadline.IsExpired(_timeProvider))
+                        Session.PublishClientStreamError(requestId, streamId, protocolError, deadline, _timeProvider, cancellationToken);
                 }
+                catch
+                {
+                    // A secondary notification failure, including a custom clock
+                    // throwing during arbitration, must not replace the producer fault.
+                }
+                PendingCalls.TryCompletePublishedInputFailure(requestId, exception, failedInput: null, out callbacks);
             }
-            catch
-            {
-                // A secondary notification failure, including a custom clock
-                // throwing during arbitration, must not replace the producer fault.
-            }
-            finally
-            {
-                if (!notified)
-                    Session.CompleteSendStream(requestId, streamId, protocolError);
-            }
-            throw;
+
+            // Keep the usual cancellation rethrow synchronous. Only the input
+            // that won the terminal can owe a join with application callbacks.
+            if (callbacks is null || callbacks.IsCompletedSuccessfully)
+                throw;
+            failureToRethrow = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(exception);
         }
+
+        await callbacks.ConfigureAwait(false);
+        failureToRethrow.Throw();
     }
 
     void IPendingCallOwner.OnPendingCallRegistrationSucceeded()
@@ -524,7 +556,7 @@ internal sealed partial class ClientConnection :
     void IPendingCallOwner.OnPendingCallCompleted(in PendingCallCompletion completion)
     {
         if (completion.RequestPublished && ShouldSendCancel(in completion))
-            TrySendCancel(completion.RequestId, GetCancelReason(completion.Reason));
+            SendPendingCancel(in completion);
     }
 
     private static bool ShouldSendCancel(in PendingCallCompletion completion)
@@ -533,9 +565,14 @@ internal sealed partial class ClientConnection :
             PendingCallCompletionReason.DeadlineExceeded or
             PendingCallCompletionReason.StreamDecodeFailure or
             PendingCallCompletionReason.ConsumerAbandoned ||
+            (completion.Reason == PendingCallCompletionReason.SendFailure &&
+                completion.Kind is PendingCallKind.ClientStreaming or PendingCallKind.DuplexStreaming) ||
             // OneWay already sends a failure tail for each input on physical writer exit.
             (completion.Reason == PendingCallCompletionReason.InvalidClientInput &&
                 completion.Kind != PendingCallKind.OneWayClientStreaming);
+
+    bool IPendingCallOwner.DeferProducerCancellationCallbacks
+        => Session.PeerTransport is not null || Session.ReverseTransport is not null;
 
     void IPendingCallOwner.OnProducerCancellationCallbackFailed(Exception exception)
         => _client.ReportProducerCancellationCallbackFailure(exception);
@@ -570,6 +607,9 @@ internal sealed partial class ClientConnection :
         catch (Exception exception) { (failures ??= []).Add(exception); }
         try { await Session.DisposeAsync().ConfigureAwait(false); }
         catch (Exception exception) { (failures ??= []).Add(exception); }
+        // A terminal can precede subscription during dial. Do not depend on
+        // receiving the notification, even if transport disposal itself failed.
+        finally { DetachTransport(); }
         ThrowCleanupFailures(failures);
     }
 
@@ -600,6 +640,7 @@ internal sealed partial class ClientConnection :
             PendingCallCompletionReason.DeadlineExceeded => ProtocolV2CancelReason.DeadlineExceeded,
             PendingCallCompletionReason.ConsumerAbandoned or
             PendingCallCompletionReason.StreamDecodeFailure or
+            PendingCallCompletionReason.SendFailure or
             PendingCallCompletionReason.InvalidClientInput => ProtocolV2CancelReason.ConsumerAbandoned,
             _ => throw new ArgumentOutOfRangeException(nameof(reason), reason, null)
         };
@@ -618,13 +659,16 @@ internal sealed partial class ClientConnection :
     {
         try
         {
-            Session.SendCancelAsync(requestId, reason);
+            if (Session.EnqueueCancel(requestId, reason) is { } admission)
+                _client.TrackFrameworkTask(admission, "CancelAdmission");
         }
-        catch (SharpLinkException exception) when (exception.Code is
-            SharpLinkErrorCode.ConnectionClosed or
-            SharpLinkErrorCode.ResourceExhausted or
-            SharpLinkErrorCode.Unavailable)
+        catch (SharpLinkException error) when (ReferenceEquals(error, Session.PublishedFailure) ||
+            !Session.IsConnected && error.Code == SharpLinkErrorCode.ConnectionClosed)
+        { }
+        catch (Exception failure)
         {
+            Session.NotifyDisconnected(failure);
+            throw;
         }
     }
 }

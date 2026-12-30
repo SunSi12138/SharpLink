@@ -78,8 +78,8 @@ Client 和 Server 都是异步可释放对象。Server 使用 `StartAsync / Wait
 
 `SharpLinkClientBuilder` 与 `SharpLinkServerBuilder` 也是一次性构建器：一次 `Build()` 尝试后（成功或
 失败）不能继续配置或再次 Build，需要新的运行实例时请创建新的 Builder。Client 在第一次选择
-`UseTransport`、`UseEndpoint(s)` 或 `UseEndpointResolver` 时就确定 topology，不能混用或重复替换。
-这保证 transport/resolver 所有权和静态 endpoint 快照只有一个明确归属。
+`UseTransport`、`UseEndpoints` 或 `UseEndpointResolver` 时就确定 topology，不能混用或重复替换。
+单个静态端点也使用集合写法 `UseEndpoints([endpoint], factory)`。
 
 ## 分离部署
 

@@ -26,7 +26,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             Ensure(harness.Client.RegisterAssembly(provider).Succeeded, "client registers generated active provider");
             Ensure(harness.Server.RegisterAssembly(provider).Succeeded, "server registers generated active provider");
             await WaitForRemoteContractManifestAsync(harness.Client, contract);
-            var endpoint = server ? (ISharpLinkAssemblyRegistry)harness.Server : harness.Client;
+            var endpoint = server ? harness.Server.RequireRegistry() : harness.Client.RequireRegistry();
             var probe = typeof(PublicationProbeManifest).Assembly;
             Ensure(endpoint.RegisterAssembly(probe).Succeeded, "public metadata trigger registers");
             var proxy = CreatePreparedGeneratedProxy(harness.Client, contract);

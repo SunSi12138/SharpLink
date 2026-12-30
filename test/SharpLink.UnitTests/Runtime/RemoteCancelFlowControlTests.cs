@@ -68,6 +68,86 @@ public sealed class RemoteCancelFlowControlTests
         }
     }
 
+    [Test]
+    public void CancelBeforeFirstUnsizedOutputRejectsTheCreditProbe()
+    {
+        var controller = new StreamFlowController(4, 4, 16);
+        var stop = new OutputStop { IsStopped = true };
+        controller.AbortSendStreams(2, ProtocolV2CancelReason.ConsumerAbandoned);
+        try
+        {
+            controller.TryAcquireSendCredit(2, 0, 4, stop);
+            throw new InvalidOperationException("The stopped stream probed for new credit.");
+        }
+        catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.Cancelled) { }
+        Ensure(controller.RetainedSendStreamCount == 0 && controller.SendConnectionCredit == 4,
+            "the probe cannot leave an unreturnable debit");
+    }
+
+    [Test]
+    public async Task CancelBetweenProbeAndWaitDoesNotInstallAnOrphanedWaiter()
+    {
+        var controller = new StreamFlowController(4, 4, 16, maxConcurrentStreams: 1);
+        Ensure(controller.TryAcquireSendCredit(1, 0, 4), "reserve the only stream slot");
+        controller.CompleteSendStream(1, 0);
+        var stop = new OutputStop();
+        var registration = new CancelOnLookup(controller, stop);
+        try
+        {
+            await controller.AcquireSendCreditAsync(2, 0, 4, CancellationToken.None, false, registration, stop)
+                .AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            throw new InvalidOperationException("The cancelled output acquired credit.");
+        }
+        catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.Cancelled) { }
+        Ensure(stop.IsStopped && controller.PendingSendCreditWaiterCount == 0,
+            "the retry must see the cancellation that swept the queue");
+        controller.ApplyWindowUpdate(1, 0, 4);
+        Ensure(controller.RetainedSendStreamCount == 0 && controller.SendConnectionCredit == 4,
+            "the other stream must still recover its credit");
+    }
+
+    [Test]
+    public async Task RemoteCancelCoversExistingAndLateSerializedBudgetWaiters()
+    {
+        var budget = new PreCreditSerializedBudget(4, 5);
+        await budget.AcquireAsync(1, 0, 4, CancellationToken.None);
+        var stop = new OutputStop();
+        var first = budget.AcquireAsync(2, 0, 4, CancellationToken.None, stop).AsTask();
+        var other = budget.AcquireAsync(3, 0, 4, CancellationToken.None).AsTask();
+        var second = budget.AcquireAsync(2, 1, 4, CancellationToken.None, stop).AsTask();
+        Ensure(budget.WaiterCount == 3, "the occupied budget must force contention");
+        stop.IsStopped = true;
+        budget.AbortRequest(2, ProtocolV2CancelReason.DeadlineExceeded);
+        var late = budget.AcquireAsync(2, 2, 4, CancellationToken.None, stop).AsTask();
+        Ensure((await ReceiveFault(first)).Code == SharpLinkErrorCode.DeadlineExceeded &&
+               (await ReceiveFault(second)).Code == SharpLinkErrorCode.DeadlineExceeded &&
+               (await ReceiveFault(late)).Code == SharpLinkErrorCode.Cancelled,
+            "the cancelled request must not wait for a token callback");
+        Ensure(!other.IsCompleted && budget.WaiterCount == 1, "another request owns the remaining waiter");
+        budget.Release(4);
+        await other.WaitAsync(TimeSpan.FromSeconds(5));
+        budget.Release(4);
+        Ensure(budget.ReservedBytes == 0 && budget.WaiterCount == 0, "all byte charges must retire");
+    }
+
+    private sealed class OutputStop : IGeneratedOutputStop
+    {
+        public bool IsStopped { get; set; }
+    }
+
+    private sealed class CancelOnLookup(StreamFlowController controller, OutputStop stop) : IGeneratedOutputCreditRegistration
+    {
+        public bool IsStaticRegistration
+        {
+            get
+            {
+                stop.IsStopped = true;
+                controller.AbortSendStreams(2, ProtocolV2CancelReason.ConsumerAbandoned);
+                return true;
+            }
+        }
+    }
+
     private static async Task<SharpLinkException> ReceiveFault(Task waiter)
     {
         try { await waiter.WaitAsync(TimeSpan.FromSeconds(5)); }

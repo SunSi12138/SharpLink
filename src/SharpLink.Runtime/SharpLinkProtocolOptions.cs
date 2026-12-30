@@ -32,8 +32,28 @@ public sealed class SharpLinkProtocolOptions
     /// <summary>Gets or sets the largest payload accepted for a single protocol frame.</summary>
     public int MaxFramePayloadBytes { get; set; } = DefaultMaxFramePayloadBytes;
 
+    /// <summary>
+    /// Gets or sets the frame payload budget known to be accepted by every peer before negotiation.
+    /// The client fits both binding offers and replies within the smaller of this and its own frame
+    /// limit. Leave the 1 KiB default for unknown peers. Remaining declarations use ordinary Bind.
+    /// </summary>
+    public int KnownPeerHandshakeFramePayloadBytes { get; set; } = MinMaxFramePayloadBytes;
+
+    /// <summary>
+    /// Gets or sets the server limit on active method routes across all bindings in one session.
+    /// The default is 65,536. Values up to 16,777,215 are supported. A single binding still
+    /// carries at most 65,536 methods and must fit the negotiated frame size.
+    /// </summary>
+    public int MaxMethodRoutesPerConnection { get; set; } = ContractBindingWire.MaxMethodRoutes;
+
     /// <summary>Maximum contract and method counts piggybacked on a single handshake. Use zero for post-handshake binds only.</summary>
     public int MaxHandshakeBindEntries { get; set; } = ProtocolV3Constants.DefaultMaxHandshakeBindEntries;
+
+    /// <summary>
+    /// Requires a PortableOnly handshake and server-side proof for every bound contract.
+    /// Connections with earlier endpoints or reverse RPC cannot use this mode.
+    /// </summary>
+    public bool RequirePortableWireProfile { get; set; }
 
     /// <summary>Gets or sets the maximum metadata size in bytes.</summary>
     public int MaxMetadataBytes { get; set; } = DefaultMaxMetadataBytes;
@@ -60,6 +80,10 @@ public sealed class SharpLinkProtocolOptions
                 $"MaxFramePayloadBytes must be between {MinMaxFramePayloadBytes} and {MaxMaxFramePayloadBytes} bytes.");
         }
 
+        if (KnownPeerHandshakeFramePayloadBytes is < MinMaxFramePayloadBytes or > MaxMaxFramePayloadBytes)
+            throw new ArgumentOutOfRangeException(nameof(KnownPeerHandshakeFramePayloadBytes));
+        if (MaxMethodRoutesPerConnection < 1 || MaxMethodRoutesPerConnection > RpcRouteId.MaxSlotIndex)
+            throw new ArgumentOutOfRangeException(nameof(MaxMethodRoutesPerConnection));
         if (MaxHandshakeBindEntries is < 0 or > ushort.MaxValue)
             throw new ArgumentOutOfRangeException(nameof(MaxHandshakeBindEntries));
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxMetadataBytes);
@@ -86,6 +110,9 @@ public sealed class SharpLinkProtocolOptions
         {
             MaxFramePayloadBytes = MaxFramePayloadBytes,
             MaxHandshakeBindEntries = MaxHandshakeBindEntries,
+            KnownPeerHandshakeFramePayloadBytes = KnownPeerHandshakeFramePayloadBytes,
+            MaxMethodRoutesPerConnection = MaxMethodRoutesPerConnection,
+            RequirePortableWireProfile = RequirePortableWireProfile,
             MaxMetadataBytes = MaxMetadataBytes,
             MaxErrorMessageBytes = MaxErrorMessageBytes,
             HandshakeTimeout = HandshakeTimeout,

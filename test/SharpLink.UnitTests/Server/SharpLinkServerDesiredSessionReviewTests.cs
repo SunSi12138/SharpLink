@@ -1,5 +1,4 @@
 using System.Net;
-using System.Reflection;
 using SharpLink.Sdk;
 using SharpLink.Server;
 using SharpLink.UnitTests.Runtime;
@@ -12,9 +11,9 @@ public sealed class SharpLinkServerDesiredSessionReviewTests
     public async Task FutureOnlyShouldNotCreateHandshakeCatchUpIntent()
     {
         await using var server = CreateServer();
-        var pinned = server.DesiredSession;
-        var configuration = NextConfiguration(pinned);
         var control = (ISharpLinkServerDesiredSessionControl)server;
+        var pinned = control.DesiredSession;
+        var configuration = NextConfiguration(pinned);
         await EnsureThrows<OperationCanceledException>(async () =>
             await control.TryPublishDesiredSessionAsync(
                 configuration, SharpLinkSessionRolloutMode.RollingRefresh,
@@ -22,21 +21,15 @@ public sealed class SharpLinkServerDesiredSessionReviewTests
         Ensure(control.DesiredSession == pinned && !server.TryCreateRollingSessionRefreshRequest(pinned, out _),
             "cancellation before publication neither advances the desired snapshot nor creates rollout intent");
 
-        var futureOnly = await ((ISharpLinkServer)server).TryPublishDesiredSessionAsync(
-            configuration,
-            SharpLinkSessionRolloutMode.FutureOnly);
-
-        Ensure(futureOnly.Succeeded && futureOnly.Snapshot.HasValue,
-            "FutureOnly publication should succeed");
-        var published = futureOnly.Snapshot ?? throw new InvalidOperationException(
-            "successful FutureOnly publication must return its desired snapshot");
+        var published = (await server.TryPublishDesiredSessionAsync(
+            configuration, SharpLinkSessionRolloutMode.FutureOnly)).RequirePublished();
         Ensure(!server.TryCreateRollingSessionRefreshRequest(pinned, out _),
             "a session pinned before a FutureOnly publication must not receive handshake catch-up refresh intent");
 
-        var rolling = await ((ISharpLinkServer)server).TryPublishDesiredSessionAsync(
+        var rolling = await server.TryPublishDesiredSessionAsync(
             configuration,
             SharpLinkSessionRolloutMode.RollingRefresh);
-        Ensure(rolling.Succeeded,
+        Ensure(rolling.RequirePublished() == published,
             "same-config RollingRefresh should be accepted without advancing desired generation");
         Ensure(server.TryCreateRollingSessionRefreshRequest(pinned, out var request) &&
                request.DesiredGeneration == published.Generation,
@@ -47,11 +40,9 @@ public sealed class SharpLinkServerDesiredSessionReviewTests
     public async Task SameGenerationRollingRefreshShouldRescanAfterPreviousScanCompletes()
     {
         await using var server = CreateServer();
-        var initial = server.DesiredSession;
+        var initial = ((ISharpLinkServerDesiredSessionControl)server).DesiredSession;
         var configuration = NextConfiguration(initial);
-        await ((ISharpLinkServer)server).TryPublishDesiredSessionAsync(
-            configuration,
-            SharpLinkSessionRolloutMode.FutureOnly);
+        (await server.TryPublishDesiredSessionAsync(configuration, SharpLinkSessionRolloutMode.FutureOnly)).RequirePublished();
 
         var scans = 0;
         server._desiredSessionRolloutTestHook = (_, _) =>
@@ -61,10 +52,10 @@ public sealed class SharpLinkServerDesiredSessionReviewTests
         };
         try
         {
-            var first = await ((ISharpLinkServer)server).TryPublishDesiredSessionAsync(
+            var first = await server.TryPublishDesiredSessionAsync(
                 configuration,
                 SharpLinkSessionRolloutMode.RollingRefresh);
-            var second = await ((ISharpLinkServer)server).TryPublishDesiredSessionAsync(
+            var second = await server.TryPublishDesiredSessionAsync(
                 configuration,
                 SharpLinkSessionRolloutMode.RollingRefresh);
 
@@ -81,10 +72,8 @@ public sealed class SharpLinkServerDesiredSessionReviewTests
     public async Task CallerCancellationShouldNotCancelServerOwnedRollingRefresh()
     {
         await using var server = CreateServer();
-        var configuration = NextConfiguration(server.DesiredSession);
-        await ((ISharpLinkServer)server).TryPublishDesiredSessionAsync(
-            configuration,
-            SharpLinkSessionRolloutMode.FutureOnly);
+        var configuration = NextConfiguration(((ISharpLinkServerDesiredSessionControl)server).DesiredSession);
+        (await server.TryPublishDesiredSessionAsync(configuration, SharpLinkSessionRolloutMode.FutureOnly)).RequirePublished();
 
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -99,7 +88,7 @@ public sealed class SharpLinkServerDesiredSessionReviewTests
         try
         {
             using var callerCancellation = new CancellationTokenSource();
-            var cancelledWait = ((ISharpLinkServer)server).TryPublishDesiredSessionAsync(
+            var cancelledWait = server.TryPublishDesiredSessionAsync(
                 configuration,
                 SharpLinkSessionRolloutMode.RollingRefresh,
                 callerCancellation.Token).AsTask();
@@ -108,10 +97,10 @@ public sealed class SharpLinkServerDesiredSessionReviewTests
             await EnsureThrows<OperationCanceledException>(async () => await cancelledWait.ConfigureAwait(false));
 
             release.TrySetResult();
-            var join = await ((ISharpLinkServer)server).TryPublishDesiredSessionAsync(
+            var join = await server.TryPublishDesiredSessionAsync(
                 configuration,
                 SharpLinkSessionRolloutMode.RollingRefresh);
-            var retry = await ((ISharpLinkServer)server).TryPublishDesiredSessionAsync(
+            var retry = await server.TryPublishDesiredSessionAsync(
                 configuration,
                 SharpLinkSessionRolloutMode.RollingRefresh);
 
@@ -134,10 +123,15 @@ public sealed class SharpLinkServerDesiredSessionReviewTests
         var configuration = NextConfiguration(initial);
         await server.StopAsync(TimeSpan.Zero);
 
-        var result = await ((ISharpLinkServer)server).TryPublishDesiredSessionAsync(configuration);
+        var result = await server.TryPublishDesiredSessionAsync(configuration);
 
-        Ensure(!result.Succeeded &&
+        var direct = await control.TryPublishDesiredSessionAsync(configuration, SharpLinkSessionRolloutMode.RollingRefresh);
+        await EnsureThrows<ArgumentOutOfRangeException>(async () =>
+            await server.TryPublishDesiredSessionAsync(configuration, (SharpLinkSessionRolloutMode)byte.MaxValue));
+        Ensure(!result.Succeeded && result.Snapshot is null &&
                result.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
+               !direct.Succeeded && direct.Snapshot is null &&
+               direct.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
                control.DesiredSession == initial,
             "stopped desired-session publication should reject without changing its snapshot");
     }
@@ -152,10 +146,32 @@ public sealed class SharpLinkServerDesiredSessionReviewTests
         };
 
         var result = await server.TryPublishDesiredSessionAsync(valid);
-        Ensure(!result.Succeeded &&
+        Ensure(server is not ISharpLinkServerDesiredSessionControl &&
+               typeof(ISharpLinkServer).GetProperty(nameof(ISharpLinkServerDesiredSessionControl.DesiredSession)) is null &&
+               typeof(ISharpLinkServer).GetMethod("PublishDesiredSessionAsync") is null,
+            "desired session inspection and publication are optional");
+        Ensure(!result.Succeeded && result.Snapshot is null &&
                result.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation,
             "custom ISharpLinkServer should receive explicit unsupported result");
 
+        var cancelled = new CancellationToken(canceled: true);
+        var publication = server.TryPublishDesiredSessionAsync(valid, cancellationToken: cancelled);
+        Ensure(publication.IsCanceled, "a pre-cancelled publication should not require a server capability");
+        try
+        {
+            await publication;
+            throw new InvalidOperationException("Expected cancellation.");
+        }
+        catch (OperationCanceledException error)
+        {
+            Ensure(error.CancellationToken == cancelled, "publication should preserve the caller's cancellation token");
+        }
+        await EnsureThrows<ArgumentOutOfRangeException>(async () =>
+            await server.TryPublishDesiredSessionAsync(valid, (SharpLinkSessionRolloutMode)byte.MaxValue, cancelled));
+
+        await EnsureThrows<ArgumentNullException>(async () => await server.TryPublishDesiredSessionAsync(null!));
+        await EnsureThrows<ArgumentOutOfRangeException>(async () =>
+            await server.TryPublishDesiredSessionAsync(valid, (SharpLinkSessionRolloutMode)byte.MaxValue));
         await EnsureThrows<ArgumentOutOfRangeException>(async () =>
             await server.TryPublishDesiredSessionAsync(new SharpLinkServerDesiredSessionConfiguration
             {
@@ -214,13 +230,7 @@ public sealed class SharpLinkServerDesiredSessionReviewTests
         public Task WaitForShutdownAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public ValueTask StopAsync(TimeSpan gracefulTimeout, CancellationToken cancellationToken = default)
             => ValueTask.CompletedTask;
-        public SharpLinkAssemblyRegistrationResult RegisterAssembly(Assembly assembly) => throw new NotSupportedException();
-        public ValueTask<SharpLinkAssemblyUnregisterResult> UnregisterAssemblyAsync(
-            Assembly assembly, TimeSpan gracefulTimeout, CancellationToken cancellationToken = default)
-            => ValueTask.FromException<SharpLinkAssemblyUnregisterResult>(new NotSupportedException());
-        public ValueTask<SharpLinkAssemblyReplacementResult> ReplaceAssemblyAsync(
-            Assembly oldAssembly, Assembly newAssembly, TimeSpan gracefulTimeout, CancellationToken cancellationToken = default)
-            => ValueTask.FromException<SharpLinkAssemblyReplacementResult>(new NotSupportedException());
+
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 }

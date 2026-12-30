@@ -113,7 +113,31 @@ restore_and_build() {
     "${package_args[@]}"
 }
 
-# Restore just the two new leaf packages. The consumer must get the matching
+verify_consumer_dlls() {
+  python3 - "$ARTIFACT_DIR" "$package_version" "$@" <<'PYTHON'
+import json
+from pathlib import Path
+import sys
+from zipfile import ZipFile
+
+feed, version, project, tfm, *names = sys.argv[1:]
+project = Path(project)
+assets = json.loads((project / "obj/project.assets.json").read_text(encoding="utf-8-sig"))["targets"][tfm]
+expected = {f"SharpLink.{name}/{version}" for name in names}
+actual = {identity for identity in assets if identity.casefold().startswith("sharplink.")}
+if expected != actual:
+    raise SystemExit(f"Wrong {project.name} dependencies: {sorted(actual ^ expected)}")
+for identity in sorted(expected):
+    package = identity.split("/")[0]
+    asset = f"lib/{tfm}/{package}.dll"
+    binary = project / f"bin/Release/{tfm}/{package}.dll"
+    with ZipFile(Path(feed) / f"{package}.{version}.nupkg") as candidate:
+        if asset not in assets[identity]["runtime"] or binary.read_bytes() != candidate.read(asset):
+            raise SystemExit(f"Wrong {project.name} assembly: {identity} ({tfm})")
+PYTHON
+}
+
+# Restore the 4.0 leaf packages without Emit. The consumer must get the matching
 # Schema, Client, Server and ASP.NET Core references transitively on either TFM.
 if [[ -n "$consumer_tfm" && "${package_version%%.*}" -ge 4 ]]; then
   consumer="$work_dir/InteropConsumer"
@@ -144,29 +168,53 @@ System.Type[] types = [typeof(HttpContext), typeof(SharpLinkSchemaCodec), typeof
 System.Console.WriteLine("INTEROP_CONSUMER_PASS " + string.Join<System.Type>(", ", types));
 CS
   restore_and_build "$consumer/InteropConsumer.csproj"
-  python3 - "$consumer" "$consumer_tfm" "$ARTIFACT_DIR" "$package_version" <<'PYTHON'
-import json
-from pathlib import Path
-import sys
-from zipfile import ZipFile
-
-project, tfm, feed, version = sys.argv[1:]
-project = Path(project)
-assets = json.loads((project / "obj/project.assets.json").read_text(encoding="utf-8-sig"))["targets"][tfm]
-expected = {f"SharpLink.{name}/{version}" for name in (
-    "Abstractions", "Client", "Runtime", "Server", "DynamicClient", "Interop.JsonRpc", "Schema")}
-actual = {identity for identity in assets if identity.casefold().startswith("sharplink.")}
-if expected != actual:
-    raise SystemExit(f"Wrong interop dependencies: {sorted(actual ^ expected)}")
-for identity in sorted(expected):
-    package = identity.split("/")[0]
-    asset = f"lib/{tfm}/{package}.dll"
-    binary = project / f"bin/Release/{tfm}/{package}.dll"
-    with ZipFile(Path(feed) / f"{package}.{version}.nupkg") as candidate:
-        if asset not in assets[identity]["runtime"] or binary.read_bytes() != candidate.read(asset):
-            raise SystemExit(f"Wrong interop consumer assembly: {identity} ({tfm})")
-PYTHON
+  verify_consumer_dlls "$consumer" "$consumer_tfm" Abstractions Client Runtime Server DynamicClient Interop.JsonRpc Schema
   dotnet "$consumer/bin/Release/$consumer_tfm/InteropConsumer.dll"
+fi
+
+# Install the JIT-only leaf in isolation, with no SDK, server, gateway or framework reference.
+if [[ "$package_version" != 4.0.* && "${package_version%%.*}" -ge 4 ]]; then
+  consumer="$work_dir/EmitConsumer"
+  emit_tfm="${consumer_tfm:-net10.0}"
+  mkdir "$consumer"
+  cat > "$consumer/EmitConsumer.csproj" <<EOF
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>$emit_tfm</TargetFramework>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="SharpLink.DynamicClient.Emit" Version="[$package_version]" />
+  </ItemGroup>
+</Project>
+EOF
+  cat > "$consumer/Program.cs" <<'CS'
+using System;
+using System.Buffers;
+using System.Runtime.CompilerServices;
+using SharpLink.Abstractions;
+using SharpLink.Client;
+using SharpLink.DynamicClient;
+using SharpLink.DynamicClient.Emit;
+using SharpLink.Schema;
+
+var schema = new SharpLinkContractSchema("Echo", "1", 42,
+    [new("int", SchemaTypeKind.Int32), new("Args", SchemaTypeKind.Arguments, Fields: [new(0, "value", 0)])],
+    [new("Value", 101, 123UL, 1, 0)]);
+var document = new SharpLinkSchemaDocument(new(42, "Echo", new(1, 2)), SharpLinkSchemaCodec.Encode(schema));
+await using var client = SharpLinkClientBuilder.Create().UseRequestTimeout().UseTcp("127.0.0.1", 1).BuildSchemaOnlyClient();
+using var emit = new SharpLinkEmitClient(SharpLinkDynamicClient.Create(client, document));
+var codec = emit.GetCodec(1);
+var output = new ArrayBufferWriter<byte>();
+codec.Serialize(emit.Create(1, 42), output);
+if (codec.Deserialize(new ReadOnlySequence<byte>(output.WrittenMemory)) is not ITuple dto ||
+    dto.Length != 1 || dto[0] is not 42 || !dto.GetType().Assembly.IsCollectible)
+    throw new InvalidOperationException("Unexpected emitted DTO or binary round trip.");
+Console.WriteLine("EMIT_CONSUMER_PASS");
+CS
+  restore_and_build "$consumer/EmitConsumer.csproj"
+  verify_consumer_dlls "$consumer" "$emit_tfm" Abstractions Client Runtime DynamicClient DynamicClient.Emit Schema
+  dotnet "$consumer/bin/Release/$emit_tfm/EmitConsumer.dll"
 fi
 
 restore_and_build "$work_dir/QuickStart.Contracts/QuickStart.Contracts.csproj"

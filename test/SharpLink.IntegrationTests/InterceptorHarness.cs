@@ -58,7 +58,7 @@ internal sealed class InterceptorHarness : IAsyncDisposable
         if (requestTimeout is { } timeout)
             clientBuilder.UseRequestTimeout(timeout);
         if (retryPolicy is not null)
-            clientBuilder.UseRetry(retryPolicy);
+            clientBuilder.UseRetryPolicy(retryPolicy);
         var client = clientBuilder.Build();
         try
         {

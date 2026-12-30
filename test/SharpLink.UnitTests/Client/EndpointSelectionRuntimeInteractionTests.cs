@@ -121,11 +121,12 @@ public sealed class EndpointSelectionRuntimeInteractionTests
             await client.DisposeAsync();
             await writer.WaitAsync(TimeSpan.FromSeconds(2));
 
-            var sealedSnapshot = client.GetEndpointSelectionPolicySnapshot();
+            Ensure(client.TryGetEndpointSelectionPolicySnapshot(out var sealedSnapshot),
+                "the final selection policy stays readable after disposal");
             Ensure(client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.LeastPending).FailureCode ==
                 SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
                 "the runtime must reject publication without changing the current policy");
-            Ensure(client.GetEndpointSelectionPolicySnapshot() == sealedSnapshot,
+            Ensure(client.TryGetEndpointSelectionPolicySnapshot(out var current) && current == sealedSnapshot,
                 "Dispose must seal publication without allowing a post-seal generation to appear");
         }
         finally

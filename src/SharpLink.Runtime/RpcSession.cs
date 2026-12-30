@@ -123,12 +123,14 @@ internal sealed partial class RpcSession
         ushort streamId,
         int encodedBytes,
         CancellationToken cancellationToken,
-        bool allowSizedCreditSlot = false)
+        bool allowSizedCreditSlot = false,
+        IGeneratedOutputStop? outputStop = null)
     {
         var controller = Volatile.Read(ref _protocolState).FlowController;
         return controller is null
             ? ValueTask.CompletedTask
-            : controller.AcquireSendCreditAsync(requestId, streamId, encodedBytes, cancellationToken, allowSizedCreditSlot);
+            : controller.AcquireSendCreditAsync(requestId, streamId, encodedBytes, cancellationToken,
+                allowSizedCreditSlot, null, outputStop);
     }
 
     internal void ReturnUnsentStreamCredit(long requestId, ushort streamId, int encodedBytes)
@@ -150,7 +152,10 @@ internal sealed partial class RpcSession
         => Volatile.Read(ref _protocolState).FlowController?.AbortSendStreams(requestId, exception);
 
     internal void AbortSendStreams(long requestId, ProtocolV2CancelReason cancelReason)
-        => Volatile.Read(ref _protocolState).FlowController?.AbortSendStreams(requestId, cancelReason);
+    {
+        Volatile.Read(ref _protocolState).FlowController?.AbortSendStreams(requestId, cancelReason);
+        Volatile.Read(ref _preCreditSerializedBudget)?.AbortRequest(requestId, cancelReason);
+    }
 
     private void AcceptReceivedStreamBytes(long requestId, ushort streamId, int encodedBytes)
         => Volatile.Read(ref _protocolState).FlowController?.AcceptReceived(requestId, streamId, encodedBytes);
@@ -332,13 +337,13 @@ internal sealed partial class RpcSession
             var header = packet.WrittenSpan;
             var priority = GetFramePriority(header);
             // Capture the type before any custom writer property can invalidate the header.
-            var orderedCancel = !header.IsEmpty && (ProtocolV2FrameType)header[1] == ProtocolV2FrameType.Cancel;
+            var type = header.IsEmpty ? default : (ProtocolV2FrameType)header[1];
             var frame = directCompletion is not null
                 ? OwnedFrame.WithDirectCompletion(packet, forceFlush, directCompletion, priority)
                 : failureObserver is not null && flushCompletion is null && inputHead is null
                     ? OwnedFrame.WithFailureObserver(packet, forceFlush, failureObserver, priority, header)
                     : new OwnedFrame(packet, forceFlush, flushCompletion, priority, inputHead);
-            return orderedCancel ? frame.AsOrderedCancel() : frame;
+            return frame.WithOrdering(type);
         }
         catch (Exception failure)
         {
@@ -422,7 +427,7 @@ internal sealed partial class RpcSession
         if (span[0] != ProtocolV3Constants.Magic)
             throw new InvalidOperationException("Outbound frame has an invalid protocol magic byte.");
         var type = (ProtocolV2FrameType)span[1];
-        EnsureOutboundFrameAllowed(protocolState.Phase, type);
+        EnsureOutboundFrameAllowed(protocolState.Phase, type, packet);
         // Check cached peer proxies at request publication, after application serialization.
         // Existing streams, responses and shutdown frames must remain able to complete.
         if (_transport is ReversePeerTransport { RequestCredentialExpiresAt: { } expires } &&
@@ -482,11 +487,6 @@ internal sealed partial class RpcSession
         }
     }
 
-    internal void MarkDraining()
-        => TransitionProtocolPhase(
-            RpcSessionProtocolPhase.Ready,
-            RpcSessionProtocolPhase.Draining);
-
     internal event Action? OnConnected;
     internal void NotifyConnected()
     {
@@ -515,9 +515,12 @@ internal sealed partial class RpcSession
     {
         var structured = exception as SharpLinkException ??
             new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "Transport closed.", exception);
-        if (!TryPublishFault(structured, SessionTerminalState.Faulted))
-            return;
+        if (TryPublishFault(structured, SessionTerminalState.Faulted))
+            CompletePublishedFault(structured);
+    }
 
+    private void CompletePublishedFault(SharpLinkException structured)
+    {
         // Release capacity waiters before callbacks, without waking the pump
         // to flush already queued writes before its cancellation token is set.
         Volatile.Read(ref _pump)?.PulseCapacityWaiters();

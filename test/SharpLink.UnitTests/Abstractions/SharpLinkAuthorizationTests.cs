@@ -93,6 +93,27 @@ public class SharpLinkAuthorizationTests
         {
             Ensure(ex.Code == SharpLinkErrorCode.AuthenticationExpired, "expiry guard error code");
         }
+
+        var expiry = DateTimeOffset.UnixEpoch.AddDays(1);
+        var clock = new SharpLink.UnitTests.Runtime.ManualTimeProvider(expiry.AddTicks(-1));
+        var identity = new SharpLinkAuthenticationContext(expiresAt: expiry);
+        var local = new SharpLinkCallContextSnapshot("custom", identity, default, clock).Call;
+        var stage = new SharpLinkUnaryCallContext(default, local, default);
+        Ensure(identity.IsExpired() && ReferenceEquals(identity, SharpLinkAuthorization.RequireActiveToken(in local)),
+            "a bound call uses the receiving clock while a standalone check uses system UTC");
+        stage.EnsureProgress();
+        clock.SetUtcNow(expiry);
+        Ensure(ReferenceEquals(identity, SharpLinkAuthorization.RequireActiveToken(in local, expiry.AddTicks(-1))),
+            "an explicit comparison instant takes precedence");
+        try
+        {
+            stage.EnsureProgress();
+            throw new Exception("a typed stage ignored expiration at equality");
+        }
+        catch (SharpLinkException ex)
+        {
+            Ensure(ex.Code == SharpLinkErrorCode.AuthenticationExpired, "typed stage expiry error code");
+        }
     }
 
     private static void Ensure(bool condition, string message)

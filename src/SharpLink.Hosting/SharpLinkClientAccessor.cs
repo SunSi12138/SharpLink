@@ -52,18 +52,13 @@ internal sealed class SharpLinkClientAccessor : ISharpLinkClientAccessor
             _stopped = true;
             _client = null;
         }
-        _ready.TrySetException(exception);
+        // The host owns the readiness signal even when nobody requested a client
+        // or all waiters cancelled. Awaiting callers still receive the original error.
+        if (_ready.TrySetException(exception))
+            _ = _ready.Task.Exception;
     }
 
-    public void Stop()
-    {
-        lock (_gate)
-        {
-            _stopped = true;
-            _client = null;
-        }
-        _ready.TrySetException(CreateUnavailableException());
-    }
+    public void Stop() => Fail(CreateUnavailableException());
 
     private static InvalidOperationException CreateUnavailableException()
         => new("SharpLink client is not available because the host has already stopped.");

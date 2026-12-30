@@ -77,9 +77,12 @@ public readonly record struct SharpLinkAssemblyRegistrationResult
     /// <summary>Gets the rejection reason, or <see langword="null"/> after success.</summary>
     public SharpLinkAssemblyRegistrationError? Error { get; }
 
-    internal static SharpLinkAssemblyRegistrationResult Success() => new(true, null);
+    /// <summary>Reports that the registry published the complete manifest.</summary>
+    public static SharpLinkAssemblyRegistrationResult Success() => new(true, null);
 
-    internal static SharpLinkAssemblyRegistrationResult Failure(SharpLinkAssemblyRegistrationError error)
+    /// <summary>Reports a rejection with the supplied diagnostic.</summary>
+    /// <exception cref="ArgumentNullException"><paramref name="error"/> is null.</exception>
+    public static SharpLinkAssemblyRegistrationResult Failure(SharpLinkAssemblyRegistrationError error)
         => new(false, error ?? throw new ArgumentNullException(nameof(error)));
 }
 

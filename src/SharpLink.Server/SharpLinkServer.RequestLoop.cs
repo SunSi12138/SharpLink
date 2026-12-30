@@ -33,7 +33,8 @@ internal sealed partial class SharpLinkServer
         // Losing a pooled generation is not a terminal decision. Retry current ownership;
         // removal falls back to ordinary existing-route handling, never terminal abandonment.
         var retries = 0;
-        while (!callLease.TryAcquire())
+        StreamProgressClaim claim;
+        while ((claim = callLease.BeginStreamProgress()) == StreamProgressClaim.Stale)
         {
             if (++retries > 3)
                 throw new SharpLinkException(SharpLinkErrorCode.ConnectionClosed,
@@ -47,6 +48,11 @@ internal sealed partial class SharpLinkServer
             }
         }
         hasOwningCallState = true;
+        if (claim == StreamProgressClaim.Accepted)
+        {
+            terminalOwner = default;
+            return true;
+        }
 
         var releaseLease = true;
         try
@@ -65,6 +71,47 @@ internal sealed partial class SharpLinkServer
                 QueueInboundCancellation(callLease);
             }
             return accepted;
+        }
+        finally
+        {
+            if (releaseLease)
+                callLease.ReleaseUse();
+        }
+    }
+
+    private static void CancelInboundCall(RpcSession session, long requestId,
+        ServerCallCancellationLease callLease, ProtocolV2CancelReason cancelReason, bool dispatchPeerCalls)
+    {
+        if (!callLease.TryAcquire())
+        {
+            session.AbortSendStreams(requestId, cancelReason);
+            return;
+        }
+
+        var releaseLease = true;
+        try
+        {
+            // Both Peer readers must keep accepting frames while a token
+            // callback synchronously calls the other endpoint. Only defer
+            // notification, never the terminal decision for subsequent frames.
+            // Close first-send admission before sweeping existing credit. A pending
+            // MoveNext may still yield an item before its linked token is notified.
+            callLease.State.TryCancel(ServerCallTerminationMapper.MapRemoteCancellationReason(cancelReason),
+                signalCancellation: false, out var notifyCancellation);
+            try { session.AbortSendStreams(requestId, cancelReason); }
+            finally
+            {
+                if (notifyCancellation)
+                {
+                    if (dispatchPeerCalls)
+                    {
+                        QueueInboundCancellation(callLease);
+                        releaseLease = false;
+                    }
+                    else
+                        callLease.State.NotifyInvocationCancellation();
+                }
+            }
         }
         finally
         {
@@ -135,7 +182,10 @@ internal sealed partial class SharpLinkServer
                             ? unchecked((long)header.RequestId)
                             : 0;
                         var hasOwningStreamCallState = false;
-                        if (isStreamProgress &&
+                        // Only decompression can run a provider before the final progress
+                        // check below. Plain stream frames go straight to that check.
+                        var compressed = (header.Flags & ProtocolV2FrameFlags.Compressed) != 0;
+                        if (isStreamProgress && compressed &&
                             !TryAcceptInboundStreamProgress(
                                 requestCancellationMap,
                                 streamRequestId,
@@ -152,8 +202,7 @@ internal sealed partial class SharpLinkServer
                         var compressedMailboxOwnedFrame = false;
                         try
                         {
-                            if (header.Type == ProtocolV2FrameType.StreamData &&
-                                (header.Flags & ProtocolV2FrameFlags.Compressed) != 0)
+                            if (header.Type == ProtocolV2FrameType.StreamData && compressed)
                             {
                                 var preAdmissionStreams = session.StreamManager;
                                 session.ValidateInboundPayloadEnvelope(
@@ -183,8 +232,7 @@ internal sealed partial class SharpLinkServer
                                 }
                             }
                             if (header.Type == ProtocolV2FrameType.Request &&
-                                (_admissionController is not null ||
-                                 (header.Flags & ProtocolV2FrameFlags.Compressed) != 0))
+                                (_admissionController is not null || compressed))
                             {
                                 // Request compression preserves the routing/metadata/TimeBudget
                                 // prefix. Never perform potentially blocking decompression here:
@@ -193,7 +241,7 @@ internal sealed partial class SharpLinkServer
                                 if (oneWayInputCount == 0)
                                     session.ValidateInboundPayloadEnvelope(header.Type, header.Flags, payload);
                             }
-                            else
+                            else if (compressed)
                             {
                                 payload = session.DecodeInboundPayload(
                                     header.Type, header.Flags, payload, ct, out decodedOwner);
@@ -315,8 +363,8 @@ internal sealed partial class SharpLinkServer
                                     session.OnVersionInventoryReply(header.RequestId, payload);
                                     break;
                                 case ContractBindingWire.Release:
-                                    session.EnsureContractBindingReady(RpcSessionRole.Server);
-                                    connection.PreparedBindings.Release(ContractBindingWire.ReadRelease(payload));
+                                    session.EnsureServerBindingControl();
+                                    ReleaseClientBinding(connection.PreparedBindings, ContractBindingWire.ReadRelease(payload));
                                     break;
                                 case ContractBindingWire.Coordination:
                                     // Client-to-server coordination messages are queued synchronously.
@@ -348,23 +396,11 @@ internal sealed partial class SharpLinkServer
                                 case ProtocolV2FrameType.Cancel:
                                     var cancelRequestId = unchecked((long)header.RequestId);
                                     var cancelReason = session.ReadNegotiatedCancelReason(payload);
-                                    session.AbortSendStreams(cancelRequestId, cancelReason);
-                                    if (requestCancellationMap.TryCapture(
-                                            cancelRequestId,
-                                            static (requestId, state) => state.CaptureLease(requestId),
-                                            out var callLease) &&
-                                        callLease.TryAcquire())
-                                    {
-                                        try
-                                        {
-                                            callLease.State.TryCancel(
-                                                ServerCallTerminationMapper.MapRemoteCancellationReason(cancelReason));
-                                        }
-                                        finally
-                                        {
-                                            callLease.ReleaseUse();
-                                        }
-                                    }
+                                    requestCancellationMap.TryCapture(
+                                        cancelRequestId,
+                                        static (requestId, state) => state.CaptureLease(requestId),
+                                        out var callLease);
+                                    CancelInboundCall(session, cancelRequestId, callLease, cancelReason, connection.DispatchPeerCalls);
                                     break;
                                 case ProtocolV2FrameType.StreamData:
                                     await DispatchStreamChunkAsync(
@@ -506,20 +542,38 @@ internal sealed partial class SharpLinkServer
                 var request = ReadRequestEnvelope(connection.Session, payload, flags);
                 var preparation = connection.PreparedBindings.BorrowDispatch(request.RouteId, out bindingUse);
                 var admissionProgram = CaptureAdmissionProgram(requestId);
-                dispatchTask = (flags & ProtocolV2FrameFlags.OneWay) != 0
-                    ? DispatchOneWayRpc(
-                        connection,
-                        requestId,
-                        flags,
-                        payload,
-                        requestCancellationMap,
-                        serverLoopToken,
-                        admissionProgram,
-                        request,
-                        in preparation,
-                        bindingUse,
-                        oneWayInputCount)
-                    : DispatchRpcCore(
+                if ((flags & ProtocolV2FrameFlags.OneWay) != 0)
+                {
+                    var track = connection.Session.PeerTransport is not null;
+                    if (track)
+                        connection.BeginPeerOneWay();
+                    try
+                    {
+                        dispatchTask = DispatchOneWayRpc(
+                            connection,
+                            requestId,
+                            flags,
+                            payload,
+                            requestCancellationMap,
+                            serverLoopToken,
+                            admissionProgram,
+                            request,
+                            in preparation,
+                            bindingUse,
+                            oneWayInputCount);
+                    }
+                    catch
+                    {
+                        if (track)
+                            connection.EndPeerOneWay();
+                        throw;
+                    }
+                    if (track)
+                        dispatchTask = connection.JoinPeerOneWayAsync(dispatchTask);
+                }
+                else
+                {
+                    dispatchTask = DispatchRpcCore(
                         connection,
                         requestId,
                         flags,
@@ -531,6 +585,7 @@ internal sealed partial class SharpLinkServer
                         in preparation,
                         bindingUse,
                         ref handoff);
+                }
             }
             catch (SharpLinkException exception) when (
                 exception.Code == SharpLinkErrorCode.ProtocolViolation)
@@ -557,6 +612,11 @@ internal sealed partial class SharpLinkServer
             }
 
             payload = default;
+            if (handoff.Peer is { } peer)
+            {
+                peer.Queue(ref bindingUse, ref requestScope);
+                return Task.CompletedTask;
+            }
             if (handoff.State is { } detached)
             {
                 // The inner response owns the physical call. Its existing state now

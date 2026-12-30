@@ -84,7 +84,7 @@ internal readonly struct OwnedFrame
     internal static OwnedFrame Cancel(IRpcByteBufferWriter owner, long requiredUpdates)
         => new(owner, forceFlush: false, completion: requiredUpdates == 0 ? null : (object)requiredUpdates,
             priority: RpcFramePriority.Control)
-        { IsOrderedCancel = true };
+        { OrderingType = ProtocolV2FrameType.Cancel };
 
     public IRpcByteBufferWriter Owner { get; }
 
@@ -96,12 +96,19 @@ internal readonly struct OwnedFrame
 
     // Reconstituting a forwarded Cancel must preserve its physical flush receipt.
     // It consumes control capacity but travels behind its request.
-    internal OwnedFrame AsOrderedCancel()
-        => this with { Priority = RpcFramePriority.Control, IsOrderedCancel = true };
+    internal OwnedFrame WithOrdering(ProtocolV2FrameType type) => type switch
+    {
+        ProtocolV2FrameType.Cancel => this with { Priority = RpcFramePriority.Control, OrderingType = type },
+        ProtocolV2FrameType.GoAway or ProtocolV2FrameType.ContractManifest or
+            ReversePeerTransport.ReverseGoAway or ReversePeerTransport.ReverseManifest
+            => this with { OrderingType = type },
+        _ => this
+    };
 
     internal RpcFramePriority Priority { get; private init; }
     internal bool IsWindowUpdate { get; private init; }
-    internal bool IsOrderedCancel { get; private init; }
+    internal ProtocolV2FrameType OrderingType { get; private init; }
+    internal bool IsOrderedCancel => OrderingType == ProtocolV2FrameType.Cancel;
     internal bool RequiresWindowUpdates => IsOrderedCancel && _completionState is long;
     internal long RequiredWindowUpdates => (long)_completionState!;
 

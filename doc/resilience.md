@@ -78,7 +78,9 @@ var readiness = await client.WaitForReadinessAsync(
 
 ## 自动准备新连接
 
-默认代理选定一条连接。启用 `BalancePreparedEndpoints` 后，代理在已准备的连接中选路。要让扩容、重连和解析器更新带来的新连接在后台加入，可同时启用 `AutoPrepareNewConnections`。
+默认代理选定一条连接。启用 `BalancePreparedEndpoints` 并使用按需绑定时，新连接一旦就绪，代理即可选用它在握手时取得的同一契约授权。例如，A 上的流仍在传输，扩容加入 B。若两条连接都通过了 `RequireContract<IGreetingService>()` 检查，下一次调用即可按选路策略使用 B，无需再次准备。原流继续使用 A。
+
+严格代理和手动执行过 `PrepareAsync` 且准备成功的代理继续使用上次成功准备的集合。要扩展这个集合，或为缺少握手授权的新连接补做绑定，可再次调用 `PrepareAsync`，也可启用 `AutoPrepareNewConnections`。
 
 ```csharp
 var proxy = client.CreateProxy<IGreetingService>(new RpcProxyOptions
@@ -90,7 +92,7 @@ await client.ConnectAsync(cancellationToken);
 await proxy.PrepareAsync(TimeSpan.FromSeconds(5), cancellationToken);
 ```
 
-`AutoPrepareNewConnections` 默认关闭。单独开启它会在创建代理或通道时抛出 `ArgumentException`。示例用显式准备确认首批连接可用，也可由普通代理在首次按需绑定成功后启动后台准备。同一客户端、同一本地契约注册的负载均衡代理和通道共享该设置和准备结果。固定连接模式单独保存结果。替换本地注册或多集群子客户端后，应重新获取代理。
+`AutoPrepareNewConnections` 默认关闭。单独开启它会在创建代理或通道时抛出 `ArgumentException`。同一客户端、同一本地契约注册的均衡代理和通道共享该设置和准备结果。只要其中一个启用了后台准备，另一个成功执行 `PrepareAsync` 或按需绑定后，也会启动后台准备。若已有成功的均衡准备结果，新建启用该选项的代理即可启动后台准备。首次准备失败时不会启动。固定连接模式单独保存结果，不会触发均衡准备。替换本地注册或多集群子客户端后，应重新获取代理。
 
 后台任务按物理连接识别新成员，即使端点 ID 和地址都没变也会重新校验。整组准备成功后才发布新路由。准备期间，已有健康路由继续处理请求。没有可用路由时，普通代理可按需绑定，要求显式准备的代理会拒绝调用。
 
@@ -104,9 +106,11 @@ await proxy.PrepareAsync(TimeSpan.FromSeconds(5), cancellationToken);
 
 ## Retry
 
-RPC 重试默认关闭。内置重试只适用于标注 `[Idempotent]` 的 Unary 方法。`UseRetry` 中的 `MaxAttempts` 包含首次调用，范围为 1 至 10。默认按 `Unavailable` 和 `ConnectionClosed` 判断是否重试。流式调用和 OneWay 不重试。
+RPC 重试默认关闭。调用 `UseRetry()` 启用内置重试。它只适用于标注 `[Idempotent]` 的 Unary 方法。`UseRetry` 中的 `MaxAttempts` 包含首次调用，范围为 1 至 10。默认按 `Unavailable` 和 `ConnectionClosed` 判断是否重试。流式调用和 OneWay 不重试。
 
-每次重试在本次调用已准备的候选中重新选路，等待和后续尝试共用原调用的截止时间。自定义 `ISharpLinkRetryPolicy` 应根据 `SharpLinkRetryContext` 同步返回决定，避免阻塞 I/O。服务可能在响应丢失前已完成业务操作，启用重试前请确认重复执行的结果符合预期。
+每次重试在本次调用已准备的候选中重新选路，等待和后续尝试共用原调用的截止时间。用 `UseRetryPolicy(policy)` 选择自定义策略，传入空策略会抛出 `ArgumentNullException`。再次调用 `UseRetry()` 或 `UseRetry(null)` 会切回内置策略并沿用当前重试参数。自定义 `ISharpLinkRetryPolicy` 应根据 `SharpLinkRetryContext` 同步返回决定，避免阻塞 I/O。服务可能在响应丢失前已完成业务操作，启用重试前请确认重复执行的结果符合预期。
+
+运行中用 `client.UpdateRetry(options)` 切换到内置策略，用 `client.UpdateRetryPolicy(policy)` 或 `client.UpdateRetryPolicy(policy, limits)` 发布自定义策略。检查[发布结果](control-plane-results.md#live-client-logical-rpc-retries)的 `Succeeded`，更新成功后只影响后续调用。
 
 ## 端点准入与熔断
 

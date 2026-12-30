@@ -3,21 +3,11 @@ namespace SharpLink.Client;
 /// <summary>Runtime RPC session flush controls for <see cref="ISharpLinkClient"/>.</summary>
 public static class SharpLinkClientRpcSessionFlushExtensions
 {
-    /// <summary>Gets the currently published RPC session flush-policy generation.</summary>
-    public static SharpLinkRpcSessionFlushPolicySnapshot GetRpcSessionFlushPolicySnapshot(
-        this ISharpLinkClient client)
-    {
-        ArgumentNullException.ThrowIfNull(client);
-        return client is ISharpLinkRpcSessionFlushControl runtime
-            ? runtime.GetRpcSessionFlushPolicySnapshot()
-            : throw new NotSupportedException(
-                "This ISharpLinkClient implementation does not expose runtime RPC session flush configuration.");
-    }
-
     /// <summary>
     /// Attempts to atomically publish the RPC session flush policy, returning a structured result for
     /// expected lifecycle or implementation-support rejection.
     /// </summary>
+    /// <seealso cref="ISharpLinkRpcSessionFlushControl.GetRpcSessionFlushPolicySnapshot"/>
     public static SharpLinkRuntimeConfigurationUpdateResult UpdateRpcSessionFlushPolicy(
         this ISharpLinkClient client,
         int flushSizeThreshold,

@@ -86,8 +86,8 @@ public sealed class SharpLinkMultiClusterMutationConcurrencyTests : SharpLinkMul
             child => child.UseTransport(new TestClientTransportFactory()),
             slot => slot.AllowDynamicContracts = true);
 
-        Ensure(client.GetClusterRuntimeState("first") == SharpLinkClusterState.Inactive &&
-               client.GetClusterRuntimeState("second") == SharpLinkClusterState.Inactive,
+        Ensure(RequireStatus(client, "first").RuntimeState == SharpLinkClusterState.Inactive &&
+               RequireStatus(client, "second").RuntimeState == SharpLinkClusterState.Inactive,
             "application logger failures must not change mutation results or strand the semaphore");
     }
 
@@ -111,7 +111,7 @@ public sealed class SharpLinkMultiClusterMutationConcurrencyTests : SharpLinkMul
         await candidateTransport.ConnectStarted.Task.WaitAsync(RaceCoordinationTimeout);
         cancellation.Cancel();
 
-        Ensure(client.GetClusterReadiness("candidate") == SharpLinkReadinessState.NotReady,
+        Ensure(RequireStatus(client, "candidate").Readiness == SharpLinkReadinessState.NotReady,
             "caller cancellation after publication must not remove the coordinator-owned candidate");
         Ensure(candidateTransport.DisposeCount == 0,
             "caller cancellation after publication must not dispose the published child runtime");
@@ -141,7 +141,7 @@ public sealed class SharpLinkMultiClusterMutationConcurrencyTests : SharpLinkMul
 
         Ensure(addResult.Succeeded,
             "remote NotReady must not turn a locally committed runtime Add into a failure");
-        Ensure(client.GetClusterReadiness("candidate") == SharpLinkReadinessState.NotReady,
+        Ensure(RequireStatus(client, "candidate").Readiness == SharpLinkReadinessState.NotReady,
             "Running Add must publish after local Start without waiting for remote readiness");
         Ensure(client.Readiness == SharpLinkReadinessState.Degraded,
             "a ready bootstrap plus a published not-ready candidate must project Degraded readiness");
@@ -206,12 +206,8 @@ public sealed class SharpLinkMultiClusterMutationConcurrencyTests : SharpLinkMul
             "the candidate runtime must have started before the caller cancellation is observed");
         Ensure(candidateTransport.DisposeCount == 1,
             "pre-publication cancellation must stop and dispose the started candidate runtime");
-        await EnsureThrows<ArgumentException>(() =>
-        {
-            _ = client.GetClusterRuntimeState("candidate");
-            return Task.CompletedTask;
-        });
-        Ensure(client.GetClusterReadiness("bootstrap") == SharpLinkReadinessState.Ready,
+        Ensure(!client.TryGetClusterStatus("candidate", out _), "the slot must be absent from the published snapshot");
+        Ensure(RequireStatus(client, "bootstrap").Readiness == SharpLinkReadinessState.Ready,
             "candidate rollback must leave the existing public snapshot unchanged");
     }
 
@@ -239,11 +235,7 @@ public sealed class SharpLinkMultiClusterMutationConcurrencyTests : SharpLinkMul
             "Created-state cancellation during synchronous preparation must reach the caller");
         Ensure(candidateTransport.ConnectCount == 0 && candidateTransport.DisposeCount == 1,
             "the prepared Created candidate must be disposed without connecting");
-        await EnsureThrows<ArgumentException>(() =>
-        {
-            _ = client.GetClusterRuntimeState("candidate");
-            return Task.CompletedTask;
-        });
+        Ensure(!client.TryGetClusterStatus("candidate", out _), "the slot must be absent from the published snapshot");
     }
 
     [Test]
@@ -272,7 +264,7 @@ public sealed class SharpLinkMultiClusterMutationConcurrencyTests : SharpLinkMul
         Ensure(candidateTransport.ConnectCount == 0 && candidateTransport.DisposeCount == 1,
             "the cancelled replacement candidate must be disposed without connecting");
         Ensure(oldTransport.DisposeCount == 0 &&
-               client.GetClusterRuntimeState("dynamic") == SharpLinkClusterState.Inactive,
+               RequireStatus(client, "dynamic").RuntimeState == SharpLinkClusterState.Inactive,
             "replacement cancellation must keep the old slot published and owned by the coordinator");
     }
 }

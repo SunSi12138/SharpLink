@@ -118,7 +118,7 @@ public sealed class PeerCallbackLifetimeTests
         var ready = new TaskCompletionSource<IPeerSession>(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var started = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var builder = Listener().OnPeerConnected(peer => { ready.TrySetResult(peer); });
+        var builder = Listener().OnPeerConnected(ready.CapturePeer);
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         await using var server = builder.Build();
         await server.StartAsync(ct);
@@ -159,14 +159,18 @@ public sealed class PeerCallbackLifetimeTests
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var ct = timeout.Token;
-        var start = DateTimeOffset.UtcNow;
+        var start = DateTimeOffset.UtcNow.AddDays(1);
         var expires = start.AddMinutes(2);
+        var reverseExpires = start.AddMinutes(1);
         var clock = new SharpLink.UnitTests.Runtime.ManualTimeProvider(start);
+        var workerClock = new SharpLink.UnitTests.Runtime.ManualTimeProvider(start);
         var first = new TaskCompletionSource<IPeerSession>(TaskCreationOptions.RunContinuationsAsynchronously);
         var second = new TaskCompletionSource<IPeerSession>(TaskCreationOptions.RunContinuationsAsynchronously);
         var builder = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback).UseTimeProvider(clock)
             .AddService<IConnectionBehaviorService>(new ConnectionBehaviorService())
             .RequireAuthentication()
+            .UsePeerAuthenticator(SharpLinkAuthenticator.CreateClient(_ =>
+                ValueTask.FromResult<ReadOnlyMemory<byte>>(new byte[] { 42 })))
             .UseAuthenticator(SharpLinkAuthenticator.CreateServer((request, _) =>
                 ValueTask.FromResult(SharpLinkAuthenticationResult.Authenticate(
                     new SharpLinkAuthenticationContext("worker",
@@ -175,10 +179,15 @@ public sealed class PeerCallbackLifetimeTests
             {
                 if (!first.TrySetResult(peer))
                     second.TrySetResult(peer);
+                return ValueTask.CompletedTask;
             });
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         ISharpLinkClient Dial(byte identity) =>
             SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", port).UseRequestTimeout()
+                .UseTimeProvider(workerClock)
+                .UsePeerAuthenticator(SharpLinkAuthenticator.CreateServer((_, _) =>
+                    ValueTask.FromResult(SharpLinkAuthenticationResult.Authenticate(
+                        new SharpLinkAuthenticationContext("hub", expiresAt: reverseExpires)))))
                 .UseAuthenticator(SharpLinkAuthenticator.CreateClient(_ =>
                     ValueTask.FromResult<ReadOnlyMemory<byte>>(new byte[] { identity })))
                 .AddService<IConnectionBehaviorService>(new ConnectionBehaviorService()).Build();
@@ -194,7 +203,16 @@ public sealed class PeerCallbackLifetimeTests
         var valid = await second.Task.WaitAsync(ct);
         Require(server.Peers.GetSessions("worker").Count == 2, "Both sessions should initially be active.");
 
+        var forward = one.GetProxy<IConnectionBehaviorService>();
+        clock.SetUtcNow(expires.AddTicks(-1));
+        Require(await forward.PingAsync(2).AsTask().WaitAsync(ct) == 3 && server.GetVersionPeers().Count == 2,
+            "A forward credential is valid until its exact expiration.");
+
         clock.SetUtcNow(expires);
+        await ExpectExpiredAsync(() => forward.PingAsync(2).AsTask(), ct);
+        await using var expiredDial = Dial(1);
+        await ExpectExpiredAsync(() => expiredDial.ConnectAsync(ct).AsTask(), ct);
+        Require(server.GetVersionPeers().Count == 1, "Version selection kept an expired credential.");
         await ExpectExpiredAsync(async () => { _ = await cached.PingAsync(2); }, ct);
         await ExpectExpiredAsync(() =>
         {
@@ -207,15 +225,20 @@ public sealed class PeerCallbackLifetimeTests
             server.Peers.TryGetSession("worker", out var chosen) && ReferenceEquals(chosen, valid) &&
             server.Peers.ActiveSessionCount == 1 && server.Peers.ActivePeerCount == 1,
             "The registry selected an expired identity or discarded its live sibling.");
-        Require(await valid.GetProxy<IConnectionBehaviorService>().PingAsync(3).AsTask().WaitAsync(ct) == 4,
-            "Expiry affected an independently authenticated session.");
+        var callback = valid.GetProxy<IConnectionBehaviorService>();
+        Require(await callback.PingAsync(3).AsTask().WaitAsync(ct) == 4,
+            "The listener clock must not expire the dialer's reverse credential.");
+        workerClock.SetUtcNow(reverseExpires);
+        await ExpectExpiredAsync(() => callback.PingAsync(3).AsTask(), ct);
+        Require(await two.GetProxy<IConnectionBehaviorService>().PingAsync(4).AsTask().WaitAsync(ct) == 5 &&
+            valid.State == PeerSessionState.Active, "Reverse expiry affected the forward identity.");
     }
 
     private static async Task ExpectExpiredAsync(Func<Task> action, CancellationToken ct)
     {
         try { await action().WaitAsync(ct); }
         catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.AuthenticationExpired) { return; }
-        throw new InvalidOperationException("A new reverse request used expired credentials.");
+        throw new InvalidOperationException("A new operation used expired credentials.");
     }
 
     // An application may return a pooled, single-consumer ValueTask that faults after disconnect.

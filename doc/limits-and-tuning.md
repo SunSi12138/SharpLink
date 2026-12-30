@@ -7,6 +7,9 @@
 | 配置 | 默认 | 约束 |
 |---|---:|---|
 | `MaxFramePayloadBytes` | 4 MiB | 1 KiB–64 MiB |
+| `KnownPeerHandshakeFramePayloadBytes` | 1 KiB | 1 KiB 至 64 MiB，客户端确认所有目标都能接受的握手载荷预算 |
+| `MaxMethodRoutesPerConnection` | 65,536 | 1 至 16,777,215，服务端按会话方向限制活动方法路由总数 |
+| `RequirePortableWireProfile` | `false` | 要求 [PortableOnly](portable-wire-profile.md) 并验证可移植契约，不能与反向 RPC 组合 |
 | `MaxHandshakeBindEntries` | 256 | 0–65,535，限制握手携带的契约条数与请求的方法总数 |
 | `MaxMetadataBytes` | 16 KiB | 正数，分别约束认证载荷、请求元数据、响应头与输出流尾部元数据 |
 | `MaxErrorMessageBytes` | 64 KiB | 正数 |
@@ -18,21 +21,46 @@
 
 ### 握手绑定预算
 
-[Protocol v3](protocol-v3.md) 使用 16 字节固定帧头，普通 Request 载荷起始为 8 字节方法路由。握手发出前还不知道对端的帧上限。内建客户端按最小合法载荷 **1 KiB** 分别检查请求和成功回执，只把两边都能放下的连续前缀捎带在握手中。提高本机 `MaxFramePayloadBytes` 不会扩大这个预估窗口。
+[Protocol v3](protocol-v3.md) 使用 16 字节固定帧头，普通 Request 载荷起始为 8 字节方法路由。客户端取本机 `MaxFramePayloadBytes` 与 `KnownPeerHandshakeFramePayloadBytes` 的较小值 B，分别检查请求和成功回执，只捎带两边都能放下的连续声明前缀。对端上限未知时保持 **1 KiB** 默认预算。单独提高本机帧上限不会扩大这个窗口。
 
-| 预算 | 4.0 内建客户端的计算 |
+若所有目标在滚动更新和重连期间也能接受至少 64 KiB，可在客户端配置 `.UseProtocol(o => o.KnownPeerHandshakeFramePayloadBytes = 64 * 1024)`。该值只指导协商前的选取，不改变本机对外声明的帧上限。高估对端能力可能导致握手失败。调整服务端帧限制时，应同时检查旧客户端配置、动态端点和未来连接的会话配置。反向 RPC 已知物理连接协商的帧上限，反向握手直接使用该值。
+
+| 预算 | 4.1 内建客户端的计算 |
 | --- | --- |
 | 条目 | 请求绑定数加反向服务摘要数不超过 `MaxHandshakeBindEntries`。请求绑定的方法总数另受同一个上限约束。 |
-| 请求 | 从 1,024 B 中扣除基础握手实际编码长度（含凭据、压缩配置）和两个计数共 4 B。一个含 M 个方法的声明占 `51 + 16 × M` B。反向服务摘要每项 48 B，只使用剩余额度。 |
-| 回执 | 从 1,024 B 中扣除 23 B 基础响应、最多 64 B 压缩配置名及 2 B 计数。一个成功回执占 `116 + 16 × M` B。 |
+| 请求 | 从预算 B 中扣除基础握手实际编码长度（含凭据、压缩配置）和两个计数共 4 B。一个含 M 个方法的声明占 `51 + 16 × M` B。反向服务摘要每项 48 B，只使用剩余额度。 |
+| 回执 | 从预算 B 中扣除 23 B 基础响应、最多 64 B 压缩配置名及 2 B 计数。一个成功回执占 `116 + 16 × M` B。 |
 
-例如每个契约只有一个方法时，回执最多容纳 `floor(935 / 132) = 7` 个成功项。凭据较大时请求一侧可能先放不下。框架保留原凭据和声明的帧上限，基础握手本身仍须符合双方限制。没有扩展时整段省略。
+每个契约只有一个方法时，默认预算最多容纳 `floor(935 / 132) = 7` 个成功项。8 条回执需要预留 1,145 字节，256 条需要 33,881 字节。若双方都接受 64 KiB，且请求和条数也在预算内，这 256 个契约可随握手完成绑定，无需单独 Bind。凭据较大时请求一侧可能先放不下。框架保留原凭据和声明的帧上限，基础握手本身仍须符合双方限制。没有扩展时整段省略。
 
-必需契约排在可选契约之前。超出预算的前向声明在协商完成后、连接 Ready 前按协商帧上限串行处理，远端清单缺少的可选契约可跳过。设置 0 可让本端不捎带声明，但配置同样约束接收端解码，不能假定对端会预知本地更小的限制。仅需关闭静态契约隐式声明时，用 `DisableImplicitContractBinding()`。调整声明数量时也应评估额外 Bind 往返对 `HandshakeTimeout` 的影响。
+必需契约排在可选契约之前。超出预算的前向声明在协商完成后、连接 Ready 前按协商帧上限处理，远端清单缺少的可选契约可跳过。将 `MaxHandshakeBindEntries` 设为 0 可让本端不捎带声明，但配置同样约束接收端解码，不能假定对端会预知本地更小的限制。仅需关闭静态契约隐式声明时，用 `DisableImplicitContractBinding()`。调整声明数量时也应评估额外 Bind 往返对 `HandshakeTimeout` 的影响。
 
-每个服务方向的会话绑定表最多 1,024 个绑定槽，方法路由表上限为 65,536。排空中的旧绑定仍占槽。正常准备遇到表满时检查 `ResourceExhausted` 的 `PreparedBindingCapacity` 明细。握手必需契约未满足时连接无法进入 Ready。这些限制与单个握手的条目上限和业务请求 pending 表分开计量。
+双方协商[握手补绑窗口](protocol-v3.md#握手补绑窗口)时，每批最多 8 个契约，请求和预计成功回执各不超过 2 KiB（含帧头）。每批最多等待 5 秒，同时受剩余握手时间限制。例如，128 个单方法契约均为可选且都在远端清单内，前 7 个随握手完成，其余 121 个可分 16 批发送。实际上限还受方法数量、必需项分组和队列背压影响。可参阅[真实 TCP 分批回执测试](../test/SharpLink.UnitTests/Protocol/ProtocolV3BindingCapacityTests.Window.cs)。
 
-计算依据见[客户端选取逻辑](../src/SharpLink.Client/SharpLinkClient.HandshakeBindings.cs)、[握手扩展编码](../src/SharpLink.Runtime/ProtocolV3/HandshakeOffer.cs)和[握手集成用例](../test/SharpLink.IntegrationTests/ProtocolV3HandshakeBindingTests.cs)。
+独立 Bind 和 BindAck 使用普通发送队列。发送方同时检查协商帧上限和空队列中一帧可用的容量。反向 RPC 还要检查物理连接的发送队列。握手请求和响应使用控制队列，按上表的握手预算处理。
+
+连接进入排空后，4.1 服务端仍校验在途 Bind 和 Release，处理合法的 Release，停止授予新路由。GoAway 发送前仍能回复的 Bind 会收到 `Unavailable`。开始发送 GoAway 时，服务端封闭回执入口，等待已登记的 BindAck 在原有 5 秒发送预算内写出。超时无法确认写出结果时会断开连接。封闭后才到达的 Bind 不再收到回执。4.0 客户端在这种交错下可能一直等到自身绑定超时。见[回执与 GoAway 顺序测试](../test/SharpLink.UnitTests/Runtime/ServerControlReplyTests.cs)。
+
+当 `MaxSendQueueBytes` 为 32 KiB 时，普通队列最多容纳 24,576 字节，含 16 字节帧头。即使协商载荷上限为 4 MiB，客户端的独立 Bind 请求也最多携带 1,532 个方法签名，服务端的独立回执最多携带 1,527 条路由。低于 32 KiB 的队列在空闲时允许一帧超过队列预算，协商载荷上限仍然有效。
+
+客户端发现带签名的补绑请求无法发送时，会跳过可选声明。服务端发现回执无法发送时，会在分配路由前返回 `Full`。这两种情况下，可选声明不阻止连接就绪，必需声明会使连接以 `FailedPrecondition` 失败。
+
+每个服务方向的会话绑定表最多 1,024 个绑定槽，活动方法路由总数默认最多 65,536。服务端可通过 `MaxMethodRoutesPerConnection` 将其提高至 16,777,215。路由按需分配，活跃路由和已退休槽位的代次记录均会消耗内存。提高上限前应按并发会话数评估内存预算。单份 BindAck 仍最多包含 65,536 条路由，并须放入协商后的帧。排空中的旧绑定仍占槽。正常准备遇到绑定槽、方法路由、帧大小或发送队列容量限制时检查 `ResourceExhausted` 的 `PreparedBindingCapacity` 明细。握手必需契约未满足时连接无法进入 Ready。这些限制与单个握手的条目上限和业务请求 pending 表分开计量。
+
+计算依据见[客户端选取逻辑](../src/SharpLink.Client/SharpLinkClient.HandshakeBindings.cs)、[握手扩展编码](../src/SharpLink.Runtime/ProtocolV3/HandshakeOffer.cs)、[多声明与路由容量用例](../test/SharpLink.UnitTests/Protocol/ProtocolV3BindingCapacityTests.cs)和[握手集成用例](../test/SharpLink.IntegrationTests/ProtocolV3HandshakeBindingTests.cs)。
+
+### 完整契约清单的容量
+
+服务端在协商了契约清单后发送完整快照。清单包含服务端发布的全部契约，调整客户端的 `MaxHandshakeBindEntries` 或关闭隐式绑定不会缩小这张清单。设契约数为 C，载荷占 `12 + 24 × C` 字节，连同帧头占 `28 + 24 × C` 字节。
+
+- 协商载荷为 1 KiB 时，42 条占 1,020 字节，43 条占 1,044 字节，超过单帧上限。
+- 发送队列为 32 KiB 时，普通队列的 24,576 字节最多容纳 1,022 条。低于 32 KiB 的队列仍适用空队列允许单帧超额的规则。
+
+4.1 服务端在认证通过后检查这两项容量。初始清单放不下时，握手以 `ResourceExhausted` 失败。如果在握手成功响应和初始清单入队之间新增了服务，服务端会再次核对，无法发送时通过 GoAway 告知该连接。4.1 客户端在等待初始清单或补绑时会保留这个失败原因。4.0 客户端在这一时段可能只报告协议或连接错误。
+
+连接就绪后，动态更新按物理连接分别发布。队列暂满时，该连接最多等待 5 秒入队，期间的后续更新合并为最新快照。清单超过容量或等待超时，服务端向该连接发送 `ResourceExhausted` 的 GoAway 并停止接收新调用。若控制帧也无法发出，连接会关闭。其他连接仍可收到本代更新。发布新服务前应按预计总契约数检查最小协商帧和服务端队列，重复重连无法消除永久超限。见[真实连接容量用例](../test/SharpLink.IntegrationTests/RuntimeAssemblyIntegrationTests.ManifestCapacity.cs)。
+
+清单失败触发退役时，服务端另给 5 秒完成 GoAway 发送。已经入队的初始清单会先写出。物理发送泵选中 GoAway 后，会跳过同方向尚未选中的动态清单并归还队列额度。已选中的批次与另一方向的清单不受影响。对于双向 Peer，这段时间还包括等待反向在途调用和已接收的正向单向调用结束，反向认证尚未完成时也会等待正向单向调用。超时会强制断开连接。并发停机共用同一次 GoAway，原有停机期限仍然生效。见[双向 Peer 与初始清单退役用例](../test/SharpLink.IntegrationTests/RuntimeAssemblyIntegrationTests.ManifestPeerRetirement.cs)。
 
 ## Flow control 默认值
 
@@ -72,7 +100,15 @@ aggregateSerializedPayload <= max(B, F) + W * F
 
 Connection window 不得小于 stream window。窗口过小会增加 WindowUpdate 和等待，过大会放大每连接在途内存。
 
-`MaxSendQueueBytes` 约束**每个 Session 已取得发送额度的编码帧字节数**，包含帧头，从预留计到 flush 或排空归还。发送泵为响应和协议进度分别留出空间。令队列上限为 Q，Q 小于 32 KiB 时 R 为 0，否则 R 为 `min(Q / 4, clamp(Q / 512, 4 KiB, 64 KiB))`，按整数字节计算。
+`MaxSendQueueBytes` 约束**每个 Session 已取得发送额度的编码帧字节数**，包含帧头，从预留计到 flush 或排空归还。发送泵为响应和协议进度分别留出空间。队列上限记为 Q，两份预留各记为 R，按整数字节向下取整。
+
+| 队列上限 Q | 普通连接的每份预留 R | 启用 Peer 的连接及其反向会话的每份预留 R |
+| --- | --- | --- |
+| 小于 256 B | 0，保留 4.0 的极小队列装帧行为 | `Q / 4` |
+| 256 B 至 32 KiB 以下 | `Q / 8` | `min(Q / 4, 4096)` |
+| 至少 32 KiB | `clamp(Q / 512, 4096, 65536)` | 同普通连接 |
+
+例如 16 KiB 的普通连接为回包和控制帧各留 2 KiB，启用 Peer 时各留 4 KiB。以下为各类帧入队后的总占用上限。
 
 | 发送类型 | 允许的总占用 | Balanced 默认 8 MiB 示例 |
 | --- | --- | --- |
@@ -82,7 +118,9 @@ Connection window 不得小于 stream window。窗口过小会增加 WindowUpdat
 
 [发送泵](../src/SharpLink.Runtime/RpcSession.SendPump.cs)的[各优先级](../src/SharpLink.Runtime/RpcSession.SendPump.Lanes.cs)共享同一计数，表中额度不能相加。优先级仍须遵守同一请求的顺序，例如取消跟在对应请求之后、流结束跟在同流数据之后。普通请求的发送额度不足时，返回 `ResourceExhausted`（`send_queue_capacity`）。有些发送路径会等待额度，例如服务端响应；等待期间已编码的帧仍占用自己的缓冲区，但不计入这项额度。调低队列值时，要同时看等待响应的数量、缓冲区实际容量以及连接和服务器的调用上限，不能把这项配置当作发送总内存上限。
 
-发送占用归零时，可接纳一个超过额度的协议进度帧；配置低于 32 KiB、不再划出协议预留时，普通帧也有这一单帧例外。帧仍受协议大小上限约束。
+发送占用归零时，可单独接纳一个超过队列上限的控制帧。Q 低于 32 KiB 时，请求、流数据和回包也保留 4.0 的单帧例外，空队列可接纳一个超过该类额度甚至超过 Q 的合法帧。Q 达到 32 KiB 后，这三类帧超过各自额度就会被拒绝。协议帧长上限始终生效。预留不足以容纳一个完整帧、单个大帧用掉预留或底层传输停滞时，预留无法保证立即发出。
+
+本地消费流数据后，如果发送队列已放不下 `WindowUpdate`，运行时会保留该帧并异步等待入队。每个会话最多允许 `MaxPendingRequestsPerConnection` 个窗口更新等待，单次最多等待 30 秒。这个上限与[输入错误和取消帧的等待上限](calls-and-streaming.md#clientstreaming-与-duplex)分别计算。超过数量或时间限制会关闭会话。上述时间限制只管本地入队，无法保证底层传输在此期间完成写入。
 
 `MaxConcurrentCallsPerConnection` 与 `MaxConcurrentCallsPerServer` 是相互独立的硬边界：调用必须同时取得连接槽位和服务器槽位。两者合法范围均为 `1..1,048,576`，初始值在 `Build()` 时验证并复制；已构建的 Client/Server 不受随后修改原 option 的影响。服务器级默认值固定为 65,536，不再根据逻辑 CPU 数量变化，因此异步等待型调用可以按容量证据显式调高，同时仍保留有界保护。
 
@@ -143,7 +181,7 @@ Profile 为相关资源提供默认值；显式配置优先。`MaxPreCreditSeria
 
 ## 连接与 topology
 
-默认代理复用可用路由，缺少路由时按需绑定。等待绑定消耗当前逻辑调用的剩余预算。高峰前可用 `WaitForContractsReadyAsync` 或代理的 `PrepareAsync` 预热。均衡代理要纳入新连接，需再次准备或启用 `AutoPrepareNewConnections`。详见[准备、换代与重连](public-rpc-semantics.md#4-准备换代与重连)。
+默认代理复用可用路由，缺少路由时按需绑定。等待绑定消耗当前逻辑调用的剩余预算。高峰前可用 `WaitForContractsReadyAsync` 或代理的 `PrepareAsync` 预热。自动均衡代理可直接复用新连接的握手授权。要把缺少授权的新连接加入仍然健康的集合，可再次准备或启用 `AutoPrepareNewConnections`。详见[准备、换代与重连](public-rpc-semantics.md#4-准备换代与重连)。
 
 - 固定单 endpoint pool：连接数范围 1–64；默认最小/最大为 1/1。若选择 `Throughput` 且未显式调用 `UseConnectionPool`，最小仍为 1，最大为 `min(Environment.ProcessorCount, 4)`。显式连接池配置优先。见[构建逻辑](https://github.com/SunSi12138/SharpLink/blob/6614a65e4c36796c1bc72f56d7a9410a592dccd6/src/SharpLink.Client/SharpClientBuilder.cs#L756-L770)与[现有测试](https://github.com/SunSi12138/SharpLink/blob/6614a65e4c36796c1bc72f56d7a9410a592dccd6/test/SharpLink.UnitTests/Client/SharpClientBuilderTests.cs#L210-L255)。
 - 固定单 endpoint 的 `MaxConcurrentInitialConnections` 只限制首次建池，每批包含传输和握手。默认 1，可配 1–64，实际并发受待建连接数限制。详见[建连与回滚](resilience.md#单-endpoint-连接池)。

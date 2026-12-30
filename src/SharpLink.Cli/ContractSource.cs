@@ -1,8 +1,7 @@
 using System.Globalization;
 using System.Text;
-using SharpLink.Abstractions;
 using SharpLink.Schema;
-using K = SharpLink.Abstractions.SchemaTypeKind;
+using K = SharpLink.Schema.SchemaTypeKind;
 
 namespace SharpLink.Cli;
 
@@ -55,14 +54,21 @@ internal sealed partial class ContractSource(SharpLinkContractSchema schema, Con
         EndNamespace(indent);
 
         // Resolve the graph from methods only. Never emit additional, unreachable declarations.
-        Require(_arguments.Count + _payloads.Count == schema.Types.Count, "Unreferenced schema types.");
+        Require(_arguments.Count + _payloads.Keys.Union(_packed.Keys).Count() == schema.Types.Count, "Unreferenced schema types.");
         foreach (var pair in _payloads.OrderBy(p => p.Key))
         {
             var type = schema.Types[pair.Key];
-            if (type.Kind is K.GeneratedClass or K.GeneratedStruct)
+            if (type.Kind is K.GeneratedClass or K.GeneratedStruct or K.Enum or K.Struct)
             {
+                if (type.Kind == K.Enum && _enumDeclarations[type.Name].Index != pair.Key)
+                    continue;
                 var start = _source.Length;
-                WriteDto(type);
+                if (type.Kind == K.Enum)
+                    WriteEnumeration(pair.Key, type);
+                else if (type.Kind == K.Struct)
+                    WriteSidecar(type);
+                else
+                    WriteDto(type);
                 if (assembly is not null && assembly.AlreadyDeclared(type.Name,
                     _source.ToString(start, _source.Length - start)))
                     _source.Length = start;
@@ -101,12 +107,12 @@ internal sealed partial class ContractSource(SharpLinkContractSchema schema, Con
         {
             var stream = kind == 's';
             var field = stream ? streams[streamIndex++] : values[valueIndex++];
-            Identifier(field.Name);
+            var parameterName = Identifier(field.Name, parameter: true);
             Require(names.Add(field.Name), "Duplicate parameter name.");
             var payload = Resolve(field.TypeIndex);
             Require(stream || field.IsLengthDelimited == !payload.Inline, "Inconsistent parameter framing.");
             var type = payload.Display(field.IsNullable);
-            parameters.Add((stream ? $"global::{AsyncSequence}<{type}>" : type) + " " + field.Name);
+            parameters.Add((stream ? $"global::{AsyncSequence}<{type}>" : type) + " " + parameterName);
             identities.Add(stream ? $"{AsyncSequence}<{payload.Identity}>" : payload.Identity);
             semantic.Add((parameters.Count - 1).ToString(Invariant));
             semantic.Add(stream ? "stream" : "unary");
@@ -182,7 +188,8 @@ internal sealed partial class ContractSource(SharpLinkContractSchema schema, Con
         {
             Identifier(field.Name);
             Require(field.Name != name, "A member cannot have the name of its DTO.");
-            var payload = Resolve(field.TypeIndex);
+            // Dto already resolved and checked this tagged member's framing.
+            var payload = _payloads[field.TypeIndex];
             Line($"{indent}    [global::SharpLink.Sdk.RpcMember({field.FieldId.ToString(Invariant)})]");
             if (field.IsRequired)
                 Line(indent + "    [global::SharpLink.Sdk.RpcRequired]");
@@ -224,7 +231,7 @@ internal sealed partial class ContractSource(SharpLinkContractSchema schema, Con
         }
         foreach (var part in name.Split('.'))
             Identifier(part);
-        foreach (var reserved in new[] { "System", "Microsoft", "SharpLink.Sdk", "SharpLink.Abstractions", "SharpLink.Generated" })
+        foreach (var reserved in new[] { "System", "Microsoft", "SharpLink.Sdk", "SharpLink.Abstractions", "SharpLink.Generated", "SharpLink.Serializer" })
             Require(name != reserved && !name.StartsWith(reserved + ".", StringComparison.Ordinal),
                 "Cannot declare types in a reserved namespace.");
         foreach (var other in _names)
@@ -232,19 +239,26 @@ internal sealed partial class ContractSource(SharpLinkContractSchema schema, Con
                 !name.StartsWith(other + ".", StringComparison.Ordinal), "A namespace conflicts with a declared type.");
     }
 
-    private static readonly HashSet<string> Keywords = new((
+    private static readonly HashSet<string> ReservedKeywords = new((
         "abstract as base bool break byte case catch char checked class const continue decimal default delegate " +
         "do double else enum event explicit extern false finally fixed float for foreach goto if implicit in int " +
         "interface internal is lock long namespace new null object operator out override params private protected " +
         "public readonly ref return sbyte sealed short sizeof stackalloc static string struct switch this throw " +
         "true try typeof uint ulong unchecked unsafe ushort using virtual void volatile while __arglist __makeref " +
-        "__reftype __refvalue global dynamic var nint nuint file record required scoped await yield").Split(' '),
+        "__reftype __refvalue").Split(' '),
         StringComparer.Ordinal);
 
-    private static void Identifier(string name)
-        => Require(name.Length is > 0 and <= 128 && !char.IsAsciiDigit(name[0]) &&
-            name.All(c => c == '_' || char.IsAsciiLetterOrDigit(c)) && !Keywords.Contains(name),
+    private static string Identifier(string name, bool parameter = false)
+    {
+        // These names remain restricted in other declarations. Escape only the C# parameter spelling.
+        var contextual = name is "global" or "dynamic" or "var" or "nint" or "nuint" or "file" or "record"
+            or "required" or "scoped" or "await" or "yield";
+        Require(name.Length is > 0 and <= 128 && !char.IsAsciiDigit(name[0]) &&
+            name.All(c => c == '_' || char.IsAsciiLetterOrDigit(c)) && !ReservedKeywords.Contains(name) &&
+            (parameter || !contextual),
             "Unsupported C# identifier in contract.");
+        return contextual ? "@" + name : name;
+    }
 
     private static void Require(bool condition, string message)
     {

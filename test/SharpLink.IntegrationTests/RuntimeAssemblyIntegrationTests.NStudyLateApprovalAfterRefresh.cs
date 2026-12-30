@@ -51,8 +51,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         try
         {
             var (abandoned, oldToken) = await oldEntered.Task.WaitAsync(ct);
-            await server.PublishDesiredSessionAsync(new() { MaxFramePayloadBytes = 128 * 1024 },
-                SharpLinkSessionRolloutMode.RollingRefresh, ct);
+            (await server.TryPublishDesiredSessionAsync(new() { MaxFramePayloadBytes = 128 * 1024 },
+                SharpLinkSessionRolloutMode.RollingRefresh, ct)).RequirePublished();
             await WaitForNStudyAsync(() => client.ReadyConnectionCount == 1 && !originalSession.IsConnected &&
                 !ReferenceEquals(originalSession, NStudyClientSession(client)) &&
                 NStudyServerRegistry(server).SnapshotActive().All(peer => !ReferenceEquals(originalPeer, peer)), ct);

@@ -15,7 +15,8 @@ internal sealed partial class SharpLinkClient
         in TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
         SharpLinkMetadata? metadata, CancellationToken cancellationToken, PreparedBindingSite prepared,
         in SharpLinkParentDeadline parent = default, RpcMetricIdentity? metricIdentity = null,
-        UnaryModuleLifetime? unaryLifetime = null, TypedInterceptorSelection typedSelection = default)
+        UnaryModuleLifetime? unaryLifetime = null, TypedInterceptorSelection typedSelection = default,
+        int localMethodSlot = 0)
     {
         ArgumentNullException.ThrowIfNull(requestCodec);
         ArgumentNullException.ThrowIfNull(responseCodec);
@@ -23,7 +24,7 @@ internal sealed partial class SharpLinkClient
         RequirePreparedRpcShape(method);
         var control = ResolveCallControlForInvocation(
             method, metadata, includeClientDefault: true, in parent, metricIdentity, typedSelection) with
-        { PreparedSite = prepared };
+        { PreparedSite = prepared, LocalMethodSlot = localMethodSlot };
         var telemetryEnabled = SharpLinkTelemetry.ClientCallsEnabled;
         Interlocked.Increment(ref _activeLogicalInvocations);
         // A bare one-attempt Unary releases its logical count with the pending result.

@@ -24,8 +24,8 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientRetryControl
                 current.Settings.JitterRatio);
     }
 
-    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientRetryControl.UpdateRetryPolicy(ISharpLinkRetryOptions options)
-        => UpdateRetryPolicyCore(options);
+    SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientRetryControl.UpdateRetry(ISharpLinkRetryOptions options)
+        => UpdateRetryCore(options);
 
     SharpLinkRuntimeConfigurationUpdateResult ISharpLinkClientRetryControl.UpdateRetryPolicy(ISharpLinkRetryPolicy policy)
         => UpdateRetryPolicyCore(policy);

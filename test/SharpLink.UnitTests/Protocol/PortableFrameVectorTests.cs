@@ -48,6 +48,53 @@ public sealed class PortableFrameVectorTests
         }
     }
 
+    [Test]
+    public void RegisteredFingerprintMarkerIsOnlyValidInFixedColdBind()
+    {
+        var vector = LoadVectors().Single(v => v.Name == "bind-registered-fingerprint");
+        var body = vector.Bytes[16..];
+        var strict = ContractBindingWire.ReadBind(new ReadOnlySequence<byte>(body));
+        var ordinary = strict with { RequireRegisteredFingerprint = false };
+        var marker = new VersionTarget(new Guid(body.AsSpan(24, 16)), long.MaxValue);
+        var method = new HandshakeMethod(1, 1);
+        var writer = new ArrayBufferWriter<byte>();
+        Reject(() => ContractBindingWire.WriteBind(writer, ordinary with { Expected = marker }));
+        Reject(() => ContractBindingWire.WriteBind(writer, strict with { Expected = new(Guid.NewGuid(), 1) }));
+        Reject(() => ContractBindingWire.WriteBind(writer, strict with { Methods = [method] }));
+        var vectorBind = LoadVectors().Single(v => v.Name == "bind").Bytes[16..];
+        body.CopyTo(vectorBind, 0);
+        Reject(() => ContractBindingWire.ReadBind(new ReadOnlySequence<byte>(vectorBind)));
+
+        var offer = new HandshakeOffer(default, new[] { strict });
+        Reject(() => offer.Write(writer, 1));
+        var handshake = new byte[4 + body.Length];
+        handshake[2] = 1;
+        body.CopyTo(handshake, 4);
+        Reject(() => HandshakeOffer.Read(new ReadOnlySequence<byte>(handshake), 1));
+
+        var receipt = LoadVectors().Single(v => v.Name == "bind-ack").Bytes[16..];
+        var ack = ContractBindingWire.ReadAck(new ReadOnlySequence<byte>(receipt));
+        Reject(() => ContractBindingWire.WriteAck(writer, ack with { Target = marker }));
+        body.AsSpan(24).CopyTo(receipt.AsSpan(88));
+        Reject(() => ContractBindingWire.ReadAck(new ReadOnlySequence<byte>(receipt)));
+
+        WireVersionInventorySnapshot Inventory(VersionTarget target) => new(ack.Authority,
+            ack.Authority.RegistryEpoch, 1, WireVersionInventoryStatus.Current, [new(ack.Contract, ack.Hash, target)]);
+        Reject(() => ContractBindingWire.WriteInventory(writer, Inventory(marker)));
+        var inventory = new ArrayBufferWriter<byte>();
+        ContractBindingWire.WriteInventory(inventory, Inventory(ack.Target));
+        var invalid = inventory.WrittenSpan.ToArray();
+        body.AsSpan(24).CopyTo(invalid.AsSpan(invalid.Length - 24));
+        Reject(() => ContractBindingWire.ReadInventory(new ReadOnlySequence<byte>(invalid)));
+
+        static void Reject(Action operation)
+        {
+            try { operation(); }
+            catch (SharpLinkProtocolViolationException) { return; }
+            throw new InvalidDataException("Accepted a reserved schema marker outside a fixed cold Bind.");
+        }
+    }
+
     private static IEnumerable<Vector> LoadVectors()
     {
         using var input = typeof(PortableFrameVectorTests).Assembly.GetManifestResourceStream(Resource)
@@ -67,8 +114,8 @@ public sealed class PortableFrameVectorTests
                 vector, "unique name and envelope size");
             yield return vector;
         }
-        if (names.Count != 18)
-            throw new InvalidDataException($"Expected 18 frozen v3 frame vectors, found {names.Count}.");
+        if (names.Count != 19)
+            throw new InvalidDataException($"Expected 19 frozen v3 frame vectors, found {names.Count}.");
     }
 
     private static void Encode(PooledByteBufferWriter writer, Vector vector)
@@ -290,7 +337,9 @@ public sealed class PortableFrameVectorTests
             .Select(x => new KeyValuePair<long, RpcHash128>(Signed(x, "contractId"), Hash(x))));
 
     private static ContractBind Bind(JsonElement p)
-        => new(Signed(p, "contractId"), Hash(p), Target(p)) { Methods = Methods(p) };
+        => p.TryGetProperty("requireRegisteredFingerprint", out var strict) && strict.GetBoolean()
+            ? new(Signed(p, "contractId"), Hash(p), default) { RequireRegisteredFingerprint = true }
+            : new(Signed(p, "contractId"), Hash(p), Target(p)) { Methods = Methods(p) };
 
     private static HandshakeMethod[] Methods(JsonElement p)
         => p.GetProperty("methods").EnumerateArray()

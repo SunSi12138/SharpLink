@@ -1,5 +1,6 @@
 using System.Reflection;
 using SharpLink.Abstractions;
+using SharpLink.Abstractions.Capabilities;
 using SharpLink.Sdk;
 
 namespace SharpLink.PackageSmoke;
@@ -11,14 +12,16 @@ internal static class ExternalPreparedClient
     internal static RpcProxy<T> Create<T>(ISharpLinkClient owner) where T : IService
     {
         ISharpLinkClient standalone = new Client(owner);
-        if (standalone is ISharpLinkPreparedProxyFactory or ISharpLinkLocalContractBinding)
-            throw new InvalidOperationException("A basic external client must not advertise prepared capabilities.");
+        if (standalone is ISharpLinkPreparedProxyFactory or ISharpLinkLocalContractBinding or ISharpLinkAssemblyRegistry)
+            throw new InvalidOperationException("A basic external client must not advertise optional capabilities.");
         ExpectUnsupported(() => standalone.CreateProxy<T>());
         ExpectUnsupported(() => standalone.GetProxy<T>());
         ExpectUnsupported(() => _ = standalone.RuntimeContext);
         ExpectUnsupported(() => standalone.GetLocalContract<T>());
 
         ISharpLinkClient wrapper = new Prepared(owner);
+        if (wrapper is ISharpLinkAssemblyRegistry)
+            throw new InvalidOperationException("A prepared proxy wrapper must not implicitly expose its owner's registry.");
         var local = wrapper.GetLocalContract<T>();
         ExpectUnsupported(() => standalone.CreateContractChannel(local));
         var channel = wrapper.CreateContractChannel(local);
@@ -49,14 +52,6 @@ internal static class ExternalPreparedClient
         public ValueTask StopAsync(CancellationToken token = default) => Owner.StopAsync(token);
         public ValueTask<SharpLinkHealthCheckResult> CheckHealthAsync(CancellationToken token = default) =>
             Owner.CheckHealthAsync(token);
-        public SharpLinkAssemblyRegistrationResult RegisterAssembly(Assembly assembly) =>
-            Owner.RegisterAssembly(assembly);
-        public ValueTask<SharpLinkAssemblyUnregisterResult> UnregisterAssemblyAsync(
-            Assembly assembly, TimeSpan timeout, CancellationToken token = default) =>
-            Owner.UnregisterAssemblyAsync(assembly, timeout, token);
-        public ValueTask<SharpLinkAssemblyReplacementResult> ReplaceAssemblyAsync(
-            Assembly previous, Assembly next, TimeSpan timeout, CancellationToken token = default) =>
-            Owner.ReplaceAssemblyAsync(previous, next, timeout, token);
         public ValueTask DisposeAsync() => ValueTask.CompletedTask; // Does not own the wrapped client.
     }
 

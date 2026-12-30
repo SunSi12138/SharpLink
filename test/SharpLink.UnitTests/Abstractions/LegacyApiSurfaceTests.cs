@@ -22,9 +22,26 @@ public class LegacyApiSurfaceTests
     public async Task GeneratedStubShouldExposeOnlyThePreparedMethodResolver()
     {
         await Assert.That(typeof(IRpcStub).GetMethods().Select(method => method.Name))
-            .IsEquivalentTo(new[] { "get_InterfaceHash", "TryPrepareMethod" });
+            .IsEquivalentTo(new[] { nameof(IRpcStub.TryPrepareMethod) });
         await Assert.That(typeof(IRpcStub).Assembly.GetType("SharpLink.Abstractions.IRpcGeneratedPreparedMethods"))
             .IsNull();
+    }
+
+    [Test]
+    public async Task GeneratedBridgesShouldExposeOnlyTheCrossAssemblyOperations()
+    {
+        var chain = typeof(RpcGeneratedUnaryInterceptors);
+        await Assert.That(chain.GetMethod("ReadAcknowledgementAsync")).IsNull();
+        await Assert.That(chain.GetMethod("WriteAcknowledgementAsync")).IsNull();
+        await Assert.That(chain.GetMethod("InterceptResponseMessages")).IsNull();
+        await Assert.That(typeof(RpcGeneratedEntryDeadline).GetMethod("InterceptResponseMessages")).IsNotNull();
+        await Assert.That(typeof(SharpLinkGeneratedClusterRouteCatalog).GetMethod("CreateSnapshot")).IsNull();
+        await Assert.That(typeof(SharpLinkGeneratedClusterRouteCatalog).GetMethod("Register")).IsNotNull();
+
+        var resolver = typeof(RpcGeneratedCodecResolver);
+        await Assert.That(resolver.GetMethod("GetProvider", [typeof(IRpcRuntimeContext), typeof(Type)])).IsNull();
+        await Assert.That(resolver.GetMethod("GetProvider", [typeof(IRpcRuntimeContext), typeof(System.Reflection.Assembly)]))
+            .IsNotNull();
     }
 
     [Test]

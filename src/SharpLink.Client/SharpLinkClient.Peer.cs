@@ -1,19 +1,29 @@
 namespace SharpLink.Client;
 
+// A reverse endpoint gets its own runtime, but uses the local endpoint's build-time
+// manifests and caller-owned logging factory for every physical connection.
+internal sealed class PeerEndpointPlan<TOptions>(
+    TOptions options, IReadOnlyList<ISharpLinkGeneratedAssemblyManifest> manifests, ILoggerFactory loggerFactory)
+{
+    internal TOptions Options { get; } = options;
+    internal FixedGeneratedManifestSource Manifests { get; } = new(manifests);
+    internal ILoggerFactory LoggerFactory { get; } = loggerFactory;
+}
+
 // The Server package supplies the generated service host. Outbound-only applications
 // never load a server assembly or construct a listener, admission controller or registry.
 internal interface IClientPeerHost
 {
+    bool HasServices { get; }
+    bool PropagateDeadlines { get; }
     ContractBind[] Describe(ISharpLinkClient client);
-    Task ServeAsync(ReversePeerTransport transport, CancellationToken cancellationToken);
+    Task ServeAsync(ReversePeerTransport transport, FixedGeneratedManifestSource manifests,
+        ILoggerFactory loggerFactory, CancellationToken cancellationToken);
 }
 
 public sealed partial class SharpLinkClientBuilder
 {
     private IClientPeerHost? _peerHost;
-
-    internal void InheritPeerFlowControl(SharpLinkFlowControlOptions limits)
-        => Configure(() => _runtimeContextBuilder.Configure(runtime => limits.CopySnapshotTo(runtime.FlowControl)));
 
     internal void ConfigurePeerHost<THost>(Action<THost> configure)
         where THost : class, IClientPeerHost, new()
@@ -22,41 +32,103 @@ public sealed partial class SharpLinkClientBuilder
 
 internal sealed partial class SharpLinkClient
 {
-    internal IClientPeerHost? PeerHost { get; set; }
+    private int _retiringPeers;
 
-    private void ConfigurePeerSession(RpcSession session, IClientPeerHost host)
-    {
-        var services = host.Describe(this);
-        if (services.Length == 0)
-            return;
-        session.OfferPeerRpc(services);
-    }
+    internal PeerEndpointPlan<IClientPeerHost>? PeerHostPlan { get; set; }
+    internal IClientPeerHost? PeerHost => PeerHostPlan?.Options;
+    internal PeerDeadlinePropagation? PeerDeadlines;
+    internal PeerTransportRole? TelemetryTransportRole { get; set; }
 
     private void StartPeerHost(RpcSession session)
     {
-        if (PeerHost is { } host && session.OpenReverseTransport() is { } reverse)
-            TrackFrameworkTask(RunPeerHostAsync(host, reverse), "ReversePeerServer");
+        if (PeerHostPlan is { } plan && session.OpenReverseTransport() is { } reverse)
+        {
+            if (plan.Options.PropagateDeadlines)
+                session.PeerDeadlines = LazyInitializer.EnsureInitialized(
+                    ref PeerDeadlines, static () => new PeerDeadlinePropagation());
+            TrackFrameworkTask(RunPeerHostAsync(plan, reverse), "ReversePeerServer");
+        }
     }
+
+    // A listener's reverse client owns one pinned connection. GoAway seals it
+    // synchronously but keeps it in the snapshot for DrainPeerCallsAsync.
+    internal ClientConnectionState ReversePeerState
+        => Volatile.Read(ref _readyConnections) is [var connection] ? connection.State : ClientConnectionState.Closed;
 
     internal async Task DrainPeerCallsAsync(CancellationToken ct)
     {
         foreach (var connection in Volatile.Read(ref _readyConnections))
         {
             connection.MarkDraining();
-            while (connection.CallAdmissionReservationCount != 0 || connection.ActiveCallCount != 0)
-                await Task.Delay(1, ct).ConfigureAwait(false);
-            await connection.Session.FlushSendQueueAsync(ct).ConfigureAwait(false);
+            await DrainOutboundAsync(connection, ct).ConfigureAwait(false);
         }
     }
 
-    private static async Task RunPeerHostAsync(IClientPeerHost host, ReversePeerTransport reverse)
+    private static async Task DrainOutboundAsync(ClientConnection connection, CancellationToken ct)
+    {
+        while (connection.CallAdmissionReservationCount != 0 || connection.ActiveCallCount != 0)
+            await Task.Delay(1, ct).ConfigureAwait(false);
+        await connection.Session.FlushSendQueueAsync(ct).ConfigureAwait(false);
+    }
+
+    private async Task DrainBeforeStopAsync(TimeSpan timeout)
+    {
+        using var grace = new CancellationTokenSource(timeout, _runtimeContext.TimeProvider);
+        ClientConnection[] connections;
+        if (_cluster is not null)
+            connections = _cluster.CaptureOwnedConnections();
+        else
+        {
+            lock (_poolGate)
+                connections = [.. _connections];
+        }
+
+        // Seal every route before sending the first GoAway. This includes retiring
+        // generations with pending calls that no longer appear in the ready snapshot.
+        foreach (var connection in connections)
+            connection.MarkDraining();
+        await Task.WhenAll(connections.Select(connection =>
+            DrainConnectionAsync(connection, grace.Token))).ConfigureAwait(false);
+
+        // A topology cut can already have detached a socket with no forward
+        // calls but live reverse work. Its cleanup owns the GoAway exchange.
+        // Do not cancel that owner until its fence or our shared deadline.
+        try
+        {
+            while (Volatile.Read(ref _retiringPeers) != 0)
+                await Task.Delay(1, grace.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (grace.IsCancellationRequested) { }
+    }
+
+    private static async Task DrainConnectionAsync(ClientConnection connection, CancellationToken grace)
+    {
+        var session = connection.Session;
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(grace, session.LifetimeToken);
+        try
+        {
+            // Send the reverse GoAway even if a forward stream is still waiting for
+            // its final frame. Legacy sessions have only the outbound fence.
+            var inbound = session.PeerTransport?.DrainAsync(stop.Token) ?? Task.CompletedTask;
+            await Task.WhenAll(inbound, DrainOutboundAsync(connection, stop.Token)).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        catch (Exception error) when (error is SharpLinkException or IOException or SocketException or ObjectDisposedException)
+        {
+            // A broken transport cannot deliver any further replies. The ordinary
+            // stop path still owns failing pending calls and disposing the session.
+        }
+    }
+
+    private static async Task RunPeerHostAsync(PeerEndpointPlan<IClientPeerHost> plan, ReversePeerTransport reverse)
     {
         // Service construction and application code must run off the handshake reader.
         await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         var session = reverse.Physical;
         try
         {
-            await host.ServeAsync(reverse, session.LifetimeToken).ConfigureAwait(false);
+            await plan.Options.ServeAsync(reverse, plan.Manifests, plan.LoggerFactory, session.LifetimeToken)
+                .ConfigureAwait(false);
         }
         catch (Exception) when (session.LifetimeToken.IsCancellationRequested) { }
         catch (Exception error)
@@ -76,9 +148,11 @@ internal sealed partial class SharpLinkClient
         if (!route.IsValid)
             throw new ArgumentException("Invalid route handle.", nameof(route));
         ct.ThrowIfCancellationRequested();
-        var deadline = _hasRequestTimeout ? RpcDeadline.Create(_requestTimeoutValue, _runtimeContext.TimeProvider) : default;
-        if (!TryGetHealthProbeConnection(out var connection))
-            throw CreateConnectionClosedException("The peer connection is unavailable.");
+        var source = ClientCallLifetimeSource.None;
+        var deadline = PeerDeadlines is null
+            ? _hasRequestTimeout ? RpcDeadline.Create(_requestTimeoutValue, _runtimeContext.TimeProvider) : default
+            : ResolveCallControl(null, true, false, null, ref source, allocateSharedLogicalCall: false).Deadline;
+        var connection = FixedPool.ReservePeer();
 
         RpcRequestOperation<ReadOnlyMemory<byte>> operation;
         long id;

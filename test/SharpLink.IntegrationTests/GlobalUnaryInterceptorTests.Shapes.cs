@@ -106,13 +106,11 @@ public sealed partial class GlobalUnaryInterceptorTests
         var requestBound = new RequestBoundAround();
         var responseBound = new ResponseBoundAround();
         var pair = new PairAround();
-        var cc = client.TypedInterceptors;
-        var sc = server.TypedInterceptors;
-        Check(client.TryGetTypedInterceptors(out var clientRegistry) && ReferenceEquals(clientRegistry, cc) &&
-              server.TryGetTypedInterceptors(out var serverRegistry) && ReferenceEquals(serverRegistry, sc) &&
-              ReferenceEquals(((ISharpLinkTypedInterceptorRegistryProvider)client).TypedInterceptors, cc) &&
+        var cc = ((ISharpLinkTypedInterceptorRegistryProvider)client).TypedInterceptors;
+        var sc = ((ISharpLinkTypedInterceptorRegistryProvider)server).TypedInterceptors;
+        Check(ReferenceEquals(((ISharpLinkTypedInterceptorRegistryProvider)client).TypedInterceptors, cc) &&
               ReferenceEquals(((ISharpLinkTypedInterceptorRegistryProvider)server).TypedInterceptors, sc),
-            "discovery returns the very same runtime registries used by live typed calls");
+            "repeated discovery returns the same registries used by live typed calls");
         var plus = cc.Add(request);
         var repeat = cc.Add(request);
         var responseId = cc.Add(SharpLinkInterceptorRegistration.Response<int>(oldClient.OnResponse));
@@ -167,18 +165,20 @@ public sealed partial class GlobalUnaryInterceptorTests
         await proxy.PrepareAsync(TimeSpan.FromSeconds(5), guard.Token);
         var clientOld = new ExactResponse<int>(static x => x + 10);
         var serverOld = new ExactResponse<int>(static x => x + 100);
-        client.TypedInterceptors.Add(SharpLinkInterceptorRegistration.ResponseMessages<int>(clientOld.OnResponse));
-        server.TypedInterceptors.Add(SharpLinkInterceptorRegistration.ResponseMessages<int>(serverOld.OnResponse));
+        var clientRegistry = ((ISharpLinkTypedInterceptorRegistryProvider)client).TypedInterceptors;
+        var serverRegistry = ((ISharpLinkTypedInterceptorRegistryProvider)server).TypedInterceptors;
+        clientRegistry.Add(SharpLinkInterceptorRegistration.ResponseMessages<int>(clientOld.OnResponse));
+        serverRegistry.Add(SharpLinkInterceptorRegistration.ResponseMessages<int>(serverOld.OnResponse));
 
         var deferred = proxy.Service.DownloadAsync(50, 2, guard.Token);
-        client.TypedInterceptors.Replace([SharpLinkInterceptorRegistration.ResponseMessages<int>(new ExactResponse<int>(static x => x + 20).OnResponse)]);
+        clientRegistry.Replace([SharpLinkInterceptorRegistration.ResponseMessages<int>(new ExactResponse<int>(static x => x + 20).OnResponse)]);
         await using var reader = deferred.GetAsyncEnumerator(guard.Token);
         try
         {
             Check(await reader.MoveNextAsync() && reader.Current == 160,
                 "building the deferred call captures the caller's generation, before first MoveNext");
             await business.SecondDownloadEntered.Task.WaitAsync(guard.Token);
-            server.TypedInterceptors.Replace([SharpLinkInterceptorRegistration.ResponseMessages<int>(new ExactResponse<int>(static x => x + 200).OnResponse)]);
+            serverRegistry.Replace([SharpLinkInterceptorRegistration.ResponseMessages<int>(new ExactResponse<int>(static x => x + 200).OnResponse)]);
             Check((await ReadItemsAsync(proxy.Service.DownloadAsync(1, 1, guard.Token), guard.Token)).SequenceEqual([221]),
                 "another call on the same connection sees the new client and server generations");
         }
@@ -220,7 +220,7 @@ public sealed partial class GlobalUnaryInterceptorTests
             finally { exited.TrySetResult(); }
         }
 
-        var current = client.TypedInterceptors;
+        var current = ((ISharpLinkTypedInterceptorRegistryProvider)client).TypedInterceptors;
         var replaced = current.Add(SharpLinkInterceptorRegistration.Response<IAsyncEnumerable<int>>(
             new ExactResponse<IAsyncEnumerable<int>>(static _ => Items(211)).OnResponse));
         Check((await ReadItemsAsync(proxy.Service.DuplexAsync(1, Input(), guard.Token), guard.Token)).SequenceEqual([211]) &&

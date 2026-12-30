@@ -4,7 +4,7 @@ using System.Text;
 using System.Text.Json;
 using SharpLink.Schema;
 using SharpLink.UnitTests.Runtime;
-using K = SharpLink.Abstractions.SchemaTypeKind;
+using K = SharpLink.Schema.SchemaTypeKind;
 
 namespace SharpLink.UnitTests.Protocol;
 
@@ -49,6 +49,45 @@ public class PortableSchemaVectorTests
                 Streams: [new(0, "items", 1)], HasCancellationToken: true)
         ],
         Namespace: "Examples");
+
+    [Test]
+    public void PortableValidationChecksNestedTypesAndStreamItemsWithoutTrustingAnnotations()
+    {
+        SharpLinkPortableWireProfile.Validate(Contract);
+        var types = new List<SchemaTypeDescriptor>(Contract.Types);
+        var mixed = Contract with { Types = types };
+        types[4] = new("extension", K.GeneratedString); // Legacy isPortable defaults to true.
+        types[18] = new("unused", K.Bool);
+        Reject(() => SharpLinkPortableWireProfile.Validate(mixed));
+        Reject(() => SharpLinkPortableWireProfile.ValidateMethod(mixed, -7));
+        SharpLinkPortableWireProfile.ValidateMethod(mixed, 9);
+
+        types[4] = Contract.Types[4];
+        types[1] = new("nonportable", K.Int32, IsPortable: false);
+        // A false portable claim by a parent invalidates the entire schema, even
+        // for a method with no payload. Then exercise a valid mixed catalog.
+        Reject(() => SharpLinkPortableWireProfile.ValidateMethod(mixed, 8), SharpLinkErrorCode.ProtocolViolation);
+        for (var index = 7; index <= 9; index++)
+            types[index] = types[index] with { IsPortable = false };
+        Reject(() => SharpLinkPortableWireProfile.ValidateMethod(mixed, 9));
+        SharpLinkPortableWireProfile.ValidateMethod(mixed, 8);
+
+        types[1] = Contract.Types[1];
+        for (var index = 7; index <= 9; index++)
+            types[index] = Contract.Types[index];
+        types[2] = new("DateTime", K.DotNetDateTime, IsPortable: false);
+        Reject(() => SharpLinkPortableWireProfile.ValidateMethod(mixed, 9));
+        types[2] = new("bad index", K.Array, ElementTypeIndex: 1000);
+        Reject(() => SharpLinkPortableWireProfile.ValidateMethod(mixed, 8), SharpLinkErrorCode.ProtocolViolation);
+        Reject(() => SharpLinkPortableWireProfile.ValidateMethod(Contract, -1), SharpLinkErrorCode.NotFound);
+
+        static void Reject(Action validate, SharpLinkErrorCode expected = SharpLinkErrorCode.Unimplemented)
+        {
+            try { validate(); }
+            catch (SharpLinkException error) when (error.Code == expected) { return; }
+            throw new InvalidOperationException($"Expected {expected}.");
+        }
+    }
 
     [Test]
     public void PortableDocumentMatchesTypedContractAndCanonicalUtf8()

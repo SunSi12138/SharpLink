@@ -18,7 +18,8 @@ public partial class SharpLinkServerInvocationTests
             .DisableAutomaticServiceRegistration()
             .UseTransport(new IdleListener())
             .Build();
-        var initial = server.GetRpcSessionFlushPolicySnapshot();
+        var flush = (ISharpLinkRpcSessionFlushControl)server;
+        var initial = flush.GetRpcSessionFlushPolicySnapshot();
         var registryGate = GetPrivateServerLock(server, "_registryGate");
         var lifecycleGate = GetPrivateServerLock(server, "_stateGate");
         var registryHeld = new TaskCompletionSource(
@@ -66,7 +67,7 @@ public partial class SharpLinkServerInvocationTests
 
             Ensure(!updateTask.IsCompleted,
                 "a runtime flush update must serialize behind StopAsync once stop owns the lifecycle gate");
-            Ensure(server.GetRpcSessionFlushPolicySnapshot() == initial,
+            Ensure(flush.GetRpcSessionFlushPolicySnapshot() == initial,
                 "the flush generation must not publish while StopAsync owns the lifecycle boundary");
         }
         finally
@@ -78,7 +79,7 @@ public partial class SharpLinkServerInvocationTests
         var result = await updateTask!.WaitAsync(TimeSpan.FromSeconds(2));
         Ensure(result.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
             "the update queued behind the stop owner must be rejected after the lifecycle boundary advances");
-        Ensure(server.GetRpcSessionFlushPolicySnapshot() == initial,
+        Ensure(flush.GetRpcSessionFlushPolicySnapshot() == initial,
             "a stop-rejected flush update must leave the generation unchanged");
         await stopTask!.WaitAsync(TimeSpan.FromSeconds(2));
     }

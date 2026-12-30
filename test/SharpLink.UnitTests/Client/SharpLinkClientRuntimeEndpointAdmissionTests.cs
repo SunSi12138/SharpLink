@@ -25,7 +25,7 @@ public sealed class SharpLinkClientRuntimeEndpointAdmissionTests
         Ensure(first.AcquireCount == 1, "the initial policy must acquire the first attempt");
 
         client.UpdateEndpointAdmissionPolicy(second).RequirePublished();
-        var updated = client.GetEndpointAdmissionPolicySnapshot();
+        var updated = ((ISharpLinkClientEndpointAdmissionControl)client).GetEndpointAdmissionPolicySnapshot();
         Ensure(updated.Generation == 1 && updated.Kind == SharpLinkEndpointAdmissionPolicyKind.Custom,
             "replacement must publish one custom admission generation");
 
@@ -60,7 +60,7 @@ public sealed class SharpLinkClientRuntimeEndpointAdmissionTests
         var oldInvocation = ClientInvokerTestHelper.InvokeUnaryAsync(client, prepared).AsTask();
         var oldRequest = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Request);
         client.DisableEndpointAdmissionPolicy().RequirePublished();
-        var disabled = client.GetEndpointAdmissionPolicySnapshot();
+        var disabled = ((ISharpLinkClientEndpointAdmissionControl)client).GetEndpointAdmissionPolicySnapshot();
         Ensure(disabled.Generation == 1 && disabled.Kind == SharpLinkEndpointAdmissionPolicyKind.Disabled,
             "disable must publish a disabled generation");
 

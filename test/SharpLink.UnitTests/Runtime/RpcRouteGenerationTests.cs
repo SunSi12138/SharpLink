@@ -109,6 +109,46 @@ public sealed class RpcRouteGenerationTests
         await Assert.That(captured[0][1].Target).IsNull();
     }
 
+    [Test]
+    public async Task CompactPageSharesPinnedSlotsAcrossGrowthAndReleasesStorageAtIdle()
+    {
+        var table = new RpcRouteTable<object>(128);
+        var first = table.Allocate(new object());
+        var compact = CapturePages(table)[0];
+        await Assert.That(compact.Length).IsEqualTo(4);
+        var future = RpcRouteId.Pack(63, 63);
+        await Assert.That(table.TryEnterDispatch(future, out _, out _)).IsFalse();
+        await Assert.That(table.BeginDrain(future)).IsFalse();
+        await Assert.That(table.TryRelease(future)).IsFalse();
+
+        var added = new RpcRouteId[127];
+        await Assert.That(table.TryEnterDispatch(first, out _, out var lease)).IsTrue();
+        using (lease)
+        {
+            await Task.Run(() =>
+            {
+                for (var i = 0; i < added.Length; i++)
+                    added[i] = table.Allocate(new object());
+            });
+            var expanded = CapturePages(table)[0];
+            await Assert.That(expanded.Length).IsEqualTo(64);
+            await Assert.That(ReferenceEquals(compact[1], expanded[1])).IsTrue();
+            await Assert.That(table.TryRelease(first)).IsFalse();
+            await Assert.That(compact[1].Draining).IsEqualTo(1);
+        }
+        await Assert.That(table.TryRelease(first)).IsTrue();
+        await Assert.That(compact[1].Target).IsNull();
+        foreach (var route in added)
+            await Assert.That(table.TryRelease(route)).IsTrue();
+        await Assert.That(CapturePages(table).Length).IsEqualTo(0);
+        var next = table.Allocate(new object());
+        await Assert.That(next.SlotIndex).IsEqualTo(first.SlotIndex);
+        await Assert.That(next.Generation > added[^1].Generation).IsTrue();
+        await Assert.That(CapturePages(table)[0].Length).IsEqualTo(4);
+        await Assert.That(table.TryEnterDispatch(first, out _, out _)).IsFalse();
+        await Assert.That(table.TryRelease(added[^1])).IsFalse();
+    }
+
     private static RpcRouteTable<object>.Slot[][] CapturePages(RpcRouteTable<object> table)
         => (RpcRouteTable<object>.Slot[][])typeof(RpcRouteTable<object>)
             .GetField("_pages", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(table)!;

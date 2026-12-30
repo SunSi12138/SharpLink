@@ -9,6 +9,59 @@ namespace SharpLink.UnitTests.Server;
 public partial class SharpLinkServerInvocationTests
 {
     [Test]
+    public async Task StubCannotPublishAMatchingMethodIdWithDifferentInvocationFacts()
+    {
+        var declared = new RpcMethodDescriptor(81, 17, RpcMethodKind.Unary, true, false, false, null);
+        foreach (var actual in new[] { declared with { ContractId = 82 }, declared with { SupportsCancellation = true } })
+        {
+            var stub = new CallContextCountingStub(actual, found: true);
+            await using var registration = ServiceRegistration.CreateSingleton(
+                typeof(object), stub, new object(), ownsService: false);
+            var rejected = false;
+            try { PreparedServerDispatchFixture.PrepareRegistration(registration, declared); }
+            catch (InvalidOperationException) { rejected = true; }
+            Ensure(rejected && stub.LookupCount == 1 && !registration.TryGetPreparedMethod(declared.MethodId, out _),
+                "a stub must return the declared contract and all invocation facts before publication");
+        }
+    }
+
+    [Test]
+    public async Task SessionRetirementUsesOwnedRoutesAndPreservesEachRegistrationsMethodSlot()
+    {
+        var method = new RpcMethodDescriptor(81, 17, RpcMethodKind.Unary, true, false, false, null);
+        var stub = new CallContextCountingStub(method, found: true);
+        await using var registration = ServiceRegistration.CreateSingleton(
+            typeof(object), stub, new object(), ownsService: false);
+        PreparedServerDispatchFixture.PrepareRegistration(registration, method);
+        var first = new ServerPreparedBindings();
+        var second = new ServerPreparedBindings();
+        Ensure(first.TryInstall(registration, out var one, out var receipt), "issue the first receipt");
+        Ensure(second.TryInstall(registration, out var two, out var peer), "issue the second receipt");
+        var original = receipt[0].RouteId;
+        receipt[0] = default; // The encoder is done. The table must have independent retirement state.
+        var borrowed = first.BorrowDispatch(original, out var use);
+        using (use)
+        {
+            Ensure(borrowed.HasMethod && borrowed.Facts.Descriptor == method, "recover the exact dispatch facts");
+            first.Release(one);
+            Ensure(!use.CanPrepareDispatch() && first.IsRetired(original), "the original route retired");
+            Ensure(first.TryInstall(registration, out var replacement, out var next), "issue the replacement");
+            Ensure(next[0].RouteId.Generation > original.Generation && !first.BorrowDispatch(original, out _).IsBound,
+                "an old route cannot admit the replacement");
+            first.Release(replacement);
+        }
+        var remaining = second.BorrowDispatch(peer[0].RouteId, out var peerUse);
+        using (peerUse)
+        {
+            Ensure(remaining.HasMethod && remaining.Facts.Descriptor == method && peerUse.CanPrepareDispatch(),
+                "one session retiring does not close its sibling");
+            second.Release(two);
+        }
+        Ensure(stub.LookupCount == 1 && first.Snapshot() == (0, 0, 0) && second.Snapshot() == (0, 0, 0),
+            "session installs share one preparation and release all grants");
+    }
+
+    [Test]
     public async Task InterceptedCallContextShouldResolveDescriptorExactlyOnce()
     {
         var interceptor = new CallContextTestInterceptor();
@@ -177,7 +230,6 @@ public partial class SharpLinkServerInvocationTests
         private int _lookupCount;
 
         internal int LookupCount => Volatile.Read(ref _lookupCount);
-        public long InterfaceHash => descriptor.ContractId;
 
         public bool TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)
         {

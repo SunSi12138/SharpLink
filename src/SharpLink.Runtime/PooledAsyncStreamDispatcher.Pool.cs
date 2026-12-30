@@ -113,7 +113,8 @@ internal sealed partial class PooledAsyncStreamDispatcher<T>
         _producerSegment = _firstSegment;
         _consumerIndex = 0;
         _producerIndex = 0;
-        Volatile.Write(ref _bufferedCount, 0);
+        _reservedItems = 0;
+        _consumedItems = 0;
 
         Volatile.Write(ref _signalState, 0);
         Volatile.Write(ref _waiterState, 0);
@@ -128,7 +129,8 @@ internal sealed partial class PooledAsyncStreamDispatcher<T>
         Volatile.Write(ref _dispatchState, null);
 
         _error = null;
-        _current = default;
+        SetCurrent(default);
+        PeerReadProgress = null;
         _bytesConsumed = null;
         _consumerAbandoned = null;
         _consumerAbandonedAsync = null;
@@ -260,6 +262,9 @@ internal sealed partial class PooledAsyncStreamDispatcher<T>
     internal void SetAfterDisposeFinalizedForTests(Action? callback)
         => SetTestHook(9, callback);
 
+    internal void SetAfterCurrentReaderAcquireForTests(Action? callback)
+        => SetTestHook(10, callback);
+
     private void SetTestHook(int index, Action? callback)
     {
         var hooks = Volatile.Read(ref _testHooks);
@@ -267,7 +272,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T>
         {
             if (callback is null)
                 return;
-            var candidate = new Action?[10];
+            var candidate = new Action?[11];
             hooks = Interlocked.CompareExchange(ref _testHooks, candidate, null) ?? candidate;
         }
         Volatile.Write(ref hooks[index], callback);
@@ -353,6 +358,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T>
         _error = null;
         _codec = null;
         _payloadNullable = false;
+        PeerReadProgress = null;
         _bytesConsumed = null;
         _consumerAbandoned = null;
         _consumerAbandonedAsync = null;
@@ -378,7 +384,7 @@ internal sealed partial class PooledAsyncStreamDispatcher<T>
 
         // 复位枚举器占用标记
         Volatile.Write(ref _enumeratorTaken, 0);
-        _current = default;
+        SetCurrent(default);
 
         if (_totalCapacity > ShrinkThreshold)
         {
@@ -443,7 +449,8 @@ internal sealed partial class PooledAsyncStreamDispatcher<T>
     {
         get
         {
-            if (_codec is not null || _physicalOwner is not null || _error is not null || Volatile.Read(ref _dispatchState) is not null ||
+            if (PeerReadProgress is not null || _codec is not null || _physicalOwner is not null ||
+                _error is not null || Volatile.Read(ref _dispatchState) is not null ||
                 _bytesConsumed is not null || _localAbortBytesConsumed is not null ||
                 _consumerAbandoned is not null || _consumerAbandonedAsync is not null ||
                 _current is not null || _enumerationToken.CanBeCanceled ||

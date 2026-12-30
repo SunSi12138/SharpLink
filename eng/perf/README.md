@@ -180,3 +180,28 @@ python3 eng/feature-matrix.py --mode allocation --output artifacts/perf/queue-fu
 TCP loopback、.NET 10 JIT、双端同进程；固定一条已持有许可的请求和一条已占满队列的请求，逐个发出额外请求。每个拒绝必须同时满足 ResourceExhausted、AdmissionQueue 和 queue/queue_count；同样的详情码但 queue_bytes 不计入。前后均须在原会话看到 1 个许可、1 个排队项、正且不变的排队字节数、1 个原生等待者、2 个挂起调用。拒绝窗内业务入口增量为零。
 
 先预热 8 次拒绝，再以 16/64/64/16 次运行，配相同占位的空对照。B/拒绝只用占位就绪到最后一次拒绝后仍保持占位时的字节增量除以实际拒绝数。另列建立占位、释放两次调用并排空、原会话成功恢复一次并排空的成本。空对照不扣减，不测吞吐或延迟。
+
+## TCP 新连接到首次 Unary（Linux，按需运行）
+
+在 [Performance Matrix Smoke](../../.github/workflows/performance-evidence.yml) 选择 `tcp-first-call`，保持 `repetitions=1` 和空白的 `source_sha`。工作流自动对比 3.3.0 标签与所选引用，每档执行 24 轮配对。
+
+也可以在受信任的 Linux 主机上用普通用户运行。需要本地 Git 对象、仓库指定的 SDK、.NET 10 运行时、Python 3、tar、util-linux、iproute2、内核 netem 支持，以及可通过 `sudo -n` 创建网络命名空间的权限。CI 使用完整历史和标签，仅选用已审查的源码引用，任务成功后上传新生成的 JSON。
+
+~~~sh
+python3 eng/perf/tcp-first-call/run.py --baseline v3.3.0 --candidate HEAD \
+  --rounds 24 --output artifacts/performance/tcp-first-call/results.json
+~~~
+
+两个引用都可换成本地提交。工具核对版本和 `LoadTestService.cs` 的一致性，在临时源码副本中为原有 LoadTest 增加计时入口，分别构建 Release net10.0。未提交的产品改动不会进入构建。结果只覆盖 .NET 10 JIT 下的 TCP 新连接，不能外推至进程启动、.NET 11、NativeAOT 或稳态吞吐。
+
+每档单独创建匿名网络命名空间，只启用其中的 `lo`，依次使用无整形、每向 10 ms、每向 20 ms。往返额外延迟约为 0、20、40 ms。提权范围仅含网络隔离和配置，随后放弃权限再启动采集器和 .NET 进程。每档超时 300 秒，最后一个进程退出后内核回收该命名空间及队列。配置失败时直接退出。每档另记录 5 次 TCP 建连耗时，便于核对延迟是否生效。
+
+每个版本常驻一个进程，内含该版本服务端和客户端。每次采样新建单连接客户端，从 `ConnectAsync` 开始计时，包括创建代理，直到首次 `ILoadTestService.AddAsync` 返回。结果核对、客户端释放、进程间通信和服务端启动均在窗外。任一返回值错误或调用失败都中止采集。
+
+| 路径 | 绑定方式 |
+| --- | --- |
+| `prepare` | 3.3.0 显式调用 `PrepareAsync` |
+| `declared` | 4.x 关闭隐式握手声明，通过 `RequireContract` 在建连时绑定 |
+| `undeclared` | 4.x 同样关闭隐式握手声明，首次调用时按需绑定 |
+
+每档先预热 6 轮，再按三条路径的全部 6 种排列循环。正式轮数须为 6 的倍数，范围 6 到 120。每轮的顺序和三次原始毫秒数保存在 `profiles[].rounds`。报告同时给出各路径中位数，以及先逐轮相减再取中位数的 `median_paired_difference_ms`。例如 `prepare_minus_declared` 为正表示握手声明节省了时间，可与该档实测 TCP 建连耗时对照。该测量没有预设加速通过线，重复运行需选新的输出文件。

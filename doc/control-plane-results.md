@@ -23,17 +23,18 @@ Mutation result 只描述该 control-plane operation 的结果，不承诺远端
 
 ## Cluster status query
 
-当 cluster 是否仍存在本身就是运行时状态的一部分时，built-in coordinator 可使用 `TryGetClusterStatus`：
+用一次 `TryGetClusterStatus` 查询同一个子客户端的连接状态和就绪状态。显式 `ConnectAsync()` 可以建立连接，此时 `RuntimeState` 为 `Ready`。如果本地运行时尚未启动，`Readiness` 仍为 `NotReady`。
 
-- 合法且当前存在的 key 返回 `true`，并给出一个 `SharpLinkClusterStatusSnapshot`；
-- 合法但当前不存在的 key（包括查询前刚被并发移除）返回 `false`；
-- default 或非法 key 是 programmer error，仍抛 `ArgumentException`。
+```csharp
+if (client.TryGetClusterStatus("orders", out var status))
+{
+    Console.WriteLine($"Connectivity {status.RuntimeState}, readiness {status.Readiness}");
+}
+```
 
-自定义 `ISharpLinkMultiClusterClient` 必须显式实现上述查询。不要从其他 getter 的异常类型或消息猜测 cluster 是否缺失。
+合法的键在查询时不存在、已移除或协调器已完成清理时，方法返回 `false`，输出为默认值。默认键或非法键抛出 `ArgumentException`。自定义实现也应区分这两类情况。
 
-`SharpLinkClusterStatusSnapshot` 记录 child 的 `RuntimeState`（连接状况）和 `Readiness`（是否可接收调用）。显式 `ConnectAsync()` 可以让前者为 `Ready`，而尚未本地启动的 child 仍为 `NotReady`。这是分别观测的不可变值，不是跨域事务快照，也不保证后续操作成功。
-
-2.0.3 的 `GetClusterState` 改用 `GetClusterRuntimeState` 观察连接状况，或用 `GetClusterReadiness` 判断可调用性；不要用前者代替后者。两个 getter 在 cluster 缺失时仍可以抛异常。需要处理并发移除时，用 `TryGetClusterStatus`。
+内建协调器只查一次当前发布的槽位。并发替换不会让同一结果混入两个子客户端的数据。两个状态分别读取，查询不会阻止后续替换、移除或关闭。返回的值可以保留，实际调用仍需处理状态变化。
 
 ## Runtime configuration updates
 
@@ -64,25 +65,29 @@ if (!result.Succeeded)
 
 ### Live replacement of the original interceptor chain
 
-4.0 的 `ISharpLinkClientInterceptorReplacementControl` 和 `ISharpLinkServerInterceptorReplacementControl` 位于 `SharpLink.Abstractions.Capabilities`。对应的 `TryReplaceInterceptors(IEnumerable<ISharpLinkInterceptor>)` 扩展接收整条新链，逐项按 `Around` 注册。发布成功会覆盖该实例上所有旧注册，包括请求、响应、逐消息及已停用的项。空序列清空整链。要保留其他项，请按 ID 编辑注册表。
+客户端和服务端共用 `ISharpLinkInterceptorReplacementControl`，位于 `SharpLink.Abstractions.Capabilities`。对应的 `TryReplaceInterceptors(IEnumerable<ISharpLinkInterceptor>)` 扩展接收整条新链，逐项按 `Around` 注册。发布成功会覆盖该实例上所有旧注册，包括请求、响应、逐消息及已停用的项。空序列清空整链。要保留其他项，请按 ID 编辑注册表。
 
 空引用是参数错误。缺少替换能力时返回 `UnsupportedByImplementation`，不会枚举序列。内建实现先在生命周期锁外枚举、校验并复制候选。空元素或枚举异常会中止本次替换。发布时遇到生命周期封口返回 `LifecycleClosed`。Client 首次显式连接失败且仍处于 `Created` 时拒绝替换，已经 `Running` 后的瞬态重连故障不单独导致拒绝。已捕获的调用继续使用旧链，旧对象由应用负责释放。
 
 ### Discovery of the existing typed interceptor registry
 
-Client 和 Server 用 `TryGetTypedInterceptors(out registry)` 发现同一条链的注册表。缺少 `ISharpLinkTypedInterceptorRegistryProvider` 时返回 `false` 和 `null`。内建实现的 `TypedInterceptors` 属性返回同一个注册表。第三方可以独立提供整链替换能力或注册表发现能力，例如由 decorator 转发实际运行时的注册表。
+使用 `client is ISharpLinkTypedInterceptorRegistryProvider provider` 检查运行时是否提供注册表。客户端和服务端均通过 `provider.TypedInterceptors` 访问各自已有的注册表。第三方实现可以独立提供整链替换或注册表访问能力，装饰器可转发底层运行时的同一个注册表。
 
-直接操作注册表只受注册表自身的写锁保护，不检查所属 Client 或 Server 的生命周期。`Replace(registrations)` 能原子发布多种注册，并重新分配 ID。`Replace(id, registration)` 保留原 ID、位置和启用状态。按 ID 编辑时应处理目标已移除而返回 `false` 的情况。详见[在线修改与并发语义](runtime-interceptors.md)。
+内建注册表在发布时检查所属运行时的生命周期。关闭后仍可读取 `GetSnapshot()`，写入会抛出 `InvalidOperationException`，即使调用方早已持有注册表引用。`Replace(registrations)` 能原子发布多种注册，并重新分配 ID。`Replace(id, registration)` 保留原 ID、位置和启用状态。按 ID 编辑时应处理目标已移除而返回 `false` 的情况。详见[在线修改与并发语义](runtime-interceptors.md)。
 
 ### Live session flush policy
 
-Client 和 Server 使用同一个可选能力 `SharpLink.Runtime.ISharpLinkRpcSessionFlushControl`。它与生命周期接口分离：第三方实现只在确实能原子更新自己管理的 session 时才实现它。仅用 Client / Server 包的应用可以通过它们依赖的 Runtime 包访问此接口及快照类型；不必引用 concrete runtime 类型。如果只持有 `ISharpLinkClient` 或 `ISharpLinkServer`，继续用对应的 `UpdateRpcSessionFlushPolicy` 扩展方法；未实现能力时返回 `UnsupportedByImplementation`。读取快照前可用 `is ISharpLinkRpcSessionFlushControl` 检查能力，原读取扩展仍对不支持的实现抛 `NotSupportedException`。
+Client 和 Server 共用 `SharpLink.Runtime.ISharpLinkRpcSessionFlushControl`。读取时先用 `endpoint is ISharpLinkRpcSessionFlushControl flush` 判断端点是否支持该能力，再调用 `flush.GetRpcSessionFlushPolicySnapshot()`。接口和快照均来自两端依赖的 Runtime 包。
+
+持有 `ISharpLinkClient` 或 `ISharpLinkServer` 时，可直接调用 `UpdateRpcSessionFlushPolicy` 扩展方法。第三方实现可以省略这项能力，此时合法的更新返回 `UnsupportedByImplementation`。
 
 size 和 latency 必须为正。同一组配置不推进代次，封口后的拒绝也不改变快照。Client 正在重连时，只要本地生命周期仍为 Running，就可以继续发布配置。
 
 ### Live telemetry detail policy
 
-可选的 `SharpLink.Abstractions.Capabilities.ISharpLinkTelemetryDetailControl` 让 Client、Server 和第三方实现共用控制契约。继续通过 Client/Server 的 `UpdateTelemetryDetailPolicy(mode)` 扩展写入；未实现该能力时返回 `UnsupportedByImplementation`，无效 mode 在检查能力前抛出参数异常。Client 在实际生命周期封口后拒绝写入。
+Client 和 Server 共用 `SharpLink.Abstractions.Capabilities.ISharpLinkTelemetryDetailControl`。用 `endpoint is ISharpLinkTelemetryDetailControl telemetry` 判断端点是否支持，支持时调用 `telemetry.GetTelemetryDetailPolicySnapshot()` 读取当前代次和模式。
+
+写入时调用 `UpdateTelemetryDetailPolicy(mode)` 扩展方法。无效的 mode 在检查能力前抛出参数异常。未实现该能力时，合法的更新返回 `UnsupportedByImplementation`。Client 在生命周期封口后拒绝写入。
 
 Server 也使用生命周期边界：Stop 封口前成功提交完整代次，封口后返回 `LifecycleClosed` 而不改快照。相同模式不推进代次。已开始调用的 telemetry 捕获点、事件字段与基本模式的行为不变，普通 RPC 照常读已发布快照，不拿控制面锁。
 
@@ -110,7 +115,13 @@ Server 也使用生命周期边界：Stop 封口前成功提交完整代次，�
 
 ### Live client logical RPC retries
 
-可选的 `SharpLink.Abstractions.Capabilities.ISharpLinkClientRetryControl` 提供只读快照、三个 `UpdateRetryPolicy` 重载和 `DisableRetry`。扩展方法先检查空引用；未提供能力时返回 `UnsupportedByImplementation`，不读取应用自有 options 的属性。支持时，limits 的四个属性各读取一次，校验后以不可变快照分派；不会在能力调用时再读取调用方原 options。无效配置或属性 getter 抛出的异常照常传播。自定义策略对象仍保留其引用，不在发布时调用它。
+通过可选的 `SharpLink.Abstractions.Capabilities.ISharpLinkClientRetryControl` 可以读取策略快照、更新策略或调用 `DisableRetry()` 停用重试。4.1 起，方法名决定采用哪种策略，即使同一对象同时实现 `ISharpLinkRetryOptions` 和 `ISharpLinkRetryPolicy` 也无需转换类型。
+
+- `UpdateRetry(options)` 用传入的参数发布内置策略，替换当前策略。
+- `UpdateRetryPolicy(policy)` 发布自定义策略，默认最多尝试 3 次，包含首次调用。
+- `UpdateRetryPolicy(policy, limits)` 用 `limits.MaxAttempts` 限制自定义策略的总尝试次数。显式传入 `null` 会抛出 `ArgumentNullException`。每次重试的延迟由自定义策略决定。
+
+扩展方法先检查空引用。客户端未提供该能力时返回 `UnsupportedByImplementation`，不会读取调用方的配置属性。支持时，扩展方法只读取一次 `options` 或 `limits` 的每个属性，校验后将不可变快照传给能力接口。无效配置或属性 getter 抛出的异常照常传播。运行时保留自定义策略对象的引用，发布时不调用它。
 
 真正生命周期封口后返回 `LifecycleClosed`，瞬态连接 Faulted 不是单独的封口。设置相同完整配置或重复停用不推进代次；禁用是已支持能力的一种状态，不是“不支持”。只有后续符合条件的幂等 Unary 才捕获新代次，已开始的逻辑 RPC（即使挂起在拦截器或 retry delay 中）仍使用原策略与限额。既有默认重试边界、等待和取消语义不变。
 
@@ -122,13 +133,13 @@ Server 也使用生命周期边界：Stop 封口前成功提交完整代次，�
 
 ### Live client connection-pool sizing
 
-`SharpLink.Client.ISharpLinkClientConnectionPoolSizingControl` 是拥有连接池的 Client 可选能力；快照标明固定池或端点集群。两种更新均在检查能力前校验数值形状。未支持返回 `UnsupportedByImplementation`，选错当前池类型返回 `ModeConflict`，已封口返回 `LifecycleClosed`。内建集群的上限低于既有 Ready 目标仍是非法配置异常；同值不推进代次。固定池使用 `UpdateFixedConnectionPoolSizing`，集群使用 `UpdateClusterConnectionPoolSizing`。
+`SharpLink.Client.ISharpLinkClientConnectionPoolSizingControl` 是拥有连接池的 Client 可选能力；可通过该能力的 `GetConnectionPoolSizingSnapshot()` 读取固定池或端点集群的限额与代次。两种更新均在检查能力前校验数值形状。未支持返回 `UnsupportedByImplementation`，选错当前池类型返回 `ModeConflict`，已封口返回 `LifecycleClosed`。内建集群的上限低于既有 Ready 目标仍是非法配置异常；同值不推进代次。固定池使用 `UpdateFixedConnectionPoolSizing`，集群使用 `UpdateClusterConnectionPoolSizing`。
 
 发布和版本仍用原来的锁与完整限额更新。固定池下增加最小值仍由既有重连机制补齐，不发起新的后台所有者；缩容使用原有收敛流程，剩余活动调用不会被临时截断。这项能力不改变 endpoint selector 或 Request 选择。
 
 ### Live client endpoint selection
 
-`SharpLink.Client.ISharpLinkClientEndpointSelectionControl` 提供 `TryGetEndpointSelectionPolicySnapshot`、`UpdateLoadBalancing` 与 `UpdateEndpointSelector`。没有相应能力或当前为固定端点时，读取方式返回 `false`；旧 Get 转发且继续抛 `NotSupportedException`。合法写请求在缺能力、当前拓扑不适用、生命周期已封口时分别得到 `UnsupportedByImplementation`、`ModeConflict`、`LifecycleClosed`，非法枚举或空 selector 抛参数异常。
+`SharpLink.Client.ISharpLinkClientEndpointSelectionControl` 提供 `TryGetEndpointSelectionPolicySnapshot`、`UpdateLoadBalancing` 与 `UpdateEndpointSelector`。没有相应能力或当前为固定端点时，`TryGetEndpointSelectionPolicySnapshot` 扩展方法返回 `false`，输出默认值。合法写请求在缺能力、当前拓扑不适用、生命周期已封口时分别得到 `UnsupportedByImplementation`、`ModeConflict`、`LifecycleClosed`，非法枚举或空 selector 抛参数异常。
 
 生命周期封口优先于拓扑模式冲突。更新只影响后续物理尝试捕获的策略。发布时不会执行用户 selector、重建拓扑或重拨健康连接。
 
@@ -166,14 +177,14 @@ Server 也使用生命周期边界：Stop 封口前成功提交完整代次，�
 
 ## Desired-session publication and rolling refresh
 
-Desired-session publication 同样遵循上述边界。`ISharpLinkServer.PublishDesiredSessionAsync(...)` 保留为 throwing convenience API；对 orchestration 来说，canonical path 是 `TryPublishDesiredSessionAsync(...)`，返回 `SharpLinkServerDesiredSessionPublicationResult`：
+在 `ISharpLinkServer` 上调用 `SharpLink.Server` 提供的 `TryPublishDesiredSessionAsync(...)` 扩展方法，检查返回的 `SharpLinkServerDesiredSessionPublicationResult`。
 
 - 成功时 `Succeeded=true`，并携带当前 immutable `SharpLinkServerDesiredSessionSnapshot`；
 - Server 已 Draining/Stopped/Faulted 或 stop seal 已建立时返回 `LifecycleClosed`；
 - 未实现可选 `SharpLink.Abstractions.Capabilities.ISharpLinkServerDesiredSessionControl` 时返回 `UnsupportedByImplementation`；第三方实现可以通过该契约提供 typed 发布和 desired 快照，无需 concrete Server。
 - 非法 `MaxFramePayloadBytes`、非法 rollout mode、caller cancellation、generation overflow/invariant failure 继续抛异常。
 
-调用开始时 token 已取消则不写配置。旧 throwing 写入口继续沿用同一发布核心；可选契约只替换 structured 扩展的分派，不改变 session 固定配置、worker 生命周期或等待语义。
+只读取当前配置时，先检查服务端是否实现 `ISharpLinkServerDesiredSessionControl`，再读取该接口的 `DesiredSession`。扩展方法先校验公共参数，再检查取消令牌。令牌已取消时返回已取消的 `ValueTask`，不会查找发布能力或写入配置。服务端实例自己的帧长上限在分派后校验。发布被拒绝时，结果中的 `Snapshot` 为空，原配置保持不变。
 
 Desired configuration generation 与 rolling-refresh intent 是两个不同的 control-plane state。`FutureOnly` 可以推进 desired generation，但不会创建 rolling intent；因此 accept 时固定在旧 generation、之后才完成 handshake 的 session 不会因为 FutureOnly publication 被 catch-up refresh。`RollingRefresh` 才会把当前 desired generation 标记为 rolling target。
 

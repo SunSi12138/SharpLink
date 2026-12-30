@@ -23,10 +23,11 @@ internal sealed partial class SharpLinkClient
             var prepared = CaptureSiteForCall(method, RpcMethodKind.OneWay);
             return _registration.Module is { } module
                 ? SharpLinkModuleRpcChannel.InvokeOneWayWithModule(_client, module, method, request, codec, streams,
-                    metadata ?? _metadata, ct, prepared, facts.MetricIdentity, parent: in parentDeadline)
+                    metadata ?? _metadata, ct, prepared, facts.MetricIdentity, parent: in parentDeadline,
+                    localMethodSlot: facts.LocalMethodSlot)
                 : _client.InvokeOneWay(method, request, codec, streams, metadata ?? _metadata, ct, prepared,
                     facts.MetricIdentity, parent: in parentDeadline,
-                    oneWayPath: GetStaticOneWayPath(method.ClientStreamCount));
+                    oneWayPath: GetStaticOneWayPath(method.ClientStreamCount), localMethodSlot: facts.LocalMethodSlot);
         }
 
         private StaticOneWayPath GetStaticOneWayPath(int inputCount)
@@ -55,14 +56,14 @@ internal sealed partial class SharpLinkClient
     // No metadata, deadline, input streams or pending entry. Keep this specialization
     // outside SendRpcCall so other call shapes retain their existing dispatch.
     private static ValueTask SendSmallOneWay<TRequest>(RpcSession session, PreparedContractRoute binding,
-        long methodId, long requestId, in TRequest request, IRpcCodec<TRequest> codec)
+        long methodId, int localMethodSlot, long requestId, in TRequest request, IRpcCodec<TRequest> codec)
     {
         if (!binding.IsOpenOn(session))
-            throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "The prepared private site no longer owns this Session route.");
+            binding = binding.RequireKeptRoute(session);
         var writer = RentSmallOneWayWriter(session);
         try
         {
-            using var packet = writer.BeginPlainOneWay(unchecked((ulong)requestId), binding.GetRouteId(methodId));
+            using var packet = writer.BeginPlainOneWay(unchecked((ulong)requestId), binding.GetRouteId(methodId, localMethodSlot));
             codec.Serialize(request, writer);
         }
         catch

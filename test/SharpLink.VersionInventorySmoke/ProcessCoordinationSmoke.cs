@@ -46,7 +46,7 @@ internal static partial class CoordinationSmoke
             var endpoint = memory ?? ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port.ToString(CultureInfo.InvariantCulture);
             await using var server = builder.Build();
             server.SetVersionCoordinationMode(mode);
-            RequireRegistration(server.RegisterAssembly(contract), "server contract");
+            RequireRegistration(RequireRegistry(server).RegisterAssembly(contract), "server contract");
             var retired = await ReplaceOriginalAsync(server, newLoader, endpoint);
             for (int attempt = 0; attempt < 10 && (retired.Context.IsAlive || retired.Assembly.IsAlive); attempt++)
             {
@@ -71,7 +71,7 @@ internal static partial class CoordinationSmoke
                 ? builder.UseSharedMemory(endpoint)
                 : builder.UseTcp(IPAddress.Loopback.ToString(), int.Parse(endpoint, CultureInfo.InvariantCulture))).Build();
             client.SetVersionCoordinationMode(mode);
-            RequireRegistration(client.RegisterAssembly(contract), "client contract");
+            RequireRegistration(RequireRegistry(client).RegisterAssembly(contract), "client contract");
             await client.ConnectAsync(ct);
             var factory = typeof(CoordinationSmoke).GetMethod(nameof(PreparePlugin), BindingFlags.Static | BindingFlags.NonPublic)!;
             var plugin = (PluginProbe)factory.MakeGenericMethod(contractType).Invoke(null, [client, null])!;
@@ -141,7 +141,7 @@ internal static partial class CoordinationSmoke
             const string filename = "SharpLink.DynamicPlugin.Services.dll";
             var original = oldLoader.LoadFromAssemblyPath(Path.Combine(plugins, "r1", filename));
             var oldHandler = original.GetType("SharpLink.DynamicPlugin.DynamicPluginService", throwOnError: true)!;
-            RequireRegistration(server.RegisterAssembly(original), "server implementation R1");
+            RequireRegistration(RequireRegistry(server).RegisterAssembly(original), "server implementation R1");
             await server.StartAsync(ct);
             Signal("server-ready", endpoint);
             try

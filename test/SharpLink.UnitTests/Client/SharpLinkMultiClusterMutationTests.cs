@@ -34,9 +34,9 @@ public sealed class SharpLinkMultiClusterMutationTests : SharpLinkMultiClusterCl
 
             Ensure(candidate.ConnectCount == 0,
                 "Created-state add must publish a frozen child without connecting it early");
-            Ensure(client.GetClusterRuntimeState("plugins") == SharpLinkClusterState.Inactive,
+            Ensure(RequireStatus(client, "plugins").RuntimeState == SharpLinkClusterState.Inactive,
                 "runtime add must accept a steady connection budget exactly at the configured limit");
-            Ensure(client.GetClusterRuntimeState("orders") == SharpLinkClusterState.Inactive,
+            Ensure(RequireStatus(client, "orders").RuntimeState == SharpLinkClusterState.Inactive,
                 "the newly published child must remain Created until the shared connect");
             Ensure(client.CreateProxy<IOrdersContract>().Service is OrdersProxy,
                 "the static contract route must become visible in the same add publication");
@@ -72,7 +72,7 @@ public sealed class SharpLinkMultiClusterMutationTests : SharpLinkMultiClusterCl
 
         Ensure(replacementTransport.ConnectCount == 0,
             "Created-state replacement must not connect before the coordinator connects");
-        Ensure(client.GetClusterRuntimeState("orders") == SharpLinkClusterState.Inactive,
+        Ensure(RequireStatus(client, "orders").RuntimeState == SharpLinkClusterState.Inactive,
             "the replacement child remains Created");
         var replacementRuntime = GetChildClient(client, "orders").RuntimeContext;
         Ensure(ReferenceEquals(oldProxy.Channel.RuntimeContext, oldRuntime) &&
@@ -102,11 +102,7 @@ public sealed class SharpLinkMultiClusterMutationTests : SharpLinkMultiClusterCl
             _ = client.CreateProxy<IOrdersContract>();
             return Task.CompletedTask;
         });
-        await EnsureThrows<ArgumentException>(() =>
-        {
-            _ = client.GetClusterRuntimeState("orders");
-            return Task.CompletedTask;
-        });
+        Ensure(!client.TryGetClusterStatus("orders", out _), "the slot must be absent from the published snapshot");
     }
 
     [Test]
@@ -132,7 +128,7 @@ public sealed class SharpLinkMultiClusterMutationTests : SharpLinkMultiClusterCl
             "replacement must remain pending while the candidate connect is blocked");
         Ensure(ReferenceEquals(oldRuntime, proxyWhileCandidateIsConnecting.Channel.RuntimeContext),
             "the old route must remain published until the replacement candidate is ready");
-        Ensure(client.GetClusterRuntimeState("orders") == SharpLinkClusterState.Ready,
+        Ensure(RequireStatus(client, "orders").RuntimeState == SharpLinkClusterState.Ready,
             "pending candidate state must not leak through the public slot state");
 
         replacementTransport.ReleaseConnect();
@@ -179,7 +175,7 @@ public sealed class SharpLinkMultiClusterMutationTests : SharpLinkMultiClusterCl
             "candidate unavailability must be a structured pre-publication replacement rejection");
         Ensure(ReferenceEquals(oldProxy.Channel.RuntimeContext, proxyAfterFailure.Channel.RuntimeContext),
             "failed replacement must leave the old route and child published");
-        Ensure(client.GetClusterRuntimeState("orders") == SharpLinkClusterState.Ready,
+        Ensure(RequireStatus(client, "orders").RuntimeState == SharpLinkClusterState.Ready,
             "failed replacement must not degrade the existing ready slot");
         Ensure(failingCandidate.DisposeCount == 1,
             "failed candidate resources must roll back exactly once");
@@ -230,7 +226,7 @@ public sealed class SharpLinkMultiClusterMutationTests : SharpLinkMultiClusterCl
             "runtime add must report the configured slot-count limit as a structured capacity rejection");
         Ensure(rejectedTransport.DisposeCount == 1,
             "a builder rejected before candidate construction must release its transport");
-        Ensure(client.GetClusterRuntimeState("plugins") == SharpLinkClusterState.Inactive,
+        Ensure(RequireStatus(client, "plugins").RuntimeState == SharpLinkClusterState.Inactive,
             "the published snapshot must remain unchanged after MaxClusters rejection");
     }
 
@@ -262,12 +258,8 @@ public sealed class SharpLinkMultiClusterMutationTests : SharpLinkMultiClusterCl
             "a built candidate rejected by the budget check must be stopped and disposed");
         Ensure(rejectedTransport.ConnectCount == 0,
             "a budget-rejected candidate must not connect or authenticate before deterministic preflight rejection");
-        await EnsureThrows<ArgumentException>(() =>
-        {
-            _ = client.GetClusterRuntimeState("orders");
-            return Task.CompletedTask;
-        });
-        Ensure(client.GetClusterRuntimeState("plugins") == SharpLinkClusterState.Ready,
+        Ensure(!client.TryGetClusterStatus("orders", out _), "the slot must be absent from the published snapshot");
+        Ensure(RequireStatus(client, "plugins").RuntimeState == SharpLinkClusterState.Ready,
             "budget rollback must retain the original slot");
     }
 
@@ -313,11 +305,7 @@ public sealed class SharpLinkMultiClusterMutationTests : SharpLinkMultiClusterCl
             "runtime manifest preparation must preserve a precise validation failure");
         Ensure(rejectedTransport.DisposeCount == 1,
             "manifest preparation failure must release the candidate builder transport");
-        await EnsureThrows<ArgumentException>(() =>
-        {
-            _ = client.GetClusterRuntimeState("invalid-runtime");
-            return Task.CompletedTask;
-        });
+        Ensure(!client.TryGetClusterStatus("invalid-runtime", out _), "the slot must be absent from the published snapshot");
     }
 
     [Test]
@@ -413,7 +401,7 @@ public sealed class SharpLinkMultiClusterMutationTests : SharpLinkMultiClusterCl
             "transition-budget rejection must dispose the replacement candidate");
         Ensure(rejectedTransport.ConnectCount == 0,
             "transition-budget rejection must happen before the replacement can connect");
-        Ensure(client.GetClusterRuntimeState("heavy") == SharpLinkClusterState.Inactive,
+        Ensure(RequireStatus(client, "heavy").RuntimeState == SharpLinkClusterState.Inactive,
             "transition-budget rollback must preserve the published heavy slot");
 
         foreach (var child in retiredChildren)

@@ -26,7 +26,7 @@ internal static class SizedCodecPackageProbe
     public static void Run()
     {
         using var runtime = new SharpLinkRuntimeContextBuilder().Build();
-        var codec = RpcGeneratedCodecResolver.GetProvider(runtime, typeof(ISizedCodecPackageContract))
+        var codec = RpcGeneratedCodecResolver.GetProvider(runtime, typeof(ISizedCodecPackageContract).Assembly)
             .GetCodec<SizedCodecPackagePayload>();
         var value = new SizedCodecPackagePayload { Text = "packaged café", Value = 73 };
         using var ordinary = new PooledByteBufferWriter();

@@ -4,6 +4,7 @@ internal sealed record SharpPackSidecarMemberModel(
     string Name,
     string Identifier,
     string TypeName,
+    string DisplayTypeName,
     int Order);
 
 internal sealed record SharpPackSidecarModel(

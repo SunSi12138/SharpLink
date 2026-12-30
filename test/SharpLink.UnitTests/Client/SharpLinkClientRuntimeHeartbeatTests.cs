@@ -27,7 +27,7 @@ public sealed class SharpLinkClientRuntimeHeartbeatTests
         provider.Advance(TimeSpan.FromSeconds(3));
         Ensure(client.UpdateHeartbeatInterval(TimeSpan.FromSeconds(4)).Succeeded,
             "the typed interval facade must reschedule this same heartbeat owner");
-        var snapshot = client.GetHeartbeatConfigurationSnapshot();
+        var snapshot = ((ISharpLinkClientHeartbeatControl)client).GetHeartbeatConfigurationSnapshot();
         Ensure(snapshot.Generation == 1 &&
                snapshot.Interval == TimeSpan.FromSeconds(4) &&
                snapshot.Timeout == TimeSpan.FromSeconds(30),
@@ -204,7 +204,7 @@ public sealed class SharpLinkClientRuntimeHeartbeatTests
         EnsureThrows<ArgumentException>(() => client.UpdateHeartbeatInterval(TimeSpan.FromSeconds(10)));
         EnsureThrows<ArgumentException>(() => client.UpdateHeartbeatTimeout(TimeSpan.FromSeconds(5)));
         EnsureThrows<ArgumentException>(() => client.UpdateHeartbeat(TimeSpan.FromSeconds(8), TimeSpan.FromSeconds(7)));
-        Ensure(client.GetHeartbeatConfigurationSnapshot() == initial,
+        Ensure(owner.GetHeartbeatConfigurationSnapshot() == initial,
             "invalid candidates must not advance the heartbeat generation");
 
         Ensure(client.UpdateHeartbeat(initial.Interval, initial.Timeout).Succeeded &&
@@ -235,7 +235,7 @@ public sealed class SharpLinkClientRuntimeHeartbeatTests
         await client.ConnectAsync();
         _ = await transport.Connection.WaitForSentPacket(ProtocolV2FrameType.Ping);
         client.UpdateHeartbeat(TimeSpan.FromSeconds(4), TimeSpan.FromSeconds(12)).RequirePublished();
-        var published = client.GetHeartbeatConfigurationSnapshot();
+        var published = owner.GetHeartbeatConfigurationSnapshot();
         await client.StopAsync();
 
         Ensure(client.UpdateHeartbeatInterval(TimeSpan.FromSeconds(3)).FailureCode ==
@@ -253,7 +253,7 @@ public sealed class SharpLinkClientRuntimeHeartbeatTests
                SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
             "Stop wins before resolving the other field for a positive partial candidate");
         EnsureThrows<ArgumentException>(() => client.UpdateHeartbeat(TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(4)));
-        Ensure(client.GetHeartbeatConfigurationSnapshot() == published,
+        Ensure(owner.GetHeartbeatConfigurationSnapshot() == published,
             "Stop-rejected updates must leave the last heartbeat generation unchanged");
         Ensure(provider.ActiveTimerCount == 0,
             "configuration wakes and Stop must leave no heartbeat scheduling timer behind");

@@ -94,12 +94,13 @@ class Peer:
 
 
 @contextmanager
-def websocket():
+def websocket(path="/rpc/ws"):
+    require(path in ("/rpc/ws", "/rpc/peer"), "Unknown sample endpoint")
     key = base64.b64encode(secrets.token_bytes(16)).decode()
     require("\r" not in TOKEN and "\n" not in TOKEN, "Use a single-line token")
     with socket.create_connection((HOST, PORT), TIMEOUT) as sock, sock.makefile("rb") as reader:
         sock.sendall((
-            f"GET /rpc/ws HTTP/1.1\r\nHost: {HOST}:{PORT}\r\n"
+            f"GET {path} HTTP/1.1\r\nHost: {HOST}:{PORT}\r\n"
             "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
             f"Sec-WebSocket-Key: {key}\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
         ).encode("ascii"))

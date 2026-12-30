@@ -13,11 +13,13 @@ internal sealed partial class PreAdmissionStreamDispatcher
 
     // Phase one changes admission only. Do not request detach, take buffered items,
     // signal completions or invoke any child/credit callback until every sibling closes.
-    internal void CloseChildAdmission()
+    internal void CloseChildAdmission(bool abandon = true)
     {
         lock (_gate)
         {
-            _localAbandonRequested = true;
+            // Tracked generated readers own their own generation-specific
+            // disposal. Only a captured OneWay drain abandons the child here.
+            _localAbandonRequested |= abandon;
             BeginDrainLocked();
         }
     }
@@ -70,7 +72,7 @@ internal sealed partial class PreAdmissionStreamDispatcher
         }
     }
 
-    private void DiscardAndFinalize(BufferedItem[] items, TaskCompletionSource? drained = null)
+    private void DiscardAndFinalize(Queue<BufferedItem>? items, TaskCompletionSource? drained = null)
     {
         try { DiscardBufferedItems(items); }
         finally
@@ -80,10 +82,10 @@ internal sealed partial class PreAdmissionStreamDispatcher
         }
     }
 
-    private void DiscardBufferedItems(BufferedItem[] items)
+    private void DiscardBufferedItems(Queue<BufferedItem>? items)
     {
         Exception? failure = null;
-        foreach (var item in items)
+        while (items is not null && items.TryDequeue(out var item))
         {
             try { ReleaseBufferedItem(item, notifyBytesConsumed: true); }
             catch (Exception error)
@@ -99,7 +101,7 @@ internal sealed partial class PreAdmissionStreamDispatcher
     {
         // Another route owns the proposed buffer. Leave its generation and
         // callback untouched, and let a live stream accept another receiver.
-        BufferedItem[] discarded = [];
+        Queue<BufferedItem>? discarded = null;
         lock (_gate)
         {
             _consumer = null;
@@ -121,6 +123,11 @@ internal sealed partial class PreAdmissionStreamDispatcher
             if (_activeConsumerOperations == 0)
                 throw new InvalidOperationException("Inbound stream consumer operation count underflowed.");
             if (--_activeConsumerOperations != 0)
+                return;
+
+            // Every requester of retirement also attempts it after releasing
+            // this gate. A later request therefore cannot miss the last release.
+            if (!_completed && !_retireRequested && _operationsDrained is null)
                 return;
 
             // A terminal racing a live decode must follow the admitted item.

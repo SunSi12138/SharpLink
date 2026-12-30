@@ -13,7 +13,7 @@ public sealed class PooledByteBufferWriter : IRpcByteBufferWriter
 
     // The pool shares writers across messages. Remember only two capped sizes,
     // never a reference to a past lease or its storage.
-    private const int MaxGrowthTarget = 2 * 1024 * 1024;
+    private const int MaxGrowthTarget = LargeFrameBufferCache.BufferBytes;
     private ushort _previousKiB;
     private ushort _repeatedKiB;
 
@@ -170,7 +170,10 @@ public sealed class PooledByteBufferWriter : IRpcByteBufferWriter
         if (_buffer is { Length: var length } buffer && length > maxRetainedCapacityBytes)
         {
             _buffer = null;
-            ArrayPool<byte>.Shared.Return(buffer);
+            if (length == LargeFrameBufferCache.BufferBytes && LargeFrameBufferCache.Shared is { } cache)
+                cache.Return(buffer);
+            else
+                ArrayPool<byte>.Shared.Return(buffer);
         }
         return true;
     }
@@ -205,7 +208,9 @@ public sealed class PooledByteBufferWriter : IRpcByteBufferWriter
             _buffer.Length is >= 128 * 1024 and <= MaxGrowthTarget / 4 &&
             _repeatedKiB * 1024 > doubled && doubled * 2 <= _maxWrittenBytes)
             newCapacity = doubled * 2;
-        var replacement = ArrayPool<byte>.Shared.Rent(newCapacity);
+        var replacement = LargeFrameBufferCache.Fits(newCapacity) && LargeFrameBufferCache.Shared is { } cache
+            ? cache.Rent(newCapacity)
+            : ArrayPool<byte>.Shared.Rent(newCapacity);
         _buffer.AsSpan(0, _written).CopyTo(replacement);
         var previous = _buffer;
         _buffer = replacement;
