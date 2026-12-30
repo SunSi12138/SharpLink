@@ -30,16 +30,22 @@ internal class SharpLinkPeerRegistry : ISharpLinkPeerRegistry
 
     public void Register(IPeerSession session)
     {
+        if (!TryRegisterActive(session))
+            throw new InvalidOperationException("Only active peer sessions can be registered.");
+    }
+
+    internal bool TryRegisterActive(IPeerSession session)
+    {
         ArgumentNullException.ThrowIfNull(session);
         ArgumentException.ThrowIfNullOrWhiteSpace(session.SessionId);
         lock (_gate)
         {
             if (session.State != PeerSessionState.Active)
-                throw new InvalidOperationException("Only active peer sessions can be registered.");
+                return false;
             if (_sessions.TryGetValue(session.SessionId, out var existing))
             {
                 if (ReferenceEquals(existing, session))
-                    return;
+                    return true;
                 if (existing.State == PeerSessionState.Active)
                     throw new InvalidOperationException("A different active session has this SessionId.");
                 RemoveLocked(existing);
@@ -47,10 +53,11 @@ internal class SharpLinkPeerRegistry : ISharpLinkPeerRegistry
             _sessions.Add(session.SessionId, session);
             var key = session.PeerId;
             if (string.IsNullOrWhiteSpace(key))
-                return;
+                return true;
             if (!_peers.TryGetValue(key, out var bucket))
                 _peers.Add(key, bucket = new Bucket());
             bucket.Sessions.Add(session);
+            return true;
         }
     }
 

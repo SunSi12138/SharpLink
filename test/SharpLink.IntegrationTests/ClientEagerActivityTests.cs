@@ -333,7 +333,7 @@ public sealed class ClientEagerActivityTests
     {
         using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var ct = budget.Token;
-        var clock = new PausingTimestampTimeProvider();
+        var clock = new StreamStartTimeProvider();
         var serverBuilder = SharpLinkServerBuilder.Create();
         serverBuilder.UseTcp(0, IPAddress.Loopback);
         var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
@@ -358,13 +358,12 @@ public sealed class ClientEagerActivityTests
                 : proxy.Service.ServerStreamTimeoutNoPayloadAsync();
             await using var reader = stream.GetAsyncEnumerator(ct);
 
-            clock.ArmPauseOnNextTimestamp(() =>
+            var firstMove = clock.FirstMove(reader, () =>
             {
                 // Dynamically attach the listener inside EnsureLogicalCallProgress's GetTimestamp call.
                 telemetry = new ClientCompletions(parent);
             });
 
-            var firstMove = reader.MoveNextAsync();
             Ensure(ReferenceEquals(Activity.Current, parent),
                 "dynamically attached ActivityListener during MoveNextAsync startup must not leak child Activity into caller");
             while (await firstMove.AsTask().WaitAsync(ct))
@@ -385,20 +384,6 @@ public sealed class ClientEagerActivityTests
         {
             yield return 7;
             await Task.CompletedTask;
-        }
-    }
-
-    private sealed class PausingTimestampTimeProvider : TimeProvider
-    {
-        private Action? _onNextTimestamp;
-
-        internal void ArmPauseOnNextTimestamp(Action callback)
-            => Interlocked.Exchange(ref _onNextTimestamp, callback);
-
-        public override long GetTimestamp()
-        {
-            Interlocked.Exchange(ref _onNextTimestamp, null)?.Invoke();
-            return base.GetTimestamp();
         }
     }
 
