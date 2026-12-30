@@ -13,6 +13,7 @@ import socket
 import struct
 import subprocess
 import tempfile
+import xml.etree.ElementTree as ET
 from xml.sax.saxutils import quoteattr
 from zipfile import ZipFile
 
@@ -250,13 +251,22 @@ def verify_abi(host, plugin, version, candidate):
             f"Expected exact generated ABI decision for {version} on {candidate}")
 
 
-def published_inputs(args, ledger):
+def reviewed_candidate(root, ledger):
+    """Only the jointly reviewed project and release versions select the candidate."""
+    version = ledger["release"]
+    prefix = ET.parse(root / "Directory.Build.props").findtext(".//VersionPrefix")
+    require(isinstance(version, str) and re.fullmatch(r"4\.[1-9][0-9]*\.(?:0|[1-9][0-9]*)", version)
+            and version == prefix, "Expected the reviewed candidate to match a stable 4.1+ VersionPrefix in 4.x")
+    return version
+
+
+def published_inputs(args, ledger, root):
     before = ledger["publishedBaseline"]
     commit = before["commit"]
     require(before["version"] == BASELINE and re.fullmatch("[a-f0-9]{40}", commit)
             and commit == PUBLISHED[BASELINE],
             f"Expected the signed {BASELINE} baseline and its own published source commit")
-    require(ledger["release"] == "4.1.0", "Expected the stable 4.1.0 candidate")
+    reviewed_candidate(root, ledger)
     inputs = []
     for role, version in ROLES.items():
         directory = getattr(args, role, None)
@@ -303,7 +313,7 @@ def main():
     candidate = ledger["release"]
     require(re.fullmatch("[a-f0-9]{40}", args.commit), "Invalid candidate commit")
     require(args.dependencies.is_dir(), "Local dependency directory required")
-    inputs = published_inputs(args, ledger)
+    inputs = published_inputs(args, ledger, ROOT)
     new = smoke["package_manifest"](args.candidate, candidate, args.commit)
     check_pins(args.candidate_hashes, new)
     label = "PRECHECK (unsigned candidate)" if args.unsigned_candidate else "Signed-package boundary"

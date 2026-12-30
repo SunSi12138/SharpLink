@@ -134,7 +134,7 @@ def verify(args):
             setattr(published, role, directory)
             setattr(published, role + "_hashes", pins)
             options.extend(["--" + role, directory, "--" + role + "-hashes", pins])
-        inputs = pairs["published_inputs"](published, ledger)
+        inputs = pairs["published_inputs"](published, ledger, ROOT)
         feed = work / "dependencies"
         feed.mkdir()
         for version, commit, directory, pins in inputs:

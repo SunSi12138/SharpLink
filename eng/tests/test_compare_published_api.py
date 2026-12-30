@@ -285,14 +285,15 @@ class PublishedApiEvidenceTests(unittest.TestCase):
 class RemovalInventoryTests(unittest.TestCase):
     def test_published_floor_covers_all_twelve_libraries_without_exceptions(self):
         self.assertEqual(COMPARE.BASELINE, "4.1.0")
-        self.assertEqual(COMPARE.release_boundary(COMPARE.REVIEWED_CANDIDATE),
+        release = json.loads((COMPARE.ROOT / "eng/release-versions.json").read_bytes())["release"]
+        self.assertEqual(COMPARE.release_boundary(release),
                          ("4.1.0", "9843ec73ea195db8022a07ba0d90cbc73ca35ca6"))
         self.assertEqual(len(COMPARE.PUBLISHED_PACKAGES), 12)
         self.assertEqual(set(COMPARE.published_hashes()), set(COMPARE.PUBLISHED_PACKAGES))
         self.assertIn("SharpLink.DynamicClient.Emit", COMPARE.PUBLISHED_PACKAGES)
         root = COMPARE.ROOT / "eng/public-api"
         old = COMPARE.reviewed["read_inventory"](root / COMPARE.BASELINE, COMPARE.PUBLISHED_PACKAGES)
-        new = COMPARE.reviewed["read_inventory"](root / COMPARE.REVIEWED_CANDIDATE)
+        new = COMPARE.reviewed["read_inventory"](root / release)
         for package in COMPARE.PUBLISHED_PACKAGES:
             name = f"{package}.api.txt"
             with self.subTest(package=package):
@@ -380,6 +381,8 @@ class MinorReleaseGateTests(unittest.TestCase):
         self.tool.write_bytes(b"tool")
         (self.root / "eng").mkdir()
         self.ledger = self.root / "eng/release-versions.json"
+        (self.root / "Directory.Build.props").write_text(
+            f"<Project><VersionPrefix>{self.version}</VersionPrefix></Project>", encoding="utf-8")
         self.ledger.write_text(json.dumps({"release": self.version, "publishedBaseline": {
             "version": self.baseline, "commit": self.published_commit}}), encoding="utf-8")
         self.pins = self.root / "eng/package-hashes"
@@ -461,12 +464,12 @@ class MinorReleaseGateTests(unittest.TestCase):
                 row.update(self.metadata_override)
             self.rows.append(row)
 
-    def compare(self):
+    def compare(self, packages=None):
         with patch.object(COMPARE, "ROOT", self.root), \
                 patch.object(COMPARE.urllib.request, "urlopen", side_effect=self.download) as downloads, \
                 patch.object(COMPARE.subprocess, "run", side_effect=self.emit), \
                 patch.object(COMPARE.subprocess, "check_output", side_effect=lambda _: json.dumps(self.rows)):
-            COMPARE.compare(self.root, self.output, self.version, COMMIT, self.tool)
+            COMPARE.compare(packages or self.root, self.output, self.version, COMMIT, self.tool)
         self.assertEqual(downloads.call_count, 12)
 
     def test_both_runtimes_compare_actual_packages_with_expected_assembly_versions(self):
@@ -537,28 +540,49 @@ class MinorReleaseGateTests(unittest.TestCase):
                     COMPARE.published_hashes()
 
     def test_reviewed_future_inventory_only_allows_additions_even_with_old_approvals(self):
+        self.version = "4.2.0"
+        ledger = json.loads(self.ledger.read_bytes())
+        self.ledger.write_text(json.dumps({**ledger, "release": self.version}), encoding="utf-8")
+        with patch.object(COMPARE, "ROOT", self.root), self.assertRaisesRegex(ValueError, "reviewed candidate"):
+            COMPARE.release_boundary(self.version)
+        (self.root / "Directory.Build.props").write_text(
+            f"<Project><VersionPrefix>{self.version}</VersionPrefix></Project>", encoding="utf-8")
+
+        packages = self.root / "next"
+        packages.mkdir()
+        reviewed = self.inventory / self.version
+        reviewed.mkdir()
+        for package in COMPARE.PACKAGES:
+            (packages / f"{package}.{self.version}.nupkg").write_bytes(package_bytes(package, self.version))
+            (reviewed / f"{package}.api.txt").write_text("public class Api {}\n", encoding="utf-8")
+        (reviewed / "SharpLink.Sdk.forwarders.txt").touch()
         name = "SharpLink.Runtime.api.txt"
-        old = "public class Api {}\npublic class Removed {}\n"
+        removed = "public class Removed {}\n"
         added = "public class Added {}\n"
-        frozen = {f"{n}.api.txt": "" for n in COMPARE.PACKAGES}
-        frozen[name] = old
-        for role in ("published", "candidate"):
-            folder = self.root / role
-            folder.mkdir()
-            for package in COMPARE.PACKAGES:
-                for suffix in ("api.txt", "forwarders.txt"):
-                    file = f"{package}.{suffix}"
-                    (folder / file).write_text(frozen.get(file, ""), encoding="utf-8")
-        change = dict(package="SharpLink.Runtime", type="Removed", removed=["public class Removed {}"],
+        (self.inventory / self.baseline / name).write_text("public class Api {}\n" + removed, encoding="utf-8")
+        (reviewed / name).write_text("public class Api {}\n" + removed + added, encoding="utf-8")
+        for target in COMPARE.CANDIDATE_FRAMEWORKS:
+            self.published_drift[target, name] = removed
+            self.drift[target, name] = removed + added
+        self.compare(packages)
+        report = json.loads((self.output / "provenance.json").read_bytes())
+        self.assertEqual((report["published_version"], report["candidate_version"]), ("4.1.0", "4.2.0"))
+        self.assertEqual(report["changed_inventories"], {t: [name] for t in COMPARE.CANDIDATE_FRAMEWORKS})
+        self.assertEqual(report["unreviewed_inventories"], {t: [] for t in COMPARE.CANDIDATE_FRAMEWORKS})
+
+        self.output = self.root / "breaking"
+        change = dict(package="SharpLink.Runtime", type="Removed", removed=[removed.strip()],
                       added=[], migration="Use Added.", approved=True)
         (self.inventory / "4.0.0-to-4.1.0.removals.json").write_text(
             json.dumps(dict(published="4.0.0", candidate="4.1.0", changes=[change])), encoding="utf-8")
-        with patch.object(COMPARE, "ROOT", self.root):
-            for new, expected in ((old + added, []), (old.replace("Removed", "Added"), [name])):
-                (self.root / "candidate" / name).write_text(new, encoding="utf-8")
-                self.assertEqual(COMPARE.unreviewed_changes(self.root, frozen, {**frozen, name: new}), expected)
-        details = json.loads((self.root / "removals.json").read_text(encoding="utf-8"))
-        self.assertEqual(details["SharpLink.Runtime"]["actual"]["Removed"]["removed"], change["removed"])
+        (reviewed / name).write_text("public class Api {}\n" + added, encoding="utf-8")
+        for target in COMPARE.CANDIDATE_FRAMEWORKS:
+            self.drift[target, name] = added
+        with self.assertRaisesRegex(ValueError, "API or forwarder drift"):
+            self.compare(packages)
+        for target in COMPARE.CANDIDATE_FRAMEWORKS:
+            details = json.loads((self.output / target / "removals.json").read_bytes())
+            self.assertEqual(details["SharpLink.Runtime"]["actual"]["Removed"]["removed"], change["removed"])
 
     def test_only_3_0_candidates_use_the_review_only_boundary(self):
         with patch.object(COMPARE, "ROOT", self.root):

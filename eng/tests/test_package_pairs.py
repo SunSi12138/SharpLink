@@ -1,5 +1,6 @@
 """Guard the independent 2.x/3.x/4.x package probe against false provenance or fallback."""
 
+from functools import partial
 from pathlib import Path
 import runpy
 import struct
@@ -66,7 +67,9 @@ class PackagePairTests(unittest.TestCase):
             verify(libraries)
 
     def test_no_historical_control_can_be_omitted_or_reassigned(self):
-        inputs = pairs["published_inputs"]
+        inputs = partial(pairs["published_inputs"], root=self.root)
+        props = self.root / "Directory.Build.props"
+        props.write_text("<Project><VersionPrefix>4.1.0</VersionPrefix></Project>", encoding="utf-8")
         before = {"version": "4.1.0", "commit": "9843ec73ea195db8022a07ba0d90cbc73ca35ca6"}
         self.assertNotIn("4.0.0", pairs["PUBLISHED"])
         ledger = {"publishedBaseline": before, "release": "4.1.0"}
@@ -89,6 +92,15 @@ class PackagePairTests(unittest.TestCase):
                 inputs(args, {**ledger, "publishedBaseline": wrong})
         for wrong in ("2.0.3", "3.3.0", "4.0.0", "4.1.0-rc1", "4.00.0", "4.0.1", "4.1.1", "4.2.0"):
             with self.subTest(candidate=wrong), self.assertRaisesRegex(ValueError, "candidate"):
+                inputs(args, {**ledger, "release": wrong})
+
+        for version in ("4.1.1", "4.2.0", "4.12.10"):
+            with self.subTest(matching_candidate=version):
+                props.write_text(f"<Project><VersionPrefix>{version}</VersionPrefix></Project>", encoding="utf-8")
+                self.assertEqual(inputs(args, {**ledger, "release": version}), expected)
+        for wrong in ("3.3.0", "4.0.0", "4.0.1", "4.01.0", "4.1.01", "4.1.0-rc1", "5.0.0"):
+            props.write_text(f"<Project><VersionPrefix>{wrong}</VersionPrefix></Project>", encoding="utf-8")
+            with self.subTest(unsupported=wrong), self.assertRaisesRegex(ValueError, "candidate"):
                 inputs(args, {**ledger, "release": wrong})
 
     def test_only_the_pinned_five_published_dlls_are_executed(self):

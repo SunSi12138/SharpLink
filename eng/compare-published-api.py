@@ -30,7 +30,6 @@ HISTORICAL_PUBLISHED_PACKAGES = (
 PUBLISHED_VERSION = "2.0.3"  # Historical review only.
 HISTORICAL_CANDIDATE = "3.0.0"
 BASELINE = pairs["BASELINE"]
-REVIEWED_CANDIDATE = "4.1.0"
 PUBLISHED_PACKAGES = (*HISTORICAL_PUBLISHED_PACKAGES, "SharpLink.Schema", "SharpLink.DynamicClient",
                       "SharpLink.Interop.JsonRpc", "SharpLink.DynamicClient.Emit")
 HISTORICAL_PACKAGES = reviewed["LEGACY_PACKAGES"]
@@ -315,7 +314,7 @@ def release_boundary(current_version):
         return PUBLISHED_VERSION, None
     ledger = json.loads((ROOT / "eng/release-versions.json").read_text(encoding="utf-8"))
     baseline = ledger["publishedBaseline"]
-    if (candidate != ledger["release"] or candidate != REVIEWED_CANDIDATE or baseline["version"] != BASELINE
+    if (candidate != pairs["reviewed_candidate"](ROOT, ledger) or baseline["version"] != BASELINE
             or baseline["commit"] != pairs["PUBLISHED"][BASELINE]):
         raise ValueError(f"Expected the reviewed candidate and published {BASELINE} source commit")
     if (sorted(PACKAGES) != sorted(PUBLISHED_PACKAGES)
@@ -412,7 +411,7 @@ def compare(packages, output, current_version, current_commit, tool):
         if strict:
             changes = {tfm: write_differences(report / tfm, current_version, tfm) for tfm in CANDIDATE_FRAMEWORKS}
             frozen = reviewed["read_inventory"](ROOT / "eng/public-api" / BASELINE, PUBLISHED_PACKAGES)
-            candidate = reviewed["read_inventory"](ROOT / "eng/public-api" / REVIEWED_CANDIDATE)
+            candidate = reviewed["read_inventory"](ROOT / "eng/public-api" / current_version.split("-", 1)[0])
             unexpected = {tfm: unreviewed_changes(report / tfm, frozen, candidate)
                           for tfm in CANDIDATE_FRAMEWORKS}
             provenance.update(published_source_commit=published_commit, changed_inventories=changes,

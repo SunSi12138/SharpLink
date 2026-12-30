@@ -45,6 +45,8 @@ class ReleaseBoundaryTests(unittest.TestCase):
         eng = self.root / "eng"
         eng.mkdir()
         (self.root / "global.json").write_text("{}", encoding="utf-8")
+        (self.root / "Directory.Build.props").write_text(
+            "<Project><VersionPrefix>4.1.0</VersionPrefix></Project>", encoding="utf-8")
         (eng / "release-versions.json").write_text(json.dumps({
             "release": "4.1.0", "publishedBaseline": {"version": "4.1.0", "commit": pairs["PUBLISHED"]["4.1.0"]}
         }), encoding="utf-8")

@@ -9,7 +9,7 @@
 - 冻结前更新 `CHANGELOG.md`、包引用示例和迁移说明。公开 API、线协议、生成代码、契约 Manifest 或默认行为的变化必须明确标注兼容性。
 - **4.x 的兼容基线为 4.1.0。** 后续版本对照 [4.1.0 的公开 API](../eng/public-api/4.1.0) 和签名包检查二进制兼容、生成代码及跨进程互通。4.0 的[迁移清单](../eng/public-api/4.0.0-to-4.1.0.removals.json)仅供升级查阅，旧版的删除审批和二进制豁免不再生效。
 - 核对 `eng/release-versions.json` 中的发布提交。`eng/compare-published-api.py` 下载含 `SharpLink.DynamicClient.Emit` 在内的 12 个 4.1.0 库包，核对[五个核心包](../eng/package-hashes/4.1.0.sha256)及[其余七个包](../eng/package-hashes/4.1.0-additional.sha256)的 SHA-256 和 NuGet 签名。分别用 .NET 10 和 11 核对 DLL 身份、声明和类型转发。
-- 发布包必须匹配冻结清单。候选包必须匹配其版本的已审清单。后续版本如需新增 API，另建候选清单并评审差异，保留 4.1.0 原件。删除或替换既有声明、改变类型转发均会阻止发布。查看 `published-api-comparison` 工件中的 `provenance.json`、各目标的 `removals.json` 和 `diffs/`。
+- 发布包必须匹配冻结清单。候选包必须匹配其版本的已审清单。后续 4.x 升版时，同步更新 `VersionPrefix` 和 `eng/release-versions.json` 的 `release`，在 `eng/public-api/<版本号>/` 下单独评审候选清单。`publishedBaseline` 和 4.1.0 原件保持不变。删除或替换既有声明、改变类型转发均会阻止发布。查看 `published-api-comparison` 工件中的 `provenance.json`、各目标的 `removals.json` 和 `diffs/`。
 - 4.1.0 使用 Protocol v3，minor 与最低兼容 minor 均为 0。Generated API 6 的精确标识为 `sharplink-4.0-api6-route64-schema-v1`，其中的 `4.0` 是已发布标识的一部分。更改它会破坏 4.1.0 生成物的加载。
 - `eng/verify-protocol-v2-cross-version.sh` 验证当前包的 v3 进程互通。`eng/verify-release-boundary.py` 使用[隔离的真实包](../test/fixtures/protocol-v2-cross-version/README.md)分别构建候选端与 4.1.0 正式端。即使版本号相同，也须分别核对来源提交、包摘要与实际加载的 DLL。两组自测和两组交叉连接均须通过五类 RPC，候选宿主须接受双方的生成物。2.0.3 和 3.0.0 至 3.3.0 作为拒绝对照，各自自测后验证与候选端双向混连失败且无业务派发，候选宿主须拒绝其生成物。发布前使用冻结构建的原始摘要，发布后重新下载签名包并用独立摘要复核。
 - Release Gate 的 `pack` 任务还使用同批 NuGet 包，在 Linux JIT 的两个独立进程之间执行一次真实热换代。新旧服务实现分开构建；同一物理连接上，原代理恢复后调用新实现，已开始的请求由旧实现完成。应用释放 R1 后，检查其程序集及可收集加载上下文已经回收，新实现和无关 RPC 仍可调用。运行证据在 `packaged-coordination` 工件中；此项是功能门禁，不计入换代延迟或 NativeAOT 动态加载验收。

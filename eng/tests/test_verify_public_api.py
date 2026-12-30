@@ -51,6 +51,19 @@ class PackedApiGateTests(unittest.TestCase):
                 self.assertIn("API baselines are frozen", error.getvalue())
             extract.assert_called_once()
 
+    def test_candidate_inventory_follows_the_reviewed_version(self):
+        main = TOOLS["main"]
+        script = self.root / "eng/verify-public-api.py"
+        script.parent.mkdir()
+        ledger = script.parent / "release-versions.json"
+        ledger.write_text('{"release":"4.2.0","publishedBaseline":{"version":"4.1.0"}}', encoding="utf-8")
+        compare = Mock()
+        with patch.dict(main.__globals__, __file__=str(script), extract_assemblies=Mock(),
+                        emit_inventory=Mock(), read_inventory=Mock(), compare_inventories=compare), \
+                patch("sys.argv", [str(script), str(self.root), "--output", str(self.output)]):
+            main()
+        self.assertEqual(compare.call_args.args[1], script.parent / "public-api/4.2.0")
+
     def test_json_rpc_inventory_uses_the_matching_aspnet_runtime(self):
         assemblies = self.root / "assemblies"
         assemblies.mkdir()
