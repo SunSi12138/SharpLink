@@ -129,10 +129,15 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 duplex.Add(value);
             Ensure(duplex.SequenceEqual([12, 13]), "actual generated Duplex preserves input order and returns both results");
 
+            // The contract has one permit and no OneWay queue. Duplex EOF can
+            // arrive before the permit returns, and OneWay completes locally.
+            await WaitForNStudyAsync(() => kernel.ActivePermits == 0, ct);
             await a.NotifySampleAsync(5);
+            await WaitForNStudyAsync(() => probe.NotifyValue == 5 && kernel.ActivePermits == 0, ct);
             await a.NotifySamplesAsync(FactInput());
             await WaitForNStudyAsync(() => probe.NotifyValue == 5 && probe.NotifyStreamTotal == 23 &&
-                peer.PreparedBindings.Snapshot() == (2, 0, 0) && peer.Session.StreamManager.ActiveStreamCount == 0, ct);
+                peer.PreparedBindings.Snapshot() == (2, 0, 0) && peer.Session.StreamManager.ActiveStreamCount == 0 &&
+                kernel.ActivePermits == 0, ct);
 
             foreach (var (name, kind, inputs) in new[]
             {
