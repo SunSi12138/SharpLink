@@ -219,7 +219,7 @@ public sealed class StaticOutputEnumerationTests
         using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var ct = budget.Token;
         using var canceledCts = new CancellationTokenSource();
-        var clock = new ThrowingTimestampTimeProvider();
+        var clock = new StreamStartTimeProvider();
         var serverBuilder = SharpLinkServerBuilder.Create();
         serverBuilder.UseTcp(0, IPAddress.Loopback);
         var port = ((IPEndPoint)serverBuilder.Transport!.LocalEndPoint!).Port;
@@ -242,12 +242,11 @@ public sealed class StaticOutputEnumerationTests
         await using var reader = stream.GetAsyncEnumerator(ct);
         canceledCts.Cancel();
         var canceledThrown = new OperationCanceledException("canceled-token-message", canceledCts.Token);
-        clock.ThrowOnNextTimestamp = canceledThrown;
 
         ValueTask<bool> firstMove;
         try
         {
-            firstMove = reader.MoveNextAsync();
+            firstMove = clock.FirstMove(reader, () => throw canceledThrown);
         }
         catch (Exception ex)
         {
@@ -281,9 +280,8 @@ public sealed class StaticOutputEnumerationTests
             : proxy.Service.ServerStreamTimeoutNoPayloadAsync();
         await using var liveReader = liveStream.GetAsyncEnumerator(ct);
         var liveThrown = new OperationCanceledException("live-token-message", liveCts.Token);
-        clock.ThrowOnNextTimestamp = liveThrown;
 
-        var liveMove = liveReader.MoveNextAsync();
+        var liveMove = clock.FirstMove(liveReader, () => throw liveThrown);
         Ensure(liveMove.IsCanceled && !liveMove.IsFaulted,
             "Synchronous OperationCanceledException with live token must still produce a canceled ValueTask.");
         var sawLive = false;
@@ -652,22 +650,6 @@ public sealed class StaticOutputEnumerationTests
         {
             try { yield return 7; }
             finally { await Release.Task; }
-        }
-    }
-
-    private sealed class ThrowingTimestampTimeProvider : TimeProvider
-    {
-        internal Exception? ThrowOnNextTimestamp { get; set; }
-
-        public override long GetTimestamp()
-        {
-            var ex = ThrowOnNextTimestamp;
-            if (ex is not null)
-            {
-                ThrowOnNextTimestamp = null;
-                throw ex;
-            }
-            return base.GetTimestamp();
         }
     }
 

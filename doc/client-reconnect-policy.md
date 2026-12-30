@@ -48,7 +48,7 @@ var order = await orders.GetAsync(orderId, ct);
 | 客户端停止 | 等待以 `ConnectionClosed` 结束 |
 | 请求已经进入物理发送阶段 | 沿用该连接的完成、取消和错误结果。断线、准入拒绝或服务返回的错误仍可能使调用失败 |
 
-`WaitForReconnect` 只影响自动绑定阶段，和 `RequireExplicitPreparation` 同时启用会抛出 `ArgumentException`。它不会重放已发请求，也不会迁移已打开的流。输出流在首次读取时检查绑定。可在[重连集成用例](../test/SharpLink.IntegrationTests/DynamicEndpointIntegrationTests.ReconnectBinding.cs)中查看连接发布前后 16 个调用共用同一新路由的验证方式。
+`WaitForReconnect` 只影响自动绑定阶段，和 `RequireExplicitPreparation` 同时启用会抛出 `ArgumentException`。它不会重放已发请求，也不会迁移已打开的流。输出流在首次读取时检查绑定。可在[重连集成用例](../test/SharpLink.IntegrationTests/DynamicEndpointIntegrationTests.ReconnectBinding.cs)中查看 16 个调用在替代连接就绪前发起等待、就绪后共用同一新路由的过程。
 
 ## GoAway 与在途调用
 

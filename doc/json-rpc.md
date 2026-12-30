@@ -273,6 +273,8 @@ static async Task<int> AskAsync(ISharpLinkPeerRegistry peers, string subject, Ca
 
 服务方法可通过 `JsonRpcPeer.Current.InvokeAsync("Client.Discount", utf8Parameters, cancellationToken)` 在当前双向会话中反向调用。参数是 UTF-8 JSON 对象或数组，返回值是独立的 `JsonElement`。该对象只在当前服务调用期间有效，与生成代理共享回调配额。客户端应处理这类请求并回复，即使自己的原始调用仍在等待。
 
+请求发出后，取消 `JsonRpcPeer.Current.InvokeAsync` 只会停止网关本地的等待。对端可能继续执行，网关会忽略迟到的回复。需要通知对端取消时，请通过 `GetProxy<T>()` 调用已声明的方法。生成代理取消仍在等待回复的请求时，会尝试发送 `$/cancelRequest`。
+
 ```text
 服务端 → {"jsonrpc":"2.0","id":"s:1","method":"Client.Discount","params":{"subtotal":750}}
 客户端 → {"jsonrpc":"2.0","id":"s:1","result":375}
