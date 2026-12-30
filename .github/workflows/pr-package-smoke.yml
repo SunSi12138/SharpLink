@@ -11,6 +11,11 @@ on:
     types: [opened, synchronize, reopened]
     paths:
       - 'README.md'
+      - 'doc/getting-started.md'
+      - 'doc/cli.md'
+      - 'doc/dynamic-client-emit.md'
+      - 'doc/json-rpc.md'
+      - 'doc/schema-dynamic-client.md'
       - 'samples/**'
       - '.github/actions/package-smoke/**'
       - '.github/actions/setup-dotnet/**'

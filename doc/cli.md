@@ -30,9 +30,11 @@ sharplink pull --schema schema.json --output Calculator.cs
 
 `list` 输出 JSON 数组，其中 `contractId` 为十进制字符串，避免 JavaScript 丢失 64 位整数精度。后续命令接受完整契约名或该 ID。已知非零 ID 时，`get`、单契约 `pull` 和 `call` 直接查询该契约。即使完整目录超过服务端的 `MaxContracts`，已授权的单份查询仍然可用。`pull --assembly` 始终需要完整目录。`get` 输出经过校验的 UTF-8 JSON，保留 64 位数字的精度。离线拉取可直接读取该文件。
 
+4.1 CLI 默认可与 4.0 服务端握手。获得自省授权后，`list`、`get` 和在线 `pull` 可读取相应的目录或文档。`call` 还需要在独立 Schema 通道上完成[严格指纹绑定](protocol-v3.md#严格指纹绑定)，请先将目标服务端升级到 4.1。
+
 ## 连接严格可移植端点
 
-服务端设置 `RequirePortableWireProfile = true` 时，在每条联网命令中加上 `--portable-only`。该开关要求握手协商 [PortableOnly](portable-wire-profile.md)，协商失败时不会降级重试。省略开关时沿用默认 .NET 会话，兼容 4.0 端点。离线的 `pull --schema` 不接受此开关。
+服务端设置 `RequirePortableWireProfile = true` 时，在每条联网命令中加上 `--portable-only`。该开关要求在握手时协商 [PortableOnly](portable-wire-profile.md)，即使只查询目录也需要 4.1 服务端。协商失败时不会降级重试。离线的 `pull --schema` 不接受此开关。
 
 ```sh
 sharplink list 127.0.0.1:5050 --portable-only --auth-env SL_TOKEN
@@ -65,7 +67,7 @@ sharplink pull 127.0.0.1:5050 Shop.ICalculator --assembly --auth-env SL_TOKEN --
 
 4.1 的原生客户端和服务端在握手时协商可选能力 `SchemaEnumMembers`（位 14）。双方都支持时，新生成器可在 Schema 中提供 `enums` 表，每项关联一个类型索引。成员包含名称和标准十进制字符串，可准确保留 `ulong.MaxValue` 和同值别名。CLI 校验名称、数值范围和原始方法签名后才写入声明。业务调用中的枚举仍按底层整数传送。
 
-旧版端点继续使用原格式。旧生成器或未协商该能力的连接会省略枚举声明。如果增加成员会超过服务端的 `MaxSchemaBytes`、协商帧上限或发送队列的单帧容量，服务端会回退到完整的旧格式文档。只要旧格式文档仍可读取，`call` 就能按整数传入枚举值。缺少枚举声明时，涉及该枚举的 `pull` 会拒绝生成。两种格式都放不下时，服务端返回 `ResourceExhausted`。`call` 也需要先读取 Schema，即使指定契约 ID 也无法调用。需要重建原始枚举时，请用新版 SDK 重新生成契约并确认双方已升级。
+旧版端点继续使用原格式。旧生成器或未协商该能力的连接会省略枚举声明。如果增加成员会超过服务端的 `MaxSchemaBytes`、协商帧上限或发送队列的单帧容量，服务端会回退到完整的旧格式文档。若 4.1 服务端返回旧格式文档且严格指纹绑定成功，`call` 仍可按整数传入枚举值。缺少枚举声明时，涉及该枚举的 `pull` 会拒绝生成。两种格式都放不下时，服务端返回 `ResourceExhausted`。`call` 也需要先读取 Schema，即使指定契约 ID 也无法调用。需要重建原始枚举时，请用新版 SDK 重新生成契约并确认双方已升级。
 
 ## 调试调用
 

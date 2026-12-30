@@ -4,19 +4,19 @@ SharpLink 是面向 .NET 10 和 .NET 11 的 RPC 框架。源生成器在编译�
 
 ## 引用
 
-契约项目通常只需引用 `SharpLink.Sdk`；Client、Server 或 Hosting 应用再引用对应应用包。SDK 依赖 Abstractions，使用 Runtime 的项目需要显式引用它。独立项目可从 NuGet.org 安装同一版本的包。测试候选版本时请使用同一构建的本地包，并把下方版本号换成实际包版本。
+创建一个启用了隐式 using 的 .NET 10 或 .NET 11 控制台项目。下面的例子将契约、服务端和客户端放在同一项目中。在项目文件的 `Project` 元素内添加以下引用。
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="SharpLink.Sdk" Version="4.0.0" />
-  <PackageReference Include="SharpLink.Client" Version="4.0.0" />
-  <PackageReference Include="SharpLink.Server" Version="4.0.0" />
+  <PackageReference Include="SharpLink.Sdk" Version="4.1.0" />
+  <PackageReference Include="SharpLink.Client" Version="4.1.0" />
+  <PackageReference Include="SharpLink.Server" Version="4.1.0" />
 </ItemGroup>
 ```
 
-SDK 包依赖 Abstractions 并携带 Source Generator；不要另外把 Generator 当运行时依赖发布。纯契约项目不需要引用 Runtime；直接使用 Runtime API 的项目则应显式引用 `SharpLink.Runtime`，不能依赖 SDK 带入。
+将下方两段代码分别保存到 `Calculator.cs` 和 `Program.cs`，替换项目模板生成的启动代码。执行 `dotnet run`，程序会通过本机 TCP 连接调用加法服务并输出 `42`。请确保端口 19090 空闲。
 
-## 定义契约与服务
+## 在 Calculator.cs 中定义契约与服务
 
 ```csharp
 using SharpLink.Sdk;
@@ -40,7 +40,7 @@ public sealed class Calculator : ICalculator
 
 契约必须是继承 `IService` 的接口。方法返回 `ValueTask`、`ValueTask<T>` 或受支持的 `IAsyncEnumerable<T>` 组合。若方法明确不接受 `CancellationToken`，标注 `[NonCancellable]`，表示业务工作可能在调用方放弃后继续；框架的流泵和资源清理仍可取消。
 
-## 启动 Server 和 Client
+## 在 Program.cs 中启动 Server 和 Client
 
 ```csharp
 using SharpLink.Abstractions;
@@ -72,7 +72,7 @@ await server.WaitForShutdownAsync();
 
 `GetProxy<T>()` 创建本地代理。已有握手绑定时可以直接调用，尚未绑定时首次调用会在请求预算内完成准备。要在开放流量前检查契约，可用 `CreateProxy<T>()` 获取句柄并调用 `PrepareAsync`。连接就绪与契约就绪的区别见[服务发现与韧性](resilience.md)。实际双进程示例见 [Quick Start 客户端](../samples/QuickStart.Client/Program.cs)。
 
-每个 Client 都必须在 Build 前显式选择请求超时策略：`UseRequestTimeout()` 使用推荐的 30 秒 Unary fallback，`UseRequestTimeout(timeout)` 使用自定义 fallback，`DisableRequestTimeout()` 则明确关闭 Client-wide fallback。没有选择策略时 Build 会失败；方法 `[Timeout]` 和显式传入的父期限 仍按各自规则生效。
+构建客户端前必须显式选择请求超时策略。`UseRequestTimeout()` 使用推荐的 30 秒 Unary fallback，`UseRequestTimeout(timeout)` 使用自定义 fallback，`DisableRequestTimeout()` 则明确关闭 Client-wide fallback。没有选择策略时 Build 会失败；方法 `[Timeout]` 和显式传入的父期限仍按各自规则生效。
 
 Client 和 Server 都是异步可释放对象。Server 使用 `StartAsync / WaitForShutdownAsync / StopAsync` 作为唯一 public lifecycle：`StartAsync` 成功后 Server 自己持有 accept/background runtime，`WaitForShutdownAsync` 只观察真正终止，应用信号通过 `StopAsync` 显式触发排空。不要用进程退出替代资源收口。
 
@@ -83,18 +83,21 @@ Client 和 Server 都是异步可释放对象。Server 使用 `StartAsync / Wait
 
 ## 分离部署
 
-推荐把契约放在独立程序集，由 Client 和 Server 共同引用。契约程序集只需引用 `SharpLink.Sdk`；SDK 会传递引入生成 Proxy、Stub、Codec 与 Manifest 所需的 Abstractions，并自动携带 Source Generator。生成的契约程序集不引用 Runtime。Client 和 Server 项目再分别引用契约程序集及自身所需的 `SharpLink.Client` 或 `SharpLink.Server` 包，这些应用包负责引入 Runtime。完整结构见：
+按 [QuickStart](../README.md) 拆成三个项目时，客户端和服务端共同引用契约项目。三个项目都显式引用同一版本的 `SharpLink.Sdk`，以便生成契约代码、服务注册代码和对引用程序集的启动注册。
 
-- `demo/SeparatedContracts`
-- `demo/SeparatedServer`
-- `demo/SeparatedClient`
+| 项目 | SharpLink 包 |
+| --- | --- |
+| [契约](../samples/QuickStart.Contracts/QuickStart.Contracts.csproj) | `SharpLink.Sdk` |
+| [服务端](../samples/QuickStart.Server/QuickStart.Server.csproj) | `SharpLink.Sdk`、`SharpLink.Server` |
+| [客户端](../samples/QuickStart.Client/QuickStart.Client.csproj) | `SharpLink.Sdk`、`SharpLink.Client` |
+
+SDK 携带源生成器，并传递引用 `SharpLink.Abstractions`。生成的契约程序集无需引用 Runtime。客户端与服务端应用包会引入 Runtime，直接使用 Runtime API 的项目应显式引用 `SharpLink.Runtime`。
 
 ## 下一步
 
-- [从 3.x 升级到 4.0](migration.md)需要重建契约并分组部署。
+- [从 4.0 或 3.x 升级到 4.1](migration.md)需要重建契约。3.x 端点还需分组部署。
 - 需要服务端回调时，请看 [Peer RPC](peer-rpc.md)。
 - 缺少预编译契约时，可用 [CLI](cli.md) 或 [Schema 动态客户端](schema-dynamic-client.md)。Python 与 Node.js 示例见 [JSON-RPC 网关](json-rpc.md)。
-
 - 复杂 DTO、集合和第三方序列化：[契约与序列化](contracts-and-codecs.md)
 - 流式、取消、超时和 metadata：[调用、流式与取消](calls-and-streaming.md)
 - Host/DI 部署：[Hosting 与服务生命周期](hosting-and-services.md)

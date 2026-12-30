@@ -32,6 +32,45 @@ def verify_transition(entry, observed, *, new_protocol_major=False):
         raise ValueError(f"Invalid release calibration for {entry['name']}: {policy}")
 
 
+def verify_install_examples(path, version):
+    # Only the current installation snippets are release pins. Migration examples
+    # and the generated ABI identifier can legitimately contain older versions.
+    pins = []
+    for number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
+        if line.lstrip().startswith("<PackageReference "):
+            reference = ET.fromstring(line.strip())
+            package = reference.get("Include", "")
+            if package.startswith("SharpLink."):
+                pins.append((number, package, reference.get("Version")))
+        for command in re.finditer(
+                r"\bdotnet (?:add (?:[\w./-]+ )?package|tool install(?: --global)?) "
+                r"(SharpLink\.[\w.]+)(?: --version ([\w.+-]+))?", line):
+            pins.append((number, *command.groups()))
+    if not pins:
+        raise ValueError(f"{path}: no SharpLink installation examples found")
+    for number, package, actual in pins:
+        if actual != version:
+            raise ValueError(f"{path}:{number}: {package} expected {version}, found {actual}")
+
+
+def verify_example_versions(root, version):
+    for example in ("README.md", "doc/getting-started.md", "doc/cli.md", "doc/dynamic-client-emit.md",
+                    "doc/json-rpc.md", "doc/schema-dynamic-client.md"):
+        verify_install_examples(root / example, version)
+
+    # The package smoke overrides this property, but consumers use the default.
+    for path in (root / "samples").glob("*/*.csproj"):
+        project = ET.parse(path)
+        for reference in project.findall(".//PackageReference"):
+            if not reference.get("Include", "").startswith("SharpLink."):
+                continue
+            actual = reference.get("Version")
+            if actual == "$(SharpLinkPackageVersion)":
+                actual = project.findtext(".//SharpLinkPackageVersion")
+            if actual != version:
+                raise ValueError(f"{path}: {reference.get('Include')} expected {version}, found {actual}")
+
+
 def verify(root):
     manifest = json.loads((root / "eng/release-versions.json").read_text(encoding="utf-8"))
     if manifest["schemaVersion"] != 1:
@@ -39,6 +78,8 @@ def verify(root):
     version = ET.parse(root / "Directory.Build.props").findtext(".//VersionPrefix")
     if version != manifest["release"]:
         raise ValueError(f"Release version {version} needs an explicitly reviewed calibration manifest")
+
+    verify_example_versions(root, version)
 
     observed = {}
     new_protocol_major = False

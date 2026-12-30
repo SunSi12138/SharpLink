@@ -1,6 +1,6 @@
 # SharpLink 文档
 
-本文档介绍 SharpLink `4.0.0`。从旧版升级前，请先阅读[分组部署和重新生成要求](migration.md)。公开 API 的精确参数、返回值和异常语义同时通过 NuGet 包内 XML 文档提供。
+本文档适用于 SharpLink `4.1.0`。从 4.0 升级需要调整接口并重新编译，从 3.x 升级还需要分组部署。请先阅读[迁移指南](migration.md)。公开 API 的精确参数、返回值和异常语义同时通过 NuGet 包内 XML 文档提供。
 
 ## 学习路径
 
@@ -24,7 +24,9 @@
 18. [Schema 和动态客户端](schema-dynamic-client.md)介绍如何发现契约、绑定并调用。
 19. [JSON-RPC 网关](json-rpc.md)包含 Python 与 Node.js 的请求和流式示例。
 20. [SharpLink CLI](cli.md)介绍安装、检查契约和生成客户端接口。
-21. [迁移到 4.0](migration.md)涵盖 Protocol v3、Generated API 6、命名空间与滚动升级。
+21. [迁移到 4.1](migration.md)涵盖 API 变更、重新生成和滚动升级。
+22. [共享运行时上下文](shared-runtime-context.md)说明多个客户端和服务端如何共用资源与安排释放顺序。
+23. [在 JIT 宿主中使用本地生成的 DTO](dynamic-client-emit.md)介绍可选的 Emit 扩展及其适用范围。
 
 深入资料：[架构总览](architecture.md)（[Generator](architecture-generator.md) / [Runtime](architecture-runtime.md) / [Client](architecture-client.md) / [Server](architecture-server.md)）、[生产项目引用边界](project-reference-boundaries.md)、[测试项目引用边界](test-project-reference-boundaries.md)、[构建计划与 Builder 单次使用](runtime-phase-11-build-plan.md)、[Protocol v3](protocol-v3.md)、[3.x 的 Protocol v2](protocol-v2.md)、[Desired Session Configuration 与 Rolling Refresh](session-refresh.md)、[UnsafeBlit 兼容性](codec-compatibility.md)、[UnsafeBlit padding 安全评估](unsafe-blit-padding-security.md)、[负载工具](loadtest.md)、[性能基线](performance.md)、[Issue #430 Zstd 可行性与性能证据](issue-430-zstd-evidence.md)、[发布流程](releasing.md)。
 

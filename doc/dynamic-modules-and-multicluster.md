@@ -2,13 +2,25 @@
 
 ## 静态多集群路由
 
-多集群协调器为每个集群维护一个独立的子客户端。应用侧导入 `SharpLink.Client` 和 `SharpLink.Abstractions`。在拥有契约的程序集中声明静态路由。
+多集群协调器为每个集群维护一个独立的子客户端。应用侧导入 `SharpLink.Client` 和 `SharpLink.Abstractions`。下例将订单和支付契约分别放入两个程序集。应用项目引用这两个程序集。
+
+[订单契约程序集](../demo/MultiCluster.Orders.Contracts/OrdersContracts.cs)声明订单路由。
 
 ```csharp
 using SharpLink.Sdk;
 
-[assembly: SharpLinkClusterContractAssembly("orders", typeof(IOrdersService))]
+[assembly: SharpLinkClusterContractAssembly("orders", typeof(MultiCluster.Orders.Contracts.IOrdersService))]
 ```
+
+[支付契约程序集](../demo/MultiCluster.Payments.Contracts/PaymentsContracts.cs)单独声明支付路由。
+
+```csharp
+using SharpLink.Sdk;
+
+[assembly: SharpLinkClusterContractAssembly("payments", typeof(MultiCluster.Payments.Contracts.IPaymentsService))]
+```
+
+在应用中为每个集群配置相应的地址。
 
 ```csharp
 var client = SharpLinkMultiClusterClientBuilder.Create()
@@ -205,6 +217,6 @@ NativeAOT 不支持运行时加载未知插件，动态模块只适用于 JIT �
 
 ## 生成代码与部署兼容性
 
-4.0 要求 Generated API 6，精确 ABI 标识为 `sharplink-4.0-api6-route64-schema-v1`。请用匹配的 4.0 SDK 重新生成契约、服务和插件。在构造 Manifest 前，运行时会校验生成代码的版本和标识。手写生成器接口、Manifest 或 Stub 时导入 `SharpLink.Abstractions.Generated`。4.1 的业务代码通过[可选注册接口](#动态程序集注册)管理本地动态程序集。
+4.1 要求 Generated API 6，精确 ABI 标识为 `sharplink-4.0-api6-route64-schema-v1`。请用匹配的 4.1 SDK 重新生成契约、服务和插件。在构造 Manifest 前，运行时会校验生成代码的版本和标识。手写生成器接口、Manifest 或 Stub 时导入 `SharpLink.Abstractions.Generated`。4.1 的业务代码通过[可选注册接口](#动态程序集注册)管理本地动态程序集。
 
-`ReferencesReleased` 仅表示框架持有的引用已释放。卸载 ALC 前还要释放应用自身持有的程序集、类型和代理引用。部署和兼容性要求见[迁移到 4.0](migration.md)。
+`ReferencesReleased` 仅表示框架持有的引用已释放。卸载 ALC 前还要释放应用自身持有的程序集、类型和代理引用。部署和兼容性要求见[迁移到 4.1](migration.md)。
