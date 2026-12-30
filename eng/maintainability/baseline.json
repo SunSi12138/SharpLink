@@ -12,12 +12,6 @@
   "allowances": [
     {
       "domain": "test",
-      "path": "test/SharpLink.UnitTests/Runtime/PooledAsyncStreamDispatcherTests.cs",
-      "maxLoc": 2155,
-      "reason": "KEEP for issue #529: this [NotInParallel(\"dispatcher-pool\")] fixture is the single owner of shared pooled-dispatcher static state, pool clear/retention/collectibility assertions, and race cleanup; splitting it would fragment one isolation invariant without creating an independent behavior boundary."
-    },
-    {
-      "domain": "test",
       "path": "test/SharpLink.Benchmarks/SendPumpIsolationEvidenceRunner.cs",
       "maxLoc": 1318,
       "reason": "KEEP for issue #529: this evidence runner is one measurement protocol whose scenario family shares frame-tag identity, capacity/queue/copy/batch/transport timing boundaries, ProbeRecorder, modeled PipeWriter transport, and one ScenarioResult JSON schema; splitting it would make the evidence contract harder to audit."
