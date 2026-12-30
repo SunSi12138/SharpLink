@@ -57,9 +57,40 @@ public interface ICliProducts : IService
         CancellationToken cancellationToken);
 }
 
+[RpcContract, SharpLinkDiscoverable]
+public interface ICliUploads : IService
+{
+    [NonCancellable] ValueTask UploadAsync(byte[] file);
+    ValueTask<int> ImportAsync(IAsyncEnumerable<int> record, int required, CancellationToken cancellationToken);
+}
+
 [NotInParallel]
 public sealed class SharpLinkCliTests
 {
+    [Test]
+    public void PullEscapesContextualParameterNamesWithoutChangingSchemaNames()
+    {
+        var schema = Read<ICliUploads>();
+        var upload = schema.Methods.Single(m => m.Name == nameof(ICliUploads.UploadAsync));
+        var import = schema.Methods.Single(m => m.Name == nameof(ICliUploads.ImportAsync));
+        var source = ContractSource.Generate(schema);
+        Check(source.Contains("UploadAsync(byte[] @file);", StringComparison.Ordinal));
+        Check(source.Contains("IAsyncEnumerable<int> @record, int @required,", StringComparison.Ordinal));
+        Check(schema.Types[upload.RequestTypeIndex].Fields!.Single().Name == "file");
+        Check(import.Streams!.Single().Name == "record");
+        Check(schema.Types[import.RequestTypeIndex].Fields!.Single().Name == "required");
+
+        var types = schema.Types.ToArray();
+        var request = types[import.RequestTypeIndex];
+        var field = request.Fields!.Single();
+        foreach (var invalid in new[] { "class", "__arglist", "@file", "record", "0file", "file;", "文件", new string('a', 129) })
+        {
+            // The stream already owns the unescaped name "record".
+            types[import.RequestTypeIndex] = request with { Fields = [field with { Name = invalid }] };
+            Reject(schema with { Types = types });
+        }
+    }
+
     [Test]
     public void PullReconstructsActualGeneratedShapesAndCodecIdentities()
     {

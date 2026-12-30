@@ -178,10 +178,12 @@ public partial class RpcGenerator
                 if (!sharpPack && !framed &&
                     !global::SharpLink.RpcBuiltinCollectionWireCatalog.TryGet(GetTypeName(element!), out _))
                     throw Unsupported(type, "the collection has no resolved wire layout");
+                // ImmutableArray<T> uses the absent collection marker for a distinct CLR default value.
+                var portable = collection != GeneratedCodecKind.ImmutableArray;
                 if (!framed && element!.SpecialType == SpecialType.System_Byte)
-                    return new Node(name, Wire.Bytes);
+                    return new Node(name, Wire.Bytes, Portable: portable);
                 return new Node(name, framed ? Wire.GeneratedArray : Wire.Array, Resolve(element!, sharpPack),
-                    ElementNullable: IsNullablePayload(element!));
+                    ElementNullable: IsNullablePayload(element!), Portable: portable);
             }
 
             if (type is INamedTypeSymbol named)

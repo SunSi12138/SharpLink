@@ -128,13 +128,15 @@ internal sealed partial class ServerConnectionState
 
 internal sealed partial class SharpLinkServer
 {
-    internal ListenerPeerOptions? PeerOptions { get; init; }
+    internal PeerEndpointPlan<ListenerPeerOptions>? PeerPlan { get; init; }
+    internal ListenerPeerOptions? PeerOptions => PeerPlan?.Options;
     public ISharpLinkPeerRegistry Peers => PeerOptions?.Registry
         ?? throw new NotSupportedException("Enable Peer RPC on the server builder first.");
 
     private async Task RunPeerAsync(
-        ServerConnectionState connection, ListenerPeerOptions options, ReversePeerTransport reverse)
+        ServerConnectionState connection, PeerEndpointPlan<ListenerPeerOptions> plan, ReversePeerTransport reverse)
     {
+        var options = plan.Options;
         var session = connection.Session;
         if (options.Deadlines is { } deadlines)
             session.PeerDeadlines = deadlines.ForPeer(connection.AuthenticationContext);
@@ -147,6 +149,8 @@ internal sealed partial class SharpLinkServer
             reverse.RequestCredentialExpiresAt = connection.AuthenticationContext?.ExpiresAt;
             var builder = SharpLinkClientBuilder.Create()
                 .UseTransport(new ReverseFactory(reverse))
+                .UseGeneratedManifestSource(plan.Manifests)
+                .UseLoggerFactory(plan.LoggerFactory)
                 .UseTimeProvider(_runtimeContext.TimeProvider)
                 .UseRequestTimeout()
                 .UseRuntime(_runtimeContext.ConfigurePeerRuntime)

@@ -32,14 +32,16 @@ internal readonly record struct PendingCallCompletion(
     PendingCallCompletionReason Reason,
     IStreamDispatcher? Dispatcher,
     Exception? Exception,
-    bool RequestPublished)
+    bool RequestPublished,
+    ushort? FailedInput = null)
 {
     // Before publication a stream may not have a route yet. Only its captured
     // physical rental can receive the result. GoAway rejects the whole request
     // even if a duplex producer has already started.
-    internal static bool RequiresStreamAbort(PendingCallCompletionReason reason, bool published)
+    internal static bool RequiresStreamAbort(PendingCallCompletionReason reason, bool published, PendingCallKind kind)
         => reason != PendingCallCompletionReason.ConsumerAbandoned &&
-           (!published || reason is PendingCallCompletionReason.GoAway or
+           (!published || (kind == PendingCallKind.DuplexStreaming && reason == PendingCallCompletionReason.SendFailure) ||
+               reason is PendingCallCompletionReason.GoAway or
                PendingCallCompletionReason.InvalidClientInput or PendingCallCompletionReason.StreamDecodeFailure or
                PendingCallCompletionReason.UserCancellation or PendingCallCompletionReason.DeadlineExceeded);
 }

@@ -13,15 +13,18 @@ public sealed class PeerUploadCancellationReentryTests
         var ct = guard.Token;
         var ready = new TaskCompletionSource<IPeerSession>(TaskCreationOptions.RunContinuationsAsynchronously);
         var suspended = Signal();
+        using var listenerLog = new CallbackLog();
+        using var dialerLog = new CallbackLog();
+        var log = reverse ? listenerLog : dialerLog;
         var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
+            .UseLoggerFactory(listenerLog)
             .AddService<IPeerUploadSignal>(new Endpoint(1, suspended.Task))
             .OnPeerConnected(peer => { ready.TrySetResult(peer); });
         var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
         await using var server = listener.Build();
         await server.StartAsync(ct);
-        using var log = new CallbackLog();
         await using var client = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", port)
-            .UseLoggerFactory(log).UseRequestTimeout()
+            .UseLoggerFactory(dialerLog).UseRequestTimeout()
             .AddService<IPeerUploadSignal>(new Endpoint(2, suspended.Task)).Build();
         await client.ConnectAsync(ct);
         var peer = await ready.Task.WaitAsync(ct);
@@ -58,8 +61,7 @@ public sealed class PeerUploadCancellationReentryTests
             catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.InvalidArgument) { }
             while (!pair.Forward.Clean || !pair.Reverse.Clean || !handle.IsClosed)
                 await Task.Delay(1, ct);
-            if (!reverse)
-                await log.Reported.Task.WaitAsync(ct);
+            await log.Reported.Task.WaitAsync(ct);
             await CheckBothDirections();
             if (peer.State != PeerSessionState.Active || server.Peers.ActiveSessionCount != 1)
                 throw new InvalidOperationException("The original peer connection was lost.");

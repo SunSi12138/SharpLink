@@ -104,10 +104,72 @@ internal sealed partial class RpcSession
         TimeProvider timeProvider,
         CancellationToken terminalToken)
     {
+        try { PublishClientStreamError(requestId, streamId, exception, deadline, timeProvider, terminalToken); }
+        finally { CompleteSendStream(requestId, streamId, exception); }
+    }
+
+    internal void PublishClientStreamError(
+        long requestId,
+        ushort streamId,
+        SharpLinkException exception,
+        RpcDeadline deadline,
+        TimeProvider timeProvider,
+        CancellationToken terminalToken)
+    {
         ArgumentNullException.ThrowIfNull(exception);
         ArgumentNullException.ThrowIfNull(timeProvider);
+        var writer = CreateInputErrorPacket(requestId, streamId, exception);
+        try
+        {
+            ThrowIfClientStreamPublicationRejected(deadline, timeProvider, terminalToken);
+        }
+        catch (Exception failure)
+        {
+            ReturnUnpublishedFrame(writer, failure);
+            throw;
+        }
+        SendPacket(writer);
+    }
+
+    // The pending slot has been claimed. This terminal is the only possible
+    // input error on the wire. Wait for this frame's own physical receipt,
+    // including reverse forwarding, before sending the call-wide Cancel.
+    internal async ValueTask FlushFailedInputAsync(long requestId, ushort streamId, Exception failure)
+    {
+        var waiting = Interlocked.Increment(ref _waitingCancels);
+        try
+        {
+            if (waiting > RuntimeContext.Protocol.MaxPendingRequestsPerConnection)
+                throw CreateSendEnqueueFailure(SendEnqueueResult.Full);
+            using var timer = new CancellationTokenSource(TimeSpan.FromSeconds(30), RuntimeContext.TimeProvider);
+            IRpcByteBufferWriter writer;
+            try
+            {
+                writer = CreateInputErrorPacket(requestId, streamId, failure as SharpLinkException ??
+                    new SharpLinkException(SharpLinkErrorCode.Internal, "Internal client stream error.", failure));
+            }
+            catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException)
+            {
+                // Even if reading a user exception's Message failed, Cancel is still owed.
+                return;
+            }
+
+            try
+            {
+                await SendPacketAsync(writer, waitForCapacity: false, forceFlush: true, timer.Token).ConfigureAwait(false);
+            }
+            catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.ResourceExhausted &&
+                error.DetailCode == SharpLinkErrorDetails.ResourceExhausted.SendQueueCapacity && IsConnected)
+            {
+                // No error frame was admitted. Cancel uses the reserved control capacity.
+            }
+        }
+        finally { Interlocked.Decrement(ref _waitingCancels); }
+    }
+
+    private IRpcByteBufferWriter CreateInputErrorPacket(long requestId, ushort streamId, SharpLinkException exception)
+    {
         var writer = RentFrameWriter();
-        var ownsWriter = true;
         try
         {
             var packet = writer.BeginPacket(
@@ -126,24 +188,12 @@ internal sealed partial class RpcSession
             writer.EndPacket(packet);
             if (truncated)
                 writer.WrittenSpan[packet.StartOffset + 2] |= (byte)ProtocolV2FrameFlags.Truncated;
-
-            try
-            {
-                // Error-form StreamComplete is still stream progress. A logical terminal that
-                // already owns the call must suppress this late wire terminal as well.
-                ThrowIfClientStreamPublicationRejected(deadline, timeProvider, terminalToken);
-                ownsWriter = false;
-                SendPacket(writer);
-            }
-            finally
-            {
-                CompleteSendStream(requestId, streamId, exception);
-            }
+            return writer;
         }
-        finally
+        catch (Exception failure)
         {
-            if (ownsWriter)
-                RuntimeContext.Buffers.Return(writer);
+            ReturnUnpublishedFrame(writer, failure);
+            throw;
         }
     }
 

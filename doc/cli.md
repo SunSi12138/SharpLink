@@ -57,6 +57,8 @@ sharplink pull 127.0.0.1:5050 Shop.ICalculator --assembly --auth-env SL_TOKEN --
 
 当前支持 ASCII 标识符、常规整数和浮点数、布尔值、字符串、Guid、DateTime、[PortableTimestamp 和 PortableUuid](portable-scalars.md)、具有完整声明的整数枚举、可空值、数组、List、Memory、ReadOnlyMemory、ImmutableArray、字符串键字典及带编号字段的原生 DTO。对不能证实布局一致的类型会停止生成，包括缺少枚举成员定义的枚举、不透明的 SharpPack 格式化器、联合类型、自定义编解码器和直接内存布局。默认限制为每份 Schema 256 KiB，生成源码合计 1 MiB。
 
+参数名可以使用 `file`、`record`、`required` 等 C# 上下文关键字。`pull` 会把这些普通参数和流参数写成 `@file`、`@record`、`@required`，Schema 中的原名保持不变。其他不支持的标识符仍会使生成失败。
+
 对于由官方 SharpPack 适配器生成独立格式化器的顺序类，工具还会依据字段名、顺序、类型和原程序集名重新计算格式化器签名。支持其中的字符串、标量可空值、数组和字符串键字典。请在消费项目中同时引用同版本的 `SharpLink.Serializer.SharpPack`。无法根据这些元数据核验的自定义布局会停止生成。
 
 ### 枚举与旧版端点
@@ -73,7 +75,7 @@ sharplink call 127.0.0.1:5050 Shop.ICalculator SumAsync --json '{"offset":2}' --
 sharplink call 127.0.0.1:5050 Shop.ICalculator RepeatAsync --streams '{"rows":[17,25]}' --auth-env SL_TOKEN
 ```
 
-`--json` 接受按声明顺序排列的数组或按参数名索引的对象，只包括普通参数。使用 `--streams` 按流参数名提供 JSON 数组。单向和无返回值调用输出 `null`，服务端流和双工流每行输出一个 JSON 值。调用会执行真实服务方法，请先确认其业务影响。
+`--json` 接受按声明顺序排列的数组或按参数名索引的对象，只包括普通参数。使用 `--streams` 按流参数名提供 JSON 数组。两者都使用 Schema 中的参数原名，例如 `file`，不要加 C# 的 `@` 前缀。单向和无返回值调用输出 `null`，服务端流和双工流每行输出一个 JSON 值。调用会执行真实服务方法，请先确认其业务影响。
 
 命令默认写入标准输出。`get` 和 `pull` 的 `--output` 只使用本地指定的路径，已有文件需要显式指定 `--force` 才能替换。默认超时 30 秒，可通过 `--timeout` 设置 1 至 86400 秒。成功返回 0，运行失败返回 1，参数错误返回 2，用户取消返回 130。
 

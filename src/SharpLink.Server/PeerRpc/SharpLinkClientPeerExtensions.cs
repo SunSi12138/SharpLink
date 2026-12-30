@@ -126,11 +126,14 @@ internal sealed class ClientPeerHost : IClientPeerHost
             return new ContractBind(contract.ContractId, contract.Hash, default);
         }).OrderBy(static item => item.Contract).ToArray();
 
-    public async Task ServeAsync(ReversePeerTransport transport, CancellationToken cancellationToken)
+    public async Task ServeAsync(ReversePeerTransport transport, FixedGeneratedManifestSource manifests,
+        ILoggerFactory loggerFactory, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var builder = SharpLinkServerBuilder.Create()
             .UseTransport(new ReverseListener(transport))
+            .UseGeneratedManifestSource(manifests)
+            .UseLoggerFactory(loggerFactory)
             .DisableAutomaticServiceRegistration()
             .UseTimeProvider(transport.Physical.RuntimeContext.TimeProvider)
             .UseRuntime(transport.Physical.RuntimeContext.ConfigurePeerRuntime)

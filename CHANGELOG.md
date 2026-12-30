@@ -31,6 +31,9 @@
 
 ### Fixed
 
+- Recheck required grants before publishing a connection as ready. Skip draining sessions when waiting for an updated remote contract.
+- Let other endpoints refresh when one replacement repeatedly fails. Keep reverse requests and stream traffic moving under sustained Peer replies.
+- Stop sibling uploads on a producer failure and return output credit when cancellation races the first response item.
 - Let individual callers cancel their wait for hosted client shutdown while shared cleanup continues.
 - Publish reverse services after the dialer owns the connection and keep accepted peer calls alive during graceful shutdown.
 - Preserve the original stream error during cancellation and shutdown. Record failures that happen after a canary stream has started returning items.

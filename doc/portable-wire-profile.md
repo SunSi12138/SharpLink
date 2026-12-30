@@ -156,6 +156,10 @@ Schema 是一份 UTF-8 JSON 对象。以 [Schema 向量](../test/SharpLink.UnitT
 - Map 的前缀表示键值对数，每对先写 `String (5)` 键，再写值。键允许空串，拒绝 null 和按原文精确比较的重复键。
 - Array 和 Map 的每一项都只写该类型自身的编码。转码器对这两种集合各限制为最多 1,048,576 项。分配内存前还须检查剩余字节和乘加运算是否溢出。
 
+**`ImmutableArray<T>` 属于 .NET 扩展。** 内置编码沿用 Array 或 Bytes（`ImmutableArray<byte>`）布局，但计数 `-1` 表示 CLR 默认值，动态 JSON 写作 `{"$default":true}`。该值与空集合和 null 均不同。生成器将此类型及包含它的节点标为 `isPortable: false`，普通 `int[]` 和 `byte[]` 仍按上面的规则处理。
+
+4.0 生成的 Schema 可能省略该标记。SharpLink 的严格校验会识别旧版生成器的完整不可变数组声明并拒绝相关类型。跨语言实现应使用当前生成器重新生成的 Schema 和契约清单，避免依赖 CLR 类型名推断布局。
+
 ### 对象和空值
 
 `Struct (7)` 首字节为成员数，范围 0 至 249，必须与 `fields` 数量完全一致。随后按 `slot` 顺序写出每一个字段，省略字段名、标签、额外长度前缀和结束符。对象本身为 null 时只写 `ff`。含一个值为 null 的字符串字段的对象写作 `01 ffffffff`，不能省略该字段。

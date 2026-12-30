@@ -11,6 +11,72 @@ public sealed class PeerReentryPressureTests
 
     [Test]
     [NotInParallel]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task CancelSurvivesOversizedRequestUntilPhysicalFlush(bool reverse)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var ready = new TaskCompletionSource<IPeerSession>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var hub = new Endpoint(100);
+        var worker = new Endpoint(200);
+        var target = reverse ? worker : hub;
+        var listener = new Listener();
+        await using var server = SharpLinkServerBuilder.Create().UseTransport(listener)
+            .UseRuntime(SmallQueue).AddService<IPeerPressure>(hub)
+            .OnPeerConnected(peer => { ready.TrySetResult(peer); }).Build();
+        await server.StartAsync(ct);
+        var dialer = new Dialer(listener.LocalEndPoint!);
+        await using var client = SharpLinkClientBuilder.Create().UseTransport(dialer)
+            .UseRuntime(SmallQueue).DisableRequestTimeout().AddService<IPeerPressure>(worker).Build();
+        await client.ConnectAsync(ct);
+        var peer = await ready.Task.WaitAsync(ct);
+        var pair = await PeerFlowPair.CaptureAsync(client, peer, ct);
+        var direction = reverse ? pair.Reverse : pair.Forward;
+        var proxy = reverse ? peer.GetProxy<IPeerPressure>() : client.GetProxy<IPeerPressure>();
+        var wire = reverse ? listener.Wire : dialer.Wire;
+        var gate = new Pause(blockRequest: true);
+        await UntilAsync(() => pair.Forward.Clean && pair.Reverse.Clean, "idle peer", ct);
+        wire.Arm(gate);
+        try
+        {
+            using var stop = new CancellationTokenSource();
+            await using (var reader = proxy.WaitAsync(new byte[20 * KiB], stop.Token).GetAsyncEnumerator())
+            {
+                var move = reader.MoveNextAsync().AsTask();
+                await Task.WhenAll(gate.Entered.Task, target.Waiting.Task).WaitAsync(ct);
+                var session = direction.Client.Session;
+                Require(session.RuntimeContext.FlowControl.MaxSendQueueBytes == 16 * KiB &&
+                    session.QueuedSendBytes >= 20 * KiB, "The oversized request must still own its reservation.");
+                stop.Cancel();
+                try
+                {
+                    await move.WaitAsync(ct);
+                    throw new InvalidOperationException("The cancelled stream completed normally.");
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+                catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.Cancelled) { }
+            }
+            await UntilAsync(() => direction.Client.PendingCalls.Count == 0, "local cancellation", ct);
+            gate.Resume.TrySetResult();
+            await UntilAsync(() => Volatile.Read(ref gate.Cancels) > 0, "wire Cancel", ct);
+            await UntilAsync(() => pair.Forward.Clean && pair.Reverse.Clean, "remote cancellation", ct);
+            Require(gate.Cancels == 1 && gate.RequestId != 0 && gate.CancelId == gate.RequestId,
+                "Expected one Cancel after the matching request.");
+            Require(peer.State == PeerSessionState.Active && await proxy.HopAsync(0, false, false, ct) ==
+                (reverse ? 200 : 100), "The original connection must remain usable.");
+        }
+        finally
+        {
+            gate.Resume.TrySetResult();
+            wire.Disarm();
+        }
+
+        static void SmallQueue(SharpLinkRuntimeOptions options) => options.FlowControl.MaxSendQueueBytes = 16 * KiB;
+    }
+
+    [Test]
+    [NotInParallel]
     public async Task SaturatedPhysicalQueuesAllowNestedRepliesAndHeartbeatsBeforeBulkDrains()
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(90));
@@ -252,6 +318,15 @@ public sealed class PeerReentryPressureTests
             finally { await input; }
         }
 
+        internal readonly TaskCompletionSource Waiting = Signal();
+
+        public async IAsyncEnumerable<byte[]> WaitAsync(byte[] payload, [EnumeratorCancellation] CancellationToken ct)
+        {
+            Waiting.TrySetResult();
+            await Task.Delay(Timeout.Infinite, ct);
+            yield return payload;
+        }
+
         public async IAsyncEnumerable<byte[]> MirrorAsync([EnumeratorCancellation] CancellationToken ct)
         {
             var load = Current;
@@ -340,8 +415,11 @@ public sealed class PeerReentryPressureTests
         }
     }
 
-    private sealed class Pause
+    private sealed class Pause(bool blockRequest = false)
     {
+        internal long RequestId;
+        internal long CancelId;
+        internal int Cancels;
         internal readonly TaskCompletionSource Entered = Signal();
         internal readonly TaskCompletionSource Resume = Signal();
         internal readonly TaskCompletionSource Reading = Signal();
@@ -350,8 +428,19 @@ public sealed class PeerReentryPressureTests
         private bool _backlogStarted;
         internal bool ReplyBeforeBulk { get; private set; }
 
-        internal bool Inspect(ProtocolV2FrameType type)
+        internal bool Inspect(ReadOnlySpan<byte> frame)
         {
+            var type = (ProtocolV2FrameType)frame[1];
+            if (blockRequest && type == ProtocolV2FrameType.Request && RequestId == 0)
+            {
+                RequestId = BinaryPrimitives.ReadInt64LittleEndian(frame[8..]);
+                return Entered.TrySetResult();
+            }
+            if (blockRequest && type == ProtocolV2FrameType.Cancel)
+            {
+                CancelId = BinaryPrimitives.ReadInt64LittleEndian(frame[8..]);
+                Interlocked.Increment(ref Cancels);
+            }
             switch (type)
             {
                 case ProtocolV2FrameType.StreamData:
@@ -381,11 +470,21 @@ public sealed class PeerReentryPressureTests
             ReadOnlyMemory<ReadOnlyMemory<byte>> frames, CancellationToken ct)
         {
             var pause = Volatile.Read(ref _pause);
-            if (pause is not null)
+            if (pause is null)
+                return await socket.WriteVectoredAsync(frames, ct);
+            for (var i = 0; i < frames.Length; i++)
             {
-                for (var i = 0; i < frames.Length; i++)
-                    if (pause.Inspect((ProtocolV2FrameType)frames.Span[i].Span[1]))
-                        await pause.Resume.Task.WaitAsync(ct);
+                if (!pause.Inspect(frames.Span[i].Span))
+                    continue;
+                if (pause.RequestId != 0)
+                {
+                    // Deliver the request but hold both pumps' byte reservations
+                    // until cancellation finishes locally.
+                    var result = await socket.WriteVectoredAsync(frames, ct);
+                    await pause.Resume.Task.WaitAsync(ct);
+                    return result;
+                }
+                await pause.Resume.Task.WaitAsync(ct);
             }
             return await socket.WriteVectoredAsync(frames, ct);
         }
@@ -432,4 +531,5 @@ public interface IPeerPressure : IService
     ValueTask<byte[]> LeafAsync(int index, CancellationToken ct);
     IAsyncEnumerable<byte[]> DuplexAsync(IAsyncEnumerable<byte[]> upload, CancellationToken ct);
     IAsyncEnumerable<byte[]> MirrorAsync(CancellationToken ct);
+    IAsyncEnumerable<byte[]> WaitAsync(byte[] payload, CancellationToken ct);
 }

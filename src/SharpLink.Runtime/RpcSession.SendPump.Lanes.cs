@@ -7,6 +7,22 @@ internal sealed partial class RpcSession
         private readonly int _responseQueueLimit;
         private Channel<OwnedFrame>? _responseQueue;
         private Channel<OwnedFrame>? _bulkQueue;
+        private int _peerReplyBytes;
+
+        private static int ComputeProgressReserveBytes(int maxQueuedBytes, bool peer)
+        {
+            if (maxQueuedBytes < SmallQueueThreshold)
+            {
+                // Peer keeps the larger reserves needed for bidirectional progress.
+                // Ordinary queues keep three quarters for new work. Below 256 bytes
+                // even an eighth cannot hold a 32-byte reply; preserve 4.0 packing.
+                if (peer)
+                    return Math.Min(ProgressReserveMinimumBytes, maxQueuedBytes / 4);
+                return maxQueuedBytes >= OrdinarySmallQueueMinimum ? maxQueuedBytes / 8 : 0;
+            }
+            return Math.Clamp(maxQueuedBytes / ProgressReserveDivisor,
+                ProgressReserveMinimumBytes, ProgressReserveMaximumBytes);
+        }
 
         // One atomic byte census enforces nested limits. Even a full request/bulk
         // budget leaves one reserve for replies and a separate one for controls.
@@ -35,13 +51,54 @@ internal sealed partial class RpcSession
             {
                 RpcFramePriority.Control when !frame.IsOrderedCancel ||
                     _session.ReverseTransport is not null || _session.PeerTransport is not null => _progressQueue,
-                RpcFramePriority.UnaryResponse => GetLane(ref _responseQueue),
+                RpcFramePriority.UnaryResponse => ReplyLane(frame.Length),
                 RpcFramePriority.BulkStream => GetLane(ref _bulkQueue),
                 _ => _normalQueue
             };
             // A late publisher can observe a newly installed lane after
             // Stop's channel snapshot. Recheck once the lane is visible.
-            return Volatile.Read(ref _stopped) == 0 && queue.Writer.TryWrite(frame);
+            if (Volatile.Read(ref _stopped) == 0 && queue.Writer.TryWrite(frame))
+                return true;
+            if (frame.Priority == RpcFramePriority.UnaryResponse && _session.SupportsPeerRpc)
+                Interlocked.Add(ref _peerReplyBytes, -frame.Length);
+            return false;
+        }
+
+        private Channel<OwnedFrame> ReplyLane(int length)
+        {
+            var lane = GetLane(ref _responseQueue);
+            // Already charged in _queuedBytes. Publish the subset first so
+            // the reader can remove its charge immediately on selection.
+            if (_session.SupportsPeerRpc)
+                Interlocked.Add(ref _peerReplyBytes, length);
+            return lane;
+        }
+
+        // Only asynchronous response producers can wait. Keep the dedicated
+        // reserve available even when a normal writer is pinned before publish.
+        private bool DeferReply(int bytes)
+        {
+            var queue = Volatile.Read(ref _capacityChanged);
+            if (queue is null || Volatile.Read(ref queue.ForwardedNormal) is not { } waiting)
+                return false;
+
+            var reserve = _responseQueueLimit - _normalQueueLimit;
+            return Volatile.Read(ref _peerReplyBytes) > reserve - bytes &&
+                QueuedBytes > _responseQueueLimit - waiting.Length - (long)bytes;
+        }
+
+        private void AdmitForwardedNormal()
+        {
+            var queue = Volatile.Read(ref _capacityChanged);
+            if (queue is null || Volatile.Read(ref queue.ForwardedNormal) is null)
+                return;
+
+            // Only this reader can select and refund a published reply. While
+            // it is here those bytes are still in the total, so counting them
+            // towards the reserve cannot give ordinary work any of its space.
+            var credit = Math.Min(Volatile.Read(ref _peerReplyBytes), _responseQueueLimit - _normalQueueLimit);
+            if (credit > 0)
+                ResumePendingEnqueues(credit);
         }
 
         // Do not allocate stream or reply channels on request-only connections.
@@ -77,7 +134,83 @@ internal sealed partial class RpcSession
                 _reverseDraining = true;
         }
 
-        private bool TryReadApplicationFrame(out OwnedFrame frame)
+        private interface IReplyPolicy
+        {
+            bool TryRead(SendPump pump, ChannelReader<OwnedFrame> reader, bool hasBulk, bool fence,
+                out OwnedFrame frame, out bool deferred);
+        }
+
+        private readonly struct OrdinaryReplies : IReplyPolicy
+        {
+            public bool TryRead(SendPump pump, ChannelReader<OwnedFrame> reader, bool hasBulk, bool fence,
+                out OwnedFrame frame, out bool deferred)
+            {
+                deferred = false;
+                return reader.TryRead(out frame);
+            }
+        }
+
+        private struct PeerReplies : IReplyPolicy
+        {
+            private const int MaxBurst = 8;
+            private int _burst;
+            private ReplyPrefix _prefix;
+
+            public bool TryRead(SendPump pump, ChannelReader<OwnedFrame> reader, bool hasBulk, bool fence,
+                out OwnedFrame frame, out bool deferred)
+            {
+                if (_burst == MaxBurst)
+                {
+                    deferred = !_prefix.Done;
+                    _burst = 0;
+                    frame = default;
+                    return false;
+                }
+
+                deferred = false;
+                pump.AdmitForwardedNormal();
+                if (!reader.TryRead(out frame))
+                {
+                    _burst = 0;
+                    return false;
+                }
+
+                Interlocked.Add(ref pump._peerReplyBytes, -frame.Length);
+                // Count only actual contention, across batches and flushes.
+                _burst = hasBulk || pump._staged is not null || pump._normalQueue.Reader.TryPeek(out _)
+                    ? _burst + 1 : 0;
+                if (fence)
+                {
+                    _prefix.Start(pump);
+                    _prefix.Charge(frame.Length);
+                }
+                return true;
+            }
+        }
+
+        // A fence covers every older reply, even when that takes several
+        // bursts. Reservation bytes at the first contested read upper-bound
+        // the remaining FIFO prefix. Only replies can spend this allowance.
+        private struct ReplyPrefix
+        {
+            private long _bytes;
+            internal readonly bool Done => _bytes < 0;
+
+            internal void Start(SendPump pump)
+            {
+                if (_bytes == 0)
+                    _bytes = Volatile.Read(ref pump._queuedBytes);
+            }
+
+            internal void Charge(int length)
+            {
+                if (_bytes > 0)
+                    _bytes = _bytes <= length ? -1 : _bytes - length;
+            }
+        }
+
+        private bool TryReadApplicationFrame<TReplies>(ref TReplies policy, out OwnedFrame frame)
+            where TReplies : struct, IReplyPolicy
         {
             // Snapshot the bulk head first. If a Request and its first chunk are
             // published between lane probes, never dequeue that new chunk using
@@ -88,9 +221,11 @@ internal sealed partial class RpcSession
             if (_staged?.First?.Value.IsOrderedCancel == true)
                 return TryReadRequest(out frame);
             var replies = Volatile.Read(ref _responseQueue);
-            if (replies is not null && replies.Reader.TryRead(out frame))
+            var deferred = false;
+            if (replies is not null && policy.TryRead(this, replies.Reader, hasBulk, hasBulk && head.Length == 0,
+                out frame, out deferred))
                 return true;
-            while (hasBulk ? TryReadRequestBeforeBulk(siblingsIdle: true, out frame) : TryReadRequest(out frame))
+            while (hasBulk ? TryReadRequestBeforeBulk(controlIdle: true, out frame) : TryReadRequest(out frame))
             {
                 if (!(_forwardDraining && frame.OrderingType == ProtocolV2FrameType.ContractManifest) &&
                     !(_reverseDraining && frame.OrderingType == ReversePeerTransport.ReverseManifest))
@@ -103,10 +238,11 @@ internal sealed partial class RpcSession
             if (!hasBulk)
                 return false;
 
-            // A zero-byte fence must also wait for controls left by a bounded
-            // progress burst. The next outer iteration resumes that drain.
-            if (head.Length == 0 && HasProgressFrames())
+            // The next outer iteration resumes either bounded burst. Do not
+            // let a fence bypass unaccounted replies or earlier controls.
+            if (head.Length == 0 && (deferred || HasProgressFrames()))
                 return false;
+            policy = default;
             return TakeBulkHead(bulk!, out frame);
         }
 
@@ -114,14 +250,13 @@ internal sealed partial class RpcSession
         // request prefix has priority, -1 once only newer requests can remain.
         private long _requestBytesBeforeBulk;
 
-        private bool TryReadRequestBeforeBulk(bool siblingsIdle, out OwnedFrame frame)
+        private bool TryReadRequestBeforeBulk(bool controlIdle, out OwnedFrame frame)
         {
             var remaining = _requestBytesBeforeBulk;
             // An eligible Cancel still wins. A Cancel held behind a newer
             // request cannot give that request permanent precedence.
             if (remaining < 0 && _staged?.First?.Value.IsOrderedCancel != true &&
-                siblingsIdle && !HasProgressFrames() &&
-                Volatile.Read(ref _responseQueue)?.Reader.TryPeek(out _) != true)
+                controlIdle && !HasProgressFrames())
             {
                 frame = default;
                 return false;

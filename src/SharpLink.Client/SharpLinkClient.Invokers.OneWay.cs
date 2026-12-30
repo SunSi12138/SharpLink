@@ -298,6 +298,7 @@ internal sealed partial class SharpLinkClient
                     : 0;
                 if (table.TryStartInputProducer(requestId, admission, pooledInputs))
                 {
+                    admission.HasOneWaySiblings = method.ClientStreamCount > 1;
                     await streams.WriteAsync(connection, requestId, streamCancellationToken).ConfigureAwait(false);
                     sentEof = true;
                     table.TryComplete(requestId, PendingCallCompletionReason.LocalStreamComplete);

@@ -2,7 +2,7 @@ namespace SharpLink.Server;
 
 internal sealed partial class SharpLinkServer
 {
-    private async Task<SharpLinkAuthenticationResult> ProcessHandshakeAsync(
+    private async Task<(SharpLinkAuthenticationResult Authentication, RequiredHandshakeGrants Required)> ProcessHandshakeAsync(
         ServerConnectionState connection,
         SharpLinkServerDesiredSessionSnapshot desiredSession,
         CancellationToken ct)
@@ -24,6 +24,7 @@ internal sealed partial class SharpLinkServer
             requirePortableWireProfile: _protocolOptions.RequirePortableWireProfile);
         var reader = session.Input;
         SharpLinkAuthenticationResult? handshakeResult = null;
+        RequiredHandshakeGrants required = default;
 
         while (session.IsConnected && !ct.IsCancellationRequested)
         {
@@ -77,7 +78,7 @@ internal sealed partial class SharpLinkServer
                                     throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, ManifestCapacityError);
                                 connection.PortableOnly =
                                     (negotiation.Options.Capabilities & ProtocolV2Capabilities.PortableOnly) != 0;
-                                bindings = BindHandshakeContracts(connection, negotiation.Response, offer.Desired.Span);
+                                bindings = BindHandshakeContracts(connection, negotiation.Response, offer.Desired, out required);
                                 if ((negotiation.Options.Capabilities & ProtocolV2Capabilities.PeerBidirectionalRpc) != 0)
                                     session.PeerContracts = offer.Exposed.ToArray();
                             }
@@ -162,14 +163,14 @@ internal sealed partial class SharpLinkServer
             }
 
             if (handshakeResult.HasValue)
-                return handshakeResult.Value;
+                return (handshakeResult.Value, required);
 
             if (result.IsCompleted)
                 break;
         }
 
-        return SharpLinkAuthenticationResult.Reject(
+        return (SharpLinkAuthenticationResult.Reject(
             SharpLinkErrorCode.ConnectionClosed,
-            "Client disconnected during handshake.");
+            "Client disconnected during handshake."), default);
     }
 }

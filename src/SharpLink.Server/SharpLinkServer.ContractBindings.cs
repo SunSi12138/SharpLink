@@ -147,11 +147,14 @@ internal sealed partial class SharpLinkServer
         }
     }
 
-    // The handshake response must precede invalidation of its grants. Either the
-    // Ready transition or the retiring publisher takes the single worker ticket.
+    // A rejected bootstrap can enter Draining before its GoAway is sent.
+    // Leave the ticket pending until the initial manifest is queued. Either
+    // the successful bootstrap or the retiring publisher will take it.
     private void FlushDeferredInvalidations(ServerConnectionState connection)
     {
         if (connection.LifecycleState is ServerConnectionLifecycleState.Ready or ServerConnectionLifecycleState.Draining &&
+            connection.Session.NegotiatedOptions is { } options &&
+            ((options.Capabilities & ProtocolV2Capabilities.ContractManifest) == 0 || connection.BootstrapManifestGeneration >= 0) &&
             Interlocked.Exchange(ref connection.PendingBindingRetirement, 0) != 0)
             TrackFrameworkTask(PublishBindingRetirementAsync(connection), "BindingInvalidation");
     }
@@ -177,6 +180,19 @@ internal sealed partial class SharpLinkServer
         catch (OperationCanceledException) when (connection.ConnectionToken.IsCancellationRequested)
         {
             // Termination already owns this peer.
+        }
+        // A failed flush can carry its own transport error even when a clean disconnect
+        // won publication. Only suppress a close with no underlying fault on either path.
+        catch (SharpLinkException error) when (!connection.Session.IsConnected &&
+            error.InnerException is null &&
+            connection.Session.PublishedFailure is null or SharpLinkException { Code: SharpLinkErrorCode.ConnectionClosed, InnerException: null } &&
+            (error.Code == SharpLinkErrorCode.ConnectionClosed ||
+             error is OutboundFramePhaseException { Phase: RpcSessionProtocolPhase.Stopping or RpcSessionProtocolPhase.Terminal } ||
+             error is SharpLinkProtocolViolationException { Reason: ProtocolViolationReason.ProtocolState } &&
+             connection.Session.ProtocolPhase is RpcSessionProtocolPhase.Stopping or RpcSessionProtocolPhase.Terminal))
+        {
+            // The physical terminal can win before the connection token is cancelled,
+            // during the phase check, frame preparation or flush. Its grants are gone.
         }
         catch (Exception error)
         {

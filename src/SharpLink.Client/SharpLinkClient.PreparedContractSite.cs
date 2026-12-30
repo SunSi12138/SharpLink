@@ -10,11 +10,9 @@ internal sealed partial class SharpLinkClient
         var registration = _assemblyRegistry.ResolvePreparedLocalRegistration(typeof(T));
         var site = new PreparedContractSite<T>(this, registration, metadata, registration.ContractPreparationState.Get(),
             balancePreparedEndpoints: options?.BalancePreparedEndpoints == true,
-            autoPrepareNewConnections: options?.AutoPrepareNewConnections == true,
             requireExplicitPreparation: options?.RequireExplicitPreparation == true)
         { WaitForReconnect = options?.WaitForReconnect == true };
-        if (options?.RequireExplicitPreparation == true)
-            ExcludeImplicitContract(registration);
+        ApplyContractOptions(registration, options);
         return new(site.Service, site);
     }
 
@@ -38,11 +36,9 @@ internal sealed partial class SharpLinkClient
         var registration = _assemblyRegistry.ResolvePreparedLocalContract(local);
         var site = new PreparedContractSite(this, registration, metadata, registration.ContractPreparationState.Get(),
             balancePreparedEndpoints: options?.BalancePreparedEndpoints == true,
-            autoPrepareNewConnections: options?.AutoPrepareNewConnections == true,
             requireExplicitPreparation: options?.RequireExplicitPreparation == true)
         { WaitForReconnect = options?.WaitForReconnect == true };
-        if (options?.RequireExplicitPreparation == true)
-            ExcludeImplicitContract(registration);
+        ApplyContractOptions(registration, options);
         return site;
     }
 
@@ -80,6 +76,7 @@ internal sealed partial class SharpLinkClient
         internal readonly Lock Gate = new();
         internal PreparedBindingSite? Ready;
         internal PreparedBindingSite? BalancedReady;
+        internal bool AutomaticPreparationRequested;
         internal PrepareOperation? InFlight;
         private HashSet<ClientConnection>? _coordinating;
         // Old local-generation membership is evidence for negotiation, not a
@@ -181,13 +178,12 @@ internal sealed partial class SharpLinkClient
         private readonly SharpLinkMetadata? _metadata;
         private readonly ContractPreparation _preparation;
         private readonly bool _balancePreparedEndpoints;
-        private readonly bool _autoPrepareNewConnections;
         private readonly FrozenDictionary<long, PreparedClientMethodFacts> _methods;
         private readonly StaticOneWayPath _plainOneWayPath;
 
         internal PreparedContractSite(SharpLinkClient client, ClientProxyRegistration registration,
             SharpLinkMetadata? metadata, ContractPreparation preparation, bool balancePreparedEndpoints = false,
-            bool autoPrepareNewConnections = false, bool requireExplicitPreparation = true)
+            bool requireExplicitPreparation = true)
         {
             _client = client;
             _registration = registration;
@@ -195,7 +191,6 @@ internal sealed partial class SharpLinkClient
             _metadata = metadata;
             _preparation = preparation;
             _balancePreparedEndpoints = balancePreparedEndpoints;
-            _autoPrepareNewConnections = autoPrepareNewConnections;
             _includeHandshakeRoutes = balancePreparedEndpoints && !requireExplicitPreparation &&
                 registration.Module is null && !UsesSchemaGrant;
             _coldSite = requireExplicitPreparation ? PreparedBindingSite.Unprepared : new PreparedBindingSite(this);
@@ -639,6 +634,8 @@ internal sealed partial class SharpLinkClient
                 else
                     error ??= PreparedBindingSite.Unavailable();
             }
+            if (error is null && ready is { IsBalanced: true })
+                _client.TryEnableAutomaticPreparation(_registration);
             // An unqualified group warmup cannot join an exact-target Prepare.
             // Its completion changes local eligibility without changing a manifest.
             if (operation.Observation is not null)
@@ -786,8 +783,8 @@ internal sealed partial class SharpLinkClient
     {
         internal PreparedContractSite(SharpLinkClient client, ClientProxyRegistration registration,
             SharpLinkMetadata? metadata, ContractPreparation preparation, bool balancePreparedEndpoints = false,
-            bool autoPrepareNewConnections = false, bool requireExplicitPreparation = true)
-            : base(client, registration, metadata, preparation, balancePreparedEndpoints, autoPrepareNewConnections, requireExplicitPreparation)
+            bool requireExplicitPreparation = true)
+            : base(client, registration, metadata, preparation, balancePreparedEndpoints, requireExplicitPreparation)
             => Service = (T)registration.Descriptor.ProxyFactory(this, registration.Codecs);
 
         internal T Service { get; }

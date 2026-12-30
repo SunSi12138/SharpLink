@@ -32,12 +32,15 @@ internal sealed class ServerGeneratedBridge(
     }
 
     public void EnsureUserCodeEntry(long requestId, SharpLinkCallContextSnapshot? callContext = null)
+        => ClaimUserCodeEntry(requestId, callContext);
+
+    private ServerCallCancellationLease ClaimUserCodeEntry(long requestId, SharpLinkCallContextSnapshot? callContext)
     {
         var claim = TryCaptureCall(requestId, out var callLease)
             ? callLease.BeginStreamProgress()
             : StreamProgressClaim.Stale;
         if (claim == StreamProgressClaim.Accepted)
-            return;
+            return callLease;
         if (claim == StreamProgressClaim.LeaseAcquired)
         {
             try
@@ -46,7 +49,7 @@ internal sealed class ServerGeneratedBridge(
                 // neither may pass after a strong call terminal, and both promote an already-
                 // expired monotonic deadline to the terminal reason before returning.
                 if (callLease.State.TryAcceptStreamData())
-                    return;
+                    return callLease;
                 throw ServerCallTerminationMapper.CreateServerCancellationException(
                     callLease.State.Reason,
                     deadlineExceeded: false);
@@ -67,6 +70,7 @@ internal sealed class ServerGeneratedBridge(
                 SharpLinkErrorCode.DeadlineExceeded,
                 "Request deadline exceeded.");
         }
+        return default;
     }
 
     public IAsyncEnumerable<T> CreateInboundStream<T>(
@@ -299,12 +303,14 @@ internal sealed class ServerGeneratedBridge(
     }
 
     private sealed class OutputInvocation<T>
-        : OutputInvocationLifetime, IAsyncEnumerable<T>, IAsyncEnumerator<T>, IGeneratedOutputCreditRegistration
+        : OutputInvocationLifetime, IAsyncEnumerable<T>, IAsyncEnumerator<T>, IGeneratedOutputCreditRegistration,
+            IGeneratedOutputStop
     {
         private const int MaxPoolSize = 16;
         private static readonly bool Poolable = !typeof(T).IsCollectible;
         private static readonly OutputInvocation<T>?[]? Pool = Poolable ? new OutputInvocation<T>?[MaxPoolSize] : null;
 
+        private ServerCallCancellationLease _call;
         private bool? _staticCreditRegistration;
         private IAsyncEnumerator<T>? _enumerator;
 
@@ -337,6 +343,7 @@ internal sealed class ServerGeneratedBridge(
 
         protected override void ReleaseToPool()
         {
+            _call = default;
             _staticCreditRegistration = null;
             _enumerator = null;
             ResetLifetime();
@@ -355,6 +362,8 @@ internal sealed class ServerGeneratedBridge(
             }
         }
 
+        bool IGeneratedOutputStop.IsStopped => _call.OutputStopped;
+
         // One serialized output producer resolves the admitted generation at most once.
         bool IGeneratedOutputCreditRegistration.IsStaticRegistration
             => _staticCreditRegistration ??= Bridge!.HasStaticOutputRegistration(RequestId);
@@ -366,7 +375,7 @@ internal sealed class ServerGeneratedBridge(
 
         public IAsyncEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = default)
         {
-            Bridge!.EnsureUserCodeEntry(RequestId, CallContext);
+            _call = Bridge!.ClaimUserCodeEntry(RequestId, CallContext);
             _enumerator = ((IAsyncEnumerable<T>)Source).GetAsyncEnumerator(cancellationToken);
             return this;
         }

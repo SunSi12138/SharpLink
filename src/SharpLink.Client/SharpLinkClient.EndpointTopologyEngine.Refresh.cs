@@ -82,7 +82,7 @@ internal sealed partial class SharpLinkClient
             }
 
             private async Task RunSessionRefreshRolloutAsync(
-                object worker, Dictionary<ClientConnection, ProtocolV2SessionRefreshRequested> debt)
+                object worker, OrderedDictionary<ClientConnection, ProtocolV2SessionRefreshRequested> debt)
             {
                 var token = _owner._shutdownCts.Token;
                 try
@@ -98,17 +98,19 @@ internal sealed partial class SharpLinkClient
                                 return;
 
                             var capacity = CanPlanRefreshLocked();
-                            foreach (var pair in debt)
+                            // Prune from the tail so removals cannot skip an entry.
+                            // The last eligible source visited is the queue head.
+                            for (var i = debt.Count - 1; i >= 0; i--)
                             {
+                                var pair = debt.GetAt(i);
                                 var candidate = pair.Key;
                                 var generation = _engine?.FindEndpointLocked(candidate);
                                 if (candidate.HasPlannedSessionRefreshRetirement || !CanReplaceLocked(candidate, generation))
                                 {
-                                    // Dictionary.Remove preserves the enumerator on supported runtimes.
-                                    debt.Remove(candidate);
+                                    debt.RemoveAt(i);
                                     continue;
                                 }
-                                if (source is null && capacity)
+                                if (capacity)
                                     (source, endpoint, request) = (candidate, generation, pair.Value);
                             }
                             if (debt.Count == 0)
@@ -155,6 +157,14 @@ internal sealed partial class SharpLinkClient
                             {
                                 using var scope = BeginSessionLogScope(_owner._logger, source.Session.Id);
                                 LogDialFailure(_owner._logger, nameof(RunSessionRefreshRolloutAsync), exception, origin);
+                            }
+
+                            // Yield to every waiting source, keeping any newer request
+                            // that arrived while this replacement was in flight.
+                            lock (Gate)
+                            {
+                                if (debt.Count > 1 && debt.Remove(source, out var latest))
+                                    debt.Add(source, latest);
                             }
                         }
 

@@ -13,7 +13,7 @@ public static class SharpLinkPortableWireProfile
     {
         SharpLinkSchemaValidator.Validate(schema, options);
         foreach (var type in schema.Types)
-            Check(type);
+            Check(schema.Types, type);
     }
 
     /// <summary>
@@ -43,7 +43,7 @@ public static class SharpLinkPortableWireProfile
                     return;
                 visited[index] = true;
                 var type = schema.Types[index];
-                Check(type);
+                Check(schema.Types, type);
                 Visit(type.KeyTypeIndex);
                 Visit(type.ElementTypeIndex);
                 if (type.Fields is not null)
@@ -55,10 +55,10 @@ public static class SharpLinkPortableWireProfile
         throw new SharpLinkException(SharpLinkErrorCode.NotFound, $"No method with ID {methodId} in the contract.");
     }
 
-    private static void Check(SchemaTypeDescriptor type)
+    private static void Check(IReadOnlyList<SchemaTypeDescriptor> types, SchemaTypeDescriptor type)
     {
         // Older manifests may omit isPortable even for generated CLR layouts.
-        if (!type.IsPortable || type.Kind is < K.Bool or > K.Uuid)
+        if (!type.IsPortable || type.Kind is < K.Bool or > K.Uuid || ImmutableArraySchema.Matches(types, type))
             throw new SharpLinkException(SharpLinkErrorCode.Unimplemented,
                 $"Type '{type.Name}' ({type.Kind}) is outside the Portable Wire Profile.");
     }

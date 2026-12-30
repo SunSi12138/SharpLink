@@ -54,7 +54,7 @@ internal sealed partial class RpcSession
 
         var flushed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var frame = CreateFrameOrReturn(packet, forceFlush: true, flushCompletion: flushed);
-        var result = await pump.EnqueueAsync(frame, ct).ConfigureAwait(false);
+        var result = await pump.EnqueueAsync(frame, ct, forwarded: true).ConfigureAwait(false);
         if (result != SendEnqueueResult.Accepted)
             throw CreateSendEnqueueFailure(result);
         await flushed.Task.ConfigureAwait(false);

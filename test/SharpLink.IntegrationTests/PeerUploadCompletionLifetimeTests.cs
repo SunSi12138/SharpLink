@@ -13,17 +13,20 @@ public sealed class PeerUploadCompletionLifetimeTests
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var ct = guard.Token;
-        using var log = new BlockingLog(ct);
         var ready = new TaskCompletionSource<IPeerSession>(TaskCreationOptions.RunContinuationsAsynchronously);
         var endpoint = new Endpoint();
+        using var listenerLog = new BlockingLog(ct);
+        using var dialerLog = new BlockingLog(ct);
+        var log = reverse ? listenerLog : dialerLog;
         var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
+            .UseLoggerFactory(listenerLog)
             .AddService<IPeerUploadCompletion>(endpoint)
             .OnPeerConnected(peer => { ready.TrySetResult(peer); });
         var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
         await using var server = listener.Build();
         await server.StartAsync(ct);
         await using var client = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", port)
-            .UseLoggerFactory(log).UseRequestTimeout().AddService<IPeerUploadCompletion>(endpoint).Build();
+            .UseLoggerFactory(dialerLog).UseRequestTimeout().AddService<IPeerUploadCompletion>(endpoint).Build();
         await client.ConnectAsync(ct);
         var peer = await ready.Task.WaitAsync(ct);
         var pair = await PeerFlowPair.CaptureAsync(client, peer, ct);
@@ -59,14 +62,10 @@ public sealed class PeerUploadCompletionLifetimeTests
                 await Task.Delay(1, ct);
             RequireHeld();
             release.TrySetResult();
-            if (!reverse)
-            {
-                // The built-in reverse client has its own logger. For the dialer also
-                // pin the diagnostic after the token callback has already faulted.
-                await log.Entered.Task.WaitAsync(ct);
-                RequireHeld();
-                log.Release.TrySetResult();
-            }
+            // The endpoint that owns the producer also owns its diagnostic.
+            await log.Entered.Task.WaitAsync(ct);
+            RequireHeld();
+            log.Release.TrySetResult();
             await stopping.WaitAsync(ct);
             if (!handle.IsClosed || direction.Client.ActiveCallCount != 0 ||
                 owner.FrameworkTaskSnapshotForDiagnostics is not { IsDrained: true, ActiveTasks: 0, RetainedFailures: 0 })

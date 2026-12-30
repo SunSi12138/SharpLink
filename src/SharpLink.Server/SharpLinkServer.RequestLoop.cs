@@ -79,11 +79,14 @@ internal sealed partial class SharpLinkServer
         }
     }
 
-    private static void CancelInboundCall(ServerCallCancellationLease callLease,
-        ProtocolV2CancelReason cancelReason, bool dispatchPeerCalls)
+    private static void CancelInboundCall(RpcSession session, long requestId,
+        ServerCallCancellationLease callLease, ProtocolV2CancelReason cancelReason, bool dispatchPeerCalls)
     {
         if (!callLease.TryAcquire())
+        {
+            session.AbortSendStreams(requestId, cancelReason);
             return;
+        }
 
         var releaseLease = true;
         try
@@ -91,12 +94,23 @@ internal sealed partial class SharpLinkServer
             // Both Peer readers must keep accepting frames while a token
             // callback synchronously calls the other endpoint. Only defer
             // notification, never the terminal decision for subsequent frames.
+            // Close first-send admission before sweeping existing credit. A pending
+            // MoveNext may still yield an item before its linked token is notified.
             callLease.State.TryCancel(ServerCallTerminationMapper.MapRemoteCancellationReason(cancelReason),
-                signalCancellation: !dispatchPeerCalls, out var notifyCancellation);
-            if (notifyCancellation)
+                signalCancellation: false, out var notifyCancellation);
+            try { session.AbortSendStreams(requestId, cancelReason); }
+            finally
             {
-                QueueInboundCancellation(callLease);
-                releaseLease = false;
+                if (notifyCancellation)
+                {
+                    if (dispatchPeerCalls)
+                    {
+                        QueueInboundCancellation(callLease);
+                        releaseLease = false;
+                    }
+                    else
+                        callLease.State.NotifyInvocationCancellation();
+                }
             }
         }
         finally
@@ -382,12 +396,11 @@ internal sealed partial class SharpLinkServer
                                 case ProtocolV2FrameType.Cancel:
                                     var cancelRequestId = unchecked((long)header.RequestId);
                                     var cancelReason = session.ReadNegotiatedCancelReason(payload);
-                                    session.AbortSendStreams(cancelRequestId, cancelReason);
-                                    if (requestCancellationMap.TryCapture(
-                                            cancelRequestId,
-                                            static (requestId, state) => state.CaptureLease(requestId),
-                                            out var callLease))
-                                        CancelInboundCall(callLease, cancelReason, connection.DispatchPeerCalls);
+                                    requestCancellationMap.TryCapture(
+                                        cancelRequestId,
+                                        static (requestId, state) => state.CaptureLease(requestId),
+                                        out var callLease);
+                                    CancelInboundCall(session, cancelRequestId, callLease, cancelReason, connection.DispatchPeerCalls);
                                     break;
                                 case ProtocolV2FrameType.StreamData:
                                     await DispatchStreamChunkAsync(

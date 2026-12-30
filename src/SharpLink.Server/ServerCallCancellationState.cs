@@ -43,6 +43,8 @@ internal readonly struct ServerCallCancellationLease
     internal bool TryAcquire()
         => _state?.TryAcquire(RequestId, Generation) == true;
 
+    internal bool OutputStopped => _state?.IsOutputStopped(Generation) == true;
+
     internal StreamProgressClaim BeginStreamProgress()
         => _state?.BeginStreamProgress(RequestId, Generation) ?? StreamProgressClaim.Stale;
 
@@ -392,6 +394,12 @@ internal sealed partial class ServerCallCancellationState : IDisposable
         _decodedBytes = decodedBytes;
         Volatile.Write(ref _decodedBytesOwner, governor);
     }
+
+    // Read under the credit or serialized-byte gate. Never acquire a call lock,
+    // enter a custom clock or run cancellation callbacks there.
+    internal bool IsOutputStopped(long generation)
+        => Reason != ServerCallCancellationReason.None || Volatile.Read(ref _disposeRequested) ||
+            Volatile.Read(ref _leaseGeneration) != generation;
 
     internal ServerCallCancellationLease CaptureLease(long requestId)
         => new(this, requestId, Volatile.Read(ref _leaseGeneration));

@@ -74,7 +74,8 @@ internal sealed partial class RpcSession
             List<Exception>? failures = null;
             while (_progressQueue.Reader.TryRead(out var frame))
                 CompleteTerminalFrame(frame, terminalException, ref failures);
-            while (TryReadApplicationFrame(out var frame))
+            var replies = default(OrdinaryReplies);
+            while (TryReadApplicationFrame(ref replies, out var frame))
                 CompleteTerminalFrame(frame, terminalException, ref failures);
             ThrowTerminalFrameFailures(failures);
         }

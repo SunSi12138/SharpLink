@@ -155,10 +155,11 @@ internal static class RpcSessionExtensions
         /// <param name="requestId">The non-zero request identifier to cancel.</param>
         /// <param name="reason">The stable client-side cancellation reason.</param>
         internal void SendCancelAsync(long requestId, ProtocolV2CancelReason reason)
+            => session.SendStreamControl(session.CreateCancelPacket(requestId, reason), ProtocolV2FrameType.Cancel);
+
+        internal IRpcByteBufferWriter CreateCancelPacket(long requestId, ProtocolV2CancelReason reason)
         {
-            var runtimeSession = session;
-            var writer = runtimeSession.RentFrameWriter();
-            var ownsWriter = true;
+            var writer = session.RentFrameWriter();
             try
             {
                 using (writer.BeginPacketScope(
@@ -166,16 +167,15 @@ internal static class RpcSessionExtensions
                            ProtocolV2FrameFlags.None,
                            unchecked((ulong)requestId)))
                 {
-                    if ((runtimeSession.NegotiatedCapabilities & ProtocolV2Capabilities.CancellationReason) != 0)
+                    if ((session.NegotiatedCapabilities & ProtocolV2Capabilities.CancellationReason) != 0)
                         ProtocolV2PayloadCodec.WriteCancelReason(writer, reason);
                 }
-                ownsWriter = false;
-                runtimeSession.SendStreamControl(writer, ProtocolV2FrameType.Cancel);
+                return writer;
             }
-            finally
+            catch (Exception failure)
             {
-                if (ownsWriter)
-                    session.RuntimeContext.Buffers.Return(writer);
+                session.ReturnUnpublishedFrame(writer, failure);
+                throw;
             }
         }
 

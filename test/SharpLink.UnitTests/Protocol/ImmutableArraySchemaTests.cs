@@ -26,6 +26,32 @@ public sealed class ImmutableArraySchemaTests
     ], []);
 
     [Test]
+    public void LegacyImmutableArraysRemainReadableButFailStrictProfileChecks()
+    {
+        var legacy = new SharpLinkContractSchema("Arrays", "", 1,
+        [
+            new("int", K.Int32),
+            new(Prefix + "int>", K.Array, ElementTypeIndex: 0),
+            new(Prefix + "byte>", K.Bytes),
+            new("Envelope", K.Struct, Fields: [new(0, "values", 1)]),
+            new("int[]", K.Array, ElementTypeIndex: 0),
+            new("byte[]", K.Bytes)
+        ],
+        [
+            new("Nested", 1, 1, -1, 3),
+            new("Bytes", 2, 2, -1, 2),
+            new("Numbers", 3, 3, -1, 4),
+            new("Data", 4, 4, -1, 5)
+        ]);
+        var schema = SharpLinkSchemaCodec.Decode(SharpLinkSchemaCodec.Encode(legacy));
+        Reject(() => SharpLinkPortableWireProfile.Validate(schema), SharpLinkErrorCode.Unimplemented);
+        Reject(() => SharpLinkPortableWireProfile.ValidateMethod(schema, 1), SharpLinkErrorCode.Unimplemented);
+        Reject(() => SharpLinkPortableWireProfile.ValidateMethod(schema, 2), SharpLinkErrorCode.Unimplemented);
+        SharpLinkPortableWireProfile.ValidateMethod(schema, 3);
+        SharpLinkPortableWireProfile.ValidateMethod(schema, 4);
+    }
+
+    [Test]
     public void DefaultArrayKeepsTheOriginalCountIncludingInsideNullableAndNestedValues()
     {
         RoundTrip(1, Marker, [255, 255, 255, 255]);

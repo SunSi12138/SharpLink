@@ -2,6 +2,7 @@ using System.Collections.Immutable;
 using System.Text;
 using SharpLink.DynamicClient;
 using SharpLink.DynamicClient.Emit;
+using SharpLink.Schema;
 
 namespace SharpLink.IntegrationTests;
 
@@ -23,15 +24,50 @@ public interface ISchemaArrays : IService
     [NonCancellable] IAsyncEnumerable<ImmutableArray<int>> RelayAsync(IAsyncEnumerable<ImmutableArray<int>> items);
 }
 
+// Keep this contract free of other CLR extensions that would already prevent strict binding.
+[RpcContract, SharpLinkDiscoverable]
+public interface IDefaultArrayResult : IService
+{
+    [NonCancellable] ValueTask<ImmutableArray<int>> GetAsync();
+}
+
 public sealed partial class SchemaDiscoveryTests
 {
-    private sealed class ArrayService : ISchemaArrays
+    private sealed class ArrayService : ISchemaArrays, IDefaultArrayResult
     {
         public ValueTask<ImmutableArray<int>> GetAsync() => ValueTask.FromResult(default(ImmutableArray<int>));
         public ValueTask<ImmutableArray<string?>> EchoAsync(ImmutableArray<string?> items) => ValueTask.FromResult(items);
         public ValueTask<ImmutableArray<byte>> BytesAsync(ImmutableArray<byte> items) => ValueTask.FromResult(items);
         public ValueTask<SchemaArrayEnvelope> CopyAsync(SchemaArrayEnvelope item) => ValueTask.FromResult(item);
         public IAsyncEnumerable<ImmutableArray<int>> RelayAsync(IAsyncEnumerable<ImmutableArray<int>> items) => items;
+    }
+
+    [Test]
+    public async Task ImmutableArrayResultAlonePreventsPortableBinding()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var builder = Server(authenticated: false).ReplaceService<IDefaultArrayResult>(new ArrayService());
+        var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
+        await using var server = builder.Build();
+        await server.StartAsync(ct);
+        await using var client = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", port)
+            .UseRequestTimeout().UseProtocol(options => options.RequirePortableWireProfile = true)
+            .RequireContract<IDefaultArrayResult>().Build();
+        await ExpectAsync(client.ConnectAsync(ct).AsTask(), SharpLinkErrorCode.FailedPrecondition, ct);
+    }
+
+    [Test]
+    public void GeneratedImmutableArraysAndTheirArgumentsAreNonportable()
+    {
+        var schema = SharpLinkSchemaCodec.Decode(SharpLinkGeneratedSchemas.Get<ISchemaArrays>());
+        var get = schema.Methods.Single(m => m.Name == nameof(ISchemaArrays.GetAsync));
+        var bytes = schema.Methods.Single(m => m.Name == nameof(ISchemaArrays.BytesAsync));
+        Check(!get.ResponseNullable && schema.Types[get.ResponseTypeIndex] is
+        { Kind: SchemaTypeKind.Array, IsPortable: false }, "Default must remain a non-nullable CLR value.");
+        Check(schema.Types[bytes.ResponseTypeIndex] is { Kind: SchemaTypeKind.Bytes, IsPortable: false } &&
+              !schema.Types[bytes.RequestTypeIndex].IsPortable, "Immutable byte arrays need the same default marker in arguments.");
+        Check(schema.Types.Single(t => t.Name == "int[]").IsPortable, "Ordinary arrays remain portable.");
     }
 
     [Test]

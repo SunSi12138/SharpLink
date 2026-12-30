@@ -12,7 +12,8 @@ internal sealed partial class RpcSession
         IRpcCodec<T> codec,
         CancellationToken cancellationToken,
         RpcDeadline deadline = default,
-        TimeProvider? deadlineTimeProvider = null)
+        TimeProvider? deadlineTimeProvider = null,
+        IGeneratedOutputStop? outputStop = null)
     {
         ArgumentNullException.ThrowIfNull(codec);
         return SerializeUnsizedStreamChunk(
@@ -22,7 +23,8 @@ internal sealed partial class RpcSession
             codec,
             cancellationToken,
             deadline,
-            deadlineTimeProvider);
+            deadlineTimeProvider,
+            outputStop);
     }
 
     internal long PreCreditSerializedBytes
@@ -84,7 +86,8 @@ internal sealed partial class RpcSession
         IRpcCodec<T> codec,
         CancellationToken cancellationToken,
         RpcDeadline deadline,
-        TimeProvider? deadlineTimeProvider)
+        TimeProvider? deadlineTimeProvider,
+        IGeneratedOutputStop? outputStop)
     {
         IRpcByteBufferWriter? writer = null;
         var ownsWriter = true;
@@ -100,7 +103,7 @@ internal sealed partial class RpcSession
             cancellationToken.ThrowIfCancellationRequested();
 
             if (!HasStreamFlowControl ||
-                TryAcquireStreamSendCredit(requestId, streamId, encodedBytes))
+                TryAcquireStreamSendCredit(requestId, streamId, encodedBytes, outputStop))
             {
                 creditAcquired = HasStreamFlowControl;
                 try
@@ -126,7 +129,8 @@ internal sealed partial class RpcSession
                 requestId,
                 streamId,
                 encodedBytes,
-                cancellationToken);
+                cancellationToken,
+                outputStop);
             ownsWriter = false;
             return AwaitPreCreditBudgetAndFlowCreditAsync(
                 pendingBudget,
@@ -137,7 +141,8 @@ internal sealed partial class RpcSession
                 budget,
                 cancellationToken,
                 deadline,
-                deadlineTimeProvider);
+                deadlineTimeProvider,
+                outputStop);
         }
         finally
         {
@@ -158,7 +163,8 @@ internal sealed partial class RpcSession
         PreCreditSerializedBudget budget,
         CancellationToken cancellationToken,
         RpcDeadline deadline,
-        TimeProvider? deadlineTimeProvider)
+        TimeProvider? deadlineTimeProvider,
+        IGeneratedOutputStop? outputStop)
     {
         var ownsWriter = true;
         var ownsBudget = false;
@@ -172,7 +178,8 @@ internal sealed partial class RpcSession
                 requestId,
                 streamId,
                 encodedBytes,
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken,
+                outputStop: outputStop).ConfigureAwait(false);
             creditAcquired = true;
 
             budget.Release(encodedBytes);
@@ -197,10 +204,11 @@ internal sealed partial class RpcSession
         }
     }
 
-    private bool TryAcquireStreamSendCredit(long requestId, ushort streamId, int encodedBytes)
+    private bool TryAcquireStreamSendCredit(long requestId, ushort streamId, int encodedBytes,
+        IGeneratedOutputStop? outputStop = null)
     {
         var controller = Volatile.Read(ref _protocolState).FlowController;
-        return controller is null || controller.TryAcquireSendCredit(requestId, streamId, encodedBytes);
+        return controller is null || controller.TryAcquireSendCredit(requestId, streamId, encodedBytes, outputStop);
     }
 
     private PreCreditSerializedBudget GetOrCreatePreCreditSerializedBudget()

@@ -259,12 +259,27 @@ internal sealed partial class SharpLinkClient
         // space. Check only surviving grants, once, before publication.
         if (hasOverflowGrants && declarations.Length > 1)
             session.ValidateBootstrapGrants(ct);
+    }
+
+    private void VerifyRequiredHandshakeBindings(RpcSession session, HandshakeBinding[] declarations)
+    {
+        if (declarations.Length == 0 || !declarations[0].Required)
+            return;
+
+        // Withdrawal can follow a successful grant and precede its invalidation.
+        // Overflow may have consumed a newer manifest. Only check presence here,
+        // since method-compatible grants can span different assembly fingerprints.
+        ProtocolV2ContractManifest? manifest;
+        lock (_remoteContractManifestGate)
+            _remoteContractManifests.TryGetValue(session, out manifest);
         foreach (var item in declarations)
         {
             if (!item.Required)
                 break;
             if (!session.TryCaptureHandshakeRoute(item.Bind.Contract, item.Bind.Hash, out _))
                 throw item.RequiredFailure(ContractBindStatus.Superseded);
+            if (manifest is not null && !manifest.Contracts.ContainsKey(item.Bind.Contract))
+                throw item.RequiredFailure(ContractBindStatus.Missing);
         }
     }
 

@@ -57,6 +57,8 @@ With `MaxRetiringConnections = 0`, an admitted source is hidden from new selecti
 
 The client stores refresh debt per source physical connection rather than only per generation. This preserves rollout cardinality for pools with more than one old session. A supervised coordinator processes that debt with bounded jitter and one planned replacement at a time per child. Rapid duplicate/stale requests from the same server instance coalesce on that source connection.
 
+If a replacement attempt fails, the coordinator moves that source behind the other waiting connections and retains its latest request. Retries keep the configured backoff and jitter. Progress depends on each dial returning and on capacity becoming available to retire the old connections.
+
 Worker ownership is explicit. The worker's “queue is empty” decision and release of worker ownership occur under the same topology/pool lock, and an old worker only clears ownership if it still owns the matching token. A request arriving at hand-off therefore either belongs to the current worker or starts a successor; accepted refresh debt cannot be stranded with no worker.
 
 Planned replacement has a temporary **connection-capacity** exception so `MaxConnections = 1` and `MaxConnectionsPerEndpoint = 1` can still perform replace-before-retire. It does not bypass physical-dial concurrency. Every fixed/static/dynamic replacement dial uses the same `ConnectTransportAsync(...)` boundary as initial connect/reconnect/expansion, so a multi-cluster coordinator's `MaxConcurrentClusterConnects` remains a hard aggregate limit across ordinary and refresh dials.

@@ -19,8 +19,6 @@ internal sealed partial class SharpLinkClient
             // The caller opted into the explicit cohort for this handle. Other
             // automatic handles on the same registration still follow grants.
             Volatile.Write(ref _includeHandshakeRoutes, false);
-            if (_autoPrepareNewConnections)
-                _client.EnableAutomaticPreparation(_registration);
         }
 
         private PreparedBindingSite? ReadPrepared() => _balancePreparedEndpoints

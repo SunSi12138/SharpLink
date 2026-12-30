@@ -79,7 +79,7 @@ internal sealed partial class SharpLinkClient
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timer.Token, session.LifetimeToken);
         var ct = budget.Token;
         CancellationToken voteToken = default;
-        ContractPreparation? reserved = null;
+        ClientProxyRegistration? reserved = null;
         VersionCoordinationChange? observedChange = null;
         var observation = VersionNoticeKind.Failed;
         var declineReason = WireVersionDeclineReason.None;
@@ -142,7 +142,7 @@ internal sealed partial class SharpLinkClient
                 lock (preparation.Gate)
                 {
                     if (preparation.TryReserveResume(connection, sourceReceipt, soleReadyConnection, out establishPin))
-                        reserved = preparation;
+                        reserved = registration;
                 }
                 if (reserved is null)
                     return await RefuseAsync(change, WireVersionDeclineReason.SourceUnavailable).ConfigureAwait(false);
@@ -213,8 +213,11 @@ internal sealed partial class SharpLinkClient
         {
             if (reserved is not null)
             {
-                lock (reserved.Gate)
-                    reserved.ReleaseResume(connection);
+                var preparation = reserved.ContractPreparationState.Get();
+                lock (preparation.Gate)
+                    preparation.ReleaseResume(connection);
+                // A resumed receipt can be this registration's first balanced route.
+                TryEnableAutomaticPreparation(reserved);
             }
             if (observedChange is { } change)
             {

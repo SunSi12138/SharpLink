@@ -31,6 +31,71 @@ internal sealed partial class RpcSession
             throw GetTerminalException();
     }
 
+    private int _waitingCancels;
+
+    // Local completion cannot wait for a socket write. Preserve the original
+    // ordering fence and transfer this exact frame to the same pump on Full.
+    internal Task? EnqueueCancel(long requestId, ProtocolV2CancelReason reason)
+    {
+        var packet = PrepareOutboundFrame(this.CreateCancelPacket(requestId, reason), CancellationToken.None);
+        var pump = GetOrCreatePumpOrReturn(packet);
+        var frame = CreateControlFrameOrReturn(packet, ProtocolV2FrameType.Cancel, pump);
+        return pump.TryEnqueueForBackpressure(frame) switch
+        {
+            SendEnqueueResult.Accepted => null,
+            SendEnqueueResult.Full => WaitForCancelCapacityAsync(pump, frame),
+            _ => throw GetTerminalException()
+        };
+    }
+
+    private async Task WaitForCancelCapacityAsync(SendPump pump, OwnedFrame frame)
+    {
+        // Cancelled calls release their pending slots immediately. Bound their
+        // outstanding writers separately, even under continuous churn.
+        var waiting = Interlocked.Increment(ref _waitingCancels);
+        try
+        {
+            if (waiting > RuntimeContext.Protocol.MaxPendingRequestsPerConnection)
+            {
+                var failure = CreateSendEnqueueFailure(SendEnqueueResult.Full);
+                ReturnUnpublishedFrame(frame.Owner, failure);
+                Fault(failure);
+                return;
+            }
+
+            CancellationTokenSource timer;
+            try { timer = new CancellationTokenSource(TimeSpan.FromSeconds(30), RuntimeContext.TimeProvider); }
+            catch (Exception failure)
+            {
+                ReturnUnpublishedFrame(frame.Owner, failure);
+                throw;
+            }
+
+            // The pump owns the writer through admission or rejection. A
+            // session stop independently wakes all of its capacity waiters.
+            using (timer)
+            {
+                try
+                {
+                    await AwaitBackpressureEnqueueAsync(pump, frame, timer.Token, responseRequestId: 0)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException error) when (timer.IsCancellationRequested)
+                {
+                    // Losing a terminal on a live session strands the remote call.
+                    Fault(new TimeoutException("Timed out waiting for Cancel send capacity.", error));
+                }
+            }
+        }
+        catch (SharpLinkException error) when (ReferenceEquals(error, Volatile.Read(ref _terminal)?.Exception)) { }
+        catch (Exception failure)
+        {
+            Fault(failure);
+            throw;
+        }
+        finally { Interlocked.Decrement(ref _waitingCancels); }
+    }
+
     private OwnedFrame CreateControlFrameOrReturn(
         IRpcByteBufferWriter packet, ProtocolV2FrameType type, SendPump pump)
     {

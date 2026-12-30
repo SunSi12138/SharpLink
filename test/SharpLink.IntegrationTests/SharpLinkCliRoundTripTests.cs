@@ -23,7 +23,7 @@ public interface ICliRoundTrip : IService
 {
     [NonCancellable] ValueTask<CliTiny> TinyAsync(CliTiny data);
     [NonCancellable] ValueTask<CliOrder> OrderAsync(CliOrder data);
-    [NonCancellable] ValueTask<CliBulk> BulkAsync(CliBulk data);
+    [NonCancellable] ValueTask<CliBulk> BulkAsync(CliBulk file);
     [NonCancellable] ValueTask<CliState> StateAsync(CliState state);
     [NonCancellable] ValueTask<CliSidecar> PackedAsync(CliSidecar data);
     [NonCancellable] ValueTask<CliProduct> ProductAsync(CliProduct product);
@@ -54,11 +54,11 @@ public sealed class SharpLinkCliRoundTripTests
             return ValueTask.FromResult(data with { Total = data.Total * data.Items.Length });
         }
 
-        public ValueTask<CliBulk> BulkAsync(CliBulk data)
+        public ValueTask<CliBulk> BulkAsync(CliBulk file)
         {
             Interlocked.Increment(ref Calls);
-            Array.Reverse(data.Payload);
-            return ValueTask.FromResult(data with { Seq = data.Seq + 1 });
+            Array.Reverse(file.Payload);
+            return ValueTask.FromResult(file with { Seq = file.Seq + 1 });
         }
 
         public ValueTask<CliProduct> ProductAsync(CliProduct product)
@@ -260,7 +260,7 @@ public sealed class SharpLinkCliRoundTripTests
             if (order.Id != 17 || order.Customer != "R" || order.Total != 25 || !order.Items.SequenceEqual(items))
                 throw new Exception("order");
             var bytes = Enumerable.Range(0, 4096).Select(i => (byte)i).ToArray();
-            var bulk = await proxy.BulkAsync(new CliBulk { Seq = 777, Tag = "sample", Payload = bytes });
+            var bulk = await proxy.BulkAsync(file: new CliBulk { Seq = 777, Tag = "sample", Payload = bytes });
             if (bulk.Seq != 778 || bulk.Tag != "sample" || !bulk.Payload.SequenceEqual(bytes.Reverse()))
                 throw new Exception("bulk");
             if (await proxy.StateAsync(CliState.Complete) != CliState.Complete) throw new Exception("enum");

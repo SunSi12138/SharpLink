@@ -123,12 +123,14 @@ internal sealed partial class RpcSession
         ushort streamId,
         int encodedBytes,
         CancellationToken cancellationToken,
-        bool allowSizedCreditSlot = false)
+        bool allowSizedCreditSlot = false,
+        IGeneratedOutputStop? outputStop = null)
     {
         var controller = Volatile.Read(ref _protocolState).FlowController;
         return controller is null
             ? ValueTask.CompletedTask
-            : controller.AcquireSendCreditAsync(requestId, streamId, encodedBytes, cancellationToken, allowSizedCreditSlot);
+            : controller.AcquireSendCreditAsync(requestId, streamId, encodedBytes, cancellationToken,
+                allowSizedCreditSlot, null, outputStop);
     }
 
     internal void ReturnUnsentStreamCredit(long requestId, ushort streamId, int encodedBytes)
@@ -150,7 +152,10 @@ internal sealed partial class RpcSession
         => Volatile.Read(ref _protocolState).FlowController?.AbortSendStreams(requestId, exception);
 
     internal void AbortSendStreams(long requestId, ProtocolV2CancelReason cancelReason)
-        => Volatile.Read(ref _protocolState).FlowController?.AbortSendStreams(requestId, cancelReason);
+    {
+        Volatile.Read(ref _protocolState).FlowController?.AbortSendStreams(requestId, cancelReason);
+        Volatile.Read(ref _preCreditSerializedBudget)?.AbortRequest(requestId, cancelReason);
+    }
 
     private void AcceptReceivedStreamBytes(long requestId, ushort streamId, int encodedBytes)
         => Volatile.Read(ref _protocolState).FlowController?.AcceptReceived(requestId, streamId, encodedBytes);

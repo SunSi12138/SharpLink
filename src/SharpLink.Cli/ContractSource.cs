@@ -107,12 +107,12 @@ internal sealed partial class ContractSource(SharpLinkContractSchema schema, Con
         {
             var stream = kind == 's';
             var field = stream ? streams[streamIndex++] : values[valueIndex++];
-            Identifier(field.Name);
+            var parameterName = Identifier(field.Name, parameter: true);
             Require(names.Add(field.Name), "Duplicate parameter name.");
             var payload = Resolve(field.TypeIndex);
             Require(stream || field.IsLengthDelimited == !payload.Inline, "Inconsistent parameter framing.");
             var type = payload.Display(field.IsNullable);
-            parameters.Add((stream ? $"global::{AsyncSequence}<{type}>" : type) + " " + field.Name);
+            parameters.Add((stream ? $"global::{AsyncSequence}<{type}>" : type) + " " + parameterName);
             identities.Add(stream ? $"{AsyncSequence}<{payload.Identity}>" : payload.Identity);
             semantic.Add((parameters.Count - 1).ToString(Invariant));
             semantic.Add(stream ? "stream" : "unary");
@@ -239,19 +239,26 @@ internal sealed partial class ContractSource(SharpLinkContractSchema schema, Con
                 !name.StartsWith(other + ".", StringComparison.Ordinal), "A namespace conflicts with a declared type.");
     }
 
-    private static readonly HashSet<string> Keywords = new((
+    private static readonly HashSet<string> ReservedKeywords = new((
         "abstract as base bool break byte case catch char checked class const continue decimal default delegate " +
         "do double else enum event explicit extern false finally fixed float for foreach goto if implicit in int " +
         "interface internal is lock long namespace new null object operator out override params private protected " +
         "public readonly ref return sbyte sealed short sizeof stackalloc static string struct switch this throw " +
         "true try typeof uint ulong unchecked unsafe ushort using virtual void volatile while __arglist __makeref " +
-        "__reftype __refvalue global dynamic var nint nuint file record required scoped await yield").Split(' '),
+        "__reftype __refvalue").Split(' '),
         StringComparer.Ordinal);
 
-    private static void Identifier(string name)
-        => Require(name.Length is > 0 and <= 128 && !char.IsAsciiDigit(name[0]) &&
-            name.All(c => c == '_' || char.IsAsciiLetterOrDigit(c)) && !Keywords.Contains(name),
+    private static string Identifier(string name, bool parameter = false)
+    {
+        // These names remain restricted in other declarations. Escape only the C# parameter spelling.
+        var contextual = name is "global" or "dynamic" or "var" or "nint" or "nuint" or "file" or "record"
+            or "required" or "scoped" or "await" or "yield";
+        Require(name.Length is > 0 and <= 128 && !char.IsAsciiDigit(name[0]) &&
+            name.All(c => c == '_' || char.IsAsciiLetterOrDigit(c)) && !ReservedKeywords.Contains(name) &&
+            (parameter || !contextual),
             "Unsupported C# identifier in contract.");
+        return contextual ? "@" + name : name;
+    }
 
     private static void Require(bool condition, string message)
     {

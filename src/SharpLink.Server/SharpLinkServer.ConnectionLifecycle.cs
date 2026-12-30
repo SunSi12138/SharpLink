@@ -120,9 +120,10 @@ internal sealed partial class SharpLinkServer
                 _runtimeContext.TimeProvider);
             using var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(ct, handshakeTimeoutCts.Token);
             SharpLinkAuthenticationResult authResult;
+            RequiredHandshakeGrants required;
             try
             {
-                authResult = await ProcessHandshakeAsync(connection, desiredSession, handshakeCts.Token);
+                (authResult, required) = await ProcessHandshakeAsync(connection, desiredSession, handshakeCts.Token);
                 // Acknowledge reverse authentication immediately, but withhold
                 // the manifest and dispatch loop until forward publication.
                 if (authResult.IsAuthenticated && session.ReverseTransport is { } callback)
@@ -161,17 +162,19 @@ internal sealed partial class SharpLinkServer
 
             if ((session.NegotiatedCapabilities & ProtocolV2Capabilities.ContractManifest) != 0)
             {
-                string? failure = null;
+                SharpLinkException? failure = null;
                 connection.BeginBootstrapManifest();
                 try
                 {
-                    if (!TryQueueBootstrapManifest(connection, authResult.Context))
+                    if (!TryQueueBootstrapManifest(connection, authResult.Context, required))
                         return;
+                    required = default; // Drop both handshake arrays before entering the long-lived session loop.
                     await session.FlushSendQueueAsync(ct).ConfigureAwait(false);
                 }
-                catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.ResourceExhausted)
+                catch (SharpLinkException error) when (error.Code is
+                    SharpLinkErrorCode.ResourceExhausted or SharpLinkErrorCode.FailedPrecondition)
                 {
-                    failure = error.Message;
+                    failure = error;
                 }
                 finally
                 {
@@ -180,7 +183,7 @@ internal sealed partial class SharpLinkServer
                 }
                 if (failure is not null)
                 {
-                    await RetireManifestPeerAsync(connection, failure).ConfigureAwait(false);
+                    await RetireManifestPeerAsync(connection, failure.Message, failure.Code).ConfigureAwait(false);
                     return;
                 }
             }
@@ -195,7 +198,7 @@ internal sealed partial class SharpLinkServer
 
             FlushDeferredInvalidations(connection);
             hasConnected = true;
-            if (PeerOptions is { } peers && session.OpenReverseTransport() is { } reverse)
+            if (PeerPlan is { } peers && session.OpenReverseTransport() is { } reverse)
                 TrackFrameworkTask(RunPeerAsync(connection, peers, reverse), "ReversePeerClient");
             session.NotifyConnected();
             if (session.ReverseTransport is { } peerTransport)
@@ -250,7 +253,7 @@ internal sealed partial class SharpLinkServer
     }
 
     private bool TryQueueBootstrapManifest(
-        ServerConnectionState connection, SharpLinkAuthenticationContext? authentication)
+        ServerConnectionState connection, SharpLinkAuthenticationContext? authentication, RequiredHandshakeGrants required)
     {
         var session = connection.Session;
         var capacity = Math.Min(session.NormalFramePayloadCapacity, _protocolOptions.MaxFramePayloadBytes);
@@ -266,6 +269,9 @@ internal sealed partial class SharpLinkServer
             // Registration can race the successful handshake response.
             if (!ProtocolV2ContractManifestCodec.Fits(Volatile.Read(ref _services).Count, capacity))
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, ManifestCapacityError);
+            // Replacement may preserve both the contract ID and fingerprint.
+            // Check the exact grants under the same gate that seals them.
+            required.VerifyLocked(connection.PreparedBindings);
             if (!connection.MarkReady(authentication))
                 return false;
             var snapshot = CreateContractManifestSnapshotLocked();

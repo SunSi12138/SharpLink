@@ -390,7 +390,7 @@ public sealed partial class SharpLinkClientBuilder : IDisposable
             if (_peerHost is not null)
             {
                 var dialer = (SharpLinkClient)client;
-                dialer.PeerHost = _peerHost;
+                dialer.PeerHostPlan = new(_peerHost, plan.CreateStaticManifestSnapshot(), plan.LoggerFactory);
                 dialer.PeerDeadlines = _peerHost.Deadlines;
                 dialer.TelemetryTransportRole = PeerTransportRole.Dialer;
             }

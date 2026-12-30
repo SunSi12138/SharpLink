@@ -3,7 +3,7 @@ namespace SharpLink.Client;
 internal sealed partial class SharpLinkClient
 {
     // Lazily allocated once, under the owning pool's gate. Each client has exactly one topology.
-    private Dictionary<ClientConnection, ProtocolV2SessionRefreshRequested>? _sessionRefreshDebt;
+    private OrderedDictionary<ClientConnection, ProtocolV2SessionRefreshRequested>? _sessionRefreshDebt;
     private object? _sessionRefreshWorker;
 
     // Deterministic review-race hooks. They are null in production and stay off the ordinary RPC path.
@@ -142,7 +142,7 @@ internal sealed partial class SharpLinkClient
     }
 
     private static void CompleteSessionRefreshDebtLocked(
-        Dictionary<ClientConnection, ProtocolV2SessionRefreshRequested> debt,
+        OrderedDictionary<ClientConnection, ProtocolV2SessionRefreshRequested> debt,
         ClientConnection source,
         ClientConnection replacement,
         ProtocolV2SessionRefreshRequested processedRequest)

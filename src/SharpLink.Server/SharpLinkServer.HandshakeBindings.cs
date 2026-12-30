@@ -24,15 +24,36 @@ internal sealed partial class ServiceRegistration
 
 internal sealed partial class SharpLinkServer
 {
-    private ContractBindAck[] BindHandshakeContracts(ServerConnectionState connection,
-        in ProtocolV2HandshakeResponse response, ReadOnlySpan<HandshakeBinding> desired)
+    // Hold only views of the existing request and response until bootstrap.
+    // A peer can interleave optional and required declarations in any order.
+    private readonly record struct RequiredHandshakeGrants(
+        ReadOnlyMemory<HandshakeBinding> Declarations, ReadOnlyMemory<ContractBindAck> Grants)
     {
+        internal void VerifyLocked(ServerPreparedBindings bindings)
+        {
+            for (var i = 0; i < Declarations.Length; i++)
+            {
+                ref readonly var item = ref Declarations.Span[i];
+                if (item.Required && (!bindings.TryResolve(Grants.Span[i].BindingId, out var service) ||
+                    !service.AcceptsCalls))
+                    throw item.RequiredFailure(ContractBindStatus.Superseded);
+            }
+        }
+    }
+
+    private ContractBindAck[] BindHandshakeContracts(ServerConnectionState connection,
+        in ProtocolV2HandshakeResponse response, ReadOnlyMemory<HandshakeBinding> declarations,
+        out RequiredHandshakeGrants required)
+    {
+        required = default;
+        var desired = declarations.Span;
         if (desired.IsEmpty)
             return [];
         var remaining = response.MaxFramePayloadBytes -
             ProtocolV2PayloadCodec.GetResponseBytes(response.CompressionProfile) - sizeof(ushort);
         var bindings = new ContractBindAck[desired.Length];
         var choices = ChooseHandshakeCanaries(connection, desired);
+        var requiredEnd = 0;
 
         // One authenticated registry snapshot. The connection is already tracked
         // for retirement but has no request loop and is not visible as Ready.
@@ -47,8 +68,12 @@ internal sealed partial class SharpLinkServer
                     && service.PreparedMethods.Count != 0)
                     throw ProtocolV2FrameParser.Violation("Missing handshake method declarations.");
                 var ack = SelectContractBindingLocked(connection, entry.Bind, entry.Methods, choices?[i]);
-                if (entry.Required && ack.Status != ContractBindStatus.Bound)
-                    throw entry.RequiredFailure(ack.Status);
+                if (entry.Required)
+                {
+                    if (ack.Status != ContractBindStatus.Bound)
+                        throw entry.RequiredFailure(ack.Status);
+                    requiredEnd = i + 1;
+                }
                 remaining -= ContractBindingWire.AckBytes +
                     (ack.Routes?.Length ?? 0) * ContractBindingWire.MethodRouteBytes;
                 if (remaining < 0)
@@ -57,6 +82,8 @@ internal sealed partial class SharpLinkServer
                 bindings[i] = ack;
             }
         }
+        if (requiredEnd != 0 && (response.NegotiatedCapabilities & ProtocolV2Capabilities.ContractManifest) != 0)
+            required = new(declarations[..requiredEnd], bindings);
         return bindings;
     }
 }

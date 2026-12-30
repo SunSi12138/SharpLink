@@ -67,6 +67,8 @@ public sealed partial class JsonRpcBridgeDispatcher
     /// <remarks>
     /// Call once after local registrations and before serving requests. The token covers initial discovery.
     /// During refresh, only routes with unchanged owners on the original connection remain available.
+    /// Use a separate upstream client for canary routing of a mounted contract. A canary
+    /// can retain an older declaration while discovery follows the current public owner.
     /// Local routes are never replaced. Dispose this dispatcher before disposing the upstream client.
     /// </remarks>
     public async ValueTask MountSchemasAsync(ISharpLinkClient client, IReadOnlyCollection<string> allowedContracts,

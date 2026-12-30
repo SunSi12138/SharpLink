@@ -121,11 +121,17 @@ public async IAsyncEnumerable<int> DownloadAsync(SharpLinkCallContextValue call 
 
 处理器可以不读完输入就返回。调用结束时框架会释放剩余输入并归还额度；不要在处理器返回后继续读它的输入流。
 
+多个输入共享调用的取消令牌。某个输入的异常先结束调用时，客户端先标记其余输入已取消，并向调用方保留原异常。若该输入的错误结束帧已入队，客户端等它实际写出后再发送整次调用的 `Cancel`。队列放不下错误帧时，仍会使用控制帧预留容量发送 `Cancel`。服务端收到取消后会停止为新输出分配流控额度，即使应用的取消回调仍在执行。
+
+同一会话中，等待写出输入错误帧和等待取消帧入队的操作合计受 `MaxPendingRequestsPerConnection` 限制。每个阶段分别最多等待 30 秒。超限或超时会关闭该会话，避免对端一直占用调用名额。
+
 请求和流使用同一物理连接。重连不会迁移已开始的流，Streaming 和 OneWay 也不自动重试。
 
 ## OneWay
 
 普通、无 deadline 的非 streaming OneWay 成功只表示 Request 已被本地 SendPump 接收/入队；带 deadline 的 OneWay 还在原预算内等待本地 emission/flush。带输入流的 OneWay 在达到同样的本地发送边界且未取消时即可开始生产，成功还需完成本地生产者生命周期。这些成功都不证明 Server 已收到、admission 已接受或业务已完成；到期也不会撤回已入队字节。
+
+多输入 OneWay 中，某个输入生产失败会通知其余输入停止，写入器退出时按各流的发送顺序补齐结束帧。业务代码应及时响应取消并退出枚举。
 
 服务端接入控制默认不排队 OneWay；超限时丢弃并记录指标。只有明确设置 `QueueOneWayCalls` 才允许等待。业务失败只能通过服务端日志、Activity、指标或应用补偿观察；需要远端结果确认时使用有响应的 RPC。
 

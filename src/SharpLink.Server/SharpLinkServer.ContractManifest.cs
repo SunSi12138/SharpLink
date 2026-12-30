@@ -148,7 +148,8 @@ internal sealed partial class SharpLinkServer
         Interlocked.Exchange(ref connection.PendingContractManifest, null);
     }
 
-    private async Task RetireManifestPeerAsync(ServerConnectionState connection, string message)
+    private async Task RetireManifestPeerAsync(ServerConnectionState connection, string message,
+        SharpLinkErrorCode code = SharpLinkErrorCode.ResourceExhausted)
     {
         if (connection.LifecycleState is ServerConnectionLifecycleState.Draining or ServerConnectionLifecycleState.Closed)
             return;
@@ -157,8 +158,7 @@ internal sealed partial class SharpLinkServer
         {
             using var timer = new CancellationTokenSource(RpcSession.ContractBindingTimeout, _runtimeContext.TimeProvider);
             using var budget = CancellationTokenSource.CreateLinkedTokenSource(connection.ConnectionToken, timer.Token);
-            await connection.SendListenerGoAwayAsync(SharpLinkErrorCode.ResourceExhausted,
-                message, budget.Token).ConfigureAwait(false);
+            await connection.SendListenerGoAwayAsync(code, message, budget.Token).ConfigureAwait(false);
         }
         catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException)
         {

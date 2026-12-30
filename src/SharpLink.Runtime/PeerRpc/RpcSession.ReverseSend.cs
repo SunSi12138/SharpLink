@@ -13,12 +13,13 @@ internal sealed partial class RpcSession
             var control = new ForwardSlot(this, reverse.Physical, lifetime.Token);
             var reply = new ForwardSlot(this, reverse.Physical, lifetime.Token);
             var normal = new ForwardSlot(this, reverse.Physical, lifetime.Token);
+            var prefix = default(ReplyPrefix);
             try
             {
                 while (true)
                 {
                     control.Settle();
-                    reply.Settle();
+                    prefix.Charge(reply.Settle());
                     normal.Settle();
                     _sessionCancellation.ThrowIfCancellationRequested();
                     if (IsStopRequested)
@@ -40,7 +41,7 @@ internal sealed partial class RpcSession
                         replies.Reader.TryRead(out var response))
                         reply.Begin(response);
 
-                    if (normal.Free && TryReadReverseNormal(control, reply.Free, out var frame))
+                    if (normal.Free && TryReadReverseNormal(control, reply.Free, ref prefix, out var frame))
                         normal.Begin(frame);
 
                     // New producers and physical receipts signal the same latch.
@@ -78,7 +79,7 @@ internal sealed partial class RpcSession
             return TryReadProgress(forwarding, out control);
         }
 
-        private bool TryReadReverseNormal(ForwardSlot control, bool replyIdle, out OwnedFrame frame)
+        private bool TryReadReverseNormal(ForwardSlot control, bool replyIdle, ref ReplyPrefix prefix, out OwnedFrame frame)
         {
             frame = default;
             if (_staged?.First?.Value.IsOrderedCancel == true)
@@ -93,16 +94,23 @@ internal sealed partial class RpcSession
             // Let that Cancel flush before sampling or yielding this turn.
             if (hasBulk && !control.Free && _requestBytesBeforeBulk <= 0 && control.Current.IsOrderedCancel)
                 return false;
-            var siblingsIdle = control.Free && replyIdle;
-            if (hasBulk ? TryReadRequestBeforeBulk(siblingsIdle, out frame) : TryReadRequest(out frame))
+            if (hasBulk ? TryReadRequestBeforeBulk(control.Free, out frame) : TryReadRequest(out frame))
                 return true;
             if (!hasBulk)
                 return false;
-            // A zero-length marker joins all three physical receipts. Check
-            // queues again after sampling the marker to cover racing publishers.
-            if (head.Length == 0 && (!siblingsIdle || HasProgressFrames() ||
-                Volatile.Read(ref _responseQueue)?.Reader.TryPeek(out _) == true))
-                return false;
+            if (head.Length == 0)
+            {
+                if (!control.Free || HasProgressFrames())
+                    return false;
+                // Include the outstanding physical receipt in the snapshot.
+                // Only successful settlements count, never slot admissions.
+                if (!prefix.Done && (!replyIdle || Volatile.Read(ref _responseQueue)?.Reader.TryPeek(out _) == true))
+                {
+                    prefix.Start(this);
+                    return false;
+                }
+                prefix = default;
+            }
             return TakeBulkHead(bulk!, out frame);
         }
 
@@ -125,13 +133,15 @@ internal sealed partial class RpcSession
                     _send.ConfigureAwait(false).GetAwaiter().UnsafeOnCompleted(pump._flushPolicyChanged);
             }
 
-            internal void Settle()
+            internal int Settle()
             {
                 if (_send is not { IsCompleted: true } completed)
-                    return;
+                    return 0;
                 _send = null;
                 completed.GetAwaiter().GetResult();
+                var length = Current.Length;
                 pump.ReleaseFlushedBatch(_held);
+                return length;
             }
 
             internal async ValueTask JoinAsync(List<OwnedFrame> terminal)

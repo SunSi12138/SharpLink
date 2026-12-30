@@ -1,12 +1,23 @@
 namespace SharpLink.Client;
 
+// A reverse endpoint gets its own runtime, but uses the local endpoint's build-time
+// manifests and caller-owned logging factory for every physical connection.
+internal sealed class PeerEndpointPlan<TOptions>(
+    TOptions options, IReadOnlyList<ISharpLinkGeneratedAssemblyManifest> manifests, ILoggerFactory loggerFactory)
+{
+    internal TOptions Options { get; } = options;
+    internal FixedGeneratedManifestSource Manifests { get; } = new(manifests);
+    internal ILoggerFactory LoggerFactory { get; } = loggerFactory;
+}
+
 // The Server package supplies the generated service host. Outbound-only applications
 // never load a server assembly or construct a listener, admission controller or registry.
 internal interface IClientPeerHost
 {
     PeerDeadlinePropagation? Deadlines { get; }
     ContractBind[] Describe(ISharpLinkClient client);
-    Task ServeAsync(ReversePeerTransport transport, CancellationToken cancellationToken);
+    Task ServeAsync(ReversePeerTransport transport, FixedGeneratedManifestSource manifests,
+        ILoggerFactory loggerFactory, CancellationToken cancellationToken);
 }
 
 public sealed partial class SharpLinkClientBuilder
@@ -22,7 +33,8 @@ internal sealed partial class SharpLinkClient
 {
     private int _retiringPeers;
 
-    internal IClientPeerHost? PeerHost { get; set; }
+    internal PeerEndpointPlan<IClientPeerHost>? PeerHostPlan { get; set; }
+    internal IClientPeerHost? PeerHost => PeerHostPlan?.Options;
     internal PeerDeadlinePropagation? PeerDeadlines { get; set; }
     internal PeerTransportRole? TelemetryTransportRole { get; set; }
 
@@ -37,8 +49,8 @@ internal sealed partial class SharpLinkClient
 
     private void StartPeerHost(RpcSession session)
     {
-        if (PeerHost is { } host && session.OpenReverseTransport() is { } reverse)
-            TrackFrameworkTask(RunPeerHostAsync(host, reverse), "ReversePeerServer");
+        if (PeerHostPlan is { } plan && session.OpenReverseTransport() is { } reverse)
+            TrackFrameworkTask(RunPeerHostAsync(plan, reverse), "ReversePeerServer");
     }
 
     internal async Task DrainPeerCallsAsync(CancellationToken ct)
@@ -106,14 +118,15 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    private static async Task RunPeerHostAsync(IClientPeerHost host, ReversePeerTransport reverse)
+    private static async Task RunPeerHostAsync(PeerEndpointPlan<IClientPeerHost> plan, ReversePeerTransport reverse)
     {
         // Service construction and application code must run off the handshake reader.
         await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
         var session = reverse.Physical;
         try
         {
-            await host.ServeAsync(reverse, session.LifetimeToken).ConfigureAwait(false);
+            await plan.Options.ServeAsync(reverse, plan.Manifests, plan.LoggerFactory, session.LifetimeToken)
+                .ConfigureAwait(false);
         }
         catch (Exception) when (session.LifetimeToken.IsCancellationRequested) { }
         catch (Exception error)

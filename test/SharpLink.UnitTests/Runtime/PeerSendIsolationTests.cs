@@ -183,6 +183,213 @@ public sealed class PeerSendIsolationTests
     }
 
     [Test]
+    [Arguments(false, 0)]
+    [Arguments(false, 24)]
+    [Arguments(true, 24)]
+    public async Task StreamAndFenceAdvanceWhileEveryReplyIsReplaced(bool reversed, int olderReplies)
+    {
+        using var guard = new CancellationTokenSource(Limit);
+        var ct = guard.Token;
+        using var context = Context(4096);
+        var output = new Pipe(new PipeOptions(pauseWriterThreshold: 1, resumeWriterThreshold: 1));
+        await using var physical = Physical(context, output.Writer);
+        await using var reverse = Reverse(physical, context);
+        var sender = reversed ? reverse : physical;
+        var stream = reversed ? 2 : 1;
+        var next = stream + 2;
+        const int replies = 96;
+        try
+        {
+            sender.SendPacket(Frame(context, FrameType.Request, (ulong)stream));
+            var initial = await output.Reader.ReadAsync(ct);
+            sender.SendPacket(Frame(context, FrameType.StreamData, (ulong)stream, 32));
+            sender.SendPacket(Frame(context, FrameType.StreamComplete, (ulong)stream, 32));
+            for (var i = 0; i < olderReplies; i++)
+                SendReply();
+            var fence = sender.FlushSendQueueAsync(ct);
+            if (olderReplies == 0)
+                SendReply();
+            // The first logical reply can reach the physical queue while the
+            // opening Request still holds the reverse normal slot.
+            if (reversed)
+                while (physical.QueuedSendBytes != 128)
+                    await Task.Delay(1, ct);
+            output.Reader.AdvanceTo(initial.Buffer.End);
+
+            var seen = 0;
+            var streamFrames = 0;
+            var advanced = false;
+            for (var i = 0; i < replies + 2; i++)
+            {
+                var read = await output.Reader.ReadAsync(ct);
+                try
+                {
+                    var (type, id) = SingleFrame(read.Buffer);
+                    if (i == 0)
+                        Require(type == FrameType.Response);
+                    if (type == FrameType.Response)
+                    {
+                        seen++;
+                        Require(id == stream + 2 * seen);
+                        if (seen <= olderReplies)
+                            Require(!fence.IsCompleted);
+                        if (next <= stream + 2 * replies)
+                        {
+                            advanced |= fence.IsCompletedSuccessfully;
+                            SendReply();
+                        }
+                    }
+                    else
+                    {
+                        Require(id == stream && !fence.IsCompleted);
+                        Require(type == (streamFrames == 0 ? FrameType.StreamData : FrameType.StreamComplete));
+                        streamFrames++;
+                        if (!reversed)
+                            Require(seen <= 8 * streamFrames);
+                    }
+                }
+                finally { output.Reader.AdvanceTo(read.Buffer.End); }
+            }
+            await fence;
+            await sender.FlushSendQueueAsync(ct);
+            Require(seen == replies && streamFrames == 2 && advanced);
+            Require(physical.QueuedSendBytes == 0 && reverse.QueuedSendBytes == 0);
+        }
+        finally { await output.Reader.CompleteAsync(); }
+
+        void SendReply()
+        {
+            sender.SendPacket(Frame(context, FrameType.Response, (ulong)next));
+            next += 2;
+        }
+    }
+
+    [Test]
+    public async Task ReverseRequestGetsATurnUnderContinuousPhysicalReplies()
+    {
+        using var guard = new CancellationTokenSource(Limit);
+        var ct = guard.Token;
+        using var context = Context(4096);
+        var output = new Pipe(new PipeOptions(pauseWriterThreshold: 1, resumeWriterThreshold: 1));
+        await using var physical = Physical(context, output.Writer);
+        await using var reverse = Reverse(physical, context);
+        try
+        {
+            physical.SendPacket(Frame(context, FrameType.Request, 1));
+            var initial = await output.Reader.ReadAsync(ct);
+            reverse.SendPacket(Frame(context, FrameType.Request, 2));
+            while (physical.QueuedSendBytes != 128)
+                await Task.Delay(1, ct);
+            physical.SendPacket(Frame(context, FrameType.Response, 3));
+            output.Reader.AdvanceTo(initial.Buffer.End);
+
+            var seen = 0;
+            for (var i = 0; i < 17; i++)
+            {
+                var read = await output.Reader.ReadAsync(ct);
+                try
+                {
+                    var (type, id) = SingleFrame(read.Buffer);
+                    if (type == FrameType.Response)
+                    {
+                        Require(id == 3 + 2 * seen);
+                        if (++seen < 16)
+                            physical.SendPacket(Frame(context, FrameType.Response, (ulong)(3 + 2 * seen)));
+                    }
+                    else
+                        Require(type == FrameType.Request && id == 2 && seen is > 0 and <= 8);
+                }
+                finally { output.Reader.AdvanceTo(read.Buffer.End); }
+            }
+            await reverse.FlushSendQueueAsync(ct);
+            await physical.FlushSendQueueAsync(ct);
+            Require(seen == 16 && physical.QueuedSendBytes == 0 && reverse.QueuedSendBytes == 0);
+        }
+        finally { await output.Reader.CompleteAsync(); }
+    }
+
+    [Test]
+    [Arguments(32, 64)]
+    [Arguments(48, 64)]
+    [Arguments(48, 2048)]
+    public async Task ReverseAdmissionAndFlushAdvanceWhilePhysicalRepliesRefill(int initial, int requestBytes)
+    {
+        using var guard = new CancellationTokenSource(Limit);
+        var ct = guard.Token;
+        using var context = Context(4096);
+        var output = new Pipe(new PipeOptions(pauseWriterThreshold: 1, resumeWriterThreshold: 1));
+        await using var physical = Physical(context, output.Writer);
+        await using var reverse = Reverse(physical, context);
+        var next = 1;
+        const int replacements = 80;
+        var admissions = new List<Task>();
+        try
+        {
+            for (var i = 0; i < initial; i++)
+                physical.SendPacket(Reply());
+            var first = await output.Reader.ReadAsync(ct);
+            Require(physical.QueuedSendBytes == initial * 64);
+
+            reverse.SendPacket(Frame(context, FrameType.Request, 2, requestBytes));
+            var fence = reverse.FlushSendQueueAsync(ct);
+            while (physical.CaptureBackpressuredSendDrain().IsCompleted)
+                await Task.Delay(1, ct);
+
+            var replies = 0;
+            var requestSeen = false;
+            for (var i = 0; i < initial + replacements + 1; i++)
+            {
+                var read = i == 0 ? first : await output.Reader.ReadAsync(ct);
+                try
+                {
+                    var (type, id) = SingleFrame(read.Buffer);
+                    if (type == FrameType.Response)
+                    {
+                        Require((id & 1) == 1);
+                        if (++replies <= replacements)
+                        {
+                            // Refill before releasing the write. The 32-frame
+                            // case always had synchronous response capacity.
+                            if (initial == 32)
+                                physical.SendPacket(Reply());
+                            else
+                                admissions.Add(physical.SendPacketWithBackpressureAsync(Reply(), ct).AsTask());
+                        }
+                    }
+                    else
+                    {
+                        Require(type == FrameType.Request && id == 2 && !requestSeen);
+                        Require(replies <= initial + 8 && !fence.IsCompleted);
+                        requestSeen = true;
+                    }
+                    Require(physical.QueuedSendBytes <= 3072);
+                }
+                finally { output.Reader.AdvanceTo(read.Buffer.End); }
+            }
+            await Task.WhenAll(admissions).WaitAsync(ct);
+            await fence;
+            await physical.FlushSendQueueAsync(ct);
+            Require(requestSeen && replies == initial + replacements);
+            Require(physical.QueuedSendBytes == 0 && reverse.QueuedSendBytes == 0);
+        }
+        finally { await output.Reader.CompleteAsync(); }
+
+        IRpcByteBufferWriter Reply()
+        {
+            var frame = Frame(context, FrameType.Response, (ulong)next);
+            next += 2;
+            return frame;
+        }
+    }
+
+    private static (FrameType, int) SingleFrame(ReadOnlySequence<byte> buffer)
+    {
+        var bytes = buffer.ToArray();
+        Require(bytes.Length == ProtocolV3Constants.HeaderBytes + BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(4)));
+        return ((FrameType)bytes[1], (int)BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan(8)));
+    }
+
+    [Test]
     [Arguments(false, false)]
     [Arguments(false, true)]
     [Arguments(true, false)]

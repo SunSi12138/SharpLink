@@ -1,5 +1,8 @@
+using System.Text;
+using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using SharpLink.DynamicClient;
+using SharpLink.Interop.JsonRpc;
 
 namespace SharpLink.IntegrationTests;
 
@@ -48,6 +51,17 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var route = session.CapturePreparedRoute(id, schema: true);
         var weight = new SharpLinkWeightedGenerationRouter();
         Ensure(await ReadSchemaTouchAsync(api, ct) == 41, "initial R1 result");
+
+        // Automatic discovery follows the published owner. The canary client
+        // keeps the old declaration on a separate physical connection.
+        await using var gatewayClient = NewSchemaCanaryClient(port);
+        await gatewayClient.ConnectAsync(ct);
+        await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions
+        {
+            EnableSchemaIntrospection = true
+        });
+        await gateway.MountSchemasAsync(gatewayClient, [PublishedPluginContract], ct);
+        await ExpectMountedAsync("TouchAsync", 42);
         if (watch)
             client.WatchCanary(id, weight);
         var registration = server.RegisterAssembly(next.ContractAssembly);
@@ -74,6 +88,11 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         Ensure(await ReadSchemaTouchAsync(api, ct) == 81, "generated signature accepted by R2");
         weight.RollbackToPrimary();
         Ensure(await ReadSchemaTouchAsync(api, ct) == 41, "old document still works on the original R1 grant");
+        await gatewayClient.WaitForRemoteContractAsync(id, owner, document.Entry.AssemblyHash, ct);
+        await ExpectMountedAsync("AddedAsync", 92, refreshing: true);
+        await ExpectMountedAsync("TouchAsync", 82);
+        Ensure(await ReadSchemaTouchAsync(api, ct) == 41,
+            "following the new catalog must not change the rolled-back canary grant");
 
         await using var fresh = NewSchemaCanaryClient(port);
         await fresh.ConnectAsync(ct);
@@ -110,6 +129,25 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         Ensure(result.AsSpan().SequenceEqual("92"u8) && ReferenceEquals(session, NStudyClientSession(client)),
             "fresh local discovery can now install the full R2 declaration on the same session");
         await ExpectStaleDocumentAsync(api, ct);
+
+        async Task ExpectMountedAsync(string method, int expected, bool refreshing = false)
+        {
+            var message = Encoding.UTF8.GetBytes(MountedTouch.Replace("TouchAsync", method, StringComparison.Ordinal));
+            while (true)
+            {
+                var reply = await gateway.HandleMessageAsync(message, ct);
+                using var response = JsonDocument.Parse(reply!);
+                if (refreshing && response.RootElement.TryGetProperty("error", out var error) &&
+                    error.GetProperty("code").GetInt32() == -32601)
+                {
+                    await Task.Delay(10, ct);
+                    continue;
+                }
+                Ensure(response.RootElement.TryGetProperty("result", out var value) && value.GetInt32() == expected,
+                    $"unexpected mounted {method} response {response.RootElement}");
+                return;
+            }
+        }
     }
 
     private static async Task ExpectStaleDocumentAsync(SharpLinkDynamicClient api, CancellationToken ct)

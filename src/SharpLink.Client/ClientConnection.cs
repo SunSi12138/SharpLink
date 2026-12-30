@@ -494,26 +494,27 @@ internal sealed partial class ClientConnection :
             // when publishing StreamComplete is no longer possible.
             var protocolError = exception as SharpLinkException ?? new SharpLinkException(
                 SharpLinkErrorCode.Internal, "Internal client stream error.", exception);
-            var notified = false;
+            // A token callback can immediately start another upload. Release this
+            // stream's active slot before the winning terminal invokes any callbacks.
+            Session.CompleteSendStream(requestId, streamId, protocolError);
+            if (await PendingCalls.TryCompletePublishedInputFailureAsync(requestId, exception, streamId)
+                    .ConfigureAwait(false))
+                throw;
+
+            // OneWay still owns per-stream tails, including its final discard cleanup.
             try
             {
                 if (!cancellationToken.IsCancellationRequested && Session.IsConnected &&
                     PendingCalls.Contains(requestId) && !deadline.IsExpired(_timeProvider))
-                {
-                    Session.SendClientStreamError(requestId, streamId, protocolError, deadline, _timeProvider, cancellationToken);
-                    notified = true;
-                }
+                    Session.PublishClientStreamError(requestId, streamId, protocolError, deadline, _timeProvider, cancellationToken);
             }
             catch
             {
                 // A secondary notification failure, including a custom clock
                 // throwing during arbitration, must not replace the producer fault.
             }
-            finally
-            {
-                if (!notified)
-                    Session.CompleteSendStream(requestId, streamId, protocolError);
-            }
+            await PendingCalls.TryCompletePublishedInputFailureAsync(requestId, exception, failedInput: null)
+                .ConfigureAwait(false);
             throw;
         }
     }
@@ -543,7 +544,7 @@ internal sealed partial class ClientConnection :
     void IPendingCallOwner.OnPendingCallCompleted(in PendingCallCompletion completion)
     {
         if (completion.RequestPublished && ShouldSendCancel(in completion))
-            TrySendCancel(completion.RequestId, GetCancelReason(completion.Reason));
+            SendPendingCancel(in completion);
     }
 
     private static bool ShouldSendCancel(in PendingCallCompletion completion)
@@ -552,6 +553,8 @@ internal sealed partial class ClientConnection :
             PendingCallCompletionReason.DeadlineExceeded or
             PendingCallCompletionReason.StreamDecodeFailure or
             PendingCallCompletionReason.ConsumerAbandoned ||
+            (completion.Reason == PendingCallCompletionReason.SendFailure &&
+                completion.Kind is PendingCallKind.ClientStreaming or PendingCallKind.DuplexStreaming) ||
             // OneWay already sends a failure tail for each input on physical writer exit.
             (completion.Reason == PendingCallCompletionReason.InvalidClientInput &&
                 completion.Kind != PendingCallKind.OneWayClientStreaming);
@@ -625,6 +628,7 @@ internal sealed partial class ClientConnection :
             PendingCallCompletionReason.DeadlineExceeded => ProtocolV2CancelReason.DeadlineExceeded,
             PendingCallCompletionReason.ConsumerAbandoned or
             PendingCallCompletionReason.StreamDecodeFailure or
+            PendingCallCompletionReason.SendFailure or
             PendingCallCompletionReason.InvalidClientInput => ProtocolV2CancelReason.ConsumerAbandoned,
             _ => throw new ArgumentOutOfRangeException(nameof(reason), reason, null)
         };
@@ -643,13 +647,16 @@ internal sealed partial class ClientConnection :
     {
         try
         {
-            Session.SendCancelAsync(requestId, reason);
+            if (Session.EnqueueCancel(requestId, reason) is { } admission)
+                _client.TrackFrameworkTask(admission, "CancelAdmission");
         }
-        catch (SharpLinkException exception) when (exception.Code is
-            SharpLinkErrorCode.ConnectionClosed or
-            SharpLinkErrorCode.ResourceExhausted or
-            SharpLinkErrorCode.Unavailable)
+        catch (SharpLinkException error) when (ReferenceEquals(error, Session.PublishedFailure) ||
+            !Session.IsConnected && error.Code == SharpLinkErrorCode.ConnectionClosed)
+        { }
+        catch (Exception failure)
         {
+            Session.NotifyDisconnected(failure);
+            throw;
         }
     }
 }

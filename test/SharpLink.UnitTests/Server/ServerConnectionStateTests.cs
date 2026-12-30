@@ -5,6 +5,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using SharpLink.Sdk;
 using SharpLink.Server;
+using SharpLink.UnitTests.Runtime;
 
 namespace SharpLink.UnitTests.Server;
 
@@ -240,6 +241,98 @@ public class ServerConnectionStateTests
         {
             ExecutionContext.Restore(initial);
         }
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task RetiringAGrantShouldNotFaultServerDrainAfterTheSessionTerminates(bool disconnect)
+    {
+        await using var server = (SharpLinkServer)SharpLinkServerBuilder.Create()
+            .UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+            .DisableAutomaticServiceRegistration()
+            .UseTcp(0, System.Net.IPAddress.Loopback)
+            .Build();
+        var state = CreateState(static () => { });
+        await using var registration = CreateConnectionRegistration(new ThrowingService("never activated"));
+        try
+        {
+            Ensure(state.MarkReady(null) && state.PreparedBindings.TryInstall(registration, out _), "grant installed");
+            Ensure(state.PreparedBindings.Seal(registration.VersionTarget), "a notice was pending at retirement");
+
+            // The physical session can stop before connection cleanup cancels the worker token.
+            if (disconnect)
+                state.Session.NotifyDisconnected();
+            else
+                state.Session.BeginShutdown();
+            Ensure(!state.Session.IsConnected && !state.ConnectionToken.IsCancellationRequested, "close is still pending");
+            await PublishRetirementAsync(server, state).WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(state.PreparedBindings.TakeInvalidated(new long[ContractBindingWire.BindingLimit]) == 0,
+                "the worker retired the obsolete notice");
+        }
+        finally
+        {
+            await state.CloseAsync();
+        }
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task RetiringAGrantDuringDisconnectPreservesIndependentFlushFailures(bool failFlush)
+    {
+        await using var server = (SharpLinkServer)SharpLinkServerBuilder.Create()
+            .UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+            .DisableAutomaticServiceRegistration()
+            .UseTcp(0, System.Net.IPAddress.Loopback)
+            .Build();
+        var output = new SendPumpPooledFlushTests.ControlledFlushWriter(asynchronousContinuations: true);
+        var state = CreateState(static () => { }, output: output);
+        await using var registration = CreateConnectionRegistration(new ThrowingService("never activated"));
+        var timeout = TimeSpan.FromSeconds(5);
+        try
+        {
+            Ensure(state.MarkReady(null) && state.PreparedBindings.TryInstall(registration, out _), "grant installed");
+            Ensure(state.PreparedBindings.Seal(registration.VersionTarget), "retirement queued a notice");
+            output.Arm();
+            var publishing = PublishRetirementAsync(server, state);
+            await output.Registered.WaitAsync(timeout);
+
+            // Peer disposal wins publication while the transport still owns the notice.
+            state.Session.NotifyDisconnected();
+            var terminal = state.Session.PublishedFailure;
+            Ensure(terminal is SharpLinkException { Code: SharpLinkErrorCode.ConnectionClosed, InnerException: null } &&
+                   output.FlushCancellation.IsCancellationRequested && !state.ConnectionToken.IsCancellationRequested &&
+                   !publishing.IsCompleted, "only the physical session has closed");
+
+            if (failFlush)
+            {
+                var failure = new InvalidOperationException("late binding notice flush failure");
+                output.Fail(failure);
+                var reported = await CaptureFailureAsync(publishing.WaitAsync(timeout));
+                Ensure(reported is SharpLinkException { Code: SharpLinkErrorCode.ConnectionClosed } &&
+                       ReferenceEquals(reported.InnerException, failure), "the worker must report the actual flush fault");
+            }
+            else
+            {
+                output.Fail(new OperationCanceledException(output.FlushCancellation));
+                await publishing.WaitAsync(timeout);
+            }
+            Ensure(ReferenceEquals(terminal, state.Session.PublishedFailure) && output.GetResultCount == 1,
+                "the earlier disconnect remains published and the flush is consumed once");
+        }
+        finally
+        {
+            output.Abort();
+            await state.CloseAsync();
+        }
+    }
+
+    private static Task PublishRetirementAsync(SharpLinkServer server, ServerConnectionState state)
+    {
+        var publish = typeof(SharpLinkServer).GetMethod("PublishBindingRetirementAsync",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        return (Task)publish.Invoke(server, [state])!;
     }
 
     [Test]
@@ -578,14 +671,14 @@ public class ServerConnectionStateTests
     private static ServerConnectionState CreateState(
         Action disconnect,
         CancellationToken serverToken = default,
-        ProtocolV2Capabilities capabilities = ProtocolV2Capabilities.None)
+        ProtocolV2Capabilities capabilities = ProtocolV2Capabilities.None,
+        PipeWriter? output = null)
     {
         var input = new Pipe();
-        var output = new Pipe();
         var transport = RpcSessionTestFixture.Transport(
             Guid.NewGuid().ToString("N"),
             input.Reader,
-            output.Writer,
+            output ?? new Pipe().Writer,
             () =>
             {
                 disconnect();

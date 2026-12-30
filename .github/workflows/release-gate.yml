@@ -99,6 +99,8 @@ jobs:
         run: dotnet test --project test/SharpLink.StreamLoadTest.Tests/SharpLink.StreamLoadTest.Tests.csproj -c Release --no-build
 
       - name: Integration Tests
+        env:
+          SHARPLINK_PORTABLE_PYTHON: ${{ runner.os == 'Windows' && 'python' || 'python3' }}
         # TUnit's timeout caps the entire serial session, not each test.
         run: >-
           dotnet run -c Release --no-build

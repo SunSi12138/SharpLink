@@ -489,7 +489,11 @@ public sealed partial class SharpLinkServerBuilder : IDisposable
                 ServerShutdownPlan.Default,
                 SharpLinkServer.CreateFrameworkTaskSupervisor(logger))
             { UnaryInterceptors = plan.UnaryInterceptors };
-            var server = new SharpLinkServer(composition) { PeerOptions = _peerOptions, SchemaPolicy = _schemaPublication };
+            var server = new SharpLinkServer(composition)
+            {
+                PeerPlan = _peerOptions is null ? null : new(_peerOptions, staticManifests, plan.LoggerFactory),
+                SchemaPolicy = _schemaPublication
+            };
             _peerOptions?.Registry.Attach(server);
             transaction.Commit();
             plan.Resources.MarkTransferred();

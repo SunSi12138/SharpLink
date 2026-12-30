@@ -399,6 +399,8 @@ internal sealed partial class SharpLinkClient
                             CreateConnectionClosedException("Connection closed during handshake binding.", error);
                     }
                 }
+                if (handshakeException is null)
+                    VerifyRequiredHandshakeBindings(session, declarations);
                 if (handshakeException is SharpLinkException { Code: SharpLinkErrorCode.ProtocolViolation })
                     SharpLinkTelemetry.RecordProtocolFailure("client");
                 return handshakeException;

@@ -15,6 +15,7 @@ internal sealed class PendingInputProducer : CancellationTokenSource
     private int _owners = 1;
     private bool _requestPublished;
     internal bool Started { get; set; }
+    internal bool HasOneWaySiblings { get; set; }
     // Generated request writers assign one producer to each input direction 1..count.
     internal int PooledSizedCreditInputCount { get; set; }
     // Read under the live slot's completion gate or the writer's retained ownership.
@@ -92,6 +93,16 @@ internal sealed class PendingInputProducer : CancellationTokenSource
             if (reason != PendingCallCompletionReason.LocalStreamComplete)
                 base.Cancel();
         }
+        catch (Exception failure) { ReportFailure(owner, failure); }
+        finally { Release(); }
+    }
+
+    // The failing writer retains the producer until this task finishes. CancelAsync
+    // sets the token before returning, without waiting on application callbacks that
+    // may themselves depend on the server seeing the upload failure.
+    internal async Task CancelFailedInputAsync(IPendingCallOwner owner)
+    {
+        try { await base.CancelAsync().ConfigureAwait(false); }
         catch (Exception failure) { ReportFailure(owner, failure); }
         finally { Release(); }
     }
