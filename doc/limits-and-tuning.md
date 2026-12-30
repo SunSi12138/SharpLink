@@ -120,6 +120,8 @@ Connection window 不得小于 stream window。窗口过小会增加 WindowUpdat
 
 发送占用归零时，可单独接纳一个超过队列上限的控制帧。Q 低于 32 KiB 时，请求、流数据和回包也保留 4.0 的单帧例外，空队列可接纳一个超过该类额度甚至超过 Q 的合法帧。Q 达到 32 KiB 后，这三类帧超过各自额度就会被拒绝。协议帧长上限始终生效。预留不足以容纳一个完整帧、单个大帧用掉预留或底层传输停滞时，预留无法保证立即发出。
 
+本地消费流数据后，如果发送队列已放不下 `WindowUpdate`，运行时会保留该帧并异步等待入队。每个会话最多允许 `MaxPendingRequestsPerConnection` 个窗口更新等待，单次最多等待 30 秒。这个上限与[输入错误和取消帧的等待上限](calls-and-streaming.md#clientstreaming-与-duplex)分别计算。超过数量或时间限制会关闭会话。上述时间限制只管本地入队，无法保证底层传输在此期间完成写入。
+
 `MaxConcurrentCallsPerConnection` 与 `MaxConcurrentCallsPerServer` 是相互独立的硬边界：调用必须同时取得连接槽位和服务器槽位。两者合法范围均为 `1..1,048,576`，初始值在 `Build()` 时验证并复制；已构建的 Client/Server 不受随后修改原 option 的影响。服务器级默认值固定为 65,536，不再根据逻辑 CPU 数量变化，因此异步等待型调用可以按容量证据显式调高，同时仍保留有界保护。
 
 运行中可通过 [`UpdateCallCapacity(perConnection, perServer)`](control-plane-results.md#live-active-rpc-capacity) [成对发布新的 Server 活跃 RPC 上限](https://github.com/SunSi12138/SharpLink/blob/495535fe2404d0f9811923f5fc4c44eacb7d19cc/src/SharpLink.Server/SharpLinkServer.RuntimeCallCapacity.cs#L5-L21)。同一条已建立连接上的后续调用也按新上限取得槽位，不需要重连。缩容不会中断已获准的调用；任一适用上限已达到或超过时拒绝新调用，随着旧调用完成，两项用量都低于各自上限后，同一连接可继续接纳。见[同一连接 1→3→1 的定向用例](https://github.com/SunSi12138/SharpLink/blob/495535fe2404d0f9811923f5fc4c44eacb7d19cc/test/SharpLink.UnitTests/Server/ServerCallCapacityRuntimeUpdateTests.cs#L61-L98)。

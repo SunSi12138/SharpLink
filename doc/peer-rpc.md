@@ -194,6 +194,8 @@ dialer.UsePeerInboundConcurrency(maxConcurrentCallsPerPeer: 4, maxActivePeers: 1
 
 Peer 端点的 [`MaxSendQueueBytes`](limits-and-tuning.md) 小于 32 KiB 时，两份预留各为总上限的四分之一（向下取整，最多 4 KiB）。小队列为空时仍可单独接纳一个超限帧。预留放不下整帧、单个大帧占满队列或底层写入本身停滞时，其他帧仍需等待。持续同步写入回包时，如果等待中的反向请求无法与这些回包同时放入队列，也无法保证等待时长。应给预期的请求、回包和控制帧留足空间。
 
+短暂拥塞时，消费端可继续返回已读数据，运行时会等待发送额度来发布窗口更新。后续取消要等此前的窗口更新入队。正向和反向会话各自受[窗口更新的等待上限](limits-and-tuning.md)约束，任一方向超限或超时都可能关闭共享连接。
+
 ## 区分调用角色和建连角色
 
 调用指标的 `rpc.side` 仍按本次 RPC 标记发起方和处理方。配置 Peer 的端点在完整采样的调用 Activity 上同时记录 `rpc.side` 和 `rpc.sharplink.transport_role`。后者只取 `dialer` 和 `listener`，不包含设备身份或会话编号。发起反向调用时，监听端是 RPC 客户端。

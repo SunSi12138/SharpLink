@@ -451,6 +451,8 @@ internal sealed partial class ClientConnection :
         if (!PendingCalls.TryGetProducerDeadline(requestId, streamId, out var deadline, out var poolPendingSizedCredit))
             throw new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "The owning RPC call is no longer active.");
 
+        Task? callbacks;
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo failureToRethrow;
         try
         {
             var exactSizeCodec = codec as IRpcSizedCodec<T>;
@@ -487,6 +489,7 @@ internal sealed partial class ClientConnection :
                     SharpLinkErrorCode.DeadlineExceeded,
                     "RPC deadline exceeded before client stream completion.");
             Session.SendClientStreamComplete(requestId, streamId, deadline, _timeProvider, cancellationToken);
+            return;
         }
         catch (Exception exception)
         {
@@ -497,26 +500,32 @@ internal sealed partial class ClientConnection :
             // A token callback can immediately start another upload. Release this
             // stream's active slot before the winning terminal invokes any callbacks.
             Session.CompleteSendStream(requestId, streamId, protocolError);
-            if (await PendingCalls.TryCompletePublishedInputFailureAsync(requestId, exception, streamId)
-                    .ConfigureAwait(false))
-                throw;
+            if (!PendingCalls.TryCompletePublishedInputFailure(requestId, exception, streamId, out callbacks))
+            {
+                // OneWay still owns per-stream tails, including its final discard cleanup.
+                try
+                {
+                    if (!cancellationToken.IsCancellationRequested && Session.IsConnected &&
+                        PendingCalls.Contains(requestId) && !deadline.IsExpired(_timeProvider))
+                        Session.PublishClientStreamError(requestId, streamId, protocolError, deadline, _timeProvider, cancellationToken);
+                }
+                catch
+                {
+                    // A secondary notification failure, including a custom clock
+                    // throwing during arbitration, must not replace the producer fault.
+                }
+                PendingCalls.TryCompletePublishedInputFailure(requestId, exception, failedInput: null, out callbacks);
+            }
 
-            // OneWay still owns per-stream tails, including its final discard cleanup.
-            try
-            {
-                if (!cancellationToken.IsCancellationRequested && Session.IsConnected &&
-                    PendingCalls.Contains(requestId) && !deadline.IsExpired(_timeProvider))
-                    Session.PublishClientStreamError(requestId, streamId, protocolError, deadline, _timeProvider, cancellationToken);
-            }
-            catch
-            {
-                // A secondary notification failure, including a custom clock
-                // throwing during arbitration, must not replace the producer fault.
-            }
-            await PendingCalls.TryCompletePublishedInputFailureAsync(requestId, exception, failedInput: null)
-                .ConfigureAwait(false);
-            throw;
+            // Keep the usual cancellation rethrow synchronous. Only the input
+            // that won the terminal can owe a join with application callbacks.
+            if (callbacks is null || callbacks.IsCompletedSuccessfully)
+                throw;
+            failureToRethrow = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(exception);
         }
+
+        await callbacks.ConfigureAwait(false);
+        failureToRethrow.Throw();
     }
 
     void IPendingCallOwner.OnPendingCallRegistrationSucceeded()

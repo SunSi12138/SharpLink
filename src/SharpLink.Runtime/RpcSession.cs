@@ -515,9 +515,12 @@ internal sealed partial class RpcSession
     {
         var structured = exception as SharpLinkException ??
             new SharpLinkException(SharpLinkErrorCode.ConnectionClosed, "Transport closed.", exception);
-        if (!TryPublishFault(structured, SessionTerminalState.Faulted))
-            return;
+        if (TryPublishFault(structured, SessionTerminalState.Faulted))
+            CompletePublishedFault(structured);
+    }
 
+    private void CompletePublishedFault(SharpLinkException structured)
+    {
         // Release capacity waiters before callbacks, without waking the pump
         // to flush already queued writes before its cancellation token is set.
         Volatile.Read(ref _pump)?.PulseCapacityWaiters();

@@ -13,7 +13,17 @@ public sealed class PeerReentryPressureTests
     [NotInParallel]
     [Arguments(false)]
     [Arguments(true)]
-    public async Task CancelSurvivesOversizedRequestUntilPhysicalFlush(bool reverse)
+    public Task CancelSurvivesOversizedRequestUntilPhysicalFlush(bool reverse)
+        => HoldOversizedRequestAsync(reverse, returnCredit: false);
+
+    [Test]
+    [NotInParallel]
+    [Arguments(false)]
+    [Arguments(true)]
+    public Task ConsumedCreditPrecedesAbandonmentWhileAnotherRequestIsOversized(bool reverse)
+        => HoldOversizedRequestAsync(reverse, returnCredit: true);
+
+    private static async Task HoldOversizedRequestAsync(bool reverse, bool returnCredit)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = guard.Token;
@@ -37,6 +47,15 @@ public sealed class PeerReentryPressureTests
         var wire = reverse ? listener.Wire : dialer.Wire;
         var gate = new Pause(blockRequest: true);
         await UntilAsync(() => pair.Forward.Clean && pair.Reverse.Clean, "idle peer", ct);
+        // A is already streaming when B occupies the entire send budget.
+        var credit = returnCredit ? proxy.CreditAsync(ct).GetAsyncEnumerator() : null;
+        var first = credit?.MoveNextAsync().AsTask();
+        if (first is not null)
+        {
+            await target.CreditReady.Task.WaitAsync(ct);
+            await UntilAsync(() => direction.Client.Session.QueuedSendBytes == 0 &&
+                pair.Forward.Server.Session.QueuedSendBytes == 0, "first request flushed", ct);
+        }
         wire.Arm(gate);
         try
         {
@@ -48,6 +67,15 @@ public sealed class PeerReentryPressureTests
                 var session = direction.Client.Session;
                 Require(session.RuntimeContext.FlowControl.MaxSendQueueBytes == 16 * KiB &&
                     session.QueuedSendBytes >= 20 * KiB, "The oversized request must still own its reservation.");
+                if (credit is not null)
+                {
+                    var held = session.QueuedSendBytes;
+                    target.WriteCredit.TrySetResult();
+                    Require(await first!.WaitAsync(ct) && credit.Current == 123, "Missing stream A item.");
+                    await credit.DisposeAsync().AsTask().WaitAsync(ct);
+                    Require(session.IsConnected && session.QueuedSendBytes == held && gate.Cancels == 0,
+                        "Consumption and abandonment must not close or overbook the blocked session.");
+                }
                 stop.Cancel();
                 try
                 {
@@ -61,8 +89,11 @@ public sealed class PeerReentryPressureTests
             gate.Resume.TrySetResult();
             await UntilAsync(() => Volatile.Read(ref gate.Cancels) > 0, "wire Cancel", ct);
             await UntilAsync(() => pair.Forward.Clean && pair.Reverse.Clean, "remote cancellation", ct);
-            Require(gate.Cancels == 1 && gate.RequestId != 0 && gate.CancelId == gate.RequestId,
-                "Expected one Cancel after the matching request.");
+            Require(gate.Cancels == (returnCredit ? 2 : 1) && gate.RequestId != 0 && gate.RequestCancelled,
+                "Expected one Cancel after each matching request.");
+            if (returnCredit)
+                Require(gate.Updates == 1 && gate.CreditBeforeCancel,
+                    "Stream A's 4-byte WindowUpdate must precede its own Cancel on the physical wire.");
             Require(peer.State == PeerSessionState.Active && await proxy.HopAsync(0, false, false, ct) ==
                 (reverse ? 200 : 100), "The original connection must remain usable.");
         }
@@ -72,7 +103,11 @@ public sealed class PeerReentryPressureTests
             wire.Disarm();
         }
 
-        static void SmallQueue(SharpLinkRuntimeOptions options) => options.FlowControl.MaxSendQueueBytes = 16 * KiB;
+        static void SmallQueue(SharpLinkRuntimeOptions options)
+        {
+            options.FlowControl.MaxSendQueueBytes = 16 * KiB;
+            options.FlowControl.StreamReceiveWindowBytes = sizeof(int);
+        }
     }
 
     [Test]
@@ -318,6 +353,17 @@ public sealed class PeerReentryPressureTests
             finally { await input; }
         }
 
+        internal readonly TaskCompletionSource CreditReady = Signal();
+        internal readonly TaskCompletionSource WriteCredit = Signal();
+
+        public async IAsyncEnumerable<int> CreditAsync([EnumeratorCancellation] CancellationToken ct)
+        {
+            CreditReady.TrySetResult();
+            await WriteCredit.Task.WaitAsync(ct);
+            yield return 123;
+            await Task.Delay(Timeout.Infinite, ct);
+        }
+
         internal readonly TaskCompletionSource Waiting = Signal();
 
         public async IAsyncEnumerable<byte[]> WaitAsync(byte[] payload, [EnumeratorCancellation] CancellationToken ct)
@@ -418,7 +464,10 @@ public sealed class PeerReentryPressureTests
     private sealed class Pause(bool blockRequest = false)
     {
         internal long RequestId;
-        internal long CancelId;
+        private long _creditId;
+        internal bool RequestCancelled;
+        internal bool CreditBeforeCancel;
+        internal int Updates;
         internal int Cancels;
         internal readonly TaskCompletionSource Entered = Signal();
         internal readonly TaskCompletionSource Resume = Signal();
@@ -436,9 +485,19 @@ public sealed class PeerReentryPressureTests
                 RequestId = BinaryPrimitives.ReadInt64LittleEndian(frame[8..]);
                 return Entered.TrySetResult();
             }
+            if (blockRequest && type == ProtocolV2FrameType.WindowUpdate)
+            {
+                Updates++;
+                if (BinaryPrimitives.ReadUInt32LittleEndian(frame[^4..]) == sizeof(int))
+                    _creditId = BinaryPrimitives.ReadInt64LittleEndian(frame[8..]);
+            }
             if (blockRequest && type == ProtocolV2FrameType.Cancel)
             {
-                CancelId = BinaryPrimitives.ReadInt64LittleEndian(frame[8..]);
+                var id = BinaryPrimitives.ReadInt64LittleEndian(frame[8..]);
+                if (id == RequestId)
+                    RequestCancelled = true;
+                else
+                    CreditBeforeCancel = id != 0 && id == _creditId;
                 Interlocked.Increment(ref Cancels);
             }
             switch (type)
@@ -532,4 +591,5 @@ public interface IPeerPressure : IService
     IAsyncEnumerable<byte[]> DuplexAsync(IAsyncEnumerable<byte[]> upload, CancellationToken ct);
     IAsyncEnumerable<byte[]> MirrorAsync(CancellationToken ct);
     IAsyncEnumerable<byte[]> WaitAsync(byte[] payload, CancellationToken ct);
+    IAsyncEnumerable<int> CreditAsync(CancellationToken ct);
 }

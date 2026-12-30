@@ -140,13 +140,44 @@ internal sealed partial class RpcSession
                 out OwnedFrame frame, out bool deferred);
         }
 
-        private readonly struct OrdinaryReplies : IReplyPolicy
+        private struct OrdinaryReplies : IReplyPolicy
         {
+            private const int MaxBurst = 8;
+            private int _burst;
+            private ReplyPrefix _prefix;
+
             public bool TryRead(SendPump pump, ChannelReader<OwnedFrame> reader, bool hasBulk, bool fence,
                 out OwnedFrame frame, out bool deferred)
             {
                 deferred = false;
-                return reader.TryRead(out frame);
+                if (_burst == MaxBurst)
+                {
+                    _burst = 0;
+                    // A hot catalog update uses the request lane even on a
+                    // non-Peer server. Probe it once per burst so that a
+                    // reply-only batch can still continue without flushing.
+                    if (hasBulk || pump._staged?.First is not null || pump._normalQueue.Reader.TryPeek(out _))
+                    {
+                        deferred = !_prefix.Done;
+                        frame = default;
+                        return false;
+                    }
+                }
+                if (!reader.TryRead(out frame))
+                {
+                    _burst = 0;
+                    return false;
+                }
+
+                // Keep the burst across physical flushes. Consuming a bulk
+                // head resets the policy, including the prefix for a new fence.
+                _burst++;
+                if (fence)
+                {
+                    _prefix.Start(pump);
+                    _prefix.Charge(frame.Length);
+                }
+                return true;
             }
         }
 

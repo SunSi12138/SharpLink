@@ -115,18 +115,18 @@ internal sealed partial class OutboundPendingTable
     // that join can finish. OneWay still sends its wire tails on physical writer exit.
     // For a two-way call claim the pending entry before publishing any error tail.
     // Only the winning producer carries its stream ID to the cancellation owner.
-    internal async ValueTask<bool> TryCompletePublishedInputFailureAsync(long id, Exception exception, ushort? failedInput)
+    internal bool TryCompletePublishedInputFailure(
+        long id, Exception exception, ushort? failedInput, out Task? callbacks)
     {
+        callbacks = null;
         List<Exception>? failures = null;
         if (!TryTakeTransportFailure(ref ReadSlot(id), id, out var call, out var expired, ref failures,
                 oneWayInput: failedInput is null))
             return false;
-        var callbacks = CompleteTransportFailureCall(call!,
+        callbacks = CompleteTransportFailureCall(call!,
             expired ? PendingCallCompletionReason.DeadlineExceeded : PendingCallCompletionReason.SendFailure,
             expired ? null : exception, ref failures, expired ? null : failedInput);
         ReportSecondaryFailures(failures);
-        if (callbacks is not null)
-            await callbacks.ConfigureAwait(false);
         return true;
     }
 

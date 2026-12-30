@@ -186,21 +186,34 @@ public sealed class PeerSendIsolationTests
     [Arguments(false, 0)]
     [Arguments(false, 24)]
     [Arguments(true, 24)]
-    public async Task StreamAndFenceAdvanceWhileEveryReplyIsReplaced(bool reversed, int olderReplies)
+    public Task StreamAndFenceAdvanceWhileEveryReplyIsReplaced(bool reversed, int olderReplies)
+        => CheckStreamAndFenceAsync(reversed, olderReplies, ordinary: false);
+
+    [Test]
+    [Arguments(0)]
+    [Arguments(24)]
+    public Task OrdinaryServerStreamAndFenceAdvanceWhileEveryReplyIsReplaced(int olderReplies)
+        => CheckStreamAndFenceAsync(reversed: false, olderReplies, ordinary: true);
+
+    private static async Task CheckStreamAndFenceAsync(bool reversed, int olderReplies, bool ordinary)
     {
         using var guard = new CancellationTokenSource(Limit);
         var ct = guard.Token;
         using var context = Context(4096);
         var output = new Pipe(new PipeOptions(pauseWriterThreshold: 1, resumeWriterThreshold: 1));
-        await using var physical = Physical(context, output.Writer);
-        await using var reverse = Reverse(physical, context);
-        var sender = reversed ? reverse : physical;
+        await using var physical = ordinary ? OrdinaryServer(context, output.Writer) : Physical(context, output.Writer);
+        await using var reverse = ordinary ? null : Reverse(physical, context);
+        var sender = reversed ? reverse! : physical;
         var stream = reversed ? 2 : 1;
         var next = stream + 2;
         const int replies = 96;
         try
         {
-            sender.SendPacket(Frame(context, FrameType.Request, (ulong)stream));
+            // An ordinary server is already serving this output stream. Hold
+            // the writer with an unrelated unary reply instead of a new call.
+            sender.SendPacket(ordinary
+                ? Frame(context, FrameType.Response, 999)
+                : Frame(context, FrameType.Request, (ulong)stream));
             var initial = await output.Reader.ReadAsync(ct);
             sender.SendPacket(Frame(context, FrameType.StreamData, (ulong)stream, 32));
             sender.SendPacket(Frame(context, FrameType.StreamComplete, (ulong)stream, 32));
@@ -253,7 +266,7 @@ public sealed class PeerSendIsolationTests
             await fence;
             await sender.FlushSendQueueAsync(ct);
             Require(seen == replies && streamFrames == 2 && advanced);
-            Require(physical.QueuedSendBytes == 0 && reverse.QueuedSendBytes == 0);
+            Require(physical.QueuedSendBytes == 0 && (reverse is null || reverse.QueuedSendBytes == 0));
         }
         finally { await output.Reader.CompleteAsync(); }
 
@@ -265,21 +278,68 @@ public sealed class PeerSendIsolationTests
     }
 
     [Test]
-    public async Task ReverseRequestGetsATurnUnderContinuousPhysicalReplies()
+    public async Task OrdinaryServerFailedFlushSettlesEveryReplyAndFenceAcrossBursts()
+    {
+        using var guard = new CancellationTokenSource(Limit);
+        using var context = Context(4096);
+        var output = new Pipe();
+        var gate = new GatePipeWriter(output.Writer) { FailOnRelease = true };
+        await using var session = OrdinaryServer(context, gate);
+        var sends = new List<Task>();
+        try
+        {
+            sends.Add(session.SendPacketAndFlushAsync(Frame(context, FrameType.Response, 1)).AsTask());
+            await gate.FirstFlushEntered.Task.WaitAsync(guard.Token);
+            for (ulong id = 3; id <= 49; id += 2)
+                sends.Add(session.SendPacketAndFlushAsync(Frame(context, FrameType.Response, id)).AsTask());
+            sends.Add(session.FlushSendQueueAsync().AsTask());
+        }
+        finally { gate.Release(); }
+
+        foreach (var send in sends)
+        {
+            try { await send.WaitAsync(guard.Token); }
+            catch (SharpLinkException) { continue; }
+            throw new InvalidOperationException("A failed flush was reported as successful.");
+        }
+        Require(session.QueuedSendBytes == 0);
+        await output.Reader.CompleteAsync();
+    }
+
+    private static RpcSession OrdinaryServer(SharpLinkRuntimeContext context, PipeWriter output)
+        => RpcSessionTestFixture.CreateSessionOverTestTransport("ordinary-send", PipeReader.Create(Stream.Null),
+            output, RpcSessionTestFixture.ServerOptions(context));
+
+    [Test]
+    public Task ReverseRequestGetsATurnUnderContinuousPhysicalReplies()
+        => CheckRequestLaneAsync(ordinary: false);
+
+    [Test]
+    public Task OrdinaryServerPublishesUpdatedManifestUnderContinuousReplies()
+        => CheckRequestLaneAsync(ordinary: true);
+
+    private static async Task CheckRequestLaneAsync(bool ordinary)
     {
         using var guard = new CancellationTokenSource(Limit);
         var ct = guard.Token;
         using var context = Context(4096);
         var output = new Pipe(new PipeOptions(pauseWriterThreshold: 1, resumeWriterThreshold: 1));
-        await using var physical = Physical(context, output.Writer);
-        await using var reverse = Reverse(physical, context);
+        await using var physical = ordinary ? OrdinaryServer(context, output.Writer) : Physical(context, output.Writer);
+        await using var reverse = ordinary ? null : Reverse(physical, context);
         try
         {
-            physical.SendPacket(Frame(context, FrameType.Request, 1));
+            physical.SendPacket(Frame(context, ordinary ? FrameType.Response : FrameType.Request, 1));
             var initial = await output.Reader.ReadAsync(ct);
-            reverse.SendPacket(Frame(context, FrameType.Request, 2));
-            while (physical.QueuedSendBytes != 128)
-                await Task.Delay(1, ct);
+            if (reverse is null)
+            {
+                physical.SendContractManifest(new ProtocolV2ContractManifest(2, []));
+            }
+            else
+            {
+                reverse.SendPacket(Frame(context, FrameType.Request, 2));
+                while (physical.QueuedSendBytes != 128)
+                    await Task.Delay(1, ct);
+            }
             physical.SendPacket(Frame(context, FrameType.Response, 3));
             output.Reader.AdvanceTo(initial.Buffer.End);
 
@@ -297,13 +357,17 @@ public sealed class PeerSendIsolationTests
                             physical.SendPacket(Frame(context, FrameType.Response, (ulong)(3 + 2 * seen)));
                     }
                     else
-                        Require(type == FrameType.Request && id == 2 && seen is > 0 and <= 8);
+                    {
+                        Require(seen is > 0 and <= 8);
+                        Require(ordinary ? type == FrameType.ContractManifest && id == 0 : type == FrameType.Request && id == 2);
+                    }
                 }
                 finally { output.Reader.AdvanceTo(read.Buffer.End); }
             }
-            await reverse.FlushSendQueueAsync(ct);
+            if (reverse is not null)
+                await reverse.FlushSendQueueAsync(ct);
             await physical.FlushSendQueueAsync(ct);
-            Require(seen == 16 && physical.QueuedSendBytes == 0 && reverse.QueuedSendBytes == 0);
+            Require(seen == 16 && physical.QueuedSendBytes == 0 && (reverse is null || reverse.QueuedSendBytes == 0));
         }
         finally { await output.Reader.CompleteAsync(); }
     }

@@ -10,6 +10,56 @@ public sealed class SmallSendQueueReserveTests
     private static readonly TimeSpan Bound = TimeSpan.FromSeconds(10);
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task WaitingCreditReturnsItsWriterOnceOnStopOrTimeout(bool timeout)
+    {
+        var clock = new ManualTimeProvider();
+        await using var fixture = new Fixture(42, peer: false, clock);
+        var session = fixture.Session;
+        session.SendPacket(fixture.Frame(FrameType.Request, 1, 64));
+        await fixture.Gate.FirstFlushEntered.Task.WaitAsync(Bound);
+        var update = new SendPumpPooledFlushTests.CountingFrame();
+        using (update.BeginPacketScope(FrameType.WindowUpdate, ProtocolV2FrameFlags.None, 1))
+            ProtocolV2PayloadCodec.WriteWindowUpdate(update, new ProtocolV2WindowUpdate(0, 4));
+        var disconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        session.OnDisconnected += _ => disconnected.TrySetResult();
+        session.SendStreamControl(update, FrameType.WindowUpdate);
+        var drain = session.CaptureBackpressuredSendDrain();
+        Require(!drain.IsCompleted && session.IsConnected && update.ReturnCount == 0);
+        if (timeout)
+        {
+            clock.Advance(TimeSpan.FromSeconds(30));
+            await disconnected.Task.WaitAsync(Bound);
+        }
+        await session.DisposeAsync().AsTask().WaitAsync(Bound);
+        await drain.WaitAsync(Bound);
+        Require(update.ReturnCount == 1 && session.QueuedSendBytes == 0 && clock.ActiveTimerCount == 0);
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ShorterCancelCannotPassWaitingWindowUpdate(bool peer)
+    {
+        // The first refund admits a 24-byte Ping, leaving 18 bytes. A Cancel
+        // fits immediately while the earlier 22-byte credit still cannot.
+        await using var fixture = new Fixture(42, peer);
+        var session = fixture.Session;
+        session.SendPacket(fixture.Frame(FrameType.Request, 1, 64));
+        await fixture.Gate.FirstFlushEntered.Task.WaitAsync(Bound);
+        var ping = session.SendPingWithBackpressureAsync().AsTask();
+        session.SendWindowUpdate(1, 0, 4);
+        var cancel = session.EnqueueCancel(1, ProtocolV2CancelReason.ConsumerAbandoned);
+        Require(cancel is { IsCompleted: false } && session.IsConnected && session.QueuedSendBytes == 64);
+        fixture.Gate.Release();
+        await Task.WhenAll(ping, cancel!).WaitAsync(Bound);
+        await session.FlushSendQueueAsync().AsTask().WaitAsync(Bound);
+        Require(session.IsConnected && session.QueuedSendBytes == 0);
+        Require(await fixture.ReadAsync() is [FrameType.Request, FrameType.Ping, FrameType.WindowUpdate, FrameType.Cancel]);
+    }
+
+    [Test]
     [Arguments(256, false, 32)]
     [Arguments(256, true, 64)]
     [Arguments(1024, false, 128)]
@@ -123,9 +173,9 @@ public sealed class SmallSendQueueReserveTests
         internal RpcSession Session { get; }
         internal GatePipeWriter Gate { get; }
 
-        internal Fixture(int bytes, bool peer)
+        internal Fixture(int bytes, bool peer, TimeProvider? clock = null)
         {
-            _context = new SharpLinkRuntimeContextBuilder().Configure(options =>
+            _context = new SharpLinkRuntimeContextBuilder().UseTimeProvider(clock ?? TimeProvider.System).Configure(options =>
             {
                 options.PerformanceProfile = SharpLinkPerformanceProfile.LowLatency;
                 options.FlowControl.MaxSendQueueBytes = bytes;

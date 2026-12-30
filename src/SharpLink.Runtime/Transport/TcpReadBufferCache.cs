@@ -9,6 +9,10 @@ internal sealed class TcpReadBufferCache
     internal static readonly TcpReadBufferCache Shared = new();
 
     private readonly Slot[] _slots = new Slot[Capacity];
+    private readonly ArrayPool<byte> _arrays;
+
+    internal TcpReadBufferCache(ArrayPool<byte>? arrays = null)
+        => _arrays = arrays ?? ArrayPool<byte>.Shared;
 
     internal PipeReader CreateReader(Stream stream, MemoryPool<byte>? pool = null)
         => PipeReader.Create(stream, new StreamPipeReaderOptions(
@@ -27,10 +31,19 @@ internal sealed class TcpReadBufferCache
                 return block;
             }
         }
-        return new Block(reader);
+        return new Block(reader, _arrays);
     }
 
     private void Return(Block block)
+    {
+        // A single large frame can span more segments than the idle cache
+        // holds. Recycle that excess without increasing our retention limit.
+        if (block.Buffer.Length == StreamTransportConnection.ReadBufferBytes && TryCache(block))
+            return;
+        _arrays.Return(block.Buffer, clearArray: true);
+    }
+
+    private bool TryCache(Block block)
     {
         var home = Thread.GetCurrentProcessorId();
         for (var i = 0; i < Capacity; i++)
@@ -38,8 +51,9 @@ internal sealed class TcpReadBufferCache
             ref var slot = ref _slots[(home + i) & (Capacity - 1)].Value;
             // A successful exchange transfers ownership immediately.
             if (Volatile.Read(ref slot) is null && Interlocked.CompareExchange(ref slot, block, null) is null)
-                return;
+                return true;
         }
+        return false;
     }
 
     [StructLayout(LayoutKind.Explicit, Size = 64)]
@@ -67,12 +81,21 @@ internal sealed class TcpReadBufferCache
         protected override void Dispose(bool disposing) { }
     }
 
-    private sealed class Block(ReadPool reader) : IMemoryOwner<byte>
+    private sealed class Block : IMemoryOwner<byte>
     {
-        private readonly byte[] _buffer = new byte[StreamTransportConnection.ReadBufferBytes];
-        private ReadPool _reader = reader;
+        private ReadPool _reader;
+        internal readonly byte[] Buffer;
 
-        public Memory<byte> Memory => _buffer;
+        internal Block(ReadPool reader, ArrayPool<byte> arrays)
+        {
+            _reader = reader;
+            Buffer = arrays.Rent(StreamTransportConnection.ReadBufferBytes);
+            // Even the unused part of a rented array can be observed through
+            // MemoryMarshal.TryGetArray on a short read.
+            Buffer.AsSpan().Clear();
+        }
+
+        public Memory<byte> Memory => Buffer.AsMemory(0, StreamTransportConnection.ReadBufferBytes);
 
         internal void Assign(ReadPool next)
         {
@@ -81,7 +104,7 @@ internal sealed class TcpReadBufferCache
             if (ReferenceEquals(_reader, next))
                 return;
 
-            _buffer.AsSpan().Clear();
+            Buffer.AsSpan().Clear();
             _reader = next;
         }
 

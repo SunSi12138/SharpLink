@@ -8,6 +8,7 @@ public partial class ClientStreamProducerDeadlineTests
 {
     [Test]
     [Arguments("ordinary")]
+    [Arguments("callback")]
     [Arguments("oversized")]
     [Arguments("reentrant")]
     public async Task PublishedProducerFailureOrdersOneCancelAfterTheInputError(string scenario)
@@ -56,7 +57,29 @@ public partial class ClientStreamProducerDeadlineTests
                 }),
                 _ => new InvalidOperationException("input disposal failed")
             };
-            producer.Release.TrySetException(error);
+            if (scenario == "callback")
+            {
+                var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var release = new ManualResetEventSlim();
+                using var registration = admission.ProducerToken.Register(() =>
+                {
+                    entered.TrySetResult();
+                    release.Wait(ct);
+                });
+                try
+                {
+                    producer.Release.TrySetException(error);
+                    await entered.Task.WaitAsync(ct);
+                    Ensure(ReferenceEquals(await CaptureDisposalFailureAsync(outcome), error),
+                        "the call should report its failure while the producer callback is blocked");
+                    Ensure(!send.IsCompleted, "the failing writer must join its producer callback");
+                }
+                finally { release.Set(); }
+            }
+            else
+            {
+                producer.Release.TrySetException(error);
+            }
             Ensure(ReferenceEquals(await CaptureDisposalFailureAsync(send), error), "lost the sink failure");
             // As in the generated runner, offer the writer failure to the original slot.
             table.TryComplete(id, PendingCallCompletionReason.SendFailure, error);

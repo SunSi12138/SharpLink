@@ -27,11 +27,56 @@ public sealed class TcpReadBufferCacheTests
     [Test]
     public async Task SimultaneousSegmentsAreDistinctAndOnlyOneCachefulSurvivesABurst()
     {
-        var cache = new TcpReadBufferCache();
+        var arrays = new TrackingPool();
+        var cache = new TcpReadBufferCache(arrays);
         var first = await BurstAsync(cache);
+        Ensure(arrays.Returned == 8, "a full cache did not return all excess segments to the pool");
         var second = await BurstAsync(cache);
         first.IntersectWith(second);
         Ensure(first.Count == TcpReadBufferCache.Capacity, "the idle cache lost blocks or exceeded its bound");
+        Ensure(arrays.Returned == 16, "excess segments were not returned on a later burst");
+    }
+
+    [Test]
+    public async Task LargerPoolArraysExposeOnlyOneCleanSegmentAndBypassTheIdleCache()
+    {
+        var size = StreamTransportConnection.ReadBufferBytes;
+        var arrays = new TrackingPool(extraBytes: size);
+        var cache = new TcpReadBufferCache(arrays);
+        using var stream = new MemoryStream(new byte[size + 1]);
+        var reader = cache.CreateReader(stream);
+        try
+        {
+            var result = await reader.ReadAsync();
+            Ensure(result.Buffer.Length == size &&
+                MemoryMarshal.TryGetArray(result.Buffer.First, out var segment) &&
+                segment.Array is { } array && array.Length == 2 * size &&
+                array.AsSpan(size).IndexOfAnyExcept((byte)0) < 0,
+                "the reader exposed pool contents or exceeded the configured segment size");
+            reader.AdvanceTo(result.Buffer.End);
+        }
+        finally { await reader.CompleteAsync(); }
+        Ensure(arrays.Returned == 1, "a larger array exceeded the idle storage budget");
+    }
+
+    private sealed class TrackingPool(int extraBytes = 0) : ArrayPool<byte>
+    {
+        private int _returned;
+        internal int Returned => Volatile.Read(ref _returned);
+
+        public override byte[] Rent(int minimumLength)
+        {
+            var array = new byte[minimumLength + extraBytes];
+            Array.Fill(array, (byte)0x7a);
+            return array;
+        }
+
+        public override void Return(byte[] array, bool clearArray = false)
+        {
+            Ensure(clearArray, "a TCP payload was returned to the shared pool without clearing");
+            Array.Clear(array);
+            Interlocked.Increment(ref _returned);
+        }
     }
 
     [Test]

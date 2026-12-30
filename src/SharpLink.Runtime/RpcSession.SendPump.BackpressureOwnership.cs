@@ -265,14 +265,41 @@ internal sealed partial class RpcSession
                 pending.TrySetResult(pending.Accepted ? SendEnqueueResult.Accepted : SendEnqueueResult.Closed);
         }
 
+        // A delayed credit and the Cancels behind it can own writers and
+        // timers before capacity registration. Join their exact snapshot too.
+        private HashSet<Task>? _creditAdmissions;
+
+        internal bool TryBeginControlAdmission(Task admission)
+        {
+            lock (_admissionGate)
+            {
+                if (RejectingCapacity)
+                    return false;
+                (_creditAdmissions ??= []).Add(admission);
+                return true;
+            }
+        }
+
+        internal void EndControlAdmission(Task admission)
+        {
+            lock (_admissionGate)
+            {
+                if (_creditAdmissions!.Remove(admission) && _creditAdmissions.Count == 0)
+                    _creditAdmissions = null;
+            }
+        }
+
         internal Task CaptureBackpressuredSendDrain()
         {
             lock (_admissionGate)
             {
-                if (_pumpLifetime is not PendingEnqueueQueue queue)
+                var queue = _pumpLifetime as PendingEnqueueQueue;
+                if (queue is null && _creditAdmissions is null)
                     return Task.CompletedTask;
                 var completions = new List<Task>();
-                for (var pending = queue.Head; pending is not null; pending = pending.Next)
+                if (_creditAdmissions is not null)
+                    completions.AddRange(_creditAdmissions);
+                for (var pending = queue?.Head; pending is not null; pending = pending.Next)
                     completions.Add(pending.Task);
                 return ObserveEnqueueCompletionAsync(Task.WhenAll(completions));
             }
