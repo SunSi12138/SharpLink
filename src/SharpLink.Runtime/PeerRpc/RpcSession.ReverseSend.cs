@@ -40,7 +40,7 @@ internal sealed partial class RpcSession
                         replies.Reader.TryRead(out var response))
                         reply.Begin(response);
 
-                    if (normal.Free && TryReadReverseNormal(control.Free && reply.Free, out var frame))
+                    if (normal.Free && TryReadReverseNormal(control, reply.Free, out var frame))
                         normal.Begin(frame);
 
                     // New producers and physical receipts signal the same latch.
@@ -78,7 +78,7 @@ internal sealed partial class RpcSession
             return TryReadProgress(forwarding, out control);
         }
 
-        private bool TryReadReverseNormal(bool siblingsIdle, out OwnedFrame frame)
+        private bool TryReadReverseNormal(ForwardSlot control, bool replyIdle, out OwnedFrame frame)
         {
             frame = default;
             if (_staged?.First?.Value.IsOrderedCancel == true)
@@ -88,7 +88,13 @@ internal sealed partial class RpcSession
             var bulk = Volatile.Read(ref _bulkQueue);
             OwnedFrame head = default;
             var hasBulk = bulk is not null && bulk.Reader.TryPeek(out head);
-            if (TryReadRequest(out frame))
+            // Continuously pairing a new request with the previous Cancel
+            // can keep both the progress FIFO and the control slot busy.
+            // Let that Cancel flush before sampling or yielding this turn.
+            if (hasBulk && !control.Free && _requestBytesBeforeBulk <= 0 && control.Current.IsOrderedCancel)
+                return false;
+            var siblingsIdle = control.Free && replyIdle;
+            if (hasBulk ? TryReadRequestBeforeBulk(siblingsIdle, out frame) : TryReadRequest(out frame))
                 return true;
             if (!hasBulk)
                 return false;
@@ -97,7 +103,7 @@ internal sealed partial class RpcSession
             if (head.Length == 0 && (!siblingsIdle || HasProgressFrames() ||
                 Volatile.Read(ref _responseQueue)?.Reader.TryPeek(out _) == true))
                 return false;
-            return bulk!.Reader.TryRead(out frame);
+            return TakeBulkHead(bulk!, out frame);
         }
 
         private sealed class ForwardSlot(SendPump pump, RpcSession physical, CancellationToken cancellation)

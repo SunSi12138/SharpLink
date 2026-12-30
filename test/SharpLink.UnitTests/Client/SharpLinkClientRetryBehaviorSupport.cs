@@ -21,7 +21,7 @@ internal static class SharpLinkClientRetryBehaviorSupport
             if (requestTimeout is { } timeout)
                 builder.UseRequestTimeout(timeout);
             if (policy is not null)
-                builder.UseRetry(policy);
+                builder.UseRetryPolicy(policy);
         });
     }
 

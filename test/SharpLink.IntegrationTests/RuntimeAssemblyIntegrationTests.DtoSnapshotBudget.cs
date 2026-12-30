@@ -59,7 +59,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 var type = assembly.GetType("SharpLink.AotSmoke.ConcreteCodecSmallPayload", true)!;
                 var factory = registration.Manifest.Codecs.Concat(registration.Manifest.ContractCodecs)
                     .First(candidate => candidate.TargetType == type);
-                var hostProvider = RpcGeneratedCodecResolver.GetProvider(context, typeof(ISnapshotUpload));
+                var hostProvider = RpcGeneratedCodecResolver.GetProvider(context, typeof(ISnapshotUpload).Assembly);
                 Ensure(!ReferenceEquals(hostProvider, context.Codecs), "Missing host manifest provider");
                 foreach (var foreign in new[] { context.Codecs, hostProvider })
                 {
@@ -190,7 +190,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     {
         using var context = new SharpLinkRuntimeContextBuilder()
             .Configure(options => options.MaxPooledDtoSnapshotBytes = budget).Build();
-        var provider = RpcGeneratedCodecResolver.GetProvider(context, typeof(ISnapshotUpload));
+        var provider = RpcGeneratedCodecResolver.GetProvider(context, typeof(ISnapshotUpload).Assembly);
         var sized = (IRpcSizedCodec<PreReserveSplitRuns>)provider.GetCodec<PreReserveSplitRuns>();
         IRpcSizedCodecSnapshot? previous = null;
         for (var i = 0; i < 2; i++)

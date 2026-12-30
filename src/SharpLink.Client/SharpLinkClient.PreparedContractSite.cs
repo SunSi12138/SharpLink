@@ -173,28 +173,6 @@ internal sealed partial class SharpLinkClient
         }
     }
 
-    internal sealed class PrepareOperation(ClientConnection? connection, ObservedVersionTarget? observation,
-        ClientConnection[]? cohort, object? manifest)
-    {
-        internal ClientConnection? FixedConnection { get; } = connection;
-        // FixedConnection is null for a normal pin. Record the leader's actual
-        // choice before Bind so later callers can distinguish retired work.
-        internal ClientConnection? SelectedConnection;
-        internal bool FullyRetired => Cohort is { } peers
-            ? Array.TrueForAll(peers, static peer => !peer.CanAcceptCalls)
-            : Volatile.Read(ref SelectedConnection) is { CanAcceptCalls: false };
-        internal bool LostMember => Cohort is { } peers
-            ? Array.Exists(peers, static peer => !peer.CanAcceptCalls)
-            : FullyRetired;
-        internal ObservedVersionTarget? Observation { get; } = observation;
-        internal ClientConnection[]? Cohort { get; } = cohort;
-        internal bool MatchesSnapshot(ClientConnection[] peers, object snapshot) =>
-            ReferenceEquals(manifest, snapshot) && Cohort is { } members && members.Length == peers.Length &&
-            Array.TrueForAll(peers, peer => Array.IndexOf(members, peer) >= 0);
-        internal TaskCompletionSource<PreparedBindingSite> Completion { get; } =
-            new(TaskCreationOptions.RunContinuationsAsynchronously);
-    }
-
     internal partial class PreparedContractSite : IRpcContractChannel
     {
         private readonly SharpLinkClient _client;
@@ -279,6 +257,8 @@ internal sealed partial class SharpLinkClient
             try
             {
                 var clock = _client._runtimeContext.TimeProvider;
+                List<RejectedBinding>? rejected = null;
+                var reselectedPin = false;
                 while (true)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -310,7 +290,8 @@ internal sealed partial class SharpLinkClient
                         else
                         {
                             operation = _preparation.InFlight = new PrepareOperation(connection, observed, cohort,
-                                cohort is null ? null : Volatile.Read(ref _client._remoteContractManifestSnapshot));
+                                cohort is null ? null : Volatile.Read(ref _client._remoteContractManifestSnapshot))
+                            { Rejections = rejected };
                             start = true;
                         }
                     }
@@ -337,14 +318,31 @@ internal sealed partial class SharpLinkClient
                         prepared = await completion.ConfigureAwait(false);
                     }
                     catch (TimeoutException) { throw CreateDeadlineExceededException(); }
+                    catch (SharpLinkException error) when (forCall && !start && cohort is null &&
+                        rejected is null && operation.Cohort is not null && operation.Completion.Task.IsFaulted &&
+                        operation.Rejections is { } failures && ReferenceEquals(error, failures[0].Error) &&
+                        IsMemberRejection(error))
+                    {
+                        // The cohort rolled back before this pin could select a peer.
+                        // Carry every failed Bind into one independent selection.
+                        rejected = failures;
+                        continue;
+                    }
                     catch (Exception error) when (forCall && operation.LostMember &&
                         IsRetirementFailure(error, cancellationToken) &&
-                        (cohort is not null || !start && (WaitForReconnect || _client.ReadyConnectionCount != 0)))
+                        (cohort is not null || !start || !WaitForReconnect))
                     {
                         // Rollback has released the shared peers. A call that was
                         // already waiting at retirement needs a fresh selection.
                         // Never wait for a future connection or reset the deadline here.
-                        if (cohort is not null && Array.Exists(cohort, static peer => !peer.CanAcceptCalls))
+                        if (cohort is null && !WaitForReconnect)
+                        {
+                            if (reselectedPin || !Array.Exists(_client.CaptureReadyPreparationConnections(),
+                                static peer => peer.CanAcceptCalls))
+                                throw;
+                            reselectedPin = true;
+                        }
+                        else if (cohort is not null && Array.Exists(cohort, static peer => !peer.CanAcceptCalls))
                         {
                             cohort = _client.CaptureReadyPreparationConnections();
                             ValidateCohortSize(cohort.Length);
@@ -436,9 +434,9 @@ internal sealed partial class SharpLinkClient
                 using var budget = CancellationTokenSource.CreateLinkedTokenSource(timerToken, _client._shutdownCts.Token);
                 var ct = budget.Token;
                 EnsureLocalReady();
-                if (operation.Cohort is { } cohort)
+                if (operation.Cohort is not null)
                 {
-                    ready = await PrepareCohortAsync(cohort, deadline, ct).ConfigureAwait(false);
+                    ready = await PrepareCohortAsync(operation, deadline, ct).ConfigureAwait(false);
                 }
                 else
                 {
@@ -446,6 +444,8 @@ internal sealed partial class SharpLinkClient
                         _client.SelectPreparationConnection();
                     Volatile.Write(ref operation.SelectedConnection, connection);
                     var route = operation.Observation is null ? FindExistingRoute(connection) : null;
+                    if (route is null)
+                        operation.ThrowIfRejected(connection);
                     route ??= await PreparePhysicalAsync(connection, operation.Observation, deadline, ct).ConfigureAwait(false);
                     ready = new PreparedBindingSite(route);
                 }
@@ -473,14 +473,16 @@ internal sealed partial class SharpLinkClient
             // A session can outlive the last schema view. Reuse only the full
             // schema grant of that owner. A handshake may cover fewer methods.
             if (UsesSchemaGrant)
-                return connection.Session.FindSchemaRoute(_registration.Descriptor.ContractId, _hash) is { } schema
+                return connection.Session.FindSchemaRoute(_registration.Descriptor.ContractId, _hash) is { } schema &&
+                    !schema.CanaryOwner.IsEmpty
                     ? new PreparedRoute(connection, schema, schema.Acknowledgement) : null;
             return connection.Session.TryCaptureHandshakeRoute(_registration.Descriptor.ContractId, _hash, out var route)
                 ? new PreparedRoute(connection, route, route.Acknowledgement) : null;
         }
 
-        private async Task<PreparedBindingSite> PrepareCohortAsync(ClientConnection[] peers, RpcDeadline deadline, CancellationToken ct)
+        private async Task<PreparedBindingSite> PrepareCohortAsync(PrepareOperation operation, RpcDeadline deadline, CancellationToken ct)
         {
+            var peers = operation.Cohort!;
             var routes = new PreparedRoute[peers.Length];
             var missing = new List<int>();
             var batchFixedPool = _client._cluster is null && peers.Length > 1;
@@ -496,10 +498,13 @@ internal sealed partial class SharpLinkClient
                     }
                     missing.Add(i);
                     if (!batchFixedPool)
-                        routes[i] = await PreparePhysicalAsync(peers[i], null, deadline, ct).ConfigureAwait(false);
+                    {
+                        try { routes[i] = await PreparePhysicalAsync(peers[i], null, deadline, ct).ConfigureAwait(false); }
+                        catch (Exception error) { operation.RecordRejection(i, error); throw; }
+                    }
                 }
                 if (batchFixedPool && missing.Count > 0)
-                    await PrepareFixedPoolAsync(peers, routes, missing, deadline, ct).ConfigureAwait(false);
+                    await PrepareFixedPoolAsync(operation, routes, missing, deadline, ct).ConfigureAwait(false);
                 EnsureLocalReady();
                 ct.ThrowIfCancellationRequested();
                 if (deadline.IsExpired(_client._runtimeContext.TimeProvider))
@@ -517,14 +522,15 @@ internal sealed partial class SharpLinkClient
             }
         }
 
-        private async ValueTask PrepareFixedPoolAsync(ClientConnection[] peers, PreparedRoute[] routes,
+        private async ValueTask PrepareFixedPoolAsync(PrepareOperation operation, PreparedRoute[] routes,
             List<int> missing, RpcDeadline deadline, CancellationToken ct)
         {
             const int maxParallelBindings = 8;
             if (missing.Count == 1)
             {
                 var i = missing[0];
-                routes[i] = await PreparePhysicalAsync(peers[i], null, deadline, ct).ConfigureAwait(false);
+                try { routes[i] = await PreparePhysicalAsync(operation.Cohort![i], null, deadline, ct).ConfigureAwait(false); }
+                catch (Exception error) { operation.RecordRejection(i, error); throw; }
                 return;
             }
 
@@ -537,18 +543,18 @@ internal sealed partial class SharpLinkClient
 
                 var count = Math.Min(batch.Length, missing.Count - start);
                 for (var j = 0; j < count; j++)
-                    batch[j] = PreparePhysicalAsync(peers[missing[start + j]], null, deadline, ct).AsTask();
+                    batch[j] = PreparePhysicalAsync(operation.Cohort![missing[start + j]], null, deadline, ct).AsTask();
 
                 // Drain every started Bind before rollback. Canceling a sibling mid-send
                 // would retire its Session. Keep the first failure in snapshot order.
-                Exception? failure = null;
                 for (var j = 0; j < count; j++)
                 {
-                    try { routes[missing[start + j]] = await batch[j].ConfigureAwait(false); }
-                    catch (Exception error) { failure ??= error; }
+                    var i = missing[start + j];
+                    try { routes[i] = await batch[j].ConfigureAwait(false); }
+                    catch (Exception error) { operation.RecordRejection(i, error); }
                 }
-                if (failure is not null)
-                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
+                if (operation.Rejections is { } failures)
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failures[0].Error);
             }
         }
 

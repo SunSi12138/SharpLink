@@ -25,10 +25,11 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var proxy = await PrepareGeneratedServiceAsync(harness.Client, plugin.ContractType);
         var module = GetDynamicModule(harness.Client, plugin.ContractAssembly);
         var output = new DisposingTypedOutput(cut, clock, resume);
-        harness.Client.TypedInterceptors.Add(SharpLinkInterceptorRegistration.Around<int, IAsyncEnumerable<int>>(
+        var registry = ((ISharpLinkTypedInterceptorRegistryProvider)harness.Client).TypedInterceptors;
+        registry.Add(SharpLinkInterceptorRegistration.Around<int, IAsyncEnumerable<int>>(
             (_, _, _) => ValueTask.FromResult<IAsyncEnumerable<int>>(output)));
         if (cut == "messages")
-            harness.Client.TypedInterceptors.Add(SharpLinkInterceptorRegistration.ResponseMessages<int>(static (item, _) => item));
+            registry.Add(SharpLinkInterceptorRegistration.ResponseMessages<int>(static (item, _) => item));
 
         var cancel = cut == "cancel";
         var method = cancel ? "ServerStreamAsync" : "TimedServerStreamAsync";

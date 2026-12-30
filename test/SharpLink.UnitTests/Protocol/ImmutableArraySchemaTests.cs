@@ -1,6 +1,6 @@
 using System.Text.Json;
 using SharpLink.Schema;
-using K = SharpLink.Abstractions.SchemaTypeKind;
+using K = SharpLink.Schema.SchemaTypeKind;
 
 namespace SharpLink.UnitTests.Protocol;
 

@@ -293,6 +293,28 @@ public sealed partial class JsonRpcGatewayTests
         Check(Error(data) == -32001);
     }
 
+    private static async Task CheckCallbackIdsAcrossSessionsAsync(
+        ClientWebSocket first, ClientWebSocket second, CancellationToken token)
+    {
+        // Both clients reuse the same request ID and each has one pending callback slot.
+        var firstId = await StartCallbackAsync(first);
+        var secondId = await StartCallbackAsync(second);
+        Check(firstId == "s:1" && secondId == "s:2");
+
+        await ReplyAsync(second, secondId, "17", token);
+        Check((await ReceiveAsync(second, token)).GetProperty("result").GetInt32() == 17);
+        await ReplyAsync(first, firstId, "42", token);
+        Check((await ReceiveAsync(first, token)).GetProperty("result").GetInt32() == 42);
+
+        async Task<string> StartCallbackAsync(ClientWebSocket socket)
+        {
+            await SendAsync(socket, """{"jsonrpc":"2.0","id":3,"method":"IJsonGateway.CallbackAsync"}""", token);
+            var callback = await ReceiveAsync(socket, token);
+            Check(callback.GetProperty("method").ValueEquals("Client.Apply"));
+            return CallbackId(callback);
+        }
+    }
+
     private static async Task CheckPendingCallbackLimitAsync(ClientWebSocket socket, CancellationToken token)
     {
         const string callback = """{"jsonrpc":"2.0","id":11,"method":"IJsonGateway.CallbackAsync"}""";

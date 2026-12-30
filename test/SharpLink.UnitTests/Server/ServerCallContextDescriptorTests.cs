@@ -9,6 +9,23 @@ namespace SharpLink.UnitTests.Server;
 public partial class SharpLinkServerInvocationTests
 {
     [Test]
+    public async Task StubCannotPublishAMatchingMethodIdWithDifferentInvocationFacts()
+    {
+        var declared = new RpcMethodDescriptor(81, 17, RpcMethodKind.Unary, true, false, false, null);
+        foreach (var actual in new[] { declared with { ContractId = 82 }, declared with { SupportsCancellation = true } })
+        {
+            var stub = new CallContextCountingStub(actual, found: true);
+            await using var registration = ServiceRegistration.CreateSingleton(
+                typeof(object), stub, new object(), ownsService: false);
+            var rejected = false;
+            try { PreparedServerDispatchFixture.PrepareRegistration(registration, declared); }
+            catch (InvalidOperationException) { rejected = true; }
+            Ensure(rejected && stub.LookupCount == 1 && !registration.TryGetPreparedMethod(declared.MethodId, out _),
+                "a stub must return the declared contract and all invocation facts before publication");
+        }
+    }
+
+    [Test]
     public async Task SessionRetirementUsesOwnedRoutesAndPreservesEachRegistrationsMethodSlot()
     {
         var method = new RpcMethodDescriptor(81, 17, RpcMethodKind.Unary, true, false, false, null);
@@ -213,7 +230,6 @@ public partial class SharpLinkServerInvocationTests
         private int _lookupCount;
 
         internal int LookupCount => Volatile.Read(ref _lookupCount);
-        public long InterfaceHash => descriptor.ContractId;
 
         public bool TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)
         {

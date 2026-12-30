@@ -13,12 +13,14 @@ public class AssemblyRegistrySurfaceTests
     ];
 
     [Test]
-    public async Task ClientAndServerShouldConsumeOneAssemblyRegistryContract()
+    public async Task AssemblyRegistryIsOptionalOnEndpointsAndImplementedByBuiltInClientAndServer()
     {
         var registry = typeof(ISharpLinkAssemblyRegistry);
 
-        await Assert.That(registry.IsAssignableFrom(typeof(ISharpLinkClient))).IsTrue();
-        await Assert.That(registry.IsAssignableFrom(typeof(ISharpLinkServer))).IsTrue();
+        await Assert.That(registry.IsAssignableFrom(typeof(ISharpLinkClient))).IsFalse();
+        await Assert.That(registry.IsAssignableFrom(typeof(ISharpLinkServer))).IsFalse();
+        await Assert.That(registry.IsAssignableFrom(typeof(SharpLink.Client.SharpLinkClient))).IsTrue();
+        await Assert.That(registry.IsAssignableFrom(typeof(SharpLink.Server.SharpLinkServer))).IsTrue();
 
         var declaredRegistryOperations = registry
             .GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly)

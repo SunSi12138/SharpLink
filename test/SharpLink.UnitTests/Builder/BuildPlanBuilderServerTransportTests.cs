@@ -15,14 +15,14 @@ public sealed partial class BuildPlanBuilderTests
     [Test]
     public async Task ServerBuilderShouldStayConsumedAfterSuccessAndFailure()
     {
-        // Issue #805: public Fluent builders are not third-party subclassing SPIs.
-        // A sealed CLR type also forbids compilation of derived classes (CS0509).
-        if (!typeof(SharpLinkClientBuilder).IsPublic || !typeof(SharpLinkClientBuilder).IsSealed ||
-            !typeof(SharpLinkServerBuilder).IsPublic || !typeof(SharpLinkServerBuilder).IsSealed ||
-            !typeof(ISharpLinkServerBuilder).IsAssignableFrom(typeof(SharpLinkServerBuilder)))
+        foreach (var builder in new[]
+                 {
+                     typeof(SharpLinkClientBuilder), typeof(SharpLinkMultiClusterClientBuilder),
+                     typeof(SharpLinkServerBuilder)
+                 })
         {
-            throw new Exception(
-                "Public Client/Server builders must remain configurable without allowing inheritance.");
+            Ensure(builder.IsPublic && builder.IsSealed && builder.GetConstructors().Length == 0,
+                $"{builder.Name} must be sealed and publicly created through Create().");
         }
 
         var successfulTransport = new TrackingServerListener();
@@ -97,7 +97,7 @@ public sealed partial class BuildPlanBuilderTests
     {
         var failure = Capture(() => CreateServerBuilder()
             .UseTcp(0)
-            .ListenOnAnyAddress()
+            .ListenOn(IPAddress.Any)
             .Build());
 
         Ensure(failure is InvalidOperationException &&
@@ -110,7 +110,7 @@ public sealed partial class BuildPlanBuilderTests
     {
         var unencryptedBuilder = CreateServerBuilder()
             .UseTcp(0)
-            .ListenOnAnyAddress()
+            .ListenOn(IPAddress.Any)
             .AllowUnencrypted()
             .AllowUnauthenticated();
         await using var unencryptedServer = unencryptedBuilder.Build();
@@ -129,7 +129,7 @@ public sealed partial class BuildPlanBuilderTests
 
         var builder = CreateServerBuilder()
             .UseTcp(0)
-            .ListenOnAnyAddress()
+            .ListenOn(IPAddress.Any)
             .UseTls(tlsOptions)
             .AllowUnauthenticated();
 
@@ -149,7 +149,7 @@ public sealed partial class BuildPlanBuilderTests
 
         var failure = Capture(() => CreateServerBuilder()
             .UseTcp(0)
-            .ListenOnAnyAddress()
+            .ListenOn(IPAddress.Any)
             .UseTls(tlsOptions)
             .AllowUnauthenticated()
             .Build());
@@ -163,17 +163,23 @@ public sealed partial class BuildPlanBuilderTests
     [Test]
     public async Task EphemeralTcpShouldSupportChangingToAnyAddress()
     {
-        var builder = CreateServerBuilder()
-            .UseTcp(0)
-            .ListenOnAnyAddress()
-            .AllowUnencrypted()
-            .AllowUnauthenticated();
+        foreach (var external in new[] { false, true })
+        {
+            var builder = CreateServerBuilder();
+            if (external)
+                builder.UseTransport(new SocketServerTransportListener(new IPEndPoint(IPAddress.Loopback, 0)));
+            else
+                builder.UseTcp(0);
+            var listener = builder.Transport!;
+            builder.ListenOn(IPAddress.Any).AllowUnencrypted().AllowUnauthenticated();
 
-        var bound = builder.Transport!.LocalEndPoint as IPEndPoint;
-        Ensure(bound is not null && bound.Port != 0 && !bound.Address.Equals(IPAddress.Loopback),
-            "ephemeral TCP must rebind to Any without overlapping the original loopback listener.");
+            var bound = listener.LocalEndPoint as IPEndPoint;
+            Ensure(ReferenceEquals(listener, builder.Transport) && bound is not null && bound.Port != 0 &&
+                   bound.Address.Equals(IPAddress.Any),
+                "Both supplied and built-in TCP listeners must support rebinding an ephemeral port to Any.");
 
-        await using var server = builder.Build();
-        Ensure(server is not null, "ephemeral Any-address TCP must build after explicit opt-ins.");
+            await using var server = builder.Build();
+            Ensure(server is not null, "ephemeral Any-address TCP must build after explicit opt-ins.");
+        }
     }
 }

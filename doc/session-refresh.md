@@ -4,7 +4,19 @@ SharpLink keeps desired session configuration separate from active-session mutat
 
 ## Publication and rollout intent
 
-`ISharpLinkServer.PublishDesiredSessionAsync(...)` is the throwing convenience API. `TryPublishDesiredSessionAsync(...)` is the canonical structured control-plane path when lifecycle closure or implementation support are expected outcomes. A complete candidate is validated before publication. The first supported runtime target is `MaxFramePayloadBytes`; runtime values must remain inside the server's immutable build-time protocol ceiling.
+Use the `TryPublishDesiredSessionAsync` extension in `SharpLink.Server` to publish a complete configuration. The server validates `MaxFramePayloadBytes` against its build-time protocol limits. Unsupported servers return `UnsupportedByImplementation` and servers closed to publication return `LifecycleClosed`. Both rejections leave the snapshot empty.
+
+```csharp
+var result = await server.TryPublishDesiredSessionAsync(
+    new SharpLinkServerDesiredSessionConfiguration { MaxFramePayloadBytes = 128 * 1024 },
+    SharpLinkSessionRolloutMode.RollingRefresh, cancellationToken);
+if (result.Succeeded && result.Snapshot is { } published)
+    Console.WriteLine(published.Generation);
+else
+    Console.Error.WriteLine(result.FailureCode);
+```
+
+To inspect the current snapshot without publishing, check whether the server implements `SharpLink.Abstractions.Capabilities.ISharpLinkServerDesiredSessionControl` and read its `DesiredSession` property. The publication result reports the snapshot current when the wait completes. A concurrent publisher may have advanced the generation by then.
 
 Desired configuration generation and rollout intent are distinct state:
 

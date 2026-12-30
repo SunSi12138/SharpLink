@@ -1,7 +1,7 @@
 namespace SharpLink.Client;
 
 /// <summary>Configures and creates an independently owned SharpLink RPC client.</summary>
-public sealed partial class SharpLinkClientBuilder
+public sealed partial class SharpLinkClientBuilder : IDisposable
 {
     private const string ConsumedBuilderMessage = "This SharpLink builder has already been consumed.";
     private static readonly TimeSpan RecommendedRequestTimeout = TimeSpan.FromSeconds(30);
@@ -34,6 +34,8 @@ public sealed partial class SharpLinkClientBuilder
     private bool _circuitBreakerConfigured;
     private ISharpLinkReconnectJitter _reconnectJitter = RandomSharpLinkReconnectJitter.Instance;
     private SharpLinkReconnectPolicy? _reconnectPolicy;
+
+    private SharpLinkClientBuilder() { }
 
     /// <summary>Creates a client builder. A request-timeout policy must be selected before Build.</summary>
     public static SharpLinkClientBuilder Create() => new();
@@ -266,16 +268,27 @@ public sealed partial class SharpLinkClientBuilder
         DisposeUnbuiltResources();
     }
 
-    internal void DisposeUnbuiltResources()
+    /// <summary>Abandons this builder and releases its configured transport or resolver before a build starts.</summary>
+    /// <remarks>Repeated calls and calls during or after a build have no effect. Dispose the built client separately.</remarks>
+    /// <exception cref="InvalidOperationException">Called inside this builder's configuration callback.</exception>
+    public void Dispose()
+    {
+        EnsureOutsideConfiguration();
+        DisposeUnbuiltResources(onlyIfMutable: true);
+    }
+
+    internal void DisposeUnbuiltResources() => DisposeUnbuiltResources(onlyIfMutable: false);
+
+    private void DisposeUnbuiltResources(bool onlyIfMutable)
     {
         ClientRuntimeResources? resources;
         lock (_configurationGate)
         {
-            if (_state == BuilderState.Consumed)
+            if (_state == BuilderState.Consumed || (onlyIfMutable && _state != BuilderState.Mutable))
                 return;
 
             resources = _pendingResources ?? CreateRuntimeResources(_topology);
-            _pendingResources = resources;
+            _pendingResources = null;
             _topology = null;
             _state = BuilderState.Consumed;
         }
@@ -406,8 +419,17 @@ public sealed partial class SharpLinkClientBuilder
         }
     }
 
+    // Lock permits same-thread reentry. Do not start a transfer or synchronous
+    // rollback while an outer options callback still holds the gate.
+    private void EnsureOutsideConfiguration()
+    {
+        if (System.Threading.Monitor.IsEntered(_configurationGate))
+            throw new InvalidOperationException("The builder cannot be built or disposed inside its configuration callback.");
+    }
+
     private void BeginBuild()
     {
+        EnsureOutsideConfiguration();
         lock (_configurationGate)
         {
             EnsureMutable();

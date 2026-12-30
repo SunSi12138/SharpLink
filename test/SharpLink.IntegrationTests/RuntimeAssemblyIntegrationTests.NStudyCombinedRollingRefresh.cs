@@ -305,8 +305,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                frameBytes != original.Session.NegotiatedMaxFramePayloadBytes &&
                (original.Session.NegotiatedCapabilities & ProtocolV2Capabilities.SessionRefresh) != 0,
             $"round {step}: current publications and real rolling capability");
-        var desired = await server.PublishDesiredSessionAsync(new() { MaxFramePayloadBytes = frameBytes },
-            SharpLinkSessionRolloutMode.RollingRefresh, ct);
+        var desired = (await server.TryPublishDesiredSessionAsync(new() { MaxFramePayloadBytes = frameBytes },
+            SharpLinkSessionRolloutMode.RollingRefresh, ct)).RequirePublished();
         await WaitForNStudyAsync(() => client.ReadyConnectionCount == 1 &&
             !ReferenceEquals(original, NStudyClientConnection(client)), ct);
         var current = NStudyClientConnection(client);

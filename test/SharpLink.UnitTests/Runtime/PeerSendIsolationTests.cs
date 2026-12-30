@@ -104,6 +104,164 @@ public sealed class PeerSendIsolationTests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task StreamTailsAndFenceAdvanceWhileEveryFlushReplenishesRequests(bool reversed)
+    {
+        using var guard = new CancellationTokenSource(Limit);
+        var ct = guard.Token;
+        using var context = Context(4096);
+        var output = new Pipe(new PipeOptions(pauseWriterThreshold: 1, resumeWriterThreshold: 1));
+        await using var physical = Physical(context, output.Writer);
+        await using var reverse = Reverse(physical, context);
+        var sender = reversed ? reverse : physical;
+        var next = reversed ? 2 : 1;
+        var first = next + 2;
+        var second = 0;
+        var sent = new List<(FrameType, int)>();
+        Task? fence = null;
+        const int arrivals = 64;
+        try
+        {
+            SendRequest();
+            // LowLatency and a one-byte pause threshold hold exactly one physical
+            // frame. Replace it before releasing the writer, even on reverse RPC.
+            for (var i = 0; i < arrivals + 1 + 2 * 3; i++)
+            {
+                var read = await output.Reader.ReadAsync(ct);
+                try
+                {
+                    var bytes = read.Buffer.ToArray();
+                    Require(bytes.Length == ProtocolV3Constants.HeaderBytes +
+                        BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(4)));
+                    var frame = ((FrameType)bytes[1], (int)BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan(8)));
+                    sent.Add(frame);
+                    if (i == 0)
+                    {
+                        SendStream();
+                        fence = sender.FlushSendQueueAsync(ct).AsTask();
+                    }
+                    if (frame == (FrameType.StreamData, first))
+                    {
+                        // This request was published after the first head's turn.
+                        // Its stream must wait for a fresh request prefix.
+                        second = next;
+                        SendStream();
+                    }
+                    if (frame == (FrameType.StreamComplete, first))
+                        Require(fence is { IsCompleted: false });
+                    if (i < arrivals)
+                        SendRequest();
+                }
+                finally { output.Reader.AdvanceTo(read.Buffer.End); }
+            }
+            await fence!.WaitAsync(ct);
+            await sender.FlushSendQueueAsync(ct);
+            Before(sent, (FrameType.Request, first), (FrameType.StreamData, first));
+            Before(sent, (FrameType.StreamData, first), (FrameType.StreamComplete, first));
+            Before(sent, (FrameType.StreamComplete, first), (FrameType.StreamData, second));
+            Before(sent, (FrameType.Request, second), (FrameType.StreamData, second));
+            Before(sent, (FrameType.StreamData, second), (FrameType.StreamComplete, second));
+            Require(sent.IndexOf((FrameType.StreamComplete, second)) < arrivals);
+            Require(physical.QueuedSendBytes == 0 && reverse.QueuedSendBytes == 0);
+        }
+        finally { await output.Reader.CompleteAsync(); }
+
+        void SendRequest()
+        {
+            sender.SendPacket(Frame(context, FrameType.Request, (ulong)next, ProtocolV3Constants.HeaderBytes));
+            next += 2;
+        }
+
+        void SendStream()
+        {
+            var id = (ulong)next;
+            SendRequest();
+            sender.SendPacket(Frame(context, FrameType.StreamData, id, 32));
+            sender.SendPacket(Frame(context, FrameType.StreamComplete, id, 32));
+        }
+    }
+
+    [Test]
+    [Arguments(false, false)]
+    [Arguments(false, true)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public async Task CanceledRequestPairsCannotKeepAStreamOrFenceWaiting(bool reversed, bool stream)
+    {
+        using var guard = new CancellationTokenSource(Limit);
+        var ct = guard.Token;
+        using var context = Context(4096);
+        var output = new Pipe(new PipeOptions(pauseWriterThreshold: 1, resumeWriterThreshold: 1));
+        await using var physical = Physical(context, output.Writer);
+        await using var reverse = Reverse(physical, context);
+        var sender = reversed ? reverse : physical;
+        var first = reversed ? 2 : 1;
+        var next = first + 2;
+        const int pairs = 64;
+        var sent = new List<(FrameType, int)>();
+        try
+        {
+            sender.SendPacket(Frame(context, FrameType.Request, (ulong)first));
+            var initial = await output.Reader.ReadAsync(ct);
+            if (stream)
+            {
+                sender.SendPacket(Frame(context, FrameType.StreamData, (ulong)first, 32));
+                sender.SendPacket(Frame(context, FrameType.StreamComplete, (ulong)first, 32));
+            }
+            SendPair();
+            var fence = sender.FlushSendQueueAsync(ct);
+            SendPair();
+            output.Reader.AdvanceTo(initial.Buffer.End);
+
+            var canceled = 0;
+            var advanced = false;
+            for (var i = 0; i < pairs * 2 + (stream ? 2 : 0); i++)
+            {
+                var read = await output.Reader.ReadAsync(ct);
+                try
+                {
+                    var bytes = read.Buffer.ToArray();
+                    Require(bytes.Length == ProtocolV3Constants.HeaderBytes +
+                        BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(4)));
+                    var type = (FrameType)bytes[1];
+                    var id = (int)BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan(8));
+                    sent.Add((type, id));
+                    if (type == FrameType.StreamComplete || (type == FrameType.Cancel && id == first + 2))
+                        Require(!fence.IsCompleted);
+                    if (type == FrameType.Cancel)
+                    {
+                        // Keep two dependent pairs outstanding. Sample the actual
+                        // receipt while the physical writer is still blocked.
+                        if (++canceled <= pairs - 2)
+                        {
+                            advanced |= fence.IsCompletedSuccessfully;
+                            SendPair();
+                        }
+                    }
+                }
+                finally { output.Reader.AdvanceTo(read.Buffer.End); }
+            }
+            await fence;
+            await sender.FlushSendQueueAsync(ct);
+            Require(canceled == pairs && advanced);
+            for (var id = first + 2; id < next; id += 2)
+                Before(sent, (FrameType.Request, id), (FrameType.Cancel, id));
+            if (stream)
+                Before(sent, (FrameType.StreamData, first), (FrameType.StreamComplete, first));
+            Require(physical.QueuedSendBytes == 0 && reverse.QueuedSendBytes == 0);
+        }
+        finally { await output.Reader.CompleteAsync(); }
+
+        void SendPair()
+        {
+            sender.SendPacket(Frame(context, FrameType.Request, (ulong)next, 64));
+            sender.SendCancelAsync(next, ProtocolV2CancelReason.UserCancellation);
+            next += 2;
+        }
+    }
+
+    [Test]
     public async Task PhysicalCancelsOvertakeOnlyUnrelatedQueuedRequests()
     {
         using var context = Context(1024);

@@ -58,7 +58,7 @@ var order = await orders.GetAsync(orderId, ct);
 
 ## 配置和更新
 
-以下示例使用 `SharpLink.Abstractions` 和 `SharpLink.Client`。在创建客户端时可通过 `builder.UseReconnectPolicy(policy)` 设置初始策略。对于已经构建的客户端，可以整体替换策略。
+在创建客户端时可通过 `builder.UseReconnectPolicy(policy)` 设置初始策略。客户端构建后，可通过 `SharpLink.Abstractions.Capabilities` 中的 `ISharpLinkClientReconnectControl` 更新并读取策略。
 
 ```csharp
 var policy = new SharpLinkReconnectPolicy(
@@ -69,11 +69,14 @@ var policy = new SharpLinkReconnectPolicy(
     jitterMaximumFactor: 1.1,
     stableResetWindow: TimeSpan.FromSeconds(20));
 
-var result = client.UpdateReconnectPolicy(policy);
+if (client is not ISharpLinkClientReconnectControl control)
+    throw new NotSupportedException("此客户端未提供运行时重连策略控制。");
+
+var result = control.UpdateReconnectPolicy(policy);
 if (!result.Succeeded)
     throw new InvalidOperationException($"重连策略更新失败 {result.FailureCode}");
 
-var current = client.GetReconnectPolicy();
+var current = control.GetReconnectPolicy();
 ```
 
 初始延迟必须为正，上限不得小于初始延迟。倍率至少为 1。两个抖动因子均须为正，上界不得小于下界。倍率和抖动因子都必须为有限值。将两个因子都设为 1 可关闭抖动。`StableResetWindow` 不能为负，设为零表示重连成功即重置。

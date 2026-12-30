@@ -126,7 +126,8 @@ public partial class SharpLinkServerInvocationTests
         await using var harness = new ServerDispatchHarness(stub, output.Writer, 1024);
         harness.Server.EnableAdmissionControl(options => options.Global.UseConcurrency(1)).RequirePublished();
         var program = harness.Server.CurrentAdmissionProgramForTests!;
-        var context = new AdmissionRequestContext(stub.InterfaceHash, 1, RpcMethodKind.Unary, "test", null, null);
+        var context = new AdmissionRequestContext(harness.Method.ContractId, harness.Method.MethodId, harness.Method.Kind,
+            "test", null, null);
         var decision = await program.Controller.AcquireAsync(context, ProtocolV3Constants.RequestPrefixBytes, false, default, default);
         // The harness installs its only method in the first slot of a fresh session.
         var route = RpcRouteId.Pack(1, 1);

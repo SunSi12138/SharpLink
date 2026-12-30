@@ -43,7 +43,7 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientConnectionPoolSi
         int minConnections,
         int maxConnections)
     {
-        SharpLinkConnectionPoolSizingExtensions.ValidateFixed(minConnections, maxConnections);
+        ConnectionPoolSizingValidation.ValidateFixed(minConnections, maxConnections);
         lock (_stateGate)
         {
             var state = DialPhase;
@@ -74,7 +74,7 @@ internal sealed partial class SharpLinkClient : ISharpLinkClientConnectionPoolSi
         int maxConnections,
         int maxConnectionsPerEndpoint)
     {
-        SharpLinkConnectionPoolSizingExtensions.ValidateCluster(maxConnections, maxConnectionsPerEndpoint);
+        ConnectionPoolSizingValidation.ValidateCluster(maxConnections, maxConnectionsPerEndpoint);
         lock (_stateGate)
         {
             var state = DialPhase;

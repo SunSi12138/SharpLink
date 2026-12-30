@@ -54,6 +54,7 @@
     <Project Path="test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj" />
     <Project Path="test/SharpLink.VersionInventorySmoke/SharpLink.VersionInventorySmoke.csproj" />
     <Project Path="test/SharpLink.BreakingContracts/SharpLink.BreakingContracts.csproj" />
+    <Project Path="test/SharpLink.CanarySchemaAlias/SharpLink.CanarySchemaAlias.csproj" />
     <Project Path="test/SharpLink.CanarySchemaPrimary/SharpLink.CanarySchemaPrimary.csproj" />
     <Project Path="test/SharpLink.CanarySchemaV1/SharpLink.CanarySchemaV1.csproj" />
     <Project Path="test/SharpLink.CanarySchemaV2/SharpLink.CanarySchemaV2.csproj" />

@@ -78,7 +78,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         {
             var provider = context.LoadFromAssemblyPath(Path.Combine(directory, "SharpLink.ReferencedCodecProvider.dll"));
             var consumer = context.LoadFromAssemblyPath(Path.Combine(directory, "SharpLink.ReferencedCodecConsumer.dll"));
-            ISharpLinkAssemblyRegistry endpoint = server ? harness.Server : harness.Client;
+            var endpoint = server ? harness.Server.RequireRegistry() : harness.Client.RequireRegistry();
             Ensure(endpoint.RegisterAssembly(provider).Succeeded, "register provider on just the retiring endpoint");
             Ensure(endpoint.RegisterAssembly(consumer).Succeeded, "register dependant after its exact provider");
             var owner = ServerRegistryTestAccessor.DynamicModule(endpoint, provider);

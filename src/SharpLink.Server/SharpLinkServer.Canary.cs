@@ -134,15 +134,14 @@ internal sealed partial class SharpLinkServer
             if (previous.GenerationContractId != bind.Contract)
                 continue;
 
-            // A promoted primary can still serve the legacy fingerprint of its
-            // retired predecessor. Preserve that selection for fixed-length Bind.
-            // Vector requests still use the caller's signatures and exact targets win.
+            // Prefer an actual owner over an inherited alias. In A -> B -> A,
+            // B can still accept legacy A, but the returning A now owns it.
+            // Ties remain on the primary unless a specific target was selected.
             if (bind.Expected == previous.VersionTarget ||
-                bind.Expected == default && (methods.IsEmpty
-                    ? previous.AcceptsGenerationFingerprint(bind.Hash)
-                    : previous.RegisteredContractFingerprint == bind.Hash ||
-                        service.RegisteredContractFingerprint != bind.Hash &&
-                        previous.IsHandshakeCompatible(methods, sameFingerprint: false)))
+                bind.Expected == default && (previous.RegisteredContractFingerprint == bind.Hash ||
+                    service.RegisteredContractFingerprint != bind.Hash && (methods.IsEmpty
+                        ? previous.AcceptsGenerationFingerprint(bind.Hash)
+                        : previous.IsHandshakeCompatible(methods, sameFingerprint: false))))
                 service = previous;
             break;
         }

@@ -98,7 +98,7 @@ internal sealed partial class SharpLinkServer
                 foreach (var contract in manifest.Contracts)
                     if (contract.ContractType == typeof(TContract))
                         return (TContract)contract.ProxyFactory(new Channel<TContract>(this, listener._runtimeContext),
-                            RpcGeneratedCodecResolver.GetProvider(listener._runtimeContext, typeof(TContract)));
+                            RpcGeneratedCodecResolver.GetProvider(listener._runtimeContext, typeof(TContract).Assembly));
             throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition,
                 "The listener has no static generated proxy for this contract.");
         }

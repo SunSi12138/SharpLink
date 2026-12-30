@@ -43,7 +43,7 @@ internal static partial class CoordinationSmoke
         var clientBuilder = SharpLinkClientBuilder.Create().UseRequestTimeout()
             .UseConnectionPool(pool => { pool.MinConnections = 2; pool.MaxConnections = 2; })
             .UseAuthenticator(SharpLinkAuthenticator.CreateClient(_ => ValueTask.FromResult(proof)))
-            .UseEndpoint(endpoint, static entry => entry.Address switch
+            .UseEndpoints([endpoint], static entry => entry.Address switch
             {
                 SharpLinkTcpAddress tcp => new SocketClientTransportFactory(new IPEndPoint(IPAddress.Parse(tcp.Host), tcp.Port)),
                 SharpLinkSharedMemoryAddress shared => new SharedMemoryClientTransportFactory(shared.Name),
@@ -67,9 +67,9 @@ internal static partial class CoordinationSmoke
         await using var client = clientBuilder.Build();
         server.SetVersionCoordinationMode(mode);
         client.SetVersionCoordinationMode(mode);
-        RequireRegistration(server.RegisterAssembly(contract), "server contract");
-        RequireRegistration(server.RegisterAssembly(original), "server R1");
-        RequireRegistration(client.RegisterAssembly(contract), "client contract");
+        RequireRegistration(RequireRegistry(server).RegisterAssembly(contract), "server contract");
+        RequireRegistration(RequireRegistry(server).RegisterAssembly(original), "server R1");
+        RequireRegistration(RequireRegistry(client).RegisterAssembly(contract), "client contract");
         await server.StartAsync(ct);
         await client.ConnectAsync(ct);
         while (client.GetReadinessSnapshot().ReadyConnections != 2)
@@ -135,7 +135,7 @@ internal static partial class CoordinationSmoke
             {
                 var localNext = localNextLoader.LoadFromAssemblyPath(contractFile);
                 var localType = localNext.GetType(type.FullName!, throwOnError: true)!;
-                localDrain = client.ReplaceAssemblyAsync(contract, localNext, timeout, ct).AsTask();
+                localDrain = RequireRegistry(client).ReplaceAssemblyAsync(contract, localNext, timeout, ct).AsTask();
                 var localFactory = typeof(CoordinationSmoke)
                     .GetMethod(nameof(PreparePlugin), BindingFlags.Static | BindingFlags.NonPublic)!.MakeGenericMethod(localType);
                 pinned = (PluginProbe)localFactory.Invoke(null, [client, null])!;
@@ -209,8 +209,10 @@ internal static partial class CoordinationSmoke
               server.GetLocalVersionInventory().Registrations.Contains(served.Candidate),
             "one server publication drains the original registration and reports activation per exact peer");
 
-        await server.PublishDesiredSessionAsync(new() { MaxFramePayloadBytes = 128 * 1024 },
+        var rollout = await server.TryPublishDesiredSessionAsync(new() { MaxFramePayloadBytes = 128 * 1024 },
             SharpLinkSessionRolloutMode.RollingRefresh, ct);
+        Check(rollout.Succeeded && rollout.Snapshot?.Configuration.MaxFramePayloadBytes == 128 * 1024,
+            $"rolling refresh publication failed with {rollout.FailureCode}");
         IReadOnlyList<SharpLinkVersionConnection> current;
         do
         {

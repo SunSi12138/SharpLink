@@ -89,7 +89,7 @@ internal sealed partial class SharpLinkClient :
         _protocolOptions = composition.ProtocolOptions;
         _rpcSessionFlushOptions = composition.RpcSessionFlushOptions;
         _connectionPoolOptions = composition.ConnectionPoolOptions;
-        TypedInterceptors = new(composition.UnaryInterceptors, detachedResults: true);
+        TypedInterceptors = new(composition.UnaryInterceptors, owner: this, detachedResults: true);
         _retryOptions = composition.RetryOptions;
         _retryPolicy = composition.RetryPolicy;
         _endpointAdmissionPolicy = composition.EndpointAdmissionPolicy;

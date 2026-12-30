@@ -5,6 +5,41 @@ namespace SharpLink.UnitTests.Runtime;
 public sealed partial class VersionControlDrainTests
 {
     [Test]
+    public async Task ClosingThePhysicalSessionWhileARefusalFlushesSettlesTheRetiredVote()
+    {
+        var input = new Pipe();
+        var output = new Pipe(new PipeOptions(pauseWriterThreshold: 1, resumeWriterThreshold: 1,
+            useSynchronizationContext: false));
+        await using var client = RpcSessionTestFixture.CreateSessionOverTestTransport("vote-close",
+            input.Reader, output.Writer, RpcSessionTestFixture.ClientOptions(), completeHandshake: false);
+        RpcSessionTestFixture.CompleteHandshake(client, Controls);
+        try
+        {
+            client.MarkDraining();
+            var receipt = Deliver(client, new(VersionCoordinationPhase.Offer, Change))!;
+            var read = await output.Reader.ReadAsync().AsTask().WaitAsync(Guard);
+            var bytes = read.Buffer;
+            Ensure(!receipt.IsCompleted && client.QueuedSendBytes > 0 &&
+                ProtocolV2FrameParser.TryReadFrame(ref bytes, client.RuntimeContext.Protocol, out var header, out var payload) &&
+                header.Type == ContractBindingWire.Coordination && bytes.IsEmpty &&
+                ContractBindingWire.ReadCoordination(header.RequestId, payload) ==
+                    new VersionCoordinationMessage(VersionCoordinationPhase.Declined, Change,
+                        DeclineReason: WireVersionDeclineReason.CandidateChanged));
+
+            // The reader still owns these bytes, so only closing the session can end this flush.
+            await client.DisposeAsync().AsTask().WaitAsync(Guard);
+            await receipt.WaitAsync(Guard);
+            Ensure(!client.IsConnected && client.LifetimeToken.IsCancellationRequested && client.QueuedSendBytes == 0);
+            output.Reader.AdvanceTo(read.Buffer.End);
+        }
+        finally
+        {
+            await output.Reader.CompleteAsync();
+            await input.Writer.CompleteAsync();
+        }
+    }
+
+    [Test]
     [Arguments("propose", false, "cancel")]
     [Arguments("propose", true, "cancel")]
     [Arguments("ready", false, "cancel")]

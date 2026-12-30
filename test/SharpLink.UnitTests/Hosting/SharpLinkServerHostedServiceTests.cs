@@ -273,6 +273,55 @@ public class SharpLinkServerHostedServiceTests
         var terminalFailure = await CaptureFailureAsync(hosted.StopAsync(CancellationToken.None));
         Ensure(terminalFailure is IOException { Message: "listener cleanup failed" },
             "the shared Hosted Stop must continue and preserve its listener cleanup failure");
+        await hosted.DisposeAsync();
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task DisposeReportsOnlyUndeliveredHostedStopFailure(bool cancelWhilePending)
+    {
+        var transport = new DelayedFailingDisposeTransport();
+        var builder = SharpLinkServerBuilder.Create().UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
+            .UseTransport(transport);
+        await using var provider = new ServiceCollection().BuildServiceProvider();
+        var hosted = CreateHostedService(builder, NullLoggerFactory.Instance, provider,
+            new SharpLinkServerReadiness(), new TestHostApplicationLifetime());
+        await hosted.StartAsync(default);
+        using var caller = new CancellationTokenSource();
+        var guard = TimeSpan.FromSeconds(3);
+        var waiting = hosted.StopAsync(caller.Token);
+        var shared = (Task)typeof(SharpLinkServerHostedService)
+            .GetField("_stopTask", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(hosted)!;
+        try
+        {
+            await transport.DisposeStarted.Task.WaitAsync(guard);
+            Ensure(!waiting.IsCompleted && !shared.IsCompleted, "the listener must hold both waits open");
+            if (cancelWhilePending)
+            {
+                caller.Cancel();
+                var failure = await CaptureFailureAsync(waiting.WaitAsync(guard));
+                Ensure(failure is OperationCanceledException cancelled && cancelled.CancellationToken == caller.Token &&
+                    !shared.IsCompleted, "caller cancellation must abandon only its own wait");
+            }
+        }
+        finally { transport.ReleaseDispose(); }
+
+        // Observe completion without obtaining a second Stop receipt or consuming the failure.
+        await Task.WhenAny(shared).WaitAsync(guard);
+        Ensure(shared.IsFaulted, "physical cleanup must already have failed before host disposal");
+        if (!cancelWhilePending)
+        {
+            Ensure(ReferenceEquals(await CaptureFailureAsync(waiting), transport.Failure),
+                "the uncancelled waiter must receive the original listener failure");
+            caller.Cancel();
+        }
+        var disposalFailure = await CaptureFailureAsync(hosted.DisposeAsync().AsTask().WaitAsync(guard));
+        Ensure(ReferenceEquals(disposalFailure, cancelWhilePending ? transport.Failure : null),
+            "disposal must surface the original failure exactly when the only wait was cancelled");
+        await hosted.DisposeAsync();
+        Ensure(ReferenceEquals(await CaptureFailureAsync(hosted.StopAsync(default)), transport.Failure),
+            "explicit Stop must still replay the shared failure after disposal");
     }
 
     [Test]
@@ -491,6 +540,7 @@ public class SharpLinkServerHostedServiceTests
 
     private sealed class DelayedFailingDisposeTransport : IServerTransportListener
     {
+        internal IOException Failure { get; } = new("listener cleanup failed");
         private readonly TaskCompletionSource<bool> _disposeRelease =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -509,7 +559,7 @@ public class SharpLinkServerHostedServiceTests
         {
             DisposeStarted.TrySetResult();
             await _disposeRelease.Task;
-            throw new IOException("listener cleanup failed");
+            throw Failure;
         }
 
         public void ReleaseDispose() => _disposeRelease.TrySetResult(true);

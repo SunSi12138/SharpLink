@@ -13,7 +13,7 @@ public sealed class SharpLinkReconnectPolicyTests
             .UseTransport(new NeverUsedTransportFactory())
             .Build();
         EnsurePolicy(
-            fixedClient.GetReconnectPolicy(),
+            ((ISharpLinkClientReconnectControl)fixedClient).GetReconnectPolicy(),
             initialMilliseconds: 100,
             maxMilliseconds: 5_000,
             multiplier: 2d,
@@ -24,10 +24,10 @@ public sealed class SharpLinkReconnectPolicyTests
 
         await using var singleStaticClient = SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
-            .UseEndpoint(Endpoint("single", 5101), _ => new NeverUsedTransportFactory())
+            .UseEndpoints([Endpoint("single", 5101)], _ => new NeverUsedTransportFactory())
             .Build();
         EnsurePolicy(
-            singleStaticClient.GetReconnectPolicy(),
+            ((ISharpLinkClientReconnectControl)singleStaticClient).GetReconnectPolicy(),
             100,
             5_000,
             2d,
@@ -43,7 +43,7 @@ public sealed class SharpLinkReconnectPolicyTests
                 _ => new NeverUsedTransportFactory())
             .Build();
         EnsurePolicy(
-            staticClient.GetReconnectPolicy(),
+            ((ISharpLinkClientReconnectControl)staticClient).GetReconnectPolicy(),
             100,
             5_000,
             2d,
@@ -59,7 +59,7 @@ public sealed class SharpLinkReconnectPolicyTests
                 _ => new NeverUsedTransportFactory())
             .Build();
         EnsurePolicy(
-            dynamicClient.GetReconnectPolicy(),
+            ((ISharpLinkClientReconnectControl)dynamicClient).GetReconnectPolicy(),
             100,
             5_000,
             2d,
@@ -152,9 +152,9 @@ public sealed class SharpLinkReconnectPolicyTests
                 _ => new NeverUsedTransportFactory())
             .Build();
 
-        Ensure(fixedClient.GetReconnectPolicy() == policy, "fixed endpoint must publish the explicit policy");
-        Ensure(staticClient.GetReconnectPolicy() == policy, "static cluster must publish the explicit policy");
-        Ensure(dynamicClient.GetReconnectPolicy() == policy, "dynamic cluster must publish the explicit policy");
+        Ensure(((ISharpLinkClientReconnectControl)fixedClient).GetReconnectPolicy() == policy, "fixed endpoint must publish the explicit policy");
+        Ensure(((ISharpLinkClientReconnectControl)staticClient).GetReconnectPolicy() == policy, "static cluster must publish the explicit policy");
+        Ensure(((ISharpLinkClientReconnectControl)dynamicClient).GetReconnectPolicy() == policy, "dynamic cluster must publish the explicit policy");
     }
 
     [Test]
@@ -172,14 +172,16 @@ public sealed class SharpLinkReconnectPolicyTests
             .UseTransport(new NeverUsedTransportFactory())
             .Build();
 
-        var retryBefore = client.GetRetryPolicySnapshot();
+        var reconnectControl = (ISharpLinkClientReconnectControl)client;
+        var retryControl = (ISharpLinkClientRetryControl)client;
+        var retryBefore = retryControl.GetRetryPolicySnapshot();
         var reconnect = Policy(17, 221, 1.6d, 0.95d, 1.05d, 333);
         Ensure(client.UpdateReconnectPolicy(reconnect).Succeeded, "reconnect policy publication should succeed");
-        var retryAfterReconnectUpdate = client.GetRetryPolicySnapshot();
+        var retryAfterReconnectUpdate = retryControl.GetRetryPolicySnapshot();
 
         Ensure(retryAfterReconnectUpdate == retryBefore,
             "reconnect publication must not mutate the logical-RPC retry generation");
-        Ensure(client.GetReconnectPolicy() == reconnect,
+        Ensure(reconnectControl.GetReconnectPolicy() == reconnect,
             "reconnect publication must expose the complete immutable policy");
 
         client.UpdateRetryPolicy(new SharpLinkRetryOptions
@@ -189,7 +191,7 @@ public sealed class SharpLinkReconnectPolicyTests
             MaxBackoff = TimeSpan.FromMilliseconds(20),
             JitterRatio = 0d
         }).RequirePublished();
-        Ensure(client.GetReconnectPolicy() == reconnect,
+        Ensure(reconnectControl.GetReconnectPolicy() == reconnect,
             "retry publication must not mutate the reconnect generation");
     }
 

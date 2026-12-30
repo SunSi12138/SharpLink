@@ -10,7 +10,7 @@ public static class SharpLinkClientTopologyRuntimeConfigurationExtensions
         int maxConnections)
     {
         ArgumentNullException.ThrowIfNull(client);
-        SharpLinkConnectionPoolSizingExtensions.ValidateFixed(minConnections, maxConnections);
+        ConnectionPoolSizingValidation.ValidateFixed(minConnections, maxConnections);
         return client is ISharpLinkClientConnectionPoolSizingControl runtime
             ? runtime.UpdateFixedConnectionPoolSizing(minConnections, maxConnections)
             : Unsupported(nameof(UpdateFixedConnectionPoolSizing));
@@ -23,7 +23,7 @@ public static class SharpLinkClientTopologyRuntimeConfigurationExtensions
         int maxConnectionsPerEndpoint)
     {
         ArgumentNullException.ThrowIfNull(client);
-        SharpLinkConnectionPoolSizingExtensions.ValidateCluster(maxConnections, maxConnectionsPerEndpoint);
+        ConnectionPoolSizingValidation.ValidateCluster(maxConnections, maxConnectionsPerEndpoint);
         return client is ISharpLinkClientConnectionPoolSizingControl runtime
             ? runtime.UpdateClusterConnectionPoolSizing(maxConnections, maxConnectionsPerEndpoint)
             : Unsupported(nameof(UpdateClusterConnectionPoolSizing));

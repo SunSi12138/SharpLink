@@ -67,6 +67,19 @@ internal sealed partial class SharpLinkClient
 
         public int ReadyConnectionCount => Topology.ReadyConnectionCount;
 
+        public bool HasReadyConnection
+        {
+            get
+            {
+                // Published members normally all have a connection. A membership
+                // change may already have cleared the first member's ready set.
+                foreach (var endpoint in Topology.SelectionSnapshot.Endpoints)
+                    if (endpoint.ReadyConnections.Length != 0)
+                        return true;
+                return false;
+            }
+        }
+
         public int PendingCallCount => CountConnections(static connection => connection.PendingCalls.Count);
 
         public int ActiveCallCount => CountConnections(static connection => connection.ActiveCallCount);

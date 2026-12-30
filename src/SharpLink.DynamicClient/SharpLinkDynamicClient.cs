@@ -36,7 +36,7 @@ public sealed partial class SharpLinkDynamicClient
     private SharpLinkDynamicClient(SharpLinkClient client, SharpLinkSchemaEntry entry, SharpLinkContractSchema schema)
     {
         Schema = schema;
-        _channel = client.CreateSchemaChannel(entry, schema, out var descriptors);
+        _channel = SchemaChannelProjection.Create(client, entry, schema, out var descriptors);
         var methods = new Method[descriptors.Length];
         for (var i = 0; i < methods.Length; i++)
         {

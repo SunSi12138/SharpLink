@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Runtime.CompilerServices;
 using SharpLink.Abstractions;
 using SharpLink.Abstractions.Generated;
+using SharpLink.Schema;
 using Wire = SharpLink.Abstractions.Generated.RpcGeneratedCodecWire;
 
 namespace SharpLink.DynamicClient.Emit;

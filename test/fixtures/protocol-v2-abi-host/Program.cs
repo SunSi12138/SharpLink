@@ -3,6 +3,7 @@ using System.Reflection;
 using System.Runtime.Loader;
 using System.Text.Json;
 using SharpLink.Abstractions;
+using SharpLink.Abstractions.Capabilities;
 using SharpLink.Abstractions.Generated;
 using SharpLink.Client;
 using SharpLink.Server;
@@ -42,7 +43,9 @@ try
     await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
         .UseTcp(IPAddress.Loopback.ToString(), port).Build();
     var assembly = loader.LoadFromAssemblyPath(Path.GetFullPath(args[0]));
-    var registration = client.RegisterAssembly(assembly);
+    if (client is not ISharpLinkAssemblyRegistry clientRegistry)
+        throw new InvalidOperationException("Built-in endpoint has no assembly registry.");
+    var registration = clientRegistry.RegisterAssembly(assembly);
     if (api != 6)
     {
         // Old locators no longer have a loadable CLR attribute in the v6 host.
@@ -72,7 +75,9 @@ try
 
         if (server is null)
             throw new InvalidOperationException("Missing API 6 service host.");
-        var service = server.RegisterAssembly(assembly);
+        if (server is not ISharpLinkAssemblyRegistry serverRegistry)
+            throw new InvalidOperationException("Built-in endpoint has no assembly registry.");
+        var service = serverRegistry.RegisterAssembly(assembly);
         if (!service.Succeeded || service.Error is not null)
             throw new InvalidOperationException($"Generated service rejected: {service.Error}");
         var schema = VerifySchema(assembly, locator.ManifestType, args[1]);
@@ -111,8 +116,10 @@ static string VerifySchema(Assembly assembly, Type manifestType, string version)
 
     using var document = JsonDocument.Parse(original);
     var root = document.RootElement;
+    // Inspect the generated wire document without installing the optional schema interpreter.
+    const int enumWireKind = 17;
     var state = root.GetProperty("types").EnumerateArray()
-        .Single(type => type.GetProperty("kind").GetInt32() == (int)SchemaTypeKind.Enum);
+        .Single(type => type.GetProperty("kind").GetInt32() == enumWireKind);
     if (root.GetProperty("contractName").GetString() != contract.Name || root.TryGetProperty("enums", out _) ||
         state.GetProperty("name").GetString() != "SharpLink.ProtocolV2CrossVersion.AbiState")
         throw new InvalidOperationException("Expected a discoverable enum contract without declarations.");

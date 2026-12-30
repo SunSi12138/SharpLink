@@ -179,12 +179,12 @@ public partial class SharpLinkServerInvocationTests
         internal TaskCompletionSource Suspended { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal OneWayInputCodec First { get; } = new();
         internal OneWayInputCodec Second { get; } = new(release);
-        public long InterfaceHash => 1863;
+        private const long ContractId = 1863;
 
         public bool TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)
         {
             method = methodId == 1
-                ? new(new RpcMethodDescriptor(InterfaceHash, methodId,
+                ? new(new RpcMethodDescriptor(ContractId, methodId,
                     RpcMethodKind.OneWay, false, true, false, null, ClientStreamCount: 2), Execute)
                 : default;
             return methodId == 1;

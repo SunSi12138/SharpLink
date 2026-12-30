@@ -212,15 +212,7 @@ internal sealed partial class OutboundPendingTable
             try { localAbort = _owner.OnDuplexLocalAbort(dispatcher, call.DispatcherGeneration, exception); }
             catch (Exception failure) { (failures ??= []).Add(failure); }
         }
-        try
-        {
-            var producerFailure = call.CancelProducer(reason);
-            if (producerFailure is not null)
-            {
-                try { _owner.OnProducerCancellationCallbackFailed(producerFailure); }
-                catch { /* Preserve the existing diagnostic-isolation contract. */ }
-            }
-        }
+        try { call.CancelProducer(reason, _owner); }
         catch (Exception failure) { (failures ??= []).Add(failure); }
 
         // Decode before reporting the attempt so a malformed response is never reported as a success.

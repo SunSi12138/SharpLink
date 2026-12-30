@@ -78,6 +78,7 @@ internal sealed partial class SharpLinkClient
         using var timer = new CancellationTokenSource(controlDeadline.GetRemaining(clock), clock);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timer.Token, session.LifetimeToken);
         var ct = budget.Token;
+        CancellationToken voteToken = default;
         ContractPreparation? reserved = null;
         VersionCoordinationChange? observedChange = null;
         var observation = VersionNoticeKind.Failed;
@@ -86,14 +87,11 @@ internal sealed partial class SharpLinkClient
         try
         {
             var availability = await session.ReadVersionCoordinationAsync(ct).ConfigureAwait(false);
-            if (availability.Phase == VersionCoordinationPhase.Declined && session.SupportsVersionOfferAdmission &&
-                ownership.MatchesAdmittedOffer(availability.Change))
+            if (availability.Phase == VersionCoordinationPhase.Declined)
             {
                 observedChange = availability.Change;
                 return Declined(availability.Change, availability.DeclineReason);
             }
-            if (availability.Phase != VersionCoordinationPhase.Candidate)
-                throw RpcSession.InvalidContractBindingFrame("A version transition must first declare an actual prepared candidate.");
             var change = availability.Change;
             if (change.Initiator != localChoice)
                 throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "The announced candidate has a different initiator.");
@@ -131,7 +129,8 @@ internal sealed partial class SharpLinkClient
                 // Cancel only waits that cannot settle through the inbox. An already
                 // admitted physical send must retain its own flush receipt.
                 using var voting = CancellationTokenSource.CreateLinkedTokenSource(ct, ownership.DrainToken);
-                var decision = await ownership.DecideAsync(change, _logger, controlDeadline, voting.Token).ConfigureAwait(false);
+                voteToken = voting.Token;
+                var decision = await ownership.DecideAsync(change, _logger, controlDeadline, voteToken).ConfigureAwait(false);
                 if (decision != SharpLinkVersionDecision.Approve)
                     return await RefuseAsync(change, VersionCoordinationProjection.FromNonApproval(decision)).ConfigureAwait(false);
                 if (!IsStillLocalVersionRegistration(change.Contract, registration))
@@ -147,7 +146,7 @@ internal sealed partial class SharpLinkClient
                 }
                 if (reserved is null)
                     return await RefuseAsync(change, WireVersionDeclineReason.SourceUnavailable).ConfigureAwait(false);
-                if (!await session.FreezeVersionSourceAsync(change, voting.Token).ConfigureAwait(false))
+                if (!await session.FreezeVersionSourceAsync(change, voteToken).ConfigureAwait(false))
                     return await RefuseAsync(change, WireVersionDeclineReason.SourceUnavailable).ConfigureAwait(false);
                 await session.SendVersionCoordinationAsync(new(VersionCoordinationPhase.Ready, change, module.VersionRegistration),
                     ct).ConfigureAwait(false);
@@ -189,21 +188,25 @@ internal sealed partial class SharpLinkClient
             {
                 await session.SettleDrainingVersionAsync().ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();
+                if (timer.IsCancellationRequested && error is OperationCanceledException interrupted &&
+                    interrupted.CancellationToken == ct)
+                    throw;
                 throw new SharpLinkException(SharpLinkErrorCode.Unavailable,
                     "The selected connection is draining during version coordination.", error);
             }
-            // Check the original lifetime before abort cleanup can disconnect the Session.
-            var endedSession = expectedSession.HasValue && error is OperationCanceledException &&
-                !cancellationToken.IsCancellationRequested && !timer.IsCancellationRequested &&
-                session.LifetimeToken.IsCancellationRequested;
+            // Resolve the original cause before abort cleanup can disconnect the Session.
+            var retirement = expectedSession.HasValue && error is OperationCanceledException canceled
+                ? ownership.GetRetirementFailure(canceled, voteToken, cancellationToken, timer.Token)
+                : null;
             // Before accepting an offer there is no ambiguous remote transition to unwind.
             // Atomically close that enrollment so a racing offer cannot claim an exiting scope.
             if (!session.SupportsVersionOfferAdmission || ownership.CloseEnrollmentForAbort() ||
                 error is not OperationCanceledException)
                 session.NotifyDisconnected(error);
-            if (endedSession)
-                throw new SharpLinkException(SharpLinkErrorCode.Unavailable,
-                    "The selected connection ended during version coordination.", error);
+            if (error is OperationCanceledException readCanceled && readCanceled.CancellationToken == ct)
+                cancellationToken.ThrowIfCancellationRequested();
+            if (retirement is not null)
+                throw retirement;
             throw;
         }
         finally

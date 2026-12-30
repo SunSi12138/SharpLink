@@ -1,8 +1,7 @@
 namespace SharpLink.Abstractions;
 
 /// <summary>
-/// A UTC instant encoded as signed little-endian 100 ns ticks since 0001-01-01 UTC
-/// (<see cref="SchemaTypeKind.Timestamp"/>). The default value is that epoch.
+/// A UTC instant encoded as signed little-endian 100 ns ticks since 0001-01-01 UTC. The default value is that epoch.
 /// </summary>
 public readonly record struct PortableTimestamp
 {
@@ -22,7 +21,7 @@ public readonly record struct PortableTimestamp
 }
 
 /// <summary>
-/// A UUID encoded as 16 bytes in RFC 4122 network order (<see cref="SchemaTypeKind.Uuid"/>).
+/// A UUID encoded as 16 bytes in RFC 4122 network order.
 /// </summary>
 /// <param name="Value">The identifier in its CLR representation.</param>
 public readonly record struct PortableUuid(Guid Value);

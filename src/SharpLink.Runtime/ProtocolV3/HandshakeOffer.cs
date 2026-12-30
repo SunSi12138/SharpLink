@@ -57,7 +57,7 @@ internal readonly record struct HandshakeOffer(
             if (entry.Methods.Length > remaining)
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Too many handshake methods.");
             remaining -= entry.Methods.Length;
-            ContractBindingWire.WriteBind(writer, entry.Bind);
+            WriteContract(writer, entry.Bind);
             writer.GetSpan(1)[0] = entry.Required ? (byte)1 : (byte)0;
             writer.Advance(1);
             WriteCount(writer, entry.Methods.Length);
@@ -70,7 +70,14 @@ internal readonly record struct HandshakeOffer(
             }
         }
         foreach (var service in Exposed.Span)
-            ContractBindingWire.WriteBind(writer, service);
+            WriteContract(writer, service);
+    }
+
+    private static void WriteContract(IBufferWriter<byte> writer, in ContractBind bind)
+    {
+        if (bind.RequireRegisteredFingerprint)
+            throw ProtocolV2FrameParser.Violation("A handshake cannot request a strict cold Bind.");
+        ContractBindingWire.WriteBind(writer, bind);
     }
 
     internal static HandshakeOffer Read(ReadOnlySequence<byte> bytes, int limit)
@@ -167,7 +174,7 @@ internal readonly record struct HandshakeOffer(
             throw ProtocolV2FrameParser.Violation("Truncated handshake contract.");
         var bind = ContractBindingWire.ReadBind(reader.UnreadSequence.Slice(0, ContractBindingWire.BindBytes));
         reader.Advance(ContractBindingWire.BindBytes);
-        if (bind.Expected != default || !contracts.Add(bind.Contract))
+        if (bind.Expected != default || bind.RequireRegisteredFingerprint || !contracts.Add(bind.Contract))
             throw ProtocolV2FrameParser.Violation("Invalid or duplicate handshake contract.");
         return bind;
     }

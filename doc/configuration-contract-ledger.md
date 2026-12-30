@@ -73,13 +73,13 @@
 
 | 归属 | 范围 |
 | --- | --- |
-| 配置入口 | Client Builder：`UseRpcSessionFlush`、`UseTransport`；Server Builder：`ListenOn`、`ListenOnAnyAddress`、`ListenOnLoopback`、`UseRpcSessionFlush`、`UseTransport`；Client transport 扩展：`UseNamedPipe`、`UseTcp` ×2、`UseUds`、`UseAnonymousPipe`、`UseSharedMemory`；Server transport 扩展：`UseNamedPipe`、`UseTcp` ×4、`UseUds`、`UseAnonymousPipe`、`UseSharedMemory`；Client endpoint factory：`NamedPipes`、`SharedMemory`、`Sockets` ×2 |
-| Options/Policy 实例属性 | `SharpLinkFlowControlOptions`：`MaxPreCreditSerializedBytes`、`MaxSendQueueBytes`；`SocketTransportOptions`（全部 7 项）；`NamedPipeTransportOptions`（全部 1 项）；`SharedMemoryTransportOptions`（全部 3 项）；`RpcSessionFlushOptions`（全部 2 项） |
+| 配置入口 | Client Builder：`UseRpcSessionFlush`、`UseTransport`；Server Builder：`ListenOn`、`UseRpcSessionFlush`、`UseTransport`；Client transport 扩展：`UseNamedPipe`、`UseTcp` ×2、`UseUds`、`UseAnonymousPipe`、`UseSharedMemory`；Server transport 扩展：`UseNamedPipe`、`UseTcp` ×4、`UseUds`、`UseAnonymousPipe`、`UseSharedMemory`；Client endpoint factory：`NamedPipes`、`SharedMemory`、`Sockets` ×2 |
+| Options/Policy 实例属性 | `SharpLinkFlowControlOptions`：`MaxPreCreditSerializedBytes`、`MaxSendQueueBytes`；`SocketTransportOptions`（全部 7 项）；`NamedPipeTransportOptions`（全部 1 项）；`SharedMemoryTransportOptions`（全部 3 项） |
 | 在线能力接口 | `ISharpLinkRpcSessionFlushControl` |
 
 - 保留两端各 transport overload 和 endpoint factory。构造、配置回调、绑定及物质化阶段按 [公开入口阶段索引](configuration-lifetimes.md#公开入口按执行阶段索引) 与 [传输](transports.md) 分开：不能把 Server 明文 `UseTcp` 的立即 bind/listen 套到 Client 或所有自定义 transport。现有 v2.0.3 Server 字符串地址重载迁移见传输文档；不更改安全例外。
 - `SocketTransportOptions` 默认 `NoDelay=true`、`KeepAlive=true`、空闲 `30 s`、间隔 `10 s`、重试 `3`；显式 time/interval 必须为正且不超过 `int.MaxValue` 秒、次数为正。缓冲单位为字节，`null` 不设置 socket buffer，显式值须为正。NamedPipe `AllowCrossUserAccess` 默认 false。SharedMemory ring 与 spin 的 `null` 用 Profile，`0` spin 表示不自旋，范围 `0..4096`；本层 `HandshakeTimeout` 默认 `10 s`，为正且至 `int.MaxValue` 毫秒，不与 TLS 或 Protocol 超时合并。来源：[socket](https://github.com/SunSi12138/SharpLink/blob/16496c07ac4f024e0262ef08176f072fbedcc8ba/src/SharpLink.Runtime/Transport/SocketTransportV2.cs#L4-L54)、[NamedPipe](https://github.com/SunSi12138/SharpLink/blob/16496c07ac4f024e0262ef08176f072fbedcc8ba/src/SharpLink.Runtime/Transport/NamedPipeTransportOptions.cs#L4-L18)、[SharedMemory](https://github.com/SunSi12138/SharpLink/blob/16496c07ac4f024e0262ef08176f072fbedcc8ba/src/SharpLink.Runtime/Transport/SharedMemoryTransportOptions.cs#L6-L68)。
-- 两个本地 byte budget 及其边界见 [Flow control 默认值](limits-and-tuning.md#flow-control-默认值)，不与 wire window 互换。`RpcSessionFlushOptions.Default`（显式兼容默认）是 `16 KiB/1 ms`，不是未配置时的 Profile 模式。未配置时 LowLatency 逐帧，Balanced／Throughput threshold 分别 `16/64 KiB`、没有显式定时批窗；显式阈值（字节）和 `TimeSpan` 必须为正。[在线 flush](control-plane-results.md#live-session-flush-policy) 由本端所有者发布并通知既有发送泵，不重建连接或重置全批计时。来源：[显式 FlushOptions](https://github.com/SunSi12138/SharpLink/blob/16496c07ac4f024e0262ef08176f072fbedcc8ba/src/SharpLink.Runtime/RpcSessionFlushOptions.cs#L3-L20)、[Profile flush 默认值](https://github.com/SunSi12138/SharpLink/blob/16496c07ac4f024e0262ef08176f072fbedcc8ba/src/SharpLink.Runtime/RpcSessionFlushPolicyState.cs#L35-L73)。
+- 两个本地 byte budget 及其边界见 [Flow control 默认值](limits-and-tuning.md#flow-control-默认值)，不与 wire window 互换。如需按 16 KiB 或 1 ms 发送一批，可在客户端或服务端调用 `UseRpcSessionFlush(16 * 1024, TimeSpan.FromMilliseconds(1))`。未配置时 LowLatency 逐帧，Balanced／Throughput threshold 分别 `16/64 KiB`、没有显式定时批窗；显式阈值（字节）和 `TimeSpan` 必须为正。[在线 flush](control-plane-results.md#live-session-flush-policy) 由本端所有者发布并通知既有发送泵，不重建连接或重置全批计时。来源：[显式 FlushOptions](https://github.com/SunSi12138/SharpLink/blob/16496c07ac4f024e0262ef08176f072fbedcc8ba/src/SharpLink.Runtime/RpcSessionFlushOptions.cs#L3-L20)、[Profile flush 默认值](https://github.com/SunSi12138/SharpLink/blob/16496c07ac4f024e0262ef08176f072fbedcc8ba/src/SharpLink.Runtime/RpcSessionFlushPolicyState.cs#L35-L73)。
 - 仍待逐平台实包确认的是自定义 factory 和 OS 最终采用的 socket 值，不把框架设置请求解释为各平台必须给出相同有效缓冲或吞吐。
 
 ## f04: Client 拓扑、DNS、连接池与多集群
@@ -88,7 +88,7 @@
 
 | 归属 | 范围 |
 | --- | --- |
-| 配置入口 | Client Builder：`UseCluster`、`UseConnectionPool`、`UseDnsEndpoints`、`UseEndpoint`、`UseEndpointResolver`、`UseEndpointSelector`、`UseEndpoints`、`UseLoadBalancing`；MultiCluster Builder：`AddCluster` ×2、`Configure` |
+| 配置入口 | Client Builder：`UseCluster`、`UseConnectionPool`、`UseDnsEndpoints`、`UseEndpointResolver`、`UseEndpointSelector`、`UseEndpoints`、`UseLoadBalancing`；MultiCluster Builder：`AddCluster`、`Configure` |
 | Options/Policy 实例属性 | `SharpLinkDnsResolverOptions`（全部 5 项）；`SharpLinkConnectionPoolOptions`（全部 3 项）；`SharpLinkClusterOptions`（全部 5 项）；`SharpLinkMultiClusterOptions`（全部 3 项）；`SharpLinkMultiClusterSlotOptions`（全部 1 项） |
 | 在线能力接口 | `ISharpLinkClientConnectionPoolSizingControl`、`ISharpLinkClientEndpointSelectionControl`、`ISharpLinkMultiClusterMutationControl` |
 
@@ -103,7 +103,7 @@
 
 | 归属 | 范围 |
 | --- | --- |
-| 配置入口 | Client Builder：`DisableRequestTimeout`、`UseCircuitBreaker`、`UseEndpointAdmission`、`UseHeartbeat`、`UseHeartbeatInterval`、`UseHeartbeatTimeout`、`UseReconnectPolicy`、`UseRequestTimeout` ×2、`UseRetry` ×3；Server Builder：`UseHeartbeat`、`UseHeartbeatCheckInterval`、`UseHeartbeatTimeout`、`UsePeerRetry` ×2；MultiCluster Builder：`DisableRequestTimeout`、`UseRequestTimeout` ×2 |
+| 配置入口 | Client Builder：`DisableRequestTimeout`、`UseCircuitBreaker`、`UseEndpointAdmission`、`UseHeartbeat`、`UseHeartbeatInterval`、`UseHeartbeatTimeout`、`UseReconnectPolicy`、`UseRequestTimeout` ×2、`UseRetry`、`UseRetryPolicy`；Server Builder：`UseHeartbeat`、`UseHeartbeatCheckInterval`、`UseHeartbeatTimeout`、`UsePeerRetry`；MultiCluster Builder：`DisableRequestTimeout`、`UseRequestTimeout` ×2 |
 | Options/Policy 实例属性 | `SharpLinkRetryOptions`（全部 4 项）；`SharpLinkCircuitBreakerOptions`（全部 5 项）；`SharpLinkReconnectPolicy`（全部 6 项） |
 | 在线能力接口 | `ISharpLinkClientCircuitBreakerControl`、`ISharpLinkClientEndpointAdmissionControl`、`ISharpLinkClientHeartbeatControl`、`ISharpLinkClientReconnectControl`、`ISharpLinkClientRequestTimeoutControl`、`ISharpLinkClientRetryControl` |
 
@@ -161,9 +161,9 @@
 | --- | --- |
 | 配置入口 | 两端 Builder 均提供 `AddInterceptor(ISharpLinkInterceptor)` 与 `AddInterceptor(SharpLinkInterceptorRegistration)`。两端的 `AddPeerInterceptor` 提供相同的两个重载，监听端配置反向客户端，拨号端配置反向服务。 |
 | 代理选项 | `RpcProxyOptions` 的四项属性为 `Metadata`、`BalancePreparedEndpoints`、`RequireExplicitPreparation`、`AutoPrepareNewConnections`。 |
-| 在线能力 | `ISharpLinkClientInterceptorReplacementControl`、`ISharpLinkServerInterceptorReplacementControl` 和注册表发现能力 `ISharpLinkTypedInterceptorRegistryProvider`。 |
+| 在线能力 | 两端共用的 `ISharpLinkInterceptorReplacementControl` 和注册表发现能力 `ISharpLinkTypedInterceptorRegistryProvider`。 |
 
-- 每个调用方向独立维护一条有序链。反向管道在构建时配置。`TryReplaceInterceptors` 按整链替换，包括移除现有的逐消息项和停用项。要保留其他项，用 `TryGetTypedInterceptors` 获取注册表按 ID 编辑。详见[生命周期与调用快照](configuration-lifetimes.md#三逻辑调用及物理尝试)和[整链替换结果](control-plane-results.md#live-replacement-of-the-original-interceptor-chain)。旧版双链的历史资料见 [#1254](https://github.com/SunSi12138/SharpLink/pull/1254)。
+- 每个调用方向独立维护一条有序链。反向管道在构建时配置。`TryReplaceInterceptors` 按整链替换，包括移除现有的逐消息项和停用项。要保留其他项，通过 `ISharpLinkTypedInterceptorRegistryProvider.TypedInterceptors` 获取注册表按 ID 编辑。详见[生命周期与调用快照](configuration-lifetimes.md#三逻辑调用及物理尝试)和[整链替换结果](control-plane-results.md#live-replacement-of-the-original-interceptor-chain)。旧版双链的历史资料见 [#1254](https://github.com/SunSi12138/SharpLink/pull/1254)。
 - 默认代理按需绑定，严格代理禁止调用时补做绑定。均衡代理可在首次成功准备后跟踪新连接，`AutoPrepareNewConnections` 要求同时启用 `BalancePreparedEndpoints`。代理请求元数据独立保留。详见[代理和准备](calls-and-streaming.md#获取代理与首次调用)。
 - 嵌套调用默认显式传父期限。Peer RPC 可选择[自动继承剩余时间](peer-rpc.md#让重入调用共享截止时间)。服务端通过注入的 `SharpLinkCallContextValue` 写响应元数据，客户端用 `next.Observe()` 取得观察对象。详见[显式调用上下文与子调用](calls-and-streaming.md#显式调用上下文与子调用)及[响应元数据](calls-and-streaming.md#响应元数据)。
 

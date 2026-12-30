@@ -7,7 +7,11 @@
 - NuGet 包版本由 `VersionPrefix` 和可选的 `VersionSuffix` 组成。稳定版不设置后缀；预发布版本可使用例如 `rc7` 的后缀。
 - `AssemblyVersion` 与 `FileVersion` 始终使用四段纯数字；预发布后缀只进入包版本和 `InformationalVersion`。
 - 冻结前更新 `CHANGELOG.md`、包引用示例和迁移说明。公开 API、线协议、生成代码、契约 Manifest 或默认行为的变化必须明确标注兼容性。
-- 4.1.0 以已发布的 4.0.0 为基线。在 `eng/release-versions.json` 和历史包清单中核对发布提交。`eng/compare-published-api.py` 从 NuGet.org 下载 11 个 4.0.0 签名库包，在各自运行时上核对 .NET 10 和 11 的 DLL、程序集身份、公开 API 和类型转发。旧版实际清单应与冻结的 `eng/public-api/4.0.0` 一致。12 个候选库包必须匹配 `eng/public-api/4.1.0`。4.1.0 首次发布的可选 JIT 库 `SharpLink.DynamicClient.Emit` 没有历史包。现有库启用 NuGet 二进制兼容性检查，只允许经审核的 API 新增，已有成员删除、替换及类型转发变化均应失败。
+- 4.1.0 以已发布的 4.0.0 为基线。在 `eng/release-versions.json` 和历史包清单中核对发布提交。`eng/compare-published-api.py` 从 NuGet.org 下载 11 个 4.0.0 签名库包，在各自运行时上核对 .NET 10 和 11 的 DLL、程序集身份、公开 API 和类型转发。旧版实际清单应与冻结的 `eng/public-api/4.0.0` 一致。12 个候选库包必须匹配 `eng/public-api/4.1.0`。4.1.0 首次发布的可选 JIT 库 `SharpLink.DynamicClient.Emit` 没有历史包。4.1.0 包含公开 .NET API 的破坏性变更。现有库继续执行 NuGet 二进制兼容性检查，按下列步骤逐项复核。类型转发必须保持不变。
+  - 单独运行 `python3 -B eng/compare-published-api.py --draft-removals /tmp/sharplink-4.1-review.json`，从两版清单生成待审草稿。请使用仓库外的新路径。此命令不下载包，也不执行发布验证。
+  - 按包和声明类型复核每组 `removed` 及同组 `added` 的完整签名，包含重载、泛型约束和基类变化。填写 `migration`，说明替代用法或停用步骤。经审核后逐组将 `approved` 设为 `true`，将复核结果提交至 `eng/public-api/4.0.0-to-4.1.0.removals.json`。
+  - 同时复核各项目 `CompatibilitySuppressions.xml`。每项必须明确给出诊断编号、目标符号和两侧程序集，仅用于已批准的历史基线差异。常规打包不生成豁免。
+  - 该批准仅用于 4.0.0 到 4.1.0 正式版。两个目标的实包差异都须与批准逐项一致。缺漏、重复、失效或未经批准的变更会阻止发布。按目标查看 `removals.json` 和 `diffs/`，新增 API 仍须匹配完整候选清单。
 - 4.1.0 和 4.0.0 均使用 Generated API 6（`sharplink-4.0-api6-route64-schema-v1`）和 Protocol v3，minor 与最低兼容 minor 均为 0。3.0.0 到 3.3.0 使用 Generated API 5 和 Protocol v2。需要分别验证跨进程握手拒绝和进程内旧清单拒绝，同一主版本内仍要检查方法签名和必需能力。
 - `eng/verify-protocol-v2-cross-version.sh` 保留历史入口，验证当前 v3 的跨进程互通。用 `eng/verify-release-boundary.py` 运行[真实包边界验收](../test/fixtures/protocol-v2-cross-version/README.md)。分别检查 4.1.0、4.0.0、3.3.0、3.2.0、3.1.0、3.0.0 和 2.0.3 的自测。4.1.0 与 4.0.0 的双向混连均需通过五类 RPC，4.1.0 宿主须接受 4.0.0 生成物。4.1.0 与所有 v2 对端双向混连均应被拒绝，独立宿主须拒绝其生成物。发布前用冻结构建和原始哈希清单。NuGet 签名会改变包字节，发布后从公开源重新下载并使用独立清单复核。
 - Release Gate 的 `pack` 任务还使用同批 NuGet 包，在 Linux JIT 的两个独立进程之间执行一次真实热换代。新旧服务实现分开构建；同一物理连接上，原代理恢复后调用新实现，已开始的请求由旧实现完成。应用释放 R1 后，检查其程序集及可收集加载上下文已经回收，新实现和无关 RPC 仍可调用。运行证据在 `packaged-coordination` 工件中；此项是功能门禁，不计入换代延迟或 NativeAOT 动态加载验收。

@@ -6,6 +6,59 @@ namespace SharpLink.IntegrationTests;
 public sealed partial class JsonRpcGatewayTests
 {
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task PublishedStreamTerminalReturnsAdmissionBeforeFlushCompletes(bool failed)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions
+        {
+            StreamWindow = 1,
+            ConfigureAdmission = static policy => policy.Global.UseConcurrency(2)
+        });
+        gateway.RegisterService<IJsonGateway>(new JsonGateway());
+        gateway.RegisterService<IJsonResponses>(new NullResponses());
+        var request = failed
+            ? """{"jsonrpc":"2.0","id":7,"method":"IJsonResponses.RequiredItemsAsync"}"""
+            : """{"jsonrpc":"2.0","id":7,"method":"IJsonGateway.RangeAsync","params":[1]}""";
+        using var output = new PausedFrameOutput(3);
+        using var input = new FollowTerminalInput(request, output);
+        await gateway.RunStdioAsync(input, output, cancellationToken: guard.Token);
+
+        var frames = Encoding.UTF8.GetString(output.ToArray()).Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => Parse(Encoding.UTF8.GetBytes(line))).ToArray();
+        Check(frames.Length == 5 && frames[2].GetProperty("method").ValueEquals("$/stream/complete"));
+        var terminal = frames[2].GetProperty("params");
+        Check(terminal.GetProperty("count").GetInt32() == 1 && terminal.TryGetProperty("error", out _) == failed);
+        var replies = frames.Skip(3).ToDictionary(frame => frame.GetProperty("id").GetInt32());
+        Check(Error(replies[8]) == -32001);
+        Check(replies[1].GetProperty("result").GetInt32() == 42);
+    }
+
+    private sealed class FollowTerminalInput(string request, PausedFrameOutput output) : MemoryStream
+    {
+        private int _reads;
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (buffer.IsEmpty) return 0;
+            switch (++_reads)
+            {
+                case 1:
+                    return Encoding.UTF8.GetBytes(request + "\n", buffer.Span);
+                case 2:
+                    await output.FrameWritten.Task.WaitAsync(cancellationToken);
+                    // Hold one permit until Add has been dispatched. Both must fit while the
+                    // preceding stream's terminal frame is visible but its flush is suspended.
+                    return Encoding.UTF8.GetBytes($"{Wait}\n{Add}\n{Cancel}\n", buffer.Span);
+                default:
+                    output.Resume.TrySetResult();
+                    return 0;
+            }
+        }
+    }
+
+    [Test]
     public async Task StdioDiscoveryRequiresIdentityOrExplicitLocalTrustAndStillChecksPolicies()
     {
         await VerifyAsync(false, null, -32005);

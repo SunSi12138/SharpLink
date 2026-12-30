@@ -20,14 +20,14 @@ public sealed partial class JsonRpcBridgeDispatcher
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
         ArgumentNullException.ThrowIfNull(authorize);
-        var (schema, _, contract) = ResolveContract<TContract>();
+        var (schema, _, contract, _) = ResolveContract<TContract>();
         name ??= schema.ContractName;
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         if (name.Contains('.') || name.StartsWith("$/", StringComparison.Ordinal) ||
             _peerContracts.Values.Any(existing => existing.Name == name))
             throw new ArgumentException("Reserved or duplicate peer contract name.", nameof(name));
         _runtime ??= new SharpLinkRuntimeContextBuilder().Build();
-        var provider = RpcGeneratedCodecResolver.GetProvider(_runtime, typeof(TContract));
+        var provider = RpcGeneratedCodecResolver.GetProvider(_runtime, typeof(TContract).Assembly);
         _peerContracts.Add(typeof(TContract), new PeerContract(schema, name, authorize,
             channel => contract.ProxyFactory(channel, provider)));
     }

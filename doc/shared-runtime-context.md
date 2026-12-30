@@ -98,7 +98,7 @@ _ = host.Services.GetRequiredService<SharpLinkRuntimeContext>();
 | 端点和会话 | 连接、心跳、请求超时、发送策略、待完成调用、路由和流控计数各自独立。各端点使用相同的 `TimeProvider` 创建自己的计时器。应用持有并负责释放自定义时钟。 |
 | 遥测 | 继续订阅进程级 `SharpLink` Meter、`SharpLink.Client` 和 `SharpLink.Server` ActivitySource。调用角色决定 `rpc.side`，共享上下文不会合并身份或连接。 |
 | 静态清单 | 先加载静态契约和服务程序集。上下文构建时捕获一次清单，此后加入的端点复用同一快照。 |
-| 动态程序集 | 只在需要使用该代次的端点上调用 `RegisterAssembly`。每个端点需显式注册其依赖。相同 `Assembly` 实例共享编解码器和适配器，来自不同加载上下文的代次按实例区分。先卸载依赖方，再卸载其依赖。单端 `ReferencesReleased` 只表示本端退出，所有使用该代次的端点都已退出后才可回收其共享资源。 |
+| 动态程序集 | 只向需要使用该代次的端点获取[可选注册接口](dynamic-modules-and-multicluster.md#动态程序集注册)，再调用 `RegisterAssembly`。每个端点需显式注册其依赖。相同 `Assembly` 实例共享编解码器和适配器，来自不同加载上下文的代次按实例区分。先卸载依赖方，再卸载其依赖。单端 `ReferencesReleased` 只表示本端退出，所有使用该代次的端点都已退出后才可回收其共享资源。 |
 
 每个成功构建的端点占用一个引用，构建失败会回滚本次申请。端点停止并完成清理后归还引用。所有者调用 `Dispose()` 后，新的端点绑定或构建会抛出 `ObjectDisposedException`。现有端点仍可工作，最后一个端点完成清理后释放池、编解码器和适配器。推荐按示例先声明上下文、再声明端点，让作用域结束时按相反顺序释放。
 

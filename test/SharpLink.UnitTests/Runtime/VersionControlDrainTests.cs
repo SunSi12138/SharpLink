@@ -1,3 +1,5 @@
+using Microsoft.Extensions.Logging.Abstractions;
+
 namespace SharpLink.UnitTests.Runtime;
 
 public sealed partial class VersionControlDrainTests
@@ -197,6 +199,57 @@ public sealed partial class VersionControlDrainTests
             var observed = await listener.ReadVersionCoordinationAsync(change, expected, default).AsTask().WaitAsync(Guard);
             Ensure(observed.Phase == expected && observed.ClientRegistration == default);
         }
+    }
+
+    [Test]
+    public async Task ManualVoteRetirementSurvivesStoppingBeforeLifetimeCancellation()
+    {
+        var clock = new ManualTimeProvider();
+        using var context = new SharpLinkRuntimeContextBuilder().UseTimeProvider(clock)
+            .Build(includeGeneratedAssemblyCatalog: false);
+        await using var session = new RpcSession(new TestTransportConnection(), RpcSessionTestFixture.ClientOptions(context));
+        RpcSessionTestFixture.CompleteHandshake(session, Controls);
+        var started = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<SharpLinkVersionDecision>(TaskCreationOptions.RunContinuationsAsynchronously);
+        async ValueTask<SharpLinkVersionDecision> Approve(VersionCoordinationChange _, CancellationToken token)
+        {
+            started.SetResult(token);
+            return await release.Task.WaitAsync(token);
+        }
+
+        using var scope = session.EnterVersionCoordination(VersionCoordinationPolicy.Manual, Change.Initiator, Approve);
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(session.LifetimeToken);
+        using var voting = CancellationTokenSource.CreateLinkedTokenSource(budget.Token, scope.DrainToken);
+        var vote = voting.Token;
+        var decision = scope.DecideAsync(Change, NullLogger.Instance,
+            RpcDeadline.Create(VersionApprovalScheduler.ControlTimeout, clock), vote).AsTask();
+        try
+        {
+            var application = await started.Task.WaitAsync(Guard);
+            Ensure(!application.IsCancellationRequested && !decision.IsCompleted);
+            session.MarkDraining();
+            // Stop after phase publication, before DisposeAsync cancels the lifetime.
+            session.BeginShutdown();
+            try
+            {
+                _ = await decision.WaitAsync(Guard);
+                throw new InvalidOperationException("The manual vote outlived its physical session.");
+            }
+            catch (OperationCanceledException error) when (error.CancellationToken == vote)
+            {
+                Ensure(session.ProtocolPhase == RpcSessionProtocolPhase.Stopping &&
+                    !session.EndsVersionControlDuringDrain(error) && !session.LifetimeToken.IsCancellationRequested &&
+                    !budget.IsCancellationRequested && scope.DrainToken.IsCancellationRequested &&
+                    vote.IsCancellationRequested && application.IsCancellationRequested);
+                var failure = scope.GetRetirementFailure(error, vote, default, default);
+                Ensure(failure is { Code: SharpLinkErrorCode.Unavailable } && ReferenceEquals(failure.InnerException, error));
+                var canceled = new CancellationToken(canceled: true);
+                Ensure(scope.GetRetirementFailure(error, vote, canceled, default) is null);
+                Ensure(scope.GetRetirementFailure(error, vote, default, canceled) is null);
+                Ensure(scope.GetRetirementFailure(new OperationCanceledException(canceled), vote, default, default) is null);
+            }
+        }
+        finally { release.TrySetResult(SharpLinkVersionDecision.Reject); }
     }
 
     [Test]

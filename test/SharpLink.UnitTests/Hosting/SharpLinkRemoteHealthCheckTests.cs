@@ -1,4 +1,3 @@
-using System.Reflection;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Logging.Abstractions;
 using SharpLink.Client;
@@ -109,26 +108,6 @@ public class SharpLinkRemoteHealthCheckTests
 
         public T Get<T>() where T : IService
             => throw new NotSupportedException();
-
-        public SharpLinkAssemblyRegistrationResult RegisterAssembly(Assembly assembly)
-            => default;
-
-        public ValueTask<SharpLinkAssemblyUnregisterResult> UnregisterAssemblyAsync(
-            Assembly assembly,
-            TimeSpan gracefulTimeout,
-            CancellationToken cancellationToken = default)
-            => ValueTask.FromResult(new SharpLinkAssemblyUnregisterResult { ReferencesReleased = true });
-
-        public ValueTask<SharpLinkAssemblyReplacementResult> ReplaceAssemblyAsync(
-            Assembly oldAssembly,
-            Assembly newAssembly,
-            TimeSpan gracefulTimeout,
-            CancellationToken cancellationToken = default)
-            => ValueTask.FromResult(new SharpLinkAssemblyReplacementResult
-            {
-                Succeeded = true,
-                ReferencesReleased = true
-            });
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }

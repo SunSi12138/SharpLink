@@ -35,14 +35,14 @@ public partial class TransportConnectionIntegrationTests
             .RequireContract<IConnectionBehaviorService>().Build();
 
         var connect = client.ConnectAsync(ct).AsTask();
-        Task publication = Task.CompletedTask;
+        Task<SharpLinkServerDesiredSessionPublicationResult>? publication = null;
         try
         {
             if (duringReplacement)
             {
                 await connect.WaitAsync(ct);
-                await server.PublishDesiredSessionAsync(new() { MaxFramePayloadBytes = 256 * 1024 },
-                    SharpLinkSessionRolloutMode.RollingRefresh, ct);
+                (await server.TryPublishDesiredSessionAsync(new() { MaxFramePayloadBytes = 256 * 1024 },
+                    SharpLinkSessionRolloutMode.RollingRefresh, ct)).RequirePublished();
             }
 
             await authenticating.Task.WaitAsync(ct);
@@ -56,7 +56,7 @@ public partial class TransportConnectionIntegrationTests
                 await scan.Task.WaitAsync(token);
             };
             const int limit = 128 * 1024;
-            publication = server.PublishDesiredSessionAsync(new() { MaxFramePayloadBytes = limit },
+            publication = server.TryPublishDesiredSessionAsync(new() { MaxFramePayloadBytes = limit },
                 SharpLinkSessionRolloutMode.RollingRefresh, ct).AsTask();
             await scanning.Task.WaitAsync(ct);
             authenticate.TrySetResult();
@@ -78,8 +78,8 @@ public partial class TransportConnectionIntegrationTests
             authenticate.TrySetResult();
             scan.TrySetResult();
             server._desiredSessionRolloutTestHook = null;
-            await Task.WhenAll(publication, connect).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            await Task.WhenAll(publication ?? Task.CompletedTask, connect).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
-        await publication.WaitAsync(ct);
+        (await publication.WaitAsync(ct)).RequirePublished();
     }
 }

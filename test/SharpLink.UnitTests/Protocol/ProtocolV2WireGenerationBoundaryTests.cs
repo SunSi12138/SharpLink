@@ -572,7 +572,7 @@ public class ProtocolV2WireGenerationBoundaryTests
         Ensure(deniedIntrospect is not null && Encoding.UTF8.GetString(deniedIntrospect).Contains("-32601", StringComparison.Ordinal),
             "schema introspection must be disabled by default");
 
-        // Enabled introspection + Unary + OneWay + Batch + $/cancelRequest + server callback ID domain separation.
+        // Enabled introspection + Unary + OneWay + Batch + $/cancelRequest.
         await using var bridge = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions { EnableSchemaIntrospection = true, MaxBatchSize = 2 });
         bridge.RegisterContract(schema, handlers);
 
@@ -608,12 +608,10 @@ public class ProtocolV2WireGenerationBoundaryTests
                Encoding.UTF8.GetString(canceledResp).Contains("\"Cancelled\"", StringComparison.Ordinal),
             "$/cancelRequest must cancel active request and map to -32001 Cancelled");
 
-        Ensure(bridge.AllocateServerCallbackId() == "s:1" &&
-               bridge.AllocateServerCallbackId() == "s:2" &&
-               JsonRpcErrorCodeMapper.ToJsonRpcCode(SharpLinkErrorCode.DeadlineExceeded) == -32002 &&
+        Ensure(JsonRpcErrorCodeMapper.ToJsonRpcCode(SharpLinkErrorCode.DeadlineExceeded) == -32002 &&
                JsonRpcErrorCodeMapper.ToJsonRpcCode(SharpLinkErrorCode.AuthenticationRejected) == -32005 &&
                JsonRpcErrorCodeMapper.ToJsonRpcCode(SharpLinkErrorCode.AuthorizationDenied) == -32007,
-            "server callback IDs must be domain-separated and SharpLinkErrorCode mappings must match RFC-004");
+            "SharpLinkErrorCode mappings must match RFC-004");
     }
 
     private static SharpLinkException Capture(Action action)

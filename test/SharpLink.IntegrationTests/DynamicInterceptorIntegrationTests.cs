@@ -5,6 +5,57 @@ namespace SharpLink.IntegrationTests;
 public class DynamicInterceptorIntegrationTests
 {
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task RetainedTypedRegistryShouldRejectPublicationAfterShutdown(bool server)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        await using var harness = await InterceptorHarness.CreateAsync();
+        var provider = server
+            ? (ISharpLinkTypedInterceptorRegistryProvider)harness.Server
+            : (ISharpLinkTypedInterceptorRegistryProvider)harness.Client;
+        var registry = provider.TypedInterceptors;
+        var registration = SharpLinkInterceptorRegistration.Response<int>(static (n, _) => n + 1);
+        var id = registry.Add(registration);
+        var snapshot = registry.GetSnapshot();
+        var enumerating = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var resume = new ManualResetEventSlim();
+
+        IEnumerable<SharpLinkInterceptorRegistration> Candidate()
+        {
+            enumerating.TrySetResult();
+            resume.Wait(guard.Token);
+            yield return registration;
+        }
+
+        // Stopping while an application iterator is suspended proves neither
+        // endpoint holds a publication lock across enumeration.
+        var pending = Task.Run(() => Capture(() => registry.Replace(Candidate())));
+        try
+        {
+            await enumerating.Task.WaitAsync(guard.Token);
+            if (server)
+                await harness.Server.StopAsync(TimeSpan.Zero, guard.Token);
+            else
+                await harness.Client.StopAsync(guard.Token);
+        }
+        finally { resume.Set(); }
+
+        Ensure(await pending.WaitAsync(guard.Token) is InvalidOperationException,
+            "the candidate must recheck the owner after enumeration");
+        Ensure(Capture(() => registry.Add(registration)) is InvalidOperationException &&
+               Capture(() => registry.SetEnabled(id, false)) is InvalidOperationException &&
+               Capture(() => registry.Move(id, 0)) is InvalidOperationException &&
+               Capture(() => registry.Replace(id, registration)) is InvalidOperationException &&
+               Capture(() => registry.Remove(id)) is InvalidOperationException &&
+               Capture(registry.Clear) is InvalidOperationException,
+            "all direct writes respect the same lifecycle as whole-chain replacement");
+        Ensure(ReferenceEquals(registry, provider.TypedInterceptors) &&
+               ReferenceEquals(snapshot, registry.GetSnapshot()) && snapshot.Single().Id == id,
+            "a retained registry still exposes the last committed snapshot");
+    }
+
+    [Test]
     public async Task ClientReplacementShouldEnableDisableCopyAndRejectInvalidCandidates()
     {
         await using var harness = await InterceptorHarness.CreateAsync();
@@ -37,7 +88,7 @@ public class DynamicInterceptorIntegrationTests
         EnsureSequence(log, "B:before", "B:after");
 
         await harness.Client.StopAsync();
-        Ensure(((ISharpLinkClientInterceptorReplacementControl)harness.Client).TryReplaceInterceptors([a]).FailureCode ==
+        Ensure(((ISharpLinkInterceptorReplacementControl)harness.Client).TryReplaceInterceptors([a]).FailureCode ==
                    SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
                harness.Client.TryReplaceInterceptors([a]).FailureCode ==
                    SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
@@ -77,7 +128,7 @@ public class DynamicInterceptorIntegrationTests
         EnsureSequence(log, "B:before", "B:after");
 
         await harness.Server.StopAsync(TimeSpan.Zero);
-        Ensure(((ISharpLinkServerInterceptorReplacementControl)harness.Server).TryReplaceInterceptors([a]).FailureCode ==
+        Ensure(((ISharpLinkInterceptorReplacementControl)harness.Server).TryReplaceInterceptors([a]).FailureCode ==
                    SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed &&
                harness.Server.TryReplaceInterceptors([a]).FailureCode ==
                    SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,

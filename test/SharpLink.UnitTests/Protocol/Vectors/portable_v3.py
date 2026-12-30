@@ -107,6 +107,10 @@ def identity(p):
     return pack("qQQ", int(p["contractId"]), int(p["hashHigh"]), int(p["hashLow"]))
 
 
+def registered_fingerprint_only():
+    return bytes([255]) * 16 + pack("q", 2**63 - 1)
+
+
 def target(p):
     if "registration" not in p:
         return bytes(24)
@@ -152,6 +156,9 @@ def payload(kind, p):
         return (pack("qi", int(p["generation"]), len(p["contracts"])) +
                 b"".join(identity(c) for c in p["contracts"]))
     if kind == 244:
+        if p.get("requireRegisteredFingerprint"):
+            require(not p["methods"] and "registration" not in p, "invalid strict bind")
+            return identity(p) + registered_fingerprint_only()
         return identity(p) + target(p) + methods(p)
     if kind == 245:
         return ack(p)
@@ -255,7 +262,7 @@ def live(port, schema, high, low, mixed_id):
                 rejected[80:] == bytes(36), "extension contract should be incompatible")
 
         key = pack("qQQ", contract, high, low)
-        sock.sendall(frame(244, 0, 2, key + bytes(24)))
+        sock.sendall(frame(244, 0, 2, key + registered_fingerprint_only()))
         receipt = read(sock, 245, 2, limit)
         require(receipt[:32] == bytes(8) + key and len(receipt) >= 116, "bind failure")
         require(receipt[32:80] == rejected[32:80] and

@@ -78,7 +78,7 @@ public sealed class SharpLinkMultiClusterDialConcurrencyTests : SharpLinkMultiCl
             "a locally valid running Add must commit while remote readiness converges in the background");
         Ensure(added.ConnectCount == 0,
             "the published added child must still wait before invoking its physical transport dial");
-        Ensure(client.GetClusterReadiness("added") == SharpLinkReadinessState.NotReady,
+        Ensure(RequireStatus(client, "added").Readiness == SharpLinkReadinessState.NotReady,
             "waiting for the shared dial permit must not make Add wait for remote Ready");
         Ensure(probe.MaxActive == 1,
             "running Add must share the same physical dial concurrency boundary");

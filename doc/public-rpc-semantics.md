@@ -151,7 +151,7 @@ Coordinator 的 `ReplaceClusterAsync` 先把 candidate child connect/validate �
 
 4.1 服务端收到释放通知时，若同一连接仍持有同一契约的另一代灰度授权，已借用旧授权的请求可以在旧代继续等待准入。同一服务刷新授权时，新授权需覆盖旧授权的全部方法。晋升或撤销返回时，这些请求可能仍在排队。
 
-对灰度双代中要退出的程序集调用 `UnregisterAssemblyAsync` 并指定正的宽限期。服务器立即停止旧代的新绑定和新借用。无论释放通知刚刚处理还是仍在传输，服务器都会在同一宽限期内等待已借用旧授权的请求和正在执行的调用。到期后，排队请求不再具备执行资格，执行中的调用收到取消请求。队列本身不持有模块执行租约。普通注销、普通替换和零宽限期仍会立即关闭旧代准入。详见[迁移步骤](migration.md#在-40-内灰度替换动态服务)。方法签名兼容性、回滚和退出边界见 [RFC-003](rfc/4.0/RFC-003-dynamic-capabilities-v2-and-schema-introspection.md)。
+对灰度双代中要退出的程序集调用 `UnregisterAssemblyAsync` 并指定正的宽限期。服务器立即停止旧代的新绑定和新借用。无论释放通知刚刚处理还是仍在传输，服务器都会在同一宽限期内等待已借用旧授权的请求和正在执行的调用。到期后，排队请求不再具备执行资格，执行中的调用收到取消请求。队列本身不持有模块执行租约。普通注销、普通替换和零宽限期仍会立即关闭旧代准入。详见[迁移步骤](migration.md#在-4x-内灰度替换动态服务)。方法签名兼容性、回滚和退出边界见 [RFC-003](rfc/4.0/RFC-003-dynamic-capabilities-v2-and-schema-introspection.md)。
 
 ### 4.3 Dynamic endpoint topology / selection policy
 

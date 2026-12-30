@@ -49,7 +49,7 @@ public sealed class SharpLinkMultiClusterAddReadinessTests : SharpLinkMultiClust
 
             Ensure(client.LifecycleState == SharpLinkClientLifecycleState.Running,
                 "publishing a not-ready added cluster must keep the local coordinator Running");
-            Ensure(client.GetClusterReadiness("candidate") == SharpLinkReadinessState.NotReady,
+            Ensure(RequireStatus(client, "candidate").Readiness == SharpLinkReadinessState.NotReady,
                 "the added cluster must remain NotReady while its remote connect is pending");
             Ensure(client.Readiness == SharpLinkReadinessState.NotReady,
                 "when the added not-ready cluster is the only published slot, aggregate readiness must be NotReady");

@@ -141,15 +141,9 @@ internal sealed partial class RpcSession
     internal ValueTask<VersionCoordinationMessage> ReadVersionCoordinationAsync(CancellationToken cancellationToken)
         => ReadCoordinationReceiptAsync(cancellationToken);
 
-    internal async ValueTask<VersionCoordinationMessage> ReadVersionCoordinationAsync(VersionCoordinationChange change,
+    internal ValueTask<VersionCoordinationMessage> ReadVersionCoordinationAsync(VersionCoordinationChange change,
         VersionCoordinationPhase expected, CancellationToken ct, bool allowDecline = false)
-    {
-        var response = await ReadVersionCoordinationAsync(ct).ConfigureAwait(false);
-        if (response.Change != change ||
-            (response.Phase != expected && (!allowDecline || response.Phase != VersionCoordinationPhase.Declined)))
-            throw InvalidContractBindingFrame("Unexpected phase or identity in this version transition.");
-        return response;
-    }
+        => ReadCoordinationReceiptAsync(ct, change, expected, allowDecline);
 
     private Channel<VersionCoordinationMessage> GetVersionCoordinationInbox() =>
         LazyInitializer.EnsureInitialized(ref _versionCoordinationInbox, static () =>
@@ -328,6 +322,22 @@ internal sealed partial class RpcSession
         internal CancellationToken DrainToken => _drain.Token;
         internal void BeginDrain() => _drainCallbacks ??= _drain.CancelAsync();
 
+        internal SharpLinkException? GetRetirementFailure(OperationCanceledException error,
+            CancellationToken vote, CancellationToken caller, CancellationToken timeout)
+        {
+            if (caller.IsCancellationRequested || timeout.IsCancellationRequested)
+                return null;
+
+            // Shutdown can advance past Draining before it cancels the physical lifetime.
+            // Only the vote and source-freeze waits use this scope's linked drain token.
+            var drainedVote = _drain.IsCancellationRequested && vote.IsCancellationRequested &&
+                error.CancellationToken == vote;
+            return drainedVote || session.LifetimeToken.IsCancellationRequested
+                ? new SharpLinkException(SharpLinkErrorCode.Unavailable,
+                    "The selected connection ended during version coordination.", error)
+                : null;
+        }
+
         private async Task DisposeAfterCancellationAsync(Task callbacks)
         {
             await callbacks.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
@@ -338,12 +348,6 @@ internal sealed partial class RpcSession
         internal WireVersionInitiator Initiator => initiator;
         internal VersionCoordinationChange? AdmittedOffer { get; set; }
         internal bool EnrollmentClosed { get; private set; }
-
-        internal bool MatchesAdmittedOffer(VersionCoordinationChange change)
-        {
-            lock (session._versionCoordinationGate)
-                return AdmittedOffer == change;
-        }
 
         internal bool CloseEnrollmentForAbort()
         {

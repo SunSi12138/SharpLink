@@ -343,7 +343,7 @@ public class SharpLinkServerRequestScopeReviewTests
                 .GetValue(Server)!;
             Volatile.Write(ref serviceRegistry.ServicesStorage, new Dictionary<long, ServiceRegistration>
             {
-                [stub.InterfaceHash] = registration
+                [_dispatch.Method.ContractId] = registration
             }.ToFrozenDictionary());
             typeof(SharpLinkServer).GetField(
                     "_state", BindingFlags.Instance | BindingFlags.NonPublic)!
@@ -396,13 +396,13 @@ public class SharpLinkServerRequestScopeReviewTests
         private readonly TaskCompletionSource _signal = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _invocationCount;
 
-        public long InterfaceHash => 2480;
+        private const long ContractId = 2480;
         internal int InvocationCount => Volatile.Read(ref _invocationCount);
 
         public bool TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)
         {
             method = methodId == MethodHash
-                ? new(new RpcMethodDescriptor(InterfaceHash, methodId, kind, false, false, false, null)
+                ? new(new RpcMethodDescriptor(ContractId, methodId, kind, false, false, false, null)
                 { SupportsCancellation = true }, Execute)
                 : default;
             return methodId == MethodHash;

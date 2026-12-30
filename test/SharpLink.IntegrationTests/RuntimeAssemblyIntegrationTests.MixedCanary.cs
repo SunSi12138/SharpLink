@@ -25,7 +25,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 var method = descriptor.Methods.Single(m => m.Name == "UnaryAsync");
                 var notice = descriptor.Methods.Single(m => m.Name == "NotifyAsync");
                 var api = descriptor.ProxyFactory(schema,
-                    RpcGeneratedCodecResolver.GetProvider(schema.RuntimeContext, contracts.ContractType));
+                    RpcGeneratedCodecResolver.GetProvider(schema.RuntimeContext, contracts.ContractType.Assembly));
                 var budget = TimeSpan.FromSeconds(5);
                 if (preparedBeforePair)
                     await schema.PrepareAsync(budget, ct);

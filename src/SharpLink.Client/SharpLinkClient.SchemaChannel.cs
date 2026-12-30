@@ -112,12 +112,31 @@ internal sealed partial class SharpLinkClient
             var known = ReferenceEquals(pin, prior) ||
                 prior is not null && prior.TryGetTarget(out var original) && ReferenceEquals(original, generation);
             _owner.ValidateRemoteContractOnConnection(_schema, session, known ? generation : null);
-            if (known)
+            if (known && generation.Primary.Hash == _schema.AssemblyFingerprint)
                 return true;
-            if (_sharesProxy && generation.Primary.CanaryOwner != _schema.AssemblyFingerprint)
+            if (!CanUseNewGrant(generation, session))
                 return false;
             Volatile.Write(ref _validated, pin);
             return true;
+        }
+
+        // A retained A declaration can be running on B when A is advertised
+        // again. Only the view validated before that transition may follow B.
+        // A new view must be safe on both branches of the same selection.
+        private bool CanUseNewGrant(PreparedGeneration generation, RpcSession session,
+            PreparedContractRoute? verified = null)
+        {
+            var selection = generation.ReadOpenSelectionOn(session) ?? throw PreparedBindingSite.Unavailable();
+            var primary = selection.Primary;
+            var hash = _schema.AssemblyFingerprint;
+            if (primary.Hash != hash)
+                throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition,
+                    "This schema declaration was replaced. Fetch the current schema on a fresh connection.");
+            if ((selection.Candidate is { } candidate && candidate.CanaryOwner != hash) ||
+                (!_sharesProxy && primary.CanaryOwner != hash))
+                throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition,
+                    "The retained grant can select another schema owner. Complete the rollout or use a fresh connection.");
+            return !_sharesProxy || primary.CanaryOwner == hash || ReferenceEquals(primary, verified);
         }
 
         // A method vector can bind an R2 proxy to R1 before R2 even exists.
@@ -129,7 +148,8 @@ internal sealed partial class SharpLinkClient
                 throw PreparedBindingSite.Unavailable();
             var route = generation.Primary;
             var session = connection.Session;
-            if (session.FindSchemaRoute(_schema.Descriptor.ContractId, _schema.AssemblyFingerprint) is not null)
+            if (session.FindSchemaRoute(_schema.Descriptor.ContractId, _schema.AssemblyFingerprint) is { } existing &&
+                existing.CanaryOwner == _schema.AssemblyFingerprint)
                 return await BindIndependentAsync(deadline, ct).ConfigureAwait(false);
             var clock = _owner._runtimeContext.TimeProvider;
             var remaining = deadline.GetRemaining(clock);
@@ -157,8 +177,7 @@ internal sealed partial class SharpLinkClient
                 !_owner.IsPreparationConnectionCurrent(connection))
                 throw PreparedBindingSite.Unavailable();
             _owner.ValidateRemoteContractOnConnection(_schema, session);
-            var primary = generation.Primary;
-            if ((verified && ReferenceEquals(primary, route)) || primary.CanaryOwner == _schema.AssemblyFingerprint)
+            if (CanUseNewGrant(generation, session, verified ? route : null))
             {
                 Volatile.Write(ref _validated, pin);
                 return site;

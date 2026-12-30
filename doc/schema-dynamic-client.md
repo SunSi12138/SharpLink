@@ -4,7 +4,8 @@
 
 | 目标 | 选择 |
 | --- | --- |
-| 读取、验证或保存契约描述 | `SharpLink.Schema` 和原生客户端的 `ListSchemasAsync`、`GetSchemaAsync` |
+| 列举契约或保存原始 UTF-8 文档 | `SharpLink.Client` 的 `ListSchemasAsync`、`GetSchemaAsync` |
+| 解码、校验或手工构造契约描述 | `SharpLink.Schema` 包及同名命名空间 |
 | 运行期按名称调用，支持客户端流与双工流 | 本文的 `SharpLink.DynamicClient` |
 | 在开发或 CI 阶段生成可审查的 C# 源码 | [sharplink pull](cli.md) |
 | 用 Python、浏览器或 Node.js 发送 JSON 消息 | [JSON-RPC 网关](json-rpc.md) |
@@ -142,8 +143,10 @@ client.WatchCanary(id, split);
 - 握手成功后，完整版本清单仍可能超出单帧或发送队列的限制。此时保留原授权，后台等待本连接目录更新或重新订阅。主动调用 `PrepareCanaryAsync` 可立即重查，容量仍不足时会报告 `ResourceExhausted`。临时查询冲突仍会重试。[容量示例](generation-lifecycle.md#inventory-capacity-while-watching)
 - 两代可用期间，`split.CanaryWeightPercent = 50` 调整后续请求的比例。调用 `split.RollbackToPrimary()` 即可把后续请求送回 R1，保留两份授权。在途调用和流继续由已选代次完成。
 - 确认稳定后执行 `await client.PromoteCanaryAsync(id, ct)` 保留 R2，或执行 `await client.DiscardCanaryAsync(id, ct)` 保留 R1，均需检查返回值。只想停止后台订阅时调用 `client.WatchCanary(id, null)`。已绑定的候选仍然有效。
+- 新的独立 Schema 视图使用[严格指纹绑定](protocol-v3.md#严格指纹绑定)。升级时先更新服务端。即使本地目录通知有延迟，服务端也不会仅凭历史兼容指纹把新视图绑定到其他版本。若收到 `FailedPrecondition`，请按当前目录重新发现并准备视图。
 - 首次共用静态代理授权时，客户端用同一连接的版本清单核对授权的实际服务代次。代理可能已按方法签名绑定旧版，授权回显的指纹不能证明它绑定了新版。核验结果可在同一授权上复用。如果目标不符、清单不可见、超出容量或查询通道正忙，视图会按自己的指纹申请独立授权，额外占用路由配额。配额不足时准备失败，原代理的授权继续有效。撤回 R2 后，绑定在 R2 上的新视图不能降级调用 R1，需要重新获取 R1 文档。
 - 指纹变化时，只有在原连接上完成过准备或成功验证的视图可沿用旧授权。订阅生效且 R1 授权仍有效时，该视图在检查 R2 期间继续调用 R1。即使 R3 目录先于 R2 退役通知到达，已经回滚到 R1 的调用也能继续。仍选中已撤离 R2 的请求可能失败，客户端不会为此自动重发。共用静态代理绑定的视图跟随该代理的选路策略。独立视图只使用自己的授权。即使同一连接上已有可用代理，用旧文档新建的视图也不能继承该例外。重连后必须使用与当前公布指纹一致的文档。
+- 同一个程序集指纹可能在多次发布后再次出现。例如 R0 使用 A，R1 使用 B，R2 再次使用 A。首次绑定 A 时，服务端优先选择实际声明 A 的 R2。若两代都声明 A，默认仍选主代。若原 A 视图已经晋升到 B 并保留原声明，新建的 A 视图不能借用这份授权，准备时会收到 `FailedPrecondition`。原视图仍按已有策略调用。在原连接上调用 `PrepareCanaryAsync` 绑定 R2，再调用 `PromoteCanaryAsync` 并确认成功后，重试新视图的 `PrepareAsync`。若需继续让原视图调用 B，可在另一条连接上发现和调用 R2。
 - R2 必须接受原视图的全部方法编号及签名。手动晋升或 R1 撤离后自动接管时，原视图仍只包含旧方法。要使用新增方法，请重新发现并准备完整 R2 视图。在同一连接上，这会向已接管的 R2 再请求一次绑定，校验原有签名和新声明。成功后，旧视图不能再发起新调用。自动接管保留订阅，更新方法表时以提交时仍有效的订阅为准。如果下一代已经绑定，请先完成该轮晋升或丢弃，或在另一条连接上使用新文档。
 - 同一连接上若已有独立的强类型绑定，则由它管理该契约的灰度策略。独立视图保留自己的完整方法表。准备灰度时，客户端会为已经绑定在同一 R1 上的独立视图另取一份 R2 授权，按视图声明校验全部方法。该视图在明确晋升前仍使用 R1。若视图在灰度准备之后才绑定，或预先取授权时绑定通道正忙，晋升会先补做这次精确绑定。如果路由配额不足，独立视图未取得 R2 授权，晋升会失败。即使随后丢弃强类型候选，已验证的独立视图也能继续使用自己的 R1 授权。首次准备恰好遇到已提交的晋升时，会在原超时预算内等待释放完成。纯 Schema 视图正在订阅或双绑时，应先结束该流程，再为同一契约添加强类型绑定。
 - 客户端注销动态强类型契约并确认 `ReferencesReleased` 后，同一连接上已准备的独立视图仍可使用。若两份授权原本指向同一服务代次，且本地没有重新注册该契约，`WatchCanary` 或 `PrepareCanaryAsync` 发现更新代次时会先释放旧代理的授权，再用独立视图自己的方法签名申请候选。已有候选时请先完成晋升或丢弃。释放开始后，取消本次准备不会恢复旧代理的授权。视图可以再次申请候选。
@@ -252,6 +255,8 @@ await foreach (var bytes in inventory.InvokeDuplexStreamingAsync("DoubleAsync", 
 ```
 
 ## 类型、资源边界和排错
+
+使用 `using SharpLink.Schema;` 导入契约模型和校验器。使用旧命名空间限定类型名的代码需将 `SharpLink.Abstractions.SharpLinkContractSchema` 等模型改为 `SharpLink.Schema.SharpLinkContractSchema` 等新名称并重新编译。原生查询返回的 `SharpLinkSchemaEntry` 和 `SharpLinkSchemaDocument` 仍属于 `SharpLink.Abstractions`。已有 UTF-8 文档可直接读取。
 
 `SharpLinkSchemaCodec.Decode` 与 `Encode` 会验证类型引用和布局。手工构造的 `SharpLinkContractSchema` 可用 `SharpLinkSchemaValidator.Validate` 单独检查。`SharpLinkSchemaValidationOptions` 限制每份文档最多 256 KiB、512 个类型、256 个方法和 32 层嵌套。可以设置更低的值，更高的配置仍受这些上限约束。循环引用、未知类型、越界引用和依赖非可移植子类型的可移植声明都会被拒绝。
 

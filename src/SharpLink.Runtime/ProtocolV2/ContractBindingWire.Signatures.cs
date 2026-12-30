@@ -1,10 +1,5 @@
 namespace SharpLink.Runtime;
 
-internal readonly partial record struct ContractBind
-{
-    internal HandshakeMethod[]? Methods { get; init; }
-}
-
 internal static partial class ContractBindingWire
 {
     private const int SignatureBytes = 2 * sizeof(long);

@@ -80,19 +80,19 @@ internal sealed class ExtensionFaultHarness : IAsyncDisposable
         var clientBuilder = SharpLinkClientBuilder.Create()
             .DisableRequestTimeout()
             .UseHeartbeat(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(10))
-            .UseEndpoint(
-                new SharpLinkEndpoint
+            .UseEndpoints(
+                [new SharpLinkEndpoint
                 {
                     Id = "fault-matrix",
                     Address = new SharpLinkTcpAddress(IPAddress.Loopback.ToString(), port)
-                },
+                }],
                 SharpLinkTransportFactories.Sockets());
         foreach (var interceptor in options.ClientInterceptors)
             clientBuilder.AddInterceptor(interceptor);
         if (options.EndpointAdmissionPolicy is not null)
             clientBuilder.UseEndpointAdmission(options.EndpointAdmissionPolicy);
         if (options.RetryPolicy is not null)
-            clientBuilder.UseRetry(options.RetryPolicy);
+            clientBuilder.UseRetryPolicy(options.RetryPolicy);
         if (options.LoggerFactory is not null)
             clientBuilder.UseLoggerFactory(options.LoggerFactory);
 

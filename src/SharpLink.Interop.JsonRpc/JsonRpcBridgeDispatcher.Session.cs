@@ -160,6 +160,10 @@ public sealed partial class JsonRpcBridgeDispatcher
                 var result = await call.ExecuteAsync(route, arguments, null).ConfigureAwait(false);
                 call.Token.ThrowIfCancellationRequested();
                 if (!hasId) return null;
+                // A raw binary handler can return more bytes than the JSON result
+                // needs. OneWay ignores the handler buffer and acknowledges with null.
+                if (result.Length > Options.MaxJsonPayloadBytes && route.Kind == RpcMethodKind.Unary)
+                    throw Limit();
                 return ResponseMessage(Options.MaxJsonPayloadBytes, id, route, result);
             }
             catch (Exception e) when (call?.StreamAcknowledged != true)
@@ -171,12 +175,13 @@ public sealed partial class JsonRpcBridgeDispatcher
             {
                 if (key is not null && call is not null)
                     _active.TryRemove(new KeyValuePair<string, Call>(key, call));
-                call?.Dispose();
-                if (counted)
+                // Publishing the acknowledgement transfers call ownership to RunStreamAsync.
+                if (call?.StreamAcknowledged != true)
                 {
-                    if (call?.StreamAcknowledged != true) Interlocked.Decrement(ref _running);
-                    batch?.Release();
+                    call?.Dispose();
+                    if (counted) Interlocked.Decrement(ref _running);
                 }
+                if (counted) batch?.Release();
             }
         }
 
@@ -188,6 +193,11 @@ public sealed partial class JsonRpcBridgeDispatcher
                 throw Invalid();
             }
             if (parameters.ValueKind == JsonValueKind.Undefined) throw Invalid();
+            if (route.PositionalScalar && parameters.ValueKind == JsonValueKind.Array)
+            {
+                if (parameters.GetArrayLength() != 1) throw Invalid();
+                parameters = parameters[0];
+            }
             using var buffer = new BoundedWriter(Options.MaxJsonPayloadBytes);
             try
             {
@@ -241,6 +251,7 @@ public sealed partial class JsonRpcBridgeDispatcher
         {
             var streamId = $"st:{Interlocked.Increment(ref _streamSequence)}";
             var stream = new OutputStream(call, streamId, Options, route, this, _inputEnded);
+            SharpLinkException? failure = null;
             try
             {
                 call.Credit = stream.Credit;
@@ -261,7 +272,6 @@ public sealed partial class JsonRpcBridgeDispatcher
                     Interlocked.Decrement(ref _running);
                     return ack;
                 }).ConfigureAwait(false);
-                SharpLinkException? failure = null;
                 try
                 {
                     call.Token.ThrowIfCancellationRequested();
@@ -269,13 +279,16 @@ public sealed partial class JsonRpcBridgeDispatcher
                     call.Token.ThrowIfCancellationRequested();
                 }
                 catch (Exception e) { failure = call.Map(e, Options.EnableDetailedErrors); }
-                await stream.CompleteAsync(failure, transport).ConfigureAwait(false);
             }
             finally
             {
                 _streams.TryRemove(streamId, out _);
                 Interlocked.Decrement(ref _streamCount);
+                // The peer can submit more work as soon as it reads the terminal frame, even
+                // before our flush returns. Dispose keeps admission for detached work until it drains.
+                if (call.StreamAcknowledged) call.Dispose();
             }
+            await stream.CompleteAsync(failure, transport).ConfigureAwait(false);
         }
     }
 

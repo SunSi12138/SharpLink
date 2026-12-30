@@ -30,6 +30,7 @@ public sealed class PeerRetryTests
                 retained = options;
             });
             retained!.MaxAttempts = 1;
+            listener.UsePeerRetry(configure: null); // Preserve the validated two-attempt snapshot.
         }
         listener.UseTcp(0, IPAddress.Loopback);
         var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
@@ -155,7 +156,15 @@ public sealed class PeerRetryTests
     [Test]
     public void InvalidRetrySettingsFailBeforeAnyConnection()
     {
-        var listener = SharpLinkServerBuilder.Create();
+        var client = SharpLinkClientBuilder.Create().UseRetry(null);
+        try
+        {
+            client.UseRetryPolicy(null!);
+            throw new InvalidOperationException("A null custom policy was accepted.");
+        }
+        catch (ArgumentNullException error) when (error.ParamName == "policy") { }
+
+        var listener = SharpLinkServerBuilder.Create().UsePeerRetry(null);
         try { listener.UsePeerRetry(options => options.MaxAttempts = 11); }
         catch (ArgumentOutOfRangeException) { return; }
         throw new InvalidOperationException("An unbounded retry policy was accepted.");

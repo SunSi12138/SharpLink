@@ -13,7 +13,7 @@
       "published": 6,
       "current": 6,
       "policy": "unchanged",
-      "reason": "Retain Protocol v3 and Generated API 6 compatibility with 4.0.0."
+      "reason": "Protocol v3 and the generated manifest ABI stay at the 4.0.0 versions. Recompile applications for the public .NET API changes."
     },
     {
       "name": "Generator emitted ABI",
@@ -22,7 +22,7 @@
       "published": 6,
       "current": 6,
       "policy": "unchanged",
-      "reason": "Retain Protocol v3 and Generated API 6 compatibility with 4.0.0."
+      "reason": "Protocol v3 and the generated manifest ABI stay at the 4.0.0 versions. Recompile applications for the public .NET API changes."
     },
     {
       "name": "Protocol major",
@@ -31,7 +31,7 @@
       "published": 3,
       "current": 3,
       "policy": "unchanged",
-      "reason": "Retain Protocol v3 and Generated API 6 compatibility with 4.0.0."
+      "reason": "Protocol v3 and the generated manifest ABI stay at the 4.0.0 versions. Recompile applications for the public .NET API changes."
     },
     {
       "name": "Generator emitted protocol",
@@ -40,7 +40,7 @@
       "published": 3,
       "current": 3,
       "policy": "unchanged",
-      "reason": "Retain Protocol v3 and Generated API 6 compatibility with 4.0.0."
+      "reason": "Protocol v3 and the generated manifest ABI stay at the 4.0.0 versions. Recompile applications for the public .NET API changes."
     },
     {
       "name": "Protocol minor",
@@ -49,7 +49,7 @@
       "published": 0,
       "current": 0,
       "policy": "unchanged",
-      "reason": "Retain Protocol v3 and Generated API 6 compatibility with 4.0.0."
+      "reason": "Protocol v3 and the generated manifest ABI stay at the 4.0.0 versions. Recompile applications for the public .NET API changes."
     },
     {
       "name": "Minimum compatible minor",
@@ -58,7 +58,7 @@
       "published": 0,
       "current": 0,
       "policy": "unchanged",
-      "reason": "Retain Protocol v3 and Generated API 6 compatibility with 4.0.0."
+      "reason": "Protocol v3 and the generated manifest ABI stay at the 4.0.0 versions. Recompile applications for the public .NET API changes."
     },
     {
       "name": "Contract Manifest JSON",

@@ -364,7 +364,7 @@ public sealed class SharpLinkClientRemoteContractReadinessTests : SharpLinkMulti
         await client.WaitForRemoteContractAsync("orders", OrdersContractId, MatchingHash)
             .AsTask().WaitAsync(RaceCoordinationTimeout);
 
-        Ensure(client.GetClusterRuntimeState("unrelated") != SharpLinkClusterState.Ready,
+        Ensure(RequireStatus(client, "unrelated").RuntimeState != SharpLinkClusterState.Ready,
             "a selected cluster's exact identity must not depend on unrelated cluster connectivity");
         Ensure(client.CreateProxy<IOrdersContract>().Service is OrdersProxy orders &&
                ReferenceEquals(orders.Channel.RuntimeContext, GetChildClient(client, "orders").RuntimeContext),

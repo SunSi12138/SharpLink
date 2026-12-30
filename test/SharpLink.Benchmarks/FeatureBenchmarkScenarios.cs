@@ -10,6 +10,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.DependencyInjection;
 using SharpLink.Abstractions;
+using SharpLink.Abstractions.Capabilities;
 using SharpLink.Client;
 using SharpLink.DynamicPlugin;
 using SharpLink.Server;
@@ -378,7 +379,9 @@ internal sealed class FeatureBenchmarkCase : IAsyncDisposable
     {
         var path = Path.Combine(AppContext.BaseDirectory, "SharpLink.DynamicPlugin.Services.dll");
         var assembly = AssemblyLoadContext.Default.LoadFromAssemblyPath(path);
-        var result = server.RegisterAssembly(assembly);
+        if (server is not ISharpLinkAssemblyRegistry serverRegistry)
+            throw new InvalidOperationException("Built-in endpoint has no assembly registry.");
+        var result = serverRegistry.RegisterAssembly(assembly);
         if (!result.Succeeded)
             throw new InvalidOperationException($"Dynamic benchmark service registration failed: {result.Error}");
     }

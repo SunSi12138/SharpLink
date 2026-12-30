@@ -227,7 +227,6 @@ public sealed partial class RuntimeAssemblyIntegrationTests
     private sealed class NStudyCountingStub(IRpcStub inner, NStudyStubMetadataCounts count)
         : IRpcStub
     {
-        public long InterfaceHash => inner.InterfaceHash;
         public bool TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)
         {
             Interlocked.Increment(ref count.Prepared);

@@ -27,7 +27,7 @@ public sealed class SharpLinkMultiClusterAddLifecycleTests : SharpLinkMultiClust
             "ordinary remote unavailability must not roll back the locally committed Add transaction");
         Ensure(client.LifecycleState == SharpLinkClientLifecycleState.Running,
             "remote failure in a published child must not terminate the parent runtime");
-        Ensure(client.GetClusterReadiness("candidate") == SharpLinkReadinessState.NotReady,
+        Ensure(RequireStatus(client, "candidate").Readiness == SharpLinkReadinessState.NotReady,
             "the published unavailable child must report NotReady independently from Add success");
         Ensure(client.Readiness == SharpLinkReadinessState.Degraded,
             "a ready bootstrap plus an unavailable added child must project Degraded readiness");
@@ -47,7 +47,7 @@ public sealed class SharpLinkMultiClusterAddLifecycleTests : SharpLinkMultiClust
         await bootstrapTransport.ConnectStarted.Task.WaitAsync(RaceCoordinationTimeout);
         await client.StartAsync();
         Ensure(client.LifecycleState == SharpLinkClientLifecycleState.Running &&
-               !legacyConnect.IsCompleted && client.GetClusterReadiness("bootstrap") == SharpLinkReadinessState.NotReady,
+               !legacyConnect.IsCompleted && RequireStatus(client, "bootstrap").Readiness == SharpLinkReadinessState.NotReady,
             "local startup must complete while the existing connection batch remains pending");
 
         var add = AddClusterWithFixedDiscoveryAsync(client,
@@ -64,7 +64,7 @@ public sealed class SharpLinkMultiClusterAddLifecycleTests : SharpLinkMultiClust
 
         Ensure(client.Readiness == SharpLinkReadinessState.Degraded,
             "latest readiness must include the newly published not-ready slot");
-        Ensure(client.GetClusterReadiness("candidate") == SharpLinkReadinessState.NotReady,
+        Ensure(RequireStatus(client, "candidate").Readiness == SharpLinkReadinessState.NotReady,
             "the later slot must remain outside the old compatibility connect batch");
 
         candidateTransport.ReleaseConnect();
@@ -101,7 +101,7 @@ public sealed class SharpLinkMultiClusterAddLifecycleTests : SharpLinkMultiClust
         Ensure(client.LifecycleState == SharpLinkClientLifecycleState.Running,
             "a captured compatibility failure must not fault an already-running coordinator");
         Ensure(candidateTransport.DisposeCount == 0 &&
-               client.GetClusterReadiness("candidate") == SharpLinkReadinessState.Ready,
+               RequireStatus(client, "candidate").Readiness == SharpLinkReadinessState.Ready,
             "the failed old batch must not stop or retire a slot published after its snapshot");
         Ensure(client.Readiness == SharpLinkReadinessState.Degraded,
             "the latest snapshot should remain usable with the old unavailable slot and the new ready slot");

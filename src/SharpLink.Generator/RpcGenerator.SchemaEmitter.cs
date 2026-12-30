@@ -132,7 +132,7 @@ public partial class RpcGenerator
     private sealed class SchemaError(string reason) : Exception(reason) { }
 
     // The analyzer runs in the compiler process, which must not reference application assemblies
-    // or load SharpLink.Schema. Keep the JSON field names and wire codes aligned with Abstractions.
+    // or load SharpLink.Schema. Keep the JSON field names and wire codes aligned with its model.
     private sealed partial class SchemaBuilder
     {
         private const int MaximumBytes = 256 * 1024;

@@ -4,8 +4,8 @@
 This compiles a fresh project *outside* the repository against the real production
 projects. The negative compilations must fail for the removed Server overloads;
 the positive compilation must continue to accept Server IPAddress, Client string
-IP and standalone RuntimeContext. Both builders must remain publicly constructible
-and fluent, while external subclasses must fail specifically with CS0509.
+IP and standalone RuntimeContext. Endpoint builders must expose Create() as their sole construction path.
+External subclasses must fail specifically with CS0509.
 Explicit logger configuration and Hosting registration remain public, while each
 Host-only logger fallback must be inaccessible to the external consumer.
 Opt in to both shipping TFMs with --packages DIR --commit SHA --audit-hashes FILE --dependencies DIR
@@ -60,9 +60,18 @@ POSITIVE = """
         _ = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", 19090);
         _ = SharpLinkClientBuilder.Create().UseTcp(
             "127.0.0.1", 19090, new SslClientAuthenticationOptions());
-        _ = new SharpLinkClientBuilder().UseRequestTimeout().UseTcp("127.0.0.1", 19090);
-        _ = new SharpLinkServerBuilder().UseTcp(0, IPAddress.Loopback);
-        _ = (ISharpLinkServerBuilder)SharpLinkServerBuilder.Create();
+        _ = SharpLinkClientBuilder.Create().UseRequestTimeout().UseTcp("127.0.0.1", 19090);
+        System.Func<SharpLink.Abstractions.ISharpLinkServer> build = SharpLinkServerBuilder.Create().Build;
+        _ = SharpLinkMultiClusterClientBuilder.Create().UseRequestTimeout()
+            .AddCluster("one", client => client.UseRetry())
+            .AddCluster("two", client => client.UseRetry(null), slot => slot.AllowDynamicContracts = true);
+        _ = SharpLinkServerBuilder.Create().UsePeerRetry().UsePeerRetry(null);
+        _ = SharpLinkClientBuilder.Create().UseRetryPolicy(null!);
+        _ = SharpLinkServerBuilder.Create().UseTcp(0).ListenOn(IPAddress.Loopback);
+        SharpLink.Abstractions.SharpLinkEndpoint endpoint = null!;
+        _ = SharpLinkClientBuilder.Create().UseEndpoints([endpoint], SharpLinkTransportFactories.Sockets());
+        _ = SharpLinkClientBuilder.Create().UseRpcSessionFlush(16384, System.TimeSpan.FromMilliseconds(1));
+        _ = SharpLinkServerBuilder.Create().UseRpcSessionFlush(16384, System.TimeSpan.FromMilliseconds(1));
         using var runtime = new SharpLinkRuntimeContextBuilder().Build();
         _ = runtime.Codecs.GetCodec<int>();
         _ = SharpLinkClientBuilder.Create().UseLoggerFactory(NullLoggerFactory.Instance);
@@ -213,7 +222,7 @@ def compile_project(code: str, path: Path, *, declarations: str = "") -> subproc
 
 
 def verify_sealed_builders(folder: Path) -> None:
-    for builder in ("SharpLinkClientBuilder", "SharpLinkServerBuilder"):
+    for builder in ("SharpLinkClientBuilder", "SharpLinkServerBuilder", "SharpLinkMultiClusterClientBuilder"):
         rejected = compile_project(
             "", folder, declarations=f"\npublic class ExternalSubclass : {builder} {{ }}\n"
         )
@@ -230,6 +239,30 @@ def verify_sealed_builders(folder: Path) -> None:
                 + details
             )
         print(f"PASS: external {builder} inheritance rejected with CS0509")
+
+
+def verify_builder_entry_points(folder: Path) -> None:
+    removed = (
+        ("new SharpLinkClientBuilder()", "SharpLinkClientBuilder", "CS(?:1729|0122)"),
+        ("new SharpLinkServerBuilder()", "SharpLinkServerBuilder", "CS(?:1729|0122)"),
+        ("new SharpLinkMultiClusterClientBuilder()", "SharpLinkMultiClusterClientBuilder", "CS(?:1729|0122)"),
+        ("typeof(ISharpLinkServerBuilder)", "ISharpLinkServerBuilder", "CS0246"),
+        ("typeof(RpcSessionFlushOptions)", "RpcSessionFlushOptions", "CS(?:0122|0246)"),
+        ("SharpLinkClientBuilder.Create().UseRetry(policy: null!)", "policy", "CS1739"),
+        ("SharpLinkServerBuilder.Create().ListenOnLoopback()", "ListenOnLoopback", "CS1061"),
+        ("SharpLinkServerBuilder.Create().ListenOnAnyAddress()", "ListenOnAnyAddress", "CS1061"),
+        ("SharpLinkClientBuilder.Create().UseEndpoint(null!, null!)", "UseEndpoint", "CS1061"),
+    )
+    # A single compilation must reject every old entry point for the expected reason.
+    rejected = compile_project("\n".join(f"        _ = {expr};" for expr, _, _ in removed), folder)
+    details = rejected.stdout + rejected.stderr
+    errors = re.findall(r"(?m)^.*\berror\s+[A-Z]+\d+.*$", details)
+    expected = [rf"Probe\.cs\(\d+,\d+\): error {diagnostic}:.*\b{symbol}\b" for _, symbol, diagnostic in removed]
+    if (rejected.returncode == 0
+            or any(not any(re.search(pattern, error) for error in errors) for pattern in expected)
+            or any(not any(re.search(pattern, error) for pattern in expected) for error in errors)):
+        raise RuntimeError("Expected only removed builder entry points to fail compilation:\n" + details)
+    print("PASS: legacy builder entry points rejected")
 
 
 def verify_host_only_logger_fallbacks(folder: Path) -> None:
@@ -345,6 +378,7 @@ def run_consumer(tfm: str, options, manifest=None) -> None:
                 )
             print(f"PASS: Server {name} string IP rejected by C# compiler")
         verify_sealed_builders(folder)
+        verify_builder_entry_points(folder)
         verify_host_only_logger_fallbacks(folder)
         if manifest is not None:
             print("PASS: explicit context, authorization, parent deadlines and server bridge")

@@ -15,13 +15,14 @@ public sealed class SharpLinkServerRuntimeRpcSessionFlushResultTests
             .UseTransport(new IdleListener())
             .Build();
         var publicServer = (ISharpLinkServer)server;
-        var initial = publicServer.GetRpcSessionFlushPolicySnapshot();
+        var flush = (ISharpLinkRpcSessionFlushControl)publicServer;
+        var initial = flush.GetRpcSessionFlushPolicySnapshot();
 
         var invalid = CaptureException(() =>
             publicServer.UpdateRpcSessionFlushPolicy(0, TimeSpan.FromMilliseconds(1)));
         Ensure(invalid is ArgumentOutOfRangeException,
             "invalid structured flush candidate must remain a parameter exception");
-        Ensure(publicServer.GetRpcSessionFlushPolicySnapshot() == initial,
+        Ensure(flush.GetRpcSessionFlushPolicySnapshot() == initial,
             "invalid structured flush candidate must not publish");
 
         var publishedResult = publicServer.UpdateRpcSessionFlushPolicy(
@@ -30,7 +31,7 @@ public sealed class SharpLinkServerRuntimeRpcSessionFlushResultTests
         Ensure(publishedResult.Succeeded &&
                publishedResult.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.None,
             "valid structured server flush update should succeed");
-        var published = publicServer.GetRpcSessionFlushPolicySnapshot();
+        var published = flush.GetRpcSessionFlushPolicySnapshot();
         Ensure(published.Generation == initial.Generation + 1 &&
                published.FlushSizeThreshold == 4096 &&
                published.MaxLatency == TimeSpan.FromMilliseconds(5),
@@ -43,7 +44,7 @@ public sealed class SharpLinkServerRuntimeRpcSessionFlushResultTests
         Ensure(!rejected.Succeeded &&
                rejected.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.LifecycleClosed,
             "post-Stop structured server flush update should return LifecycleClosed");
-        Ensure(publicServer.GetRpcSessionFlushPolicySnapshot() == published,
+        Ensure(flush.GetRpcSessionFlushPolicySnapshot() == published,
             "structured lifecycle rejection must preserve the published server flush generation");
     }
 

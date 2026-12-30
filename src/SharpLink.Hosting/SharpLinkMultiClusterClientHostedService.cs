@@ -7,6 +7,7 @@ internal sealed class SharpLinkMultiClusterClientHostedService(
 {
     private readonly Lock _lifecycleGate = new();
     private ISharpLinkMultiClusterClient? _client;
+    private Task? _buildCompleted;
     private Task? _stopTask;
 
     public async Task StartAsync(CancellationToken cancellationToken)
@@ -14,15 +15,34 @@ internal sealed class SharpLinkMultiClusterClientHostedService(
         try
         {
             ISharpLinkMultiClusterClient client;
+            TaskCompletionSource build;
             lock (_lifecycleGate)
             {
                 if (_stopTask is not null)
                     throw new InvalidOperationException("The SharpLink multi-cluster client host has already stopped.");
-                if (_client is not null)
+                if (_client is not null || _buildCompleted is not null)
                     throw new DuplicateStartException();
+                build = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                _buildCompleted = build.Task;
+            }
+
+            // A builder rollback can call transport code that reenters StopAsync.
+            // Shutdown waits for the result to determine who owns the children.
+            try
+            {
                 builder.UseLoggerFactoryIfUnset(loggerFactory);
                 client = builder.Build();
                 _client = client;
+            }
+            finally
+            {
+                build.SetResult();
+            }
+
+            lock (_lifecycleGate)
+            {
+                if (_stopTask is not null)
+                    throw new InvalidOperationException("The SharpLink multi-cluster client host has already stopped.");
             }
             await client.StartAsync(cancellationToken).ConfigureAwait(false);
             accessor.SetClient(client);
@@ -55,9 +75,19 @@ internal sealed class SharpLinkMultiClusterClientHostedService(
         return HostedClientShutdown.Begin(_lifecycleGate, ref _stopTask, StopCoreAsync, cancellationToken);
     }
 
+    private async ValueTask<ISharpLinkMultiClusterClient?> TakeClientAsync()
+    {
+        if (_buildCompleted is { } build)
+            await build.ConfigureAwait(false);
+        var client = Interlocked.Exchange(ref _client, null);
+        if (client is null)
+            builder.DisposeUnbuiltResources();
+        return client;
+    }
+
     private async Task StopCoreAsync()
     {
-        var client = Interlocked.Exchange(ref _client, null);
+        var client = await TakeClientAsync().ConfigureAwait(false);
         if (client is null)
             return;
         await HostedClientShutdown.StopAndDisposeAsync(client, static value => value.StopAsync()).ConfigureAwait(false);
@@ -71,7 +101,7 @@ internal sealed class SharpLinkMultiClusterClientHostedService(
 
     private async Task DisposeCoreAsync()
     {
-        var client = Interlocked.Exchange(ref _client, null);
+        var client = await TakeClientAsync().ConfigureAwait(false);
         if (client is not null)
             await client.DisposeAsync().ConfigureAwait(false);
     }

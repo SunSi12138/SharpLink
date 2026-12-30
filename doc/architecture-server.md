@@ -49,7 +49,7 @@
 
 ## 注册更新与只读发现
 
-`StageCanaryAsync(primary, candidate)` 可在主代继续服务时发布候选代。服务端可在发布后用 `SetCanaryRouter(contractId, router)` 为未指定代次且两代均兼容的新绑定选择起始代次。已有绑定的目标保持不变。长连接上的逐请求切流和即时回滚由客户端控制，见[双代选路](generation-lifecycle.md#assigning-new-bindings-on-the-server)。确认相关连接都已切换后，再通过 `UnregisterAssemblyAsync` 让退出的程序集排空。普通 `ReplaceAssemblyAsync` 会直接开始排空原代。需要参与协调切换时使用 [`JoinVersionChangeAsync`](coordinated-version-change.md)。
+`StageCanaryAsync(primary, candidate)` 可在主代继续服务时发布候选代。服务端可在发布后用 `SetCanaryRouter(contractId, router)` 为未指定代次且两代均兼容的新绑定选择起始代次。已有绑定的目标保持不变。长连接上的逐请求切流和即时回滚由客户端控制，见[双代选路](generation-lifecycle.md#assigning-new-bindings-on-the-server)。确认相关连接都已切换后，再通过[可选注册接口](dynamic-modules-and-multicluster.md#动态程序集注册)的 `UnregisterAssemblyAsync` 让退出的程序集排空。普通 `ReplaceAssemblyAsync` 会直接开始排空原代。需要参与协调切换时使用 [`JoinVersionChangeAsync`](coordinated-version-change.md)。
 
 生成器为 `[SharpLinkDiscoverable]` 契约生成静态 Schema。服务端还需注册服务、启用认证，通过 `EnableSchemaIntrospection` 配置授权与白名单。`Allow<TContract>()` 限定类型，`Allow(contractId)` 跟随该 ID 的当前注册代次。客户端通过 `ListSchemasAsync` 和 `GetSchemaAsync` 获取描述数据。方法调用权限另行校验。[JSON-RPC 网关](json-rpc.md)独立控制可发现的路由。
 

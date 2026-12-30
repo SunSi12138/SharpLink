@@ -32,7 +32,7 @@ public sealed partial class BuildPlanBuilderTests
 
             var failure = Capture(() => ConfigureTopology(builder, testCase.Second));
             Ensure(failure is InvalidOperationException &&
-                   failure.Message == "UseTransport, UseEndpoint(s), and UseEndpointResolver are mutually exclusive.",
+                   failure.Message == "UseTransport, UseEndpoints, and UseEndpointResolver are mutually exclusive.",
                 $"{testCase.First} -> {testCase.Second} must fail immediately at the second configuration call");
 
             await using var client = builder.Build();

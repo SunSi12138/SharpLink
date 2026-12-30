@@ -1,4 +1,4 @@
-using K = SharpLink.Abstractions.SchemaTypeKind;
+using K = SharpLink.Schema.SchemaTypeKind;
 
 namespace SharpLink.Schema;
 

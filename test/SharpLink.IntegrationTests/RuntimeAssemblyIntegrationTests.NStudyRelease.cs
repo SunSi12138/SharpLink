@@ -177,10 +177,10 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 await WaitForNStudyAsync(() => original.PreparedBindings.Snapshot() == (2, 0, 0), ct);
                 RecordNStudyRelease(transport, "MoreThanTableCapacitySuccessfulRebinds", selected, original, reuseCycles);
 
-                await server.PublishDesiredSessionAsync(new SharpLinkServerDesiredSessionConfiguration
+                (await server.TryPublishDesiredSessionAsync(new SharpLinkServerDesiredSessionConfiguration
                 {
                     MaxFramePayloadBytes = frameLimit
-                }, SharpLinkSessionRolloutMode.RollingRefresh, ct);
+                }, SharpLinkSessionRolloutMode.RollingRefresh, ct)).RequirePublished();
                 await WaitForNStudyAsync(() => client.ReadyConnectionCount == 1 &&
                     !ReferenceEquals(first, NStudyClientSession(client)), ct);
                 var fresh = NStudyClientSession(client);

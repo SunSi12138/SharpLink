@@ -75,8 +75,6 @@ internal static class BindingCapacityFixture
 
     private sealed class Stub(IReadOnlyList<SharpLinkGeneratedMethodDescriptor> methods) : IRpcStub
     {
-        public long InterfaceHash => methods[0].Invocation.ContractId;
-
         public bool TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)
         {
             if (methodId <= 0 || methodId > methods.Count)

@@ -6,7 +6,7 @@ namespace SharpLink.DynamicClient
     }
     public sealed class SharpLinkDynamicClient
     {
-        public SharpLink.Abstractions.SharpLinkContractSchema Schema { get; }
+        public SharpLink.Schema.SharpLinkContractSchema Schema { get; }
         public System.Threading.Tasks.ValueTask<byte[]> InvokeAsync(string methodName, System.ReadOnlyMemory<byte> utf8Arguments = default, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default) { }
         public System.Threading.Tasks.ValueTask<byte[]> InvokeClientStreamingAsync(string methodName, System.Collections.Generic.IReadOnlyDictionary<string, System.Collections.Generic.IAsyncEnumerable<System.ReadOnlyMemory<byte>>> streams, System.ReadOnlyMemory<byte> utf8Arguments = default, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default) { }
         public System.Collections.Generic.IAsyncEnumerable<byte[]> InvokeDuplexStreamingAsync(string methodName, System.Collections.Generic.IReadOnlyDictionary<string, System.Collections.Generic.IAsyncEnumerable<System.ReadOnlyMemory<byte>>> streams, System.ReadOnlyMemory<byte> utf8Arguments = default, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default) { }

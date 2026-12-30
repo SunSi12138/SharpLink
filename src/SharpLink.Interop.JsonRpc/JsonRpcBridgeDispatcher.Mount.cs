@@ -158,7 +158,7 @@ public sealed partial class JsonRpcBridgeDispatcher
             if (!ValidSegment(schema.ContractName) || !entry.ContractName.Split('.').All(ValidSegment) ||
                 schema.Methods.Any(static method => !ValidSegment(method.Name)))
                 throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "Invalid backend route name.");
-            var channel = client.CreateSchemaChannel(entry, schema, out var descriptors);
+            var channel = SchemaChannelProjection.Create(client, entry, schema, out var descriptors);
             var methods = descriptors.ToDictionary(static item => item.Invocation.MethodId);
             Register(next, entry.ContractName, schema, document.Utf8Json.ToArray(),
                 method => Forward(channel, codec, methods[method.MethodId].Invocation), forwarded: true, entry: entry);

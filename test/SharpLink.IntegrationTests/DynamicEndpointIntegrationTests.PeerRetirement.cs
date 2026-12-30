@@ -150,8 +150,8 @@ public sealed partial class DynamicEndpointIntegrationTests
             if (change == "shrink")
                 Ensure(client.UpdateFixedConnectionPoolSizing(1, 1).Succeeded, "Pool shrink was rejected.");
             else
-                await server.PublishDesiredSessionAsync(new() { MaxFramePayloadBytes = 128 * 1024 },
-                    SharpLinkSessionRolloutMode.RollingRefresh, ct);
+                (await server.TryPublishDesiredSessionAsync(new() { MaxFramePayloadBytes = 128 * 1024 },
+                    SharpLinkSessionRolloutMode.RollingRefresh, ct)).RequirePublished();
 
             while (a.State == PeerSessionState.Active && b.State == PeerSessionState.Active)
                 await Task.Delay(5, ct);

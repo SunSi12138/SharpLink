@@ -282,6 +282,83 @@ class PublishedApiEvidenceTests(unittest.TestCase):
         self.assertEqual(list(self.root.glob("sharplink-published-api-*")), [])
 
 
+class RemovalInventoryTests(unittest.TestCase):
+    def test_checked_in_ledger_matches_both_reviewed_surfaces(self):
+        root = COMPARE.ROOT / "eng/public-api"
+        old = COMPARE.reviewed["read_inventory"](root / COMPARE.BASELINE, COMPARE.PUBLISHED_PACKAGES)
+        new = COMPARE.reviewed["read_inventory"](root / COMPARE.REVIEWED_CANDIDATE)
+        expected = COMPARE.approved_removals((root / COMPARE.REMOVALS_FILE).read_bytes(),
+                                             COMPARE.REVIEWED_CANDIDATE)
+        for package in COMPARE.PUBLISHED_PACKAGES:
+            name = f"{package}.api.txt"
+            with self.subTest(package=package):
+                self.assertEqual(COMPARE.removal_groups(old[name], new[name]), expected.get(package, {}))
+        self.assertEqual(old["SharpLink.Sdk.forwarders.txt"], new["SharpLink.Sdk.forwarders.txt"])
+
+    def test_exact_owner_overload_base_attributes_constraints_and_multiline_parameters(self):
+        old = """namespace N
+{
+    public class Outer<T> : Base
+        where T : IService
+    {
+        public class Inner
+        {
+            [Marker]
+            public void Run(int x = 0) { }
+            public void Run(string x) { }
+            public Inner(
+                        string value,
+                        bool option = false) { }
+        }
+    }
+    public class Other
+    {
+        public void Run(int x = 0) { }
+    }
+}
+"""
+        new = old.replace(" : Base", " : Next").replace(" : IService", " : IOther").replace(
+            "            [Marker]\n            public void Run(int x = 0) { }\n", "").replace(
+            "bool option = false", "bool option = true")
+        self.assertEqual(COMPARE.removal_groups(old, new), {
+            "N.Outer<T>": dict(removed=["public class Outer<T> : Base\n    where T : IService"],
+                               added=["public class Outer<T> : Next\n    where T : IOther"]),
+            "N.Outer<T>+Inner": dict(removed=["[Marker]\npublic void Run(int x = 0) { }",
+                                             "public Inner(\n            string value,\n            bool option = false) { }"],
+                                     added=["public Inner(\n            string value,\n            bool option = true) { }"]),
+        })
+        # Moving an identical overload to another type still removes the original.
+        moved = old.replace("            public void Run(string x) { }\n", "").replace(
+            "    public class Other\n    {", "    public class Other\n    {\n        public void Run(string x) { }")
+        self.assertEqual(COMPARE.removal_groups(old, moved), {
+            "N.Outer<T>+Inner": dict(removed=["public void Run(string x) { }"], added=[])})
+
+    def test_removed_type_includes_every_member_and_extension_receiver(self):
+        old = """namespace N
+{
+    public static class Extensions
+    {
+        extension(IClient client)
+        {
+            public int Count { get; }
+            public T Get<T>()
+                where T : IService { }
+        }
+    }
+}
+"""
+        self.assertEqual(COMPARE.removal_groups(old, "\n"), {
+            "N.Extensions": dict(removed=["public static class Extensions"], added=[]),
+            "N.Extensions::extension(IClient client)": dict(
+                removed=["extension(IClient client)", "public int Count { get; }",
+                         "public T Get<T>()\n    where T : IService { }"], added=[])})
+        with self.assertRaisesRegex(ValueError, "Unclosed"):
+            COMPARE.removal_groups(old[:-2], old)
+        with self.assertRaisesRegex(ValueError, "changed order"):
+            COMPARE.removal_groups("public class A {}\npublic class B {}\npublic class C {}\n",
+                                   "public class B {}\npublic class A {}\n")
+
+
 class MinorReleaseGateTests(unittest.TestCase):
     version = "4.1.0"
     baseline = "4.0.0"
@@ -321,6 +398,12 @@ class MinorReleaseGateTests(unittest.TestCase):
         self.identity_override = {}
         self.metadata_override = {}
         self.runtimes = []
+        self.removals = self.inventory / COMPARE.REMOVALS_FILE
+        self.write_approvals([])
+
+    def write_approvals(self, changes):
+        self.removals.write_text(json.dumps(dict(published=self.baseline, candidate=self.version, changes=changes)),
+                                 encoding="utf-8")
 
     def download(self, url, timeout):
         package = next(name for name in COMPARE.PUBLISHED_PACKAGES if f"/{name.lower()}/" in url)
@@ -436,6 +519,95 @@ class MinorReleaseGateTests(unittest.TestCase):
             self.published_drift[(tfm, filename)] = "public class Removed {}\n"
         with self.assertRaisesRegex(ValueError, "API or forwarder drift"):
             self.compare()
+
+    def review_example(self):
+        filename = "SharpLink.Runtime.api.txt"
+        old = "public class Removed {}\n"
+        with (self.inventory / self.baseline / filename).open("a", encoding="utf-8") as file:
+            file.write(old)
+        for target in COMPARE.CANDIDATE_FRAMEWORKS:
+            self.published_drift[target, filename] = old
+        return dict(package="SharpLink.Runtime", type="Removed", removed=[old.strip()], added=[],
+                    migration="Replace Removed with Added.", approved=True)
+
+    def test_draft_is_offline_unapproved_exclusive_and_outside_checkout(self):
+        change = self.review_example()
+        with tempfile.TemporaryDirectory() as directory, patch.object(COMPARE, "ROOT", self.root), \
+                patch.object(COMPARE.urllib.request, "urlopen", side_effect=AssertionError("unexpected download")):
+            draft = Path(directory) / "draft.json"
+            with self.assertRaisesRegex(ValueError, "outside"):
+                COMPARE.draft_removals(self.root / "draft.json")
+            COMPARE.draft_removals(draft)
+            with self.assertRaises(FileExistsError):
+                COMPARE.draft_removals(draft)
+            data = draft.read_bytes()
+            self.assertEqual(json.loads(data), dict(published=self.baseline, candidate=self.version,
+                                                     changes=[dict(change, migration="", approved=False)]))
+            with self.assertRaisesRegex(ValueError, "unapproved"):
+                COMPARE.approved_removals(data, self.version)
+            self.assertEqual(json.loads(self.removals.read_bytes())["changes"], [])
+
+    def test_exact_approved_removal_passes_on_both_targets_and_keeps_evidence(self):
+        change = self.review_example()
+        self.write_approvals([change])
+        self.compare()
+        ledger = self.removals.read_bytes()
+        self.assertEqual((self.output / COMPARE.REMOVALS_FILE).read_bytes(), ledger)
+        report = json.loads((self.output / "provenance.json").read_bytes())
+        self.assertEqual(report["removal_ledger_sha256"], COMPARE.sha256(ledger))
+        group = {"Removed": dict(removed=["public class Removed {}"], added=[])}
+        for target in COMPARE.CANDIDATE_FRAMEWORKS:
+            details = json.loads((self.output / target / "removals.json").read_bytes())
+            self.assertEqual(details, {"SharpLink.Runtime": dict(actual=group, approved=group)})
+
+    def test_approval_does_not_cover_other_members_packages_or_replacements(self):
+        change = self.review_example()
+        for index, override in enumerate((dict(type="*"), dict(package=PACKAGE), dict(removed=["public class *"]),
+                                          dict(added=["public class Added {}"]), dict(type="Wrong"),
+                                          dict(removed=change["removed"] + ["public class Stale {}"]))):
+            with self.subTest(override=override):
+                self.write_approvals([dict(change, **override)])
+                self.output = self.root / f"mismatch-{index}"
+                with self.assertRaisesRegex(ValueError, "API or forwarder drift"):
+                    self.compare()
+
+    def test_approval_expires_when_removal_is_reverted(self):
+        change = self.review_example()
+        self.write_approvals([change])
+        self.published_drift.clear()
+        (self.inventory / self.baseline / "SharpLink.Runtime.api.txt").write_text(
+            "public class Api {}\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "API or forwarder drift"):
+            self.compare()
+
+    def test_approval_never_excuses_forwarders_or_single_target_drift(self):
+        self.write_approvals([self.review_example()])
+        self.drift["net10.0", "SharpLink.Runtime.api.txt"] = "public class Extra {}\n"
+        self.drift["net11.0", "SharpLink.Sdk.forwarders.txt"] = "A -> B\n"
+        with self.assertRaisesRegex(ValueError, "API or forwarder drift"):
+            self.compare()
+        report = json.loads((self.output / "provenance.json").read_bytes())
+        self.assertEqual(report["unreviewed_inventories"], {
+            "net10.0": ["SharpLink.Runtime.api.txt"], "net11.0": ["SharpLink.Sdk.forwarders.txt"]})
+
+    def test_ledger_rejects_ambiguous_incomplete_or_unapproved_entries_and_wrong_versions(self):
+        change = self.review_example()
+        ledger = dict(published=self.baseline, candidate=self.version, changes=[change])
+        for override in (dict(approved=1), dict(approved=False), dict(migration="  "), dict(migration="TODO"),
+                         dict(removed=[]), dict(removed=change["removed"] * 2), dict(added=["a", "a"]),
+                         dict(extra=True), dict(package="SharpLink.DynamicClient.Emit")):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                COMPARE.approved_removals(json.dumps(dict(ledger, changes=[dict(change, **override)])), self.version)
+        for override in (dict(published="3.3.0"), dict(candidate="4.2.0"), dict(changes=[change] * 2),
+                         dict(changes=[{}]), dict(changes=None), dict(extra=True)):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                COMPARE.approved_removals(json.dumps(dict(ledger, **override)), self.version)
+        for version in ("4.1.0-rc.1", "4.1.1", "4.2.0"):
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                COMPARE.approved_removals(json.dumps(ledger), version)
+        with self.assertRaisesRegex(ValueError, "Duplicate field"):
+            COMPARE.approved_removals(json.dumps(ledger).replace('"approved":', '"approved": false, "approved":'),
+                                      self.version)
 
     def test_only_3_0_candidates_use_the_review_only_boundary(self):
         with patch.object(COMPARE, "ROOT", self.root):

@@ -67,8 +67,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         await ExpectAsync(secondProxy.Service.RequireTenantAsync(tenantA).AsTask(), SharpLinkErrorCode.AuthorizationDenied);
         trace.Record("BothTenantsRetainTheirOwnSelectorAndBinding", firstRoute.Acknowledgement, secondRoute.Acknowledgement);
 
-        await server.PublishDesiredSessionAsync(new() { MaxFramePayloadBytes = 128 * 1024 },
-            SharpLinkSessionRolloutMode.RollingRefresh, ct);
+        (await server.TryPublishDesiredSessionAsync(new() { MaxFramePayloadBytes = 128 * 1024 },
+            SharpLinkSessionRolloutMode.RollingRefresh, ct)).RequirePublished();
         await WaitForNStudyAsync(() => first.GetVersionConnections() is [var a] && a.TryGetConnection(out var ac) &&
             second.GetVersionConnections() is [var b] && b.TryGetConnection(out var bc) &&
             !ReferenceEquals(ac.Session, firstSession) && !ReferenceEquals(bc.Session, secondSession), ct);

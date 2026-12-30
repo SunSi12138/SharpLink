@@ -24,7 +24,7 @@ public sealed class SharpLinkClientRetryBehaviorTests
         await using var client = ClientBuilderTestHelper.Build(transport, builder =>
         {
             ConfigureRetry(builder, RetryOptions(2, TimeSpan.Zero));
-            builder.UseRetry(policy);
+            builder.UseRetryPolicy(policy);
             builder.DisableRequestTimeout();
         });
         await client.ConnectAsync();
@@ -144,7 +144,7 @@ public sealed class SharpLinkClientRetryBehaviorTests
         {
             builder.UseTimeProvider(deadlineProvider);
             ConfigureRetry(builder, RetryOptions(2, TimeSpan.Zero));
-            builder.UseRetry(deadlinePolicy);
+            builder.UseRetryPolicy(deadlinePolicy);
             builder.UseRequestTimeout(TimeSpan.FromSeconds(5));
         });
         await deadlineClient.ConnectAsync();
@@ -205,7 +205,7 @@ public sealed class SharpLinkClientRetryBehaviorTests
                 builder.UseTimeProvider(clock);
                 builder.DisableRequestTimeout();
                 ConfigureRetry(builder, RetryOptions(2, TimeSpan.Zero));
-                builder.UseRetry(policy);
+                builder.UseRetryPolicy(policy);
             });
             await client.ConnectAsync();
             var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);
@@ -483,7 +483,7 @@ public sealed class SharpLinkClientRetryBehaviorTests
         {
             builder.UseTimeProvider(provider);
             ConfigureRetry(builder, RetryOptions(2, TimeSpan.Zero));
-            builder.UseRetry(policy);
+            builder.UseRetryPolicy(policy);
             builder.UseRequestTimeout(TimeSpan.FromSeconds(5));
         });
         await client.ConnectAsync();
@@ -511,7 +511,7 @@ public sealed class SharpLinkClientRetryBehaviorTests
         {
             builder.AddInterceptor(interceptor);
             ConfigureRetry(builder, RetryOptions(2, TimeSpan.Zero));
-            builder.UseRetry(invalidPolicy);
+            builder.UseRetryPolicy(invalidPolicy);
         });
         await client.ConnectAsync();
         var prepared = await ClientInvokerTestHelper.PrepareAsync(client, transport);

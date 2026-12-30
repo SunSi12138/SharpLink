@@ -30,7 +30,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         var client = (SharpLinkClient)harness.Client;
         var proxy = client.CreateProxy<ISnapshotUpload>();
         await proxy.PrepareAsync(TimeSpan.FromSeconds(5), ct);
-        var provider = RpcGeneratedCodecResolver.GetProvider(client.RuntimeContext, typeof(ISnapshotUpload));
+        var provider = RpcGeneratedCodecResolver.GetProvider(client.RuntimeContext, typeof(ISnapshotUpload).Assembly);
         var codec = (IRpcSizedCodec<SnapshotParent>)provider.GetCodec<SnapshotParent>();
         var parent = SnapshotField(codec, "__snapshotPool");
         var childCodec = SnapshotField(codec, "__sizedCodec_0");

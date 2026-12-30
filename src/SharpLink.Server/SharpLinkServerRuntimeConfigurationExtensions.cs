@@ -14,7 +14,7 @@ public static class SharpLinkServerRuntimeConfigurationExtensions
     {
         ArgumentNullException.ThrowIfNull(server);
         ArgumentNullException.ThrowIfNull(interceptors);
-        return server is ISharpLinkServerInterceptorReplacementControl runtime
+        return server is ISharpLinkInterceptorReplacementControl runtime
             ? runtime.TryReplaceInterceptors(interceptors)
             : Unsupported(nameof(TryReplaceInterceptors));
     }

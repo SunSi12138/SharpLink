@@ -185,8 +185,6 @@ public sealed class SharpLinkMultiClusterMutationControlTests : SharpLinkMultiCl
         public ValueTask StopAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public bool TryGetClusterStatus(SharpLinkClusterKey cluster, out SharpLinkClusterStatusSnapshot status)
             => throw new NotSupportedException();
-        public SharpLinkClusterState GetClusterRuntimeState(SharpLinkClusterKey cluster) => throw new NotSupportedException();
-        public SharpLinkReadinessState GetClusterReadiness(SharpLinkClusterKey cluster) => throw new NotSupportedException();
         public ValueTask<SharpLinkHealthCheckResult> CheckHealthAsync(SharpLinkClusterKey cluster,
             CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public SharpLinkAssemblyRegistrationResult RegisterAssembly(SharpLinkClusterKey cluster, Assembly assembly)

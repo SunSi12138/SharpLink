@@ -147,6 +147,10 @@ internal sealed partial class SharpLinkMultiClusterClient : ISharpLinkMultiClust
             return Failure(SharpLinkAssemblyRegistrationErrorCode.InvalidObjectState,
                 $"Cluster '{cluster}' does not allow dynamic contract registration.", assembly);
 
+        if (slot.Client is not ISharpLinkAssemblyRegistry registry)
+            return Failure(SharpLinkAssemblyRegistrationErrorCode.InvalidObjectState,
+                $"Cluster '{cluster}' does not expose an assembly registry.", assembly);
+
         var loaded = SharpLinkAssemblyManifestLoader.TryLoad(assembly, out var manifest);
         if (!loaded.Succeeded)
             return loaded;
@@ -198,7 +202,7 @@ internal sealed partial class SharpLinkMultiClusterClient : ISharpLinkMultiClust
                 }
             }
 
-            var childResult = slot.Client.RegisterAssembly(assembly);
+            var childResult = registry.RegisterAssembly(assembly);
             if (!childResult.Succeeded)
                 return childResult;
 
@@ -217,7 +221,7 @@ internal sealed partial class SharpLinkMultiClusterClient : ISharpLinkMultiClust
             catch (Exception exception) when (exception is not OutOfMemoryException and not StackOverflowException)
             {
                 TrackFrameworkTask(
-                    slot.Client.UnregisterAssemblyAsync(assembly, TimeSpan.Zero).AsTask(),
+                    registry.UnregisterAssemblyAsync(assembly, TimeSpan.Zero).AsTask(),
                     "MultiClusterRegistrationRollback");
                 return Failure(SharpLinkAssemblyRegistrationErrorCode.InvalidManifest,
                     $"Cluster route publication failed after child registration: {exception.GetType().Name}: {exception.Message}", assembly);
@@ -307,6 +311,11 @@ internal sealed partial class SharpLinkMultiClusterClient : ISharpLinkMultiClust
 
             slot = GetSlot(cluster);
         }
+        if (slot.Client is not ISharpLinkAssemblyRegistry)
+            return ValueTask.FromResult(SharpLinkAssemblyReplacementResult.Failure(Error(
+                SharpLinkAssemblyRegistrationErrorCode.InvalidObjectState,
+                $"Cluster '{cluster}' does not expose an assembly registry.", newAssembly)));
+
         var loaded = SharpLinkAssemblyManifestLoader.TryLoad(newAssembly, out var newManifest);
         if (!loaded.Succeeded)
             return ValueTask.FromResult(SharpLinkAssemblyReplacementResult.Failure(loaded.Error!));
@@ -438,7 +447,7 @@ internal sealed partial class SharpLinkMultiClusterClient : ISharpLinkMultiClust
         SharpLinkAssemblyUnregisterResult result;
         try
         {
-            result = await slot.Client.UnregisterAssemblyAsync(
+            result = await slot.RequireAssemblyRegistry().UnregisterAssemblyAsync(
                 registration.Assembly, gracefulTimeout).ConfigureAwait(false);
         }
         catch
@@ -556,7 +565,7 @@ internal sealed partial class SharpLinkMultiClusterClient : ISharpLinkMultiClust
 
             try
             {
-                var result = await slot.Client.UnregisterAssemblyAsync(
+                var result = await slot.RequireAssemblyRegistry().UnregisterAssemblyAsync(
                     registration.Assembly, TimeSpan.Zero).ConfigureAwait(false);
                 if (!result.ReferencesReleased && IsDynamicAssemblyStillRegistered(slot, registration.Assembly))
                     continue;
@@ -601,7 +610,7 @@ internal sealed partial class SharpLinkMultiClusterClient : ISharpLinkMultiClust
         ISharpLinkGeneratedAssemblyManifest newManifest,
         TimeSpan gracefulTimeout)
     {
-        var childOperation = slot.Client.ReplaceAssemblyAsync(
+        var childOperation = slot.RequireAssemblyRegistry().ReplaceAssemblyAsync(
             registration.Assembly, newAssembly, gracefulTimeout);
 
         try
@@ -721,7 +730,13 @@ internal sealed record SharpLinkClusterSlot(
     ISharpLinkClient Client,
     bool AllowDynamicContracts,
     int ConfiguredConnectionBudget = 1,
-    IReadOnlyList<ISharpLinkGeneratedAssemblyManifest>? StaticManifests = null);
+    IReadOnlyList<ISharpLinkGeneratedAssemblyManifest>? StaticManifests = null)
+{
+    // Only a slot that accepted a registration can own its replacement or drain.
+    internal ISharpLinkAssemblyRegistry RequireAssemblyRegistry()
+        => Client as ISharpLinkAssemblyRegistry ??
+           throw new InvalidOperationException($"Cluster '{Key}' does not expose an assembly registry.");
+}
 
 internal sealed record SharpLinkClusterRouteRegistration(
     Type ContractType,

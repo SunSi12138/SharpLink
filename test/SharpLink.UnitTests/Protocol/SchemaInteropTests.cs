@@ -2,7 +2,7 @@ using System.Linq;
 using System.Text.Json;
 using SharpLink.Schema;
 using SharpLink.UnitTests.Runtime;
-using K = SharpLink.Abstractions.SchemaTypeKind;
+using K = SharpLink.Schema.SchemaTypeKind;
 
 namespace SharpLink.UnitTests.Protocol;
 

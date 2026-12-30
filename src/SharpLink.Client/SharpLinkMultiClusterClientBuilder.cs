@@ -5,14 +5,20 @@ using System.Runtime.Loader;
 namespace SharpLink.Client;
 
 /// <summary>Builds a coordinator that routes generated contracts to isolated child clients.</summary>
-public sealed class SharpLinkMultiClusterClientBuilder
+public sealed class SharpLinkMultiClusterClientBuilder : IDisposable
 {
+    private enum BuilderState { Mutable, Validating, Consumed }
+
+    private readonly Lock _childGate = new();
+    private BuilderState _state;
     private readonly SharpLinkMultiClusterOptions _options = new();
     private readonly Dictionary<SharpLinkClusterKey, ClusterConfiguration> _clusters = [];
     private IGeneratedManifestSource _manifestSource = GlobalCatalogManifestSource.Instance;
     private IGeneratedClusterRouteSource _routeSource = GlobalCatalogClusterRouteSource.Instance;
     private ILoggerFactory? _loggerFactory;
     private ClientRequestTimeoutPolicy _requestTimeoutPolicy = ClientRequestTimeoutPolicy.Unspecified;
+
+    private SharpLinkMultiClusterClientBuilder() { }
 
     /// <summary>Creates a multi-cluster client builder.</summary>
     public static SharpLinkMultiClusterClientBuilder Create() => new();
@@ -59,33 +65,69 @@ public sealed class SharpLinkMultiClusterClientBuilder
         return this;
     }
 
-    /// <summary>Adds a cluster slot that must have at least one static contract route.</summary>
-    public SharpLinkMultiClusterClientBuilder AddCluster(
-        SharpLinkClusterKey cluster,
-        Action<SharpLinkClientBuilder> configure)
-        => AddCluster(cluster, configure, configureSlot: null);
-
-    /// <summary>Adds a cluster slot and configures whether it can accept dynamic-only contracts.</summary>
+    /// <summary>Adds a cluster slot. By default it must have at least one static contract route.</summary>
     public SharpLinkMultiClusterClientBuilder AddCluster(
         SharpLinkClusterKey cluster,
         Action<SharpLinkClientBuilder> configure,
-        Action<SharpLinkMultiClusterSlotOptions>? configureSlot)
+        Action<SharpLinkMultiClusterSlotOptions>? configureSlot = null)
     {
         ValidateCluster(cluster);
         ArgumentNullException.ThrowIfNull(configure);
-        if (_clusters.ContainsKey(cluster))
-            throw new InvalidOperationException($"Cluster '{cluster}' has already been configured.");
+        lock (_childGate)
+        {
+            EnsureMutable();
+            if (_clusters.ContainsKey(cluster))
+                throw new InvalidOperationException($"Cluster '{cluster}' has already been configured.");
+        }
 
         var slotOptions = new SharpLinkMultiClusterSlotOptions();
         configureSlot?.Invoke(slotOptions);
         var child = SharpLinkClientBuilder.Create();
-        configure(child);
-        _clusters.Add(cluster, new ClusterConfiguration(cluster, child, slotOptions.AllowDynamicContracts));
-        return this;
+        try
+        {
+            configure(child);
+            lock (_childGate)
+            {
+                EnsureMutable();
+                _clusters.Add(cluster, new ClusterConfiguration(cluster, child, slotOptions.AllowDynamicContracts));
+            }
+            return this;
+        }
+        catch (Exception failure)
+        {
+            try { child.Dispose(); }
+            catch (Exception cleanup) { throw new AggregateException(failure, cleanup); }
+            throw;
+        }
+    }
+
+    private void EnsureMutable()
+    {
+        if (_state != BuilderState.Mutable)
+            throw new InvalidOperationException("This SharpLink builder is building or has already been consumed.");
     }
 
     /// <summary>Builds the coordinator without opening network connections.</summary>
     public ISharpLinkMultiClusterClient Build()
+    {
+        lock (_childGate)
+        {
+            EnsureMutable();
+            _state = BuilderState.Validating;
+        }
+        try { return BuildCore(); }
+        finally
+        {
+            // Discovery and policy validation can be retried until the first child is claimed.
+            lock (_childGate)
+            {
+                if (_state == BuilderState.Validating)
+                    _state = BuilderState.Mutable;
+            }
+        }
+    }
+
+    private ISharpLinkMultiClusterClient BuildCore()
     {
         var options = _options.CloneValidated();
         if (!_requestTimeoutPolicy.IsSpecified)
@@ -152,32 +194,38 @@ public sealed class SharpLinkMultiClusterClientBuilder
 
         var compiledPlans = new List<CompiledClusterPlan>(_clusters.Count);
         var configuredConnections = 0;
-        foreach (var configuration in _clusters.Values)
+        try
         {
-            var staticManifests = manifestsByCluster[configuration.Key].Values
-                .OrderBy(static manifest => manifest.OwnerAssembly.FullName, StringComparer.Ordinal)
-                .Select(manifest => IsRoutedToCluster(manifest, configuration.Key, assemblyOwners)
-                    ? manifest
-                    : new DependencyManifestView(manifest))
-                .ToArray();
-            try
+            foreach (var configuration in _clusters.Values)
             {
+                var staticManifests = manifestsByCluster[configuration.Key].Values
+                    .OrderBy(static manifest => manifest.OwnerAssembly.FullName, StringComparer.Ordinal)
+                    .Select(manifest => IsRoutedToCluster(manifest, configuration.Key, assemblyOwners)
+                        ? manifest
+                        : new DependencyManifestView(manifest))
+                    .ToArray();
+                if (compiledPlans.Count == 0)
+                {
+                    lock (_childGate)
+                        _state = BuilderState.Consumed;
+                }
+
                 // Bind logger precedence at Build: explicit child > coordinator > Host.
                 // This also covers child slots added before or after UseLoggerFactory.
                 if (_loggerFactory is not null)
                     configuration.Builder.UseLoggerFactoryIfUnset(_loggerFactory);
                 configuration.Builder.ApplyRequestTimeoutPolicyIfUnspecified(_requestTimeoutPolicy);
                 var plan = configuration.Builder.CompileForMultiCluster(staticManifests);
-                configuredConnections = checked(configuredConnections + plan.MaximumConnections);
                 compiledPlans.Add(new CompiledClusterPlan(
                     configuration,
                     plan,
                     plan.RuntimeContext.GeneratedManifests));
+                configuredConnections = checked(configuredConnections + plan.MaximumConnections);
             }
-            catch (Exception buildException)
-            {
-                RethrowAfterDiscardingCompiledPlans(buildException, compiledPlans);
-            }
+        }
+        catch (Exception buildException) when (_state == BuilderState.Consumed)
+        {
+            RethrowAfterDiscardingCompiledPlans(buildException, compiledPlans);
         }
         if (configuredConnections > options.MaxTotalConfiguredConnections)
         {
@@ -395,14 +443,47 @@ public sealed class SharpLinkMultiClusterClientBuilder
         return routes.ToFrozenDictionary();
     }
 
+    /// <summary>Abandons this builder and releases the resources of its unbuilt child clients.</summary>
+    /// <remarks>
+    /// Calls during validation or compilation and repeated calls after ownership transfer have no effect.
+    /// After a retryable validation failure, dispose this builder if you abandon the configuration.
+    /// </remarks>
+    public void Dispose() => DisposeUnbuiltResources();
+
+    internal void DisposeUnbuiltResources()
+    {
+        lock (_childGate)
+        {
+            if (_state != BuilderState.Mutable)
+                return;
+            _state = BuilderState.Consumed;
+        }
+        if (DisposeUncompiledChildren(0) is not { } failures)
+            return;
+        if (failures.Count == 1)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failures[0]).Throw();
+        throw new AggregateException(failures);
+    }
+
+    private List<Exception>? DisposeUncompiledChildren(int compiledCount)
+    {
+        List<Exception>? failures = null;
+        foreach (var configuration in _clusters.Values.Skip(compiledCount).Reverse())
+        {
+            try { configuration.Builder.Dispose(); }
+            catch (Exception cleanup) { (failures ??= []).Add(cleanup); }
+        }
+        return failures;
+    }
+
     [System.Diagnostics.CodeAnalysis.DoesNotReturn]
-    private static void RethrowAfterDiscardingCompiledPlans(
+    private void RethrowAfterDiscardingCompiledPlans(
         Exception primaryException,
         IReadOnlyList<CompiledClusterPlan> compiledPlans,
         SynchronousBuildTransaction? transaction = null)
     {
         ArgumentNullException.ThrowIfNull(primaryException);
-        List<Exception>? cleanupFailures = null;
+        var cleanupFailures = DisposeUncompiledChildren(compiledPlans.Count);
         for (var index = compiledPlans.Count - 1; index >= 0; index--)
         {
             var compiled = compiledPlans[index];

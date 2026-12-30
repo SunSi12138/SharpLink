@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using BenchmarkDotNet.Attributes;
 using BenchmarkDotNet.Engines;
 using SharpLink.Abstractions;
+using SharpLink.Abstractions.Capabilities;
 using SharpLink.Client;
 using SharpLink.Runtime;
 using SharpLink.Sdk;
@@ -42,7 +43,9 @@ public class LocalProxyCreationBenchmarks
             _dynamicClient = CreateLocalClient()
                 .UseGeneratedManifestSource(FixedGeneratedManifestSource.Empty)
                 .Build();
-            var registration = _dynamicClient.RegisterAssembly(contractAssembly);
+            if (_dynamicClient is not ISharpLinkAssemblyRegistry clientRegistry)
+                throw new InvalidOperationException("Built-in endpoint has no assembly registry.");
+            var registration = clientRegistry.RegisterAssembly(contractAssembly);
             if (!registration.Succeeded)
                 throw new InvalidOperationException($"Dynamic proxy benchmark registration failed: {registration.Error}");
 

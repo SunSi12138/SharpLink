@@ -387,11 +387,11 @@ partial class OutboundPendingTable
                 (failures ??= []).Add(interrupted);
         }
 
-        public Exception? CancelProducer(PendingCallCompletionReason reason)
+        public void CancelProducer(PendingCallCompletionReason reason, IPendingCallOwner owner)
         {
             var admission = InputProducer;
             InputProducer = null;
-            return admission?.Terminate(reason);
+            admission?.Terminate(reason, owner);
         }
 
         public void ReturnUnused()

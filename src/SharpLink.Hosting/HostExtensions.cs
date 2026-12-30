@@ -109,6 +109,8 @@ public static partial class HostExtensions
                     server.DisposeUnbuiltResources();
                 else if (builder is SharpLinkClientBuilder client)
                     client.DisposeUnbuiltResources();
+                else if (builder is SharpLinkMultiClusterClientBuilder coordinator)
+                    coordinator.DisposeUnbuiltResources();
             }
             catch (Exception cleanup) { throw new AggregateException(failure, cleanup); }
             throw;

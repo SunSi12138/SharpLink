@@ -2,7 +2,7 @@ using System.Reflection;
 
 namespace SharpLink.Server;
 
-internal sealed partial class SharpLinkServer
+internal sealed partial class SharpLinkServer : ISharpLinkAssemblyRegistry
 {
     private const int MaximumDynamicModules = 4_096;
 
@@ -535,7 +535,7 @@ internal sealed partial class SharpLinkServer
                 }
                 var stubCodecs = ReferenceEquals(contract.Manifest.OwnerAssembly, incoming.OwnerAssembly)
                     ? RpcGeneratedCodecResolver.GetProvider(module.CodecRegistration, contract.Contract.ContractType)
-                    : RpcGeneratedCodecResolver.GetProvider(_runtimeContext, contract.Contract.ContractType);
+                    : RpcGeneratedCodecResolver.GetProvider(_runtimeContext, contract.Contract.ContractType.Assembly);
                 var stub = contract.Contract.StubFactory(stubCodecs);
                 var definition = new ServiceRegistrationDefinition(
                     service.ContractType,

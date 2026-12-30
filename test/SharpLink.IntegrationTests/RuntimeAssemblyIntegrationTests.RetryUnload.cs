@@ -37,7 +37,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             MaxBackoff = TimeSpan.Zero,
             JitterRatio = 0
         }).RequirePublished();
-        Ensure(client.GetRetryPolicySnapshot().Kind == SharpLinkRetryPolicyKind.BuiltIn,
+        Ensure(((ISharpLinkClientRetryControl)client).GetRetryPolicySnapshot().Kind == SharpLinkRetryPolicyKind.BuiltIn,
             "R01 collectible fixture must enable built-in retry");
         using var plugin = PluginBundle.Load($"retry-unload-{mode}");
         await RegisterAllAsync(harness, plugin);

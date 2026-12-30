@@ -26,7 +26,7 @@ plan:
 | Static endpoints | frozen endpoint array and frozen attributes | factories created only while materializing the plan |
 | Dynamic resolver | cluster, retry and endpoint factory delegate | configured resolver |
 
-`UseTransport`, `UseEndpoint`/`UseEndpoints`, and `UseEndpointResolver` are mutually exclusive.
+`UseTransport`, `UseEndpoints`, and `UseEndpointResolver` are mutually exclusive.
 The second call fails immediately; no `modeCount`, nullable topology matrix, preflight endpoint
 cache, or hidden legacy Build path remains. Reconfiguring the same topology kind is also rejected,
 so a pending framework-owned transport or resolver never has ambiguous ownership.

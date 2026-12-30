@@ -21,10 +21,6 @@ namespace SharpLink.Server
         SharpLink.SharpLinkRuntimeConfigurationUpdateResult EnableAdmissionControl(System.Action<SharpLink.Server.SharpLinkAdmissionControlOptions> configure);
         SharpLink.SharpLinkRuntimeConfigurationUpdateResult UpdateAdmissionControl(System.Action<SharpLink.Server.SharpLinkAdmissionControlOptions> configure);
     }
-    public interface ISharpLinkServerBuilder
-    {
-        SharpLink.Abstractions.ISharpLinkServer Build();
-    }
     public sealed class SharpLinkAdmissionContext
     {
         public SharpLink.Abstractions.SharpLinkAuthenticationContext? AuthenticationContext { get; }
@@ -106,9 +102,8 @@ namespace SharpLink.Server
         public void Allow<TContract>()
             where TContract :  class, SharpLink.Sdk.IService { }
     }
-    public sealed class SharpLinkServerBuilder : SharpLink.Server.ISharpLinkServerBuilder
+    public sealed class SharpLinkServerBuilder : System.IDisposable
     {
-        public SharpLinkServerBuilder() { }
         public SharpLink.Abstractions.IServerTransportListener? Transport { get; }
         public SharpLink.Server.SharpLinkServerBuilder AddInterceptor(SharpLink.Abstractions.ISharpLinkInterceptor interceptor) { }
         public SharpLink.Server.SharpLinkServerBuilder AddInterceptor(SharpLink.Abstractions.SharpLinkInterceptorRegistration registration) { }
@@ -120,6 +115,7 @@ namespace SharpLink.Server
         public SharpLink.Server.SharpLinkServerBuilder AllowUnencrypted() { }
         public SharpLink.Abstractions.ISharpLinkServer Build() { }
         public SharpLink.Server.SharpLinkServerBuilder DisableAutomaticServiceRegistration() { }
+        public void Dispose() { }
         public SharpLink.Server.SharpLinkServerBuilder EnableDetailedErrors(bool enabled = true) { }
         public SharpLink.Server.SharpLinkServerBuilder EnablePeerRpc() { }
         public SharpLink.Server.SharpLinkServerBuilder EnableSchemaIntrospection(System.Action<SharpLink.Server.SharpLinkSchemaIntrospectionOptions> configure) { }
@@ -128,8 +124,6 @@ namespace SharpLink.Server
         public SharpLink.Server.SharpLinkServerBuilder ExcludeService<TContract>()
             where TContract :  class, SharpLink.Sdk.IService { }
         public SharpLink.Server.SharpLinkServerBuilder ListenOn(System.Net.IPAddress address) { }
-        public SharpLink.Server.SharpLinkServerBuilder ListenOnAnyAddress() { }
-        public SharpLink.Server.SharpLinkServerBuilder ListenOnLoopback() { }
         public SharpLink.Server.SharpLinkServerBuilder OnPeerConnected(System.Action<SharpLink.Abstractions.IPeerSession> callback) { }
         public SharpLink.Server.SharpLinkServerBuilder OnPeerConnected(System.Func<SharpLink.Abstractions.IPeerSession, System.Threading.Tasks.ValueTask> callback) { }
         public SharpLink.Server.SharpLinkServerBuilder ReplaceService<TContract>(TContract instance)
@@ -149,8 +143,7 @@ namespace SharpLink.Server
         public SharpLink.Server.SharpLinkServerBuilder UsePeerAuthenticator(SharpLink.Abstractions.ISharpLinkClientAuthenticator authenticator) { }
         public SharpLink.Server.SharpLinkServerBuilder UsePeerDeadlinePropagation() { }
         public SharpLink.Server.SharpLinkServerBuilder UsePeerInboundConcurrency(int maxConcurrentCallsPerPeer, int maxActivePeers = 1024) { }
-        public SharpLink.Server.SharpLinkServerBuilder UsePeerRetry() { }
-        public SharpLink.Server.SharpLinkServerBuilder UsePeerRetry(System.Action<SharpLink.Client.SharpLinkRetryOptions> configure) { }
+        public SharpLink.Server.SharpLinkServerBuilder UsePeerRetry(System.Action<SharpLink.Client.SharpLinkRetryOptions>? configure = null) { }
         public SharpLink.Server.SharpLinkServerBuilder UseProtocol(System.Action<SharpLink.Runtime.SharpLinkProtocolOptions> configure) { }
         public SharpLink.Server.SharpLinkServerBuilder UseResponseCompressionPolicy(SharpLink.Abstractions.SharpLinkCompressionSendPolicy policy) { }
         public SharpLink.Server.SharpLinkServerBuilder UseRpcSessionFlush(int flushSizeThreshold, System.TimeSpan maxLatency) { }
@@ -170,7 +163,6 @@ namespace SharpLink.Server
     }
     public static class SharpLinkServerRpcSessionFlushExtensions
     {
-        public static SharpLink.Runtime.SharpLinkRpcSessionFlushPolicySnapshot GetRpcSessionFlushPolicySnapshot(this SharpLink.Abstractions.ISharpLinkServer server) { }
         public static SharpLink.SharpLinkRuntimeConfigurationUpdateResult UpdateRpcSessionFlushPolicy(this SharpLink.Abstractions.ISharpLinkServer server, int flushSizeThreshold, System.TimeSpan maxLatency) { }
     }
     public static class SharpLinkServerRuntimeConfigurationExtensions

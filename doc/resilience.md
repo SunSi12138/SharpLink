@@ -106,9 +106,9 @@ await proxy.PrepareAsync(TimeSpan.FromSeconds(5), cancellationToken);
 
 ## Retry
 
-RPC 重试默认关闭。内置重试只适用于标注 `[Idempotent]` 的 Unary 方法。`UseRetry` 中的 `MaxAttempts` 包含首次调用，范围为 1 至 10。默认按 `Unavailable` 和 `ConnectionClosed` 判断是否重试。流式调用和 OneWay 不重试。
+RPC 重试默认关闭。调用 `UseRetry()` 启用内置重试。它只适用于标注 `[Idempotent]` 的 Unary 方法。`UseRetry` 中的 `MaxAttempts` 包含首次调用，范围为 1 至 10。默认按 `Unavailable` 和 `ConnectionClosed` 判断是否重试。流式调用和 OneWay 不重试。
 
-每次重试在本次调用已准备的候选中重新选路，等待和后续尝试共用原调用的截止时间。自定义 `ISharpLinkRetryPolicy` 应根据 `SharpLinkRetryContext` 同步返回决定，避免阻塞 I/O。服务可能在响应丢失前已完成业务操作，启用重试前请确认重复执行的结果符合预期。
+每次重试在本次调用已准备的候选中重新选路，等待和后续尝试共用原调用的截止时间。用 `UseRetryPolicy(policy)` 选择自定义策略，传入空策略会抛出 `ArgumentNullException`。再次调用 `UseRetry()` 或 `UseRetry(null)` 会切回内置策略并沿用当前重试参数。自定义 `ISharpLinkRetryPolicy` 应根据 `SharpLinkRetryContext` 同步返回决定，避免阻塞 I/O。服务可能在响应丢失前已完成业务操作，启用重试前请确认重复执行的结果符合预期。
 
 ## 端点准入与熔断
 

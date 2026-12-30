@@ -519,7 +519,7 @@ internal sealed partial class ClientAssemblyRegistry
                 registrations.Add(contract.ContractType, new SharpLinkClient.ClientProxyRegistration(
                     contract,
                     null,
-                    RpcGeneratedCodecResolver.GetProvider(runtimeContext, contract.ContractType),
+                    RpcGeneratedCodecResolver.GetProvider(runtimeContext, contract.ContractType.Assembly),
                     manifest.RpcAssemblyHash));
             }
         }

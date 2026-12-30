@@ -10,6 +10,7 @@ internal sealed partial class SharpLinkClient
         bool HasInFlightConnections();
         bool TryBeginResizeRetirement(ClientConnection connection);
         int ReadyConnectionCount { get; }
+        bool HasReadyConnection { get; }
         int PendingCallCount { get; }
         int ActiveCallCount { get; }
         int ActiveStreamCount { get; }

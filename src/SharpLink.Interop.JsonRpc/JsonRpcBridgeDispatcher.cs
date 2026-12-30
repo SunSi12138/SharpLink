@@ -22,7 +22,7 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
         Call call, ReadOnlyMemory<byte> arguments, OutputStream? stream);
 
     internal sealed record Route(SharpLinkContractSchema Schema, SchemaMethodDescriptor Method, Invoke Execute,
-        bool Forwarded = false, SharpLinkSchemaEntry? Entry = null)
+        bool Forwarded = false, SharpLinkSchemaEntry? Entry = null, bool PositionalScalar = false)
     {
         internal RpcMethodKind Kind => Method.IsOneWay || Method.Kind == SchemaMethodKind.OneWay
             ? RpcMethodKind.OneWay
@@ -49,22 +49,22 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
         _local = new Session(this, "local", null, trusted: true);
     }
 
-    /// <summary>Allocates an ID in the reserved server callback domain.</summary>
-    public string AllocateServerCallbackId() => $"s:{Interlocked.Increment(ref _reverseRequestSequence)}";
+    private string AllocateServerCallbackId() => $"s:{Interlocked.Increment(ref _reverseRequestSequence)}";
 
     /// <summary>Registers a generated discoverable contract on a caller-owned service instance.</summary>
     public void RegisterService<TContract>(TContract service) where TContract : class
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
         ArgumentNullException.ThrowIfNull(service);
-        var (schema, bytes, contract) = ResolveContract<TContract>();
+        var (schema, bytes, contract, methods) = ResolveContract<TContract>();
         _runtime ??= new SharpLinkRuntimeContextBuilder().Build();
-        var stub = contract.StubFactory(RpcGeneratedCodecResolver.GetProvider(_runtime, typeof(TContract)));
+        var stub = contract.StubFactory(RpcGeneratedCodecResolver.GetProvider(_runtime, typeof(TContract).Assembly));
         Register(schema, bytes, method =>
         {
             if (method.Kind is not (SchemaMethodKind.Unary or SchemaMethodKind.OneWay or SchemaMethodKind.ServerStream))
                 return null;
-            if (!stub.TryPrepareMethod(method.MethodId, out var prepared))
+            if (!stub.TryPrepareMethod(method.MethodId, out var prepared) ||
+                prepared.Execute is null || prepared.Descriptor != methods[method.MethodId].Invocation)
                 throw new InvalidOperationException("The generated contract does not match its schema.");
             if (prepared.Descriptor.HasClientStreams)
                 return null;
@@ -87,10 +87,10 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
     public void RegisterProxy<TContract>(RpcProxy<TContract> proxy) where TContract : IService
     {
         ArgumentNullException.ThrowIfNull(proxy);
-        var (schema, bytes, contract) = ResolveContract<TContract>();
+        var (schema, bytes, _, methods) = ResolveContract<TContract>();
         var codec = new PayloadCodec(_options.MaxJsonPayloadBytes);
         Register(schema, bytes, method => Forward(proxy.Channel, codec,
-            contract.Methods.Single(item => item.MethodId == method.MethodId).Invocation), forwarded: true);
+            methods[method.MethodId].Invocation), forwarded: true);
     }
 
     private static Invoke? Forward(IRpcContractChannel channel, PayloadCodec codec, RpcMethodDescriptor descriptor)
@@ -130,8 +130,8 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
             => buffer.Length > maximum ? throw Limit() : buffer.ToArray();
     }
 
-    private static (SharpLinkContractSchema Schema, byte[] Bytes, SharpLinkGeneratedContractDescriptor Contract)
-        ResolveContract<TContract>()
+    private static (SharpLinkContractSchema Schema, byte[] Bytes, SharpLinkGeneratedContractDescriptor Contract,
+        Dictionary<long, SharpLinkGeneratedMethodDescriptor> Methods) ResolveContract<TContract>()
     {
         var bytes = SharpLinkGeneratedSchemas.Get<TContract>();
         if (bytes.IsEmpty)
@@ -140,7 +140,35 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
         var contract = SharpLinkGeneratedAssemblyCatalog.CreateSnapshot()
             .SelectMany(static manifest => manifest.Contracts)
             .Single(item => item.ContractType == typeof(TContract) && item.ContractId == schema.ContractId);
-        return (schema, bytes.ToArray(), contract);
+        if (!MatchesContractName(contract, schema))
+            throw new InvalidOperationException($"The schema name does not match generated contract '{contract.ContractName}'.");
+
+        // A manifest may contain additional, unpublished methods. Check every published route
+        // against the same descriptor snapshot used to prepare the stub or forward the call.
+        var methods = contract.Methods.ToDictionary(static item => item.MethodId);
+        foreach (var method in schema.Methods)
+        {
+            if (!methods.TryGetValue(method.MethodId, out var declared) || declared.Name != method.Name ||
+                declared.SignatureHash != method.SignatureHash ||
+                declared.Invocation != SchemaChannelProjection.DescribeInvocation(schema.ContractId, method))
+                throw new InvalidOperationException(
+                    $"Schema method '{schema.ContractName}.{method.Name}' does not match the generated manifest.");
+        }
+        return (schema, bytes.ToArray(), contract, methods);
+    }
+
+    private static bool MatchesContractName(SharpLinkGeneratedContractDescriptor contract, SharpLinkContractSchema schema)
+    {
+        var fullName = contract.ContractName.Replace('+', '.');
+        var separator = fullName.LastIndexOf('.');
+        var name = fullName[(separator + 1)..];
+        var scope = separator < 0 ? "" : fullName[..separator];
+        // 4.0 wrote the unescaped symbol name and omitted containing types from the namespace.
+        if (name != schema.ContractName && !(name.StartsWith('@') && name[1..] == schema.ContractName))
+            return false;
+        return scope == schema.Namespace || contract.ContractType.IsNested &&
+            (contract.ContractType.Namespace ?? "") == schema.Namespace.Replace("@", "", StringComparison.Ordinal) &&
+            (schema.Namespace.Length == 0 || scope.StartsWith(schema.Namespace + ".", StringComparison.Ordinal));
     }
 
     /// <summary>Registers a validated schema and selected unary or one-way binary handlers.</summary>
@@ -158,23 +186,37 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
             if (method.Kind is not (SchemaMethodKind.Unary or SchemaMethodKind.OneWay) || method.Streams is { Count: > 0 })
                 throw new ArgumentException("Use a generated service for streaming methods.", nameof(handlers));
             return (call, request, _) => handler(request, call.Token);
-        });
+        }, binaryHandlers: true);
+    }
+
+    private static bool IsScalarRequest(SharpLinkContractSchema schema, int index)
+    {
+        if (index < 0) return false;
+        // The validated type graph is acyclic. A nullable wrapper can contain
+        // a collection or DTO whose positional array must remain intact.
+        var type = schema.Types[index];
+        while (type.Kind is SchemaTypeKind.Nullable or SchemaTypeKind.GeneratedNullable or SchemaTypeKind.BuiltInNullable)
+            type = schema.Types[type.ElementTypeIndex];
+        return type.Kind is not (SchemaTypeKind.Arguments or SchemaTypeKind.Struct or SchemaTypeKind.GeneratedStruct or
+            SchemaTypeKind.GeneratedClass or SchemaTypeKind.Array or SchemaTypeKind.GeneratedArray or
+            SchemaTypeKind.Map or SchemaTypeKind.GeneratedMap);
     }
 
     private void Register(SharpLinkContractSchema schema, byte[] bytes, Func<SchemaMethodDescriptor, Invoke?> bind,
-        bool forwarded = false)
+        bool forwarded = false, bool binaryHandlers = false)
     {
         lock (_localCatalog)
         {
             ObjectDisposedException.ThrowIf(_disposed != 0, this);
             if (_mount is not null)
                 throw new InvalidOperationException("Register local services before mounting remote schemas.");
-            Register(_localCatalog, schema.ContractName, schema, bytes, bind, forwarded);
+            Register(_localCatalog, schema.ContractName, schema, bytes, bind, forwarded, binaryHandlers: binaryHandlers);
         }
     }
 
     private static void Register(Catalog catalog, string contract, SharpLinkContractSchema schema, byte[] bytes,
-        Func<SchemaMethodDescriptor, Invoke?> bind, bool forwarded, SharpLinkSchemaEntry? entry = null)
+        Func<SchemaMethodDescriptor, Invoke?> bind, bool forwarded, SharpLinkSchemaEntry? entry = null,
+        bool binaryHandlers = false)
     {
         var routes = new Dictionary<string, Route>(StringComparer.Ordinal);
         foreach (var method in schema.Methods)
@@ -184,7 +226,8 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
             if (name.StartsWith("$/", StringComparison.Ordinal) || name.StartsWith("sharplink.schema.", StringComparison.Ordinal)
                 || catalog.Routes.ContainsKey(name))
                 throw new ArgumentException("Reserved or duplicate JSON-RPC method name.", nameof(schema));
-            routes.Add(name, new Route(schema, method, invoke, forwarded, entry));
+            routes.Add(name, new Route(schema, method, invoke, forwarded, entry,
+                PositionalScalar: binaryHandlers && IsScalarRequest(schema, method.RequestTypeIndex)));
         }
         // 4.0 readers reject unknown root members. Prepare both representations from the
         // validated snapshot once, sharing the same buffer when the manifest has no extension.

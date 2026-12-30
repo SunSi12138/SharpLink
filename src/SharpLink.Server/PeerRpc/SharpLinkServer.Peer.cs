@@ -48,26 +48,20 @@ public sealed partial class SharpLinkServerBuilder
     /// <summary>
     /// Enables Peer RPC and built-in retries for explicitly idempotent reverse unary calls.
     /// Retries are disabled by default. Each logical call keeps its selected session and deadline.
+    /// Forward calls retain the dialer's own policy.
     /// </summary>
-    public SharpLinkServerBuilder UsePeerRetry() => UsePeerRetry(static _ => { });
-
-    /// <summary>
-    /// Enables Peer RPC and configures the listener's built-in retry policy for explicitly
-    /// idempotent reverse unary calls. Forward calls retain the dialer's own policy.
-    /// </summary>
-    /// <param name="configure">Updates the current settings once. Validated values are copied
+    /// <param name="configure">Optional changes to the current settings. Validated values are copied
     /// before this method returns. The attempt limit includes the initial request.</param>
     /// <remarks>
     /// Attempts share the original deadline and physical session. A retry never reconnects
     /// or selects another peer. OneWay and streaming calls are never replayed.
     /// </remarks>
-    public SharpLinkServerBuilder UsePeerRetry(Action<SharpLinkRetryOptions> configure)
+    public SharpLinkServerBuilder UsePeerRetry(Action<SharpLinkRetryOptions>? configure = null)
     {
-        ArgumentNullException.ThrowIfNull(configure);
         Configure(() =>
         {
             var retry = _peerOptions?.Retry?.CloneValidated() ?? new SharpLinkRetryOptions();
-            configure(retry);
+            configure?.Invoke(retry);
             EnsureMutable();
             var snapshot = retry.CloneValidated();
             ConfigurePeer().Retry = snapshot;

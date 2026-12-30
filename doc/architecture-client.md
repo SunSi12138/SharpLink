@@ -55,7 +55,7 @@
 
 ## 动态注册与版本选择
 
-`RegisterAssembly`、`ReplaceAssemblyAsync` 和 `UnregisterAssemblyAsync` 管理本地契约及代理代次。退场代次退出新调用选择，已有调用和流保留对应 Codec 与清单直到租约释放。
+客户端通过[可选接口 `ISharpLinkAssemblyRegistry`](dynamic-modules-and-multicluster.md#动态程序集注册) 的 `RegisterAssembly`、`ReplaceAssemblyAsync` 和 `UnregisterAssemblyAsync` 管理本地契约及代理代次。退场代次退出新调用选择，已有调用和流保留对应 Codec 与清单直到租约释放。
 
 选择服务端候选代时，先准备普通代理或[纯 Schema 视图](schema-dynamic-client.md)，再用 `PrepareCanaryAsync(contractId, router, ct)` 在同一物理会话上取得第二组授权。多连接场景通过 `GetVersionConnections()` 逐条处理。`WatchCanary` 的通知只触发后台尝试。需要确认生效时应检查显式准备的结果。
 

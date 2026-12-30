@@ -81,6 +81,8 @@ internal sealed partial class SharpLinkServer
             return ack with { Status = ContractBindStatus.Missing };
         if (connection.PortableOnly && !service.IsPortableContract)
             return ack with { Status = ContractBindStatus.Incompatible };
+        if (bind.RequireRegisteredFingerprint && service.RegisteredContractFingerprint != bind.Hash)
+            return ack with { Status = ContractBindStatus.Incompatible };
         if (!service.IsHandshakeCompatible(methods, service.AcceptsGenerationFingerprint(bind.Hash)))
             return ack with { Status = ContractBindStatus.Incompatible };
         var target = service.VersionTarget;

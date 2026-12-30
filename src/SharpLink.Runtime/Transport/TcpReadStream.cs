@@ -9,9 +9,7 @@ internal sealed class TcpReadStream(NetworkStream source) : Stream
     private ProbePolicy _policy;
 
     internal static PipeReader CreateReader(NetworkStream socket, MemoryPool<byte>? pool = null)
-        => PipeReader.Create(new TcpReadStream(socket), new StreamPipeReaderOptions(
-            pool: pool, bufferSize: StreamTransportConnection.ReadBufferBytes, leaveOpen: true,
-            useZeroByteReads: true));
+        => TcpReadBufferCache.Shared.CreateReader(new TcpReadStream(socket), pool);
 
     internal struct ProbePolicy
     {

@@ -90,7 +90,7 @@ internal sealed partial class RpcSession
             var replies = Volatile.Read(ref _responseQueue);
             if (replies is not null && replies.Reader.TryRead(out frame))
                 return true;
-            while (TryReadRequest(out frame))
+            while (hasBulk ? TryReadRequestBeforeBulk(siblingsIdle: true, out frame) : TryReadRequest(out frame))
             {
                 if (!(_forwardDraining && frame.OrderingType == ProtocolV2FrameType.ContractManifest) &&
                     !(_reverseDraining && frame.OrderingType == ReversePeerTransport.ReverseManifest))
@@ -107,7 +107,55 @@ internal sealed partial class RpcSession
             // progress burst. The next outer iteration resumes that drain.
             if (head.Length == 0 && HasProgressFrames())
                 return false;
-            return bulk!.Reader.TryRead(out frame);
+            return TakeBulkHead(bulk!, out frame);
+        }
+
+        // Single reader, per bulk head: 0 before contention, positive while the
+        // request prefix has priority, -1 once only newer requests can remain.
+        private long _requestBytesBeforeBulk;
+
+        private bool TryReadRequestBeforeBulk(bool siblingsIdle, out OwnedFrame frame)
+        {
+            var remaining = _requestBytesBeforeBulk;
+            // An eligible Cancel still wins. A Cancel held behind a newer
+            // request cannot give that request permanent precedence.
+            if (remaining < 0 && _staged?.First?.Value.IsOrderedCancel != true &&
+                siblingsIdle && !HasProgressFrames() &&
+                Volatile.Read(ref _responseQueue)?.Reader.TryPeek(out _) != true)
+            {
+                frame = default;
+                return false;
+            }
+            if (!TryReadRequest(out frame))
+                return false;
+
+            // Start only after observing the progress FIFO empty. Every
+            // earlier Cancel has then been selected or staged, including
+            // opaque owners conservatively appended to the staged tail.
+            // The full Length of this request and the remaining older prefix
+            // is still in _queuedBytes. In-flight batches and writers that
+            // reserved before publishing can only increase this upper bound.
+            // Staging preserves request FIFO but can splice in later Cancels,
+            // so only ordinary dequeues count. Each pays at least one header.
+            if (remaining >= 0 && !frame.IsOrderedCancel)
+            {
+                if (remaining == 0)
+                {
+                    if (HasProgressFrames())
+                        return true;
+                    remaining = Volatile.Read(ref _queuedBytes);
+                }
+                _requestBytesBeforeBulk = remaining <= frame.Length ? -1 : remaining - frame.Length;
+            }
+            return true;
+        }
+
+        private bool TakeBulkHead(Channel<OwnedFrame> bulk, out OwnedFrame frame)
+        {
+            // Only this reader can remove the head. A subsequent stream or
+            // flush marker has its own prefix, even within the same batch.
+            _requestBytesBeforeBulk = 0;
+            return bulk.Reader.TryRead(out frame);
         }
     }
 }

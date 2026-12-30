@@ -33,7 +33,9 @@
 
 ## 生成和读取 Schema
 
-为允许发现的接口同时添加 `[RpcContract]` 和 `[SharpLinkDiscoverable]`。以下示例使用 `SharpLink.Sdk`、`SharpLink.Abstractions` 和 `SharpLink.Schema`，其中 `SharpLink.Schema` 用于把 UTF-8 文档解码成可检查的模型。
+为允许发现的接口同时添加 `[RpcContract]` 和 `[SharpLinkDiscoverable]`。契约项目只需引用 `SharpLink.Sdk`。标记特性和读取原始 UTF-8 文档的 `SharpLinkGeneratedSchemas` 都在 `SharpLink.Abstractions` 中。
+
+以下示例还要解码文档，因此读取方需要引用 `SharpLink.Schema` 包并导入同名命名空间。使用 `SharpLinkContractSchema`、类型和方法描述符、枚举成员或校验选项的代码也应从该命名空间引用这些模型。
 
 ```csharp
 using System.Threading;

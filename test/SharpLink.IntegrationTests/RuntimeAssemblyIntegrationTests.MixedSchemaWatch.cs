@@ -161,7 +161,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                 var binding = (SharpLinkClient.PreparedContractSite)channel.GetType()
                     .GetField("_binding", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(channel)!;
                 var api = descriptor.ProxyFactory(channel,
-                    RpcGeneratedCodecResolver.GetProvider(channel.RuntimeContext, contracts.ContractType));
+                    RpcGeneratedCodecResolver.GetProvider(channel.RuntimeContext, contracts.ContractType.Assembly));
                 Ensure((await server.StageCanaryAsync(primary, candidate)).Succeeded &&
                        await client.PrepareCanaryAsync(a.Contract, new SharpLinkWeightedGenerationRouter(), ct),
                     "prepare the typed pair first");

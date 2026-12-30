@@ -128,7 +128,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         }
     }
 
-    private sealed class NStudyOutboundProbe(Func<NStudyWriterFrame, bool>? holdControl = null)
+    internal sealed class NStudyOutboundProbe(Func<NStudyWriterFrame, bool>? holdControl = null)
     {
         private RpcMethodRoute[]? _blockingRoutes;
         internal Action<ReadOnlyMemory<byte>>? ObserveBatch { get; init; }
@@ -149,7 +149,7 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             frame.BelongsTo(Volatile.Read(ref _blockingRoutes)) || holdControl?.Invoke(frame) == true;
     }
 
-    private readonly record struct NStudyWriterFrame(
+    internal readonly record struct NStudyWriterFrame(
         ProtocolV2FrameHeader Header, RpcRouteId Route, VersionCoordinationMessage? Control)
     {
         internal bool BelongsTo(RpcMethodRoute[]? routes)
@@ -161,17 +161,23 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         }
     }
 
-    private sealed class NStudyFenceTransportFactory(IClientTransportFactory inner, NStudyOutboundProbe probe)
+    private sealed class NStudyFenceTransportFactory(
+        IClientTransportFactory inner, NStudyOutboundProbe probe, bool firstOnly = false)
         : IClientTransportFactory
     {
+        private int _observed;
         public async ValueTask<ITransportConnection> ConnectAsync(CancellationToken cancellationToken = default)
-            => new NStudyFenceConnection(await inner.ConnectAsync(cancellationToken), probe);
+        {
+            var connection = await inner.ConnectAsync(cancellationToken);
+            return firstOnly && Interlocked.Exchange(ref _observed, 1) != 0
+                ? connection : new NStudyFenceConnection(connection, probe);
+        }
 
         public ValueTask DisposeAsync() => inner.DisposeAsync();
     }
 
-    private sealed class NStudyFenceListener(
-        IServerTransportListener inner, NStudyOutboundProbe probe, bool firstOnly = false)
+    internal sealed class NStudyFenceListener(
+        IServerTransportListener inner, NStudyOutboundProbe probe, bool firstOnly = false, int skip = 0)
         : IServerTransportListener
     {
         private int _observed;
@@ -179,8 +185,8 @@ public sealed partial class RuntimeAssemblyIntegrationTests
         public async ValueTask<ITransportConnection> AcceptAsync(CancellationToken cancellationToken = default)
         {
             var connection = await inner.AcceptAsync(cancellationToken);
-            return firstOnly && Interlocked.Exchange(ref _observed, 1) != 0
-                ? connection : new NStudyFenceConnection(connection, probe);
+            var index = Interlocked.Increment(ref _observed) - 1;
+            return index < skip || firstOnly && index > skip ? connection : new NStudyFenceConnection(connection, probe);
         }
         public ValueTask DisposeAsync() => inner.DisposeAsync();
     }

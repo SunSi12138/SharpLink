@@ -28,6 +28,7 @@ internal sealed class PreparedServerDispatchFixture
     private readonly SharpLinkServer _server;
     private readonly ServerConnectionState _connection;
     private readonly RpcRouteId _route;
+    internal RpcMethodDescriptor Method { get; }
 
     internal PreparedServerDispatchFixture(SharpLinkServer server, ServerConnectionState connection,
         ServiceRegistration registration, long methodId)
@@ -37,7 +38,8 @@ internal sealed class PreparedServerDispatchFixture
         if (!registration.Stub.TryPrepareMethod(methodId, out var prepared))
             throw new InvalidOperationException("The fixture does not expose its expected method.");
 
-        PrepareRegistration(registration, prepared.Descriptor);
+        Method = prepared.Descriptor;
+        PrepareRegistration(registration, Method);
         if (!connection.PreparedBindings.TryInstall(registration, out _, out var routes))
             throw new InvalidOperationException("The fixture could not install its prepared Session binding.");
         _route = routes[0].RouteId;

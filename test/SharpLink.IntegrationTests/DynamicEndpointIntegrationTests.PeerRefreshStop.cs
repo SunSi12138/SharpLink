@@ -63,8 +63,8 @@ public sealed partial class DynamicEndpointIntegrationTests
             var toHub = forward.SlowAsync(101, ct).AsTask();
             var toDevice = original.GetProxy<IConnectionBehaviorService>().SlowAsync(102, ct).AsTask();
             await Task.WhenAll(hub.SlowUnaryStarted!.Task, device.SlowUnaryStarted!.Task).WaitAsync(ct);
-            await server.PublishDesiredSessionAsync(new() { MaxFramePayloadBytes = 128 * 1024 },
-                SharpLinkSessionRolloutMode.RollingRefresh, ct);
+            (await server.TryPublishDesiredSessionAsync(new() { MaxFramePayloadBytes = 128 * 1024 },
+                SharpLinkSessionRolloutMode.RollingRefresh, ct)).RequirePublished();
             var source = await cut.Task.WaitAsync(ct);
             await refreshed.Task.WaitAsync(ct);
             var replacement = await peers.Reader.ReadAsync(ct);

@@ -77,6 +77,7 @@ internal sealed partial class SharpLinkServer
                 !Volatile.Read(ref _services).TryGetValue(bind.Contract, out var candidate) ||
                 ReferenceEquals(primary, candidate) || candidate.VersionTarget != policy.Target ||
                 connection.PortableOnly && (!primary.IsPortableContract || !candidate.IsPortableContract) ||
+                bind.RequireRegisteredFingerprint && candidate.RegisteredContractFingerprint != bind.Hash ||
                 !primary.IsHandshakeCompatible(methods, primary.AcceptsGenerationFingerprint(bind.Hash)) ||
                 !candidate.IsHandshakeCompatible(methods, candidate.AcceptsGenerationFingerprint(bind.Hash)))
                 return null;

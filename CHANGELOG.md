@@ -1,13 +1,21 @@
 # 更新日志
 
-本文档记录项目的重要变更，格式参考 Keep a Changelog，并遵循语义化版本。
+本文档记录项目的重要变更，格式参考 Keep a Changelog。4.1.0 含破坏性 API 调整，升级时请按[迁移指南](doc/migration.md)重新编译。
 
 ## [Unreleased]
 
 ## [4.1.0] - 2026-12-30
 
+### Breaking changes
+
+- Rebuild applications, contracts, plugins and custom transports together. [Migrate 4.0 callers](doc/migration.md) before replacing packages. Protocol v3 interoperability does not imply .NET binary compatibility.
+- Use `Create()` for endpoint builders, `UseEndpoints` for static addresses and `UseRetryPolicy` for custom policies. Inspect cluster state with `TryGetClusterStatus`.
+- Discover module registration, runtime policy snapshots and interceptor registries through the relevant capabilities. Handle the result of `TryPublishDesiredSessionAsync`.
+- Reference `SharpLink.Schema` when reading interpreted schema models. Generated contracts can still use the SDK alone. Handwritten stubs identify methods through their prepared descriptors.
+
 ### Added
 
+- Dispose an unused endpoint builder to release its transport resources when you abandon configuration or the host never starts. Disposing the builder leaves an already built endpoint running.
 - Share a runtime between listeners and dialers, including endpoints managed by dependency injection. Opt in to peer deadline propagation or wait for a replacement connection during automatic binding.
 - Select a service generation with request metadata and use a health policy to revert traffic. Calls already in progress retain their original generation.
 - Discover enum members, pull C# contracts with the CLI and use the optional `SharpLink.DynamicClient.Emit` package for dynamic DTOs on JIT hosts.

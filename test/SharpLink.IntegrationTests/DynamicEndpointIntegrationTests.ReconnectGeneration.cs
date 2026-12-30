@@ -8,6 +8,87 @@ public sealed partial class DynamicEndpointIntegrationTests
     [NotInParallel]
     [Arguments(false)]
     [Arguments(true)]
+    public async Task DefaultPinnedLeaderCanUseAnAlreadyReadyReplacementWithinItsOriginalBudget(bool expire)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var clock = new ManualTimeProvider();
+        var closeStream = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gateway = new JsonGateway();
+        var listener = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback).UseTimeProvider(clock)
+            .ReplaceService<IConnectionBehaviorService>(new ConnectionBehaviorService { ContinueSlowRange = closeStream.Task })
+            .ReplaceService<IJsonGateway>(gateway);
+        var port = ((IPEndPoint)listener.Transport!.LocalEndPoint!).Port;
+        await using var server = listener.Build();
+        await server.StartAsync(ct);
+        await using var client = (SharpLinkClient)SharpLinkClientBuilder.Create().DisableRequestTimeout()
+            .UseTimeProvider(clock).UseTcp("127.0.0.1", port).RequireContract<IConnectionBehaviorService>().Build();
+        await client.ConnectAsync(ct);
+        await using var stream = client.GetProxy<IConnectionBehaviorService>()
+            .SlowRangeAsync(2, 0, ct).GetAsyncEnumerator(ct);
+        Ensure(await stream.MoveNextAsync() && stream.Current == 0, "stream pinned on the source");
+        Ensure(client.GetVersionConnections().Single().TryGetConnection(out var source), "source session");
+        if (expire)
+            client.UpdateRequestTimeout(TimeSpan.FromMilliseconds(100)).RequirePublished();
+
+        var oldStaged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseOld = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var newStaged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseNew = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var proxy = client.CreateProxy<IJsonGateway>();
+        var receipts = 0;
+        ((SharpLinkClient.PreparedContractSite)proxy.Channel).BeforePublishingPreparationForTests = (_, token) =>
+        {
+            var original = Interlocked.Increment(ref receipts) == 1;
+            (original ? oldStaged : newStaged).TrySetResult();
+            return new ValueTask((original ? releaseOld : releaseNew).Task.WaitAsync(token));
+        };
+        try
+        {
+            var first = proxy.Service.AddAsync(20, 22).AsTask();
+            await oldStaged.Task.WaitAsync(ct);
+            var explicitPrepare = proxy.PrepareAsync(TimeSpan.FromSeconds(5), ct).AsTask();
+            (await server.TryPublishDesiredSessionAsync(new() { MaxFramePayloadBytes = 128 * 1024 },
+                SharpLinkSessionRolloutMode.RollingRefresh, ct)).RequirePublished();
+            await WaitUntilAsync(() => client.GetVersionConnections().Any(selector =>
+                selector.TryGetConnection(out var peer) && !ReferenceEquals(peer, source)), TimeSpan.FromSeconds(5));
+            Ensure(client.GetVersionConnections().Single().TryGetConnection(out var replacement) &&
+                !source.CanAcceptCalls && source.Session.IsConnected, "the old session is still serving its stream");
+            clock.Advance(TimeSpan.FromMilliseconds(60));
+            releaseOld.TrySetResult();
+            Ensure((await CaptureSharpLinkException(explicitPrepare.WaitAsync(ct))).Code == SharpLinkErrorCode.Unavailable,
+                "explicit Prepare remains attached to its original session");
+            await Task.WhenAny(first, newStaged.Task).WaitAsync(ct);
+            Ensure(newStaged.Task.IsCompletedSuccessfully && !first.IsCompleted && gateway.AddCalls == 0,
+                "the automatic leader selected the replacement before dispatch");
+            if (expire)
+            {
+                clock.Advance(TimeSpan.FromMilliseconds(41));
+                Ensure((await CaptureSharpLinkException(first.WaitAsync(ct))).Code == SharpLinkErrorCode.DeadlineExceeded,
+                    "binding twice shares the initial 100 ms deadline");
+            }
+            releaseNew.TrySetResult();
+            if (!expire)
+                Ensure(await first.WaitAsync(ct) == 42, "the original unsent call completes");
+            await proxy.PrepareAsync(TimeSpan.FromSeconds(5), ct);
+            Ensure(gateway.AddCalls == (expire ? 0 : 1) && source.Session.ContractBindOperationForDiagnostics == 1 &&
+                replacement.Session.ContractBindOperationForDiagnostics == 1 && client.ContractPrepareWaitersForDiagnostics == 0,
+                "one Bind per session and no replay or late dispatch");
+        }
+        finally
+        {
+            releaseOld.TrySetResult();
+            releaseNew.TrySetResult();
+            closeStream.TrySetResult();
+        }
+        Ensure(await stream.MoveNextAsync() && stream.Current == 1 && !await stream.MoveNextAsync(),
+            "the original stream completes independently");
+    }
+
+    [Test]
+    [NotInParallel]
+    [Arguments(false)]
+    [Arguments(true)]
     public Task FirstCallUsesReadyReplacementAfterOverlappingCohortRollsBack(bool balanced)
         => CheckOverlappingCohortAsync(balanced, beforeRefresh: false, leader: false);
 
@@ -84,8 +165,8 @@ public sealed partial class DynamicEndpointIntegrationTests
                 Ensure(client.ContractPrepareWaitersForDiagnostics == 2 && !first.IsCompleted,
                     "both callers are waiting on the original cohort");
             }
-            await server.PublishDesiredSessionAsync(new() { MaxFramePayloadBytes = 128 * 1024 },
-                SharpLinkSessionRolloutMode.RollingRefresh, ct);
+            (await server.TryPublishDesiredSessionAsync(new() { MaxFramePayloadBytes = 128 * 1024 },
+                SharpLinkSessionRolloutMode.RollingRefresh, ct)).RequirePublished();
             await WaitUntilAsync(() => client.GetVersionConnections().Any(p => p.EndpointId == "b" &&
                 p.TryGetConnection(out var peer) && !ReferenceEquals(peer, source)), TimeSpan.FromSeconds(5));
             var current = client.GetVersionConnections();
@@ -187,8 +268,8 @@ public sealed partial class DynamicEndpointIntegrationTests
         {
             var original = old.PrepareAsync(TimeSpan.FromSeconds(5), ct).AsTask();
             await oldStaged.Task.WaitAsync(ct);
-            await server.PublishDesiredSessionAsync(new() { MaxFramePayloadBytes = 128 * 1024 },
-                SharpLinkSessionRolloutMode.RollingRefresh, ct);
+            (await server.TryPublishDesiredSessionAsync(new() { MaxFramePayloadBytes = 128 * 1024 },
+                SharpLinkSessionRolloutMode.RollingRefresh, ct)).RequirePublished();
             await WaitUntilAsync(() => client.GetVersionConnections().Any(selector =>
                 selector.TryGetConnection(out var peer) && !ReferenceEquals(peer, source)), TimeSpan.FromSeconds(5));
             Ensure(client.GetVersionConnections().Single().TryGetConnection(out var replacement) &&

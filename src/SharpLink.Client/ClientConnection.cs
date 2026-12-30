@@ -556,6 +556,9 @@ internal sealed partial class ClientConnection :
             (completion.Reason == PendingCallCompletionReason.InvalidClientInput &&
                 completion.Kind != PendingCallKind.OneWayClientStreaming);
 
+    bool IPendingCallOwner.DeferProducerCancellationCallbacks
+        => Session.PeerTransport is not null || Session.ReverseTransport is not null;
+
     void IPendingCallOwner.OnProducerCancellationCallbackFailed(Exception exception)
         => _client.ReportProducerCancellationCallbackFailure(exception);
 

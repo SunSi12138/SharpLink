@@ -361,8 +361,6 @@ public partial class BuilderOwnershipRollbackTests
     {
         internal static readonly RegistrationStub Instance = new();
 
-        public long InterfaceHash => 91_000;
-
         public bool TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)
         {
             method = default;

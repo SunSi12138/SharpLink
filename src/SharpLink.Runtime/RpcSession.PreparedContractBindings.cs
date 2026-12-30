@@ -147,6 +147,7 @@ internal sealed partial class RpcSession
         var ct = timeout.Token;
         PendingContractBind pending;
         PreparedContractRoute? upgrade;
+        var verifiedSchemaOwner = false;
         ulong operation;
         while (true)
         {
@@ -166,9 +167,17 @@ internal sealed partial class RpcSession
                     if (schema && bind.Expected == default &&
                         _preparedBindings.TryGetValue(bind.Contract, out var primary) &&
                         primary.CanaryOwner == bind.Hash && !bind.Hash.IsEmpty)
+                    {
                         bind = bind with { Expected = primary.Target };
+                        verifiedSchemaOwner = true;
+                    }
                     upgrade = schema && canary is null
                         ? CaptureSchemaUpgradeLocked(ref bind, schemaMethods, signatureCapacity) : null;
+                    // An exact promotion/upgrade already names the checked registration.
+                    // A new schema otherwise requires the actual owner, even when the
+                    // cached catalog predates withdrawal of a compatible predecessor.
+                    if (schema && canary is null && bind.Expected == default && bind.Methods is not { Length: > 0 })
+                        bind = bind with { RequireRegisteredFingerprint = true };
                     pending = new PendingContractBind(bind, queuePreparation, schema, timeout);
                     operation = BeginContractBindLocked(pending, resuming, localModule, canary, schema, upgrade);
                     break;
@@ -196,6 +205,8 @@ internal sealed partial class RpcSession
                     if (!AcceptBindingIncarnationLocked(ack.BindingId))
                         return ack with { Status = ContractBindStatus.Superseded, BindingId = 0, Target = default };
                     var next = new PreparedContractRoute(this, ack);
+                    if (schema && (bind.RequireRegisteredFingerprint || verifiedSchemaOwner || upgrade is not null))
+                        next.CanaryOwner = bind.Hash;
                     if (canary is not null)
                     {
                         TryGetBindingLocked(ack.Contract, schema, out var source);

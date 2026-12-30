@@ -7,6 +7,18 @@ namespace SharpLink.UnitTests;
 public sealed class InterceptorContinuationPoolTests
 {
     [Test]
+    public void StandaloneRegistryShouldPublishAndRetainIndependentSnapshots()
+    {
+        var registry = new SharpLinkInterceptorRegistry([]);
+        var id = registry.Add(SharpLinkInterceptorRegistration.Response<int>(static (n, _) => n + 1));
+        var snapshot = registry.GetSnapshot();
+        Ensure(registry.SetEnabled(id, false) && snapshot[0].Enabled && !registry.GetSnapshot()[0].Enabled,
+            "a standalone registry retains the previous immutable generation");
+        registry.Clear();
+        Ensure(registry.GetSnapshot().Count == 0 && !registry.Remove(id), "standalone edits remain available");
+    }
+
+    [Test]
     public void ClientPipelineShouldUsePublishedGenerationWithoutLegacyContinuationState()
     {
         Ensure(

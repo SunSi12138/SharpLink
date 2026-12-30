@@ -3,7 +3,7 @@ using System.Text;
 using SharpLink.DynamicClient;
 using SharpLink.DynamicClient.Emit;
 using SharpLink.Schema;
-using K = SharpLink.Abstractions.SchemaTypeKind;
+using K = SharpLink.Schema.SchemaTypeKind;
 
 namespace SharpLink.IntegrationTests;
 

@@ -59,16 +59,16 @@ public sealed class SharpLinkMultiClusterValidationTests : SharpLinkMultiCluster
     {
         await using var client = CreateStaticBuilder()
             .Configure(options => options.MaxTotalConfiguredConnections = 2)
-            .AddCluster("orders", child => child.UseEndpoint(
-                Endpoint("orders", 5001),
+            .AddCluster("orders", child => child.UseEndpoints(
+                [Endpoint("orders", 5001)],
                 static _ => new TestClientTransportFactory()))
-            .AddCluster("plugins", child => child.UseEndpoint(
-                Endpoint("plugins", 5002),
+            .AddCluster("plugins", child => child.UseEndpoints(
+                [Endpoint("plugins", 5002)],
                 static _ => new TestClientTransportFactory()),
                 slot => slot.AllowDynamicContracts = true)
             .Build();
 
-        Ensure(client.GetClusterRuntimeState("orders") == SharpLinkClusterState.Inactive,
+        Ensure(RequireStatus(client, "orders").RuntimeState == SharpLinkClusterState.Inactive,
             "single-endpoint slots fit their configured fixed-client budget");
     }
 
@@ -86,7 +86,7 @@ public sealed class SharpLinkMultiClusterValidationTests : SharpLinkMultiCluster
                 slot => slot.AllowDynamicContracts = true)
             .Build();
 
-        Ensure(client.GetClusterRuntimeState("orders") == SharpLinkClusterState.Inactive,
+        Ensure(RequireStatus(client, "orders").RuntimeState == SharpLinkClusterState.Inactive,
             "one-endpoint collections must use their fixed-client budget without a second enumeration");
     }
 
@@ -106,7 +106,7 @@ public sealed class SharpLinkMultiClusterValidationTests : SharpLinkMultiCluster
                 }))
             .Build();
 
-        Ensure(client.GetClusterRuntimeState("orders") == SharpLinkClusterState.Inactive,
+        Ensure(RequireStatus(client, "orders").RuntimeState == SharpLinkClusterState.Inactive,
             "a static cluster must count its endpoint-capped connection capacity during coordinator preflight");
     }
 }

@@ -5,7 +5,8 @@ using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using SharpLink.Abstractions;
 using SharpLink.Abstractions.Generated;
-using K = SharpLink.Abstractions.SchemaTypeKind;
+using SharpLink.Schema;
+using K = SharpLink.Schema.SchemaTypeKind;
 using Wire = SharpLink.Abstractions.Generated.RpcGeneratedCodecWire;
 
 namespace SharpLink.DynamicClient.Emit;

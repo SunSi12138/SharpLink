@@ -301,7 +301,7 @@ internal sealed partial class SharpLinkMultiClusterClient
             failureStage = "assembly_migration";
             foreach (var registration in registrations)
             {
-                var result = candidate.Slot.Client.RegisterAssembly(registration.Assembly);
+                var result = candidate.Slot.RequireAssemblyRegistry().RegisterAssembly(registration.Assembly);
                 if (!result.Succeeded)
                 {
                     throw new InvalidOperationException(

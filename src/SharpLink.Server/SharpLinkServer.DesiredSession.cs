@@ -15,28 +15,9 @@ internal sealed partial class SharpLinkServer : ISharpLinkServerDesiredSessionCo
 
     internal Func<SharpLinkServerDesiredSessionSnapshot, CancellationToken, ValueTask>? _desiredSessionRolloutTestHook;
 
-    public SharpLinkServerDesiredSessionSnapshot DesiredSession => CaptureDesiredSession();
+    SharpLinkServerDesiredSessionSnapshot ISharpLinkServerDesiredSessionControl.DesiredSession => CaptureDesiredSession();
 
-    ValueTask<SharpLinkServerDesiredSessionPublicationResult> ISharpLinkServerDesiredSessionControl.TryPublishDesiredSessionAsync(
-        SharpLinkServerDesiredSessionConfiguration configuration,
-        SharpLinkSessionRolloutMode rolloutMode,
-        CancellationToken cancellationToken)
-        => TryPublishDesiredSessionCoreAsync(configuration, rolloutMode, cancellationToken);
-
-    public async ValueTask<SharpLinkServerDesiredSessionSnapshot> PublishDesiredSessionAsync(
-        SharpLinkServerDesiredSessionConfiguration configuration,
-        SharpLinkSessionRolloutMode rolloutMode = SharpLinkSessionRolloutMode.FutureOnly,
-        CancellationToken cancellationToken = default)
-    {
-        var result = await TryPublishDesiredSessionCoreAsync(configuration, rolloutMode, cancellationToken)
-            .ConfigureAwait(false);
-        if (result.Succeeded && result.Snapshot is { } snapshot)
-            return snapshot;
-        throw new InvalidOperationException(
-            result.Message ?? "Desired session configuration was rejected by the server lifecycle.");
-    }
-
-    internal async ValueTask<SharpLinkServerDesiredSessionPublicationResult> TryPublishDesiredSessionCoreAsync(
+    async ValueTask<SharpLinkServerDesiredSessionPublicationResult> ISharpLinkServerDesiredSessionControl.TryPublishDesiredSessionAsync(
         SharpLinkServerDesiredSessionConfiguration configuration,
         SharpLinkSessionRolloutMode rolloutMode,
         CancellationToken cancellationToken)

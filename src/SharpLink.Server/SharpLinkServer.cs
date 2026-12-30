@@ -80,7 +80,7 @@ internal sealed partial class SharpLinkServer : ISharpLinkServer
         _authentication = composition.Authentication;
         _protocolOptions = composition.ProtocolOptions;
         _rpcSessionFlushOptions = composition.RpcSessionFlushOptions;
-        TypedInterceptors = new(composition.UnaryInterceptors);
+        TypedInterceptors = new(composition.UnaryInterceptors, owner: this);
         _exceptionMapper = composition.ExceptionMapper;
         _serviceProvider = composition.ServiceProvider;
         _staticManifests = composition.StaticManifests;

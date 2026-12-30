@@ -295,10 +295,10 @@ public sealed partial class RuntimeAssemblyIntegrationTests
                        ReferenceEquals(session, NStudyClientSession(client)) &&
                        session.CapturePreparedBinding(bBinding.Contract) == bBinding.BindingId,
                     "the independent rolling refresh must begin after a same-Session Policy decline");
-                await server.PublishDesiredSessionAsync(new SharpLinkServerDesiredSessionConfiguration
+                (await server.TryPublishDesiredSessionAsync(new SharpLinkServerDesiredSessionConfiguration
                 {
                     MaxFramePayloadBytes = 128 * 1024
-                }, SharpLinkSessionRolloutMode.RollingRefresh, ct);
+                }, SharpLinkSessionRolloutMode.RollingRefresh, ct)).RequirePublished();
                 await WaitForNStudyAsync(() => client.ReadyConnectionCount == 1 &&
                     !ReferenceEquals(session, NStudyClientSession(client)), ct);
                 var fresh = NStudyClientSession(client);

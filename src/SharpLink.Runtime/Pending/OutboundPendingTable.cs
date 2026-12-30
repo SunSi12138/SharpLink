@@ -68,6 +68,7 @@ internal interface IPendingCallOwner
     void OnResponseStreamCompleted(
         in PendingCallCompletion completion, long dispatcherGeneration, StreamLocalAbortResult localAbort)
         => OnPendingCallCompleted(in completion);
+    bool DeferProducerCancellationCallbacks => false;
     void OnProducerCancellationCallbackFailed(Exception exception);
 
     void OnDeadlineCompletionFailed(Exception exception)

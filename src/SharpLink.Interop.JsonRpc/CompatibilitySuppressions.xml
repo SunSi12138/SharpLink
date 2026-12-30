@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- https://learn.microsoft.com/dotnet/fundamentals/package-validation/diagnostic-ids -->
+<Suppressions xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+  <Suppression>
+    <DiagnosticId>CP0002</DiagnosticId>
+    <Target>M:SharpLink.Interop.JsonRpc.JsonRpcBridgeDispatcher.AllocateServerCallbackId</Target>
+    <Left>lib/net10.0/SharpLink.Interop.JsonRpc.dll</Left>
+    <Right>lib/net10.0/SharpLink.Interop.JsonRpc.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0002</DiagnosticId>
+    <Target>M:SharpLink.Interop.JsonRpc.JsonRpcBridgeDispatcher.RegisterContract(SharpLink.Abstractions.SharpLinkContractSchema,System.Collections.Generic.IReadOnlyDictionary{System.String,System.Func{System.ReadOnlyMemory{System.Byte},System.Threading.CancellationToken,System.Threading.Tasks.ValueTask{System.ReadOnlyMemory{System.Byte}}}},SharpLink.Abstractions.SharpLinkSchemaValidationOptions)</Target>
+    <Left>lib/net10.0/SharpLink.Interop.JsonRpc.dll</Left>
+    <Right>lib/net10.0/SharpLink.Interop.JsonRpc.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0002</DiagnosticId>
+    <Target>M:SharpLink.Interop.JsonRpc.JsonRpcBridgeDispatcher.AllocateServerCallbackId</Target>
+    <Left>lib/net11.0/SharpLink.Interop.JsonRpc.dll</Left>
+    <Right>lib/net11.0/SharpLink.Interop.JsonRpc.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+  <Suppression>
+    <DiagnosticId>CP0002</DiagnosticId>
+    <Target>M:SharpLink.Interop.JsonRpc.JsonRpcBridgeDispatcher.RegisterContract(SharpLink.Abstractions.SharpLinkContractSchema,System.Collections.Generic.IReadOnlyDictionary{System.String,System.Func{System.ReadOnlyMemory{System.Byte},System.Threading.CancellationToken,System.Threading.Tasks.ValueTask{System.ReadOnlyMemory{System.Byte}}}},SharpLink.Abstractions.SharpLinkSchemaValidationOptions)</Target>
+    <Left>lib/net11.0/SharpLink.Interop.JsonRpc.dll</Left>
+    <Right>lib/net11.0/SharpLink.Interop.JsonRpc.dll</Right>
+    <IsBaselineSuppression>true</IsBaselineSuppression>
+  </Suppression>
+</Suppressions>

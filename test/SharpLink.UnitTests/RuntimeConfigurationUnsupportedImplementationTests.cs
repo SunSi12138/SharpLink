@@ -1,4 +1,3 @@
-using System.Reflection;
 using SharpLink.Client;
 using SharpLink.Sdk;
 using SharpLink.Server;
@@ -11,9 +10,9 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
     public void CustomClientShouldReceiveStructuredUnsupportedResult()
     {
         ISharpLinkClient client = new CustomClient();
-        Ensure(!client.TryGetTypedInterceptors(out var registry) && registry is null &&
-               CaptureException(() => { _ = client.TypedInterceptors; }) is NotSupportedException,
-            "opt-out discovers no registry while the old explicit client getter keeps its exception");
+        Ensure(client is not ISharpLinkTypedInterceptorRegistryProvider &&
+               client is not ISharpLinkInterceptorReplacementControl,
+            "the custom client exposes neither registry edits nor chain replacement");
 
         Ensure(!client.TryGetEndpointSelectionPolicySnapshot(out var selection) && selection == default &&
                client.UpdateLoadBalancing(SharpLinkLoadBalancingStrategy.RoundRobin).FailureCode ==
@@ -23,6 +22,8 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
                CaptureException(() => client.UpdateEndpointSelector(null!)) is ArgumentNullException,
             "endpoint selection discovery and validation do not require the built-in client");
 
+        Ensure(client is not ISharpLinkClientConnectionPoolSizingControl,
+            "a custom client can omit connection-pool inspection and updates");
         var fixedPool = client.UpdateFixedConnectionPoolSizing(1, 2);
         var clusterPool = client.UpdateClusterConnectionPoolSizing(3, 2);
         var invalidFixed = CaptureException(() => client.UpdateFixedConnectionPoolSizing(2, 1));
@@ -42,6 +43,21 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
         Ensure(replacement.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
                nullReplacement is ArgumentNullException,
             "client replacement checks null but does not enumerate for an unsupported implementation");
+
+        Ensure(client is not ISharpLinkClientReconnectControl and not ISharpLinkClientHeartbeatControl and
+               not ISharpLinkClientRequestTimeoutControl and not ISharpLinkClientRetryControl and
+               not ISharpLinkClientEndpointAdmissionControl and not ISharpLinkClientCircuitBreakerControl,
+            "a client can omit each runtime policy control");
+        foreach (var getter in new[]
+        {
+            nameof(ISharpLinkClientReconnectControl.GetReconnectPolicy),
+            nameof(ISharpLinkClientHeartbeatControl.GetHeartbeatConfigurationSnapshot),
+            nameof(ISharpLinkClientRequestTimeoutControl.GetRequestTimeoutPolicySnapshot),
+            nameof(ISharpLinkClientRetryControl.GetRetryPolicySnapshot),
+            nameof(ISharpLinkClientEndpointAdmissionControl.GetEndpointAdmissionPolicySnapshot),
+            nameof(ISharpLinkClientCircuitBreakerControl.GetCircuitBreakerPolicySnapshot)
+        })
+            Ensure(typeof(ISharpLinkClient).GetMethod(getter) is null, $"{getter} belongs to its optional control");
 
         var breaker = client.UpdateCircuitBreaker(new UnobservedBreakerOptions());
         var disableBreaker = client.DisableCircuitBreaker();
@@ -95,6 +111,21 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
         Ensure(disable.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
                invalidTimeout is ArgumentOutOfRangeException,
             "request-timeout opt-out returns typed rejection only after common parameter validation");
+
+        Ensure(client is not ISharpLinkTelemetryDetailControl && client is not ISharpLinkRpcSessionFlushControl,
+            "a custom client can omit both snapshot capabilities");
+        Ensure(typeof(SharpLinkTelemetryDetailExtensions).GetMethod(
+                   nameof(ISharpLinkTelemetryDetailControl.GetTelemetryDetailPolicySnapshot), [typeof(ISharpLinkClient)]) is null &&
+               typeof(SharpLinkClientRpcSessionFlushExtensions).GetMethod(
+                   nameof(ISharpLinkRpcSessionFlushControl.GetRpcSessionFlushPolicySnapshot), [typeof(ISharpLinkClient)]) is null,
+            "client policy snapshots should be read through their capabilities only");
+        var telemetry = client.UpdateTelemetryDetailPolicy(SharpLinkTelemetryDetailMode.Basic);
+        var invalidMode = CaptureException(() => client.UpdateTelemetryDetailPolicy((SharpLinkTelemetryDetailMode)255));
+        Ensure(!telemetry.Succeeded &&
+               telemetry.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
+               invalidMode is ArgumentOutOfRangeException,
+            "client telemetry validates the mode before reporting an unsupported implementation");
+
         var flushResult = client.UpdateRpcSessionFlushPolicy(
             4096,
             TimeSpan.FromMilliseconds(5));
@@ -115,9 +146,9 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
     public void CustomServerShouldReceiveStructuredUnsupportedResult()
     {
         ISharpLinkServer server = new CustomServer();
-        Ensure(!server.TryGetTypedInterceptors(out var registry) && registry is null &&
-               CaptureException(() => { _ = server.TypedInterceptors; }) is NotSupportedException,
-            "opt-out discovers no registry while the old explicit server getter keeps its exception");
+        Ensure(server is not ISharpLinkTypedInterceptorRegistryProvider &&
+               server is not ISharpLinkInterceptorReplacementControl,
+            "the custom server exposes neither registry edits nor chain replacement");
 
         var replacement = server.TryReplaceInterceptors(UnobservedInterceptors<ISharpLinkInterceptor>());
         var nullReplacement = CaptureException(() => server.TryReplaceInterceptors(null!));
@@ -151,6 +182,20 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
         Ensure(capacity.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
                invalidCapacity is ArgumentOutOfRangeException,
             "call capacity validates primitive limits before reporting a custom opt-out");
+
+        Ensure(server is not ISharpLinkTelemetryDetailControl && server is not ISharpLinkRpcSessionFlushControl,
+            "a custom server can omit both snapshot capabilities");
+        Ensure(typeof(SharpLinkTelemetryDetailExtensions).GetMethod(
+                   nameof(ISharpLinkTelemetryDetailControl.GetTelemetryDetailPolicySnapshot), [typeof(ISharpLinkServer)]) is null &&
+               typeof(SharpLinkServerRpcSessionFlushExtensions).GetMethod(
+                   nameof(ISharpLinkRpcSessionFlushControl.GetRpcSessionFlushPolicySnapshot), [typeof(ISharpLinkServer)]) is null,
+            "server policy snapshots should be read through their capabilities only");
+        var telemetry = server.UpdateTelemetryDetailPolicy(SharpLinkTelemetryDetailMode.Basic);
+        var invalidMode = CaptureException(() => server.UpdateTelemetryDetailPolicy((SharpLinkTelemetryDetailMode)255));
+        Ensure(!telemetry.Succeeded &&
+               telemetry.FailureCode == SharpLinkRuntimeConfigurationUpdateFailureCode.UnsupportedByImplementation &&
+               invalidMode is ArgumentOutOfRangeException,
+            "server telemetry validates the mode before reporting an unsupported implementation");
 
         var flushResult = server.UpdateRpcSessionFlushPolicy(
             4096,
@@ -224,22 +269,6 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
         public TContract Get<TContract>() where TContract : IService
             => throw new NotSupportedException();
 
-        public SharpLinkAssemblyRegistrationResult RegisterAssembly(Assembly assembly)
-            => throw new NotSupportedException();
-
-        public ValueTask<SharpLinkAssemblyUnregisterResult> UnregisterAssemblyAsync(
-            Assembly assembly,
-            TimeSpan gracefulTimeout,
-            CancellationToken cancellationToken = default)
-            => ValueTask.FromException<SharpLinkAssemblyUnregisterResult>(new NotSupportedException());
-
-        public ValueTask<SharpLinkAssemblyReplacementResult> ReplaceAssemblyAsync(
-            Assembly oldAssembly,
-            Assembly newAssembly,
-            TimeSpan gracefulTimeout,
-            CancellationToken cancellationToken = default)
-            => ValueTask.FromException<SharpLinkAssemblyReplacementResult>(new NotSupportedException());
-
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
@@ -259,22 +288,6 @@ public sealed class RuntimeConfigurationUnsupportedImplementationTests
             TimeSpan gracefulTimeout,
             CancellationToken cancellationToken = default)
             => ValueTask.CompletedTask;
-
-        public SharpLinkAssemblyRegistrationResult RegisterAssembly(Assembly assembly)
-            => throw new NotSupportedException();
-
-        public ValueTask<SharpLinkAssemblyUnregisterResult> UnregisterAssemblyAsync(
-            Assembly assembly,
-            TimeSpan gracefulTimeout,
-            CancellationToken cancellationToken = default)
-            => ValueTask.FromException<SharpLinkAssemblyUnregisterResult>(new NotSupportedException());
-
-        public ValueTask<SharpLinkAssemblyReplacementResult> ReplaceAssemblyAsync(
-            Assembly oldAssembly,
-            Assembly newAssembly,
-            TimeSpan gracefulTimeout,
-            CancellationToken cancellationToken = default)
-            => ValueTask.FromException<SharpLinkAssemblyReplacementResult>(new NotSupportedException());
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }

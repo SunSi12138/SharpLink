@@ -1,8 +1,7 @@
 using System.Globalization;
 using System.Text;
-using SharpLink.Abstractions;
 using SharpLink.Schema;
-using K = SharpLink.Abstractions.SchemaTypeKind;
+using K = SharpLink.Schema.SchemaTypeKind;
 
 namespace SharpLink.Cli;
 

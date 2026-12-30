@@ -86,16 +86,6 @@ namespace SharpLink.Runtime
     public static class RpcGeneratedCodecResolver
     {
         public static SharpLink.Abstractions.IRpcCodecProvider GetProvider(SharpLink.Abstractions.Generated.IRpcRuntimeContext runtimeContext, System.Reflection.Assembly ownerAssembly) { }
-        public static SharpLink.Abstractions.IRpcCodecProvider GetProvider(SharpLink.Abstractions.Generated.IRpcRuntimeContext runtimeContext, System.Type contractType) { }
-    }
-    public readonly struct RpcSessionFlushOptions : System.IEquatable<SharpLink.Runtime.RpcSessionFlushOptions>
-    {
-        public RpcSessionFlushOptions(int FlushSizeThreshold, System.TimeSpan MaxLatency) { }
-        public int FlushSizeThreshold { get; init; }
-        public System.TimeSpan MaxLatency { get; init; }
-        public static SharpLink.Runtime.RpcSessionFlushOptions Default { get; }
-        public static SharpLink.Runtime.RpcSessionFlushOptions Create(int flushSizeThreshold, System.TimeSpan maxLatency) { }
-        public static void Validate(int flushSizeThreshold, System.TimeSpan maxLatency) { }
     }
     public sealed class RuntimeConcurrencyOptions
     {

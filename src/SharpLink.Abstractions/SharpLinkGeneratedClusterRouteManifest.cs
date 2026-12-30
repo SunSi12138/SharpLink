@@ -62,7 +62,7 @@ public static class SharpLinkGeneratedClusterRouteCatalog
     }
 
     /// <summary>Creates a strong point-in-time route-manifest snapshot for one coordinator.</summary>
-    public static IReadOnlyList<ISharpLinkGeneratedClusterRouteManifest> CreateSnapshot()
+    internal static IReadOnlyList<ISharpLinkGeneratedClusterRouteManifest> CreateSnapshot()
     {
         lock (Gate)
         {

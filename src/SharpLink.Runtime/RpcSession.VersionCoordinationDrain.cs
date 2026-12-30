@@ -38,6 +38,10 @@ internal sealed partial class RpcSession
         }
     }
 
+    // The reader may resume after Draining has advanced to Stopping or Terminal.
+    // A closed inbox is a retirement only if we made this cut on this Session.
+    private volatile bool _versionInboxDrained;
+
     private void DrainVersionCoordination()
     {
         // No application callbacks or writes while the caller owns a topology gate.
@@ -47,6 +51,7 @@ internal sealed partial class RpcSession
                 vote.Cancel();
             _versionCoordinationScope?.BeginDrain();
             _incomingVersionOffer?.EnrollmentChanged.TrySetResult();
+            _versionInboxDrained = true;
             _versionCoordinationInbox?.Writer.TryComplete();
             ScheduleServerVersionDeclineLocked();
         }
@@ -57,24 +62,58 @@ internal sealed partial class RpcSession
         (error is OutboundFramePhaseException { Phase: RpcSessionProtocolPhase.Draining } ||
          error is not SharpLinkException { Code: SharpLinkErrorCode.ProtocolViolation });
 
-    private async ValueTask<VersionCoordinationMessage> ReadCoordinationReceiptAsync(CancellationToken ct)
+    private Exception VersionInboxFailure(CancellationToken ct)
+    {
+        if (PublishedFailure is { } failure)
+            return failure;
+        ct.ThrowIfCancellationRequested();
+        return _versionInboxDrained || ProtocolPhase == RpcSessionProtocolPhase.Draining
+            ? VersionControlDraining()
+            : GetTerminalException();
+    }
+
+    private async ValueTask<VersionCoordinationMessage> ReadCoordinationReceiptAsync(CancellationToken ct,
+        VersionCoordinationChange? change = null, VersionCoordinationPhase expected = default, bool allowDecline = false)
     {
         Channel<VersionCoordinationMessage> inbox;
         lock (_versionCoordinationGate)
         {
+            if (_versionInboxDrained)
+                throw VersionInboxFailure(ct);
             RequireVersionControlReady(Role);
             inbox = GetVersionCoordinationInbox();
         }
+        VersionCoordinationMessage response;
         try
         {
-            var message = await inbox.Reader.ReadAsync(ct).ConfigureAwait(false);
-            RequireVersionControlReady(Role);
-            return message;
+            response = await inbox.Reader.ReadAsync(ct).ConfigureAwait(false);
         }
-        catch (ChannelClosedException) when (ProtocolPhase == RpcSessionProtocolPhase.Draining)
+        catch (ChannelClosedException error) when (error.InnerException is null && _versionInboxDrained)
         {
-            throw VersionControlDraining();
+            throw VersionInboxFailure(ct);
         }
+
+        // Validate what was actually received before attributing the interrupted
+        // wait to local retirement. A late continuation cannot authorize a vote.
+        if (change.HasValue)
+        {
+            if (response.Change != change.Value ||
+                (response.Phase != expected && (!allowDecline || response.Phase != VersionCoordinationPhase.Declined)))
+                throw InvalidContractBindingFrame("Unexpected phase or identity in this version transition.");
+        }
+        else if (response.Phase != VersionCoordinationPhase.Candidate)
+        {
+            lock (_versionCoordinationGate)
+            {
+                if (response.Phase != VersionCoordinationPhase.Declined || !SupportsVersionOfferAdmission ||
+                    _versionCoordinationScope?.AdmittedOffer != response.Change)
+                    throw InvalidContractBindingFrame("A version transition must first declare an actual prepared candidate.");
+            }
+        }
+
+        if (ProtocolPhase != RpcSessionProtocolPhase.Ready)
+            throw VersionInboxFailure(ct);
+        return response;
     }
 
     // The caller owns _versionCoordinationGate. Record both directions so an
@@ -168,9 +207,21 @@ internal sealed partial class RpcSession
             transferred = true;
             await SendDrainingControlReceiptAsync(writer, admission.Source.Token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (_receivedVersionGoAway)
+        catch (OperationCanceledException error) when (_receivedVersionGoAway ||
+            (LifetimeToken.IsCancellationRequested && !timer.IsCancellationRequested &&
+             admission is not null && admission.Source.IsCancellationRequested &&
+             error.CancellationToken == admission.Source.Token &&
+             Volatile.Read(ref _terminal)?.Exception.Code == SharpLinkErrorCode.ConnectionClosed))
         {
-            // Peer shutdown supersedes a local refusal still waiting for capacity.
+            // Peer shutdown or physical teardown superseded this exact settlement wait.
+        }
+        catch (SharpLinkException error) when (
+            Volatile.Read(ref _terminal)?.Exception.Code == SharpLinkErrorCode.ConnectionClosed &&
+            (error.Code == SharpLinkErrorCode.ConnectionClosed ||
+             error is OutboundFramePhaseException { Phase: RpcSessionProtocolPhase.Stopping or RpcSessionProtocolPhase.Terminal }))
+        {
+            // A close between selecting the receipt and flushing it also ends the peer's
+            // wait. Preserve the coordinator's original failure and its cancellation cause.
         }
         finally
         {

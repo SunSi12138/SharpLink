@@ -93,6 +93,15 @@ public sealed class Upload : IUpload
 
 #endif
 
+#if CANARY_ALIAS
+// Changes only the assembly fingerprint. This contract has no service.
+[RpcContract]
+public interface IExtra : IService
+{
+    [NonCancellable] ValueTask<int> CountAsync();
+}
+#endif
+
 // Both changes are safe for old clients. The candidate accepts a superset
 // of the input values and emits a subset of the original result values.
 [RpcContract, SharpLinkDiscoverable]
@@ -104,5 +113,9 @@ public interface ICompatible : IService
 [RpcService]
 public sealed class Compatible : ICompatible
 {
+#if CANARY_ALIAS
+    public ValueTask<Input> ConvertAsync(Row input) => ValueTask.FromResult(new Input { Name = "B" });
+#else
     public ValueTask<Input> ConvertAsync(Row input) => ValueTask.FromResult(new Input());
+#endif
 }

@@ -161,7 +161,7 @@ public sealed partial class DynamicEndpointIntegrationTests
         Ensure(loaded.Succeeded, "load the generated test contract");
         var contract = manifest!.Contracts.Single(c => c.ContractType == typeof(ITestService));
         var leader = (ITestService)contract.ProxyFactory(channel,
-            RpcGeneratedCodecResolver.GetProvider(channel.RuntimeContext, typeof(ITestService)));
+            RpcGeneratedCodecResolver.GetProvider(channel.RuntimeContext, typeof(ITestService).Assembly));
         var service = client.GetProxy<ITestService>();
         var staged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -282,7 +282,7 @@ public sealed partial class DynamicEndpointIntegrationTests
         Ensure(loaded.Succeeded, "load the generated streaming contract");
         var contract = manifest!.Contracts.Single(c => c.ContractType == typeof(ICompressionService));
         var service = (ICompressionService)contract.ProxyFactory(channel,
-            RpcGeneratedCodecResolver.GetProvider(channel.RuntimeContext, typeof(ICompressionService)));
+            RpcGeneratedCodecResolver.GetProvider(channel.RuntimeContext, typeof(ICompressionService).Assembly));
         var staged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         site.BeforePublishingPreparationForTests = (_, token) =>

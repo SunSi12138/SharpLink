@@ -10,6 +10,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using SharpLink.Abstractions;
+using SharpLink.Abstractions.Capabilities;
 using SharpLink.Client;
 using SharpLink.Runtime;
 using SharpLink.Sdk;
@@ -329,7 +330,8 @@ internal static class RpcAdmissionRetryFeatureRunner
 
         void PublishTimeout(TimeSpan timeout)
         {
-            if (!client.UpdateRequestTimeout(timeout).Succeeded || client.GetRequestTimeoutPolicySnapshot().Timeout != timeout)
+            var control = (ISharpLinkClientRequestTimeoutControl)client;
+            if (!client.UpdateRequestTimeout(timeout).Succeeded || control.GetRequestTimeoutPolicySnapshot().Timeout != timeout)
                 throw new InvalidOperationException("Product timeout policy did not change.");
         }
 

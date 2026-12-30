@@ -1,0 +1,526 @@
+{
+  "published": "4.0.0",
+  "candidate": "4.1.0",
+  "changes": [
+    {
+      "package": "SharpLink.Abstractions",
+      "type": "SharpLink.Abstractions.Capabilities.ISharpLinkClientInterceptorReplacementControl",
+      "removed": [
+        "public interface ISharpLinkClientInterceptorReplacementControl",
+        "SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryReplaceInterceptors(System.Collections.Generic.IEnumerable<SharpLink.Abstractions.ISharpLinkInterceptor> interceptors);"
+      ],
+      "added": [],
+      "migration": "Use ISharpLinkInterceptorReplacementControl for a complete Around chain. Replace typed registrations through ISharpLinkTypedInterceptorRegistryProvider.TypedInterceptors.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Abstractions",
+      "type": "SharpLink.Abstractions.Capabilities.ISharpLinkServerInterceptorReplacementControl",
+      "removed": [
+        "public interface ISharpLinkServerInterceptorReplacementControl",
+        "SharpLink.SharpLinkRuntimeConfigurationUpdateResult TryReplaceInterceptors(System.Collections.Generic.IEnumerable<SharpLink.Abstractions.ISharpLinkInterceptor> interceptors);"
+      ],
+      "added": [],
+      "migration": "Use ISharpLinkInterceptorReplacementControl for a complete Around chain. Replace typed registrations through ISharpLinkTypedInterceptorRegistryProvider.TypedInterceptors.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Abstractions",
+      "type": "SharpLink.Abstractions.Generated.IRpcStub",
+      "removed": [
+        "long InterfaceHash { get; }"
+      ],
+      "added": [],
+      "migration": "Provide the complete prepared method descriptor from TryPrepareMethod and read Descriptor.ContractId. Remove dependencies on a stub-wide InterfaceHash.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Abstractions",
+      "type": "SharpLink.Abstractions.Generated.RpcGeneratedUnaryInterceptors",
+      "removed": [
+        "public System.Collections.Generic.IAsyncEnumerable<T> InterceptResponseMessages<T>(System.Collections.Generic.IAsyncEnumerable<T> source, SharpLink.Abstractions.SharpLinkUnaryCallContext context) { }",
+        "public static System.Threading.Tasks.ValueTask<byte> ReadAcknowledgementAsync(System.Threading.Tasks.ValueTask completion) { }",
+        "public static System.Threading.Tasks.ValueTask WriteAcknowledgementAsync(System.Threading.Tasks.ValueTask<byte> completion) { }"
+      ],
+      "added": [],
+      "migration": "Use ReadCompletionAsync and WriteCompletionAsync with SharpLinkNoResponse for acknowledgements. In a server stub, intercept response items through the invocation’s RpcGeneratedEntryDeadline, method descriptor and cancellation token.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Abstractions",
+      "type": "SharpLink.Abstractions.Generated.SharpLinkGeneratedClusterRouteCatalog",
+      "removed": [
+        "public static System.Collections.Generic.IReadOnlyList<SharpLink.Abstractions.Generated.ISharpLinkGeneratedClusterRouteManifest> CreateSnapshot() { }"
+      ],
+      "added": [],
+      "migration": "Let the coordinator consume the process catalog. Tools that need enumeration must keep their own manifest or route declarations.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Abstractions",
+      "type": "SharpLink.Abstractions.ISharpLinkAssemblyRegistry",
+      "removed": [
+        "public interface ISharpLinkAssemblyRegistry",
+        "SharpLink.Abstractions.SharpLinkAssemblyRegistrationResult RegisterAssembly(System.Reflection.Assembly assembly);",
+        "System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkAssemblyReplacementResult> ReplaceAssemblyAsync(System.Reflection.Assembly oldAssembly, System.Reflection.Assembly newAssembly, System.TimeSpan gracefulTimeout, System.Threading.CancellationToken cancellationToken = default);",
+        "System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkAssemblyUnregisterResult> UnregisterAssemblyAsync(System.Reflection.Assembly assembly, System.TimeSpan gracefulTimeout, System.Threading.CancellationToken cancellationToken = default);"
+      ],
+      "added": [],
+      "migration": "Import SharpLink.Abstractions.Capabilities and test the endpoint for ISharpLinkAssemblyRegistry. Implementations can construct SharpLinkAssemblyRegistrationResult with Success or Failure.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Abstractions",
+      "type": "SharpLink.Abstractions.ISharpLinkClient",
+      "removed": [
+        "public interface ISharpLinkClient : SharpLink.Abstractions.ISharpLinkAssemblyRegistry, System.IAsyncDisposable",
+        "SharpLink.Abstractions.SharpLinkInterceptorRegistry TypedInterceptors { get; }",
+        "SharpLink.Abstractions.SharpLinkCircuitBreakerPolicySnapshot GetCircuitBreakerPolicySnapshot();",
+        "SharpLink.Abstractions.SharpLinkEndpointAdmissionPolicySnapshot GetEndpointAdmissionPolicySnapshot();",
+        "SharpLink.Abstractions.SharpLinkHeartbeatConfigurationSnapshot GetHeartbeatConfigurationSnapshot();",
+        "SharpLink.Abstractions.SharpLinkReconnectPolicy GetReconnectPolicy();",
+        "SharpLink.Abstractions.SharpLinkRequestTimeoutPolicySnapshot GetRequestTimeoutPolicySnapshot();",
+        "SharpLink.Abstractions.SharpLinkRetryPolicySnapshot GetRetryPolicySnapshot();"
+      ],
+      "added": [
+        "public interface ISharpLinkClient : System.IAsyncDisposable"
+      ],
+      "migration": "Check optional capabilities for ISharpLinkAssemblyRegistry, ISharpLinkTypedInterceptorRegistryProvider and the individual ISharpLinkClientReconnectControl, ISharpLinkClientHeartbeatControl, ISharpLinkClientRequestTimeoutControl, ISharpLinkClientRetryControl, ISharpLinkClientEndpointAdmissionControl and ISharpLinkClientCircuitBreakerControl policies.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Abstractions",
+      "type": "SharpLink.Abstractions.ISharpLinkMultiClusterClient",
+      "removed": [
+        "SharpLink.Abstractions.SharpLinkReadinessState GetClusterReadiness(SharpLink.Abstractions.SharpLinkClusterKey cluster);",
+        "SharpLink.Abstractions.SharpLinkClusterState GetClusterRuntimeState(SharpLink.Abstractions.SharpLinkClusterKey cluster);"
+      ],
+      "added": [],
+      "migration": "Use TryGetClusterStatus(key, out var status) and handle a missing key before reading RuntimeState and Readiness.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Abstractions",
+      "type": "SharpLink.Abstractions.ISharpLinkServer",
+      "removed": [
+        "public interface ISharpLinkServer : SharpLink.Abstractions.ISharpLinkAssemblyRegistry, System.IAsyncDisposable",
+        "SharpLink.Abstractions.SharpLinkServerDesiredSessionSnapshot DesiredSession { get; }",
+        "SharpLink.Abstractions.SharpLinkInterceptorRegistry TypedInterceptors { get; }",
+        "System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkServerDesiredSessionSnapshot> PublishDesiredSessionAsync(SharpLink.Abstractions.SharpLinkServerDesiredSessionConfiguration configuration, SharpLink.Abstractions.SharpLinkSessionRolloutMode rolloutMode = 0, System.Threading.CancellationToken cancellationToken = default);"
+      ],
+      "added": [
+        "public interface ISharpLinkServer : System.IAsyncDisposable"
+      ],
+      "migration": "Check ISharpLinkAssemblyRegistry, ISharpLinkTypedInterceptorRegistryProvider and ISharpLinkServerDesiredSessionControl. Read DesiredSession or await TryPublishDesiredSessionAsync and check the publication result.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Abstractions",
+      "type": "SharpLink.Abstractions.RpcMethodDescriptor",
+      "removed": [
+        "public void Deconstruct(out long ContractId, out long MethodId, out SharpLink.Abstractions.RpcMethodKind Kind, out bool HasResponsePayload, out bool HasClientStreams, out bool HasMethodTimeout, out System.TimeSpan? MethodTimeout, out bool IsIdempotent, out int ClientStreamCount) { }",
+        "public void Deconstruct(out long ContractId, out long MethodId, out SharpLink.Abstractions.RpcMethodKind Kind, out bool HasResponsePayload, out bool HasClientStreams, out bool HasMethodTimeout, out System.TimeSpan? MethodTimeout, out bool IsIdempotent, out int ClientStreamCount, out bool ResponseNullable) { }"
+      ],
+      "added": [],
+      "migration": "Read named properties, including SupportsCancellation and ResponseNullable, instead of partial positional deconstruction.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Abstractions",
+      "type": "SharpLink.Abstractions.SchemaFieldDescriptor",
+      "removed": [
+        "public readonly struct SchemaFieldDescriptor : System.IEquatable<SharpLink.Abstractions.SchemaFieldDescriptor>",
+        "public SchemaFieldDescriptor(int Slot, string Name, int TypeIndex, uint FieldId = 0, bool IsNullable = false, bool IsLengthDelimited = false, bool IsRequired = false) { }",
+        "public uint FieldId { get; init; }",
+        "public bool IsLengthDelimited { get; init; }",
+        "public bool IsNullable { get; init; }",
+        "public bool IsRequired { get; init; }",
+        "public string Name { get; init; }",
+        "public int Slot { get; init; }",
+        "public int TypeIndex { get; init; }"
+      ],
+      "added": [],
+      "migration": "Reference the SharpLink.Schema package, use SharpLink.Schema.SchemaFieldDescriptor and recompile consumers.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Abstractions",
+      "type": "SharpLink.Abstractions.SchemaMethodDescriptor",
+      "removed": [
+        "public readonly struct SchemaMethodDescriptor : System.IEquatable<SharpLink.Abstractions.SchemaMethodDescriptor>",
+        "public SchemaMethodDescriptor(\n            string Name,\n            long MethodId,\n            ulong SignatureHash,\n            int RequestTypeIndex,\n            int ResponseTypeIndex,\n            bool IsOneWay = false,\n            SharpLink.Abstractions.SchemaMethodKind Kind = 0,\n            bool IsIdempotent = false,\n            string? StreamParameterName = null,\n            System.Collections.Generic.IReadOnlyList<SharpLink.Abstractions.SchemaFieldDescriptor>? Streams = null,\n            bool ResponseNullable = false,\n            bool HasCancellationToken = false,\n            bool HasTimeoutAttribute = false,\n            long? TimeoutTicks = default,\n            string? ParameterLayout = null,\n            bool HasStreamResponse = false) { }",
+        "public bool HasCancellationToken { get; init; }",
+        "public bool HasStreamResponse { get; init; }",
+        "public bool HasTimeoutAttribute { get; init; }",
+        "public bool IsIdempotent { get; init; }",
+        "public bool IsOneWay { get; init; }",
+        "public SharpLink.Abstractions.SchemaMethodKind Kind { get; init; }",
+        "public long MethodId { get; init; }",
+        "public string Name { get; init; }",
+        "public string? ParameterLayout { get; init; }",
+        "public int RequestTypeIndex { get; init; }",
+        "public bool ResponseNullable { get; init; }",
+        "public int ResponseTypeIndex { get; init; }",
+        "public ulong SignatureHash { get; init; }",
+        "public string? StreamParameterName { get; init; }",
+        "public System.Collections.Generic.IReadOnlyList<SharpLink.Abstractions.SchemaFieldDescriptor>? Streams { get; init; }",
+        "public long? TimeoutTicks { get; init; }"
+      ],
+      "added": [],
+      "migration": "Reference the SharpLink.Schema package, use SharpLink.Schema.SchemaMethodDescriptor and recompile consumers.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Abstractions",
+      "type": "SharpLink.Abstractions.SchemaMethodKind",
+      "removed": [
+        "public enum SchemaMethodKind : byte",
+        "Unary = 0,",
+        "OneWay = 1,",
+        "ClientStream = 2,",
+        "ServerStream = 3,",
+        "Duplex = 4,",
+        "NamedStream = 5,"
+      ],
+      "added": [],
+      "migration": "Reference the SharpLink.Schema package, use SharpLink.Schema.SchemaMethodKind and recompile consumers.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Abstractions",
+      "type": "SharpLink.Abstractions.SchemaTypeDescriptor",
+      "removed": [
+        "public readonly struct SchemaTypeDescriptor : System.IEquatable<SharpLink.Abstractions.SchemaTypeDescriptor>",
+        "public SchemaTypeDescriptor(string Name, SharpLink.Abstractions.SchemaTypeKind Kind, bool IsPortable = true, int ElementTypeIndex = -1, System.Collections.Generic.IReadOnlyList<SharpLink.Abstractions.SchemaFieldDescriptor>? Fields = null, int KeyTypeIndex = -1, bool ElementNullable = false) { }",
+        "public bool ElementNullable { get; init; }",
+        "public int ElementTypeIndex { get; init; }",
+        "public System.Collections.Generic.IReadOnlyList<SharpLink.Abstractions.SchemaFieldDescriptor>? Fields { get; init; }",
+        "public bool IsPortable { get; init; }",
+        "public int KeyTypeIndex { get; init; }",
+        "public SharpLink.Abstractions.SchemaTypeKind Kind { get; init; }",
+        "public string Name { get; init; }"
+      ],
+      "added": [],
+      "migration": "Reference the SharpLink.Schema package, use SharpLink.Schema.SchemaTypeDescriptor and recompile consumers.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Abstractions",
+      "type": "SharpLink.Abstractions.SchemaTypeKind",
+      "removed": [
+        "public enum SchemaTypeKind : byte",
+        "Unknown = 0,",
+        "Bool = 1,",
+        "Int32 = 2,",
+        "Int64 = 3,",
+        "Float64 = 4,",
+        "String = 5,",
+        "Bytes = 6,",
+        "Struct = 7,",
+        "Array = 8,",
+        "Nullable = 9,",
+        "Arguments = 10,",
+        "Int8 = 11,",
+        "UInt8 = 12,",
+        "Int16 = 13,",
+        "UInt16 = 14,",
+        "UInt32 = 15,",
+        "UInt64 = 16,",
+        "Float32 = 17,",
+        "Enum = 18,",
+        "Map = 19,",
+        "Timestamp = 20,",
+        "Uuid = 21,",
+        "GeneratedStruct = 22,",
+        "GeneratedClass = 23,",
+        "GeneratedString = 24,",
+        "GeneratedArray = 25,",
+        "GeneratedMap = 26,",
+        "GeneratedNullable = 27,",
+        "DotNetDateTime = 28,",
+        "DotNetGuid = 29,",
+        "BuiltInNullable = 30,"
+      ],
+      "added": [],
+      "migration": "Reference the SharpLink.Schema package, use SharpLink.Schema.SchemaTypeKind and recompile consumers.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Abstractions",
+      "type": "SharpLink.Abstractions.SharpLinkContractSchema",
+      "removed": [
+        "public sealed class SharpLinkContractSchema : System.IEquatable<SharpLink.Abstractions.SharpLinkContractSchema>",
+        "public SharpLinkContractSchema(string ContractName, string Version, long ContractId, System.Collections.Generic.IReadOnlyList<SharpLink.Abstractions.SchemaTypeDescriptor> Types, System.Collections.Generic.IReadOnlyList<SharpLink.Abstractions.SchemaMethodDescriptor> Methods, string Namespace = \"\", string AssemblyName = \"\") { }",
+        "public string AssemblyName { get; init; }",
+        "public long ContractId { get; init; }",
+        "public string ContractName { get; init; }",
+        "public System.Collections.Generic.IReadOnlyList<SharpLink.Abstractions.SchemaMethodDescriptor> Methods { get; init; }",
+        "public string Namespace { get; init; }",
+        "public System.Collections.Generic.IReadOnlyList<SharpLink.Abstractions.SchemaTypeDescriptor> Types { get; init; }",
+        "public string Version { get; init; }"
+      ],
+      "added": [],
+      "migration": "Reference the SharpLink.Schema package, use SharpLink.Schema.SharpLinkContractSchema and recompile consumers.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Abstractions",
+      "type": "SharpLink.Abstractions.SharpLinkSchemaValidationOptions",
+      "removed": [
+        "public sealed class SharpLinkSchemaValidationOptions",
+        "public SharpLinkSchemaValidationOptions() { }",
+        "public int MaxMethods { get; init; }",
+        "public int MaxNestingDepth { get; init; }",
+        "public int MaxSchemaBytes { get; init; }",
+        "public int MaxTypes { get; init; }"
+      ],
+      "added": [],
+      "migration": "Reference the SharpLink.Schema package, use SharpLink.Schema.SharpLinkSchemaValidationOptions and recompile consumers.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Abstractions",
+      "type": "SharpLink.Abstractions.SharpLinkServerInvocationContext",
+      "removed": [
+        "public string ConnectionId { get; }"
+      ],
+      "added": [],
+      "migration": "Read the inherited SessionId on the invocation context. Authentication and admission contexts still expose their own ConnectionId.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Abstractions",
+      "type": "SharpLink.Abstractions.SharpLinkTelemetryDetailExtensions",
+      "removed": [
+        "public static SharpLink.Abstractions.SharpLinkTelemetryDetailPolicySnapshot GetTelemetryDetailPolicySnapshot(this SharpLink.Abstractions.ISharpLinkClient client) { }",
+        "public static SharpLink.Abstractions.SharpLinkTelemetryDetailPolicySnapshot GetTelemetryDetailPolicySnapshot(this SharpLink.Abstractions.ISharpLinkServer server) { }"
+      ],
+      "added": [],
+      "migration": "Check the endpoint for ISharpLinkTelemetryDetailControl before calling GetTelemetryDetailPolicySnapshot.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Abstractions",
+      "type": "SharpLink.Abstractions.SharpLinkTypedInterceptorRegistryExtensions",
+      "removed": [
+        "public static class SharpLinkTypedInterceptorRegistryExtensions",
+        "public static bool TryGetTypedInterceptors(this SharpLink.Abstractions.ISharpLinkClient client, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out SharpLink.Abstractions.SharpLinkInterceptorRegistry? registry) { }",
+        "public static bool TryGetTypedInterceptors(this SharpLink.Abstractions.ISharpLinkServer server, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out SharpLink.Abstractions.SharpLinkInterceptorRegistry? registry) { }"
+      ],
+      "added": [],
+      "migration": "Check for ISharpLinkTypedInterceptorRegistryProvider before retrieving TypedInterceptors.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Client",
+      "type": "SharpLink.Client.SharpLinkClientBuilder",
+      "removed": [
+        "public sealed class SharpLinkClientBuilder",
+        "public SharpLinkClientBuilder() { }",
+        "public SharpLink.Client.SharpLinkClientBuilder UseEndpoint(SharpLink.Abstractions.SharpLinkEndpoint endpoint, SharpLink.Abstractions.SharpLinkEndpointTransportFactory transportFactory) { }",
+        "public SharpLink.Client.SharpLinkClientBuilder UseRetry() { }",
+        "public SharpLink.Client.SharpLinkClientBuilder UseRetry(SharpLink.Abstractions.ISharpLinkRetryPolicy policy) { }",
+        "public SharpLink.Client.SharpLinkClientBuilder UseRetry(System.Action<SharpLink.Client.SharpLinkRetryOptions> configure) { }"
+      ],
+      "added": [
+        "public sealed class SharpLinkClientBuilder : System.IDisposable",
+        "public void Dispose() { }",
+        "public SharpLink.Client.SharpLinkClientBuilder UseRetry(System.Action<SharpLink.Client.SharpLinkRetryOptions>? configure = null) { }",
+        "public SharpLink.Client.SharpLinkClientBuilder UseRetryPolicy(SharpLink.Abstractions.ISharpLinkRetryPolicy policy) { }",
+        "public SharpLink.Client.SharpLinkClientBuilder UseRuntimeContext(SharpLink.Runtime.SharpLinkRuntimeContext context) { }"
+      ],
+      "migration": "Use Create(), UseEndpoints([endpoint], factory), UseRetry() or UseRetry(configure) and UseRetryPolicy(policy). Wrap omitted optional arguments in a lambda when assigning a delegate. Dispose an abandoned builder.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Client",
+      "type": "SharpLink.Client.SharpLinkClientRpcSessionFlushExtensions",
+      "removed": [
+        "public static SharpLink.Runtime.SharpLinkRpcSessionFlushPolicySnapshot GetRpcSessionFlushPolicySnapshot(this SharpLink.Abstractions.ISharpLinkClient client) { }"
+      ],
+      "added": [],
+      "migration": "Check for SharpLink.Runtime.ISharpLinkRpcSessionFlushControl before reading GetRpcSessionFlushPolicySnapshot.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Client",
+      "type": "SharpLink.Client.SharpLinkConnectionPoolSizingExtensions",
+      "removed": [
+        "public static class SharpLinkConnectionPoolSizingExtensions",
+        "public static SharpLink.Client.SharpLinkConnectionPoolSizingSnapshot GetConnectionPoolSizingSnapshot(this SharpLink.Abstractions.ISharpLinkClient client) { }"
+      ],
+      "added": [],
+      "migration": "Check for SharpLink.Client.ISharpLinkClientConnectionPoolSizingControl before calling GetConnectionPoolSizingSnapshot.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Client",
+      "type": "SharpLink.Client.SharpLinkEndpointSelectionRuntimeExtensions",
+      "removed": [
+        "public static SharpLink.Client.SharpLinkEndpointSelectionPolicySnapshot GetEndpointSelectionPolicySnapshot(this SharpLink.Abstractions.ISharpLinkClient client) { }"
+      ],
+      "added": [],
+      "migration": "Call TryGetEndpointSelectionPolicySnapshot and handle endpoints without this capability.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Client",
+      "type": "SharpLink.Client.SharpLinkMultiClusterClientBuilder",
+      "removed": [
+        "public sealed class SharpLinkMultiClusterClientBuilder",
+        "public SharpLinkMultiClusterClientBuilder() { }",
+        "public SharpLink.Client.SharpLinkMultiClusterClientBuilder AddCluster(SharpLink.Abstractions.SharpLinkClusterKey cluster, System.Action<SharpLink.Client.SharpLinkClientBuilder> configure) { }",
+        "public SharpLink.Client.SharpLinkMultiClusterClientBuilder AddCluster(SharpLink.Abstractions.SharpLinkClusterKey cluster, System.Action<SharpLink.Client.SharpLinkClientBuilder> configure, System.Action<SharpLink.Client.SharpLinkMultiClusterSlotOptions>? configureSlot) { }"
+      ],
+      "added": [
+        "public sealed class SharpLinkMultiClusterClientBuilder : System.IDisposable",
+        "public SharpLink.Client.SharpLinkMultiClusterClientBuilder AddCluster(SharpLink.Abstractions.SharpLinkClusterKey cluster, System.Action<SharpLink.Client.SharpLinkClientBuilder> configure, System.Action<SharpLink.Client.SharpLinkMultiClusterSlotOptions>? configureSlot = null) { }",
+        "public void Dispose() { }"
+      ],
+      "migration": "Use Create() and AddCluster(key, configure, configureSlot) with an optional slot delegate. Wrap the two-argument form in a lambda for delegate assignment. Dispose the builder if preflight is abandoned.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.DynamicClient",
+      "type": "SharpLink.DynamicClient.SharpLinkDynamicClient",
+      "removed": [
+        "public SharpLink.Abstractions.SharpLinkContractSchema Schema { get; }"
+      ],
+      "added": [
+        "public SharpLink.Schema.SharpLinkContractSchema Schema { get; }",
+        "public System.Threading.Tasks.ValueTask<System.Text.Json.Nodes.JsonNode?> InvokeNamedAsync(string methodName, System.Collections.Generic.IReadOnlyDictionary<string, System.Text.Json.Nodes.JsonNode?> arguments, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default) { }",
+        "public System.Threading.Tasks.ValueTask<System.Text.Json.Nodes.JsonNode?> InvokeNodeAsync(string methodName, System.Text.Json.Nodes.JsonNode? arguments = null, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default) { }",
+        "public System.Threading.Tasks.ValueTask<System.Text.Json.Nodes.JsonNode?> InvokeNodeClientStreamingAsync(string methodName, System.Collections.Generic.IReadOnlyDictionary<string, System.Collections.Generic.IAsyncEnumerable<System.Text.Json.Nodes.JsonNode?>> streams, System.Text.Json.Nodes.JsonNode? arguments = null, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default) { }",
+        "public System.Collections.Generic.IAsyncEnumerable<System.Text.Json.Nodes.JsonNode?> InvokeNodeDuplexStreamingAsync(string methodName, System.Collections.Generic.IReadOnlyDictionary<string, System.Collections.Generic.IAsyncEnumerable<System.Text.Json.Nodes.JsonNode?>> streams, System.Text.Json.Nodes.JsonNode? arguments = null, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default) { }",
+        "public System.Collections.Generic.IAsyncEnumerable<System.Text.Json.Nodes.JsonNode?> InvokeNodeServerStreamingAsync(string methodName, System.Text.Json.Nodes.JsonNode? arguments = null, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default) { }"
+      ],
+      "migration": "Use SharpLink.Schema.SharpLinkContractSchema for the Schema property and rebuild callers against the matching package versions.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Interop.JsonRpc",
+      "type": "SharpLink.Interop.JsonRpc.JsonRpcBridgeDispatcher",
+      "removed": [
+        "public string AllocateServerCallbackId() { }",
+        "public void RegisterContract(SharpLink.Abstractions.SharpLinkContractSchema schema, System.Collections.Generic.IReadOnlyDictionary<string, System.Func<System.ReadOnlyMemory<byte>, System.Threading.CancellationToken, System.Threading.Tasks.ValueTask<System.ReadOnlyMemory<byte>>>> handlers, SharpLink.Abstractions.SharpLinkSchemaValidationOptions? validationOptions = null) { }"
+      ],
+      "added": [
+        "public SharpLink.Abstractions.ISharpLinkPeerRegistry Peers { get; }",
+        "public System.Threading.Tasks.ValueTask MountSchemasAsync(SharpLink.Abstractions.ISharpLinkClient client, System.Collections.Generic.IReadOnlyCollection<string> allowedContracts, System.Threading.CancellationToken cancellationToken = default) { }",
+        "public void RegisterContract(SharpLink.Schema.SharpLinkContractSchema schema, System.Collections.Generic.IReadOnlyDictionary<string, System.Func<System.ReadOnlyMemory<byte>, System.Threading.CancellationToken, System.Threading.Tasks.ValueTask<System.ReadOnlyMemory<byte>>>> handlers, SharpLink.Schema.SharpLinkSchemaValidationOptions? validationOptions = null) { }",
+        "public void RegisterPeerContract<TContract>(System.Func<SharpLink.Abstractions.SharpLinkAuthenticationContext, bool> authorize, string? name = null)\n    where TContract : SharpLink.Sdk.IService { }"
+      ],
+      "migration": "Let the gateway allocate and correlate callback IDs. Import SharpLink.Schema for the schema and validation types in RegisterContract.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Runtime",
+      "type": "SharpLink.Runtime.RpcGeneratedCodecResolver",
+      "removed": [
+        "public static SharpLink.Abstractions.IRpcCodecProvider GetProvider(SharpLink.Abstractions.Generated.IRpcRuntimeContext runtimeContext, System.Type contractType) { }"
+      ],
+      "added": [],
+      "migration": "Pass the assembly that owns the contract, for example typeof(TContract).Assembly, to GetProvider.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Runtime",
+      "type": "SharpLink.Runtime.RpcSessionFlushOptions",
+      "removed": [
+        "public readonly struct RpcSessionFlushOptions : System.IEquatable<SharpLink.Runtime.RpcSessionFlushOptions>",
+        "public RpcSessionFlushOptions(int FlushSizeThreshold, System.TimeSpan MaxLatency) { }",
+        "public int FlushSizeThreshold { get; init; }",
+        "public System.TimeSpan MaxLatency { get; init; }",
+        "public static SharpLink.Runtime.RpcSessionFlushOptions Default { get; }",
+        "public static SharpLink.Runtime.RpcSessionFlushOptions Create(int flushSizeThreshold, System.TimeSpan maxLatency) { }",
+        "public static void Validate(int flushSizeThreshold, System.TimeSpan maxLatency) { }"
+      ],
+      "added": [],
+      "migration": "To retain the explicit 4.0 Default, use UseRpcSessionFlush(16 * 1024, TimeSpan.FromMilliseconds(1)). Omitting it selects the profile without a timed batching window. Both arguments must be positive. The builder and UpdateRpcSessionFlushPolicy validate them. Read the snapshot via SharpLink.Runtime.ISharpLinkRpcSessionFlushControl.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Schema",
+      "type": "SharpLink.Schema.SharpLinkSchemaCodec",
+      "removed": [
+        "public static SharpLink.Abstractions.SharpLinkContractSchema Decode(System.ReadOnlySpan<byte> utf8Json, SharpLink.Abstractions.SharpLinkSchemaValidationOptions? options = null) { }",
+        "public static byte[] Encode(SharpLink.Abstractions.SharpLinkContractSchema schema, SharpLink.Abstractions.SharpLinkSchemaValidationOptions? options = null) { }"
+      ],
+      "added": [
+        "public static SharpLink.Schema.SharpLinkContractSchema Decode(System.ReadOnlySpan<byte> utf8Json, SharpLink.Schema.SharpLinkSchemaValidationOptions? options = null) { }",
+        "public static byte[] Encode(SharpLink.Schema.SharpLinkContractSchema schema, SharpLink.Schema.SharpLinkSchemaValidationOptions? options = null) { }"
+      ],
+      "migration": "Pass SharpLink.Schema model and validation types to Encode and Decode. Recompile schema consumers.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Schema",
+      "type": "SharpLink.Schema.SharpLinkSchemaValidator",
+      "removed": [
+        "public static void Validate(SharpLink.Abstractions.SharpLinkContractSchema schema, SharpLink.Abstractions.SharpLinkSchemaValidationOptions? options = null, int? serializedByteLength = default) { }"
+      ],
+      "added": [
+        "public static void Validate(SharpLink.Schema.SharpLinkContractSchema schema, SharpLink.Schema.SharpLinkSchemaValidationOptions? options = null, int? serializedByteLength = default) { }"
+      ],
+      "migration": "Validate the model and validation options from SharpLink.Schema. Recompile callers.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Schema",
+      "type": "SharpLink.Schema.StreamingJsonSharpPackTranscoder",
+      "removed": [
+        "public static void TranscodeBinaryToJson(System.ReadOnlySpan<byte> binaryPayload, SharpLink.Abstractions.SharpLinkContractSchema schema, int rootTypeIndex, System.Text.Json.Utf8JsonWriter writer) { }",
+        "public static void TranscodeJsonToBinary(System.ReadOnlySpan<byte> utf8Json, SharpLink.Abstractions.SharpLinkContractSchema schema, int rootTypeIndex, System.Buffers.IBufferWriter<byte> output, int maxDepth = 32) { }"
+      ],
+      "added": [
+        "public static void TranscodeBinaryToJson(System.ReadOnlySpan<byte> binaryPayload, SharpLink.Schema.SharpLinkContractSchema schema, int rootTypeIndex, System.Text.Json.Utf8JsonWriter writer) { }",
+        "public static void TranscodeJsonToBinary(System.ReadOnlySpan<byte> utf8Json, SharpLink.Schema.SharpLinkContractSchema schema, int rootTypeIndex, System.Buffers.IBufferWriter<byte> output, int maxDepth = 32) { }"
+      ],
+      "migration": "Pass SharpLink.Schema.SharpLinkContractSchema for both JSON to binary and binary to JSON conversions.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Server",
+      "type": "SharpLink.Server.ISharpLinkServerBuilder",
+      "removed": [
+        "public interface ISharpLinkServerBuilder",
+        "SharpLink.Abstractions.ISharpLinkServer Build();"
+      ],
+      "added": [],
+      "migration": "Use SharpLinkServerBuilder.Create() directly or pass a Func<ISharpLinkServer> to defer construction.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Server",
+      "type": "SharpLink.Server.SharpLinkServerBuilder",
+      "removed": [
+        "public sealed class SharpLinkServerBuilder : SharpLink.Server.ISharpLinkServerBuilder",
+        "public SharpLinkServerBuilder() { }",
+        "public SharpLink.Server.SharpLinkServerBuilder ListenOnAnyAddress() { }",
+        "public SharpLink.Server.SharpLinkServerBuilder ListenOnLoopback() { }"
+      ],
+      "added": [
+        "public sealed class SharpLinkServerBuilder : System.IDisposable",
+        "public SharpLink.Server.SharpLinkServerBuilder AddPeerInterceptor(SharpLink.Abstractions.ISharpLinkInterceptor interceptor) { }",
+        "public SharpLink.Server.SharpLinkServerBuilder AddPeerInterceptor(SharpLink.Abstractions.SharpLinkInterceptorRegistration registration) { }",
+        "public void Dispose() { }",
+        "public SharpLink.Server.SharpLinkServerBuilder UsePeerDeadlinePropagation() { }",
+        "public SharpLink.Server.SharpLinkServerBuilder UsePeerInboundConcurrency(int maxConcurrentCallsPerPeer, int maxActivePeers = 1024) { }",
+        "public SharpLink.Server.SharpLinkServerBuilder UsePeerRetry(System.Action<SharpLink.Client.SharpLinkRetryOptions>? configure = null) { }",
+        "public SharpLink.Server.SharpLinkServerBuilder UseRuntimeContext(SharpLink.Runtime.SharpLinkRuntimeContext context) { }"
+      ],
+      "migration": "Use Create() and Build() directly. Use UseTcp(port) for loopback, UseTcp(port, address) for an explicit address or ListenOn(address) for a configured TCP listener. Dispose an abandoned builder.",
+      "approved": true
+    },
+    {
+      "package": "SharpLink.Server",
+      "type": "SharpLink.Server.SharpLinkServerRpcSessionFlushExtensions",
+      "removed": [
+        "public static SharpLink.Runtime.SharpLinkRpcSessionFlushPolicySnapshot GetRpcSessionFlushPolicySnapshot(this SharpLink.Abstractions.ISharpLinkServer server) { }"
+      ],
+      "added": [],
+      "migration": "Check for SharpLink.Runtime.ISharpLinkRpcSessionFlushControl before reading GetRpcSessionFlushPolicySnapshot.",
+      "approved": true
+    }
+  ]
+}

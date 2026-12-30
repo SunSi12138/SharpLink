@@ -356,7 +356,8 @@ public partial class SharpLinkServerInvocationTests
             interceptedEndpoint: () => armed ? throw failure : null);
         harness.Server.EnableAdmissionControl(options => options.Global.UseConcurrency(1)).RequirePublished();
         var program = harness.Server.CurrentAdmissionProgramForTests!;
-        var context = new AdmissionRequestContext(stub.InterfaceHash, 1, RpcMethodKind.Unary, "test", null, null);
+        var context = new AdmissionRequestContext(harness.Method.ContractId, harness.Method.MethodId, harness.Method.Kind,
+            "test", null, null);
         var decision = await program.Controller.AcquireAsync(context, ProtocolV3Constants.RequestPrefixBytes, false, default, default);
         // The harness installs its only method in the first slot of a fresh session.
         var route = RpcRouteId.Pack(1, 1);
@@ -513,14 +514,14 @@ public partial class SharpLinkServerInvocationTests
 
     private sealed class QueuedStreamCapacityStub : IRpcStub
     {
-        public long InterfaceHash => 803;
+        private const long ContractId = 803;
         internal int Invocations { get; private set; }
         internal TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public bool TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)
         {
             method = methodId == 1
-                ? new(new RpcMethodDescriptor(InterfaceHash, methodId, RpcMethodKind.ClientStreaming,
+                ? new(new RpcMethodDescriptor(ContractId, methodId, RpcMethodKind.ClientStreaming,
                     false, true, false, null, ClientStreamCount: 1)
                 { SupportsCancellation = true }, Execute)
                 : default;
@@ -554,7 +555,7 @@ public partial class SharpLinkServerInvocationTests
 
     private sealed class AdmissionProbeStub(bool oneWay, Action? onInvoke = null, bool hasInput = false) : IRpcStub
     {
-        public long InterfaceHash => 802;
+        private const long ContractId = 802;
         internal int Invocations { get; private set; }
         internal CancellationToken FirstToken { get; private set; }
         internal CancellationToken SecondToken { get; private set; }
@@ -564,7 +565,7 @@ public partial class SharpLinkServerInvocationTests
         public bool TryPrepareMethod(long methodId, out RpcGeneratedPreparedMethod method)
         {
             method = methodId == 1
-                ? new(new RpcMethodDescriptor(InterfaceHash, methodId,
+                ? new(new RpcMethodDescriptor(ContractId, methodId,
                     oneWay ? RpcMethodKind.OneWay : RpcMethodKind.Unary, false, hasInput, false, null,
                     ClientStreamCount: hasInput ? 1 : 0)
                 { SupportsCancellation = true }, Execute)

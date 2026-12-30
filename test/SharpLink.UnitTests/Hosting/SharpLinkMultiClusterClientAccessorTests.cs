@@ -147,13 +147,11 @@ public sealed class SharpLinkMultiClusterClientAccessorTests
             return ValueTask.CompletedTask;
         }
 
-        public SharpLinkClusterState GetClusterRuntimeState(SharpLinkClusterKey cluster) => SharpLinkClusterState.Ready;
-        public SharpLinkReadinessState GetClusterReadiness(SharpLinkClusterKey cluster) => SharpLinkReadinessState.Ready;
         public ValueTask WaitForReadyAsync(SharpLinkClusterKey cluster, CancellationToken cancellationToken = default)
             => ValueTask.CompletedTask;
         public bool TryGetClusterStatus(SharpLinkClusterKey cluster, out SharpLinkClusterStatusSnapshot status)
         {
-            status = new(cluster, GetClusterRuntimeState(cluster), GetClusterReadiness(cluster));
+            status = new(cluster, SharpLinkClusterState.Ready, SharpLinkReadinessState.Ready);
             return true;
         }
 
@@ -223,13 +221,11 @@ public sealed class SharpLinkMultiClusterClientAccessorTests
             return new ValueTask(_release.Task);
         }
 
-        public SharpLinkClusterState GetClusterRuntimeState(SharpLinkClusterKey cluster) => SharpLinkClusterState.Stopped;
-        public SharpLinkReadinessState GetClusterReadiness(SharpLinkClusterKey cluster) => SharpLinkReadinessState.NotReady;
         public ValueTask WaitForReadyAsync(SharpLinkClusterKey cluster, CancellationToken cancellationToken = default)
             => ValueTask.FromException(new InvalidOperationException());
         public bool TryGetClusterStatus(SharpLinkClusterKey cluster, out SharpLinkClusterStatusSnapshot status)
         {
-            status = new(cluster, GetClusterRuntimeState(cluster), GetClusterReadiness(cluster));
+            status = new(cluster, SharpLinkClusterState.Stopped, SharpLinkReadinessState.NotReady);
             return true;
         }
         public ValueTask<SharpLinkHealthCheckResult> CheckHealthAsync(

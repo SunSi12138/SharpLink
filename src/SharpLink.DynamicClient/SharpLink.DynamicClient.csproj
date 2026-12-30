@@ -5,6 +5,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../SharpLink.Shared/SchemaChannelProjection.cs" Link="SchemaChannelProjection.cs" />
     <InternalsVisibleTo Include="SharpLink.DynamicClient.Emit" />
     <ProjectReference Include="../SharpLink.Client/SharpLink.Client.csproj" />
     <ProjectReference Include="../SharpLink.Schema/SharpLink.Schema.csproj" />

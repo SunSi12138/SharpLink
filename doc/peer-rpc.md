@@ -136,7 +136,7 @@ listener.UsePeerRetry(options =>
 });
 ```
 
-- 参数在配置时校验并复制。`MaxAttempts` 的范围是 1 到 10。拨号端的正向调用单独用 `UseRetry` 配置。
+- 参数在配置时校验并复制。`MaxAttempts` 的范围是 1 到 10。省略配置回调或传入 `null` 会保留当前参数，首次配置时使用默认值。拨号端的正向调用单独用 `UseRetry` 或 `UseRetryPolicy` 配置。
 - 每次尝试和退避都消耗同一次调用的剩余时间。取消令牌可中止退避。流、OneWay 和未声明幂等的 Unary 只发送一次。
 - 通过 `IPeerEndpoint` 调用时只在开始时选择一次会话。重试不会切到同一身份的另一条连接，也不会新建连接。断连后原调用可能已经执行，只有业务允许重复执行时才应标记 `[Idempotent]`。
 

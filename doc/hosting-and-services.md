@@ -2,14 +2,25 @@
 
 ## Generic Host
 
-`AddSharpLinkServer` 和 `AddSharpLinkClient` 注册 builder、HostedService 与 readiness health check：
+用 `AddSharpLinkServer` 和 `AddSharpLinkClient` 注册构建器、托管服务与就绪检查。配置阶段已经创建的监听器、传输工厂或解析器由构建器持有。保留返回值直至宿主运行结束，可以在宿主构建失败或从未启动时释放这些资源。
 
 ```csharp
-services.AddSharpLinkServer(builder => builder.UseTcp(19090));
-services.AddSharpLinkClient(builder => builder
+using Microsoft.Extensions.Hosting;
+using SharpLink.Client;
+using SharpLink.Hosting;
+using SharpLink.Server;
+
+var app = Host.CreateApplicationBuilder(args);
+using var serverBuilder = app.Services.AddSharpLinkServer(builder => builder.UseTcp(19090));
+using var clientBuilder = app.Services.AddSharpLinkClient(builder => builder
     .UseTcp("127.0.0.1", 19090)
     .UseRequestTimeout());
+await app.Build().RunAsync();
 ```
+
+`AddSharpLinkMultiClusterClient` 返回的构建器遵守相同约定。依赖注入容器按需创建托管服务。如果宿主没有解析它，销毁宿主本身不会释放预先注册的构建器实例。请把 `using` 放在持有宿主的外层作用域。只负责注册服务的方法应将构建器交回宿主所有者，不要在该方法返回时就释放。
+
+直接使用 `Create()` 时也可用 `using` 管理构建器。在选项回调返回后调用 `Build()` 或 `Dispose()`。构建成功后，释放构建器不会关闭已经交付的端点。独立构建的端点应另行调用 `DisposeAsync()`。多集群预检查失败时可以修正配置后重试，放弃重试时释放构建器会一并清理未构建的子客户端。
 
 重复调用同一种 `AddSharpLinkServer`、`AddSharpLinkClient` 或
 `AddSharpLinkMultiClusterClient` 会复用 **DI 中实际注册的 Builder 实例**，

@@ -31,19 +31,8 @@ public interface ISharpLinkClientConnectionPoolSizingControl
     SharpLinkRuntimeConfigurationUpdateResult UpdateClusterConnectionPoolSizing(int maxConnections, int maxConnectionsPerEndpoint);
 }
 
-/// <summary>Runtime connection-capacity controls for <see cref="ISharpLinkClient"/>.</summary>
-public static class SharpLinkConnectionPoolSizingExtensions
+internal static class ConnectionPoolSizingValidation
 {
-    /// <summary>Gets the currently published fixed or endpoint-cluster connection-capacity generation.</summary>
-    public static SharpLinkConnectionPoolSizingSnapshot GetConnectionPoolSizingSnapshot(this ISharpLinkClient client)
-    {
-        ArgumentNullException.ThrowIfNull(client);
-        return client is ISharpLinkClientConnectionPoolSizingControl runtime
-            ? runtime.GetConnectionPoolSizingSnapshot()
-            : throw new NotSupportedException(
-                "This ISharpLinkClient implementation does not expose runtime connection-pool sizing.");
-    }
-
     internal static void ValidateFixed(int minConnections, int maxConnections)
     {
         if (minConnections is < 1 or > SharpLinkConnectionPoolOptions.MaximumConnections)
