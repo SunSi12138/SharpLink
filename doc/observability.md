@@ -1,6 +1,6 @@
 # 拦截器与可观测性
 
-SharpLink 4.0 在客户端和服务端共用 `ISharpLinkInterceptor` 与 `AddInterceptor`。每个实例有自己的有序注册表。公开名称、历史迁移与验证范围见[可观测性合同台账](observability-contract-ledger.md)。
+SharpLink 在客户端和服务端共用 `ISharpLinkInterceptor` 与 `AddInterceptor`。每个实例有自己的有序注册表。公开名称、历史迁移与验证范围见[可观测性合同台账](observability-contract-ledger.md)。
 
 ## Client Interceptor
 
@@ -93,7 +93,7 @@ RPC 签名、编解码顺序及方法标识不变；不标注的方法不会按�
 要读写值类型，先检查 typeof(TRequest) == typeof(Operands)，再在匹配分支将其按精确类型解释；
 不要把泛型值转换为 object。
 
-升级到 4.0 时使用匹配的生成器重新生成契约、代理和服务端 Stub。共享请求类型由声明契约的程序集提供，消费者直接引用。请求投影只影响本地调用，线上的编码仍按原业务参数进行。
+升级到 4.1 时使用匹配的生成器重新生成契约、代理和服务端 Stub。共享请求类型由声明契约的程序集提供，消费者直接引用。请求投影只影响本地调用，线上的编码仍按原业务参数进行。
 
 ### 只匹配某个类型，或在运行时调整链
 
@@ -152,7 +152,7 @@ Mapper 只存在于 Server invocation layer。生成代码通过每连接的窄 
 
 ## 公开观测合同
 
-4.0 的 [Meter 与 Activity 声明](../src/SharpLink.Abstractions/SharpLinkTelemetry.cs)、[日志编号](../src/SharpLink.Abstractions/LogEvents.cs) 和 [Client support snapshot](../src/SharpLink.Client/SharpLinkClientSupportSnapshot.cs) 是当前入口。拦截器中的观察对象按需创建，不依赖 Activity 采样。绑定、准备、物理尝试与逻辑调用各有不同边界。
+4.1 的 [Meter 与 Activity 声明](../src/SharpLink.Abstractions/SharpLinkTelemetry.cs)、[日志编号](../src/SharpLink.Abstractions/LogEvents.cs) 和 [Client support snapshot](../src/SharpLink.Client/SharpLinkClientSupportSnapshot.cs) 是当前入口。拦截器中的观察对象按需创建，不依赖 Activity 采样。绑定、准备、物理尝试与逻辑调用各有不同边界。
 
 以下保留 2.0.3 到 3.0 的历史对照。
 
@@ -174,7 +174,7 @@ Mapper 只存在于 Server invocation layer。生成代码通过每连接的窄 
 
 ### 已有验证和覆盖边界
 
-4.0 的相关用例见[双端逻辑调用](../test/SharpLink.IntegrationTests/TelemetryIntegrationTests.cs)、[混合拦截顺序](../test/SharpLink.IntegrationTests/GlobalUnaryInterceptorTests.Hooks.cs)和[响应元数据](../test/SharpLink.IntegrationTests/ResponseMetadataIntegrationTests.cs)。以下链接记录历史验证范围。
+4.1 的相关用例见[双端逻辑调用](../test/SharpLink.IntegrationTests/TelemetryIntegrationTests.cs)、[混合拦截顺序](../test/SharpLink.IntegrationTests/GlobalUnaryInterceptorTests.Hooks.cs)和[响应元数据](../test/SharpLink.IntegrationTests/ResponseMetadataIntegrationTests.cs)。以下链接记录历史验证范围。
 
 [集成测试](https://github.com/SunSi12138/SharpLink/blob/08be06a537c4d8400bde30e1edec1051d4fb1ae3/test/SharpLink.IntegrationTests/TelemetryIntegrationTests.cs) 覆盖真实 listener、两端逻辑调用、准备阶段不计业务调用、早退取消及部分终态顺序；[detail policy 测试](https://github.com/SunSi12138/SharpLink/blob/08be06a537c4d8400bde30e1edec1051d4fb1ae3/test/SharpLink.UnitTests/Telemetry/SharpLinkRuntimeTelemetryDetailPolicyTests.cs) 覆盖代次、Retry 与服务端请求标签切换。[指标测试](https://github.com/SunSi12138/SharpLink/blob/08be06a537c4d8400bde30e1edec1051d4fb1ae3/test/SharpLink.UnitTests/Abstractions/SharpLinkTelemetryTests.cs) 覆盖部分 topology、admission、共享内存与控制面 tag。
 

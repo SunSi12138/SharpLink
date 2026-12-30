@@ -90,12 +90,12 @@ await foreach (var value in sensor.ReadAsync(cancellationToken, call.ParentDeadl
 
 ## 按认证身份在多条连接间轮询
 
-4.1 的 `IPeerEndpoint` 适用于同一设备建立多条连接、每次调用都可以重新选连接的场景。引入 `SharpLink.Server` 命名空间即可使用扩展方法 `GetEndpoint`。
+4.1 的 `IPeerEndpoint` 适用于同一设备建立多条连接、每次调用都可以重新选连接的场景。引入 `SharpLink.Server` 命名空间即可使用扩展方法 `GetEndpoint`。下例沿用 [PeerRpc 示例](../samples/PeerRpc/Program.cs)的设备身份。该设备具有 `report` 权限，没有租户。可在 `await ready.Task.WaitAsync(ct)` 返回后执行以下代码。
 
 ```csharp
-var device = server.Peers.GetEndpoint("sensor-7", tenantId: "north", requiredScope: "report");
+var device = server.Peers.GetEndpoint("sensor-7", requiredScope: "report");
 var sensor = device.GetProxy<ISensor>();
-await foreach (var value in sensor.ReadAsync(cancellationToken))
+await foreach (var value in sensor.ReadAsync(ct))
     Console.WriteLine(value);
 ```
 
@@ -245,4 +245,4 @@ if (server.Peers.TryGetSessionById(sessionId, out var peer))
 
 监听端先发起排空时，拨号端收到 GoAway 后等待已接收的反向调用结束，沿用监听端的停机期限。GoAway 帧不携带时长，监听端通过到期断开连接来执行期限。拨号端先因拓扑变化退役时，收到 GoAway 确认仍保留原有的 5 秒上限。两种情况下，拨号端都可以调用 `StopAsync` 立即停止，或调用 `StopPeerGracefullyAsync` 设置自己的期限。双方都显式发起优雅停机时，先到期的一方可以强制断开。
 
-从 3.x 迁移时，先将通信双方升级到使用 [Protocol v3](protocol-v3.md) 的 4.0，并重新生成契约代码。协议不自动回退到 v2。普通代理首次调用可自动绑定，`RegisterContract<T>()` 和 `RequireContract<T>()` 控制拨号端希望调用的契约，服务暴露仍需分别配置。已有双工流可以继续使用。若要把原先手工复用在流里的回调改为独立 RPC，需要为回调定义契约并注册反向服务。有关连接替换和绑定时机，见[服务发现与韧性](resilience.md)。
+从 3.x 迁移时，先将通信双方升级到使用 [Protocol v3](protocol-v3.md) 的 4.1，并重新生成契约代码。协议不自动回退到 v2。普通代理首次调用可自动绑定，`RegisterContract<T>()` 和 `RequireContract<T>()` 控制拨号端希望调用的契约，服务暴露仍需分别配置。已有双工流可以继续使用。若要把原先手工复用在流里的回调改为独立 RPC，需要为回调定义契约并注册反向服务。有关连接替换和绑定时机，见[服务发现与韧性](resilience.md)。

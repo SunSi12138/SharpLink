@@ -20,11 +20,11 @@
 
 `SharpLink.Generator` 没有指向 SharpLink 生产程序集的 `ProjectReference`。`SharpLink.Sdk` 对它的引用设置为 `OutputItemType=Analyzer` 和 `ReferenceOutputAssembly=false`。Roslyn 和生成器的构建依赖应留在编译器侧。
 
-4.0 将生成代码使用的桥接接口和清单类型放在 `SharpLink.Abstractions.Generated`，包括 `IRpcContractChannel`、`IRpcStub`、`IRpcGeneratedServerBridge` 和 `ISharpLinkGeneratedAssemblyManifest`。生成代码自行引用这些类型，普通业务契约无需导入该命名空间。应用自定义编解码器仍实现 `SharpLink.Abstractions.IRpcCodec<T>`。
+自 4.0 起，生成代码使用的桥接接口和清单类型位于 `SharpLink.Abstractions.Generated`，包括 `IRpcContractChannel`、`IRpcStub`、`IRpcGeneratedServerBridge` 和 `ISharpLinkGeneratedAssemblyManifest`。生成代码自行引用这些类型，普通业务契约无需导入该命名空间。应用自定义编解码器仍实现 `SharpLink.Abstractions.IRpcCodec<T>`。
 
-清单定位特性记录所属类型、API 版本、协议主版本、生成器版本和精确 ABI 标识。4.0 使用 API 6、Protocol 3 和 `sharplink-4.0-api6-route64-schema-v1`。引用程序集的启动注册、集群路由和编解码器依赖检查共享同一组兼容条件。
+清单定位特性记录所属类型、API 版本、协议主版本、生成器版本和精确 ABI 标识。4.1 继续使用 API 6、Protocol 3 和 `sharplink-4.0-api6-route64-schema-v1`。引用程序集的启动注册、集群路由和编解码器依赖检查共享同一组兼容条件。
 
-从 2.x 或 3.x 迁移时，应清理旧生成物并使用 4.0 SDK 重新编译契约、服务和消费它们的应用。编译时遇到旧命名空间的清单定位特性会报告 `SHARPLINK068`。动态加载器先从旧程序集元数据读取版本，遇到不兼容的清单会返回 `IncompatibleManifest`。详见[迁移指南](migration.md)。
+升级到 4.1 时，先按[迁移指南](migration.md)调整应用代码，再清理旧生成物，使用 4.1 SDK 重新编译契约、服务、插件和应用。即使从 4.0 升级也需要重建。编译时遇到旧命名空间的清单定位特性会报告 `SHARPLINK068`。动态加载器先从旧程序集元数据读取版本，遇到不兼容的清单会返回 `IncompatibleManifest`。详见[迁移指南](migration.md)。
 
 ## 从编译到一次调用
 
