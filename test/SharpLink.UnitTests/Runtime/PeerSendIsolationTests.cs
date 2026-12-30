@@ -2,6 +2,8 @@ using System.Buffers.Binary;
 using System.Diagnostics.Metrics;
 using System.IO.Pipelines;
 using System.Linq;
+using System.Reflection;
+using System.Threading.Channels;
 using FrameType = SharpLink.Abstractions.ProtocolV2FrameType;
 using GatePipeWriter = SharpLink.UnitTests.Runtime.BackpressuredSendOwnershipTests.GatePipeWriter;
 
@@ -179,6 +181,49 @@ public sealed class PeerSendIsolationTests
             SendRequest();
             sender.SendPacket(Frame(context, FrameType.StreamData, id, 32));
             sender.SendPacket(Frame(context, FrameType.StreamComplete, id, 32));
+        }
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ImmediatelyForwardedRequestObservesThePhysicalReceipt(bool fail)
+    {
+        using var context = Context(4096);
+        var output = new Pipe();
+        var gate = new GatePipeWriter(output.Writer) { FailOnRelease = fail };
+        await using var physical = Physical(context, gate);
+        try
+        {
+            physical.SendPacket(Frame(context, FrameType.Request, 1));
+            await gate.FirstFlushEntered.Task.WaitAsync(Limit);
+            using var request = new PooledByteBufferWriter();
+            using (request.BeginPacketScope(FrameType.Request, ProtocolV2FrameFlags.None, 2)) { }
+            var forwarded = physical.ForwardPeerFrameAsync(request.WrittenMemory, default).AsTask();
+
+            // The only reader is held in the first flush. Another reply could
+            // wake the reverse pump before a continuation of this receipt runs.
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            var pump = typeof(RpcSession).GetField("_pump", flags)!.GetValue(physical)!;
+            var lane = (Channel<OwnedFrame>)pump.GetType().GetField("_normalQueue", flags)!.GetValue(pump)!;
+            Require(lane.Reader.TryPeek(out var queued));
+            Require(!forwarded.IsCompleted);
+            var receipt = queued.FlushCompletion!.Task;
+
+            gate.Release();
+            try
+            {
+                await forwarded.WaitAsync(Limit);
+                Require(!fail);
+            }
+            catch (SharpLinkException) when (fail) { }
+            Require(ReferenceEquals(forwarded, receipt));
+            Require(physical.QueuedSendBytes == 0);
+        }
+        finally
+        {
+            gate.Release();
+            await output.Reader.CompleteAsync();
         }
     }
 
