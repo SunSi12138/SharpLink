@@ -117,7 +117,7 @@ static string VerifySchema(Assembly assembly, Type manifestType, string version)
     using var document = JsonDocument.Parse(original);
     var root = document.RootElement;
     // Inspect the generated wire document without installing the optional schema interpreter.
-    const int enumWireKind = 17;
+    const int enumWireKind = 18; // SchemaTypeKind.Enum on both API 6 wire profiles.
     var state = root.GetProperty("types").EnumerateArray()
         .Single(type => type.GetProperty("kind").GetInt32() == enumWireKind);
     if (root.GetProperty("contractName").GetString() != contract.Name || root.TryGetProperty("enums", out _) ||
