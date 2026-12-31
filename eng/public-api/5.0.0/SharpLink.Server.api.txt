@@ -36,6 +36,19 @@ namespace SharpLink
         public int MaxCallsPerSecond { get; init; }
         public int MaxQueue { get; init; }
     }
+    public readonly struct NodeAdmissionRejections : System.IEquatable<SharpLink.NodeAdmissionRejections>
+    {
+        public NodeAdmissionRejections(long Handshake, long Session, long Node, long Contract, long Method, long Identity, long Partition, long Rate, long Queue) { }
+        public long Contract { get; init; }
+        public long Handshake { get; init; }
+        public long Identity { get; init; }
+        public long Method { get; init; }
+        public long Node { get; init; }
+        public long Partition { get; init; }
+        public long Queue { get; init; }
+        public long Rate { get; init; }
+        public long Session { get; init; }
+    }
     public readonly struct NodeAdmissionSnapshot : System.IEquatable<SharpLink.NodeAdmissionSnapshot>
     {
         public NodeAdmissionSnapshot(int Active, int Queued, int IdentityPartitions, long DroppedNotifications) { }
@@ -343,6 +356,7 @@ namespace SharpLink
     }
     public sealed class SharpLinkNode : System.IAsyncDisposable
     {
+        public SharpLink.NodeAdmissionRejections AdmissionRejections { get; }
         public long AdmissionRevision { get; }
         public SharpLink.NodeAdmissionSnapshot AdmissionSnapshot { get; }
         public long CompressionRevision { get; }

@@ -15,8 +15,22 @@ public sealed record NodeAdmissionPolicy(int MaxCalls, int MaxCallsPerContract, 
 /// <summary>Live business execution counts across all endpoints.</summary>
 public readonly record struct NodeAdmissionSnapshot(int Active, int Queued, int IdentityPartitions, long DroppedNotifications);
 
+/// <summary>Cumulative rejections by limiting resource. Queue admission and waiting do not count as rejections.</summary>
+public readonly record struct NodeAdmissionRejections(long Handshake, long Session, long Node, long Contract,
+    long Method, long Identity, long Partition, long Rate, long Queue);
+
 public sealed partial class SharpLinkNode
 {
+    // All updates and snapshots run inside the existing node admission lock.
+    // No observer callbacks, identity labels or per-request metrics allocations.
+    private NodeAdmissionRejections _rejections;
+
+    /// <summary>Gets lifetime rejection totals across endpoints and admission policy changes.</summary>
+    public NodeAdmissionRejections AdmissionRejections
+    {
+        get { lock (_gate) return _rejections; }
+    }
+
     private readonly Guid _admissionOwner = Guid.NewGuid();
     private readonly Dictionary<(long Contract, long Method), int> _byMethod = [];
     private NodeAdmissionPolicy _policy;
@@ -203,8 +217,11 @@ public sealed partial class SharpLinkNode
                     if (!queued)
                     {
                         if (_queued >= _policy.MaxQueue)
+                        {
+                            _rejections = _rejections with { Queue = _rejections.Queue + 1 };
                             throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
                                 SharpLinkErrorDetails.ResourceExhausted.AdmissionQueue, "Admission queue is full.");
+                        }
                         ++_queued;
                         queued = true;
                     }
@@ -262,10 +279,26 @@ public sealed partial class SharpLinkNode
             {
                 if (method.Descriptor.Kind == RpcMethodKind.OneWay) ++_dropped;
                 else if (_policy.MaxQueue > 0) return null;
-                throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
-                    rateLimited ? SharpLinkErrorDetails.ResourceExhausted.AdmissionRate :
-                    partitionLimited || identityCalls >= _policy.MaxCallsPerIdentity ? SharpLinkErrorDetails.ResourceExhausted.AdmissionPartitionCapacity :
-                    SharpLinkErrorDetails.ResourceExhausted.AdmissionConcurrency, "Business capacity exhausted.");
+                var detail = SharpLinkErrorDetails.ResourceExhausted.AdmissionConcurrency;
+                if (_calls >= _policy.MaxCalls)
+                    _rejections = _rejections with { Node = _rejections.Node + 1 };
+                else if (contractCalls >= _policy.MaxCallsPerContract)
+                    _rejections = _rejections with { Contract = _rejections.Contract + 1 };
+                else if (methodCalls >= _policy.MaxCallsPerMethod)
+                    _rejections = _rejections with { Method = _rejections.Method + 1 };
+                else if (partitionLimited || identityCalls >= _policy.MaxCallsPerIdentity)
+                {
+                    detail = SharpLinkErrorDetails.ResourceExhausted.AdmissionPartitionCapacity;
+                    _rejections = partitionLimited
+                        ? _rejections with { Partition = _rejections.Partition + 1 }
+                        : _rejections with { Identity = _rejections.Identity + 1 };
+                }
+                else
+                {
+                    detail = SharpLinkErrorDetails.ResourceExhausted.AdmissionRate;
+                    _rejections = _rejections with { Rate = _rejections.Rate + 1 };
+                }
+                throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, detail, "Business capacity exhausted.");
             }
             ++_windowCalls;
             _byMethod[(contract, methodId)] = methodCalls + 1;

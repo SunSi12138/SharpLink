@@ -174,7 +174,16 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
 
     private bool TryReserve()
     {
-        if (_handshakes >= Limits.MaxHandshakes || _handshakes + _sessions.Count >= Limits.MaxSessions) return false;
+        if (_handshakes >= Limits.MaxHandshakes)
+        {
+            _rejections = _rejections with { Handshake = _rejections.Handshake + 1 };
+            return false;
+        }
+        if (_handshakes + _sessions.Count >= Limits.MaxSessions)
+        {
+            _rejections = _rejections with { Session = _rejections.Session + 1 };
+            return false;
+        }
         ++_handshakes;
         return true;
     }
