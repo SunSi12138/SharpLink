@@ -1,0 +1,219 @@
+namespace SharpLink;
+
+/// <summary>Limits per node and per negotiated session. All byte counts include queued data.</summary>
+public sealed record NodeLimits
+{
+    /// <summary>Maximum active and negotiating sessions.</summary>
+    public int MaxSessions { get; init; } = 256;
+    /// <summary>Maximum simultaneous connection attempts.</summary>
+    public int MaxHandshakes { get; init; } = 32;
+    /// <summary>Maximum simultaneous business executions.</summary>
+    public int MaxCalls { get; init; } = 1024;
+    /// <summary>Concurrent execution limit shared by all generations of one contract.</summary>
+    public int MaxCallsPerContract { get; init; } = 256;
+    /// <summary>Concurrent execution limit per tenant, subject and contract.</summary>
+    public int MaxCallsPerIdentity { get; init; } = 64;
+    /// <summary>Maximum method routes per session.</summary>
+    public int MaxRoutes { get; init; } = 4096;
+    /// <summary>Maximum wire body in bytes.</summary>
+    public int MaxPayloadBytes { get; init; } = 1024 * 1024;
+    /// <summary>Maximum bytes retained by incoming stream items.</summary>
+    public int ReceiveBytes { get; init; } = 4 * 1024 * 1024;
+    /// <summary>Maximum resident bytes in the session writer.</summary>
+    public int SendBytes { get; init; } = 4 * 1024 * 1024;
+    /// <summary>Bytes reserved for control progress.</summary>
+    public int ControlReserve { get; init; } = 64 * 1024;
+    /// <summary>Bytes reserved for responses.</summary>
+    public int ResponseReserve { get; init; } = 128 * 1024;
+    /// <summary>Maximum time to establish a session.</summary>
+    public TimeSpan HandshakeTimeout { get; init; } = TimeSpan.FromSeconds(10);
+    /// <summary>Upper bound on a logical call including preparation.</summary>
+    public TimeSpan CallTimeout { get; init; } = TimeSpan.FromSeconds(30);
+    /// <summary>Attempt limit for explicitly idempotent unary methods.</summary>
+    public int MaxIdempotentAttempts { get; init; } = 1;
+
+    internal void Validate()
+    {
+        if (MaxSessions < 1 || MaxHandshakes < 1 || MaxCalls < 1 || MaxCallsPerIdentity < 1 ||
+            MaxCallsPerContract < 1 || MaxRoutes is < 1 or > 0xFFFFFF || MaxPayloadBytes < 256 ||
+            ReceiveBytes < MaxPayloadBytes || ControlReserve < 64 || ResponseReserve < 64 ||
+            (long)ControlReserve + ResponseReserve + 64 > SendBytes ||
+            HandshakeTimeout <= TimeSpan.Zero || HandshakeTimeout > TimeSpan.FromDays(1) ||
+            CallTimeout <= TimeSpan.Zero || CallTimeout > TimeSpan.FromDays(1) ||
+            MaxIdempotentAttempts is < 1 or > 10)
+            throw new ArgumentOutOfRangeException(nameof(NodeLimits));
+    }
+}
+
+internal sealed record NodeEndpoint(string Name,
+    Func<CancellationToken, ValueTask<IServerTransportListener>>? Listen,
+    Func<IClientTransportFactory>? Dial,
+    ISharpLinkServerAuthenticator? Verifier = null,
+    ISharpLinkClientAuthenticator? Credentials = null,
+    bool Anonymous = false, bool Discoverable = false);
+
+/// <summary>Constructs one independent node. No listener is opened until StartAsync.</summary>
+public sealed class SharpLinkNodeBuilder
+{
+    private readonly List<NodeEndpoint> _endpoints = [];
+    private readonly HashSet<string> _discovery = [];
+    /// <summary>Enables authorized schema discovery on the named endpoints.</summary>
+    public SharpLinkNodeBuilder AllowDiscovery(params string[] endpoints)
+    {
+        foreach (var name in endpoints) _discovery.Add(name);
+        return this;
+    }
+    private readonly Dictionary<string, (ISharpLinkServerAuthenticator? Verify, ISharpLinkClientAuthenticator? Send)> _identity = [];
+    private readonly List<Func<PeerSession, ValueTask>> _observers = [];
+    private readonly SharpLinkRuntimeContextBuilder _runtime = new();
+    private SharpLinkRuntimeContext? _shared;
+    private IServiceProvider? _services;
+    private NodeLimits _limits = new();
+    private bool _privateRuntime;
+
+    /// <summary>Configures a TCP listener with optional TLS.</summary>
+    public SharpLinkNodeBuilder ListenTcp(string name, IPAddress address, int port, SslServerAuthenticationOptions? tls = null)
+    {
+        var endpoint = new IPEndPoint(address, port);
+        return Listen(name, _ => ValueTask.FromResult<IServerTransportListener>(
+            new SocketServerTransportListener(endpoint, tlsOptions: tls)));
+    }
+
+    /// <summary>Configures an outbound TCP connection with optional TLS.</summary>
+    public SharpLinkNodeBuilder DialTcp(string name, string host, int port, SslClientAuthenticationOptions? tls = null)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(port, 1);
+        EndPoint endpoint = IPAddress.TryParse(host, out var ip) ? new IPEndPoint(ip, port) : new DnsEndPoint(host, port);
+        return Dial(name, () => new SocketClientTransportFactory(endpoint, tlsOptions: tls));
+    }
+
+    /// <summary>Configures a Unix domain socket listener.</summary>
+    public SharpLinkNodeBuilder ListenUnix(string name, string path)
+        => Listen(name, _ => ValueTask.FromResult<IServerTransportListener>(
+            new SocketServerTransportListener(new UnixDomainSocketEndPoint(path))));
+
+    /// <summary>Configures a Unix domain socket dialer.</summary>
+    public SharpLinkNodeBuilder DialUnix(string name, string path)
+        => Dial(name, () => new SocketClientTransportFactory(new UnixDomainSocketEndPoint(path)));
+
+    /// <summary>Configures a current-user named pipe listener.</summary>
+    public SharpLinkNodeBuilder ListenPipe(string name, string pipeName)
+        => Listen(name, _ => ValueTask.FromResult<IServerTransportListener>(new NamedPipeServerTransportListener(pipeName)));
+
+    /// <summary>Configures a local named pipe dialer.</summary>
+    public SharpLinkNodeBuilder DialPipe(string name, string pipeName)
+        => Dial(name, () => new NamedPipeClientTransportFactory(pipeName));
+
+    /// <summary>Transfers ownership of each returned listener to this node.</summary>
+    public SharpLinkNodeBuilder Listen(string name, Func<CancellationToken, ValueTask<IServerTransportListener>> factory)
+    {
+        ArgumentNullException.ThrowIfNull(factory);
+        _endpoints.Add(new(name, factory, null));
+        return this;
+    }
+
+    /// <summary>Transfers ownership of the returned factory to this node.</summary>
+    public SharpLinkNodeBuilder Dial(string name, Func<IClientTransportFactory> factory)
+    {
+        ArgumentNullException.ThrowIfNull(factory);
+        _endpoints.Add(new(name, null, factory));
+        return this;
+    }
+
+    /// <summary>Declares an endpoint served by an external gateway adapter.</summary>
+    public SharpLinkNodeBuilder Gateway(string name)
+    {
+        _endpoints.Add(new(name, null, null));
+        return this;
+    }
+
+    /// <summary>Explicitly permit peers without credentials on the named endpoints.</summary>
+    public SharpLinkNodeBuilder AllowAnonymous(params string[] endpoints)
+    {
+        foreach (var name in endpoints) _identity.Add(name, default);
+        return this;
+    }
+
+    /// <summary>Authenticate the remote peer. Both authenticators are application owned.</summary>
+    public SharpLinkNodeBuilder Authenticate(string endpoint, ISharpLinkServerAuthenticator verifier,
+        ISharpLinkClientAuthenticator? credentials = null)
+    {
+        ArgumentNullException.ThrowIfNull(verifier);
+        _identity.Add(endpoint, (verifier, credentials));
+        return this;
+    }
+
+    /// <summary>Registers an asynchronous observer of newly published sessions.</summary>
+    public SharpLinkNodeBuilder OnPeerConnected(Func<PeerSession, ValueTask> observer)
+    {
+        ArgumentNullException.ThrowIfNull(observer);
+        _observers.Add(observer);
+        return this;
+    }
+
+    /// <summary>Borrows a standalone runtime for the entire node lifetime.</summary>
+    public SharpLinkNodeBuilder UseRuntimeContext(SharpLinkRuntimeContext context)
+    {
+        if (_shared != null) throw new InvalidOperationException("A shared context was already configured.");
+        _shared = context ?? throw new ArgumentNullException(nameof(context));
+        return this;
+    }
+
+    /// <summary>Configures a private runtime owned by the node.</summary>
+    public SharpLinkNodeBuilder ConfigureRuntime(Action<SharpLinkRuntimeContextBuilder> configure)
+    {
+        ArgumentNullException.ThrowIfNull(configure);
+        configure(_runtime);
+        _privateRuntime = true;
+        return this;
+    }
+
+    /// <summary>Borrows the root dependency provider for service activation.</summary>
+    public SharpLinkNodeBuilder UseServiceProvider(IServiceProvider services)
+    {
+        _services = services ?? throw new ArgumentNullException(nameof(services));
+        return this;
+    }
+
+    /// <summary>Configures immutable capacity and timeout limits.</summary>
+    public SharpLinkNodeBuilder UseLimits(NodeLimits limits)
+    {
+        _limits = limits ?? throw new ArgumentNullException(nameof(limits));
+        return this;
+    }
+
+    /// <summary>Validates endpoint policy and obtains a context lease without binding ports.</summary>
+    public SharpLinkNode Build()
+    {
+        _limits.Validate();
+        var endpoints = new Dictionary<string, NodeEndpoint>(StringComparer.Ordinal);
+        foreach (var item in _endpoints)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(item.Name);
+            if (!_identity.TryGetValue(item.Name, out var policy))
+                throw new InvalidOperationException($"Call Authenticate or AllowAnonymous for '{item.Name}'.");
+            endpoints.Add(item.Name, item with { Anonymous = policy.Verify == null,
+                Verifier = policy.Verify, Credentials = policy.Send, Discoverable = _discovery.Contains(item.Name) });
+        }
+        if (!_discovery.IsSubsetOf(endpoints.Keys) || endpoints.Count != _identity.Count) throw new InvalidOperationException("Unknown endpoint identity policy.");
+        if (_shared != null && _privateRuntime) throw new InvalidOperationException("Configure the shared context on its owner.");
+        var context = _shared ?? _runtime.Build(SharpLinkGeneratedAssemblyCatalog.CreateSnapshot()
+            .Where(manifest => !manifest.OwnerAssembly.IsCollectible).ToArray());
+        try
+        {
+            var manifests = context.GetSharedPlan().GeneratedManifests;
+            context.AcquireEndpoint();
+            try
+            {
+                return new(context, _shared == null, manifests, endpoints.ToFrozenDictionary(),
+                    _limits, _services, [.. _observers]);
+            }
+            catch { context.ReleaseEndpoint(); throw; }
+        }
+        catch
+        {
+            if (_shared == null) context.Dispose();
+            throw;
+        }
+    }
+}

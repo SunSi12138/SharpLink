@@ -72,7 +72,7 @@ public sealed partial class JsonRpcBridgeDispatcher
             // context injection requires a non-null session ID, including in that case.
             // Multiplexed HTTP streams can share a connection ID. A POST or another
             // upgrade must never be able to borrow a registered peer's return path.
-            var connectionId = bidirectional && _peerContracts.Count != 0
+            var connectionId = _closeSessions.Count != 0 || bidirectional && _peerContracts.Count != 0
                 ? $"jsonrpc:{Guid.NewGuid():N}"
                 : string.IsNullOrEmpty(connection.Id) ? Guid.NewGuid().ToString("N") : connection.Id;
             var credential = _options.ExtractCredentials?.Invoke(context) ?? default;
@@ -86,8 +86,12 @@ public sealed partial class JsonRpcBridgeDispatcher
                 if (request.ContentLength is { } size && size > _options.MaxJsonPayloadBytes) throw Limit();
                 var input = await ReadBodyAsync(request.Body, token).ConfigureAwait(false);
                 var session = new Session(this, connectionId, identity, metadata: metadata, timeout: timeout);
-                var response = await session.DispatchAsync(input, token).ConfigureAwait(false);
-                await RespondAsync(context, response, StatusCodes.Status200OK).ConfigureAwait(false);
+                try
+                {
+                    var response = await session.DispatchAsync(input, token).ConfigureAwait(false);
+                    await RespondAsync(context, response, StatusCodes.Status200OK).ConfigureAwait(false);
+                }
+                finally { await CloseSessionAsync(connectionId).ConfigureAwait(false); }
                 return;
             }
 

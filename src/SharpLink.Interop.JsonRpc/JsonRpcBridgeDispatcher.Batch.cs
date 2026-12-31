@@ -82,7 +82,8 @@ public sealed partial class JsonRpcBridgeDispatcher
 
         internal byte[]? Encode()
         {
-            if (_overflow) return Error(default, Limit());
+            if (_overflow) return Error(default, new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
+                "Batch response exceeds the limit. Operations may have completed. Do not replay writes."));
             if (_bytes == 1) return null;
             var result = new byte[_bytes];
             var offset = 0;

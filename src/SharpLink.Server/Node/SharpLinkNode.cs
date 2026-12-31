@@ -1,0 +1,333 @@
+namespace SharpLink;
+
+/// <summary>Owns one explicit service catalog and both directions of every attached session.</summary>
+public sealed partial class SharpLinkNode : IAsyncDisposable
+{
+    private readonly Lock _gate = new();
+    private readonly FrozenDictionary<string, NodeEndpoint> _endpoints;
+    private readonly Dictionary<string, IServerTransportListener> _listeners = [];
+    private readonly Dictionary<string, IClientTransportFactory> _dialers = [];
+    private readonly Dictionary<string, Task<PeerSession>> _connecting = [];
+    private readonly Dictionary<string, PeerSession> _sessions = [];
+    private readonly HashSet<Task> _workers = [];
+    private readonly CancellationTokenSource _stopping = new();
+    private readonly Func<PeerSession, ValueTask>[] _observers;
+    private readonly bool _ownsRuntime;
+    private readonly IServiceProvider _services;
+    private volatile NodeState _state;
+    private Task? _start, _stop, _dispose;
+    private int _handshakes;
+    private sealed class NoServices : IServiceProvider { public object? GetService(Type serviceType) => null; }
+
+    internal SharpLinkNode(SharpLinkRuntimeContext runtime, bool ownsRuntime,
+        IReadOnlyList<ISharpLinkGeneratedAssemblyManifest> manifests, FrozenDictionary<string, NodeEndpoint> endpoints,
+        NodeLimits limits, IServiceProvider? services, Func<PeerSession, ValueTask>[] observers)
+    {
+        RuntimeContext = runtime;
+        _ownsRuntime = ownsRuntime;
+        _staticManifests = manifests;
+        _endpoints = endpoints;
+        Limits = limits;
+        _services = services ?? new NoServices();
+        _observers = observers;
+        Peers = new(this);
+    }
+
+    /// <summary>Starts an independent node configuration.</summary>
+    public static SharpLinkNodeBuilder CreateBuilder() => new();
+    /// <summary>Gets the runtime shared by every endpoint and direction.</summary>
+    public SharpLinkRuntimeContext RuntimeContext { get; }
+    /// <summary>Gets the configured node and session quotas.</summary>
+    public NodeLimits Limits { get; }
+    /// <summary>Gets the current lifecycle state.</summary>
+    public NodeState State => _state;
+    /// <summary>Gets the original lifecycle failure when present.</summary>
+    public Exception? Fault { get; private set; }
+    /// <summary>Gets the local peer directory.</summary>
+    public PeerDirectory Peers { get; }
+    internal TimeProvider Clock => RuntimeContext.TimeProvider;
+
+    /// <summary>Returns the transport address of a started listener.</summary>
+    public EndPoint? GetLocalEndPoint(string name)
+    {
+        IServerTransportListener listener;
+        lock (_gate) listener = _listeners[name];
+        return listener.LocalEndPoint;
+    }
+
+    /// <summary>Starts all listeners once and opens admission after successful preparation.</summary>
+    public Task StartAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            if (_state == NodeState.Created)
+            {
+                _state = NodeState.Starting;
+                _start = Task.Run(StartCoreAsync);
+            }
+            if (_state is NodeState.Stopped or NodeState.Draining)
+                throw new InvalidOperationException("A stopped node cannot be restarted.");
+            return _start!.WaitAsync(cancellationToken);
+        }
+    }
+
+    private async Task StartCoreAsync()
+    {
+        var prepared = new List<IAsyncDisposable>();
+        try
+        {
+            var listeners = new Dictionary<string, IServerTransportListener>();
+            var dialers = new Dictionary<string, IClientTransportFactory>();
+            foreach (var (name, endpoint) in _endpoints)
+            {
+                _stopping.Token.ThrowIfCancellationRequested();
+                if (endpoint.Listen != null)
+                {
+                    var listener = await endpoint.Listen(_stopping.Token).ConfigureAwait(false)
+                        ?? throw new InvalidOperationException("Null transport listener.");
+                    prepared.Add(listener);
+                    listeners.Add(name, listener);
+                }
+                if (endpoint.Dial != null)
+                {
+                    var dialer = endpoint.Dial() ?? throw new InvalidOperationException("Null transport factory.");
+                    prepared.Add(dialer);
+                    dialers.Add(name, dialer);
+                }
+            }
+            lock (_gate)
+            {
+                if (_state != NodeState.Starting) throw new OperationCanceledException("Start interrupted by Stop.");
+                foreach (var (key, value) in listeners) _listeners.Add(key, value);
+                foreach (var (key, value) in dialers) _dialers.Add(key, value);
+                _state = NodeState.Running;
+                foreach (var (key, value) in listeners)
+                    _workers.Add(Task.Run(() => AcceptAsync(_endpoints[key], value)));
+            }
+        }
+        catch (Exception error)
+        {
+            lock (_gate)
+            {
+                if (_state == NodeState.Starting)
+                {
+                    Fault = error;
+                    _state = NodeState.Faulted;
+                    BeginStop(TimeSpan.Zero);
+                }
+            }
+            foreach (var resource in prepared.AsEnumerable().Reverse())
+                try { await resource.DisposeAsync().ConfigureAwait(false); }
+                catch (Exception cleanup) { System.Diagnostics.Trace.TraceError("{0}", cleanup); }
+            throw;
+        }
+    }
+
+    private async Task AcceptAsync(NodeEndpoint endpoint, IServerTransportListener listener)
+    {
+        while (!_stopping.IsCancellationRequested)
+        {
+            try
+            {
+                var connection = await listener.AcceptAsync(_stopping.Token).ConfigureAwait(false);
+                lock (_gate)
+                {
+                    if (_state == NodeState.Running && TryReserve())
+                    {
+                        _workers.RemoveWhere(t => t.IsCompleted);
+                        _workers.Add(Task.Run(async () =>
+                        {
+                            try { await OpenAsync(endpoint, connection, false).ConfigureAwait(false); }
+                            catch (Exception ex) { System.Diagnostics.Trace.TraceWarning("Peer rejected: {0}", ex.GetType().Name); }
+                        }));
+                        continue;
+                    }
+                }
+                await connection.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception) when (_stopping.IsCancellationRequested) { return; }
+            catch (Exception ex) when (ex is AuthenticationException or SocketException or System.IO.IOException or TimeoutException)
+            {
+                await Task.Delay(20).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                lock (_gate)
+                {
+                    if (_state == NodeState.Running)
+                    {
+                        Fault = ex;
+                        _state = NodeState.Faulted;
+                        BeginStop(TimeSpan.Zero);
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    private bool TryReserve()
+    {
+        if (_handshakes >= Limits.MaxHandshakes || _handshakes + _sessions.Count >= Limits.MaxSessions) return false;
+        ++_handshakes;
+        return true;
+    }
+
+    /// <summary>Reuses an active session or joins a shared connection attempt.</summary>
+    public Task<PeerSession> ConnectAsync(string name, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            if (_state != NodeState.Running) throw new InvalidOperationException("Start the node before dialing.");
+            if (!_dialers.TryGetValue(name, out var factory)) throw new ArgumentException("Unknown dialer.", nameof(name));
+            var active = _sessions.Values.FirstOrDefault(s => s.EndpointName == name && s.IsActive);
+            if (active != null) return Task.FromResult(active);
+            if (!_connecting.TryGetValue(name, out var pending))
+            {
+                if (!TryReserve()) throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Handshake capacity.");
+                pending = Task.Run(async () =>
+                {
+                    try
+                    {
+                        ITransportConnection connection;
+                        try
+                        {
+                            using var timeout = new CancellationTokenSource(Limits.HandshakeTimeout, Clock);
+                            using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, _stopping.Token);
+                            connection = await factory.ConnectAsync(linked.Token).ConfigureAwait(false);
+                        }
+                        catch { lock (_gate) --_handshakes; throw; }
+                        return await OpenAsync(_endpoints[name], connection, true).ConfigureAwait(false);
+                    }
+                    finally { lock (_gate) _connecting.Remove(name); }
+                });
+                _connecting.Add(name, pending);
+            }
+            return pending.WaitAsync(cancellationToken);
+        }
+    }
+
+    private async Task<PeerSession> OpenAsync(NodeEndpoint endpoint, ITransportConnection connection, bool dialer)
+    {
+        try
+        {
+            using var timeout = new CancellationTokenSource(Limits.HandshakeTimeout, Clock);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, _stopping.Token);
+            var session = await PeerSession.NegotiateAsync(this, endpoint, connection, dialer, linked.Token).ConfigureAwait(false);
+            lock (_gate)
+            {
+                if (_state != NodeState.Running) throw new OperationCanceledException();
+                _sessions.Add(session.SessionId, session);
+                session.Start();
+            }
+            foreach (var observer in _observers)
+                _ = Task.Run(async () =>
+                {
+                    try { await observer(session).ConfigureAwait(false); }
+                    catch (Exception ex) { System.Diagnostics.Trace.TraceWarning("Peer observer failed: {0}", ex); }
+                });
+            return session;
+        }
+        catch { await connection.DisposeAsync().ConfigureAwait(false); throw; }
+        finally { lock (_gate) --_handshakes; }
+    }
+
+    internal PeerSession[] Snapshot()
+    {
+        lock (_gate) return _state == NodeState.Running ? _sessions.Values.Where(p => p.IsActive).ToArray() : [];
+    }
+
+    internal void Detach(PeerSession session)
+    {
+        lock (_gate) _sessions.Remove(session.SessionId);
+    }
+
+    /// <summary>Closes admission and drains work using the first caller's grace period.</summary>
+    public Task StopAsync(TimeSpan gracePeriod, CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(gracePeriod, TimeSpan.Zero);
+        lock (_gate) return BeginStop(gracePeriod).WaitAsync(cancellationToken);
+    }
+
+    private Task BeginStop(TimeSpan grace)
+    {
+        if (_stop != null) return _stop;
+        if (_state != NodeState.Faulted) _state = NodeState.Draining;
+        if (_preparing == 0) _prepared.TrySetResult();
+        foreach (var owner in _directory.Values.Distinct().ToArray()) Remove(owner, null, default);
+        return _stop = Task.Run(() => StopCoreAsync(grace));
+    }
+
+    private async Task StopCoreAsync(TimeSpan grace)
+    {
+        var deadline = RpcDeadline.Create(grace, Clock);
+        var errors = new List<Exception>();
+        try
+        {
+            await _stopping.CancelAsync().ConfigureAwait(false);
+            if (_start != null)
+                try { await _start.ConfigureAwait(false); } catch (Exception) when (_state is NodeState.Faulted or NodeState.Draining) { }
+            PeerSession[] sessions;
+            Task[] workers;
+            lock (_gate)
+            {
+                sessions = [.. _sessions.Values];
+                workers = [.. _workers, .. _connecting.Values];
+            }
+            var drain = Task.WhenAll(sessions.Select(peer => peer.DrainAsync()));
+            foreach (var resource in _listeners.Values.Cast<IAsyncDisposable>().Concat(_dialers.Values))
+                try { await resource.DisposeAsync().ConfigureAwait(false); } catch (Exception ex) { errors.Add(ex); }
+            foreach (var worker in workers)
+                try { await worker.ConfigureAwait(false); } catch (Exception) when (_stopping.IsCancellationRequested) { }
+            try { await drain.WaitAsync(deadline.GetRemaining(Clock), Clock).ConfigureAwait(false); }
+            catch (TimeoutException) { }
+            catch (Exception ex) { errors.Add(ex); }
+            finally
+            {
+                foreach (var session in sessions) session.Abort();
+            }
+            if (errors.Count > 0) throw new AggregateException(errors);
+        }
+        finally
+        {
+            lock (_gate) if (_state != NodeState.Faulted) _state = NodeState.Stopped;
+        }
+    }
+
+    /// <summary>Releases this owner and waits for outstanding cleanup.</summary>
+    public ValueTask DisposeAsync()
+    {
+        lock (_gate)
+        {
+            var stop = BeginStop(TimeSpan.FromSeconds(10));
+            return new(_dispose ??= Task.Run(async () =>
+            {
+                try { await stop.ConfigureAwait(false); }
+                finally
+                {
+                    try
+                    {
+                        await _prepared.Task.ConfigureAwait(false);
+                        Task[] tails;
+                        RpcModule[] imports;
+                        lock (_gate)
+                        {
+                            tails = [.. _retirements, .. _sessions.Values.Select(s => s.Completion)];
+                            imports = [.. _imports];
+                        }
+                        try { await Task.WhenAll(tails).ConfigureAwait(false); }
+                        finally { foreach (var module in imports) DropModule(module); }
+                    }
+                    finally
+                    {
+                        _stopping.Dispose();
+                        if (_ownsRuntime) RuntimeContext.Dispose();
+                        RuntimeContext.ReleaseEndpoint();
+                    }
+                }
+            }));
+        }
+    }
+}

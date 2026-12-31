@@ -1,0 +1,379 @@
+using System.Buffers.Binary;
+using System.IO;
+
+namespace SharpLink;
+
+internal sealed record ContractView(long Id, RpcHash128 Hash, IReadOnlyList<SharpLinkGeneratedMethodDescriptor> Methods)
+{
+    internal byte[] Encode() => PeerFrame.Encode(writer =>
+    {
+        writer.Write(Id);
+        writer.Write(Hash.High);
+        writer.Write(Hash.Low);
+        writer.Write(Methods.Count);
+        foreach (var method in Methods)
+        {
+            writer.Write(method.MethodId);
+            writer.Write(method.SignatureHash);
+        }
+    });
+}
+
+internal sealed record BoundRoutes(PeerSession Session, Dictionary<long, ulong> Routes)
+{
+    internal volatile bool Retired;
+}
+
+/// <summary>A single ordered transport carrying independent calls in both directions.</summary>
+public sealed partial class PeerSession : IPeerSession
+{
+    private readonly SharpLinkNode _node;
+    private readonly ITransportConnection _transport;
+    private readonly byte _origin;
+    private byte Remote => (byte)(1 - _origin);
+    private readonly int _maxPayload;
+    private readonly PeerWriter _writer;
+    private readonly Lock _send = new();
+    private readonly Lock _bindings = new();
+    private readonly Dictionary<(long Contract, string Shape), Task<BoundRoutes>> _prepared = [];
+    private readonly Dictionary<ulong, (long Contract, long Generation, long Method)> _routes = [];
+    private readonly ConcurrentDictionary<(bool Query, long Id), TaskCompletionSource<byte[]>> _control = [];
+    private readonly ConcurrentDictionary<long, PeerCall> _outgoing = [];
+    private readonly ConcurrentDictionary<long, PeerCall> _incoming = [];
+    private readonly CancellationTokenSource _closed = new();
+    private readonly TaskCompletionSource _remoteDrain = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private long _transaction, _sent, _received;
+    private ulong _lastSlot;
+    private volatile PeerSessionState _state;
+    private Task? _draining;
+
+    private PeerSession(SharpLinkNode node, ITransportConnection transport, string endpoint,
+        SharpLinkAuthenticationContext? identity, byte origin, int maxPayload)
+    {
+        (_node, _transport, EndpointName, Authentication, _origin, _maxPayload) =
+            (node, transport, endpoint, identity, origin, maxPayload);
+        _writer = new(transport.Output, node.Limits, maxPayload);
+    }
+
+    /// <summary>Gets the unique local session incarnation.</summary>
+    public string SessionId { get; } = Guid.NewGuid().ToString("N");
+    /// <summary>Gets the local transport configuration name.</summary>
+    public string EndpointName { get; }
+    /// <summary>Gets the identity verified by this endpoint.</summary>
+    public SharpLinkAuthenticationContext? Authentication { get; }
+    /// <summary>Gets the authenticated remote subject.</summary>
+    public string? PeerId => Authentication?.Subject;
+    /// <summary>Gets the connection establishment role.</summary>
+    public PeerTransportRole TransportRole => (PeerTransportRole)_origin;
+    /// <summary>Gets the current lifecycle state.</summary>
+    public PeerSessionState State => _state;
+    /// <summary>Whether the negotiated session permits calls in both directions.</summary>
+    public bool IsBidirectionalEnabled => true;
+    /// <summary>Whether the session still accepts new requests.</summary>
+    public bool IsActive => _state == PeerSessionState.Active && Authentication?.IsExpiredOn(_node.Clock) != true;
+    internal Task Completion { get; private set; } = Task.CompletedTask;
+    internal static SharpLinkException Unavailable(Exception? cause = null)
+        => new(SharpLinkErrorCode.Unavailable, "The peer session is unavailable.", cause);
+
+    internal void Start()
+    {
+        _state = PeerSessionState.Active;
+        Completion = Task.Run(RunAsync);
+    }
+
+    private async Task RunAsync()
+    {
+        var write = _writer.RunAsync(_closed.Token);
+        var read = ReadAsync();
+        try { await Task.WhenAny(read, write).ConfigureAwait(false); }
+        finally
+        {
+            Abort();
+            lock (_send) _state = PeerSessionState.Closed;
+            try { await Task.WhenAll(read, write).ConfigureAwait(false); }
+            catch (Exception error) when (_closed.IsCancellationRequested)
+            { System.Diagnostics.Trace.TraceInformation("Peer closed: {0}", error.GetType().Name); }
+            foreach (var pending in _control.Values) pending.TrySetException(Unavailable());
+            foreach (var call in _outgoing.Values.Concat(_incoming.Values)) call.Fail(Unavailable());
+            try { await _transport.DisposeAsync().ConfigureAwait(false); }
+            finally
+            {
+                try
+                {
+                    await Task.WhenAll(_incoming.Values.Select(c => c.Finished.Task)).ConfigureAwait(false);
+                    await _node.CloseSessionAsync(SessionId).ConfigureAwait(false);
+                }
+                finally { _node.Detach(this); }
+            }
+        }
+    }
+
+    internal void Abort()
+    {
+        _ = _closed.CancelAsync();
+        _remoteDrain.TrySetResult();
+    }
+
+    /// <summary>Releases this owner and waits for outstanding cleanup.</summary>
+    public async ValueTask DisposeAsync()
+    {
+        Abort();
+        await Completion.ConfigureAwait(false);
+    }
+
+    /// <summary>Starts bidirectional drain and waits for acknowledgements.</summary>
+    public ValueTask InitiateGoAwayAsync(SharpLinkErrorCode reason = SharpLinkErrorCode.Unavailable,
+        string? message = null, CancellationToken cancellationToken = default)
+        => new(DrainAsync().WaitAsync(cancellationToken));
+
+    internal Task DrainAsync()
+    {
+        lock (_send)
+        {
+            if (_state == PeerSessionState.Closed) return Task.CompletedTask;
+            _state = PeerSessionState.Draining;
+            return _draining ??= Task.Run(async () =>
+            {
+                try
+                {
+                    await _writer.Send(new(PeerOp.GoAway, Remote, 0, PeerFrame.Encode(w => w.Write(Volatile.Read(ref _received))))).ConfigureAwait(false);
+                    while (!_incoming.IsEmpty || !_outgoing.IsEmpty)
+                        await Task.Delay(5, _closed.Token).ConfigureAwait(false);
+                    await _writer.Send(new(PeerOp.Drained, Remote, 0, [])).ConfigureAwait(false);
+                    await _remoteDrain.Task.WaitAsync(_closed.Token).ConfigureAwait(false);
+                }
+                catch (Exception) when (_closed.IsCancellationRequested) { }
+                finally { Abort(); }
+            });
+        }
+    }
+
+    private async Task ReadAsync()
+    {
+        while (true)
+        {
+            var frame = await PeerFrame.ReadAsync(_transport.Input, _maxPayload, _closed.Token).ConfigureAwait(false);
+            bool local = frame.Origin == _origin;
+            switch (frame.Kind)
+            {
+                case PeerOp.Bind when !local:
+                    HandleBinding(frame);
+                    break;
+                case PeerOp.BindAck when local:
+                    CompleteControl(false, frame.Id, frame.Body);
+                    break;
+                case PeerOp.Control:
+                    ReceiveQuery(frame, local);
+                    break;
+                case PeerOp.Request when !local:
+                    if (frame.Id <= _received) throw PeerFrame.Protocol();
+                    _received = frame.Id;
+                    AcceptCall(frame);
+                    break;
+                case PeerOp.Response when local:
+                    if (_outgoing.TryGetValue(frame.Id, out var response)) response.Complete(frame.Body);
+                    break;
+                case PeerOp.Cancel:
+                    if ((local ? _outgoing : _incoming).TryGetValue(frame.Id, out var cancelled)) cancelled.Cancel();
+                    break;
+                case PeerOp.Credit or PeerOp.Item or PeerOp.End:
+                    if ((local ? _outgoing : _incoming).TryGetValue(frame.Id, out var stream)) stream.Receive(frame);
+                    break;
+                case PeerOp.Invalidate when local:
+                    if (frame.Body.Length != 8) throw PeerFrame.Protocol();
+                    Forget(BinaryPrimitives.ReadInt64LittleEndian(frame.Body));
+                    break;
+                case PeerOp.GoAway when local:
+                    _ = DrainAsync();
+                    break;
+                case PeerOp.Drained when local:
+                    _remoteDrain.TrySetResult();
+                    break;
+                case PeerOp.Ping when !local:
+                    ControlSend(new(PeerOp.Pong, Remote, frame.Id, frame.Body));
+                    break;
+                case PeerOp.Pong when local: break;
+                default: throw PeerFrame.Protocol();
+            }
+        }
+    }
+
+    private void ControlSend(PeerFrame frame)
+    {
+        try
+        {
+            var pending = _writer.Send(frame);
+            if (!pending.IsCompletedSuccessfully) _ = Observe(pending);
+        }
+        catch { Abort(); }
+
+        async Task Observe(Task pending)
+        {
+            try { await pending.ConfigureAwait(false); } catch { Abort(); }
+        }
+    }
+
+    private void CompleteControl(bool query, long id, byte[] value)
+    {
+        if (_control.TryRemove((query, id), out var waiting)) waiting.TrySetResult(value);
+    }
+
+    private async Task<byte[]> ExchangeAsync(bool query, byte[] body, CancellationToken token)
+    {
+        if (!IsActive) throw Unavailable();
+        var id = Interlocked.Increment(ref _transaction);
+        var promise = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!_control.TryAdd((query, id), promise)) throw PeerFrame.Protocol();
+        try
+        {
+            await _writer.Send(new(query ? PeerOp.Control : PeerOp.Bind, _origin, id, body)).WaitAsync(token).ConfigureAwait(false);
+            var result = await promise.Task.WaitAsync(_node.Limits.HandshakeTimeout, _node.Clock, token).ConfigureAwait(false);
+            return PeerFrame.ReadResult(result, out _).ToArray();
+        }
+        finally { _control.TryRemove((query, id), out _); }
+    }
+
+    internal Task<byte[]> QueryAsync(ushort op, byte[] payload, CancellationToken token)
+        => ExchangeAsync(true, Envelope(op, payload), token);
+
+    private static byte[] Envelope(ushort op, byte[] payload) => PeerFrame.Encode(w =>
+    {
+        w.Write(op);
+        w.Write(payload.Length);
+        w.Write(payload);
+    });
+
+    private int _queries;
+    private void ReceiveQuery(PeerFrame frame, bool local)
+    {
+        using var reader = PeerFrame.Decode(frame.Body);
+        var op = reader.ReadUInt16();
+        if (frame.Id == 0 || reader.ReadInt32() != frame.Body.Length - 6) throw PeerFrame.Protocol();
+        var data = frame.Body[6..];
+        if (local) { CompleteControl(true, frame.Id, data); return; }
+        if (Interlocked.Increment(ref _queries) > 8) throw PeerFrame.Protocol();
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                byte[] response;
+                try
+                {
+                    if (!IsActive || op is not (8 or 9)) throw PeerFrame.Protocol();
+                    response = PeerFrame.Result(null, QuerySchema(op, data));
+                    if (response.Length > _maxPayload - 6)
+                        response = PeerFrame.Result(new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Schema too large."));
+                }
+                catch (Exception error) { response = PeerFrame.Result(error); }
+                ControlSend(new(PeerOp.Control, Remote, frame.Id, Envelope(op, response)));
+            }
+            finally { Interlocked.Decrement(ref _queries); }
+        });
+    }
+
+    private void HandleBinding(PeerFrame frame)
+    {
+        try
+        {
+            if (!IsActive) throw Unavailable();
+            using var reader = PeerFrame.Decode(frame.Body);
+            var contract = reader.ReadInt64();
+            var hash = new RpcHash128(reader.ReadUInt64(), reader.ReadUInt64());
+            var count = reader.ReadInt32();
+            if (count < 1 || count > _node.Limits.MaxRoutes || (long)count * 16 != frame.Body.Length - 28)
+                throw PeerFrame.Protocol();
+            var service = _node.Select(this, contract);
+            if (!hash.IsEmpty && hash != service.Manifest.RpcAssemblyHash)
+                throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "Contract owner changed.");
+            var methods = new Dictionary<long, ulong>();
+            for (var i = 0; i < count; ++i)
+            {
+                var method = reader.ReadInt64();
+                var signature = reader.ReadUInt64();
+                if (!service.Contract.Methods.Any(m => m.MethodId == method && m.SignatureHash == signature) ||
+                    !methods.TryAdd(method, signature))
+                    throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "Unknown method signature.");
+            }
+            lock (_bindings)
+            {
+                if (_routes.Count + count > _node.Limits.MaxRoutes || _lastSlot + (uint)count > 0xFFFFFF)
+                    throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Route capacity exhausted.");
+                var reply = PeerFrame.Encode(writer =>
+                {
+                    foreach (var (method, signature) in methods)
+                    {
+                        var route = (1UL << 24) | ++_lastSlot;
+                        _routes.Add(route, (contract, service.Generation, method));
+                        writer.Write(method);
+                        writer.Write(signature);
+                        writer.Write(route);
+                    }
+                });
+                ControlSend(new(PeerOp.BindAck, Remote, frame.Id, PeerFrame.Result(null, reply)));
+            }
+        }
+        catch (Exception error) { ControlSend(new(PeerOp.BindAck, Remote, frame.Id, PeerFrame.Result(error))); }
+    }
+
+    internal Task<BoundRoutes> Bind(ContractView contract)
+    {
+        var bytes = contract.Encode();
+        var key = (contract.Id, Convert.ToBase64String(bytes));
+        lock (_bindings)
+        {
+            if (!IsActive) throw Unavailable();
+            if (_prepared.TryGetValue(key, out var pending) && !pending.IsFaulted && !pending.IsCanceled)
+                return pending;
+            if (_prepared.Count >= _node.Limits.MaxRoutes && !_prepared.ContainsKey(key))
+                throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Binding table full.");
+            return _prepared[key] = BindCoreAsync();
+        }
+
+        async Task<BoundRoutes> BindCoreAsync()
+        {
+            var response = await ExchangeAsync(false, bytes, _closed.Token).ConfigureAwait(false);
+            var result = new BoundRoutes(this, []);
+            using var reader = PeerFrame.Decode(response);
+            foreach (var method in contract.Methods)
+            {
+                if (reader.ReadInt64() != method.MethodId || reader.ReadUInt64() != method.SignatureHash)
+                    throw PeerFrame.Protocol();
+                var route = reader.ReadUInt64();
+                if ((route >> 24) == 0 || (route & 0xFFFFFF) == 0) throw PeerFrame.Protocol();
+                result.Routes.Add(method.MethodId, route);
+            }
+            PeerFrame.Finish(reader);
+            if (!IsActive) throw Unavailable();
+            return result;
+        }
+    }
+
+    private void Forget(long contract)
+    {
+        lock (_bindings)
+        {
+            foreach (var key in _prepared.Keys.Where(x => x.Contract == contract).ToArray())
+            {
+                var old = _prepared[key];
+                _prepared.Remove(key);
+                if (old.IsCompletedSuccessfully) old.Result.Retired = true;
+                else _ = old.ContinueWith(t => { if (t.IsCompletedSuccessfully) t.Result.Retired = true; },
+                    CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
+        }
+    }
+
+    internal void Invalidate(long[] contracts)
+    {
+        lock (_bindings)
+        {
+            foreach (var contract in contracts)
+            {
+                var stale = _routes.Where(x => x.Value.Contract == contract).Select(x => x.Key).ToArray();
+                if (stale.Length == 0) continue;
+                foreach (var key in stale) _routes.Remove(key);
+                ControlSend(new(PeerOp.Invalidate, Remote, 0, PeerFrame.Encode(w => w.Write(contract))));
+            }
+        }
+    }
+}

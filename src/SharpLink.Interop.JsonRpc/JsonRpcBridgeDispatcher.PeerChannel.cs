@@ -47,13 +47,18 @@ public sealed partial class JsonRpcBridgeDispatcher
                 in TRequest request, IRpcCodec<TRequest> requestCodec, in TStreams streams, SharpLinkMetadata? metadata,
                 CancellationToken cancellationToken = default, SharpLinkParentDeadline parentDeadline = default)
                 where TStreams : struct, IRpcClientStreamWriter
-                => NotifyAsync(method, request, requestCodec, metadata, cancellationToken, parentDeadline);
+                => NotifyAsync(method, request, requestCodec, metadata, cancellationToken, parentDeadline,
+                    method.HasClientStreams ? streams : null);
 
             private async ValueTask NotifyAsync<TRequest>(RpcMethodDescriptor method, TRequest request,
-                IRpcCodec<TRequest> encoder, SharpLinkMetadata? metadata, CancellationToken token, SharpLinkParentDeadline parent)
+                IRpcCodec<TRequest> encoder, SharpLinkMetadata? metadata, CancellationToken token, SharpLinkParentDeadline parent,
+                IRpcClientStreamWriter? inputs)
             {
-                await peer.RequireActive().InvokePeerAsync(contract, Method(method), method, request, encoder,
-                    metadata, token, parent).ConfigureAwait(false);
+                var session = peer.RequireActive();
+                var schema = Method(method);
+                var outgoing = inputs is null ? null : new OutgoingCall(session, contract, schema, inputs, false);
+                await session.InvokePeerAsync(contract, schema, method, request, encoder,
+                    metadata, token, parent, outgoing: outgoing).ConfigureAwait(false);
             }
 
             public IAsyncEnumerable<TResponse> InvokeServerStreamingAsync<TRequest, TResponse>(RpcMethodDescriptor method,
@@ -71,7 +76,8 @@ public sealed partial class JsonRpcBridgeDispatcher
 
             private sealed class PeerOutput<TRequest, TResponse>(PeerChannel channel, RpcMethodDescriptor method,
                 TRequest request, IRpcCodec<TRequest> encoder, IRpcCodec<TResponse> decoder, SharpLinkMetadata? metadata,
-                SharpLinkParentDeadline parent, RpcDeadline deadline, CancellationToken callToken) : IAsyncEnumerable<TResponse>
+                SharpLinkParentDeadline parent, RpcDeadline deadline, CancellationToken callToken,
+                IRpcClientStreamWriter? inputs = null) : IAsyncEnumerable<TResponse>
             {
                 private int _claimed;
 
@@ -81,13 +87,14 @@ public sealed partial class JsonRpcBridgeDispatcher
                         throw new InvalidOperationException("A logical RPC stream can only be enumerated once.");
                     // Return an enumerator only. An async enumerable iterator could be cast back and cloned.
                     return channel.StreamAsync(method, request, encoder, decoder, metadata, parent, deadline,
-                        callToken, cancellationToken);
+                        callToken, cancellationToken, inputs);
                 }
             }
 
             private async IAsyncEnumerator<TResponse> StreamAsync<TRequest, TResponse>(RpcMethodDescriptor method,
                 TRequest request, IRpcCodec<TRequest> encoder, IRpcCodec<TResponse> decoder, SharpLinkMetadata? metadata,
-                SharpLinkParentDeadline parent, RpcDeadline deadline, CancellationToken callToken, CancellationToken readerToken)
+                SharpLinkParentDeadline parent, RpcDeadline deadline, CancellationToken callToken, CancellationToken readerToken,
+                IRpcClientStreamWriter? inputs)
             {
                 callToken.ThrowIfCancellationRequested();
                 readerToken.ThrowIfCancellationRequested();
@@ -98,13 +105,25 @@ public sealed partial class JsonRpcBridgeDispatcher
                     ? CancellationTokenSource.CreateLinkedTokenSource(callToken)
                     : CancellationTokenSource.CreateLinkedTokenSource(callToken, readerToken);
                 var token = reader.Token;
-                var stream = new ReverseStream(session);
+                var outgoing = inputs is not null || session.NegotiatedStreams
+                    ? new OutgoingCall(session, contract, schema, inputs, true) : null;
+                var stream = outgoing is null ? new ReverseStream(session) : null;
                 // The producer owns all transport leases. Its timer and disconnect cleanup
                 // keep running even while the consumer has suspended after a yield.
                 var producer = ProduceAsync();
                 try
                 {
-                    await foreach (var value in stream.Items.Reader.ReadAllAsync(token).ConfigureAwait(false))
+                    if (outgoing is not null)
+                    {
+                        await foreach (var item in outgoing.Output!.ReadAsync(decoder, schema.ResponseNullable, token)
+                            .ConfigureAwait(false))
+                        {
+                            if (session.Authentication!.IsExpired())
+                                throw new SharpLinkException(SharpLinkErrorCode.AuthenticationExpired, "Authentication expired.");
+                            yield return item;
+                        }
+                    }
+                    else await foreach (var value in stream!.Items.Reader.ReadAllAsync(token).ConfigureAwait(false))
                     {
                         token.ThrowIfCancellationRequested();
                         if (session.Authentication!.IsExpired())
@@ -118,6 +137,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                 {
                     await reader.CancelAsync().ConfigureAwait(false);
                     await producer.ConfigureAwait(false);
+                    outgoing?.Output?.Close(discard: true);
                 }
 
                 async Task<ExceptionDispatchInfo?> ProduceAsync()
@@ -125,33 +145,48 @@ public sealed partial class JsonRpcBridgeDispatcher
                     try
                     {
                         await session.InvokePeerAsync(contract, schema, method, request, encoder, metadata,
-                            token, parent, stream, deadline).ConfigureAwait(false);
+                            token, parent, stream, deadline, outgoing).ConfigureAwait(false);
                         return null;
                     }
                     // An abandoned enumerator must not leak an unobserved producer fault.
                     catch (Exception failure) { return ExceptionDispatchInfo.Capture(failure); }
-                    finally { stream.Items.Writer.TryComplete(); }
+                    finally
+                    {
+                        stream?.Items.Writer.TryComplete();
+                        outgoing?.Output?.Close(discard: false);
+                    }
                 }
             }
 
             private SchemaMethodDescriptor Method(RpcMethodDescriptor method)
-                => method.HasClientStreams ? throw Unsupported() :
-                    contract.Schema.Methods.Single(item => item.MethodId == method.MethodId);
-
-            private static SharpLinkException Unsupported()
-                => new(SharpLinkErrorCode.Unimplemented, "JSON-RPC peer calls do not support client streams.");
+                => contract.Schema.Methods.Single(item => item.MethodId == method.MethodId);
 
             public ValueTask<TResponse> InvokeClientStreamingAsync<TRequest, TResponse, TStreams>(
                 RpcMethodDescriptor method, in TRequest request, IRpcCodec<TRequest> requestCodec,
                 IRpcCodec<TResponse> responseCodec, in TStreams streams, SharpLinkMetadata? metadata,
                 CancellationToken cancellationToken = default, SharpLinkParentDeadline parentDeadline = default)
-                where TStreams : struct, IRpcClientStreamWriter => throw Unsupported();
+                where TStreams : struct, IRpcClientStreamWriter
+                => UploadAsync(method, request, requestCodec, responseCodec, streams, metadata, cancellationToken, parentDeadline);
+
+            private async ValueTask<TResponse> UploadAsync<TRequest, TResponse>(RpcMethodDescriptor method,
+                TRequest request, IRpcCodec<TRequest> encoder, IRpcCodec<TResponse> decoder, IRpcClientStreamWriter inputs,
+                SharpLinkMetadata? metadata, CancellationToken token, SharpLinkParentDeadline parent)
+            {
+                var session = peer.RequireActive();
+                var schema = Method(method);
+                var outgoing = new OutgoingCall(session, contract, schema, inputs, false);
+                var result = await session.InvokePeerAsync(contract, schema, method, request, encoder, metadata, token,
+                    parent, outgoing: outgoing).ConfigureAwait(false);
+                return session.Decode(contract, schema, result, decoder);
+            }
 
             public IAsyncEnumerable<TResponse> InvokeDuplexStreamingAsync<TRequest, TResponse, TStreams>(
                 RpcMethodDescriptor method, in TRequest request, IRpcCodec<TRequest> requestCodec,
                 IRpcCodec<TResponse> responseCodec, in TStreams streams, SharpLinkMetadata? metadata,
                 CancellationToken cancellationToken = default, SharpLinkParentDeadline parentDeadline = default)
-                where TStreams : struct, IRpcClientStreamWriter => throw Unsupported();
+                where TStreams : struct, IRpcClientStreamWriter
+                => new PeerOutput<TRequest, TResponse>(this, method, request, requestCodec, responseCodec, metadata,
+                    parentDeadline, ResolvePeerDeadline(requestTimeout, method, parentDeadline), cancellationToken, streams);
         }
 
         private T Decode<T>(PeerContract contract, SchemaMethodDescriptor method, JsonElement result, IRpcCodec<T> codec)
@@ -202,16 +237,16 @@ public sealed partial class JsonRpcBridgeDispatcher
         private async ValueTask<JsonElement> InvokePeerAsync<T>(PeerContract contract, SchemaMethodDescriptor schema,
             RpcMethodDescriptor method, T request, IRpcCodec<T> codec, SharpLinkMetadata? metadata,
             CancellationToken token, SharpLinkParentDeadline parent, ReverseStream? stream = null,
-            RpcDeadline streamDeadline = default)
+            RpcDeadline streamDeadline = default, OutgoingCall? outgoing = null)
         {
             token.ThrowIfCancellationRequested();
             if (!TryEnter()) throw PeerUnavailable();
-            var id = method.Kind == RpcMethodKind.OneWay ? null : NextCallbackId();
+            var id = method.Kind == RpcMethodKind.OneWay && outgoing is null ? null : NextCallbackId();
             var callbacks = Interlocked.Increment(ref _callbackCount);
-            var streams = stream is null ? 0 : Interlocked.Increment(ref _streamCount);
+            var streams = stream is null && outgoing is null ? 0 : Interlocked.Increment(ref _streamCount);
             try
             {
-                if (callbacks > Options.MaxPendingCallbacks || streams > Options.MaxActiveStreams) throw Limit();
+                if (callbacks > Options.MaxPendingCallbacks || streams > (_limits?.Active ?? Options.MaxActiveStreams)) throw Limit();
                 RequirePermission(contract);
                 var clock = TimeProvider.System;
                 var deadline = ResolvePeerDeadline(Options.RequestTimeout, method, parent, streamDeadline);
@@ -228,7 +263,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                 linked.CancelAfter(wait);
                 using var binary = new BoundedWriter(Options.MaxJsonPayloadBytes);
                 if (schema.RequestTypeIndex >= 0) codec.Serialize(request, binary);
-                using var pending = new Callback(deadline, linked.Token, stream);
+                using var pending = new Callback(deadline, linked.Token, stream, outgoing);
                 var sent = false;
                 try
                 {
@@ -238,13 +273,15 @@ public sealed partial class JsonRpcBridgeDispatcher
                         RequirePermission(contract);
                         var remaining = deadline.GetRemaining(TimeProvider.System);
                         if (remaining <= TimeSpan.Zero) throw expiresFirst ? Expired() : PeerDeadlineExceeded();
-                        var message = EncodeCallback(id, contract, schema, binary.WrittenMemory, metadata, remaining);
+                        outgoing?.Publish(pending);
+                        var message = EncodeCallback(id, contract, schema, binary.WrittenMemory, metadata, remaining, outgoing);
                         linked.Token.ThrowIfCancellationRequested();
                         if (id is not null) PublishCallback(id, pending);
                         return message;
                     }).ConfigureAwait(false);
                     if (id is null) return default;
                     sent = true;
+                    outgoing?.Start(linked.Token);
                     var reply = await pending.Reply.Task.WaitAsync(linked.Token).ConfigureAwait(false);
                     if (Authentication.IsExpired()) throw Expired();
                     return reply;
@@ -260,12 +297,16 @@ public sealed partial class JsonRpcBridgeDispatcher
                 }
                 finally
                 {
+                    if (outgoing is not null && sent && _pending.ContainsKey(id!) &&
+                        !_closed.IsCancellationRequested && !_inputEnded.IsCancellationRequested)
+                        await CancelCallbackAsync(id!, null).ConfigureAwait(false);
                     if (id is not null) RetireCallback(id, stream);
                 }
             }
             finally
             {
-                if (stream is not null) Interlocked.Decrement(ref _streamCount);
+                outgoing?.Close();
+                if (streams != 0) Interlocked.Decrement(ref _streamCount);
                 Interlocked.Decrement(ref _callbackCount);
                 Leave();
             }
@@ -275,10 +316,15 @@ public sealed partial class JsonRpcBridgeDispatcher
         }
 
         private byte[] EncodeCallback(string? id, PeerContract contract, SchemaMethodDescriptor schema,
-            ReadOnlyMemory<byte> request, SharpLinkMetadata? metadata, TimeSpan remaining)
+            ReadOnlyMemory<byte> request, SharpLinkMetadata? metadata, TimeSpan remaining, OutgoingCall? outgoing)
             => Message(Options.MaxJsonPayloadBytes, default, writer =>
             {
                 if (id is not null) writer.WriteString("id", id);
+                if (outgoing is not null && schema.IsOneWay)
+                {
+                    writer.WriteString("method", "sharplink.stream.open");
+                    writer.WriteStartObject("params");
+                }
                 writer.WriteString("method", $"{contract.Name}.{schema.Name}");
                 writer.WritePropertyName("params");
                 if (schema.RequestTypeIndex < 0)
@@ -288,7 +334,9 @@ public sealed partial class JsonRpcBridgeDispatcher
                 }
                 else StreamingJsonSharpPackTranscoder.TranscodeBinaryToJson(request.Span, contract.Schema,
                     schema.RequestTypeIndex, writer);
+                if (outgoing is not null && schema.IsOneWay) writer.WriteEndObject();
                 writer.WriteStartObject("_meta");
+                outgoing?.Describe(writer);
                 writer.WriteNumber("timeoutMs", (int)Math.Ceiling(remaining.TotalMilliseconds));
                 if (metadata is { Count: > 0 })
                 {

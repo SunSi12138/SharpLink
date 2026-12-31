@@ -86,6 +86,7 @@ public sealed partial class JsonRpcBridgeDispatcher
             }
 
             Call? call = null;
+            IncomingCall? incoming = null;
             var counted = false;
             try
             {
@@ -93,6 +94,16 @@ public sealed partial class JsonRpcBridgeDispatcher
                 if (controlsOnly) throw Limit();
                 if (authentication?.IsExpired() == true)
                     throw new SharpLinkException(SharpLinkErrorCode.AuthenticationExpired, "Authentication expired.");
+                var wrapped = method == "sharplink.stream.open";
+                if (wrapped)
+                {
+                    if (parameters.ValueKind != JsonValueKind.Object || !Unique(parameters)) throw Invalid();
+                    method = Text(parameters, "method");
+                    var wrapper = parameters;
+                    wrapper.TryGetProperty("params", out parameters);
+                }
+                if (parameters.ValueKind is not (JsonValueKind.Array or JsonValueKind.Object or JsonValueKind.Undefined))
+                    throw Invalid();
                 if (!CheckPolicy(Options.Authorize, authentication, method))
                     throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Access denied.");
 
@@ -100,6 +111,9 @@ public sealed partial class JsonRpcBridgeDispatcher
                 var facts = metadata;
                 if (request.TryGetProperty("_meta", out var meta))
                     facts = ReadMetadata(meta, facts, ref budget, Options.MaxMetadataBytes);
+                var route = owner.CurrentCatalog.Resolve(method);
+                if (route?.Method.TimeoutTicks is long ticks && ticks > 0 && ticks < budget.Ticks)
+                    budget = TimeSpan.FromTicks(ticks);
                 var expiresFirst = false;
                 if (authentication?.ExpiresAt is { } expires)
                 {
@@ -125,9 +139,22 @@ public sealed partial class JsonRpcBridgeDispatcher
                 counted = true;
                 if (Interlocked.Increment(ref _running) > Options.MaxConcurrentRequests) throw Limit();
                 call.Token.ThrowIfCancellationRequested();
-                var route = owner.CurrentCatalog.Resolve(method);
+                if (meta.ValueKind == JsonValueKind.Object && meta.TryGetProperty("streams", out var descriptor))
+                {
+                    if (!hasId || batch is not null || !SupportsStreams || route is null) throw StreamingUnavailable();
+                    incoming = OpenIncoming(route, call, descriptor, wrapped);
+                    if (route.HasInputs) call.Upload = incoming;
+                }
+                else if (wrapped || route?.HasInputs == true || route?.HasOutput == true && NegotiatedStreams)
+                    throw StreamingUnavailable();
+
                 await owner.AdmitAsync(route, call, bytes).ConfigureAwait(false);
                 call.Token.ThrowIfCancellationRequested();
+                if (method == "sharplink.capabilities")
+                {
+                    if (!hasId || batch is not null) throw StreamingUnavailable();
+                    return Negotiate(id, parameters);
+                }
                 if (method is "sharplink.schema.get" or "sharplink.schema.list" or "sharplink.schema.methods")
                 {
                     if (!hasId) return null;
@@ -148,6 +175,18 @@ public sealed partial class JsonRpcBridgeDispatcher
                 var arguments = EncodeArguments(route, parameters);
                 using var scope = JsonRpcPeer.Enter(send is null ? null : new JsonRpcPeer(
                     (callback, data, token) => InvokeCallbackAsync(callback, data, token, call.Token)), _peer);
+                if (route.Acquire is not null)
+                    call.NodeLease = await route.Acquire(call).ConfigureAwait(false);
+                call.Token.ThrowIfCancellationRequested();
+                if (incoming is not null)
+                {
+                    await incoming.AcceptAsync().ConfigureAwait(false);
+                    Interlocked.Decrement(ref _running);
+                    counted = false;
+                    call.Token.ThrowIfCancellationRequested();
+                    var value = await call.ExecuteAsync(route, arguments, incoming.Output).ConfigureAwait(false);
+                    return await incoming.SuccessAsync(id, value).ConfigureAwait(false);
+                }
                 if (route.Kind == RpcMethodKind.ServerStreaming)
                 {
                     if (!hasId) return null;
@@ -169,11 +208,12 @@ public sealed partial class JsonRpcBridgeDispatcher
             }
             catch (Exception e) when (call?.StreamAcknowledged != true)
             {
-                return hasId ? Error(id, call?.Map(e, Options.EnableDetailedErrors)
+                return hasId ? Error(id, incoming?.Finish() ?? call?.Map(e, Options.EnableDetailedErrors)
                     ?? Failure(e, Options.EnableDetailedErrors)) : null;
             }
             finally
             {
+                incoming?.Dispose();
                 if (key is not null && call is not null)
                     _active.TryRemove(new KeyValuePair<string, Call>(key, call));
                 // Publishing the acknowledgement transfers call ownership to RunStreamAsync.
@@ -183,6 +223,8 @@ public sealed partial class JsonRpcBridgeDispatcher
                     if (counted) Interlocked.Decrement(ref _running);
                 }
                 if (counted) batch?.Release();
+                if (call?.NodeLease is { } unusedLease)
+                    await unusedLease.DisposeAsync().ConfigureAwait(false);
             }
         }
 
@@ -220,7 +262,16 @@ public sealed partial class JsonRpcBridgeDispatcher
 
         private void HandleControl(string method, JsonElement parameters)
         {
-            if (parameters.ValueKind != JsonValueKind.Object || !Unique(parameters)) return;
+            if (parameters.ValueKind != JsonValueKind.Object) return;
+            if (method.StartsWith("$/stream/", StringComparison.Ordinal) &&
+                parameters.TryGetProperty("call", out var reference) && reference.ValueKind == JsonValueKind.String)
+            {
+                var name = reference.GetString()!;
+                if (_uploads.TryGetValue(name, out var upload)) upload.Control(method, parameters);
+                else if (_outgoing.TryGetValue(name, out var reverse)) reverse.Control(method, parameters);
+                return;
+            }
+            if (!Unique(parameters)) return;
             if (method == "$/cancelRequest")
             {
                 if (parameters.TryGetProperty("id", out var id) && IdKey(id) is { } key
@@ -261,7 +312,12 @@ public sealed partial class JsonRpcBridgeDispatcher
                 var ack = Message(Options.MaxJsonPayloadBytes, id, writer =>
                 {
                     writer.WriteStartObject("result");
-                    writer.WriteString("streamId", streamId);
+                    if (limits is null) writer.WriteString("streamId", streamId);
+                else
+                {
+                    writer.WriteString("call", streamId);
+                    writer.WriteString("slot", "$out");
+                }
                     writer.WriteEndObject();
                 });
                 await SendAsync(default, call.Token, () =>
@@ -304,6 +360,8 @@ public sealed partial class JsonRpcBridgeDispatcher
         internal AdmissionProgram? Program { private get; set; }
         internal AdmissionLease? SharedLease { private get; set; }
         internal SemaphoreSlim? Credit { private get; set; }
+        internal Session.IncomingCall? Upload { get; set; }
+        internal IAsyncDisposable? NodeLease { get; set; }
         private const int Cancelled = 1;
         private const int Acknowledged = 2;
         private int _requestState;
@@ -329,7 +387,7 @@ public sealed partial class JsonRpcBridgeDispatcher
             // Match native validation without forwarding private response metadata
             // to a JSON peer. A retained context holds only this detached slot.
             var slot = new ResponseMetadataSlot(metadataLimit, encode: false);
-            slot.Open(method.Descriptor.Kind == RpcMethodKind.ServerStreaming);
+            slot.Open(method.Descriptor.Kind is RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming);
             _responseMetadata = slot;
             return entry.WithResponseWriter(slot, slot.Generation);
         }
@@ -419,7 +477,7 @@ public sealed partial class JsonRpcBridgeDispatcher
         => new(SharpLinkErrorCode.DataLoss, "A non-nullable RPC response was null.");
 
     private static byte[] ResponseMessage(int limit, JsonElement id, Route route, ReadOnlyMemory<byte> payload,
-        string? streamId = null, long sequence = 0)
+        string? streamId = null, long sequence = 0, Session.StreamLimits? limits = null)
     {
         // A binary handler or forwarding channel returns bytes even for an encoded null.
         // Check only the root value emitted by the transcoder before publishing
@@ -431,7 +489,12 @@ public sealed partial class JsonRpcBridgeDispatcher
             {
                 writer.WriteString("method", "$/stream/item");
                 writer.WriteStartObject("params");
-                writer.WriteString("streamId", streamId);
+                if (limits is null) writer.WriteString("streamId", streamId);
+                else
+                {
+                    writer.WriteString("call", streamId);
+                    writer.WriteString("slot", "$out");
+                }
                 writer.WriteNumber("seq", sequence);
                 writer.WritePropertyName("data");
             }
@@ -448,18 +511,21 @@ public sealed partial class JsonRpcBridgeDispatcher
             }
             if (streamId is not null) writer.WriteEndObject();
         });
+        if (limits is not null && (length > limits.ItemBytes || payload.Length > limits.ItemBytes)) throw Limit();
         if (!route.Method.ResponseNullable && message.AsSpan((int)start, (int)length).SequenceEqual("null"u8))
             throw UnexpectedNullResponse();
         return message;
     }
 
     internal sealed class OutputStream(Call call, string id, JsonRpcBridgeOptions options, Route route,
-        Session session, CancellationToken inputEnded)
+        Session session, CancellationToken inputEnded, Session.StreamLimits? limits = null, int initialCredit = 0)
     {
         private long _sequence;
         internal Call Call => call;
-        internal int Limit => options.MaxJsonPayloadBytes;
-        internal SemaphoreSlim Credit { get; } = new(options.StreamWindow, options.StreamWindow);
+        internal int Limit => limits?.ItemBytes ?? options.MaxJsonPayloadBytes;
+        internal long Count => _sequence;
+        internal SemaphoreSlim Credit { get; } = limits is null ? new(options.StreamWindow, options.StreamWindow)
+            : new(initialCredit, limits.Window);
 
         internal async ValueTask WaitForCreditAsync(CancellationToken token)
         {
@@ -470,7 +536,7 @@ public sealed partial class JsonRpcBridgeDispatcher
         }
 
         internal ValueTask SendItemAsync(ReadOnlyMemory<byte> item, CancellationToken token)
-            => session.SendAsync(ResponseMessage(Limit, default, route, item, id, _sequence), token, item: this);
+            => session.SendAsync(ResponseMessage(options.MaxJsonPayloadBytes, default, route, item, id, _sequence, limits), token, item: this);
 
         internal void CommitItem() => _sequence++;
 

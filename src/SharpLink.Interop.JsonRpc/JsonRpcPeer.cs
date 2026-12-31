@@ -58,11 +58,13 @@ public sealed partial class JsonRpcBridgeDispatcher
 {
     internal sealed partial class Session
     {
-        private sealed class Callback(RpcDeadline deadline, CancellationToken cancellation, ReverseStream? stream = null)
+        private sealed class Callback(RpcDeadline deadline, CancellationToken cancellation, ReverseStream? stream = null,
+            OutgoingCall? outgoing = null)
             : IDisposable
         {
             internal TaskCompletionSource<JsonElement> Reply { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
             internal ReverseStream? Stream => stream;
+            internal OutgoingCall? Outgoing => outgoing;
 
             // Decide on arrival. The writer can still be flushing when a reply
             // arrives, so waiting with a token after SendAsync is too late.
@@ -178,7 +180,8 @@ public sealed partial class JsonRpcBridgeDispatcher
                     stream.Open(result, pending);
                 else if (pending.CanReceive)
                 {
-                    if (success && !failed) pending.Reply.TrySetResult(result.Clone());
+                    if (success && !failed && pending.Outgoing is { } outgoing) outgoing.Reply(result);
+                    else if (success && !failed) pending.Reply.TrySetResult(result.Clone());
                     else pending.Reply.TrySetException(!success && failed ? CallbackError(error) : InvalidReply());
                 }
                 return true;
@@ -281,6 +284,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                     finally
                     {
                         await FinishAsync().ConfigureAwait(false);
+                        await Owner.CloseSessionAsync(ConnectionId).ConfigureAwait(false);
                         _lifetime = null;
                         // A detached handler may still be unwinding a transport write.
                         await _sendGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);

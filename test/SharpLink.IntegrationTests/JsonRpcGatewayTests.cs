@@ -543,7 +543,7 @@ public sealed partial class JsonRpcGatewayTests
         await client.ConnectAsync(guard.Token);
         var proxy = client.CreateProxy<IJsonGateway>();
         await proxy.PrepareAsync(TimeSpan.FromSeconds(5), guard.Token);
-        await using var gateway = new JsonRpcBridgeDispatcher();
+        await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions { ForwardedMetadataKeys = ["tag"] });
         gateway.RegisterProxy(proxy);
         var response = await CallAsync(gateway, """
             {"jsonrpc":"2.0","id":2,"method":"IJsonGateway.LabelAsync","params":["abc",7],"_meta":{"X-SharpLink-Meta-Tag":"gateway"}}

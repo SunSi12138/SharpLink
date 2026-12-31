@@ -36,6 +36,8 @@ if (args is ["--mount"])
 await using var bridge = new JsonRpcBridgeDispatcher(options);
 bridge.RegisterPeerContract<IQuoteClient>(static identity => identity.Subject == "sample", "Client");
 bridge.RegisterService<IQuotes>(new Quotes { Peers = bridge.Peers });
+bridge.RegisterService<IMath>(new StreamingMath { Peers = bridge.Peers });
+bridge.RegisterPeerContract<IMath>(static identity => identity.Subject == "sample", "PeerMath");
 
 if (stdio)
 {

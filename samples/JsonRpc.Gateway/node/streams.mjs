@@ -1,0 +1,70 @@
+import assert from 'node:assert/strict';
+import { withGateway } from './stdio-wire.mjs';
+
+async function exercise(wire) {
+  const jsonrpc = '2.0';
+  const request = (id, method, params, streams) => wire.send({
+    jsonrpc, id, method, params, ...(streams ? { _meta: { streams } } : {}),
+  });
+  const send = (event, call, fields) => wire.send({
+    jsonrpc, method: '$/stream/' + event, params: { call, ...fields },
+  });
+  const read = async (event, call, fields) => assert.deepEqual(await wire.receive(), {
+    jsonrpc, method: '$/stream/' + event, params: { call, ...fields },
+  });
+  const result = async (id, value) => assert.deepEqual(await wire.receive(), { jsonrpc, id, result: value });
+
+  wire.send([]);
+  assert.equal((await wire.receive()).error.code, -32600);
+  wire.send([
+    { jsonrpc, id: '1', method: 'IQuotes.TotalAsync', params: [6, 7] },
+    { jsonrpc, method: 'IQuotes.MarkAsync', params: [8] },
+    { jsonrpc, id: 1, method: 'IQuotes.TotalAsync', params: { units: 7, cents: 3 } },
+  ]);
+  const batch = await wire.receive();
+  assert.equal(batch.length, 2);
+  assert.deepEqual(new Map(batch.map(r => [r.id, r.result])), new Map([['1', 42], [1, 21]]));
+  const limits = { extensions: ['streams/1'], maxActiveStreams: 2, maxItemBytes: 1024, window: 1 };
+  request(16, 'sharplink.capabilities', limits);
+  await result(16, limits);
+
+  const streams = { version: 1, call: 'd:7', inputs: ['x'], outputCredit: 1 };
+  request(17, 'IMath.Double', {}, streams);
+  await read('accepted', 'd:7', { inputCredit: { x: 1 } });
+  send('item', 'd:7', { slot: 'x', seq: 0, data: 3 });
+  await read('item', 'd:7', { slot: '$out', seq: 0, data: 6 });
+  await read('credit', 'd:7', { slot: 'x', credit: 1 });
+  request(2, 'IQuotes.TotalAsync', [6, 7]);
+  await result(2, 42);
+  send('credit', 'd:7', { slot: '$out', credit: 1 });
+  send('complete', 'd:7', { slot: 'x', count: 1 });
+  await read('complete', 'd:7', { slot: '$out', count: 1 });
+  await result(17, { call: 'd:7', count: 1 });
+
+  request(18, 'IMath.Sum', {}, { version: 1, call: 'd:8', inputs: ['y', 'x'] });
+  await read('accepted', 'd:8', { inputCredit: { x: 1, y: 1 } });
+  send('item', 'd:8', { slot: 'y', seq: 0, data: 22 });
+  send('complete', 'd:8', { slot: 'y', count: 1 });
+  send('item', 'd:8', { slot: 'x', seq: 0, data: 20 });
+  await read('credit', 'd:8', { slot: 'x', credit: 1 });
+  send('complete', 'd:8', { slot: 'x', count: 1 });
+  await result(18, 42);
+
+  request(19, 'IMath.Reverse', {});
+  const opening = await wire.receive();
+  assert.equal(opening.method, 'PeerMath.Double');
+  assert.deepEqual(opening._meta.streams, { ...streams, call: 'l:1' });
+  send('accepted', 'l:1', { inputCredit: { x: 1 } });
+  await read('item', 'l:1', { slot: 'x', seq: 0, data: 3 });
+  await read('complete', 'l:1', { slot: 'x', count: 1 });
+  send('item', 'l:1', { slot: '$out', seq: 0, data: 6 });
+  await read('credit', 'l:1', { slot: '$out', credit: 1 });
+  send('complete', 'l:1', { slot: '$out', count: 1 });
+  wire.send({ jsonrpc, id: opening.id, result: { call: 'l:1', count: 1 } });
+  await result(19, 6);
+}
+
+for (const mode of ['--stdio', '--stdio-content-length']) {
+  await withGateway([mode, ...process.argv.slice(2)], exercise);
+  console.log('Node', mode, 'streams/1 passed');
+}

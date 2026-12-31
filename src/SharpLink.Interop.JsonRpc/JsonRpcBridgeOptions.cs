@@ -45,6 +45,15 @@ public sealed class JsonRpcBridgeOptions
     /// <summary>Initial and maximum outstanding item credit per stream.</summary>
     public int StreamWindow { get; init; } = 16;
 
+    /// <summary>Maximum bytes per streams/1 item, applied to JSON and to its encoded payload.</summary>
+    public int MaxStreamItemBytes { get; init; } = 1024 * 1024;
+
+    /// <summary>Maximum bytes of queued stream payloads across a session, in both directions.</summary>
+    public int MaxBufferedStreamBytes { get; init; } = 16 * 1024 * 1024;
+
+    /// <summary>Metadata keys explicitly allowed through native proxy and schema mounts.</summary>
+    public IReadOnlyCollection<string> ForwardedMetadataKeys { get; init; } = [];
+
     /// <summary>Maximum outstanding reverse requests per session.</summary>
     /// <remarks>Also bounds pending stream acknowledgements, including cancelled openings
     /// retained for up to RequestTimeout to match late stream IDs.</remarks>
@@ -112,6 +121,9 @@ public sealed class JsonRpcBridgeOptions
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxConcurrentRequests);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxActiveStreams);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(StreamWindow);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxStreamItemBytes);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxBufferedStreamBytes);
+        ArgumentNullException.ThrowIfNull(ForwardedMetadataKeys);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxPendingCallbacks);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxMetadataBytes);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxCredentialBytes);

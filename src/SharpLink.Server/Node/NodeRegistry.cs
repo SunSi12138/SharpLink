@@ -1,0 +1,263 @@
+using System.Reflection;
+
+namespace SharpLink;
+
+public sealed partial class SharpLinkNode
+{
+    private readonly Dictionary<long, RpcRegistration> _directory = [];
+    private readonly Queue<ChangeReceipt> _history = [];
+    private readonly HashSet<Task> _retirements = [];
+    private long _generation;
+    private int _preparing;
+    private readonly TaskCompletionSource _prepared = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Unique revision namespace of this node.</summary>
+    public Guid PublisherEpoch { get; } = Guid.NewGuid();
+
+    /// <summary>Finds a recent local publication or returns null when unknown.</summary>
+    public ChangeReceipt? GetChange(Guid operationId)
+    {
+        lock (_gate) return _history.FirstOrDefault(item => item.OperationId == operationId);
+    }
+
+    private void CheckMutable(CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (_state is not (NodeState.Created or NodeState.Starting or NodeState.Running))
+            throw new RpcChangeException(RpcChangeCode.InvalidState, "The node no longer accepts changes.");
+    }
+
+    private readonly struct Preparation(SharpLinkNode node) : IDisposable
+    {
+        public void Dispose()
+        {
+            lock (node._gate)
+            {
+                if (--node._preparing == 0 && node._state is NodeState.Draining or NodeState.Faulted)
+                    node._prepared.TrySetResult();
+            }
+        }
+    }
+
+    private Preparation Prepare()
+    {
+        lock (_gate)
+        {
+            CheckMutable(default);
+            ++_preparing;
+            return new(this);
+        }
+    }
+
+    /// <summary>Publishes an explicit service registration atomically. Caller instances remain externally owned.</summary>
+    public ValueTask<RpcService<T>> CreateServiceAsync<T>(T instance, Expose expose, CancellationToken cancellationToken = default)
+        where T : class, IService
+    {
+        var owner = new RpcService<T>(this, expose);
+        Change(owner, 0, () => Single(instance), cancellationToken);
+        return new(owner);
+    }
+
+    /// <summary>Publishes an explicit service registration atomically. Caller instances remain externally owned.</summary>
+    public ValueTask<RpcService<T>> CreateServiceAsync<T>(Func<IServiceProvider, T> factory, RpcLifetime lifetime,
+        Expose expose, CancellationToken cancellationToken = default) where T : class, IService
+    {
+        var owner = new RpcService<T>(this, expose);
+        Change(owner, 0, () => Single(factory, lifetime), cancellationToken);
+        return new(owner);
+    }
+
+    /// <summary>Publishes an explicit service registration atomically. Caller instances remain externally owned.</summary>
+    public ValueTask<RpcServiceGroup> CreateServiceAsync(Assembly assembly, Expose expose, CancellationToken cancellationToken = default)
+    {
+        var owner = new RpcServiceGroup(this, expose);
+        Change(owner, 0, () => Group(assembly), cancellationToken);
+        return new(owner);
+    }
+
+    /// <summary>Publishes services or returns the conflict without replacing an existing registration.</summary>
+    public ValueTask<ChangeResult<RpcService<T>>> TryCreateServiceAsync<T>(T instance, Expose expose, CancellationToken cancellationToken = default)
+        where T : class, IService
+        => ChangeResult<RpcService<T>>.TryAsync(() => CreateServiceAsync(instance, expose, cancellationToken));
+
+    /// <summary>Publishes services or returns the conflict without replacing an existing registration.</summary>
+    public ValueTask<ChangeResult<RpcService<T>>> TryCreateServiceAsync<T>(Func<IServiceProvider, T> factory, RpcLifetime lifetime,
+        Expose expose, CancellationToken cancellationToken = default) where T : class, IService
+        => ChangeResult<RpcService<T>>.TryAsync(() => CreateServiceAsync(factory, lifetime, expose, cancellationToken));
+
+    /// <summary>Publishes services or returns the conflict without replacing an existing registration.</summary>
+    public ValueTask<ChangeResult<RpcServiceGroup>> TryCreateServiceAsync(Assembly assembly, Expose expose, CancellationToken cancellationToken = default)
+        => ChangeResult<RpcServiceGroup>.TryAsync(() => CreateServiceAsync(assembly, expose, cancellationToken));
+
+    internal Dictionary<long, ServiceGeneration> Single<T>(T instance) where T : class, IService
+    {
+        ArgumentNullException.ThrowIfNull(instance);
+        return Single<T>(_ => instance, RpcLifetime.Singleton, owned: false);
+    }
+
+    internal Dictionary<long, ServiceGeneration> Single<T>(Func<IServiceProvider, T> factory, RpcLifetime lifetime,
+        bool owned = true) where T : class, IService
+    {
+        ArgumentNullException.ThrowIfNull(factory);
+        var assets = LoadAssets(typeof(T).Assembly, requireStatic: true);
+        try
+        {
+            var generation = new ServiceGeneration(Interlocked.Increment(ref _generation), _services,
+                assets, typeof(T), factory, lifetime, owned);
+            return new() { [generation.Contract.ContractId] = generation };
+        }
+        finally { assets.Release(); }
+    }
+
+    internal Dictionary<long, ServiceGeneration> Group(Assembly assembly)
+    {
+        ArgumentNullException.ThrowIfNull(assembly);
+        if (!System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported)
+            throw new RpcChangeException(RpcChangeCode.PlatformNotSupported, "Register static service instances instead.");
+        var assets = LoadAssets(assembly);
+        var items = new Dictionary<long, ServiceGeneration>();
+        try
+        {
+            foreach (var service in assets.Items[assembly].Manifest.Services)
+            {
+                if (!service.ContractType.IsAssignableFrom(service.ImplementationType) || items.ContainsKey(service.ContractId))
+                    throw new RpcChangeException(RpcChangeCode.InvalidManifest, "Duplicate or incompatible implementation.");
+                var item = new ServiceGeneration(Interlocked.Increment(ref _generation), _services, assets,
+                    service.ContractType, service.Activator, (RpcLifetime)service.Lifetime, true);
+                items.Add(service.ContractId, item);
+                if (item.Contract.ContractId != service.ContractId)
+                    throw new RpcChangeException(RpcChangeCode.InvalidManifest, "Incorrect service contract.");
+            }
+            if (items.Count == 0) throw new RpcChangeException(RpcChangeCode.NoServices, "The assembly declares no services.");
+            return items;
+        }
+        catch { lock (_gate) Retire(items.Values); throw; }
+        finally { assets.Release(); }
+    }
+
+    private static RpcChangeException Conflict() => new(RpcChangeCode.Conflict, "Registration revision or owner changed.");
+
+    internal ChangeReceipt Change(RpcRegistration owner, long expected, Func<Dictionary<long, ServiceGeneration>> build,
+        CancellationToken token, bool partial = false, RpcRollout? stage = null)
+    {
+        token.ThrowIfCancellationRequested();
+        ArgumentNullException.ThrowIfNull(owner.Exposure);
+        if (!owner.Exposure.Endpoints.All(_endpoints.ContainsKey))
+            throw new ArgumentException("Exposure contains unknown endpoints.");
+        using var preparation = Prepare();
+        var candidate = build();
+        var published = false;
+        try
+        {
+            lock (_gate)
+            {
+                CheckMutable(token);
+                if (owner.Version != expected || owner.Removed != null) throw Conflict();
+                if (owner.Staged != null)
+                    throw new RpcChangeException(RpcChangeCode.RolloutInProgress, "Finish the current rollout first.");
+                var current = owner.Primary;
+                foreach (var (id, item) in candidate)
+                {
+                    if (_directory.TryGetValue(id, out var existing) && existing != owner)
+                        throw new RpcChangeException(RpcChangeCode.AlreadyExists, "The contract already has an owner.");
+                    if (partial && (!current.TryGetValue(id, out var old) || old.Contract.ContractType != item.Contract.ContractType))
+                        throw new RpcChangeException(RpcChangeCode.NotFound, "This group does not own that exact contract.");
+                }
+                if (stage != null)
+                {
+                    if (candidate.Count != current.Count || current.Any(pair =>
+                        !candidate.TryGetValue(pair.Key, out var replacement) ||
+                        pair.Value.Contract.Methods.Any(m => !replacement.Contract.Methods.Any(n =>
+                            n.MethodId == m.MethodId && n.SignatureHash == m.SignatureHash && n.Kind == m.Kind))))
+                        throw new RpcChangeException(RpcChangeCode.Incompatible, "A staged generation must support all current methods.");
+                    owner.Staged = candidate;
+                    owner.Rollout = stage;
+                    owner.Weight = 0;
+                    published = true;
+                    return Commit(owner, [], candidate.Keys);
+                }
+                var next = partial ? new Dictionary<long, ServiceGeneration>(current) : candidate;
+                if (partial) foreach (var (id, service) in candidate) next[id] = service;
+                var oldItems = current.Values.Where(x => !partial || candidate.ContainsKey(x.Contract.ContractId)).ToArray();
+                foreach (var old in oldItems) _directory.Remove(old.Contract.ContractId);
+                foreach (var id in candidate.Keys) _directory[id] = owner;
+                owner.Primary = next;
+                published = true;
+                return Commit(owner, oldItems, candidate.Keys.Concat(oldItems.Select(x => x.Contract.ContractId)));
+            }
+        }
+        finally { if (!published) lock (_gate) Retire(candidate.Values); }
+    }
+
+    internal RpcRollout Stage(RpcRegistration owner, long expected, Func<Dictionary<long, ServiceGeneration>> build, CancellationToken token)
+    {
+        var rollout = new RpcRollout(owner);
+        Change(owner, expected, build, token, stage: rollout);
+        return rollout;
+    }
+
+    internal ChangeReceipt UpdateRollout(RpcRollout rollout, long expected, int? weight, bool promote, CancellationToken token)
+    {
+        lock (_gate)
+        {
+            CheckMutable(token);
+            var owner = rollout.Owner;
+            if (owner.Rollout != rollout || expected != owner.Version || owner.Staged == null) throw Conflict();
+            if (weight.HasValue)
+            {
+                owner.Weight = weight.Value;
+                return Commit(owner, [], owner.Primary.Keys);
+            }
+            var retire = promote ? owner.Primary : owner.Staged;
+            if (promote) owner.Primary = owner.Staged;
+            owner.Staged = null;
+            owner.Rollout = null;
+            return Commit(owner, retire.Values, owner.Primary.Keys);
+        }
+    }
+
+    internal ChangeReceipt Remove(RpcRegistration owner, long? expected, CancellationToken token)
+    {
+        lock (_gate)
+        {
+            token.ThrowIfCancellationRequested();
+            if (expected != null && expected != owner.Version) throw Conflict();
+            if (owner.Removed != null) return owner.Removed;
+            var keys = owner.Primary.Keys.ToArray();
+            var retired = AllGenerations(owner).ToArray();
+            foreach (var id in keys) _directory.Remove(id);
+            owner.Primary = [];
+            owner.Staged = null;
+            owner.Rollout = null;
+            return owner.Removed = Commit(owner, retired, keys);
+        }
+    }
+
+    private static IEnumerable<ServiceGeneration> AllGenerations(RpcRegistration owner)
+        => owner.Staged == null ? owner.Primary.Values : owner.Primary.Values.Concat(owner.Staged.Values);
+
+    private Retirement Retire(IEnumerable<ServiceGeneration> retired)
+    {
+        var items = retired.ToArray();
+        var retirement = new Retirement(items.Select(x => x.Drain));
+        if (items.Length == 0) return retirement;
+        _retirements.RemoveWhere(task => task.IsCompletedSuccessfully);
+        _retirements.Add(retirement.WhenReleased);
+        foreach (var service in items) service.Retire();
+        return retirement;
+    }
+
+    private ChangeReceipt Commit(RpcRegistration owner, IEnumerable<ServiceGeneration> retired, IEnumerable<long> affected)
+    {
+        var keys = affected.Distinct().ToArray();
+        var receipt = new ChangeReceipt(Guid.NewGuid(), PublisherEpoch, owner.RegistrationId,
+            ++owner.Version, Retire(retired), Array.AsReadOnly(keys));
+        if (owner.Rollout != null) owner.Rollout.Version = receipt.Revision;
+        owner.LastChange = receipt;
+        if (_history.Count == 256) _history.Dequeue();
+        _history.Enqueue(receipt);
+        if (_state == NodeState.Running && owner.Version > 1)
+            foreach (var peer in _sessions.Values) peer.Invalidate(keys);
+        return receipt;
+    }
+}
