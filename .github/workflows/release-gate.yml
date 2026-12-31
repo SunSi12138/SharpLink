@@ -412,7 +412,7 @@ jobs:
         os: [ubuntu-24.04, windows-2025]
         framework: [net10.0, net11.0]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-dotnet
@@ -427,6 +427,17 @@ jobs:
           sudo apt-get install -y libmsquic
       - name: Require live QUIC transport scenarios
         run: dotnet run -c Release -f ${{ matrix.framework }} --project test/SharpLink.QuicTests -- --require-quic
+      - name: Measure TCP TLS and both QUIC mappings in isolated loopback namespaces
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        run: bash eng/perf/v5/run-transports.sh ${{ matrix.framework }} "$GITHUB_SHA" transport-measurements
+      - name: Preserve raw endpoint timings and kernel drop counters
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-transports-${{ matrix.framework }}
+          path: transport-measurements
+          if-no-files-found: error
       - name: Exercise the same NuGet packages in isolated consumers
         run: python -B eng/verify-v5-consumers.py artifacts/nuget --framework ${{ matrix.framework }}
       - name: Compare typed, emitted and contract-free NativeAOT pipe clients

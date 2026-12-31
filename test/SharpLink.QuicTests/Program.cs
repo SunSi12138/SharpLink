@@ -32,6 +32,7 @@ internal static partial class Smoke
 
     private static async Task<int> Main(string[] args)
     {
+        if (args is ["--measure", ..]) return await TransportMeasure.RunAsync(args);
         // A dedicated thread still runs if native cleanup blocks the managed thread pool.
         using var done = new ManualResetEventSlim();
         var watchdog = new Thread(() =>

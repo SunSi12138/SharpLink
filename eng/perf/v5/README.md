@@ -36,3 +36,19 @@ dotnet run -c Release --project eng/soak -- 86400 artifacts/node-24h
 SHARPLINK_SOAK_DURATION=24h SHARPLINK_SOAK_REQUIRE_FULL_WORKLOAD=true bash eng/run-release-soak.sh
 bash eng/run-generated-abi-dynamic-module-soak.sh
 ```
+
+### 同一候选的传输对照（RFC-525）
+
+在装有 MsQuic、iproute2、util-linux 的独立 Linux 运行器上，先构建
+`test/SharpLink.QuicTests` 的 Release 目标，再运行
+
+```bash
+bash eng/perf/v5/run-transports.sh net10.0 "$(git rev-parse HEAD)" results-net10
+bash eng/perf/v5/run-transports.sh net11.0 "$(git rev-parse HEAD)" results-net11
+```
+
+该组只比较本次 5.0 构建内的三种载体。TCP 连接启用 TLS 1.3，QUIC 的四个会话分别共享一个父连接或各用一个父连接。进程间只传测试根证书的公开部分。握手包括 Node 的身份与能力协商，首调包含首次绑定，稳态窗口在另外 32 次预热后开启。每格发送 512 个 256 字节调用，固定 4 条会话和 8 个并发工作者，逐字节校验回复，服务端逐一核对执行次数。每种链路交错测五轮。
+
+脚本仅用 sudo 建立临时网络命名空间、启用其中的回环接口和设置 qdisc，并在启动驱动和端点前降权。两端在该命名空间内分别运行，报文每个方向各经过一次回环出口。基准回环无附加损伤，弱网出口每个方向附加 10 ms 延迟和 0.5% 随机丢包。保留 `tc -s` 的前后计数，未观察到丢包即拒收。主机网络配置不变，命名空间随进程退出销毁。
+
+每轮保留握手、首调、稳态和双端发送队列的原始微秒样本，以及进程 CPU 时间和窗口结束时 RSS。汇总给出吞吐、错误率、P99 和各轮中位数、极差边界。进程异常退出、超时、漏调、重复、错误回复和载体数量不符都会中止试验。失败收据不得计入成功样本。Linux 跑弱网，Windows 的实连接和独立实包验证另列。此组不进入跨版本变化率。
