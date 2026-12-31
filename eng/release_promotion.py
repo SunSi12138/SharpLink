@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -140,27 +141,59 @@ def matrix(label, jobs):
 def validate_soak(report, run, attempt, commit):
     require(report["commit"] == commit and report["run"] == str(run) and report["attempt"] == str(attempt)
             and report["status"] == "Passed" and report["mode"] == "single-process" and report["pid"] > 0
-            and report["seconds"] >= 86400 and report["cycles"] >= 2 and report["sessions"] == 0
+            and math.isfinite(report["seconds"]) and report["seconds"] >= 86400 and report["cycles"] >= 2 and report["sessions"] == 0
             and report["leases"] == 0 and report["lastUnreleased"] is None and report["errors"] == 0
             and report["rotations"] == report["disconnects"] == report["cycles"]
             and report["callbackDrains"] == report["cycles"] and report["leaseObservations"] > 0
             and report["completedSessions"] == 2 * report["cycles"]
-            and report["confirmedUnsubscribes"] == report["unsubscribes"]
+            and report["confirmedUnsubscribes"] == report["unsubscribes"] == report["callbacks"] == report["duplex"]
             and min(report["callbacks"], report["unsubscribes"], report["duplex"]) >= report["cycles"]
             and min(report["before"]["rss"], report["after"]["rss"]) > 0, "Missing full continuous RC soak")
 
 
-def hosted_soaks(directory, commit):
+def validate_checkpoints(directory, report):
+    # Every completed rotation produces one entry after both sessions and
+    # all leases have retired. Never combine fragments across retries.
+    counters = ("callbacks", "confirmedUnsubscribes", "duplex")
+    # The RC probe runs a 60-second traffic window and has a 45-second
+    # deadline for rotation, disposal and the idle baseline.
+    elapsed, count = 0, 0
+    idle = dict(Active=0, Queued=0, IdentityPartitions=0, DroppedNotifications=0)
+    totals = dict.fromkeys(counters, 0)
+    with (directory / "checkpoints.jsonl").open(encoding="utf-8") as records:
+        for count, line in enumerate(records, 1):
+            row = json.loads(line)
+            require(all(row[key] == report[key] for key in ("commit", "run", "attempt", "pid"))
+                    and row["cycles"] == count == row["callbackDrains"]
+                    and row["completedSessions"] == 2 * count and row["leases"] == row["sessions"] == 0
+                    and row["serverAdmission"] == row["callerAdmission"] == idle and row["collectibleAlive"] is False
+                    and math.isfinite(row["seconds"]) and 60 <= row["seconds"] - elapsed <= 105
+                    and row["seconds"] <= report["seconds"]
+                    and row["callbacks"] == row["duplex"] == row["confirmedUnsubscribes"]
+                    and all(row[key] > totals[key] for key in counters)
+                    and all(row["memory"][key] > 0 for key in ("managed", "rss", "handles", "threads")),
+                    f"Invalid soak checkpoint {count}")
+            elapsed = row["seconds"]
+            totals = {key: row[key] for key in counters}
+    require(count == report["cycles"] and report["seconds"] - elapsed <= 45
+            and all(report[key] == total for key, total in totals.items()),
+            "Incomplete soak checkpoints")
+
+
+def hosted_soaks(directory, commit, run, attempt):
     for transport in ("tcp", "sharedmemory"):
         report = read(directory / transport / f"release-60m-{transport}.json")
         require(report["Transport"].lower() == transport and report["Status"] == "Passed" and report["IsFinal"]
                 and report["ExitCode"] == 0 and report["Commit"] == commit and report["Success"] > 0
+                and report["RunId"] == str(run) and report["RunAttempt"] == str(attempt)
+                and math.isfinite(report["DurationSeconds"]) and math.isfinite(report["ActualElapsedSeconds"])
                 and report["DurationSeconds"] >= 3600 and report["ActualElapsedSeconds"] >= 3600
                 and report["UnexpectedFailures"] == report["UnobservedTaskExceptions"] == 0,
                 f"Missing successful one-hour {transport} evidence")
     lines = (directory / "abi/summary.txt").read_text(encoding="utf-8").splitlines()
     values = dict(line.split("=", 1) for line in lines)
     require(len(lines) == len(values) and values["commit"] == commit and int(values["duration_seconds"]) >= 3600
+            and values["run"] == str(run) and values["attempt"] == str(attempt)
             and int(values["rounds"]) > 0 and int(values["test_processes"]) >= 10 * int(values["rounds"]),
             "Missing one-hour generated ABI evidence")
 
@@ -182,8 +215,10 @@ def verify_evidence(root, env):
     for row in rows:
         print(row["run"], row["name"], row["axis"], row["status"], row.get("reason", ""))
     require(all(row["status"] in ("Passed", "Unsupported") for row in rows), "Required job did not pass")
-    validate_soak(read(root / "soak" / "final.json"), env["SOAK_RUN"], attempts["soak"], commit)
-    hosted_soaks(root / "soak", commit)
+    soak = read(root / "soak" / "final.json")
+    validate_soak(soak, env["SOAK_RUN"], attempts["soak"], commit)
+    validate_checkpoints(root / "soak", soak)
+    hosted_soaks(root / "soak", commit, env["SOAK_RUN"], attempts["soak"])
     review = runpy.run_path(str(HERE / "perf/v5/compare.py"))["review"](root / "performance")
     require(review["candidate"] == commit and review["profile"] == "full" and review["status"] == "Measured"
             and not review["skipped"], "Full v3.3.0 paired performance evidence required")

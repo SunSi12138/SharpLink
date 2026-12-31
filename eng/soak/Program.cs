@@ -86,6 +86,12 @@ internal static class Program
         var duration = TimeSpan.FromSeconds(int.Parse(args[0]));
         if (duration < TimeSpan.FromSeconds(10)) throw new ArgumentOutOfRangeException(nameof(args));
         var output = Directory.CreateDirectory(args[1]).FullName;
+        var checkpoints = Path.Combine(output, "checkpoints.jsonl");
+        if (File.Exists(Path.Combine(output, "final.json"))) throw new IOException("Soak evidence already exists.");
+        using (new FileStream(checkpoints, FileMode.CreateNew, FileAccess.Write)) { }
+        var commit = Environment.GetEnvironmentVariable("GITHUB_SHA");
+        var run = Environment.GetEnvironmentVariable("GITHUB_RUN_ID");
+        var attempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT");
         using var meter = new MeterListener();
         meter.InstrumentPublished = static (instrument, listener) =>
         {
@@ -141,10 +147,19 @@ internal static class Program
                     _last = $"cycle {_cycles + 1}, sessions {server.RegisteredSessionCount}/{caller.RegisteredSessionCount}, leases {Interlocked.Read(ref _leases)}";
                     await Task.Delay(50, timeout.Token);
                 }
+                _last = $"admission cycle {_cycles + 1}, server {server.AdmissionSnapshot}, caller {caller.AdmissionSnapshot}";
+                var inbound = server.AdmissionSnapshot;
+                var outbound = caller.AdmissionSnapshot;
+                if (inbound != default || outbound != default) throw new Exception("Admission did not return to baseline.");
+                timeout.Token.ThrowIfCancellationRequested();
                 _last = null;
                 _cycles++;
-                File.AppendAllText(Path.Combine(output, "checkpoints.jsonl"), JsonSerializer.Serialize(new
+                File.AppendAllText(checkpoints, JsonSerializer.Serialize(new
                 {
+                    commit,
+                    run,
+                    attempt,
+                    pid = Environment.ProcessId,
                     seconds = watch.Elapsed.TotalSeconds,
                     cycles = _cycles,
                     callbacks = _callbacks,
@@ -154,6 +169,9 @@ internal static class Program
                     sessions = server.RegisteredSessionCount + caller.RegisteredSessionCount,
                     completedSessions = _completedSessions,
                     leases = Interlocked.Read(ref _leases),
+                    serverAdmission = inbound,
+                    callerAdmission = outbound,
+                    collectibleAlive = weak.IsAlive,
                     memory = Memory()
                 }) + "\n");
             }
@@ -167,6 +185,8 @@ internal static class Program
             sessions = server.RegisteredSessionCount + caller.RegisteredSessionCount;
             if (sessions != 0 || _completedSessions != 2 * _cycles || _leases != 0 || _observations == 0 ||
                 _callbackDrains != _cycles || _unsubscribes != _confirmedUnsubscribes ||
+                _callbacks != _duplex || _duplex != _unsubscribes ||
+                server.AdmissionSnapshot != default || caller.AdmissionSnapshot != default ||
                 server.State != NodeState.Stopped || caller.State != NodeState.Stopped)
                 throw new Exception("Stop did not reach the idle resource baseline.");
             _last = null;
@@ -185,9 +205,9 @@ internal static class Program
             var report = new
             {
                 mode = "single-process",
-                commit = Environment.GetEnvironmentVariable("GITHUB_SHA"),
-                run = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
-                attempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
+                commit,
+                run,
+                attempt,
                 pid = Environment.ProcessId,
                 seconds = watch.Elapsed.TotalSeconds,
                 status,

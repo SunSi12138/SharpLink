@@ -572,9 +572,9 @@ jobs:
                 ;;
               soak)
                 for mode in tcp sharedmemory; do
-                  gh run download "$id" -R "$GITHUB_REPOSITORY" -n "release-soak-60m-$mode-$GITHUB_SHA" -D "artifacts/soak/$mode"
+                  gh run download "$id" -R "$GITHUB_REPOSITORY" -n "release-soak-60m-$mode-$GITHUB_SHA-$id-$attempt" -D "artifacts/soak/$mode"
                 done
-                gh run download "$id" -R "$GITHUB_REPOSITORY" -n generated-abi-dynamic-module-soak -D artifacts/soak/abi
+                gh run download "$id" -R "$GITHUB_REPOSITORY" -n "generated-abi-dynamic-module-soak-$id-$attempt" -D artifacts/soak/abi
                 if jq -e 'any(.[].jobs[]; .name=="node-24h" and .conclusion=="success")' "artifacts/runs/$kind-jobs.json"; then
                   gh run download "$id" -R "$GITHUB_REPOSITORY" -n "node-24h-$id-$attempt" -D artifacts/soak
                 fi

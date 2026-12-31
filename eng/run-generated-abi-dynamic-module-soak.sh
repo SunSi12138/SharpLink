@@ -87,4 +87,5 @@ printf 'commit=%s\nduration_seconds=%s\nrounds=%s\ntest_processes=%s\nclient_reg
   "$rounds" \
   "$((rounds * ${#framework_unload_uids[@]}))" \
   >"$OUTPUT/summary.txt"
+printf 'run=%s\nattempt=%s\n' "${GITHUB_RUN_ID:-}" "${GITHUB_RUN_ATTEMPT:-}" >>"$OUTPUT/summary.txt"
 cat "$OUTPUT/summary.txt"

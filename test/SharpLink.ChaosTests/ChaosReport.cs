@@ -63,7 +63,11 @@ internal sealed record ChaosReport(
     IReadOnlyList<string> UnobservedTaskExceptionSamples,
     IReadOnlyList<string> ClientErrors,
     IReadOnlyList<string> ServerErrors,
-    IReadOnlyList<ChaosServerStopObservation> ServerStops);
+    IReadOnlyList<ChaosServerStopObservation> ServerStops)
+{
+    public string? RunId { get; init; } = Environment.GetEnvironmentVariable("GITHUB_RUN_ID");
+    public string? RunAttempt { get; init; } = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT");
+}
 
 internal sealed record ChaosFailure(string Type, string Message, string? Details)
 {

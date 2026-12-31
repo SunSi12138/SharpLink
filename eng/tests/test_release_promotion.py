@@ -1,6 +1,7 @@
 """Offline, side-effect-free controls for rehearsal, selection and partial publication."""
 
 from io import BytesIO
+import json
 from pathlib import Path
 import re
 import runpy
@@ -291,12 +292,46 @@ class PromotionTests(unittest.TestCase):
                       duplex=3, errors=0, sessions=0, leases=0, lastUnreleased=None,
                       before=dict(rss=100), after=dict(rss=108))
         verify(report, 1, 2, SHA)
-        for change in (dict(seconds=86399), dict(mode="segmented"), dict(disconnects=0), dict(leases=1),
+        for change in (dict(seconds=86399), dict(seconds=float("inf")), dict(mode="segmented"), dict(disconnects=0), dict(leases=1),
                        dict(callbackDrains=2), dict(confirmedUnsubscribes=2), dict(leaseObservations=0),
-                       dict(lastUnreleased="plugin"), dict(sessions=1), dict(unsubscribes=0), dict(errors=1),
+                       dict(lastUnreleased="plugin"), dict(sessions=1), dict(unsubscribes=0), dict(errors=1), dict(duplex=4),
                        dict(completedSessions=5), dict(completedSessions=7)):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 verify({**report, **change}, 1, 2, SHA)
+
+    def test_every_rotation_must_be_from_the_same_run_attempt_and_process(self):
+        identity = dict(commit=SHA, run="12", attempt="3", pid=678)
+        idle = dict(Active=0, Queued=0, IdentityPartitions=0, DroppedNotifications=0)
+        report = dict(**identity, seconds=127, cycles=2, callbacks=9, confirmedUnsubscribes=9, duplex=9)
+        first = dict(**identity, cycles=1, callbackDrains=1, completedSessions=2, sessions=0, leases=0,
+                     serverAdmission=idle, callerAdmission=idle, collectibleAlive=False,
+                     seconds=63, callbacks=4, confirmedUnsubscribes=4, duplex=4,
+                     memory=dict(managed=80, rss=200, handles=51, threads=4))
+        last = {**first, **report, "callbackDrains": 2, "completedSessions": 4, "seconds": 126}
+
+        def check(*rows):
+            (self.root / "checkpoints.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+            gate["validate_checkpoints"](self.root, report)
+
+        check(first, last)
+        report["seconds"] = 86400
+        with self.assertRaises(ValueError):
+            check(first, {**last, "seconds": 86400})
+        with self.assertRaises(ValueError):
+            check(first, last)
+        report["seconds"] = 127
+        for rows in ((), (first,), (last,), (last, first), (first, first, last)):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                check(*rows)
+        for change in (dict(pid=679), dict(run="11"), dict(attempt="2"), dict(commit="f" * 40),
+                       dict(leases=1), dict(sessions=1), dict(completedSessions=2), dict(callbackDrains=1),
+                       dict(seconds=float("nan")), dict(seconds=63), dict(seconds=128),
+                       dict(collectibleAlive=True), dict(serverAdmission={**idle, "Active": 1}),
+                       dict(callerAdmission={**idle, "IdentityPartitions": 1}),
+                       dict(callbacks=10, duplex=10, confirmedUnsubscribes=10),
+                       dict(confirmedUnsubscribes=2), dict(duplex=0), dict(memory={**last["memory"], "rss": 0})):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check(first, {**last, **change})
 
     def test_three_required_hosted_soaks_cannot_be_substituted(self):
         nightly = (ROOT / ".github/workflows/nightly.yml").read_text(encoding="utf-8")
@@ -307,19 +342,28 @@ class PromotionTests(unittest.TestCase):
             directory = self.root / transport
             directory.mkdir()
             gate["write"](directory / f"release-60m-{transport}.json",
-                          dict(Transport=transport, Status="Passed", IsFinal=True, ExitCode=0, Commit=SHA,
+                          dict(Transport=transport, Status="Passed", IsFinal=True, ExitCode=0, Commit=SHA, RunId="12", RunAttempt="3",
                                Success=1, DurationSeconds=3600, ActualElapsedSeconds=3600,
                                UnexpectedFailures=0, UnobservedTaskExceptions=0))
         (self.root / "abi").mkdir()
         path = self.root / "abi/summary.txt"
-        path.write_text(f"commit={SHA}\nduration_seconds=3600\nrounds=1\ntest_processes=10\n")
-        gate["hosted_soaks"](self.root, SHA)
+        path.write_text(f"commit={SHA}\nrun=12\nattempt=3\nduration_seconds=3600\nrounds=1\ntest_processes=10\n")
+        gate["hosted_soaks"](self.root, SHA, 12, 3)
+        for run, attempt in ((11, 3), (12, 2)):
+            with self.assertRaisesRegex(ValueError, "one-hour tcp"):
+                gate["hosted_soaks"](self.root, SHA, run, attempt)
+        evidence = path.read_text()
+        for value in ("run=12", "attempt=3"):
+            path.write_text(evidence.replace(value, value + "0"))
+            with self.assertRaisesRegex(ValueError, "one-hour generated"):
+                gate["hosted_soaks"](self.root, SHA, 12, 3)
+        path.write_text(evidence)
         full = self.root / "tcp/release-60m-tcp.json"
         for substitute in ("release-10m-tcp.json", "release-tcp.json"):
             other = full.rename(full.with_name(substitute))
             with self.assertRaises(FileNotFoundError):
-                gate["hosted_soaks"](self.root, SHA)
+                gate["hosted_soaks"](self.root, SHA, 12, 3)
             other.rename(full)
         path.write_text(path.read_text().replace("3600", "3599"))
         with self.assertRaisesRegex(ValueError, "one-hour generated"):
-            gate["hosted_soaks"](self.root, SHA)
+            gate["hosted_soaks"](self.root, SHA, 12, 3)
