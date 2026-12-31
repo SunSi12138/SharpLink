@@ -228,20 +228,23 @@ public sealed class SharpLinkEmitClient : IDynamicExecution
         var response = At(state, schema.ResponseTypeIndex);
         var inputs = streams is null ? default :
             NativeStreams<object?>.Bind(schema, streams, state.Inputs[name], state);
-        return new SingleReader<object?>(Read(token));
+        // Creating the native stream captures the same monotonic deadline as
+        // generated proxies and the interpreter. It does not send a request.
+        object? value = arguments;
+        var codec = Transport(response);
+        var output = streams is null
+            ? channel.InvokeServerStreamingAsync(method, value, request, codec, metadata, token)
+            : channel.InvokeDuplexStreamingAsync(method, value, request, codec, inputs, metadata, token);
+        return new SingleReader<object?>(Read());
 
-        async IAsyncEnumerable<object?> Read([EnumeratorCancellation] CancellationToken cancellationToken)
+        async IAsyncEnumerable<object?> Read([EnumeratorCancellation] CancellationToken cancellationToken = default)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (Current != state) throw new ObjectDisposedException(nameof(SharpLinkEmitClient));
+            // A dormant enumerable owns no lease. Acquire first, then check the
+            // owner in case Dispose raced this read while another reader held it.
             state.Retain();
             try
             {
-                object? value = arguments;
-                var codec = Transport(response);
-                var output = streams is null
-                    ? channel.InvokeServerStreamingAsync(method, value, request, codec, metadata, cancellationToken)
-                    : channel.InvokeDuplexStreamingAsync(method, value, request, codec, inputs, metadata, cancellationToken);
+                ObjectDisposedException.ThrowIf(!ReferenceEquals(Volatile.Read(ref _state), state), this);
                 await foreach (var item in output.WithCancellation(cancellationToken).ConfigureAwait(false))
                     yield return Project(response, method, item);
             }

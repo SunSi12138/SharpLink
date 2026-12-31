@@ -98,8 +98,8 @@ var inputs = new Dictionary<string, IAsyncEnumerable<object?>>
     ["left"] = Items<object?>(1, 2)
 };
 var total = (int)(await sum.InvokeClientStreamingAsync(sum.CreateArguments(5), inputs, ct))!;
-await foreach (var value in join.InvokeDuplexAsync(join.CreateArguments(5), inputs, ct))
-    joined.Add((int)value!);
+var arguments = join.CreateArguments(5);
+await ReadRowsAsync(() => join.InvokeDuplexAsync(arguments, inputs, ct), static value => (int)value!);
 #else
 var inputs = new Dictionary<string, IAsyncEnumerable<ReadOnlyMemory<byte>>>
 {
@@ -108,12 +108,48 @@ var inputs = new Dictionary<string, IAsyncEnumerable<ReadOnlyMemory<byte>>>
 };
 var arguments = """{"offset":5}"""u8.ToArray();
 var total = Number(await sum.InvokeUtf8ClientStreamingAsync(arguments, inputs, ct));
-await foreach (var value in join.InvokeUtf8DuplexAsync(arguments, inputs, ct))
-    joined.Add(Number(value));
+await ReadRowsAsync(() => join.InvokeUtf8DuplexAsync(arguments, inputs, ct), Number);
 #endif
 Console.WriteLine($"{label} {total} {string.Join(',', joined)}");
 Console.WriteLine(FormattableString.Invariant(
     $"{discovery.TotalMicroseconds:R} {binding.TotalMicroseconds:R} {planning.TotalMicroseconds:R} {steady.TotalMicroseconds / 8:R}"));
+
+// The host counts exactly one Join per process, including these dormant
+// and cancelled attempts. A second dispatch or a retry fails its final check.
+async Task ReadRowsAsync<T>(Func<IAsyncEnumerable<T>> open, Func<T, int> decode)
+{
+    var output = open();
+    await using var active = output.GetAsyncEnumerator(ct);
+    await using var dormant = open().GetAsyncEnumerator(ct);
+    using var cancel = new CancellationTokenSource();
+    await using (var aborted = open().GetAsyncEnumerator(cancel.Token))
+    {
+        cancel.Cancel();
+        try
+        {
+            _ = await aborted.MoveNextAsync();
+            throw new InvalidDataException("A cancelled first read was admitted.");
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+    }
+    try
+    {
+        await using var duplicate = output.GetAsyncEnumerator(ct);
+        throw new InvalidDataException("The output admitted two readers.");
+    }
+    catch (InvalidOperationException error) when (error is not ObjectDisposedException) { }
+
+    if (!await active.MoveNextAsync()) throw new InvalidDataException("Missing duplex prefix.");
+    joined.Add(decode(active.Current));
+    plan.Dispose();
+    try
+    {
+        _ = await dormant.MoveNextAsync();
+        throw new InvalidDataException("A disposed plan admitted a dormant reader.");
+    }
+    catch (ObjectDisposedException) { }
+    while (await active.MoveNextAsync()) joined.Add(decode(active.Current));
+}
 
 static async IAsyncEnumerable<T> Items<T>(T first, T last)
 {

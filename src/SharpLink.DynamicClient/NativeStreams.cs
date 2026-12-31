@@ -6,14 +6,37 @@ using SharpLink.Sdk;
 namespace SharpLink.DynamicClient;
 
 // An async iterator by itself can start the same RPC on a second enumeration.
-internal sealed class SingleReader<T>(IAsyncEnumerable<T> source) : IAsyncEnumerable<T>
+internal sealed class SingleReader<T>(IAsyncEnumerable<T> source, DynamicExecutionPlan? owner = null) : IAsyncEnumerable<T>
 {
     private IAsyncEnumerable<T>? _source = source;
+    private DynamicExecutionPlan? _owner = owner;
 
     public IAsyncEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = default)
-        => (Interlocked.Exchange(ref _source, null)
-            ?? throw new InvalidOperationException("An RPC output stream permits one reader."))
-            .GetAsyncEnumerator(cancellationToken);
+    {
+        var output = Interlocked.Exchange(ref _source, null)
+            ?? throw new InvalidOperationException("An RPC output stream permits one reader.");
+        var plan = _owner;
+        _owner = null;
+        var reader = output.GetAsyncEnumerator(cancellationToken);
+        return plan is null ? reader : new PlanReader(reader, plan);
+    }
+
+    // Claiming an enumerator does not admit an RPC. Check at first MoveNext,
+    // then let an admitted reader finish even when its plan is disposed.
+    private sealed class PlanReader(IAsyncEnumerator<T> reader, DynamicExecutionPlan plan) : IAsyncEnumerator<T>
+    {
+        private DynamicExecutionPlan? _pending = plan;
+        public T Current => reader.Current;
+
+        public ValueTask<bool> MoveNextAsync()
+        {
+            _pending?.Check();
+            _pending = null;
+            return reader.MoveNextAsync();
+        }
+
+        public ValueTask DisposeAsync() => reader.DisposeAsync();
+    }
 }
 
 internal interface IStreamLifetime

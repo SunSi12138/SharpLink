@@ -107,6 +107,12 @@ using var other = new SharpLinkEmitClient(view);
 await other.InvokeAsync(add.Name, arguments, cancellationToken: ct);
 ```
 
+## Node 输出流的截止时间与释放
+
+静态代理、解释器和 Emit 都在创建服务端流或双工流时确定截止时间。取得枚举器只会占用唯一的读者名额，首次调用 `MoveNextAsync()` 才会启动 RPC。如果等待枚举期间预算已耗尽，首次读取返回 `DeadlineExceeded`，服务端不会收到请求。
+
+释放 `DynamicExecutionPlan` 后，尚未开始读取的流会在首次读取时抛出 `ObjectDisposedException`。已开始的流可以继续读取。双工输入失败时，已经交付的前缀仍有效，下一次读取报告错误，其他输入收到取消信号。参见[命名管道回归用例](../test/SharpLink.IntegrationTests/NodeV5DynamicOutputTests.cs)。
+
 ## 生成与回收边界
 
 - 仅接受 `SharpLinkDynamicClient` 已验证的不可变 Schema。沿用原始连接的契约指纹、路由绑定、元数据和取消策略。连接切换后仍要核对契约所有者。

@@ -118,7 +118,7 @@ public sealed class DynamicExecutionPlan : IDisposable
 
     internal void Check() => ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
-    /// <summary>Closes the plan to new calls and releases its provider.</summary>
+    /// <summary>Rejects new calls and streams awaiting their first read. Active readers can finish.</summary>
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0) _compiled?.Dispose();
@@ -157,6 +157,9 @@ public sealed class DynamicMethodPlan
         return _compiled is null ? _client : throw new InvalidOperationException("Use this plan's CLR values.");
     }
 
+    private IAsyncEnumerable<T> Output<T>(IAsyncEnumerable<T> source)
+        => _owner is null ? source : new SingleReader<T>(source, _owner);
+
     /// <summary>Gets the exact CLR type required by an emitted slot.</summary>
     public Type GetValueType(int typeIndex) => Emitted().GetValueType(typeIndex);
 
@@ -180,13 +183,13 @@ public sealed class DynamicMethodPlan
     /// <summary>Reads the single-use output of a compiled server stream.</summary>
     public IAsyncEnumerable<object?> InvokeServerStreamingAsync(ITuple? arguments = null,
         CancellationToken cancellationToken = default, SharpLinkMetadata? metadata = null)
-        => Emitted().InvokeServerStreamingAsync(Schema.Name, arguments, metadata, cancellationToken);
+        => Output(Emitted().InvokeServerStreamingAsync(Schema.Name, arguments, metadata, cancellationToken));
 
     /// <summary>Exchanges named CLR inputs and a single-use compiled output.</summary>
     public IAsyncEnumerable<object?> InvokeDuplexAsync(ITuple? arguments,
         IReadOnlyDictionary<string, IAsyncEnumerable<object?>> inputs, CancellationToken cancellationToken = default,
         SharpLinkMetadata? metadata = null)
-        => Emitted().InvokeDuplexStreamingAsync(Schema.Name, inputs, arguments, metadata, cancellationToken);
+        => Output(Emitted().InvokeDuplexStreamingAsync(Schema.Name, inputs, arguments, metadata, cancellationToken));
 
     /// <summary>Invokes an interpreted unary or one-way operation using UTF-8 JSON.</summary>
     public ValueTask<byte[]> InvokeUtf8Async(ReadOnlyMemory<byte> arguments = default,
@@ -207,13 +210,13 @@ public sealed class DynamicMethodPlan
     /// <summary>Reads one interpreted stream as UTF-8 JSON buffers.</summary>
     public IAsyncEnumerable<byte[]> InvokeUtf8ServerStreamingAsync(ReadOnlyMemory<byte> arguments = default,
         CancellationToken cancellationToken = default, SharpLinkMetadata? metadata = null)
-        => Interpreted().InvokeServerStreamingAsync(Schema.Name, arguments, metadata, cancellationToken);
+        => Output(Interpreted().InvokeServerStreamingAsync(Schema.Name, arguments, metadata, cancellationToken));
 
     /// <summary>Exchanges named UTF-8 JSON streams with the service.</summary>
     public IAsyncEnumerable<byte[]> InvokeUtf8DuplexAsync(ReadOnlyMemory<byte> arguments,
         IReadOnlyDictionary<string, IAsyncEnumerable<ReadOnlyMemory<byte>>> inputs,
         CancellationToken cancellationToken = default, SharpLinkMetadata? metadata = null)
-        => Interpreted().InvokeDuplexStreamingAsync(Schema.Name, inputs, arguments, metadata, cancellationToken);
+        => Output(Interpreted().InvokeDuplexStreamingAsync(Schema.Name, inputs, arguments, metadata, cancellationToken));
 
     /// <summary>Uploads named JSON node streams and returns the interpreted result.</summary>
     public ValueTask<JsonNode?> InvokeNodeClientStreamingAsync(JsonNode? arguments,
@@ -224,11 +227,11 @@ public sealed class DynamicMethodPlan
     /// <summary>Reads one interpreted server stream as JSON nodes.</summary>
     public IAsyncEnumerable<JsonNode?> InvokeNodeServerStreamingAsync(JsonNode? arguments = null,
         CancellationToken cancellationToken = default, SharpLinkMetadata? metadata = null)
-        => Interpreted().InvokeNodeServerStreamingAsync(Schema.Name, arguments, metadata, cancellationToken);
+        => Output(Interpreted().InvokeNodeServerStreamingAsync(Schema.Name, arguments, metadata, cancellationToken));
 
     /// <summary>Exchanges named JSON node streams with the service.</summary>
     public IAsyncEnumerable<JsonNode?> InvokeNodeDuplexAsync(JsonNode? arguments,
         IReadOnlyDictionary<string, IAsyncEnumerable<JsonNode?>> inputs,
         CancellationToken cancellationToken = default, SharpLinkMetadata? metadata = null)
-        => Interpreted().InvokeNodeDuplexStreamingAsync(Schema.Name, inputs, arguments, metadata, cancellationToken);
+        => Output(Interpreted().InvokeNodeDuplexStreamingAsync(Schema.Name, inputs, arguments, metadata, cancellationToken));
 }
