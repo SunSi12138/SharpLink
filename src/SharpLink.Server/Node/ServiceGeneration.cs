@@ -36,6 +36,7 @@ internal sealed class ServiceGeneration
     internal readonly SharpLinkGeneratedContractDescriptor Contract;
     internal readonly ISharpLinkGeneratedAssemblyManifest Manifest;
     internal readonly FrozenDictionary<long, RpcGeneratedPreparedMethod> Methods;
+    internal bool Portable => Manifest is ISharpLinkGeneratedSchemaManifest schema && schema.IsPortableContract(Contract.ContractType);
     internal readonly DrainCounter Drain = new();
 
     internal ServiceGeneration(long generation, IServiceProvider services, ModuleAssets assets, Type type,
@@ -104,10 +105,16 @@ internal sealed class ServiceGeneration
         }
     }
 
+    internal void HoldCleanup() => Interlocked.Increment(ref _leases);
+
     internal async ValueTask CloseSessionAsync(string id)
     {
-        if (_lifetime == RpcLifetime.Session && _instances.TryRemove(id, out var lazy) && lazy.IsValueCreated)
-            await (await lazy.Value.ConfigureAwait(false)).DisposeAsync().ConfigureAwait(false);
+        try
+        {
+            if (_lifetime == RpcLifetime.Session && _instances.TryRemove(id, out var lazy) && lazy.IsValueCreated)
+                await (await lazy.Value.ConfigureAwait(false)).DisposeAsync().ConfigureAwait(false);
+        }
+        finally { DropReference(); }
     }
 
     internal void Retire()

@@ -10,6 +10,7 @@
     <Project Path="src/SharpLink.DynamicClient.Emit/SharpLink.DynamicClient.Emit.csproj" />
     <Project Path="src/SharpLink.Cli/SharpLink.Cli.csproj" />
     <Project Path="test/SharpLink.DynamicClient.AotSmoke/SharpLink.DynamicClient.AotSmoke.csproj" />
+    <Project Path="samples/Quic/Quic.csproj" />
     <Project Path="samples/JsonRpc.Gateway/JsonRpc.Gateway.csproj" />
     <Project Path="samples/PeerRpc/PeerRpc.csproj" />
     <Project Path="src/SharpLink.Compression.Zstd/SharpLink.Compression.Zstd.csproj" />

@@ -81,13 +81,11 @@ public sealed partial class SharpLinkDynamicClient
     public static SharpLinkDynamicClient Create(ISharpLinkClient client, SharpLinkSchemaDocument document)
         => Create(Native(client), document);
 
-    /// <summary>Resolves a fully qualified or unambiguous short contract name using authorized discovery.</summary>
-    public static async ValueTask<SharpLinkDynamicClient> CreateAsync(ISharpLinkSchemaPeer client, string contractName,
-        CancellationToken cancellationToken = default)
+    /// <summary>Resolves a fully qualified or unique short name within an authorized catalog.</summary>
+    public static SharpLinkSchemaEntry ResolveName(IReadOnlyList<SharpLinkSchemaEntry> entries, string contractName)
     {
-        ArgumentNullException.ThrowIfNull(client);
+        ArgumentNullException.ThrowIfNull(entries);
         ArgumentException.ThrowIfNullOrWhiteSpace(contractName);
-        var entries = await client.ListSchemasAsync(cancellationToken).ConfigureAwait(false);
         // A name without a qualifier can identify both a global contract and a namespaced one.
         var suffix = contractName.Contains('.') ? null : "." + contractName;
         var matches = entries.Where(entry => entry.ContractName == contractName ||
@@ -97,7 +95,17 @@ public sealed partial class SharpLinkDynamicClient
         if (matches.Length != 1)
             throw Invalid("Ambiguous contract name. Specify its fully qualified name or contract ID.");
 
-        var entry = matches[0];
+        return matches[0];
+    }
+
+    /// <summary>Resolves a fully qualified or unambiguous short contract name using authorized discovery.</summary>
+    public static async ValueTask<SharpLinkDynamicClient> CreateAsync(ISharpLinkSchemaPeer client, string contractName,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        ArgumentException.ThrowIfNullOrWhiteSpace(contractName);
+        var entries = await client.ListSchemasAsync(cancellationToken).ConfigureAwait(false);
+        var entry = ResolveName(entries, contractName);
         var document = await client.GetSchemaAsync(entry.ContractId, cancellationToken).ConfigureAwait(false);
         if (entry.ContractId != document.Entry.ContractId || entry.ContractName != document.Entry.ContractName ||
             entry.AssemblyHash != document.Entry.AssemblyHash)

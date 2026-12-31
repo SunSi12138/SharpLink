@@ -1,20 +1,11 @@
+using Wire = SharpLink.Schema.SchemaTypeKind;
+
 namespace SharpLink.Generator;
 
 public partial class RpcGenerator
 {
     private sealed partial class SchemaBuilder
     {
-        private enum Wire
-        {
-            Bool = 1, Int32 = 2, Int64 = 3, Float64 = 4, String = 5, Bytes = 6,
-            Struct = 7, Array = 8, Nullable = 9, Arguments = 10,
-            Int8 = 11, UInt8 = 12, Int16 = 13, UInt16 = 14, UInt32 = 15, UInt64 = 16,
-            Float32 = 17, Enum = 18, Map = 19, Timestamp = 20, Uuid = 21,
-            GeneratedStruct = 22, GeneratedClass = 23, GeneratedString = 24,
-            GeneratedArray = 25, GeneratedMap = 26, GeneratedNullable = 27,
-            DotNetDateTime = 28, DotNetGuid = 29, BuiltInNullable = 30
-        }
-
         private sealed record Field(string Name, int Type, bool Nullable, uint Id = 0, bool LengthDelimited = false, bool Required = false);
         private sealed record Node(
             string Name, Wire Kind, int Element = -1, int Key = -1, bool ElementNullable = false,
@@ -58,7 +49,7 @@ public partial class RpcGenerator
                 throw new SchemaError("the schema exceeds 512 types");
 
             var depth = 1;
-            var portable = node.Portable && (int)node.Kind is >= 1 and <= 21;
+            var portable = node.Portable && node.Kind is >= Wire.Bool and <= Wire.Uuid;
             void Include(int index)
             {
                 if (index < 0)

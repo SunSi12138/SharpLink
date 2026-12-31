@@ -63,19 +63,20 @@ internal static class Compiler
         static bool IsOptional(K kind) => kind is K.Nullable or K.BuiltInNullable or K.GeneratedNullable;
     }
 
-    private static Codec Optional(Codec inner, K kind)
+    private static Codec Optional(Codec inner, WireShape shape)
     {
         var scalar = inner.ValueType.IsValueType;
         var name = scalar ? nameof(OptionalCodecs.Scalar) : inner.ImmutableResponse is null
             ? nameof(OptionalCodecs.Reference) : nameof(OptionalCodecs.Immutable);
         var factory = typeof(OptionalCodecs).GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic)!
             .MakeGenericMethod(inner.ValueType);
-        return scalar ? factory.CreateDelegate<Func<Codec, K, Codec>>()(inner, kind)
+        return scalar ? factory.CreateDelegate<Func<Codec, WireShape, Codec>>()(inner, shape)
             : factory.CreateDelegate<Func<Codec, Codec>>()(inner);
     }
 
-    internal static Codec?[] Compile(ModuleBuilder module, IReadOnlyList<SchemaTypeDescriptor> types, bool[]? included)
+    internal static Codec?[] Compile(ModuleBuilder module, SharpLinkContractSchema schema, bool[]? included)
     {
+        var types = schema.Types;
         var cache = new Codec?[types.Count];
         for (var i = 0; i < cache.Length; i++)
             if (included is null || included[i]) Resolve(i);
@@ -86,7 +87,8 @@ internal static class Compiler
             if (included is not null && !included[index])
                 throw new InvalidOperationException("Incomplete Emit type selection.");
             if (cache[index] is { } existing) return existing;
-            var t = types[index];
+            var shape = WireShape.Get(schema, index);
+            var t = shape.Descriptor;
             Codec codec = t.Kind switch
             {
                 K.Bool => new Codec<bool>(Wire.WriteBoolean, Wire.ReadBoolean, RpcGeneratedWireType.Fixed1),
@@ -102,21 +104,21 @@ internal static class Compiler
                 K.Float64 => Scalars.Floating<double>(),
                 K.DotNetDateTime => new Codec<DateTime>(Wire.WriteDateTime, Wire.ReadDateTime, RpcGeneratedWireType.Fixed8),
                 K.DotNetGuid => Scalars.Fixed<Guid>(),
-                K.Nullable or K.GeneratedNullable or K.BuiltInNullable => Optional(Resolve(t.ElementTypeIndex), t.Kind),
+                K.Nullable or K.GeneratedNullable or K.BuiltInNullable => Optional(Resolve(t.ElementTypeIndex), shape),
                 K.Map or K.GeneratedMap => Resolve(t.ElementTypeIndex).Map(
-                    Resolve(t.KeyTypeIndex), t.Kind == K.GeneratedMap, t.ElementNullable),
+                    Resolve(t.KeyTypeIndex), shape),
                 K.Timestamp => Scalars.Timestamp(),
                 K.Uuid => Scalars.Uuid(),
                 K.Enum => Resolve(t.ElementTypeIndex),
                 K.String or K.GeneratedString => Scalars.Text(t.Kind == K.GeneratedString),
                 K.Bytes => Scalars.Bytes(),
                 K.Array or K.GeneratedArray =>
-                    Resolve(t.ElementTypeIndex).Collection(t.Kind == K.GeneratedArray, t.ElementNullable),
+                    Resolve(t.ElementTypeIndex).Collection(shape),
                 K.Struct or K.Arguments or K.GeneratedClass or K.GeneratedStruct =>
                     Record(module, index, t, t.Fields!.Select(f => Resolve(f.TypeIndex)).ToArray()),
                 _ => throw new NotSupportedException()
             };
-            if (ImmutableArraySchema.Matches(types, t))
+            if (shape.IsImmutableArray)
                 codec.EnableArrayDefault();
             return cache[index] = codec;
         }

@@ -82,9 +82,10 @@ internal static class Scalars
         try
         {
             Encoding encoding = utf8 ? Utf8 : Utf16;
-            var result = encoding.GetString(payload.IsSingleSegment ? payload.FirstSpan : payload.ToArray());
-            if (utf8 && chars != result.Length) throw Wire.DataLoss("Invalid SharpPack character count.");
-            return result;
+            if (utf8 && (uint)chars > (uint)size) throw Wire.DataLoss("Invalid SharpPack character count.");
+            ReadOnlySpan<byte> bytes = payload.IsSingleSegment ? payload.FirstSpan : payload.ToArray();
+            if (utf8 && chars != encoding.GetCharCount(bytes)) throw Wire.DataLoss("Invalid SharpPack character count.");
+            return encoding.GetString(bytes);
         }
         catch (DecoderFallbackException) { throw Wire.DataLoss("Invalid encoded text."); }
     }

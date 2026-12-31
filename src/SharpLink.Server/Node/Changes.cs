@@ -114,8 +114,23 @@ public sealed class Expose
     internal FrozenSet<string> Endpoints { get; }
     internal string? Scope { get; }
 
-    private Expose(IEnumerable<string> endpoints, string? scope)
-        => (Endpoints, Scope) = (endpoints.ToFrozenSet(StringComparer.Ordinal), scope);
+    internal FrozenDictionary<string, string> MethodScopes { get; }
+    private Expose(IEnumerable<string> endpoints, string? scope, FrozenDictionary<string, string>? methods = null)
+        => (Endpoints, Scope, MethodScopes) = (endpoints.ToFrozenSet(StringComparer.Ordinal), scope,
+            methods ?? FrozenDictionary<string, string>.Empty);
+
+    /// <summary>Requires an additional scope on all overloads of the named method.</summary>
+    public Expose RequireMethodScope(string method, string scope)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(method);
+        ArgumentException.ThrowIfNullOrWhiteSpace(scope);
+        var methods = new Dictionary<string, string>(MethodScopes, StringComparer.Ordinal);
+        methods.Add(method, scope);
+        return new(Endpoints, Scope, methods.ToFrozenDictionary(StringComparer.Ordinal));
+    }
+
+    internal bool Permits(string method, SharpLinkAuthenticationContext? auth) =>
+        !MethodScopes.TryGetValue(method, out var scope) || auth?.HasScope(scope) == true;
 
     /// <summary>Restricts publication to the named local endpoints.</summary>
     public static Expose On(params string[] endpoints)
@@ -130,6 +145,6 @@ public sealed class Expose
     public Expose RequireScope(string scope)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(scope);
-        return new(Endpoints, scope);
+        return new(Endpoints, scope, MethodScopes);
     }
 }

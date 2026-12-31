@@ -198,10 +198,11 @@ public static partial class StreamingJsonSharpPackTranscoder
         var count = 0;
         while (r.Read() && r.TokenType != (map ? JsonTokenType.EndObject : JsonTokenType.EndArray))
         {
-            if (++count > RpcGeneratedCodecWire.MaximumCollectionItems)
-                throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Collection item limit exceeded.");
+            Charge(1);
+            count++;
             if (map)
             {
+                CheckLength(r.ValueSpan.Length);
                 var key = r.GetString()!;
                 if (!keys!.Add(key)) throw Invalid("Duplicate map key.");
                 WriteItem(ref r, types, t.KeyTypeIndex, framed, items);
@@ -221,11 +222,14 @@ public static partial class StreamingJsonSharpPackTranscoder
     {
         var t = types[index];
         var map = t.Kind is K.Map or K.GeneratedMap;
-        var framed = t.Kind is K.GeneratedArray or K.GeneratedMap;
+        var shape = new WireShape(types, index);
+        var framed = shape.FramesItems;
         var count = framed ? (long)input.VarUInt32() - 1 : input.Int32();
         if (count == -1) { WriteAbsentCollection(w, types, index, nullable); return; }
-        if (count < 0 || count > RpcGeneratedCodecWire.MaximumCollectionItems)
+        if (count < 0 || count > RpcGeneratedCodecWire.MaximumCollectionItems ||
+            count > input.Remaining / shape.MinimumItemBytes)
             throw Violation("Invalid collection item count.");
+        Charge((int)count);
 
         var keys = map ? new HashSet<string>(StringComparer.Ordinal) : null;
         if (map) w.WriteStartObject();
@@ -262,6 +266,7 @@ public static partial class StreamingJsonSharpPackTranscoder
         }
         var item = new ArrayBufferWriter<byte>();
         Encode(ref r, types, index, item);
+        CheckLength(item.WrittenCount);
         Int32(output, item.WrittenCount);
         output.Write(item.WrittenSpan);
     }

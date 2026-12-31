@@ -7,14 +7,14 @@ namespace SharpLink;
 // overtake the request or item that precedes it, even across different lanes.
 internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPayload)
 {
-    private sealed record Work(PeerFrame Frame, TaskCompletionSource Completion, long Started);
+    private sealed record Work(PeerFrame Frame, TaskCompletionSource Completion, long Started, CancellationToken Withdraw);
     private readonly Queue<Work>[] _lanes = [new(), new(), new(), new()];
     private readonly SemaphoreSlim _ready = new(0);
     private readonly Lock _gate = new();
     private int _bytes, _burst, _next;
     private bool _closed;
 
-    internal Task Send(PeerFrame frame)
+    internal Task Send(PeerFrame frame, CancellationToken withdraw = default)
     {
         lock (_gate)
         {
@@ -24,7 +24,7 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
             if (frame.Body.Length > maxPayload || frame.Size > available)
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
                     SharpLinkErrorDetails.ResourceExhausted.SendQueueCapacity, "Frame exceeds available send capacity.");
-            var work = new Work(frame, new(TaskCreationOptions.RunContinuationsAsynchronously), NodeTelemetry.Queued());
+            var work = new Work(frame, new(TaskCreationOptions.RunContinuationsAsynchronously), NodeTelemetry.Queued(), withdraw);
             _bytes += frame.Size;
             _lanes[frame.Lane].Enqueue(work);
             _ready.Release();
@@ -60,12 +60,17 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
                 NodeTelemetry.FinishQueue(work.Started, "send");
                 try
                 {
+                    if (work.Withdraw.IsCancellationRequested)
+                    {
+                        work.Completion.TrySetCanceled(work.Withdraw);
+                        continue;
+                    }
                     await work.Frame.FlushAsync(output, token).ConfigureAwait(false);
                     work.Completion.TrySetResult();
                 }
                 catch (Exception error)
                 {
-                    work.Completion.TrySetException(PeerSession.Unavailable(error));
+                    work.Completion.TrySetException(new RpcDeliveryException(true, error));
                     throw;
                 }
                 finally { lock (_gate) _bytes -= work.Frame.Size; }

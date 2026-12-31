@@ -5,7 +5,6 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../SharpLink.Shared/ImmutableArraySchema.cs" Link="ImmutableArraySchema.cs" />
     <ProjectReference Include="../SharpLink.DynamicClient/SharpLink.DynamicClient.csproj" />
   </ItemGroup>
 </Project>

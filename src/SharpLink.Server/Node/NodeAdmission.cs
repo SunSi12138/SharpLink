@@ -2,11 +2,12 @@ namespace SharpLink;
 
 /// <summary>Business execution quotas shared by native sessions and local gateways.</summary>
 public sealed record NodeAdmissionPolicy(int MaxCalls, int MaxCallsPerContract, int MaxCallsPerMethod,
-    int MaxCallsPerIdentity, int MaxQueue = 0)
+    int MaxCallsPerIdentity, int MaxQueue = 0, int MaxCallsPerSecond = int.MaxValue, int MaxActiveIdentities = 4096)
 {
     internal void Validate()
     {
-        if (MaxCalls < 1 || MaxCallsPerContract < 1 || MaxCallsPerMethod < 1 || MaxCallsPerIdentity < 1 || MaxQueue < 0)
+        if (MaxCalls < 1 || MaxCallsPerContract < 1 || MaxCallsPerMethod < 1 || MaxCallsPerIdentity < 1 || MaxQueue < 0 ||
+            MaxCallsPerSecond < 1 || MaxActiveIdentities < 1)
             throw new ArgumentOutOfRangeException(nameof(NodeAdmissionPolicy));
     }
 }
@@ -21,6 +22,18 @@ public sealed partial class SharpLinkNode
     private NodeAdmissionPolicy _policy;
     private long _admissionRevision, _dropped;
     private int _queued;
+    private long _windowStart;
+    private int _windowCalls;
+    private TimeSpan RateDelay()
+    {
+        if (_windowCalls == 0 || Clock.GetElapsedTime(_windowStart) >= TimeSpan.FromSeconds(1))
+        {
+            _windowStart = Clock.GetTimestamp();
+            _windowCalls = 0;
+        }
+        return _windowCalls < _policy.MaxCallsPerSecond ? Timeout.InfiniteTimeSpan :
+            TimeSpan.FromTicks(Math.Max(1, TimeSpan.TicksPerSecond - Clock.GetElapsedTime(_windowStart).Ticks));
+    }
     private TaskCompletionSource? _capacity;
 
     /// <summary>Gets the current admission policy revision.</summary>
@@ -76,18 +89,19 @@ public sealed partial class SharpLinkNode
         {
             if (_state != NodeState.Running || !_endpoints[session.EndpointName].Discoverable) return [];
             return _directory.Where(x => Visible(x.Value, session.EndpointName, session.Authentication))
-                .Select(x => x.Value.Primary[x.Key]).Select(g => (g.Contract, g.Manifest)).ToArray();
+                .Where(x => x.Value.Primary[x.Key].Contract.Methods.All(m => x.Value.Exposure.Permits(m.Name, session.Authentication)))
+                .Select(x => x.Value.Primary[x.Key]).Where(g => !session.PortableOnly || g.Portable).Select(g => (g.Contract, g.Manifest)).ToArray();
         }
     }
 
-    internal ServiceGeneration Select(PeerSession session, long contract)
+    internal (ServiceGeneration Service, Expose Exposure) Select(PeerSession session, long contract)
     {
         lock (_gate)
         {
             if (_state != NodeState.Running || !_directory.TryGetValue(contract, out var owner) ||
                 !Visible(owner, session.EndpointName, session.Authentication))
                 throw new SharpLinkException(SharpLinkErrorCode.NotFound, "The contract is unavailable.");
-            return Select(owner, contract);
+            return (Select(owner, contract), owner.Exposure);
         }
     }
 
@@ -99,7 +113,8 @@ public sealed partial class SharpLinkNode
     {
         lock (_gate) return _state == NodeState.Running && registration.Removed == null &&
             _endpoints.TryGetValue(endpoint, out var policy) && policy is { Listen: null, Dial: null, Discoverable: true } &&
-            Visible(registration, endpoint, auth);
+            Visible(registration, endpoint, auth) &&
+            registration.Primary.Values.All(item => item.Contract.Methods.All(m => registration.Exposure.Permits(m.Name, auth)));
     }
 
     internal async ValueTask<RpcServiceCall<T>> AcquireAsync<T>(RpcRegistration? registration, string endpoint,
@@ -112,10 +127,11 @@ public sealed partial class SharpLinkNode
             while (true)
             {
                 Task wait;
+                TimeSpan delay;
                 lock (_gate)
                 {
                     token.ThrowIfCancellationRequested();
-                    var lease = TryAcquire<T>(registration, endpoint, auth, contract, methodId, generation);
+                    var lease = TryAcquire<T>(registration, endpoint, auth, contract, methodId, generation, out delay);
                     if (lease != null) return lease;
                     if (!queued)
                     {
@@ -127,7 +143,8 @@ public sealed partial class SharpLinkNode
                     }
                     wait = (_capacity ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
                 }
-                await wait.WaitAsync(token).ConfigureAwait(false);
+                try { await wait.WaitAsync(delay, Clock, token).ConfigureAwait(false); }
+                catch (TimeoutException) { /* A rate window opened. Recheck all quotas and identity. */ }
             }
         }
         finally
@@ -138,7 +155,7 @@ public sealed partial class SharpLinkNode
     }
 
     private RpcServiceCall<T>? TryAcquire<T>(RpcRegistration? registration, string endpoint, SharpLinkAuthenticationContext? auth,
-        long contract, long methodId, long? generation)
+        long contract, long methodId, long? generation, out TimeSpan delay)
     {
         lock (_gate)
         {
@@ -159,20 +176,28 @@ public sealed partial class SharpLinkNode
             if (service == null || generation != null && service.Generation != generation ||
                 !service.Methods.TryGetValue(methodId, out var method))
                 throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "The method route was retired.");
+            if (owner.Exposure.MethodScopes.Count > 0 &&
+                !owner.Exposure.Permits(service.Contract.Methods.Single(m => m.MethodId == methodId).Name, auth))
+                throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Method access denied.");
             var identity = auth?.Subject ?? string.Empty;
             var key = (contract, auth?.TenantId, identity);
             var contractCalls = _byContract.GetValueOrDefault(contract);
             var identityCalls = _byIdentity.GetValueOrDefault(key);
             var methodCalls = _byMethod.GetValueOrDefault((contract, methodId));
-            if (_calls >= _policy.MaxCalls || contractCalls >= _policy.MaxCallsPerContract ||
+            delay = RateDelay();
+            var rateLimited = delay != Timeout.InfiniteTimeSpan;
+            var partitionLimited = identityCalls == 0 && _byIdentity.Count >= _policy.MaxActiveIdentities;
+            if (rateLimited || partitionLimited || _calls >= _policy.MaxCalls || contractCalls >= _policy.MaxCallsPerContract ||
                 methodCalls >= _policy.MaxCallsPerMethod || identityCalls >= _policy.MaxCallsPerIdentity)
             {
                 if (method.Descriptor.Kind == RpcMethodKind.OneWay) ++_dropped;
                 else if (_policy.MaxQueue > 0) return null;
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
-                    identityCalls >= _policy.MaxCallsPerIdentity ? SharpLinkErrorDetails.ResourceExhausted.AdmissionPartitionCapacity :
+                    rateLimited ? SharpLinkErrorDetails.ResourceExhausted.AdmissionRate :
+                    partitionLimited || identityCalls >= _policy.MaxCallsPerIdentity ? SharpLinkErrorDetails.ResourceExhausted.AdmissionPartitionCapacity :
                     SharpLinkErrorDetails.ResourceExhausted.AdmissionConcurrency, "Business capacity exhausted.");
             }
+            ++_windowCalls;
             _byMethod[(contract, methodId)] = methodCalls + 1;
             _calls++;
             _byContract[contract] = contractCalls + 1;
@@ -201,7 +226,11 @@ public sealed partial class SharpLinkNode
     internal async ValueTask CloseSessionAsync(string sessionId)
     {
         ServiceGeneration[] current;
-        lock (_gate) current = _directory.Values.Distinct().SelectMany(AllGenerations).ToArray();
-        foreach (var generation in current) await generation.CloseSessionAsync(sessionId).ConfigureAwait(false);
+        lock (_gate)
+        {
+            current = _directory.Values.Distinct().SelectMany(AllGenerations).ToArray();
+            foreach (var generation in current) generation.HoldCleanup();
+        }
+        await Task.WhenAll(current.Select(generation => generation.CloseSessionAsync(sessionId).AsTask())).ConfigureAwait(false);
     }
 }

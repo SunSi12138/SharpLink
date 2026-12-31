@@ -145,6 +145,14 @@ public sealed class MyTypeCodec : IRpcCodec<MyType>
 
 从早期版本迁移时，将 `UseSerializer`、`AddCodec<T>` 或 `UseCodecResolver` 中的 RPC 编码策略移到契约程序集的编译期声明中。
 
+## 5.0 的物理布局
+
+生成器与 Schema 组件在编译时共享 [SchemaTypeKind](../src/SharpLink.Shared/SchemaTypeKind.cs)。通过 `WireShape.Get(schema, index)` 获取节点的布局编号、实际标量宽度、可空槽、集合分帧方式和最小项大小。布局编号按 Schema 格式与种类区分，完整类型的兼容性还取决于闭合子图和方法签名。参数、字段和流元素的可空性分别记录。对非可移植类型，`SharpLinkPortableWireProfile.ValidateMethod` 会指出完整路径，例如 `Put.streams[second].element.Code`。
+
+解释器与 Emit 共用可空槽和集合计算。SharpPack 的可空 Int32 值 7 占用 `01 00 00 00 07 00 00 00`，内建布局为 `01 07 00 00 00`。无值时，SharpPack 和内建定宽槽全部清零，生成布局仅保留缺席标记。两种动态执行方式都会拒绝非零填充。每次转换最多展开 1,048,576 个集合项，嵌套数组、映射和独立分帧共享同一计数。映射键按原文比较，重复键或空引用均拒绝。
+
+可运行向量见 [WireShapeV5Tests](../test/SharpLink.UnitTests/Protocol/WireShapeV5Tests.cs) 和 [Emit 字节测试](../test/SharpLink.IntegrationTests/DynamicClientEmitV5Codecs.cs)。测试输出记录目标框架、操作系统、进程架构和 Schema 版本。跨平台验证须保留每个实际运行目标的结果。
+
 ## Codec Adapter 与 SharpPack
 
 `IRpcCodecAdapter` 用于由 Generator 生成闭合工厂，再由 Runtime Context 创建隔离 scope。用于 generated RPC 的 Adapter 实现必须声明 `[RpcCodecSemanticIdentity(high, low)]`。对一个闭合目标类型 `T`，最终 Adapter `CodecHash` 把这份显式的 Adapter semantic identity 与 `T` 的 canonical type identity 组合成一个 **opaque compatibility boundary**；通用 Adapter 路由不会遍历 `T` 的字段、属性或 DTO member graph 去猜测第三方 serializer 的 wire schema。

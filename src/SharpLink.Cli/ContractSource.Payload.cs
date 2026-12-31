@@ -24,6 +24,16 @@ internal sealed partial class ContractSource
 
     private Payload Resolve(int index, bool taggedNullableFixed = false)
     {
+        try { return ResolveCore(index, taggedNullableFixed); }
+        catch (InvalidDataException error)
+        {
+            error.Data["SchemaPath"] ??= $"types[{index}]";
+            throw;
+        }
+    }
+
+    private Payload ResolveCore(int index, bool taggedNullableFixed)
+    {
         var type = schema.Types[index];
         // The native generator inlines a fixed enum member without selecting
         // a standalone Nullable<T> codec. Its schema can still say BuiltInNullable.

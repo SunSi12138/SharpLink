@@ -291,39 +291,41 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
     private async Task StopCoreAsync(TimeSpan grace)
     {
         var deadline = RpcDeadline.Create(grace, Clock);
-        var errors = new List<Exception>();
-        try
+        PeerSession[] sessions;
+        Task[] workers;
+        Task[] retirements;
+        lock (_gate)
         {
-            await _stopping.CancelAsync().ConfigureAwait(false);
-            if (_start != null)
-                try { await _start.ConfigureAwait(false); } catch (Exception) when (_state is NodeState.Faulted or NodeState.Draining) { }
-            PeerSession[] sessions;
-            Task[] workers;
-            lock (_gate)
-            {
-                sessions = [.. _sessions.Values];
-                workers = [.. _workers, .. _connecting.Values];
-            }
-            Task[] retirements;
-            lock (_gate) retirements = [.. _retirements];
-            var drain = Task.WhenAll(sessions.Select(peer => peer.DrainAsync()).Concat(retirements));
-            foreach (var resource in _listeners.Values.Cast<IAsyncDisposable>().Concat(_dialers.Values))
-                try { await resource.DisposeAsync().ConfigureAwait(false); } catch (Exception ex) { errors.Add(ex); }
-            foreach (var worker in workers)
-                try { await worker.ConfigureAwait(false); } catch (Exception) when (_stopping.IsCancellationRequested) { }
-            try { await drain.WaitAsync(deadline.GetRemaining(Clock), Clock).ConfigureAwait(false); }
-            catch (TimeoutException) { }
-            catch (Exception ex) { errors.Add(ex); }
-            finally
-            {
-                foreach (var session in sessions) session.Abort();
-            }
-            if (errors.Count > 0) throw new AggregateException(errors);
+            sessions = [.. _sessions.Values];
+            workers = [.. _workers, .. _connecting.Values];
+            retirements = [.. _retirements];
         }
+        var stopWork = Task.WhenAll(sessions.Select(peer => peer.DrainAsync()).Concat(retirements)
+            .Append(Task.Run(() => CloseTransportsAsync(workers))));
+        // Dispose still owns the physical tail even when the observer's grace
+        // expires during an uncooperative listener or credential callback.
+        lock (_gate) _retirements.Add(stopWork);
+        try { await stopWork.WaitAsync(deadline.GetRemaining(Clock), Clock).ConfigureAwait(false); }
+        catch (TimeoutException) when (!stopWork.IsFaulted) { }
         finally
         {
+            foreach (var session in sessions) session.Abort();
             lock (_gate) if (_state != NodeState.Faulted) _state = NodeState.Stopped;
         }
+    }
+
+    private async Task CloseTransportsAsync(Task[] workers)
+    {
+        var cancelling = _stopping.CancelAsync();
+        if (_start != null)
+            try { await _start.ConfigureAwait(false); } catch (Exception) when (_stopping.IsCancellationRequested) { }
+        var errors = new List<Exception>();
+        foreach (var resource in _listeners.Values.Cast<IAsyncDisposable>().Concat(_dialers.Values))
+            try { await resource.DisposeAsync().ConfigureAwait(false); } catch (Exception ex) { errors.Add(ex); }
+        foreach (var worker in workers)
+            try { await worker.ConfigureAwait(false); } catch (Exception) when (_stopping.IsCancellationRequested) { }
+        await cancelling.ConfigureAwait(false);
+        if (errors.Count > 0) throw new AggregateException(errors);
     }
 
     /// <summary>Releases this owner and waits for outstanding cleanup.</summary>

@@ -20,6 +20,18 @@ TFM = "net10.0"
 PREFIX = f"tools/{TFM}/any/"
 REPOSITORY = "https://github.com/SunSi12138/SharpLink"
 RUNTIME_LIBS = {"SharpLink." + name for name in ("Client", "Runtime", "DynamicClient", "Schema", "Abstractions")}
+def runtime_libraries(version):
+    if int(version.split(".")[0]) < 5:
+        return RUNTIME_LIBS
+    return RUNTIME_LIBS | {"SharpLink.Server", "SharpLink.Sdk"}
+
+
+def library_package(name, version):
+    if int(version.split(".")[0]) >= 5 and name in {"SharpLink.Server", "SharpLink.Client"}:
+        return "SharpLink"
+    return name
+
+
 TOOL_LIBS = RUNTIME_LIBS | {TOOL}
 FRAMEWORK_LIBS = {"Microsoft.Extensions.DependencyInjection.Abstractions", "Microsoft.Extensions.Logging.Abstractions"}
 VERSION = ET.parse(ROOT / "Directory.Build.props").findtext(".//VersionPrefix")
@@ -105,16 +117,22 @@ def tool_payload(archive, files, version):
     target = data["runtimeTarget"]["name"]
     require(target == ".NETCoreApp,Version=v10.0", "Expected a portable net10.0 runtime target")
     assets = data["targets"][target]
-    required = {name + ".dll" for name in TOOL_LIBS | FRAMEWORK_LIBS}
+    tool_libs = runtime_libraries(version) | {TOOL}
+    required = {name + ".dll" for name in tool_libs | FRAMEWORK_LIBS}
     declared = set()
     for key, library in assets.items():
         package, _, resolved = key.partition("/")
-        if package.startswith("SharpLink."):
-            require(package in TOOL_LIBS and resolved == version, f"Unexpected SharpLink runtime identity {key}")
+        if package == "SharpLink" or package.startswith("SharpLink."):
+            if package == "SharpLink" and "SharpLink.Server" in tool_libs:
+                package = "SharpLink.Server"
+            require(package in tool_libs and resolved == version, f"Unexpected SharpLink runtime identity {key}")
         for asset in library.get("runtime", {}):
             if asset.endswith(".dll"):
                 declared.add(asset.rsplit("/", 1)[-1])
-    require(all(f"{name}/{version}" in assets for name in TOOL_LIBS) and required <= declared,
+    identities = {key.split("/")[0] for key in assets if key.endswith("/" + version)}
+    if "SharpLink" in identities:
+        identities.add("SharpLink.Server")
+    require(tool_libs <= identities and required <= declared,
             "Missing required runtime dependencies in the tool manifest")
     actual = set()
     for name in files:
@@ -179,14 +197,16 @@ def verify_libraries(path, directory, version, commit, work):
     refs.mkdir()
     analyzers.mkdir()
     with ZipFile(path) as tool:
-        for name in sorted(RUNTIME_LIBS | {"SharpLink.Sdk"}):
-            package = directory / f"{name}.{version}.nupkg"
+        runtime = runtime_libraries(version)
+        for name in sorted(runtime | {"SharpLink.Sdk"}):
+            package_id = library_package(name, version)
+            package = directory / f"{package_id}.{version}.nupkg"
             require(package.is_file() and not package.is_symlink(), f"Missing library package {name}")
             with ZipFile(package) as library:
-                files, _ = identity(library, name, version, commit)
+                files, _ = identity(library, package_id, version, commit)
                 dll = name + ".dll"
                 data = library.read(f"lib/{TFM}/{dll}")
-                if name in RUNTIME_LIBS:
+                if name in runtime:
                     require(tool.read(PREFIX + dll) == data, f"Bundled {dll} differs from the library batch")
                 if name in {"SharpLink.Abstractions", "SharpLink.Sdk"}:
                     (refs / dll).write_bytes(data)
@@ -356,11 +376,11 @@ def offline_roundtrip(work, path, version):
     require(all(token in text for token in ("class TinyDto", "class OrderDto", "class BulkDto", "enum State : ulong",
                                             "Complete = 18446744073709551615,")), "Incomplete generated DTOs or enum")
     require(build(consumer) == original, "Pulled contract changed the generated assembly identity")
-    run(cli, "pull", "--schema", schema, "--output", source, expect=1)
+    run(cli, "pull", "--schema", schema, "--output", source, expect=5)
     invalid = json.loads(schema.read_bytes())
     invalid["assemblyName"] = "Offline.Contracts\n#error invalid"
     schema.write_text(json.dumps(invalid), encoding="utf-8")
-    run(cli, "pull", "--schema", schema, "--output", source, "--force", expect=1)
+    run(cli, "pull", "--schema", schema, "--output", source, "--force", expect=2)
     require(source.read_text(encoding="utf-8") == text, "A rejected pull modified the previous output")
     return original
 

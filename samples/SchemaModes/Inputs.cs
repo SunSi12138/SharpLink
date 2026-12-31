@@ -1,6 +1,6 @@
 using System.Text;
 using SharpLink.Abstractions;
-using SharpLink.Client;
+using SharpLink;
 
 namespace SchemaModes;
 
@@ -9,9 +9,9 @@ internal static class Connection
     internal static readonly byte[] Token = Encoding.UTF8.GetBytes(
         Environment.GetEnvironmentVariable("SCHEMA_MODES_TOKEN") ?? throw new InvalidOperationException("Missing token."));
 
-    internal static SharpLinkClientBuilder Client(int port) =>
-        SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", port).UseRequestTimeout()
-            .UseAuthenticator(SharpLinkAuthenticator.CreateClient(static _ =>
+    internal static SharpLinkNodeBuilder Client(int port) =>
+        SharpLinkNode.CreateBuilder().DialTcp("store", "127.0.0.1", port)
+            .UseCredentials("store", SharpLinkAuthenticator.CreateClient(static _ =>
                 ValueTask.FromResult<ReadOnlyMemory<byte>>(Token)));
 }
 

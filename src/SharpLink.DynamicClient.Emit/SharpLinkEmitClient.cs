@@ -121,7 +121,7 @@ public sealed class SharpLinkEmitClient : IDynamicExecution
                     AssemblyBuilderAccess.Run);
             if (!assembly.IsCollectible || AssemblyLoadContext.GetLoadContext(assembly.ManifestModule.Assembly) != context)
                 throw new PlatformNotSupportedException("The runtime did not place the DTO assembly in its collectible context.");
-            var codecs = Compiler.Compile(assembly.DefineDynamicModule("Dtos"), schema.Types, included);
+            var codecs = Compiler.Compile(assembly.DefineDynamicModule("Dtos"), schema, included);
             _state = new State(client, context, codecs, methods);
         }
         catch

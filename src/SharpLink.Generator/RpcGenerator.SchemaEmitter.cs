@@ -1,5 +1,6 @@
 using System.IO;
 using System.Text.Json;
+using Wire = SharpLink.Schema.SchemaTypeKind;
 
 namespace SharpLink.Generator;
 

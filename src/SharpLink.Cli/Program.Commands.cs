@@ -4,7 +4,6 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using SharpLink.Abstractions;
-using SharpLink.Client;
 using SharpLink.DynamicClient;
 using SharpLink.Schema;
 
@@ -13,10 +12,10 @@ namespace SharpLink.Cli;
 internal static partial class Program
 {
     private static async Task RunConnectedAsync(
-        ISharpLinkClient client, Options options, TextWriter output, CancellationToken ct)
+        ISharpLinkSchemaPeer client, Options options, TextWriter output, TextWriter error, CancellationToken ct)
     {
-        if (!options.Assembly && long.TryParse(options.Contract, NumberStyles.AllowLeadingSign,
-            CultureInfo.InvariantCulture, out var id) && id != 0)
+        if (long.TryParse(options.Contract, NumberStyles.AllowLeadingSign,
+            CultureInfo.InvariantCulture, out var id) && id != 0 && !options.Assembly)
         {
             var direct = await client.GetSchemaAsync(id, ct);
             if (direct.Entry.ContractId != id)
@@ -46,11 +45,10 @@ internal static partial class Program
             return;
         }
 
-        var matches = entries.Where(e => e.ContractName == options.Contract ||
-            e.ContractId.ToString(CultureInfo.InvariantCulture) == options.Contract).ToArray();
-        if (matches.Length != 1)
-            throw new InvalidDataException("Expected exactly one visible contract matching the name or ID.");
-        var selected = matches[0];
+        var selected = id == 0
+            ? SharpLinkDynamicClient.ResolveName(entries, options.Contract!)
+            : entries.SingleOrDefault(e => e.ContractId == id)
+                ?? throw new SharpLinkException(SharpLinkErrorCode.NotFound, "No visible contract with this ID.");
         if (options.Assembly)
         {
             var assembly = new ContractSource.AssemblySource(selected.AssemblyHash);
@@ -67,9 +65,11 @@ internal static partial class Program
 
         async Task ConsumeAsync(SharpLinkSchemaDocument document)
         {
+            if (options.Verbose)
+                await error.WriteLineAsync($"Contract {document.Entry.ContractId} owner {document.Entry.AssemblyHash}");
             if (options.Command == "call")
             {
-                await InvokeAsync(SharpLinkDynamicClient.Create(client, document), options, output, ct);
+                await InvokeAsync(SharpLinkDynamicClient.Create(client, document), options, output, error, ct);
                 return;
             }
             var schema = Decode(document);
@@ -79,7 +79,7 @@ internal static partial class Program
     }
 
     private static async Task<SharpLinkSchemaDocument> FetchAsync(
-        ISharpLinkClient client, SharpLinkSchemaEntry entry, CancellationToken ct)
+        ISharpLinkSchemaPeer client, SharpLinkSchemaEntry entry, CancellationToken ct)
     {
         var document = await client.GetSchemaAsync(entry.ContractId, ct);
         if (document.Entry != entry)
@@ -98,7 +98,7 @@ internal static partial class Program
     }
 
     private static async Task InvokeAsync(
-        SharpLinkDynamicClient client, Options options, TextWriter output, CancellationToken ct)
+        SharpLinkDynamicClient client, Options options, TextWriter output, TextWriter error, CancellationToken ct)
     {
         if (options.PortableOnly)
             SharpLinkPortableWireProfile.Validate(client.Schema);
@@ -107,6 +107,7 @@ internal static partial class Program
         if (candidates.Length != 1)
             throw new UsageException("Unknown method.");
         var method = candidates[0];
+        if (options.Verbose) await error.WriteLineAsync($"Method {method.MethodId} shape {method.Kind}");
         var input = method.Streams is { Count: > 0 };
         var streaming = method.Kind is SchemaMethodKind.ServerStream or SchemaMethodKind.Duplex ||
             method.HasStreamResponse;
@@ -139,11 +140,36 @@ internal static partial class Program
             return;
         }
 
-        var responses = input
-            ? client.InvokeDuplexStreamingAsync(name, streams, arguments, cancellationToken: ct)
-            : client.InvokeServerStreamingAsync(name, arguments, cancellationToken: ct);
-        await foreach (var bytes in responses.WithCancellation(ct))
-            await output.WriteLineAsync(Encoding.UTF8.GetString(bytes).AsMemory(), ct);
+        long count = 0;
+        var exit = 0;
+        try
+        {
+            var responses = input
+                ? client.InvokeDuplexStreamingAsync(name, streams, arguments, cancellationToken: ct)
+                : client.InvokeServerStreamingAsync(name, arguments, cancellationToken: ct);
+            await foreach (var bytes in responses.WithCancellation(ct))
+            {
+                var item = $$$"""{"type":"item","seq":{{{count.ToString(CultureInfo.InvariantCulture)}}},"data":{{{Encoding.UTF8.GetString(bytes)}}}}""";
+                await output.WriteLineAsync(item.AsMemory(), ct);
+                count++;
+            }
+        }
+        catch (Exception failure)
+        {
+            exit = ExitCode(failure, CancellationToken.None);
+            throw;
+        }
+        finally
+        {
+            // Write one terminal record even when the producer or the caller cancels.
+            var status = exit switch
+            {
+                0 => "ok",
+                6 => "cancelled",
+                _ => "error"
+            };
+            await output.WriteLineAsync($$$"""{"type":"terminal","count":{{{count.ToString(CultureInfo.InvariantCulture)}}},"status":"{{{status}}}"}""");
+        }
     }
 
     private static async IAsyncEnumerable<ReadOnlyMemory<byte>> Values(

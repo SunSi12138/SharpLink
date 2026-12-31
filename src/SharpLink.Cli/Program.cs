@@ -2,10 +2,8 @@ using System.Globalization;
 using System.Net;
 using System.Net.Security;
 using System.Text;
-using System.Text.Encodings.Web;
+using System.Text.Json;
 using SharpLink.Abstractions;
-using SharpLink.Client;
-using SharpLink.DynamicClient;
 using SharpLink.Schema;
 
 namespace SharpLink.Cli;
@@ -13,13 +11,14 @@ namespace SharpLink.Cli;
 internal static partial class Program
 {
     private const string Usage = """
-        sharplink list <ip:port>
-        sharplink get <ip:port> <contract> [--output schema.json]
-        sharplink pull <ip:port> <contract> [--assembly] [--output Contracts.cs]
+        sharplink list <host:port>
+        sharplink get <host:port> <contract> [--output schema.json]
+        sharplink pull <host:port> <contract> [--assembly] [--output Contracts.cs]
         sharplink pull --schema schema.json [--output Contract.cs]
-        sharplink call <ip:port> <contract> <method> [--json JSON] [--streams JSON]
+        sharplink call <host:port> <contract> <method> [--json JSON] [--streams JSON]
 
-        Use a fully qualified contract name or decimal contract ID.
+        Use a fully qualified or unique short contract name or a decimal contract ID.
+        --verbose reports endpoint, selection and method shape on stderr.
         Network options include --auth-env NAME and --tls HOSTNAME.
         --portable-only requires a PortableOnly handshake for list, get, pull or call.
         --assembly pulls and verifies the full visible contract assembly.
@@ -53,9 +52,12 @@ internal static partial class Program
             await output.WriteLineAsync(Usage);
             return 0;
         }
+        var connecting = false;
+        var offline = false;
         try
         {
             var options = Options.Parse(args);
+            offline = options.SchemaFile is not null;
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(options.Timeout));
             timeout.Token.ThrowIfCancellationRequested();
@@ -66,9 +68,13 @@ internal static partial class Program
             }
             else
             {
-                await using var client = Connect(options);
-                await client.ConnectAsync(timeout.Token);
-                await RunConnectedAsync(client, options, output, timeout.Token);
+                await using var node = Connect(options);
+                connecting = true;
+                if (options.Verbose) await error.WriteLineAsync($"Endpoint {options.Endpoint}");
+                await node.StartAsync(timeout.Token);
+                await using var session = await node.OpenSessionAsync("target", timeout.Token);
+                connecting = false;
+                await RunConnectedAsync(session, options, output, error, timeout.Token);
             }
             return 0;
         }
@@ -78,44 +84,75 @@ internal static partial class Program
             await error.WriteLineAsync(Usage);
             return 2;
         }
-        catch (OperationCanceledException)
-        {
-            await error.WriteLineAsync(cancellationToken.IsCancellationRequested ? "Cancelled." : "Timed out.");
-            return cancellationToken.IsCancellationRequested ? 130 : 1;
-        }
-        catch (SharpLinkException ex)
-        {
-            await error.WriteLineAsync($"SharpLink request failed ({ex.Code}).");
-            return 1;
-        }
         catch (Exception ex)
         {
-            await error.WriteLineAsync(JavaScriptEncoder.Default.Encode(ex.Message));
-            return 1;
+            var code = ExitCode(ex, cancellationToken, connecting, offline);
+            var message = code switch
+            {
+                2 => "Invalid input or unsupported schema.",
+                3 => "Endpoint unavailable.",
+                4 => "Request rejected.",
+                5 => "Execution or output failed.",
+                6 => "Timed out.",
+                _ => "Cancelled."
+            };
+            if (ex is SharpLinkException rpc && Enum.IsDefined(rpc.Code))
+                message += $" ({rpc.Code})";
+            if (ex.Data["SchemaPath"] is string path)
+                message += $" Check {path}.";
+            // Transport, JSON and file exceptions may contain secrets, peer text or local paths.
+            await error.WriteLineAsync(message);
+            return code;
         }
     }
 
-    private static ISharpLinkClient Connect(Options options)
+    private static int ExitCode(Exception error, CancellationToken token, bool connecting = false, bool offline = false)
     {
-        var builder = SharpLinkClientBuilder.Create().UseRequestTimeout(TimeSpan.FromSeconds(options.Timeout));
-        if (options.PortableOnly)
-            builder.UseProtocol(static protocol => protocol.RequirePortableWireProfile = true);
+        if (token.IsCancellationRequested) return 130;
+        if (error is OperationCanceledException or TimeoutException ||
+            error is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded }) return 6;
+        if (error is JsonException or UsageException or InvalidDataException or FileNotFoundException ||
+            offline && error is SharpLinkException) return 2;
+        if (error is SharpLinkException rpc)
+        {
+            return rpc.Code switch
+            {
+                SharpLinkErrorCode.InvalidArgument or SharpLinkErrorCode.OutOfRange => 2,
+                SharpLinkErrorCode.AuthenticationExpired or SharpLinkErrorCode.AuthenticationRejected or
+                    SharpLinkErrorCode.AuthorizationDenied or SharpLinkErrorCode.PermissionDenied or
+                    SharpLinkErrorCode.NotFound or SharpLinkErrorCode.Unimplemented or
+                    SharpLinkErrorCode.FailedPrecondition or SharpLinkErrorCode.ProtocolViolation => 4,
+                SharpLinkErrorCode.Unavailable or SharpLinkErrorCode.ConnectionClosed or
+                    SharpLinkErrorCode.HeartbeatTimeout => 3,
+                _ => 5
+            };
+        }
+        return connecting ? 3 : 5;
+    }
+
+    private static SharpLinkNode Connect(Options options)
+    {
         var endpoint = options.Endpoint!;
-        var ip = endpoint.Address.ToString();
-        var port = endpoint.Port;
-        if (options.TlsHost is { } host)
-            builder.UseTcp(ip, port, new SslClientAuthenticationOptions { TargetHost = host });
-        else
-            builder.UseTcp(ip, port);
+        var builder = SharpLinkNode.CreateBuilder()
+            .UseGeneratedManifests([])
+            .UseLimits(new NodeLimits
+            {
+                HandshakeTimeout = TimeSpan.FromSeconds(options.Timeout),
+                CallTimeout = TimeSpan.FromSeconds(options.Timeout)
+            })
+            .DialTcp("target", endpoint.Host, endpoint.Port, options.TlsHost is { } host
+                ? new SslClientAuthenticationOptions { TargetHost = host } : null);
+        if (options.PortableOnly) builder.RequirePortableWireProfile("target");
         if (options.AuthEnv is { } variable)
         {
             var value = Environment.GetEnvironmentVariable(variable);
             if (string.IsNullOrEmpty(value))
                 throw new UsageException("The specified authentication environment variable is empty or unset.");
             ReadOnlyMemory<byte> bytes = Encoding.UTF8.GetBytes(value);
-            builder.UseAuthenticator(SharpLinkAuthenticator.CreateClient(_ => ValueTask.FromResult(bytes)));
+            builder.UseCredentials("target", SharpLinkAuthenticator.CreateClient(_ => ValueTask.FromResult(bytes)));
         }
-        return builder.BuildSchemaOnlyClient();
+        else builder.AllowAnonymous("target");
+        return builder.Build();
     }
 
     private static async Task<SharpLinkContractSchema> ReadSchemaAsync(string path, CancellationToken ct)
@@ -157,9 +194,9 @@ internal static partial class Program
     private sealed class UsageException(string message) : Exception(message);
 
     private sealed record Options(
-        string Command, IPEndPoint? Endpoint, string? Contract, string? Method, string? SchemaFile,
+        string Command, DnsEndPoint? Endpoint, string? Contract, string? Method, string? SchemaFile,
         string? Output, bool Force, bool Assembly, bool PortableOnly, string? AuthEnv, string? TlsHost,
-        string? Json, string? Streams, int Timeout)
+        string? Json, string? Streams, int Timeout, bool Verbose)
     {
         public static Options Parse(string[] args)
         {
@@ -173,7 +210,7 @@ internal static partial class Program
                     positional.Add(arg);
                     continue;
                 }
-                var flag = arg is "--force" or "--assembly" or "--portable-only";
+                var flag = arg is "--force" or "--assembly" or "--portable-only" or "--verbose";
                 if ((!flag && (arg is not ("--schema" or "--auth-env" or "--tls" or "--output" or
                         "--json" or "--streams" or "--timeout") || ++i >= args.Length ||
                         string.IsNullOrWhiteSpace(args[i]) || args[i].StartsWith("--", StringComparison.Ordinal))) ||
@@ -193,7 +230,7 @@ internal static partial class Program
                 _ => -1
             };
             var timeout = 30;
-            IPEndPoint? endpoint = null;
+            DnsEndPoint? endpoint = null;
             if (positional.Count != expected ||
                 (offline is not null && (command != "pull" || portableOnly ||
                     values.ContainsKey("--auth-env") || values.ContainsKey("--tls"))) ||
@@ -201,7 +238,7 @@ internal static partial class Program
                 (values.ContainsKey("--force") && !values.ContainsKey("--output")) ||
                 (values.ContainsKey("--output") && command is not ("pull" or "get")) ||
                 (command != "call" && (values.ContainsKey("--json") || values.ContainsKey("--streams"))) ||
-                (offline is null && (!IPEndPoint.TryParse(positional[1], out endpoint) || endpoint.Port == 0)) ||
+                (offline is null && (endpoint = ParseEndpoint(positional[1])) is null) ||
                 (values.TryGetValue("--timeout", out var seconds) &&
                     (!int.TryParse(seconds, NumberStyles.None, CultureInfo.InvariantCulture, out timeout) ||
                     timeout is < 1 or > 86400)))
@@ -211,7 +248,18 @@ internal static partial class Program
                 offline, values.GetValueOrDefault("--output"), values.ContainsKey("--force"),
                 values.ContainsKey("--assembly"), portableOnly, values.GetValueOrDefault("--auth-env"),
                 values.GetValueOrDefault("--tls"), values.GetValueOrDefault("--json"),
-                values.GetValueOrDefault("--streams"), timeout);
+                values.GetValueOrDefault("--streams"), timeout, values.ContainsKey("--verbose"));
+        }
+
+        private static DnsEndPoint? ParseEndpoint(string address)
+        {
+            if (IPEndPoint.TryParse(address, out var ip) && ip.Port != 0)
+                return new DnsEndPoint(ip.Address.ToString(), ip.Port);
+            var split = address.LastIndexOf(':');
+            if (split < 1 || !ushort.TryParse(address.AsSpan(split + 1), NumberStyles.None,
+                CultureInfo.InvariantCulture, out var port) || port == 0) return null;
+            var name = address[..split];
+            return Uri.CheckHostName(name) == UriHostNameType.Dns ? new DnsEndPoint(name, port) : null;
         }
     }
 }

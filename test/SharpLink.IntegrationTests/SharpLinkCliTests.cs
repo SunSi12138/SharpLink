@@ -245,9 +245,9 @@ public sealed class SharpLinkCliTests
             await Command(args, guard.Token);
             var expected = ContractSource.Generate(schema);
             Check(await File.ReadAllTextAsync(output, guard.Token) == expected);
-            await Command(args, guard.Token, 1);
+            await Command(args, guard.Token, 5);
             await File.WriteAllTextAsync(input, "{}", guard.Token);
-            await Command([.. args, "--force"], guard.Token, 1);
+            await Command([.. args, "--force"], guard.Token, 2);
             Check(await File.ReadAllTextAsync(output, guard.Token) == expected);
             Check(folder.GetFiles().Length == 2);
             await Command(["pull", "--schema", input, "--json", "null"], guard.Token, 2);
@@ -276,26 +276,19 @@ public sealed class SharpLinkCliTests
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var gateway = new JsonGateway();
-        var builder = SharpLinkServerBuilder.Create()
-            .DisableAutomaticServiceRegistration()
-            .ReplaceService<ICliCalculator>(new CliCalculator())
-            .ReplaceService<IJsonGateway>(gateway)
-            .UseProtocol(options => options.RequirePortableWireProfile = portableOnly)
-            .RequireAuthentication()
-            .UseAuthenticator(SharpLinkAuthenticator.CreateServer(static (request, _) =>
+        var builder = SharpLinkNode.CreateBuilder()
+            .ListenTcp("cli", IPAddress.Loopback, 0)
+            .AllowDiscovery("cli")
+            .Authenticate("cli", SharpLinkAuthenticator.CreateServer(static (request, _) =>
                 ValueTask.FromResult(request.Payload.Span.SequenceEqual("cli-test"u8)
                     ? SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext("cli"))
-                    : SharpLinkAuthenticationResult.Reject())))
-            .EnableSchemaIntrospection(options =>
-            {
-                options.Allow<ICliCalculator>();
-                options.Allow<IJsonGateway>();
-                options.Authorize = identity => identity.Subject == "cli";
-            })
-            .UseTcp(0);
-        var endpoint = builder.Transport!.LocalEndPoint!.ToString()!;
+                    : SharpLinkAuthenticationResult.Reject())));
+        if (portableOnly) builder.RequirePortableWireProfile("cli");
         await using var server = builder.Build();
+        await using var calculator = await server.CreateServiceAsync<ICliCalculator>(new CliCalculator(), Expose.On("cli"));
+        await using var jsonApi = await server.CreateServiceAsync<IJsonGateway>(gateway, Expose.On("cli"));
         await server.StartAsync(guard.Token);
+        var endpoint = server.GetLocalEndPoint("cli")!.ToString()!;
         var variable = "SHARPLINK_TEST_" + Guid.NewGuid().ToString("N");
         Environment.SetEnvironmentVariable(variable, "cli-test");
         try
@@ -303,14 +296,15 @@ public sealed class SharpLinkCliTests
             string[] auth = ["--auth-env", variable];
             if (portableOnly)
             {
-                // The identical authenticated client without the flag cannot pass this listener's handshake.
-                await Command(["list", endpoint, .. auth], guard.Token, 1);
+                // The listener's profile also restricts a client which only advertises support.
+                var enforced = await Command(["list", endpoint, .. auth], guard.Token);
+                Check(!enforced.Contains(nameof(IJsonGateway), StringComparison.Ordinal));
                 auth = [.. auth, "--portable-only"];
             }
             var contract = typeof(ICliCalculator).FullName!;
             var listing = await Command(["list", endpoint, .. auth], guard.Token);
             using var json = JsonDocument.Parse(listing);
-            Check(json.RootElement.GetArrayLength() == 2);
+            Check(json.RootElement.GetArrayLength() == (portableOnly ? 1 : 2));
             var entry = json.RootElement.EnumerateArray().Single(e => e.GetProperty("contractName").GetString() == contract);
             var id = entry.GetProperty("contractId").GetString()!;
             var document = await Command(["get", endpoint, id, .. auth], guard.Token);
@@ -323,13 +317,13 @@ public sealed class SharpLinkCliTests
                 """{"state":18446744073709551615}""", .. auth], guard.Token);
             Check(state.Trim() == "18446744073709551615");
             // This test assembly includes other, deliberately undisclosed contracts.
-            await Command(["pull", endpoint, contract, "--assembly", .. auth], guard.Token, 1);
+            await Command(["pull", endpoint, contract, "--assembly", .. auth], guard.Token, 2);
             var sum = await Command(["call", endpoint, contract, "AddAsync", "--json", "[19,23]", .. auth], guard.Token);
             Check(sum.Trim() == "42");
 
             // AddAsync itself is portable but LabelAsync in the same contract uses a generated CLR string.
             var mixed = await Command(["call", endpoint, typeof(IJsonGateway).FullName!, "AddAsync", "--json",
-                "[19,23]", .. auth], guard.Token, portableOnly ? 1 : 0);
+                "[19,23]", .. auth], guard.Token, portableOnly ? 4 : 0);
             Check(gateway.AddCalls == (portableOnly ? 0 : 1));
             if (!portableOnly) Check(mixed.Trim() == "42");
             var streamed = await Command(["call", endpoint, contract, "SumAsync", "--json", "[2]",
@@ -337,7 +331,14 @@ public sealed class SharpLinkCliTests
             Check(streamed.Trim() == "42");
             var repeated = await Command(["call", endpoint, contract, "RepeatAsync", "--streams",
                 """{"rows":[17,25]}""", .. auth], guard.Token);
-            Check(repeated.Trim().ReplaceLineEndings("\n") == "17\n25");
+            Check(repeated.Trim().ReplaceLineEndings("\n") == """
+                {"type":"item","seq":0,"data":17}
+                {"type":"item","seq":1,"data":25}
+                {"type":"terminal","count":2,"status":"ok"}
+                """);
+            await Command(["get", endpoint, "IMissing", .. auth], guard.Token, 4);
+            await Command(["call", endpoint, nameof(ICliCalculator), "SumAsync", "--json", "[2]",
+                "--streams", """{"unknown":[1]}""", .. auth], guard.Token, 2);
         }
         finally
         {

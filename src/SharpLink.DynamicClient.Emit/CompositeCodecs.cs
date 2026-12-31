@@ -1,6 +1,6 @@
 using System.Buffers;
 using SharpLink.Abstractions.Generated;
-using K = SharpLink.Schema.SchemaTypeKind;
+using SharpLink.Schema;
 using Wire = SharpLink.Abstractions.Generated.RpcGeneratedCodecWire;
 
 namespace SharpLink.DynamicClient.Emit;
@@ -13,8 +13,10 @@ public readonly record struct EmitImmutableArray(Array? Items);
 
 internal sealed partial class Codec<T>
 {
-    internal override Codec Map(Codec key, bool framed, bool nullable)
+    internal override Codec Map(Codec key, WireShape shape)
     {
+        var framed = shape.FramesItems;
+        var nullable = shape.Descriptor.ElementNullable;
         var keys = new Edge<string?>((Codec<string?>)key, new(0, "", 0, IsLengthDelimited: framed));
         var values = new Edge<T>(this, new(0, "", 0, IsNullable: nullable, IsLengthDelimited: framed));
         return new Codec<Dictionary<string, T>?>(Encode, Decode);
@@ -42,8 +44,7 @@ internal sealed partial class Codec<T>
             int count = framed ? Wire.ReadCollectionCount(ref input) : Wire.ReadUnmanaged<int>(ref input);
             if (framed) RequireCanonical((uint)(count + 1), input.Consumed - start);
             if (count == -1) return null;
-            // Empty string, minimum one-byte value and (for generated maps) two lengths.
-            if ((uint)count > Wire.MaximumCollectionItems || count > input.Remaining / (framed ? 13 : 5))
+            if ((uint)count > Wire.MaximumCollectionItems || count > input.Remaining / shape.MinimumItemBytes)
                 throw Wire.DataLoss("Invalid map count.");
             Charge(count);
             var result = new Dictionary<string, T>(count, StringComparer.Ordinal);
@@ -89,21 +90,12 @@ internal static class OptionalCodecs
         { Optional = true };
     }
 
-    internal static Codec Scalar<T>(Codec inner, K kind) where T : struct
+    internal static Codec Scalar<T>(Codec inner, WireShape shape) where T : struct
     {
         var item = (Codec<T>)inner;
-        var width = item.WireType switch
-        {
-            RpcGeneratedWireType.Fixed1 => 1,
-            RpcGeneratedWireType.Fixed2 => 2,
-            RpcGeneratedWireType.Fixed4 => 4,
-            RpcGeneratedWireType.Fixed8 => 8,
-            RpcGeneratedWireType.Fixed16 => 16,
-            _ => throw new NotSupportedException("Expected a fixed-width scalar.")
-        };
-        var prefix = kind == K.Nullable ? (width == 16 ? 4 : width) : 1;
-        var absent = kind == K.GeneratedNullable ? 0 : width;
-        var triState = kind == K.BuiltInNullable && typeof(T) == typeof(bool);
+        var prefix = shape.MarkerBytes;
+        var absent = shape.AbsentPayloadBytes;
+        var triState = shape.IsTriStateBoolean;
         return new Codec<T?>(Write, Read, item.WireType)
         {
             Optional = true,

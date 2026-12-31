@@ -1,0 +1,47 @@
+{
+  "published": "4.1.0",
+  "candidate": "5.0.0",
+  "changes": {
+    "SharpLink.Abstractions": {
+      "SharpLink.Abstractions.Generated.SharpLinkGeneratedAssemblyManifestAttribute": {
+        "removed": [
+          "public SharpLinkGeneratedAssemblyManifestAttribute([System.Diagnostics.CodeAnalysis.DynamicallyAccessedMembers(System.Diagnostics.CodeAnalysis.DynamicallyAccessedMemberTypes.PublicParameterlessConstructor)] System.Type manifestType, int apiVersion, int protocolVersion, string generatorVersion, string abiIdentity) { }"
+        ],
+        "added": [
+          "public SharpLinkGeneratedAssemblyManifestAttribute([System.Diagnostics.CodeAnalysis.DynamicallyAccessedMembers(System.Diagnostics.CodeAnalysis.DynamicallyAccessedMemberTypes.PublicParameterlessConstructor)] System.Type manifestType, int apiVersion, int protocolVersion, string generatorVersion, string abiIdentity, int schemaVersion) { }",
+          "public int SchemaVersion { get; }"
+        ]
+      },
+      "SharpLink.Abstractions.Generated.SharpLinkGeneratedManifestVersions": {
+        "removed": [
+          "public const string AbiIdentity = \"sharplink-4.0-api6-route64-schema-v1\";",
+          "public const int Api = 6;",
+          "public const int Protocol = 3;"
+        ],
+        "added": [
+          "public const string AbiIdentity = \"sharplink-5.0-api7-protocol4-schema-v1\";",
+          "public const int Api = 7;",
+          "public const ushort MinimumCompatibleMinor = 0;",
+          "public const int Protocol = 4;",
+          "public const ushort ProtocolMinor = 0;",
+          "public const int Schema = 1;"
+        ]
+      }
+    },
+    "SharpLink.DynamicClient.Emit": {
+      "SharpLink.DynamicClient.Emit.SharpLinkEmitClient": {
+        "removed": [
+          "public sealed class SharpLinkEmitClient : System.IDisposable"
+        ],
+        "added": [
+          "public sealed class SharpLinkEmitClient : SharpLink.DynamicClient.IDynamicExecution, System.IDisposable",
+          "public SharpLink.DynamicClient.DynamicMethodPlan BindMethod(string name) { }",
+          "public System.Type GetValueType(int typeIndex) { }",
+          "public System.Threading.Tasks.ValueTask<object?> InvokeClientStreamingAsync(string methodName, System.Collections.Generic.IReadOnlyDictionary<string, System.Collections.Generic.IAsyncEnumerable<object?>> streams, System.Runtime.CompilerServices.ITuple? arguments = null, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default) { }",
+          "public System.Collections.Generic.IAsyncEnumerable<object?> InvokeDuplexStreamingAsync(string methodName, System.Collections.Generic.IReadOnlyDictionary<string, System.Collections.Generic.IAsyncEnumerable<object?>> streams, System.Runtime.CompilerServices.ITuple? arguments = null, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default) { }",
+          "public System.Collections.Generic.IAsyncEnumerable<object?> InvokeServerStreamingAsync(string methodName, System.Runtime.CompilerServices.ITuple? arguments = null, SharpLink.Sdk.SharpLinkMetadata? metadata = null, System.Threading.CancellationToken cancellationToken = default) { }"
+        ]
+      }
+    }
+  }
+}

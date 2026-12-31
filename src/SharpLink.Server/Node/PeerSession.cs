@@ -53,6 +53,7 @@ public sealed partial class PeerSession : IPeerSession
         (_node, _transport, EndpointName, Authentication, _origin, _maxPayload) =
             (node, transport, endpoint, identity, origin, maxPayload);
         _writer = new(transport.Output, node.Limits, maxPayload);
+        _receiveSlots = new(node.Limits.ReceiveBytes / maxPayload);
     }
 
     /// <summary>Gets the unique local session incarnation.</summary>
@@ -94,7 +95,8 @@ public sealed partial class PeerSession : IPeerSession
             catch (Exception error) when (_closed.IsCancellationRequested)
             { System.Diagnostics.Trace.TraceInformation("Peer closed: {0}", error.GetType().Name); }
             foreach (var pending in _control.Values) pending.TrySetException(Unavailable());
-            foreach (var call in _outgoing.Values.Concat(_incoming.Values)) call.Fail(Unavailable());
+            foreach (var call in _outgoing.Values) call.Fail(new RpcDeliveryException(true));
+            foreach (var call in _incoming.Values) call.Fail(Unavailable());
             try { await _transport.DisposeAsync().ConfigureAwait(false); }
             finally
             {
@@ -157,7 +159,7 @@ public sealed partial class PeerSession : IPeerSession
             switch (frame.Kind)
             {
                 case PeerOp.Bind when !local:
-                    HandleBinding(frame);
+                    ControlSend(CreateBindingResponse(frame));
                     break;
                 case PeerOp.BindAck when local:
                     CompleteControl(false, frame.Id, frame.Body);
@@ -261,7 +263,7 @@ public sealed partial class PeerSession : IPeerSession
                 {
                     if (!IsActive || op is not (6 or 8 or 9)) throw PeerFrame.Protocol();
                     response = PeerFrame.Result(null, op == 6 ? ApplyPreference(data) : QuerySchema(op, data));
-                    if (response.Length > _maxPayload - 6)
+                    if (response.Length > _maxPayload - 6 || op == 8 && response.Length - 8 > _node.Limits.MaxSchemaListBytes)
                         response = PeerFrame.Result(new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Schema too large."));
                 }
                 catch (Exception error) { response = PeerFrame.Result(error); }
@@ -271,18 +273,20 @@ public sealed partial class PeerSession : IPeerSession
         });
     }
 
-    private void HandleBinding(PeerFrame frame)
+    private PeerFrame CreateBindingResponse(PeerFrame frame, bool negotiating = false)
     {
         try
         {
-            if (!IsActive) throw Unavailable();
+            if (!negotiating && !IsActive) throw Unavailable();
             using var reader = PeerFrame.Decode(frame.Body);
             var contract = reader.ReadInt64();
             var hash = new RpcHash128(reader.ReadUInt64(), reader.ReadUInt64());
             var count = reader.ReadInt32();
             if (count < 1 || count > _node.Limits.MaxRoutes || (long)count * 16 != frame.Body.Length - 28)
                 throw PeerFrame.Protocol();
-            var service = _node.Select(this, contract);
+            var (service, exposure) = _node.Select(this, contract);
+            if (PortableOnly && !service.Portable)
+                throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "Contract lacks portable schema proof.");
             if (!hash.IsEmpty && hash != service.Manifest.RpcAssemblyHash)
                 throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "Contract owner changed.");
             var methods = new Dictionary<long, ulong>();
@@ -290,9 +294,11 @@ public sealed partial class PeerSession : IPeerSession
             {
                 var method = reader.ReadInt64();
                 var signature = reader.ReadUInt64();
-                if (!service.Contract.Methods.Any(m => m.MethodId == method && m.SignatureHash == signature) ||
-                    !methods.TryAdd(method, signature))
+                var descriptor = service.Contract.Methods.FirstOrDefault(m => m.MethodId == method && m.SignatureHash == signature);
+                if (descriptor == null || !methods.TryAdd(method, signature))
                     throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "Unknown method signature.");
+                if (!exposure.Permits(descriptor.Name, Authentication))
+                    throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Method access denied.");
             }
             lock (_bindings)
             {
@@ -309,10 +315,10 @@ public sealed partial class PeerSession : IPeerSession
                         writer.Write(route);
                     }
                 });
-                ControlSend(new(PeerOp.BindAck, Remote, frame.Id, PeerFrame.Result(null, reply)));
+                return new(PeerOp.BindAck, Remote, frame.Id, PeerFrame.Result(null, reply));
             }
         }
-        catch (Exception error) { ControlSend(new(PeerOp.BindAck, Remote, frame.Id, PeerFrame.Result(error))); }
+        catch (Exception error) { return new(PeerOp.BindAck, Remote, frame.Id, PeerFrame.Result(error)); }
     }
 
     internal Task<BoundRoutes> Bind(ContractView contract)
@@ -332,20 +338,25 @@ public sealed partial class PeerSession : IPeerSession
         async Task<BoundRoutes> BindCoreAsync()
         {
             var response = await ExchangeAsync(false, bytes, _closed.Token).ConfigureAwait(false);
-            var result = new BoundRoutes(this, []);
-            using var reader = PeerFrame.Decode(response);
-            foreach (var method in contract.Methods)
-            {
-                if (reader.ReadInt64() != method.MethodId || reader.ReadUInt64() != method.SignatureHash)
-                    throw PeerFrame.Protocol();
-                var route = reader.ReadUInt64();
-                if ((route >> 24) == 0 || (route & 0xFFFFFF) == 0) throw PeerFrame.Protocol();
-                result.Routes.Add(method.MethodId, route);
-            }
-            PeerFrame.Finish(reader);
             if (!IsActive) throw Unavailable();
-            return result;
+            return ReadBinding(contract, response);
         }
+    }
+
+    private BoundRoutes ReadBinding(ContractView contract, byte[] response)
+    {
+        var result = new BoundRoutes(this, []);
+        using var reader = PeerFrame.Decode(response);
+        foreach (var method in contract.Methods)
+        {
+            if (reader.ReadInt64() != method.MethodId || reader.ReadUInt64() != method.SignatureHash)
+                throw PeerFrame.Protocol();
+            var route = reader.ReadUInt64();
+            if ((route >> 24) == 0 || (route & 0xFFFFFF) == 0) throw PeerFrame.Protocol();
+            result.Routes.Add(method.MethodId, route);
+        }
+        PeerFrame.Finish(reader);
+        return result;
     }
 
     private void Forget(long contract)

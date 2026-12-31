@@ -339,7 +339,15 @@ def release_boundary(current_version):
         return PUBLISHED_VERSION, None
     ledger = json.loads((ROOT / "eng/release-versions.json").read_text(encoding="utf-8"))
     baseline = ledger["publishedBaseline"]
-    if (candidate != pairs["reviewed_candidate"](ROOT, ledger) or baseline["version"] != BASELINE
+    # Historical 4.x API evidence remains replayable only against its own checkout.
+    # A 5.x checkout always goes through the current candidate validator.
+    if re.fullmatch(r"4\.[1-9][0-9]*\.(?:0|[1-9][0-9]*)", ledger["release"]):
+        version = ET.parse(ROOT / "Directory.Build.props").findtext(".//VersionPrefix")
+        if version != ledger["release"]:
+            raise ValueError("Expected the reviewed candidate to match the historical VersionPrefix")
+    else:
+        version = pairs["reviewed_candidate"](ROOT, ledger)
+    if (candidate != version or baseline["version"] != BASELINE
             or baseline["commit"] != pairs["PUBLISHED"][BASELINE]):
         raise ValueError(f"Expected the reviewed candidate and published {BASELINE} source commit")
     if (sorted(PACKAGES) != sorted(PUBLISHED_PACKAGES)

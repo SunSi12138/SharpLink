@@ -34,8 +34,8 @@ internal abstract class Codec(Type valueType) : IRpcCodec<object?>
     internal RecordFactory? CreateRecord { get; init; }
     internal int FieldCount { get; init; }
     internal abstract object Field(SchemaFieldDescriptor field);
-    internal abstract Codec Collection(bool framed, bool nullable);
-    internal abstract Codec Map(Codec key, bool framed, bool nullable);
+    internal abstract Codec Collection(WireShape shape);
+    internal abstract Codec Map(Codec key, WireShape shape);
     internal bool Optional { get; init; }
 
     // One synchronous codec operation owns one expansion budget, including nested
@@ -107,8 +107,10 @@ internal sealed partial class Codec<T>(Action<IBufferWriter<byte>, T> write, Rea
 
     internal override object Field(SchemaFieldDescriptor field) => new Edge<T>(this, field);
 
-    internal override Codec Collection(bool framed, bool nullable)
+    internal override Codec Collection(WireShape shape)
     {
+        var framed = shape.FramesItems;
+        var nullable = shape.Descriptor.ElementNullable;
         var element = new Edge<T>(this, new(0, "", 0, IsNullable: nullable, IsLengthDelimited: framed));
         return new Codec<T[]?>(WriteArray, ReadArray);
 
@@ -127,8 +129,7 @@ internal sealed partial class Codec<T>(Action<IBufferWriter<byte>, T> write, Rea
             int count = framed ? Wire.ReadCollectionCount(ref input) : Wire.ReadUnmanaged<int>(ref input);
             if (framed) RequireCanonical((uint)(count + 1), input.Consumed - start);
             if (count == -1) return null;
-            // Every permitted element has at least one byte, even null or an empty object.
-            if ((uint)count > Wire.MaximumCollectionItems || count > input.Remaining)
+            if ((uint)count > Wire.MaximumCollectionItems || count > input.Remaining / shape.MinimumItemBytes)
                 throw Wire.DataLoss("Invalid array element count.");
             Charge(count);
             var values = new T[count];

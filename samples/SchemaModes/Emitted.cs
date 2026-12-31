@@ -7,7 +7,9 @@ using SchemaModes;
 using SharpLink.DynamicClient;
 using SharpLink.DynamicClient.Emit;
 
-await using var client = Connection.Client(int.Parse(args[0])).BuildSchemaOnlyClient();
+await using var node = Connection.Client(int.Parse(args[0])).UseGeneratedManifests([]).Build();
+await node.StartAsync();
+await using var client = await node.OpenSessionAsync("store");
 var view = await Discovery.OpenAsync(client, args[1]);
 var schema = view.Schema;
 

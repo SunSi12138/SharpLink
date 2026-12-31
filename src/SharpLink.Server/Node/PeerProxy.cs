@@ -2,6 +2,17 @@ using System.Runtime.CompilerServices;
 
 namespace SharpLink;
 
+/// <summary>A transport failure with the known delivery state of the attempt.</summary>
+public sealed class RpcDeliveryException : SharpLinkException
+{
+    internal RpcDeliveryException(bool unknown, Exception? cause = null)
+        : base(SharpLinkErrorCode.Unavailable, unknown ? "The peer may have executed this request." :
+            "The request did not reach the transport.", cause) => OutcomeUnknown = unknown;
+
+    /// <summary>True when a partial write or missing response prevents determining remote execution.</summary>
+    public bool OutcomeUnknown { get; }
+}
+
 /// <summary>Provides active sessions and identity based targets on one node.</summary>
 public sealed class PeerDirectory
 {
@@ -91,7 +102,7 @@ public sealed partial class PeerSession
             var id = ++_sent;
             var call = new PeerCall(this, _origin, id, method, remaining, token, policy);
             _outgoing[id] = call;
-            try { return (call, _writer.Send(new(PeerOp.Request, _origin, id, payload))); }
+            try { return (call, _writer.Send(new(PeerOp.Request, _origin, id, payload), call.Token)); }
             catch { _outgoing.TryRemove(id, out _); call.Finish(); throw; }
         }
     }
@@ -107,10 +118,18 @@ public sealed partial class PeerSession
         catch (Exception error) { call.Fail(error); throw; }
     }
 
-    private async Task FinishAsync(PeerCall call, Task producer, bool completed)
+    private async Task FinishAsync(PeerCall call, Task flush, Task producer, bool completed)
     {
-        if (!completed && IsActive) ControlSend(new(PeerOp.Cancel, _origin, call.Id, []));
         call.Cancel();
+        if (!completed)
+        {
+            // The control lane can overtake data. Withdraw unsent work, or
+            // wait for the submitted request before enqueuing its cancellation.
+            try { await flush.ConfigureAwait(false); }
+            catch (Exception) { /* A failed or withdrawn write needs no Cancel. */ }
+            if (flush.IsCompletedSuccessfully && !_closed.IsCancellationRequested)
+                ControlSend(new(PeerOp.Cancel, _origin, call.Id, []));
+        }
         try { await producer.ConfigureAwait(false); }
         catch (Exception) { /* The logical completion already selected its result. */ }
         _outgoing.TryRemove(call.Id, out _);
@@ -138,15 +157,21 @@ public sealed partial class PeerSession
                 completed = true;
                 return default;
             }
-            var bytes = await call.Result.Task.WaitAsync(call.Token).ConfigureAwait(false);
+            var bytes = await call.AwaitResultAsync().ConfigureAwait(false);
             completed = true;
             var response = PeerFrame.ReadResult(bytes, out var headers);
             metadata?.Observation?.RecordHeaders(headers);
-            return DecodeBusiness(response, call.Token);
+            return DecodeBusiness(response, CancellationToken.None);
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested && call.TimedOut) { throw Deadline(); }
-        catch (OperationCanceledException) when (_closed.IsCancellationRequested) { throw Unavailable(); }
-        finally { attempt?.Complete(abandoned: !completed); _ = FinishAsync(call, producer, completed); }
+        catch (OperationCanceledException error) when (_closed.IsCancellationRequested && !token.IsCancellationRequested)
+        { throw new RpcDeliveryException(!flush.IsCanceled, error); }
+        catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.RouteRetired)
+        {
+            Forget(method.ContractId);
+            throw;
+        }
+        finally { attempt?.Complete(abandoned: !completed); _ = FinishAsync(call, flush, producer, completed); }
     }
 
     internal async IAsyncEnumerable<T> StreamAsync<T>(BoundRoutes routes, RpcMethodDescriptor method,
@@ -172,7 +197,7 @@ public sealed partial class PeerSession
             _ = PeerFrame.ReadResult(result, out var trailers);
             metadata?.Observation?.RecordTrailers(trailers);
         }
-        finally { attempt?.Complete(abandoned: !completed); _ = FinishAsync(call, producer, completed); }
+        finally { attempt?.Complete(abandoned: !completed); _ = FinishAsync(call, flush, producer, completed); }
     }
 }
 

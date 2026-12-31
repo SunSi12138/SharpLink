@@ -3,23 +3,20 @@ using System.Security.Cryptography;
 using SchemaModes;
 using SharpLink.Abstractions;
 using SharpLink.Schema;
-using SharpLink.Server;
+using SharpLink;
 
 var store = new Store();
-var host = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback).AddService<IStore>(store)
-    .RequireAuthentication()
-    .UseAuthenticator(SharpLinkAuthenticator.CreateServer(static (request, _) =>
+await using var server = SharpLinkNode.CreateBuilder()
+    .ListenTcp("store", IPAddress.Loopback, 0)
+    .AllowDiscovery("store")
+    .Authenticate("store", SharpLinkAuthenticator.CreateServer(static (request, _) =>
         ValueTask.FromResult(CryptographicOperations.FixedTimeEquals(request.Payload.Span, Connection.Token)
             ? SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext("reader", scopes: ["schema.read"]))
             : SharpLinkAuthenticationResult.Reject())))
-    .EnableSchemaIntrospection(options =>
-    {
-        options.Allow<IStore>();
-        options.Authorize = static auth => auth.HasScope("schema.read");
-    });
-var port = ((IPEndPoint)host.Transport!.LocalEndPoint!).Port;
-await using var server = host.Build();
+    .Build();
+await using var service = await server.CreateServiceAsync<IStore>(store, Expose.On("store").RequireScope("schema.read"));
 await server.StartAsync();
+var port = ((IPEndPoint)server.GetLocalEndPoint("store")!).Port;
 
 await Typed.CallAsync(port);
 Console.WriteLine($"Handwritten baseline passed with owner {Typed.Fingerprint}.");
@@ -32,7 +29,15 @@ store.Verify();
 
 internal sealed class Store : IStore
 {
-    private int _tiny, _order, _bulk, _product;
+    private int _tiny, _order, _bulk, _product, _combined;
+
+    public async IAsyncEnumerable<int> CombineAsync(IAsyncEnumerable<int> left, IAsyncEnumerable<int> right,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        Interlocked.Increment(ref _combined);
+        await foreach (var value in left.WithCancellation(cancellationToken)) yield return value;
+        await foreach (var value in right.WithCancellation(cancellationToken)) yield return value;
+    }
 
     public ValueTask<TinyDto> TinyAsync(TinyDto value)
     {
@@ -67,7 +72,7 @@ internal sealed class Store : IStore
     {
         var expected = 5 * Input.Cases.Count();
         Console.WriteLine($"Server calls Tiny={_tiny}, Order={_order}, Bulk={_bulk}, Product={_product}.");
-        if (_tiny != expected || _order != expected || _bulk != expected || _product != 1)
+        if (_tiny != expected + 1 || _order != expected || _bulk != expected + 1 || _product != 1 || _combined != 3)
             throw new InvalidDataException("Missing or duplicate calls.");
     }
 }

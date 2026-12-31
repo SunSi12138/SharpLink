@@ -19,6 +19,8 @@ public sealed record NodeLimits
     public int MaxCallsPerIdentity { get; init; } = 64;
     /// <summary>Maximum method routes per session.</summary>
     public int MaxRoutes { get; init; } = 4096;
+    /// <summary>Maximum encoded discovery list, independent of single-contract schema reads.</summary>
+    public int MaxSchemaListBytes { get; init; } = 1024 * 1024;
     /// <summary>Maximum wire body in bytes.</summary>
     public int MaxPayloadBytes { get; init; } = 1024 * 1024;
     /// <summary>Maximum bytes retained by incoming stream items.</summary>
@@ -45,7 +47,7 @@ public sealed record NodeLimits
     internal void Validate()
     {
         if (MaxSessions < 1 || MaxHandshakes < 1 || MaxCalls < 1 || MaxCallsPerIdentity < 1 ||
-            MaxQueuedCalls < 0 || MaxCallsPerMethod < 1 || MaxCallsPerContract < 1 || MaxRoutes is < 1 or > 0xFFFFFF || MaxPayloadBytes < 256 ||
+            MaxSchemaListBytes < 1 || MaxQueuedCalls < 0 || MaxCallsPerMethod < 1 || MaxCallsPerContract < 1 || MaxRoutes is < 1 or > 0xFFFFFF || MaxPayloadBytes < 256 ||
             MaxDecoders < 1 || MaxCompressedBytes < 1 || MaxExpandedBytes < 1 ||
             ReceiveBytes < MaxPayloadBytes || ControlReserve < 64 || ResponseReserve < 64 ||
             (long)ControlReserve + ResponseReserve + 64 > SendBytes ||
@@ -61,13 +63,51 @@ internal sealed record NodeEndpoint(string Name,
     Func<IClientTransportFactory>? Dial,
     ISharpLinkServerAuthenticator? Verifier = null,
     ISharpLinkClientAuthenticator? Credentials = null,
-    bool Anonymous = false, bool Discoverable = false);
+    bool Anonymous = false, bool Discoverable = false, bool Portable = false, Type[]? RequiredContracts = null);
 
 /// <summary>Constructs one independent node. No listener is opened until StartAsync.</summary>
 public sealed class SharpLinkNodeBuilder
 {
     private readonly List<NodeEndpoint> _endpoints = [];
     private readonly HashSet<string> _discovery = [];
+    private readonly HashSet<string> _portable = [];
+    private readonly Dictionary<string, HashSet<Type>> _required = [];
+    private ISharpLinkGeneratedAssemblyManifest[]? _source;
+
+    /// <summary>Limits the private runtime to the supplied snapshot of generated manifests.</summary>
+    public SharpLinkNodeBuilder UseGeneratedManifests(IEnumerable<ISharpLinkGeneratedAssemblyManifest> manifests)
+    {
+        ArgumentNullException.ThrowIfNull(manifests);
+        _source = manifests.ToArray();
+        _privateRuntime = true;
+        return this;
+    }
+
+    /// <summary>Requires proof of a portable wire schema for every route in both directions.</summary>
+    public SharpLinkNodeBuilder RequirePortableWireProfile(params string[] endpoints)
+    {
+        foreach (var name in endpoints) _portable.Add(name);
+        return this;
+    }
+
+    /// <summary>Requires successful binding of a remote contract before this endpoint publishes a session.</summary>
+    public SharpLinkNodeBuilder RequireContract<T>(string endpoint) where T : class
+    {
+        if (!_required.TryGetValue(endpoint, out var types)) _required.Add(endpoint, types = []);
+        types.Add(typeof(T));
+        return this;
+    }
+
+    /// <summary>Sends credentials without assigning a verified identity to the remote peer.</summary>
+    public SharpLinkNodeBuilder UseCredentials(string endpoint, ISharpLinkClientAuthenticator credentials)
+    {
+        ArgumentNullException.ThrowIfNull(credentials);
+        var current = _identity.GetValueOrDefault(endpoint);
+        if (current.Send != null) throw new InvalidOperationException("Duplicate credential provider.");
+        _identity[endpoint] = (current.Verify, credentials);
+        return this;
+    }
+
     /// <summary>Enables authorized schema discovery on the named endpoints.</summary>
     public SharpLinkNodeBuilder AllowDiscovery(params string[] endpoints)
     {
@@ -152,7 +192,10 @@ public sealed class SharpLinkNodeBuilder
         ISharpLinkClientAuthenticator? credentials = null)
     {
         ArgumentNullException.ThrowIfNull(verifier);
-        _identity.Add(endpoint, (verifier, credentials));
+        var current = _identity.GetValueOrDefault(endpoint);
+        if (current.Verify != null || credentials != null && current.Send != null)
+            throw new InvalidOperationException("Duplicate authentication provider.");
+        _identity[endpoint] = (verifier, credentials ?? current.Send);
         return this;
     }
 
@@ -210,12 +253,17 @@ public sealed class SharpLinkNodeBuilder
                 Anonymous = policy.Verify == null,
                 Verifier = policy.Verify,
                 Credentials = policy.Send,
-                Discoverable = _discovery.Contains(item.Name)
+                Discoverable = _discovery.Contains(item.Name),
+                Portable = _portable.Contains(item.Name),
+                RequiredContracts = _required.GetValueOrDefault(item.Name)?.ToArray()
             });
         }
+        if (_portable.Concat(_required.Keys).Any(name => !endpoints.TryGetValue(name, out var endpoint) ||
+            endpoint is { Dial: null, Listen: null }))
+            throw new InvalidOperationException("Negotiation requires a named transport endpoint.");
         if (!_discovery.IsSubsetOf(endpoints.Keys) || endpoints.Count != _identity.Count) throw new InvalidOperationException("Unknown endpoint identity policy.");
         if (_shared != null && _privateRuntime) throw new InvalidOperationException("Configure the shared context on its owner.");
-        var context = _shared ?? _runtime.Build(SharpLinkGeneratedAssemblyCatalog.CreateSnapshot()
+        var context = _shared ?? _runtime.Build(_source ?? SharpLinkGeneratedAssemblyCatalog.CreateSnapshot()
             .Where(manifest => !manifest.OwnerAssembly.IsCollectible).ToArray());
         try
         {

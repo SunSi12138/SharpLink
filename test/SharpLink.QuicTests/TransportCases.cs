@@ -40,7 +40,9 @@ internal static class TransportCases
     {
         await using var server = listener;
         await using var client = factory;
+        Smoke.Progress($"{name} accept");
         var pending = AcceptAsync(server, token);
+        Smoke.Progress($"{name} connect");
         await using var caller = await client.ConnectAsync(token);
         ReadOnlyMemory<byte>[] segments = [new byte[] { 1 }, default, new byte[] { 2, 3 }];
         try
@@ -49,17 +51,24 @@ internal static class TransportCases
             throw new InvalidDataException("An oversized batch was submitted.");
         }
         catch (SharpLinkException failure) when (failure.Code == SharpLinkErrorCode.ResourceExhausted) { }
+        Smoke.Progress($"{name} batch");
         var flush = await caller.WriteBatchAsync(segments, 3, token);
         if (flush.IsCanceled || flush.IsCompleted) throw new InvalidDataException("Premature flush termination.");
+        Smoke.Progress($"{name} await peer");
         await using var remote = await pending.WaitAsync(token);
+        Smoke.Progress($"{name} release listener");
         await server.DisposeAsync();
+        Smoke.Progress($"{name} release factory");
         await client.DisposeAsync();
+        Smoke.Progress($"{name} read");
         await ReadExactlyAsync(remote, new byte[] { 1, 2, 3 }, token);
+        Smoke.Progress($"{name} reply");
         foreach (var value in new byte[] { 42, 8, 16, 32 })
         {
             await remote.Output.WriteAsync(new[] { value }, token);
             await ReadExactlyAsync(caller, new[] { value }, token);
         }
+        Smoke.Progress($"{name} half-close");
         if (caller is IHalfCloseTransport half)
         {
             await half.CompleteWritesAsync(token);
@@ -70,7 +79,9 @@ internal static class TransportCases
             await remote.Output.WriteAsync(new byte[] { 9 }, token);
             await ReadExactlyAsync(caller, new byte[] { 9 }, token);
         }
+        Smoke.Progress($"{name} release caller");
         await caller.DisposeAsync();
+        Smoke.Progress($"{name} release peer");
         await remote.DisposeAsync();
         Console.WriteLine($"TRANSPORT_PASS backend={name} mode=in-process");
     }

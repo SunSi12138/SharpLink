@@ -173,6 +173,9 @@ public sealed partial class SharpLinkNode
                     if (partial && (!current.TryGetValue(id, out var old) || old.Contract.ContractType != item.Contract.ContractType))
                         throw new RpcChangeException(RpcChangeCode.NotFound, "This group does not own that exact contract.");
                 }
+                if (!partial && owner.Exposure.MethodScopes.Keys.Any(method =>
+                    !candidate.Values.Any(item => item.Contract.Methods.Any(m => m.Name == method))))
+                    throw new ArgumentException("Exposure refers to an unknown method.");
                 if (stage != null)
                 {
                     if (candidate.Count != current.Count || current.Any(pair =>

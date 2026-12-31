@@ -89,10 +89,11 @@ public sealed class SharpLinkCliRoundTripTests
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         var ct = timeout.Token;
         var store = new Store();
-        var builder = Publisher(store);
-        var endpoint = (IPEndPoint)builder.Transport!.LocalEndPoint!;
-        await using var server = builder.Build();
+        await using var server = Publisher().Build();
+        await using var service = await server.CreateServiceAsync<ICliRoundTrip>(store, Expose.On("cli"), ct);
+        await using var sibling = await server.CreateServiceAsync<ICliSibling>(store, Expose.On("cli"), ct);
         await server.StartAsync(ct);
+        var endpoint = (IPEndPoint)server.GetLocalEndPoint("cli")!;
         var directory = Directory.CreateTempSubdirectory("sl-cli-").FullName;
         var variable = "SL_CLI_TEST_" + Guid.NewGuid().ToString("N");
         try
@@ -125,23 +126,14 @@ public sealed class SharpLinkCliRoundTripTests
         }
     }
 
-    private static SharpLinkServerBuilder Publisher(Store store)
-        => SharpLinkServerBuilder.Create()
-            .UseTcp(0, IPAddress.Loopback)
-            .DisableAutomaticServiceRegistration()
-            .ReplaceService<ICliRoundTrip>(store)
-            .ReplaceService<ICliSibling>(store)
-            .RequireAuthentication()
-            .UseAuthenticator(SharpLinkAuthenticator.CreateServer(static (request, _) =>
+    private static SharpLinkNodeBuilder Publisher()
+        => SharpLinkNode.CreateBuilder()
+            .ListenTcp("cli", IPAddress.Loopback, 0)
+            .AllowDiscovery("cli")
+            .Authenticate("cli", SharpLinkAuthenticator.CreateServer(static (request, _) =>
                 ValueTask.FromResult(request.Payload.Span.SequenceEqual("cli-loopback"u8)
                     ? SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext("cli"))
-                    : SharpLinkAuthenticationResult.Reject())))
-            .EnableSchemaIntrospection(options =>
-            {
-                options.Allow<ICliRoundTrip>();
-                options.Allow<ICliSibling>();
-                options.Authorize = static identity => identity.Subject == "cli";
-            });
+                    : SharpLinkAuthenticationResult.Reject())));
 
     private static async Task PullAssemblyAsync(Store store, string variable, RpcHash128 hash, CancellationToken ct)
     {
@@ -149,11 +141,11 @@ public sealed class SharpLinkCliRoundTripTests
         // generator. The test assembly itself has other unrelated, deliberately hidden contracts.
         var original = SharpLinkGeneratedAssemblyCatalog.CreateSnapshot().OfType<ISharpLinkGeneratedSchemaManifest>()
             .Single(item => item.OwnerAssembly == typeof(ICliRoundTrip).Assembly);
-        var builder = Publisher(store).UseGeneratedManifestSource(
-            new FixedGeneratedManifestSource([new PairManifest(original, hash)]));
-        var endpoint = (IPEndPoint)builder.Transport!.LocalEndPoint!;
-        await using var server = builder.Build();
+        await using var server = Publisher().UseGeneratedManifests([new PairManifest(original, hash)]).Build();
+        await using var service = await server.CreateServiceAsync<ICliRoundTrip>(store, Expose.On("cli"), ct);
+        await using var sibling = await server.CreateServiceAsync<ICliSibling>(store, Expose.On("cli"), ct);
         await server.StartAsync(ct);
+        var endpoint = (IPEndPoint)server.GetLocalEndPoint("cli")!;
         using var output = new StringWriter();
         using var error = new StringWriter();
         var exit = await CliProgram.RunAsync(["pull", endpoint.ToString(), typeof(ICliRoundTrip).FullName!,
@@ -190,6 +182,7 @@ public sealed class SharpLinkCliRoundTripTests
     {
         var refs = Directory.CreateDirectory(Path.Combine(directory, "refs")).FullName;
         foreach (var name in new[] { "SharpLink.Abstractions", "SharpLink.Client", "SharpLink.Runtime", "SharpLink.Sdk",
+            "SharpLink.Server", "Microsoft.Extensions.DependencyInjection", "System.Threading.RateLimiting",
             "Microsoft.Extensions.DependencyInjection.Abstractions", "Microsoft.Extensions.Logging.Abstractions" })
             File.Copy(Path.Combine(AppContext.BaseDirectory, name + ".dll"), Path.Combine(refs, name + ".dll"));
 
@@ -236,7 +229,7 @@ public sealed class SharpLinkCliRoundTripTests
             """);
         File.WriteAllText(Path.Combine(directory, "Program.cs"), """
             using SharpLink.Abstractions;
-            using SharpLink.Client;
+            using SharpLink;
             using SharpLink.IntegrationTests;
             using SharpLink.Abstractions.Generated;
 
@@ -245,14 +238,14 @@ public sealed class SharpLinkCliRoundTripTests
             File.WriteAllText("fingerprint.txt", manifest.RpcAssemblyHash.ToString());
 
             using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-            await using var client = SharpLinkClientBuilder.Create()
-                .UseTcp("127.0.0.1", int.Parse(args[0], System.Globalization.CultureInfo.InvariantCulture))
-                .UseRequestTimeout()
-                .UseAuthenticator(SharpLinkAuthenticator.CreateClient(static _ =>
+            await using var client = SharpLinkNode.CreateBuilder()
+                .DialTcp("server", "127.0.0.1", int.Parse(args[0], System.Globalization.CultureInfo.InvariantCulture))
+                .UseCredentials("server", SharpLinkAuthenticator.CreateClient(static _ =>
                     ValueTask.FromResult<ReadOnlyMemory<byte>>("cli-loopback"u8.ToArray())))
                 .Build();
-            await client.ConnectAsync(guard.Token);
-            var proxy = client.GetProxy<ICliRoundTrip>();
+            await client.StartAsync(guard.Token);
+            await using var session = await client.OpenSessionAsync("server", guard.Token);
+            var proxy = session.GetProxy<ICliRoundTrip>();
             var tiny = await proxy.TinyAsync(new CliTiny { A = 42, B = 99, Timestamp = 1735344000000L });
             if (tiny.A != 141 || tiny.B != 99 || tiny.Timestamp != 1735344000000L) throw new Exception("tiny");
             var items = Enumerable.Range(0, 10).Select(i => "茶" + i).ToArray();

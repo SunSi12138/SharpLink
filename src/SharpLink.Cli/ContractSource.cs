@@ -48,8 +48,15 @@ internal sealed partial class ContractSource(SharpLinkContractSchema schema, Con
         Line(indent + "[global::SharpLink.Sdk.RpcContract]");
         Line($"{indent}public interface {schema.ContractName} : global::SharpLink.Sdk.IService");
         Line(indent + "{");
-        foreach (var method in schema.Methods.OrderBy(m => m.MethodId))
-            WriteMethod(method, indent + "    ");
+        foreach (var (method, index) in schema.Methods.Select((method, index) => (method, index)).OrderBy(x => x.method.MethodId))
+        {
+            try { WriteMethod(method, indent + "    "); }
+            catch (InvalidDataException error)
+            {
+                error.Data["SchemaPath"] ??= $"methods[{index}]";
+                throw;
+            }
+        }
         Line(indent + "}");
         EndNamespace(indent);
 

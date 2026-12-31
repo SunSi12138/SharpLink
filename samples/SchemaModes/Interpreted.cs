@@ -3,7 +3,9 @@ using System.Text.Json.Nodes;
 using SchemaModes;
 using SharpLink.DynamicClient;
 
-await using var client = Connection.Client(int.Parse(args[0])).BuildSchemaOnlyClient();
+await using var node = Connection.Client(int.Parse(args[0])).UseGeneratedManifests([]).Build();
+await node.StartAsync();
+await using var client = await node.OpenSessionAsync("store");
 var view = await Discovery.OpenAsync(client, args[1]);
 var mode = args[2];
 foreach (var x in Input.Cases)

@@ -22,30 +22,67 @@ public sealed class QuicEcho : IQuicEcho
 
 internal static partial class Smoke
 {
+    private static string _phase = "startup";
+
+    internal static void Progress(string phase)
+    {
+        Volatile.Write(ref _phase, phase);
+        Console.WriteLine($"{DateTimeOffset.UtcNow:O} QUIC_TEST {phase}");
+    }
+
     private static async Task<int> Main(string[] args)
+    {
+        // A dedicated thread still runs if native cleanup blocks the managed thread pool.
+        using var done = new ManualResetEventSlim();
+        var watchdog = new Thread(() =>
+        {
+            if (!done.Wait(TimeSpan.FromSeconds(150)))
+                Environment.FailFast($"QUIC smoke timed out in {Volatile.Read(ref _phase)} on {Environment.OSVersion}.");
+        }) { IsBackground = true };
+        watchdog.Start();
+        try { return await RunAsync(args); }
+        finally
+        {
+            done.Set();
+            watchdog.Join();
+        }
+    }
+
+    private static async Task<int> RunAsync(string[] args)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         var token = guard.Token;
+        Progress("SessionAdapterSmoke.VerifyReaderAsync");
         await SessionAdapterSmoke.VerifyReaderAsync(token);
+        Progress("SessionAdapterSmoke.VerifyWriterAsync");
         await SessionAdapterSmoke.VerifyWriterAsync();
         using var certs = new TestCertificates();
+        Progress("TransportCases.RunAsync");
         await TransportCases.RunAsync(certs, token);
         if (!QuicNodeExtensions.IsSupported)
         {
             Console.WriteLine("UNSUPPORTED System.Net.Quic requires MsQuic and TLS 1.3.");
             return args.Contains("--require-quic") ? 2 : 0;
         }
+        Progress("VerifyStreamsAsync");
         await VerifyStreamsAsync(certs, token);
+        Progress("VerifyDisconnectAsync.false");
         await VerifyDisconnectAsync(certs, false, token);
+        Progress("VerifyDisconnectAsync.true");
         await VerifyDisconnectAsync(certs, true, token);
+        Progress("VerifyPoolAsync");
         await VerifyPoolAsync(certs, token);
+        Progress("VerifyNodeAsync");
         await VerifyNodeAsync(certs, token);
         await using var listener = await QuicServerTransportListener.ListenAsync(
             new IPEndPoint(IPAddress.Loopback, 0), certs.Server, token);
         var address = (IPEndPoint)listener.LocalEndPoint;
         using var other = new TestCertificates();
+        Progress("ExpectCertificateFailureAsync.localhost");
         await ExpectCertificateFailureAsync(address, "localhost", other.Root, token);
+        Progress("ExpectCertificateFailureAsync.wrong.invalid");
         await ExpectCertificateFailureAsync(address, "wrong.invalid", certs.Root, token);
+        Progress("ExpectProtocolFailureAsync");
         await ExpectProtocolFailureAsync(address, certs.Root, token);
         await TransportCases.ExerciseAsync("quic", listener, new QuicClientTransportFactory(address, "localhost",
             new() { PrivateRoot = certs.Root }), token);
