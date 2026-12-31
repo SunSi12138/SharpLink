@@ -181,8 +181,11 @@ public sealed class SharpLinkCliRoundTripTests
     private static void PrepareConsumer(string directory)
     {
         var refs = Directory.CreateDirectory(Path.Combine(directory, "refs")).FullName;
+        // This offline probe uses file references. Copy the DiagnosticSource runtime
+        // asset selected by Logging.Abstractions too, since net10 ships an older assembly.
         foreach (var name in new[] { "SharpLink.Abstractions", "SharpLink.Client", "SharpLink.Runtime", "SharpLink.Sdk",
             "SharpLink.Server", "Microsoft.Extensions.DependencyInjection", "System.Threading.RateLimiting",
+            "System.Diagnostics.DiagnosticSource",
             "Microsoft.Extensions.DependencyInjection.Abstractions", "Microsoft.Extensions.Logging.Abstractions" })
             File.Copy(Path.Combine(AppContext.BaseDirectory, name + ".dll"), Path.Combine(refs, name + ".dll"));
 

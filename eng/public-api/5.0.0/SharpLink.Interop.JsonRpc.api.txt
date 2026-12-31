@@ -8,7 +8,7 @@ namespace SharpLink.Interop.JsonRpc
         public System.Threading.Tasks.Task HandleHttpAsync(Microsoft.AspNetCore.Http.HttpContext context) { }
         public System.Threading.Tasks.ValueTask<byte[]?> HandleMessageAsync(System.ReadOnlyMemory<byte> utf8Request, System.Threading.CancellationToken transportCancellation = default) { }
         public System.Threading.Tasks.Task HandleWebSocketAsync(Microsoft.AspNetCore.Http.HttpContext context) { }
-        public System.Threading.Tasks.ValueTask MountSchemasAsync(SharpLink.Abstractions.ISharpLinkClient client, System.Collections.Generic.IReadOnlyCollection<string> allowedContracts, System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Threading.Tasks.ValueTask MountSchemasAsync(SharpLink.PeerSession session, System.Collections.Generic.IReadOnlyCollection<string> allowedContracts, System.Threading.CancellationToken cancellationToken = default) { }
         public void RegisterContract(SharpLink.Schema.SharpLinkContractSchema schema, System.Collections.Generic.IReadOnlyDictionary<string, System.Func<System.ReadOnlyMemory<byte>, System.Threading.CancellationToken, System.Threading.Tasks.ValueTask<System.ReadOnlyMemory<byte>>>> handlers, SharpLink.Schema.SharpLinkSchemaValidationOptions? validationOptions = null) { }
         public void RegisterPeerContract<TContract>(System.Func<SharpLink.Abstractions.SharpLinkAuthenticationContext, bool> authorize, string? name = null)
             where TContract : SharpLink.Sdk.IService { }
