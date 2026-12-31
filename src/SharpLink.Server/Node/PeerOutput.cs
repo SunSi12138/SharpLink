@@ -6,6 +6,7 @@ internal interface IOutputLifetime
 {
     Exception? Failure { get; }
     CancellationTokenRegistration Observe(CancellationToken token, Func<Exception> classify);
+    CancellationTokenRegistration ObserveBudget(InterceptorBudget budget);
 }
 
 // The application can pause indefinitely after receiving an item. When the
@@ -27,6 +28,7 @@ internal sealed class PeerOutput<T>(Func<IOutputLifetime, IAsyncEnumerable<T>> c
         private readonly Lock _gate = new();
         private readonly IAsyncEnumerator<T> _source;
         private Task? _release;
+        private InterceptorBudget? _budget;
         private bool _moving, _finished;
         public Exception? Failure { get; private set; }
         public T Current { get; private set; } = default!;
@@ -34,13 +36,19 @@ internal sealed class PeerOutput<T>(Func<IOutputLifetime, IAsyncEnumerable<T>> c
         internal Reader(Func<IOutputLifetime, IAsyncEnumerable<T>> create, CancellationToken token)
             => _source = create(this).GetAsyncEnumerator(token);
 
+        public CancellationTokenRegistration ObserveBudget(InterceptorBudget budget)
+        {
+            _budget = budget;
+            return Observe(budget.Token, budget.Failure);
+        }
+
         public CancellationTokenRegistration Observe(CancellationToken token, Func<Exception> classify) =>
             token.Register(() =>
             {
                 lock (_gate)
                 {
                     if (_finished || _release != null) return;
-                    Failure = classify();
+                    Failure ??= _budget is { Token.IsCancellationRequested: true } budget ? budget.Failure() : classify();
                     if (!_moving) _release = Task.Run(ReleaseAsync);
                 }
             });

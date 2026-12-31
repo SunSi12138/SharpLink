@@ -62,7 +62,39 @@ public sealed partial class SharpLinkNode
         }
     }
 
-    internal byte[] Expand(ISharpLinkCompressionProvider provider, ReadOnlyMemory<byte> data, int size, CancellationToken token)
+    // The compressed input and decoder are needed only while expanding. The
+    // result remains charged until the consumer has finished reading it.
+    internal sealed class Expansion(SharpLinkNode owner, int size) : IBufferWriter<byte>, IDisposable
+    {
+        private SharpLinkNode? _owner = owner;
+        private readonly byte[] _bytes = new byte[size];
+        internal int Written { get; private set; }
+        internal ReadOnlyMemory<byte> Bytes => _bytes;
+
+        public void Advance(int count)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(count);
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(count, _bytes.Length - Written);
+            Written += count;
+        }
+
+        public Memory<byte> GetMemory(int sizeHint = 0)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(sizeHint);
+            if (Math.Max(1, sizeHint) > _bytes.Length - Written) throw new InvalidDataException("Expansion overflow.");
+            return _bytes.AsMemory(Written);
+        }
+
+        public Span<byte> GetSpan(int sizeHint = 0) => GetMemory(sizeHint).Span;
+
+        public void Dispose()
+        {
+            var node = Interlocked.Exchange(ref _owner, null);
+            if (node != null) lock (node._decodeGate) node._expandedBytes -= _bytes.Length;
+        }
+    }
+
+    internal Expansion Expand(ISharpLinkCompressionProvider provider, ReadOnlyMemory<byte> data, int size, CancellationToken token)
     {
         lock (_decodeGate)
         {
@@ -74,20 +106,20 @@ public sealed partial class SharpLinkNode
             _compressedBytes += data.Length;
             _expandedBytes += size;
         }
+        bool transferred = false;
         try
         {
-            var output = RuntimeContext.Buffers.Rent(size);
-            try
-            {
-                provider.Decompress(new ReadOnlySequence<byte>(data), output, size, token);
-                if (output.WrittenCount != size) throw new InvalidDataException("Incorrect expanded length.");
-                return output.WrittenMemory.ToArray();
-            }
-            catch (Exception error) when (error is not OperationCanceledException)
-            {
-                throw new SharpLinkException(SharpLinkErrorCode.DataLoss, "Invalid compressed payload.", error);
-            }
-            finally { RuntimeContext.Buffers.Return(output); }
+            token.ThrowIfCancellationRequested();
+            var output = new Expansion(this, size);
+            provider.Decompress(new ReadOnlySequence<byte>(data), output, size, token);
+            token.ThrowIfCancellationRequested();
+            if (output.Written != size) throw new InvalidDataException("Incorrect expanded length.");
+            transferred = true;
+            return output;
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            throw new SharpLinkException(SharpLinkErrorCode.DataLoss, "Invalid compressed payload.", error);
         }
         finally
         {
@@ -95,7 +127,7 @@ public sealed partial class SharpLinkNode
             {
                 --_decoders;
                 _compressedBytes -= data.Length;
-                _expandedBytes -= size;
+                if (!transferred) _expandedBytes -= size;
             }
         }
     }
@@ -175,15 +207,21 @@ public sealed partial class PeerSession
         return raw;
     }
 
-    private ReadOnlyMemory<byte> DecodeBusiness(ReadOnlyMemory<byte> bytes, CancellationToken token)
+    internal readonly record struct DecodedPayload(ReadOnlyMemory<byte> Bytes, SharpLinkNode.Expansion? Owner = null) : IDisposable
     {
-        if (_compression is not { } compression) return bytes;
+        public void Dispose() => Owner?.Dispose();
+    }
+
+    private DecodedPayload DecodeBusiness(ReadOnlyMemory<byte> bytes, CancellationToken token)
+    {
+        if (_compression is not { } compression) return new(bytes);
         if (bytes.IsEmpty) throw PeerFrame.Protocol();
-        if (bytes.Span[0] == 0) return bytes[1..];
+        if (bytes.Span[0] == 0) return new(bytes[1..]);
         if (bytes.Span[0] != 1 || bytes.Length < 5) throw PeerFrame.Protocol();
         var size = BinaryPrimitives.ReadInt32LittleEndian(bytes.Span[1..]);
         if (size <= 0 || size > _maxPayload) throw PeerFrame.Protocol();
-        return _node.Expand(compression.Provider, bytes[5..], size, token);
+        var expanded = _node.Expand(compression.Provider, bytes[5..], size, token);
+        return new(expanded.Bytes, expanded);
     }
 
     private static HashSet<string> ReadProfiles(byte[] bytes)

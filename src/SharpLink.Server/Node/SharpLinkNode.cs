@@ -241,6 +241,7 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
             lock (_gate)
             {
                 if (_state != NodeState.Running) throw new OperationCanceledException();
+                session.CheckNegotiatedRoutes();
                 _sessions.Add(session.SessionId, session);
                 session.Start();
             }

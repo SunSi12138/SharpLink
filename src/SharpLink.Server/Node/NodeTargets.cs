@@ -64,6 +64,15 @@ public sealed partial class SharpLinkNode
         lock (_gate) return _targets.TryGetValue(name, out target);
     }
 
+    // Serialize final eligibility with replacement/removal. Selection and serialization
+    // may have happened much earlier, before the writer acquired its transport turn.
+    internal bool CanSubmit(RpcTarget target, BoundRoutes[] cohort, PeerSession selected)
+    {
+        lock (_gate)
+            return _state == NodeState.Running && target.Removed == null &&
+                target.Current.MeetsMinimum(cohort.Where(r => !r.Retired).Select(r => r.Session), selected);
+    }
+
     internal TargetSet PrepareTarget(NodeTargetOptions options, DateTimeOffset? expires)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -120,6 +129,9 @@ public sealed class RpcTarget : IAsyncDisposable
     internal long SourceRevision = -1;
     internal ChangeReceipt? Removed;
     internal RpcTarget(SharpLinkNode node, string name, TargetSet current) => (_node, Name, Current) = (node, name, current);
+
+    internal bool CanSubmit(BoundRoutes[] cohort, PeerSession selected)
+        => _node.CanSubmit(this, cohort, selected);
 
     /// <summary>Node-local name of this target.</summary>
     public string Name { get; }
@@ -228,11 +240,12 @@ internal sealed class TargetSet(SharpLinkNode node, NodeTargetOptions options, C
             sessions.Length >= options.MinimumReadySessions, revision);
     }
 
-    internal bool MeetsMinimum(IEnumerable<PeerSession> cohort)
+    internal bool MeetsMinimum(IEnumerable<PeerSession> cohort, PeerSession? selected = null)
     {
         var eligible = Snapshot();
         var members = cohort.Where(eligible.Contains).Distinct().ToArray();
-        return members.Length > 0 && (options.AllowDegraded || members.Length >= options.MinimumReadySessions &&
+        return members.Length > 0 && (selected == null || members.Contains(selected)) &&
+            (options.AllowDegraded || members.Length >= options.MinimumReadySessions &&
             members.Select(peer => peer.EndpointName).Distinct(StringComparer.Ordinal).Count() >= options.MinimumReadyEndpoints);
     }
 
@@ -256,6 +269,8 @@ internal sealed class TargetSet(SharpLinkNode node, NodeTargetOptions options, C
                 {
                     var routes = await Task.WhenAll(contracts.Select(peer.Bind)).WaitAsync(token).ConfigureAwait(false);
                     if (!Eligible(peer)) break;
+                    for (var i = 0; i < routes.Length; ++i)
+                        routes[i].RequireAll(contracts[i]);
                     _ready[peer] = routes;
                     node.SessionsChanged();
                     if (Status(0).IsReady) Ready.TrySetResult();

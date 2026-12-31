@@ -107,8 +107,7 @@ public sealed partial class SharpLinkDynamicClient
         var entries = await client.ListSchemasAsync(cancellationToken).ConfigureAwait(false);
         var entry = ResolveName(entries, contractName);
         var document = await client.GetSchemaAsync(entry.ContractId, cancellationToken).ConfigureAwait(false);
-        if (entry.ContractId != document.Entry.ContractId || entry.ContractName != document.Entry.ContractName ||
-            entry.AssemblyHash != document.Entry.AssemblyHash)
+        if (entry != document.Entry)
             throw Mismatch("The contract changed between discovery and acquisition.");
         return Create(client, document);
     }

@@ -152,28 +152,42 @@ internal sealed partial class PeerChannel
         var pipeline = Node.CaptureOutbound(method.HasClientStreams);
         var trace = NodeTelemetry.Begin(false, method);
         Exception? failure = null;
+        InterceptorBudget? budget = null;
         try
         {
+            if (pipeline.Chain?.AppliesTo(method) != true)
+                return await Send(request, metadata).ConfigureAwait(false);
+
+            budget = new(deadline, Node.Clock, token);
             var context = new SharpLinkUnaryCallContext(method,
-                new(null, null, metadata, deadline, Node.Clock), token);
-            if (method.HasClientStreams && pipeline.Chain is { HasRequestMessages: true } chain)
-                streams = streams.WithRequestInterceptors<TStreams>(chain, context);
-            return await Intercept<TRequest, TResponse>(pipeline.Chain, request, codec, context, Send).ConfigureAwait(false);
+                new(null, null, metadata, deadline, Node.Clock), budget.Token);
+            if (method.HasClientStreams && pipeline.Chain.HasRequestMessages)
+                streams = streams.WithRequestInterceptors<TStreams>(pipeline.Chain, context);
+            return await budget.RunAsync(() => Intercept<TRequest, TResponse>(pipeline.Chain, request, codec, context, Send))
+                .ConfigureAwait(false);
 
             async ValueTask<TResponse> Send(TRequest value, SharpLinkMetadata? headers)
             {
+                budget?.Check();
+                var current = budget?.Token ?? token;
                 var bytes = Serialize(codec, value);
                 if (response == null)
                 {
-                    await NotifyAsync(method, deadline, bytes, method.HasClientStreams ? new TrackedInputs(streams, pipeline) : streams, headers, token, trace).ConfigureAwait(false);
+                    await NotifyAsync(method, deadline, bytes, method.HasClientStreams ? new TrackedInputs(streams, pipeline) : streams,
+                        headers, current, trace).ConfigureAwait(false);
                     return default!;
                 }
                 return await InvokeAsync(method, deadline, bytes, response, method.HasClientStreams ? new TrackedInputs(streams, pipeline) : null,
-                    headers, token, trace).ConfigureAwait(false);
+                    headers, current, trace).ConfigureAwait(false);
             }
         }
         catch (Exception error) { failure = error; throw; }
-        finally { trace?.Complete(failure); pipeline.Leave(method.HasClientStreams); }
+        finally
+        {
+            trace?.Complete(failure);
+            if (budget == null) pipeline.Leave(method.HasClientStreams);
+            else budget.Release(pipeline, method.HasClientStreams, module);
+        }
     }
 
     private async IAsyncEnumerable<TResponse> OutputAsync<TRequest, TResponse, TStreams>(RpcMethodDescriptor method,
@@ -181,34 +195,162 @@ internal sealed partial class PeerChannel
         SharpLinkMetadata? metadata, IOutputLifetime owner, [EnumeratorCancellation] CancellationToken token)
         where TStreams : struct, IRpcClientStreamWriter
     {
+        token.ThrowIfCancellationRequested();
         using var module = Node.PinModule(_module);
         var pipeline = Node.CaptureOutbound(true);
         var trace = NodeTelemetry.Begin(false, method);
         Exception? failure = null;
         var completed = false;
+        InterceptorBudget? budget = null;
+        IAsyncEnumerator<TResponse>? reader = null;
+        CancellationTokenRegistration watch = default;
         try
         {
-            var context = new SharpLinkUnaryCallContext(method, new(null, null, metadata, deadline, Node.Clock), token);
+            if (pipeline.Chain?.AppliesTo(method) == true)
+            {
+                budget = new(deadline, Node.Clock, token);
+                watch = owner.ObserveBudget(budget);
+            }
+            var context = new SharpLinkUnaryCallContext(method, new(null, null, metadata, deadline, Node.Clock), budget?.Token ?? token);
             if (method.HasClientStreams && pipeline.Chain is { HasRequestMessages: true } chain)
                 streams = streams.WithRequestInterceptors<TStreams>(chain, context);
-            var output = await Intercept<TRequest, IAsyncEnumerable<TResponse>>(pipeline.Chain, request, codec, context,
-                (value, headers) => new(StreamAsync(method, deadline, Serialize(codec, value), response,
-                    method.HasClientStreams ? new TrackedInputs(streams, pipeline) : null, headers, trace, owner, token))).ConfigureAwait(false);
-            if (pipeline.Chain != null) output = pipeline.Chain.InterceptResponseMessages(output, context);
-            await using var reader = output.GetAsyncEnumerator(token);
             while (true)
             {
-                try { if (!await reader.MoveNextAsync().ConfigureAwait(false)) break; }
+                try
+                {
+                    var next = budget == null ? MoveAsync() : budget.RunAsync(MoveAsync);
+                    if (!await next.ConfigureAwait(false)) break;
+                }
                 catch (Exception error) { failure = error; throw; }
-                yield return reader.Current;
+                yield return reader!.Current;
             }
             completed = true;
+
+            async ValueTask<bool> MoveAsync()
+            {
+                if (reader == null)
+                {
+                    var output = await Intercept<TRequest, IAsyncEnumerable<TResponse>>(pipeline.Chain, request, codec, context, Send)
+                        .ConfigureAwait(false);
+                    if (pipeline.Chain != null) output = pipeline.Chain.InterceptResponseMessages(output, context);
+                    reader = output.GetAsyncEnumerator(context.CancellationToken);
+                }
+                return await reader.MoveNextAsync().ConfigureAwait(false);
+            }
+
+            ValueTask<IAsyncEnumerable<TResponse>> Send(TRequest value, SharpLinkMetadata? headers)
+            {
+                budget?.Check();
+                return new(StreamAsync(method, deadline, Serialize(codec, value), response,
+                    method.HasClientStreams ? new TrackedInputs(streams, pipeline) : null, headers, trace, owner, context.CancellationToken));
+            }
         }
         finally
         {
-            failure ??= owner.Failure;
-            trace?.Complete(failure, !completed && failure == null);
-            pipeline.Leave(true);
+            watch.Dispose();
+            try
+            {
+                if (budget != null)
+                    await budget.CloseAsync(() => reader?.DisposeAsync() ?? default).ConfigureAwait(false);
+                else if (reader != null)
+                    await reader.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception error) { failure = error; throw; }
+            finally
+            {
+                failure ??= owner.Failure;
+                trace?.Complete(failure, !completed && failure == null);
+                if (budget == null) pipeline.Leave(true);
+                else budget.Release(pipeline, true, module);
+            }
         }
+    }
+}
+
+// User stages may block synchronously, never observe cancellation, or stall
+// while disposing a replacement stream. Bound the observation independently
+// while preserving the original interceptor and plugin leases until they exit.
+internal sealed class InterceptorBudget
+{
+    private readonly RpcDeadline _deadline;
+    private readonly TimeProvider _clock;
+    private readonly CancellationToken _caller;
+    private readonly CancellationTokenSource _timer, _linked;
+    private Task? _pending;
+    internal CancellationToken Token { get; }
+
+    internal InterceptorBudget(RpcDeadline deadline, TimeProvider clock, CancellationToken caller)
+    {
+        _deadline = deadline;
+        _clock = clock;
+        _caller = caller;
+        _timer = new(deadline.GetRemaining(clock), clock);
+        _linked = CancellationTokenSource.CreateLinkedTokenSource(caller, _timer.Token);
+        Token = _linked.Token;
+    }
+
+    internal Exception Failure() => _caller.IsCancellationRequested ? new OperationCanceledException(_caller) : PeerSession.Deadline();
+
+    internal void Check()
+    {
+        if (Token.IsCancellationRequested || _deadline.IsExpired(_clock)) throw Failure();
+    }
+
+    internal async ValueTask<T> RunAsync<T>(Func<ValueTask<T>> action)
+    {
+        Check();
+        var pending = Task.Run(async () =>
+        {
+            Check();
+            return await action().ConfigureAwait(false);
+        });
+        _pending = pending;
+        try { return await pending.WaitAsync(Token).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (Token.IsCancellationRequested) { throw Failure(); }
+    }
+
+    internal async ValueTask CloseAsync(Func<ValueTask> dispose)
+    {
+        var prior = _pending;
+        var closing = Task.Run(async () =>
+        {
+            if (prior != null) await prior.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            // Read the enumerator only here. A delayed first MoveNext may still
+            // be obtaining it while the caller is observing the deadline.
+            await dispose().ConfigureAwait(false);
+        });
+        _pending = closing;
+        try { await closing.WaitAsync(Token).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (Token.IsCancellationRequested) { }
+    }
+
+    internal void Release(NodePipeline pipeline, bool streaming, ModuleAssets? module)
+    {
+        if (_pending is { IsCompleted: false } pending)
+        {
+            _ = ReleaseAfterAsync(pending, pipeline, streaming, module?.Retain());
+            return;
+        }
+        _ = _pending?.Exception;
+        Finish(pipeline, streaming);
+    }
+
+    private async Task ReleaseAfterAsync(Task pending, NodePipeline pipeline, bool streaming, ModuleAssets? retained)
+    {
+        try
+        {
+            await pending.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            retained?.Release();
+        }
+        catch (Exception error) { System.Diagnostics.Trace.TraceError("Interceptor cleanup failed: {0}", error); }
+        finally { Finish(pipeline, streaming); }
+    }
+
+    private void Finish(NodePipeline pipeline, bool streaming)
+    {
+        _pending = null;
+        _linked.Dispose();
+        _timer.Dispose();
+        pipeline.Leave(streaming);
     }
 }

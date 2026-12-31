@@ -84,6 +84,48 @@ public sealed class SharpLinkCliRoundTripTests
     }
 
     [Test]
+    public async Task DiscoveryProjectsMethodsAndReachableTypesForNativeAndGatewayClients()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = timeout.Token;
+        var pipe = "n5-view-" + Guid.NewGuid().ToString("N");
+        await using var server = SharpLinkNode.CreateBuilder().ListenPipe("api", pipe).Gateway("web")
+            .AllowAnonymous("api", "web").AllowDiscovery("api", "web").Build();
+        var exposure = Expose.On("api", "web").RequireMethodScope(nameof(ICliRoundTrip.TinyAsync), "private");
+        await using var service = await server.CreateServiceAsync<ICliRoundTrip>(new Store(), exposure, ct);
+        await using var client = SharpLinkNode.CreateBuilder().DialPipe("hub", pipe).AllowAnonymous("hub").Build();
+        await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
+        var session = await client.ConnectAsync("hub", ct);
+        var entry = (await session.ListSchemasAsync(ct)).Single();
+        var doc = await session.GetSchemaAsync(entry.ContractId, ct);
+        if (doc.Entry != entry || entry.PublisherEpoch != server.PublisherEpoch || entry.CatalogRevision <= 0)
+            throw new InvalidDataException("The catalog identity was lost.");
+        Verify(doc.Utf8Json.Span);
+        var dynamicClient = SharpLink.DynamicClient.SharpLinkDynamicClient.Create(session, doc);
+        await dynamicClient.PrepareAsync(TimeSpan.FromSeconds(5), ct);
+        var state = await dynamicClient.InvokeAsync(nameof(ICliRoundTrip.StateAsync), "[0]"u8.ToArray(), cancellationToken: ct);
+        if (state.Length == 0) throw new InvalidDataException("Projected method invocation failed.");
+        await using var gateway = new SharpLink.Interop.JsonRpc.JsonRpcBridgeDispatcher(new() { EnableSchemaIntrospection = true });
+        gateway.RegisterService(service, "web");
+        var reply = await gateway.HandleMessageAsync(
+            """{"jsonrpc":"2.0","id":1,"method":"sharplink.schema.get","params":{"contract":"ICliRoundTrip"}}"""u8.ToArray(), ct);
+        using var parsed = System.Text.Json.JsonDocument.Parse(reply!);
+        Verify(System.Text.Encoding.UTF8.GetBytes(parsed.RootElement.GetProperty("result").GetRawText()));
+        await service.ReplaceServiceAsync(new Store(), cancellationToken: ct);
+        var updated = (await session.ListSchemasAsync(ct)).Single();
+        if (updated.CatalogRevision <= entry.CatalogRevision || updated.PublisherEpoch != entry.PublisherEpoch)
+            throw new InvalidDataException("Replacement did not advance the catalog revision.");
+
+        static void Verify(ReadOnlySpan<byte> bytes)
+        {
+            var schema = SharpLink.Schema.SharpLinkSchemaCodec.Decode(bytes);
+            if (schema.Methods.Count != 5 || schema.Methods.Any(m => m.Name == nameof(ICliRoundTrip.TinyAsync)) ||
+                schema.Types.Any(t => t.Name.Contains(nameof(CliTiny), StringComparison.Ordinal)))
+                throw new InvalidDataException("Unauthorized method or DTO leaked through discovery.");
+        }
+    }
+
+    [Test]
     public async Task PullBuildAndInvokeRemoteServiceWithoutProducerAssembly()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));

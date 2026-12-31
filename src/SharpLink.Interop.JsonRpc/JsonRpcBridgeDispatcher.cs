@@ -113,7 +113,8 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
             }
             _localCatalog.Schemas[schema.ContractName] = _localCatalog.Schemas[schema.ContractName] with
             {
-                Visible = identity => registration.CanDiscoverGateway(endpoint, identity)
+                Permitted = identity => registration.DiscoverGateway(endpoint, identity, out _)
+                    .Select(method => method.MethodId).ToHashSet()
             };
             _closeSessions.Add(registration.CloseGatewaySessionAsync);
         }
@@ -328,8 +329,13 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
             throw new SharpLinkException(SharpLinkErrorCode.AuthenticationRejected, "Authentication required.");
 
         var catalog = CurrentCatalog;
-        bool Visible(string name) => CheckPolicy(_options.CanDiscover, session.Authentication, name)
-            && catalog.Schemas[name].Visible?.Invoke(session.Authentication) != false;
+        bool Visible(string name, out HashSet<long>? permitted)
+        {
+            permitted = null;
+            if (!CheckPolicy(_options.CanDiscover, session.Authentication, name)) return false;
+            permitted = catalog.Schemas[name].Permitted?.Invoke(session.Authentication);
+            return permitted is not { Count: 0 };
+        }
         return Message(_options.MaxJsonPayloadBytes, id, writer =>
         {
             if (method == "sharplink.schema.list")
@@ -337,7 +343,7 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
                 if (!EmptyParameters(parameters)) throw Invalid();
                 writer.WriteStartArray("result");
                 foreach (var name in catalog.Schemas.Keys.Order(StringComparer.Ordinal))
-                    if (catalog.IsCurrent(catalog.Schemas[name].Entry) && Visible(name)) writer.WriteStringValue(name);
+                    if (catalog.IsCurrent(catalog.Schemas[name].Entry) && Visible(name, out _)) writer.WriteStringValue(name);
                 writer.WriteEndArray();
                 return;
             }
@@ -345,7 +351,7 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
             var methodsOnly = method == "sharplink.schema.methods";
             var (requested, includeEnumMembers) = ReadSchemaQuery(parameters, methodsOnly);
             if (!catalog.Schemas.TryGetValue(requested, out var documents) ||
-                !catalog.IsCurrent(documents.Entry) || !Visible(requested))
+                !catalog.IsCurrent(documents.Entry) || !Visible(requested, out var permitted))
                 throw new SharpLinkException(SharpLinkErrorCode.NotFound, "Unknown contract.");
             if (methodsOnly)
             {
@@ -355,7 +361,8 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
                 foreach (var name in documents.Methods)
                 {
                     var route = catalog.Routes[name];
-                    if (route.HasInputs && !session.NegotiatedStreams || route.HasOutput && !session.SupportsStreams)
+                    if (permitted?.Contains(route.Method.MethodId) == false ||
+                        route.HasInputs && !session.NegotiatedStreams || route.HasOutput && !session.SupportsStreams)
                         continue;
                     if (CheckPolicy(_options.Authorize, session.Authentication, name))
                         writer.WriteStringValue(name);
@@ -369,6 +376,7 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
             var remaining = _options.MaxJsonPayloadBytes - writer.BytesCommitted - writer.BytesPending - 1;
             var bytes = includeEnumMembers && documents.WithEnumMembers.Length <= remaining
                 ? documents.WithEnumMembers : documents.Legacy;
+            if (permitted != null) bytes = SchemaVisibility.Project(bytes, permitted);
             writer.WriteRawValue(bytes, skipInputValidation: true);
         });
     }

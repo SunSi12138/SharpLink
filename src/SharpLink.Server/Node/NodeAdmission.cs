@@ -84,19 +84,6 @@ public sealed partial class SharpLinkNode
            && (policy.Anonymous || auth != null) && auth?.IsExpiredOn(Clock) != true
            && (owner.Exposure.Scope is not { } scope || auth?.HasScope(scope) == true);
 
-    internal IReadOnlyList<(SharpLinkGeneratedContractDescriptor Contract, ISharpLinkGeneratedAssemblyManifest Manifest)>
-        Discover(PeerSession session)
-    {
-        lock (_gate)
-        {
-            if (_state != NodeState.Running || !_endpoints[session.EndpointName].Discoverable) return [];
-            session.WatchingCatalog = true;
-            return _directory.Where(x => Visible(x.Value, session.EndpointName, session.Authentication))
-                .Where(x => x.Value.Primary[x.Key].Contract.Methods.All(m => x.Value.Exposure.Permits(m.Name, session.Authentication)))
-                .Select(x => x.Value.Primary[x.Key]).Where(g => !session.PortableOnly || g.Portable).Select(g => (g.Contract, g.Manifest)).ToArray();
-        }
-    }
-
     private long _catalogRevision;
 
     internal IReadOnlyList<(SharpLinkGeneratedContractDescriptor Contract, ISharpLinkGeneratedAssemblyManifest Manifest)>
@@ -146,16 +133,22 @@ public sealed partial class SharpLinkNode
         }
     }
 
+    // The caller holds _gate during both route creation and session publication.
+    internal void ValidateGrant(PeerSession session, long contract, long generation)
+    {
+        if (_state != NodeState.Running || !_directory.TryGetValue(contract, out var owner) ||
+            !Visible(owner, session.EndpointName, session.Authentication) ||
+            owner.Primary[contract].Generation != generation &&
+            (owner.Staged?.GetValueOrDefault(contract)?.Generation != generation ||
+             owner.Rollout?.Windows.GetValueOrDefault((session.SessionId, contract))?.Current.Suspended == true))
+            throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "The route changed during binding.");
+    }
+
     internal PeerFrame GrantRoutes(PeerSession session, ServiceGeneration service, Func<PeerFrame> grant)
     {
         lock (_gate)
         {
-            var contract = service.Contract.ContractId;
-            if (_state != NodeState.Running || !_directory.TryGetValue(contract, out var owner) ||
-                !Visible(owner, session.EndpointName, session.Authentication) ||
-                owner.Primary[contract] != service && (owner.Staged?.GetValueOrDefault(contract) != service ||
-                    owner.Rollout?.Windows.GetValueOrDefault((session.SessionId, contract))?.Current.Suspended == true))
-                throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "The route changed during binding.");
+            ValidateGrant(session, service.Contract.ContractId, service.Generation);
             return grant();
         }
     }

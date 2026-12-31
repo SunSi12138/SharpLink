@@ -22,6 +22,12 @@ internal sealed record ContractView(long Id, RpcHash128 Hash, IReadOnlyList<Shar
 internal sealed record BoundRoutes(PeerSession Session, Dictionary<long, ulong> Routes)
 {
     internal volatile bool Retired;
+
+    internal void RequireAll(ContractView view)
+    {
+        if (Routes.Count != view.Methods.Count)
+            throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Required method access denied.");
+    }
 }
 
 /// <summary>A single ordered transport carrying independent calls in both directions.</summary>
@@ -98,10 +104,38 @@ public sealed partial class PeerSession : IPeerSession
     internal static SharpLinkException Unavailable(Exception? cause = null)
         => new(SharpLinkErrorCode.Unavailable, "The peer session is unavailable.", cause);
 
+    // Called under the publication lock before the reader starts. Earlier BindAck
+    // frames may predate a concurrent service replacement on this node.
+    internal void CheckNegotiatedRoutes()
+    {
+        if (Authentication?.IsExpiredOn(_node.Clock) == true)
+            throw new SharpLinkException(SharpLinkErrorCode.AuthenticationRejected, "Session identity expired.");
+        foreach (var route in _routes.Values)
+            _node.ValidateGrant(this, route.Contract, route.Generation);
+    }
+
     internal void Start()
     {
         _state = PeerSessionState.Active;
         Completion = Task.Run(RunAsync);
+        if (Authentication?.ExpiresAt is { } expires) _ = ExpireAsync(expires);
+    }
+
+    private async Task ExpireAsync(DateTimeOffset expires)
+    {
+        try
+        {
+            while (true)
+            {
+                var delay = expires - _node.Clock.GetUtcNow();
+                if (delay <= TimeSpan.Zero) break;
+                await Task.Delay(TimeSpan.FromTicks(Math.Min(delay.Ticks, TimeSpan.TicksPerDay)),
+                    _node.Clock, _closed.Token).ConfigureAwait(false);
+            }
+            await DrainAsync().WaitAsync(_node.Limits.CallTimeout, _node.Clock, _closed.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (_closed.IsCancellationRequested) { }
+        catch (Exception) { Abort(); }
     }
 
     private async Task RunAsync()
@@ -116,7 +150,7 @@ public sealed partial class PeerSession : IPeerSession
             try { await Task.WhenAll(read, write).ConfigureAwait(false); }
             catch (Exception error) when (_closed.IsCancellationRequested)
             { System.Diagnostics.Trace.TraceInformation("Peer closed: {0}", error.GetType().Name); }
-            foreach (var pending in _control.Values) pending.TrySetException(Unavailable());
+            foreach (var pending in _control.Values) pending.TrySetCanceled(_closed.Token);
             foreach (var call in _outgoing.Values) call.Fail(new RpcDeliveryException(true));
             foreach (var call in _incoming.Values) call.Fail(Unavailable());
             try { await _transport.DisposeAsync().ConfigureAwait(false); }
@@ -406,7 +440,11 @@ public sealed partial class PeerSession : IPeerSession
         {
             var response = await ExchangeAsync(false, bytes, _closed.Token).ConfigureAwait(false);
             if (!IsActive) throw Unavailable();
-            return ReadBinding(contract, response);
+            var binding = ReadBinding(contract, response);
+            // Schema channels bind an exact, already projected discovery view.
+            // Generated proxies can still use a partially authorized interface.
+            if (!contract.Hash.IsEmpty) binding.RequireAll(contract);
+            return binding;
         }
     }
 

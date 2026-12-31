@@ -97,7 +97,7 @@ public sealed class RpcServiceGroup : RpcRegistration
     /// <summary>Publishes a replacement and returns a receipt for displaced resources.</summary>
     public ValueTask<ChangeReceipt> ReplaceServiceAsync<T>(T instance, long? expectedRevision = null, CancellationToken cancellationToken = default)
         where T : class, IService
-        => new(Node.Change(this, expectedRevision ?? Revision, () => Node.Single(instance), cancellationToken, partial: true));
+        => new(Node.Change(this, expectedRevision ?? Revision, () => Node.Override(this, instance), cancellationToken, partial: true));
 
     /// <summary>Attempts replacement without throwing on revision conflicts.</summary>
     public ValueTask<ChangeResult<ChangeReceipt>> TryReplaceServiceAsync(Assembly assembly, long? expectedRevision = null, CancellationToken cancellationToken = default)

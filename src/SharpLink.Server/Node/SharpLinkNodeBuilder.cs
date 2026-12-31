@@ -37,6 +37,8 @@ public sealed record NodeLimits
     public int ControlReserve { get; init; } = 64 * 1024;
     /// <summary>Bytes reserved for responses.</summary>
     public int ResponseReserve { get; init; } = 128 * 1024;
+    /// <summary>Maximum time a single transport flush may block before the session is closed.</summary>
+    public TimeSpan SendTimeout { get; init; } = TimeSpan.FromSeconds(30);
     /// <summary>Maximum time to establish a session.</summary>
     public TimeSpan HandshakeTimeout { get; init; } = TimeSpan.FromSeconds(10);
     /// <summary>Upper bound on a logical call including preparation.</summary>
@@ -51,6 +53,7 @@ public sealed record NodeLimits
             MaxDecoders < 1 || MaxCompressedBytes < 1 || MaxExpandedBytes < 1 ||
             ReceiveBytes < MaxPayloadBytes || ControlReserve < 64 || ResponseReserve < 64 ||
             (long)ControlReserve + ResponseReserve + 64 > SendBytes ||
+            SendTimeout <= TimeSpan.Zero || SendTimeout > TimeSpan.FromDays(1) ||
             HandshakeTimeout <= TimeSpan.Zero || HandshakeTimeout > TimeSpan.FromDays(1) ||
             CallTimeout <= TimeSpan.Zero || CallTimeout > TimeSpan.FromDays(1) ||
             MaxIdempotentAttempts is < 1 or > 10)

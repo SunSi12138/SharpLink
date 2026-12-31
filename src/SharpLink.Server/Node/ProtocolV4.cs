@@ -124,7 +124,14 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
     }
 
     internal static byte[] Result(Exception? failure, ReadOnlyMemory<byte> payload = default, SharpLinkMetadata? metadata = null)
-        => Encode(writer =>
+    {
+        if (failure == null && metadata is not { Count: > 0 })
+        {
+            var result = new byte[payload.Length + 8];
+            payload.Span.CopyTo(result.AsSpan(8));
+            return result;
+        }
+        return Encode(writer =>
         {
             var status = failure switch
             {
@@ -138,9 +145,15 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
             WriteMetadata(writer, metadata);
             writer.Write(payload.Span);
         });
+    }
 
     internal static ReadOnlyMemory<byte> ReadResult(byte[] result, out SharpLinkMetadata? metadata)
     {
+        if (result.Length >= 8 && BinaryPrimitives.ReadUInt64LittleEndian(result) == 0)
+        {
+            metadata = null;
+            return result.AsMemory(8);
+        }
         using var reader = Decode(result);
         var status = (SharpLinkErrorCode)reader.ReadInt32();
         var detail = reader.ReadUInt16();
@@ -293,6 +306,7 @@ public sealed partial class PeerSession
             if (reply.Kind != PeerOp.BindAck || reply.Id != request.Id || reply.Origin != _origin)
                 throw PeerFrame.Protocol();
             var routes = ReadBinding(view, PeerFrame.ReadResult(reply.Body, out _).ToArray());
+            routes.RequireAll(view);
             _prepared.Add((view.Id, Convert.ToBase64String(request.Body)), Task.FromResult(routes));
         }
         var ready = new PeerFrame(PeerOp.Control, _origin, 0, Envelope(3, []));

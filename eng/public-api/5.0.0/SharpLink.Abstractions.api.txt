@@ -1278,8 +1278,10 @@ namespace SharpLink.Abstractions
     {
         public SharpLinkSchemaEntry(long ContractId, string ContractName, SharpLink.Abstractions.RpcHash128 AssemblyHash) { }
         public SharpLink.Abstractions.RpcHash128 AssemblyHash { get; init; }
+        public long CatalogRevision { get; init; }
         public long ContractId { get; init; }
         public string ContractName { get; init; }
+        public System.Guid PublisherEpoch { get; init; }
     }
     public sealed class SharpLinkServerDesiredSessionConfiguration : System.IEquatable<SharpLink.Abstractions.SharpLinkServerDesiredSessionConfiguration>
     {

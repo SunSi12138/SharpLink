@@ -109,14 +109,35 @@ public sealed partial class SharpLinkNode
         bool owned = true) where T : class, IService
     {
         ArgumentNullException.ThrowIfNull(factory);
-        var assets = LoadAssets(typeof(T).Assembly, requireStatic: true);
+        var assets = LoadAssets(typeof(T).Assembly, out var imported, requireStatic: true);
         try
         {
             var generation = new ServiceGeneration(Interlocked.Increment(ref _generation), _services,
-                assets, typeof(T), factory, lifetime, owned);
+                assets, typeof(T), factory, lifetime, owned, imported, trackResolution: owned && _services is not NoServices);
             return new() { [generation.Contract.ContractId] = generation };
         }
         finally { assets.Release(); }
+    }
+
+    internal Dictionary<long, ServiceGeneration> Override<T>(RpcServiceGroup owner, T instance) where T : class, IService
+    {
+        ArgumentNullException.ThrowIfNull(instance);
+        ModuleAssets assets;
+        lock (_gate)
+        {
+            if (owner.Removed != null) throw Conflict();
+            var prior = owner.Primary.Values.SingleOrDefault(item => item.Contract.ContractType == typeof(T))
+                ?? throw new RpcChangeException(RpcChangeCode.NotFound, "This group does not own that exact contract.");
+            assets = prior.Assets.Retain();
+        }
+        // The group itself owns the implicit contract and codec leases. Preserve the
+        // exact graph, including its load context, through a local instance override.
+        using (assets)
+        {
+            var generation = new ServiceGeneration(Interlocked.Increment(ref _generation), _services,
+                assets, typeof(T), _ => instance, RpcLifetime.Singleton, false);
+            return new() { [generation.Contract.ContractId] = generation };
+        }
     }
 
     internal Dictionary<long, ServiceGeneration> Group(Assembly assembly)
@@ -124,7 +145,7 @@ public sealed partial class SharpLinkNode
         ArgumentNullException.ThrowIfNull(assembly);
         if (!System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported)
             throw new RpcChangeException(RpcChangeCode.PlatformNotSupported, "Register static service instances instead.");
-        var assets = LoadAssets(assembly);
+        var assets = LoadAssets(assembly, out var imported);
         var items = new Dictionary<long, ServiceGeneration>();
         try
         {
@@ -133,7 +154,7 @@ public sealed partial class SharpLinkNode
                 if (!service.ContractType.IsAssignableFrom(service.ImplementationType) || items.ContainsKey(service.ContractId))
                     throw new RpcChangeException(RpcChangeCode.InvalidManifest, "Duplicate or incompatible implementation.");
                 var item = new ServiceGeneration(Interlocked.Increment(ref _generation), _services, assets,
-                    service.ContractType, service.Activator, (RpcLifetime)service.Lifetime, true);
+                    service.ContractType, service.Activator, (RpcLifetime)service.Lifetime, true, imported);
                 items.Add(service.ContractId, item);
                 if (item.Contract.ContractId != service.ContractId)
                     throw new RpcChangeException(RpcChangeCode.InvalidManifest, "Incorrect service contract.");
@@ -166,6 +187,12 @@ public sealed partial class SharpLinkNode
                 if (owner.Staged != null)
                     throw new RpcChangeException(RpcChangeCode.RolloutInProgress, "Finish the current rollout first.");
                 var current = owner.Primary;
+                // Partial replacements borrow the current owner, already checked by revision.
+                if (!partial && candidate.Count > 0)
+                {
+                    var graph = candidate.Values.First();
+                    ValidateImports(graph.Assets, graph.ReusedImport);
+                }
                 foreach (var (id, item) in candidate)
                 {
                     if (_directory.TryGetValue(id, out var existing) && existing != owner)

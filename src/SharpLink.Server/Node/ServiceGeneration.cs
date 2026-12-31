@@ -27,8 +27,10 @@ internal sealed class ServiceGeneration
     private readonly IServiceProvider _services;
     private readonly Func<IServiceProvider, object> _factory;
     private readonly bool _owned;
+    private readonly bool _trackResolution;
     private readonly RpcLifetime _lifetime;
-    private readonly ModuleAssets _assets;
+    internal readonly ModuleAssets Assets;
+    internal readonly bool ReusedImport;
     private readonly ConcurrentDictionary<string, Lazy<Task<ActivatedService>>> _instances = [];
     private readonly TaskCompletionSource _unused = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private int _leases = 1; // publication reference, dropped once at retirement
@@ -40,7 +42,8 @@ internal sealed class ServiceGeneration
     internal readonly DrainCounter Drain = new();
 
     internal ServiceGeneration(long generation, IServiceProvider services, ModuleAssets assets, Type type,
-        Func<IServiceProvider, object> factory, RpcLifetime lifetime, bool owned)
+        Func<IServiceProvider, object> factory, RpcLifetime lifetime, bool owned, bool reusedImport = false,
+        bool trackResolution = false)
     {
         if (!Enum.IsDefined(lifetime)) throw new ArgumentOutOfRangeException(nameof(lifetime));
         var (manifest, codecs) = assets.Items[type.Assembly];
@@ -52,7 +55,9 @@ internal sealed class ServiceGeneration
             stub.TryPrepareMethod(x.MethodId, out var method) && method.Descriptor == x.Invocation
                 ? method : throw new RpcChangeException(RpcChangeCode.InvalidManifest, "Stub and manifest disagree."));
         (_services, _factory, _lifetime, _owned, Generation) = (services, factory, lifetime, owned, generation);
-        _assets = assets.Retain();
+        _trackResolution = trackResolution;
+        ReusedImport = reusedImport;
+        Assets = assets.Retain(ModuleHolder.Service);
     }
 
     internal void Acquire(bool stream)
@@ -92,10 +97,16 @@ internal sealed class ServiceGeneration
         var scope = _lifetime != RpcLifetime.Singleton ? _services.GetService<IServiceScopeFactory>()?.CreateScope() : null;
         try
         {
-            var instance = _factory(scope?.ServiceProvider ?? _services);
-            if (!Contract.ContractType.IsInstanceOfType(instance))
+            var provider = scope?.ServiceProvider ?? _services;
+            FactoryProvider? tracker = !_trackResolution ? null : provider is IKeyedServiceProvider keyed
+                ? new KeyedFactoryProvider(keyed) : new FactoryProvider(provider);
+            object? instance = null;
+            bool resolved;
+            try { instance = _factory(tracker ?? provider); }
+            finally { resolved = tracker?.Finish(instance) == true; }
+            if (instance == null || !Contract.ContractType.IsInstanceOfType(instance))
                 throw new InvalidOperationException("Factory returned a null or incompatible instance.");
-            return new(instance, _owned, scope);
+            return new(instance, _owned && !resolved, scope);
         }
         catch
         {
@@ -103,6 +114,48 @@ internal sealed class ServiceGeneration
             else scope?.Dispose();
             throw;
         }
+    }
+
+    // A user factory may return an object it obtained directly from DI. A second
+    // lookup could instantiate a different transient. Observe this invocation only,
+    // including keyed services, and forget all resolutions even if the factory throws.
+    private class FactoryProvider(IServiceProvider provider) : IServiceProvider, ISupportRequiredService
+    {
+        private readonly Lock _gate = new();
+        private HashSet<object>? _resolved;
+        private bool _finished;
+
+        protected object? Record(object? value)
+        {
+            if (value is IService and (IDisposable or IAsyncDisposable))
+            {
+                lock (_gate)
+                    if (!_finished) (_resolved ??= new(ReferenceEqualityComparer.Instance)).Add(value);
+            }
+            return value;
+        }
+
+        internal bool Finish(object? instance)
+        {
+            lock (_gate)
+            {
+                _finished = true;
+                var found = instance != null && _resolved?.Contains(instance) == true;
+                _resolved = null;
+                return found;
+            }
+        }
+
+        public object? GetService(Type serviceType) => Record(provider.GetService(serviceType));
+        public object GetRequiredService(Type serviceType) => Record(provider.GetRequiredService(serviceType))!;
+    }
+
+    private sealed class KeyedFactoryProvider(IKeyedServiceProvider keyed) : FactoryProvider(keyed), IKeyedServiceProvider
+    {
+        public object? GetKeyedService(Type serviceType, object? serviceKey)
+            => Record(keyed.GetKeyedService(serviceType, serviceKey));
+        public object GetRequiredKeyedService(Type serviceType, object? serviceKey)
+            => Record(keyed.GetRequiredKeyedService(serviceType, serviceKey))!;
     }
 
     internal void HoldCleanup() => Interlocked.Increment(ref _leases);
@@ -133,7 +186,7 @@ internal sealed class ServiceGeneration
             try { await (await lazy.Value.ConfigureAwait(false)).DisposeAsync().ConfigureAwait(false); }
             catch (Exception error) { (failures ??= []).Add(error); }
         }
-        try { _assets.Release(); }
+        try { Assets.Release(ModuleHolder.Service); }
         catch (Exception error) { (failures ??= []).Add(error); }
         if (failures == null) Drain.Completion.TrySetResult();
         else Drain.Completion.TrySetException(failures);

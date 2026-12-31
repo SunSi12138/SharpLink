@@ -17,16 +17,25 @@ public sealed partial class NodeV5Tests
         var kinds = new[] { PeerOp.Ping, PeerOp.Response, PeerOp.Request, PeerOp.Item };
         for (int i = 0; i < perLane; i++)
             foreach (var kind in kinds)
-                tasks.Add(writer.Send(new(kind, 0, i + 2, new byte[8])));
+            {
+                var length = kind switch { PeerOp.Item => 48, PeerOp.Request => 24, _ => 8 };
+                tasks.Add(writer.Send(new(kind, 0, i + 2, new byte[length])));
+            }
         var pump = writer.RunAsync(guard.Token);
         var count = new int[4];
+        var served = new int[4];
         for (int i = 0; i < tasks.Count; ++i)
         {
             var frame = await PeerFrame.ReadAsync(pipe.Reader, 1024, guard.Token);
             Check(frame.Id == 2 + count[frame.Lane]++, "Writer lost FIFO within a lane.");
+            served[frame.Lane] += frame.Size;
+            if (count[1] < perLane && count[2] < perLane && count[3] < perLane)
+                Check(Math.Max(served[1], Math.Max(served[2], served[3])) -
+                    Math.Min(served[1], Math.Min(served[2], served[3])) <= 64, "Byte service diverged by more than one frame.");
             if (i == 60) Check(count.All(n => n > 0), "An always-ready lane starved another lane.");
         }
         await Task.WhenAll(tasks).WaitAsync(guard.Token);
+        while (writer.ResidentBytes != 0) await Task.Delay(1, guard.Token);
         Check(withdrawn.IsCanceled && count.All(n => n == perLane), "Work survived withdrawal or was dropped.");
         await guard.CancelAsync();
         await ExpectAsync<OperationCanceledException>(() => pump, _ => true);

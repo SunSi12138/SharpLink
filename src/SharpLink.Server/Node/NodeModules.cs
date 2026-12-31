@@ -3,12 +3,33 @@ using System.Runtime.CompilerServices;
 
 namespace SharpLink;
 
+/// <summary>
+/// Node-local holders of one module graph. Services include generations awaiting physical drain.
+/// Operations include temporary preparations and proxy calls that still own the graph.
+/// </summary>
+public readonly record struct RpcModuleUsage(int Imports, int Dependents, int Services, int Operations)
+{
+    /// <summary>Whether the node still has a reason to retain these assets.</summary>
+    public RpcChangeCode? UnloadBlocker => Imports + Dependents + Services + Operations == 0 ? null : RpcChangeCode.InUse;
+}
+
 /// <summary>A single explicit module reference. Publication requires a separate service registration.</summary>
 public sealed class RpcModule : IAsyncDisposable
 {
     private readonly SharpLinkNode _node;
+    private readonly WeakReference<ModuleAssets> _observed;
     internal ModuleAssets? Assets;
-    internal RpcModule(SharpLinkNode node, ModuleAssets assets) => (_node, Assets) = (node, assets);
+
+    internal RpcModule(SharpLinkNode node, ModuleAssets assets)
+    {
+        _node = node;
+        _observed = new(assets);
+        Assets = assets.Retain(ModuleHolder.Import);
+    }
+
+    /// <summary>Reports outstanding holders even after this import is dropped, without rooting an unloaded plugin.</summary>
+    public RpcModuleUsage Usage => _observed.TryGetTarget(out var assets) ? assets.Usage : default;
+
     /// <summary>Number of outstanding import, dependent graph, call and service references to this graph.</summary>
     public int ReferenceCount => Assets?.References ?? 0;
 
@@ -20,6 +41,8 @@ public sealed class RpcModule : IAsyncDisposable
     }
 }
 
+internal enum ModuleHolder { Operation, Import, Dependency, Service }
+
 // References are local to the generation. Do not publish a speculative Codec
 // graph to the context-wide registry or use assembly names as lookup keys.
 internal sealed class ModuleAssets(SharpLinkRuntimeContext context) : IDisposable
@@ -30,12 +53,24 @@ internal sealed class ModuleAssets(SharpLinkRuntimeContext context) : IDisposabl
     internal readonly HashSet<ModuleAssets> Dependencies = [];
     private RpcCodecProvider? _provider;
     internal RpcCodecProvider Provider => _provider ??= context.CreateModuleProvider();
-    internal int References => Volatile.Read(ref _references);
+    private readonly Lock _holders = new();
+    private readonly int[] _counts = [1, 0, 0, 0];
+    internal int References { get { lock (_holders) return _references; } }
+    internal RpcModuleUsage Usage
+    {
+        get
+        {
+            lock (_holders)
+                return new(_counts[(int)ModuleHolder.Import], _counts[(int)ModuleHolder.Dependency],
+                    _counts[(int)ModuleHolder.Service], _counts[(int)ModuleHolder.Operation]);
+        }
+    }
+
     public void Dispose() => Release();
     internal void Borrow(ModuleAssets imported)
     {
         if (!Dependencies.Add(imported)) return;
-        imported.Retain();
+        imported.Retain(ModuleHolder.Dependency);
         foreach (var (assembly, value) in imported.Items) Items.TryAdd(assembly, value);
         foreach (var registration in imported.Provider.CreateGeneratedRegistrationSnapshot().Values
             .Select(codec => codec.Owner).Distinct())
@@ -46,15 +81,25 @@ internal sealed class ModuleAssets(SharpLinkRuntimeContext context) : IDisposabl
     }
 
     private int _references = 1;
-    internal ModuleAssets Retain()
+    internal ModuleAssets Retain(ModuleHolder holder = ModuleHolder.Operation)
     {
-        Interlocked.Increment(ref _references);
+        lock (_holders)
+        {
+            ObjectDisposedException.ThrowIf(_references == 0, this);
+            _counts[(int)holder]++;
+            _references++;
+        }
         return this;
     }
 
-    internal void Release()
+    internal void Release(ModuleHolder holder = ModuleHolder.Operation)
     {
-        if (Interlocked.Decrement(ref _references) != 0) return;
+        lock (_holders)
+        {
+            if (_counts[(int)holder] == 0) throw new InvalidOperationException("Module reference already returned.");
+            _counts[(int)holder]--;
+            if (--_references != 0) return;
+        }
         List<Exception>? errors = null;
         for (var i = Owned.Count - 1; i >= 0; --i)
         {
@@ -65,7 +110,7 @@ internal sealed class ModuleAssets(SharpLinkRuntimeContext context) : IDisposabl
         catch (Exception error) { (errors ??= []).Add(error); }
         foreach (var dependency in Dependencies)
         {
-            try { dependency.Release(); }
+            try { dependency.Release(ModuleHolder.Dependency); }
             catch (Exception error) { (errors ??= []).Add(error); }
         }
         Dependencies.Clear();
@@ -88,18 +133,19 @@ public sealed partial class SharpLinkNode
         if (!RuntimeFeature.IsDynamicCodeSupported)
             throw new RpcChangeException(RpcChangeCode.PlatformNotSupported, "Use the static manifest in this runtime.");
         using var preparation = Prepare();
-        var assets = LoadAssets(assembly);
-        try
+        using var candidate = LoadAssets(assembly, out var imported);
+        lock (_gate)
         {
-            var lease = new RpcModule(this, assets);
-            lock (_gate)
-            {
-                CheckMutable(cancellationToken);
-                _imports.Add(lease);
-            }
+            CheckMutable(cancellationToken);
+            // Another importer may have published this exact assembly while the private
+            // graph was being prepared. Only the winner's graph enters the directory.
+            var current = FindImport(assembly);
+            if (imported && current != candidate) throw Conflict();
+            if (current == null) ValidateImports(candidate, false);
+            var lease = new RpcModule(this, current ?? candidate);
+            _imports.Add(lease);
             return new(lease);
         }
-        catch { assets.Release(); throw; }
     }
 
     internal void DropModule(RpcModule module)
@@ -111,15 +157,34 @@ public sealed partial class SharpLinkNode
             assets = module.Assets;
             module.Assets = null;
         }
-        assets?.Release();
+        assets?.Release(ModuleHolder.Import);
     }
 
-    private ModuleAssets LoadAssets(Assembly root, bool requireStatic = false)
+    // All three lookups run under the node lock. A retained graph stays physically
+    // alive through preparation, but withdrawal must still invalidate its authority.
+    private ModuleAssets? FindImport(Assembly assembly)
+        => _imports.Select(item => item.Assets!).FirstOrDefault(graph => graph.Items.ContainsKey(assembly));
+
+    private void ValidateImports(ModuleAssets assets, bool reusedImport)
+    {
+        if (reusedImport)
+        {
+            if (!_imports.Any(reference => reference.Assets == assets)) throw Conflict();
+            return;
+        }
+        foreach (var dependency in assets.Dependencies)
+            if (!_imports.Any(reference => reference.Assets == dependency)) throw Conflict();
+        foreach (var registration in assets.Owned)
+            if (FindImport(registration.OwnerAssembly) != null) throw Conflict();
+    }
+
+    private ModuleAssets LoadAssets(Assembly root, out bool reusedImport, bool requireStatic = false)
     {
         lock (_gate)
         {
-            foreach (var imported in _imports)
-                if (imported.Assets!.Items.ContainsKey(root)) return imported.Assets.Retain();
+            var current = FindImport(root);
+            reusedImport = current != null;
+            if (current != null) return current.Retain();
         }
         var assets = new ModuleAssets(RuntimeContext);
         var path = new Stack<Assembly>();
@@ -146,7 +211,7 @@ public sealed partial class SharpLinkNode
             {
                 ModuleAssets? imported;
                 lock (_gate)
-                    imported = _imports.Select(x => x.Assets!).FirstOrDefault(x => x.Items.ContainsKey(owner))?.Retain();
+                    imported = FindImport(owner)?.Retain();
                 if (imported != null)
                 {
                     try { assets.Borrow(imported); }

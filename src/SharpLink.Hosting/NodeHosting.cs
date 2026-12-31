@@ -122,6 +122,8 @@ public static partial class HostExtensions
     {
         private readonly ConcurrentDictionary<string, SharpLinkNode> _running = new(StringComparer.Ordinal);
         private readonly List<SharpLinkNode> _owned = [];
+        private readonly Lock _gate = new();
+        private Task<List<Exception>>? _cleanup;
 
         public SharpLinkNode GetNode(string name) => TryGetNode(name, out var node) ? node :
             throw new InvalidOperationException($"Node '{name}' is not running.");
@@ -140,18 +142,26 @@ public static partial class HostExtensions
                 foreach (var plan in definitions)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    var node = provider.GetRequiredKeyedService<SharpLinkNode>(plan.Name);
-                    _owned.Add(node);
+                    SharpLinkNode node;
+                    lock (_gate)
+                    {
+                        if (_cleanup != null) throw new InvalidOperationException("Host shutdown already started.");
+                        node = provider.GetRequiredKeyedService<SharpLinkNode>(plan.Name);
+                        _owned.Add(node);
+                    }
                     foreach (var publish in plan.Publish.Values)
                         await publish(node, provider, cancellationToken).ConfigureAwait(false);
                     await node.StartAsync(cancellationToken).ConfigureAwait(false);
-                    _running[plan.Name] = node;
+                    lock (_gate)
+                    {
+                        if (_cleanup != null) throw new InvalidOperationException("Host shutdown interrupted startup.");
+                        _running[plan.Name] = node;
+                    }
                 }
             }
             catch (Exception error)
             {
-                _running.Clear();
-                var failures = await ReleaseAsync().ConfigureAwait(false);
+                var failures = await BeginRelease().ConfigureAwait(false);
                 if (failures.Count > 0) throw new AggregateException(new[] { error }.Concat(failures));
                 throw;
             }
@@ -159,30 +169,35 @@ public static partial class HostExtensions
 
         public async Task StopAsync(CancellationToken cancellationToken)
         {
-            _running.Clear();
-            var drains = _owned.Select(node => node.StopAsync(TimeSpan.FromSeconds(10), cancellationToken)).ToArray();
-            var combined = Task.WhenAll(drains);
-            try { await combined.ConfigureAwait(false); }
-            finally
+            // Host cancellation bounds the whole wait, including DisposeAsync. A later
+            // observer can join the same cleanup and recover any release failures.
+            var failures = await BeginRelease().WaitAsync(cancellationToken).ConfigureAwait(false);
+            if (failures.Count > 0) throw new AggregateException(failures);
+        }
+
+        private Task<List<Exception>> BeginRelease()
+        {
+            lock (_gate)
             {
-                if (!cancellationToken.IsCancellationRequested)
-                {
-                    var errors = await ReleaseAsync().ConfigureAwait(false);
-                    if (errors.Count > 0)
-                    {
-                        if (combined.Exception != null) errors.Insert(0, combined.Exception);
-                        throw new AggregateException(errors);
-                    }
-                }
+                _running.Clear();
+                return _cleanup ??= ReleaseAsync();
             }
         }
 
         private async Task<List<Exception>> ReleaseAsync()
         {
             var failures = new List<Exception>();
+            var drains = _owned.Select(node => node.StopAsync(node.Limits.CallTimeout)).ToArray();
+            var combined = Task.WhenAll(drains);
+            try { await combined.ConfigureAwait(false); }
+            catch (Exception error)
+            {
+                if (combined.Exception != null) failures.AddRange(combined.Exception.InnerExceptions);
+                else failures.Add(error);
+            }
             for (var i = _owned.Count - 1; i >= 0; --i)
                 try { await _owned[i].DisposeAsync().ConfigureAwait(false); }
-                catch (Exception error) { failures.Add(error); }
+                catch (Exception error) { if (!failures.Contains(error)) failures.Add(error); }
             _owned.Clear();
             return failures;
         }

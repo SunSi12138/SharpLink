@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+
 namespace SharpLink;
 
 public sealed partial class PeerSession : ISharpLinkSchemaPeer
@@ -24,7 +26,13 @@ public sealed partial class PeerSession : ISharpLinkSchemaPeer
         ContractBindingWire.WriteSchemaQuery(query, contractId);
         var bytes = await QueryAsync(contractId == 0 ? ListSchemaOperation : GetSchemaOperation,
             query.WrittenSpan.ToArray(), token).ConfigureAwait(false);
-        var result = ContractBindingWire.ReadSchemaResult(new ReadOnlySequence<byte>(bytes), contractId);
+        if (bytes.Length < 24) throw PeerFrame.Protocol();
+        var epoch = new Guid(bytes.AsSpan(0, 16));
+        var revision = BinaryPrimitives.ReadInt64LittleEndian(bytes.AsSpan(16));
+        if (epoch == Guid.Empty || revision < 0) throw PeerFrame.Protocol();
+        var result = ContractBindingWire.ReadSchemaResult(new ReadOnlySequence<byte>(bytes.AsMemory(24)), contractId);
+        for (int i = 0; i < result.Entries.Length; i++)
+            result.Entries[i] = result.Entries[i] with { PublisherEpoch = epoch, CatalogRevision = revision };
         if (result.Status != default) throw new SharpLinkException(result.Status, "Peer schema query failed.");
         return result;
     }
@@ -38,7 +46,8 @@ public sealed partial class PeerSession : ISharpLinkSchemaPeer
             throw new SharpLinkException(SharpLinkErrorCode.ProtocolViolation, "Invalid schema query operation.");
         var entries = new List<SharpLinkSchemaEntry>();
         ReadOnlyMemory<byte> document = default;
-        foreach (var (contract, manifest) in _node.Discover(this))
+        var snapshot = _node.Discover(this, out var revision);
+        foreach (var (contract, manifest) in snapshot)
         {
             if (id != 0 && id != contract.ContractId) continue;
             if (manifest is not ISharpLinkGeneratedSchemaManifest source || manifest.RpcAssemblyHash.IsEmpty) continue;
@@ -48,7 +57,12 @@ public sealed partial class PeerSession : ISharpLinkSchemaPeer
             if (entries.Count >= ContractBindingWire.MaxSchemaContracts || data.Length > ContractBindingWire.MaxSchemaBytes)
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Peer schema capacity exceeded.");
             entries.Add(new(contract.ContractId, contract.ContractName, manifest.RpcAssemblyHash));
-            if (id != 0) document = data.ToArray();
+            if (id != 0)
+            {
+                var declared = manifest.Contracts.Single(c => c.ContractType == contract.ContractType);
+                document = declared.Methods.Count == contract.Methods.Count ? data.ToArray() :
+                    SchemaVisibility.Project(data, contract.Methods.Select(m => m.MethodId).ToHashSet());
+            }
         }
         if (id != 0 && entries.Count != 1)
             throw new SharpLinkException(SharpLinkErrorCode.NotFound, "No visible schema for this contract.");
@@ -56,7 +70,13 @@ public sealed partial class PeerSession : ISharpLinkSchemaPeer
         var result = new ArrayBufferWriter<byte>();
         ContractBindingWire.WriteSchemaResult(result, new(default, entries.ToArray(), document),
             ContractBindingWire.MaxSchemaReplyBytes);
-        return result.WrittenSpan.ToArray();
+        // Protocol v4 schema replies carry one publishing epoch and revision
+        // for the entire authorized inventory, including an empty list.
+        var reply = new byte[24 + result.WrittenCount];
+        _node.PublisherEpoch.TryWriteBytes(reply);
+        BinaryPrimitives.WriteInt64LittleEndian(reply.AsSpan(16), revision);
+        result.WrittenSpan.CopyTo(reply.AsSpan(24));
+        return reply;
     }
 }
 

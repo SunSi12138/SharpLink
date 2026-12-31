@@ -1,0 +1,142 @@
+using SharpLink.UnitTests.Runtime;
+
+namespace SharpLink.IntegrationTests;
+
+public sealed partial class NodeV5Tests
+{
+    [Test]
+    [Arguments(true, false)]
+    [Arguments(false, false)]
+    [Arguments(false, true)]
+    public async Task OutboundInterceptorCannotExtendDeadlineOrSendAfterCancellation(bool synchronous, bool cancel)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var caller = new CancellationTokenSource();
+        using var blocked = new ManualResetEventSlim();
+        var clock = new ManualTimeProvider();
+        var limit = TimeSpan.FromMilliseconds(100);
+        var entered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var invocations = 0;
+        var serverInstance = new Counter(2)
+        {
+            Nested = (value, _) =>
+            {
+                Interlocked.Increment(ref invocations);
+                return new(value);
+            }
+        };
+
+        async ValueTask<int> Hold(int value, SharpLinkUnaryCallContext context, SharpLinkUnaryNext<int, int> next)
+        {
+            entered.TrySetResult(context.CancellationToken);
+            if (synchronous) blocked.Wait(guard.Token);
+            else await resume.Task;
+            return await next.InvokeAsync(value);
+        }
+
+        var pipe = "n5-interceptor-" + Guid.NewGuid().ToString("N");
+        await using var server = SharpLinkNode.CreateBuilder().ListenPipe("api", pipe).AllowAnonymous("api").Build();
+        await using var service = await server.CreateServiceAsync<INodeV5Counter>(serverInstance, Expose.On("api"), guard.Token);
+        await using var client = SharpLinkNode.CreateBuilder().DialPipe("hub", pipe).AllowAnonymous("hub")
+            .ConfigureRuntime(b => b.UseTimeProvider(clock)).UseLimits(new() { CallTimeout = limit }).Build();
+        await client.ReplaceInterceptorsAsync([SharpLinkInterceptorRegistration.Around<int, int>(Hold)], outbound: true);
+        await Task.WhenAll(server.StartAsync(guard.Token), client.StartAsync(guard.Token));
+        var proxy = (await client.ConnectAsync("hub", guard.Token)).GetProxy<INodeV5Counter>();
+        var call = proxy.Add(40, caller.Token).AsTask();
+        ChangeReceipt changed;
+        try
+        {
+            var stage = await entered.Task.WaitAsync(guard.Token);
+            clock.Advance(limit - TimeSpan.FromTicks(1));
+            Check(!call.IsCompleted && !stage.IsCancellationRequested, "The call expired before its assigned deadline.");
+            if (cancel)
+            {
+                await caller.CancelAsync();
+                await ExpectAsync<OperationCanceledException>(() => call.WaitAsync(guard.Token),
+                    error => error.CancellationToken == caller.Token);
+            }
+            else
+            {
+                clock.Advance(TimeSpan.FromTicks(1));
+                await ExpectAsync<SharpLinkException>(() => call.WaitAsync(guard.Token),
+                    error => error.Code == SharpLinkErrorCode.DeadlineExceeded);
+            }
+            Check(stage.IsCancellationRequested, "The interceptor did not observe the terminal cancellation.");
+            changed = await client.ReplaceInterceptorsAsync([], outbound: true);
+            Check(changed.Retirement.RemainingCalls == 1 && !changed.Retirement.ReferencesReleased,
+                "The interceptor lost its physical lease at the caller deadline.");
+        }
+        finally
+        {
+            blocked.Set();
+            resume.TrySetResult();
+        }
+        await changed.Retirement.WaitAsync(guard.Token);
+        Check(changed.Retirement.RemainingCalls == 0 && invocations == 0, "Late next issued business work.");
+        Check(await proxy.Add(40, guard.Token) == 42 && invocations == 1, "New calls reused the retired chain.");
+    }
+
+    [Test]
+    public async Task DeadlineDetachesABlockedReplacementStreamAndSerializesItsCleanup()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var clock = new ManualTimeProvider();
+        var limit = TimeSpan.FromMilliseconds(100);
+        var entered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var closing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disposals = 0;
+        async IAsyncEnumerable<int> Replaced([EnumeratorCancellation] CancellationToken token = default)
+        {
+            try
+            {
+                yield return 42;
+                entered.TrySetResult(token);
+                await resume.Task;
+                yield return 43;
+            }
+            finally
+            {
+                Interlocked.Increment(ref disposals);
+                closing.TrySetResult();
+                await release.Task;
+            }
+        }
+
+        var pipe = "n5-intercept-stream-" + Guid.NewGuid().ToString("N");
+        await using var server = SharpLinkNode.CreateBuilder().ListenPipe("api", pipe).AllowAnonymous("api").Build();
+        await using var client = SharpLinkNode.CreateBuilder().DialPipe("hub", pipe).AllowAnonymous("hub")
+            .ConfigureRuntime(b => b.UseTimeProvider(clock)).UseLimits(new() { CallTimeout = limit }).Build();
+        await client.ReplaceInterceptorsAsync([SharpLinkInterceptorRegistration.Around<int, IAsyncEnumerable<int>>(
+            (_, _, _) => ValueTask.FromResult(Replaced()))], outbound: true);
+        await Task.WhenAll(server.StartAsync(guard.Token), client.StartAsync(guard.Token));
+        var proxy = (await client.ConnectAsync("hub", guard.Token)).GetProxy<INodeV5Counter>();
+        await using var stream = proxy.Count(2, guard.Token).GetAsyncEnumerator(guard.Token);
+        ChangeReceipt changed;
+        try
+        {
+            Check(await stream.MoveNextAsync() && stream.Current == 42, "Replacement did not supply its first item.");
+            var second = stream.MoveNextAsync().AsTask();
+            var stage = await entered.Task.WaitAsync(guard.Token);
+            clock.Advance(limit);
+            await ExpectAsync<SharpLinkException>(() => second.WaitAsync(guard.Token),
+                error => error.Code == SharpLinkErrorCode.DeadlineExceeded);
+            await stream.DisposeAsync().AsTask().WaitAsync(guard.Token);
+            changed = await client.ReplaceInterceptorsAsync([], outbound: true);
+            Check(stage.IsCancellationRequested && !closing.Task.IsCompleted && changed.Retirement.RemainingStreams == 1,
+                "Stream cleanup overlapped the delayed MoveNext or lost ownership.");
+            resume.TrySetResult();
+            await closing.Task.WaitAsync(guard.Token);
+            Check(!changed.Retirement.ReferencesReleased, "The chain was released before physical disposal.");
+        }
+        finally
+        {
+            resume.TrySetResult();
+            release.TrySetResult();
+        }
+        await changed.Retirement.WaitAsync(guard.Token);
+        Check(disposals == 1 && changed.Retirement.RemainingStreams == 0, "Late disposal did not finish exactly once.");
+    }
+}

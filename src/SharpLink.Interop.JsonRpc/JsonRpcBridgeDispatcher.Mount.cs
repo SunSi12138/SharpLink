@@ -5,7 +5,7 @@ namespace SharpLink.Interop.JsonRpc;
 public sealed partial class JsonRpcBridgeDispatcher
 {
     private sealed record Publication(byte[] Legacy, byte[] WithEnumMembers, SharpLinkSchemaEntry? Entry,
-        string[] Methods, Func<SharpLinkAuthenticationContext?, bool>? Visible = null);
+        string[] Methods, Func<SharpLinkAuthenticationContext?, HashSet<long>>? Permitted = null);
 
     private sealed class Catalog(Catalog? source = null, Task? changed = null,
         SharpLinkClient? client = null, SharpLinkVersionConnection? connection = null, PeerSession? session = null)

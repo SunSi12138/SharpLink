@@ -24,7 +24,7 @@ public static class NodeTelemetry
         private readonly bool _attempt;
         private readonly string _direction, _kind;
         private string? _role;
-        private bool _submitted;
+        private volatile bool _submitted;
 
         internal Scope(bool inbound, RpcMethodDescriptor method, PeerTransportRole? role, bool attempt)
         {

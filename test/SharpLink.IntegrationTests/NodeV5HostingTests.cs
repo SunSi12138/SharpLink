@@ -147,4 +147,73 @@ public sealed partial class NodeV5Tests
             foreach (var role in new[] { "dialer", "listener" })
                 Check(counts[(direction, role)] == 1, "One RPC emitted multiple logical completions.");
     }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task UserFactoryResolutionsStayOwnedByTheirOriginalScope(bool keyed)
+    {
+        var instances = new List<Counter>();
+        Counter Make()
+        {
+            var service = new Counter(3);
+            instances.Add(service);
+            return service;
+        }
+
+        var services = new ServiceCollection();
+        services.AddTransient(_ => Make());
+        services.AddKeyedTransient("v5", (_, _) => Make());
+        await using var provider = services.BuildServiceProvider(validateScopes: true);
+        await using var node = SharpLinkNode.CreateBuilder().UseServiceProvider(provider)
+            .Gateway("gateway").AllowAnonymous("gateway").Build();
+        Counter Resolve(IServiceProvider sp) => keyed ? sp.GetRequiredKeyedService<Counter>("v5") : sp.GetRequiredService<Counter>();
+        await using var registration = await node.CreateServiceAsync<INodeV5Counter>(Resolve, RpcLifetime.Call, Expose.On("gateway"));
+        await node.StartAsync();
+        var method = node.ResolveContract(typeof(INodeV5Counter)).Contract.Methods.Single(x => x.Name == "Add");
+        await using (var lease = await registration.AcquireGatewayAsync("gateway", method.MethodId, new("s", null), default))
+            Check(ReferenceEquals(lease.Instance, instances.Single()), "The transient was resolved more than once.");
+        Check(instances.Single().Released == 1, "Both DI and the service generation disposed the resolved object.");
+
+        var created = new Counter(7);
+        await registration.ReplaceServiceAsync(sp => { _ = Resolve(sp); return created; }, RpcLifetime.Call);
+        await using (var lease = await registration.AcquireGatewayAsync("gateway", method.MethodId, new("s", null), default))
+            Check(ReferenceEquals(lease.Instance, created), "The factory instance was replaced by a scoped dependency.");
+        Check(created.Released == 1 && instances.Count == 2 && instances.All(s => s.Released == 1),
+            "A separately constructed object and its scoped dependency must each be disposed once.");
+    }
+
+    [Test]
+    public async Task HostCancellationStopsWaitingForPhysicalReleaseAndAnotherObserverCanRejoin()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var services = new ServiceCollection();
+        services.AddSharpLinkNode("server", b => b.Gateway("gateway").AllowAnonymous("gateway"));
+        await using var provider = services.BuildServiceProvider();
+        var accessor = provider.GetRequiredService<ISharpLinkNodeAccessor>();
+        var hosted = (IHostedService)accessor;
+        await hosted.StartAsync(ct);
+        var node = accessor.GetNode("server");
+        var service = new Counter(1);
+        await using var registration = await node.CreateServiceAsync<INodeV5Counter>(_ => service, RpcLifetime.Call, Expose.On("gateway"), ct);
+        var method = node.ResolveContract(typeof(INodeV5Counter)).Contract.Methods.Single(x => x.Name == "Add");
+        var lease = await registration.AcquireGatewayAsync("gateway", method.MethodId, new("s", null), ct);
+        Task other;
+        try
+        {
+            await node.StopAsync(TimeSpan.Zero, ct);
+            using var stop = new CancellationTokenSource();
+            var interrupted = hosted.StopAsync(stop.Token);
+            Check(!interrupted.IsCompleted, "Physical release was skipped.");
+            await stop.CancelAsync();
+            await ExpectAsync<OperationCanceledException>(() => interrupted.WaitAsync(ct), _ => !ct.IsCancellationRequested);
+            other = hosted.StopAsync(ct);
+            Check(!other.IsCompleted && service.Released == 0 && !accessor.TryGetNode("server", out _),
+                "Host cancellation released an active service or left the node visible.");
+        }
+        finally { await lease.DisposeAsync(); }
+        await other;
+        Check(service.Released == 1, "Rejoining host cleanup released the factory instance twice.");
+    }
 }

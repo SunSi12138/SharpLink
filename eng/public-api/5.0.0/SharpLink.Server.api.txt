@@ -84,6 +84,7 @@ namespace SharpLink
         public int ReceiveBytes { get; init; }
         public int ResponseReserve { get; init; }
         public int SendBytes { get; init; }
+        public System.TimeSpan SendTimeout { get; init; }
     }
     public enum NodeState
     {
@@ -214,7 +215,17 @@ namespace SharpLink
     public sealed class RpcModule : System.IAsyncDisposable
     {
         public int ReferenceCount { get; }
+        public SharpLink.RpcModuleUsage Usage { get; }
         public System.Threading.Tasks.ValueTask DisposeAsync() { }
+    }
+    public readonly struct RpcModuleUsage : System.IEquatable<SharpLink.RpcModuleUsage>
+    {
+        public RpcModuleUsage(int Imports, int Dependents, int Services, int Operations) { }
+        public int Dependents { get; init; }
+        public int Imports { get; init; }
+        public int Operations { get; init; }
+        public int Services { get; init; }
+        public SharpLink.RpcChangeCode? UnloadBlocker { get; }
     }
     public sealed class RpcPromotionOffer : System.IEquatable<SharpLink.RpcPromotionOffer>
     {
