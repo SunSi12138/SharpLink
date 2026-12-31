@@ -1,5 +1,7 @@
 # SharpLink 5.0 模块 RFC
 
+[实现与验收进度](./PROGRESS.md)
+
 **状态 · 5.0 开发中**　｜　设计基线 [v4.1.0 · 9843ec7](https://github.com/SunSi12138/SharpLink/tree/9843ec73ea195db8022a07ba0d90cbc73ca35ca6)　｜　2026-12-31
 
 5.0 直接采用破坏性升级。应用只需要用 Node 表达本地节点，用 `CreateServiceAsync` 发布本地服务，用 `CreateProxy<T>` 调用远端。建连角色不决定谁能调用。服务启动前后、单接口与整组程序集都走同一条发布路径。
