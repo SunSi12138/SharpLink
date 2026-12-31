@@ -85,7 +85,8 @@ internal static class OptionalCodecs
         {
             if (!Wire.ReadPresence(ref input)) return null;
             return item.Read(ref input) ?? throw Wire.DataLoss("Null payload in a present value.");
-        }) { Optional = true };
+        })
+        { Optional = true };
     }
 
     internal static Codec Scalar<T>(Codec inner, K kind) where T : struct

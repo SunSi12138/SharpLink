@@ -1,0 +1,128 @@
+using System.Collections;
+using System.Text;
+using SharpLink.DynamicClient;
+using SharpLink.DynamicClient.Emit;
+using SharpLink.Schema;
+using K = SharpLink.Schema.SchemaTypeKind;
+
+namespace SharpLink.IntegrationTests;
+
+public partial class IntegrationBehaviorTests
+{
+    [Test]
+    public async Task EmitV5MatchesNullableMapAndClrScalarVectors()
+    {
+        await using var client = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", 1)
+            .UseRequestTimeout().BuildSchemaOnlyClient();
+        var document = CachedSchema(SchemaManifest());
+        var original = SharpLinkSchemaCodec.Decode(document.Utf8Json.Span);
+        SchemaTypeDescriptor[] types =
+        [
+            new("int", K.Int32),                                                         // 0
+            new("int?", K.Nullable, ElementTypeIndex: 0),
+            new("bool", K.Bool),
+            new("bool?", K.BuiltInNullable, false, 2),
+            new("string", K.String),
+            new("stock", K.Map, ElementTypeIndex: 1, KeyTypeIndex: 4, ElementNullable: true),
+            new("string", K.GeneratedString, false),                                    // 6
+            new("product", K.GeneratedStruct, false, Fields: [new(0, "Stock", 1, 1, true),
+                new(1, "Labels", 5, 2, IsLengthDelimited: true)]),
+            new("product?", K.GeneratedNullable, false, 7),
+            new("catalog", K.GeneratedMap, false, 8, KeyTypeIndex: 6, ElementNullable: true),
+            new("System.Collections.Immutable.ImmutableArray<int>", K.Array, false, 0), // 10
+            new("optionalArray", K.GeneratedNullable, false, 10),
+            new("DateTime", K.DotNetDateTime, false),
+            new("Guid", K.DotNetGuid, false),
+            new("Guid?", K.Nullable, false, 13),
+            new("Uuid", K.Uuid),
+            new("builtIn", K.BuiltInNullable, false, 0),
+            new("optionalCollection", K.GeneratedNullable, false, 9)
+        ];
+        var schema = original with
+        {
+            Types = types,
+            Enums = null,
+            Methods = Enumerable.Range(0, types.Length)
+                .Select(i => new SchemaMethodDescriptor($"Get{i}", 100 + i, (ulong)(100 + i), -1, i)).ToArray()
+        };
+        var view = SharpLinkDynamicClient.Create(client, document with { Utf8Json = SharpLinkSchemaCodec.Encode(schema) });
+        using var emit = new SharpLinkEmitClient(view);
+        Verify(1, null, "null", new byte[8]);
+        Verify(1, 7, "7", [1, 0, 0, 0, 7, 0, 0, 0]);
+        Verify(1, 0, "0", [1, 0, 0, 0, 0, 0, 0, 0]);
+        Verify(3, null, "null", [255]);
+        Verify(3, false, "false", [0]);
+        Verify(3, true, "true", [1]);
+        Verify(16, 7, "7", [1, 7, 0, 0, 0]);
+        Verify(16, null, "null", new byte[5]);
+        Reject(1, [1, 1, 0, 0, 7, 0, 0, 0]);
+        Reject(3, [2]);
+        Reject(16, [0, 0, 1, 0, 0]);
+        Reject(8, [1]);
+        Reject(8, [2]);
+        Verify(5, null, "null", [255, 255, 255, 255]);
+        Verify(5, new Dictionary<string, int?>(), "{}", new byte[4]);
+        var labels = new Dictionary<string, int?> { [""] = null, ["tea"] = 7 };
+        Verify(5, labels, """{"":null,"tea":7}""");
+        Reject(5, [254, 255, 255, 255]);
+        Reject(5, [1, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0]);
+        var duplicate = new byte[28];
+        duplicate[0] = 2;
+        Reject(5, duplicate);
+        Verify(9, null, "null", [0]);
+        Verify(9, Activator.CreateInstance(emit.GetValueType(9)), "{}", [1]);
+        var catalog = (IDictionary)Activator.CreateInstance(emit.GetValueType(9))!;
+        catalog["one"] = emit.Create(7, 7, labels);
+        catalog["two"] = emit.Create(7, null, labels);
+        catalog["three"] = null;
+        const string products = """
+            {"one":[7,{"":null,"tea":7}],"two":[null,{"":null,"tea":7}],"three":null}
+            """;
+        var encoded = Verify(9, catalog, products);
+        Verify(17, catalog, products);
+        encoded[1]++;
+        Reject(9, encoded);
+        Verify(11, null, "null", [0]);
+        Verify(11, new EmitImmutableArray(null), """{"$default":true}""", [1, 255, 255, 255, 255]);
+        Verify(11, new EmitImmutableArray(Array.Empty<int>()), "[]", [1, 0, 0, 0, 0]);
+        Verify(11, new EmitImmutableArray(new[] { 7 }), "[7]", [1, 1, 0, 0, 0, 7, 0, 0, 0]);
+        var id = new Guid("00112233-4455-6677-8899-aabbccddeeff");
+        const string guidJson = "\"00112233-4455-6677-8899-aabbccddeeff\"";
+        Verify(13, id, guidJson, Convert.FromHexString("33221100554477668899AABBCCDDEEFF"));
+        Verify(15, new PortableUuid(id), guidJson, Convert.FromHexString("00112233445566778899AABBCCDDEEFF"));
+        Verify(14, id, guidJson, [1, 0, 0, 0, .. id.ToByteArray()]);
+        Verify(14, null, "null", new byte[20]);
+        foreach (var kind in new[] { DateTimeKind.Local, DateTimeKind.Unspecified, DateTimeKind.Utc })
+        {
+            var value = DateTime.SpecifyKind(DateTime.UnixEpoch, kind);
+            var data = Encode(12, value);
+            Ensure(emit.GetCodec(12).Deserialize(new ReadOnlySequence<byte>(data)) is DateTime result &&
+                result.Kind == kind && result.Ticks == value.Ticks, "DateTime preserves Kind and ticks");
+        }
+
+        byte[] Encode(int index, object? value)
+        {
+            var output = new ArrayBufferWriter<byte>();
+            emit.GetCodec(index).Serialize(value, output);
+            return output.WrittenSpan.ToArray();
+        }
+
+        byte[] Verify(int index, object? value, string json, byte[]? vector = null)
+        {
+            var expected = new ArrayBufferWriter<byte>();
+            StreamingJsonSharpPackTranscoder.TranscodeJsonToBinary(Encoding.UTF8.GetBytes(json), schema, index, expected);
+            var bytes = Encode(index, value);
+            Ensure(bytes.AsSpan().SequenceEqual(expected.WrittenSpan) &&
+                (vector is null || bytes.AsSpan().SequenceEqual(vector)), $"byte parity at {index}");
+            var copy = emit.GetCodec(index).Deserialize(new ReadOnlySequence<byte>(bytes));
+            Ensure(Encode(index, copy).AsSpan().SequenceEqual(bytes), $"round trip at {index}");
+            Reject(index, bytes[..^1]);
+            Reject(index, [.. bytes, 0]);
+            return bytes;
+        }
+
+        void Reject(int index, byte[] data) => Ensure(CaptureException(() =>
+            emit.GetCodec(index).Deserialize(new ReadOnlySequence<byte>(data))) is SharpLinkException
+            { Code: SharpLinkErrorCode.DataLoss }, $"reject malformed payload at {index}");
+    }
+}

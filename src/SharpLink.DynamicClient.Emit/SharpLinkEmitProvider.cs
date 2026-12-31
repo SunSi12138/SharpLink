@@ -11,6 +11,7 @@ public sealed class SharpLinkEmitProvider : IDynamicExecutionProvider
     private readonly Factory _compile;
     private readonly Func<SharpLinkDynamicClient, IEnumerable<string>, bool[]> _validate;
 
+    /// <summary>Creates an opt-in JIT provider for dynamic execution plans.</summary>
     [RequiresDynamicCode("Enables the collectible CLR code generator.")]
     [RequiresUnreferencedCode("The JIT provider reflects over its local helpers.")]
     public SharpLinkEmitProvider()
@@ -22,6 +23,7 @@ public sealed class SharpLinkEmitProvider : IDynamicExecutionProvider
     internal static bool Supported => RuntimeFeature.IsDynamicCodeSupported &&
         RuntimeFeature.IsDynamicCodeCompiled && BitConverter.IsLittleEndian;
 
+    /// <inheritdoc />
     public string? UnsupportedReason(SharpLinkDynamicClient client, ReadOnlySpan<string> methods)
     {
         if (!Supported) return "SharpLink Emit requires a little-endian JIT runtime.";
@@ -37,6 +39,7 @@ public sealed class SharpLinkEmitProvider : IDynamicExecutionProvider
         }
     }
 
+    /// <inheritdoc />
     public IDynamicExecution Compile(SharpLinkDynamicClient client, ReadOnlySpan<string> methods)
         => _compile(client, methods);
 }

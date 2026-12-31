@@ -157,10 +157,12 @@ public sealed class SharpLinkEmitClient : IDynamicExecution
         return new(state.Client, state.Client.Lookup(name), this, null);
     }
 
+    /// <inheritdoc />
     public ValueTask<object?> InvokeAsync(string methodName, ITuple? arguments = null,
         SharpLinkMetadata? metadata = null, CancellationToken cancellationToken = default)
         => CallAsync(methodName, arguments, null, metadata, cancellationToken);
 
+    /// <inheritdoc />
     public ValueTask<object?> InvokeClientStreamingAsync(string methodName,
         IReadOnlyDictionary<string, IAsyncEnumerable<object?>> streams, ITuple? arguments = null,
         SharpLinkMetadata? metadata = null, CancellationToken cancellationToken = default)
@@ -204,10 +206,12 @@ public sealed class SharpLinkEmitClient : IDynamicExecution
         finally { state.Release(); }
     }
 
+    /// <inheritdoc />
     public IAsyncEnumerable<object?> InvokeServerStreamingAsync(string methodName, ITuple? arguments = null,
         SharpLinkMetadata? metadata = null, CancellationToken cancellationToken = default)
         => Output(methodName, arguments, null, metadata, cancellationToken);
 
+    /// <inheritdoc />
     public IAsyncEnumerable<object?> InvokeDuplexStreamingAsync(string methodName,
         IReadOnlyDictionary<string, IAsyncEnumerable<object?>> streams, ITuple? arguments = null,
         SharpLinkMetadata? metadata = null, CancellationToken cancellationToken = default)
