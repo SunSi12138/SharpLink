@@ -290,6 +290,12 @@ public sealed class ConnectionAdmissionTests
         await YieldUntilAsync(
             () => rejected.DisposeCount == 1,
             "a connection over the handshake bound must be closed immediately");
+        // DisposeCount becomes visible inside DisposeAsync. The lease is returned
+        // by the enclosing finally only after that asynchronous close has finished.
+        await YieldUntilAsync(
+            () => harness.Server.ConnectionAdmission.ActiveConnections == 1,
+            "the rejected handshake must return its connection slot after transport cleanup");
+        await Assert.That(rejected.DisposeCount).IsEqualTo(1);
         await Assert.That(rejected.AuthenticateCalls).IsEqualTo(0);
         await Assert.That(harness.Server.ConnectionAdmission.ActiveConnections).IsEqualTo(1);
         await Assert.That(harness.Server.ConnectionAdmission.ActiveHandshakes).IsEqualTo(1);
