@@ -22,12 +22,15 @@ jobs:
           result=0
           for tests in 'NodeV5*/*' 'IntegrationBehaviorTests/EmitV5*' 'JsonRpcGatewayTests/*'; do
             dotnet run -c Release --no-build --project test/SharpLink.IntegrationTests -- \
-              --maximum-parallel-tests 1 --timeout 360s --treenode-filter "/*/*/$tests" || result=1
+              --maximum-parallel-tests 1 --timeout 360s --fail-on-unobserved-task-exceptions --treenode-filter "/*/*/$tests" || result=1
           done
           exit "$result"
       - name: Check native observer counts and retain all five rotations
         if: always() && steps.build.outcome == 'success'
         run: dotnet run --project eng/perf/v5/telemetry -c Release -- telemetry.json
+      - name: Verify bidirectional Zstd decisions and transport bytes
+        if: always() && steps.build.outcome == 'success'
+        run: dotnet run --project eng/perf/v5/compression -c Release -- compression.json
       - name: Run the complete serial integration suite
         if: always() && steps.build.outcome == 'success'
         shell: bash
@@ -43,6 +46,7 @@ jobs:
           path: |
             integration.log
             telemetry.json
+            compression.json
             test/SharpLink.IntegrationTests/bin/Release/net10.0/TestResults/
           if-no-files-found: error
 

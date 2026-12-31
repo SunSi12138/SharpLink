@@ -105,7 +105,6 @@ internal static class Program
                     if (await proxy.Service.Echo(i, ct) != i) throw new InvalidOperationException("Echo validation failed.");
             }));
         }
-
     }
 
     private sealed class Listeners : IDisposable

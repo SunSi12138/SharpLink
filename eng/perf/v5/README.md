@@ -58,3 +58,9 @@ bash eng/perf/v5/run-transports.sh net11.0 "$(git rev-parse HEAD)" results-net11
 在仓库根目录运行 `dotnet run --project eng/perf/v5/telemetry -c Release -- telemetry.json`。独立的 RFC-526 探针每组新建并准备一条 TCP 回环会话，双端物理清理完成后再启动下一组。五轮中轮换关闭监听器、仅 Meter、Meter 加全部活动采样的顺序。每组预热 1024 次，以 8 个并发者校验 8192 次 Echo。吞吐和进程分配取测量区间，逻辑调用、物理尝试、活动和在途租约数量也核对预热部分。任一结果错误、重复记录或租约未归零均以非零状态退出。CI 在 `v5-integration-results` 工件保存原始数据。
 
 本探针只刻画同一候选在三种观测模式下的成本。跨版本验收只使用本页的 v3.3.0 同机交错矩阵。
+
+### 双向压缩
+
+运行 `dotnet run --project eng/perf/v5/compression -c Release -- compression.json`。RFC-529 探针使用真实 Zstd 提供程序，分别在 TCP 回环和命名管道上对调发起方。每个方向轮换原始发送、只压请求、只压响应、双向压缩、随机输入和阈值以下的小载荷。原始发送组仍在同一条已协商的会话上。每组先预热 16 次，再执行 128 次串行 Echo，重复五轮。
+
+探针分别统计双端 PipeWriter 接收的协议字节，包含帧头，不含底层 TCP、IP 或管道开销。CPU 和分配包含同一进程的两端，延迟包含逐字节核对。输出保留每轮全部延迟样本、压缩方向和字节数。任何回显不一致、计数与线长不符或残留解码占用都会失败。此探针只验证同一候选内的方向性行为，不参与跨版本汇总。
