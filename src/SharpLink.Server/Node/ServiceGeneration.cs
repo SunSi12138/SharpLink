@@ -141,7 +141,7 @@ internal sealed class ServiceGeneration
 }
 
 internal sealed class RpcServiceCall<T>(SharpLinkNode node, ServiceGeneration service, RpcGeneratedPreparedMethod method,
-    string identity, string? tenant, bool stream, NodePipeline pipeline) : IAsyncDisposable
+    string identity, string? tenant, bool stream, NodePipeline pipeline, RolloutWindow? sample) : IAsyncDisposable
 {
     private int _disposed;
     private ActivatedService? _activated;
@@ -156,7 +156,22 @@ internal sealed class RpcServiceCall<T>(SharpLinkNode node, ServiceGeneration se
             bridge = new InterceptingBridge(bridge);
             deadline = entry.WithTypedInterceptors(new(pipeline.Chain, requestId, null, null));
         }
-        return Method.Execute(Instance!, bridge, Method.Descriptor, requestId, arguments, output, token, deadline);
+        return sample == null
+            ? Method.Execute(Instance!, bridge, Method.Descriptor, requestId, arguments, output, token, deadline)
+            : MeasureAsync();
+
+        async ValueTask MeasureAsync()
+        {
+            var failed = false;
+            try { await Method.Execute(Instance!, bridge, Method.Descriptor, requestId, arguments, output, token, deadline).ConfigureAwait(false); }
+            catch { failed = true; throw; }
+            finally
+            {
+                var call = deadline.GetCallContextValue();
+                var expired = call.Clock != null && call.Deadline.IsExpired(call.Clock);
+                if (expired || !token.IsCancellationRequested) node.RecordHealth(sample!, failed || expired);
+            }
+        }
     }
 
     internal async ValueTask ActivateAsync(string sessionId)

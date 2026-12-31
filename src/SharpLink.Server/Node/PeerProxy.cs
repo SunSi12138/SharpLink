@@ -96,6 +96,7 @@ public sealed partial class PeerSession
         lock (_send)
         {
             token.ThrowIfCancellationRequested();
+            EnsureBusinessAllowed(method.ContractId);
             if (!IsActive || routes.Retired || _sent == long.MaxValue) throw Unavailable();
             if (_outgoing.Count >= _node.Limits.MaxCalls)
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Pending call capacity exhausted.");
@@ -205,6 +206,20 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
     RpcProxyOptions? options) : IRpcContractChannel
 {
     private SharpLinkNode Node => node;
+    private ModuleAssets? _module;
+
+    private sealed class ModuleUpload(IRpcClientStreamWriter streams, ModuleAssets assets) : IRpcClientStreamWriter
+    {
+        public async ValueTask WriteAsync(IRpcClientStreamSink sink, long requestId, CancellationToken cancellationToken)
+        {
+            using var lease = assets.Retain();
+            await streams.WriteAsync(sink, requestId, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private IRpcClientStreamWriter? PinUpload(IRpcClientStreamWriter? streams)
+        => streams == null || _module == null ? streams : new ModuleUpload(streams, _module);
+
     private BoundRoutes[] _routes = [];
     private int _cursor;
     /// <summary>Gets the runtime shared by every endpoint and direction.</summary>
@@ -213,15 +228,23 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
     internal static RpcProxy<T> Create<T>(SharpLinkNode node, Func<PeerSession[]> snapshot, RpcProxyOptions? options)
         where T : IService
     {
-        var (contract, provider) = node.ResolveContract(typeof(T));
-        var channel = new PeerChannel(node, snapshot, new(contract.ContractId, default, contract.Methods), options);
-        return new((T)contract.ProxyFactory(channel, provider), channel);
+        var (contract, provider) = node.ResolveContract(typeof(T), out var assets);
+        try
+        {
+            var channel = new PeerChannel(node, snapshot, new(contract.ContractId, default, contract.Methods), options)
+            {
+                _module = assets
+            };
+            return new((T)contract.ProxyFactory(channel, provider), channel);
+        }
+        finally { assets?.Release(); }
     }
 
     public async ValueTask PrepareAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
     {
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
         cancellationToken.ThrowIfCancellationRequested();
+        using var module = node.PinModule(_module);
         var eligible = snapshot();
         if (eligible.Length == 0) throw PeerSession.Unavailable();
         var pending = eligible.Select(peer => PrepareOne(peer)).ToArray();
@@ -308,7 +331,7 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
     {
         var routes = await ChooseAsync(deadline, token).ConfigureAwait(false);
         trace?.Select(routes.Session.TransportRole);
-        await routes.Session.InvokeAsync(routes, method, request, metadata, streams, deadline, token).ConfigureAwait(false);
+        await routes.Session.InvokeAsync(routes, method, request, metadata, PinUpload(streams), deadline, token).ConfigureAwait(false);
     }
 
     private async ValueTask<T> InvokeAsync<T>(RpcMethodDescriptor method, RpcDeadline deadline, byte[] request,
@@ -320,7 +343,7 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
             trace?.Select(routes.Session.TransportRole);
             try
             {
-                var response = await routes.Session.InvokeAsync(routes, method, request, metadata, streams, deadline, token)
+                var response = await routes.Session.InvokeAsync(routes, method, request, metadata, PinUpload(streams), deadline, token)
                     .ConfigureAwait(false);
                 if (!method.HasResponsePayload) return default!;
                 var result = codec.Deserialize(new ReadOnlySequence<byte>(response));
@@ -356,7 +379,7 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
     {
         var routes = await ChooseAsync(deadline, token).ConfigureAwait(false);
         trace?.Select(routes.Session.TransportRole);
-        await foreach (var item in routes.Session.StreamAsync(routes, method, request, metadata, streams, codec, deadline, token)
+        await foreach (var item in routes.Session.StreamAsync(routes, method, request, metadata, PinUpload(streams), codec, deadline, token)
             .ConfigureAwait(false)) yield return item;
     }
 }

@@ -240,6 +240,7 @@ public sealed partial class PeerSession
             lock (_bindings)
                 if (!_routes.TryGetValue(route, out target))
                     throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "The route was retired.");
+            EnsureBusinessAllowed(target.Contract);
             reserved = true;
             if (Interlocked.Add(ref _buffered, frame.Body.Length) > _node.Limits.ReceiveBytes)
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Request buffer capacity exhausted.");
@@ -247,7 +248,7 @@ public sealed partial class PeerSession
             if (!_incoming.TryAdd(frame.Id, call)) throw PeerFrame.Protocol();
             var context = new SharpLinkCallContextSnapshot(SessionId, Authentication,
                 RpcDeadline.Create(remaining, _node.Clock), _node.Clock, metadata);
-            var pending = _node.AcquireAsync<object>(null, EndpointName, Authentication, target.Contract,
+            var pending = _node.AcquireAsync<object>(null, EndpointName, Authentication, SessionId, target.Contract,
                 target.Method.MethodId, target.Generation, call.Token);
             _ = Task.Run(() => DispatchAsync(call, pending, target.Method, args, frame.Body.Length, context));
         }

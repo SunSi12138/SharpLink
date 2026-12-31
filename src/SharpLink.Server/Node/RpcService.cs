@@ -70,7 +70,7 @@ public sealed class RpcService<T> : RpcRegistration where T : class, IService
         SharpLinkCallContextSnapshot context, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        var lease = await Node.AcquireAsync<T>(this, endpoint, context.Authentication, 0, methodId, null, token).ConfigureAwait(false);
+        var lease = await Node.AcquireAsync<T>(this, endpoint, context.Authentication, context.SessionId, 0, methodId, null, token).ConfigureAwait(false);
         try
         {
             await lease.ActivateAsync(context.SessionId).ConfigureAwait(false);
@@ -111,7 +111,7 @@ public sealed class RpcServiceGroup : RpcRegistration
 }
 
 /// <summary>Controls a staged generation until promotion or discard.</summary>
-public sealed class RpcRollout
+public sealed partial class RpcRollout
 {
     internal readonly RpcRegistration Owner;
     internal long Version;

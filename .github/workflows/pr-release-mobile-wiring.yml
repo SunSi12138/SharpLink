@@ -12,6 +12,8 @@ on:
       - '.github/workflows/release-gate.yml'
       - '.github/workflows/codec-mobile-compatibility.yml'
       - '.github/workflows/pr-release-mobile-wiring.yml'
+      - 'eng/release_promotion.py'
+      - 'eng/tests/test_release_promotion.py'
   workflow_dispatch:
 
 jobs:
@@ -37,44 +39,4 @@ jobs:
             exit 1
           fi
 
-          python3 - <<'PY'
-          import pathlib
-          import re
-
-          text = pathlib.Path(".github/workflows/release-gate.yml").read_text(encoding="utf-8")
-
-          caller = re.search(
-              r"(?ms)^  codec-mobile-evidence:\n"
-              r"    uses: \.\/\.github\/workflows\/codec-mobile-compatibility\.yml\s*$",
-              text,
-          )
-          if caller is None:
-              raise SystemExit(
-                  "Release Gate does not call codec-mobile-compatibility.yml as codec-mobile-evidence."
-              )
-
-          summary = re.search(
-              r"(?ms)^  release-summary:\n.*?^    needs:\s*\[([^\]]+)\]",
-              text,
-          )
-          if summary is None:
-              raise SystemExit("Release Gate release-summary needs list was not found.")
-
-          required = {item.strip() for item in summary.group(1).split(",")}
-          if "codec-mobile-evidence" not in required:
-              raise SystemExit(
-                  "Release Gate release-summary does not require codec-mobile-evidence."
-              )
-
-          publish = re.search(
-              r"(?ms)^  publish-nuget:\n(?:(?!^  \S).)*?^    if:[ \t]*([^\n]+)$",
-              text,
-          )
-          expected = "$" + "{{ success() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}"
-          if publish is None or publish.group(1).strip() != expected:
-              raise SystemExit(
-                  "Release Gate publishing must require successful prerequisites and a v* tag push; manual runs only verify."
-              )
-
-          print("Release Gate mobile wiring is blocking and publishing is limited to tag pushes.")
-          PY
+          python3 -B -m unittest eng.tests.test_release_promotion.ReleaseWiringTests

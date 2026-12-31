@@ -63,14 +63,36 @@ internal sealed record NodeEndpoint(string Name,
     Func<IClientTransportFactory>? Dial,
     ISharpLinkServerAuthenticator? Verifier = null,
     ISharpLinkClientAuthenticator? Credentials = null,
-    bool Anonymous = false, bool Discoverable = false, bool Portable = false, Type[]? RequiredContracts = null);
+    bool Anonymous = false, bool Discoverable = false, bool Portable = false, bool OutboundOnly = false, Type[]? RequiredContracts = null,
+    Func<PeerSession, RpcPromotionOffer, CancellationToken, ValueTask<RpcRollout?>>? Approve = null);
 
 /// <summary>Constructs one independent node. No listener is opened until StartAsync.</summary>
 public sealed class SharpLinkNodeBuilder
 {
     private readonly List<NodeEndpoint> _endpoints = [];
     private readonly HashSet<string> _discovery = [];
+    private readonly HashSet<string> _anonymous = [];
+    private readonly HashSet<string> _outboundOnly = [];
+
+    /// <summary>Forbids inbound business requests and announcements of local services on these transports.</summary>
+    public SharpLinkNodeBuilder OutboundOnly(params string[] endpoints)
+    {
+        foreach (var name in endpoints) _outboundOnly.Add(name);
+        return this;
+    }
+
     private readonly HashSet<string> _portable = [];
+    private readonly Dictionary<string, Func<PeerSession, RpcPromotionOffer, CancellationToken, ValueTask<RpcRollout?>>> _approvals = [];
+
+    /// <summary>Allows authenticated peers to propose a joint promotion. The callback must return an approved local staged registration.</summary>
+    public SharpLinkNodeBuilder AllowCoordinatedPromotion(string endpoint,
+        Func<PeerSession, RpcPromotionOffer, CancellationToken, ValueTask<RpcRollout?>> approve)
+    {
+        ArgumentNullException.ThrowIfNull(approve);
+        _approvals.Add(endpoint, approve);
+        return this;
+    }
+
     private readonly Dictionary<string, HashSet<Type>> _required = [];
     private ISharpLinkGeneratedAssemblyManifest[]? _source;
 
@@ -98,7 +120,7 @@ public sealed class SharpLinkNodeBuilder
         return this;
     }
 
-    /// <summary>Sends credentials without assigning a verified identity to the remote peer.</summary>
+    /// <summary>Sends credentials. Without a verifier or explicit anonymous policy, callbacks are disabled.</summary>
     public SharpLinkNodeBuilder UseCredentials(string endpoint, ISharpLinkClientAuthenticator credentials)
     {
         ArgumentNullException.ThrowIfNull(credentials);
@@ -183,7 +205,13 @@ public sealed class SharpLinkNodeBuilder
     /// <summary>Explicitly permit peers without credentials on the named endpoints.</summary>
     public SharpLinkNodeBuilder AllowAnonymous(params string[] endpoints)
     {
-        foreach (var name in endpoints) _identity.Add(name, default);
+        foreach (var name in endpoints)
+        {
+            if (_identity.GetValueOrDefault(name).Verify != null)
+                throw new InvalidOperationException("Anonymous access conflicts with authentication.");
+            _anonymous.Add(name);
+            _identity.TryAdd(name, default);
+        }
         return this;
     }
 
@@ -193,7 +221,7 @@ public sealed class SharpLinkNodeBuilder
     {
         ArgumentNullException.ThrowIfNull(verifier);
         var current = _identity.GetValueOrDefault(endpoint);
-        if (current.Verify != null || credentials != null && current.Send != null)
+        if (_anonymous.Contains(endpoint) || current.Verify != null || credentials != null && current.Send != null)
             throw new InvalidOperationException("Duplicate authentication provider.");
         _identity[endpoint] = (verifier, credentials ?? current.Send);
         return this;
@@ -250,15 +278,19 @@ public sealed class SharpLinkNodeBuilder
                 throw new InvalidOperationException($"Call Authenticate or AllowAnonymous for '{item.Name}'.");
             endpoints.Add(item.Name, item with
             {
-                Anonymous = policy.Verify == null,
+                Anonymous = _anonymous.Contains(item.Name),
+                OutboundOnly = _outboundOnly.Contains(item.Name) || policy.Verify == null && !_anonymous.Contains(item.Name),
                 Verifier = policy.Verify,
                 Credentials = policy.Send,
                 Discoverable = _discovery.Contains(item.Name),
                 Portable = _portable.Contains(item.Name),
+                Approve = _approvals.GetValueOrDefault(item.Name),
                 RequiredContracts = _required.GetValueOrDefault(item.Name)?.ToArray()
             });
         }
-        if (_portable.Concat(_required.Keys).Any(name => !endpoints.TryGetValue(name, out var endpoint) ||
+        if (_approvals.Keys.Any(name => !_identity.TryGetValue(name, out var settings) || settings.Verify == null))
+            throw new InvalidOperationException("Coordinated promotion requires explicit peer authentication.");
+        if (_portable.Concat(_required.Keys).Concat(_approvals.Keys).Concat(_outboundOnly).Any(name => !endpoints.TryGetValue(name, out var endpoint) ||
             endpoint is { Dial: null, Listen: null }))
             throw new InvalidOperationException("Negotiation requires a named transport endpoint.");
         if (!_discovery.IsSubsetOf(endpoints.Keys) || endpoints.Count != _identity.Count) throw new InvalidOperationException("Unknown endpoint identity policy.");

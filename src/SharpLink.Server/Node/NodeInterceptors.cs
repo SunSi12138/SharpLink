@@ -138,6 +138,7 @@ internal sealed partial class PeerChannel
         SharpLinkMetadata? metadata, CancellationToken token) where TStreams : struct, IRpcClientStreamWriter
     {
         token.ThrowIfCancellationRequested();
+        using var module = Node.PinModule(_module);
         var pipeline = Node.CaptureOutbound(method.HasClientStreams);
         var trace = NodeTelemetry.Begin(false, method);
         Exception? failure = null;
@@ -170,6 +171,7 @@ internal sealed partial class PeerChannel
         SharpLinkMetadata? metadata, [EnumeratorCancellation] CancellationToken token)
         where TStreams : struct, IRpcClientStreamWriter
     {
+        using var module = Node.PinModule(_module);
         var pipeline = Node.CaptureOutbound(true);
         var trace = NodeTelemetry.Begin(false, method);
         Exception? failure = null;

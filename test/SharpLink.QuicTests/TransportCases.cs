@@ -52,38 +52,48 @@ internal static class TransportCases
         }
         catch (SharpLinkException failure) when (failure.Code == SharpLinkErrorCode.ResourceExhausted) { }
         Smoke.Progress($"{name} batch");
-        var flush = await caller.WriteBatchAsync(segments, 3, token);
-        if (flush.IsCanceled || flush.IsCompleted) throw new InvalidDataException("Premature flush termination.");
+        // QUIC exposes the accepted stream after the first write. Windows pipe
+        // flushes may wait for the peer to drain it. Drive both halves concurrently.
+        var writing = Task.Run(async () => await caller.WriteBatchAsync(segments, 3, token), token);
         Smoke.Progress($"{name} await peer");
         await using var remote = await pending.WaitAsync(token);
+        Smoke.Progress($"{name} read");
+        await ReadExactlyAsync(remote, new byte[] { 1, 2, 3 }, token);
+        var flush = await writing.WaitAsync(token);
+        if (flush.IsCanceled || flush.IsCompleted) throw new InvalidDataException("Premature flush termination.");
         Smoke.Progress($"{name} release listener");
         await server.DisposeAsync();
         Smoke.Progress($"{name} release factory");
         await client.DisposeAsync();
-        Smoke.Progress($"{name} read");
-        await ReadExactlyAsync(remote, new byte[] { 1, 2, 3 }, token);
         Smoke.Progress($"{name} reply");
         foreach (var value in new byte[] { 42, 8, 16, 32 })
         {
-            await remote.Output.WriteAsync(new[] { value }, token);
-            await ReadExactlyAsync(caller, new[] { value }, token);
+            await ReplyAsync(remote, caller, value, token);
         }
         Smoke.Progress($"{name} half-close");
         if (caller is IHalfCloseTransport half)
         {
-            await half.CompleteWritesAsync(token);
+            var finishing = Task.Run(async () => await half.CompleteWritesAsync(token), token);
             var end = await remote.Input.ReadAsync(token);
             var closed = end.IsCompleted && end.Buffer.IsEmpty;
             remote.Input.AdvanceTo(end.Buffer.End);
             if (!closed) throw new InvalidDataException("Missing half-close.");
-            await remote.Output.WriteAsync(new byte[] { 9 }, token);
-            await ReadExactlyAsync(caller, new byte[] { 9 }, token);
+            await finishing.WaitAsync(token);
+            await ReplyAsync(remote, caller, 9, token);
         }
         Smoke.Progress($"{name} release caller");
         await caller.DisposeAsync();
         Smoke.Progress($"{name} release peer");
         await remote.DisposeAsync();
         Console.WriteLine($"TRANSPORT_PASS backend={name} mode=in-process");
+    }
+
+    private static async Task ReplyAsync(ITransportConnection remote, ITransportConnection caller, byte value, CancellationToken token)
+    {
+        var reading = Task.Run(() => ReadExactlyAsync(caller, new[] { value }, token), token);
+        var flush = await remote.Output.WriteAsync(new[] { value }, token);
+        if (flush.IsCanceled || flush.IsCompleted) throw new InvalidDataException("Premature reply termination.");
+        await reading.WaitAsync(token);
     }
 
     private static async Task<ITransportConnection> AcceptAsync(IServerTransportListener listener, CancellationToken token)

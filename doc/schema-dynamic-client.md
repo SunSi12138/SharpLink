@@ -1,10 +1,10 @@
 # 在没有本地契约程序集时调用 SharpLink
 
-`SharpLink.DynamicClient` 让 .NET 程序通过已认证的原生连接发现方法，并以 UTF-8 JSON 提供参数、读取结果。客户端在本地转换 JSON，网络上传输 [Protocol v3](protocol-v3.md) 的二进制 RPC 载荷。服务端只公开数据描述，客户端无需下载契约 DLL，也无需运行时编译。
+`SharpLink.DynamicClient` 让 .NET 程序通过已认证的原生连接发现方法，并以 UTF-8 JSON 提供参数、读取结果。客户端在本地转换 JSON，网络上传输 Protocol v4 的二进制 RPC 载荷。服务端只公开数据描述，客户端无需下载契约 DLL，也无需运行时编译。
 
 | 目标 | 选择 |
 | --- | --- |
-| 列举契约或保存原始 UTF-8 文档 | `SharpLink.Client` 的 `ListSchemasAsync`、`GetSchemaAsync` |
+| 列举契约或保存原始 UTF-8 文档 | `PeerSession` 的 `ListSchemasAsync`、`GetSchemaAsync` |
 | 解码、校验或手工构造契约描述 | `SharpLink.Schema` 包及同名命名空间 |
 | 运行期按名称调用，支持客户端流与双工流 | 本文的 `SharpLink.DynamicClient` |
 | 在开发或 CI 阶段生成可审查的 C# 源码 | [sharplink pull](cli.md) |
@@ -26,7 +26,7 @@ dotnet publish test/SharpLink.DynamicClient.AotSmoke -c Release --use-current-ru
 ./artifacts/dynamic-client/SharpLink.DynamicClient.AotSmoke
 ```
 
-Windows 上的可执行文件带 `.exe` 后缀。在独立客户端项目中只需安装同版本的动态调用包，它会引入 `SharpLink.Client` 和 `SharpLink.Schema`。
+Windows 上的可执行文件带 `.exe` 后缀。在独立客户端项目中只需安装同版本的动态调用包，它会引入 `SharpLink` 和 `SharpLink.Schema`。
 
 ```sh
 dotnet add package SharpLink.DynamicClient --version 5.0.0
@@ -63,49 +63,40 @@ public sealed record Line(string Name, int[] Quantities, int? Limit);
 </PropertyGroup>
 ```
 
-在引用 `SharpLink.Server` 和 `SharpLink.Sdk` 的宿主中注册服务、配置认证，并显式开放可见范围。以下片段假定 `inventory` 是服务实例，`authenticator` 会校验握手凭据并返回包含权限的 `SharpLinkAuthenticationContext`。两端使用相同的本地管道名 `pipeName`。
+在引用 `SharpLink` 的宿主中发布实例。以下片段假定 `inventory` 是服务实例，`authenticator` 会校验握手凭据并返回包含权限的 `SharpLinkAuthenticationContext`。两端使用相同的本地管道名 `pipeName`。
 
 ```csharp
-using SharpLink.Server;
+using SharpLink;
 
-await using var server = SharpLinkServerBuilder.Create()
-    .UseNamedPipe(pipeName)
-    .RequireAuthentication()
-    .UseAuthenticator(authenticator)
-    .AddService<IInventory>(inventory)
-    .EnableSchemaIntrospection(options =>
-    {
-        options.Allow<IInventory>();
-        options.Authorize = identity => identity.HasScope("schema.read");
-    })
-    .Build();
+await using var server = SharpLinkNode.CreateBuilder()
+    .ListenPipe("inventory", pipeName)
+    .Authenticate("inventory", authenticator)
+    .AllowDiscovery("inventory").Build();
+await using var publication = await server.CreateServiceAsync<IInventory>(
+    inventory, Expose.On("inventory").RequireScope("schema.read"), ct);
 await server.StartAsync(ct);
-await server.WaitForShutdownAsync();
 ```
 
-- `Allow<IInventory>()` 只匹配注册时指定的类型。它允许该类型随加载上下文卸载。同名、同 ID 的新类型不会继承这项许可。`Allow(contractId)` 跟随同一 ID 的当前注册代次，动态替换服务前要复核公开范围。
-- `Authorize` 和至少一个允许项都是必需的。授权函数在每次查询时同步运行，应快速返回。认证成功但没有身份上下文时无法查询。读取 Schema 的权限和执行业务方法的权限分别检查。
-- 只返回当前接受调用且具有生成描述的服务。服务端 `MaxSchemaBytes` 默认及最高为 256 KiB，`MaxContracts` 默认及最高为 512。列表超限时整个查询失败。已知目标 ID 时仍可单独查询该契约。
+每次查询均读取当前获准访问的契约。列表超过 `NodeLimits.MaxSchemaListBytes` 时查询失败，已知契约 ID 的客户端仍可直接获取单个文档。
 
 ## 客户端连接和绑定
 
-4.1 客户端默认可与 4.0 服务端握手，并在获得自省授权后读取目录和文档。下例的独立 Schema 通道在 `PrepareAsync` 或首次调用时需要[严格指纹绑定](protocol-v3.md#严格指纹绑定)，请先将目标服务端升级到 4.1。若设置 `RequirePortableWireProfile = true`，握手阶段就需要 4.1 服务端。
-
-下面的 `credentials` 是与服务端认证器约定的 `ReadOnlyMemory<byte>`，`ct` 是调用方的取消令牌。把连接保留到所有请求和流结束，最后由创建方释放。
+`credentials` 为与服务端约定的 `ReadOnlyMemory<byte>`，`ct` 为调用方的取消令牌。保留连接直到全部请求和流结束。
 
 ```csharp
 using System.Text.Json;
+using SharpLink;
 using SharpLink.Abstractions;
-using SharpLink.Client;
 using SharpLink.DynamicClient;
 using SharpLink.Schema;
 
-await using var client = SharpLinkClientBuilder.Create()
-    .UseNamedPipe(pipeName)
-    .UseRequestTimeout()
-    .UseAuthenticator(SharpLinkAuthenticator.CreateClient(_ => ValueTask.FromResult(credentials)))
-    .BuildSchemaOnlyClient();
-await client.ConnectAsync(ct);
+await using var node = SharpLinkNode.CreateBuilder()
+    .UseGeneratedManifests([])
+    .DialPipe("store", pipeName)
+    .UseCredentials("store", SharpLinkAuthenticator.CreateClient(_ => ValueTask.FromResult(credentials)))
+    .Build();
+await node.StartAsync(ct);
+await using var client = await node.OpenSessionAsync("store", ct);
 
 var inventory = await SharpLinkDynamicClient.CreateAsync(client, "IInventory", ct);
 var reply = await inventory.InvokeAsync("QuoteAsync",
@@ -115,7 +106,7 @@ using var value = JsonDocument.Parse(reply);
 Console.WriteLine(value.RootElement.GetProperty("Limit").GetInt32()); // 15
 ```
 
-`BuildSchemaOnlyClient()` 跳过进程中的生成清单，适合不带本地契约的工具。它不会创建强类型代理。需要混用本地代理时用普通 `Build()`。动态视图要求内置的原生 SharpLink 客户端，且不会接管客户端的生命周期。
+`UseGeneratedManifests([])` 显式使用空清单，适合无需本地契约的工具。混用强类型代理时省略此配置。动态视图通过 `ISharpLinkSchemaPeer` 获取文档和通道，连接生命周期由调用方管理。
 
 `CreateAsync(client, "IInventory", ct)` 先列目录，再按 ID 取文档。不含点号的名称必须在可见目录中唯一。例如，同时公开全局契约 `IInventory` 和 `Shop.IInventory` 时，传入 `"IInventory"` 会返回 `InvalidArgument`。用 `"Shop.IInventory"` 选择命名空间内的契约，用 ID 或发现文档选择全局契约。
 

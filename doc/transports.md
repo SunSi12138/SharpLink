@@ -1,6 +1,14 @@
 # 传输与部署
 
-SharpLink 的内置传输共用 `SharpLink.Abstractions.ITransportConnection` 和 [Protocol v3](protocol-v3.md)。连接两端都要使用 v3，握手不会回退到旧协议。传输只负责交付有序字节，帧解析、心跳和 RPC 生命周期由框架处理。
+SharpLink 的内置传输共用 `SharpLink.Abstractions.ITransportConnection`。5.0 Node 的连接两端都要使用 Protocol v4，握手不会回退到旧协议。传输只负责交付有序字节，帧解析、心跳和 RPC 生命周期由框架处理。
+
+## 5.0 节点和 QUIC
+
+普通 TCP 使用 `ListenTcp` 或 `DialTcp` 配置端点，见[快速开始](getting-started.md)。需要 QUIC 时安装 `SharpLink.Transport.Quic` 5.0.0，导入同名命名空间。平台须具备 MsQuic 与 TLS 1.3。用 `QuicNodeExtensions.IsSupported` 检查运行环境，系统不自动切换至明文连接。
+
+每个 `OpenSessionAsync` 打开一个独立双向流。会话共享底层连接的 TLS 验证和拥塞控制，各自协商协议、凭据与路由。结束一个会话不应终止同连接的其他会话。底层连接中断会同时影响其全部会话。通过 `DialConnections`、`ListenConnections`、`SessionsPerConnection` 和 `PendingSessions` 限制连接、会话和排队量。调用方负责在节点关闭后释放证书。详见[双会话回环](../samples/Quic/README.md)。
+
+在仓库中运行 `dotnet run --project test/SharpLink.QuicTests -c Release -f net10.0 -- --require-quic` 检查实际握手、多路复用、兄弟流隔离、双向调用、证书拒绝与关闭。加上该标志后，不支持 QUIC 的平台会返回失败。
 
 ## TCP 与 TLS
 

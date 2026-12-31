@@ -97,6 +97,28 @@ class CliPackageTests(unittest.TestCase):
                     files[prefix + "SharpLink.Generator.dll"] = "generator"
             zip_files(self.libraries / f"{name}.{VERSION}.nupkg", files)
 
+    def test_unified_package_and_server_assembly_versions_are_checked_separately(self):
+        version = "5.0.0-rc.1"
+        self.path = self.directory / f"{TOOL}.{version}.nupkg"
+        self.files[f"{TOOL}.nuspec"] = metadata(TOOL, version=version)
+        self.assets = {key.replace(VERSION, version): value for key, value in self.assets.items()}
+        self.assets[f"SharpLink/{version}"] = {}
+        self.assets[f"SharpLink.Sdk/{version}"] = {"runtime": {"SharpLink.Sdk.dll": {}}}
+        for name in ("SharpLink.Sdk", "SharpLink.Server"):
+            self.files[PREFIX + name + ".dll"] = name
+        self.assets["SharpLink.Server/5.0.0.0"] = {"runtime": {"SharpLink.Server.dll": {}}}
+        self.flush()
+        VERIFY.verify_package(self.path, version, COMMIT)
+        for original, invalid in (("SharpLink.Server/5.0.0.0", "SharpLink.Server/5.0.0.1"),
+                                  (f"SharpLink/{version}", "SharpLink/5.0.0.0"),
+                                  (f"SharpLink.Sdk/{version}", "SharpLink.Sdk/5.0.0.0")):
+            with self.subTest(invalid=invalid):
+                self.assets[invalid] = self.assets.pop(original)
+                self.flush()
+                with self.assertRaisesRegex(ValueError, "runtime identity"):
+                    VERIFY.verify_package(self.path, version, COMMIT)
+                self.assets[original] = self.assets.pop(invalid)
+
     def test_packed_readmes_preserve_code_and_resolve_release_links(self):
         (self.root / "samples").mkdir()
         (self.root / "guide.md").touch()

@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""Seal an original package batch and audit promotion evidence. No publication credentials or push operations."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import tempfile
+from urllib.error import HTTPError
+from urllib.request import urlopen
+from zipfile import ZipFile
+
+HERE = Path(__file__).resolve().parent
+PAIRS = runpy.run_path(str(HERE / "verify-package-pairs.py"))
+TOOL = runpy.run_path(str(HERE / "verify-cli-package.py"))
+INVENTORY = runpy.run_path(str(HERE / "package_inventory.py"))
+ROOT = HERE.parent
+DESKTOP = ("linux-x64", "linux-arm64", "windows-x64", "windows-arm64", "macos-arm64", "macos-x64")
+NATIVE = ("linux-x64", "win-x64", "osx-arm64")
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def digest(path):
+    return PAIRS["digest"](path).hex()
+
+
+def read(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def write(path, data):
+    path.write_text(json.dumps(data, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+
+
+def stable(version, commit):
+    require(re.fullmatch(r"5\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version), "Expected stable 5.x release")
+    require(re.fullmatch("[0-9a-f]{40}", commit), "Invalid source commit")
+    require(PAIRS["reviewed_candidate"](ROOT, read(HERE / "release-versions.json")) == version,
+            "Version does not match reviewed package and project versions")
+
+
+def batch(root, version, commit, run, attempt, cli_sha):
+    stable(version, commit)
+    require(re.fullmatch("[1-9][0-9]*", str(run)) and re.fullmatch("[1-9][0-9]*", str(attempt)),
+            "Missing validation run identity")
+    packages = root / "nuget"
+    manifest = PAIRS["smoke"]["package_manifest"](packages, version, commit)
+    PAIRS["check_pins"](root / "packages.sha256", manifest)
+    cli = TOOL["candidate"](root / "cli", version)
+    require(re.fullmatch("[a-f0-9]{64}", cli_sha), "Missing verified tool SHA")
+    TOOL["verify_package"](cli, version, commit, cli_sha)
+    items = []
+    for package in INVENTORY["packages_for_version"](version):
+        for ext in ("nupkg", "snupkg"):
+            name = f"{package}.{version}.{ext}"
+            path = packages / name
+            require(path.is_file() and not path.is_symlink(), f"Expected regular file {name}")
+            items.append(dict(id=package, kind="library" if ext == "nupkg" else "symbols",
+                              file=name, sha256=manifest[name]["sha256"]))
+    items.append(dict(id=TOOL["TOOL"], file=cli.name, kind="tool", sha256=cli_sha))
+    return dict(format=1, version=version, commit=commit, run=int(run), attempt=int(attempt),
+                inventory=digest(root / "packages.sha256"), files=items)
+
+
+def verify_run(directory, label, run, commit, version):
+    metadata = read(directory / f"{label}.json")
+    path, event, branch = {
+        "validation": ("release-gate.yml", "push", "v" + version),
+        "soak": ("nightly.yml", "workflow_dispatch", "main"),
+        "performance": ("performance-evidence.yml", "workflow_dispatch", "main"),
+    }[label]
+    require(metadata["repository"]["full_name"] == "SunSi12138/SharpLink" and
+            metadata["head_repository"]["full_name"] == metadata["repository"]["full_name"] and
+            metadata["path"] == ".github/workflows/" + path and metadata["event"] == event and
+            metadata["head_sha"] == commit and metadata["head_branch"] == branch and metadata["id"] == int(run)
+            and metadata["status"] == "completed" and metadata["conclusion"] == "success",
+            f"Unexpected {label} run, source, event or conclusion")
+    attempt = metadata["run_attempt"]
+    pages = read(directory / f"{label}-jobs.json")
+    jobs = [job for page in pages for job in page["jobs"]]
+    require(jobs and len(jobs) == pages[0]["total_count"], f"Incomplete {label} job listing")
+    for job in jobs:
+        require(job["run_id"] == metadata["id"] and job["run_attempt"] == attempt and job["head_sha"] == commit,
+                f"Stale job in {label}")
+    return attempt, jobs
+
+
+def cells(label):
+    # GitHub identifies matrix jobs as "job (axis, ...)" and reusable jobs as
+    # "caller / job (...)". Match whole axis values to avoid prefix collisions.
+    if label == "performance":
+        return [("v5-paired", "")]
+    if label == "soak":
+        return [("generated-abi-dynamic-module-soak", ""),
+                ("release-soak", "tcp"), ("release-soak", "sharedmemory")]
+    return ([(name, "") for name in ("pack", "allocation-gate", "interop-smoke", "release-summary",
+                                     "codec-compatibility / summary", "codec-mobile-evidence / android",
+                                     "codec-mobile-evidence / desktop-reference", "codec-mobile-evidence / summary")] +
+            [("codec-mobile-evidence / ios-coreclr", "ios-simulator-arm64")] +
+            [(job, host) for job, hosts in (
+                ("matrix-build-test", ("ubuntu-latest", "windows-latest", "macos-latest")),
+                ("chaos-smoke", ("ubuntu-latest", "windows-latest", "macos-15")),
+                ("aot-smoke", NATIVE), ("packaged-trim-aot / packaged-consumers", NATIVE),
+                ("codec-compatibility / produce", DESKTOP), ("codec-compatibility / verify", DESKTOP))
+             for host in hosts])
+
+
+def matrix(label, jobs):
+    reports = []
+    for name, axis in cells(label):
+        def matches(job):
+            key, _, axes = job["name"].partition(" (")
+            return key == name and (not axis or axis in axes.rstrip(")").split(", "))
+
+        choices = [j for j in jobs if matches(j)]
+        outcome = "Missing"
+        if len(choices) == 1:
+            outcome = {"success": "Passed", "skipped": "Skipped"}.get(choices[0]["conclusion"], "Failed")
+        elif choices:
+            outcome = "Duplicate"
+        reports.append(dict(run=label, name=name, axis=axis, status=outcome))
+    if label == "validation":
+        reports.append(dict(run=label, name="codec-mobile-evidence / ios-coreclr", axis="ios-simulator-x64",
+                            status="Unsupported", reason="Xcode 27.2 on Intel hosts is outside the required matrix"))
+    return reports
+
+
+def validate_soak(report, run, attempt, commit):
+    require(report["commit"] == commit and report["run"] == str(run) and report["attempt"] == str(attempt)
+            and report["status"] == "Passed" and report["mode"] == "single-process" and report["pid"] > 0
+            and report["seconds"] >= 86400 and report["cycles"] >= 2 and report["sessions"] == 0
+            and report["leases"] == 0 and report["lastUnreleased"] is None and report["errors"] == 0
+            and report["rotations"] == report["disconnects"] == report["cycles"]
+            and min(report["callbacks"], report["unsubscribes"], report["duplex"]) >= report["cycles"]
+            and min(report["before"]["rss"], report["after"]["rss"]) > 0, "Missing full continuous RC soak")
+
+
+def hosted_soaks(directory, commit):
+    for transport in ("tcp", "sharedmemory"):
+        report = read(directory / transport / f"release-{transport}.json")
+        require(report["Transport"].lower() == transport and report["Status"] == "Passed" and report["IsFinal"]
+                and report["ExitCode"] == 0 and report["Commit"] == commit and report["Success"] > 0
+                and report["DurationSeconds"] >= 3600 and report["ActualElapsedSeconds"] >= 3600
+                and report["UnexpectedFailures"] == report["UnobservedTaskExceptions"] == 0,
+                f"Missing successful one-hour {transport} evidence")
+    lines = (directory / "abi/summary.txt").read_text(encoding="utf-8").splitlines()
+    values = dict(line.split("=", 1) for line in lines)
+    require(len(lines) == len(values) and values["commit"] == commit and int(values["duration_seconds"]) >= 3600
+            and int(values["rounds"]) > 0 and int(values["test_processes"]) >= 10 * int(values["rounds"]),
+            "Missing one-hour generated ABI evidence")
+
+
+def verify_evidence(root, env):
+    version, commit = env["TARGET_VERSION"], env["GITHUB_SHA"]
+    stable(version, commit)
+    require(env["GITHUB_REF"] == "refs/heads/main" and env["PROTECTED"] == "true", "Expected protected main")
+    require(subprocess.check_output(["git", "rev-parse", f"refs/tags/v{version}^{{commit}}"],
+                                    text=True).strip() == commit, "Tag does not resolve to this commit")
+    require(subprocess.check_output(["git", "rev-parse", "refs/remotes/origin/main"], text=True).strip() == commit,
+            "The protected main tip has changed. Revalidate the intended release.")
+    receipts = root / "runs"
+    rows, attempts = [], {}
+    for label in ("validation", "soak", "performance"):
+        attempts[label], jobs = verify_run(receipts, label, env[label.upper() + "_RUN"], commit, version)
+        rows.extend(matrix(label, jobs))
+        if label == "soak":
+            continuous = [job["conclusion"] for job in jobs if job["name"] == "node-24h"]
+            require(continuous in (["success"], ["skipped"]), "Unknown continuous soak result")
+            rows.append(dict(run=label, name="node-24h", axis="single process", optional=True,
+                             status="Passed" if continuous == ["success"] else "Skipped",
+                             reason="Optional dedicated runner evidence"))
+            if continuous == ["success"]:
+                validate_soak(read(root / "soak" / "final.json"), env["SOAK_RUN"], attempts["soak"], commit)
+    write(root / "matrix.json", rows)
+    for row in rows:
+        print(row["run"], row["name"], row["axis"], row["status"], row.get("reason", ""))
+    require(all(row["status"] in ("Passed", "Unsupported") or row.get("optional") for row in rows), "Required job did not pass")
+    hosted_soaks(root / "soak", commit)
+    review = runpy.run_path(str(HERE / "perf/v5/compare.py"))["review"](root / "performance")
+    require(review["candidate"] == commit and review["profile"] == "full" and review["status"] == "Measured"
+            and not review["skipped"], "Full v3.3.0 paired performance evidence required")
+    write(root / "paired-review.json", review)
+    frozen = root / "batch.json"
+    require(digest(frozen) == env["MANIFEST_SHA256"], "Frozen manifest digest mismatch")
+    original = read(frozen)
+    observed = batch(root, version, commit, env["VALIDATION_RUN"], attempts["validation"],
+                     original["files"][-1]["sha256"])
+    require(original == observed, "Batch differs from the original validation run")
+    return observed
+
+
+def same_contents(candidate, published):
+    # The repository adds its own signature. Compare every other logical file
+    # exactly, including the nuspec, DLLs, targets and embedded analyzer assets.
+    with ZipFile(candidate) as left, ZipFile(published) as right:
+        a, b = left.namelist(), right.namelist()
+        require(len(a) == len(set(a)) and len(b) == len(set(b)) and ".signature.p7s" in b and
+                set(a) - {".signature.p7s"} == set(b) - {".signature.p7s"}, "Published package inventory differs")
+        for name in a:
+            if name == ".signature.p7s":
+                continue
+            require(left.getinfo(name).file_size == right.getinfo(name).file_size and
+                    left.read(name) == right.read(name), f"Published package differs at {name}")
+
+
+def published_copy(item, version, candidate):
+    package = item["id"].lower()
+    url = f"https://api.nuget.org/v3-flatcontainer/{package}/{version}/{candidate.name.lower()}"
+    try:
+        response = urlopen(url, timeout=45)
+    except HTTPError as error:
+        if error.code == 404 and error.url == url:
+            return None
+        raise
+    with response, tempfile.TemporaryDirectory() as tmp:
+        require(response.url == url and response.status == 200, "Unexpected NuGet response")
+        target = Path(tmp) / candidate.name
+        with target.open("xb") as output:
+            while block := response.read(1024 * 1024):
+                output.write(block)
+                require(output.tell() <= candidate.stat().st_size + 4 * 1024 * 1024, "Unexpected archive size")
+        subprocess.run(["dotnet", "nuget", "verify", "--all", target], check=True, timeout=120)
+        same_contents(candidate, target)
+        return digest(target)
+
+
+def plan(root, manifest, observe=published_copy):
+    decisions = []
+    for item in manifest["files"]:
+        if item["kind"] == "symbols":
+            continue
+        directory = "cli" if item["kind"] == "tool" else "nuget"
+        candidate = root / directory / item["file"]
+        require(digest(candidate) == item["sha256"], "Changed archive during preflight")
+        existing = observe(item, manifest["version"], candidate)
+        decisions.append(dict(file=f"{directory}/{candidate.name}", sha256=item["sha256"],
+                              signedSha256=existing, action="present" if existing else "missing"))
+    return decisions
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("seal", "audit", "confirm"))
+    parser.add_argument("--root", type=Path, default=Path("artifacts"))
+    args = parser.parse_args()
+    root, env = args.root, os.environ
+    if args.command == "seal":
+        manifest = batch(root, TOOL["VERSION"], env["GITHUB_SHA"], env["GITHUB_RUN_ID"],
+                         env["GITHUB_RUN_ATTEMPT"], env["CLI_SHA256"])
+        write(root / "batch.json", manifest)
+        print("Frozen batch SHA256", digest(root / "batch.json"))
+        return
+    decisions = plan(root, verify_evidence(root, env))
+    write(root / f"{args.command}.json", decisions)
+    missing = [item["file"] for item in decisions if item["action"] == "missing"]
+    print(json.dumps(decisions, indent=2))
+    if args.command == "confirm":
+        require(not missing, f"Signed publication not yet complete: {missing}")
+    else:
+        (root / "missing.txt").write_text("".join(f"{name}\n" for name in missing), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

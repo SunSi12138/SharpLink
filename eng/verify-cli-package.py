@@ -120,20 +120,25 @@ def tool_payload(archive, files, version):
     tool_libs = runtime_libraries(version) | {TOOL}
     required = {name + ".dll" for name in tool_libs | FRAMEWORK_LIBS}
     declared = set()
+    identities = set()
     for key, library in assets.items():
         package, _, resolved = key.partition("/")
         if package == "SharpLink" or package.startswith("SharpLink."):
             if package == "SharpLink" and "SharpLink.Server" in tool_libs:
                 package = "SharpLink.Server"
-            require(package in tool_libs and resolved == version, f"Unexpected SharpLink runtime identity {key}")
+            # The SDK may emit a reference for SharpLink.Server.dll under its
+            # AssemblyVersion in addition to the unified project's PackageId.
+            assembly = (key == f"SharpLink.Server/{version.partition('-')[0]}.0"
+                        and "SharpLink.Server" in tool_libs
+                        and set(library.get("runtime", {})) == {"SharpLink.Server.dll"})
+            require(package in tool_libs and (resolved == version or assembly),
+                    f"Unexpected SharpLink runtime identity {key}")
+            identities.add(package)
         for asset in library.get("runtime", {}):
             if asset.endswith(".dll"):
                 declared.add(asset.rsplit("/", 1)[-1])
-    identities = {key.split("/")[0] for key in assets if key.endswith("/" + version)}
-    if "SharpLink" in identities:
-        identities.add("SharpLink.Server")
     require(tool_libs <= identities and required <= declared,
-            "Missing required runtime dependencies in the tool manifest")
+            f"Missing required runtime dependencies: identities {tool_libs - identities} or DLLs {required - declared} in the tool manifest")
     actual = set()
     for name in files:
         if name in {f"{TOOL}.nuspec", "_rels/.rels", "[Content_Types].xml", ".signature.p7s",

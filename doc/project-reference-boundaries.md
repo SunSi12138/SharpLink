@@ -1,10 +1,10 @@
 # Project-reference boundaries
 
-The [production reference policy](project-reference-boundaries.yml) lists every project and every permitted direct `ProjectReference` in SharpLink 4.1. The [guard](../eng/check-project-reference-boundaries.py) denies all other production references. The YAML is authoritative.
+The [production reference policy](project-reference-boundaries.yml) lists every project and every permitted direct `ProjectReference` in SharpLink 5.0. The [guard](../eng/check-project-reference-boundaries.py) denies all other production references. The YAML is authoritative.
 
 ## Scope
 
-The guard enumerates `src/**/*.csproj` and compares normalized repository-relative paths with `projects`. Either an extra project or a missing registered project fails the check. There are **14 production projects** in 4.1, comprising twelve shipping libraries, the compiler generator and the CLI tool.
+The guard enumerates `src/**/*.csproj` and compares normalized repository-relative paths with `projects`. Either an extra project or a missing registered project fails the check. There are **15 production projects** in 5.0, comprising thirteen library assemblies in twelve packages, the compiler generator and the CLI tool.
 
 Production projects cannot reference tests, samples, demos or other projects outside the registry. References originating in tests and samples are outside this policy. Test-project topology is tracked separately in #431. See [NuGet package and consumer boundaries](nuget-package-boundaries.md) for package dependencies, framework references and shipped assets.
 
@@ -21,8 +21,9 @@ graph LR
     Server[SharpLink.Server] --> Runtime
     Server --> Abstractions
     Server --> Client
-    Hosting[SharpLink.Hosting] --> Runtime
-    Hosting --> Abstractions
+    Server --> Sdk
+    Quic[SharpLink.Transport.Quic] --> Server
+    Hosting[SharpLink.Hosting]
     Hosting -. temporary exception .-> Client
     Hosting -. temporary exception .-> Server
     Serializer[SharpLink.Serializer.SharpPack] --> Abstractions
@@ -31,9 +32,11 @@ graph LR
     Schema[SharpLink.Schema] --> Abstractions
     Dynamic[SharpLink.DynamicClient] --> Client
     Emit[SharpLink.DynamicClient.Emit] --> Dynamic
+    Dynamic --> Server
     Dynamic --> Schema
     JsonRpc[SharpLink.Interop.JsonRpc] --> Schema
     JsonRpc --> Server
+    JsonRpc --> Client
     Cli[SharpLink.Cli] --> Abstractions
     Cli --> Client
     Cli --> Schema
@@ -42,7 +45,7 @@ graph LR
 
 ## Exact allowed edges
 
-The 24 declarations below include one conditioned analyzer reference and two temporary Hosting exceptions. All remaining entries use assembly mode. Project names omit the common `SharpLink.` prefix.
+The 26 declarations below include one conditioned analyzer reference and two temporary Hosting exceptions. All remaining entries use assembly mode. Project names omit the common `SharpLink.` prefix.
 
 | Project | Direct assembly references | Other references |
 | --- | --- | --- |
@@ -50,15 +53,16 @@ The 24 declarations below include one conditioned analyzer reference and two tem
 | Runtime | Abstractions | None |
 | Compression.Zstd | Runtime | None |
 | Client | Abstractions, Runtime | None |
-| Server | Abstractions, Client, Runtime | None |
-| Hosting | Abstractions, Runtime, Client and Server (last two by exception) | None |
+| Server | Abstractions, Client, Runtime, Sdk | None |
+| Hosting | Client and Server (by exception) | None |
 | Generator | None | None |
 | Sdk | Abstractions | Generator, analyzer only |
 | Serializer.SharpPack | Abstractions | None |
 | Schema | Abstractions | None |
-| DynamicClient | Client, Schema | None |
+| DynamicClient | Client, Server, Schema | None |
 | DynamicClient.Emit | DynamicClient | None |
-| Interop.JsonRpc | Server, Schema | None |
+| Interop.JsonRpc | Client, Server, Schema | None |
+| Transport.Quic | Server | None |
 | Cli | Abstractions, Client, Schema, DynamicClient | None |
 
 The [Peer RPC listener](../src/SharpLink.Server/PeerRpc/SharpLinkServer.Peer.cs) uses client proxies to issue reverse calls, which requires `Server -> Client`. The reverse project reference stays forbidden. Runtime and Abstractions remain independent of both endpoints. Schema and the JSON-RPC bridge are optional, so the native Server has no project reference to either one. The CLI is a leaf consumer.

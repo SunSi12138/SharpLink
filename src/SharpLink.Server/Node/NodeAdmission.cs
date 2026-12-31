@@ -88,6 +88,7 @@ public sealed partial class SharpLinkNode
         lock (_gate)
         {
             if (_state != NodeState.Running || !_endpoints[session.EndpointName].Discoverable) return [];
+            session.WatchingCatalog = true;
             return _directory.Where(x => Visible(x.Value, session.EndpointName, session.Authentication))
                 .Where(x => x.Value.Primary[x.Key].Contract.Methods.All(m => x.Value.Exposure.Permits(m.Name, session.Authentication)))
                 .Select(x => x.Value.Primary[x.Key]).Where(g => !session.PortableOnly || g.Portable).Select(g => (g.Contract, g.Manifest)).ToArray();
@@ -101,12 +102,27 @@ public sealed partial class SharpLinkNode
             if (_state != NodeState.Running || !_directory.TryGetValue(contract, out var owner) ||
                 !Visible(owner, session.EndpointName, session.Authentication))
                 throw new SharpLinkException(SharpLinkErrorCode.NotFound, "The contract is unavailable.");
-            return (Select(owner, contract), owner.Exposure);
+            return (Select(owner, contract, session.SessionId), owner.Exposure);
         }
     }
 
-    private static ServiceGeneration Select(RpcRegistration owner, long contract)
-        => owner.Staged != null && Random.Shared.Next(100) < owner.Weight
+    internal PeerFrame GrantRoutes(PeerSession session, ServiceGeneration service, Func<PeerFrame> grant)
+    {
+        lock (_gate)
+        {
+            var contract = service.Contract.ContractId;
+            if (_state != NodeState.Running || !_directory.TryGetValue(contract, out var owner) ||
+                !Visible(owner, session.EndpointName, session.Authentication) ||
+                owner.Primary[contract] != service && (owner.Staged?.GetValueOrDefault(contract) != service ||
+                    owner.Rollout?.Windows.GetValueOrDefault((session.SessionId, contract))?.Current.Suspended == true))
+                throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "The route changed during binding.");
+            return grant();
+        }
+    }
+
+    private static ServiceGeneration Select(RpcRegistration owner, long contract, string sessionId)
+        => owner.Staged != null && Random.Shared.Next(100) < owner.Weight &&
+            owner.Rollout?.Windows.GetValueOrDefault((sessionId, contract))?.Current.Suspended != true
             ? owner.Staged[contract] : owner.Primary[contract];
 
     internal bool CanDiscoverGateway(RpcRegistration registration, string endpoint, SharpLinkAuthenticationContext? auth)
@@ -118,7 +134,7 @@ public sealed partial class SharpLinkNode
     }
 
     internal async ValueTask<RpcServiceCall<T>> AcquireAsync<T>(RpcRegistration? registration, string endpoint,
-        SharpLinkAuthenticationContext? auth, long contract, long methodId, long? generation, CancellationToken token)
+        SharpLinkAuthenticationContext? auth, string sessionId, long contract, long methodId, long? generation, CancellationToken token)
     {
         var queued = false;
         var started = NodeTelemetry.Queued();
@@ -131,7 +147,7 @@ public sealed partial class SharpLinkNode
                 lock (_gate)
                 {
                     token.ThrowIfCancellationRequested();
-                    var lease = TryAcquire<T>(registration, endpoint, auth, contract, methodId, generation, out delay);
+                    var lease = TryAcquire<T>(registration, endpoint, auth, sessionId, contract, methodId, generation, out delay);
                     if (lease != null) return lease;
                     if (!queued)
                     {
@@ -155,7 +171,7 @@ public sealed partial class SharpLinkNode
     }
 
     private RpcServiceCall<T>? TryAcquire<T>(RpcRegistration? registration, string endpoint, SharpLinkAuthenticationContext? auth,
-        long contract, long methodId, long? generation, out TimeSpan delay)
+        string sessionId, long contract, long methodId, long? generation, out TimeSpan delay)
     {
         lock (_gate)
         {
@@ -171,7 +187,7 @@ public sealed partial class SharpLinkNode
                 throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "The service was retired.");
             if (!Visible(owner, endpoint, auth))
                 throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Method access denied.");
-            var service = generation == null ? Select(owner, contract) :
+            var service = generation == null ? Select(owner, contract, sessionId) :
                 owner.Primary[contract].Generation == generation ? owner.Primary[contract] : owner.Staged?[contract];
             if (service == null || generation != null && service.Generation != generation ||
                 !service.Methods.TryGetValue(methodId, out var method))
@@ -179,6 +195,9 @@ public sealed partial class SharpLinkNode
             if (owner.Exposure.MethodScopes.Count > 0 &&
                 !owner.Exposure.Permits(service.Contract.Methods.Single(m => m.MethodId == methodId).Name, auth))
                 throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Method access denied.");
+            var candidate = service == owner.Staged?.GetValueOrDefault(contract);
+            if (candidate && owner.Rollout?.Windows.GetValueOrDefault((sessionId, contract))?.Current.Suspended == true)
+                throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "This candidate binding is suspended.");
             var identity = auth?.Subject ?? string.Empty;
             var key = (contract, auth?.TenantId, identity);
             var contractCalls = _byContract.GetValueOrDefault(contract);
@@ -204,7 +223,8 @@ public sealed partial class SharpLinkNode
             _byIdentity[key] = identityCalls + 1;
             var stream = method.Descriptor.HasClientStreams || method.Descriptor.Kind is RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming;
             service.Acquire(stream);
-            return new(this, service, method, identity, auth?.TenantId, stream, _inbound.Enter(stream));
+            var sample = candidate && method.Descriptor.Kind != RpcMethodKind.OneWay ? owner.Rollout?.Sample(sessionId, contract) : null;
+            return new(this, service, method, identity, auth?.TenantId, stream, _inbound.Enter(stream), sample);
         }
     }
 
@@ -228,6 +248,8 @@ public sealed partial class SharpLinkNode
         ServiceGeneration[] current;
         lock (_gate)
         {
+            foreach (var (contract, owner) in _directory)
+                owner.Rollout?.Windows.Remove((sessionId, contract));
             current = _directory.Values.Distinct().SelectMany(AllGenerations).ToArray();
             foreach (var generation in current) generation.HoldCleanup();
         }

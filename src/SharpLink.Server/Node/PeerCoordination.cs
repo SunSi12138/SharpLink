@@ -1,0 +1,208 @@
+namespace SharpLink;
+
+/// <summary>Proposed publication identity and target inventory. Revisions are scoped to the publisher epoch.</summary>
+public sealed record RpcPromotionOffer(Guid OperationId, Guid PublisherEpoch, Guid RegistrationId,
+    long Revision, IReadOnlyList<long> Contracts);
+
+/// <summary>Local publication and remote recovery are independent. Local retirement remains observable after disconnect.</summary>
+public sealed record RpcPromotionResult(Guid OperationId, ChangeReceipt Local, RpcPromotionOffer Remote,
+    bool PeerReady, SharpLinkErrorCode? RecoveryError);
+
+internal sealed record PromotionTarget(RpcPromotionOffer Offer, byte[][] Views)
+{
+    internal byte[] Encode() => PeerFrame.Encode(writer =>
+    {
+        writer.Write(Offer.OperationId.ToByteArray());
+        writer.Write(Offer.PublisherEpoch.ToByteArray());
+        writer.Write(Offer.RegistrationId.ToByteArray());
+        writer.Write(Offer.Revision);
+        writer.Write(Views.Length);
+        foreach (var view in Views)
+        {
+            writer.Write(view.Length);
+            writer.Write(view);
+        }
+    });
+
+    internal static PromotionTarget Decode(byte[] payload, int maximum)
+    {
+        using var reader = PeerFrame.Decode(payload);
+        var operation = new Guid(reader.ReadBytes(16));
+        var epoch = new Guid(reader.ReadBytes(16));
+        var registration = new Guid(reader.ReadBytes(16));
+        var revision = reader.ReadInt64();
+        var count = reader.ReadInt32();
+        if (count <= 0 || count > maximum || count > payload.Length / 48 || revision <= 0 ||
+            operation == Guid.Empty || epoch == Guid.Empty || registration == Guid.Empty) throw PeerFrame.Protocol();
+        var ids = new HashSet<long>();
+        var views = new byte[count][];
+        for (int i = 0; i < count; i++)
+        {
+            var size = reader.ReadInt32();
+            if (size < 44 || size > payload.Length - reader.BaseStream.Position) throw PeerFrame.Protocol();
+            views[i] = reader.ReadBytes(size);
+            using var view = PeerFrame.Decode(views[i]);
+            if (!ids.Add(view.ReadInt64())) throw PeerFrame.Protocol();
+            view.BaseStream.Position = 24;
+            if (view.ReadInt32() * 16L != size - 28) throw PeerFrame.Protocol();
+        }
+        PeerFrame.Finish(reader);
+        return new(new(operation, epoch, registration, revision, Array.AsReadOnly(ids.ToArray())), views);
+    }
+}
+
+public sealed partial class SharpLinkNode
+{
+    internal PromotionTarget Offer(PeerSession session, RpcRollout rollout, Guid operation)
+    {
+        lock (_gate)
+        {
+            var owner = rollout.Owner;
+            if (owner.Node != this || owner.Rollout != rollout || owner.Staged == null || !session.IsActive)
+                throw Conflict();
+            if (!Visible(owner, session.EndpointName, session.Authentication) ||
+                !owner.Staged.Values.All(service =>
+                    service.Contract.Methods.All(method => owner.Exposure.Permits(method.Name, session.Authentication))))
+                throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Promotion is outside the permitted scope.");
+            var offer = new RpcPromotionOffer(operation, PublisherEpoch, owner.RegistrationId, owner.Version,
+                Array.AsReadOnly(owner.Staged.Keys.ToArray()));
+            return new(offer, owner.Staged.Values.Select(generation => new ContractView(generation.Contract.ContractId,
+                generation.Manifest.RpcAssemblyHash, generation.Contract.Methods).Encode()).ToArray());
+        }
+    }
+}
+
+public sealed partial class PeerSession
+{
+    private sealed class Coordination(RpcRollout rollout, PromotionTarget local, PromotionTarget? remote)
+    {
+        internal readonly bool Initiator = remote == null;
+        internal readonly RpcRollout Rollout = rollout;
+        internal readonly PromotionTarget Local = local;
+        internal volatile PromotionTarget? Remote = remote;
+        internal int Committed;
+    }
+
+    private Coordination? _coordination;
+    private Func<PeerSession, RpcPromotionOffer, CancellationToken, ValueTask<RpcRollout?>>? _approve;
+    private bool _canCoordinate;
+
+    private void EnsureBusinessAllowed(long contract)
+    {
+        var pending = Volatile.Read(ref _coordination);
+        if (pending != null && (pending.Local.Offer.Contracts.Contains(contract) ||
+            pending.Remote?.Offer.Contracts.Contains(contract) == true))
+            throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "Coordinated promotion is in progress.");
+    }
+
+    /// <summary>Promotes two explicitly staged registrations on this session after remote approval.
+    /// A failure after local publication returns a receipt and closes the unreconciled session.</summary>
+    public async ValueTask<RpcPromotionResult> PromoteTogetherAsync(RpcRollout rollout, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(rollout);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!_canCoordinate) throw new SharpLinkException(SharpLinkErrorCode.Unimplemented, "The peer has not enabled coordinated promotion.");
+        using var deadline = new CancellationTokenSource(_node.Limits.HandshakeTimeout, _node.Clock);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token, _closed.Token);
+        var op = Guid.NewGuid();
+        var local = _node.Offer(this, rollout, op);
+        var pending = new Coordination(rollout, local, null);
+        if (Interlocked.CompareExchange(ref _coordination, pending, null) != null)
+            throw new SharpLinkException(SharpLinkErrorCode.Aborted, "Another coordination is active.");
+        ChangeReceipt? receipt = null;
+        try
+        {
+            var accepted = await QueryAsync(10, local.Encode(), linked.Token).ConfigureAwait(false);
+            var remote = PromotionTarget.Decode(accepted, _node.Limits.MaxRoutes);
+            if (remote.Offer.OperationId != op) throw PeerFrame.Protocol();
+            pending.Remote = remote;
+            receipt = await rollout.PromoteAsync(local.Offer.Revision, linked.Token).ConfigureAwait(false);
+            await QueryAsync(11, accepted, linked.Token).ConfigureAwait(false);
+            await VerifyPromotionAsync(remote, linked.Token).ConfigureAwait(false);
+            await QueryAsync(12, op.ToByteArray(), linked.Token).ConfigureAwait(false);
+            return new(op, receipt, remote.Offer, true, null);
+        }
+        catch (Exception error)
+        {
+            // A refusal is definitive. Any ambiguous partial commit requires
+            // a new handshake against the latest inventory on each side.
+            if (receipt == null && error is SharpLinkException { Code: SharpLinkErrorCode.AuthorizationDenied }) throw;
+            Abort();
+            if (receipt == null) throw;
+            var code = error is SharpLinkException rpc ? rpc.Code :
+                deadline.IsCancellationRequested ? SharpLinkErrorCode.DeadlineExceeded : SharpLinkErrorCode.Unavailable;
+            return new(op, receipt, pending.Remote!.Offer, false, code);
+        }
+        finally { Interlocked.CompareExchange(ref _coordination, null, pending); }
+    }
+
+    private async ValueTask<byte[]> CoordinateAsync(ushort op, byte[] payload)
+    {
+        if (_approve == null) throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Coordination disabled.");
+        using var tail = _node.HoldProducer();
+        using var deadline = new CancellationTokenSource(_node.Limits.HandshakeTimeout, _node.Clock);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, _closed.Token);
+        if (op == 10)
+        {
+            var proposal = PromotionTarget.Decode(payload, _node.Limits.MaxRoutes);
+            var rollout = await _approve(this, proposal.Offer, linked.Token).ConfigureAwait(false);
+            if (rollout == null)
+                throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Promotion declined.");
+            linked.Token.ThrowIfCancellationRequested();
+            var local = _node.Offer(this, rollout, proposal.Offer.OperationId);
+            var candidate = new Coordination(rollout, local, proposal);
+            if (Interlocked.CompareExchange(ref _coordination, candidate, null) != null)
+                throw new SharpLinkException(SharpLinkErrorCode.Aborted, "Another coordination is active.");
+            _ = ExpireCoordinationAsync(candidate);
+            return local.Encode();
+        }
+        var pending = Volatile.Read(ref _coordination);
+        if (pending == null || pending.Initiator || pending.Remote is not { } remote) throw PeerFrame.Protocol();
+        if (op == 11)
+        {
+            if (!payload.AsSpan().SequenceEqual(pending.Local.Encode()) ||
+                Interlocked.CompareExchange(ref pending.Committed, 1, 0) != 0) throw PeerFrame.Protocol();
+            await pending.Rollout.PromoteAsync(pending.Local.Offer.Revision, linked.Token).ConfigureAwait(false);
+            await VerifyPromotionAsync(remote, linked.Token).ConfigureAwait(false);
+            Volatile.Write(ref pending.Committed, 2);
+            return [];
+        }
+        if (Volatile.Read(ref pending.Committed) != 2 ||
+            !payload.AsSpan().SequenceEqual(pending.Local.Offer.OperationId.ToByteArray())) throw PeerFrame.Protocol();
+        Interlocked.CompareExchange(ref _coordination, null, pending);
+        return [];
+    }
+
+    private async Task ExpireCoordinationAsync(Coordination pending)
+    {
+        try { await Task.Delay(_node.Limits.HandshakeTimeout, _node.Clock, _closed.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException) { return; }
+        if (ReferenceEquals(Volatile.Read(ref _coordination), pending)) Abort();
+    }
+
+    private async Task VerifyPromotionAsync(PromotionTarget target, CancellationToken token)
+    {
+        foreach (var bytes in target.Views)
+        {
+            var result = await ExchangeAsync(false, bytes, token).ConfigureAwait(false);
+            using var view = PeerFrame.Decode(bytes);
+            using var reply = PeerFrame.Decode(result);
+            view.BaseStream.Position = 24;
+            var count = view.ReadInt32();
+            var routes = new ulong[count];
+            for (var i = 0; i < count; i++)
+            {
+                if (view.ReadInt64() != reply.ReadInt64() || view.ReadUInt64() != reply.ReadUInt64())
+                    throw PeerFrame.Protocol();
+                routes[i] = reply.ReadUInt64();
+                if (routes[i] >> 24 == 0 || (routes[i] & 0xFFFFFF) == 0) throw PeerFrame.Protocol();
+            }
+            PeerFrame.Finish(reply);
+            var release = PeerFrame.Encode(writer =>
+            {
+                foreach (var route in routes) writer.Write(route);
+            });
+            await _writer.Send(new(PeerOp.Release, _origin, 0, release)).WaitAsync(token).ConfigureAwait(false);
+        }
+    }
+}

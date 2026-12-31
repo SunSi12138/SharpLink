@@ -1,0 +1,236 @@
+"""Offline, side-effect-free controls for rehearsal, selection and partial publication."""
+
+from pathlib import Path
+import re
+import runpy
+import tempfile
+import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
+from zipfile import ZipFile
+
+
+ROOT = Path(__file__).resolve().parents[2]
+gate = runpy.run_path(str(ROOT / "eng/release_promotion.py"))
+SHA = "a" * 40
+
+
+class ReleaseWiringTests(unittest.TestCase):
+    workflow = (ROOT / ".github/workflows/release-gate.yml").read_text(encoding="utf-8")
+
+    def check_wiring(self, workflow):
+        # Keep the check executable on the stock Linux runner without adding
+        # a YAML dependency. Anchor every field to its own job and indentation.
+        source = workflow.split("\njobs:\n", 1)
+        self.assertEqual(len(source), 2)
+        self.assertIn("options: [verify, rehearse, promote]\n        default: verify", source[0])
+        blocks = re.findall(r"(?ms)^  ([a-z0-9-]+):\n(.*?)(?=^  [a-z0-9-]+:|\Z)", source[1])
+        jobs = dict(blocks)
+        self.assertEqual(len(jobs), len(blocks))
+
+        def field(job, key):
+            matches = re.findall(rf"(?m)^    {key}: ([^\n]+(?:\n      [^ \n][^\n]*)*)", jobs.get(job, ""))
+            self.assertEqual(len(matches), 1, f"Missing or ambiguous {job}.{key}")
+            return " ".join(matches[0].removeprefix(">-").split())
+
+        verify = "github.event_name != 'workflow_dispatch' || inputs.operation == 'verify'"
+        self.assertEqual(field("codec-mobile-evidence", "if"), verify)
+        self.assertEqual(field("codec-mobile-evidence", "uses"),
+                         "./.github/workflows/codec-mobile-compatibility.yml")
+        self.assertNotIn("continue-on-error:", jobs["codec-mobile-evidence"])
+        summary = field("release-summary", "needs").strip("[]").split(", ")
+        self.assertIn("codec-mobile-evidence", summary)
+        self.assertEqual(field("release-summary", "if"), "${{ always() && (" + verify + ") }}")
+        self.assertIn("if job['result'] != 'success'", jobs["release-summary"])
+        self.assertIn("if not results or failed:", jobs["release-summary"])
+        self.assertIn("raise SystemExit", jobs["release-summary"])
+        self.assertEqual(field("pack", "if"), verify)
+        self.assertEqual(field("retrieve-evidence", "if"),
+                         "github.event_name == 'workflow_dispatch' && "
+                         "(inputs.operation == 'rehearse' || inputs.operation == 'promote')")
+        self.assertEqual(field("promotion-review", "needs"), "retrieve-evidence")
+        self.assertEqual(field("publish-nuget", "needs"), "promotion-review")
+        self.assertEqual(field("publish-nuget", "environment"), "release")
+        self.assertEqual(field("publish-nuget", "if"),
+                         "success() && github.event_name == 'workflow_dispatch' && inputs.operation == 'promote' && "
+                         "github.ref == 'refs/heads/main' && github.ref_protected && github.workflow_sha == github.sha && "
+                         "github.run_attempt == 1 && github.actor == github.triggering_actor && "
+                         "needs.promotion-review.outputs.missing == 'true'")
+        self.assertIn("eng/release_promotion.py audit", jobs["promotion-review"])
+        for name, job in jobs.items():
+            if name != "publish-nuget":
+                for token in ("NuGet/login", "nuget push", "id-token: write", "secrets.NUGET_USER"):
+                    self.assertNotIn(token, job, name)
+
+    def test_mobile_and_publication_barriers(self):
+        self.check_wiring(self.workflow)
+        self.assertIn(("codec-mobile-evidence / android", ""), gate["cells"]("validation"))
+        self.assertIn(("codec-mobile-evidence / ios-coreclr", "ios-simulator-arm64"), gate["cells"]("validation"))
+
+    def test_skip_direct_push_and_missing_approval_mutations_fail(self):
+        for before, after in (
+            ("codec-compatibility, codec-mobile-evidence,", "codec-compatibility,"),
+            ("uses: ./.github/workflows/codec-mobile-compatibility.yml", "uses: ./another.yml"),
+            ("codec-mobile-evidence:\n    if: ", "codec-mobile-evidence:\n    if: false && "),
+            ("job['result'] != 'success'", "job['result'] == 'failure'"),
+            ("default: verify", "default: promote"),
+            ("needs: promotion-review", "needs: pack"),
+            ("success() && github.event_name == 'workflow_dispatch'", "success() && github.event_name == 'push'"),
+            ("inputs.operation == 'promote' &&\n      github.ref", "true &&\n      github.ref"),
+            ("github.ref_protected &&", "true &&"),
+            ("github.run_attempt == 1 &&", ""),
+            ("environment: release", "environment: unprotected"),
+            ("needs.promotion-review.outputs.missing == 'true'", "true"),
+            ("actions: read", "actions: read\n      id-token: write"),
+        ):
+            self.assertIn(before, self.workflow)
+            with self.subTest(mutation=before), self.assertRaises(AssertionError):
+                self.check_wiring(self.workflow.replace(before, after))
+
+
+class PromotionTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def test_validation_never_logs_in_and_approved_promotion_never_builds(self):
+        workflow = (ROOT / ".github/workflows/release-gate.yml").read_text()
+        verify, inspect = workflow.split("  retrieve-evidence:\n", 1)
+        inspect, publish = inspect.split("  publish-nuget:\n", 1)
+        self.assertIn("default: verify", verify)
+        self.assertIn("operation == 'verify'", verify)
+        self.assertIn("frozen-${{ github.run_id }}-${{ github.run_attempt }}", verify)
+        self.assertIn("actions: read", inspect)
+        self.assertIn("inputs.operation == 'rehearse'", inspect)
+        for term in ("NuGet/login", "id-token: write", "nuget push", "secrets.NUGET_USER"):
+            self.assertNotIn(term, verify + inspect)
+        for term in ("dotnet pack", "dotnet build", "--skip-duplicate"):
+            self.assertNotIn(term, inspect + publish)
+        for term in ("environment: release", "github.ref_protected", "inputs.operation == 'promote'",
+                     "github.event_name == 'workflow_dispatch'", "needs.promotion-review.outputs.missing == 'true'"):
+            self.assertIn(term, publish)
+        self.assertLess(publish.index("release_promotion.py audit"), publish.index("NuGet/login"))
+        self.assertLess(publish.index("NuGet/login"), publish.index("nuget push"))
+        self.assertGreater(publish.index("release_promotion.py confirm"), publish.index("nuget push"))
+        self.assertEqual(workflow.count("id-token: write"), 1)
+
+    def test_prerelease_wrong_version_and_wrong_commit_cannot_be_promoted(self):
+        gate["stable"]("5.0.0", SHA)
+        for version, commit in (("5.0.0-rc.1", SHA), ("5.0.1", SHA), ("4.1.0", SHA), ("5.0.0", SHA[:7])):
+            with self.subTest(version=version, commit=commit), self.assertRaises(ValueError):
+                gate["stable"](version, commit)
+        with self.assertRaisesRegex(ValueError, "closure mismatch"):
+            (self.root / "nuget").mkdir()
+            gate["batch"](self.root, "5.0.0", SHA, 1, 1, "a" * 64)
+
+    def test_only_the_successful_attempt_of_the_selected_tag_may_supply_evidence(self):
+        repo = dict(full_name="SunSi12138/SharpLink")
+        run = dict(repository=repo, head_repository=repo, id=34, run_attempt=2, status="completed",
+                   conclusion="success", event="push", head_branch="v5.0.0",
+                   path=".github/workflows/release-gate.yml", head_sha=SHA)
+        job = dict(run_id=34, run_attempt=2, head_sha=SHA)
+
+        def verify(meta, row, total=1):
+            gate["write"](self.root / "validation.json", meta)
+            gate["write"](self.root / "validation-jobs.json", [dict(total_count=total, jobs=[row])])
+            gate["verify_run"](self.root, "validation", "34", SHA, "5.0.0")
+
+        verify(run, job)
+        for entry in (dict(conclusion="failure"), dict(head_sha="b" * 40), dict(id=35), dict(head_branch="dev"),
+                      dict(event="pull_request"), dict(path=".github/workflows/nightly.yml"), dict(run_attempt=3)):
+            with self.subTest(entry=entry), self.assertRaises(ValueError):
+                verify({**run, **entry}, job)
+        with self.assertRaises(ValueError):
+            verify(run, job, total=2)
+
+    def test_each_matrix_cell_must_be_present_once_and_successful(self):
+        for label in ("validation", "soak", "performance"):
+            jobs = [dict(name=f"{name} ({axis}, other)" if axis else name, conclusion="success")
+                    for name, axis in gate["cells"](label)]
+
+            def first(rows):
+                return gate["matrix"](label, rows)[0]["status"]
+
+            self.assertTrue(all(r["status"] in ("Passed", "Unsupported") for r in gate["matrix"](label, jobs)))
+            self.assertEqual(first(jobs[1:]), "Missing")
+            self.assertEqual(first(jobs + [jobs[0]]), "Duplicate")
+            for conclusion, expected in (("skipped", "Skipped"), ("failure", "Failed"), ("cancelled", "Failed")):
+                jobs[0]["conclusion"] = conclusion
+                self.assertEqual(first(jobs), expected)
+
+    def test_repeat_is_empty_and_partial_plan_only_retries_missing_packages(self):
+        files = []
+        for directory, name in (("nuget", "SharpLink"), ("cli", "SharpLink.Cli")):
+            folder = self.root / directory
+            folder.mkdir()
+            path = folder / f"{name}.5.0.0.nupkg"
+            path.write_bytes(name.encode())
+            files.append(dict(id=name, file=path.name, kind="tool" if directory == "cli" else "library",
+                              sha256=gate["digest"](path)))
+        manifest = dict(version="5.0.0", files=files)
+        for published in range(3):
+            existing = {item["id"] for item in files[:published]}
+            decisions = gate["plan"](self.root, manifest, lambda item, *_: "c" * 64 if item["id"] in existing else None)
+            self.assertEqual([d["action"] for d in decisions], ["present"] * published + ["missing"] * (2 - published))
+        path.write_bytes(b"different bytes")
+        with self.assertRaisesRegex(ValueError, "Changed archive"):
+            gate["plan"](self.root, manifest, lambda *_: None)
+
+    def test_duplicate_requires_identical_logical_files_and_a_repository_signature(self):
+        original = self.root / "original"
+        remote = self.root / "remote"
+        with ZipFile(original, "w") as z:
+            z.writestr("package.nuspec", b"trusted")
+        for content, signed in ((b"trusted", True), (b"trusted", False), (b"changed", True)):
+            with ZipFile(remote, "w") as z:
+                z.writestr("package.nuspec", content)
+                if signed:
+                    z.writestr(".signature.p7s", b"fixture")
+            if content == b"trusted" and signed:
+                gate["same_contents"](original, remote)
+            else:
+                with self.assertRaises(ValueError):
+                    gate["same_contents"](original, remote)
+
+    def test_only_the_exact_missing_url_can_return_missing(self):
+        url = "https://api.nuget.org/v3-flatcontainer/sharplink/5.0.0/sharplink.5.0.0.nupkg"
+        fetch = gate["published_copy"]
+        for code, where in ((404, url), (403, url), (500, url), (404, url + "-other")):
+            def stub(*_, **kwargs):
+                raise HTTPError(where, code, "offline control", {}, None)
+            with patch.dict(fetch.__globals__, urlopen=stub):
+                args = ({"id": "SharpLink"}, "5.0.0", Path("SharpLink.5.0.0.nupkg"))
+                if code == 404 and where == url:
+                    self.assertIsNone(fetch(*args))
+                else:
+                    with self.assertRaises(HTTPError):
+                        fetch(*args)
+
+    def test_different_process_slices_cannot_count_as_one_continuous_day(self):
+        verify = gate["validate_soak"]
+        report = dict(commit=SHA, run="1", attempt="2", status="Passed", mode="single-process", pid=123,
+                      seconds=86400, cycles=3, rotations=3, disconnects=3, callbacks=3, unsubscribes=3,
+                      duplex=3, errors=0, sessions=0, leases=0, lastUnreleased=None,
+                      before=dict(rss=100), after=dict(rss=108))
+        verify(report, 1, 2, SHA)
+        for change in (dict(seconds=86399), dict(mode="segmented"), dict(disconnects=0), dict(leases=1),
+                       dict(lastUnreleased="plugin"), dict(sessions=1), dict(unsubscribes=0), dict(errors=1)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify({**report, **change}, 1, 2, SHA)
+
+    def test_three_required_hosted_soaks_cannot_be_substituted(self):
+        for transport in ("tcp", "sharedmemory"):
+            directory = self.root / transport
+            directory.mkdir()
+            gate["write"](directory / f"release-{transport}.json",
+                          dict(Transport=transport, Status="Passed", IsFinal=True, ExitCode=0, Commit=SHA,
+                               Success=1, DurationSeconds=3600, ActualElapsedSeconds=3600,
+                               UnexpectedFailures=0, UnobservedTaskExceptions=0))
+        (self.root / "abi").mkdir()
+        path = self.root / "abi/summary.txt"
+        path.write_text(f"commit={SHA}\nduration_seconds=3600\nrounds=1\ntest_processes=10\n")
+        gate["hosted_soaks"](self.root, SHA)
+        path.write_text(path.read_text().replace("3600", "3599"))
+        with self.assertRaisesRegex(ValueError, "one-hour generated"):
+            gate["hosted_soaks"](self.root, SHA)

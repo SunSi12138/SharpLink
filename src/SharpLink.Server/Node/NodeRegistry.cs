@@ -152,8 +152,8 @@ public sealed partial class SharpLinkNode
     {
         token.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(owner.Exposure);
-        if (!owner.Exposure.Endpoints.All(_endpoints.ContainsKey))
-            throw new ArgumentException("Exposure contains unknown endpoints.");
+        if (!owner.Exposure.Endpoints.All(name => _endpoints.TryGetValue(name, out var endpoint) && !endpoint.OutboundOnly))
+            throw new ArgumentException("Exposure contains unknown or outbound-only endpoints.");
         using var preparation = Prepare();
         var candidate = build();
         var published = false;
@@ -271,8 +271,9 @@ public sealed partial class SharpLinkNode
         SignalCapacity();
         if (_history.Count == 256) _history.Dequeue();
         _history.Enqueue(receipt);
-        if (_state == NodeState.Running && owner.Version > 1)
-            foreach (var peer in _sessions.Values) peer.Invalidate(keys);
+        if (_state == NodeState.Running)
+            foreach (var peer in _sessions.Values)
+                peer.Invalidate(keys, peer.WatchingCatalog && Visible(owner, peer.EndpointName, peer.Authentication));
         return receipt;
     }
 }

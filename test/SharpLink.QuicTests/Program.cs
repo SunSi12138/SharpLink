@@ -38,7 +38,8 @@ internal static partial class Smoke
         {
             if (!done.Wait(TimeSpan.FromSeconds(150)))
                 Environment.FailFast($"QUIC smoke timed out in {Volatile.Read(ref _phase)} on {Environment.OSVersion}.");
-        }) { IsBackground = true };
+        })
+        { IsBackground = true };
         watchdog.Start();
         try { return await RunAsync(args); }
         finally

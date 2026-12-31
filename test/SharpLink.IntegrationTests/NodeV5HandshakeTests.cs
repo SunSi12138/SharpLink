@@ -50,6 +50,7 @@ public sealed partial class NodeV5Tests
             error => error.Code == SharpLinkErrorCode.AuthenticationRejected);
         value[0] = 7;
         var session = await client.OpenSessionAsync("hub", ct);
+        Check(!session.IsBidirectionalEnabled && !session.CanReceive && session.CanInvoke, "Credentials enabled unauthorized callbacks.");
         Check(session.Authentication == null, "Sending credentials granted the remote an identity.");
         Check((await session.ListSchemasAsync(ct)).Count == 0, "Unauthorized schema leaked.");
         await ExpectAsync<SharpLinkException>(() => session.GetProxy<INodeV5Counter>().Add(41, ct).AsTask(),

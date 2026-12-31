@@ -82,5 +82,6 @@ namespace SharpLink.DynamicClient
         public static System.Threading.Tasks.ValueTask<SharpLink.DynamicClient.SharpLinkDynamicClient> CreateAsync(SharpLink.Abstractions.ISharpLinkClient client, string contractName, System.Threading.CancellationToken cancellationToken = default) { }
         public static System.Threading.Tasks.ValueTask<SharpLink.DynamicClient.SharpLinkDynamicClient> CreateAsync(SharpLink.Abstractions.ISharpLinkSchemaPeer client, long contractId, System.Threading.CancellationToken cancellationToken = default) { }
         public static System.Threading.Tasks.ValueTask<SharpLink.DynamicClient.SharpLinkDynamicClient> CreateAsync(SharpLink.Abstractions.ISharpLinkSchemaPeer client, string contractName, System.Threading.CancellationToken cancellationToken = default) { }
+        public static SharpLink.Abstractions.SharpLinkSchemaEntry ResolveName(System.Collections.Generic.IReadOnlyList<SharpLink.Abstractions.SharpLinkSchemaEntry> entries, string contractName) { }
     }
 }

@@ -1,6 +1,6 @@
 using System.Net;
 using QuickStart.Contracts;
-using SharpLink.Server;
+using SharpLink;
 using SharpLink.Sdk;
 
 [assembly: SharpLinkRpcContracts(typeof(IGreetingService))]
@@ -18,30 +18,20 @@ Console.CancelKeyPress += cancelHandler;
 
 try
 {
-    await using var server = SharpLinkServerBuilder.Create()
-        .UseTcp(port, IPAddress.Loopback)
+    await using var server = SharpLinkNode.CreateBuilder()
+        .ListenTcp("greeting", IPAddress.Loopback, port)
+        .AllowAnonymous("greeting")
         .Build();
-
+    await using var service = await server.CreateServiceAsync<IGreetingService>(
+        new GreetingService(), Expose.On("greeting"));
     await server.StartAsync();
-    var terminal = server.WaitForShutdownAsync();
-    Console.WriteLine($"QUICKSTART_SERVER_READY http=127.0.0.1:{port}");
+    Console.WriteLine($"QUICKSTART_SERVER_READY tcp=127.0.0.1:{port}");
 
-    var requestedStop = runOnce ? QuickStartState.FirstCallCompleted.Task : stopRequested.Task;
-    var onceDeadline = runOnce ? Task.Delay(TimeSpan.FromSeconds(30)) : requestedStop;
-    var completed = await Task.WhenAny(terminal, requestedStop, onceDeadline);
-    if (completed == terminal)
-    {
-        await terminal;
-    }
+    if (runOnce)
+        await QuickStartState.FirstCallCompleted.Task.WaitAsync(TimeSpan.FromSeconds(30));
     else
-    {
-        await server.StopAsync(TimeSpan.FromSeconds(5));
-        await terminal;
-    }
-
-    if (runOnce && completed == onceDeadline)
-        throw new TimeoutException("Quick Start did not receive its sample RPC within 30 seconds.");
-
+        await stopRequested.Task;
+    await server.StopAsync(TimeSpan.FromSeconds(5));
     Console.WriteLine("QUICKSTART_SERVER_STOPPED");
 }
 finally

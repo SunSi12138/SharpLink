@@ -77,39 +77,39 @@ public interface IGreetingService : IService
 
 Canonical source: [`samples/QuickStart.Server/Program.cs`](samples/QuickStart.Server/Program.cs)
 
-Server 项目引用 Contracts，`[RpcService]` 实现业务接口，然后配置 listener 并显式启动本地 serving runtime：
+在服务端引用 `QuickStart.Contracts`，实现 `IGreetingService` 并把实例发布到指定端点。下面的片段使用 `SharpLink` 和 `System.Net` 命名空间，匿名入口只监听本机。
 
 ```csharp
-await using var server = SharpLinkServerBuilder.Create()
-    .UseTcp(50051, IPAddress.Loopback)
+await using var server = SharpLinkNode.CreateBuilder()
+    .ListenTcp("greeting", IPAddress.Loopback, 50051)
+    .AllowAnonymous("greeting")
     .Build();
-
+await using var service = await server.CreateServiceAsync<IGreetingService>(
+    new GreetingService(), Expose.On("greeting"));
 await server.StartAsync();
-var terminal = server.WaitForShutdownAsync();
 ```
 
-Server 的 canonical lifecycle 是 `StartAsync / WaitForShutdownAsync / StopAsync`。`StartAsync` 只负责启动，`WaitForShutdownAsync` 只观察真实终态；canonical sample 的 Ctrl+C 路径显式调用 `StopAsync(TimeSpan.FromSeconds(5))` 发送 GoAway 并排空活动调用，然后等待 `terminal` 完成。
+服务注册句柄应覆盖整个服务期。示例收到 Ctrl+C 后调用 `StopAsync(TimeSpan.FromSeconds(5))`，停止新请求并排空已进入的调用。
 
 ### 3. Client
 
 Canonical source: [`samples/QuickStart.Client/Program.cs`](samples/QuickStart.Client/Program.cs)
 
-连接建立后，用 `GetProxy<T>()` 获取契约代理并发起调用。运行时会复用握手期间取得的绑定，缺少绑定时在首次调用前补齐。
+在客户端使用同一个 `SharpLink` 包。打开会话后调用 `GetProxy<T>()`，首次调用时会准备缺少的契约绑定。
 
 ```csharp
 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-await using var client = SharpLinkClientBuilder.Create()
-    .UseRequestTimeout(TimeSpan.FromSeconds(5))
-    .UseTcp("127.0.0.1", 50051)
+await using var client = SharpLinkNode.CreateBuilder()
+    .DialTcp("greeting", "127.0.0.1", 50051)
+    .AllowAnonymous("greeting")
     .Build();
-
-await client.ConnectAsync(timeout.Token);
-var greetings = client.GetProxy<IGreetingService>();
+await client.StartAsync(timeout.Token);
+await using var session = await client.OpenSessionAsync("greeting", timeout.Token);
+var greetings = session.GetProxy<IGreetingService>();
 var reply = await greetings.GreetAsync(
     new GreetingRequest { Name = "SharpLink" },
     timeout.Token);
 Console.WriteLine($"QUICKSTART_CLIENT_PASS response={reply.Message}");
-await client.StopAsync();
 ```
 
 先在终端 1 启动 Server，再在终端 2 启动 Client：
@@ -125,7 +125,7 @@ Client 应输出：
 QUICKSTART_CLIENT_PASS response=Hello, SharpLink!
 ```
 
-Client sample 在退出前显式 `StopAsync()`，并继续由 `await using` 做幂等释放。Server 用 Ctrl+C 进入 5 秒优雅排空。
+客户端的 `await using` 先释放会话，再释放节点。服务端可用 Ctrl+C 停止。
 
 仓库中的三个 [`samples/QuickStart.*`](samples/) 项目是这段入门的事实源。Release package smoke 会把它们复制到临时空目录，只使用本地 `.nupkg` + `PackageReference` + fresh NuGet cache 构建三项目，并实际启动 Server/Client 完成上述 RPC；README 不维护另一份完整 sample。
 

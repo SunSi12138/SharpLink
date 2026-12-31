@@ -55,8 +55,12 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
             bodySize < 0 || bodySize > maximum || id < 0 ||
             id == 0 && kind is PeerOp.Request or PeerOp.Response or PeerOp.Cancel or PeerOp.Item or PeerOp.End
                 or PeerOp.Credit or PeerOp.Bind or PeerOp.BindAck ||
-            kind is PeerOp.Hello or PeerOp.Ack && bodySize > 65536 ||
-            kind == PeerOp.GoAway && bodySize != 8 ||
+            kind is PeerOp.Hello or PeerOp.Ack && (bodySize is < 26 or > 65536 || id != 0 || header[2] != 0) ||
+            kind is PeerOp.GoAway or PeerOp.Drained or PeerOp.Release or PeerOp.Invalidate && id != 0 ||
+            kind is PeerOp.GoAway or PeerOp.Invalidate && bodySize != 8 ||
+            kind == PeerOp.Release && (bodySize == 0 || bodySize % 8 != 0) ||
+            kind == PeerOp.Bind && bodySize < 44 ||
+            kind == PeerOp.Control && bodySize < 6 ||
             kind is PeerOp.Cancel or PeerOp.Drained && bodySize != 0 ||
             kind is PeerOp.Credit or PeerOp.End && bodySize != 2)
             throw Protocol();
@@ -165,13 +169,19 @@ public sealed partial class PeerSession
         var hello = PeerFrame.Encode(w =>
         {
             w.Write(SharpLinkGeneratedManifestVersions.ProtocolMinor);
-            w.Write(3UL);
+            w.Write(endpoint.Approve == null ? 3UL : 7UL);
             w.Write(endpoint.Portable ? 3UL : 1UL);
             w.Write(limits.MaxPayloadBytes);
             w.Write(limits.ReceiveBytes);
             w.Write((ushort)1);
             w.Write(payload.Length);
             w.Write(payload.Span);
+            if (endpoint.OutboundOnly)
+            {
+                w.Write((ushort)3);
+                w.Write(1);
+                w.Write((byte)1);
+            }
             if (advertised.Length != 0)
             {
                 w.Write((ushort)2);
@@ -200,6 +210,7 @@ public sealed partial class PeerSession
         if (size < 256 || receive < size) throw PeerFrame.Protocol();
         byte[]? credentials = null;
         HashSet<string>? profiles = null;
+        var canInvoke = true;
         var seen = new HashSet<ushort>();
         while (reader.BaseStream.Position < remote.Body.Length)
         {
@@ -209,6 +220,11 @@ public sealed partial class PeerSession
                 throw PeerFrame.Protocol();
             if (type == 1) credentials = reader.ReadBytes(length);
             else if (type == 2) profiles = ReadProfiles(reader.ReadBytes(length));
+            else if (type == 3)
+            {
+                if (length != 1 || reader.ReadByte() != 1) throw PeerFrame.Protocol();
+                canInvoke = false;
+            }
             else if ((type & 0x8000) != 0) throw PeerFrame.Protocol();
             else reader.BaseStream.Position += length;
         }
@@ -230,7 +246,11 @@ public sealed partial class PeerSession
         if (!dialer) await greeting.FlushAsync(connection.Output, token).ConfigureAwait(false);
         var peer = new PeerSession(node, connection, endpoint.Name, identity, origin, Math.Min(size, limits.MaxPayloadBytes))
         {
-            PortableOnly = endpoint.Portable || (required & 2) != 0
+            PortableOnly = endpoint.Portable || (required & 2) != 0,
+            CanInvoke = canInvoke,
+            CanReceive = !endpoint.OutboundOnly,
+            _approve = endpoint.Approve,
+            _canCoordinate = identity != null && (supported & 4) != 0
         };
         // The dialer takes the first turn. A BindAck failure aborts on both
         // sides before either endpoint can publish a partially prepared session.
@@ -257,6 +277,8 @@ public sealed partial class PeerSession
 
     private async Task BindRequiredAsync(Type[]? required, CancellationToken token)
     {
+        if (!CanInvoke && required is { Length: > 0 })
+            throw new SharpLinkException(SharpLinkErrorCode.Unimplemented, "The peer disabled a required direction.");
         foreach (var type in required ?? [])
         {
             var (contract, _) = _node.ResolveContract(type);

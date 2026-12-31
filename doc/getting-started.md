@@ -41,59 +41,44 @@ public sealed class Calculator : ICalculator
 ## 在 Program.cs 中启动 Server 和 Client
 
 ```csharp
-using SharpLink.Abstractions;
-using SharpLink.Client;
-using SharpLink.Server;
+using System.Net;
+using SharpLink;
 
-await using var server = SharpLinkServerBuilder.Create()
-    .UseTcp(19090, System.Net.IPAddress.Loopback)
-    .Build();
+using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+var token = timeout.Token;
+await using var server = SharpLinkNode.CreateBuilder()
+    .ListenTcp("calculator", IPAddress.Loopback, 19090)
+    .AllowAnonymous("calculator").Build();
+await using var service = await server.CreateServiceAsync<ICalculator>(
+    new Calculator(), Expose.On("calculator"), token);
+await server.StartAsync(token);
 
-await server.StartAsync();
-
-await using var client = SharpLinkClientBuilder.Create()
-    .UseTcp("127.0.0.1", 19090)
-    .UseRequestTimeout()
-    .Build();
-
-using var startup = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-await client.ConnectAsync(startup.Token);
-var calculator = client.GetProxy<ICalculator>();
-var value = await calculator.AddAsync(20, 22, CancellationToken.None);
-Console.WriteLine(value); // 42
-
-await client.StopAsync();
-
-await server.StopAsync(TimeSpan.FromSeconds(30));
-await server.WaitForShutdownAsync();
+await using var client = SharpLinkNode.CreateBuilder()
+    .DialTcp("server", "127.0.0.1", 19090)
+    .AllowAnonymous("server").Build();
+await client.StartAsync(token);
+await using var session = await client.OpenSessionAsync("server", token);
+var calculator = session.GetProxy<ICalculator>();
+Console.WriteLine(await calculator.AddAsync(20, 22, token)); // 42
 ```
 
-`GetProxy<T>()` 创建本地代理。已有握手绑定时可以直接调用，尚未绑定时首次调用会在请求预算内完成准备。要在开放流量前检查契约，可用 `CreateProxy<T>()` 获取句柄并调用 `PrepareAsync`。连接就绪与契约就绪的区别见[服务发现与韧性](resilience.md)。实际双进程示例见 [Quick Start 客户端](../samples/QuickStart.Client/Program.cs)。
-
-构建客户端前必须显式选择请求超时策略。`UseRequestTimeout()` 使用推荐的 30 秒 Unary fallback，`UseRequestTimeout(timeout)` 使用自定义 fallback，`DisableRequestTimeout()` 则明确关闭 Client-wide fallback。没有选择策略时 Build 会失败；方法 `[Timeout]` 和显式传入的父期限仍按各自规则生效。
-
-Client 和 Server 都是异步可释放对象。Server 使用 `StartAsync / WaitForShutdownAsync / StopAsync` 作为唯一 public lifecycle：`StartAsync` 成功后 Server 自己持有 accept/background runtime，`WaitForShutdownAsync` 只观察真正终止，应用信号通过 `StopAsync` 显式触发排空。不要用进程退出替代资源收口。
-
-`SharpLinkClientBuilder` 与 `SharpLinkServerBuilder` 也是一次性构建器：一次 `Build()` 尝试后（成功或
-失败）不能继续配置或再次 Build，需要新的运行实例时请创建新的 Builder。Client 在第一次选择
-`UseTransport`、`UseEndpoints` 或 `UseEndpointResolver` 时就确定 topology，不能混用或重复替换。
-单个静态端点也使用集合写法 `UseEndpoints([endpoint], factory)`。
+`CreateServiceAsync` 返回服务注册句柄。作用域结束时，`await using` 依次释放会话、拨号节点、服务注册和监听节点。这个本机示例显式允许匿名。向外部开放时请配置 TLS、身份验证和可见范围。需要多个会话时可多次调用 `OpenSessionAsync`，也可以在同一个节点上配置监听和拨号端点。
 
 ## 分离部署
 
-按 [QuickStart](../README.md) 拆成三个项目时，客户端和服务端共同引用契约项目。三个项目都显式引用同一版本的 `SharpLink.Sdk`，以便生成契约代码、服务注册代码和对引用程序集的启动注册。
+按 [QuickStart](../README.md) 拆成三个项目时，客户端和服务端共同引用契约项目。应用包会传递引入同版 SDK。
 
 | 项目 | SharpLink 包 |
 | --- | --- |
 | [契约](../samples/QuickStart.Contracts/QuickStart.Contracts.csproj) | `SharpLink.Sdk` |
-| [服务端](../samples/QuickStart.Server/QuickStart.Server.csproj) | `SharpLink.Sdk`、`SharpLink.Server` |
-| [客户端](../samples/QuickStart.Client/QuickStart.Client.csproj) | `SharpLink.Sdk`、`SharpLink.Client` |
+| [服务端](../samples/QuickStart.Server/QuickStart.Server.csproj) | `SharpLink` |
+| [客户端](../samples/QuickStart.Client/QuickStart.Client.csproj) | `SharpLink` |
 
 SDK 携带源生成器，并传递引用 `SharpLink.Abstractions`。生成的契约程序集无需引用 Runtime。客户端与服务端应用包会引入 Runtime，直接使用 Runtime API 的项目应显式引用 `SharpLink.Runtime`。
 
 ## 下一步
 
-- [从 4.0 或 3.x 升级到 4.1](migration.md)需要重建契约。3.x 端点还需分组部署。
+- [升级到 5.0](migration.md) 需要重新生成契约并分组部署。
 - 需要服务端回调时，请看 [Peer RPC](peer-rpc.md)。
 - 缺少预编译契约时，可用 [CLI](cli.md) 或 [Schema 动态客户端](schema-dynamic-client.md)。Python 与 Node.js 示例见 [JSON-RPC 网关](json-rpc.md)。
 - 复杂 DTO、集合和第三方序列化：[契约与序列化](contracts-and-codecs.md)

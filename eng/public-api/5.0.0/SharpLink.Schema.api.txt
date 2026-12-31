@@ -152,4 +152,18 @@ namespace SharpLink.Schema
         public static void TranscodeBinaryToJson(System.ReadOnlySpan<byte> binaryPayload, SharpLink.Schema.SharpLinkContractSchema schema, int rootTypeIndex, System.Text.Json.Utf8JsonWriter writer) { }
         public static void TranscodeJsonToBinary(System.ReadOnlySpan<byte> utf8Json, SharpLink.Schema.SharpLinkContractSchema schema, int rootTypeIndex, System.Buffers.IBufferWriter<byte> output, int maxDepth = 32) { }
     }
+    public readonly struct WireShape
+    {
+        public int AbsentPayloadBytes { get; }
+        public SharpLink.Schema.SchemaTypeDescriptor Descriptor { get; }
+        public bool FramesItems { get; }
+        public bool IsImmutableArray { get; }
+        public bool IsPortable { get; }
+        public bool IsTriStateBoolean { get; }
+        public int LayoutId { get; }
+        public int MarkerBytes { get; }
+        public int MinimumItemBytes { get; }
+        public int ScalarBytes { get; }
+        public static SharpLink.Schema.WireShape Get(SharpLink.Schema.SharpLinkContractSchema schema, int index) { }
+    }
 }

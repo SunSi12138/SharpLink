@@ -73,7 +73,10 @@ public sealed class WireShapeV5Tests
         SharpLinkPortableWireProfile.ValidateMethod(Schema, 1);
         try { SharpLinkPortableWireProfile.ValidateMethod(Schema, 2); }
         catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.Unimplemented &&
-            error.Message.Contains("Put.streams[second].element.Code", StringComparison.Ordinal)) { return; }
+            error.Message.Contains("Put.streams[second].element.Code", StringComparison.Ordinal))
+        {
+            return;
+        }
         throw new Exception("A nonportable stream element was admitted.");
     }
 

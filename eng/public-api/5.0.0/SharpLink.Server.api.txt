@@ -20,16 +20,19 @@ namespace SharpLink
     }
     public sealed class Expose
     {
+        public SharpLink.Expose RequireMethodScope(string method, string scope) { }
         public SharpLink.Expose RequireScope(string scope) { }
         public static SharpLink.Expose On(params string[] endpoints) { }
     }
     public sealed class NodeAdmissionPolicy : System.IEquatable<SharpLink.NodeAdmissionPolicy>
     {
-        public NodeAdmissionPolicy(int MaxCalls, int MaxCallsPerContract, int MaxCallsPerMethod, int MaxCallsPerIdentity, int MaxQueue = 0) { }
+        public NodeAdmissionPolicy(int MaxCalls, int MaxCallsPerContract, int MaxCallsPerMethod, int MaxCallsPerIdentity, int MaxQueue = 0, int MaxCallsPerSecond = 2147483647, int MaxActiveIdentities = 4096) { }
+        public int MaxActiveIdentities { get; init; }
         public int MaxCalls { get; init; }
         public int MaxCallsPerContract { get; init; }
         public int MaxCallsPerIdentity { get; init; }
         public int MaxCallsPerMethod { get; init; }
+        public int MaxCallsPerSecond { get; init; }
         public int MaxQueue { get; init; }
     }
     public readonly struct NodeAdmissionSnapshot : System.IEquatable<SharpLink.NodeAdmissionSnapshot>
@@ -76,6 +79,7 @@ namespace SharpLink
         public int MaxPayloadBytes { get; init; }
         public int MaxQueuedCalls { get; init; }
         public int MaxRoutes { get; init; }
+        public int MaxSchemaListBytes { get; init; }
         public int MaxSessions { get; init; }
         public int ReceiveBytes { get; init; }
         public int ResponseReserve { get; init; }
@@ -149,6 +153,8 @@ namespace SharpLink
         public bool IsActive { get; }
         public bool IsBidirectionalEnabled { get; }
         public string? PeerId { get; }
+        public bool PortableOnly { get; }
+        public int ReservedStreamBytes { get; }
         public string SessionId { get; }
         public SharpLink.Abstractions.PeerSessionState State { get; }
         public SharpLink.Abstractions.PeerTransportRole TransportRole { get; }
@@ -189,6 +195,10 @@ namespace SharpLink
     {
         public RpcChangeException(SharpLink.RpcChangeCode code, string message) { }
         public SharpLink.RpcChangeCode Code { get; }
+    }
+    public sealed class RpcDeliveryException : SharpLink.Abstractions.SharpLinkException
+    {
+        public bool OutcomeUnknown { get; }
     }
     public enum RpcLifetime
     {
@@ -313,6 +323,11 @@ namespace SharpLink
         public SharpLink.SharpLinkNodeBuilder ListenTcp(string name, System.Net.IPAddress address, int port, System.Net.Security.SslServerAuthenticationOptions? tls = null) { }
         public SharpLink.SharpLinkNodeBuilder ListenUnix(string name, string path) { }
         public SharpLink.SharpLinkNodeBuilder OnPeerConnected(System.Func<SharpLink.PeerSession, System.Threading.Tasks.ValueTask> observer) { }
+        public SharpLink.SharpLinkNodeBuilder RequireContract<T>(string endpoint)
+            where T :  class { }
+        public SharpLink.SharpLinkNodeBuilder RequirePortableWireProfile(params string[] endpoints) { }
+        public SharpLink.SharpLinkNodeBuilder UseCredentials(string endpoint, SharpLink.Abstractions.ISharpLinkClientAuthenticator credentials) { }
+        public SharpLink.SharpLinkNodeBuilder UseGeneratedManifests(System.Collections.Generic.IEnumerable<SharpLink.Abstractions.Generated.ISharpLinkGeneratedAssemblyManifest> manifests) { }
         public SharpLink.SharpLinkNodeBuilder UseLimits(SharpLink.NodeLimits limits) { }
         public SharpLink.SharpLinkNodeBuilder UseRuntimeContext(SharpLink.Runtime.SharpLinkRuntimeContext context) { }
         public SharpLink.SharpLinkNodeBuilder UseServiceProvider(System.IServiceProvider services) { }

@@ -14,7 +14,6 @@
   </ItemGroup>
 
   <ItemGroup Condition="'$(UseSharpLinkPackages)' == 'true'">
-    <PackageReference Include="SharpLink.Sdk" Version="$(SharpLinkPackageVersion)" />
     <PackageReference Include="SharpLink" Version="$(SharpLinkPackageVersion)" />
   </ItemGroup>
 

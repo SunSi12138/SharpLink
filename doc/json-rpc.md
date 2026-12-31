@@ -1,6 +1,6 @@
 # 用 JSON-RPC 2.0 调用 SharpLink 服务
 
-脚本、浏览器和已有 JSON-RPC 客户端可以通过 `SharpLink.Interop.JsonRpc` 调用 C# 服务。网关在独立入口解析 JSON，按生成的 Schema 转换参数和结果。原生端口继续使用 [Protocol v3](protocol-v3.md)。需要从 .NET 上传流或调用双工流时，请看 [Schema 与 DynamicClient](schema-dynamic-client.md)。
+脚本、浏览器和已有 JSON-RPC 客户端可以通过 `SharpLink.Interop.JsonRpc` 调用 C# 服务。网关在独立入口解析 JSON，按生成的 Schema 转换参数和结果。5.0 Node 原生端口使用 Protocol v4。需要从 .NET 上传流或调用双工流时，请看 [Schema 与 DynamicClient](schema-dynamic-client.md)。
 
 想先跑通请求，可以直接使用 [Python 和 Node.js 报价样例](../samples/JsonRpc.Gateway/README.md)。下文使用其中的 `IQuotes` 契约。
 
@@ -12,7 +12,13 @@
 | 还需要取消、服务端流或反向请求 | 默认 WebSocket `/rpc/ws` | 每条 WebSocket 文本消息包含一个完整 JSON 值，允许分片 |
 | 本地子进程或命令行工具 | `RunStdioAsync` | 双向会话。默认 UTF-8 NDJSON，可显式改用 `Content-Length` 分帧 |
 
-HTTP 的每次 POST 互相隔离。WebSocket 和标准输入输出各自维护会话状态，批次中的单项不能打开输出流。JSON 入口不支持客户端输入流、双工流或 WebSocket 二进制消息。
+HTTP 的每次 POST 互相隔离。WebSocket 和标准输入输出各自维护会话状态，流必须单独打开，批次内不能开启。WebSocket 仅支持文本帧。
+
+### 上传、命名输入和双工流
+
+通过 WebSocket 或 stdio 先调用 `sharplink.capabilities`，确认返回 `streams/1` 后再使用协商出的窗口、并发上限和单项大小。普通值用 `params`，流描述用 `_meta.streams`。拨号方使用 `d:` 加递增序号，监听方使用 `l:`。输入槽名来自 Schema，输出槽固定为 `$out`。收到 `$/stream/accepted` 后才能按信用额度发送。每槽的首项序号为 0，`complete` 只结束这一个方向，整个请求通过原始 ID 的最终结果或错误结算。
+
+[Python 与 Node.js 双向示例](../samples/JsonRpc.Gateway/streams.md)演示在上传结束之前读取首个结果、交叉传送两个输入，以及从网关反向调用。两个程序是 JSON-RPC 客户端，连接网关入口。
 
 ## 接入已有宿主
 
@@ -311,7 +317,7 @@ static async Task<int> AskAsync(ISharpLinkPeerRegistry peers, string subject, Ca
 | `-32602` | `InvalidArgument`、`OutOfRange` |
 | `-32603` | `Internal`、`RemoteError`、`ConnectionClosed`、`HeartbeatTimeout`、`DataLoss`、`AlreadyExists`、`FailedPrecondition` |
 | `-32001` / `-32002` | `Cancelled` / `DeadlineExceeded` |
-| `-32003` | `Unavailable`、`Aborted` |
+| `-32003` | `Unavailable`、`Aborted`、`RouteRetired`、`NotPrepared` |
 | `-32004` | `ResourceExhausted` |
 | `-32005` / `-32006` | `AuthenticationRejected` / `AuthenticationExpired` |
 | `-32007` | `AuthorizationDenied`、`PermissionDenied` |
