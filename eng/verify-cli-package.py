@@ -28,7 +28,7 @@ def runtime_libraries(version):
 
 def library_package(name, version):
     if int(version.split(".")[0]) >= 5 and name in {"SharpLink.Server", "SharpLink.Client"}:
-        return "SharpLink"
+        return "SharpLink.Core"
     return name
 
 
@@ -124,7 +124,7 @@ def tool_payload(archive, files, version):
     for key, library in assets.items():
         package, _, resolved = key.partition("/")
         if package == "SharpLink" or package.startswith("SharpLink."):
-            if package == "SharpLink" and "SharpLink.Server" in tool_libs:
+            if package == "SharpLink.Core" and "SharpLink.Server" in tool_libs:
                 package = "SharpLink.Server"
             # The SDK may emit a reference for SharpLink.Server.dll under its
             # AssemblyVersion in addition to the unified project's PackageId.

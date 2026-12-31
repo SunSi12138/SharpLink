@@ -22,7 +22,7 @@ SharpLink 是面向 .NET 10 和 .NET 11 的 RPC 框架。源生成器在编译�
 | Project role | Install | Why |
 | --- | --- | --- |
 | Contracts | `SharpLink.Sdk` | 契约 Attribute/类型、`SharpLink.Abstractions` 依赖，以及随 SDK 分发的 Analyzer/Generator |
-| 应用 | `SharpLink` | 在同一个 Node 上监听、拨号、发布服务和调用对端 |
+| 应用 | `SharpLink.Core` | 在同一个 Node 上监听、拨号、发布服务和调用对端 |
 | QUIC（可选） | `SharpLink.Transport.Quic` | 在一个 QUIC 连接上建立多个独立会话 |
 | Host/DI（可选） | `SharpLink.Hosting` | `Microsoft.Extensions.Hosting` / DI 集成 |
 | 契约发现与动态调用 | `SharpLink.Schema`、`SharpLink.DynamicClient` | [无需预编译契约即可检查 Schema、绑定和调用](doc/schema-dynamic-client.md) |
@@ -49,10 +49,10 @@ dotnet new console -n QuickStart.Client -f net10.0
 dotnet add QuickStart.Contracts package SharpLink.Sdk --version 5.0.0
 
 dotnet add QuickStart.Server reference QuickStart.Contracts/QuickStart.Contracts.csproj
-dotnet add QuickStart.Server package SharpLink --version 5.0.0
+dotnet add QuickStart.Server package SharpLink.Core --version 5.0.0
 
 dotnet add QuickStart.Client reference QuickStart.Contracts/QuickStart.Contracts.csproj
-dotnet add QuickStart.Client package SharpLink --version 5.0.0
+dotnet add QuickStart.Client package SharpLink.Core --version 5.0.0
 ```
 
 ### 1. Contracts
@@ -95,7 +95,7 @@ await server.StartAsync();
 
 Canonical source: [`samples/QuickStart.Client/Program.cs`](samples/QuickStart.Client/Program.cs)
 
-在客户端使用同一个 `SharpLink` 包。打开会话后调用 `GetProxy<T>()`，首次调用时会准备缺少的契约绑定。
+在客户端使用同一个 `SharpLink.Core` 包。打开会话后调用 `GetProxy<T>()`，首次调用时会准备缺少的契约绑定。
 
 ```csharp
 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));

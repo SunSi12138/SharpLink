@@ -102,7 +102,7 @@ class CliPackageTests(unittest.TestCase):
         self.path = self.directory / f"{TOOL}.{version}.nupkg"
         self.files[f"{TOOL}.nuspec"] = metadata(TOOL, version=version)
         self.assets = {key.replace(VERSION, version): value for key, value in self.assets.items()}
-        self.assets[f"SharpLink/{version}"] = {}
+        self.assets[f"SharpLink.Core/{version}"] = {}
         self.assets[f"SharpLink.Sdk/{version}"] = {"runtime": {"SharpLink.Sdk.dll": {}}}
         for name in ("SharpLink.Sdk", "SharpLink.Server"):
             self.files[PREFIX + name + ".dll"] = name
@@ -110,7 +110,7 @@ class CliPackageTests(unittest.TestCase):
         self.flush()
         VERIFY.verify_package(self.path, version, COMMIT)
         for original, invalid in (("SharpLink.Server/5.0.0.0", "SharpLink.Server/5.0.0.1"),
-                                  (f"SharpLink/{version}", "SharpLink/5.0.0.0"),
+                                  (f"SharpLink.Core/{version}", "SharpLink.Core/5.0.0.0"),
                                   (f"SharpLink.Sdk/{version}", "SharpLink.Sdk/5.0.0.0")):
             with self.subTest(invalid=invalid):
                 self.assets[invalid] = self.assets.pop(original)

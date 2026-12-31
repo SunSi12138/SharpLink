@@ -126,14 +126,14 @@ assets = json.loads((project / "obj/project.assets.json").read_text(encoding="ut
 expected = {f"SharpLink.{name}/{version}" for name in names}
 if int(version.split(".")[0]) >= 5 and "Client" in names:
     expected -= {f"SharpLink.Client/{version}", f"SharpLink.Server/{version}"}
-    expected |= {f"SharpLink/{version}", f"SharpLink.Sdk/{version}"}
+    expected |= {f"SharpLink.Core/{version}", f"SharpLink.Sdk/{version}"}
 actual = {identity for identity in assets if identity.casefold().startswith(("sharplink.", "sharplink/"))}
 if expected != actual:
     raise SystemExit(f"Wrong {project.name} dependencies: {sorted(actual ^ expected)}")
 for identity in sorted(expected):
     package = identity.split("/")[0]
     with ZipFile(Path(feed) / f"{package}.{version}.nupkg") as candidate:
-        for assembly in (("SharpLink.Client", "SharpLink.Server") if package == "SharpLink" else (package,)):
+        for assembly in (("SharpLink.Client", "SharpLink.Server") if package == "SharpLink.Core" else (package,)):
             asset = f"lib/{tfm}/{assembly}.dll"
             binary = project / f"bin/Release/{tfm}/{assembly}.dll"
             if asset not in assets[identity]["runtime"] or binary.read_bytes() != candidate.read(asset):
@@ -255,7 +255,7 @@ import sys
 tfm, with_json = sys.argv[1:]
 project = Path("QuickStart.Client")
 targets = json.loads((project / "obj/project.assets.json").read_text())["targets"][tfm]
-runtime = next(v for k, v in targets.items() if k.startswith(("SharpLink/", "SharpLink.Client/")))
+runtime = next(v for k, v in targets.items() if k.startswith(("SharpLink.Core/", "SharpLink.Client/")))
 assert f"lib/{tfm}/SharpLink.Client.dll" in runtime["runtime"], runtime
 deps = json.loads((project / f"bin/Release/{tfm}/QuickStart.Client.deps.json").read_text())
 assert not any(name.startswith("SharpLink.Generator/") for name in deps["libraries"])

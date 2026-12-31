@@ -58,7 +58,7 @@ class ConsumerTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.check()
                 del self.targets[key]
-        app = self.targets[f"SharpLink/{self.version}"]
+        app = self.targets[f"SharpLink.Core/{self.version}"]
         for extra in ({"type": "project"}, {"frameworkReferences": ["Microsoft.AspNetCore.App"]},
                       {"runtime": {"lib/net10.0/SharpLink.Generator.dll": {}}}):
             with self.subTest(extra=extra), patch.dict(app, extra), self.assertRaises(ValueError):
@@ -74,16 +74,16 @@ class ConsumerTests(unittest.TestCase):
 
     def test_sdk_only_rejects_application_or_runtime(self):
         self.references = CONSUMERS["CASES"]["Contracts"]
-        del self.targets[f"SharpLink/{self.version}"]
+        del self.targets[f"SharpLink.Core/{self.version}"]
         with self.assertRaisesRegex(ValueError, "SharpLink.Runtime"):
             self.check()
         del self.targets[f"SharpLink.Runtime/{self.version}"]
         self.check()
 
     def test_restored_package_and_assets_digest_both_match_the_candidate(self):
-        item = self.assets["libraries"][f"SharpLink/{self.version}"]
+        item = self.assets["libraries"][f"SharpLink.Core/{self.version}"]
         with patch.dict(item, sha512="wrong"), self.assertRaisesRegex(ValueError, "Package bytes"):
             self.check()
-        (self.cache / item["path"] / "sharplink.5.0.0.nupkg").write_bytes(b"stale restore")
+        (self.cache / item["path"] / "sharplink.core.5.0.0.nupkg").write_bytes(b"stale restore")
         with self.assertRaisesRegex(ValueError, "Package bytes"):
             self.check()

@@ -1,6 +1,6 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
     <PropertyGroup>
-      <PackageId>SharpLink</PackageId>
+      <PackageId>SharpLink.Core</PackageId>
       <Description>SharpLink application node, generated proxies, bidirectional RPC and local transports.</Description>
       <TargetsForTfmSpecificBuildOutput>$(TargetsForTfmSpecificBuildOutput);IncludeSharpLinkClient</TargetsForTfmSpecificBuildOutput>
     </PropertyGroup>

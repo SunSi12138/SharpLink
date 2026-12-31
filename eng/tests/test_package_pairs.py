@@ -134,7 +134,7 @@ class PackagePairTests(unittest.TestCase):
         output.mkdir()
         for package in pairs["core_for"](version):
             with ZipFile(self.root / f"{package}.{version}.nupkg", "w") as archive:
-                for name in (("SharpLink.Client", "SharpLink.Server") if package == "SharpLink" else (package,)):
+                for name in (("SharpLink.Client", "SharpLink.Server") if package == "SharpLink.Core" else (package,)):
                     dll = f"{name}.dll"
                     archive.writestr(f"lib/net10.0/{dll}", name)
                     (output / dll).write_text(name)

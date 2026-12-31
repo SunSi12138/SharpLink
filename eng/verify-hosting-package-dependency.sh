@@ -16,8 +16,8 @@ hosting_package="${hosting_packages[0]}"
 version="${hosting_package#"$ARTIFACT_DIR/SharpLink.Hosting."}"
 version="${version%.nupkg}"
 if ! unzip -p "$hosting_package" SharpLink.Hosting.nuspec |
-   grep -F "<dependency id=\"SharpLink\" version=\"$version\"" >/dev/null; then
-  echo "SharpLink.Hosting must directly depend on SharpLink $version." >&2
+   grep -F "<dependency id=\"SharpLink.Core\" version=\"$version\"" >/dev/null; then
+  echo "SharpLink.Hosting must directly depend on SharpLink.Core $version." >&2
   exit 1
 fi
 

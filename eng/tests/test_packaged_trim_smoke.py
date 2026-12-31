@@ -47,7 +47,7 @@ class PackagedTrimSmokeTests(unittest.TestCase):
     def assets(self):
         libraries = {}
         cache = self.directory / "cache"
-        for name in ("SharpLink.Abstractions", "SharpLink.Runtime", "SharpLink.Sdk", "SharpLink"):
+        for name in ("SharpLink.Abstractions", "SharpLink.Runtime", "SharpLink.Sdk", "SharpLink.Core"):
             source = self.feed / f"{name}.{VERSION}.nupkg"
             relative = f"{name.lower()}/{VERSION}"
             destination = cache / relative / source.name.lower()
@@ -121,12 +121,12 @@ class PackagedTrimSmokeTests(unittest.TestCase):
     def test_dependency_outside_candidate_closure_rejected(self):
         for name, version in (("SharpLink.Runtime", "2.0.3"), ("SharpLink.Generator", VERSION), ("SharpLink.GenerationControl", VERSION)):
             with self.subTest(name=name):
-                self.package("SharpLink", dependency=f'<dependency id="{name}" version="{version}" />')
+                self.package("SharpLink.Core", dependency=f'<dependency id="{name}" version="{version}" />')
                 with self.assertRaisesRegex(ValueError, "outside candidate closure"):
                     self.manifest()
 
     def test_candidate_internal_dependency_accepted(self):
-        self.package("SharpLink", dependency=f'<dependency id="SharpLink.Runtime" version="{VERSION}" />')
+        self.package("SharpLink.Core", dependency=f'<dependency id="SharpLink.Runtime" version="{VERSION}" />')
         self.assertEqual(24, len(self.manifest()))
 
     def test_stale_cache_bytes_rejected(self):

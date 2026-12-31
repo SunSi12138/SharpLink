@@ -13,11 +13,11 @@ build's source commit and hash inventory before publication. The historical
 packages must always be signed. The signed post-publication check is described
 below.
 
-The current fixture restores `SharpLink`, Abstractions, Runtime and Sdk.
+The current fixture restores `SharpLink.Core`, Abstractions, Runtime and Sdk.
 The published rejection controls use the original five split packages.
 The gate checks source commits, package identities, archive hashes and signatures,
 then compares restored archives and output DLLs, including both implementation
-assemblies in `SharpLink`. Each restore and output directory is isolated.
+assemblies in `SharpLink.Core`. Each restore and output directory is isolated.
 
 Every version must pass its own five RPCs across processes. These cover unary,
 client streaming, server streaming, duplex streaming and one-way calls. The 5.0

@@ -38,7 +38,7 @@ OLD_ABI = {
     "3": (5, "sharplink-3.0-api5-prepared-contract-v1"),
 }
 CORE = ("SharpLink.Abstractions", "SharpLink.Client", "SharpLink.Runtime", "SharpLink.Sdk", "SharpLink.Server")
-NODE_CORE = ("SharpLink.Abstractions", "SharpLink.Runtime", "SharpLink.Sdk", "SharpLink")
+NODE_CORE = ("SharpLink.Abstractions", "SharpLink.Runtime", "SharpLink.Sdk", "SharpLink.Core")
 
 
 def core_for(version):
@@ -104,7 +104,7 @@ def verify_binaries(output, feed, version):
     # A successful restore alone does not prove which DLLs the executable will load.
     for name in core_for(version):
         with ZipFile(feed / f"{name}.{version}.nupkg") as archive:
-            for assembly in (("SharpLink.Server", "SharpLink.Client") if name == "SharpLink" else (name,)):
+            for assembly in (("SharpLink.Server", "SharpLink.Client") if name == "SharpLink.Core" else (name,)):
                 asset = f"lib/net10.0/{assembly}.dll"
                 require(archive.namelist().count(asset) == 1, f"Missing or duplicate {asset}")
                 require((output / f"{assembly}.dll").read_bytes() == archive.read(asset),

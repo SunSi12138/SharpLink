@@ -14,7 +14,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="SharpLink" Version="$(SharpLinkPackageVersion)" />
+    <PackageReference Include="SharpLink.Core" Version="$(SharpLinkPackageVersion)" />
   </ItemGroup>
   <ItemGroup>
     <Compile Include="../SharpLink.PackageSmoke/GenerationControlSerializationProbe.cs" Link="GenerationControlSerializationProbe.cs" />

@@ -12,7 +12,7 @@
 
   <ItemGroup Condition="'$(UseSharpLinkPackages)' == 'true'">
     <PackageReference Include="SharpLink.Sdk" Version="$(SharpLinkPackageVersion)" />
-    <PackageReference Include="SharpLink" Version="$(SharpLinkPackageVersion)" />
+    <PackageReference Include="SharpLink.Core" Version="$(SharpLinkPackageVersion)" />
     <PackageReference Include="SharpLink.Interop.JsonRpc" Version="$(SharpLinkPackageVersion)" />
   </ItemGroup>
 

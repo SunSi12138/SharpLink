@@ -13,7 +13,7 @@
   <ItemGroup>
     <PackageReference Include="SharpLink.Client" Condition="'$(CurrentNode)' != 'true'" Version="[$(SharpLinkVersion)]" />
     <PackageReference Include="SharpLink.Server" Condition="'$(CurrentNode)' != 'true'" Version="[$(SharpLinkVersion)]" />
-    <PackageReference Include="SharpLink" Condition="'$(CurrentNode)' == 'true'" Version="[$(SharpLinkVersion)]" />
+    <PackageReference Include="SharpLink.Core" Condition="'$(CurrentNode)' == 'true'" Version="[$(SharpLinkVersion)]" />
     <PackageReference Include="SharpLink.Sdk" Version="[$(SharpLinkVersion)]" />
   </ItemGroup>
 </Project>

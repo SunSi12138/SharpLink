@@ -103,7 +103,7 @@ class PackageInventoryTests(unittest.TestCase):
         self.assertEqual(INVENTORY["DEPENDENCIES"]["SharpLink.DynamicClient.Emit"], ("SharpLink.DynamicClient",))
         packages = INVENTORY["packages_for_version"]("5.0.0-rc.1")
         self.assertEqual(set(packages), (set(baseline) - {"SharpLink.Client", "SharpLink.Server"}) |
-                         {"SharpLink", "SharpLink.DynamicClient.Emit", "SharpLink.Transport.Quic"})
+                         {"SharpLink.Core", "SharpLink.DynamicClient.Emit", "SharpLink.Transport.Quic"})
         published = set()
         for package_id in packages:
             with self.subTest(package=package_id):
@@ -112,7 +112,7 @@ class PackageInventoryTests(unittest.TestCase):
                 refs = [PureWindowsPath(item.get("Include")).stem
                         for item in ET.parse(project).findall(".//ProjectReference")
                         if item.get("ReferenceOutputAssembly") != "false" and item.get("PrivateAssets") != "all"]
-                refs = ["SharpLink" if name == "SharpLink.Server" else name for name in refs]
+                refs = ["SharpLink.Core" if name == "SharpLink.Server" else name for name in refs]
                 self.assertCountEqual(refs, INVENTORY["DEPENDENCIES"][package_id])
                 self.assertTrue(set(refs).issubset(published), refs)
                 published.add(package_id)

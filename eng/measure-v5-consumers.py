@@ -53,7 +53,7 @@ def publish(root, role, framework, aot, rid, feed, version, env):
     project = root / ("aot" if aot else "untrimmed") / role
     project.mkdir(parents=True)
     definition = CONSUMER["PROJECT"].format(framework=framework, case=role.upper(),
-        references=f'    <PackageReference Include="SharpLink" Version="[{version}]" />')
+        references=f'    <PackageReference Include="SharpLink.Core" Version="[{version}]" />')
     (project / "Consumer.csproj").write_text(definition)
     shutil.copyfile(ENG / "v5-consumers/Roles.cs", project / "Program.cs")
     output = project / "published"
@@ -63,7 +63,7 @@ def publish(root, role, framework, aot, rid, feed, version, env):
                    cwd=project, env=env, check=True)
     assets = json.loads((project / "obj/project.assets.json").read_text())
     for target in (framework, f"{framework}/{rid}"):
-        CONSUMER["verify_assets"](assets, target, ("SharpLink",), version, feed, root / "packages")
+        CONSUMER["verify_assets"](assets, target, ("SharpLink.Core",), version, feed, root / "packages")
     subprocess.run(["dotnet", "publish", "--no-restore", "-o", output, *flags],
                    cwd=project, env=env, check=True)
     binary = output / ("Consumer.exe" if rid.startswith("win-") else "Consumer")
@@ -81,7 +81,7 @@ def measure(feed, version, framework, output):
     feed = feed.resolve(strict=True)
     packages = {}
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    for name in sorted(CONSUMER["closure"](("SharpLink",))):
+    for name in sorted(CONSUMER["closure"](("SharpLink.Core",))):
         path = feed / f"{name}.{version}.nupkg"
         if METADATA(path, name) != (name, version, commit):
             raise ValueError(f"Package does not match the checked-out commit: {path}")

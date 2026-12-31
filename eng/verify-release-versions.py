@@ -32,6 +32,13 @@ def verify_transition(entry, observed, *, new_protocol_major=False):
         raise ValueError(f"Invalid release calibration for {entry['name']}: {policy}")
 
 
+def verify_install_pin(location, package, actual, version):
+    if package.casefold() == "sharplink" and int(version.split(".")[0]) >= 5:
+        raise ValueError(f"{location}: SharpLink belongs to a different project. Use SharpLink.Core.")
+    if actual != version:
+        raise ValueError(f"{location}: {package} expected {version}, found {actual}")
+
+
 def verify_install_examples(path, version):
     # Only the current installation snippets are release pins. Migration examples
     # and the generated ABI identifier can legitimately contain older versions.
@@ -40,17 +47,16 @@ def verify_install_examples(path, version):
         if line.lstrip().startswith("<PackageReference "):
             reference = ET.fromstring(line.strip())
             package = reference.get("Include", "")
-            if package == "SharpLink" or package.startswith("SharpLink."):
+            if package.casefold() == "sharplink" or package.startswith("SharpLink."):
                 pins.append((number, package, reference.get("Version")))
         for command in re.finditer(
                 r"\bdotnet (?:add (?:[\w./-]+ )?package|tool install(?: --global)?) "
-                r"(SharpLink(?:\.[\w.]+)?)\b(?: --version ([\w.+-]+))?", line):
+                r"(SharpLink(?:\.[\w.]+)?)\b(?: --version ([\w.+-]+))?", line, re.IGNORECASE):
             pins.append((number, *command.groups()))
     if not pins:
         raise ValueError(f"{path}: no SharpLink installation examples found")
     for number, package, actual in pins:
-        if actual != version:
-            raise ValueError(f"{path}:{number}: {package} expected {version}, found {actual}")
+        verify_install_pin(f"{path}:{number}", package, actual, version)
 
 
 def verify_example_versions(root, version):
@@ -62,13 +68,13 @@ def verify_example_versions(root, version):
     for path in (root / "samples").glob("*/*.csproj"):
         project = ET.parse(path)
         for reference in project.findall(".//PackageReference"):
-            if reference.get("Include") != "SharpLink" and not reference.get("Include", "").startswith("SharpLink."):
+            package = reference.get("Include", "")
+            if package.casefold() != "sharplink" and not package.startswith("SharpLink."):
                 continue
             actual = reference.get("Version")
             if actual == "$(SharpLinkPackageVersion)":
                 actual = project.findtext(".//SharpLinkPackageVersion")
-            if actual != version:
-                raise ValueError(f"{path}: {reference.get('Include')} expected {version}, found {actual}")
+            verify_install_pin(path, package, actual, version)
 
 
 def verify_generated_bindings(root, release, observed):

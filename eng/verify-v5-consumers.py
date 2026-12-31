@@ -16,8 +16,8 @@ from package_inventory import DEPENDENCIES, TARGETS, consumer_config, is_product
 ROOT = Path(__file__).resolve().parents[1]
 CASES = {
     "Contracts": ("SharpLink.Sdk",),
-    "Application": ("SharpLink",),
-    "ExplicitSdk": ("SharpLink", "SharpLink.Sdk"),
+    "Application": ("SharpLink.Core",),
+    "ExplicitSdk": ("SharpLink.Core", "SharpLink.Sdk"),
     "Hosted": ("SharpLink.Hosting",),
     "Gateway": ("SharpLink.Interop.JsonRpc",),
     "Quic": ("SharpLink.Transport.Quic",),
@@ -84,6 +84,7 @@ def verify_assets(assets, framework, references, version, feed, cache):
 def run(feed, version, *, quic_only=False, frameworks=TARGETS):
     with tempfile.TemporaryDirectory(prefix="sharplink-consumer-") as temporary:
         root = Path(temporary)
+        shutil.copyfile(ROOT / "global.json", root / "global.json")
         cache = root / "packages"
         env = {**os.environ, "NUGET_PACKAGES": str(cache)}
         config = root / "NuGet.config"

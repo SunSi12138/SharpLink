@@ -189,8 +189,8 @@ def main():
             evidence["graphs"][label] = verify_assets(assets, cache, manifest, version,
                                                         CONTRACT if name == SERVICE else None)
             run(["dotnet", "build", project, "-c", "Release", "--no-restore", "--disable-build-servers"], label + ".build.log")
-        if "SharpLink" not in evidence["graphs"][HOST]:
-            raise ValueError("The host did not restore both product endpoint packages")
+        if "SharpLink.Core" not in evidence["graphs"][HOST]:
+            raise ValueError("The host did not restore the SharpLink.Core application package")
         plugins = work / "deployment"
         plugins.mkdir()
         for name in (CONTRACT, SERVICE):

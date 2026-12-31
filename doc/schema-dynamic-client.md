@@ -26,7 +26,7 @@ dotnet publish test/SharpLink.DynamicClient.AotSmoke -c Release --use-current-ru
 ./artifacts/dynamic-client/SharpLink.DynamicClient.AotSmoke
 ```
 
-Windows 上的可执行文件带 `.exe` 后缀。在独立客户端项目中只需安装同版本的动态调用包，它会引入 `SharpLink` 和 `SharpLink.Schema`。
+Windows 上的可执行文件带 `.exe` 后缀。在独立客户端项目中只需安装同版本的动态调用包，它会引入 `SharpLink.Core` 和 `SharpLink.Schema`。
 
 ```sh
 dotnet add package SharpLink.DynamicClient --version 5.0.0
@@ -63,7 +63,7 @@ public sealed record Line(string Name, int[] Quantities, int? Limit);
 </PropertyGroup>
 ```
 
-在引用 `SharpLink` 的宿主中发布实例。以下片段假定 `inventory` 是服务实例，`authenticator` 会校验握手凭据并返回包含权限的 `SharpLinkAuthenticationContext`。两端使用相同的本地管道名 `pipeName`。
+在引用 `SharpLink.Core` 的宿主中发布实例。以下片段假定 `inventory` 是服务实例，`authenticator` 会校验握手凭据并返回包含权限的 `SharpLinkAuthenticationContext`。两端使用相同的本地管道名 `pipeName`。
 
 ```csharp
 using SharpLink;

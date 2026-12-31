@@ -350,7 +350,7 @@ def run_consumer(tfm: str, options, manifest=None) -> None:
             names = {path.stem for path in paths} | {"SharpLink.Sdk", "SharpLink.Abstractions"}
             if int(version.split(".")[0]) >= 5:
                 names.difference_update({"SharpLink.Client", "SharpLink.Server"})
-                names.add("SharpLink")
+                names.add("SharpLink.Core")
             references = [f'    <PackageReference Include="{name}" Version="[{version}]" />'
                           for name in sorted(names)]
             cache = folder / "obj" / "packages"

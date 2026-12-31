@@ -23,7 +23,7 @@ python3 samples/JsonRpc.Gateway/smoke.py --aot
 python3 samples/JsonRpc.Gateway/smoke.py --gateway /path/to/JsonRpc.Gateway.dll
 ```
 
-仓库内的项目使用源码引用。单独复制本目录时，项目默认使用 `SharpLink.Sdk`、`SharpLink` 和 `SharpLink.Interop.JsonRpc` 5.0.0 包，可用 MSBuild 属性 `SharpLinkPackageVersion` 指定同一批次的版本。已按目标配置还原依赖时可给脚本添加 `--no-restore`。
+仓库内的项目使用源码引用。单独复制本目录时，项目默认使用 `SharpLink.Sdk`、`SharpLink.Core` 和 `SharpLink.Interop.JsonRpc` 5.0.0 包，可用 MSBuild 属性 `SharpLinkPackageVersion` 指定同一批次的版本。已按目标配置还原依赖时可给脚本添加 `--no-restore`。
 
 ## 手动调用
 

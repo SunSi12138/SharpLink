@@ -31,19 +31,19 @@ DEPENDENCIES = {
     "SharpLink.Sdk": ("SharpLink.Abstractions",),
     "SharpLink.Serializer.SharpPack": ("SharpLink.Abstractions",),
     "SharpLink.Compression.Zstd": ("SharpLink.Runtime",),
-    "SharpLink": ("SharpLink.Abstractions", "SharpLink.Runtime", "SharpLink.Sdk"),
-    "SharpLink.Hosting": ("SharpLink",),
+    "SharpLink.Core": ("SharpLink.Abstractions", "SharpLink.Runtime", "SharpLink.Sdk"),
+    "SharpLink.Hosting": ("SharpLink.Core",),
     "SharpLink.Schema": ("SharpLink.Abstractions",),
-    "SharpLink.DynamicClient": ("SharpLink", "SharpLink.Schema"),
-    "SharpLink.Interop.JsonRpc": ("SharpLink", "SharpLink.Schema"),
+    "SharpLink.DynamicClient": ("SharpLink.Core", "SharpLink.Schema"),
+    "SharpLink.Interop.JsonRpc": ("SharpLink.Core", "SharpLink.Schema"),
     "SharpLink.DynamicClient.Emit": ("SharpLink.DynamicClient",),
-    "SharpLink.Transport.Quic": ("SharpLink",),
+    "SharpLink.Transport.Quic": ("SharpLink.Core",),
 }
 PACKAGES = tuple(DEPENDENCIES)
 
 
 def assemblies(package):
-    return ("SharpLink.Server", "SharpLink.Client") if package == "SharpLink" else (package,)
+    return ("SharpLink.Server", "SharpLink.Client") if package == "SharpLink.Core" else (package,)
 
 
 def is_product(name):
@@ -99,8 +99,8 @@ def verify_dependencies(metadata, name, version):
         if sorted(actual) != sorted(expected):
             raise ValueError(f"{name}/{target}: expected dependencies {expected}, got {actual}")
 
-    if name == "SharpLink" and metadata.findall("./{*}frameworkReferences//{*}frameworkReference"):
-        raise ValueError("SharpLink must not require a shared web framework")
+    if name == "SharpLink.Core" and metadata.findall("./{*}frameworkReferences//{*}frameworkReference"):
+        raise ValueError("SharpLink.Core must not require a shared web framework")
     if name == "SharpLink.Interop.JsonRpc":
         for group in dependency_groups(metadata, name, "frameworkReferences"):
             frameworks = [item.get("name") for item in group.findall("./{*}frameworkReference")]

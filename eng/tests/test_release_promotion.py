@@ -172,7 +172,7 @@ class PromotionTests(unittest.TestCase):
 
     def test_repeat_is_empty_and_partial_plan_only_retries_missing_packages(self):
         files = []
-        for directory, name in (("nuget", "SharpLink"), ("cli", "SharpLink.Cli")):
+        for directory, name in (("nuget", "SharpLink.Core"), ("cli", "SharpLink.Cli")):
             folder = self.root / directory
             folder.mkdir()
             path = folder / f"{name}.5.0.0.nupkg"
@@ -205,13 +205,13 @@ class PromotionTests(unittest.TestCase):
                     gate["same_contents"](original, remote)
 
     def test_only_the_exact_missing_url_can_return_missing(self):
-        url = "https://api.nuget.org/v3-flatcontainer/sharplink/5.0.0/sharplink.5.0.0.nupkg"
+        url = "https://api.nuget.org/v3-flatcontainer/sharplink.core/5.0.0/sharplink.core.5.0.0.nupkg"
         fetch = gate["published_copy"]
         for code, where in ((404, url), (403, url), (500, url), (404, url + "-other")):
             def stub(*_, **kwargs):
                 raise HTTPError(where, code, "offline control", {}, None)
             with patch.dict(fetch.__globals__, urlopen=stub):
-                args = ({"id": "SharpLink"}, "5.0.0", Path("SharpLink.5.0.0.nupkg"))
+                args = ({"id": "SharpLink.Core"}, "5.0.0", Path("SharpLink.Core.5.0.0.nupkg"))
                 if code == 404 and where == url:
                     self.assertIsNone(fetch(*args))
                 else:

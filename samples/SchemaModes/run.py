@@ -70,14 +70,14 @@ def build(work, options, run, folder, assembly, sources, packages):
         ET.SubElement(props, key).text = value
     group = ET.SubElement(root, "ItemGroup")
     for name in packages:
-        ET.SubElement(group, "PackageReference", Include="SharpLink." + name if name else "SharpLink", Version=f"[{VERSION}]")
+        ET.SubElement(group, "PackageReference", Include="SharpLink." + name, Version=f"[{VERSION}]")
     path = project / "Sample.csproj"
     ET.ElementTree(root).write(path, encoding="utf-8", xml_declaration=True)
     run("dotnet", "build", path, "-c", "Release", "-v", "minimal", "-p:RestoreConfigFile=" + str(work / "NuGet.Config"))
     output = project / "bin" / "Release" / options.framework
     # Prove the actual runtime DLLs came from this batch, including transitive references.
     for dll in output.glob("SharpLink.*.dll"):
-        package_id = "SharpLink" if dll.stem in ("SharpLink.Server", "SharpLink.Client") else dll.stem
+        package_id = "SharpLink.Core" if dll.stem in ("SharpLink.Server", "SharpLink.Client") else dll.stem
         with ZipFile(options.libraries / f"{package_id}.{VERSION}.nupkg") as package:
             if dll.read_bytes() != package.read(f"lib/{options.framework}/{dll.name}"):
                 raise ValueError(f"{folder} loaded a different {dll.name}")
@@ -111,7 +111,7 @@ def exercise(work, options):
     run(sys.executable, "-B", ROOT / "eng/package_inventory.py", "--consumer-config",
         options.libraries.resolve(strict=True), work / "NuGet.Config")
     cli = install(work, options, run)
-    host = build(work, options, run, "host", CONTRACTS, ["Contract", "Typed", "Host"], ["", "Schema"])
+    host = build(work, options, run, "host", CONTRACTS, ["Contract", "Typed", "Host"], ["Core", "Schema"])
     interpreted = build(work, options, run, "json", "Interpreted", ["Discovery", "Interpreted"], ["DynamicClient"])
     emitted = build(work, options, run, "emit", "Emitted", ["Discovery", "Emitted"], ["DynamicClient.Emit"])
 
@@ -150,7 +150,7 @@ def exercise(work, options):
             pulled = work / "pulled"
             pulled.mkdir()
             run(cli, "pull", "--schema", schema, "--output", pulled / "Contract.cs")
-            typed = build(work, options, run, "pulled", CONTRACTS, ["Typed", "Pulled"], [""])
+            typed = build(work, options, run, "pulled", CONTRACTS, ["Typed", "Pulled"], ["Core"])
             run("dotnet", typed, port, fingerprint, rpc=True)
             for mode in ("2a", "2b"):
                 run("dotnet", interpreted, port, fingerprint, mode, rpc=True)

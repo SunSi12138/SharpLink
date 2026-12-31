@@ -8,7 +8,7 @@ SharpLink 是面向 .NET 10 和 .NET 11 的 RPC 框架。源生成器在编译�
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="SharpLink" Version="5.0.0" />
+  <PackageReference Include="SharpLink.Core" Version="5.0.0" />
 </ItemGroup>
 ```
 
@@ -71,8 +71,8 @@ Console.WriteLine(await calculator.AddAsync(20, 22, token)); // 42
 | 项目 | SharpLink 包 |
 | --- | --- |
 | [契约](../samples/QuickStart.Contracts/QuickStart.Contracts.csproj) | `SharpLink.Sdk` |
-| [服务端](../samples/QuickStart.Server/QuickStart.Server.csproj) | `SharpLink` |
-| [客户端](../samples/QuickStart.Client/QuickStart.Client.csproj) | `SharpLink` |
+| [服务端](../samples/QuickStart.Server/QuickStart.Server.csproj) | `SharpLink.Core` |
+| [客户端](../samples/QuickStart.Client/QuickStart.Client.csproj) | `SharpLink.Core` |
 
 SDK 携带源生成器，并传递引用 `SharpLink.Abstractions`。生成的契约程序集无需引用 Runtime。客户端与服务端应用包会引入 Runtime，直接使用 Runtime API 的项目应显式引用 `SharpLink.Runtime`。
 
