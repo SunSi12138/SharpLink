@@ -7,11 +7,13 @@ import math
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import statistics
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -101,13 +103,16 @@ def build(tree, role, identity, output, env):
                 binaries={f.name: digest(f) for f in files}, workload=digest(HERE / "Workload.cs"))
 
 
-def sample(cell, data):
+def sample(cell, data, version):
+    require(data["clientVersion"] == data["serverVersion"] == version, "endpoint version mismatch")
     require(all(data[k] == v for k, v in cell.items()), "workload mismatch")
     require(data["runtime"].startswith("10.") and data["serverGC"] is False, "unexpected runtime or GC")
     require(data["errors"] == 0, "business validation failed")
     n = cell["operations"]
     count = 1 if n else cell["workers"]
-    require(data["sessions"] == count and data["contextCount"] == count + 1, "session/context mismatch")
+    client_contexts = math.ceil(count / 64) if version == VERSION else 1
+    require(data["sessions"] == data["clientSessions"] == count and
+            data["contextCount"] == client_contexts + 1, "session/context mismatch")
     freq = data["frequency"]
     require(freq > 0 and data["connectTicks"] > 0, "invalid timing")
     require(data["rss"] > 0 and data["emptyRss"] > 0 and data["readyRss"] > 0, "invalid RSS")
@@ -117,15 +122,27 @@ def sample(cell, data):
     result = {"setupMs": data["connectTicks"] * 1000 / freq, "residentBytes": data["rss"],
               "contexts": data["contextCount"], "errors": data["errors"]}
     if not n:
+        client = data["idleClient"]
+        require(client["Sessions"] == count and client["Contexts"] == client_contexts and
+                client["Version"] == version, "idle client receipt mismatch")
+        require(min(client["ReadyRss"], client["EmptyRss"], data["serverReadyRss"], data["serverEmptyRss"]) > 0 and
+                data["readyRss"] == data["rss"] == client["ReadyRss"] + data["serverReadyRss"] and
+                data["emptyRss"] == client["EmptyRss"] + data["serverEmptyRss"], "idle RSS mismatch")
         result["residentDeltaPerSession"] = (data["readyRss"] - data["emptyRss"]) / count
+        result["serverDeltaPerSession"] = (data["serverReadyRss"] - data["serverEmptyRss"]) / count
+        result["clientDeltaPerSession"] = (client["ReadyRss"] - client["EmptyRss"]) / count
         return result
+    require(type(data["firstCallTicks"]) is int and data["firstCallTicks"] > 0, "missing cold call")
+    result["firstCallUs"] = data["firstCallTicks"] * 1e6 / freq
+    result["warmMedianUs"] = statistics.median(data["warm"]) * 1e6 / freq
     require(data["elapsedTicks"] > 0 and data["allocated"] >= 0 and
             math.isfinite(data["cpuMs"]) and data["cpuMs"] >= 0, "invalid resource or timing counters")
     seconds = data["elapsedTicks"] / freq
     samples = sorted(data["samples"])
     require(samples[-1] <= data["elapsedTicks"], "sample outside timing window")
     if cell["rate"]:
-        require(seconds + 1 / freq >= (n - 1) / cell["rate"], "window shorter than planned arrivals")
+        require(all(i * freq // cell["rate"] + ticks <= data["elapsedTicks"]
+                    for i, ticks in enumerate(data["samples"])), "completion outside planned window")
     for name, percentile in [("p50Us", .5), ("p99Us", .99), ("p999Us", .999)]:
         result[name] = samples[math.ceil(n * percentile) - 1] * 1e6 / freq
     result.update(throughput=n / seconds, cpuMs=data["cpuMs"], allocatedBytesPerOperation=data["allocated"] / n)
@@ -137,14 +154,26 @@ def summarize(rows):
             for name in rows[0] for values in [[row[name] for row in rows]]}
 
 
+def runtime_knobs(affinity):
+    return {"DOTNET_gcServer": "0", "DOTNET_TieredPGO": "1", "DOTNET_PROCESSOR_COUNT": str(len(affinity))}
+
+
 def review(output):
+    require(not (output / "failure.json").exists(), "failed collection")
     manifest = json.loads((output / "manifest.json").read_text())
     builds = manifest["builds"]
+    affinity = manifest["affinity"]
+    require(affinity and all(type(i) is int and i >= 0 for i in affinity) and sorted(set(affinity)) == affinity and
+            manifest["environment"] == runtime_knobs(affinity), "invalid affinity or GC configuration")
+    require(manifest["host"] and manifest["cpu"], "missing machine metadata")
     for role in ROLES:
         build_info = builds[role]
         verify_version(build_info["commit"], build_info["version"], role == "baseline")
         require(build_info["workload"] == digest(HERE / "Workload.cs"), "different workload")
-        require("SharpLink.LoadTest.dll" in build_info["binaries"], "missing binary digest")
+        require(re.fullmatch(r"[a-f0-9]{40}", build_info["commit"]), "invalid build identity")
+        require({"SharpLink.LoadTest.dll", "SharpLink.Runtime.dll", "SharpLink.Server.dll"} <= build_info["binaries"].keys()
+                and all(re.fullmatch(r"[a-f0-9]{64}", value) for value in build_info["binaries"].values()),
+                "missing or invalid binary digest")
     require(builds["candidate"]["sdk"] == builds["baseline"]["sdk"], "SDK mismatch")
     rounds = manifest["rounds"]
     require(type(rounds) is int and 5 <= rounds <= 30, "need 5 to 30 interleaved repetitions")
@@ -156,6 +185,7 @@ def review(output):
     results = []
     runtime = None
     needs_review = False
+    previous_end = 0
     for i, cell in enumerate(cells):
         shape = cell["shape"]
         rows = {role: [] for role in ROLES}
@@ -166,11 +196,18 @@ def review(output):
                 receipt = json.loads((output / "raw" / name).read_text())
                 require(receipt["commit"] == builds[role]["commit"] and receipt["exit"] == 0, "failed or wrong build")
                 require(receipt["command"] == command(builds[role], cell), "invocation mismatch")
+                start, end = receipt["startNs"], receipt["endNs"]
+                require(type(start) is int and type(end) is int and previous_end <= start < end,
+                        "measurements overlap or are out of order")
+                previous_end = end
                 data = receipt["data"]
+                require(receipt["affinity"] == affinity and data["cores"] == len(affinity), "core binding mismatch")
                 info = (data["runtime"], data["frequency"], data["cores"])
                 require(runtime in (None, info), "runtime or core count mismatch")
                 runtime = info
-                rows[role].append(sample(cell, data))
+                rows[role].append(sample(cell, data, builds[role]["version"]))
+                measured = data["connectTicks"] + data.get("firstCallTicks", 0) + data.get("elapsedTicks", 0)
+                require(measured * 10**9 <= (end - start) * data["frequency"], "impossible process duration")
         item = {"cell": cell, "candidate": summarize(rows["candidate"])}
         if shape in UNSUPPORTED:
             item.update(status="Unsupported", reason=UNSUPPORTED[shape])
@@ -208,7 +245,7 @@ def run(args):
     (output / "raw").mkdir()
     affinity = sorted(os.sched_getaffinity(0))
     os.sched_setaffinity(0, affinity)
-    knobs = {"DOTNET_gcServer": "0", "DOTNET_TieredPGO": "1", "DOTNET_PROCESSOR_COUNT": str(len(affinity))}
+    knobs = runtime_knobs(affinity)
     env = dict(os.environ, **knobs)
     with tempfile.TemporaryDirectory() as tmp:
         builds = {role: build(Path(tmp) / role, role, identities[role], output, env) for role in ROLES}
@@ -223,14 +260,27 @@ def run(args):
                     argv = command(builds[role], cell)
                     print(i, r, role, *argv, flush=True)
                     require(sorted(os.sched_getaffinity(0)) == affinity, "CPU affinity changed")
-                    p = subprocess.run(argv, cwd=Path(tmp) / role, env=env, text=True,
-                                       capture_output=True, timeout=900)
-                    receipt = dict(command=argv, commit=builds[role]["commit"], exit=p.returncode, stderr=p.stderr)
                     path = output / "raw" / f"c{i:02}-r{r:02}-{j}-{role}.json"
+                    receipt = dict(command=argv, commit=builds[role]["commit"], affinity=affinity,
+                                   startNs=time.monotonic_ns())
+                    try:
+                        p = subprocess.run(argv, cwd=Path(tmp) / role, env=env, text=True,
+                                           capture_output=True, timeout=900)
+                    except subprocess.TimeoutExpired as error:
+                        write(path, dict(**receipt, endNs=time.monotonic_ns(), exit=None,
+                                         stderr=(error.stderr or b"").decode(errors="replace"), timeout=error.timeout))
+                        raise
+                    receipt.update(endNs=time.monotonic_ns(), exit=p.returncode, stderr=p.stderr)
                     if p.returncode:
                         write(path, dict(**receipt, stdout=p.stdout))
                         raise ValueError(f"{path.name} failed")
-                    write(path, dict(**receipt, data=json.loads(p.stdout)))
+                    try:
+                        data = json.loads(p.stdout)
+                    except json.JSONDecodeError:
+                        write(path, dict(**receipt, stdout=p.stdout))
+                        raise
+                    write(path, dict(**receipt, data=data))
+                    sample(cell, data, builds[role]["version"])
     report = review(output)
     write(output / "summary.json", report)
     return report
