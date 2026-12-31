@@ -90,6 +90,9 @@ def verify_dependencies(metadata, name, version):
         actual = []
         for dependency in group.findall("./{*}dependency"):
             product = dependency.get("id", "")
+            if (packages_for_version(version) == PACKAGES and name != "SharpLink.Hosting" and
+                    product.casefold() == "microsoft.extensions.dependencyinjection"):
+                raise ValueError(f"{name}/{target}: the DI container belongs in SharpLink.Hosting")
             if name == "SharpLink.DynamicClient.Emit" and product != "SharpLink.DynamicClient":
                 raise ValueError(f"{name}/{target}: unexpected dependency {product}")
             if is_product(product):

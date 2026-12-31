@@ -74,6 +74,9 @@ def verify_assets(assets, framework, references, version, feed, cache):
     expected_web = {f"SharpLink.Interop.JsonRpc/{version}"} if "SharpLink.Interop.JsonRpc" in references else set()
     if web != expected_web:
         raise ValueError(f"Unexpected web framework dependency: {web}")
+    container = any(key.casefold().startswith("microsoft.extensions.dependencyinjection/") for key in libraries)
+    if container != ("SharpLink.Hosting" in references):
+        raise ValueError(f"{references}: only SharpLink.Hosting should restore the DI container")
     for key, item in libraries.items():
         if key.casefold().startswith(("microsoft.aspnetcore.", "microsoft.codeanalysis.", "zstdsharp.", "sharppack/")):
             raise ValueError(f"Unexpected consumer dependency: {key}")

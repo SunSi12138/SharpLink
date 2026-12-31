@@ -167,11 +167,14 @@ def main():
 
         props = ET.parse(ROOT / "Directory.Packages.props")
         sharp_pack = props.find(".//PackageVersion[@Include='SharpPack']").get("Version")
+        container = "Microsoft.Extensions.DependencyInjection"
+        di_version = props.find(f".//PackageVersion[@Include='{container}']").get("Version")
         projects = [
             stage_project(work, "SharpLink.DynamicContracts", CONTRACT,
                           released("Sdk", "Serializer.SharpPack") | {"SharpPack": sharp_pack}),
             stage_project(work, "SharpLink.DynamicServices", SERVICE, released("Sdk"), project_reference=CONTRACT),
-            stage_project(work, HOST, HOST, released("Client", "Server", "Sdk", "Serializer.SharpPack"), host=True),
+            stage_project(work, HOST, HOST, released("Core", "Sdk", "Serializer.SharpPack") |
+                          {container: f"[{di_version}]"}, host=True),
         ]
         r2 = None
         if args.cross_process:

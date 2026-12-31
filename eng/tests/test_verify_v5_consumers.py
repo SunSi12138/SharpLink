@@ -51,7 +51,8 @@ class ConsumerTests(unittest.TestCase):
     def test_app_does_not_gain_optional_dependencies_or_generator_runtime_assets(self):
         self.check()
         for package in ("SharpLink.Transport.Quic", "SharpLink.DynamicClient.Emit", "SharpLink.Compression.Zstd",
-                        "SharpLink.Interop.JsonRpc", "Microsoft.AspNetCore.Http", "ZstdSharp.Port"):
+                        "SharpLink.Interop.JsonRpc", "Microsoft.AspNetCore.Http", "ZstdSharp.Port",
+                        "Microsoft.Extensions.DependencyInjection"):
             with self.subTest(package=package):
                 key = f"{package}/{self.version}"
                 self.targets[key] = {"type": "package"}
@@ -63,6 +64,15 @@ class ConsumerTests(unittest.TestCase):
                       {"runtime": {"lib/net10.0/SharpLink.Generator.dll": {}}}):
             with self.subTest(extra=extra), patch.dict(app, extra), self.assertRaises(ValueError):
                 self.check()
+
+    def test_host_must_supply_the_container(self):
+        self.references = CONSUMERS["CASES"]["Hosted"]
+        self.populate()
+        self.targets["Microsoft.Extensions.DependencyInjection.Abstractions/11.0.1"] = {"type": "package"}
+        with self.assertRaisesRegex(ValueError, "DI container"):
+            self.check()
+        self.targets["Microsoft.Extensions.DependencyInjection/11.0.1"] = {"type": "package"}
+        self.check()
 
     def test_gateway_alone_requires_the_web_framework(self):
         self.references = CONSUMERS["CASES"]["Gateway"]

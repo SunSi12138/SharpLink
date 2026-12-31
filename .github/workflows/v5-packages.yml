@@ -158,3 +158,12 @@ jobs:
           name: v5-node-footprint-${{ matrix.framework }}
           path: artifacts/footprint.json
           if-no-files-found: error
+      - name: Compare typed, emitted and contract-free NativeAOT pipe clients
+        run: >-
+          python3 -B eng/verify-v5-dynamic.py artifacts/nuget --framework ${{ matrix.framework }}
+          --output artifacts/dynamic.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: v5-dynamic-${{ matrix.framework }}
+          path: artifacts/dynamic.json
+          if-no-files-found: error

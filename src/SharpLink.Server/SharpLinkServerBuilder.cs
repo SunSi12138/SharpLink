@@ -394,8 +394,7 @@ public sealed partial class SharpLinkServerBuilder : IDisposable
             IAsyncDisposable? ownedServiceProvider = null;
             if (serviceProvider is null)
             {
-                var internalProvider = new ServiceCollection().BuildServiceProvider(
-                    new ServiceProviderOptions { ValidateScopes = true });
+                var internalProvider = new StandaloneServiceScope();
                 ownedServiceProvider = transaction.Own(
                     (IAsyncDisposable)internalProvider,
                     static provider => SharpLinkAsyncCleanup.DisposeSynchronously(provider),

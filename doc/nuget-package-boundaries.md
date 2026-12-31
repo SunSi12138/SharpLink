@@ -32,6 +32,7 @@ SharpLink 5.0 的 15 个[生产项目](project-reference-boundaries.md)交付 **
 - 纯契约项目只需引用 `SharpLink.Sdk`。SDK 在 `analyzers/dotnet/cs/` 携带 `SharpLink.Generator.dll` 及[私有编译依赖](../src/SharpLink.Generator/SharpLink.Generator.AnalyzerDependencies.props)，并提供 `build/`、`buildTransitive/` 两个 targets 入口。生成器目标为 `netstandard2.0`，无需单独安装。
 - `SharpLink.Sdk.IService`、`SharpLink.Sdk.RpcContractAttribute` 与 `SharpLink.Abstractions.Generated.IRpcContractChannel` 都由 `SharpLink.Abstractions.dll` 定义。命名空间和 NuGet 包 ID 可以不同。手写 Stub 或通道的项目请核对 `SharpLink.Abstractions.Generated` 导入。
 - 应用项目安装 `SharpLink.Core`，纯契约安装 `SharpLink.Sdk`。5.0 不再发布 `SharpLink.Client` 与 `SharpLink.Server` 两个 NuGet 包。程序集名、命名空间与 NuGet ID 各自独立。
+- `SharpLink.Core` 只引用 DI 抽象。可以向 Node 提供实例、工厂或应用自己的 `IServiceProvider`。`SharpLink.Hosting` 引入完整的 `Microsoft.Extensions.DependencyInjection` 容器。包验证同时检查 nuspec 和隔离应用的完整还原图，防止容器经传递依赖进入普通应用。
 - `SharpLink.DynamicClient.Emit` 仅供支持动态代码的小端 JIT 环境使用，普通 DynamicClient 和 CLI 均不依赖它。NativeAOT 应使用 `SharpLink.DynamicClient`。
 - `SharpLink.Interop.JsonRpc` 在两个目标上都声明 `Microsoft.AspNetCore.App` 框架引用。部署时需要相应的 ASP.NET Core 共享框架或包含该框架的自包含发布。原生客户端和服务端无需为 Schema 自省安装网关。
 - SharpPack 和 Zstd 按需引用。第三方依赖版本见[集中版本清单](../Directory.Packages.props)。核查消费者实际使用的版本时，应查看对应目标的 nuspec 和还原后的 `project.assets.json`。

@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Compare Node proxies, NativeAOT interpretation and JIT Emit on an authenticated local pipe."""
+
+import argparse
+import asyncio
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import tempfile
+import uuid
+
+from package_inventory import TARGETS, consumer_config
+
+ENG = Path(__file__).resolve().parent
+CONSUMER = runpy.run_path(str(ENG / "verify-v5-consumers.py"))
+TRIM = runpy.run_path(str(ENG / "run-packaged-trim-smoke.py"))
+METADATA = runpy.run_path(str(ENG / "verify-package-identities.py"))["metadata"]
+ROLES = {"host": "SharpLink.Core", "emitted": "SharpLink.DynamicClient.Emit", "aot": "SharpLink.DynamicClient"}
+TIMINGS = ("discoveryUs", "prepareUs", "planUs", "meanUnaryUs")
+
+
+def publish(root, role, framework, rid, feed, version, env):
+    project = root / role
+    project.mkdir()
+    package = ROLES[role]
+    definition = CONSUMER["PROJECT"].format(framework=framework, case=role.upper(),
+        references=f'    <PackageReference Include="{package}" Version="[{version}]" />')
+    (project / "Consumer.csproj").write_text(definition)
+    source = "DynamicHost.cs" if role == "host" else "DynamicPeer.cs"
+    shutil.copyfile(ENG / "v5-consumers" / source, project / "Program.cs")
+    output = project / "published"
+    flags = ["-p:Configuration=Release", "-r", rid, *TRIM["WARNINGS"]]
+    if role == "aot":
+        flags.extend(["-p:SelfContained=true", "-p:PublishAot=true"])
+    subprocess.run(["dotnet", "restore", "--configfile", root / "NuGet.config", "--no-http-cache", *flags],
+                   cwd=project, env=env, check=True)
+    assets = json.loads((project / "obj/project.assets.json").read_text())
+    for target in (framework, f"{framework}/{rid}"):
+        CONSUMER["verify_assets"](assets, target, (package,), version, feed, root / "packages")
+    subprocess.run(["dotnet", "publish", "--no-restore", "-o", output, *flags],
+                   cwd=project, env=env, check=True)
+    binary = output / ("Consumer.exe" if rid.startswith("win-") else "Consumer")
+    if not binary.is_file() or (role == "aot" and any(output.glob("*.dll"))):
+        raise ValueError(f"Unexpected publish layout at {output}")
+    return binary
+
+
+async def exercise(binaries):
+    pipe = "sl-dynamic-" + uuid.uuid4().hex
+    host = await asyncio.create_subprocess_exec(binaries["host"], pipe, stdin=asyncio.subprocess.PIPE,
+                                                 stdout=asyncio.subprocess.PIPE)
+    results = {}
+    peer = None
+    try:
+        expected = (await asyncio.wait_for(host.stdout.readline(), timeout=25)).decode().strip()
+        if expected != "茶 29 6,7,-2,-1":
+            raise ValueError(f"Incorrect static output: {expected}")
+        for role in ("emitted", "aot"):
+            peer = await asyncio.create_subprocess_exec(binaries[role], pipe, stdout=asyncio.subprocess.PIPE)
+            data, _ = await asyncio.wait_for(peer.communicate(), timeout=50)
+            if peer.returncode:
+                raise RuntimeError(f"{role} exited with {peer.returncode}")
+            result, elapsed = data.decode().splitlines()
+            if result != expected:
+                raise ValueError(f"{role} disagrees with the static proxy: {result}")
+            timings = dict(zip(TIMINGS, map(float, elapsed.split()), strict=True))
+            if any(not math.isfinite(value) or value <= 0 for value in timings.values()):
+                raise ValueError(f"Invalid {role} timings: {timings}")
+            results[role] = {"result": result, **timings}
+        await asyncio.wait_for(host.communicate(b"done\n"), timeout=15)
+        if host.returncode:
+            raise RuntimeError(f"Host failed dispatch count checks ({host.returncode})")
+        return {"static": expected, **results}
+    finally:
+        for process in (peer, host):
+            if process and process.returncode is None:
+                process.kill()
+                await process.wait()
+
+
+def verify(feed, framework, output):
+    rid = TRIM["native_rid"]()
+    version = json.loads((ENG / "release-versions.json").read_text())["release"]
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ENG, text=True).strip()
+    feed = feed.resolve(strict=True)
+    packages = {}
+    for name in sorted(CONSUMER["closure"](ROLES.values())):
+        path = feed / f"{name}.{version}.nupkg"
+        if METADATA(path, name) != (name, version, commit):
+            raise ValueError(f"Unexpected package identity: {path}")
+        packages[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    with tempfile.TemporaryDirectory(prefix="sharplink-dynamic-") as temporary:
+        root = Path(temporary)
+        shutil.copyfile(ENG.parent / "global.json", root / "global.json")
+        consumer_config(feed).write(root / "NuGet.config", encoding="utf-8")
+        env = {**os.environ, "NUGET_PACKAGES": str(root / "packages")}
+        binaries = {role: publish(root, role, framework, rid, feed, version, env) for role in ROLES}
+        results = asyncio.run(exercise(binaries))
+    if any(hashlib.sha256((feed / name).read_bytes()).hexdigest() != digest for name, digest in packages.items()):
+        raise ValueError("The package batch changed during execution")
+    evidence = dict(commit=commit, framework=framework, rid=rid, packages=packages, results=results)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("x", encoding="utf-8") as file:
+        json.dump(evidence, file, indent=2)
+        file.write("\n")
+    print(f"Verified static, interpreted AOT and emitted calls over a named pipe: {output}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("feed", type=Path)
+    parser.add_argument("--framework", required=True, choices=TARGETS)
+    parser.add_argument("--output", type=Path, required=True)
+    options = parser.parse_args()
+    verify(options.feed, options.framework, options.output)

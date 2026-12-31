@@ -1,0 +1,148 @@
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using System.Text.Json;
+using SharpLink;
+using SharpLink.Abstractions;
+using SharpLink.Abstractions.Generated;
+using SharpLink.DynamicClient;
+#if EMITTED
+using SharpLink.DynamicClient.Emit;
+#endif
+
+using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+var ct = timeout.Token;
+if (SharpLinkGeneratedAssemblyCatalog.CreateSnapshot().Any(m => m.Contracts.Count != 0))
+    throw new InvalidDataException("A dynamic consumer must have no generated contract.");
+var remote = SharpLinkAuthenticator.CreateServer(static (_, _) => ValueTask.FromResult(
+    SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext("store"))));
+var reader = SharpLinkAuthenticator.CreateClient(static _ =>
+    ValueTask.FromResult<ReadOnlyMemory<byte>>("reader"u8.ToArray()));
+var guest = SharpLinkAuthenticator.CreateClient(static _ =>
+    ValueTask.FromResult<ReadOnlyMemory<byte>>("guest"u8.ToArray()));
+await using var node = SharpLinkNode.CreateBuilder().UseGeneratedManifests([])
+    .DialPipe("reader", args.Single()).Authenticate("reader", remote, reader)
+    .DialPipe("guest", args.Single()).Authenticate("guest", remote, guest).Build();
+await node.StartAsync(ct);
+await using var session = await node.OpenSessionAsync("reader", ct);
+
+long start = Stopwatch.GetTimestamp();
+var entry = (await session.ListSchemasAsync(ct)).Single();
+var document = await session.GetSchemaAsync(entry.ContractId, ct);
+var discovery = Stopwatch.GetElapsedTime(start);
+if (entry != document.Entry || entry.ContractName != "IStore" || entry.AssemblyHash.IsEmpty ||
+    entry.PublisherEpoch == Guid.Empty)
+    throw new InvalidDataException("Unexpected authorized schema.");
+var view = SharpLinkDynamicClient.Create(session, document);
+start = Stopwatch.GetTimestamp();
+await view.PrepareAsync(TimeSpan.FromSeconds(5), ct);
+var binding = Stopwatch.GetElapsedTime(start);
+
+await using (var restricted = await node.OpenSessionAsync("guest", ct))
+{
+    if ((await restricted.ListSchemasAsync(ct)).Count != 0)
+        throw new InvalidDataException("A guest discovered a protected contract.");
+    // An invisible service must be indistinguishable from an unregistered one
+    // for both exact-ID discovery and attempted binding of a cached document.
+    try
+    {
+        _ = await restricted.GetSchemaAsync(entry.ContractId, ct);
+        throw new InvalidOperationException("A guest acquired a protected schema by ID.");
+    }
+    catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.NotFound) { }
+    try
+    {
+        var leaked = SharpLinkDynamicClient.Create(restricted, document);
+        await leaked.PrepareAsync(TimeSpan.FromSeconds(5), ct);
+        throw new InvalidOperationException("A cached document authorized the wrong tenant.");
+    }
+    catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.NotFound) { }
+}
+
+start = Stopwatch.GetTimestamp();
+#if EMITTED
+using var plan = view.CreatePlan(DynamicExecutionPolicy.EmitRequired, new SharpLinkEmitProvider());
+const DynamicBackend backend = DynamicBackend.Emit;
+const DynamicValueShape shape = DynamicValueShape.Clr;
+#else
+if (RuntimeFeature.IsDynamicCodeSupported)
+    throw new InvalidOperationException("Expected NativeAOT.");
+try
+{
+    using var invalid = view.CreatePlan(DynamicExecutionPolicy.EmitRequired);
+    throw new InvalidOperationException("EmitRequired succeeded without an Emit provider.");
+}
+catch (NotSupportedException error) when (error.Message.Contains("No Emit provider")) { }
+using var plan = view.CreatePlan(DynamicExecutionPolicy.PreferEmit);
+const DynamicBackend backend = DynamicBackend.Interpreted;
+const DynamicValueShape shape = DynamicValueShape.Utf8JsonOrNode;
+#endif
+var planning = Stopwatch.GetElapsedTime(start);
+var product = plan.BindMethod("ProductAsync");
+var sum = plan.BindMethod("SumAsync");
+var join = plan.BindMethod("JoinAsync");
+foreach (var method in new[] { product, sum, join })
+    if (method.Backend != backend || method.ValueShape != shape ||
+        (method.Reason == null) != (backend == DynamicBackend.Emit))
+        throw new InvalidOperationException("Unexpected method backend.");
+
+string label = await ProductAsync();
+start = Stopwatch.GetTimestamp();
+for (int i = 0; i < 8; i++)
+    if (await ProductAsync() != label) throw new InvalidDataException("Unary result changed.");
+var steady = Stopwatch.GetElapsedTime(start);
+var joined = new List<int>();
+#if EMITTED
+var inputs = new Dictionary<string, IAsyncEnumerable<object?>>
+{
+    ["right"] = Items<object?>(3, 4),
+    ["left"] = Items<object?>(1, 2)
+};
+var total = (int)(await sum.InvokeClientStreamingAsync(sum.CreateArguments(5), inputs, ct))!;
+await foreach (var value in join.InvokeDuplexAsync(join.CreateArguments(5), inputs, ct))
+    joined.Add((int)value!);
+#else
+var inputs = new Dictionary<string, IAsyncEnumerable<ReadOnlyMemory<byte>>>
+{
+    ["right"] = Items<ReadOnlyMemory<byte>>("3"u8.ToArray(), "4"u8.ToArray()),
+    ["left"] = Items<ReadOnlyMemory<byte>>("1"u8.ToArray(), "2"u8.ToArray())
+};
+var arguments = """{"offset":5}"""u8.ToArray();
+var total = Number(await sum.InvokeUtf8ClientStreamingAsync(arguments, inputs, ct));
+await foreach (var value in join.InvokeUtf8DuplexAsync(arguments, inputs, ct))
+    joined.Add(Number(value));
+#endif
+Console.WriteLine($"{label} {total} {string.Join(',', joined)}");
+Console.WriteLine(FormattableString.Invariant(
+    $"{discovery.TotalMicroseconds:R} {binding.TotalMicroseconds:R} {planning.TotalMicroseconds:R} {steady.TotalMicroseconds / 8:R}"));
+
+static async IAsyncEnumerable<T> Items<T>(T first, T last)
+{
+    yield return first;
+    await Task.Yield();
+    yield return last;
+}
+
+async ValueTask<string> ProductAsync()
+{
+#if EMITTED
+    var dto = (ITuple)(await product.InvokeAsync(cancellationToken: ct))!;
+    if (dto[0] != null || dto[1] is not Dictionary<string, string> labels || labels.Count != 1)
+        throw new InvalidDataException("Incorrect emitted product.");
+    return labels["tea"];
+#else
+    using var json = JsonDocument.Parse(await product.InvokeUtf8Async(cancellationToken: ct));
+    var root = json.RootElement;
+    var labels = root.GetProperty("Labels");
+    if (root.GetProperty("Stock").ValueKind != JsonValueKind.Null || labels.EnumerateObject().Count() != 1)
+        throw new InvalidDataException("Incorrect interpreted product.");
+    return labels.GetProperty("tea").GetString()!;
+#endif
+}
+
+#if !EMITTED
+static int Number(byte[] bytes)
+{
+    using var json = JsonDocument.Parse(bytes);
+    return json.RootElement.GetInt32();
+}
+#endif

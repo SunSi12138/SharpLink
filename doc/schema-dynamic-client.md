@@ -26,6 +26,17 @@ dotnet publish test/SharpLink.DynamicClient.AotSmoke -c Release --use-current-ru
 ./artifacts/dynamic-client/SharpLink.DynamicClient.AotSmoke
 ```
 
+### 无本地契约的 Node 客户端
+
+准备好同一提交的 [5.0 库包](nuget-package-boundaries.md) 后，可在 Linux 上单独运行跨进程验证。
+
+```sh
+python3 -B eng/verify-v5-dynamic.py artifacts/nuget --framework net10.0 --output artifacts/dynamic-net10.json
+python3 -B eng/verify-v5-dynamic.py artifacts/nuget --framework net11.0 --output artifacts/dynamic-net11.json
+```
+
+仅[服务进程](../eng/v5-consumers/DynamicHost.cs)编译契约和静态代理。[动态客户端](../eng/v5-consumers/DynamicPeer.cs)分别使用 NativeAOT 解释器和 JIT Emit，通过已认证的本机命名管道访问同一服务，逐项核对字典与可空库存、双输入求和及双工输出。客户端还会尝试用另一租户的会话绑定已有文档，服务必须拒绝。结果文件记录包摘要、冷发现、首次绑定、计划创建及一次预热后八次普通调用的平均耗时。这些计时只用于定位各阶段开销。
+
 Windows 上的可执行文件带 `.exe` 后缀。在独立客户端项目中只需安装同版本的动态调用包，它会引入 `SharpLink.Core` 和 `SharpLink.Schema`。
 
 ```sh

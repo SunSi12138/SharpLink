@@ -156,6 +156,22 @@ class PackageInventoryTests(unittest.TestCase):
                 ET.SubElement(group, "frameworkReference", name="Microsoft.AspNetCore.App")
         return metadata
 
+    def test_application_allows_di_abstractions_but_not_the_container_in_either_target(self):
+        check = INVENTORY["verify_dependencies"]
+        for name in ("SharpLink.Core", "SharpLink.Runtime", "SharpLink.Sdk", "SharpLink.Hosting"):
+            for target in (0, 1):
+                data = self.metadata(name, "5.0.0")
+                group = data.findall("./dependencies/group")[target]
+                dependency = ET.SubElement(group, "dependency", version="11.0.1",
+                                           id="Microsoft.Extensions.DependencyInjection.Abstractions")
+                check(data, name, "5.0.0")
+                dependency.set("id", "Microsoft.Extensions.DependencyInjection")
+                if name == "SharpLink.Hosting":
+                    check(data, name, "5.0.0")
+                else:
+                    with self.subTest(name=name, target=target), self.assertRaisesRegex(ValueError, "DI container"):
+                        check(data, name, "5.0.0")
+
     def test_emit_requires_only_the_matching_dynamic_client_in_each_target(self):
         check = INVENTORY["verify_dependencies"]
         name = "SharpLink.DynamicClient.Emit"
