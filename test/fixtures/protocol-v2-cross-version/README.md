@@ -1,9 +1,9 @@
-# SharpLink 4.1 package interoperability
+# SharpLink 5.0 package interoperability
 
 The historical project and script names remain available. Run
 `eng/verify-protocol-v2-cross-version.sh` after packing the current version into
 `artifacts/nuget` for a current-package TCP smoke check. Both processes use
-Protocol v3 and the same local packages.
+Protocol v4 and the same local packages.
 
 ## Release checks
 
@@ -13,44 +13,30 @@ build's source commit and hash inventory before publication. The historical
 packages must always be signed. The signed post-publication check is described
 below.
 
-The 4.x compatibility baseline is the signed 4.1.0 release. Even when the local
-candidate also uses 4.1.0, each source gets a separate package feed, dependency
-restore, fixture output and cache. Both builds use the same contract assembly
-name so their RPC identities are comparable.
-
-The five core packages are Abstractions, Client, Runtime, Sdk and Server. The gate
-checks their source commits, package identities, archive hashes and signatures,
-then checks restored archives and output DLL bytes. The published 4.1.0 commit must
-match the published baseline in `eng/release-versions.json`.
+The current fixture restores `SharpLink`, Abstractions, Runtime and Sdk.
+The published rejection controls use the original five split packages.
+The gate checks source commits, package identities, archive hashes and signatures,
+then compares restored archives and output DLLs, including both implementation
+assemblies in `SharpLink`. Each restore and output directory is isolated.
 
 Every version must pass its own five RPCs across processes. These cover unary,
-client streaming, server streaming, duplex streaming and one-way calls. The 2.x
-fixture uses `Get`, 3.x prepares a typed proxy, and 4.x uses `GetProxy` with
-automatic binding.
+client streaming, server streaming, duplex streaming and one-way calls. The 5.0
+fixture publishes a service on a Node and binds its proxy on an active session.
+The 4.1 self-test checks all previously required capabilities.
 
-Both the candidate and the signed 4.1.0 baseline must pass their own self-pairs
-and both mixed directions. All four combinations must complete the five RPCs
-and negotiate `ContractManifest`, `FlowControl`, `GoAwayRequestBound` and
-`BootstrapBindWindow` over TCP.
+The signed versions 2.0.3, 3.0.0 through 3.3.0 and 4.1.0 must reject mixed
+connections with 5.0 in both directions. A loopback observer forwards the
+original handshake, verifies its protocol header and checks for closure before
+acknowledgement. The calling process must observe a handshake disconnect and
+the receiving process must report zero dispatches. The 2.x and 3.x servers
+also have to log the expected invalid magic violation.
 
-Each Protocol v2 peer must reject mixed connections
-with the candidate in both directions before any service dispatch.
-
-* The candidate server returns a Protocol v3 error frame with `Unimplemented` for a v2
-  handshake. A loopback relay checks the request header and error frame and
-  forwards the original bytes. The published client must identify the v3 magic
-  byte as a protocol violation.
-* A published v2 server must log the `invalid_magic` protocol violation and close
-  the connection. The candidate client must report disconnection during the handshake.
-
-A separate host built from the candidate registers each fixture in a fresh
-process. Both 4.1.0 builds must pass client and server registration using
-Generated API 6 and the released ABI identity
-`sharplink-4.0-api6-route64-schema-v1`. The host verifies schema enum members,
-portability and a generated proxy call returning 42.
-Each 2.x or 3.x fixture must yield
-`IncompatibleManifest` with its own generator version, API, protocol and ABI.
-Timeouts, unsuccessful builds and unexpected exceptions fail the gate.
+A separate 5.0 host imports each fixture in a fresh process. The current
+assembly must pass API 7, Protocol 4, Schema 1 and exact identity checks,
+publish a generated service, expose portable enum members and return 42.
+All historical fixtures must fail before activation with their own generator
+version, API, protocol and ABI in the rejection message. Timeouts, unsuccessful
+builds and unexpected exceptions fail the gate.
 
 ## Running the full matrix
 

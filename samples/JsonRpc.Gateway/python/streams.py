@@ -16,7 +16,7 @@ def exercise(wire):
 
     def read(event, call="d:7"):
         message = wire.receive()
-        assert message["method"] == "$/stream/" + event and "id" not in message, message
+        assert message.get("method") == "$/stream/" + event and "id" not in message, message
         params = message["params"]
         assert params.pop("call") == call
         return params
@@ -30,7 +30,10 @@ def exercise(wire):
     wire.send([request("1", "IQuotes.TotalAsync", [6, 7]),
                dict(jsonrpc="2.0", method="IQuotes.MarkAsync", params=[8]),
                request(1, "IQuotes.TotalAsync", dict(units=7, cents=3))])
-    assert {item["id"]: item["result"] for item in wire.receive()} == {"1": 42, 1: 21}
+    batch = wire.receive()
+    assert isinstance(batch, list) and len(batch) == 2, batch
+    assert all("result" in item and "id" in item for item in batch), batch
+    assert {item["id"]: item["result"] for item in batch} == {"1": 42, 1: 21}, batch
     caps = dict(extensions=["streams/1"], maxActiveStreams=2, maxItemBytes=1024, window=1)
     wire.send(request(16, "sharplink.capabilities", caps))
     result(16, caps)
@@ -60,7 +63,7 @@ def exercise(wire):
 
     wire.send(request(19, "IMath.Reverse", {}))
     opening = wire.receive()
-    assert opening["method"] == "PeerMath.Double"
+    assert opening.get("method") == "PeerMath.Double", opening
     assert opening["_meta"]["streams"] == dict(version=1, call="l:1", inputs=["x"], outputCredit=1)
     send("accepted", "l:1", inputCredit={"x": 1})
     assert read("item", "l:1") == dict(slot="x", seq=0, data=3)

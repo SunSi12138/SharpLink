@@ -139,6 +139,8 @@ internal sealed partial class PeerChannel
     {
         token.ThrowIfCancellationRequested();
         var pipeline = Node.CaptureOutbound(method.HasClientStreams);
+        var trace = NodeTelemetry.Begin(false, method);
+        Exception? failure = null;
         try
         {
             var context = new SharpLinkUnaryCallContext(method,
@@ -152,14 +154,15 @@ internal sealed partial class PeerChannel
                 var bytes = Serialize(codec, value);
                 if (response == null)
                 {
-                    await NotifyAsync(method, deadline, bytes, streams, headers, token).ConfigureAwait(false);
+                    await NotifyAsync(method, deadline, bytes, streams, headers, token, trace).ConfigureAwait(false);
                     return default!;
                 }
                 return await InvokeAsync(method, deadline, bytes, response, method.HasClientStreams ? streams : null,
-                    headers, token).ConfigureAwait(false);
+                    headers, token, trace).ConfigureAwait(false);
             }
         }
-        finally { pipeline.Leave(method.HasClientStreams); }
+        catch (Exception error) { failure = error; throw; }
+        finally { trace?.Complete(failure); pipeline.Leave(method.HasClientStreams); }
     }
 
     private async IAsyncEnumerable<TResponse> OutputAsync<TRequest, TResponse, TStreams>(RpcMethodDescriptor method,
@@ -168,6 +171,9 @@ internal sealed partial class PeerChannel
         where TStreams : struct, IRpcClientStreamWriter
     {
         var pipeline = Node.CaptureOutbound(true);
+        var trace = NodeTelemetry.Begin(false, method);
+        Exception? failure = null;
+        var completed = false;
         try
         {
             var context = new SharpLinkUnaryCallContext(method, new(null, null, metadata, deadline, Node.Clock), token);
@@ -175,10 +181,17 @@ internal sealed partial class PeerChannel
                 streams = streams.WithRequestInterceptors<TStreams>(chain, context);
             var output = await Intercept<TRequest, IAsyncEnumerable<TResponse>>(pipeline.Chain, request, codec, context,
                 (value, headers) => new(StreamAsync(method, deadline, Serialize(codec, value), response,
-                    method.HasClientStreams ? streams : null, headers, token))).ConfigureAwait(false);
+                    method.HasClientStreams ? streams : null, headers, trace, token))).ConfigureAwait(false);
             if (pipeline.Chain != null) output = pipeline.Chain.InterceptResponseMessages(output, context);
-            await foreach (var item in output.WithCancellation(token).ConfigureAwait(false)) yield return item;
+            await using var reader = output.GetAsyncEnumerator(token);
+            while (true)
+            {
+                try { if (!await reader.MoveNextAsync().ConfigureAwait(false)) break; }
+                catch (Exception error) { failure = error; throw; }
+                yield return reader.Current;
+            }
+            completed = true;
         }
-        finally { pipeline.Leave(true); }
+        finally { trace?.Complete(failure, !completed && failure == null); pipeline.Leave(true); }
     }
 }

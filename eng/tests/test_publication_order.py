@@ -12,17 +12,17 @@ inventory = runpy.run_path(str(ROOT / "eng/package_inventory.py"))
 
 class PublicationOrderTests(unittest.TestCase):
     def test_exact_release_dependencies_and_symbols(self):
-        for version in ("3.3.0", "4.0.0", "4.1.0"):
+        for version in ("3.3.0", "4.0.0", "4.1.0", "5.0.0"):
             packages = inventory["packages_for_version"](version)
             batch = {f"{name}.{version}.{ext}": {} for name in reversed(packages)
                      for ext in ("snupkg", "nupkg")}
             order = publication_order(batch, packages, version)
             self.assertEqual(order, [f"{name}.{version}.nupkg" for name in packages])
-            self.assertEqual(f"SharpLink.DynamicClient.Emit.{version}.nupkg" in order, version == "4.1.0")
+            self.assertEqual(f"SharpLink.DynamicClient.Emit.{version}.nupkg" in order, version in ("4.1.0", "5.0.0"))
             self.assertNotIn(f"SharpLink.Cli.{version}.nupkg", order)
             seen = set()
             for name in packages:
-                self.assertTrue(set(inventory["DEPENDENCIES"][name]).issubset(seen))
+                self.assertTrue(set(inventory["dependencies_for_version"](version)[name]).issubset(seen))
                 seen.add(name)
 
     def test_refuse_missing_symbols_duplicate_ids_empty_or_unknown_archives(self):

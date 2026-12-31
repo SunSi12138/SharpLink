@@ -86,8 +86,9 @@ public sealed class SharpLinkNodeBuilder
     public SharpLinkNodeBuilder ListenTcp(string name, IPAddress address, int port, SslServerAuthenticationOptions? tls = null)
     {
         var endpoint = new IPEndPoint(address, port);
+        var snapshot = TlsAuthenticationOptionsSnapshot.Clone(tls);
         return Listen(name, _ => ValueTask.FromResult<IServerTransportListener>(
-            new SocketServerTransportListener(endpoint, tlsOptions: tls)));
+            new SocketServerTransportListener(endpoint, tlsOptions: snapshot)));
     }
 
     /// <summary>Configures an outbound TCP connection with optional TLS.</summary>
@@ -95,7 +96,8 @@ public sealed class SharpLinkNodeBuilder
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(port, 1);
         EndPoint endpoint = IPAddress.TryParse(host, out var ip) ? new IPEndPoint(ip, port) : new DnsEndPoint(host, port);
-        return Dial(name, () => new SocketClientTransportFactory(endpoint, tlsOptions: tls));
+        var snapshot = TlsAuthenticationOptionsSnapshot.Clone(tls, host);
+        return Dial(name, () => new SocketClientTransportFactory(endpoint, tlsOptions: snapshot));
     }
 
     /// <summary>Configures a Unix domain socket listener.</summary>

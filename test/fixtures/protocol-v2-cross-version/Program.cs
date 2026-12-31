@@ -33,6 +33,14 @@ public static class Program
     private static async Task<int> RunServerAsync(bool reject)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+#if SHARPLINK_5
+        await using var server = SharpLinkNode.CreateBuilder().ListenTcp("tcp", IPAddress.Loopback, 0)
+            .AllowAnonymous("tcp").Build();
+        await using var registration = await server.CreateServiceAsync<ICrossVersionService>(
+            new CrossVersionService(), Expose.On("tcp"), timeout.Token);
+        await server.StartAsync(timeout.Token);
+        var port = ((IPEndPoint)server.GetLocalEndPoint("tcp")!).Port;
+#else
         var builder = SharpLinkServerBuilder.Create()
             .UseTcp(0, IPAddress.Loopback);
 #if SHARPLINK_2 || SHARPLINK_3
@@ -42,6 +50,7 @@ public static class Program
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         await using var server = builder.Build();
         await server.StartAsync(timeout.Token).ConfigureAwait(false);
+#endif
         Console.WriteLine($"SERVER_READY {port}");
         Console.Out.Flush();
         try
@@ -80,36 +89,42 @@ public static class Program
     private static async Task<int> RunClientAsync(int port)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+#if SHARPLINK_5
+        await using var client = SharpLinkNode.CreateBuilder().DialTcp("tcp", "127.0.0.1", port)
+            .AllowAnonymous("tcp").Build();
+        await client.StartAsync(timeout.Token);
+        PeerSession peer;
+#else
         await using var client = ClientBuilder.Create()
             .DisableRequestTimeout()
             .UseTcp(IPAddress.Loopback.ToString(), port)
             .Build();
+#endif
         try
         {
             try
             {
-                await client.ConnectAsync(timeout.Token).ConfigureAwait(false);
-            }
-#if SHARPLINK_2 || SHARPLINK_3
-            // Published v2 parsers cannot decode the v3 error frame. The package
-            // gate independently reads the actual rejection before forwarding it.
-            catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.ProtocolViolation &&
-                error.Message.StartsWith("Invalid Protocol v2 frame magic 0x8A;", StringComparison.Ordinal))
-            {
-                Console.WriteLine("CONNECT_REJECT ProtocolViolation 0x8A");
-                return 12;
-            }
+#if SHARPLINK_5
+                peer = await client.ConnectAsync("tcp", timeout.Token);
+                if (!peer.IsActive)
+                    throw new InvalidOperationException("No active peer after Hello.");
 #else
-            // A v2 server closes without a response, after logging invalid_magic.
-            catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.ConnectionClosed &&
-                error.Message == "Server disconnected during handshake.")
+                await client.ConnectAsync(timeout.Token).ConfigureAwait(false);
+#endif
+            }
+            // The loopback observer separately verifies a complete Hello in the
+            // offered protocol followed by closure without an acknowledgement.
+            catch (Exception error) when (error is EndOfStreamException or
+                SharpLinkException { Code: SharpLinkErrorCode.ConnectionClosed })
             {
                 Console.WriteLine("CONNECT_REJECT ConnectionClosed handshake");
                 return 12;
             }
-#endif
             Console.WriteLine("CONNECT_OK");
-#if SHARPLINK_2
+#if SHARPLINK_5
+            var service = peer.GetProxy<ICrossVersionService>();
+            Console.WriteLine("SESSION Protocol4 Active");
+#elif SHARPLINK_2
             var service = client.Get<ICrossVersionService>();
 #elif SHARPLINK_3
             var proxy = client.CreateProxy<ICrossVersionService>();

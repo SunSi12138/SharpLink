@@ -329,7 +329,7 @@ namespace SharpLink.Abstractions.Generated
             int apiVersion,
             int protocolVersion,
             string generatorVersion,
-            string abiIdentity) { }
+            string abiIdentity, int schemaVersion) { }
     }
 
     public static class SharpLinkGeneratedAssemblyCatalog
@@ -349,7 +349,7 @@ namespace SharpLink.Abstractions.Generated
             $$"""
 using SharpLink.Abstractions.Generated;
 
-[assembly: SharpLinkGeneratedAssemblyManifestAttribute(typeof(SharpLink.Generated.{{manifestTypeName}}), 6, 3, "4.0.0-test", "sharplink-4.0-api6-route64-schema-v1")]
+[assembly: SharpLinkGeneratedAssemblyManifestAttribute(typeof(SharpLink.Generated.{{manifestTypeName}}), 7, 4, "5.0.0-test", "sharplink-5.0-api7-protocol4-schema-v1", 1)]
 
 namespace SharpLink.Generated
 {
@@ -391,7 +391,7 @@ namespace SharpLink.Generated
             """
 using SharpLink.Abstractions.Generated;
 
-[assembly: SharpLinkGeneratedAssemblyManifestAttribute(typeof(SharpLink.Generated.MalformedManifest), 6, 3, "4.0.0-test")]
+[assembly: SharpLinkGeneratedAssemblyManifestAttribute(typeof(SharpLink.Generated.MalformedManifest), 7, 4, "5.0.0-test")]
 
 namespace SharpLink.Generated
 {

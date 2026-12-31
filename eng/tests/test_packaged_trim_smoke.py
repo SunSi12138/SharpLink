@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("packaged_trim_smoke", ROOT / "eng/run-packaged-trim-smoke.py")
 smoke = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(smoke)
-VERSION = "4.1.0"
+VERSION = "5.0.0"
 COMMIT = "a" * 40
 
 
@@ -47,8 +47,7 @@ class PackagedTrimSmokeTests(unittest.TestCase):
     def assets(self):
         libraries = {}
         cache = self.directory / "cache"
-        for short in ("Abstractions", "Runtime", "Sdk"):
-            name = "SharpLink." + short
+        for name in ("SharpLink.Abstractions", "SharpLink.Runtime", "SharpLink.Sdk", "SharpLink"):
             source = self.feed / f"{name}.{VERSION}.nupkg"
             relative = f"{name.lower()}/{VERSION}"
             destination = cache / relative / source.name.lower()
@@ -67,7 +66,7 @@ class PackagedTrimSmokeTests(unittest.TestCase):
     def test_complete_twelve_package_closure_and_exact_bytes(self):
         self.assertEqual(24, len(self.manifest()))
         assets, cache = self.assets()
-        self.assertEqual(3, len(smoke.verify_assets(assets, cache, self.manifest(), VERSION)))
+        self.assertEqual(4, len(smoke.verify_assets(assets, cache, self.manifest(), VERSION)))
 
     def test_4_0_line_keeps_eleven_pairs_without_emit(self):
         for path in self.feed.iterdir():
@@ -122,12 +121,12 @@ class PackagedTrimSmokeTests(unittest.TestCase):
     def test_dependency_outside_candidate_closure_rejected(self):
         for name, version in (("SharpLink.Runtime", "2.0.3"), ("SharpLink.Generator", VERSION), ("SharpLink.GenerationControl", VERSION)):
             with self.subTest(name=name):
-                self.package("SharpLink.Client", dependency=f'<dependency id="{name}" version="{version}" />')
+                self.package("SharpLink", dependency=f'<dependency id="{name}" version="{version}" />')
                 with self.assertRaisesRegex(ValueError, "outside candidate closure"):
                     self.manifest()
 
     def test_candidate_internal_dependency_accepted(self):
-        self.package("SharpLink.Client", dependency=f'<dependency id="SharpLink.Runtime" version="{VERSION}" />')
+        self.package("SharpLink", dependency=f'<dependency id="SharpLink.Runtime" version="{VERSION}" />')
         self.assertEqual(24, len(self.manifest()))
 
     def test_stale_cache_bytes_rejected(self):

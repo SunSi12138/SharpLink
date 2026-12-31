@@ -8,57 +8,66 @@
   "versions": [
     {
       "name": "Generated ABI",
-      "path": "src/SharpLink.Abstractions/SharpLinkGeneratedAssemblyManifest.cs",
+      "path": "src/SharpLink.Shared/GeneratedContractVersion.cs",
       "pattern": "const int Api = (\\d+);",
       "published": 6,
-      "current": 6,
-      "policy": "unchanged",
-      "reason": "Unchanged from the published 4.1.0 release."
+      "current": 7,
+      "policy": "increment",
+      "reason": "ABI 7 with explicit schema format and Protocol v4 for the Node runtime."
     },
     {
       "name": "Generator emitted ABI",
-      "path": "src/SharpLink.Generator/RpcGenerator.ManifestEmitter.cs",
-      "pattern": "const int GeneratedManifestApi = (\\d+);",
+      "path": "src/SharpLink.Shared/GeneratedContractVersion.cs",
+      "pattern": "const int Api = (\\d+);",
       "published": 6,
-      "current": 6,
-      "policy": "unchanged",
-      "reason": "Unchanged from the published 4.1.0 release."
+      "current": 7,
+      "policy": "increment",
+      "reason": "ABI 7 with explicit schema format and Protocol v4 for the Node runtime."
     },
     {
       "name": "Protocol major",
-      "path": "src/SharpLink.Abstractions/SharpLinkGeneratedAssemblyManifest.cs",
+      "path": "src/SharpLink.Shared/GeneratedContractVersion.cs",
       "pattern": "const int Protocol = (\\d+);",
       "published": 3,
-      "current": 3,
-      "policy": "unchanged",
-      "reason": "Unchanged from the published 4.1.0 release."
+      "current": 4,
+      "policy": "increment",
+      "reason": "ABI 7 with explicit schema format and Protocol v4 for the Node runtime."
     },
     {
       "name": "Generator emitted protocol",
-      "path": "src/SharpLink.Generator/RpcGenerator.ManifestEmitter.cs",
-      "pattern": "const int GeneratedProtocolVersion = (\\d+);",
+      "path": "src/SharpLink.Shared/GeneratedContractVersion.cs",
+      "pattern": "const int Protocol = (\\d+);",
       "published": 3,
-      "current": 3,
-      "policy": "unchanged",
-      "reason": "Unchanged from the published 4.1.0 release."
+      "current": 4,
+      "policy": "increment",
+      "reason": "ABI 7 with explicit schema format and Protocol v4 for the Node runtime."
     },
     {
       "name": "Protocol minor",
-      "path": "src/SharpLink.Abstractions/ProtocolV3.cs",
+      "path": "src/SharpLink.Shared/GeneratedContractVersion.cs",
       "pattern": "const ushort MinorVersion = (\\d+);",
       "published": 0,
       "current": 0,
-      "policy": "unchanged",
-      "reason": "Unchanged from the published 4.1.0 release."
+      "policy": "major-reset",
+      "reason": "Protocol v4 starts at minor version zero."
     },
     {
       "name": "Minimum compatible minor",
-      "path": "src/SharpLink.Abstractions/ProtocolV3.cs",
+      "path": "src/SharpLink.Shared/GeneratedContractVersion.cs",
       "pattern": "const ushort MinimumCompatibleMinorVersion = (\\d+);",
       "published": 0,
       "current": 0,
+      "policy": "major-reset",
+      "reason": "Protocol v4 starts at minor version zero."
+    },
+    {
+      "name": "Generated schema format",
+      "path": "src/SharpLink.Shared/GeneratedContractVersion.cs",
+      "pattern": "const int Schema = (\\d+);",
+      "published": 1,
+      "current": 1,
       "policy": "unchanged",
-      "reason": "Unchanged from the published 4.1.0 release."
+      "reason": "ABI 7 explicitly records the existing schema format."
     },
     {
       "name": "Contract Manifest JSON",
@@ -71,21 +80,21 @@
     },
     {
       "name": "Runtime ABI identity",
-      "path": "src/SharpLink.Abstractions/SharpLinkGeneratedAssemblyManifest.cs",
-      "pattern": "AbiIdentity = \"sharplink-4[.]0-api6-route64-schema-v(\\d+)\"",
+      "path": "src/SharpLink.Shared/GeneratedContractVersion.cs",
+      "pattern": "AbiIdentity = \"sharplink-5[.]0-api7-protocol4-schema-v(\\d+)\"",
       "published": 1,
       "current": 1,
       "policy": "unchanged",
-      "reason": "Identity revision 1 belongs to the route64 and schema ABI."
+      "reason": "The API and protocol changed. The schema binary format remains version 1."
     },
     {
       "name": "Generator ABI identity",
-      "path": "src/SharpLink.Generator/RpcGenerator.ManifestEmitter.cs",
-      "pattern": "GeneratedAbiIdentity = \"sharplink-4[.]0-api6-route64-schema-v(\\d+)\"",
+      "path": "src/SharpLink.Shared/GeneratedContractVersion.cs",
+      "pattern": "AbiIdentity = \"sharplink-5[.]0-api7-protocol4-schema-v(\\d+)\"",
       "published": 1,
       "current": 1,
       "policy": "unchanged",
-      "reason": "Identity revision 1 belongs to the route64 and schema ABI."
+      "reason": "The API and protocol changed. The schema binary format remains version 1."
     },
     {
       "name": "Diagnostic snapshot and support export",

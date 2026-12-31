@@ -76,7 +76,7 @@ internal static class SharpLinkAssemblyManifestLoader
                         generatorVersion: "<unavailable: legacy API 3 locator>"),
                     assembly);
             }
-            if (locator.ConstructorArguments.Count == 4 &&
+            if (locator.ConstructorArguments.Count is 4 or 5 &&
                 locator.ConstructorArguments[0].Value is Type &&
                 locator.ConstructorArguments[1].Value is int legacyApiVersion &&
                 locator.ConstructorArguments[2].Value is int legacyProtocolVersion &&
@@ -88,17 +88,20 @@ internal static class SharpLinkAssemblyManifestLoader
                         legacyApiVersion,
                         legacyProtocolVersion,
                         legacyGeneratorVersion,
-                        actualAbiIdentity: "<missing: pre-current ABI locator>"),
+                        actualAbiIdentity: locator.ConstructorArguments.Count == 5
+                            ? locator.ConstructorArguments[4].Value as string
+                            : "<missing: pre-current ABI locator>"),
                     assembly);
             }
-            if (locator.ConstructorArguments.Count != 5 ||
+            if (locator.ConstructorArguments.Count != 6 ||
                 locator.ConstructorArguments[0].Value is not Type manifestType ||
                 locator.ConstructorArguments[1].Value is not int apiVersion ||
                 locator.ConstructorArguments[2].Value is not int protocolVersion ||
                 locator.ConstructorArguments[3].Value is not string generatorVersion ||
                 string.IsNullOrWhiteSpace(generatorVersion) ||
                 locator.ConstructorArguments[4].Value is not string abiIdentity ||
-                string.IsNullOrWhiteSpace(abiIdentity))
+                string.IsNullOrWhiteSpace(abiIdentity) ||
+                locator.ConstructorArguments[5].Value is not int schemaVersion)
             {
                 return Failure(
                     SharpLinkAssemblyRegistrationErrorCode.InvalidManifest,
@@ -107,6 +110,7 @@ internal static class SharpLinkAssemblyManifestLoader
             }
             if (apiVersion != SharpLinkGeneratedManifestVersions.Api ||
                 protocolVersion != SharpLinkGeneratedManifestVersions.Protocol ||
+                schemaVersion != SharpLinkGeneratedManifestVersions.Schema ||
                 !string.Equals(abiIdentity, SharpLinkGeneratedManifestVersions.AbiIdentity, StringComparison.Ordinal))
             {
                 return Failure(
@@ -115,7 +119,8 @@ internal static class SharpLinkAssemblyManifestLoader
                         apiVersion,
                         protocolVersion,
                         generatorVersion,
-                        abiIdentity),
+                        abiIdentity,
+                        schemaVersion),
                     assembly);
             }
             if (!ReferenceEquals(manifestType.Assembly, assembly))

@@ -106,6 +106,7 @@ public sealed partial class SharpLinkNode
         SharpLinkAuthenticationContext? auth, long contract, long methodId, long? generation, CancellationToken token)
     {
         var queued = false;
+        var started = NodeTelemetry.Queued();
         try
         {
             while (true)
@@ -129,7 +130,11 @@ public sealed partial class SharpLinkNode
                 await wait.WaitAsync(token).ConfigureAwait(false);
             }
         }
-        finally { if (queued) lock (_gate) --_queued; }
+        finally
+        {
+            if (queued) lock (_gate) --_queued;
+            NodeTelemetry.FinishQueue(started, "admission");
+        }
     }
 
     private RpcServiceCall<T>? TryAcquire<T>(RpcRegistration? registration, string endpoint, SharpLinkAuthenticationContext? auth,

@@ -255,7 +255,9 @@ public sealed partial class JsonRpcGatewayTests
             [SharpLinkErrorCode.Aborted] = -32003,
             [SharpLinkErrorCode.OutOfRange] = -32602,
             [SharpLinkErrorCode.Unimplemented] = -32601,
-            [SharpLinkErrorCode.Internal] = -32603
+            [SharpLinkErrorCode.Internal] = -32603,
+            [SharpLinkErrorCode.RouteRetired] = -32003,
+            [SharpLinkErrorCode.NotPrepared] = -32003
         };
         Check(codes.Count + 1 == Enum.GetValues<SharpLinkErrorCode>().Length);
         foreach (var (code, number) in codes)

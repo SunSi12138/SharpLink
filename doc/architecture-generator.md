@@ -16,25 +16,24 @@
 
 生成器检查方法签名、流参数、取消与截止时间、泛型、契约继承、服务构造条件和编解码策略。诊断会指出无法生成的声明。适配器选择来自 Roslyn 元数据，生成器不加载第三方序列化器执行用户代码。
 
-## 依赖边界与 Generated ABI 6
+## 依赖边界与 Generated ABI 7
 
 `SharpLink.Generator` 没有指向 SharpLink 生产程序集的 `ProjectReference`。`SharpLink.Sdk` 对它的引用设置为 `OutputItemType=Analyzer` 和 `ReferenceOutputAssembly=false`。Roslyn 和生成器的构建依赖应留在编译器侧。
 
 自 4.0 起，生成代码使用的桥接接口和清单类型位于 `SharpLink.Abstractions.Generated`，包括 `IRpcContractChannel`、`IRpcStub`、`IRpcGeneratedServerBridge` 和 `ISharpLinkGeneratedAssemblyManifest`。生成代码自行引用这些类型，普通业务契约无需导入该命名空间。应用自定义编解码器仍实现 `SharpLink.Abstractions.IRpcCodec<T>`。
 
-清单定位特性记录所属类型、API 版本、协议主版本、生成器版本和精确 ABI 标识。4.1 继续使用 API 6、Protocol 3 和 `sharplink-4.0-api6-route64-schema-v1`。引用程序集的启动注册、集群路由和编解码器依赖检查共享同一组兼容条件。
+[版本常量](../src/SharpLink.Shared/GeneratedContractVersion.cs)分别编入生成器和抽象层。SDK 把生产者的 API 7、协议主版本 4、生成器版本、精确身份 `sharplink-5.0-api7-protocol4-schema-v1` 和 Schema 格式 1 作为字面量写入程序集定位特性。`eng/verify-release-versions.py` 核对两个项目的引用和版本身份。Schema 格式号与业务契约自行声明的版本分开。
 
-升级到 4.1 时，先按[迁移指南](migration.md)调整应用代码，再清理旧生成物，使用 4.1 SDK 重新编译契约、服务、插件和应用。即使从 4.0 升级也需要重建。编译时遇到旧命名空间的清单定位特性会报告 `SHARPLINK068`。动态加载器先从旧程序集元数据读取版本，遇到不兼容的清单会返回 `IncompatibleManifest`。详见[迁移指南](migration.md)。
+升级时先清理旧产物，再用 5.0 SDK 重新生成契约、服务、插件和应用。编译器对 API 6 以及旧命名空间的引用报告 `SHARPLINK068`。加载器先读取原始程序集元数据，旧构造函数的签名不再对外提供。API、协议、精确身份或格式不匹配时返回 `IncompatibleManifest`，不会构造传入清单或注册服务。
 
 ## 从编译到一次调用
 
 1. 生成器展开契约方法，根据参数与返回值建立模型，解析可达类型的最终 Codec 图。方法签名哈希包含实际选择的编解码器身份。
 2. 生成器输出确定命名的实现、描述和清单。静态应用通过生成的注册入口取得工厂，NativeAOT 路径无需按调用扫描程序集或动态构造泛型。
-3. Client 在握手时声明需要的契约和方法。Server 在认证后校验方法并为该物理会话分配路由。未提前取得路由的普通代理可在首次调用时绑定。
-4. 代理通过调用通道发送请求。请求携带当前方法的 8 字节 `RpcRouteId`，路由由会话分配，不能固化进生成源码。Server 找到绑定的服务和方法后，通过 Stub 进入服务实现。
-5. 启用 [Peer RPC](peer-rpc.md) 后，监听端也能通过指定会话上的生成代理发起独立调用。反向服务需要拨号端显式注册。
+3. Node 在认证后按会话绑定契约和方法。代理在首次调用时取得路由，Stub 在接收端调用已发布的服务实现。
+4. 双方独立决定发布的服务。反向调用仍通过同一套生成工厂和执行通道。
 
-绑定规则和帧格式见 [Protocol v3](protocol-v3.md)。程序集、方法和编解码器的兼容性判断见[契约与序列化](contracts-and-codecs.md)。
+绑定规则和帧格式见 [Protocol v4](rfc/5.0/RFC-507-wire.md)。程序集、方法和编解码器的兼容性判断见[契约与序列化](contracts-and-codecs.md)。
 
 ## 可选 Schema
 

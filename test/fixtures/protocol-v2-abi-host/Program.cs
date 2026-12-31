@@ -3,10 +3,8 @@ using System.Reflection;
 using System.Runtime.Loader;
 using System.Text.Json;
 using SharpLink.Abstractions;
-using SharpLink.Abstractions.Capabilities;
+using SharpLink;
 using SharpLink.Abstractions.Generated;
-using SharpLink.Client;
-using SharpLink.Server;
 
 // This executable has no static RPC contracts. Build before touching the plug-in so that
 // registration must go through the candidate's dynamic loader, even with module initializers.
@@ -14,8 +12,7 @@ if (args.Length != 3)
     throw new ArgumentException("Expected a generated assembly path, generator version and host package version.");
 
 var expectedHost = new Version(args[2] + ".0");
-if (typeof(SharpLinkClientBuilder).Assembly.GetName().Version != expectedHost ||
-    typeof(SharpLinkServerBuilder).Assembly.GetName().Version != expectedHost ||
+if (typeof(SharpLinkNode).Assembly.GetName().Version != expectedHost ||
     typeof(SharpLinkGeneratedAssemblyManifestAttribute).Assembly.GetName().Version != expectedHost)
 {
     throw new InvalidOperationException("Wrong SharpLink host assembly version.");
@@ -29,67 +26,60 @@ try
         "2.0.3" => 4,
         "3.0.0" or "3.1.0" or "3.2.0" or "3.3.0" => 5,
         "4.1.0" => 6,
-        var version when version == args[2] && expectedHost.Major == 4 && expectedHost.Minor >= 1 => 6,
+        var version when version == args[2] && expectedHost.Major == 5 => 7,
         _ => throw new ArgumentException("Unsupported source package.")
     };
     var expectedAbi = api switch
     {
         4 => "sharplink-2.0-api4-rpcchannel-codec-provider-v1",
         5 => "sharplink-3.0-api5-prepared-contract-v1",
+        6 => "sharplink-4.0-api6-route64-schema-v1",
         _ => SharpLinkGeneratedManifestVersions.AbiIdentity
     };
-    var builder = api == 6 ? SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback) : null;
-    var port = builder is null ? 1 : ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
-    await using var server = builder?.Build();
-    await using var client = SharpLinkClientBuilder.Create().DisableRequestTimeout()
-        .UseTcp(IPAddress.Loopback.ToString(), port).Build();
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+    var ct = deadline.Token;
+    await using var server = SharpLinkNode.CreateBuilder().ListenTcp("in", IPAddress.Loopback, 0)
+        .AllowAnonymous("in").Build();
     var assembly = loader.LoadFromAssemblyPath(Path.GetFullPath(args[0]));
-    if (client is not ISharpLinkAssemblyRegistry clientRegistry)
-        throw new InvalidOperationException("Built-in endpoint has no assembly registry.");
-    var registration = clientRegistry.RegisterAssembly(assembly);
-    if (api != 6)
+    if (api != 7)
     {
-        // Old locators no longer have a loadable CLR attribute in the v6 host.
-        // The loader must read their original stamps before resolving a manifest type.
-        if (registration.Succeeded ||
-            registration.Error is not { Code: SharpLinkAssemblyRegistrationErrorCode.IncompatibleManifest } error ||
-            !error.Message.Contains($"API {api}/6", StringComparison.Ordinal) ||
-            !error.Message.Contains("Protocol 2/3", StringComparison.Ordinal) ||
-            !error.Message.Contains($"Generator '{args[1]}'", StringComparison.Ordinal) ||
-            !error.Message.Contains($"ABI '{expectedAbi}'/{SharpLinkGeneratedManifestVersions.AbiIdentity},",
+        try
+        {
+            await using var unexpected = await server.ImportModuleAsync(assembly, ct);
+            throw new InvalidOperationException("An incompatible assembly was accepted.");
+        }
+        catch (RpcChangeException error) when (error.Code == RpcChangeCode.InvalidManifest &&
+            error.Message.Contains($"API {api}/7", StringComparison.Ordinal) &&
+            error.Message.Contains($"Protocol {(api == 6 ? 3 : 2)}/4", StringComparison.Ordinal) &&
+            error.Message.Contains($"Generator '{args[1]}'", StringComparison.Ordinal) &&
+            error.Message.Contains($"ABI '{expectedAbi}'/{SharpLinkGeneratedManifestVersions.AbiIdentity},",
                 StringComparison.Ordinal))
         {
-            throw new InvalidOperationException($"Expected a versioned API {api} rejection, got {registration}.");
+            Console.WriteLine($"ABI IncompatibleManifest: {error.Message}");
         }
-        Console.WriteLine($"ABI IncompatibleManifest: {error.Message}");
     }
     else
     {
+        await using var imported = await server.ImportModuleAsync(assembly, ct);
         var locator = assembly.GetCustomAttribute<SharpLinkGeneratedAssemblyManifestAttribute>();
-        if (locator is not { ApiVersion: 6, ProtocolVersion: 3 } ||
+        if (locator is not { ApiVersion: 7, ProtocolVersion: 4, SchemaVersion: 1 } ||
             locator.ManifestType.Assembly != assembly || locator.GeneratorVersion != args[1] ||
             locator.AbiIdentity != expectedAbi)
             throw new InvalidOperationException("Unexpected generated manifest locator.");
-        if (!registration.Succeeded || registration.Error is not null)
-            throw new InvalidOperationException($"Published generated assembly rejected: {registration.Error}");
         Console.WriteLine($"ABI Registered {args[1]} {expectedAbi}");
-
-        if (server is null)
-            throw new InvalidOperationException("Missing API 6 service host.");
-        if (server is not ISharpLinkAssemblyRegistry serverRegistry)
-            throw new InvalidOperationException("Built-in endpoint has no assembly registry.");
-        var service = serverRegistry.RegisterAssembly(assembly);
-        if (!service.Succeeded || service.Error is not null)
-            throw new InvalidOperationException($"Generated service rejected: {service.Error}");
+        await using var services = await server.CreateServiceAsync(assembly, Expose.On("in"), ct);
         var schema = VerifySchema(assembly, locator.ManifestType, args[1]);
-
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        await server.StartAsync(deadline.Token);
-        await client.ConnectAsync(deadline.Token);
+        await server.StartAsync(ct);
+        var port = ((IPEndPoint)server.GetLocalEndPoint("in")!).Port;
+        await using var client = SharpLinkNode.CreateBuilder().DialTcp("out", "127.0.0.1", port)
+            .AllowAnonymous("out").Build();
+        await using var contract = await client.ImportModuleAsync(assembly, ct);
+        await client.StartAsync(ct);
+        var peer = await client.ConnectAsync("out", ct);
         var invoke = assembly.GetType("SharpLink.ProtocolV2CrossVersion.SchemaProbe", throwOnError: true)!
             .GetMethod("InvokeAsync", BindingFlags.Static | BindingFlags.Public)!
-            .CreateDelegate<Func<ISharpLinkClient, Task<int>>>();
-        var result = await invoke(client).WaitAsync(deadline.Token);
+            .CreateDelegate<Func<PeerSession, Task<int>>>();
+        var result = await invoke(peer).WaitAsync(ct);
         if (result != 42)
             throw new InvalidOperationException($"Unexpected generated proxy response: {result}.");
         Console.WriteLine($"ABI Schema {args[1]} {schema} rpc={result}");

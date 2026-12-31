@@ -101,22 +101,27 @@ class PackageInventoryTests(unittest.TestCase):
         self.assertCountEqual(baseline, [*legacy, "SharpLink.Schema", "SharpLink.DynamicClient", "SharpLink.Interop.JsonRpc"])
         self.assertCountEqual(packages, [*baseline, "SharpLink.DynamicClient.Emit"])
         self.assertEqual(INVENTORY["DEPENDENCIES"]["SharpLink.DynamicClient.Emit"], ("SharpLink.DynamicClient",))
+        packages = INVENTORY["packages_for_version"]("5.0.0-rc.1")
+        self.assertEqual(set(packages), (set(baseline) - {"SharpLink.Client", "SharpLink.Server"}) |
+                         {"SharpLink", "SharpLink.DynamicClient.Emit", "SharpLink.Transport.Quic"})
         published = set()
         for package_id in packages:
             with self.subTest(package=package_id):
-                project = MODULE_PATH.parents[1] / "src" / package_id / f"{package_id}.csproj"
+                assembly = INVENTORY["assemblies"](package_id)[0]
+                project = MODULE_PATH.parents[1] / "src" / assembly / f"{assembly}.csproj"
                 refs = [PureWindowsPath(item.get("Include")).stem
                         for item in ET.parse(project).findall(".//ProjectReference")
-                        if item.get("ReferenceOutputAssembly") != "false"]
+                        if item.get("ReferenceOutputAssembly") != "false" and item.get("PrivateAssets") != "all"]
+                refs = ["SharpLink" if name == "SharpLink.Server" else name for name in refs]
                 self.assertCountEqual(refs, INVENTORY["DEPENDENCIES"][package_id])
                 self.assertTrue(set(refs).issubset(published), refs)
                 published.add(package_id)
 
-    def test_package_smoke_references_all_4_1_libraries_directly_or_transitively(self):
+    def test_package_smoke_references_all_5_0_libraries_directly_or_transitively(self):
         project = MODULE_PATH.parents[1] / "test/SharpLink.PackageSmoke/SharpLink.PackageSmoke.csproj"
         references = {item.get("Include"): item.get("Version")
                       for item in ET.parse(project).findall(".//PackageReference")
-                      if item.get("Include").startswith("SharpLink.")}
+                      if INVENTORY["is_product"](item.get("Include"))}
         self.assertEqual(set(references.values()), {"$(SharpLinkPackageVersion)"})
         self.assertTrue({"SharpLink.Schema", "SharpLink.DynamicClient", "SharpLink.Interop.JsonRpc",
                          "SharpLink.DynamicClient.Emit"} <= references.keys())
@@ -142,7 +147,7 @@ class PackageInventoryTests(unittest.TestCase):
         references = ET.SubElement(metadata, "frameworkReferences")
         for tfm in ("net10.0", "net11.0"):
             group = ET.SubElement(dependencies, "group", targetFramework=tfm)
-            for dependency in INVENTORY["DEPENDENCIES"][name]:
+            for dependency in INVENTORY["dependencies_for_version"](version)[name]:
                 if version == "3.3.0" and dependency == "SharpLink.Client":
                     continue
                 ET.SubElement(group, "dependency", id=dependency, version=version)

@@ -1,5 +1,6 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
+    <Compile Include="../SharpLink.Shared/GeneratedContractVersion.cs" Link="Shared/GeneratedContractVersion.cs" />
     <InternalsVisibleTo Include="SharpLink.Interop.JsonRpc" />
   </ItemGroup>
 </Project>

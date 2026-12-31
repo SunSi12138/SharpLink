@@ -16,6 +16,14 @@ class ReleaseVersionsTests(unittest.TestCase):
             {"Protocol minor": 5},
         )
 
+    def test_generated_version_bindings_reject_stamp_drift(self):
+        root = Path(__file__).resolve().parents[2]
+        stamps = {"Generated ABI": 7, "Protocol major": 4, "Generated schema format": 1}
+        versions.verify_generated_bindings(root, "5.0.0", stamps)
+        for key in stamps:
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "ABI identity"):
+                versions.verify_generated_bindings(root, "5.0.0", {**stamps, key: stamps[key] + 1})
+
     def test_check_only_install_commands_and_package_references(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "example.md"

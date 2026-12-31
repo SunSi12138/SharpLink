@@ -108,7 +108,7 @@ public sealed class SharpLinkClientContractDependencyTests
             "SharpLink.StaleGeneratedAbi." + Guid.NewGuid().ToString("N"));
         var assembly = AssemblyBuilder.DefineDynamicAssembly(assemblyName, AssemblyBuilderAccess.Run);
         var locatorConstructor = typeof(SharpLinkGeneratedAssemblyManifestAttribute).GetConstructor(
-            [typeof(Type), typeof(int), typeof(int), typeof(string), typeof(string)])
+            [typeof(Type), typeof(int), typeof(int), typeof(string), typeof(string), typeof(int)])
             ?? throw new InvalidOperationException("Current manifest locator constructor was not found.");
         assembly.SetCustomAttribute(new CustomAttributeBuilder(
             locatorConstructor,
@@ -117,7 +117,8 @@ public sealed class SharpLinkClientContractDependencyTests
                 SharpLinkGeneratedManifestVersions.Api,
                 SharpLinkGeneratedManifestVersions.Protocol,
                 "stale-test",
-                StaleAbiIdentity
+                StaleAbiIdentity,
+                SharpLinkGeneratedManifestVersions.Schema
             ]));
 
         var result = client.RegisterAssembly(assembly);

@@ -71,6 +71,32 @@ def verify_example_versions(root, version):
                 raise ValueError(f"{path}: {reference.get('Include')} expected {version}, found {actual}")
 
 
+def verify_generated_bindings(root, release, observed):
+    shared = root / "src/SharpLink.Shared/GeneratedContractVersion.cs"
+    revision = ".".join(release.split(".")[:2])
+    identity = (f"sharplink-{revision}-api{observed['Generated ABI']}-protocol{observed['Protocol major']}"
+                f"-schema-v{observed['Generated schema format']}")
+    if f'const string AbiIdentity = "{identity}";' not in shared.read_text(encoding="utf-8-sig"):
+        raise ValueError("Generated ABI identity does not reflect the release, API, protocol and schema")
+    for project, source, aliases in (
+        ("Abstractions", "SharpLinkGeneratedAssemblyManifest.cs",
+         {"Api": "Api", "Protocol": "Protocol", "Schema": "Schema", "AbiIdentity": "AbiIdentity",
+          "ProtocolMinor": "MinorVersion", "MinimumCompatibleMinor": "MinimumCompatibleMinorVersion"}),
+        ("Generator", "RpcGenerator.ManifestEmitter.cs",
+         {"GeneratedManifestApi": "Api", "GeneratedProtocolVersion": "Protocol",
+          "GeneratedSchemaVersion": "Schema", "GeneratedAbiIdentity": "AbiIdentity"}),
+    ):
+        directory = root / f"src/SharpLink.{project}"
+        csproj = ET.parse(directory / f"SharpLink.{project}.csproj")
+        if not any((directory / item.get("Include", "").replace("\\", "/")).resolve() == shared.resolve()
+                   for item in csproj.findall(".//Compile")):
+            raise ValueError(f"{project} must compile the shared generated version constants")
+        code = (directory / source).read_text(encoding="utf-8-sig")
+        for name, target in aliases.items():
+            if not re.search(rf"\bconst \w+ {name} = GeneratedContractVersion[.]{target};", code):
+                raise ValueError(f"{project}.{name} must use GeneratedContractVersion.{target}")
+
+
 def verify(root):
     manifest = json.loads((root / "eng/release-versions.json").read_text(encoding="utf-8"))
     if manifest["schemaVersion"] != 1:
@@ -91,6 +117,7 @@ def verify(root):
         if entry["name"] == "Protocol major":
             new_protocol_major = entry["policy"] == "increment"
         observed[entry["name"]] = entry["current"]
+    verify_generated_bindings(root, version, observed)
     print(f"Verified {len(observed)} declarations against released {manifest['publishedBaseline']['version']} "
           "using published version boundaries.")
 

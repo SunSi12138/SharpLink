@@ -115,7 +115,7 @@ public sealed class D { public Box<Vendor.E> X { get; set; } = new(); }
             var vendor = CreateMetadataReference("Vendor", """
 [assembly: SharpLink.Abstractions.Generated.SharpLinkGeneratedCodecIdentity(typeof(Vendor.E), 11UL, 12UL)]
 [assembly: SharpLink.Abstractions.Generated.SharpLinkGeneratedAssemblyManifest(
-    typeof(Manifest), 6, 3, "4.0.0-test", "sharplink-4.0-api6-route64-schema-v1")]
+    typeof(Manifest), 7, 4, "5.0.0-test", "sharplink-5.0-api7-protocol4-schema-v1", 1)]
 public sealed class Manifest { }
 """ + "\n" + declaration, abstractions);
             source = consumer;

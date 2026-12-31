@@ -40,7 +40,7 @@ internal static class TransportCases
     {
         await using var server = listener;
         await using var client = factory;
-        var pending = server.AcceptAsync(token).AsTask();
+        var pending = AcceptAsync(server, token);
         await using var caller = await client.ConnectAsync(token);
         ReadOnlyMemory<byte>[] segments = [new byte[] { 1 }, default, new byte[] { 2, 3 }];
         try
@@ -64,14 +64,32 @@ internal static class TransportCases
         {
             await half.CompleteWritesAsync(token);
             var end = await remote.Input.ReadAsync(token);
+            var closed = end.IsCompleted && end.Buffer.IsEmpty;
             remote.Input.AdvanceTo(end.Buffer.End);
-            if (!end.IsCompleted || !end.Buffer.IsEmpty) throw new InvalidDataException("Missing half-close.");
+            if (!closed) throw new InvalidDataException("Missing half-close.");
             await remote.Output.WriteAsync(new byte[] { 9 }, token);
             await ReadExactlyAsync(caller, new byte[] { 9 }, token);
         }
         await caller.DisposeAsync();
         await remote.DisposeAsync();
         Console.WriteLine($"TRANSPORT_PASS backend={name} mode=in-process");
+    }
+
+    private static async Task<ITransportConnection> AcceptAsync(IServerTransportListener listener, CancellationToken token)
+    {
+        var connection = await listener.AcceptAsync(token);
+        try
+        {
+            // Socket accept deliberately returns before TLS to let the host enforce its handshake budget.
+            if (connection is ITransportSecurityHandshake tls)
+                await tls.AuthenticateAsync(token);
+            return connection;
+        }
+        catch
+        {
+            await connection.DisposeAsync();
+            throw;
+        }
     }
 
     private static async Task ReadExactlyAsync(ITransportConnection connection, byte[] expected, CancellationToken token)

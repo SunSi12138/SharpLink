@@ -52,7 +52,7 @@ def download_published(directory, version, pins, commit):
 
 def direct_dependencies(directory, version):
     dependencies = {}
-    for package in pairs["CORE"]:
+    for package in pairs["core_for"](version):
         with ZipFile(directory / f"{package}.{version}.nupkg") as archive:
             spec = ET.fromstring(archive.read(f"{package}.nuspec"))
         for group in spec.findall("./{*}metadata/{*}dependencies"):
@@ -60,7 +60,7 @@ def direct_dependencies(directory, version):
             for target in groups:
                 for dependency in target.findall("./{*}dependency"):
                     name = dependency.get("id", "")
-                    if name in pairs["CORE"]:
+                    if name in pairs["core_for"](version):
                         continue
                     require(EXTERNAL.fullmatch(name), f"Unexpected external dependency: {name}")
                     constraint = dependency.get("version", "")
@@ -140,7 +140,7 @@ def verify(args):
         for version, commit, directory, pins in inputs:
             download_published(directory, version, pins, commit)
             restore_dependencies(work / version, feed, direct_dependencies(directory, version))
-        # Isolate the candidate graph even while its version matches the published baseline.
+        # Restore the Node package graph independently of the historical split packages.
         restore_dependencies(work / "candidate", feed, direct_dependencies(packages, candidate))
         command = [sys.executable, "-B", GATE, "--candidate", packages, "--candidate-hashes", hashes,
                    "--commit", args.commit, "--dependencies", feed,

@@ -253,6 +253,7 @@ public sealed partial class SharpLinkNode
         if (items.Length == 0) return retirement;
         _retirements.RemoveWhere(task => task.IsCompletedSuccessfully);
         _retirements.Add(retirement.WhenReleased);
+        NodeTelemetry.ObserveRetirement(retirement.WhenReleased);
         foreach (var service in items) service.Retire();
         return retirement;
     }

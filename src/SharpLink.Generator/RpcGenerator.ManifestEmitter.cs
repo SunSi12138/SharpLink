@@ -2,9 +2,10 @@ namespace SharpLink.Generator;
 
 public partial class RpcGenerator
 {
-    private const int GeneratedManifestApi = 6;
-    private const int GeneratedProtocolVersion = 3;
-    private const string GeneratedAbiIdentity = "sharplink-4.0-api6-route64-schema-v1";
+    private const int GeneratedManifestApi = GeneratedContractVersion.Api;
+    private const int GeneratedProtocolVersion = GeneratedContractVersion.Protocol;
+    private const int GeneratedSchemaVersion = GeneratedContractVersion.Schema;
+    private const string GeneratedAbiIdentity = GeneratedContractVersion.AbiIdentity;
     private static string GenerateAssemblyManifest(
         ImmutableArray<RpcInterfaceModel?> interfaces,
         ImmutableArray<RpcServiceModel?> services,
@@ -58,7 +59,7 @@ public partial class RpcGenerator
         }
         if (!codecs.IsDefaultOrEmpty)
             sb.AppendLine();
-        sb.AppendLine($"[assembly: SharpLinkGeneratedAssemblyManifestAttribute(typeof(SharpLink.Generated.{manifestTypeName}), {GeneratedManifestApi}, {GeneratedProtocolVersion}, \"{EscapeString(ExecutingGeneratorVersion)}\", \"{GeneratedAbiIdentity}\")]");
+        sb.AppendLine($"[assembly: SharpLinkGeneratedAssemblyManifestAttribute(typeof(SharpLink.Generated.{manifestTypeName}), {GeneratedManifestApi}, {GeneratedProtocolVersion}, \"{EscapeString(ExecutingGeneratorVersion)}\", \"{GeneratedAbiIdentity}\", {GeneratedSchemaVersion})]");
         sb.AppendLine();
         sb.AppendLine("namespace SharpLink.Generated;");
         sb.AppendLine();

@@ -68,6 +68,22 @@ public sealed class GeneratedManifestLocatorTests
     }
 
     [Test]
+    [Arguments(0)]
+    [Arguments(2)]
+    public void IncompatibleSchemaShouldRejectBeforeConstruction(int schema)
+    {
+        using var fixture = CreateFixture(locatorSchemaVersion: schema);
+        var result = SharpLinkAssemblyManifestLoader.TryLoad(fixture.Assembly, out var manifest);
+        Ensure(result.Error?.Code == SharpLinkAssemblyRegistrationErrorCode.IncompatibleManifest &&
+               result.Error.Message.Contains($"Schema {schema}/1", StringComparison.Ordinal) && manifest is null,
+            "schema drift must have a specific rejection");
+        Ensure(fixture.State.ConstructorCalls == 0 && fixture.State.ShapeReads == 0,
+            "incompatible schema must be rejected before activation");
+    }
+
+    [Test]
+    [Arguments(6, 3)]
+    [Arguments(7, 3)]
     [Arguments(3, 2)]
     [Arguments(4, 2)]
     [Arguments(5, 2)]
@@ -100,6 +116,7 @@ public sealed class GeneratedManifestLocatorTests
     [Arguments(3, 2, CurrentGeneratorVersion)]
     [Arguments(5, 3, CurrentGeneratorVersion)]
     [Arguments(6, 3, "phase17-other-generator")]
+    [Arguments(7, 4, "phase17-other-generator")]
     public void MaterializedMetadataMismatchShouldBeInvalidBeforeShapeValidation(
         int manifestApiVersion,
         int manifestProtocolVersion,
@@ -184,6 +201,7 @@ public sealed class GeneratedManifestLocatorTests
     }
 
     private static LocatorFixture CreateFixture(
+        int locatorSchemaVersion = SharpLinkGeneratedManifestVersions.Schema,
         int locatorApiVersion = SharpLinkGeneratedManifestVersions.Api,
         int locatorProtocolVersion = SharpLinkGeneratedManifestVersions.Protocol,
         string locatorGeneratorVersion = CurrentGeneratorVersion,
@@ -218,13 +236,13 @@ public sealed class GeneratedManifestLocatorTests
             if (includeLocator)
             {
                 var locatorConstructor = typeof(SharpLinkGeneratedAssemblyManifestAttribute).GetConstructor(
-                    [typeof(Type), typeof(int), typeof(int), typeof(string), typeof(string)]) ??
+                    [typeof(Type), typeof(int), typeof(int), typeof(string), typeof(string), typeof(int)]) ??
                     throw new MissingMethodException(
                         typeof(SharpLinkGeneratedAssemblyManifestAttribute).FullName,
-                        ".ctor(Type, Int32, Int32, String, String)");
+                        ".ctor(Type, Int32, Int32, String, String, Int32)");
                 assembly.SetCustomAttribute(new CustomAttributeBuilder(
                     locatorConstructor,
-                    [manifestType, locatorApiVersion, locatorProtocolVersion, locatorGeneratorVersion, locatorAbiIdentity]));
+                    [manifestType, locatorApiVersion, locatorProtocolVersion, locatorGeneratorVersion, locatorAbiIdentity, locatorSchemaVersion]));
             }
 
             using var image = new MemoryStream();

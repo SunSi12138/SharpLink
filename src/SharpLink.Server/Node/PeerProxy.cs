@@ -99,8 +99,11 @@ public sealed partial class PeerSession
     private async Task UploadAsync(PeerCall call, IRpcClientStreamWriter? streams)
     {
         if (streams == null) return;
-        using var tail = _node.HoldProducer();
-        try { await streams.WriteAsync(call, call.Id, call.Token).ConfigureAwait(false); }
+        try
+        {
+            using var tail = _node.HoldProducer();
+            await streams.WriteAsync(call, call.Id, call.Token).ConfigureAwait(false);
+        }
         catch (Exception error) { call.Fail(error); throw; }
     }
 
@@ -117,7 +120,12 @@ public sealed partial class PeerSession
     internal async ValueTask<ReadOnlyMemory<byte>> InvokeAsync(BoundRoutes routes, RpcMethodDescriptor method,
         byte[] request, SharpLinkMetadata? metadata, IRpcClientStreamWriter? streams, RpcDeadline deadline, CancellationToken token)
     {
-        var (call, flush) = OpenCall(routes, method, request, metadata, deadline, token);
+        var attempt = NodeTelemetry.Begin(false, method, TransportRole, attempt: true);
+        PeerCall call;
+        Task flush;
+        try { (call, flush) = OpenCall(routes, method, request, metadata, deadline, token); }
+        catch (Exception error) { attempt?.Complete(error); throw; }
+        attempt?.Submitted();
         var producer = Task.CompletedTask;
         bool completed = false;
         try
@@ -138,14 +146,19 @@ public sealed partial class PeerSession
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested && call.TimedOut) { throw Deadline(); }
         catch (OperationCanceledException) when (_closed.IsCancellationRequested) { throw Unavailable(); }
-        finally { _ = FinishAsync(call, producer, completed); }
+        finally { attempt?.Complete(abandoned: !completed); _ = FinishAsync(call, producer, completed); }
     }
 
     internal async IAsyncEnumerable<T> StreamAsync<T>(BoundRoutes routes, RpcMethodDescriptor method,
         byte[] request, SharpLinkMetadata? metadata, IRpcClientStreamWriter? streams, IRpcCodec<T> codec,
         RpcDeadline deadline, [EnumeratorCancellation] CancellationToken token)
     {
-        var (call, flush) = OpenCall(routes, method, request, metadata, deadline, token);
+        var attempt = NodeTelemetry.Begin(false, method, TransportRole, attempt: true);
+        PeerCall call;
+        Task flush;
+        try { (call, flush) = OpenCall(routes, method, request, metadata, deadline, token); }
+        catch (Exception error) { attempt?.Complete(error); throw; }
+        attempt?.Submitted();
         var producer = Task.CompletedTask;
         bool completed = false;
         try
@@ -159,7 +172,7 @@ public sealed partial class PeerSession
             _ = PeerFrame.ReadResult(result, out var trailers);
             metadata?.Observation?.RecordTrailers(trailers);
         }
-        finally { _ = FinishAsync(call, producer, completed); }
+        finally { attempt?.Complete(abandoned: !completed); _ = FinishAsync(call, producer, completed); }
     }
 }
 
@@ -266,18 +279,20 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
             method, Budget(method, parentDeadline), request, requestCodec, null, streams, metadata ?? options?.Metadata, cancellationToken));
 
     private async ValueTask NotifyAsync(RpcMethodDescriptor method, RpcDeadline deadline, byte[] request,
-        IRpcClientStreamWriter streams, SharpLinkMetadata? metadata, CancellationToken token)
+        IRpcClientStreamWriter streams, SharpLinkMetadata? metadata, CancellationToken token, NodeTelemetry.Scope? trace)
     {
         var routes = await ChooseAsync(deadline, token).ConfigureAwait(false);
+        trace?.Select(routes.Session.TransportRole);
         await routes.Session.InvokeAsync(routes, method, request, metadata, streams, deadline, token).ConfigureAwait(false);
     }
 
     private async ValueTask<T> InvokeAsync<T>(RpcMethodDescriptor method, RpcDeadline deadline, byte[] request,
-        IRpcCodec<T> codec, IRpcClientStreamWriter? streams, SharpLinkMetadata? metadata, CancellationToken token)
+        IRpcCodec<T> codec, IRpcClientStreamWriter? streams, SharpLinkMetadata? metadata, CancellationToken token, NodeTelemetry.Scope? trace)
     {
         for (int attempt = 1; ; ++attempt)
         {
             var routes = await ChooseAsync(deadline, token).ConfigureAwait(false);
+            trace?.Select(routes.Session.TransportRole);
             try
             {
                 var response = await routes.Session.InvokeAsync(routes, method, request, metadata, streams, deadline, token)
@@ -312,9 +327,10 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
             metadata ?? options?.Metadata, cancellationToken);
 
     private async IAsyncEnumerable<T> StreamAsync<T>(RpcMethodDescriptor method, RpcDeadline deadline, byte[] request,
-        IRpcCodec<T> codec, IRpcClientStreamWriter? streams, SharpLinkMetadata? metadata, [EnumeratorCancellation] CancellationToken token)
+        IRpcCodec<T> codec, IRpcClientStreamWriter? streams, SharpLinkMetadata? metadata, NodeTelemetry.Scope? trace, [EnumeratorCancellation] CancellationToken token)
     {
         var routes = await ChooseAsync(deadline, token).ConfigureAwait(false);
+        trace?.Select(routes.Session.TransportRole);
         await foreach (var item in routes.Session.StreamAsync(routes, method, request, metadata, streams, codec, deadline, token)
             .ConfigureAwait(false)) yield return item;
     }

@@ -146,7 +146,8 @@ public static class JsonRpcErrorCodeMapper
         SharpLinkErrorCode.InvalidArgument or SharpLinkErrorCode.OutOfRange => -32602,
         SharpLinkErrorCode.Cancelled => -32001,
         SharpLinkErrorCode.DeadlineExceeded => -32002,
-        SharpLinkErrorCode.Unavailable or SharpLinkErrorCode.Aborted => -32003,
+        SharpLinkErrorCode.Unavailable or SharpLinkErrorCode.Aborted or
+            SharpLinkErrorCode.RouteRetired or SharpLinkErrorCode.NotPrepared => -32003,
         SharpLinkErrorCode.ResourceExhausted => -32004,
         SharpLinkErrorCode.AuthenticationRejected => -32005,
         SharpLinkErrorCode.AuthenticationExpired => -32006,

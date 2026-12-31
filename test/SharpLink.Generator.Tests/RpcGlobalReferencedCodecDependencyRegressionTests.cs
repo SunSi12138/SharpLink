@@ -22,10 +22,10 @@ using System;
     0x6262626262626262UL)]
 [assembly: SharpLink.Abstractions.Generated.SharpLinkGeneratedAssemblyManifestAttribute(
     typeof(Referenced.Manifest),
-    6,
-    3,
+    7,
+    4,
     "2.0.0-test",
-    "sharplink-4.0-api6-route64-schema-v1")]
+    "sharplink-5.0-api7-protocol4-schema-v1", 1)]
 
 namespace SharpLink.Abstractions.Generated
 {
@@ -43,7 +43,7 @@ namespace SharpLink.Abstractions.Generated
             int apiVersion,
             int protocolVersion,
             string generatorVersion,
-            string abiIdentity) { }
+            string abiIdentity, int schemaVersion) { }
     }
 }
 

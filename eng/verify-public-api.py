@@ -44,12 +44,16 @@ V40_FRIENDS = {
     # JsonRpcGatewayTests drives admission expiry and stream write ordering directly.
     "Interop.JsonRpc": "IntegrationTests",
 }
-FRIENDS = {
+V41_FRIENDS = {
     **V40_FRIENDS,
     "Runtime": "Benchmarks ChaosTests Client CodecCompatibility IntegrationTests Interop.JsonRpc Server UnitTests",
     "Client": "Benchmarks DynamicClient Hosting IntegrationTests Interop.JsonRpc Server UnitTests",
     "DynamicClient": "DynamicClient.Emit",
     "DynamicClient.Emit": "",
+}
+FRIENDS = {
+    **V41_FRIENDS,
+    "Runtime": V41_FRIENDS["Runtime"] + " QuicTests",
     "Transport.Quic": "QuicTests",
 }
 GENERATOR = "analyzers/dotnet/cs/SharpLink.Generator.dll"
@@ -134,6 +138,8 @@ def validate_metadata(row, assembly, tfm, version, commit, build_hash, inventory
     grants = LEGACY_FRIENDS if packages == LEGACY_PACKAGES else FRIENDS
     if packages == _inventory["V40_PACKAGES"]:
         grants = V40_FRIENDS
+    if packages == _inventory["V41_PACKAGES"]:
+        grants = V41_FRIENDS
     friends = sorted("SharpLink." + x for x in grants[assembly.removeprefix("SharpLink.")].split())
     if row["Grants"] != friends or row["Forwarders"]:
         raise ValueError(f"{assembly}/{tfm}: unreviewed friend or forwarder change. "
@@ -180,7 +186,12 @@ def extract_assemblies(packages, version, framework, assemblies):
     assemblies.mkdir()
     for package in packages_for_version(version):
         with zipfile.ZipFile(packages / f"{package}.{version}.nupkg") as archive:
-            validate_layout(package, archive.namelist())
+            names = archive.namelist()
+            for assembly in _inventory["assemblies"](package):
+                asset = f"lib/{framework}/{assembly}.dll"
+                if names.count(asset) != 1:
+                    raise ValueError(f"{package} must contain exactly one {asset}")
+            validate_layout(package, names)
             for assembly in _inventory["assemblies"](package):
                 expected = f"lib/{framework}/{assembly}.dll"
                 (assemblies / f"{assembly}.dll").write_bytes(archive.read(expected))

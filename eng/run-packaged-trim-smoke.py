@@ -108,6 +108,8 @@ def verify_assets(assets, cache, manifest, version):
             raise ValueError(f"Restored package bytes differ from candidate: {identity}")
         consumed[identity] = expected["sha256"]
     required = {f"SharpLink.{name}/{version}" for name in ("Abstractions", "Runtime", "Sdk")}
+    if packages_for_version(version) == PACKAGES:
+        required.add(f"SharpLink/{version}")
     if not required.issubset(consumed):
         raise ValueError(f"Missing required candidate dependencies: {sorted(required - consumed.keys())}")
     return consumed

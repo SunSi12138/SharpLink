@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gate both 4.x targets against signed NuGet 4.1.0. Retain review-only 2.0.3 evidence for 3.0.0 candidates."""
+"""Gate 4.x and 5.0 targets against signed NuGet 4.1.0. Retain review-only 2.0.3 evidence for 3.0.0 candidates."""
 
 import argparse
 from datetime import datetime, timezone
@@ -19,7 +19,8 @@ import zipfile
 ROOT = Path(__file__).resolve().parent.parent
 reviewed = runpy.run_path(str(ROOT / "eng/verify-public-api.py"))
 pairs = runpy.run_path(str(ROOT / "eng/verify-package-pairs.py"))
-PACKAGES = reviewed["PACKAGES"]
+PACKAGES = reviewed["packages_for_version"]("4.1.0")
+assembly_names = reviewed["_inventory"]["assemblies"]
 CANDIDATE_FRAMEWORKS = tuple(reviewed["FRAMEWORKS"])
 COMPARISON_FRAMEWORK = "net10.0"  # The only shipping target in the published 2.0.3 packages.
 # Keep the historical shipping set independent of newly introduced packages.
@@ -46,6 +47,8 @@ def published_packages(version):
 
 
 def candidate_packages(version):
+    if version.startswith("5."):
+        return reviewed["packages_for_version"](version)
     return HISTORICAL_PACKAGES if version.split("-", 1)[0] == HISTORICAL_CANDIDATE else PACKAGES
 
 
@@ -68,7 +71,8 @@ def extract_package(path, package, version, assemblies, source, *, frameworks, e
         commit = repository.get("commit") if repository is not None else None
         if expected_commit is not None and commit != expected_commit:
             raise ValueError(f"{path}: repository commit {commit} != {expected_commit}")
-        expected = [f"lib/{tfm}/{package}.dll" for tfm in frameworks]
+        names_for_package = assembly_names(package)
+        expected = [f"lib/{tfm}/{name}.dll" for tfm in frameworks for name in names_for_package]
         # Compare complete lists, not sets: even a duplicate of an expected entry is invalid.
         # The SDK's analyzer DLLs are not shipping assemblies.
         shipping_dlls = [name for name in names
@@ -76,18 +80,22 @@ def extract_package(path, package, version, assemblies, source, *, frameworks, e
                          and name.lower().endswith(".dll")]
         if sorted(shipping_dlls) != sorted(expected):
             raise ValueError(f"{path}: expected exactly these shipping DLLs: {expected}; found {shipping_dlls}")
-        compared = f"lib/{target or COMPARISON_FRAMEWORK}/{package}.dll"
-        dll = archive.read(compared)
-        additional = {name: sha256(archive.read(name)) for name in expected if target is None and name != compared}
-    (assemblies / f"{package}.dll").write_bytes(dll)
-    record = {
-        "id": package, "version": version, "source": source,
-        "package_sha256": sha256(data), "repository_commit": commit,
-        "assembly_path": compared, "assembly_sha256": sha256(dll),
-    }
-    if additional:
-        record["additional_shipping_assembly_sha256"] = additional
-    return record
+        records = []
+        for name in names_for_package:
+            compared = f"lib/{target or COMPARISON_FRAMEWORK}/{name}.dll"
+            dll = archive.read(compared)
+            (assemblies / f"{name}.dll").write_bytes(dll)
+            record = {
+                "id": name, "package_id": package, "version": version, "source": source,
+                "package_sha256": sha256(data), "repository_commit": commit,
+                "assembly_path": compared, "assembly_sha256": sha256(dll),
+            }
+            if target is None:
+                additional = {item: sha256(archive.read(item)) for item in expected if item != compared}
+                if additional:
+                    record["additional_shipping_assembly_sha256"] = additional
+            records.append(record)
+    return records[0] if len(records) == 1 else records
 
 
 def generate_inventory(assemblies, output, records, version, tool, expected_commit=None, packages=PACKAGES, target=None):
@@ -95,7 +103,7 @@ def generate_inventory(assemblies, output, records, version, tool, expected_comm
         subprocess.run(["dotnet", str(tool), str(assemblies), str(output)], check=True)
     else:
         reviewed["emit_inventory"](tool, assemblies, output, target)
-    expected_names = {f"{package}.{suffix}" for package in packages
+    expected_names = {f"{name}.{suffix}" for package in packages for name in assembly_names(package)
                       for suffix in ("api.txt", "forwarders.txt", "assembly.json")}
     actual_names = {path.name for path in output.iterdir() if path.is_file()}
     if actual_names != expected_names:
@@ -132,7 +140,7 @@ def generate_inventory(assemblies, output, records, version, tool, expected_comm
 
 
 def write_differences(output, current_version, target=None):
-    shipping = candidate_packages(current_version)
+    shipping = tuple(name for package in candidate_packages(current_version) for name in assembly_names(package))
     previous_version = BASELINE if target else PUBLISHED_VERSION
     previous = published_packages(previous_version)
     differences = output / "diffs"
@@ -140,7 +148,9 @@ def write_differences(output, current_version, target=None):
     changed = []
     if target is not None:
         lines = [f"# Published {BASELINE} → candidate {current_version} ({target})", "",
-                 "Only reviewed API additions are allowed. All ExportedType forwarders must be unchanged.", "",
+                 ("Every API removal requires an exact entry in the major-version migration inventory."
+                  if current_version.startswith("5.") else
+                  "Only reviewed API additions are allowed. All ExportedType forwarders must be unchanged."), "",
                  "See [provenance.json](../provenance.json) for hashes and assembly identities.", ""]
     else:
         lines = ["# Published 2.0.3 → candidate " + current_version + " API evidence", "",
@@ -266,21 +276,35 @@ def removal_groups(old, new):
     return groups
 
 
-def unreviewed_changes(output, frozen, candidate):
+def major_migration(frozen, candidate):
+    """Compute exact source-visible changes for independent review of the 5.0 transition."""
+    changes = {}
+    for package in PUBLISHED_PACKAGES:
+        key = f"{package}.api.txt"
+        delta = removal_groups(frozen[key], candidate[key])
+        if delta:
+            changes[package] = delta
+    return {"published": BASELINE, "candidate": "5.0.0", "changes": changes}
+
+
+def unreviewed_changes(output, frozen, candidate, migration=None):
     """The 4.0 to 4.1 migration ledger cannot authorize changes to the published 4.1 contract."""
     unexpected = []
     details = {}
-    for package in sorted(PACKAGES):
+    assemblies = {name.removesuffix(".api.txt") for name in candidate if name.endswith(".api.txt")}
+    if migration is not None and major_migration(frozen, candidate) != migration:
+        unexpected.append("4.1.0-to-5.0.0.removals.json")
+    for package in sorted(assemblies):
         for suffix in ("api.txt", "forwarders.txt"):
             name = f"{package}.{suffix}"
-            old = (output / "published" / name).read_text(encoding="utf-8")
+            old = (output / "published" / name).read_text(encoding="utf-8") if package in PACKAGES else ""
             new = (output / "candidate" / name).read_text(encoding="utf-8")
             if old != frozen.get(name, "") or new != candidate.get(name, ""):
                 unexpected.append(name)
             elif suffix == "forwarders.txt":
                 if old != new:
                     unexpected.append(name)
-            else:
+            elif package in PACKAGES:
                 try:
                     actual = removal_groups(old, new)
                 except ValueError as error:
@@ -289,7 +313,8 @@ def unreviewed_changes(output, frozen, candidate):
                     continue
                 if actual:
                     details[package] = {"actual": actual}
-                    unexpected.append(name)
+                    if migration is None or migration["changes"].get(package) != actual:
+                        unexpected.append(name)
     (output / "removals.json").write_text(json.dumps(details, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return unexpected
 
@@ -361,9 +386,10 @@ def collect_inventories(label, version, commit, packages, staging, report, tool,
         for package, (path, source) in paths.items():
             record = extract_package(path, package, version, assemblies, source, frameworks=frameworks,
                                      expected_commit=commit, target=target)
-            if strict and hashes.setdefault(package, record["package_sha256"]) != record["package_sha256"]:
-                raise ValueError(f"{package}: package changed after verification or between targets")
-            records.append(record)
+            for entry in record if isinstance(record, list) else [record]:
+                if strict and hashes.setdefault(package, entry["package_sha256"]) != entry["package_sha256"]:
+                    raise ValueError(f"{package}: package changed after verification or between targets")
+                records.append(entry)
         destination = (report / target if target else report) / label
         destination.parent.mkdir(exist_ok=True)
         generate_inventory(assemblies, destination, records, version, tool, commit, packages=paths, target=target)
@@ -372,7 +398,7 @@ def collect_inventories(label, version, commit, packages, staging, report, tool,
 
 
 def compare(packages, output, current_version, current_commit, tool):
-    if not re.fullmatch(r"[34]\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", current_version):
+    if not re.fullmatch(r"[345]\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", current_version):
         raise ValueError("Expected a reviewed NuGet candidate version")
     if not re.fullmatch(r"[0-9a-f]{40}", current_commit):
         raise ValueError("Expected a full candidate source commit SHA")
@@ -385,7 +411,7 @@ def compare(packages, output, current_version, current_commit, tool):
     previous = published_packages(published_version)
     strict = published_version == BASELINE
     if strict:
-        expected = {f"{package}.{current_version}.nupkg" for package in PACKAGES}
+        expected = {f"{package}.{current_version}.nupkg" for package in shipping}
         actual = {path.name for path in packages.glob("*.nupkg")}
         if actual != expected:
             raise ValueError(f"Candidate package mismatch: {sorted(actual ^ expected)}")
@@ -411,8 +437,13 @@ def compare(packages, output, current_version, current_commit, tool):
         if strict:
             changes = {tfm: write_differences(report / tfm, current_version, tfm) for tfm in CANDIDATE_FRAMEWORKS}
             frozen = reviewed["read_inventory"](ROOT / "eng/public-api" / BASELINE, PUBLISHED_PACKAGES)
-            candidate = reviewed["read_inventory"](ROOT / "eng/public-api" / current_version.split("-", 1)[0])
-            unexpected = {tfm: unreviewed_changes(report / tfm, frozen, candidate)
+            release = current_version.split("-", 1)[0]
+            root = ROOT / "eng/public-api"
+            candidate = reviewed["read_inventory"](root / release, shipping)
+            migration = None
+            if release == "5.0.0":
+                migration = json.loads((root / "4.1.0-to-5.0.0.removals.json").read_bytes())
+            unexpected = {tfm: unreviewed_changes(report / tfm, frozen, candidate, migration)
                           for tfm in CANDIDATE_FRAMEWORKS}
             provenance.update(published_source_commit=published_commit, changed_inventories=changes,
                               unreviewed_inventories=unexpected)

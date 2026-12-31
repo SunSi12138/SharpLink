@@ -7,10 +7,13 @@
     <Nullable>enable</Nullable>
     <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
     <SharpLinkVersion Condition="'$(SharpLinkVersion)' == ''">$(VersionPrefix)</SharpLinkVersion>
+    <CurrentNode Condition="$([System.String]::Copy('$(SharpLinkVersion)').StartsWith('5.'))">true</CurrentNode>
+    <DefineConstants Condition="'$(CurrentNode)' == 'true'">$(DefineConstants);SHARPLINK_5</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="SharpLink.Client" Version="[$(SharpLinkVersion)]" />
-    <PackageReference Include="SharpLink.Server" Version="[$(SharpLinkVersion)]" />
+    <PackageReference Include="SharpLink.Client" Condition="'$(CurrentNode)' != 'true'" Version="[$(SharpLinkVersion)]" />
+    <PackageReference Include="SharpLink.Server" Condition="'$(CurrentNode)' != 'true'" Version="[$(SharpLinkVersion)]" />
+    <PackageReference Include="SharpLink" Condition="'$(CurrentNode)' == 'true'" Version="[$(SharpLinkVersion)]" />
     <PackageReference Include="SharpLink.Sdk" Version="[$(SharpLinkVersion)]" />
   </ItemGroup>
 </Project>

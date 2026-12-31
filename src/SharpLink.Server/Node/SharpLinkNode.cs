@@ -235,6 +235,8 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
         {
             using var timeout = new CancellationTokenSource(Limits.HandshakeTimeout, Clock);
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, _stopping.Token, token);
+            if (connection is ITransportSecurityHandshake handshake)
+                await handshake.AuthenticateAsync(linked.Token).ConfigureAwait(false);
             var session = await PeerSession.NegotiateAsync(this, endpoint, connection, dialer, linked.Token).ConfigureAwait(false);
             lock (_gate)
             {
@@ -275,6 +277,9 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
     {
         if (_stop != null) return _stop;
         if (_state != NodeState.Faulted) _state = NodeState.Draining;
+        foreach (var target in _targets.Values)
+            target.Removed = RecordChange(target.RegistrationId, ++target.Version, target.Current.Retire());
+        _targets.Clear();
         SignalCapacity();
         _retirements.Add(_inbound.Retire().WhenReleased);
         _retirements.Add(_outbound.Retire().WhenReleased);

@@ -180,7 +180,7 @@ public interface IHelloService
         Ensure(alphaCall >= 0 && zetaCall > alphaCall,
             "bootstrap calls must use public fully qualified entry points in assembly-identity order");
         Ensure(!first.Contains("LegacyManifest", StringComparison.Ordinal),
-            "legacy API 3 locators must not be bootstrapped into an API 6 process");
+            "legacy API 3 locators must not be bootstrapped into an API 7 process");
         Ensure(first.Contains("ModuleInitializer", StringComparison.Ordinal),
             "the consumer bootstrap must execute before application entry and server Build");
         Ensure(!first.Contains("OrdinaryDependency", StringComparison.Ordinal) &&

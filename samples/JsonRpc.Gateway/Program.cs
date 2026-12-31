@@ -23,6 +23,8 @@ var options = new JsonRpcBridgeOptions
     EnableSchemaIntrospection = true,
     CanDiscover = static (identity, name) => identity?.Subject == "sample" && name == nameof(IQuotes),
     ConfigureAdmission = static policy => policy.Global.UseConcurrency(2),
+    // Queue a third item in a mixed batch before it reaches the two-call admission limit.
+    MaxConcurrentRequests = 2,
     StreamWindow = 1,
     MaxBatchSize = 4,
     RequestTimeout = TimeSpan.FromSeconds(20)

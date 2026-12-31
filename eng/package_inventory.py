@@ -50,7 +50,6 @@ def is_product(name):
     return name.casefold() == "sharplink" or name.casefold().startswith("sharplink.")
 
 
-
 TARGETS = ("net10.0", "net11.0")
 
 
@@ -63,6 +62,16 @@ def packages_for_version(version):
     return PACKAGES
 
 
+def dependencies_for_version(version):
+    packages = packages_for_version(version)
+    if packages == PACKAGES:
+        return DEPENDENCIES
+    graph = {name: V41_DEPENDENCIES[name] for name in packages}
+    if packages == LEGACY_PACKAGES:
+        graph["SharpLink.Server"] = ("SharpLink.Abstractions", "SharpLink.Runtime")
+    return graph
+
+
 def dependency_groups(metadata, name, section):
     groups = metadata.findall(f"./{{*}}{section}/{{*}}group")
     targets = [group.get("targetFramework", "") for group in groups]
@@ -72,9 +81,7 @@ def dependency_groups(metadata, name, section):
 
 
 def verify_dependencies(metadata, name, version):
-    expected = (DEPENDENCIES if packages_for_version(version) == PACKAGES else V41_DEPENDENCIES)[name]
-    if name == "SharpLink.Server" and packages_for_version(version) == LEGACY_PACKAGES:
-        expected = ("SharpLink.Abstractions", "SharpLink.Runtime")
+    expected = dependencies_for_version(version)[name]
 
     if metadata.findall("./{*}dependencies/{*}dependency"):
         raise ValueError(f"{name}: unexpected ungrouped dependency")

@@ -22,7 +22,8 @@ async function exercise(wire) {
     { jsonrpc, id: 1, method: 'IQuotes.TotalAsync', params: { units: 7, cents: 3 } },
   ]);
   const batch = await wire.receive();
-  assert.equal(batch.length, 2);
+  assert.equal(batch.length, 2, JSON.stringify(batch));
+  assert.ok(batch.every(reply => 'result' in reply && 'id' in reply), JSON.stringify(batch));
   assert.deepEqual(new Map(batch.map(r => [r.id, r.result])), new Map([['1', 42], [1, 21]]));
   const limits = { extensions: ['streams/1'], maxActiveStreams: 2, maxItemBytes: 1024, window: 1 };
   request(16, 'sharplink.capabilities', limits);

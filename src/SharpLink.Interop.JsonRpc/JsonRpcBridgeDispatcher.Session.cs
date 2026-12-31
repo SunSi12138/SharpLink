@@ -102,8 +102,6 @@ public sealed partial class JsonRpcBridgeDispatcher
                     var wrapper = parameters;
                     wrapper.TryGetProperty("params", out parameters);
                 }
-                if (parameters.ValueKind is not (JsonValueKind.Array or JsonValueKind.Object or JsonValueKind.Undefined))
-                    throw Invalid();
                 if (!CheckPolicy(Options.Authorize, authentication, method))
                     throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Access denied.");
 
@@ -112,6 +110,10 @@ public sealed partial class JsonRpcBridgeDispatcher
                 if (request.TryGetProperty("_meta", out var meta))
                     facts = ReadMetadata(meta, facts, ref budget, Options.MaxMetadataBytes);
                 var route = owner.CurrentCatalog.Resolve(method);
+                // Only explicit binary handlers with a scalar schema accept the raw wire value.
+                if (parameters.ValueKind is not (JsonValueKind.Array or JsonValueKind.Object or JsonValueKind.Undefined)
+                    && route?.PositionalScalar != true)
+                    throw Invalid();
                 if (route?.Method.TimeoutTicks is long ticks && ticks > 0 && ticks < budget.Ticks)
                     budget = TimeSpan.FromTicks(ticks);
                 var expiresFirst = false;

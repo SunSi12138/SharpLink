@@ -7,7 +7,7 @@ namespace SharpLink;
 // overtake the request or item that precedes it, even across different lanes.
 internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPayload)
 {
-    private sealed record Work(PeerFrame Frame, TaskCompletionSource Completion);
+    private sealed record Work(PeerFrame Frame, TaskCompletionSource Completion, long Started);
     private readonly Queue<Work>[] _lanes = [new(), new(), new(), new()];
     private readonly SemaphoreSlim _ready = new(0);
     private readonly Lock _gate = new();
@@ -24,7 +24,7 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
             if (frame.Body.Length > maxPayload || frame.Size > available)
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
                     SharpLinkErrorDetails.ResourceExhausted.SendQueueCapacity, "Frame exceeds available send capacity.");
-            var work = new Work(frame, new(TaskCreationOptions.RunContinuationsAsynchronously));
+            var work = new Work(frame, new(TaskCreationOptions.RunContinuationsAsynchronously), NodeTelemetry.Queued());
             _bytes += frame.Size;
             _lanes[frame.Lane].Enqueue(work);
             _ready.Release();
@@ -57,6 +57,7 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
                 await _ready.WaitAsync(token).ConfigureAwait(false);
                 Work work;
                 lock (_gate) work = Select();
+                NodeTelemetry.FinishQueue(work.Started, "send");
                 try
                 {
                     await work.Frame.FlushAsync(output, token).ConfigureAwait(false);

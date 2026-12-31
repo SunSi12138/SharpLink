@@ -221,7 +221,7 @@ public interface IAliasOnlyAdapterContract : IService
 using System;
 
 [assembly: SharpLink.Abstractions.Generated.SharpLinkGeneratedCodecIdentityAttribute(typeof(Referenced.Payload), 0x5555555555555555UL, {{low}}UL)]
-[assembly: SharpLink.Abstractions.Generated.SharpLinkGeneratedAssemblyManifestAttribute(typeof(Referenced.Manifest), 6, 3, "4.0.0-test", "sharplink-4.0-api6-route64-schema-v1")]
+[assembly: SharpLink.Abstractions.Generated.SharpLinkGeneratedAssemblyManifestAttribute(typeof(Referenced.Manifest), 7, 4, "5.0.0-test", "sharplink-5.0-api7-protocol4-schema-v1", 1)]
 
 namespace SharpLink.Abstractions.Generated
 {
@@ -239,7 +239,7 @@ namespace SharpLink.Abstractions.Generated
             int apiVersion,
             int protocolVersion,
             string generatorVersion,
-            string abiIdentity) { }
+            string abiIdentity, int schemaVersion) { }
     }
 }
 
@@ -318,7 +318,7 @@ public interface IReferencedNestedBaselineContract : IService
 using System;
 
 [assembly: SharpLink.Abstractions.Generated.SharpLinkGeneratedCodecIdentityAttribute(typeof(Referenced.Payload), 0x5555555555555555UL, 0x6666666666666666UL)]
-[assembly: SharpLink.Abstractions.Generated.SharpLinkGeneratedAssemblyManifestAttribute(typeof(Referenced.Manifest), 6, 3, "4.0.0-test", "{{abiIdentity}}")]
+[assembly: SharpLink.Abstractions.Generated.SharpLinkGeneratedAssemblyManifestAttribute(typeof(Referenced.Manifest), 7, 4, "5.0.0-test", "{{abiIdentity}}", 1)]
 
 namespace SharpLink.Abstractions.Generated
 {
@@ -336,7 +336,7 @@ namespace SharpLink.Abstractions.Generated
             int apiVersion,
             int protocolVersion,
             string generatorVersion,
-            string abiIdentity) { }
+            string abiIdentity, int schemaVersion) { }
     }
 }
 
@@ -371,7 +371,7 @@ public interface IReferencedCodecContract : IService
 
         var current = GeneratedPayloadReference(
             "CurrentGeneratedPayload",
-            "sharplink-4.0-api6-route64-schema-v1");
+            "sharplink-5.0-api7-protocol4-schema-v1");
         var currentDiagnostics = RunGenerator(consumer, sdk, current);
         Ensure(
             !currentDiagnostics.Any(static diagnostic =>

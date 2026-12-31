@@ -3,10 +3,10 @@ using System.Reflection.Metadata;
 
 namespace SharpLink.Runtime;
 
-/// <summary>Identifies pre-v6 locators without resolving their removed CLR types.</summary>
+/// <summary>Identifies pre-v7 locators without resolving their removed CLR types.</summary>
 internal static class SharpLinkLegacyManifest
 {
-    // Reading CustomAttributeData for API 3-5 can fail before we even see the old
+    // Reading CustomAttributeData for API 3-6 can fail before we even see the old
     // locator. The attribute and the interfaces implemented by its Type argument
     // lived in the old namespace. Decode only their version stamps for diagnostics.
     internal static unsafe string? GetRejection(Assembly assembly)
@@ -26,7 +26,8 @@ internal static class SharpLinkLegacyManifest
                 if (constructor.Parent.Kind != HandleKind.TypeReference)
                     continue;
                 var type = reader.GetTypeReference((TypeReferenceHandle)constructor.Parent);
-                if (!reader.StringComparer.Equals(type.Namespace, "SharpLink.Abstractions") ||
+                var currentNamespace = reader.StringComparer.Equals(type.Namespace, "SharpLink.Abstractions.Generated");
+                if ((!currentNamespace && !reader.StringComparer.Equals(type.Namespace, "SharpLink.Abstractions")) ||
                     !reader.StringComparer.Equals(type.Name, nameof(SharpLinkGeneratedAssemblyManifestAttribute)))
                     continue;
 
@@ -46,6 +47,10 @@ internal static class SharpLinkLegacyManifest
                 var identity = blob.RemainingBytes == sizeof(ushort)
                     ? "<missing: pre-current ABI locator>"
                     : blob.ReadSerializedString();
+                // A current locator also carries an explicit schema format. Leave
+                // validation of all six fields to the typed metadata path.
+                if (currentNamespace && blob.RemainingBytes >= sizeof(int) + sizeof(ushort))
+                    continue;
                 return SharpLinkGeneratedManifestCompatibility.FormatVersionMismatch(api, protocol, generator, identity);
             }
             return null;

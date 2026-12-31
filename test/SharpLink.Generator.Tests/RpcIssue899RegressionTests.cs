@@ -51,8 +51,8 @@ public sealed class Consumer
         var instanceProducer = CreateMetadataReference("InstanceOwner", """
 using SharpLink.Abstractions.Generated;
 [assembly: SharpLinkGeneratedAssemblyManifestAttribute(
-    typeof(SharpLink.Generated.InstanceManifest), 6, 3,
-    "4.0.0-test", "sharplink-4.0-api6-route64-schema-v1")]
+    typeof(SharpLink.Generated.InstanceManifest), 7, 4,
+    "5.0.0-test", "sharplink-5.0-api7-protocol4-schema-v1", 1)]
 namespace SharpLink.Generated
 {
     public sealed class InstanceManifest : ISharpLinkGeneratedAssemblyManifest

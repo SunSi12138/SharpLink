@@ -231,17 +231,21 @@ public sealed partial class PeerSession
         ReadOnlySequence<byte> args, int bytes, SharpLinkCallContextSnapshot context)
     {
         var pool = _node.RuntimeContext.Buffers;
+        var trace = NodeTelemetry.Begin(true, method, TransportRole);
+        Exception? terminal = null;
         RpcServiceCall<object>? lease = null;
         try
         {
             try { lease = await pending.ConfigureAwait(false); }
             catch (Exception error)
             {
+                terminal = error;
                 if (method.Kind != RpcMethodKind.OneWay)
                     ControlSend(new(PeerOp.Response, Remote, call.Id, PeerFrame.Result(call.TimedOut ? Deadline() : error)));
                 else if (method.HasClientStreams) ControlSend(new(PeerOp.Cancel, Remote, call.Id, []));
                 return;
             }
+            NodeTelemetry.Lease(1);
             var buffer = pool.Rent(_maxPayload);
             try
             {
@@ -256,6 +260,7 @@ public sealed partial class PeerSession
                         .ConfigureAwait(false);
                 }
                 catch (Exception error) { failure = call.TimedOut ? Deadline() : error; }
+                terminal = failure;
                 if (method.Kind == RpcMethodKind.OneWay)
                 {
                     if (method.HasClientStreams) ControlSend(new(PeerOp.Cancel, Remote, call.Id, []));
@@ -272,12 +277,14 @@ public sealed partial class PeerSession
             }
             finally { pool.Return(buffer); }
         }
-        catch (Exception) { Abort(); }
+        catch (Exception error) { terminal = error; Abort(); }
         finally
         {
             Interlocked.Add(ref _buffered, -bytes);
             try { if (lease != null) await lease.DisposeAsync().ConfigureAwait(false); }
             catch (Exception ex) { System.Diagnostics.Trace.TraceError("Service release failed: {0}", ex); }
+            if (lease != null) NodeTelemetry.Lease(-1);
+            trace?.Complete(terminal);
             _incoming.TryRemove(call.Id, out _);
             call.Finish();
         }

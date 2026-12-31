@@ -582,7 +582,7 @@ public partial class ServiceRegistrationTests
             new AssemblyName($"SharpLink.UnitTests.{name}.{Guid.NewGuid():N}"),
             AssemblyBuilderAccess.Run);
         var locatorConstructor = typeof(SharpLinkGeneratedAssemblyManifestAttribute).GetConstructor(
-            [typeof(Type), typeof(int), typeof(int), typeof(string), typeof(string)]) ??
+            [typeof(Type), typeof(int), typeof(int), typeof(string), typeof(string), typeof(int)]) ??
             throw new Exception("cannot find current SharpLink manifest locator constructor");
         assembly.SetCustomAttribute(new CustomAttributeBuilder(
             locatorConstructor,
@@ -591,7 +591,8 @@ public partial class ServiceRegistrationTests
                 SharpLinkGeneratedManifestVersions.Api,
                 SharpLinkGeneratedManifestVersions.Protocol,
                 "test",
-                SharpLinkGeneratedManifestVersions.AbiIdentity
+                SharpLinkGeneratedManifestVersions.AbiIdentity,
+                SharpLinkGeneratedManifestVersions.Schema
             ]));
         var manifest = new EmptyManifest(assembly);
         var runtime = (SharpLinkRuntimeContext)GetPrivateField(server, "_runtimeContext");

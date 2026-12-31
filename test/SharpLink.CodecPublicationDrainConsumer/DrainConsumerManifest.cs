@@ -4,7 +4,7 @@ using SharpLink.Abstractions.Generated;
 using SharpLink.CodecPublicationDrainProvider;
 
 [assembly: SharpLinkGeneratedAssemblyManifest(typeof(SharpLink.CodecPublicationDrainConsumer.DrainConsumerManifest),
-    SharpLinkGeneratedManifestVersions.Api, SharpLinkGeneratedManifestVersions.Protocol, "test", SharpLinkGeneratedManifestVersions.AbiIdentity)]
+    SharpLinkGeneratedManifestVersions.Api, SharpLinkGeneratedManifestVersions.Protocol, "test", SharpLinkGeneratedManifestVersions.AbiIdentity, SharpLinkGeneratedManifestVersions.Schema)]
 
 namespace SharpLink.CodecPublicationDrainConsumer;
 

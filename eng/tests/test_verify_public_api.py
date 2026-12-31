@@ -11,6 +11,7 @@ from zipfile import ZipFile
 
 TOOLS = runpy.run_path(str(Path(__file__).resolve().parents[1] / "verify-public-api.py"))
 PACKAGES = TOOLS["PACKAGES"]
+ASSEMBLIES = [name for package in PACKAGES for name in TOOLS["_inventory"]["assemblies"](package)]
 FORWARDERS = TOOLS["FORWARDERS"]
 
 
@@ -23,7 +24,7 @@ class PackedApiGateTests(unittest.TestCase):
         self.output = self.root / "output"
         self.baseline.mkdir()
         self.output.mkdir()
-        self.inventory = {f"{p}.api.txt": "public class Api {}\n" for p in PACKAGES}
+        self.inventory = {f"{p}.api.txt": "public class Api {}\n" for p in ASSEMBLIES}
         self.inventory[FORWARDERS] = "Example -> SharpLink.Abstractions\n"
         for name, value in self.inventory.items():
             (self.baseline / name).write_text(value, encoding="utf-8")
@@ -145,17 +146,17 @@ class PackedApiGateTests(unittest.TestCase):
 
     def test_optional_libraries_allow_only_reviewed_grants_on_both_targets(self):
         commit, digest = "a" * 40, "b" * 64
-        expected = {"SharpLink.Schema": [], "SharpLink.DynamicClient.Emit": [],
+        expected = {"SharpLink.Transport.Quic": ["SharpLink.QuicTests"], "SharpLink.Schema": [], "SharpLink.DynamicClient.Emit": [],
                     "SharpLink.DynamicClient": ["SharpLink.DynamicClient.Emit"],
                     "SharpLink.Interop.JsonRpc": ["SharpLink.IntegrationTests"]}
-        self.assertEqual(set(expected), set(PACKAGES) - set(TOOLS["LEGACY_PACKAGES"]))
+        self.assertEqual(set(expected), set(ASSEMBLIES) - set(TOOLS["LEGACY_PACKAGES"]))
         for assembly, friends in expected.items():
             for tfm in ("net10.0", "net11.0"):
                 with self.subTest(assembly=assembly, tfm=tfm):
-                    row = dict(Name=assembly, Version="4.1.0.0", InformationalVersion=f"4.1.0+{commit}",
+                    row = dict(Name=assembly, Version="5.0.0.0", InformationalVersion=f"5.0.0+{commit}",
                                ModuleVersionId="5e67b9c7-2c70-4188-8a1d-9911908932e0", Sha256=digest,
                                TargetFramework=f".NETCoreApp,Version=v{tfm[3:]}", Grants=friends, Forwarders=[])
-                    args = (assembly, tfm, "4.1.0", commit, digest)
+                    args = (assembly, tfm, "5.0.0", commit, digest)
                     validate = TOOLS["validate_metadata"]
                     validate(row, *args)
                     wrong = [] if friends else ["SharpLink.IntegrationTests"]

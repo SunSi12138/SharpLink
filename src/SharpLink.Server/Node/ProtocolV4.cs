@@ -161,7 +161,7 @@ public sealed partial class PeerSession
         });
         var hello = PeerFrame.Encode(w =>
         {
-            w.Write((ushort)0);
+            w.Write(SharpLinkGeneratedManifestVersions.ProtocolMinor);
             w.Write(1UL);
             w.Write(1UL);
             w.Write(limits.MaxPayloadBytes);
@@ -183,7 +183,10 @@ public sealed partial class PeerSession
         if (remote.Kind != (dialer ? PeerOp.Ack : PeerOp.Hello) || remote.Id != 0 || remote.Origin != 0)
             throw PeerFrame.Protocol();
         using var reader = PeerFrame.Decode(remote.Body);
-        if (reader.ReadUInt16() != 0 || (reader.ReadUInt64() & 1) == 0 || (reader.ReadUInt64() & ~1UL) != 0)
+        var minor = reader.ReadUInt16();
+        if (minor < SharpLinkGeneratedManifestVersions.MinimumCompatibleMinor ||
+            minor > SharpLinkGeneratedManifestVersions.ProtocolMinor ||
+            (reader.ReadUInt64() & 1) == 0 || (reader.ReadUInt64() & ~1UL) != 0)
             throw PeerFrame.Protocol();
         var size = reader.ReadInt32();
         var receive = reader.ReadInt32();

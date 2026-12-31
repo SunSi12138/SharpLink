@@ -8,50 +8,26 @@ namespace SharpLink.Abstractions.Generated;
 [AttributeUsage(AttributeTargets.Assembly, AllowMultiple = false)]
 public sealed class SharpLinkGeneratedAssemblyManifestAttribute : Attribute
 {
-    /// <summary>Creates a manifest locator.</summary>
-    /// <param name="manifestType">A generated manifest type with a public parameterless constructor.</param>
-    internal SharpLinkGeneratedAssemblyManifestAttribute(
-        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicParameterlessConstructor)]
-        Type manifestType)
-    {
-        ManifestType = manifestType ?? throw new ArgumentNullException(nameof(manifestType));
-    }
-
-    /// <summary>Creates a self-describing manifest locator.</summary>
-    /// <param name="manifestType">A generated manifest type with a public parameterless constructor.</param>
-    /// <param name="apiVersion">The generated server API version.</param>
-    /// <param name="protocolVersion">The generated wire protocol version.</param>
-    /// <param name="generatorVersion">The source-generator version.</param>
-    internal SharpLinkGeneratedAssemblyManifestAttribute(
-        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicParameterlessConstructor)]
-        Type manifestType,
-        int apiVersion,
-        int protocolVersion,
-        string generatorVersion)
-        : this(manifestType)
-    {
-        ApiVersion = apiVersion;
-        ProtocolVersion = protocolVersion;
-        GeneratorVersion = generatorVersion ?? throw new ArgumentNullException(nameof(generatorVersion));
-    }
-
-    /// <summary>Creates a self-describing manifest locator with an exact generated ABI identity.</summary>
-    /// <param name="manifestType">A generated manifest type with a public parameterless constructor.</param>
-    /// <param name="apiVersion">The generated API version.</param>
-    /// <param name="protocolVersion">The generated wire protocol version.</param>
-    /// <param name="generatorVersion">The source-generator version.</param>
-    /// <param name="abiIdentity">The exact generated ABI identity within the API version.</param>
+    /// <summary>Declares the exact generated ABI and schema format for this assembly.</summary>
     public SharpLinkGeneratedAssemblyManifestAttribute(
         [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicParameterlessConstructor)]
         Type manifestType,
         int apiVersion,
         int protocolVersion,
         string generatorVersion,
-        string abiIdentity)
-        : this(manifestType, apiVersion, protocolVersion, generatorVersion)
+        string abiIdentity,
+        int schemaVersion)
     {
+        ManifestType = manifestType ?? throw new ArgumentNullException(nameof(manifestType));
+        ApiVersion = apiVersion;
+        ProtocolVersion = protocolVersion;
+        GeneratorVersion = generatorVersion ?? throw new ArgumentNullException(nameof(generatorVersion));
         AbiIdentity = abiIdentity ?? throw new ArgumentNullException(nameof(abiIdentity));
+        SchemaVersion = schemaVersion;
     }
+
+    /// <summary>Gets the declared schema format. Missing stamps are rejected before activation.</summary>
+    public int SchemaVersion { get; }
 
     /// <summary>Gets the generated manifest implementation type.</summary>
     [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicParameterlessConstructor)]
@@ -164,13 +140,22 @@ public interface ISharpLinkGeneratedAssemblyManifest
 public static class SharpLinkGeneratedManifestVersions
 {
     /// <summary>Generated contract ABI with automatic route binding and opt-in schema manifests.</summary>
-    public const int Api = 6;
+    public const int Api = GeneratedContractVersion.Api;
 
     /// <summary>Exact generator ABI identity, checked before manifest construction.</summary>
-    public const string AbiIdentity = "sharplink-4.0-api6-route64-schema-v1";
+    public const string AbiIdentity = GeneratedContractVersion.AbiIdentity;
 
     /// <summary>Protocol version of the generated contract.</summary>
-    public const int Protocol = 3;
+    public const int Protocol = GeneratedContractVersion.Protocol;
+
+    /// <summary>Current protocol minor version advertised in Hello.</summary>
+    public const ushort ProtocolMinor = GeneratedContractVersion.MinorVersion;
+
+    /// <summary>Lowest supported protocol minor version.</summary>
+    public const ushort MinimumCompatibleMinor = GeneratedContractVersion.MinimumCompatibleMinorVersion;
+
+    /// <summary>Format of the discoverable schema carried by a generated manifest.</summary>
+    public const int Schema = GeneratedContractVersion.Schema;
 }
 
 /// <summary>
