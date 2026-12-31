@@ -1,0 +1,58 @@
+using SharpLink.UnitTests.Runtime;
+
+namespace SharpLink.IntegrationTests;
+
+public sealed partial class NodeV5Tests
+{
+    [Test]
+    public async Task TargetWithoutRequiredContractsStillNeedsAnInvocableDirection()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var token = guard.Token;
+        var pipe = "n5-eligibility-" + Guid.NewGuid().ToString("N");
+        var connected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var server = SharpLinkNode.CreateBuilder().ListenPipe("api", pipe).ListenPipe("disabled", pipe + "-out")
+            .AllowAnonymous("api", "disabled").OutboundOnly("disabled")
+            .OnPeerConnected(peer =>
+            {
+                if (peer.EndpointName == "disabled") connected.TrySetResult();
+                return default;
+            }).Build();
+        await using var registration = await server.CreateServiceAsync<INodeV5Counter>(new Counter(2), Expose.On("api"), token);
+        await using var client = SharpLinkNode.CreateBuilder().DialPipe("hub", pipe).DialPipe("disabled", pipe + "-out")
+            .AllowAnonymous("hub", "disabled").Build();
+        await Task.WhenAll(server.StartAsync(token), client.StartAsync(token));
+        await using var target = await client.CreateTargetAsync("target", new(["hub"]), token);
+        await target.WaitForReadyAsync(TimeSpan.FromSeconds(5), token);
+        var next = target.ReplaceAsync(new(["disabled"]), TimeSpan.FromSeconds(1), cancellationToken: token).AsTask();
+        await connected.Task.WaitAsync(token);
+        await ExpectAsync<TimeoutException>(() => next, _ => true);
+        Check(target.Revision == 1 && target.Status.IsReady && await target.GetProxy<INodeV5Counter>().Add(40, token) == 42,
+            "A receive-only replacement displaced the healthy target.");
+    }
+
+    [Test]
+    public async Task AResolverIgnoringCancellationCannotExceedTheBudgetOrPublishALateResult()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = guard.Token;
+        var clock = new ManualTimeProvider();
+        await using var node = SharpLinkNode.CreateBuilder().ConfigureRuntime(b => b.UseTimeProvider(clock)).Build();
+        await node.StartAsync(token);
+        await using var target = await node.CreateTargetAsync("offline", new([]), token);
+        var started = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<NodeTargetResolution>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var refresh = target.RefreshAsync(ct =>
+        {
+            started.TrySetResult(ct);
+            return new(release.Task);
+        }, TimeSpan.FromMinutes(1), token).AsTask();
+        var resolverToken = await started.Task.WaitAsync(token);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await ExpectAsync<TimeoutException>(() => refresh.WaitAsync(token), _ => resolverToken.IsCancellationRequested);
+        release.SetResult(new(42, new([])));
+        var receipt = await target.RefreshAsync(_ => ValueTask.FromResult(new NodeTargetResolution(1, new([]))),
+            TimeSpan.FromSeconds(1), token);
+        Check(receipt != null && target.Revision == 2, "Late resolution superseded a valid result.");
+    }
+}

@@ -12,7 +12,7 @@ namespace SharpLink.Cli;
 internal static partial class Program
 {
     private static async Task RunConnectedAsync(
-        ISharpLinkSchemaPeer client, Options options, TextWriter output, TextWriter error, CancellationToken ct)
+        ISharpLinkSchemaPeer client, Options options, TextWriter output, TextWriter error, CancellationToken ct, CancellationToken caller)
     {
         if (long.TryParse(options.Contract, NumberStyles.AllowLeadingSign,
             CultureInfo.InvariantCulture, out var id) && id != 0 && !options.Assembly)
@@ -69,7 +69,7 @@ internal static partial class Program
                 await error.WriteLineAsync($"Contract {document.Entry.ContractId} owner {document.Entry.AssemblyHash}");
             if (options.Command == "call")
             {
-                await InvokeAsync(SharpLinkDynamicClient.Create(client, document), options, output, error, ct);
+                await InvokeAsync(SharpLinkDynamicClient.Create(client, document), options, output, error, ct, caller);
                 return;
             }
             var schema = Decode(document);
@@ -98,7 +98,7 @@ internal static partial class Program
     }
 
     private static async Task InvokeAsync(
-        SharpLinkDynamicClient client, Options options, TextWriter output, TextWriter error, CancellationToken ct)
+        SharpLinkDynamicClient client, Options options, TextWriter output, TextWriter error, CancellationToken ct, CancellationToken caller)
     {
         if (options.PortableOnly)
             SharpLinkPortableWireProfile.Validate(client.Schema);
@@ -156,7 +156,7 @@ internal static partial class Program
         }
         catch (Exception failure)
         {
-            exit = ExitCode(failure, CancellationToken.None);
+            exit = ExitCode(failure, caller);
             throw;
         }
         finally
@@ -165,7 +165,8 @@ internal static partial class Program
             var status = exit switch
             {
                 0 => "ok",
-                6 => "cancelled",
+                6 => "timeout",
+                130 => "cancelled",
                 _ => "error"
             };
             await output.WriteLineAsync($$$"""{"type":"terminal","count":{{{count.ToString(CultureInfo.InvariantCulture)}}},"status":"{{{status}}}"}""");

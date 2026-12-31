@@ -467,7 +467,6 @@ public sealed partial class PeerSession
             Interlocked.Add(ref _buffered, -bytes);
             try { if (lease != null) await lease.DisposeAsync().ConfigureAwait(false); }
             catch (Exception ex) { System.Diagnostics.Trace.TraceError("Service release failed: {0}", ex); }
-            if (lease != null) NodeTelemetry.Lease(-1);
             // The writer owns an independent response copy. Keep the physical
             // call registered until flush, but never charge a completed service
             // and a released scope for time waiting on the transport.

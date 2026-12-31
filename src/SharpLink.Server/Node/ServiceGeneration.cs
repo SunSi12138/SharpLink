@@ -241,6 +241,11 @@ internal sealed class RpcServiceCall<T>(SharpLinkNode node, ServiceGeneration se
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         try { if (_activated != null) await _activated.DisposeAsync().ConfigureAwait(false); }
-        finally { pipeline.Leave(stream); node.Return(service, Method.Descriptor.MethodId, identity, tenant, session, stream, this); }
+        finally
+        {
+            pipeline.Leave(stream);
+            node.Return(service, Method.Descriptor.MethodId, identity, tenant, session, stream, this);
+            NodeTelemetry.Lease(-1);
+        }
     }
 }

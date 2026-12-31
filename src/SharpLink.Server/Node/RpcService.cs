@@ -94,6 +94,7 @@ public sealed class RpcService<T> : RpcRegistration where T : class, IService
         token.ThrowIfCancellationRequested();
         var lease = await Node.AcquireAsync<T>(this, endpoint, context.Authentication, context.SessionId, 0, methodId, null, token, cancellation)
             .ConfigureAwait(false);
+        NodeTelemetry.Lease(1);
         try
         {
             await lease.ActivateAsync(context.SessionId).ConfigureAwait(false);

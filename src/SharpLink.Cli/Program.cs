@@ -74,7 +74,7 @@ internal static partial class Program
                 await node.StartAsync(timeout.Token);
                 await using var session = await node.OpenSessionAsync("target", timeout.Token);
                 connecting = false;
-                await RunConnectedAsync(session, options, output, error, timeout.Token);
+                await RunConnectedAsync(session, options, output, error, timeout.Token, cancellationToken);
             }
             return 0;
         }

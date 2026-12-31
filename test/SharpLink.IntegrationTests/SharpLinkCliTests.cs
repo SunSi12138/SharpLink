@@ -35,8 +35,18 @@ public sealed class CliCalculator : ICliCalculator
         return offset;
     }
 
+    internal TaskCompletionSource? Paused { get; init; }
+
     public IAsyncEnumerable<int> RepeatAsync(IAsyncEnumerable<int> rows, CancellationToken cancellationToken)
-        => rows;
+        => Paused == null ? rows : HoldAfterPrefix(rows, cancellationToken);
+
+    private async IAsyncEnumerable<int> HoldAfterPrefix(IAsyncEnumerable<int> rows,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        await foreach (var row in rows.WithCancellation(cancellationToken)) yield return row;
+        Paused!.TrySetResult();
+        await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+    }
 }
 
 public sealed class CliProduct
@@ -257,6 +267,37 @@ public sealed class SharpLinkCliTests
         {
             folder.Delete(recursive: true);
         }
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task StreamTerminalMatchesTheDeadlineOrUserInterruptExitCode(bool interrupt)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var token = guard.Token;
+        var paused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var server = SharpLinkNode.CreateBuilder().ListenTcp("cli", IPAddress.Loopback, 0)
+            .AllowDiscovery("cli").AllowAnonymous("cli").Build();
+        await using var service = await server.CreateServiceAsync<ICliCalculator>(
+            new CliCalculator { Paused = paused }, Expose.On("cli"), token);
+        await server.StartAsync(token);
+        using var caller = new CancellationTokenSource();
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var run = CliProgram.RunAsync(["call", server.GetLocalEndPoint("cli")!.ToString()!,
+            typeof(ICliCalculator).FullName!, "RepeatAsync", "--streams", """{"rows":[17]}""",
+            "--timeout", interrupt ? "15" : "3"], output, error, caller.Token);
+        await paused.Task.WaitAsync(token);
+        if (interrupt) await caller.CancelAsync();
+        Check(await run.WaitAsync(token) == (interrupt ? 130 : 6));
+        Check(error.ToString().StartsWith(interrupt ? "Cancelled." : "Timed out.", StringComparison.Ordinal));
+        var lines = output.ToString().Trim().ReplaceLineEndings("\n").Split('\n');
+        Check(lines.Length == 2 && lines[0] == """{"type":"item","seq":0,"data":17}""");
+        using var terminal = JsonDocument.Parse(lines[1]);
+        Check(terminal.RootElement.GetProperty("type").GetString() == "terminal" &&
+            terminal.RootElement.GetProperty("count").GetInt32() == 1 &&
+            terminal.RootElement.GetProperty("status").GetString() == (interrupt ? "cancelled" : "timeout"));
     }
 
     [Test]

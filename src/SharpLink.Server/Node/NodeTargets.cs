@@ -151,8 +151,8 @@ public sealed class RpcTarget : IAsyncDisposable
         {
             while (!Status.IsReady)
             {
-                if (Removed != null || _node.State != NodeState.Running) throw PeerSession.Unavailable();
-                await Task.Delay(TimeSpan.FromMilliseconds(10), _node.Clock, linked.Token).ConfigureAwait(false);
+                var changed = _node.ConnectionChanges(this);
+                if (!Status.IsReady) await changed.WaitAsync(linked.Token).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (limit.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
@@ -176,11 +176,34 @@ public sealed class RpcTarget : IAsyncDisposable
         TimeSpan timeout, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(resolver);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
+        cancellationToken.ThrowIfCancellationRequested();
         var revision = Revision;
-        var snapshot = await resolver(cancellationToken).ConfigureAwait(false);
-        if (snapshot.Revision <= Volatile.Read(ref SourceRevision)) return null;
-        return await ReplaceCoreAsync(snapshot.Options, timeout, revision, snapshot.Revision, snapshot.ExpiresAt, cancellationToken)
-            .ConfigureAwait(false);
+        var deadline = RpcDeadline.Create(timeout, _node.Clock);
+        using var limit = new CancellationTokenSource(timeout, _node.Clock);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(limit.Token, cancellationToken);
+        var token = linked.Token;
+        // Even a synchronous resolver can block. Only this observer can publish
+        // its result, and the candidate gets the remainder of the same budget.
+        var pending = Task.Run(async () => await resolver(token).ConfigureAwait(false), token);
+        try
+        {
+            var snapshot = await pending.WaitAsync(token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            if (snapshot.Revision <= Volatile.Read(ref SourceRevision)) return null;
+            var remaining = deadline.GetRemaining(_node.Clock);
+            if (remaining == TimeSpan.Zero) throw new TimeoutException("Target refresh timed out.");
+            return await ReplaceCoreAsync(snapshot.Options, remaining, revision, snapshot.Revision, snapshot.ExpiresAt, token)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (limit.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        { throw new TimeoutException("Target refresh timed out."); }
+        finally
+        {
+            if (!pending.IsCompletedSuccessfully)
+                _ = pending.ContinueWith(static t => { _ = t.Exception; }, CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
     }
 
     private async ValueTask<ChangeReceipt> ReplaceCoreAsync(NodeTargetOptions options, TimeSpan timeout, long revision,
@@ -225,7 +248,7 @@ internal sealed class TargetSet(SharpLinkNode node, NodeTargetOptions options, C
     }
 
     private bool Eligible(PeerSession session)
-        => session.IsActive && (options.PeerId == null || session.PeerId == options.PeerId) &&
+        => session.IsActive && session.CanInvoke && (options.PeerId == null || session.PeerId == options.PeerId) &&
            (options.PeerId == null && options.TenantId == null || session.Authentication?.TenantId == options.TenantId) &&
            (options.RequiredScope == null || session.Authentication?.HasScope(options.RequiredScope) == true);
 
