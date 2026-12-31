@@ -16,7 +16,7 @@ scheduler = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(scheduler)
 SHA = "a" * 40
 TOOL = "b" * 40
-BASELINE = "c" * 40
+BASELINE = scheduler.BASELINE
 
 
 class SchedulerTests(unittest.TestCase):
@@ -61,6 +61,8 @@ class SchedulerTests(unittest.TestCase):
             "linux:" + s["id"] for s in self.plans["linux"]["shards"][:6]))["selected"]))
 
     def test_nonimmutable_refs_run_ids_and_parallelism_are_rejected(self):
+        with self.assertRaisesRegex(ValueError, "v3.3.0"):
+            scheduler.schedule(self.plans, "plan-only", "", False, "c" * 40, TOOL, "123", "1", 1)
         for bad in ("main", "abc123", "A" * 40, SHA + "\n"):
             with self.assertRaises(ValueError):
                 scheduler.sha(bad)

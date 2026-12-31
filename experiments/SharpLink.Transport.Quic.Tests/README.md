@@ -99,7 +99,7 @@ python3 -B "$project/run-netem.py" --dll "$dll" --scenario lanes --mode p99 --ro
 
 ### 在同一运行器比较两次构建
 
-选择工作流的 `quic-compare`，填写基线 `source_sha`（`dev` 或 `main` 的完整第一父链提交）及 2、4 或 6 轮。两次构建均须提供相同工作负载、时钟和服务端收据格式。脚本用 `--scenario builds --baseline-dll <基线探针>` 为每种连接方式分别配对，交替基线与候选的顺序。在同机两端使用同一构建，每轮重新启动，核对密码套件并输出两组二进制摘要。
+选择工作流的 `quic-compare`，填写基线 `source_sha`（只允许 v3.3.0 固定提交 `a21e0a4ef2da74cc54bdf19fa9ed173e3b34b867`）及 2、4 或 6 轮。两次构建均须提供相同工作负载、时钟和服务端收据格式。脚本用 `--scenario builds --baseline-dll <基线探针>` 为每种连接方式分别配对，交替基线与候选的顺序。在同机两端使用同一构建，每轮重新启动，核对密码套件并输出两组二进制摘要。
 
 弱网并发为 16 和 64。另用 `--clean-link` 在无注入的链路上对照并发 4 与 64，仅并发 64 显式测量接收队列溢出。所有组均关闭虚拟接口卸载。汇总比值均为同轮候选除以基线，包括两端进程合计的 CPU 和分配。测量覆盖协议、应用代码和探针自身。
 
@@ -111,7 +111,7 @@ python3 -B "$project/run-netem.py" --dll "$dll" --scenario lanes --mode p99 --ro
 
 ### 对照两次构建的独占 QUIC 连接
 
-选择 `quic-dedicated`，将 `source_sha` 设为与候选不同的 `dev` 或 `main` 第一父链完整提交 SHA，`repetitions` 设为 2、4、6 或 8。每档并发（16、64）独立交替执行基线和候选，奇数轮基线先行，偶数轮候选先行。同轮两次构建复用方向种子，双向各延迟 20 ms、丢包 0.1%。
+选择 `quic-dedicated`，将 `source_sha` 设为v3.3.0 的固定提交 SHA，`repetitions` 设为 2、4、6 或 8。每档并发（16、64）独立交替执行基线和候选，奇数轮基线先行，偶数轮候选先行。同轮两次构建复用方向种子，双向各延迟 20 ms、丢包 0.1%。
 
 直接调用脚本时使用 `--mode p99 --scenario dedicated --baseline-dll <基线探针> --rounds 4 --concurrency 16`，另用新目录测并发 64。两版普通客户端均须沿用连接池默认的串行建连（`MaxConcurrentInitialConnections=1`）。一个动态选路客户端使用 `quic-split`，两端分别核验 8 个会话各占一条物理连接，流号均为 0。完成首调和 30 次串行预热后测量 3000 次混合调用。每档的 `summary.json` 以 `quic-split:head/quic-split:base` 汇总同轮比值。
 
@@ -189,7 +189,7 @@ python3 "$project/run-netem.py" --dll "$dll" --mode p99 --scenario initial \
 
 ### 固定八并行建连，对照两次构建
 
-在 `quic-initial` 中填写 `source_sha` 即可切换为跨版本对照。基线须为 `dev` 或 `main` 第一父链上的完整提交 SHA，且与候选不同。`repetitions` 仍为 8。工作流以两次构建各自的探针和依赖运行 `--scenario openings --baseline-dll <基线探针>`，输出到 `openings-64`。留空 `source_sha` 时沿用上面的单版本对照。
+在 `quic-initial` 中填写 `source_sha` 即可切换为跨版本对照。基线须为 v3.3.0 的固定提交 SHA，候选为 5.0。探针形态不一致时标为不支持，不替换基线。`repetitions` 仍为 8。工作流以两次构建各自的探针和依赖运行 `--scenario openings --baseline-dll <基线探针>`，输出到 `openings-64`。留空 `source_sha` 时沿用上面的单版本对照。
 
 两版都固定 8 条 QUIC 物理连接、初始建连并行上限 8 和业务并发 64，仅测 `quic:8:8:8` 和 `quic:64:8:8`。双向各延迟 20 ms、丢包 0.1%，首调后不预热，直接测量 3000 次混合调用。每轮同一拓扑的 `:base` 和 `:head` 相邻并复用方向种子，逐轮对调两版先后，每两轮交换拓扑顺序。四组在每个位置各运行两次。比值按拓扑和轮次取候选除以基线。两版均核验建连批次、分段时钟和混跑收据，每组开始前和结束后按版本核验探针路径及同目录的全部 `SharpLink*.dll` 摘要。清单的 `identicalBinaries` 表示两版这些文件是否全部相同。
 

@@ -8,11 +8,13 @@ import platform
 import shutil
 import subprocess
 import tempfile
-from xml.etree import ElementTree
+import sys
 
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
+sys.path.insert(0, str(HERE.parent))
+from baseline import resolve
 PROJECT = Path("test/SharpLink.LoadTest")
 
 # unshare must succeed before either network command can run. The namespace
@@ -32,9 +34,8 @@ exec /usr/bin/setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups \
 
 
 def snapshot(revision, tree, baseline):
-    sha = subprocess.check_output(
-        ["git", "rev-parse", "--verify", "--end-of-options", revision + "^{commit}"],
-        cwd=ROOT, text=True).strip()
+    identity = resolve(revision, baseline, ROOT)
+    sha = identity["commit"]
     tree.mkdir()
     with tempfile.TemporaryFile() as archive:
         subprocess.run(["git", "archive", sha, "Directory.Build.props", "Directory.Packages.props",
@@ -42,10 +43,6 @@ def snapshot(revision, tree, baseline):
                        cwd=ROOT, stdout=archive, check=True)
         archive.seek(0)
         subprocess.run(["tar", "-xf", "-"], cwd=tree, stdin=archive, check=True)
-    version = ElementTree.parse(tree / "Directory.Build.props").findtext(".//VersionPrefix", "")
-    if not (version == "3.3.0" if baseline else version.startswith("4.")):
-        raise ValueError(f"Unexpected SharpLink version {version} for {revision}")
-
     # Give the unchanged LoadTest project a second entry point in the temporary export only.
     project = tree / PROJECT
     (project / "ColdStart.cs").write_text(
@@ -53,7 +50,7 @@ def snapshot(revision, tree, baseline):
     (project / "Directory.Build.targets").write_text(
         "<Project><PropertyGroup><StartupObject>SharpLink.LoadTest.ColdStart</StartupObject>"
         "</PropertyGroup></Project>")
-    return {"commit": sha, "version": version}
+    return identity
 
 
 def main():
@@ -92,6 +89,8 @@ def main():
                             "-p:EnableSourceControlManagerQueries=false", "-p:ContinuousIntegrationBuild=false"],
                            cwd=tree, check=True)
             workers.append(tree / PROJECT / "bin/Release/net10.0/SharpLink.LoadTest.dll")
+        if report["baseline"]["sdk"] != report["candidate"]["sdk"]:
+            raise ValueError("The compared revisions require the same SDK")
         for delay in (0, 10, 20):
             result = subprocess.check_output([
                 "sudo", "-n", "--", "/usr/bin/unshare", "--net", "--", "/bin/sh", "-ec", SETUP,

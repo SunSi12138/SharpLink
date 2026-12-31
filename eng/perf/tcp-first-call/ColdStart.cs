@@ -17,12 +17,21 @@ internal static class ColdStart
 
     public static async Task Main()
     {
+#if BASELINE
         var builder = SharpLinkServerBuilder.Create()
             .ReplaceService<ILoadTestService>(new LoadTestService())
             .UseTcp(0, IPAddress.Loopback);
         var port = ((IPEndPoint)builder.Transport!.LocalEndPoint!).Port;
         await using var server = builder.Build();
         await server.StartAsync();
+#else
+        await using var server = SharpLinkNode.CreateBuilder().ListenTcp("server", IPAddress.Loopback, 0)
+            .AllowAnonymous("server").Build();
+        await using var service = await server.CreateServiceAsync<ILoadTestService>(
+            new LoadTestService(), Expose.On("server"));
+        await server.StartAsync();
+        var port = ((IPEndPoint)server.GetLocalEndPoint("server")!).Port;
+#endif
         Console.WriteLine(Environment.Version);
 
         var sequence = 0;
@@ -39,13 +48,6 @@ internal static class ColdStart
         if (mode != "prepare")
             throw new ArgumentException(mode);
         var builder = SharpClientBuilder.Create();
-#else
-        var builder = SharpLinkClientBuilder.Create().DisableImplicitContractBinding();
-        if (mode == "declared")
-            builder.RequireContract<ILoadTestService>();
-        else if (mode != "undeclared")
-            throw new ArgumentException(mode);
-#endif
         await using var client = builder.UseTcp("127.0.0.1", port)
             .UseConnectionPool(options => { options.MinConnections = 1; options.MaxConnections = 1; })
             .UseRequestTimeout(Timeout)
@@ -54,8 +56,17 @@ internal static class ColdStart
         var start = Stopwatch.GetTimestamp();
         await client.ConnectAsync(guard.Token);
         var proxy = client.CreateProxy<ILoadTestService>();
-#if BASELINE
         await proxy.PrepareAsync(Timeout, guard.Token);
+#else
+        if (mode is not ("declared" or "undeclared")) throw new ArgumentException(mode);
+        await using var client = SharpLinkNode.CreateBuilder().DialTcp("server", "127.0.0.1", port)
+            .AllowAnonymous("server").Build();
+        using var guard = new CancellationTokenSource(Timeout);
+        await client.StartAsync(guard.Token);
+        var start = Stopwatch.GetTimestamp();
+        var peer = await client.ConnectAsync("server", guard.Token);
+        var proxy = peer.CreateProxy<ILoadTestService>();
+        if (mode == "declared") await proxy.PrepareAsync(Timeout, guard.Token);
 #endif
         var sum = await proxy.Service.AddAsync(sequence, 17);
         var elapsed = Stopwatch.GetElapsedTime(start);

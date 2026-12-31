@@ -1,5 +1,7 @@
 # Deterministic allocation gate
 
+5.0 仅以 v3.3.0 为性能对照。见[同机工作量、原始样本与复核规则](v5/README.md)。
+
 Issue #251 adds a hard managed-allocation regression gate for a small set of steady-state hot paths. The gate is intentionally not a throughput benchmark: it measures process-wide managed allocation with `GC.GetTotalAllocatedBytes(precise: true)` after warmup and enforces checked-in absolute budgets.
 
 ## Covered cases
@@ -112,7 +114,7 @@ python3 eng/feature-matrix.py --mode performance --output artifacts/perf/feature
 | `tls13-bulk` | 同样的认证和运行配置，在并发 1、16 下发送 4、16、64 KiB 的 `Memory<byte>`，返回 `Int32` | 每个进程预热 4,096 次、测量 8,192 次。两种配置的批量请求客户端发送队列上限均为 8 MiB，可容纳 64 个 64 KiB 请求及帧头。分别校验载荷长度、首尾标记、服务调用数和双向明文字节量。 |
 | `quic` | [独立 QUIC 实验](../../experiments/SharpLink.Transport.Quic.Tests/README.md)与 TCP + TLS 1.3 | 先在 .NET 10 和 11 上检查互操作和断连隔离。然后在相同延迟和丢包配置下，分别比较单会话和三会话的混跑 P99。建议使用偶数轮交替执行顺序。 |
 
-为 `tls13` 或 `tls13-bulk` 指定 `source_sha` 时，工作流会交替两个版本的执行顺序，核对每组的请求及响应明文总字节数。基线须在 `dev` 或 `main` 第一父链上并支持相应的基准。`tls13` 配对可选 2 至 5 轮，`tls13-bulk` 配对可选 2 或 4 轮。单独测一个尺寸可在 `eng/run-tls13-matrix.py` 命令上加 `--payload-kib 16`，每个尺寸使用独立输出目录。
+为 `tls13` 或 `tls13-bulk` 指定 `source_sha` 时，工作流会交替两个版本的执行顺序，核对每组的请求及响应明文总字节数。基线只允许 v3.3.0 的固定提交，且两边的探针须支持相同工作负载。`tls13` 配对可选 2 至 5 轮，`tls13-bulk` 配对可选 2 或 4 轮。单独测一个尺寸可在 `eng/run-tls13-matrix.py` 命令上加 `--payload-kib 16`，每个尺寸使用独立输出目录。
 
 TLS 计时进程在预热和分配采样数组后开始统计，到本轮 RPC 逻辑完成为止。每调用分配量包含客户端、服务端、运行时和测试任务的托管分配，不含握手、结束后的排空检查与原生内存。
 
@@ -124,7 +126,7 @@ QUIC 的 `quic-1` 目录记录两端各一条物理连接的对照。`quic-3` �
 
 手动运行 [Performance Matrix Smoke](../../.github/workflows/performance-evidence.yml) 时，默认 `smoke` 沿用原矩阵。
 选择 `allocation` 并保留 `repetitions=1`，可按受测提交的清单顺序运行 Linux 支持的全部分配组合。
-`source_sha` 留空测量所选分支或标签的工作流提交。复测历史版本时从 `dev` 或 `main` 发起，填写本库这两条分支第一父链上的完整小写提交 SHA。
+`source_sha` 留空测量所选分支或标签的工作流提交。单版分配任务只测当前工作流提交。
 该版本须具备功能矩阵及批次校验器。可在干净的 Linux 工作树根目录完成上面的 Release 构建后复现：
 
 ```bash
@@ -192,7 +194,7 @@ python3 eng/perf/tcp-first-call/run.py --baseline v3.3.0 --candidate HEAD \
   --rounds 24 --output artifacts/performance/tcp-first-call/results.json
 ~~~
 
-两个引用都可换成本地提交。工具核对版本和 `LoadTestService.cs` 的一致性，在临时源码副本中为原有 LoadTest 增加计时入口，分别构建 Release net10.0。未提交的产品改动不会进入构建。结果只覆盖 .NET 10 JIT 下的 TCP 新连接，不能外推至进程启动、.NET 11、NativeAOT 或稳态吞吐。
+基线的标签、版本和提交必须同时匹配。候选只允许 5.0。工具核对版本和 `LoadTestService.cs` 的一致性，在临时源码副本中为原有 LoadTest 增加计时入口，分别构建 Release net10.0。未提交的产品改动不会进入构建。结果只覆盖 .NET 10 JIT 下的 TCP 新连接，不能外推至进程启动、.NET 11、NativeAOT 或稳态吞吐。
 
 每档单独创建匿名网络命名空间，只启用其中的 `lo`，依次使用无整形、每向 10 ms、每向 20 ms。往返额外延迟约为 0、20、40 ms。提权范围仅含网络隔离和配置，随后放弃权限再启动采集器和 .NET 进程。每档超时 300 秒，最后一个进程退出后内核回收该命名空间及队列。配置失败时直接退出。每档另记录 5 次 TCP 建连耗时，便于核对延迟是否生效。
 
@@ -201,7 +203,7 @@ python3 eng/perf/tcp-first-call/run.py --baseline v3.3.0 --candidate HEAD \
 | 路径 | 绑定方式 |
 | --- | --- |
 | `prepare` | 3.3.0 显式调用 `PrepareAsync` |
-| `declared` | 4.x 关闭隐式握手声明，通过 `RequireContract` 在建连时绑定 |
-| `undeclared` | 4.x 同样关闭隐式握手声明，首次调用时按需绑定 |
+| `declared` | 5.0 Node 建连后显式调用 `PrepareAsync` |
+| `undeclared` | 5.0 Node 首次调用时按需绑定 |
 
-每档先预热 6 轮，再按三条路径的全部 6 种排列循环。正式轮数须为 6 的倍数，范围 6 到 120。每轮的顺序和三次原始毫秒数保存在 `profiles[].rounds`。报告同时给出各路径中位数，以及先逐轮相减再取中位数的 `median_paired_difference_ms`。例如 `prepare_minus_declared` 为正表示握手声明节省了时间，可与该档实测 TCP 建连耗时对照。该测量没有预设加速通过线，重复运行需选新的输出文件。
+每档先预热 6 轮，再按三条路径的全部 6 种排列循环。正式轮数须为 6 的倍数，范围 6 到 120。每轮的顺序和三次原始毫秒数保存在 `profiles[].rounds`。报告同时给出各路径中位数，以及先逐轮相减再取中位数的 `median_paired_difference_ms`。例如 `prepare_minus_declared` 为正表示5.0 显式绑定路径耗时更短，可与该档实测 TCP 建连耗时对照。该测量没有预设加速通过线，重复运行需选新的输出文件。
