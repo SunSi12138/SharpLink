@@ -201,7 +201,8 @@ public sealed partial class NodeV5Tests
     public async Task GenerationBindSuffixIsCanonicalAndMalformedSelectorsNeverBecomeDefaultBindings()
     {
         var method = new SharpLinkGeneratedMethodDescriptor("M", "", "", "",
-            new(1, 2, RpcMethodKind.Unary, true, false, false, null)) { SignatureHash = 3 };
+            new(1, 2, RpcMethodKind.Unary, true, false, false, null))
+        { SignatureHash = 3 };
         const string prefix = "0100000000000000000000000000000000000000000000000100000002000000000000000300000000000000";
         Check(Convert.ToHexString(new ContractView(1, default, [method]).Encode()) == prefix, "Default Bind vector changed.");
         var generation = new RpcGenerationId(Guid.Parse("00112233-4455-6677-8899-aabbccddeeff"),
