@@ -174,10 +174,16 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
     {
         if (failure == null && metadata is not { Count: > 0 })
         {
-            var result = new byte[payload.Length + 8];
+            var result = GC.AllocateUninitializedArray<byte>(checked(payload.Length + 8));
+            result.AsSpan(0, 8).Clear();
             payload.Span.CopyTo(result.AsSpan(8));
             return result;
         }
+        return EncodeResult(failure, payload, metadata);
+    }
+
+    private static byte[] EncodeResult(Exception? failure, ReadOnlyMemory<byte> payload, SharpLinkMetadata? metadata)
+    {
         return Encode(writer =>
         {
             var status = failure switch

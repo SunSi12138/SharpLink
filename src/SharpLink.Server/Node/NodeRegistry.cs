@@ -154,7 +154,19 @@ public sealed partial class SharpLinkNode
         var items = new Dictionary<long, ServiceGeneration>();
         try
         {
-            foreach (var service in assets.Items[assembly].Manifest.Services)
+            var generated = assets.Items[assembly].Manifest.Services;
+            // Validate the entire group before preparing any generation. Never
+            // resolve a scoped or transient dependency just to test availability.
+            if (generated.Any(service => service.Dependencies.Count != 0))
+            {
+                var available = _services as IServiceProviderIsService ?? _services.GetService<IServiceProviderIsService>();
+                foreach (var service in generated)
+                    foreach (var dependency in service.Dependencies)
+                        if (_services is NoServices || available?.IsService(dependency) == false)
+                            throw new RpcChangeException(RpcChangeCode.InvalidManifest,
+                                $"Required dependency '{dependency.FullName}' for '{service.ImplementationName}' is not registered.");
+            }
+            foreach (var service in generated)
             {
                 if (!service.ContractType.IsAssignableFrom(service.ImplementationType) || items.ContainsKey(service.ContractId))
                     throw new RpcChangeException(RpcChangeCode.InvalidManifest, "Duplicate or incompatible implementation.");
@@ -301,7 +313,12 @@ public sealed partial class SharpLinkNode
         _retirements.RemoveWhere(task => task.IsCompletedSuccessfully);
         _retirements.Add(retirement.WhenReleased);
         NodeTelemetry.ObserveRetirement(retirement.WhenReleased);
-        foreach (var service in items) service.Retire();
+        _retiringCalls.RemoveAll(counter => counter.Calls == 0);
+        foreach (var service in items)
+        {
+            if (service.Drain.Calls != 0) _retiringCalls.Add(service.Drain);
+            service.Retire();
+        }
         return retirement;
     }
 

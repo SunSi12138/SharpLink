@@ -124,19 +124,16 @@ public sealed partial class PeerSession
             if (request.OwnsPrefix && _compression == null) payload = request.Buffer;
             else
             {
-                payload = new byte[PeerRequest.Prefix + encoded.Length];
+                payload = GC.AllocateUninitializedArray<byte>(checked(PeerRequest.Prefix + encoded.Length));
                 encoded.Span.CopyTo(payload.AsSpan(PeerRequest.Prefix));
             }
             BinaryPrimitives.WriteUInt64LittleEndian(payload, route);
-            // The writer fills in remaining ticks at the point of submission.
+            // Write every prefix byte before the frame can reach the pipe.
+            // The writer refreshes the ticks at submission.
+            BinaryPrimitives.WriteInt64LittleEndian(payload.AsSpan(8), remaining.Ticks);
+            BinaryPrimitives.WriteUInt16LittleEndian(payload.AsSpan(16), 0);
         }
-        else payload = PeerFrame.Encode(w =>
-        {
-            w.Write(route);
-            w.Write(remaining.Ticks);
-            PeerFrame.WriteMetadata(w, metadata);
-            w.Write(encoded.Span);
-        });
+        else payload = EncodeWithMetadata(route, remaining, metadata, encoded);
         lock (_send)
         {
             token.ThrowIfCancellationRequested();
@@ -164,6 +161,15 @@ public sealed partial class PeerSession
             }
         }
     }
+
+    private static byte[] EncodeWithMetadata(ulong route, TimeSpan remaining, SharpLinkMetadata metadata,
+        ReadOnlyMemory<byte> encoded) => PeerFrame.Encode(w =>
+    {
+        w.Write(route);
+        w.Write(remaining.Ticks);
+        PeerFrame.WriteMetadata(w, metadata);
+        w.Write(encoded.Span);
+    });
 
     private async Task UploadAsync(PeerCall call, IRpcClientStreamWriter? streams)
     {
@@ -441,14 +447,24 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
     private static SharpLinkException DeniedMethod()
         => new(SharpLinkErrorCode.AuthorizationDenied, "The method is outside the permitted view.");
 
-    private async ValueTask<RouteSelection> ChooseAsync(long method, RpcDeadline deadline, CancellationToken token)
+    private ValueTask<RouteSelection> ChooseAsync(long method, RpcDeadline deadline, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (_fixedSession != null && Volatile.Read(ref _routes) is [{ Retired: false } single] published &&
+            _fixedSession.IsActive)
+        {
+            if (!single.Routes.ContainsKey(method)) throw DeniedMethod();
+            return new(new RouteSelection(single, null, published));
+        }
+        return ChooseFromPoolAsync(method, deadline, token);
+    }
+
+    private async ValueTask<RouteSelection> ChooseFromPoolAsync(long method, RpcDeadline deadline, CancellationToken token)
     {
         while (true)
         {
             token.ThrowIfCancellationRequested();
             var published = Volatile.Read(ref _routes);
-            if (_fixedSession != null && published is [{ Retired: false } single] && _fixedSession.IsActive)
-                return single.Routes.ContainsKey(method) ? new(single, null, published) : throw DeniedMethod();
             var current = snapshot();
             var active = published.Where(x => !x.Retired && current.Contains(x.Session)).ToArray();
             var ready = active.Where(x => x.Routes.ContainsKey(method)).ToArray();
@@ -501,7 +517,8 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
         try
         {
             codec.Serialize(request, writer);
-            var bytes = new byte[checked(PeerRequest.Prefix + writer.WrittenCount)];
+            var bytes = GC.AllocateUninitializedArray<byte>(checked(PeerRequest.Prefix + writer.WrittenCount));
+            bytes.AsSpan(0, PeerRequest.Prefix).Clear();
             writer.WrittenSpan.CopyTo(bytes.AsSpan(PeerRequest.Prefix));
             return new(bytes);
         }

@@ -143,6 +143,7 @@ internal sealed partial class PeerChannel
             : chain.InvokeAsync<TRequest, TResponse, Terminal<TRequest, TResponse>>(request, context, terminal);
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<TResponse> ScalarAsync<TRequest, TResponse, TStreams>(RpcMethodDescriptor method, RpcDeadline deadline,
         TRequest request, IRpcCodec<TRequest> codec, IRpcCodec<TResponse>? response, TStreams streams,
         SharpLinkMetadata? metadata, CancellationToken token) where TStreams : struct, IRpcClientStreamWriter
@@ -156,30 +157,12 @@ internal sealed partial class PeerChannel
         try
         {
             if (pipeline.Chain?.AppliesTo(method) != true)
-                return await Send(request, metadata).ConfigureAwait(false);
+                return await SendScalarAsync(method, deadline, request, codec, response, streams, metadata,
+                    token, pipeline, trace).ConfigureAwait(false);
 
             budget = new(deadline, Node.Clock, token);
-            var context = new SharpLinkUnaryCallContext(method,
-                new(null, null, metadata, deadline, Node.Clock), budget.Token);
-            if (method.HasClientStreams && pipeline.Chain.HasRequestMessages)
-                streams = streams.WithRequestInterceptors<TStreams>(pipeline.Chain, context);
-            return await budget.RunAsync(() => Intercept<TRequest, TResponse>(pipeline.Chain, request, codec, context, Send))
-                .ConfigureAwait(false);
-
-            async ValueTask<TResponse> Send(TRequest value, SharpLinkMetadata? headers)
-            {
-                budget?.Check();
-                var current = budget?.Token ?? token;
-                var bytes = Serialize(codec, value);
-                if (response == null)
-                {
-                    await NotifyAsync(method, deadline, bytes, method.HasClientStreams ? new TrackedInputs(streams, pipeline) : streams,
-                        headers, current, trace).ConfigureAwait(false);
-                    return default!;
-                }
-                return await InvokeAsync(method, deadline, bytes, response, method.HasClientStreams ? new TrackedInputs(streams, pipeline) : null,
-                    headers, current, trace).ConfigureAwait(false);
-            }
+            return await InterceptScalarAsync(method, deadline, request, codec, response, streams, metadata,
+                pipeline, budget, trace).ConfigureAwait(false);
         }
         catch (Exception error) { failure = error; throw; }
         finally
@@ -187,6 +170,44 @@ internal sealed partial class PeerChannel
             trace?.Complete(failure);
             if (budget == null) pipeline.Leave(method.HasClientStreams);
             else budget.Release(pipeline, method.HasClientStreams, module);
+        }
+    }
+
+    // Keep all closures and interceptor contexts off the unobserved path.
+    private ValueTask<TResponse> InterceptScalarAsync<TRequest, TResponse, TStreams>(RpcMethodDescriptor method,
+        RpcDeadline deadline, TRequest request, IRpcCodec<TRequest> codec, IRpcCodec<TResponse>? response,
+        TStreams streams, SharpLinkMetadata? metadata, NodePipeline pipeline, InterceptorBudget budget,
+        NodeTelemetry.Scope? trace) where TStreams : struct, IRpcClientStreamWriter
+    {
+        var context = new SharpLinkUnaryCallContext(method,
+            new(null, null, metadata, deadline, Node.Clock), budget.Token);
+        if (method.HasClientStreams && pipeline.Chain!.HasRequestMessages)
+            streams = streams.WithRequestInterceptors<TStreams>(pipeline.Chain, context);
+        return budget.RunAsync(() => Intercept<TRequest, TResponse>(pipeline.Chain, request, codec, context, Send));
+
+        ValueTask<TResponse> Send(TRequest value, SharpLinkMetadata? headers)
+        {
+            budget.Check();
+            return SendScalarAsync(method, deadline, value, codec, response, streams, headers, budget.Token, pipeline, trace);
+        }
+    }
+
+    private ValueTask<TResponse> SendScalarAsync<TRequest, TResponse, TStreams>(RpcMethodDescriptor method,
+        RpcDeadline deadline, TRequest value, IRpcCodec<TRequest> codec, IRpcCodec<TResponse>? response,
+        TStreams streams, SharpLinkMetadata? headers, CancellationToken token, NodePipeline pipeline,
+        NodeTelemetry.Scope? trace) where TStreams : struct, IRpcClientStreamWriter
+    {
+        var bytes = Serialize(codec, value);
+        var inputs = method.HasClientStreams ? new TrackedInputs(streams, pipeline) : null;
+        if (response != null)
+            return InvokeAsync(method, deadline, bytes, response, inputs, headers, token, trace);
+        return FinishNotification(NotifyAsync(method, deadline, bytes,
+            inputs is null ? streams : inputs, headers, token, trace));
+
+        static async ValueTask<TResponse> FinishNotification(ValueTask pending)
+        {
+            await pending.ConfigureAwait(false);
+            return default!;
         }
     }
 

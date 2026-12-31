@@ -12,6 +12,9 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
     private readonly Dictionary<string, PeerSession> _sessions = [];
     private readonly HashSet<Task> _workers = [];
     private readonly CancellationTokenSource _stopping = new();
+    // Displaced generations can outlive both the active catalog and the bounded
+    // change history. Keep only their counters until no calls remain.
+    private readonly List<DrainCounter> _retiringCalls = [];
     private readonly Func<PeerSession, ValueTask>[] _observers;
     private readonly bool _ownsRuntime;
     private readonly IServiceProvider _services;
@@ -122,9 +125,11 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
                     _ = BeginStop(TimeSpan.Zero);
                 }
             }
+            List<Exception>? failures = null;
             foreach (var resource in prepared.AsEnumerable().Reverse())
                 try { await resource.DisposeAsync().ConfigureAwait(false); }
-                catch (Exception cleanup) { System.Diagnostics.Trace.TraceError("{0}", cleanup); }
+                catch (Exception cleanup) { (failures ??= [error]).Add(cleanup); }
+            if (failures != null) throw new AggregateException("Node startup and rollback failed.", failures);
             throw;
         }
     }
@@ -314,8 +319,11 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
         PeerSession[] sessions;
         Task[] workers;
         Task[] retirements;
+        DrainCounter[] retiring;
         lock (_gate)
         {
+            retiring = [.. _retiringCalls];
+            _retiringCalls.Clear();
             sessions = [.. _sessions.Values];
             workers = [.. _workers, .. _connecting.Values];
             retirements = [.. _retirements];
@@ -329,6 +337,10 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
         catch (TimeoutException) when (!stopWork.IsFaulted) { }
         finally
         {
+            // Gateway executions have no transport to abort. Signal them and
+            // old native calls through the same admission-time cancellation
+            // sources, leaving their actual cleanup attached to stopWork.
+            foreach (var counter in retiring) counter.RequestCancellation();
             foreach (var session in sessions) session.Abort();
             lock (_gate) if (_state != NodeState.Faulted) _state = NodeState.Stopped;
         }

@@ -1,4 +1,5 @@
 using System.Runtime.Loader;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace SharpLink.IntegrationTests;
 
@@ -91,7 +92,9 @@ public sealed partial class NodeV5Tests
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var ct = timeout.Token;
-        await using var node = SharpLinkNode.CreateBuilder().Gateway("api").AllowAnonymous("api").Build();
+        await using var provider = new ServiceCollection().AddSingleton(TimeProvider.System).BuildServiceProvider();
+        await using var node = SharpLinkNode.CreateBuilder().Gateway("api").AllowAnonymous("api")
+            .UseServiceProvider(provider).Build();
         var load = new AssemblyLoadContext("node-v5-implicit-contract", true);
         try
         {
@@ -128,7 +131,9 @@ public sealed partial class NodeV5Tests
     [NotInParallel]
     public async Task WithdrawalBetweenPreparationAndPublicationRejectsTheWholeServiceGroup()
     {
-        await using var node = SharpLinkNode.CreateBuilder().Gateway("api").AllowAnonymous("api").Build();
+        await using var provider = new ServiceCollection().AddSingleton(TimeProvider.System).BuildServiceProvider();
+        await using var node = SharpLinkNode.CreateBuilder().Gateway("api").AllowAnonymous("api")
+            .UseServiceProvider(provider).Build();
         var load = new AssemblyLoadContext("node-v5-dependency-revision", true);
         try
         {
@@ -152,5 +157,63 @@ public sealed partial class NodeV5Tests
             Check(installed.Revision == 1, "A rejected group poisoned a later installation.");
         }
         finally { load.Unload(); }
+    }
+
+    [Test]
+    [NotInParallel]
+    public async Task GroupChecksConstructorDependenciesBeforeCreateReplaceOrStage()
+    {
+        var load = new AssemblyLoadContext("node-v5-activation-dependency", true);
+        try
+        {
+            var directory = BuildPaths.Output("SharpLink.DynamicServices");
+            load.LoadFromAssemblyPath(Path.Combine(directory, "SharpLink.DynamicPlugin.Contracts.dll"));
+            var assembly = load.LoadFromAssemblyPath(Path.Combine(directory, "SharpLink.DynamicPlugin.Services.dll"));
+            await using var empty = new ServiceCollection().BuildServiceProvider();
+            foreach (var provider in new IServiceProvider?[] { null, empty })
+            {
+                var builder = SharpLinkNode.CreateBuilder().Gateway("api").AllowAnonymous("api");
+                if (provider != null) builder.UseServiceProvider(provider);
+                await using var missing = builder.Build();
+                var result = await missing.TryCreateServiceAsync(assembly, Expose.On("api"));
+                Check(result.Code == RpcChangeCode.InvalidManifest &&
+                    result.Error!.Message.Contains(typeof(TimeProvider).FullName!, StringComparison.Ordinal),
+                    "A group with an unavailable dependency was published.");
+            }
+
+            var availability = new DependencyProbe();
+            await using var node = SharpLinkNode.CreateBuilder().Gateway("api").AllowAnonymous("api")
+                .UseServiceProvider(availability).Build();
+            await using var group = await node.CreateServiceAsync(assembly, Expose.On("api"));
+            await node.StartAsync();
+            var original = group.Primary;
+            var receipt = group.LastChange;
+            availability.Available = false;
+            var replace = await group.TryReplaceServiceAsync(assembly, group.Revision);
+            var stage = await group.TryStageServiceAsync(assembly, group.Revision);
+            Check(replace.Code == RpcChangeCode.InvalidManifest && stage.Code == RpcChangeCode.InvalidManifest &&
+                group.Primary == original && group.Staged == null && group.LastChange == receipt && group.Revision == 1,
+                "An invalid group changed the current generation or rollout.");
+            Check(availability.Resolutions == 0, "Validation materialized a dependency.");
+            availability.Available = true;
+            var rollout = await group.StageServiceAsync(assembly, group.Revision);
+            Check(rollout.Revision == 2 && availability.Resolutions == 0, "A failed stage poisoned the next update.");
+            await rollout.DiscardAsync();
+        }
+        finally { load.Unload(); }
+    }
+
+    private sealed class DependencyProbe : IServiceProvider, IServiceProviderIsService
+    {
+        internal bool Available = true;
+        internal int Resolutions;
+        public bool IsService(Type serviceType) => serviceType == typeof(TimeProvider) && Available;
+        public object? GetService(Type serviceType)
+        {
+            if (serviceType == typeof(IServiceProviderIsService)) return this;
+            if (serviceType != typeof(TimeProvider)) return null;
+            ++Resolutions;
+            return Available ? TimeProvider.System : null;
+        }
     }
 }
