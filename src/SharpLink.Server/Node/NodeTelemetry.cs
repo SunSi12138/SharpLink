@@ -16,6 +16,7 @@ public static class NodeTelemetry
     private static readonly Histogram<double> QueueTime = Meter.CreateHistogram<double>("rpc.queue.duration", "s");
     private static readonly UpDownCounter<long> Leases = Meter.CreateUpDownCounter<long>("rpc.active.leases");
     private static readonly Histogram<double> RetireTime = Meter.CreateHistogram<double>("rpc.retirement.duration", "s");
+    private static readonly Counter<long> RetireOverdue = Meter.CreateCounter<long>("rpc.retirement.grace_exceeded");
 
     internal sealed class Scope
     {
@@ -104,6 +105,12 @@ public static class NodeTelemetry
     {
         if (!Leases.Enabled) return;
         try { Leases.Add(delta); } catch (Exception) { }
+    }
+
+    internal static void RetirementOverdue()
+    {
+        if (!RetireOverdue.Enabled) return;
+        try { RetireOverdue.Add(1); } catch (Exception) { }
     }
 
     internal static void ObserveRetirement(Task release)

@@ -184,7 +184,8 @@ public sealed partial class SharpLinkNode
     }
 
     internal async ValueTask<RpcServiceCall<T>> AcquireAsync<T>(RpcRegistration? registration, string endpoint,
-        SharpLinkAuthenticationContext? auth, string sessionId, long contract, long methodId, long? generation, CancellationToken token)
+        SharpLinkAuthenticationContext? auth, string sessionId, long contract, long methodId, long? generation, CancellationToken token,
+        CancellationTokenSource? cancellation = null)
     {
         var queued = false;
         var started = NodeTelemetry.Queued();
@@ -197,7 +198,7 @@ public sealed partial class SharpLinkNode
                 lock (_gate)
                 {
                     token.ThrowIfCancellationRequested();
-                    var lease = TryAcquire<T>(registration, endpoint, auth, sessionId, contract, methodId, generation, out delay);
+                    var lease = TryAcquire<T>(registration, endpoint, auth, sessionId, contract, methodId, generation, cancellation, out delay);
                     if (lease != null) return lease;
                     if (!queued)
                     {
@@ -221,7 +222,7 @@ public sealed partial class SharpLinkNode
     }
 
     private RpcServiceCall<T>? TryAcquire<T>(RpcRegistration? registration, string endpoint, SharpLinkAuthenticationContext? auth,
-        string sessionId, long contract, long methodId, long? generation, out TimeSpan delay)
+        string sessionId, long contract, long methodId, long? generation, CancellationTokenSource? cancellation, out TimeSpan delay)
     {
         lock (_gate)
         {
@@ -275,11 +276,13 @@ public sealed partial class SharpLinkNode
             var stream = method.Descriptor.HasClientStreams || method.Descriptor.Kind is RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming;
             service.Acquire(stream);
             var sample = candidate && method.Descriptor.Kind != RpcMethodKind.OneWay ? owner.Rollout?.Sample(sessionId, contract) : null;
-            return new(this, service, method, identity, auth?.TenantId, sessionId, stream, _inbound.Enter(stream), sample);
+            var lease = new RpcServiceCall<T>(this, service, method, identity, auth?.TenantId, sessionId, stream, _inbound.Enter(stream), sample);
+            service.Drain.Track(_gate, lease, cancellation);
+            return lease;
         }
     }
 
-    internal void Return(ServiceGeneration service, long methodId, string identity, string? tenant, string sessionId, bool stream)
+    internal void Return(ServiceGeneration service, long methodId, string identity, string? tenant, string sessionId, bool stream, object lease)
     {
         lock (_gate)
         {
@@ -295,6 +298,7 @@ public sealed partial class SharpLinkNode
             SignalCapacity();
             if (--_byContract[contract] == 0) _byContract.Remove(contract);
             if (--_byIdentity[key] == 0) _byIdentity.Remove(key);
+            service.Drain.Untrack(lease);
             service.Release(stream);
         }
     }

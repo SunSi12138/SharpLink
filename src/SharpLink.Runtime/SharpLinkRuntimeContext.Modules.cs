@@ -6,7 +6,7 @@ public sealed partial class SharpLinkRuntimeContext
     // prepared. The base context and other Node instances remain unchanged.
     internal RpcCodecProvider CreateModuleProvider()
     {
-        var provider = new RpcCodecProvider(_options.MaxPooledDtoSnapshotBytes);
+        var provider = new RpcCodecProvider(Codecs);
         provider.PublishGeneratedRegistrations(CreateGeneratedCodecSnapshot());
         return provider;
     }

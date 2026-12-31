@@ -20,6 +20,11 @@ public sealed partial class SharpLinkNode
         lock (_gate) return _history.FirstOrDefault(item => item.OperationId == operationId);
     }
 
+    /// <summary>Looks up a local publication or reports Unknown when it is outside retained history.</summary>
+    public ChangeResult<ChangeReceipt> TryGetChange(Guid operationId)
+        => GetChange(operationId) is { } receipt ? new(receipt, null) :
+            new(null, new RpcChangeException(RpcChangeCode.Unknown, "Publication is outside retained history."));
+
     private void CheckMutable(CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
@@ -291,7 +296,7 @@ public sealed partial class SharpLinkNode
     private Retirement Retire(IEnumerable<ServiceGeneration> retired)
     {
         var items = retired.ToArray();
-        var retirement = new Retirement(items.Select(x => x.Drain));
+        var retirement = new Retirement(items.Select(x => x.Drain), Clock);
         if (items.Length == 0) return retirement;
         _retirements.RemoveWhere(task => task.IsCompletedSuccessfully);
         _retirements.Add(retirement.WhenReleased);

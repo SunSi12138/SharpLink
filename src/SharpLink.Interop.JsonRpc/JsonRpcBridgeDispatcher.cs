@@ -110,7 +110,7 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
                 _localCatalog.Routes[name] = _localCatalog.Routes[name] with
                 {
                     Acquire = async call => await registration.AcquireGatewayAsync(endpoint, method.MethodId,
-                        call.Context, call.Token, call.Notification).ConfigureAwait(false)
+                        call.Context, call.Token, call.Notification, call.Cancellation).ConfigureAwait(false)
                 };
             }
             _localCatalog.Schemas[schema.ContractName] = _localCatalog.Schemas[schema.ContractName] with

@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.IO;
 using System.IO.Pipelines;
+using System.Runtime.CompilerServices;
 
 namespace SharpLink;
 
@@ -43,6 +44,7 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
 
     // Consume each fragment as we copy it. Waiting for a whole body to be
     // buffered can deadlock transports whose pause threshold is below MaxPayload.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     internal static async ValueTask<PeerFrame> ReadAsync(PipeReader reader, int maximum, CancellationToken token)
     {
         var first = await reader.ReadAsync(token).ConfigureAwait(false);

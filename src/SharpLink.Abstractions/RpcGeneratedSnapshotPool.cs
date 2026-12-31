@@ -23,11 +23,13 @@ internal sealed class RpcSnapshotPoolScope : IDisposable
     private object? _head; // null, a pool, or this scope once closed
 
     internal RpcSnapshotPoolScope(int bytes) => _budget = new Budget(bytes);
-    private RpcSnapshotPoolScope(Budget budget, Assembly ownerAssembly)
+    private RpcSnapshotPoolScope(Budget budget, Assembly? ownerAssembly)
     {
         _budget = budget;
         _ownerAssembly = ownerAssembly;
     }
+
+    internal RpcSnapshotPoolScope CreateSibling() => new(_budget, null);
 
     internal RpcSnapshotPoolScope CreateChild(Assembly ownerAssembly) => new(_budget, ownerAssembly);
 
@@ -52,14 +54,28 @@ internal sealed class RpcSnapshotPoolScope : IDisposable
                 (remaining - RpcGeneratedSnapshotPool.PoolBytes) / slotBytes);
             if (capacity <= 0)
                 return 0;
-            var after = remaining - (int)(RpcGeneratedSnapshotPool.PoolBytes + capacity * slotBytes);
+            // The padded slot array stays resident even while its shells are borrowed.
+            var after = remaining - RpcGeneratedSnapshotPool.PoolBytes - capacity * RpcGeneratedSnapshotPool.SlotBytes;
             if (Interlocked.CompareExchange(ref _budget.Remaining, after, remaining) == remaining)
                 return capacity;
         }
     }
 
-    internal void Refund(int capacity, long slotBytes)
-        => Interlocked.Add(ref _budget.Remaining, (int)(RpcGeneratedSnapshotPool.PoolBytes + capacity * slotBytes));
+    internal bool TryRetain(int bytes)
+    {
+        while (true)
+        {
+            var remaining = Remaining;
+            if (remaining < bytes) return false;
+            if (Interlocked.CompareExchange(ref _budget.Remaining, remaining - bytes, remaining) == remaining)
+                return true;
+        }
+    }
+
+    internal void Refund(int bytes) => Interlocked.Add(ref _budget.Remaining, bytes);
+
+    internal void RefundStorage(int capacity)
+        => Refund(RpcGeneratedSnapshotPool.PoolBytes + capacity * RpcGeneratedSnapshotPool.SlotBytes);
 
     internal bool Register(RpcGeneratedSnapshotPool pool)
     {
@@ -100,9 +116,11 @@ public sealed class RpcGeneratedSnapshotPool
     }
 
     internal const int MaxSlots = 8;
+    internal static int SlotBytes => Unsafe.SizeOf<Slot>();
     // Conservative managed accounting for the pool, list link and array header.
     internal const int PoolBytes = 128;
     private readonly long _slotBytes;
+    private int ShellBytes => checked((int)(_slotBytes - SlotBytes));
     private readonly RpcSnapshotPoolScope _scope;
     internal RpcGeneratedSnapshotPool? Next;
     private Type? _shellType;
@@ -131,7 +149,9 @@ public sealed class RpcGeneratedSnapshotPool
         if (slots is not { Length: > 0 })
             return null;
         var home = Home(slots.Length);
-        return Interlocked.Exchange(ref slots[home].Value, null) ?? RentOther(slots, home);
+        var rented = Interlocked.Exchange(ref slots[home].Value, null) ?? RentOther(slots, home);
+        if (rented != null) _scope.Refund(ShellBytes);
+        return rented;
     }
 
     /// <summary>
@@ -146,9 +166,15 @@ public sealed class RpcGeneratedSnapshotPool
         var slots = Volatile.Read(ref _slots) ?? Activate(shellType);
         if (slots.Length == 0 || !ReferenceEquals(shellType, _shellType))
             return;
+        if (!_scope.TryRetain(ShellBytes)) return;
         var home = Home(slots.Length);
-        if (Interlocked.CompareExchange(ref slots[home].Value, snapshot, null) is not null)
-            ReturnOther(slots, home, snapshot);
+        var stored = Interlocked.CompareExchange(ref slots[home].Value, snapshot, null) is null
+            ? home : ReturnOther(slots, home, snapshot);
+        // A retirement can detach the array between reading it and offering the
+        // shell. Only the thread removing a non-null shell refunds its charge.
+        if (stored < 0 || !ReferenceEquals(slots, Volatile.Read(ref _slots)) &&
+            Interlocked.Exchange(ref slots[stored].Value, null) != null)
+            _scope.Refund(ShellBytes);
     }
 
     // A preference, not ownership. Even with a partial budget, a collision or
@@ -176,7 +202,7 @@ public sealed class RpcGeneratedSnapshotPool
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void ReturnOther(Slot[] slots, int home, IRpcSizedCodecSnapshot snapshot)
+    private static int ReturnOther(Slot[] slots, int home, IRpcSizedCodecSnapshot snapshot)
     {
         var i = home;
         for (var remaining = slots.Length - 1; remaining > 0; remaining--)
@@ -185,15 +211,16 @@ public sealed class RpcGeneratedSnapshotPool
                 i = 0;
             if (Volatile.Read(ref slots[i].Value) is null &&
                 Interlocked.CompareExchange(ref slots[i].Value, snapshot, null) is null)
-                return;
+                return i;
         }
+        return -1;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private Slot[] Activate(Type shellType)
     {
-        // Only first use touches the shared counter. While activation is in progress,
-        // concurrent returns may drop a shell instead of waiting for the allocator.
+        // During first use concurrent returns may drop a shell instead of waiting
+        // for the allocator. Registration isolates each owner's retirement list.
         var empty = Array.Empty<Slot>();
         if (_scope.Remaining < PoolBytes + _slotBytes || !_scope.CanRetain(shellType))
             return empty;
@@ -213,7 +240,7 @@ public sealed class RpcGeneratedSnapshotPool
         }
         catch
         {
-            _scope.Refund(capacity, _slotBytes);
+            _scope.RefundStorage(capacity);
             Volatile.Write(ref _slots, null);
             throw;
         }
@@ -231,6 +258,8 @@ public sealed class RpcGeneratedSnapshotPool
         var slots = Interlocked.Exchange(ref _slots, Array.Empty<Slot>())!;
         _shellType = null;
         Next = null;
-        _scope.Refund(slots.Length, _slotBytes);
+        foreach (ref var slot in slots.AsSpan())
+            if (Interlocked.Exchange(ref slot.Value, null) != null) _scope.Refund(ShellBytes);
+        _scope.RefundStorage(slots.Length);
     }
 }

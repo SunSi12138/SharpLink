@@ -61,25 +61,27 @@ public sealed partial class PeerSession : IPeerSession
     {
         internal readonly Dictionary<ulong, (long Contract, long Generation, RpcMethodDescriptor Method)> Routes = [];
         internal readonly Stack<ulong> Reusable = [];
-        internal readonly Dictionary<long, PeerCall> Calls = [];
+        internal readonly ConcurrentDictionary<long, PeerCall> Calls = [];
     }
 
     private InboundDirection? _inbound;
     private Dictionary<ulong, (long Contract, long Generation, RpcMethodDescriptor Method)> Routes => _inbound!.Routes;
     private Stack<ulong> Reusable => _inbound!.Reusable;
     private readonly ConcurrentDictionary<(bool Query, long Id), TaskCompletionSource<byte[]>> _control = [];
-    // _send serializes admission and both direction tables with the drain boundary.
-    private readonly Dictionary<long, PeerCall> _outgoing = [];
+    // Only admission is serialized with the drain boundary. Cleanup must not
+    // block the opposite reader or the next attempt entering the send queue.
+    private readonly ConcurrentDictionary<long, PeerCall> _outgoing = [];
+    private int _pendingCalls;
     private long? _peerBoundary;
 
     private PeerCall? FindCall(bool local, long id)
     {
-        lock (_send) return (local ? _outgoing : _inbound?.Calls)?.GetValueOrDefault(id);
+        return (local ? _outgoing : _inbound?.Calls)?.GetValueOrDefault(id);
     }
 
     private bool HasCalls()
     {
-        lock (_send) return _outgoing.Count != 0 || _inbound?.Calls.Count > 0;
+        return !_outgoing.IsEmpty || _inbound?.Calls.IsEmpty == false;
     }
     private readonly CancellationTokenSource _closed = new();
     private readonly TaskCompletionSource _remoteDrain = new(TaskCreationOptions.RunContinuationsAsynchronously);

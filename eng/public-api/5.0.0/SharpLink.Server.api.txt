@@ -186,6 +186,7 @@ namespace SharpLink
         public int RemainingCalls { get; }
         public int RemainingStreams { get; }
         public System.Threading.Tasks.Task WhenReleased { get; }
+        public System.Threading.Tasks.Task<bool> DrainAsync(System.TimeSpan gracePeriod, System.Threading.CancellationToken cancellationToken = default) { }
         public System.Threading.Tasks.Task WaitAsync(System.Threading.CancellationToken cancellationToken = default) { }
     }
     public enum RpcChangeCode
@@ -375,6 +376,7 @@ namespace SharpLink
             where T :  class, SharpLink.Sdk.IService { }
         public System.Threading.Tasks.ValueTask<SharpLink.ChangeResult<SharpLink.RpcService<T>>> TryCreateServiceAsync<T>(System.Func<System.IServiceProvider, T> factory, SharpLink.RpcLifetime lifetime, SharpLink.Expose expose, System.Threading.CancellationToken cancellationToken = default)
             where T :  class, SharpLink.Sdk.IService { }
+        public SharpLink.ChangeResult<SharpLink.ChangeReceipt> TryGetChange(System.Guid operationId) { }
         public bool TryGetTarget(string name, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out SharpLink.RpcTarget? target) { }
         public System.Threading.Tasks.ValueTask<SharpLink.ChangeResult<SharpLink.ChangeReceipt>> TryReplaceInterceptorsAsync(System.Collections.Generic.IEnumerable<SharpLink.Abstractions.SharpLinkInterceptorRegistration> registrations, bool outbound = false, long? expectedRevision = default, System.Threading.CancellationToken cancellationToken = default) { }
         public System.Threading.Tasks.ValueTask<SharpLink.ChangeResult<SharpLink.ChangeReceipt>> TryUpdateAdmissionAsync(SharpLink.NodeAdmissionPolicy policy, long? expectedRevision = default, System.Threading.CancellationToken cancellationToken = default) { }

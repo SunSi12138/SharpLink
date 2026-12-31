@@ -24,6 +24,22 @@
 - 取消在提交点前生效则撤回候选并释放暂存资源。提交与取消以同一个裁决点排序。提交胜出必须交付句柄或回执，不能把已经发布的创建伪装成取消。外部观察者可以用 OperationId 查询最近的有限记录，超出保留范围返回 Unknown。
 - `Retirement.WaitAsync(ct)` 只取消观察。宽限期耗尽触发合作取消，并报告 RemainingCalls、RemainingStreams、ReferencesReleased；仍持租约时另有 `WhenReleased` 表示实际归还。禁止用超时强制释放在用对象。`DisposeAsync` 触发移除并等待本地清理，已有移除则复用任务。
 
+## 5.0 观察服务排空
+
+`TryStageServiceAsync` 及 `TrySetWeightAsync`、`TryUpdateHealthAsync`、`TryPromoteAsync`、`TryDiscardAsync` 使用与直接入口相同的修订检查。`node.TryGetChange(operationId)` 查询最近 256 项本地记录，未找到时返回 `RpcChangeCode.Unknown`。
+
+```csharp
+var receipt = await service.ReplaceServiceAsync(next, cancellationToken: ct);
+var retired = receipt.Retirement;
+if (!await retired.DrainAsync(TimeSpan.FromSeconds(5), ct))
+{
+    Console.WriteLine($"仍有 {retired.RemainingCalls} 次调用，其中 {retired.RemainingStreams} 次为流");
+    await retired.WhenReleased;
+}
+```
+
+服务排空在宽限期内释放成功时返回 `true`。到期时对旧代仍在执行的原生和网关调用发出合作取消，返回 `false`。已有租约继续有效，未响应取消的处理器退出后才会释放。取消观察者仅终止本次等待。若只想等待清理，使用 `WaitAsync(ct)`。同一份回执多次超限只产生一次 `rpc.retirement.grace_exceeded` 事件。
+
 ## 验收
 
 对每种写操作跑同一组屏障测试。让停止、第二个写者、用户取消分别落在准备前、交换前、交换后、排空中。证明没有双提交、已发布却丢失句柄、旧写覆盖新修订或锁内执行扩展回调。修订只能在相同 Epoch 内比较。提交成功后远端尚未恢复的用例必须仍可诊断。

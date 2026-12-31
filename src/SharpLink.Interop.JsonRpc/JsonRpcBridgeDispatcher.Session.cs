@@ -369,6 +369,7 @@ public sealed partial class JsonRpcBridgeDispatcher
         internal Session.IncomingCall? Upload { get; set; }
         internal IAsyncDisposable? NodeLease { get; set; }
         internal bool Notification { get; init; }
+        internal CancellationTokenSource Cancellation => _source;
         internal RolloutWindow? Health { get; set; }
         internal void CompleteHealth(Exception? failure)
         {

@@ -84,14 +84,79 @@ internal sealed class DrainCounter
     internal int Calls;
     internal int Streams;
     internal readonly TaskCompletionSource Completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    // Admission and return already hold the node gate. Keep one inline slot
+    // for serial calls and reuse a table only when calls overlap. The lease
+    // itself stays the same size and no extra cancellation source is needed.
+    private Lock? _gate;
+    private object? _first;
+    private CancellationTokenSource? _source;
+    private Dictionary<object, CancellationTokenSource>? _others;
+
+    internal void Track(Lock gate, object lease, CancellationTokenSource? source)
+    {
+        if (source == null) return;
+        _gate = gate;
+        if (_first == null) (_first, _source) = (lease, source);
+        else (_others ??= new(ReferenceEqualityComparer.Instance)).Add(lease, source);
+    }
+
+    internal void Untrack(object lease)
+    {
+        if (ReferenceEquals(_first, lease)) (_first, _source) = (null, null);
+        else _others?.Remove(lease);
+    }
+
+    // No new admissions can occur after retirement. Detach under the same
+    // gate as return, then signal outside it so callbacks can reenter the node.
+    internal void RequestCancellation()
+    {
+        if (_gate is not { } gate) return;
+        CancellationTokenSource? first;
+        Dictionary<object, CancellationTokenSource>? others;
+        lock (gate)
+        {
+            first = _source;
+            others = _others;
+            _first = null;
+            _source = null;
+            _others = null;
+        }
+        if (first != null) _ = CancelAsync(first);
+        if (others != null)
+            foreach (var source in others.Values) _ = CancelAsync(source);
+
+        static async Task CancelAsync(CancellationTokenSource source)
+        {
+            try { await source.CancelAsync().ConfigureAwait(false); }
+            catch (ObjectDisposedException) { /* The operation finished concurrently. */ }
+            catch (Exception error) { System.Diagnostics.Trace.TraceError("Retirement callback failed: {0}", error.GetType().Name); }
+        }
+    }
+
+    internal void Clear()
+    {
+        if (_gate is not { } gate) return;
+        lock (gate)
+        {
+            _first = null;
+            _source = null;
+            _others = null;
+            _gate = null;
+        }
+    }
 }
 
 /// <summary>Tracks physical release independently from the publication transaction.</summary>
 public sealed class Retirement
 {
     private readonly DrainCounter[] _counters;
-    internal Retirement(IEnumerable<DrainCounter> counters)
+    private readonly TimeProvider _clock;
+    private int _overdue;
+
+    internal Retirement(IEnumerable<DrainCounter> counters, TimeProvider? clock = null)
     {
+        _clock = clock ?? TimeProvider.System;
         _counters = counters.ToArray();
         WhenReleased = Task.WhenAll(_counters.Select(counter => counter.Completion.Task));
     }
@@ -106,6 +171,36 @@ public sealed class Retirement
     public bool ReferencesReleased => WhenReleased.IsCompletedSuccessfully;
     /// <summary>Waits for physical cleanup. Cancellation affects only this observer.</summary>
     public Task WaitAsync(CancellationToken cancellationToken = default) => WhenReleased.WaitAsync(cancellationToken);
+
+    /// <summary>Waits for physical release during the grace period. At expiry, requests cooperative
+    /// cancellation of remaining service calls and returns false. A canceled observer never requests
+    /// cancellation. Uncooperative calls retain their leases until <see cref="WhenReleased"/> completes.</summary>
+    public async Task<bool> DrainAsync(TimeSpan gracePeriod, CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(gracePeriod, TimeSpan.Zero);
+        cancellationToken.ThrowIfCancellationRequested();
+        try
+        {
+            await WhenReleased.WaitAsync(gracePeriod, _clock, cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch (TimeoutException)
+        {
+            if (WhenReleased.IsCompleted)
+            {
+                // Preserve a TimeoutException thrown by user disposal itself.
+                await WhenReleased.ConfigureAwait(false);
+                return true;
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            if (Interlocked.Exchange(ref _overdue, 1) == 0)
+            {
+                foreach (var counter in _counters) counter.RequestCancellation();
+                NodeTelemetry.RetirementOverdue();
+            }
+            return false;
+        }
+    }
 }
 
 /// <summary>Explicit local endpoint and identity constraints on a publication.</summary>

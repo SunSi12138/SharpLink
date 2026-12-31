@@ -61,6 +61,7 @@ public sealed partial class PeerSession
             }
         }
         internal CancellationToken Token { get; }
+        internal CancellationTokenSource Cancellation => _stop;
         private int _submission; // 0 queued, 1 submitted, 2 withdrawn by disconnect
         bool IRequestSubmission.TrySubmit() => Interlocked.CompareExchange(ref _submission, 1, 0) == 0;
         internal RpcDeliveryException Disconnected(Exception? cause = null)
@@ -386,8 +387,8 @@ public sealed partial class PeerSession
             var context = new SharpLinkCallContextSnapshot(SessionId, Authentication,
                 RpcDeadline.Create(remaining, _node.Clock), _node.Clock, metadata);
             var pending = _node.AcquireAsync<object>(null, EndpointName, Authentication, SessionId, target.Contract,
-                target.Method.MethodId, target.Generation, call.Token);
-            _ = Task.Run(() => DispatchAsync(call, pending, target.Method, args, frame.Body.Length, context));
+                target.Method.MethodId, target.Generation, call.Token, call.Cancellation);
+            _ = DispatchAsync(call, pending, target.Method, args, frame.Body.Length, context);
         }
         catch (Exception error)
         {
@@ -399,6 +400,8 @@ public sealed partial class PeerSession
     private async Task DispatchAsync(PeerCall call, ValueTask<RpcServiceCall<object>> pending, RpcMethodDescriptor method,
         ReadOnlySequence<byte> args, int bytes, SharpLinkCallContextSnapshot context)
     {
+        // Leave the session reader before any activation, codec or user work.
+        await Task.Yield();
         var pool = _node.RuntimeContext.Buffers;
         var trace = NodeTelemetry.Begin(true, method, TransportRole);
         Exception? terminal = null;
@@ -474,7 +477,7 @@ public sealed partial class PeerSession
                 catch (Exception error) { terminal = error; Abort(); }
             }
             trace?.Complete(terminal);
-            lock (_send) _inbound!.Calls.Remove(call.Id);
+            _inbound!.Calls.TryRemove(call.Id, out _);
             call.Finish();
         }
     }

@@ -16,10 +16,10 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
     private sealed record Work(PeerFrame Frame, TaskCompletionSource Completion, long Started, CancellationToken Withdraw,
         RpcDeadline? Deadline, RouteSelection? Selection, NodeTelemetry.Scope? Attempt, IRequestSubmission? Submission);
     private readonly Queue<Work>[] _lanes = [new(), new(), new(), new()];
-    private readonly SemaphoreSlim _ready = new(0);
+    private readonly SemaphoreSlim _ready = new(0, 1);
     private readonly Lock _gate = new();
     private readonly long[] _served = new long[4];
-    private int _bytes, _burst, _next;
+    private int _bytes, _burst, _next, _pending;
     internal int ResidentBytes { get { lock (_gate) return _bytes; } }
     private bool _closed;
 
@@ -37,7 +37,9 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
             var work = new Work(frame, new(TaskCreationOptions.RunContinuationsAsynchronously), NodeTelemetry.Queued(), withdraw, deadline, selection, attempt, submission);
             _bytes += frame.Size;
             _lanes[frame.Lane].Enqueue(work);
-            _ready.Release();
+            // Only an idle pump needs a wakeup. The in-flight turn remains
+            // counted until its physical completion or withdrawal.
+            if (++_pending == 1) _ready.Release();
             return work.Completion.Task;
         }
     }
@@ -74,9 +76,11 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, progress.Token);
         try
         {
+            bool idle = true;
             while (true)
             {
-                await _ready.WaitAsync(token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                if (idle) await _ready.WaitAsync(token).ConfigureAwait(false);
                 Work work;
                 lock (_gate) work = Select();
                 NodeTelemetry.FinishQueue(work.Started, "send");
@@ -132,7 +136,14 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
                     work.Completion.TrySetException(new RpcDeliveryException(true, error));
                     throw;
                 }
-                finally { lock (_gate) _bytes -= work.Frame.Size; }
+                finally
+                {
+                    lock (_gate)
+                    {
+                        _bytes -= work.Frame.Size;
+                        idle = --_pending == 0;
+                    }
+                }
             }
         }
         finally
