@@ -81,7 +81,9 @@ public sealed partial class JsonRpcBridgeDispatcher
                 using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, _finished.Token);
                 try
                 {
-                    await _accepted.Task.WaitAsync(linked.Token).ConfigureAwait(false);
+                    // The peer can accept while the opening write is still flushing.
+                    // Never run a synchronous MoveNext on the logical reply path.
+                    await _accepted.Task.WaitAsync(linked.Token).ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
                     linked.Token.ThrowIfCancellationRequested();
                     await _writer!.WriteAsync(this, _ordinal, linked.Token).ConfigureAwait(false);
                 }
@@ -224,14 +226,21 @@ public sealed partial class JsonRpcBridgeDispatcher
 
             private async Task DrainAsync()
             {
-                await StopAsync(_finished).ConfigureAwait(false);
-                if (_production is not null) await _production.ConfigureAwait(false);
-                foreach (var slot in _slots.Values)
+                try
                 {
-                    slot.Credit.Dispose();
-                    slot.Stop.Dispose();
+                    await StopAsync(_finished).ConfigureAwait(false);
+                    if (_production is not null) await _production.ConfigureAwait(false);
                 }
-                _finished.Dispose();
+                finally
+                {
+                    foreach (var slot in _slots.Values)
+                    {
+                        slot.Credit.Dispose();
+                        slot.Stop.Dispose();
+                    }
+                    _finished.Dispose();
+                    _session.ReleasePeerCall(stream: true);
+                }
             }
         }
     }

@@ -23,6 +23,19 @@ with websocket() as ws:
     check_receipts(peer.call)
     check_review(peer)
 
+    # Mutate the second input while the first result is visible to the consumer.
+    x = [3, 4]
+    items = peer.stream("IMath.Double", {}, {"x": x})
+    require(next(items) == 6, "Missing duplex prefix")
+    x[1] = "x" * peer.limits["maxItemBytes"]
+    try:
+        next(items)
+        raise AssertionError("Oversized item reached the gateway")
+    except BufferError as error:
+        require("negotiated size" in str(error), error)
+    require(not peer.pending and not peer.streams, "Local stream failure leaked state")
+    require(peer.call("IQuotes.TotalAsync", [6, 7]) == 42, "Stale stream terminal")
+
 with websocket() as ws:
     exercise_duplex(ws)
 

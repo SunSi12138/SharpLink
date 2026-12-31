@@ -34,13 +34,33 @@ class Stream {
     this.id = id;
     this.call = descriptor.call;
     this.inputs = inputs;
-    this.positions = new Map(Object.keys(inputs).map(slot => [slot, 0]));
+    this.slots = descriptor.inputs;
+    this.positions = new Map(this.slots.map(slot => [slot, 0]));
     this.accepted = false;
     this.output = 'outputCredit' in descriptor;
     this.credit = this.output;
     this.queue = [];
     this.received = 0;
     this.closed = false;
+    this.cancelling = false;
+    // Reject bad finite inputs before sending the opening request.
+    for (const slot of this.slots) {
+      for (const item of this.input(slot, 0)) this.checkSize(item);
+    }
+  }
+
+  input(slot, sent) {
+    const values = this.inputs[slot];
+    if (!Array.isArray(values)) throw new TypeError('Expected a finite input array');
+    if (values.length < sent) throw new RangeError('Stream input shorter than its sent prefix');
+    return values;
+  }
+
+  cancel() {
+    if (!this.reply && !this.cancelling) {
+      this.cancelling = true;
+      this.send('cancel');
+    }
   }
 
   send(event, fields) {
@@ -53,38 +73,51 @@ class Stream {
     }
   }
 
-  produce(slot) {
+  *produce(slot) {
     // A final credit can cross a half-close. Never restart a stopped input.
     if (!this.positions.has(slot)) return;
     let seq = this.positions.get(slot);
-    const values = this.inputs[slot];
+    const values = this.input(slot, seq);
     if (seq < values.length) {
-      this.checkSize(values[seq]);
-      this.send('item', { slot, seq, data: values[seq] });
+      const data = values[seq];
+      this.checkSize(data); // The caller may have mutated a later item while waiting for credit.
+      yield ['item', { slot, seq, data }];
       this.positions.set(slot, ++seq);
     }
-    if (seq === values.length) {
-      this.send('complete', { slot, count: seq });
+    // A synchronous send callback can also change the array or replace the slot.
+    if (seq === this.input(slot, seq).length) {
+      yield ['complete', { slot, count: seq }];
       this.positions.delete(slot);
     }
   }
 
-  frame(method, params) {
+  *responses(method, params) {
+    try {
+      yield* this.frame(method, params);
+    } catch (error) {
+      // A nested unary can own the reader. Drain this stream's terminal before
+      // raising its local validation error in the stream's waiter.
+      this.failure = error;
+      this.cancel();
+    }
+  }
+
+  *frame(method, params) {
     if (method === '$/stream/accepted') {
       const { inputCredit } = params;
-      const slots = Object.keys(this.inputs);
+      const slots = this.slots;
       if (this.accepted || !inputCredit || Array.isArray(inputCredit) ||
         Object.keys(inputCredit).length !== slots.length || slots.some(slot => inputCredit[slot] !== 1)) {
         throw new Error('Unexpected stream acceptance');
       }
       this.accepted = true;
-      for (const slot of slots) this.produce(slot);
+      for (const slot of slots) yield* this.produce(slot);
       return;
     }
     if (!this.accepted) throw new Error('Stream frame before acceptance');
     const { slot } = params;
-    if (Object.hasOwn(this.inputs, slot)) {
-      if (method === '$/stream/credit' && params.credit === 1) this.produce(slot);
+    if (this.slots.includes(slot)) {
+      if (method === '$/stream/credit' && params.credit === 1) yield* this.produce(slot);
       else if (method === '$/stream/stop') this.positions.delete(slot);
       else throw new Error('Unexpected input control');
       return;
@@ -105,6 +138,7 @@ class Stream {
 
   async result() {
     while (!this.reply) await this.client.read();
+    if ('failure' in this) throw this.failure;
     const value = result(this.reply, this.id);
     if (!this.accepted || this.positions.size) throw new Error('Premature stream result');
     if (this.output && (!this.closed || value?.call !== this.call || value.count !== this.received)) {
@@ -246,7 +280,10 @@ export class RpcClient {
       if ('result' in reply && afterReply) await afterReply();
     } else if (method.startsWith('$/stream/')) {
       const opening = this.streams.get(params.call);
-      if (opening && !opening.reply) opening.frame(method, params);
+      if (opening && !opening.reply && !opening.cancelling) {
+        // Write outside validation. A failed transport may already have sent bytes.
+        for (const [event, fields] of opening.responses(method, params)) opening.send(event, fields);
+      }
     } else if (handler) {
       if (this.activeCallbacks >= this.maxBuffered) throw new Error('Too many callbacks');
       await this.invoke(handler, params);
@@ -286,7 +323,7 @@ export class RpcClient {
           resumed = true;
         } finally {
           if (!resumed && !opening.reply) {
-            opening.send('cancel');
+            opening.cancel();
             try {
               await opening.result();
             } catch (error) {
@@ -294,7 +331,7 @@ export class RpcClient {
             }
           }
         }
-        if (!opening.closed && !opening.reply) {
+        if (!opening.closed && !opening.cancelling && !opening.reply) {
           opening.send('credit', { slot: '$out', credit: 1 });
           opening.credit = true;
         }

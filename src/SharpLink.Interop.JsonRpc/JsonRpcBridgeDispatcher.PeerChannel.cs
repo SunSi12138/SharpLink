@@ -297,14 +297,21 @@ public sealed partial class JsonRpcBridgeDispatcher
             }
             finally
             {
-                outgoing?.Close();
-                if (streams != 0) Interlocked.Decrement(ref _streamCount);
-                Interlocked.Decrement(ref _callbackCount);
-                Leave();
+                // A logical reply can precede the end of a user-supplied input producer.
+                // OutgoingCall owns both reservations and the drain entry until it exits.
+                if (outgoing is null) ReleasePeerCall(stream: false);
+                else outgoing.Close();
             }
 
             static SharpLinkException Expired()
                 => new(SharpLinkErrorCode.AuthenticationExpired, "Authentication expired.");
+        }
+
+        private void ReleasePeerCall(bool stream)
+        {
+            if (stream) Interlocked.Decrement(ref _streamCount);
+            Interlocked.Decrement(ref _callbackCount);
+            Leave();
         }
 
         private byte[] EncodeCallback(string? id, PeerContract contract, SchemaMethodDescriptor schema,

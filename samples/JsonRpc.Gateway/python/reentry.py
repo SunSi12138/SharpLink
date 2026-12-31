@@ -50,7 +50,94 @@ def exercise(framed):
             check(peer.streams, {})
 
 
+def control(event, **params):
+    return dict(jsonrpc="2.0", method="$/stream/" + event, params=dict(call="d:1", **params))
+
+
+CAPS = dict(extensions=["streams/1"], maxActiveStreams=2, maxItemBytes=1024, window=1)
+OVERSIZED = "x" * CAPS["maxItemBytes"]
+
+
+def exercise_input_failure():
+    sent = []
+    peer = RpcClient(SimpleNamespace(send=sent.append, receive=lambda: dict(jsonrpc="2.0", id=1, result=CAPS)))
+    try:
+        peer.upload("IMath.Sum", {}, {"x": [1, OVERSIZED], "y": []})
+        raise AssertionError("Oversized second item was accepted")
+    except BufferError as error:
+        check(str(error), "Stream item exceeds negotiated size")
+    check(peer.pending, {})
+    check(peer.streams, {})
+    check([m["method"] for m in sent], ["sharplink.capabilities"])
+
+
+def exercise_mutation(after, mutate, reason, completed=True):
+    credit = control("credit", slot="x", credit=1)
+    incoming = [
+        dict(jsonrpc="2.0", id=1, result=CAPS),
+        control("accepted", inputCredit={"x": 1, "y": 1}), credit, credit,
+        dict(jsonrpc="2.0", id=2, error=dict(code=-32001, message="Cancelled")),
+        dict(jsonrpc="2.0", id=3, result=42)
+    ]
+    sent = []
+    inputs = {"x": [1, 2], "y": []}
+
+    def send(message):
+        sent.append(message)
+        if message["method"] == "$/stream/" + after:
+            mutate(inputs)
+
+    peer = RpcClient(SimpleNamespace(send=send, receive=lambda: incoming.pop(0)))
+    try:
+        peer.upload("IMath.Sum", {}, inputs)
+        raise AssertionError("Invalid mutation was accepted")
+    except reason as error:
+        if reason is BufferError:
+            check(str(error), "Stream item exceeds negotiated size")
+    expected = [control("item", slot="x", seq=0, data=1)]
+    if completed:
+        expected.append(control("complete", slot="y", count=0))
+    check(sent[2:], expected + [control("cancel")])
+    check(peer.pending, {})
+    check(peer.streams, {})
+    check(len(incoming), 1)
+    check(peer.call("IQuotes.TotalAsync", [6, 7]), 42)
+
+
+def exercise_write_failure(event):
+    incoming = [dict(jsonrpc="2.0", id=1, result=CAPS), control("accepted", inputCredit={"x": 1})]
+    sent = []
+    failure = BufferError("socket write failed")
+
+    def send(message):
+        sent.append(message)
+        if message["method"] == "$/stream/" + event:
+            raise failure
+
+    peer = RpcClient(SimpleNamespace(send=send, receive=lambda: incoming.pop(0)))
+    try:
+        peer.upload("IMath.Sum", {}, {"x": [1]})
+        raise AssertionError("Upload write failure was swallowed")
+    except BufferError as error:
+        if error is not failure:
+            raise
+    expected = [control("item", slot="x", seq=0, data=1)]
+    if event == "complete":
+        expected.append(control("complete", slot="x", count=1))
+    check(sent[2:], expected)
+    check(peer.pending, {})
+    check(peer.streams, {})
+
+
 if __name__ == "__main__":
+    exercise_input_failure()
+    exercise_mutation("item", lambda inputs: inputs.update(x=[1, OVERSIZED]), BufferError)
+    exercise_mutation("item", lambda inputs: inputs["x"].clear(), ValueError, completed=False)
+    exercise_mutation("complete", lambda inputs: inputs["x"].clear(), ValueError)
+    exercise_mutation("complete", lambda inputs: inputs.update(x={}), TypeError)
+    exercise_mutation("complete", lambda inputs: inputs.pop("x"), TypeError)
+    exercise_write_failure("item")
+    exercise_write_failure("complete")
     exercise(framed=False)
     exercise(framed=True)
     print("Python nested stream opening passed")

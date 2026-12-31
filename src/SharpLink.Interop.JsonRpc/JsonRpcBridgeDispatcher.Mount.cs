@@ -45,6 +45,7 @@ public sealed partial class JsonRpcBridgeDispatcher
         internal CancellationTokenSource Stop { get; } = new();
         internal TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal Task Worker { get; set; } = Task.CompletedTask;
+        internal volatile Catalog? Published;
 
         internal bool Allows(string name)
         {
@@ -58,11 +59,11 @@ public sealed partial class JsonRpcBridgeDispatcher
         }
     }
 
-    private Mount? _mount;
-    private volatile Catalog? _publishedCatalog;
+    private volatile Mount? _mount;
 
-    // Capture once per operation. Routes hold their own channels through completion.
-    private Catalog CurrentCatalog => _publishedCatalog ?? _localCatalog;
+    // Each watcher can publish only to its own mount. A previously captured route
+    // retains its channel and cannot be redirected by a later explicit mount.
+    private Catalog CurrentCatalog => _mount?.Published ?? _localCatalog;
 
     /// <summary>
     /// Mounts exact contract names or namespace.* rules discovered on one caller-owned session.
@@ -70,7 +71,8 @@ public sealed partial class JsonRpcBridgeDispatcher
     /// </summary>
     /// <remarks>
     /// An invalidated catalogue is hidden until the replacement has been authorized and validated.
-    /// Active calls keep their selected channel. Disconnecting the session removes all mounted routes.
+    /// Active calls keep their selected channel. Disconnecting the session removes all mounted routes
+    /// and allows a new session to be mounted explicitly.
     /// </remarks>
     public ValueTask MountSchemasAsync(PeerSession session, IReadOnlyCollection<string> allowedContracts,
         CancellationToken cancellationToken = default)
@@ -99,14 +101,20 @@ public sealed partial class JsonRpcBridgeDispatcher
             throw new ArgumentException("Specify 1 to 512 contract names or namespace.* rules.", nameof(allowedContracts));
 
         Mount mount;
+        Mount? previous;
         lock (_localCatalog)
         {
             ObjectDisposedException.ThrowIf(_disposed != 0, this);
-            if (_mount is not null) throw new InvalidOperationException("A backend is already mounted.");
+            previous = _mount;
+            if (previous is not null && previous.Session is not { IsActive: false })
+                throw new InvalidOperationException("A backend is already mounted.");
             _mount = mount = new Mount(native, session, rules);
         }
         try
         {
+            // Disconnect can precede the old watcher's continuation. Claim cleanup
+            // in the same critical section as the replacement and join outside it.
+            if (previous is not null) await StopDetachedMountAsync(previous).ConfigureAwait(false);
             using var startup = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, mount.Stop.Token);
             var initial = await RefreshAsync(mount, startup.Token).ConfigureAwait(false);
             using var flow = ExecutionContext.IsFlowSuppressed() ? default : ExecutionContext.SuppressFlow();
@@ -114,15 +122,7 @@ public sealed partial class JsonRpcBridgeDispatcher
         }
         catch
         {
-            lock (_localCatalog)
-            {
-                if (_disposed == 0)
-                {
-                    _publishedCatalog = null;
-                    _mount = null;
-                    mount.Stop.Dispose();
-                }
-            }
+            RetireMount(mount);
             throw;
         }
         finally { mount.Started.TrySetResult(); }
@@ -150,7 +150,7 @@ public sealed partial class JsonRpcBridgeDispatcher
             var next = await ReadCatalogAsync(mount, changed, token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
             if (changed.IsCompleted) continue;
-            _publishedCatalog = next;
+            mount.Published = next;
             return next;
         }
     }
@@ -163,7 +163,7 @@ public sealed partial class JsonRpcBridgeDispatcher
         var entries = session is not null
             ? await session.ListSchemasAsync(token).ConfigureAwait(false)
             : await client!.ListSchemasAsync(connection!, token).ConfigureAwait(false);
-        _publishedCatalog?.RestrictTo(entries);
+        mount.Published?.RestrictTo(entries);
         var next = new Catalog(_localCatalog, changed, client, connection, session);
         var codec = new PayloadCodec(_options.MaxJsonPayloadBytes);
         var remaining = 16 * 1024 * 1024;
@@ -195,6 +195,7 @@ public sealed partial class JsonRpcBridgeDispatcher
 
     private async Task WatchAsync(Mount mount, Task changed)
     {
+        await mount.Started.Task.ConfigureAwait(false);
         var token = mount.Stop.Token;
         try
         {
@@ -212,11 +213,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                     }
                     catch (Exception error) when (error is not OutOfMemoryException and not StackOverflowException)
                     {
-                        if (mount.Session is { IsActive: false })
-                        {
-                            _publishedCatalog = null;
-                            return;
-                        }
+                        if (mount.Session is { IsActive: false }) return;
                         // Fail closed on policy or validation failure. Registry churn and
                         // control-slot contention may be retried with the same pinned owners.
                         if (error is not SharpLinkException
@@ -224,7 +221,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                                 Code: SharpLinkErrorCode.ResourceExhausted or
                             SharpLinkErrorCode.Unavailable or SharpLinkErrorCode.NotFound
                             })
-                            _publishedCatalog = null;
+                            mount.Published = null;
                         var retry = mount.Changed;
                         try { await retry.WaitAsync(TimeSpan.FromMilliseconds(delay), token).ConfigureAwait(false); }
                         catch (TimeoutException) { }
@@ -234,18 +231,44 @@ public sealed partial class JsonRpcBridgeDispatcher
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        finally { RetireMount(mount); }
+    }
+
+    // Exactly one owner detaches a mount. A stopped or replaced watcher cannot
+    // unpublish its successor or dispose a token source still being cancelled.
+    private void RetireMount(Mount mount)
+    {
+        lock (_localCatalog)
+        {
+            if (!ReferenceEquals(_mount, mount)) return;
+            _mount = null;
+        }
+        mount.Stop.Dispose();
     }
 
     private async ValueTask StopMountAsync()
     {
         Mount? mount;
-        lock (_localCatalog) mount = _mount;
-        if (mount is null) return;
-        await mount.Stop.CancelAsync().ConfigureAwait(false);
-        await mount.Started.Task.ConfigureAwait(false);
-        await mount.Worker.ConfigureAwait(false);
-        _publishedCatalog = null;
-        _mount = null;
-        mount.Stop.Dispose();
+        lock (_localCatalog)
+        {
+            mount = _mount;
+            _mount = null;
+        }
+        if (mount is not null) await StopDetachedMountAsync(mount).ConfigureAwait(false);
+    }
+
+    private static async ValueTask StopDetachedMountAsync(Mount mount)
+    {
+        try
+        {
+            await Task.WhenAll(mount.Stop.CancelAsync(), JoinAsync()).ConfigureAwait(false);
+        }
+        finally { mount.Stop.Dispose(); }
+
+        async Task JoinAsync()
+        {
+            await mount.Started.Task.ConfigureAwait(false);
+            await mount.Worker.ConfigureAwait(false);
+        }
     }
 }

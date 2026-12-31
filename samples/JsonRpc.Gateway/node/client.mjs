@@ -34,6 +34,16 @@ try {
   await checkStreamAndCallback(peer, subtotal => Math.floor(subtotal / 2));
   await checkCancellation(peer);
   await checkReview(peer);
+
+  // Mutate the second input while the first result is visible to the consumer.
+  const x = [3, 4];
+  const items = peer.stream('IMath.Double', {}, { x });
+  assert.deepEqual(await items.next(), { value: 6, done: false });
+  x[1] = 'x'.repeat(peer.limits.maxItemBytes);
+  await assert.rejects(items.next(), /negotiated size/);
+  assert.equal(peer.pending.size, 0);
+  assert.equal(peer.streams.size, 0);
+  assert.equal(await peer.call('IQuotes.TotalAsync', [6, 7]), 42);
   await ws.close();
 } finally {
   ws.socket.destroy();

@@ -1,6 +1,7 @@
 """Single-reader JSON-RPC client for an injected blocking JSON transport."""
 import json
 from collections import deque
+from collections.abc import Sequence
 from itertools import count
 
 
@@ -39,10 +40,13 @@ class Pending:
         if self.reply is None:
             self.client.notify("$/cancelRequest", {"id": self.id})
 
-    def result(self):
+    def wait(self):
         while self.reply is None:
             self.client.read()
-        return _result(self.reply, self.id)
+        return self.reply
+
+    def result(self):
+        return _result(self.wait(), self.id)
 
 
 class Stream(Pending):
@@ -51,19 +55,39 @@ class Stream(Pending):
         super().__init__(client, request_id)
         self.call = descriptor["call"]
         self.inputs = inputs
-        self.positions = dict.fromkeys(inputs, 0)
+        self.slots = descriptor["inputs"]
+        self.positions = dict.fromkeys(self.slots, 0)
         self.accepted = False
         self.output = "outputCredit" in descriptor
         self.credit = self.output
         self.queue = deque()
         self.received = 0
         self.closed = False
+        self.cancelling = False
+        self.failure = None
+        # Reject bad finite inputs before sending the opening request.
+        for slot in self.slots:
+            for value in self.input(slot, 0):
+                self.check_size(value)
+
+    def input(self, slot, sent):
+        values = self.inputs.get(slot)
+        if not isinstance(values, Sequence) or isinstance(values, (str, bytes)):
+            raise TypeError("Expected a finite input sequence")
+        if len(values) < sent:
+            raise ValueError("Stream input shorter than its sent prefix")
+        return values
+
+    def cancel(self):
+        if self.reply is None and not self.cancelling:
+            self.cancelling = True
+            self.send("cancel")
 
     def send(self, event, **params):
         self.client.notify("$/stream/" + event, dict(call=self.call, **params))
 
     def check_size(self, item):
-        if len(json.dumps(item).encode()) > self.client.limits["maxItemBytes"]:
+        if len(json.dumps(item, allow_nan=False).encode()) > self.client.limits["maxItemBytes"]:
             raise BufferError("Stream item exceeds negotiated size")
 
     def produce(self, slot):
@@ -71,31 +95,42 @@ class Stream(Pending):
         if slot not in self.positions:
             return
         seq = self.positions[slot]
-        values = self.inputs[slot]
+        values = self.input(slot, seq)
         if seq < len(values):
-            self.check_size(values[seq])
-            self.send("item", slot=slot, seq=seq, data=values[seq])
+            item = values[seq]
+            self.check_size(item)  # The caller may have mutated a later item while waiting for credit.
+            yield "item", dict(slot=slot, seq=seq, data=item)
             seq += 1
             self.positions[slot] = seq
-        if seq == len(values):
-            self.send("complete", slot=slot, count=seq)
+        # A synchronous send callback can also change the sequence or replace the slot.
+        if seq == len(self.input(slot, seq)):
+            yield "complete", dict(slot=slot, count=seq)
             del self.positions[slot]
+
+    def responses(self, method, params):
+        try:
+            yield from self.frame(method, params)
+        except Exception as error:
+            # A nested unary can own the reader. Drain this stream's terminal before
+            # raising its local validation error in the stream's waiter.
+            self.failure = error
+            self.cancel()
 
     def frame(self, method, params):
         if method == "$/stream/accepted":
             credits = params["inputCredit"]
-            if self.accepted or credits != dict.fromkeys(self.inputs, 1):
+            if self.accepted or credits != dict.fromkeys(self.slots, 1):
                 raise ValueError("Unexpected stream acceptance")
             self.accepted = True
-            for slot in self.inputs:
-                self.produce(slot)
+            for slot in self.slots:
+                yield from self.produce(slot)
             return
         if not self.accepted:
             raise ValueError("Stream frame before acceptance")
         slot = params["slot"]
-        if slot in self.inputs:
+        if slot in self.slots:
             if method == "$/stream/credit" and params["credit"] == 1:
-                self.produce(slot)
+                yield from self.produce(slot)
             elif method == "$/stream/stop":
                 self.positions.pop(slot, None)
             else:
@@ -116,7 +151,10 @@ class Stream(Pending):
             raise ValueError("Unexpected output control or count")
 
     def result(self):
-        value = super().result()
+        reply = self.wait()
+        if self.failure is not None:
+            raise self.failure
+        value = _result(reply, self.id)
         if not self.accepted or self.positions:
             raise ValueError("Premature stream result")
         if self.output and (not self.closed or value != dict(call=self.call, count=self.received)):
@@ -213,8 +251,10 @@ class RpcClient:
                 after_reply()
         elif method.startswith("$/stream/"):
             opening = self.streams.get(params["call"])
-            if opening is not None and opening.reply is None:
-                opening.frame(method, params)
+            if opening is not None and opening.reply is None and not opening.cancelling:
+                # Write outside validation. A failed transport may already have sent bytes.
+                for event, fields in opening.responses(method, params):
+                    opening.send(event, **fields)
         elif method in self.handlers:
             self.handlers[method][0](params)
 
@@ -235,12 +275,12 @@ class RpcClient:
                     opening.result()
                     return
                 yield opening.queue.popleft()
-                if not opening.closed and opening.reply is None:
+                if not opening.closed and not opening.cancelling and opening.reply is None:
                     opening.send("credit", slot="$out", credit=1)
                     opening.credit = True
         except GeneratorExit:
             if opening.reply is None:
-                opening.send("cancel")
+                opening.cancel()
                 try:
                     opening.result()
                 except RpcError as error:

@@ -114,6 +114,7 @@ const control = (event, params) => ({
 const accepted = control('accepted', { inputCredit: {} });
 const item = control('item', { slot: '$out', seq: 0, data: 110 });
 const complete = control('complete', { slot: '$out', count: 1 });
+const cancelled = { jsonrpc: '2.0', id: 2, error: { code: -32001, message: 'Cancelled' } };
 const terminal = response(2, { call: 'd:1', count: 1 });
 
 function streamPeer(...messages) {
@@ -158,17 +159,19 @@ test('output is bounded by credit and a matching half-close precedes the sole su
     [[accepted, item, terminal], /matching output/],
     [[accepted, item, complete, response(2, { call: 'd:1', count: 2 })], /matching output/],
   ]) {
-    const { peer } = streamPeer(...frames);
+    const open = !('id' in frames.at(-1));
+    const { peer, sent, incoming } = streamPeer(...frames, ...(open ? [cancelled] : []));
     await assert.rejects(async () => {
       for await (const price of peer.stream('IQuotes.WatchAsync', [110, 1])) assert.equal(price, 110);
     }, message);
+    assert.equal(incoming.length, 0);
+    assert.deepEqual(sent.filter(m => m.method === '$/stream/cancel'), open ? [control('cancel')] : []);
     assert.equal(peer.pending.size, 0);
     assert.equal(peer.streams.size, 0);
   }
 });
 
 test('stopping a consumer cancels by call and drains the original request ID', async () => {
-  const cancelled = { jsonrpc: '2.0', id: 2, error: { code: -32001, message: 'Cancelled' } };
   const { peer, sent, incoming } = streamPeer(accepted, item, cancelled, response(3, 42));
   for await (const price of peer.stream('IQuotes.WatchAsync', [110, 3])) {
     assert.equal(price, 110);
@@ -179,4 +182,55 @@ test('stopping a consumer cancels by call and drains the original request ID', a
   assert.equal(peer.pending.size, 0);
   assert.equal(peer.streams.size, 0);
   assert.equal(await peer.call('IQuotes.TotalAsync', [6, 7]), 42);
+});
+
+test('oversized inputs fail before opening, and later mutations cancel once and drain', async () => {
+  const oversized = 'x'.repeat(capabilities.maxItemBytes);
+  const invalid = streamPeer();
+  await assert.rejects(invalid.peer.upload('IMath.Sum', {}, { x: [1, oversized], y: [] }), /negotiated size/);
+  assert.deepEqual(invalid.sent.map(m => m.method), ['sharplink.capabilities']);
+  assert.equal(invalid.peer.pending.size, 0);
+  assert.equal(invalid.peer.streams.size, 0);
+
+  const credit = control('credit', { slot: 'x', credit: 1 });
+  for (const [after, mutate, reason, completed] of [
+    ['item', inputs => { inputs.x[1] = oversized; }, /negotiated size/, true],
+    ['item', inputs => { inputs.x.length = 0; }, /sent prefix/, false],
+    ['complete', inputs => { inputs.x.length = 0; }, /sent prefix/, true],
+    ['complete', inputs => { inputs.x = {}; }, /finite input array/, true],
+    ['complete', inputs => { delete inputs.x; }, /finite input array/, true],
+  ]) {
+    const { peer, sent, incoming } = streamPeer(
+      control('accepted', { inputCredit: { x: 1, y: 1 } }), credit, credit, cancelled, response(3, 42));
+    const inputs = { x: [1, 2], y: [] };
+    peer.transport.send = frame => {
+      sent.push(frame);
+      if (frame.method === '$/stream/' + after) mutate(inputs);
+    };
+    await assert.rejects(peer.upload('IMath.Sum', {}, inputs), reason);
+    const expected = [control('item', { slot: 'x', seq: 0, data: 1 })];
+    if (completed) expected.push(control('complete', { slot: 'y', count: 0 }));
+    assert.deepEqual(sent.slice(2), [...expected, control('cancel')]);
+    assert.equal(incoming.length, 1);
+    assert.equal(peer.pending.size, 0);
+    assert.equal(peer.streams.size, 0);
+    assert.equal(await peer.call('IQuotes.TotalAsync', [6, 7]), 42);
+  }
+});
+
+test('an upload transport failure cannot trigger cancellation or a second read', async () => {
+  for (const event of ['item', 'complete']) {
+    const { peer, sent } = streamPeer(control('accepted', { inputCredit: { x: 1 } }));
+    const failure = new RangeError('socket write failed');
+    peer.transport.send = frame => {
+      sent.push(frame);
+      if (frame.method === '$/stream/' + event) throw failure;
+    };
+    await assert.rejects(peer.upload('IMath.Sum', {}, { x: [1] }), error => error === failure);
+    const expected = [control('item', { slot: 'x', seq: 0, data: 1 })];
+    if (event === 'complete') expected.push(control('complete', { slot: 'x', count: 1 }));
+    assert.deepEqual(sent.slice(2), expected);
+    assert.equal(peer.pending.size, 0);
+    assert.equal(peer.streams.size, 0);
+  }
 });
