@@ -519,6 +519,12 @@ public sealed partial class NodeV5Tests
         Check(await earlier.WaitAsync(ct) == 7 && await later.WaitAsync(ct) == 7,
             "A later concurrent preference was already applied.");
 
+        var mismatched = peer.SetResponseCompressionAsync(false, ct).AsTask();
+        (await wire.ReadAsync(16, local, 14)).End([6, 0, 9, 0, 0, 0, .. I64(8), 0]);
+        await wire.QueryAsync(local, 14, 8, [.. new byte[8], .. I64(8)]);
+        await ExpectAsync<SharpLinkException>(() => mismatched.WaitAsync(ct),
+            e => e.Code == SharpLinkErrorCode.ProtocolViolation);
+
         // Eight inbound requests and nine outbound requests, including cancellation and errors.
         // Both directions start closing before the last in-boundary result is available.
         var closing = peer.InitiateGoAwayAsync(cancellationToken: ct).AsTask();

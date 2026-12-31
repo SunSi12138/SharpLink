@@ -178,10 +178,7 @@ public sealed partial class PeerSession
             }
         }
 
-        internal void Cancel()
-        {
-            try { _ = _stop.CancelAsync(); } catch (ObjectDisposedException) { }
-        }
+        internal void Cancel() => CancelObserved(_stop);
 
         internal void FailUpload(Exception error)
         {
@@ -224,10 +221,7 @@ public sealed partial class PeerSession
                 throw PeerFrame.Protocol();
             }
             if (!Result.TrySetResult(result)) return;
-            if (_upload != null)
-            {
-                try { _ = _upload.CancelAsync(); } catch (ObjectDisposedException) { }
-            }
+            if (_upload != null) CancelObserved(_upload);
             CloseReaders(null);
         }
 
@@ -613,7 +607,7 @@ public sealed partial class PeerSession
             {
                 terminal = error;
                 if (method.Kind != RpcMethodKind.OneWay)
-                    ControlSend(new(PeerOp.Response, Remote, call.Id, PeerFrame.Result(call.TimedOut ? Deadline() : error)));
+                    ControlSend(new(PeerOp.Response, Remote, call.Id, PeerFrame.AdmissionResult(call.TimedOut ? Deadline() : error)));
                 else if (call.NeedsInputStop) ControlSend(new(PeerOp.Cancel, Remote, call.Id, []));
                 return;
             }

@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics.Metrics;
+using SharpLink.UnitTests.Runtime;
 
 namespace SharpLink.IntegrationTests;
 
@@ -21,12 +22,13 @@ public sealed partial class NodeV5Tests
         internal INodeV5Counter Callback = null!;
         internal int Executions;
         internal SharpLinkErrorCode? RemoteFailure;
+        internal ushort RemoteDetail;
         internal readonly TaskCompletionSource ThirdStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public ValueTask<byte[]> Load(CancellationToken token)
         {
             Interlocked.Increment(ref Executions);
-            if (RemoteFailure is { } code) throw new SharpLinkException(code, "Application result.");
+            if (RemoteFailure is { } code) throw new SharpLinkException(code, RemoteDetail, "Application result.");
             return ValueTask.FromResult(new byte[4096]);
         }
 
@@ -85,6 +87,59 @@ public sealed partial class NodeV5Tests
             await ExpectAsync<SharpLinkException>(() => proxy.Load(ct).AsTask(), e => e.Code == code && e.DetailCode == 0);
             Check(handler.Executions == before + 1, "An application error was retried as an admission rejection.");
         }
+    }
+
+    [Test]
+    public async Task OnlyTheLocalAdmissionBoundaryCanAuthorizeRetryOfARejectedUnary()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = guard.Token;
+        var pipe = "n5-refusal-" + Guid.NewGuid().ToString("N");
+        var accepted = new TaskCompletionSource<PeerSession>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var serverClock = new ManualTimeProvider();
+        var clientClock = new ManualTimeProvider();
+        await using var server = SharpLinkNode.CreateBuilder().ListenPipe("in", pipe).AllowAnonymous("in")
+            .ConfigureRuntime(b => b.UseTimeProvider(serverClock))
+            .OnPeerConnected(peer => { accepted.TrySetResult(peer); return default; }).Build();
+        var handler = new ObservedRead();
+        await using var service = await server.CreateServiceAsync<IObservedRead>(handler, Expose.On("in"), ct);
+        await using var client = SharpLinkNode.CreateBuilder().DialPipe("out", pipe).AllowAnonymous("out")
+            .ConfigureRuntime(b => b.UseTimeProvider(clientClock))
+            .UseLimits(new() { MaxIdempotentAttempts = 3 }).Build();
+        await using var callback = await client.CreateServiceAsync<INodeV5Counter>(new Counter(1), Expose.On("out"), ct);
+        await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
+        var session = await client.OpenSessionAsync("out", ct);
+        var proxy = session.GetProxy<IObservedRead>();
+        handler.Callback = (await accepted.Task.WaitAsync(ct)).GetProxy<INodeV5Counter>();
+        var policy = new NodeAdmissionPolicy(8, 8, 8, 8, MaxCallsPerSecond: 1);
+        await client.UpdateAdmissionAsync(policy, cancellationToken: ct);
+        Check(await proxy.Read([0], ct) == 2, "Callback did not consume the one available permit.");
+        // Rejection by the callback's node must not cause the outer
+        // invocation, which already entered business code, to run again.
+        await ExpectAsync<SharpLinkException>(() => proxy.Read([0], ct).AsTask().WaitAsync(ct),
+            e => e.Code == SharpLinkErrorCode.ResourceExhausted && e.DetailCode == SharpLinkErrorDetails.ResourceExhausted.AdmissionRate);
+        Check(handler.Executions == 2 && client.AdmissionRejections.Rate == 1, "Nested refusal replayed the caller.");
+        handler.RemoteFailure = SharpLinkErrorCode.ResourceExhausted;
+        handler.RemoteDetail = SharpLinkErrorDetails.ResourceExhausted.AdmissionConcurrency;
+        await ExpectAsync<SharpLinkException>(() => proxy.Load(ct).AsTask().WaitAsync(ct),
+            e => e.Code == SharpLinkErrorCode.ResourceExhausted && e.DetailCode == 3);
+        Check(handler.Executions == 3, "An application-provided detail authorized a retry.");
+
+        // The receiving node's own rate window is already full. Keep it
+        // fixed, and advance only the sender's two retry delays.
+        await server.UpdateAdmissionAsync(policy, cancellationToken: ct);
+        var refused = proxy.Load(ct).AsTask();
+        foreach (var backoff in new[] { 10, 20 })
+        {
+            var delay = TimeSpan.FromMilliseconds(backoff);
+            var due = clientClock.GetTimestamp() + delay.Ticks;
+            while (!clientClock.HasActiveTimerAt(due) && !refused.IsCompleted) await Task.Delay(1, ct);
+            Check(!refused.IsCompleted, "A local admission refusal lost its retry marker.");
+            clientClock.Advance(delay);
+        }
+        await ExpectAsync<SharpLinkException>(() => refused.WaitAsync(ct),
+            e => e.Code == SharpLinkErrorCode.ResourceExhausted && e.DetailCode == SharpLinkErrorDetails.ResourceExhausted.AdmissionRate);
+        Check(handler.Executions == 3 && server.AdmissionRejections.Rate == 3, "Wrong local admission attempt count.");
     }
 
     private sealed class BlockingUpload(TaskCompletionSource started, ManualResetEventSlim release, CancellationToken guard)
@@ -165,7 +220,11 @@ public sealed partial class NodeV5Tests
         var exited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         async IAsyncEnumerable<int> Upload([EnumeratorCancellation] CancellationToken token = default)
         {
-            using var registration = token.Register(() => cancelled.TrySetResult());
+            using var registration = token.Register(() =>
+            {
+                cancelled.TrySetResult();
+                throw new InvalidOperationException("Rejected cancellation callback.");
+            });
             yield return 41;
             yield return 42;
             handler.ThirdStarted.TrySetResult();

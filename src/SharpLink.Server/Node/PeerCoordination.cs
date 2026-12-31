@@ -125,6 +125,8 @@ public sealed partial class PeerSession
     {
         ArgumentNullException.ThrowIfNull(rollout);
         cancellationToken.ThrowIfCancellationRequested();
+        using var control = BeginControl();
+        if (!IsActive) throw Unavailable();
         if (!_canCoordinate) throw new SharpLinkException(SharpLinkErrorCode.Unimplemented, "The peer has not enabled coordinated promotion.");
         using var deadline = new CancellationTokenSource(_node.Limits.HandshakeTimeout, _node.Clock);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token, _closed.Token);
@@ -140,6 +142,7 @@ public sealed partial class PeerSession
             var remote = PromotionTarget.Decode(accepted, _node.Limits.MaxRoutes);
             if (remote.Offer.OperationId != op) throw PeerFrame.Protocol();
             pending.Remote = remote;
+            if (!IsActive) throw Unavailable();
             receipt = await rollout.PromoteAsync(local.Offer.Revision, linked.Token).ConfigureAwait(false);
             await QueryAsync(11, accepted, linked.Token).ConfigureAwait(false);
             await VerifyPromotionAsync(remote, linked.Token).ConfigureAwait(false);

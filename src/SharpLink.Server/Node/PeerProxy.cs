@@ -79,16 +79,7 @@ internal sealed class RetryGuard
 {
     internal bool FinalReply;
 
-    internal void Observe(byte[] reply)
-    {
-        // A remote application error is final. Only an explicit refusal
-        // before business admission allows another physical attempt.
-        FinalReply = reply.Length < 8 ||
-            BinaryPrimitives.ReadInt32LittleEndian(reply) != (int)SharpLinkErrorCode.ResourceExhausted ||
-            BinaryPrimitives.ReadUInt16LittleEndian(reply.AsSpan(4)) is
-                < SharpLinkErrorDetails.ResourceExhausted.ServerCallCapacity or
-                > SharpLinkErrorDetails.ResourceExhausted.AdmissionOther;
-    }
+    internal void Observe(byte[] reply) => FinalReply = !PeerFrame.IsAdmissionRefusal(reply);
 }
 
 internal readonly record struct RouteSelection(BoundRoutes Binding, RpcTarget? Target, BoundRoutes[] Cohort)

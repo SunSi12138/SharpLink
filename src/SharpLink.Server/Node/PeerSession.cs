@@ -67,7 +67,12 @@ public sealed partial class PeerSession : IPeerSession
     private InboundDirection? _inbound;
     private Dictionary<ulong, (long Contract, long Generation, RpcMethodDescriptor Method)> Routes => _inbound!.Routes;
     private Stack<ulong> Reusable => _inbound!.Reusable;
-    private readonly ConcurrentDictionary<(bool Query, long Id), TaskCompletionSource<byte[]>> _control = [];
+    private sealed class PendingControl(ushort operation) : TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously)
+    {
+        internal readonly ushort Operation = operation;
+    }
+
+    private readonly ConcurrentDictionary<(bool Query, long Id), PendingControl> _control = [];
     // Only admission is serialized with the drain boundary. Cleanup must not
     // block the opposite reader or the next attempt entering the send queue.
     private readonly ConcurrentDictionary<long, PeerCall> _outgoing = [];
@@ -94,7 +99,7 @@ public sealed partial class PeerSession : IPeerSession
     }
 
     private volatile PeerSessionState _state;
-    private Task? _draining;
+    private Task<bool>? _draining;
 
     private PeerSession(SharpLinkNode node, ITransportConnection transport, string endpoint,
         SharpLinkAuthenticationContext? identity, byte origin, int maxPayload)
@@ -199,10 +204,37 @@ public sealed partial class PeerSession : IPeerSession
         }
     }
 
+    // Cancellation can run application registrations which throw. Observe
+    // them without blocking the reader or replacing the selected RPC result.
+    private static void CancelObserved(CancellationTokenSource source)
+    {
+        // Disconnect snapshots may still contain a call whose cleanup has
+        // already cancelled and disposed its source.
+        if (source.IsCancellationRequested) return;
+        try
+        {
+            var pending = source.CancelAsync();
+            if (!pending.IsCompletedSuccessfully) _ = ObserveAsync(pending);
+        }
+        catch (ObjectDisposedException) { }
+
+        static async Task ObserveAsync(Task pending)
+        {
+            try { await pending.ConfigureAwait(false); }
+            catch (ObjectDisposedException) { }
+            catch (Exception error)
+            {
+                System.Diagnostics.Trace.TraceError("Peer cancellation callback failed: {0}", error.GetType().Name);
+            }
+        }
+    }
+
     internal void Abort()
     {
-        _ = _closed.CancelAsync();
-        _remoteDrain.TrySetResult();
+        CancelObserved(_closed);
+        // A transport failure wakes the waiter but is never a peer acknowledgement.
+        _remoteDrain.TrySetCanceled(_closed.Token);
+        Interlocked.Exchange(ref _coordination, null);
         Volatile.Read(ref _catalogChanged).TrySetResult();
     }
 
@@ -219,8 +251,12 @@ public sealed partial class PeerSession : IPeerSession
     /// Cancellation before the drain starts leaves admission open. Once started,
     /// cancellation only stops this caller's wait. Other callers may join the drain.
     /// </remarks>
+    /// <exception cref="SharpLinkException">The session became unavailable before both directions acknowledged drain.</exception>
     public async ValueTask InitiateGoAwayAsync(CancellationToken cancellationToken = default)
-        => await DrainAsync(cancellationToken).WaitAsync(cancellationToken).ConfigureAwait(false);
+    {
+        if (!await DrainAsync(cancellationToken).WaitAsync(cancellationToken).ConfigureAwait(false))
+            throw Unavailable();
+    }
 
     // Other transports share IPeerSession. Protocol v4 has no reason or text field.
     ValueTask IPeerSession.InitiateGoAwayAsync(SharpLinkErrorCode reason, string? message, CancellationToken cancellationToken)
@@ -233,28 +269,78 @@ public sealed partial class PeerSession : IPeerSession
         return InitiateGoAwayAsync(cancellationToken);
     }
 
-    internal Task DrainAsync(CancellationToken cancellationToken = default)
+    internal Task DrainAsync() => DrainAsync(default);
+
+    private Task<bool> DrainAsync(CancellationToken cancellationToken)
     {
         lock (_send)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (_state == PeerSessionState.Closed) return Task.CompletedTask;
+            if (_draining != null) return _draining;
+            if (_state == PeerSessionState.Closed || _closed.IsCancellationRequested) return Task.FromResult(false);
             _state = PeerSessionState.Draining;
             var boundary = _received;
-            return _draining ??= Task.Run(async () =>
-            {
-                try
-                {
-                    await _writer.Send(new(PeerOp.GoAway, Remote, 0, PeerFrame.Encode(w => w.Write(boundary)))).ConfigureAwait(false);
-                    while (HasCalls())
-                        await Task.Delay(5, _closed.Token).ConfigureAwait(false);
-                    await _writer.Send(new(PeerOp.Drained, Remote, 0, [])).ConfigureAwait(false);
-                    await _remoteDrain.Task.WaitAsync(_closed.Token).ConfigureAwait(false);
-                }
-                catch (Exception) when (_closed.IsCancellationRequested) { }
-                finally { Abort(); }
-            });
+            return _draining = Task.Run(() => DrainCoreAsync(boundary));
         }
+    }
+
+    private async Task<bool> DrainCoreAsync(long boundary)
+    {
+        try
+        {
+            await _writer.Send(new(PeerOp.GoAway, Remote, 0, PeerFrame.Encode(w => w.Write(boundary)))).ConfigureAwait(false);
+            // The reader keeps dispatching replies while both endpoints drain.
+            // A stalled approval or an unanswered control must not hold the
+            // transport forever. Late user code still owns its node lease.
+            await ControlCompletion().WaitAsync(_node.Limits.HandshakeTimeout, _node.Clock, _closed.Token)
+                .ConfigureAwait(false);
+            while (HasCalls())
+                await Task.Delay(5, _closed.Token).ConfigureAwait(false);
+            // An accepted proposal between phases has no active query. It
+            // cannot acquire new grants during drain or report a clean close.
+            if (Volatile.Read(ref _coordination) != null || _closed.IsCancellationRequested) return false;
+            await _writer.Send(new(PeerOp.Drained, Remote, 0, [])).ConfigureAwait(false);
+            await _remoteDrain.Task.ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception error)
+        {
+            System.Diagnostics.Trace.TraceInformation("Peer drain interrupted: {0}", error.GetType().Name);
+            return false;
+        }
+        finally { Abort(); }
+    }
+
+    // Bind can enter from inside _bindings. Use a separate admission gate to
+    // avoid taking _send in the reverse order from inbound request dispatch.
+    private int _activeControls;
+    private TaskCompletionSource? _controlsDrained;
+
+    private readonly struct ControlWork(PeerSession? owner) : IDisposable
+    {
+        public void Dispose()
+        {
+            if (owner == null) return;
+            lock (owner._control)
+                if (--owner._activeControls == 0) owner._controlsDrained?.TrySetResult();
+        }
+    }
+
+    private ControlWork BeginControl()
+    {
+        lock (_control)
+        {
+            if (_state != PeerSessionState.Active) return default;
+            ++_activeControls;
+            return new(this);
+        }
+    }
+
+    private Task ControlCompletion()
+    {
+        lock (_control)
+            return _activeControls == 0 ? Task.CompletedTask :
+                (_controlsDrained ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
     }
 
     private async Task ReadAsync()
@@ -266,7 +352,7 @@ public sealed partial class PeerSession : IPeerSession
             switch (frame.Kind)
             {
                 case PeerOp.Bind when !local:
-                    ControlSend(CreateBindingResponse(frame));
+                    _ = ReplyToBindAsync(frame);
                     break;
                 case PeerOp.BindAck when local:
                     CompleteControl(false, frame.Id, frame.Body);
@@ -320,8 +406,7 @@ public sealed partial class PeerSession : IPeerSession
                     foreach (var call in rejected) call.Fail(new RpcDeliveryException(false));
                     break;
                 case PeerOp.Drained when local:
-                    if (_peerBoundary == null) throw PeerFrame.Protocol();
-                    _remoteDrain.TrySetResult();
+                    if (_peerBoundary == null || !_remoteDrain.TrySetResult()) throw PeerFrame.Protocol();
                     break;
                 case PeerOp.Ping when !local:
                     ControlSend(new(PeerOp.Pong, Remote, frame.Id, frame.Body));
@@ -330,6 +415,13 @@ public sealed partial class PeerSession : IPeerSession
                 default: throw PeerFrame.Protocol();
             }
         }
+    }
+
+    private async Task ReplyToBindAsync(PeerFrame request)
+    {
+        using var control = BeginControl();
+        try { await _writer.Send(CreateBindingResponse(request)).ConfigureAwait(false); }
+        catch (Exception) { Abort(); }
     }
 
     private void ControlSend(PeerFrame frame)
@@ -347,16 +439,19 @@ public sealed partial class PeerSession : IPeerSession
         }
     }
 
-    private void CompleteControl(bool query, long id, byte[] value)
+    private void CompleteControl(bool query, long id, byte[] value, ushort operation = 0)
     {
-        if (_control.TryRemove((query, id), out var waiting)) waiting.TrySetResult(value);
+        if (!_control.TryRemove((query, id), out var waiting)) return;
+        if (waiting.Operation == operation) waiting.TrySetResult(value);
+        else waiting.TrySetResult(PeerFrame.Result(PeerFrame.Protocol()));
     }
 
     private async Task<byte[]> ExchangeAsync(bool query, byte[] body, CancellationToken token)
     {
+        using var control = BeginControl();
         if (!IsActive) throw Unavailable();
         var id = Interlocked.Increment(ref _transaction);
-        var promise = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var promise = new PendingControl(query ? BinaryPrimitives.ReadUInt16LittleEndian(body) : (ushort)0);
         if (!_control.TryAdd((query, id), promise)) throw PeerFrame.Protocol();
         using var timeout = new CancellationTokenSource(_node.Limits.HandshakeTimeout, _node.Clock);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, _closed.Token, timeout.Token);
@@ -394,8 +489,9 @@ public sealed partial class PeerSession : IPeerSession
         var op = reader.ReadUInt16();
         if (frame.Id == 0 || reader.ReadInt32() != frame.Body.Length - 6) throw PeerFrame.Protocol();
         var data = frame.Body[6..];
-        if (local) { CompleteControl(true, frame.Id, data); return; }
+        if (local) { CompleteControl(true, frame.Id, data, op); return; }
         if (Interlocked.Increment(ref _queries) > 8) throw PeerFrame.Protocol();
+        var control = BeginControl();
         _ = Task.Run(async () =>
         {
             try
@@ -417,9 +513,14 @@ public sealed partial class PeerSession : IPeerSession
                         response = PeerFrame.Result(new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Schema too large."));
                 }
                 catch (Exception error) { response = PeerFrame.Result(error); }
-                ControlSend(new(PeerOp.Control, Remote, frame.Id, Envelope(op, response)));
+                await _writer.Send(new(PeerOp.Control, Remote, frame.Id, Envelope(op, response))).ConfigureAwait(false);
             }
-            finally { Interlocked.Decrement(ref _queries); }
+            catch (Exception) { Abort(); }
+            finally
+            {
+                Interlocked.Decrement(ref _queries);
+                control.Dispose();
+            }
         });
     }
 

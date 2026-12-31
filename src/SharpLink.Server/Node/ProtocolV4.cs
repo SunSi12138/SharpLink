@@ -220,6 +220,24 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
         return new(entries);
     }
 
+    // This marker is emitted only by the admission boundary of this hop.
+    // Never infer permission to retry from an application's error details.
+    internal static byte[] AdmissionResult(Exception error)
+        => error is SharpLinkException
+        {
+            Code: SharpLinkErrorCode.ResourceExhausted,
+            DetailCode: >= SharpLinkErrorDetails.ResourceExhausted.ServerCallCapacity and
+                <= SharpLinkErrorDetails.ResourceExhausted.AdmissionOther
+        } ? Result(error, new byte[] { 1 }) : Result(error);
+
+    internal static bool IsAdmissionRefusal(ReadOnlySpan<byte> reply)
+        => reply.Length == 9 && reply[8] == 1 &&
+            BinaryPrimitives.ReadInt32LittleEndian(reply) == (int)SharpLinkErrorCode.ResourceExhausted &&
+            BinaryPrimitives.ReadUInt16LittleEndian(reply[4..]) is
+                >= SharpLinkErrorDetails.ResourceExhausted.ServerCallCapacity and
+                <= SharpLinkErrorDetails.ResourceExhausted.AdmissionOther &&
+            BinaryPrimitives.ReadUInt16LittleEndian(reply[6..]) == 0;
+
     internal static byte[] Result(Exception? failure, ReadOnlyMemory<byte> payload = default, SharpLinkMetadata? metadata = null)
     {
         if (failure == null && metadata is not { Count: > 0 })
