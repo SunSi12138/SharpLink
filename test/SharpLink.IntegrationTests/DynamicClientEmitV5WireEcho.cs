@@ -48,14 +48,17 @@ public partial class IntegrationBehaviorTests
 
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
         var ct = timeout.Token;
-        var start = new ProcessStartInfo("dotnet")
+        var native = Environment.GetEnvironmentVariable("SHARPLINK_V5_NATIVE_LAYOUT_ECHO");
+        var start = new ProcessStartInfo(native ?? "dotnet")
         {
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
-            UseShellExecute = false,
-            ArgumentList = { Path.Combine(BuildPaths.Output("SharpLink.AotSmoke"), "SharpLink.AotSmoke.dll"), "--layout-echo" }
+            UseShellExecute = false
         };
+        if (native == null)
+            start.ArgumentList.Add(Path.Combine(BuildPaths.Output("SharpLink.AotSmoke"), "SharpLink.AotSmoke.dll"));
+        start.ArgumentList.Add("--layout-echo");
         using var process = Process.Start(start) ?? throw new InvalidOperationException("Could not launch static codecs.");
         var errors = process.StandardError.ReadToEndAsync();
         try
