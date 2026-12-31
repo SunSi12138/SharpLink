@@ -54,7 +54,7 @@ public static class NodeTelemetry
             var result = abandoned ? "abandoned" : error switch
             {
                 null => "ok",
-                OperationCanceledException => "cancelled",
+                OperationCanceledException or SharpLinkException { Code: SharpLinkErrorCode.Cancelled } => "cancelled",
                 SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded } => "deadline",
                 SharpLinkException { Code: SharpLinkErrorCode.ResourceExhausted } => "capacity",
                 SharpLinkException { Code: SharpLinkErrorCode.Unavailable } => "unavailable",

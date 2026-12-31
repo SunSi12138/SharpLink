@@ -141,7 +141,7 @@ internal sealed class ServiceGeneration
 }
 
 internal sealed class RpcServiceCall<T>(SharpLinkNode node, ServiceGeneration service, RpcGeneratedPreparedMethod method,
-    string identity, string? tenant, bool stream, NodePipeline pipeline, RolloutWindow? sample) : IAsyncDisposable
+    string identity, string? tenant, string session, bool stream, NodePipeline pipeline, RolloutWindow? sample) : IAsyncDisposable
 {
     private int _disposed;
     private ActivatedService? _activated;
@@ -182,6 +182,6 @@ internal sealed class RpcServiceCall<T>(SharpLinkNode node, ServiceGeneration se
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         try { if (_activated != null) await _activated.DisposeAsync().ConfigureAwait(false); }
-        finally { pipeline.Leave(stream); node.Return(service, Method.Descriptor.MethodId, identity, tenant, stream); }
+        finally { pipeline.Leave(stream); node.Return(service, Method.Descriptor.MethodId, identity, tenant, session, stream); }
     }
 }

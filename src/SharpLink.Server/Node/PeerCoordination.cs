@@ -8,7 +8,7 @@ public sealed record RpcPromotionOffer(Guid OperationId, Guid PublisherEpoch, Gu
 public sealed record RpcPromotionResult(Guid OperationId, ChangeReceipt Local, RpcPromotionOffer Remote,
     bool PeerReady, SharpLinkErrorCode? RecoveryError);
 
-internal sealed record PromotionTarget(RpcPromotionOffer Offer, byte[][] Views)
+internal sealed record PromotionTarget(RpcPromotionOffer Offer, byte[][] Views, long[] Generations)
 {
     internal byte[] Encode() => PeerFrame.Encode(writer =>
     {
@@ -17,10 +17,11 @@ internal sealed record PromotionTarget(RpcPromotionOffer Offer, byte[][] Views)
         writer.Write(Offer.RegistrationId.ToByteArray());
         writer.Write(Offer.Revision);
         writer.Write(Views.Length);
-        foreach (var view in Views)
+        for (var i = 0; i < Views.Length; i++)
         {
-            writer.Write(view.Length);
-            writer.Write(view);
+            writer.Write(Generations[i]);
+            writer.Write(Views[i].Length);
+            writer.Write(Views[i]);
         }
     });
 
@@ -36,8 +37,11 @@ internal sealed record PromotionTarget(RpcPromotionOffer Offer, byte[][] Views)
             operation == Guid.Empty || epoch == Guid.Empty || registration == Guid.Empty) throw PeerFrame.Protocol();
         var ids = new HashSet<long>();
         var views = new byte[count][];
+        var generations = new long[count];
         for (int i = 0; i < count; i++)
         {
+            generations[i] = reader.ReadInt64();
+            if (generations[i] <= 0) throw PeerFrame.Protocol();
             var size = reader.ReadInt32();
             if (size < 44 || size > payload.Length - reader.BaseStream.Position) throw PeerFrame.Protocol();
             views[i] = reader.ReadBytes(size);
@@ -47,12 +51,31 @@ internal sealed record PromotionTarget(RpcPromotionOffer Offer, byte[][] Views)
             if (view.ReadInt32() * 16L != size - 28) throw PeerFrame.Protocol();
         }
         PeerFrame.Finish(reader);
-        return new(new(operation, epoch, registration, revision, Array.AsReadOnly(ids.ToArray())), views);
+        return new(new(operation, epoch, registration, revision, Array.AsReadOnly(ids.ToArray())), views, generations);
     }
 }
 
 public sealed partial class SharpLinkNode
 {
+    internal void VerifyCommittedTarget(PeerSession session, RpcRollout rollout, PromotionTarget target)
+    {
+        lock (_gate)
+        {
+            var offer = target.Offer;
+            var owner = rollout.Owner;
+            if (_state != NodeState.Running || !session.IsActive || PublisherEpoch != offer.PublisherEpoch ||
+                owner.RegistrationId != offer.RegistrationId || owner.Revision != offer.Revision + 1 ||
+                owner.Primary.Count != offer.Contracts.Count || !Visible(owner, session.EndpointName, session.Authentication))
+                throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "Promotion ownership changed.");
+            for (var i = 0; i < offer.Contracts.Count; i++)
+            {
+                var id = offer.Contracts[i];
+                if (_directory.GetValueOrDefault(id) != owner || owner.Primary.GetValueOrDefault(id)?.Generation != target.Generations[i])
+                    throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "Promotion generation changed.");
+            }
+        }
+    }
+
     internal PromotionTarget Offer(PeerSession session, RpcRollout rollout, Guid operation)
     {
         lock (_gate)
@@ -67,7 +90,8 @@ public sealed partial class SharpLinkNode
             var offer = new RpcPromotionOffer(operation, PublisherEpoch, owner.RegistrationId, owner.Version,
                 Array.AsReadOnly(owner.Staged.Keys.ToArray()));
             return new(offer, owner.Staged.Values.Select(generation => new ContractView(generation.Contract.ContractId,
-                generation.Manifest.RpcAssemblyHash, generation.Contract.Methods).Encode()).ToArray());
+                generation.Manifest.RpcAssemblyHash, generation.Contract.Methods).Encode()).ToArray(),
+                owner.Staged.Values.Select(generation => generation.Generation).ToArray());
         }
     }
 }
@@ -119,7 +143,9 @@ public sealed partial class PeerSession
             receipt = await rollout.PromoteAsync(local.Offer.Revision, linked.Token).ConfigureAwait(false);
             await QueryAsync(11, accepted, linked.Token).ConfigureAwait(false);
             await VerifyPromotionAsync(remote, linked.Token).ConfigureAwait(false);
+            _node.VerifyCommittedTarget(this, rollout, local);
             await QueryAsync(12, op.ToByteArray(), linked.Token).ConfigureAwait(false);
+            _node.VerifyCommittedTarget(this, rollout, local);
             return new(op, receipt, remote.Offer, true, null);
         }
         catch (Exception error)
@@ -164,11 +190,13 @@ public sealed partial class PeerSession
                 Interlocked.CompareExchange(ref pending.Committed, 1, 0) != 0) throw PeerFrame.Protocol();
             await pending.Rollout.PromoteAsync(pending.Local.Offer.Revision, linked.Token).ConfigureAwait(false);
             await VerifyPromotionAsync(remote, linked.Token).ConfigureAwait(false);
+            _node.VerifyCommittedTarget(this, pending.Rollout, pending.Local);
             Volatile.Write(ref pending.Committed, 2);
             return [];
         }
         if (Volatile.Read(ref pending.Committed) != 2 ||
             !payload.AsSpan().SequenceEqual(pending.Local.Offer.OperationId.ToByteArray())) throw PeerFrame.Protocol();
+        _node.VerifyCommittedTarget(this, pending.Rollout, pending.Local);
         Interlocked.CompareExchange(ref _coordination, null, pending);
         return [];
     }

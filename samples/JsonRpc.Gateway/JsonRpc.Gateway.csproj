@@ -12,14 +12,13 @@
 
   <ItemGroup Condition="'$(UseSharpLinkPackages)' == 'true'">
     <PackageReference Include="SharpLink.Sdk" Version="$(SharpLinkPackageVersion)" />
-    <PackageReference Include="SharpLink.DynamicClient" Version="$(SharpLinkPackageVersion)" />
+    <PackageReference Include="SharpLink" Version="$(SharpLinkPackageVersion)" />
     <PackageReference Include="SharpLink.Interop.JsonRpc" Version="$(SharpLinkPackageVersion)" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(UseSharpLinkPackages)' != 'true'">
     <ProjectReference Include="../../src/SharpLink.Sdk/SharpLink.Sdk.csproj" />
-    <ProjectReference Include="../../src/SharpLink.Client/SharpLink.Client.csproj" />
-    <ProjectReference Include="../../src/SharpLink.DynamicClient/SharpLink.DynamicClient.csproj" />
+    <ProjectReference Include="../../src/SharpLink.Server/SharpLink.Server.csproj" />
     <ProjectReference Include="../../src/SharpLink.Interop.JsonRpc/SharpLink.Interop.JsonRpc.csproj" />
     <ProjectReference Include="../../src/SharpLink.Generator/SharpLink.Generator.csproj"
                       OutputItemType="Analyzer" ReferenceOutputAssembly="false"

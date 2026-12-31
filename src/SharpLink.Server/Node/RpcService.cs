@@ -63,6 +63,9 @@ public sealed class RpcService<T> : RpcRegistration where T : class, IService
     public ValueTask<RpcRollout> StageServiceAsync(T instance, long? expectedRevision = null, CancellationToken cancellationToken = default)
         => new(Node.Stage(this, expectedRevision ?? Revision, () => Node.Single(instance), cancellationToken));
 
+    internal IReadOnlyList<SharpLinkGeneratedMethodDescriptor> DiscoverGateway(string endpoint, SharpLinkAuthenticationContext? auth,
+        out long revision) => Node.DiscoverGateway(this, endpoint, auth, out revision);
+
     internal bool CanDiscoverGateway(string endpoint, SharpLinkAuthenticationContext? auth)
         => Node.CanDiscoverGateway(this, endpoint, auth);
 
@@ -79,7 +82,7 @@ public sealed class RpcService<T> : RpcRegistration where T : class, IService
         catch { await lease.DisposeAsync().ConfigureAwait(false); throw; }
     }
 
-    internal ValueTask CloseGatewaySessionAsync(string sessionId) => Node.CloseSessionAsync(sessionId);
+    internal ValueTask CloseGatewaySessionAsync(string sessionId) => Node.CloseSessionAsync(sessionId, deferBusy: true);
 }
 
 /// <summary>Owns all services published by a single assembly transaction.</summary>

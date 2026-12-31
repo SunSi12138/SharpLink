@@ -116,6 +116,16 @@ internal sealed class InterceptingBridge(IRpcGeneratedServerBridge inner)
 
 internal sealed partial class PeerChannel
 {
+    private sealed class TrackedInputs(IRpcClientStreamWriter inner, NodePipeline pipeline) : IRpcClientStreamWriter
+    {
+        public async ValueTask WriteAsync(IRpcClientStreamSink sink, long requestId, CancellationToken cancellationToken)
+        {
+            pipeline.Enter(true);
+            try { await inner.WriteAsync(sink, requestId, cancellationToken).ConfigureAwait(false); }
+            finally { pipeline.Leave(true); }
+        }
+    }
+
     private readonly struct Terminal<TRequest, TResponse>(Func<TRequest, SharpLinkMetadata?, ValueTask<TResponse>> send)
         : IRpcGeneratedUnaryTerminal<TRequest, TResponse>
     {
@@ -155,10 +165,10 @@ internal sealed partial class PeerChannel
                 var bytes = Serialize(codec, value);
                 if (response == null)
                 {
-                    await NotifyAsync(method, deadline, bytes, streams, headers, token, trace).ConfigureAwait(false);
+                    await NotifyAsync(method, deadline, bytes, method.HasClientStreams ? new TrackedInputs(streams, pipeline) : streams, headers, token, trace).ConfigureAwait(false);
                     return default!;
                 }
-                return await InvokeAsync(method, deadline, bytes, response, method.HasClientStreams ? streams : null,
+                return await InvokeAsync(method, deadline, bytes, response, method.HasClientStreams ? new TrackedInputs(streams, pipeline) : null,
                     headers, token, trace).ConfigureAwait(false);
             }
         }
@@ -168,7 +178,7 @@ internal sealed partial class PeerChannel
 
     private async IAsyncEnumerable<TResponse> OutputAsync<TRequest, TResponse, TStreams>(RpcMethodDescriptor method,
         RpcDeadline deadline, TRequest request, IRpcCodec<TRequest> codec, IRpcCodec<TResponse> response, TStreams streams,
-        SharpLinkMetadata? metadata, [EnumeratorCancellation] CancellationToken token)
+        SharpLinkMetadata? metadata, IOutputLifetime owner, [EnumeratorCancellation] CancellationToken token)
         where TStreams : struct, IRpcClientStreamWriter
     {
         using var module = Node.PinModule(_module);
@@ -183,7 +193,7 @@ internal sealed partial class PeerChannel
                 streams = streams.WithRequestInterceptors<TStreams>(chain, context);
             var output = await Intercept<TRequest, IAsyncEnumerable<TResponse>>(pipeline.Chain, request, codec, context,
                 (value, headers) => new(StreamAsync(method, deadline, Serialize(codec, value), response,
-                    method.HasClientStreams ? streams : null, headers, trace, token))).ConfigureAwait(false);
+                    method.HasClientStreams ? new TrackedInputs(streams, pipeline) : null, headers, trace, owner, token))).ConfigureAwait(false);
             if (pipeline.Chain != null) output = pipeline.Chain.InterceptResponseMessages(output, context);
             await using var reader = output.GetAsyncEnumerator(token);
             while (true)
@@ -194,6 +204,11 @@ internal sealed partial class PeerChannel
             }
             completed = true;
         }
-        finally { trace?.Complete(failure, !completed && failure == null); pipeline.Leave(true); }
+        finally
+        {
+            failure ??= owner.Failure;
+            trace?.Complete(failure, !completed && failure == null);
+            pipeline.Leave(true);
+        }
     }
 }

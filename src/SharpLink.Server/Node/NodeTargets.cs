@@ -90,9 +90,10 @@ public sealed partial class SharpLinkNode
         lock (_gate)
         {
             token.ThrowIfCancellationRequested();
+            if (target.Revision != revision) throw Conflict();
             if (candidate == null && target.Removed != null) return target.Removed;
             CheckMutable(token);
-            if (target.Revision != revision || !_targets.TryGetValue(target.Name, out var current) || current != target ||
+            if (!_targets.TryGetValue(target.Name, out var current) || current != target ||
                 sourceRevision.HasValue && sourceRevision.Value <= target.SourceRevision) throw Conflict();
             var old = target.Current;
             if (candidate != null)
@@ -104,6 +105,7 @@ public sealed partial class SharpLinkNode
             else _targets.Remove(target.Name);
             var receipt = RecordChange(target.RegistrationId, ++target.Version, old.Retire());
             if (candidate == null) target.Removed = receipt;
+            SessionsChanged();
             return receipt;
         }
     }
@@ -147,7 +149,7 @@ public sealed class RpcTarget : IAsyncDisposable
 
     /// <summary>Creates a prepared target proxy. New calls cannot escape this target's qualified session set.</summary>
     public RpcProxy<T> CreateProxy<T>(RpcProxyOptions? options = null) where T : IService
-        => PeerChannel.Create<T>(_node, () => Current.SelectSessions(), options);
+        => PeerChannel.Create<T>(_node, () => Current.SelectSessions(), options, this);
 
     /// <summary>Creates the default logical proxy.</summary>
     public T GetProxy<T>() where T : IService => CreateProxy<T>().Service;
@@ -226,7 +228,19 @@ internal sealed class TargetSet(SharpLinkNode node, NodeTargetOptions options, C
             sessions.Length >= options.MinimumReadySessions, revision);
     }
 
-    internal PeerSession[] SelectSessions() => options.AllowDegraded || Status(0).IsReady ? Snapshot() : [];
+    internal bool MeetsMinimum(IEnumerable<PeerSession> cohort)
+    {
+        var eligible = Snapshot();
+        var members = cohort.Where(eligible.Contains).Distinct().ToArray();
+        return members.Length > 0 && (options.AllowDegraded || members.Length >= options.MinimumReadySessions &&
+            members.Select(peer => peer.EndpointName).Distinct(StringComparer.Ordinal).Count() >= options.MinimumReadyEndpoints);
+    }
+
+    internal PeerSession[] SelectSessions()
+    {
+        var sessions = Snapshot();
+        return MeetsMinimum(sessions) ? sessions : [];
+    }
 
     private async Task SuperviseAsync(string name)
     {
@@ -243,6 +257,7 @@ internal sealed class TargetSet(SharpLinkNode node, NodeTargetOptions options, C
                     var routes = await Task.WhenAll(contracts.Select(peer.Bind)).WaitAsync(token).ConfigureAwait(false);
                     if (!Eligible(peer)) break;
                     _ready[peer] = routes;
+                    node.SessionsChanged();
                     if (Status(0).IsReady) Ready.TrySetResult();
                     delay = 25;
                     while (Eligible(peer) && !Expired && !routes.Any(r => r.Retired))

@@ -148,6 +148,8 @@ namespace SharpLink
     public sealed class PeerSession : SharpLink.Abstractions.IPeerSession, SharpLink.Abstractions.ISharpLinkSchemaPeer, System.IAsyncDisposable
     {
         public SharpLink.Abstractions.SharpLinkAuthenticationContext? Authentication { get; }
+        public bool CanInvoke { get; }
+        public bool CanReceive { get; }
         public string? CompressionProfile { get; }
         public string EndpointName { get; }
         public bool IsActive { get; }
@@ -167,6 +169,9 @@ namespace SharpLink
         public System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkSchemaDocument> GetSchemaAsync(long contractId, System.Threading.CancellationToken cancellationToken = default) { }
         public System.Threading.Tasks.ValueTask InitiateGoAwayAsync(SharpLink.Abstractions.SharpLinkErrorCode reason = 10, string? message = null, System.Threading.CancellationToken cancellationToken = default) { }
         public System.Threading.Tasks.ValueTask<System.Collections.Generic.IReadOnlyList<SharpLink.Abstractions.SharpLinkSchemaEntry>> ListSchemasAsync(System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Threading.Tasks.ValueTask<SharpLink.RpcPromotionResult> PromoteTogetherAsync(SharpLink.RpcRollout rollout, System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Threading.Tasks.ValueTask ReleaseBindingsAsync<T>(System.Threading.CancellationToken cancellationToken = default)
+            where T : SharpLink.Sdk.IService { }
         public System.Threading.Tasks.ValueTask<long> SetResponseCompressionAsync(bool enabled, System.Threading.CancellationToken cancellationToken = default) { }
     }
     public sealed class Retirement
@@ -208,7 +213,26 @@ namespace SharpLink
     }
     public sealed class RpcModule : System.IAsyncDisposable
     {
+        public int ReferenceCount { get; }
         public System.Threading.Tasks.ValueTask DisposeAsync() { }
+    }
+    public sealed class RpcPromotionOffer : System.IEquatable<SharpLink.RpcPromotionOffer>
+    {
+        public RpcPromotionOffer(System.Guid OperationId, System.Guid PublisherEpoch, System.Guid RegistrationId, long Revision, System.Collections.Generic.IReadOnlyList<long> Contracts) { }
+        public System.Collections.Generic.IReadOnlyList<long> Contracts { get; init; }
+        public System.Guid OperationId { get; init; }
+        public System.Guid PublisherEpoch { get; init; }
+        public System.Guid RegistrationId { get; init; }
+        public long Revision { get; init; }
+    }
+    public sealed class RpcPromotionResult : System.IEquatable<SharpLink.RpcPromotionResult>
+    {
+        public RpcPromotionResult(System.Guid OperationId, SharpLink.ChangeReceipt Local, SharpLink.RpcPromotionOffer Remote, bool PeerReady, SharpLink.Abstractions.SharpLinkErrorCode? RecoveryError) { }
+        public SharpLink.ChangeReceipt Local { get; init; }
+        public System.Guid OperationId { get; init; }
+        public bool PeerReady { get; init; }
+        public SharpLink.Abstractions.SharpLinkErrorCode? RecoveryError { get; init; }
+        public SharpLink.RpcPromotionOffer Remote { get; init; }
     }
     public abstract class RpcRegistration : System.IAsyncDisposable
     {
@@ -224,8 +248,23 @@ namespace SharpLink
         public System.Guid RegistrationId { get; }
         public long Revision { get; }
         public System.Threading.Tasks.ValueTask<SharpLink.ChangeReceipt> DiscardAsync(long? expectedRevision = default, System.Threading.CancellationToken cancellationToken = default) { }
+        public SharpLink.RpcRolloutHealth GetHealth(string sessionId, long contractId) { }
         public System.Threading.Tasks.ValueTask<SharpLink.ChangeReceipt> PromoteAsync(long? expectedRevision = default, System.Threading.CancellationToken cancellationToken = default) { }
         public System.Threading.Tasks.ValueTask<SharpLink.ChangeReceipt> SetWeightAsync(int percent, long? expectedRevision = default, System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Threading.Tasks.ValueTask<SharpLink.ChangeReceipt> UpdateHealthAsync(SharpLink.RpcRolloutHealthPolicy? policy, long? expectedRevision = default, System.Threading.CancellationToken cancellationToken = default) { }
+    }
+    public readonly struct RpcRolloutHealth : System.IEquatable<SharpLink.RpcRolloutHealth>
+    {
+        public RpcRolloutHealth(int Completed, int Failed, bool Suspended) { }
+        public int Completed { get; init; }
+        public int Failed { get; init; }
+        public bool Suspended { get; init; }
+    }
+    public sealed class RpcRolloutHealthPolicy : System.IEquatable<SharpLink.RpcRolloutHealthPolicy>
+    {
+        public RpcRolloutHealthPolicy(int WindowSize = 20, int FailurePercent = 25) { }
+        public int FailurePercent { get; init; }
+        public int WindowSize { get; init; }
     }
     public sealed class RpcServiceGroup : SharpLink.RpcRegistration
     {
@@ -309,6 +348,7 @@ namespace SharpLink
     {
         public SharpLinkNodeBuilder() { }
         public SharpLink.SharpLinkNodeBuilder AllowAnonymous(params string[] endpoints) { }
+        public SharpLink.SharpLinkNodeBuilder AllowCoordinatedPromotion(string endpoint, System.Func<SharpLink.PeerSession, SharpLink.RpcPromotionOffer, System.Threading.CancellationToken, System.Threading.Tasks.ValueTask<SharpLink.RpcRollout?>> approve) { }
         public SharpLink.SharpLinkNodeBuilder AllowDiscovery(params string[] endpoints) { }
         public SharpLink.SharpLinkNodeBuilder Authenticate(string endpoint, SharpLink.Abstractions.ISharpLinkServerAuthenticator verifier, SharpLink.Abstractions.ISharpLinkClientAuthenticator? credentials = null) { }
         public SharpLink.SharpLinkNode Build() { }
@@ -323,6 +363,7 @@ namespace SharpLink
         public SharpLink.SharpLinkNodeBuilder ListenTcp(string name, System.Net.IPAddress address, int port, System.Net.Security.SslServerAuthenticationOptions? tls = null) { }
         public SharpLink.SharpLinkNodeBuilder ListenUnix(string name, string path) { }
         public SharpLink.SharpLinkNodeBuilder OnPeerConnected(System.Func<SharpLink.PeerSession, System.Threading.Tasks.ValueTask> observer) { }
+        public SharpLink.SharpLinkNodeBuilder OutboundOnly(params string[] endpoints) { }
         public SharpLink.SharpLinkNodeBuilder RequireContract<T>(string endpoint)
             where T :  class { }
         public SharpLink.SharpLinkNodeBuilder RequirePortableWireProfile(params string[] endpoints) { }

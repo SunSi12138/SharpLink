@@ -76,6 +76,8 @@ public sealed partial class SharpLinkNode
     private readonly Dictionary<long, int> _byContract = [];
     private readonly Dictionary<(long, string?, string), int> _byIdentity = [];
     private int _calls;
+    private readonly Dictionary<string, int> _physicalCalls = [];
+    private readonly Dictionary<string, TaskCompletionSource> _sessionClosing = [];
 
     private bool Visible(RpcRegistration owner, string endpoint, SharpLinkAuthenticationContext? auth)
         => owner.Exposure.Endpoints.Contains(endpoint) && _endpoints.TryGetValue(endpoint, out var policy)
@@ -92,6 +94,44 @@ public sealed partial class SharpLinkNode
             return _directory.Where(x => Visible(x.Value, session.EndpointName, session.Authentication))
                 .Where(x => x.Value.Primary[x.Key].Contract.Methods.All(m => x.Value.Exposure.Permits(m.Name, session.Authentication)))
                 .Select(x => x.Value.Primary[x.Key]).Where(g => !session.PortableOnly || g.Portable).Select(g => (g.Contract, g.Manifest)).ToArray();
+        }
+    }
+
+    private long _catalogRevision;
+
+    internal IReadOnlyList<(SharpLinkGeneratedContractDescriptor Contract, ISharpLinkGeneratedAssemblyManifest Manifest)>
+        Discover(PeerSession session, out long revision)
+    {
+        lock (_gate)
+        {
+            revision = _catalogRevision;
+            if (_state != NodeState.Running || !_endpoints[session.EndpointName].Discoverable) return [];
+            session.WatchingCatalog = true;
+            var result = new List<(SharpLinkGeneratedContractDescriptor, ISharpLinkGeneratedAssemblyManifest)>();
+            foreach (var (id, registration) in _directory)
+            {
+                if (!Visible(registration, session.EndpointName, session.Authentication)) continue;
+                var service = registration.Primary[id];
+                if (session.PortableOnly && !service.Portable) continue;
+                var permitted = service.Contract.Methods.Where(m => registration.Exposure.Permits(m.Name, session.Authentication)).ToArray();
+                if (permitted.Length != 0)
+                    result.Add((service.Contract with { Methods = Array.AsReadOnly(permitted) }, service.Manifest));
+            }
+            return result;
+        }
+    }
+
+    internal IReadOnlyList<SharpLinkGeneratedMethodDescriptor> DiscoverGateway(RpcRegistration registration,
+        string endpoint, SharpLinkAuthenticationContext? auth, out long revision)
+    {
+        lock (_gate)
+        {
+            revision = _catalogRevision;
+            if (_state != NodeState.Running || registration.Removed != null ||
+                !_endpoints.TryGetValue(endpoint, out var policy) || policy is not { Listen: null, Dial: null, Discoverable: true } ||
+                !Visible(registration, endpoint, auth)) return [];
+            return registration.Primary.Values.SelectMany(item => item.Contract.Methods)
+                .Where(m => registration.Exposure.Permits(m.Name, auth)).ToArray();
         }
     }
 
@@ -175,8 +215,8 @@ public sealed partial class SharpLinkNode
     {
         lock (_gate)
         {
-            if (_state != NodeState.Running)
-                throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "Node is draining.");
+            if (_state != NodeState.Running || _sessionClosing.ContainsKey(sessionId))
+                throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "Node or session is draining.");
             if (registration != null)
             {
                 if (!_endpoints.TryGetValue(endpoint, out var policy) || policy.Listen != null || policy.Dial != null)
@@ -219,22 +259,28 @@ public sealed partial class SharpLinkNode
             ++_windowCalls;
             _byMethod[(contract, methodId)] = methodCalls + 1;
             _calls++;
+            _physicalCalls[sessionId] = _physicalCalls.GetValueOrDefault(sessionId) + 1;
             _byContract[contract] = contractCalls + 1;
             _byIdentity[key] = identityCalls + 1;
             var stream = method.Descriptor.HasClientStreams || method.Descriptor.Kind is RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming;
             service.Acquire(stream);
             var sample = candidate && method.Descriptor.Kind != RpcMethodKind.OneWay ? owner.Rollout?.Sample(sessionId, contract) : null;
-            return new(this, service, method, identity, auth?.TenantId, stream, _inbound.Enter(stream), sample);
+            return new(this, service, method, identity, auth?.TenantId, sessionId, stream, _inbound.Enter(stream), sample);
         }
     }
 
-    internal void Return(ServiceGeneration service, long methodId, string identity, string? tenant, bool stream)
+    internal void Return(ServiceGeneration service, long methodId, string identity, string? tenant, string sessionId, bool stream)
     {
         lock (_gate)
         {
             var contract = service.Contract.ContractId;
             var key = (contract, tenant, identity);
             --_calls;
+            if (--_physicalCalls[sessionId] == 0)
+            {
+                _physicalCalls.Remove(sessionId);
+                _sessionClosing.GetValueOrDefault(sessionId)?.TrySetResult();
+            }
             if (--_byMethod[(contract, methodId)] == 0) _byMethod.Remove((contract, methodId));
             SignalCapacity();
             if (--_byContract[contract] == 0) _byContract.Remove(contract);
@@ -243,16 +289,36 @@ public sealed partial class SharpLinkNode
         }
     }
 
-    internal async ValueTask CloseSessionAsync(string sessionId)
+    internal ValueTask CloseSessionAsync(string sessionId, bool deferBusy = false)
     {
         ServiceGeneration[] current;
         lock (_gate)
         {
+            if (_sessionClosing.ContainsKey(sessionId)) return ValueTask.CompletedTask;
             foreach (var (contract, owner) in _directory)
                 owner.Rollout?.Windows.Remove((sessionId, contract));
             current = _directory.Values.Distinct().SelectMany(AllGenerations).ToArray();
             foreach (var generation in current) generation.HoldCleanup();
+            if (_physicalCalls.ContainsKey(sessionId))
+            {
+                var idle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _sessionClosing.Add(sessionId, idle);
+                var release = ReleaseAfterCallsAsync(idle.Task);
+                _retirements.RemoveWhere(task => task.IsCompletedSuccessfully);
+                _retirements.Add(release);
+                return deferBusy ? ValueTask.CompletedTask : new(release);
+            }
         }
-        await Task.WhenAll(current.Select(generation => generation.CloseSessionAsync(sessionId).AsTask())).ConfigureAwait(false);
+        return new(ReleaseInstancesAsync());
+
+        Task ReleaseInstancesAsync() =>
+            Task.WhenAll(current.Select(generation => generation.CloseSessionAsync(sessionId).AsTask()));
+
+        async Task ReleaseAfterCallsAsync(Task idle)
+        {
+            await idle.ConfigureAwait(false);
+            try { await ReleaseInstancesAsync().ConfigureAwait(false); }
+            finally { lock (_gate) _sessionClosing.Remove(sessionId); }
+        }
     }
 }

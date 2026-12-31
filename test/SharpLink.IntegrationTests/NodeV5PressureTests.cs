@@ -17,7 +17,7 @@ public sealed partial class NodeV5Tests
         var kinds = new[] { PeerOp.Ping, PeerOp.Response, PeerOp.Request, PeerOp.Item };
         for (int i = 0; i < perLane; i++)
             foreach (var kind in kinds)
-                tasks.Add(writer.Send(new(kind, 0, i + 2, [])));
+                tasks.Add(writer.Send(new(kind, 0, i + 2, new byte[8])));
         var pump = writer.RunAsync(guard.Token);
         var count = new int[4];
         for (int i = 0; i < tasks.Count; ++i)

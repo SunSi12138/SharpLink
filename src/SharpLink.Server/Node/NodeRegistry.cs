@@ -263,6 +263,7 @@ public sealed partial class SharpLinkNode
 
     private ChangeReceipt Commit(RpcRegistration owner, IEnumerable<ServiceGeneration> retired, IEnumerable<long> affected)
     {
+        ++_catalogRevision;
         var keys = affected.Distinct().ToArray();
         var receipt = new ChangeReceipt(Guid.NewGuid(), PublisherEpoch, owner.RegistrationId,
             ++owner.Version, Retire(retired), Array.AsReadOnly(keys));

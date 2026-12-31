@@ -73,26 +73,23 @@ static async Task ServeAsync(WebApplicationBuilder builder,
 | `RegisterProxy(proxy)` | 已创建的原生 `RpcProxy<IQuotes>` | 转发元数据和剩余时间预算。上游使用自身连接身份，网关需独立检查外部调用权限 |
 | `RegisterContract(schema, handlers)` | 已有二进制处理器 | 按方法短名匹配，只接受不含输入流的 Unary 和 OneWay。处理器接收和返回符合 Schema 的二进制载荷 |
 
-代理转发需要在网关侧引用可发现的契约。下例中的 `client` 是已经连接的原生客户端，`ct` 是启动取消令牌。对同一个契约只选择一种注册方式。
+代理转发需要在网关侧引用可发现的契约。下例中的 `session` 是已经连接的原生会话，`ct` 是启动取消令牌。对同一个契约只选择一种注册方式。
 
 ```csharp
-var proxy = client.CreateProxy<IQuotes>();
+var proxy = session.CreateProxy<IQuotes>();
 await proxy.PrepareAsync(TimeSpan.FromSeconds(5), ct);
 gateway.RegisterProxy(proxy);
 ```
 
 ### 从后端自动挂载契约
 
-网关可以使用一个已经认证、只有一条就绪连接的原生客户端，按后端目录自动添加和撤下方法。网关无需引用这些契约的程序集，适用于 NativeAOT。后端须[启用原生自省](schema-dynamic-client.md)、授权该连接并发布相应契约。使用 `Allow(contractId)` 可允许后续同 ID 的替换版本，`Allow<T>()` 只允许这个类型。
-
-使用 4.1 网关转发自动挂载的业务调用前，请先将所有目标原生服务端升级到 4.1。默认握手下，4.0 后端仍可返回获准读取的目录和文档，`MountSchemasAsync` 也可能成功。首次调用时，4.0 后端会拒绝独立 Schema 通道所需的[严格指纹绑定](protocol-v3.md#严格指纹绑定)。
-
-若同一契约还要通过 `WatchCanary` 或 `PrepareCanaryAsync` 做灰度路由，请为网关单独创建上游客户端。自动挂载跟随当前公开的契约版本，灰度路由可以在原连接上保留旧版声明。两者共用同一连接时，跨指纹升级可能让挂载的方法持续不可用。将灰度权重调回 0 或停止观察都不会释放已经绑定的候选版本。
+网关使用一条已认证的 `PeerSession` 按后端目录自动添加和撤下方法。后端须在端点上调用 `AllowDiscovery`，并按凭据和注册范围授权。网关无需引用这些契约的程序集，适用于 NativeAOT。下面的 `upstream` 是已配置拨号端点及凭据并启动的 `SharpLinkNode`。
 
 先注册本地服务，再对同一个分派器调用一次以下方法，完成后启动 JSON 入口。下例只挂载指定的报价契约和库存命名空间下的契约。
 
 ```csharp
-await gateway.MountSchemasAsync(client, ["Trading.IQuotes", "Trading.Inventory.*"], ct);
+await using var session = await upstream.OpenSessionAsync("quotes", ct);
+await gateway.MountSchemasAsync(session, ["Trading.IQuotes", "Trading.Inventory.*"], ct);
 ```
 
 允许列表按大小写精确匹配，支持 1 至 512 条规则。`Trading.Inventory.*` 包含子命名空间，不包含 `Trading.InventoryAdmin`，也不能使用单独的 `*`。后端发布新服务后，客户端收到契约清单推送，网关重新查询目录并只下载允许的文档。每份文档最多 256 KiB，所选文档总计最多 16 MiB。网关验证契约 ID、名称、程序集指纹和类型表，只解释数据，不加载后端代码。
@@ -104,9 +101,9 @@ await gateway.MountSchemasAsync(client, ["Trading.IQuotes", "Trading.Inventory.*
 ```
 
 - 普通调用、通知和服务端流沿用 `RegisterProxy` 的准入、元数据、剩余截止时间、取消和流控规则。后端看到的是原生连接的身份。
-- 网关在后端目录或连接变化时刷新。停止本地灰度观察不会触发刷新。刷新期间，原连接仍然公布且程序集指纹不变的契约可继续调用。原连接断开、契约撤下、指纹变化或新列表不再授权时，旧路由失效，新请求得到 `-32601`。新目录经完整校验后一次发布。已选定路由的调用保留原方法描述和通道，仍受后端的指纹校验及排空规则约束。
+- 后端通知目录变更时，网关立即隐藏远程路由并刷新。在刷新期间、会话断开、契约撤下、指纹变化或新列表不再授权时，旧路由失效，新请求得到 `-32601`。新目录经完整校验后一次发布。已选定路由的调用保留原方法描述和通道，仍受后端的指纹校验及排空规则约束。
 - 保留方法名、重复名称、与本地注册冲突、文档越界或发现失败都会阻止发布整批远程路由。本地服务不受影响。首次挂载失败时调用方收到异常，可以更正规则后重试。运行中刷新失败后，网关从 250 毫秒开始退避，最长 30 秒，收到新推送可提前重试。
-- `ct` 只控制初次挂载。关闭 JSON 入口后，先释放网关停止监听，再释放调用方持有的原生客户端。
+- `ct` 只控制初次挂载。关闭 JSON 入口后，先释放网关停止监听，再释放调用方持有的原生会话。会话断开后不会自动改投其他后端。
 
 ### 复用写入响应元数据的服务
 

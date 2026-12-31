@@ -54,12 +54,14 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
             header[3] != new PeerFrame(kind, header[2], id, []).Lane ||
             bodySize < 0 || bodySize > maximum || id < 0 ||
             id == 0 && kind is PeerOp.Request or PeerOp.Response or PeerOp.Cancel or PeerOp.Item or PeerOp.End
-                or PeerOp.Credit or PeerOp.Bind or PeerOp.BindAck ||
+                or PeerOp.Credit or PeerOp.Bind or PeerOp.BindAck or PeerOp.Ping or PeerOp.Pong ||
             kind is PeerOp.Hello or PeerOp.Ack && (bodySize is < 26 or > 65536 || id != 0 || header[2] != 0) ||
             kind is PeerOp.GoAway or PeerOp.Drained or PeerOp.Release or PeerOp.Invalidate && id != 0 ||
             kind is PeerOp.GoAway or PeerOp.Invalidate && bodySize != 8 ||
             kind == PeerOp.Release && (bodySize == 0 || bodySize % 8 != 0) ||
             kind == PeerOp.Bind && bodySize < 44 ||
+            kind is PeerOp.Request or PeerOp.Response or PeerOp.BindAck && bodySize < 8 ||
+            kind == PeerOp.Item && bodySize < 2 ||
             kind == PeerOp.Control && bodySize < 6 ||
             kind is PeerOp.Cancel or PeerOp.Drained && bodySize != 0 ||
             kind is PeerOp.Credit or PeerOp.End && bodySize != 2)

@@ -233,11 +233,14 @@ public sealed class SharpLinkCliRoundTripTests
             using SharpLink.IntegrationTests;
             using SharpLink.Abstractions.Generated;
 
+            var stage = "manifest";
+            using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+            using var watchdog = guard.Token.Register(() => Environment.FailFast($"Generated CLI probe stalled in {stage}"));
             var manifest = SharpLinkGeneratedAssemblyCatalog.CreateSnapshot()
                 .Single(item => item.OwnerAssembly == typeof(ICliRoundTrip).Assembly);
             File.WriteAllText("fingerprint.txt", manifest.RpcAssemblyHash.ToString());
 
-            using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            stage = "open session";
             await using var client = SharpLinkNode.CreateBuilder()
                 .DialTcp("server", "127.0.0.1", int.Parse(args[0], System.Globalization.CultureInfo.InvariantCulture))
                 .UseCredentials("server", SharpLinkAuthenticator.CreateClient(static _ =>
@@ -245,28 +248,39 @@ public sealed class SharpLinkCliRoundTripTests
                 .Build();
             await client.StartAsync(guard.Token);
             await using var session = await client.OpenSessionAsync("server", guard.Token);
-            var proxy = session.GetProxy<ICliRoundTrip>();
+            stage = "prepare";
+            var handle = session.CreateProxy<ICliRoundTrip>();
+            await handle.PrepareAsync(TimeSpan.FromSeconds(5), guard.Token);
+            var proxy = handle.Service;
+            stage = "Tiny";
             var tiny = await proxy.TinyAsync(new CliTiny { A = 42, B = 99, Timestamp = 1735344000000L });
             if (tiny.A != 141 || tiny.B != 99 || tiny.Timestamp != 1735344000000L) throw new Exception("tiny");
             var items = Enumerable.Range(0, 10).Select(i => "茶" + i).ToArray();
+            stage = "Order";
             var order = await proxy.OrderAsync(new CliOrder { Id = 17, Customer = "R", Total = 2.5, Items = items });
             if (order.Id != 17 || order.Customer != "R" || order.Total != 25 || !order.Items.SequenceEqual(items))
                 throw new Exception("order");
             var bytes = Enumerable.Range(0, 4096).Select(i => (byte)i).ToArray();
+            stage = "Bulk";
             var bulk = await proxy.BulkAsync(file: new CliBulk { Seq = 777, Tag = "sample", Payload = bytes });
             if (bulk.Seq != 778 || bulk.Tag != "sample" || !bulk.Payload.SequenceEqual(bytes.Reverse()))
                 throw new Exception("bulk");
+            stage = "State";
             if (await proxy.StateAsync(CliState.Complete) != CliState.Complete) throw new Exception("enum");
+            stage = "Product";
             var unset = await proxy.ProductAsync(new CliProduct { Label = "unset", State = null });
             var complete = await proxy.ProductAsync(new CliProduct { Label = "done", State = CliState.Complete });
             if (unset.Label != "unset" || unset.State != null || complete.Label != "done" ||
                 complete.State != CliState.Complete) throw new Exception("nullable enum");
+            stage = "Packed";
             var packed = await proxy.PackedAsync(new CliSidecar
             {
                 Code = "备货", State = CliState.Complete, Items = items, Labels = new() { ["sku"] = "A", ["note"] = null }
             });
             if (packed.Code != "备货" || packed.State != CliState.Complete || packed.Optional != 10 || packed.Labels["note"] != null ||
                 packed.Labels["sku"] != "A" || !packed.Items.SequenceEqual(items)) throw new Exception("sidecar");
+            stage = "drain";
+            await session.InitiateGoAwayAsync(cancellationToken: guard.Token);
             """);
     }
 

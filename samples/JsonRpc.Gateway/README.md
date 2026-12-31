@@ -1,6 +1,6 @@
 # 用 Python 和 Node.js 调用 SharpLink 报价服务
 
-这个 SharpLink 4.1 样例把 `IQuotes` 注册到 JSON-RPC 网关。Python 和 Node.js 客户端都只用标准库，通过 HTTP、WebSocket 和标准输入输出验证报价、通知、流控、反向折扣计算和取消。网关只监听本机回环地址。
+这个 SharpLink 5.0 样例把 `IQuotes` 注册到 JSON-RPC 网关。Python 和 Node.js 客户端都只用标准库，通过 HTTP、WebSocket 和标准输入输出验证报价、通知、流控、反向折扣计算和取消。网关只监听本机回环地址。
 
 先看 [Python 业务调用](python/quickstart.py) 或 [Node.js 业务调用](node/quickstart.mjs)。两个入口都从 HTTP 获取 750 分的总价，通过 WebSocket 标记订单、收取三笔报价，并在服务端反向请求时给出 375 分的折扣价。收到 `Client.Ready` 后，客户端取消正在等待的请求。每个入口都少于 30 行，协议处理和传输代码单独放在可复用模块中。
 
@@ -23,7 +23,7 @@ python3 samples/JsonRpc.Gateway/smoke.py --aot
 python3 samples/JsonRpc.Gateway/smoke.py --gateway /path/to/JsonRpc.Gateway.dll
 ```
 
-仓库内的项目使用源码引用。单独复制本目录时，项目默认使用 `SharpLink.Sdk`、`SharpLink.DynamicClient` 和 `SharpLink.Interop.JsonRpc` 5.0.0 包，可用 MSBuild 属性 `SharpLinkPackageVersion` 指定同一批次的版本。已按目标配置还原依赖时可给脚本添加 `--no-restore`。
+仓库内的项目使用源码引用。单独复制本目录时，项目默认使用 `SharpLink.Sdk`、`SharpLink` 和 `SharpLink.Interop.JsonRpc` 5.0.0 包，可用 MSBuild 属性 `SharpLinkPackageVersion` 指定同一批次的版本。已按目标配置还原依赖时可给脚本添加 `--no-restore`。
 
 ## 手动调用
 
@@ -125,7 +125,7 @@ dotnet run --project JsonRpc.Gateway.csproj -- --mount
 python3 -B python/mounted.py
 ```
 
-这个模式在同一进程内启动两个回环监听器。原生后端使用临时端口和独立的随机凭据，只发布 `JsonRpc.Gateway.IQuotes`。网关通过 `BuildSchemaOnlyClient()` 建立 TCP 连接，调用 `MountSchemasAsync` 从后端拉取契约，网关上没有本地报价处理器。
+这个模式在同一进程内启动两个回环监听器。原生后端使用临时端口和独立的随机凭据，只发布 `JsonRpc.Gateway.IQuotes`。网关通过 `SharpLinkNode.OpenSessionAsync` 建立独立 TCP 会话，调用 `MountSchemasAsync` 从后端拉取契约，网关上没有本地报价处理器。
 
 脚本检查匿名发现被拒绝，并比较契约声明与当前可调用的方法。HTTP 只允许 `TotalAsync`，WebSocket 还允许 `WatchAsync`。两种入口都拒绝 `MarkAsync`。脚本验证两次报价和三笔流数据，完成后可按 Ctrl+C 关闭服务。
 

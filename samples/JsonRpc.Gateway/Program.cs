@@ -4,6 +4,7 @@ using System.Text;
 using JsonRpc.Gateway;
 using SharpLink.Abstractions;
 using SharpLink.Interop.JsonRpc;
+using SharpLink;
 using SharpLink.Server;
 
 var token = Environment.GetEnvironmentVariable("SHARPLINK_SAMPLE_TOKEN");
@@ -37,8 +38,12 @@ if (args is ["--mount"])
 
 await using var bridge = new JsonRpcBridgeDispatcher(options);
 bridge.RegisterPeerContract<IQuoteClient>(static identity => identity.Subject == "sample", "Client");
-bridge.RegisterService<IQuotes>(new Quotes { Peers = bridge.Peers });
-bridge.RegisterService<IMath>(new StreamingMath { Peers = bridge.Peers });
+await using var node = SharpLinkNode.CreateBuilder().Gateway("json").AllowAnonymous("json").AllowDiscovery("json").Build();
+await using var quotes = await node.CreateServiceAsync<IQuotes>(new Quotes { Peers = bridge.Peers }, Expose.On("json"));
+await using var math = await node.CreateServiceAsync<IMath>(new StreamingMath { Peers = bridge.Peers }, Expose.On("json"));
+await node.StartAsync();
+bridge.RegisterService(quotes, "json");
+bridge.RegisterService(math, "json");
 bridge.RegisterPeerContract<IMath>(static identity => identity.Subject == "sample", "PeerMath");
 
 if (stdio)

@@ -244,6 +244,7 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
                 _sessions.Add(session.SessionId, session);
                 session.Start();
             }
+            SessionsChanged();
             foreach (var observer in _observers)
                 _ = Task.Run(async () =>
                 {

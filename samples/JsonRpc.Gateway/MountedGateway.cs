@@ -2,10 +2,8 @@ using System.Net;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using SharpLink.Abstractions;
-using SharpLink.Client;
-using SharpLink.DynamicClient;
 using SharpLink.Interop.JsonRpc;
-using SharpLink.Server;
+using SharpLink;
 
 namespace JsonRpc.Gateway;
 
@@ -18,28 +16,27 @@ internal static class MountedGateway
         // The native connection has its own credential. Neither the token nor the
         // ephemeral TCP port is supplied by the external JSON caller.
         var secret = RandomNumberGenerator.GetBytes(32);
-        var backend = SharpLinkServerBuilder.Create().UseTcp(0, IPAddress.Loopback)
-            .AddService<IQuotes>(new Quotes())
-            .RequireAuthentication()
-            .UseAuthenticator(SharpLinkAuthenticator.CreateServer((request, _) => ValueTask.FromResult(
+        await using var server = SharpLinkNode.CreateBuilder()
+            .ListenTcp("backend", IPAddress.Loopback, 0)
+            .AllowDiscovery("backend")
+            .Authenticate("backend", SharpLinkAuthenticator.CreateServer((request, _) => ValueTask.FromResult(
                 CryptographicOperations.FixedTimeEquals(request.Payload.Span, secret)
-                    ? SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext("gateway"))
+                    ? SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext("gateway", scopes: ["quotes"]))
                     : SharpLinkAuthenticationResult.Reject())))
-            .EnableSchemaIntrospection(options =>
-            {
-                options.Authorize = static identity => identity.Subject == "gateway";
-                options.Allow<IQuotes>();
-            });
-        var backendPort = ((IPEndPoint)backend.Transport!.LocalEndPoint!).Port;
-        await using var server = backend.Build();
+            .Build();
+        await using var service = await server.CreateServiceAsync<IQuotes>(
+            new Quotes(), Expose.On("backend").RequireScope("quotes"));
         await server.StartAsync();
+        var backendPort = ((IPEndPoint)server.GetLocalEndPoint("backend")!).Port;
 
         // No generated proxy or local JSON service registration can satisfy a request.
-        await using var client = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", backendPort)
-            .UseRequestTimeout(TimeSpan.FromSeconds(10))
-            .UseAuthenticator(SharpLinkAuthenticator.CreateClient(_ => ValueTask.FromResult<ReadOnlyMemory<byte>>(secret)))
-            .BuildSchemaOnlyClient();
-        await client.ConnectAsync();
+        await using var client = SharpLinkNode.CreateBuilder()
+            .DialTcp("upstream", "127.0.0.1", backendPort)
+            .UseCredentials("upstream", SharpLinkAuthenticator.CreateClient(_ => ValueTask.FromResult<ReadOnlyMemory<byte>>(secret)))
+            .UseGeneratedManifests([])
+            .Build();
+        await client.StartAsync();
+        await using var session = await client.OpenSessionAsync("upstream");
 
         await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions
         {
@@ -52,10 +49,10 @@ internal static class MountedGateway
             EnableSchemaIntrospection = true,
             CanDiscover = static (identity, name) => identity?.Subject == "sample" && name == Contract,
             Authorize = static (identity, method) => identity?.Subject == "sample" &&
-                (method is "sharplink.schema.list" or "sharplink.schema.get" or "sharplink.schema.methods" ||
+                (method is "sharplink.capabilities" or "sharplink.schema.list" or "sharplink.schema.get" or "sharplink.schema.methods" ||
                  method == Contract + ".TotalAsync" || method == Contract + ".WatchAsync")
         });
-        await gateway.MountSchemasAsync(client, [Contract]);
+        await gateway.MountSchemasAsync(session, [Contract]);
 
         var builder = WebApplication.CreateSlimBuilder();
         builder.WebHost.ConfigureKestrel(listener => listener.Listen(IPAddress.Loopback, port));

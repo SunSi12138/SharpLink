@@ -4,6 +4,17 @@ using System.Threading.Channels;
 
 namespace SharpLink;
 
+internal sealed class SingleUseStream<T>(IAsyncEnumerable<T> source) : IAsyncEnumerable<T>
+{
+    private int _claimed;
+    public IAsyncEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = default)
+    {
+        if (Interlocked.Exchange(ref _claimed, 1) != 0)
+            throw new InvalidOperationException("An RPC stream can only be consumed once.");
+        return source.GetAsyncEnumerator(cancellationToken);
+    }
+}
+
 public sealed partial class PeerSession
 {
     private long _buffered;
@@ -24,6 +35,7 @@ public sealed partial class PeerSession
         private readonly ConcurrentDictionary<ushort, Channel<byte[]>> _streams = [];
         private readonly Lock _gate = new();
         private readonly HashSet<ushort> _grants = [];
+        private readonly HashSet<ushort> _readers = [];
         private bool _finished;
         private SharpLinkMetadata? _headers, _trailers;
         private bool _outgoing => _origin == _session._origin;
@@ -150,11 +162,13 @@ public sealed partial class PeerSession
 
         public IAsyncEnumerable<T> CreateInboundStream<T>(long requestId, ushort streamId, IRpcCodec<T> codec,
             bool payloadNullable, CancellationToken cancellationToken, SharpLinkCallContextSnapshot? callContext = null)
-            => ReadStream(streamId, codec, payloadNullable, cancellationToken);
+            => new SingleUseStream<T>(ReadStream(streamId, codec, payloadNullable, cancellationToken));
 
         internal async IAsyncEnumerable<T> ReadStream<T>(ushort id, IRpcCodec<T> codec, bool nullable,
             [EnumeratorCancellation] CancellationToken cancellationToken)
         {
+            lock (_gate)
+                if (!_readers.Add(id)) throw new InvalidOperationException("A stream slot already has a reader.");
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(Token, cancellationToken);
             var input = GetStream(id).Reader;
             var grant = new PeerFrame(PeerOp.Credit, _origin, _id, PeerFrame.Encode(w => w.Write(id)));
@@ -189,7 +203,18 @@ public sealed partial class PeerSession
 
         public Task SendClientStreamAsync<T>(long requestId, ushort streamId, IAsyncEnumerable<T> stream,
             IRpcCodec<T> codec, CancellationToken cancellationToken = default)
-            => ProduceAsync(streamId, stream, codec, cancellationToken);
+        {
+            return SendInputAsync();
+            async Task SendInputAsync()
+            {
+                try { await ProduceAsync(streamId, stream, codec, cancellationToken).ConfigureAwait(false); }
+                catch (Exception error)
+                {
+                    if (!Token.IsCancellationRequested) Fail(error);
+                    throw;
+                }
+            }
+        }
 
         public ValueTask PumpOutboundStreamAsync<T>(long requestId, ushort streamId, IAsyncEnumerable<T> stream,
             IRpcCodec<T> codec, RpcMethodDescriptor method, CancellationToken cancellationToken,
@@ -198,26 +223,36 @@ public sealed partial class PeerSession
 
         private async Task ProduceAsync<T>(ushort id, IAsyncEnumerable<T> stream, IRpcCodec<T> codec, CancellationToken token)
         {
-            var credits = _credits.GetOrAdd(id, _ => new(0, 1));
             await using var source = stream.GetAsyncEnumerator(token);
-            while (true)
+            try
             {
-                // Reserve before MoveNext so a paused consumer also pauses user production.
-                await credits.WaitAsync(token).ConfigureAwait(false);
-                if (!await source.MoveNextAsync().ConfigureAwait(false)) break;
-                token.ThrowIfCancellationRequested();
-                var pool = _session._node.RuntimeContext.Buffers;
-                var writer = pool.Rent(_session._maxPayload);
-                try
+                var credits = _credits.GetOrAdd(id, _ => new(0, 1));
+                while (true)
                 {
-                    codec.Serialize(source.Current, writer);
-                    var encoded = _session.EncodeBusiness(writer.WrittenMemory, !_outgoing, _policy, token);
-                    var body = new byte[encoded.Length + 2];
-                    BinaryPrimitives.WriteUInt16LittleEndian(body, id);
-                    encoded.CopyTo(body.AsMemory(2));
-                    await _session._writer.Send(new(PeerOp.Item, _origin, _id, body)).ConfigureAwait(false);
+                    // Reserve before MoveNext so a paused consumer also pauses user production.
+                    await credits.WaitAsync(token).ConfigureAwait(false);
+                    if (!await source.MoveNextAsync().ConfigureAwait(false)) break;
+                    token.ThrowIfCancellationRequested();
+                    var pool = _session._node.RuntimeContext.Buffers;
+                    var writer = pool.Rent(_session._maxPayload);
+                    try
+                    {
+                        codec.Serialize(source.Current, writer);
+                        var encoded = _session.EncodeBusiness(writer.WrittenMemory, !_outgoing, _policy, token);
+                        var body = new byte[encoded.Length + 2];
+                        BinaryPrimitives.WriteUInt16LittleEndian(body, id);
+                        encoded.CopyTo(body.AsMemory(2));
+                        await _session._writer.Send(new(PeerOp.Item, _origin, _id, body)).ConfigureAwait(false);
+                    }
+                    finally { pool.Return(writer); }
                 }
-                finally { pool.Return(writer); }
+            }
+            catch (Exception error)
+            {
+                // A generated writer awaits all named inputs. Signal the first
+                // fault before disposal, independently of other producers.
+                if (_outgoing && !Token.IsCancellationRequested) Fail(error);
+                throw;
             }
             await _session._writer.Send(new(PeerOp.End, _origin, _id, PeerFrame.Encode(w => w.Write(id)))).ConfigureAwait(false);
         }

@@ -70,7 +70,7 @@ public sealed partial class PeerSession : IPeerSession
     {
         (_node, _transport, EndpointName, Authentication, _origin, _maxPayload) =
             (node, transport, endpoint, identity, origin, maxPayload);
-        _writer = new(transport.Output, node.Limits, maxPayload);
+        _writer = new(transport.Output, node.Limits, maxPayload, node.Clock);
         _receiveSlots = new(node.Limits.ReceiveBytes / maxPayload);
     }
 
@@ -215,6 +215,7 @@ public sealed partial class PeerSession : IPeerSession
                     if (frame.Body.Length != 8) throw PeerFrame.Protocol();
                     var contract = BinaryPrimitives.ReadInt64LittleEndian(frame.Body);
                     if (contract != 0) Forget(contract);
+                    _node.SessionsChanged();
                     Interlocked.Exchange(ref _catalogChanged, new(TaskCreationOptions.RunContinuationsAsynchronously)).TrySetResult();
                     break;
                 case PeerOp.GoAway when local:
@@ -260,12 +261,21 @@ public sealed partial class PeerSession : IPeerSession
         var id = Interlocked.Increment(ref _transaction);
         var promise = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!_control.TryAdd((query, id), promise)) throw PeerFrame.Protocol();
+        using var timeout = new CancellationTokenSource(_node.Limits.HandshakeTimeout, _node.Clock);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, _closed.Token, timeout.Token);
         try
         {
-            await _writer.Send(new(query ? PeerOp.Control : PeerOp.Bind, _origin, id, body)).WaitAsync(token).ConfigureAwait(false);
-            var result = await promise.Task.WaitAsync(_node.Limits.HandshakeTimeout, _node.Clock, token).ConfigureAwait(false);
+            await _writer.Send(new(query ? PeerOp.Control : PeerOp.Bind, _origin, id, body), linked.Token)
+                .WaitAsync(linked.Token).ConfigureAwait(false);
+            var result = await promise.Task.WaitAsync(linked.Token).ConfigureAwait(false);
             return PeerFrame.ReadResult(result, out _).ToArray();
         }
+        catch (OperationCanceledException) when (timeout.IsCancellationRequested && !token.IsCancellationRequested)
+        {
+            Abort();
+            throw Deadline();
+        }
+        catch (OperationCanceledException) when (_closed.IsCancellationRequested) { throw Unavailable(); }
         finally { _control.TryRemove((query, id), out _); }
     }
 
@@ -296,6 +306,7 @@ public sealed partial class PeerSession : IPeerSession
                 try
                 {
                     if (!IsActive) throw Unavailable();
+                    using var tail = _node.HoldProducer();
                     var payload = op switch
                     {
                         6 => ApplyPreference(data),
@@ -335,6 +346,7 @@ public sealed partial class PeerSession : IPeerSession
             if (!hash.IsEmpty && hash != service.Manifest.RpcAssemblyHash)
                 throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "Contract owner changed.");
             var methods = new Dictionary<long, ulong>();
+            var denied = new HashSet<long>();
             for (var i = 0; i < count; ++i)
             {
                 var method = reader.ReadInt64();
@@ -342,22 +354,27 @@ public sealed partial class PeerSession : IPeerSession
                 var descriptor = service.Contract.Methods.FirstOrDefault(m => m.MethodId == method && m.SignatureHash == signature);
                 if (descriptor == null || !methods.TryAdd(method, signature))
                     throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "Unknown method signature.");
-                if (!exposure.Permits(descriptor.Name, Authentication))
-                    throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Method access denied.");
+                if (!exposure.Permits(descriptor.Name, Authentication)) denied.Add(method);
             }
+            if (denied.Count == count || negotiating && denied.Count > 0)
+                throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Method access denied.");
             return _node.GrantRoutes(this, service, () =>
             {
                 lock (_bindings)
                 {
-                    if (_routes.Count + count > _node.Limits.MaxRoutes || 24L * count + 8 > _maxPayload ||
+                    if (_routes.Count + count - denied.Count > _node.Limits.MaxRoutes || 24L * count + 8 > _maxPayload ||
                         _lastSlot + (uint)Math.Max(0, count - _reusable.Count) > 0xFFFFFF)
                         throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Route capacity exhausted.");
                     var reply = PeerFrame.Encode(writer =>
                     {
                         foreach (var (method, signature) in methods)
                         {
-                            var route = _reusable.TryPop(out var recycled) ? recycled : (1UL << 24) | ++_lastSlot;
-                            _routes.Add(route, (contract, service.Generation, service.Methods[method].Descriptor));
+                            ulong route = 0;
+                            if (!denied.Contains(method))
+                            {
+                                route = _reusable.TryPop(out var recycled) ? recycled : (1UL << 24) | ++_lastSlot;
+                                _routes.Add(route, (contract, service.Generation, service.Methods[method].Descriptor));
+                            }
                             writer.Write(method);
                             writer.Write(signature);
                             writer.Write(route);
@@ -402,10 +419,12 @@ public sealed partial class PeerSession : IPeerSession
             if (reader.ReadInt64() != method.MethodId || reader.ReadUInt64() != method.SignatureHash)
                 throw PeerFrame.Protocol();
             var route = reader.ReadUInt64();
+            if (route == 0) continue;
             if ((route >> 24) == 0 || (route & 0xFFFFFF) == 0) throw PeerFrame.Protocol();
             result.Routes.Add(method.MethodId, route);
         }
         PeerFrame.Finish(reader);
+        if (result.Routes.Count == 0) throw PeerFrame.Protocol();
         return result;
     }
 

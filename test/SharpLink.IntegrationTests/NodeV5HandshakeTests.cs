@@ -56,5 +56,7 @@ public sealed partial class NodeV5Tests
         await ExpectAsync<SharpLinkException>(() => session.GetProxy<INodeV5Counter>().Add(41, ct).AsTask(),
             ex => ex.Code == SharpLinkErrorCode.AuthorizationDenied);
         Check(server.AdmissionSnapshot.Active == 0, "Unauthorized method took an admission lease.");
+        await using var allowed = session.GetProxy<INodeV5Counter>().Count(1, ct).GetAsyncEnumerator(ct);
+        Check(await allowed.MoveNextAsync() && allowed.Current == 1, "An unrelated scope blocked an authorized method.");
     }
 }

@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
@@ -61,6 +62,55 @@ public sealed partial class JsonRpcGatewayTests
     private const string FlowEnd = """
         {"jsonrpc":"2.0","method":"$/stream/complete","params":{"call":"d:7","slot":"x","count":1}}
         """;
+
+    [Test]
+    public async Task V5MountedCatalogTracksAuthorizedSessionAndNeverRedirectsOnDisconnect()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = guard.Token;
+        await using var server = SharpLinkNode.CreateBuilder().ListenTcp("api", IPAddress.Loopback, 0)
+            .AllowAnonymous("api").AllowDiscovery("api").Build();
+        await using var hidden = await server.CreateServiceAsync<IJsonFlow>(new JsonFlow(), Expose.On("api").RequireScope("private"), ct);
+        await server.StartAsync(ct);
+        var port = ((IPEndPoint)server.GetLocalEndPoint("api")!).Port;
+        await using var client = SharpLinkNode.CreateBuilder().DialTcp("upstream", "127.0.0.1", port)
+            .AllowAnonymous("upstream").UseGeneratedManifests([]).Build();
+        await client.StartAsync(ct);
+        await using var session = await client.OpenSessionAsync("upstream", ct);
+        await using var gateway = new JsonRpcBridgeDispatcher();
+        await gateway.MountSchemasAsync(session, ["SharpLink.IntegrationTests.*"], ct);
+        var request = Add.Replace("IJsonGateway", typeof(IJsonGateway).FullName!, StringComparison.Ordinal);
+        Check(Error(await CallAsync(gateway, request)) == -32601);
+        Check((await session.ListSchemasAsync(ct)).Count == 0);
+
+        var instance = new JsonGateway();
+        await using var service = await server.CreateServiceAsync<IJsonGateway>(instance, Expose.On("api"), ct);
+        await WaitForRouteAsync(true);
+        Check(instance.AddCalls == 1);
+        await service.RemoveServiceAsync(cancellationToken: ct);
+        await WaitForRouteAsync(false);
+        await using var replacement = await server.CreateServiceAsync<IJsonGateway>(new JsonGateway(), Expose.On("api"), ct);
+        await WaitForRouteAsync(true);
+        await session.DisposeAsync();
+        await using var other = await client.OpenSessionAsync("upstream", ct);
+        Check((await other.ListSchemasAsync(ct)).Count == 1);
+        Check(Error(await CallAsync(gateway, request)) == -32601);
+
+        async Task WaitForRouteAsync(bool published)
+        {
+            while (true)
+            {
+                var reply = await CallAsync(gateway, request);
+                if (published && reply.TryGetProperty("result", out var result))
+                {
+                    Check(result.GetInt32() == 42);
+                    return;
+                }
+                if (!published && reply.TryGetProperty("error", out _) && Error(reply) == -32601) return;
+                await Task.Delay(10, ct);
+            }
+        }
+    }
 
     [Test]
     public async Task V5DuplexHoldsItsNodeGenerationUntilTheInputHalfCloses()

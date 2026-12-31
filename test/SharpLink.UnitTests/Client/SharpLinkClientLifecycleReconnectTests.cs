@@ -114,6 +114,54 @@ public sealed class SharpLinkClientLifecycleReconnectTests
     }
 
     [Test]
+    public async Task FixedReconnectDueDuringGracefulDrainMustExitBeforeShutdownCancellation()
+    {
+        var provider = new ManualTimeProvider();
+        var delay = TimeSpan.FromMilliseconds(100);
+        var clock = new TimerArmObservingTimeProvider(provider, delay);
+        var transport = new SequenceClientTransportFactory();
+        var jitter = new FixedReconnectJitter(delay);
+        await using var client = ClientBuilderTestHelper.Build(transport, builder =>
+        {
+            builder.UseTimeProvider(clock);
+            builder.UseHeartbeat(TimeSpan.FromHours(1), TimeSpan.FromHours(2));
+            builder.UseReconnectJitterForTesting(jitter);
+            builder.UseConnectionPool(options =>
+            {
+                options.MinConnections = 2;
+                options.MaxConnections = 2;
+            });
+        });
+
+        await client.ConnectAsync();
+        var first = await transport.WaitForConnectionAsync(0);
+        await first.DisposeAsync();
+        await clock.ExpectedTimerArmed.WaitAsync(TimeSpan.FromSeconds(5));
+        var remaining = GetOnlyReadyConnection(client);
+        var worker = (Task)typeof(SharpLinkClient).GetField("_reconnectTask",
+            BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(client)!;
+        // Keep the drain open past the reconnect deadline, so the test
+        // cannot pass just because cancellation happened to win the race.
+        Ensure(remaining.TryReserveExactCallAdmission(), "the second connection must admit the drain fence");
+        try
+        {
+            var stop = client.StopWithGraceAsync(TimeSpan.FromMinutes(1), default).AsTask();
+            provider.Advance(delay);
+            await worker.WaitAsync(TimeSpan.FromSeconds(5));
+            Ensure(!stop.IsCompleted, "the admission fence must still hold graceful shutdown open");
+            Ensure(transport.ConnectCount == 2 && jitter.ScaleTwentyPercentCalls == 1,
+                "a due reconnect must neither dial nor rearm after admission closes");
+        }
+        finally
+        {
+            remaining.ReleaseCallAdmissionReservation();
+            await client.StopAsync();
+        }
+        Ensure(provider.ActiveTimerCount == 0 && client.FrameworkTaskSnapshotForDiagnostics.IsDrained,
+            "the reconnect worker and its timer must drain exactly once");
+    }
+
+    [Test]
     public async Task StaticClusterReconnectShouldBeSingleFlightAtTheProviderBoundary()
     {
         var provider = new ManualTimeProvider();
