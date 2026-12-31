@@ -6,6 +6,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="../Shared/CodecVectorChecks.cs" Link="Testing/CodecVectorChecks.cs" />
     <Compile Include="../../samples/PeerRpc/Services.cs" Link="Testing/PeerRpcServices.cs" />
     <Compile Include="../Shared/AssemblyRegistryTestExtensions.cs" Link="Testing/AssemblyRegistryTestExtensions.cs" />
     <Compile Include="../Shared/BindingCapacityFixture.cs" Link="Testing/BindingCapacityFixture.cs" />

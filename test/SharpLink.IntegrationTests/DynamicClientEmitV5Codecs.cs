@@ -36,7 +36,8 @@ public partial class IntegrationBehaviorTests
             new("Guid?", K.Nullable, false, 13),
             new("Uuid", K.Uuid),
             new("builtIn", K.BuiltInNullable, false, 0),
-            new("optionalCollection", K.GeneratedNullable, false, 9)
+            new("optionalCollection", K.GeneratedNullable, false, 9),
+            new("optionalInt", K.GeneratedNullable, false, 0)
         ];
         var schema = original with
         {
@@ -55,6 +56,9 @@ public partial class IntegrationBehaviorTests
         Verify(3, true, "true", [1]);
         Verify(16, 7, "7", [1, 7, 0, 0, 0]);
         Verify(16, null, "null", new byte[5]);
+        Verify(18, 7, "7", [1, 7, 0, 0, 0]);
+        Verify(18, null, "null", [0]);
+        Reject(18, new byte[5]);
         Reject(1, [1, 1, 0, 0, 7, 0, 0, 0]);
         Reject(3, [2]);
         Reject(16, [0, 0, 1, 0, 0]);

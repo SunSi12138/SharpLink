@@ -26,6 +26,8 @@ public static class Program
 {
     public static async Task<int> Main(string[] args)
     {
+        if (args is ["--layout-echo"])
+            return LayoutEcho.Run();
         if (args.Length > 0 && args[0].Equals("--concrete-codec-evidence", StringComparison.Ordinal))
             return await ConcreteCodecDispatchEvidence.RunAsync(args[1..]).ConfigureAwait(false);
 
