@@ -197,8 +197,8 @@ internal sealed partial class PeerChannel
         TStreams streams, SharpLinkMetadata? headers, CancellationToken token, NodePipeline pipeline,
         NodeTelemetry.Scope? trace) where TStreams : struct, IRpcClientStreamWriter
     {
-        var bytes = Serialize(codec, value);
         var inputs = method.HasClientStreams ? new TrackedInputs(streams, pipeline) : null;
+        var bytes = Serialize(codec, value, retainLarge: response != null);
         if (response != null)
             return InvokeAsync(method, deadline, bytes, response, inputs, headers, token, trace);
         return FinishNotification(NotifyAsync(method, deadline, bytes,
@@ -247,6 +247,7 @@ internal sealed partial class PeerChannel
             }
             completed = true;
 
+            [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
             async ValueTask<bool> MoveAsync()
             {
                 if (reader == null)

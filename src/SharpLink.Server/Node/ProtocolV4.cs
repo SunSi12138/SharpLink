@@ -11,7 +11,27 @@ internal enum PeerOp : byte
     GoAway, Drained, Release, Invalidate, Ping, Pong, Control
 }
 
-internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byte[] Body)
+// Large, uncompressed payloads can stay in their context-owned codec writer.
+// The logical invocation and every accepted physical write each own a reference.
+internal sealed class PeerPayload(IRpcBufferWriterPool pool, IRpcByteBufferWriter buffer) : IDisposable
+{
+    internal const int Threshold = 64 * 1024;
+    private int _owners = 1;
+    internal readonly int Length = buffer.WrittenCount;
+    internal ReadOnlyMemory<byte> Bytes => buffer.WrittenMemory;
+
+    internal void Retain()
+    {
+        if (Interlocked.Increment(ref _owners) <= 1) throw new ObjectDisposedException(nameof(PeerPayload));
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Decrement(ref _owners) == 0) pool.Return(buffer);
+    }
+}
+
+internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byte[] Body, PeerPayload? Tail = null)
 {
     internal const int MaxStreamCredit = 16;
     internal int CreditCount
@@ -33,7 +53,8 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
         return new(PeerOp.Credit, origin, id, body);
     }
 
-    internal int Size => Body.Length + 16;
+    internal int BodySize => checked(Body.Length + (Tail?.Length ?? 0));
+    internal int Size => checked(BodySize + 16);
     internal int Lane => Kind switch
     {
         PeerOp.Response or PeerOp.BindAck => 1,
@@ -44,12 +65,18 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
 
     internal void Write(IBufferWriter<byte> output)
     {
+        WritePrefix(output);
+        if (Tail != null) output.Write(Tail.Bytes.Span);
+    }
+
+    internal void WritePrefix(IBufferWriter<byte> output)
+    {
         var header = output.GetSpan(16);
         header[0] = 0x8B;
         header[1] = (byte)Kind;
         header[2] = Origin;
         header[3] = (byte)Lane;
-        BinaryPrimitives.WriteInt32LittleEndian(header[4..], Body.Length);
+        BinaryPrimitives.WriteInt32LittleEndian(header[4..], BodySize);
         BinaryPrimitives.WriteInt64LittleEndian(header[8..], Id);
         output.Advance(16);
         output.Write(Body);

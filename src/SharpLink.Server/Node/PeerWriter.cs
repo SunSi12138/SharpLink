@@ -7,6 +7,8 @@ namespace SharpLink;
 internal interface IRequestSubmission
 {
     bool TrySubmit();
+    // Must only signal an asynchronous waiter. Can run during writer teardown.
+    void WriteFailed(Exception error);
 }
 
 // All producers await physical flush. A dependent Cancel or End can never
@@ -18,7 +20,15 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
     private const int BatchFrames = 16;
     private const int BatchBytes = 4096;
     private sealed record Work(PeerFrame Frame, TaskCompletionSource Completion, long Started, CancellationToken Withdraw,
-        RpcDeadline? Deadline, RouteSelection? Selection, NodeTelemetry.Scope? Attempt, IRequestSubmission? Submission);
+        RpcDeadline? Deadline, RouteSelection? Selection, NodeTelemetry.Scope? Attempt, IRequestSubmission? Submission)
+    {
+        internal void Fail(Exception error)
+        {
+            Frame.Tail?.Dispose();
+            Completion.TrySetException(error);
+            Submission?.WriteFailed(error);
+        }
+    }
     private readonly Queue<Work>[] _lanes = [new(), new(), new(), new()];
     private readonly SemaphoreSlim _ready = new(0, 1);
     private readonly Lock _gate = new();
@@ -37,10 +47,11 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
             if (_closed) throw PeerSession.Unavailable();
             var available = limits.SendBytes - _bytes - (frame.Lane == 0 ? 0 :
                 limits.ControlReserve + (frame.Lane == 1 ? 0 : limits.ResponseReserve));
-            if (frame.Body.Length > maxPayload || frame.Size > available)
+            if (frame.BodySize > maxPayload || frame.Size > available)
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
                     SharpLinkErrorDetails.ResourceExhausted.SendQueueCapacity, "Frame exceeds available send capacity.");
             work = new Work(frame, new(TaskCreationOptions.RunContinuationsAsynchronously), NodeTelemetry.Queued(), withdraw, deadline, selection, attempt, submission);
+            frame.Tail?.Retain();
             _bytes += frame.Size;
             _lanes[frame.Lane].Enqueue(work);
             // Only an idle pump needs a wakeup. The in-flight turn remains
@@ -51,6 +62,28 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
         // append to this turn without competing with the semaphore wakeup.
         if (wake) _ready.Release();
         return work.Completion.Task;
+    }
+
+    // A cancelled logical control/credit wait can leave a physical write
+    // queued. Its receipt still belongs to this session until the pump exits.
+    internal static async ValueTask WaitForFlushAsync(Task flush, CancellationToken token)
+    {
+        try { await flush.WaitAsync(token).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            if (!flush.IsCompletedSuccessfully) _ = ObserveWithdrawalAsync(flush);
+            throw;
+        }
+
+        static async Task ObserveWithdrawalAsync(Task pending)
+        {
+            try { await pending.ConfigureAwait(false); }
+            catch (OperationCanceledException) { }
+            catch (Exception error)
+            {
+                System.Diagnostics.Trace.TraceInformation("Control write failed after cancellation: {0}", error);
+            }
+        }
     }
 
     private Work? Select(int room)
@@ -92,12 +125,13 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
                 _next = work.Frame.Lane - 1;
                 _burst = 16;
             }
+            work.Frame.Tail?.Dispose();
             work.Completion.TrySetCanceled(work.Withdraw);
             return false;
         }
         if (work.Selection is { CanSubmit: false })
         {
-            work.Completion.TrySetException(new RpcDeliveryException(false));
+            work.Fail(new RpcDeliveryException(false));
             return false;
         }
         if (work.Deadline is { } deadline)
@@ -105,14 +139,14 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
             var remaining = deadline.GetRemaining(clock ?? TimeProvider.System);
             if (remaining <= TimeSpan.Zero)
             {
-                work.Completion.TrySetException(PeerSession.Deadline());
+                work.Fail(PeerSession.Deadline());
                 return false;
             }
             BinaryPrimitives.WriteInt64LittleEndian(work.Frame.Body.AsSpan(8), remaining.Ticks);
         }
         if (work.Submission?.TrySubmit() == false)
         {
-            work.Completion.TrySetException(new RpcDeliveryException(false));
+            work.Fail(new RpcDeliveryException(false));
             return false;
         }
         return true;
@@ -135,13 +169,13 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, progress.Token);
         try
         {
-            TaskCompletionSource[]? batch = null;
+            Work[]? batch = null;
             bool idle = true;
             while (true)
             {
                 token.ThrowIfCancellationRequested();
                 if (idle) await _ready.WaitAsync(token).ConfigureAwait(false);
-                batch ??= new TaskCompletionSource[BatchFrames];
+                batch ??= new Work[BatchFrames];
                 int count = 0, bytes = 0;
                 Work? current = null;
                 Exception? failure = null;
@@ -167,15 +201,20 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
                         }
                         var work = current;
                         current = null;
-                        batch[count++] = work.Completion;
+                        batch[count++] = work;
                         bytes += work.Frame.Size;
                         if (work.Frame.Lane != 0) _served[work.Frame.Lane] += work.Frame.Size;
                         work.Attempt?.Submitted();
-                        work.Frame.Write(output);
+                        work.Frame.WritePrefix(output);
+                        if (work.Frame.Tail != null) break;
                     } while (more && count < BatchFrames && bytes < BatchBytes && !token.IsCancellationRequested);
 
                     if (count == 0) continue;
-                    var flush = output.FlushAsync(linked.Token);
+                    // WriteAsync flushes both the already buffered prefix and
+                    // the retained tail. Keep the same progress timeout and
+                    // do not release the owner until this single write settles.
+                    var tail = batch[count - 1].Frame.Tail;
+                    var flush = tail == null ? output.FlushAsync(linked.Token) : output.WriteAsync(tail.Bytes, linked.Token);
                     FlushResult result;
                     if (!flush.IsCompleted)
                     {
@@ -193,7 +232,7 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
                     if (current != null)
                     {
                         Release(1, current.Frame.Size);
-                        current.Completion.TrySetException(new RpcDeliveryException(false, error));
+                        current.Fail(new RpcDeliveryException(false, error));
                     }
                     failure = error;
                     throw;
@@ -205,10 +244,14 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
                     if (count > 0) idle = Release(count, bytes);
                     for (int i = 0; i < count; ++i)
                     {
-                        var completion = batch[i];
+                        var submitted = batch[i];
                         batch[i] = null!;
-                        if (failure == null) completion.TrySetResult();
-                        else completion.TrySetException(new RpcDeliveryException(true, failure));
+                        if (failure == null)
+                        {
+                            submitted.Frame.Tail?.Dispose();
+                            submitted.Completion.TrySetResult();
+                        }
+                        else submitted.Fail(new RpcDeliveryException(true, failure));
                     }
                 }
             }
@@ -223,7 +266,7 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
                     {
                         --_pending;
                         _bytes -= discarded.Frame.Size;
-                        discarded.Completion.TrySetException(new RpcDeliveryException(false));
+                        discarded.Fail(new RpcDeliveryException(false));
                     }
             }
         }

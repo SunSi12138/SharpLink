@@ -2,21 +2,21 @@ namespace SharpLink.Abstractions;
 
 /// <summary>
 /// Identifies which side initiated the underlying transport connection.
-/// In SharpLink 4.0 Peer RPC (RFC-002), transport role is decoupled from Caller/Callee:
-/// it solely governs connection dialing and RequestId odd/even parity.
+/// Either role can initiate RPCs when negotiated. Protocol v4 identifies the
+/// initiating direction in each frame. Each direction numbers requests from one.
 /// </summary>
 public enum PeerTransportRole : byte
 {
-    /// <summary>Initiated the outbound transport connection; allocates odd RequestIds (1, 3, 5, ...).</summary>
+    /// <summary>Initiated the outbound transport connection. Protocol v4 origin is zero.</summary>
     Dialer = 0,
-    /// <summary>Accepted the inbound transport connection; allocates even RequestIds (2, 4, 6, ...).</summary>
+    /// <summary>Accepted the inbound transport connection. Protocol v4 origin is one.</summary>
     Listener = 1
 }
 
 /// <summary>Lifecycle state of a symmetric Peer RPC session.</summary>
 public enum PeerSessionState : byte
 {
-    /// <summary>Session is completing Protocol v3 handshake.</summary>
+    /// <summary>Session is completing its handshake.</summary>
     Connecting = 0,
     /// <summary>Session is active and accepting RPC traffic.</summary>
     Active = 1,
@@ -40,7 +40,7 @@ internal interface IRawPeerSession : IPeerSession
 }
 
 /// <summary>
-/// Represents one connected physical peer capable of symmetric bidirectional RPC (RFC-002).
+/// Represents one physical peer session with negotiated RPC directions.
 /// </summary>
 public interface IPeerSession : IAsyncDisposable
 {
@@ -50,7 +50,7 @@ public interface IPeerSession : IAsyncDisposable
     /// <summary>Gets the authenticated peer identity used for targeted reverse addressing, if available.</summary>
     string? PeerId { get; }
 
-    /// <summary>Gets the transport role (Dialer or Listener) governing RequestId parity.</summary>
+    /// <summary>Gets the connection establishment role of this endpoint.</summary>
     PeerTransportRole TransportRole { get; }
 
     /// <summary>Gets the current lifecycle state of the session.</summary>
@@ -66,8 +66,15 @@ public interface IPeerSession : IAsyncDisposable
         => throw new NotSupportedException("This session has no generated proxy provider.");
 
     /// <summary>
-    /// Initiates symmetric graceful shutdown (<c>GoAway</c>), stopping new requests while draining in-flight calls in both directions.
+    /// Starts graceful shutdown and waits for in-flight work to drain.
     /// </summary>
+    /// <remarks>
+    /// Protocol v4 carries only the last accepted request number in each direction.
+    /// Use the default reason and a null message with a Protocol v4 node.
+    /// Cancellation before admission leaves the session active. Later cancellation
+    /// stops only this caller's wait for the shared drain.
+    /// </remarks>
+    /// <exception cref="NotSupportedException">A Protocol v4 node was given a custom reason or message.</exception>
     ValueTask InitiateGoAwayAsync(
         SharpLinkErrorCode reason = SharpLinkErrorCode.Unavailable,
         string? message = null,
@@ -76,7 +83,7 @@ public interface IPeerSession : IAsyncDisposable
 
 /// <summary>
 /// Tracks authenticated connected peers on a listener so callers can address a specific peer
-/// or peer sub-pool for reverse RPC without cross-peer traffic leakage (RFC-002 §2.2).
+/// or peer sub-pool for reverse RPC without cross-peer traffic leakage.
 /// </summary>
 public interface ISharpLinkPeerRegistry
 {

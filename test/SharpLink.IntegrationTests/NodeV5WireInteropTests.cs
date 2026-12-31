@@ -312,6 +312,34 @@ public sealed partial class NodeV5Tests
         (await wire.ReadAsync(6, local, 3)).End([]);
         await ExpectAsync<OperationCanceledException>(() => cancelled.WaitAsync(ct), _ => !ct.IsCancellationRequested);
 
+        // An output success needs End(0) and an empty negotiated envelope.
+        // A remote failure after an item may terminate without End(0).
+        var count = 0x1000001 + contract.Methods.TakeWhile(m => m.Name != "Count").Count();
+        for (int id = 4; id <= 8; ++id)
+        {
+            await using var reader = proxy.Count(1, ct).GetAsyncEnumerator(ct);
+            var next = reader.MoveNextAsync().AsTask();
+            request = await wire.ReadAsync(4, local, id);
+            request.Request(count, tag);
+            request.End([0, 1, 0, 0, 0]);
+            (await wire.ReadAsync(9, local, id)).End([0, 0]);
+            if (id == 8)
+            {
+                await wire.WriteAsync(7, local, id, [0, 0, 0, 42, 0, 0, 0]);
+                Check(await next.WaitAsync(ct) && reader.Current == 42, "An error discarded the output prefix.");
+                next = reader.MoveNextAsync().AsTask();
+                (await wire.ReadAsync(9, local, id)).End([0, 0]);
+                await wire.WriteAsync(5, local, id, [9, 0, 0, 0, 3, 0, 0, 0]);
+                await ExpectAsync<SharpLinkException>(() => next.WaitAsync(ct),
+                    e => e.Code == SharpLinkErrorCode.ResourceExhausted && e.DetailCode == 3);
+                continue;
+            }
+            if (id != 4) await wire.WriteAsync(8, local, id, [0, 0]);
+            byte[] tail = id switch { 4 => [0], 5 => [], 6 => [2], _ => [0, 41] };
+            await wire.WriteAsync(5, local, id, [.. new byte[8], .. tail]);
+            await ExpectAsync<SharpLinkException>(() => next.WaitAsync(ct), e => e.Code == SharpLinkErrorCode.ProtocolViolation);
+        }
+
         // Map has input stream 1 and output stream 0. No producer can advance without credit.
         await wire.WriteAsync(4, remote, 2, WireRequest(0x1000002, []));
         await wire.WriteAsync(9, remote, 2, [0, 0]);
@@ -462,22 +490,45 @@ public sealed partial class NodeV5Tests
         byte[] data = Enumerable.Repeat((byte)42, 8192).ToArray();
         var echo = peer.GetProxy<ICompressionService>().EchoBytesAsync(data).AsTask();
         await wire.GrantAsync(local, 7, contract, 0x7000001);
-        var request = await wire.ReadAsync(4, local, 4);
+        var request = await wire.ReadAsync(4, local, 9);
         request.Request(0x7000001 + contract.Methods.TakeWhile(m => m.Name != "EchoBytesAsync").Count());
         var expanded = request.Expand();
         Check(BinaryPrimitives.ReadInt32LittleEndian(expanded) == expanded.Length - 4 &&
             expanded.AsSpan().EndsWith(data), "Wrong complex argument length or expanded contents.");
 
-        // Eight inbound requests and four outbound requests, including cancellation and errors.
+        // Transaction 2 already installed revision 1. A control reply cannot
+        // roll back its own update or jump ahead of the last issued update.
+        long transaction = 8, revision = 2;
+        foreach (var invalid in new long[] { 0, -1, 3, 6 })
+        {
+            var rejected = peer.SetResponseCompressionAsync(true, ct).AsTask();
+            (await wire.ReadAsync(16, local, transaction)).End([6, 0, 9, 0, 0, 0, .. I64(revision), 1]);
+            await wire.QueryAsync(local, transaction, 6, [.. new byte[8], .. I64(invalid)]);
+            await ExpectAsync<SharpLinkException>(() => rejected.WaitAsync(ct),
+                e => e.Code == SharpLinkErrorCode.ProtocolViolation);
+            transaction++;
+            revision++;
+        }
+
+        var earlier = peer.SetResponseCompressionAsync(false, ct).AsTask();
+        (await wire.ReadAsync(16, local, 12)).End([6, 0, 9, 0, 0, 0, .. I64(6), 0]);
+        var later = peer.SetResponseCompressionAsync(true, ct).AsTask();
+        (await wire.ReadAsync(16, local, 13)).End([6, 0, 9, 0, 0, 0, .. I64(7), 1]);
+        await wire.QueryAsync(local, 13, 6, [.. new byte[8], .. I64(7)]);
+        await wire.QueryAsync(local, 12, 6, [.. new byte[8], .. I64(7)]);
+        Check(await earlier.WaitAsync(ct) == 7 && await later.WaitAsync(ct) == 7,
+            "A later concurrent preference was already applied.");
+
+        // Eight inbound requests and nine outbound requests, including cancellation and errors.
         // Both directions start closing before the last in-boundary result is available.
         var closing = peer.InitiateGoAwayAsync(cancellationToken: ct).AsTask();
-        await wire.WriteAsync(10, local, 0, I64(4));
+        await wire.WriteAsync(10, local, 0, I64(9));
         (await wire.ReadAsync(10, remote, 0)).End(I64(8));
         await wire.WriteAsync(14, remote, 4, [0, 0xFF, 0x8B, 4]);
         (await wire.ReadAsync(15, remote, 4)).End([0, 0xFF, 0x8B, 4]);
         Check(!closing.IsCompleted && !echo.IsCompleted, "GoAway completed an in-boundary call.");
         // Return the standalone byte[] codec value without its generated argument length.
-        await wire.WriteAsync(5, local, 4, [.. new byte[9], .. expanded[4..]]);
+        await wire.WriteAsync(5, local, 9, [.. new byte[9], .. expanded[4..]]);
         Check((await echo.WaitAsync(ct)).SequenceEqual(data), "Draining lost a valid response.");
         (await wire.ReadAsync(11, remote, 0)).End([]);
         Check(!closing.IsCompleted, "Local Drained was mistaken for peer Drained.");

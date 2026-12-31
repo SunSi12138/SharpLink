@@ -124,7 +124,8 @@ public sealed partial class PeerSession : IPeerSession
     /// <summary>Whether the local endpoint accepts peer business requests on this session.</summary>
     public bool CanReceive => _inbound != null;
     /// <summary>Whether the session still accepts new requests.</summary>
-    public bool IsActive => _state == PeerSessionState.Active && Authentication?.IsExpiredOn(_node.Clock) != true;
+    public bool IsActive => _state == PeerSessionState.Active && !_closed.IsCancellationRequested &&
+        Authentication?.IsExpiredOn(_node.Clock) != true;
     internal Task Completion { get; private set; } = Task.CompletedTask;
     internal static SharpLinkException Unavailable(Exception? cause = null)
         => new(SharpLinkErrorCode.Unavailable, "The peer session is unavailable.", cause);
@@ -213,14 +214,30 @@ public sealed partial class PeerSession : IPeerSession
     }
 
     /// <summary>Starts bidirectional drain and waits for acknowledgements.</summary>
-    public ValueTask InitiateGoAwayAsync(SharpLinkErrorCode reason = SharpLinkErrorCode.Unavailable,
-        string? message = null, CancellationToken cancellationToken = default)
-        => new(DrainAsync().WaitAsync(cancellationToken));
+    /// <remarks>
+    /// Each Protocol v4 GoAway announces the last request accepted in one direction.
+    /// Cancellation before the drain starts leaves admission open. Once started,
+    /// cancellation only stops this caller's wait. Other callers may join the drain.
+    /// </remarks>
+    public async ValueTask InitiateGoAwayAsync(CancellationToken cancellationToken = default)
+        => await DrainAsync(cancellationToken).WaitAsync(cancellationToken).ConfigureAwait(false);
 
-    internal Task DrainAsync()
+    // Other transports share IPeerSession. Protocol v4 has no reason or text field.
+    ValueTask IPeerSession.InitiateGoAwayAsync(SharpLinkErrorCode reason, string? message, CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested) return ValueTask.FromCanceled(cancellationToken);
+        if (reason == SharpLinkErrorCode.Unknown || !Enum.IsDefined(reason))
+            return ValueTask.FromException(new ArgumentOutOfRangeException(nameof(reason)));
+        if (reason != SharpLinkErrorCode.Unavailable || message is not null)
+            return ValueTask.FromException(new NotSupportedException("Protocol v4 GoAway carries only a request boundary."));
+        return InitiateGoAwayAsync(cancellationToken);
+    }
+
+    internal Task DrainAsync(CancellationToken cancellationToken = default)
     {
         lock (_send)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (_state == PeerSessionState.Closed) return Task.CompletedTask;
             _state = PeerSessionState.Draining;
             var boundary = _received;
@@ -345,8 +362,9 @@ public sealed partial class PeerSession : IPeerSession
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, _closed.Token, timeout.Token);
         try
         {
-            await _writer.Send(new(query ? PeerOp.Control : PeerOp.Bind, _origin, id, body), linked.Token)
-                .WaitAsync(linked.Token).ConfigureAwait(false);
+            linked.Token.ThrowIfCancellationRequested();
+            await PeerWriter.WaitForFlushAsync(_writer.Send(new(query ? PeerOp.Control : PeerOp.Bind, _origin, id, body),
+                linked.Token), linked.Token).ConfigureAwait(false);
             var result = await promise.Task.WaitAsync(linked.Token).ConfigureAwait(false);
             return PeerFrame.ReadResult(result, out _).ToArray();
         }

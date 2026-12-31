@@ -68,6 +68,8 @@ public sealed partial class PeerSession
         private readonly CompressionSendPolicySnapshot? _policy;
         private readonly CancellationTokenSource _stop;
         private readonly CancellationTokenSource _timeout;
+        private readonly CancellationTokenSource? _upload;
+        internal CancellationToken UploadToken => _upload?.Token ?? Token;
         // Allocate slot state only for active streams. Never await under _gate.
         private Dictionary<ushort, CreditWindow>? _credits;
         private Dictionary<ushort, Incoming>? _streams;
@@ -127,6 +129,13 @@ public sealed partial class PeerSession
         internal CancellationTokenSource Cancellation => _stop;
         private int _submission; // 0 queued, 1 submitted, 2 withdrawn by disconnect
         bool IRequestSubmission.TrySubmit() => Interlocked.CompareExchange(ref _submission, 1, 0) == 0;
+        void IRequestSubmission.WriteFailed(Exception error)
+        {
+            // Unary callers wait directly on the reply. A withdrawn request
+            // or a failed flush must release that waiter even without a peer.
+            if (_method.Kind == RpcMethodKind.Unary && Result.TrySetException(error)) _ = Result.Task.Exception;
+        }
+
         internal RpcDeliveryException Disconnected(Exception? cause = null)
             => new(Interlocked.CompareExchange(ref _submission, 2, 0) == 1, cause);
         internal bool TimedOut => _timeout.IsCancellationRequested;
@@ -143,6 +152,8 @@ public sealed partial class PeerSession
                 : CancellationTokenSource.CreateLinkedTokenSource(_timeout.Token, session._closed.Token);
             Token = _stop.Token;
             if (_outgoing) _result = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (_outgoing && method.HasClientStreams && method.Kind != RpcMethodKind.OneWay)
+                _upload = CancellationTokenSource.CreateLinkedTokenSource(Token);
         }
 
         public void Write(long generation, bool trailers, SharpLinkMetadata metadata)
@@ -172,26 +183,36 @@ public sealed partial class PeerSession
             try { _ = _stop.CancelAsync(); } catch (ObjectDisposedException) { }
         }
 
-        internal void Fail(Exception error)
+        internal void FailUpload(Exception error)
         {
-            // A producer or transport failure can win before AwaitResultAsync is
-            // reached. Observe the fault here too, without consuming it for awaiters.
-            if (_outgoing && Result.TrySetException(error)) _ = Result.Task.Exception;
+            // A terminal response owns the remaining output and its trailers.
+            // A producer that exits late must not cancel that output.
+            if (UploadToken.IsCancellationRequested || !Result.TrySetException(error)) return;
+            _ = Result.Task.Exception;
             CloseReaders(error);
             Cancel();
         }
 
-        internal async Task<byte[]> AwaitResultAsync()
+        internal void Fail(Exception error)
         {
-            using var cancellation = Token.UnsafeRegister(static state =>
+            // A producer or transport failure can win before the response await is
+            // reached. Observe the fault here too, without consuming it for awaiters.
+            if (_outgoing && Result.TrySetException(error)) _ = Result.Task.Exception;
+            CloseReaders(error);
+            Cancel();
+            // The consumer can be paused after yielding an item. Session
+            // completion cannot depend on its next MoveNext or disposal.
+            if (_outgoing) ReleaseReaders();
+        }
+
+        internal CancellationTokenRegistration ObserveResultCancellation()
+            => Token.UnsafeRegister(static state =>
             {
                 var call = (PeerCall)state!;
                 if (call.TimedOut) call.Result.TrySetException(Deadline());
                 else if (call._session._closed.IsCancellationRequested) call.Result.TrySetException(call.Disconnected());
                 else call.Result.TrySetCanceled(call.Token);
             }, this);
-            return await Result.Task.ConfigureAwait(false);
-        }
 
         internal void Complete(byte[] result)
         {
@@ -202,7 +223,19 @@ public sealed partial class PeerSession
                 catch (Exception error) { Fail(error); return; }
                 throw PeerFrame.Protocol();
             }
-            if (Result.TrySetResult(result)) CloseReaders(null);
+            if (!Result.TrySetResult(result)) return;
+            if (_upload != null)
+            {
+                try { _ = _upload.CancelAsync(); } catch (ObjectDisposedException) { }
+            }
+            CloseReaders(null);
+        }
+
+        internal void ValidateOutputEnd()
+        {
+            lock (_gate)
+                if (_streams == null || !_streams.TryGetValue(0, out var output) || !output.Ended)
+                    throw PeerFrame.Protocol();
         }
 
         private void CloseReaders(Exception? error)
@@ -286,13 +319,19 @@ public sealed partial class PeerSession
             }
         }
 
+        private void ReleaseReaders()
+        {
+            lock (_gate)
+                if (_streams != null)
+                    foreach (var input in _streams.Values) Abandon(input);
+        }
+
         internal void Finish()
         {
             CloseReaders(null);
             Cancel();
-            lock (_gate)
-                if (_streams != null)
-                    foreach (var input in _streams.Values) Abandon(input);
+            ReleaseReaders();
+            _upload?.Dispose();
             _stop.Dispose();
             _timeout.Dispose();
             ProducerLease?.Dispose();
@@ -326,8 +365,7 @@ public sealed partial class PeerSession
             // A service can pause a named input after an item and cancel just
             // its enumeration token. Discard that batch without waiting for
             // another MoveNext, disposal or the other input slots to finish.
-            using var drop = id == 0 ? default :
-                linked.Token.UnsafeRegister(static state => ((Incoming)state!).Cancel(), stream);
+            using var drop = linked.Token.UnsafeRegister(static state => ((Incoming)state!).Cancel(), stream);
             var input = stream.Items.Reader;
             var grant = PeerFrame.Credit(_origin, _id, id, 1);
             // Only after the caller resumed from the first successfully decoded
@@ -368,7 +406,7 @@ public sealed partial class PeerSession
                         stream.Width = width;
                     }
                     if (grant.CreditCount != count) grant = PeerFrame.Credit(_origin, _id, id, count);
-                    await _session._writer.Send(grant, linked.Token).WaitAsync(linked.Token).ConfigureAwait(false);
+                    await PeerWriter.WaitForFlushAsync(_session._writer.Send(grant, linked.Token), linked.Token).ConfigureAwait(false);
                     for (int i = 0; i < count; i++)
                     {
                         linked.Token.ThrowIfCancellationRequested();
@@ -420,7 +458,7 @@ public sealed partial class PeerSession
                 try { await ProduceAsync(streamId, stream, codec, cancellationToken).ConfigureAwait(false); }
                 catch (Exception error)
                 {
-                    if (!Token.IsCancellationRequested) Fail(error);
+                    FailUpload(error);
                     throw;
                 }
             }
@@ -433,6 +471,11 @@ public sealed partial class PeerSession
 
         private async Task ProduceAsync<T>(ushort id, IAsyncEnumerable<T> stream, IRpcCodec<T> codec, CancellationToken token)
         {
+            // The generated upload writer has already pinned its module and
+            // pipeline. Do not let synchronous user enumeration block receipt
+            // of an early reply or the start of a sibling input.
+            if (_outgoing) await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+            token.ThrowIfCancellationRequested();
             await using var source = stream.GetAsyncEnumerator(token);
             try
             {
@@ -499,10 +542,12 @@ public sealed partial class PeerSession
             {
                 // A generated writer awaits all named inputs. Signal the first
                 // fault before disposal, independently of other producers.
-                if (_outgoing && !Token.IsCancellationRequested) Fail(error);
+                if (_outgoing) FailUpload(error);
                 throw;
             }
-            await _session._writer.Send(new(PeerOp.End, _origin, _id, PeerFrame.Encode(w => w.Write(id)))).ConfigureAwait(false);
+            var end = new byte[2];
+            BinaryPrimitives.WriteUInt16LittleEndian(end, id);
+            await _session._writer.Send(new(PeerOp.End, _origin, _id, end)).ConfigureAwait(false);
         }
     }
 
@@ -574,6 +619,7 @@ public sealed partial class PeerSession
             }
             NodeTelemetry.Lease(1);
             var buffer = pool.Rent(_maxPayload);
+            PeerPayload? owner = null;
             try
             {
                 Exception? failure = null;
@@ -600,16 +646,18 @@ public sealed partial class PeerSession
                 else
                 {
                     byte[] response;
-                    try { response = call.Response(failure, failure == null ? buffer.WrittenMemory : default); }
+                    if (failure == null && _compression == null && buffer.WrittenCount >= PeerPayload.Threshold)
+                        owner = new(pool, buffer);
+                    try { response = call.Response(failure, failure == null && owner == null ? buffer.WrittenMemory : default); }
                     catch (Exception error) { terminal = error; response = PeerFrame.Result(error); }
-                    if (response.Length > _maxPayload)
+                    if (response.Length > _maxPayload - (owner?.Length ?? 0))
                     {
                         terminal = new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Response exceeds frame capacity.");
                         response = PeerFrame.Result(terminal);
                     }
                     if (!_closed.IsCancellationRequested)
                         lease.CompleteHealth(terminal, call.Token, call.TimedOut);
-                    try { flush = _writer.Send(new(PeerOp.Response, Remote, call.Id, response)); }
+                    try { flush = _writer.Send(new(PeerOp.Response, Remote, call.Id, response, terminal == null ? owner : null)); }
                     catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.ResourceExhausted)
                     {
                         terminal = error;
@@ -617,7 +665,11 @@ public sealed partial class PeerSession
                     }
                 }
             }
-            finally { pool.Return(buffer); }
+            finally
+            {
+                if (owner == null) pool.Return(buffer);
+                else owner.Dispose();
+            }
         }
         catch (Exception error) { terminal = error; Abort(); }
         finally
@@ -625,7 +677,7 @@ public sealed partial class PeerSession
             Interlocked.Add(ref _buffered, -bytes);
             try { if (lease != null) await lease.DisposeAsync().ConfigureAwait(false); }
             catch (Exception ex) { System.Diagnostics.Trace.TraceError("Service release failed: {0}", ex); }
-            // The writer owns an independent response copy. Keep the physical
+            // The writer owns the response until flush. Keep the physical
             // call registered until flush, but never charge a completed service
             // and a released scope for time waiting on the transport.
             if (flush != null)

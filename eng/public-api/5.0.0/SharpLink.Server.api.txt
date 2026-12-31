@@ -186,7 +186,7 @@ namespace SharpLink
         public T GetProxy<T>()
             where T : SharpLink.Sdk.IService { }
         public System.Threading.Tasks.ValueTask<SharpLink.Abstractions.SharpLinkSchemaDocument> GetSchemaAsync(long contractId, System.Threading.CancellationToken cancellationToken = default) { }
-        public System.Threading.Tasks.ValueTask InitiateGoAwayAsync(SharpLink.Abstractions.SharpLinkErrorCode reason = 10, string? message = null, System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Threading.Tasks.ValueTask InitiateGoAwayAsync(System.Threading.CancellationToken cancellationToken = default) { }
         public System.Threading.Tasks.ValueTask<System.Collections.Generic.IReadOnlyList<SharpLink.Abstractions.SharpLinkSchemaEntry>> ListSchemasAsync(System.Threading.CancellationToken cancellationToken = default) { }
         public System.Threading.Tasks.ValueTask<SharpLink.RpcPromotionResult> PromoteTogetherAsync(SharpLink.RpcRollout rollout, System.Threading.CancellationToken cancellationToken = default) { }
         public System.Threading.Tasks.ValueTask ReleaseBindingsAsync<T>(System.Threading.CancellationToken cancellationToken = default)

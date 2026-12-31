@@ -3,6 +3,11 @@ namespace SharpLink;
 internal sealed class ActivatedService(object instance, bool owned, IServiceScope? scope) : IAsyncDisposable
 {
     internal object Instance { get; } = instance;
+    // Calls on a shared activation may borrow the same immutable, non-owning
+    // view. Only the cached owner can dispose the instance or its scope.
+    private readonly ActivatedService? _borrowed = owned || scope != null ? new(instance, false, null) : null;
+    internal ActivatedService Borrowed => _borrowed ?? this;
+
     /// <summary>Releases this owner and waits for outstanding cleanup.</summary>
     public async ValueTask DisposeAsync()
     {
@@ -83,11 +88,11 @@ internal sealed class ServiceGeneration
     {
         if (_lifetime == RpcLifetime.Call) return await CreateAsync().ConfigureAwait(false);
         var key = _lifetime == RpcLifetime.Singleton ? string.Empty : sessionId;
-        var cached = _instances.GetOrAdd(key, _ => new(CreateAsync));
+        var cached = _instances.GetOrAdd(key, static (_, generation) => new(generation.CreateAsync), this);
         try
         {
             var owner = await cached.Value.ConfigureAwait(false);
-            return new(owner.Instance, false, null);
+            return owner.Borrowed;
         }
         catch { _instances.TryRemove(new(key, cached)); throw; }
     }

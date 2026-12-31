@@ -74,7 +74,9 @@ public static class NodeTelemetry
                 if (_role != null) tags.Add("transport.role", _role);
                 if (_attempt)
                 {
-                    tags.Add("rpc.stage", _submitted ? "submitted" : "unsent");
+                    var stage = _submitted ? "submitted" : "unsent";
+                    _activity?.SetTag("rpc.stage", stage);
+                    tags.Add("rpc.stage", stage);
                     Attempts.Add(1, tags);
                 }
                 else

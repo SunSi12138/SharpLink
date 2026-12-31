@@ -75,7 +75,9 @@ public sealed partial class NodeV5Tests
 
     private sealed class SubmitFrame(Func<bool> submit) : IRequestSubmission
     {
+        internal readonly TaskCompletionSource<Exception> Failure = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool TrySubmit() => submit();
+        public void WriteFailed(Exception error) => Failure.SetResult(error);
     }
 
     [Test]
@@ -89,13 +91,18 @@ public sealed partial class NodeV5Tests
         var longBudget = RpcDeadline.Create(TimeSpan.FromSeconds(3), clock);
         var first = writer.Send(new(PeerOp.Request, 0, 1, new byte[18]), deadline: longBudget,
             submission: new SubmitFrame(() => { clock.Advance(TimeSpan.FromSeconds(1)); return true; }));
-        var expired = writer.Send(new(PeerOp.Request, 0, 2, new byte[18]), deadline: shortBudget);
-        var withdrawn = writer.Send(new(PeerOp.Request, 0, 3, new byte[18]), submission: new SubmitFrame(() => false));
+        var stale = new SubmitFrame(() => true);
+        var rejected = new SubmitFrame(() => false);
+        var expired = writer.Send(new(PeerOp.Request, 0, 2, new byte[18]), deadline: shortBudget, submission: stale);
+        var withdrawn = writer.Send(new(PeerOp.Request, 0, 3, new byte[18]), submission: rejected);
         var last = writer.Send(new(PeerOp.Request, 0, 4, new byte[18]), deadline: longBudget);
         var pump = writer.RunAsync(guard.Token);
         await Task.WhenAll(first, last).WaitAsync(guard.Token);
         await ExpectAsync<SharpLinkException>(() => expired, error => error.Code == SharpLinkErrorCode.DeadlineExceeded);
         await ExpectAsync<RpcDeliveryException>(() => withdrawn, error => !error.OutcomeUnknown);
+        Check(await stale.Failure.Task.WaitAsync(guard.Token) is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded } &&
+            await rejected.Failure.Task.WaitAsync(guard.Token) is RpcDeliveryException { OutcomeUnknown: false },
+            "A failed submission did not signal the pending reply.");
         foreach (var (id, seconds) in new[] { (1, 3), (4, 2) })
         {
             var frame = await PeerFrame.ReadAsync(pipe.Reader, 1024, guard.Token);

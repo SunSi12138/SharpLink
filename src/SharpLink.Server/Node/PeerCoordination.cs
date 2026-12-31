@@ -230,7 +230,7 @@ public sealed partial class PeerSession
             {
                 foreach (var route in routes) writer.Write(route);
             });
-            await _writer.Send(new(PeerOp.Release, _origin, 0, release)).WaitAsync(token).ConfigureAwait(false);
+            await PeerWriter.WaitForFlushAsync(_writer.Send(new(PeerOp.Release, _origin, 0, release)), token).ConfigureAwait(false);
         }
     }
 }

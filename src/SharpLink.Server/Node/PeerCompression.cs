@@ -150,10 +150,15 @@ public sealed partial class PeerSession
         if (enabled && _compression == null)
             throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "Compression was not negotiated.");
         var revision = Interlocked.Increment(ref _sentPreference);
+        if (revision <= 0) throw PeerFrame.Protocol();
         var result = await QueryAsync(6, PeerFrame.Encode(w => { w.Write(revision); w.Write(enabled); }), cancellationToken)
             .ConfigureAwait(false);
         if (result.Length != 8) throw PeerFrame.Protocol();
-        return BinaryPrimitives.ReadInt64LittleEndian(result);
+        var applied = BinaryPrimitives.ReadInt64LittleEndian(result);
+        // Concurrent requests may be applied out of order, but the peer cannot
+        // acknowledge an earlier revision or one we have never issued.
+        if (applied < revision || applied > Volatile.Read(ref _sentPreference)) throw PeerFrame.Protocol();
+        return applied;
     }
 
     private byte[] ApplyPreference(byte[] payload)
