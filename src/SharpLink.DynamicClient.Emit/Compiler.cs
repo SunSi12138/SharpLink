@@ -15,57 +15,63 @@ namespace SharpLink.DynamicClient.Emit;
 [RequiresUnreferencedCode("Reflects over local codec helpers and freshly generated types.")]
 internal static class Compiler
 {
-    // Keep the authenticated method table and all original indices intact. The schema
-    // validator has already bounded the depth and rejected cycles and invalid references.
-    internal static bool[] Reachable(SharpLinkDynamicClient client, HashSet<string> methods)
+    // Traverse the selected graph after full schema validation. Report the first
+    // failing path before allocating a collectible assembly or a dynamic method.
+    internal static bool[] Reachable(SharpLinkDynamicClient client, IEnumerable<string> methods)
     {
         var types = client.Schema.Types;
         var included = new bool[types.Count];
+        int slots = 0;
         foreach (var name in methods)
         {
-            var method = client.ResolveUnary(name, default).Schema;
-            Visit(method.RequestTypeIndex);
-            Visit(method.ResponseTypeIndex);
+            var method = client.Lookup(name);
+            Visit(method.RequestTypeIndex, $"{name}.request");
+            Visit(method.ResponseTypeIndex, $"{name}.response");
+            if (method.Streams is { } streams)
+                foreach (var stream in streams)
+                    Visit(stream.TypeIndex, $"{name}.streams[{stream.Name}]");
         }
         return included;
 
-        void Visit(int index)
+        void Visit(int index, string path)
         {
             if (index < 0 || included[index]) return;
             included[index] = true;
             var type = types[index];
-            Visit(type.ElementTypeIndex);
-            Visit(type.KeyTypeIndex);
-            if (type.Fields is { } fields)
-                foreach (var field in fields) Visit(field.TypeIndex);
-        }
-    }
-
-    internal static void CheckProfile(IReadOnlyList<SchemaTypeDescriptor> types, bool[]? included)
-    {
-        var slots = 0;
-        for (var index = 0; index < types.Count; index++)
-        {
-            var t = types[index];
-            slots += t.Fields?.Count ?? 0;
-            if (t.Fields is { Count: > 128 } || slots > 1024)
-                throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Emit field budget exceeded.");
-            if (included is not null && !included[index]) continue;
-            if (t.Kind is not (K.Bool or K.UInt8 or K.Int8 or K.UInt16 or K.Int16 or K.UInt32 or K.Int32
-                or K.UInt64 or K.Int64 or K.Float32 or K.Float64 or K.Enum or K.Timestamp or K.Uuid or K.Bytes or K.String
-                or K.GeneratedString or K.Array or K.GeneratedArray or K.GeneratedClass or K.GeneratedStruct
-                or K.Struct or K.Arguments))
-                throw new NotSupportedException($"Wire kind {t.Kind} is outside the Emit profile.");
-            if (t.Fields is not { } fields) continue;
-            if (t.Kind is not (K.GeneratedClass or K.GeneratedStruct)) continue;
-            foreach (var f in fields)
+            slots += type.Fields?.Count ?? 0;
+            if (type.Fields is { Count: > 128 } || slots > 1024)
+                throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
+                    $"Emit field budget exceeded at {path} (type {index}).");
+            if (type.Kind == K.GeneratedNullable && IsOptional(types[type.ElementTypeIndex].Kind))
+                throw new NotSupportedException($"Nested nullable at {path} (type {index}).");
+            Visit(type.ElementTypeIndex, path + ".element");
+            Visit(type.KeyTypeIndex, path + ".key");
+            if (type.Fields is not { } fields) return;
+            foreach (var field in fields)
             {
-                if (!f.IsLengthDelimited && types[f.TypeIndex].Kind is not (K.Bool or K.UInt8 or K.Int8
-                    or K.UInt16 or K.Int16 or K.UInt32 or K.Int32 or K.UInt64 or K.Int64 or K.Float32
-                    or K.Float64 or K.Enum or K.Timestamp or K.Uuid or K.GeneratedString))
-                    throw new SharpLinkException(SharpLinkErrorCode.ProtocolViolation, "Missing tagged field framing.");
+                var child = types[field.TypeIndex];
+                var payload = IsOptional(child.Kind) ? types[child.ElementTypeIndex].Kind : child.Kind;
+                if (type.Kind is K.GeneratedClass or K.GeneratedStruct && !field.IsLengthDelimited &&
+                    child.Kind != K.GeneratedString && payload is not (K.Bool or K.UInt8 or K.Int8 or
+                    K.UInt16 or K.Int16 or K.UInt32 or K.Int32 or K.UInt64 or K.Int64 or K.Float32 or
+                    K.Float64 or K.Enum or K.Timestamp or K.Uuid or K.DotNetDateTime or K.DotNetGuid))
+                    throw new NotSupportedException($"Missing tagged framing at {path}.{field.Name} (type {field.TypeIndex}).");
+                Visit(field.TypeIndex, path + "." + field.Name);
             }
         }
+
+        static bool IsOptional(K kind) => kind is K.Nullable or K.BuiltInNullable or K.GeneratedNullable;
+    }
+
+    private static Codec Optional(Codec inner, K kind)
+    {
+        var scalar = inner.ValueType.IsValueType;
+        var name = scalar ? nameof(OptionalCodecs.Scalar) : inner.ImmutableResponse is null
+            ? nameof(OptionalCodecs.Reference) : nameof(OptionalCodecs.Immutable);
+        var factory = typeof(OptionalCodecs).GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic)!
+            .MakeGenericMethod(inner.ValueType);
+        return scalar ? factory.CreateDelegate<Func<Codec, K, Codec>>()(inner, kind)
+            : factory.CreateDelegate<Func<Codec, Codec>>()(inner);
     }
 
     internal static Codec?[] Compile(ModuleBuilder module, IReadOnlyList<SchemaTypeDescriptor> types, bool[]? included)
@@ -94,6 +100,11 @@ internal static class Compiler
                 K.Int64 => Scalars.Fixed<long>(),
                 K.Float32 => Scalars.Floating<float>(),
                 K.Float64 => Scalars.Floating<double>(),
+                K.DotNetDateTime => new Codec<DateTime>(Wire.WriteDateTime, Wire.ReadDateTime, RpcGeneratedWireType.Fixed8),
+                K.DotNetGuid => Scalars.Fixed<Guid>(),
+                K.Nullable or K.GeneratedNullable or K.BuiltInNullable => Optional(Resolve(t.ElementTypeIndex), t.Kind),
+                K.Map or K.GeneratedMap => Resolve(t.ElementTypeIndex).Map(
+                    Resolve(t.KeyTypeIndex), t.Kind == K.GeneratedMap, t.ElementNullable),
                 K.Timestamp => Scalars.Timestamp(),
                 K.Uuid => Scalars.Uuid(),
                 K.Enum => Resolve(t.ElementTypeIndex),

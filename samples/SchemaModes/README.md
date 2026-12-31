@@ -8,7 +8,7 @@
 | Mode 1 | CLI 获取描述并在本地生成契约，独立项目用 SDK 编译同一份调用代码 | [Pulled.cs](Pulled.cs)、[Typed.cs](Typed.cs) |
 | Mode 2a | 运行时发现契约，以 `JsonNode` 构造参数 | [Interpreted.cs](Interpreted.cs) |
 | Mode 2b | 运行时发现契约，以 UTF-8 JSON 构造参数 | [Interpreted.cs](Interpreted.cs) |
-| Mode 3 | 在 JIT 客户端按选定方法生成本地 DTO 和编解码器 | [Emitted.cs](Emitted.cs) |
+| Mode 3 | 在 JIT 客户端为完整契约生成本地 DTO 和编解码器 | [Emitted.cs](Emitted.cs) |
 
 所有调用都使用原生 RPC。Mode 2 和 Mode 3 分别只直接引用 `SharpLink.DynamicClient` 和 `SharpLink.DynamicClient.Emit`，没有编译期契约或 SDK。它们各自在独立进程中[发现服务并核对描述和指纹](Discovery.cs)。
 
@@ -39,4 +39,4 @@ sharplink pull --schema schema.json --output Contract.cs
 
 示例先逐字节核对 CLI 获取的规范化 Schema 和本机手写契约生成的描述，再运行离线 `pull`。新项目仅使用本地生成的 `Contract.cs`，将程序集名设为原来的 `SchemaModes.Contracts`，并核对重新计算的程序集指纹。连接自己的服务时，请在编译前审阅生成的声明。跨主机使用认证时应配置 TLS。
 
-`ProductAsync` 返回含可空整数和字典的对象。默认 Emit 构造器会明确拒绝整个混合契约。示例使用 [ForMethods](../../doc/dynamic-client-emit.md) 只编译其余三个方法，验证未选中的调用在发送前被拒绝，随后通过同一连接上的解释型客户端发送一次 `ProductAsync`。实际应用可事先决定每个方法使用的路径，避免在请求失败后重放操作。
+`ProductAsync` 返回含可空库存和标签字典的对象。示例通过完整的 [Emit 客户端](../../doc/dynamic-client-emit.md) 调用一次，检查结果的两个槽，再将同一结果按原生布局编码，交给解释器逐字段核对。服务端计数可检测重复请求。

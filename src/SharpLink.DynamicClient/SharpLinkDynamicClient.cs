@@ -33,22 +33,56 @@ public sealed partial class SharpLinkDynamicClient
     /// <summary>Gets the validated contract and its immutable type and method tables.</summary>
     public SharpLinkContractSchema Schema { get; }
 
-    private SharpLinkDynamicClient(SharpLinkClient client, SharpLinkSchemaEntry entry, SharpLinkContractSchema schema)
+    private SharpLinkDynamicClient(ISharpLinkSchemaPeer client, SharpLinkSchemaEntry entry, SharpLinkContractSchema schema)
     {
         Schema = schema;
-        _channel = SchemaChannelProjection.Create(client, entry, schema, out var descriptors);
+        var descriptors = SchemaChannelProjection.Project(entry, schema);
+        _channel = client.CreateSchemaChannel(entry, Array.AsReadOnly(descriptors));
         var methods = new Method[descriptors.Length];
         for (var i = 0; i < methods.Length; i++)
         {
             var method = schema.Methods[i];
             methods[i] = new(method, descriptors[i].Invocation,
-                new ValueCodec(schema, method.ResponseTypeIndex, method.ResponseNullable));
+                new ValueCodec(schema, method.ResponseTypeIndex, method.ResponseNullable),
+                method.Streams?.Select(f => new ValueCodec(schema, f.TypeIndex, f.IsNullable)).ToArray() ?? []);
         }
         _methods = methods.ToFrozenDictionary(static method => method.Schema.Name, StringComparer.Ordinal);
     }
 
+    private sealed class NativePeer(SharpLinkClient client) : ISharpLinkSchemaPeer
+    {
+        public ValueTask<IReadOnlyList<SharpLinkSchemaEntry>> ListSchemasAsync(CancellationToken cancellationToken)
+            => client.ListSchemasAsync(cancellationToken);
+
+        public ValueTask<SharpLinkSchemaDocument> GetSchemaAsync(long contractId, CancellationToken cancellationToken)
+            => client.GetSchemaAsync(contractId, cancellationToken);
+
+        public IRpcContractChannel CreateSchemaChannel(SharpLinkSchemaEntry entry,
+            IReadOnlyList<SharpLinkGeneratedMethodDescriptor> methods)
+            => client.CreateSchemaChannel(entry.ContractName, entry.ContractId, entry.AssemblyHash, methods);
+    }
+
+    private static NativePeer Native(ISharpLinkClient client)
+    {
+        ArgumentNullException.ThrowIfNull(client);
+        return client is SharpLinkClient native ? new(native) :
+            throw new NotSupportedException("Dynamic invocation requires a native SharpLink client.");
+    }
+
+    /// <summary>Discovers a contract by name on a native client.</summary>
+    public static ValueTask<SharpLinkDynamicClient> CreateAsync(ISharpLinkClient client, string contractName,
+        CancellationToken cancellationToken = default) => CreateAsync(Native(client), contractName, cancellationToken);
+
+    /// <summary>Discovers a contract by exact ID on a native client.</summary>
+    public static ValueTask<SharpLinkDynamicClient> CreateAsync(ISharpLinkClient client, long contractId,
+        CancellationToken cancellationToken = default) => CreateAsync(Native(client), contractId, cancellationToken);
+
+    /// <summary>Projects an acquired document onto a native client.</summary>
+    public static SharpLinkDynamicClient Create(ISharpLinkClient client, SharpLinkSchemaDocument document)
+        => Create(Native(client), document);
+
     /// <summary>Resolves a fully qualified or unambiguous short contract name using authorized discovery.</summary>
-    public static async ValueTask<SharpLinkDynamicClient> CreateAsync(ISharpLinkClient client, string contractName,
+    public static async ValueTask<SharpLinkDynamicClient> CreateAsync(ISharpLinkSchemaPeer client, string contractName,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(client);
@@ -72,7 +106,7 @@ public sealed partial class SharpLinkDynamicClient
     }
 
     /// <summary>Acquires a contract by its exact ID without listing the catalog.</summary>
-    public static async ValueTask<SharpLinkDynamicClient> CreateAsync(ISharpLinkClient client, long contractId,
+    public static async ValueTask<SharpLinkDynamicClient> CreateAsync(ISharpLinkSchemaPeer client, long contractId,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(client);
@@ -83,16 +117,14 @@ public sealed partial class SharpLinkDynamicClient
     }
 
     /// <summary>Uses a previously acquired discovery document. Every new session must advertise the same owner hash.</summary>
-    public static SharpLinkDynamicClient Create(ISharpLinkClient client, SharpLinkSchemaDocument document)
+    public static SharpLinkDynamicClient Create(ISharpLinkSchemaPeer client, SharpLinkSchemaDocument document)
     {
         ArgumentNullException.ThrowIfNull(client);
         ArgumentNullException.ThrowIfNull(document);
-        if (client is not SharpLinkClient native)
-            throw new NotSupportedException("Dynamic invocation requires a native SharpLink client.");
         var schema = SharpLinkSchemaCodec.Decode(document.Utf8Json.Span);
         var entry = document.Entry;
         ArgumentNullException.ThrowIfNull(entry);
-        return new SharpLinkDynamicClient(native, entry, schema);
+        return new SharpLinkDynamicClient(client, entry, schema);
     }
 
     /// <summary>Prepares the native contract binding eagerly. The first call otherwise binds on demand.</summary>
@@ -127,15 +159,15 @@ public sealed partial class SharpLinkDynamicClient
         CancellationToken cancellationToken = default)
     {
         var method = Resolve(methodName, false, true, cancellationToken);
-        return _channel.InvokeServerStreamingAsync(method.Invocation, Request(method, utf8Arguments),
-            RequestCodec.Instance, method.Response, metadata, cancellationToken);
+        return new SingleReader<byte[]>(_channel.InvokeServerStreamingAsync(method.Invocation, Request(method, utf8Arguments),
+            RequestCodec.Instance, method.Response, metadata, cancellationToken));
     }
 
     // Optional JIT clients share exactly the discovery, invocation shape and session owner checks above.
     internal (IRpcContractChannel Channel, RpcMethodDescriptor Invocation, SchemaMethodDescriptor Schema)
-        ResolveUnary(string name, CancellationToken cancellationToken)
+        ResolveNative(string name, bool input, bool output, CancellationToken cancellationToken)
     {
-        var method = Resolve(name, false, false, cancellationToken);
+        var method = Resolve(name, input, output, cancellationToken);
         return (_channel, method.Invocation, method.Schema);
     }
 
@@ -144,13 +176,20 @@ public sealed partial class SharpLinkDynamicClient
     private Method Resolve(string name, bool input, bool output, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        ArgumentException.ThrowIfNullOrWhiteSpace(name);
-        if (!_methods.TryGetValue(name, out var method))
-            throw new SharpLinkException(SharpLinkErrorCode.Unimplemented, $"No method named '{name}' in this contract.");
+        var method = Find(name);
         var streamsOutput = method.Invocation.Kind is RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming;
         if (method.Invocation.HasClientStreams != input || streamsOutput != output)
             throw Invalid($"The selected invocation shape does not match '{name}'.");
         return method;
+    }
+
+    internal SchemaMethodDescriptor Lookup(string name) => Find(name).Schema;
+
+    private Method Find(string name)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        return _methods.TryGetValue(name, out var method) ? method :
+            throw new SharpLinkException(SharpLinkErrorCode.Unimplemented, $"No method named '{name}' in this contract.");
     }
 
     private EncodedRequest Request(Method method, ReadOnlyMemory<byte> json)
@@ -179,7 +218,7 @@ public sealed partial class SharpLinkDynamicClient
         return new(buffer.WrittenMemory);
     }
 
-    private sealed record Method(SchemaMethodDescriptor Schema, RpcMethodDescriptor Invocation, IRpcCodec<byte[]> Response);
+    private sealed record Method(SchemaMethodDescriptor Schema, RpcMethodDescriptor Invocation, IRpcCodec<byte[]> Response, ValueCodec[] Inputs);
     private static SharpLinkException Invalid(string message) => new(SharpLinkErrorCode.InvalidArgument, message);
     private static SharpLinkException Mismatch(string message) => new(SharpLinkErrorCode.FailedPrecondition, message);
 }

@@ -11,10 +11,16 @@ internal static class SchemaChannelProjection
     internal static IRpcContractChannel Create(SharpLinkClient client, SharpLinkSchemaEntry entry,
         SharpLinkContractSchema schema, out SharpLinkGeneratedMethodDescriptor[] descriptors)
     {
+        descriptors = Project(entry, schema);
+        return client.CreateSchemaChannel(entry.ContractName, entry.ContractId, entry.AssemblyHash, descriptors);
+    }
+
+    internal static SharpLinkGeneratedMethodDescriptor[] Project(SharpLinkSchemaEntry entry, SharpLinkContractSchema schema)
+    {
         var name = schema.Namespace.Length == 0 ? schema.ContractName : schema.Namespace + "." + schema.ContractName;
         if (entry.ContractId != schema.ContractId || entry.ContractName != name || entry.AssemblyHash.IsEmpty)
             throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "The schema identity does not match its discovery entry.");
-        descriptors = new SharpLinkGeneratedMethodDescriptor[schema.Methods.Count];
+        var descriptors = new SharpLinkGeneratedMethodDescriptor[schema.Methods.Count];
         for (var i = 0; i < descriptors.Length; i++)
         {
             var method = schema.Methods[i];
@@ -25,7 +31,7 @@ internal static class SchemaChannelProjection
                 DescribeInvocation(schema.ContractId, method))
             { SignatureHash = method.SignatureHash };
         }
-        return client.CreateSchemaChannel(entry.ContractName, entry.ContractId, entry.AssemblyHash, descriptors);
+        return descriptors;
 
         string TypeName(int index) => index < 0 ? "" : schema.Types[index].Name;
     }

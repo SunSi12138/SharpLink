@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
 using System.Reflection.Emit;
@@ -11,13 +12,61 @@ using SharpLink.Sdk;
 namespace SharpLink.DynamicClient.Emit;
 
 /// <summary>
-/// Compiles a single discovered contract for repeated unary and one-way calls on a JIT runtime.
+/// Compiles a single discovered contract for unary, one-way and streaming calls on a JIT runtime.
 /// The caller retains ownership of the underlying native client.
 /// </summary>
-public sealed class SharpLinkEmitClient : IDisposable
+public sealed class SharpLinkEmitClient : IDynamicExecution
 {
-    private sealed record State(SharpLinkDynamicClient Client, AssemblyLoadContext Context, Codec?[] Codecs,
-        HashSet<string>? Methods);
+    private sealed class State : IStreamLifetime
+    {
+        private readonly AssemblyLoadContext _context;
+        private int _leases = 1;
+        internal readonly SharpLinkDynamicClient Client;
+        internal readonly Codec?[] Codecs;
+        internal readonly Dictionary<string, IRpcCodec<object?>[]> Inputs = new(StringComparer.Ordinal);
+
+        internal State(SharpLinkDynamicClient client, AssemblyLoadContext context, Codec?[] codecs,
+            IEnumerable<string> methods)
+        {
+            (Client, _context, Codecs) = (client, context, codecs);
+            foreach (var name in methods)
+                Inputs.Add(name, client.Lookup(name).Streams?.Select(f => (IRpcCodec<object?>)
+                    new StreamItem(At(this, f.TypeIndex), f.IsNullable)).ToArray() ?? []);
+        }
+
+        internal void Check(string name)
+        {
+            if (!Inputs.ContainsKey(name)) throw new NotSupportedException("Method outside this Emit plan.");
+        }
+
+        public void Retain()
+        {
+            int current;
+            do
+            {
+                current = Volatile.Read(ref _leases);
+                if (current == 0) throw new ObjectDisposedException(nameof(SharpLinkEmitClient));
+            } while (Interlocked.CompareExchange(ref _leases, current + 1, current) != current);
+        }
+
+        public void Release()
+        {
+            if (Interlocked.Decrement(ref _leases) == 0) _context.Unload();
+        }
+    }
+
+    private sealed class StreamItem(Codec codec, bool nullable) : IRpcCodec<object?>
+    {
+        public void Serialize(in object? value, IBufferWriter<byte> buffer)
+        {
+            if (value is null && !nullable && codec.ImmutableResponse is null)
+                throw Codec.Invalid("Unexpected null input item.");
+            codec.Serialize(value, buffer);
+        }
+
+        public object? Deserialize(in ReadOnlySequence<byte> buffer) => codec.Deserialize(buffer);
+    }
+
     private State? _state;
 
     /// <summary>Validates the entire immutable schema against the local Emit profile before generating any types.</summary>
@@ -26,7 +75,7 @@ public sealed class SharpLinkEmitClient : IDisposable
     public SharpLinkEmitClient(SharpLinkDynamicClient client) : this(client, null) { }
 
     /// <summary>
-    /// Compiles only the named unary and one-way methods, retaining the original schema indices.
+    /// Compiles only the named methods and their stream items, retaining the original schema indices.
     /// The complete schema is validated. Every type reachable from a selected method must be supported.
     /// </summary>
     /// <remarks>Use the original dynamic client for other methods. No invocation is retried as JSON.</remarks>
@@ -52,13 +101,13 @@ public sealed class SharpLinkEmitClient : IDisposable
     private SharpLinkEmitClient(SharpLinkDynamicClient client, HashSet<string>? methods)
     {
         ArgumentNullException.ThrowIfNull(client);
-        if (!RuntimeFeature.IsDynamicCodeSupported || !RuntimeFeature.IsDynamicCodeCompiled || !BitConverter.IsLittleEndian)
+        if (!SharpLinkEmitProvider.Supported)
             throw new PlatformNotSupportedException("SharpLink Emit requires a little-endian JIT runtime.");
 
         var schema = client.Schema;
         SharpLinkSchemaValidator.Validate(schema);
-        var included = methods is null ? null : Compiler.Reachable(client, methods);
-        Compiler.CheckProfile(schema.Types, included);
+        methods ??= schema.Methods.Select(m => m.Name).ToHashSet(StringComparer.Ordinal);
+        var included = Compiler.Reachable(client, methods);
         var context = new AssemblyLoadContext("SharpLink.Emit", isCollectible: true);
         try
         {
@@ -97,48 +146,126 @@ public sealed class SharpLinkEmitClient : IDisposable
     /// <summary>Gets the cached binary codec for a schema type. It consumes exactly one value.</summary>
     public IRpcCodec<object?> GetCodec(int typeIndex) => At(Current, typeIndex);
 
-    /// <summary>
-    /// Invokes a unary or one-way method with its emitted argument vector, or null for an empty request.
-    /// Composite results implement <see cref="ITuple"/>. Acknowledgements and one-way calls return null.
-    /// </summary>
-    public async ValueTask<object?> InvokeAsync(string methodName, ITuple? arguments = null,
-        SharpLinkMetadata? metadata = null, CancellationToken cancellationToken = default)
+    /// <summary>The exact local CLR type of a selected schema node.</summary>
+    public Type GetValueType(int typeIndex) => At(Current, typeIndex).ValueType;
+
+    /// <summary>Returns a method fixed to this compiled plan.</summary>
+    public DynamicMethodPlan BindMethod(string name)
     {
         var state = Current;
-        var (channel, method, schema) = state.Client.ResolveUnary(methodName, cancellationToken);
-        if (state.Methods is not null && !state.Methods.Contains(methodName))
-            throw new NotSupportedException("The method was not selected for this Emit client.");
+        state.Check(name);
+        return new(state.Client, state.Client.Lookup(name), this, null);
+    }
+
+    public ValueTask<object?> InvokeAsync(string methodName, ITuple? arguments = null,
+        SharpLinkMetadata? metadata = null, CancellationToken cancellationToken = default)
+        => CallAsync(methodName, arguments, null, metadata, cancellationToken);
+
+    public ValueTask<object?> InvokeClientStreamingAsync(string methodName,
+        IReadOnlyDictionary<string, IAsyncEnumerable<object?>> streams, ITuple? arguments = null,
+        SharpLinkMetadata? metadata = null, CancellationToken cancellationToken = default)
+        => CallAsync(methodName, arguments, streams ?? throw new ArgumentNullException(nameof(streams)),
+            metadata, cancellationToken);
+
+    private async ValueTask<object?> CallAsync(string name, ITuple? arguments,
+        IReadOnlyDictionary<string, IAsyncEnumerable<object?>>? streams, SharpLinkMetadata? metadata,
+        CancellationToken token)
+    {
+        var state = Current;
+        state.Retain();
+        try
+        {
+            var (channel, method, schema) = state.Client.ResolveNative(name, streams is not null, false, token);
+            var request = Request(state, schema, arguments);
+            var inputs = streams is null ? default :
+                NativeStreams<object?>.Bind(schema, streams, state.Inputs[name], state);
+            object? value = arguments;
+            if (method.Kind == RpcMethodKind.OneWay)
+            {
+                if (streams is null)
+                    await channel.InvokeOneWayAsync(method, value, request, default(RpcNoClientStreams),
+                        metadata, token).ConfigureAwait(false);
+                else
+                    await channel.InvokeOneWayAsync(method, value, request, inputs, metadata, token).ConfigureAwait(false);
+                return null;
+            }
+            if (!method.HasResponsePayload)
+            {
+                await Send(SharpLinkDynamicClient.Acknowledgement).ConfigureAwait(false);
+                return null;
+            }
+            var response = At(state, schema.ResponseTypeIndex);
+            return Project(response, method, await Send(Transport(response)).ConfigureAwait(false));
+
+            ValueTask<T> Send<T>(IRpcCodec<T> codec) => streams is null
+                ? channel.InvokeUnaryAsync(method, value, request, codec, metadata, token)
+                : channel.InvokeClientStreamingAsync(method, value, request, codec, inputs, metadata, token);
+        }
+        finally { state.Release(); }
+    }
+
+    public IAsyncEnumerable<object?> InvokeServerStreamingAsync(string methodName, ITuple? arguments = null,
+        SharpLinkMetadata? metadata = null, CancellationToken cancellationToken = default)
+        => Output(methodName, arguments, null, metadata, cancellationToken);
+
+    public IAsyncEnumerable<object?> InvokeDuplexStreamingAsync(string methodName,
+        IReadOnlyDictionary<string, IAsyncEnumerable<object?>> streams, ITuple? arguments = null,
+        SharpLinkMetadata? metadata = null, CancellationToken cancellationToken = default)
+        => Output(methodName, arguments, streams ?? throw new ArgumentNullException(nameof(streams)),
+            metadata, cancellationToken);
+
+    private IAsyncEnumerable<object?> Output(string name, ITuple? arguments,
+        IReadOnlyDictionary<string, IAsyncEnumerable<object?>>? streams, SharpLinkMetadata? metadata,
+        CancellationToken token)
+    {
+        var state = Current;
+        var (channel, method, schema) = state.Client.ResolveNative(name, streams is not null, true, token);
+        var request = Request(state, schema, arguments);
+        var response = At(state, schema.ResponseTypeIndex);
+        var inputs = streams is null ? default :
+            NativeStreams<object?>.Bind(schema, streams, state.Inputs[name], state);
+        return new SingleReader<object?>(Read(token));
+
+        async IAsyncEnumerable<object?> Read([EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (Current != state) throw new ObjectDisposedException(nameof(SharpLinkEmitClient));
+            state.Retain();
+            try
+            {
+                object? value = arguments;
+                var codec = Transport(response);
+                var output = streams is null
+                    ? channel.InvokeServerStreamingAsync(method, value, request, codec, metadata, cancellationToken)
+                    : channel.InvokeDuplexStreamingAsync(method, value, request, codec, inputs, metadata, cancellationToken);
+                await foreach (var item in output.WithCancellation(cancellationToken).ConfigureAwait(false))
+                    yield return Project(response, method, item);
+            }
+            finally { state.Release(); }
+        }
+    }
+
+    private static Codec Request(State state, SchemaMethodDescriptor schema, ITuple? arguments)
+    {
+        state.Check(schema.Name);
         var request = schema.RequestTypeIndex < 0 ? Codec.Empty : At(state, schema.RequestTypeIndex);
         if (schema.RequestTypeIndex < 0 ? arguments is not null : arguments?.GetType() != request.ValueType)
             throw Codec.Invalid("Expected this method's argument vector from the same Emit client.");
-        object? value = arguments;
-        if (method.Kind == RpcMethodKind.OneWay)
-        {
-            await channel.InvokeOneWayAsync<object?, RpcNoClientStreams>(method, value, request, default(RpcNoClientStreams),
-                metadata, cancellationToken).ConfigureAwait(false);
-            return null;
-        }
-        if (!method.HasResponsePayload)
-        {
-            await channel.InvokeUnaryAsync<object?, SharpLinkNoResponse>(method, value, request,
-                SharpLinkDynamicClient.Acknowledgement,
-                metadata, cancellationToken).ConfigureAwait(false);
-            return null;
-        }
-        var response = At(state, schema.ResponseTypeIndex);
-        IRpcCodec<object?> transport = response.ImmutableResponse is { } immutable ? immutable : response;
-        var result = await channel.InvokeUnaryAsync<object?, object?>(method, value, request,
-            transport, metadata, cancellationToken).ConfigureAwait(false);
+        return request;
+    }
+
+    private static IRpcCodec<object?> Transport(Codec response)
+        => response.ImmutableResponse is { } immutable ? immutable : response;
+
+    private static object? Project(Codec response, RpcMethodDescriptor method, object? result)
+    {
         if (result is null && !method.ResponseNullable)
             throw RpcGeneratedCodecWire.DataLoss("Unexpected null result.");
         return response.ImmutableResponse is null ? result : Codec.ArrayResponse.Project(result);
     }
 
-    /// <summary>
-    /// Releases the per-contract cache and requests unload. Drop all borrowed codecs and generated objects
-    /// and allow in-flight calls to complete before expecting the assembly to be collected.
-    /// </summary>
-    public void Dispose() => Interlocked.Exchange(ref _state, null)?.Context.Unload();
+    /// <summary>Stops new calls. The last active reader or producer releases the collectible context.</summary>
+    public void Dispose() => Interlocked.Exchange(ref _state, null)?.Release();
 
     private State Current => Volatile.Read(ref _state) ?? throw new ObjectDisposedException(nameof(SharpLinkEmitClient));
 
