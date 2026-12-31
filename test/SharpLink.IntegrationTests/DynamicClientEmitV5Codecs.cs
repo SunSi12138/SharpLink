@@ -123,6 +123,6 @@ public partial class IntegrationBehaviorTests
 
         void Reject(int index, byte[] data) => Ensure(CaptureException(() =>
             emit.GetCodec(index).Deserialize(new ReadOnlySequence<byte>(data))) is SharpLinkException
-            { Code: SharpLinkErrorCode.DataLoss }, $"reject malformed payload at {index}");
+        { Code: SharpLinkErrorCode.DataLoss }, $"reject malformed payload at {index}");
     }
 }

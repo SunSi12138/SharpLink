@@ -103,7 +103,8 @@ public partial class IntegrationBehaviorTests
         await foreach (var item in interpreted.InvokeNodeDuplexAsync(new JsonObject { ["offset"] = 5 },
             new Dictionary<string, IAsyncEnumerable<JsonNode?>>
             {
-                ["right"] = Items<JsonNode?>(3), ["left"] = Items<JsonNode?>(1, 2)
+                ["right"] = Items<JsonNode?>(3),
+                ["left"] = Items<JsonNode?>(1, 2)
             }, ct))
             json.Add(item!.GetValue<int>());
         Ensure(expected.SequenceEqual(new[] { 6, 7, -2 }) && expected.SequenceEqual(json), "static and interpreted duplex");
@@ -120,7 +121,8 @@ public partial class IntegrationBehaviorTests
             "no implicit conversion or retry");
         var sources = new Dictionary<string, IAsyncEnumerable<object?>>(StringComparer.OrdinalIgnoreCase)
         {
-            ["Right"] = Items<object?>(3), ["left"] = Items<object?>(1, 2)
+            ["Right"] = Items<object?>(3),
+            ["left"] = Items<object?>(1, 2)
         };
         Ensure(CaptureException(() => join.InvokeDuplexAsync(args, sources, ct))
             is SharpLinkException { Code: SharpLinkErrorCode.InvalidArgument }, "ordinal stream names");

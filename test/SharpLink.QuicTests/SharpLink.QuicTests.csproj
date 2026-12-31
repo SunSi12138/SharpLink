@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TargetFramework Condition="'$(NETCoreSdkVersion)' != '' and $([MSBuild]::VersionGreaterThanOrEquals('$(NETCoreSdkVersion)', '11.0.100'))"></TargetFramework>
+    <TargetFrameworks Condition="'$(NETCoreSdkVersion)' != '' and $([MSBuild]::VersionGreaterThanOrEquals('$(NETCoreSdkVersion)', '11.0.100'))">net10.0;net11.0</TargetFrameworks>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/SharpLink.Transport.Quic/SharpLink.Transport.Quic.csproj" />
+    <ProjectReference Include="../../src/SharpLink.Sdk/SharpLink.Sdk.csproj" />
+    <ProjectReference Include="../../src/SharpLink.Generator/SharpLink.Generator.csproj"
+                      OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+    <Compile Include="../../experiments/SharpLink.Transport.Quic.Tests/TestCertificates.cs" Link="TestCertificates.cs" />
+    <Compile Include="../../experiments/SharpLink.Transport.Quic.Tests/SessionAdapterSmoke.cs" Link="SessionAdapterSmoke.cs" />
+    <Compile Include="../../experiments/SharpLink.Transport.Quic.Tests/VectoredWriterSmoke.cs" Link="VectoredWriterSmoke.cs" />
+  </ItemGroup>
+</Project>

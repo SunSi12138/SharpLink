@@ -192,8 +192,13 @@ public sealed class SharpLinkNodeBuilder
             ArgumentException.ThrowIfNullOrWhiteSpace(item.Name);
             if (!_identity.TryGetValue(item.Name, out var policy))
                 throw new InvalidOperationException($"Call Authenticate or AllowAnonymous for '{item.Name}'.");
-            endpoints.Add(item.Name, item with { Anonymous = policy.Verify == null,
-                Verifier = policy.Verify, Credentials = policy.Send, Discoverable = _discovery.Contains(item.Name) });
+            endpoints.Add(item.Name, item with
+            {
+                Anonymous = policy.Verify == null,
+                Verifier = policy.Verify,
+                Credentials = policy.Send,
+                Discoverable = _discovery.Contains(item.Name)
+            });
         }
         if (!_discovery.IsSubsetOf(endpoints.Keys) || endpoints.Count != _identity.Count) throw new InvalidOperationException("Unknown endpoint identity policy.");
         if (_shared != null && _privateRuntime) throw new InvalidOperationException("Configure the shared context on its owner.");

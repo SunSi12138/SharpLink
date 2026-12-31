@@ -112,11 +112,11 @@ public sealed partial class JsonRpcGatewayTests
     }
 
     [Test]
-    [Arguments("item","x",1)]
-    [Arguments("item","unknown",0)]
-    [Arguments("complete","x",1)]
-    [Arguments("credit","$out",1)]
-    [Arguments("cancel","x",0)]
+    [Arguments("item", "x", 1)]
+    [Arguments("item", "unknown", 0)]
+    [Arguments("complete", "x", 1)]
+    [Arguments("credit", "$out", 1)]
+    [Arguments("cancel", "x", 0)]
     public async Task V5BadControlsAbortOnlyTheirMatchingCall(string action, string slot, int number)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));

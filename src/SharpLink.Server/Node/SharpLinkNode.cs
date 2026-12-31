@@ -114,7 +114,7 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
                 {
                     Fault = error;
                     _state = NodeState.Faulted;
-                    BeginStop(TimeSpan.Zero);
+                    _ = BeginStop(TimeSpan.Zero);
                 }
             }
             foreach (var resource in prepared.AsEnumerable().Reverse())
@@ -159,7 +159,7 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
                     {
                         Fault = ex;
                         _state = NodeState.Faulted;
-                        BeginStop(TimeSpan.Zero);
+                        _ = BeginStop(TimeSpan.Zero);
                     }
                 }
                 return;
@@ -189,18 +189,7 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
                 if (!TryReserve()) throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Handshake capacity.");
                 pending = Task.Run(async () =>
                 {
-                    try
-                    {
-                        ITransportConnection connection;
-                        try
-                        {
-                            using var timeout = new CancellationTokenSource(Limits.HandshakeTimeout, Clock);
-                            using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, _stopping.Token);
-                            connection = await factory.ConnectAsync(linked.Token).ConfigureAwait(false);
-                        }
-                        catch { lock (_gate) --_handshakes; throw; }
-                        return await OpenAsync(_endpoints[name], connection, true).ConfigureAwait(false);
-                    }
+                    try { return await DialAsync(name, factory, default).ConfigureAwait(false); }
                     finally { lock (_gate) _connecting.Remove(name); }
                 });
                 _connecting.Add(name, pending);
@@ -209,12 +198,38 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
         }
     }
 
-    private async Task<PeerSession> OpenAsync(NodeEndpoint endpoint, ITransportConnection connection, bool dialer)
+    /// <summary>Opens an additional independent session even if this target already has a ready session.</summary>
+    public Task<PeerSession> OpenSessionAsync(string name, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            if (_state != NodeState.Running) throw new InvalidOperationException("Start the node before dialing.");
+            if (!_dialers.TryGetValue(name, out var factory)) throw new ArgumentException("Unknown dialer.", nameof(name));
+            if (!TryReserve()) throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Handshake capacity.");
+            var worker = Task.Run(() => DialAsync(name, factory, cancellationToken));
+            _workers.RemoveWhere(t => t.IsCompleted);
+            _workers.Add(worker);
+            return worker;
+        }
+    }
+
+    private async Task<PeerSession> DialAsync(string name, IClientTransportFactory factory, CancellationToken token)
+    {
+        using var timeout = new CancellationTokenSource(Limits.HandshakeTimeout, Clock);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, _stopping.Token, token);
+        ITransportConnection connection;
+        try { connection = await factory.ConnectAsync(linked.Token).ConfigureAwait(false); }
+        catch { lock (_gate) --_handshakes; throw; }
+        return await OpenAsync(_endpoints[name], connection, true, linked.Token).ConfigureAwait(false);
+    }
+
+    private async Task<PeerSession> OpenAsync(NodeEndpoint endpoint, ITransportConnection connection, bool dialer, CancellationToken token = default)
     {
         try
         {
             using var timeout = new CancellationTokenSource(Limits.HandshakeTimeout, Clock);
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, _stopping.Token);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, _stopping.Token, token);
             var session = await PeerSession.NegotiateAsync(this, endpoint, connection, dialer, linked.Token).ConfigureAwait(false);
             lock (_gate)
             {

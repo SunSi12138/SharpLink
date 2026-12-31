@@ -134,12 +134,24 @@ internal sealed class ServiceGeneration
 }
 
 internal sealed class RpcServiceCall<T>(SharpLinkNode node, ServiceGeneration service, RpcGeneratedPreparedMethod method,
-    string identity, string? tenant, bool stream) : IAsyncDisposable
+    string identity, string? tenant, bool stream, NodePipeline pipeline) : IAsyncDisposable
 {
     private int _disposed;
     private ActivatedService? _activated;
     internal T Instance => (T)_activated!.Instance;
     internal RpcGeneratedPreparedMethod Method { get; } = method;
+    internal ValueTask ExecuteAsync(IRpcGeneratedServerBridge bridge, long requestId, ReadOnlySequence<byte> arguments,
+        IBufferWriter<byte>? output, CancellationToken token, in RpcGeneratedEntryDeadline entry)
+    {
+        var deadline = entry;
+        if (pipeline.Chain != null)
+        {
+            bridge = new InterceptingBridge(bridge);
+            deadline = entry.WithTypedInterceptors(new(pipeline.Chain, requestId, null, null));
+        }
+        return Method.Execute(Instance!, bridge, Method.Descriptor, requestId, arguments, output, token, deadline);
+    }
+
     internal async ValueTask ActivateAsync(string sessionId)
         => _activated = await service.ActivateAsync(sessionId).ConfigureAwait(false);
 
@@ -148,6 +160,6 @@ internal sealed class RpcServiceCall<T>(SharpLinkNode node, ServiceGeneration se
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         try { if (_activated != null) await _activated.DisposeAsync().ConfigureAwait(false); }
-        finally { node.Return(service, identity, tenant, stream); }
+        finally { pipeline.Leave(stream); node.Return(service, identity, tenant, stream); }
     }
 }

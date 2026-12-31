@@ -160,9 +160,10 @@ public sealed partial class PeerSession
     }
 }
 
-internal sealed class PeerChannel(SharpLinkNode node, Func<PeerSession[]> snapshot, ContractView contract,
+internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]> snapshot, ContractView contract,
     RpcProxyOptions? options) : IRpcContractChannel
 {
+    private SharpLinkNode Node => node;
     private BoundRoutes[] _routes = [];
     private int _cursor;
     /// <summary>Gets the runtime shared by every endpoint and direction.</summary>
@@ -239,7 +240,7 @@ internal sealed class PeerChannel(SharpLinkNode node, Func<PeerSession[]> snapsh
     public ValueTask<TResponse> InvokeUnaryAsync<TRequest, TResponse>(RpcMethodDescriptor method, in TRequest request,
         IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec, SharpLinkMetadata? metadata,
         CancellationToken cancellationToken = default, SharpLinkParentDeadline parentDeadline = default)
-        => InvokeAsync(method, Budget(method, parentDeadline), Serialize(requestCodec, request), responseCodec, null,
+        => ScalarAsync(method, Budget(method, parentDeadline), request, requestCodec, responseCodec, default(RpcNoClientStreams),
             metadata ?? options?.Metadata, cancellationToken);
 
     public ValueTask<TResponse> InvokeChildUnaryAsync<TRequest, TResponse>(RpcMethodDescriptor method, in TRequest request,
@@ -251,15 +252,15 @@ internal sealed class PeerChannel(SharpLinkNode node, Func<PeerSession[]> snapsh
         in TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec, in TStreams streams,
         SharpLinkMetadata? metadata, CancellationToken cancellationToken = default, SharpLinkParentDeadline parentDeadline = default)
         where TStreams : struct, IRpcClientStreamWriter
-        => InvokeAsync(method, Budget(method, parentDeadline), Serialize(requestCodec, request), responseCodec, streams,
+        => ScalarAsync(method, Budget(method, parentDeadline), request, requestCodec, responseCodec, streams,
             metadata ?? options?.Metadata, cancellationToken);
 
     public ValueTask InvokeOneWayAsync<TRequest, TStreams>(RpcMethodDescriptor method, in TRequest request,
         IRpcCodec<TRequest> requestCodec, in TStreams streams, SharpLinkMetadata? metadata,
         CancellationToken cancellationToken = default, SharpLinkParentDeadline parentDeadline = default)
         where TStreams : struct, IRpcClientStreamWriter
-        => NotifyAsync(method, Budget(method, parentDeadline), Serialize(requestCodec, request), streams,
-            metadata ?? options?.Metadata, cancellationToken);
+        => RpcGeneratedUnaryInterceptors.WriteCompletionAsync(ScalarAsync<TRequest, SharpLinkNoResponse, TStreams>(
+            method, Budget(method, parentDeadline), request, requestCodec, null, streams, metadata ?? options?.Metadata, cancellationToken));
 
     private async ValueTask NotifyAsync(RpcMethodDescriptor method, RpcDeadline deadline, byte[] request,
         IRpcClientStreamWriter streams, SharpLinkMetadata? metadata, CancellationToken token)
@@ -297,14 +298,14 @@ internal sealed class PeerChannel(SharpLinkNode node, Func<PeerSession[]> snapsh
     public IAsyncEnumerable<TResponse> InvokeServerStreamingAsync<TRequest, TResponse>(RpcMethodDescriptor method,
         in TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
         SharpLinkMetadata? metadata, CancellationToken cancellationToken = default, SharpLinkParentDeadline parentDeadline = default)
-        => StreamAsync(method, Budget(method, parentDeadline), Serialize(requestCodec, request), responseCodec, null,
+        => OutputAsync(method, Budget(method, parentDeadline), request, requestCodec, responseCodec, default(RpcNoClientStreams),
             metadata ?? options?.Metadata, cancellationToken);
 
     public IAsyncEnumerable<TResponse> InvokeDuplexStreamingAsync<TRequest, TResponse, TStreams>(RpcMethodDescriptor method,
         in TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec, in TStreams streams,
         SharpLinkMetadata? metadata, CancellationToken cancellationToken = default, SharpLinkParentDeadline parentDeadline = default)
         where TStreams : struct, IRpcClientStreamWriter
-        => StreamAsync(method, Budget(method, parentDeadline), Serialize(requestCodec, request), responseCodec, streams,
+        => OutputAsync(method, Budget(method, parentDeadline), request, requestCodec, responseCodec, streams,
             metadata ?? options?.Metadata, cancellationToken);
 
     private async IAsyncEnumerable<T> StreamAsync<T>(RpcMethodDescriptor method, RpcDeadline deadline, byte[] request,

@@ -234,7 +234,7 @@ public sealed partial class PeerSession
                     call.Token.ThrowIfCancellationRequested();
                     await lease.ActivateAsync(SessionId).ConfigureAwait(false);
                     var deadline = new RpcGeneratedEntryDeadline(context, default).WithResponseWriter(call, call.Id);
-                    await method.Execute(lease.Instance, call, method.Descriptor, call.Id, args, buffer, call.Token, deadline)
+                    await lease.ExecuteAsync(call, call.Id, args, buffer, call.Token, deadline)
                         .ConfigureAwait(false);
                 }
                 catch (Exception error) { failure = call.TimedOut ? Deadline() : error; }

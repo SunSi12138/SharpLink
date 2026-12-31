@@ -56,10 +56,15 @@ projects:
   schema: src/SharpLink.Schema/SharpLink.Schema.csproj
   dynamic_client: src/SharpLink.DynamicClient/SharpLink.DynamicClient.csproj
   dynamic_client_emit: src/SharpLink.DynamicClient.Emit/SharpLink.DynamicClient.Emit.csproj
+  transport_quic: src/SharpLink.Transport.Quic/SharpLink.Transport.Quic.csproj
   interop_jsonrpc: src/SharpLink.Interop.JsonRpc/SharpLink.Interop.JsonRpc.csproj
   cli: src/SharpLink.Cli/SharpLink.Cli.csproj
 
 allowed_references:
+  - from: transport_quic
+    to: server
+    mode: assembly
+
   - from: compression_zstd
     to: runtime
     mode: assembly

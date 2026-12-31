@@ -79,7 +79,7 @@ public sealed partial class SharpLinkNode
             _byIdentity[key] = identityCalls + 1;
             var stream = method.Descriptor.HasClientStreams || method.Descriptor.Kind is RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming;
             service.Acquire(stream);
-            return new(this, service, method, identity, auth?.TenantId, stream);
+            return new(this, service, method, identity, auth?.TenantId, stream, _inbound.Enter(stream));
         }
     }
 

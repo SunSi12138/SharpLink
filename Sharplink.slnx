@@ -2,6 +2,8 @@
     <Project Path="demo\DemoBase\DemoBase.csproj" />
     <Project Path="src/SharpLink.Abstractions/SharpLink.Abstractions.csproj" />
     <Project Path="src/SharpLink.Runtime/SharpLink.Runtime.csproj" />
+    <Project Path="src/SharpLink.Transport.Quic/SharpLink.Transport.Quic.csproj" />
+    <Project Path="test/SharpLink.QuicTests/SharpLink.QuicTests.csproj" />
     <Project Path="src/SharpLink.Schema/SharpLink.Schema.csproj" />
     <Project Path="src/SharpLink.Interop.JsonRpc/SharpLink.Interop.JsonRpc.csproj" />
     <Project Path="src/SharpLink.DynamicClient/SharpLink.DynamicClient.csproj" />

@@ -312,12 +312,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                 var ack = Message(Options.MaxJsonPayloadBytes, id, writer =>
                 {
                     writer.WriteStartObject("result");
-                    if (limits is null) writer.WriteString("streamId", streamId);
-                else
-                {
-                    writer.WriteString("call", streamId);
-                    writer.WriteString("slot", "$out");
-                }
+                    writer.WriteString("streamId", streamId);
                     writer.WriteEndObject();
                 });
                 await SendAsync(default, call.Token, () =>

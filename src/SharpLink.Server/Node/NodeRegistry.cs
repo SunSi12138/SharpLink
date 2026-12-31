@@ -33,7 +33,7 @@ public sealed partial class SharpLinkNode
         {
             lock (node._gate)
             {
-                if (--node._preparing == 0 && node._state is NodeState.Draining or NodeState.Faulted)
+                if (--node._preparing == 0 && node._state is NodeState.Draining or NodeState.Stopped or NodeState.Faulted)
                     node._prepared.TrySetResult();
             }
         }
