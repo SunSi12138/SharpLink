@@ -1,0 +1,70 @@
+name: SharpLink 5 packages and sessions
+
+on:
+  workflow_dispatch:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  sessions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-dotnet
+      - run: dotnet build test/SharpLink.IntegrationTests -c Release
+      - name: Node, dynamic emission and JSON-RPC gateway
+        shell: bash
+        run: |
+          result=0
+          for tests in 'NodeV5*/*' 'IntegrationBehaviorTests/EmitV5*' 'JsonRpcGatewayTests/*'; do
+            dotnet run -c Release --no-build --project test/SharpLink.IntegrationTests -- \
+              --maximum-parallel-tests 1 --timeout 360s --treenode-filter "/*/*/$tests" || result=1
+          done
+          exit "$result"
+
+  quic:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+        framework: [net10.0, net11.0]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-dotnet
+      - name: Install the Microsoft MsQuic runtime
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libmsquic
+      - name: Require a live QUIC connection
+        run: dotnet run -c Release -f ${{ matrix.framework }} --project test/SharpLink.QuicTests -- --require-quic
+
+  packages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-dotnet
+      - run: dotnet build Sharplink.slnx -c Release -m:1 -v minimal
+      - run: dotnet pack Sharplink.slnx --no-build --no-restore -c Release -o artifacts/nuget -v minimal
+      - run: dotnet build eng/SharpLink.PublicApi -c Release
+      - name: Compare target frameworks and save candidate APIs
+        run: python3 -B eng/verify-public-api.py artifacts/nuget --update --baseline artifacts/public-api/candidate
+      - name: Upload package API candidates for review
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: v5-public-api
+          path: artifacts/public-api/
+          if-no-files-found: error
+      - name: Verify packages and symbols
+        if: success() || failure()
+        run: bash eng/verify-packages.sh artifacts/nuget
+      - name: Verify clean application and contract consumers
+        if: success() || failure()
+        run: python3 -B eng/verify-v5-consumers.py artifacts/nuget

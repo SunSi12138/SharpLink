@@ -1,4 +1,8 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
+    <PropertyGroup>
+      <!-- A separately trimmable assembly carried inside the SharpLink application package. -->
+      <IsPackable>false</IsPackable>
+    </PropertyGroup>
     <ItemGroup>
       <ProjectReference Include="..\SharpLink.Abstractions\SharpLink.Abstractions.csproj" />
       <ProjectReference Include="..\SharpLink.Runtime\SharpLink.Runtime.csproj" />

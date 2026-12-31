@@ -1,7 +1,65 @@
 namespace SharpLink;
 
+/// <summary>Business execution quotas shared by native sessions and local gateways.</summary>
+public sealed record NodeAdmissionPolicy(int MaxCalls, int MaxCallsPerContract, int MaxCallsPerMethod,
+    int MaxCallsPerIdentity, int MaxQueue = 0)
+{
+    internal void Validate()
+    {
+        if (MaxCalls < 1 || MaxCallsPerContract < 1 || MaxCallsPerMethod < 1 || MaxCallsPerIdentity < 1 || MaxQueue < 0)
+            throw new ArgumentOutOfRangeException(nameof(NodeAdmissionPolicy));
+    }
+}
+
+/// <summary>Live business execution counts across all endpoints.</summary>
+public readonly record struct NodeAdmissionSnapshot(int Active, int Queued, int IdentityPartitions, long DroppedNotifications);
+
 public sealed partial class SharpLinkNode
 {
+    private readonly Guid _admissionOwner = Guid.NewGuid();
+    private readonly Dictionary<(long Contract, long Method), int> _byMethod = [];
+    private NodeAdmissionPolicy _policy;
+    private long _admissionRevision, _dropped;
+    private int _queued;
+    private TaskCompletionSource? _capacity;
+
+    /// <summary>Gets the current admission policy revision.</summary>
+    public long AdmissionRevision => Volatile.Read(ref _admissionRevision);
+
+    /// <summary>Gets an instantaneous read of business execution and queue ownership.</summary>
+    public NodeAdmissionSnapshot AdmissionSnapshot
+    {
+        get { lock (_gate) return new(_calls, _queued, _byIdentity.Count, _dropped); }
+    }
+
+    /// <summary>Publishes new admission limits without resetting active counts or evicting calls.</summary>
+    public ValueTask<ChangeReceipt> UpdateAdmissionAsync(NodeAdmissionPolicy policy, long? expectedRevision = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(policy);
+        var revision = expectedRevision ?? AdmissionRevision;
+        policy.Validate();
+        lock (_gate)
+        {
+            CheckMutable(cancellationToken);
+            if (revision != _admissionRevision) throw Conflict();
+            _policy = policy;
+            SignalCapacity();
+            return new(RecordChange(_admissionOwner, ++_admissionRevision, new Retirement([])));
+        }
+    }
+
+    /// <summary>Attempts an admission policy update and reports expected conflicts.</summary>
+    public ValueTask<ChangeResult<ChangeReceipt>> TryUpdateAdmissionAsync(NodeAdmissionPolicy policy,
+        long? expectedRevision = null, CancellationToken cancellationToken = default)
+        => ChangeResult<ChangeReceipt>.TryAsync(() => UpdateAdmissionAsync(policy, expectedRevision, cancellationToken));
+
+    private void SignalCapacity()
+    {
+        _capacity?.TrySetResult();
+        _capacity = null;
+    }
+
     private readonly Dictionary<long, int> _byContract = [];
     private readonly Dictionary<(long, string?, string), int> _byIdentity = [];
     private int _calls;
@@ -44,7 +102,37 @@ public sealed partial class SharpLinkNode
             Visible(registration, endpoint, auth);
     }
 
-    internal RpcServiceCall<T> Acquire<T>(RpcRegistration? registration, string endpoint, SharpLinkAuthenticationContext? auth,
+    internal async ValueTask<RpcServiceCall<T>> AcquireAsync<T>(RpcRegistration? registration, string endpoint,
+        SharpLinkAuthenticationContext? auth, long contract, long methodId, long? generation, CancellationToken token)
+    {
+        var queued = false;
+        try
+        {
+            while (true)
+            {
+                Task wait;
+                lock (_gate)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var lease = TryAcquire<T>(registration, endpoint, auth, contract, methodId, generation);
+                    if (lease != null) return lease;
+                    if (!queued)
+                    {
+                        if (_queued >= _policy.MaxQueue)
+                            throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
+                                SharpLinkErrorDetails.ResourceExhausted.AdmissionQueue, "Admission queue is full.");
+                        ++_queued;
+                        queued = true;
+                    }
+                    wait = (_capacity ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+                }
+                await wait.WaitAsync(token).ConfigureAwait(false);
+            }
+        }
+        finally { if (queued) lock (_gate) --_queued; }
+    }
+
+    private RpcServiceCall<T>? TryAcquire<T>(RpcRegistration? registration, string endpoint, SharpLinkAuthenticationContext? auth,
         long contract, long methodId, long? generation)
     {
         lock (_gate)
@@ -70,10 +158,17 @@ public sealed partial class SharpLinkNode
             var key = (contract, auth?.TenantId, identity);
             var contractCalls = _byContract.GetValueOrDefault(contract);
             var identityCalls = _byIdentity.GetValueOrDefault(key);
-            if (_calls >= Limits.MaxCalls || contractCalls >= Limits.MaxCallsPerContract || identityCalls >= Limits.MaxCallsPerIdentity)
+            var methodCalls = _byMethod.GetValueOrDefault((contract, methodId));
+            if (_calls >= _policy.MaxCalls || contractCalls >= _policy.MaxCallsPerContract ||
+                methodCalls >= _policy.MaxCallsPerMethod || identityCalls >= _policy.MaxCallsPerIdentity)
+            {
+                if (method.Descriptor.Kind == RpcMethodKind.OneWay) ++_dropped;
+                else if (_policy.MaxQueue > 0) return null;
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
-                    identityCalls >= Limits.MaxCallsPerIdentity ? SharpLinkErrorDetails.ResourceExhausted.AdmissionPartitionCapacity :
+                    identityCalls >= _policy.MaxCallsPerIdentity ? SharpLinkErrorDetails.ResourceExhausted.AdmissionPartitionCapacity :
                     SharpLinkErrorDetails.ResourceExhausted.AdmissionConcurrency, "Business capacity exhausted.");
+            }
+            _byMethod[(contract, methodId)] = methodCalls + 1;
             _calls++;
             _byContract[contract] = contractCalls + 1;
             _byIdentity[key] = identityCalls + 1;
@@ -83,13 +178,15 @@ public sealed partial class SharpLinkNode
         }
     }
 
-    internal void Return(ServiceGeneration service, string identity, string? tenant, bool stream)
+    internal void Return(ServiceGeneration service, long methodId, string identity, string? tenant, bool stream)
     {
         lock (_gate)
         {
             var contract = service.Contract.ContractId;
             var key = (contract, tenant, identity);
             --_calls;
+            if (--_byMethod[(contract, methodId)] == 0) _byMethod.Remove((contract, methodId));
+            SignalCapacity();
             if (--_byContract[contract] == 0) _byContract.Remove(contract);
             if (--_byIdentity[key] == 0) _byIdentity.Remove(key);
             service.Release(stream);

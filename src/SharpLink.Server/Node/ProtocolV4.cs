@@ -154,6 +154,11 @@ public sealed partial class PeerSession
         var payload = endpoint.Credentials == null ? ReadOnlyMemory<byte>.Empty :
             await endpoint.Credentials.CreatePayloadAsync(token).ConfigureAwait(false);
         if (payload.Length > 65504) throw PeerFrame.Protocol();
+        var providers = node.RuntimeContext.Compression.ProviderBindings;
+        var advertised = PeerFrame.Encode(w =>
+        {
+            foreach (var provider in providers) w.Write(provider.WireProfile);
+        });
         var hello = PeerFrame.Encode(w =>
         {
             w.Write((ushort)0);
@@ -164,7 +169,14 @@ public sealed partial class PeerSession
             w.Write((ushort)1);
             w.Write(payload.Length);
             w.Write(payload.Span);
+            if (advertised.Length != 0)
+            {
+                w.Write((ushort)2);
+                w.Write(advertised.Length);
+                w.Write(advertised);
+            }
         });
+        if (hello.Length > 65536) throw PeerFrame.Protocol();
         var greeting = new PeerFrame(dialer ? PeerOp.Hello : PeerOp.Ack, 0, 0, hello);
         if (dialer) await greeting.FlushAsync(connection.Output, token).ConfigureAwait(false);
         var remote = await PeerFrame.ReadAsync(connection.Input, 65536, token).ConfigureAwait(false);
@@ -177,6 +189,7 @@ public sealed partial class PeerSession
         var receive = reader.ReadInt32();
         if (size < 256 || receive < size) throw PeerFrame.Protocol();
         byte[]? credentials = null;
+        HashSet<string>? profiles = null;
         var seen = new HashSet<ushort>();
         while (reader.BaseStream.Position < remote.Body.Length)
         {
@@ -185,6 +198,7 @@ public sealed partial class PeerSession
             if (!seen.Add(type) || length < 0 || length > remote.Body.Length - reader.BaseStream.Position)
                 throw PeerFrame.Protocol();
             if (type == 1) credentials = reader.ReadBytes(length);
+            else if (type == 2) profiles = ReadProfiles(reader.ReadBytes(length));
             else if ((type & 0x8000) != 0) throw PeerFrame.Protocol();
             else reader.BaseStream.Position += length;
         }
@@ -205,6 +219,16 @@ public sealed partial class PeerSession
         if (confirmed.Kind != PeerOp.Control || confirmed.Id != 0 || confirmed.Origin == origin ||
             !confirmed.Body.AsSpan().SequenceEqual(ready.Body)) throw PeerFrame.Protocol();
         if (!dialer) await ready.FlushAsync(connection.Output, token).ConfigureAwait(false);
-        return new(node, connection, endpoint.Name, identity, origin, Math.Min(size, limits.MaxPayloadBytes));
+        var peer = new PeerSession(node, connection, endpoint.Name, identity, origin, Math.Min(size, limits.MaxPayloadBytes));
+        if (profiles != null)
+        {
+            foreach (var match in providers.OrderBy(p => p.WireProfile, StringComparer.Ordinal))
+            {
+                if (!profiles.Contains(match.WireProfile)) continue;
+                peer._compression = match;
+                break;
+            }
+        }
+        return peer;
     }
 }

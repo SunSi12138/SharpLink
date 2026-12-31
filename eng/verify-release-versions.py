@@ -40,11 +40,11 @@ def verify_install_examples(path, version):
         if line.lstrip().startswith("<PackageReference "):
             reference = ET.fromstring(line.strip())
             package = reference.get("Include", "")
-            if package.startswith("SharpLink."):
+            if package == "SharpLink" or package.startswith("SharpLink."):
                 pins.append((number, package, reference.get("Version")))
         for command in re.finditer(
                 r"\bdotnet (?:add (?:[\w./-]+ )?package|tool install(?: --global)?) "
-                r"(SharpLink\.[\w.]+)(?: --version ([\w.+-]+))?", line):
+                r"(SharpLink(?:\.[\w.]+)?)\b(?: --version ([\w.+-]+))?", line):
             pins.append((number, *command.groups()))
     if not pins:
         raise ValueError(f"{path}: no SharpLink installation examples found")
@@ -62,7 +62,7 @@ def verify_example_versions(root, version):
     for path in (root / "samples").glob("*/*.csproj"):
         project = ET.parse(path)
         for reference in project.findall(".//PackageReference"):
-            if not reference.get("Include", "").startswith("SharpLink."):
+            if reference.get("Include") != "SharpLink" and not reference.get("Include", "").startswith("SharpLink."):
                 continue
             actual = reference.get("Version")
             if actual == "$(SharpLinkPackageVersion)":

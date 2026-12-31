@@ -69,6 +69,8 @@ public sealed partial class PeerSession
     private (PeerCall Call, Task Flush) OpenCall(BoundRoutes routes, RpcMethodDescriptor method, byte[] request,
         SharpLinkMetadata? metadata, RpcDeadline deadline, CancellationToken token)
     {
+        var policy = CapturePolicy(false);
+        var encoded = EncodeBusiness(request, false, policy, token);
         var remaining = deadline.GetRemaining(_node.Clock);
         if (remaining == TimeSpan.Zero) throw Deadline();
         if (!routes.Routes.TryGetValue(method.MethodId, out var route))
@@ -78,7 +80,7 @@ public sealed partial class PeerSession
             w.Write(route);
             w.Write(remaining.Ticks);
             PeerFrame.WriteMetadata(w, metadata);
-            w.Write(request);
+            w.Write(encoded.Span);
         });
         lock (_send)
         {
@@ -87,16 +89,17 @@ public sealed partial class PeerSession
             if (_outgoing.Count >= _node.Limits.MaxCalls)
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Pending call capacity exhausted.");
             var id = ++_sent;
-            var call = new PeerCall(this, _origin, id, method, remaining, token);
+            var call = new PeerCall(this, _origin, id, method, remaining, token, policy);
             _outgoing[id] = call;
             try { return (call, _writer.Send(new(PeerOp.Request, _origin, id, payload))); }
             catch { _outgoing.TryRemove(id, out _); call.Finish(); throw; }
         }
     }
 
-    private static async Task UploadAsync(PeerCall call, IRpcClientStreamWriter? streams)
+    private async Task UploadAsync(PeerCall call, IRpcClientStreamWriter? streams)
     {
         if (streams == null) return;
+        using var tail = _node.HoldProducer();
         try { await streams.WriteAsync(call, call.Id, call.Token).ConfigureAwait(false); }
         catch (Exception error) { call.Fail(error); throw; }
     }
@@ -131,7 +134,7 @@ public sealed partial class PeerSession
             completed = true;
             var response = PeerFrame.ReadResult(bytes, out var headers);
             metadata?.Observation?.RecordHeaders(headers);
-            return response;
+            return DecodeBusiness(response, call.Token);
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested && call.TimedOut) { throw Deadline(); }
         catch (OperationCanceledException) when (_closed.IsCancellationRequested) { throw Unavailable(); }

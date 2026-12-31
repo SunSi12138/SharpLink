@@ -97,8 +97,8 @@ if unzip -p "$ARTIFACT_DIR/SharpLink.Abstractions.$EXPECTED_VERSION.nupkg" Sharp
 fi
 
 if ! unzip -p "$ARTIFACT_DIR/SharpLink.Hosting.$EXPECTED_VERSION.nupkg" SharpLink.Hosting.nuspec |
-   grep -F "<dependency id=\"SharpLink.Runtime\" version=\"$EXPECTED_VERSION\"" >/dev/null; then
-  echo "SharpLink.Hosting must directly depend on SharpLink.Runtime $EXPECTED_VERSION." >&2
+   grep -F "<dependency id=\"SharpLink\" version=\"$EXPECTED_VERSION\"" >/dev/null; then
+  echo "SharpLink.Hosting must directly depend on SharpLink $EXPECTED_VERSION." >&2
   exit 1
 fi
 

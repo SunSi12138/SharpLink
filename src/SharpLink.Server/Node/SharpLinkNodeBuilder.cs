@@ -11,6 +11,10 @@ public sealed record NodeLimits
     public int MaxCalls { get; init; } = 1024;
     /// <summary>Concurrent execution limit shared by all generations of one contract.</summary>
     public int MaxCallsPerContract { get; init; } = 256;
+    /// <summary>Maximum active executions of one method across all sessions.</summary>
+    public int MaxCallsPerMethod { get; init; } = 256;
+    /// <summary>Maximum waiting calls. Zero rejects over-capacity calls immediately.</summary>
+    public int MaxQueuedCalls { get; init; }
     /// <summary>Concurrent execution limit per tenant, subject and contract.</summary>
     public int MaxCallsPerIdentity { get; init; } = 64;
     /// <summary>Maximum method routes per session.</summary>
@@ -19,6 +23,12 @@ public sealed record NodeLimits
     public int MaxPayloadBytes { get; init; } = 1024 * 1024;
     /// <summary>Maximum bytes retained by incoming stream items.</summary>
     public int ReceiveBytes { get; init; } = 4 * 1024 * 1024;
+    /// <summary>Maximum simultaneous business payload decoders across the node.</summary>
+    public int MaxDecoders { get; init; } = 32;
+    /// <summary>Maximum compressed bytes held by active decoders.</summary>
+    public int MaxCompressedBytes { get; init; } = 16 * 1024 * 1024;
+    /// <summary>Maximum expanded output bytes reserved by active decoders.</summary>
+    public int MaxExpandedBytes { get; init; } = 32 * 1024 * 1024;
     /// <summary>Maximum resident bytes in the session writer.</summary>
     public int SendBytes { get; init; } = 4 * 1024 * 1024;
     /// <summary>Bytes reserved for control progress.</summary>
@@ -35,7 +45,8 @@ public sealed record NodeLimits
     internal void Validate()
     {
         if (MaxSessions < 1 || MaxHandshakes < 1 || MaxCalls < 1 || MaxCallsPerIdentity < 1 ||
-            MaxCallsPerContract < 1 || MaxRoutes is < 1 or > 0xFFFFFF || MaxPayloadBytes < 256 ||
+            MaxQueuedCalls < 0 || MaxCallsPerMethod < 1 || MaxCallsPerContract < 1 || MaxRoutes is < 1 or > 0xFFFFFF || MaxPayloadBytes < 256 ||
+            MaxDecoders < 1 || MaxCompressedBytes < 1 || MaxExpandedBytes < 1 ||
             ReceiveBytes < MaxPayloadBytes || ControlReserve < 64 || ResponseReserve < 64 ||
             (long)ControlReserve + ResponseReserve + 64 > SendBytes ||
             HandshakeTimeout <= TimeSpan.Zero || HandshakeTimeout > TimeSpan.FromDays(1) ||
@@ -210,7 +221,7 @@ public sealed class SharpLinkNodeBuilder
             context.AcquireEndpoint();
             try
             {
-                return new(context, _shared == null, manifests, endpoints.ToFrozenDictionary(),
+                return new(context, _shared == null, manifests, endpoints,
                     _limits, _services, [.. _observers]);
             }
             catch { context.ReleaseEndpoint(); throw; }

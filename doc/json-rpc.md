@@ -19,8 +19,8 @@ HTTP 的每次 POST 互相隔离。WebSocket 和标准输入输出各自维护�
 在 ASP.NET Core 项目中使用同一版本的包。契约所在的项目需要 `SharpLink.Sdk`，并为接口添加 `[RpcContract, SharpLinkDiscoverable]`。生成器会在编译时检查类型布局。
 
 ```sh
-dotnet add package SharpLink.Sdk --version 4.1.0
-dotnet add package SharpLink.Interop.JsonRpc --version 4.1.0
+dotnet add package SharpLink.Sdk --version 5.0.0
+dotnet add package SharpLink.Interop.JsonRpc --version 5.0.0
 ```
 
 下面的函数使用应用已有的 SharpLink 认证器和 [报价服务](../samples/JsonRpc.Gateway/Quotes.cs)。认证器应验证完整的 Authorization 头，并在成功时返回包含业务权限的身份。示例分别授予调用和查询权限。

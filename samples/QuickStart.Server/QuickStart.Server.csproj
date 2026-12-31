@@ -6,7 +6,7 @@
     <Nullable>enable</Nullable>
     <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
     <UseSharpLinkPackages Condition="'$(UseSharpLinkPackages)' == ''">true</UseSharpLinkPackages>
-    <SharpLinkPackageVersion Condition="'$(SharpLinkPackageVersion)' == ''">4.1.0</SharpLinkPackageVersion>
+    <SharpLinkPackageVersion Condition="'$(SharpLinkPackageVersion)' == ''">5.0.0</SharpLinkPackageVersion>
   </PropertyGroup>
 
   <ItemGroup>
@@ -15,7 +15,7 @@
 
   <ItemGroup Condition="'$(UseSharpLinkPackages)' == 'true'">
     <PackageReference Include="SharpLink.Sdk" Version="$(SharpLinkPackageVersion)" />
-    <PackageReference Include="SharpLink.Server" Version="$(SharpLinkPackageVersion)" />
+    <PackageReference Include="SharpLink" Version="$(SharpLinkPackageVersion)" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(UseSharpLinkPackages)' != 'true'">

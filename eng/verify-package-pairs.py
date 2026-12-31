@@ -81,7 +81,7 @@ def verify_assets(assets, cache, manifest, version, expected=CORE):
     for identity, library in assets["libraries"].items():
         require(library["type"] == "package", f"Non-package dependency: {identity}")
         name, resolved = identity.split("/")
-        if name.casefold().startswith("sharplink."):
+        if name.casefold() == "sharplink" or name.casefold().startswith("sharplink."):
             require(name in expected and resolved == version, f"Unexpected package: {identity}")
             filename = f"{name}.{version}.nupkg"
             archive = cache / name.lower() / version / filename.lower()
@@ -112,7 +112,7 @@ def build(folder, feed, version, manifest, deps, *, host=False):
     <add key="deps" value={quoteattr(str(deps))}/>
   </packageSources>
   <packageSourceMapping>
-    <packageSource key="pinned"><package pattern="SharpLink.*"/></packageSource>
+    <packageSource key="pinned"><package pattern="SharpLink"/><package pattern="SharpLink.*"/></packageSource>
     <packageSource key="deps"><package pattern="Microsoft.*"/><package pattern="System.*"/></packageSource>
   </packageSourceMapping>
 </configuration>""", encoding="utf-8")

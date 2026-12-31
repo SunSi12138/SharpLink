@@ -11,14 +11,14 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.Hosting" Version="11.0.0" />
-    <PackageReference Include="SharpLink.Client" Version="$(SharpLinkPackageVersion)" />
+    <PackageReference Include="SharpLink" Version="$(SharpLinkPackageVersion)" />
     <PackageReference Include="SharpLink.Compression.Zstd" Version="$(SharpLinkPackageVersion)" />
     <PackageReference Include="SharpLink.DynamicClient" Version="$(SharpLinkPackageVersion)" />
     <PackageReference Include="SharpLink.DynamicClient.Emit" Version="$(SharpLinkPackageVersion)" />
     <PackageReference Include="SharpLink.Hosting" Version="$(SharpLinkPackageVersion)" />
     <PackageReference Include="SharpLink.Interop.JsonRpc" Version="$(SharpLinkPackageVersion)" />
+    <PackageReference Include="SharpLink.Transport.Quic" Version="$(SharpLinkPackageVersion)" />
     <PackageReference Include="SharpLink.Schema" Version="$(SharpLinkPackageVersion)" />
-    <PackageReference Include="SharpLink.Server" Version="$(SharpLinkPackageVersion)" />
     <PackageReference Include="SharpLink.Sdk" Version="$(SharpLinkPackageVersion)" />
     <PackageReference Include="SharpLink.Serializer.SharpPack" Version="$(SharpLinkPackageVersion)" />
     <!-- Generic Host 11.0.0 brings older JSON through Configuration.Json and Console logging. -->

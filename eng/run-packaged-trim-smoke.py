@@ -69,7 +69,7 @@ def package_manifest(directory, version, commit):
             root = ET.fromstring(archive.read(f"{name}.nuspec"))
         for dependency in root.findall("./{*}metadata/{*}dependencies//{*}dependency"):
             dep_id = dependency.get("id", "")
-            if dep_id.casefold().startswith("sharplink.") and (
+            if _inventory["is_product"](dep_id) and (
                     dep_id not in packages or dependency.get("version") not in (version, f"[{version}]")):
                 raise ValueError(f"{name}: dependency outside candidate closure: {dependency.attrib}")
         for path in (nupkg, snupkg):
@@ -95,7 +95,7 @@ def verify_assets(assets, cache, manifest, version):
         if library["type"] != "package":
             raise ValueError(f"Non-package consumer dependency: {identity}")
         name, resolved_version = identity.split("/")
-        if not name.casefold().startswith("sharplink."):
+        if not _inventory["is_product"](name):
             continue
         if name.casefold() == "sharplink.dynamicclient.emit":
             raise ValueError("The JIT-only Emit package must not enter Trim or NativeAOT consumers")
@@ -192,7 +192,8 @@ def main():
             write_json(output / f"{consumer}-assets.json", assets)
             consumed = verify_assets(assets, cache, manifest, version)
             if aot:
-                expected_endpoints = {f"SharpLink.{part}/{version}" for part in ("Client", "Server")}
+                expected_endpoints = ({f"SharpLink/{version}"} if int(version.split(".")[0]) >= 5 else
+                                      {f"SharpLink.{part}/{version}" for part in ("Client", "Server")})
                 if not expected_endpoints.issubset(consumed):
                     raise ValueError(f"Missing packaged endpoint dependencies: {sorted(expected_endpoints - consumed.keys())}")
             publish = consumer_work / "publish"

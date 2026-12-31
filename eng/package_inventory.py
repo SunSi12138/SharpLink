@@ -8,7 +8,7 @@ from zipfile import ZipFile
 
 
 # Only direct product dependencies belong here. The SDK embeds its private generator.
-DEPENDENCIES = {
+V41_DEPENDENCIES = {
     "SharpLink.Abstractions": (),
     "SharpLink.Runtime": ("SharpLink.Abstractions",),
     "SharpLink.Sdk": ("SharpLink.Abstractions",),
@@ -22,9 +22,35 @@ DEPENDENCIES = {
     "SharpLink.Interop.JsonRpc": ("SharpLink.Schema", "SharpLink.Server"),
     "SharpLink.DynamicClient.Emit": ("SharpLink.DynamicClient",),
 }
+V41_PACKAGES = tuple(V41_DEPENDENCIES)
+LEGACY_PACKAGES = V41_PACKAGES[:8]
+V40_PACKAGES = V41_PACKAGES[:11]
+DEPENDENCIES = {
+    "SharpLink.Abstractions": (),
+    "SharpLink.Runtime": ("SharpLink.Abstractions",),
+    "SharpLink.Sdk": ("SharpLink.Abstractions",),
+    "SharpLink.Serializer.SharpPack": ("SharpLink.Abstractions",),
+    "SharpLink.Compression.Zstd": ("SharpLink.Runtime",),
+    "SharpLink": ("SharpLink.Abstractions", "SharpLink.Runtime", "SharpLink.Sdk"),
+    "SharpLink.Hosting": ("SharpLink",),
+    "SharpLink.Schema": ("SharpLink.Abstractions",),
+    "SharpLink.DynamicClient": ("SharpLink", "SharpLink.Schema"),
+    "SharpLink.Interop.JsonRpc": ("SharpLink", "SharpLink.Schema"),
+    "SharpLink.DynamicClient.Emit": ("SharpLink.DynamicClient",),
+    "SharpLink.Transport.Quic": ("SharpLink",),
+}
 PACKAGES = tuple(DEPENDENCIES)
-LEGACY_PACKAGES = PACKAGES[:8]
-V40_PACKAGES = PACKAGES[:11]
+
+
+def assemblies(package):
+    return ("SharpLink.Server", "SharpLink.Client") if package == "SharpLink" else (package,)
+
+
+def is_product(name):
+    return name.casefold() == "sharplink" or name.casefold().startswith("sharplink.")
+
+
+
 TARGETS = ("net10.0", "net11.0")
 
 
@@ -32,7 +58,9 @@ def packages_for_version(version):
     major, minor, _ = version.split(".", 2)
     if int(major) < 4:
         return LEGACY_PACKAGES
-    return V40_PACKAGES if (int(major), int(minor)) == (4, 0) else PACKAGES
+    if int(major) == 4:
+        return V40_PACKAGES if int(minor) == 0 else V41_PACKAGES
+    return PACKAGES
 
 
 def dependency_groups(metadata, name, section):
@@ -44,7 +72,7 @@ def dependency_groups(metadata, name, section):
 
 
 def verify_dependencies(metadata, name, version):
-    expected = DEPENDENCIES[name]
+    expected = (DEPENDENCIES if packages_for_version(version) == PACKAGES else V41_DEPENDENCIES)[name]
     if name == "SharpLink.Server" and packages_for_version(version) == LEGACY_PACKAGES:
         expected = ("SharpLink.Abstractions", "SharpLink.Runtime")
 
@@ -57,13 +85,15 @@ def verify_dependencies(metadata, name, version):
             product = dependency.get("id", "")
             if name == "SharpLink.DynamicClient.Emit" and product != "SharpLink.DynamicClient":
                 raise ValueError(f"{name}/{target}: unexpected dependency {product}")
-            if product.casefold().startswith("sharplink."):
+            if is_product(product):
                 if dependency.get("version") not in (version, f"[{version}]"):
                     raise ValueError(f"{name}/{target}: wrong dependency version for {product}")
                 actual.append(product)
         if sorted(actual) != sorted(expected):
             raise ValueError(f"{name}/{target}: expected dependencies {expected}, got {actual}")
 
+    if name == "SharpLink" and metadata.findall("./{*}frameworkReferences//{*}frameworkReference"):
+        raise ValueError("SharpLink must not require a shared web framework")
     if name == "SharpLink.Interop.JsonRpc":
         for group in dependency_groups(metadata, name, "frameworkReferences"):
             frameworks = [item.get("name") for item in group.findall("./{*}frameworkReference")]
@@ -73,7 +103,8 @@ def verify_dependencies(metadata, name, version):
 
 def verify_assets(name, entries, symbols):
     extensions = (".pdb",) if symbols else (".dll", ".xml")
-    expected = [f"lib/{tfm}/{name}{extension}" for tfm in TARGETS for extension in extensions]
+    expected = [f"lib/{tfm}/{assembly}{extension}" for tfm in TARGETS
+                for assembly in assemblies(name) for extension in extensions]
     actual = [item for item in entries if item.casefold().endswith((".dll", ".pdb", ".xml"))
               and item.casefold().startswith(("lib/", "ref/", "runtimes/"))]
     if sorted(actual) != sorted(expected):
@@ -99,7 +130,7 @@ def consumer_config(feed):
     key = "SharpLink package smoke feed"
     local = config.findall(f"./packageSources/add[@key='{key}']")
     rules = config.findall(f"./packageSourceMapping/packageSource[@key='{key}']/package")
-    if len(local) != 1 or [rule.get("pattern") for rule in rules] != ["SharpLink.*"]:
+    if len(local) != 1 or [rule.get("pattern") for rule in rules] != ["SharpLink", "SharpLink.*"]:
         raise ValueError("Expected the local SharpLink package source mapping")
     local[0].set("value", str(feed.resolve(strict=True)))
     return config

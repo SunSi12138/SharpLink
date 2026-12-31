@@ -50,13 +50,15 @@ FRIENDS = {
     "Client": "Benchmarks DynamicClient Hosting IntegrationTests Interop.JsonRpc Server UnitTests",
     "DynamicClient": "DynamicClient.Emit",
     "DynamicClient.Emit": "",
+    "Transport.Quic": "QuicTests",
 }
 GENERATOR = "analyzers/dotnet/cs/SharpLink.Generator.dll"
 
 
 def shipped_assets(package):
     for tfm in FRAMEWORKS:
-        yield package, tfm, f"lib/{tfm}/{package}.dll"
+        for assembly in _inventory["assemblies"](package):
+            yield assembly, tfm, f"lib/{tfm}/{assembly}.dll"
     if package == "SharpLink.Sdk":
         yield "SharpLink.Generator", "netstandard2.0", GENERATOR
 
@@ -99,8 +101,8 @@ def archive_build(root, packages, version, commit, output):
                 binaries[relative.as_posix()] = data
                 rows.append(dict(path=relative.as_posix(), package=filename, asset=asset,
                                  sha256=hashlib.sha256(data).hexdigest()))
-    # One library per TFM plus the netstandard2.0 generator embedded in the SDK.
-    expected = len(shipping) * len(FRAMEWORKS) + 1
+    # Every separately trimmable assembly and the SDK's embedded compiler asset.
+    expected = sum(1 for package in shipping for _ in shipped_assets(package))
     if len(binaries) != expected or len(rows) != expected or len(manifest) != 2 * len(shipping):
         raise ValueError(f"Expected {expected} shipping assemblies and {len(shipping)} package/symbol pairs")
     if smoke["package_manifest"](packages, version, commit) != manifest:
@@ -178,10 +180,10 @@ def extract_assemblies(packages, version, framework, assemblies):
     assemblies.mkdir()
     for package in packages_for_version(version):
         with zipfile.ZipFile(packages / f"{package}.{version}.nupkg") as archive:
-            expected = f"lib/{framework}/{package}.dll"
-            if archive.namelist().count(expected) != 1:
-                raise ValueError(f"{package} must contain exactly one {expected}")
-            (assemblies / f"{package}.dll").write_bytes(archive.read(expected))
+            validate_layout(package, archive.namelist())
+            for assembly in _inventory["assemblies"](package):
+                expected = f"lib/{framework}/{assembly}.dll"
+                (assemblies / f"{assembly}.dll").write_bytes(archive.read(expected))
 
 
 def emit_inventory(emitter, assemblies, output, framework):
@@ -200,7 +202,7 @@ def emit_inventory(emitter, assemblies, output, framework):
 
 
 def read_inventory(directory, packages=PACKAGES):
-    expected = {f"{package}.api.txt" for package in packages}
+    expected = {f"{assembly}.api.txt" for package in packages for assembly in _inventory["assemblies"](package)}
     actual = {path.name for path in directory.glob("*.api.txt")}
     if actual != expected:
         raise ValueError(f"{directory}: API inventory mismatch: {sorted(actual ^ expected)}")

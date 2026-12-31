@@ -12,7 +12,7 @@ public interface INodeV5Counter : IService
     [Oneway, NonCancellable] ValueTask Observe(int value);
 }
 
-public sealed class NodeV5Tests
+public sealed partial class NodeV5Tests
 {
     private sealed class Counter(int offset) : INodeV5Counter, IAsyncDisposable
     {

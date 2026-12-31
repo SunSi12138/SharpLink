@@ -6,6 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
+    <ProjectReference Include="../../src/SharpLink.Client/SharpLink.Client.csproj" />
     <ProjectReference Include="../../src/SharpLink.DynamicClient/SharpLink.DynamicClient.csproj" />
     <ProjectReference Include="../../src/SharpLink.Server/SharpLink.Server.csproj" />
     <ProjectReference Include="../../src/SharpLink.Sdk/SharpLink.Sdk.csproj" />

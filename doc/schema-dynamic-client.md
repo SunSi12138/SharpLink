@@ -29,7 +29,7 @@ dotnet publish test/SharpLink.DynamicClient.AotSmoke -c Release --use-current-ru
 Windows 上的可执行文件带 `.exe` 后缀。在独立客户端项目中只需安装同版本的动态调用包，它会引入 `SharpLink.Client` 和 `SharpLink.Schema`。
 
 ```sh
-dotnet add package SharpLink.DynamicClient --version 4.1.0
+dotnet add package SharpLink.DynamicClient --version 5.0.0
 ```
 
 ## 服务端发布只读 Schema

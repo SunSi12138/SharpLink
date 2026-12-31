@@ -3,7 +3,7 @@
 `SharpLink.Cli` 是 .NET 10 工具。它通过原生 TCP 会话读取已授权的纯数据 Schema。拉取过程不接收程序集，也不在工具进程中编译或运行远端代码。
 
 ```sh
-dotnet tool install --global SharpLink.Cli --version 4.1.0
+dotnet tool install --global SharpLink.Cli --version 5.0.0
 sharplink --help
 ```
 

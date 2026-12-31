@@ -39,6 +39,16 @@ public sealed partial class SharpLinkNode
         }
     }
 
+    internal IDisposable HoldProducer()
+    {
+        lock (_gate)
+        {
+            if (_state != NodeState.Running) throw PeerSession.Unavailable();
+            ++_preparing;
+            return new Preparation(this);
+        }
+    }
+
     private Preparation Prepare()
     {
         lock (_gate)
@@ -254,6 +264,7 @@ public sealed partial class SharpLinkNode
             ++owner.Version, Retire(retired), Array.AsReadOnly(keys));
         if (owner.Rollout != null) owner.Rollout.Version = receipt.Revision;
         owner.LastChange = receipt;
+        SignalCapacity();
         if (_history.Count == 256) _history.Dequeue();
         _history.Enqueue(receipt);
         if (_state == NodeState.Running && owner.Version > 1)

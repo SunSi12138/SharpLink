@@ -8,9 +8,7 @@ SharpLink 是面向 .NET 10 和 .NET 11 的 RPC 框架。源生成器在编译�
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="SharpLink.Sdk" Version="4.1.0" />
-  <PackageReference Include="SharpLink.Client" Version="4.1.0" />
-  <PackageReference Include="SharpLink.Server" Version="4.1.0" />
+  <PackageReference Include="SharpLink" Version="5.0.0" />
 </ItemGroup>
 ```
 

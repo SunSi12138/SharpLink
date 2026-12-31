@@ -5,6 +5,7 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
 {
     private readonly Lock _gate = new();
     private readonly FrozenDictionary<string, NodeEndpoint> _endpoints;
+    private readonly NodeEndpoint[] _startup;
     private readonly Dictionary<string, IServerTransportListener> _listeners = [];
     private readonly Dictionary<string, IClientTransportFactory> _dialers = [];
     private readonly Dictionary<string, Task<PeerSession>> _connecting = [];
@@ -20,14 +21,17 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
     private sealed class NoServices : IServiceProvider { public object? GetService(Type serviceType) => null; }
 
     internal SharpLinkNode(SharpLinkRuntimeContext runtime, bool ownsRuntime,
-        IReadOnlyList<ISharpLinkGeneratedAssemblyManifest> manifests, FrozenDictionary<string, NodeEndpoint> endpoints,
+        IReadOnlyList<ISharpLinkGeneratedAssemblyManifest> manifests, Dictionary<string, NodeEndpoint> endpoints,
         NodeLimits limits, IServiceProvider? services, Func<PeerSession, ValueTask>[] observers)
     {
         RuntimeContext = runtime;
         _ownsRuntime = ownsRuntime;
         _staticManifests = manifests;
-        _endpoints = endpoints;
+        _endpoints = endpoints.ToFrozenDictionary();
+        _startup = [.. endpoints.Values];
         Limits = limits;
+        _policy = new(limits.MaxCalls, limits.MaxCallsPerContract, limits.MaxCallsPerMethod,
+            limits.MaxCallsPerIdentity, limits.MaxQueuedCalls);
         _services = services ?? new NoServices();
         _observers = observers;
         Peers = new(this);
@@ -79,8 +83,9 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
         {
             var listeners = new Dictionary<string, IServerTransportListener>();
             var dialers = new Dictionary<string, IClientTransportFactory>();
-            foreach (var (name, endpoint) in _endpoints)
+            foreach (var endpoint in _startup)
             {
+                var name = endpoint.Name;
                 _stopping.Token.ThrowIfCancellationRequested();
                 if (endpoint.Listen != null)
                 {
@@ -270,6 +275,9 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
     {
         if (_stop != null) return _stop;
         if (_state != NodeState.Faulted) _state = NodeState.Draining;
+        SignalCapacity();
+        _retirements.Add(_inbound.Retire().WhenReleased);
+        _retirements.Add(_outbound.Retire().WhenReleased);
         if (_preparing == 0) _prepared.TrySetResult();
         foreach (var owner in _directory.Values.Distinct().ToArray()) Remove(owner, null, default);
         return _stop = Task.Run(() => StopCoreAsync(grace));
@@ -291,7 +299,9 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
                 sessions = [.. _sessions.Values];
                 workers = [.. _workers, .. _connecting.Values];
             }
-            var drain = Task.WhenAll(sessions.Select(peer => peer.DrainAsync()));
+            Task[] retirements;
+            lock (_gate) retirements = [.. _retirements];
+            var drain = Task.WhenAll(sessions.Select(peer => peer.DrainAsync()).Concat(retirements));
             foreach (var resource in _listeners.Values.Cast<IAsyncDisposable>().Concat(_dialers.Values))
                 try { await resource.DisposeAsync().ConfigureAwait(false); } catch (Exception ex) { errors.Add(ex); }
             foreach (var worker in workers)

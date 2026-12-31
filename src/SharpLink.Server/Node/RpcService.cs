@@ -70,7 +70,7 @@ public sealed class RpcService<T> : RpcRegistration where T : class, IService
         SharpLinkCallContextSnapshot context, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        var lease = Node.Acquire<T>(this, endpoint, context.Authentication, 0, methodId, null);
+        var lease = await Node.AcquireAsync<T>(this, endpoint, context.Authentication, 0, methodId, null, token).ConfigureAwait(false);
         try
         {
             await lease.ActivateAsync(context.SessionId).ConfigureAwait(false);

@@ -36,7 +36,7 @@ public sealed partial class PeerSession : IPeerSession
     private readonly Lock _send = new();
     private readonly Lock _bindings = new();
     private readonly Dictionary<(long Contract, string Shape), Task<BoundRoutes>> _prepared = [];
-    private readonly Dictionary<ulong, (long Contract, long Generation, long Method)> _routes = [];
+    private readonly Dictionary<ulong, (long Contract, long Generation, RpcMethodDescriptor Method)> _routes = [];
     private readonly ConcurrentDictionary<(bool Query, long Id), TaskCompletionSource<byte[]>> _control = [];
     private readonly ConcurrentDictionary<long, PeerCall> _outgoing = [];
     private readonly ConcurrentDictionary<long, PeerCall> _incoming = [];
@@ -259,8 +259,8 @@ public sealed partial class PeerSession : IPeerSession
                 byte[] response;
                 try
                 {
-                    if (!IsActive || op is not (8 or 9)) throw PeerFrame.Protocol();
-                    response = PeerFrame.Result(null, QuerySchema(op, data));
+                    if (!IsActive || op is not (6 or 8 or 9)) throw PeerFrame.Protocol();
+                    response = PeerFrame.Result(null, op == 6 ? ApplyPreference(data) : QuerySchema(op, data));
                     if (response.Length > _maxPayload - 6)
                         response = PeerFrame.Result(new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Schema too large."));
                 }
@@ -303,7 +303,7 @@ public sealed partial class PeerSession : IPeerSession
                     foreach (var (method, signature) in methods)
                     {
                         var route = (1UL << 24) | ++_lastSlot;
-                        _routes.Add(route, (contract, service.Generation, method));
+                        _routes.Add(route, (contract, service.Generation, service.Methods[method].Descriptor));
                         writer.Write(method);
                         writer.Write(signature);
                         writer.Write(route);

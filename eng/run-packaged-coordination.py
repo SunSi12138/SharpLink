@@ -57,7 +57,7 @@ def verify_assets(assets, cache, manifest, version, expected_project):
             continue
         if library["type"] != "package":
             raise ValueError(f"Unexpected dependency type: {identity}")
-        if not name.startswith("SharpLink."):
+        if name != "SharpLink" and not name.startswith("SharpLink."):
             continue
         filename = f"{name}.{resolved_version}.nupkg"
         if resolved_version != version or filename not in manifest:
@@ -147,7 +147,7 @@ def main():
             config = ET.ElementTree(ET.fromstring("""<configuration>
               <packageSources><clear/></packageSources>
               <packageSourceMapping>
-                <packageSource key="product"><package pattern="SharpLink.*"/></packageSource>
+                <packageSource key="product"><package pattern="SharpLink"/><package pattern="SharpLink.*"/></packageSource>
                 <packageSource key="deps"><package pattern="Microsoft.*"/><package pattern="System.*"/>
                   <package pattern="SharpPack*"/></packageSource>
               </packageSourceMapping>
@@ -189,7 +189,7 @@ def main():
             evidence["graphs"][label] = verify_assets(assets, cache, manifest, version,
                                                         CONTRACT if name == SERVICE else None)
             run(["dotnet", "build", project, "-c", "Release", "--no-restore", "--disable-build-servers"], label + ".build.log")
-        if not {"SharpLink.Client", "SharpLink.Server"} <= evidence["graphs"][HOST].keys():
+        if "SharpLink" not in evidence["graphs"][HOST]:
             raise ValueError("The host did not restore both product endpoint packages")
         plugins = work / "deployment"
         plugins.mkdir()

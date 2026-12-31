@@ -59,7 +59,10 @@ internal static partial class Smoke
             new IPEndPoint(IPAddress.Loopback, 0), certs.Server, token);
         var options = new QuicTransportOptions
         {
-            DialConnections = 2, SessionsPerConnection = 1, PendingSessions = 1, PrivateRoot = certs.Root
+            DialConnections = 2,
+            SessionsPerConnection = 1,
+            PendingSessions = 1,
+            PrivateRoot = certs.Root
         };
         await using var factory = new QuicClientTransportFactory((IPEndPoint)listener.LocalEndPoint, "localhost", options);
         await using var first = (QuicSessionConnection)await factory.ConnectAsync(token);

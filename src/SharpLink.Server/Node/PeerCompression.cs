@@ -1,0 +1,201 @@
+using System.Buffers.Binary;
+using System.IO;
+
+namespace SharpLink;
+
+/// <summary>Node-wide live decoder reservations and cumulative encoded business payloads.</summary>
+public readonly record struct NodeCompressionSnapshot(int ActiveDecoders, long CompressedBytes, long ExpandedBytes,
+    long CompressedRequests, long CompressedResponses, long SavedBytes);
+
+public sealed partial class SharpLinkNode
+{
+    private readonly Guid _compressionOwner = Guid.NewGuid();
+    private readonly Lock _decodeGate = new();
+    private int _decoders;
+    private long _compressedBytes, _expandedBytes, _compressedRequests, _compressedResponses, _savedBytes;
+    private long _compressionRevision;
+    private volatile CompressionSendPolicySnapshot _requests = CompressionSendPolicySnapshot.CreateInitial(new());
+    private volatile CompressionSendPolicySnapshot _responses = CompressionSendPolicySnapshot.CreateInitial(new());
+
+    /// <summary>Current sending policy revision, shared by requests and responses.</summary>
+    public long CompressionRevision => Volatile.Read(ref _compressionRevision);
+
+    /// <summary>Current usage and savings across all session directions.</summary>
+    public NodeCompressionSnapshot CompressionSnapshot
+    {
+        get
+        {
+            lock (_decodeGate) return new(_decoders, _compressedBytes, _expandedBytes, _compressedRequests, _compressedResponses, _savedBytes);
+        }
+    }
+
+    /// <summary>Changes adaptive compression for subsequent physical attempts.</summary>
+    public ValueTask<ChangeReceipt> UpdateCompressionAsync(SharpLinkCompressionSendPolicy policy, bool responses = false,
+        long? expectedRevision = null, CancellationToken cancellationToken = default)
+    {
+        var revision = expectedRevision ?? CompressionRevision;
+        var next = CompressionSendPolicySnapshot.CreateValidated(policy);
+        lock (_gate)
+        {
+            CheckMutable(cancellationToken);
+            if (_compressionRevision != revision) throw Conflict();
+            if (responses) _responses = next;
+            else _requests = next;
+            return new(RecordChange(_compressionOwner, ++_compressionRevision, new Retirement([])));
+        }
+    }
+
+    /// <summary>Returns an expected rejection as a structured result.</summary>
+    public ValueTask<ChangeResult<ChangeReceipt>> TryUpdateCompressionAsync(SharpLinkCompressionSendPolicy policy,
+        bool responses = false, long? expectedRevision = null, CancellationToken cancellationToken = default)
+        => ChangeResult<ChangeReceipt>.TryAsync(() => UpdateCompressionAsync(policy, responses, expectedRevision, cancellationToken));
+
+    internal CompressionSendPolicySnapshot SendPolicy(bool response) => response ? _responses : _requests;
+
+    internal void RecordCompression(bool response, int saved)
+    {
+        lock (_decodeGate)
+        {
+            if (response) _compressedResponses++;
+            else _compressedRequests++;
+            _savedBytes += saved;
+        }
+    }
+
+    internal byte[] Expand(ISharpLinkCompressionProvider provider, ReadOnlyMemory<byte> data, int size, CancellationToken token)
+    {
+        lock (_decodeGate)
+        {
+            if (_decoders >= Limits.MaxDecoders || _expandedBytes + size > Limits.MaxExpandedBytes ||
+                _compressedBytes + data.Length > Limits.MaxCompressedBytes)
+                throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
+                    SharpLinkErrorDetails.ResourceExhausted.ServerDecodeConcurrency, "Decoder or byte capacity exhausted.");
+            ++_decoders;
+            _compressedBytes += data.Length;
+            _expandedBytes += size;
+        }
+        try
+        {
+            var output = RuntimeContext.Buffers.Rent(size);
+            try
+            {
+                provider.Decompress(new ReadOnlySequence<byte>(data), output, size, token);
+                if (output.WrittenCount != size) throw new InvalidDataException("Incorrect expanded length.");
+                return output.WrittenMemory.ToArray();
+            }
+            catch (Exception error) when (error is not OperationCanceledException)
+            {
+                throw new SharpLinkException(SharpLinkErrorCode.DataLoss, "Invalid compressed payload.", error);
+            }
+            finally { RuntimeContext.Buffers.Return(output); }
+        }
+        finally
+        {
+            lock (_decodeGate)
+            {
+                --_decoders;
+                _compressedBytes -= data.Length;
+                _expandedBytes -= size;
+            }
+        }
+    }
+}
+
+public sealed partial class PeerSession
+{
+    private SharpLinkCompressionProviderBinding? _compression;
+    private readonly Lock _preferenceGate = new();
+    private long _sentPreference, _appliedPreference;
+    private bool _allowResponses = true;
+
+    /// <summary>Exact negotiated business compression token, or null for a raw session.</summary>
+    public string? CompressionProfile => _compression?.WireProfile;
+
+    /// <summary>Waits until the remote sender acknowledges the response preference revision.</summary>
+    public async ValueTask<long> SetResponseCompressionAsync(bool enabled, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (enabled && _compression == null)
+            throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "Compression was not negotiated.");
+        var revision = Interlocked.Increment(ref _sentPreference);
+        var result = await QueryAsync(6, PeerFrame.Encode(w => { w.Write(revision); w.Write(enabled); }), cancellationToken)
+            .ConfigureAwait(false);
+        if (result.Length != 8) throw PeerFrame.Protocol();
+        return BinaryPrimitives.ReadInt64LittleEndian(result);
+    }
+
+    private byte[] ApplyPreference(byte[] payload)
+    {
+        if (payload.Length != 9 || payload[8] > 1) throw PeerFrame.Protocol();
+        var revision = BinaryPrimitives.ReadInt64LittleEndian(payload);
+        if (revision <= 0) throw PeerFrame.Protocol();
+        lock (_preferenceGate)
+        {
+            if (revision > _appliedPreference)
+            {
+                _allowResponses = payload[8] == 1;
+                _appliedPreference = revision;
+            }
+            return PeerFrame.Encode(w => w.Write(_appliedPreference));
+        }
+    }
+
+    private CompressionSendPolicySnapshot? CapturePolicy(bool response)
+    {
+        if (_compression == null) return null;
+        if (response) lock (_preferenceGate) if (!_allowResponses) return null;
+        return _node.SendPolicy(response);
+    }
+
+    private ReadOnlyMemory<byte> EncodeBusiness(ReadOnlyMemory<byte> bytes, bool response, CompressionSendPolicySnapshot? policy,
+        CancellationToken token)
+    {
+        if (bytes.Length > _maxPayload) throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Business payload too large.");
+        if (_compression is not { } compression) return bytes;
+        if (policy is { Enabled: true } && bytes.Length >= policy.MinimumPayloadBytes && bytes.Length > 5)
+        {
+            var writer = _node.RuntimeContext.Buffers.Rent(bytes.Length);
+            try
+            {
+                if (compression.Provider.TryCompress(new ReadOnlySequence<byte>(bytes), writer, bytes.Length, token)
+                    && policy.IsBeneficial(bytes.Length, writer.WrittenCount + 5))
+                {
+                    var encoded = new byte[writer.WrittenCount + 5];
+                    encoded[0] = 1;
+                    BinaryPrimitives.WriteInt32LittleEndian(encoded.AsSpan(1), bytes.Length);
+                    writer.WrittenSpan.CopyTo(encoded.AsSpan(5));
+                    _node.RecordCompression(response, bytes.Length - encoded.Length);
+                    return encoded;
+                }
+            }
+            finally { _node.RuntimeContext.Buffers.Return(writer); }
+        }
+        var raw = new byte[bytes.Length + 1];
+        bytes.CopyTo(raw.AsMemory(1));
+        return raw;
+    }
+
+    private ReadOnlyMemory<byte> DecodeBusiness(ReadOnlyMemory<byte> bytes, CancellationToken token)
+    {
+        if (_compression is not { } compression) return bytes;
+        if (bytes.IsEmpty) throw PeerFrame.Protocol();
+        if (bytes.Span[0] == 0) return bytes[1..];
+        if (bytes.Span[0] != 1 || bytes.Length < 5) throw PeerFrame.Protocol();
+        var size = BinaryPrimitives.ReadInt32LittleEndian(bytes.Span[1..]);
+        if (size <= 0 || size > _maxPayload) throw PeerFrame.Protocol();
+        return _node.Expand(compression.Provider, bytes[5..], size, token);
+    }
+
+    private static HashSet<string> ReadProfiles(byte[] bytes)
+    {
+        using var profiles = PeerFrame.Decode(bytes);
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        while (profiles.BaseStream.Position < bytes.Length)
+        {
+            var token = profiles.ReadString();
+            SharpLinkCompressionProfile.Validate(token, nameof(bytes));
+            if (!names.Add(token) || names.Count > SharpLinkCompressionOptions.MaxProviders) throw PeerFrame.Protocol();
+        }
+        return names;
+    }
+}

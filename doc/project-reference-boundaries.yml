@@ -61,6 +61,16 @@ projects:
   cli: src/SharpLink.Cli/SharpLink.Cli.csproj
 
 allowed_references:
+  - from: server
+    to: sdk
+    mode: assembly
+  - from: dynamic_client
+    to: server
+    mode: assembly
+  - from: interop_jsonrpc
+    to: client
+    mode: assembly
+
   - from: transport_quic
     to: server
     mode: assembly
@@ -88,13 +98,6 @@ allowed_references:
     to: runtime
     mode: assembly
   - from: server
-    to: abstractions
-    mode: assembly
-
-  - from: hosting
-    to: runtime
-    mode: assembly
-  - from: hosting
     to: abstractions
     mode: assembly
 
