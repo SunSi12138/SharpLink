@@ -50,6 +50,15 @@ def publish(root, role, framework, rid, feed, version, env):
     return binary
 
 
+def projection(line):
+    contract, method, signature, unweighted, weighted = map(int, line.split())
+    if not 0 < signature < 2**64 or (unweighted, weighted) != (73, 64):
+        raise ValueError(f"Invalid Merge projection: {line}")
+    # Keep the 64-bit identities exact even in JSON tools backed by doubles.
+    return dict(contractId=str(contract), methodId=str(method), signatureHash=str(signature),
+                unweighted=unweighted, weighted=weighted)
+
+
 async def exercise(binaries):
     pipe = "sl-dynamic-" + uuid.uuid4().hex
     host = await asyncio.create_subprocess_exec(binaries["host"], pipe, stdin=asyncio.subprocess.PIPE,
@@ -60,22 +69,26 @@ async def exercise(binaries):
         expected = (await asyncio.wait_for(host.stdout.readline(), timeout=25)).decode().strip()
         if expected != "茶 29 6,7,-2,-1":
             raise ValueError(f"Incorrect static output: {expected}")
+        reference = projection((await asyncio.wait_for(host.stdout.readline(), timeout=25)).decode())
         for role in ("emitted", "aot"):
             peer = await asyncio.create_subprocess_exec(binaries[role], pipe, stdout=asyncio.subprocess.PIPE)
             data, _ = await asyncio.wait_for(peer.communicate(), timeout=50)
             if peer.returncode:
                 raise RuntimeError(f"{role} exited with {peer.returncode}")
-            result, elapsed = data.decode().splitlines()
+            result, merge, elapsed = data.decode().splitlines()
+            observed = projection(merge)
+            if observed != reference:
+                raise ValueError(f"{role} disagrees with the generated Merge manifest: {observed}")
             if result != expected:
                 raise ValueError(f"{role} disagrees with the static proxy: {result}")
             timings = dict(zip(TIMINGS, map(float, elapsed.split()), strict=True))
             if any(not math.isfinite(value) or value <= 0 for value in timings.values()):
                 raise ValueError(f"Invalid {role} timings: {timings}")
-            results[role] = {"result": result, **timings}
+            results[role] = {"result": result, "merge": observed, **timings}
         await asyncio.wait_for(host.communicate(b"done\n"), timeout=15)
         if host.returncode:
             raise RuntimeError(f"Host failed dispatch count checks ({host.returncode})")
-        return {"static": expected, **results}
+        return {"static": expected, "merge": reference, **results}
     finally:
         for process in (peer, host):
             if process and process.returncode is None:

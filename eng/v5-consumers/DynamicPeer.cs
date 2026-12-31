@@ -5,6 +5,7 @@ using SharpLink;
 using SharpLink.Abstractions;
 using SharpLink.Abstractions.Generated;
 using SharpLink.DynamicClient;
+using SharpLink.Schema;
 #if EMITTED
 using SharpLink.DynamicClient.Emit;
 #endif
@@ -80,10 +81,24 @@ var planning = Stopwatch.GetElapsedTime(start);
 var product = plan.BindMethod("ProductAsync");
 var sum = plan.BindMethod("SumAsync");
 var join = plan.BindMethod("JoinAsync");
-foreach (var method in new[] { product, sum, join })
+var merge = plan.BindMethod("Merge");
+foreach (var method in new[] { product, sum, join, merge })
     if (method.Backend != backend || method.ValueShape != shape ||
         (method.Reason == null) != (backend == DynamicBackend.Emit))
         throw new InvalidOperationException("Unexpected method backend.");
+
+// Inspect the negotiated projection without referencing the contract assembly.
+var methodSchema = merge.Schema;
+var types = view.Schema.Types;
+if (methodSchema.Kind != SchemaMethodKind.NamedStream || methodSchema.ParameterLayout != "svs" ||
+    !methodSchema.HasCancellationToken || methodSchema.SignatureHash == 0 ||
+    methodSchema.Streams is not [{ Slot: 0, Name: "left", IsNullable: false } left,
+                                 { Slot: 1, Name: "right", IsNullable: false } right] ||
+    types[left.TypeIndex] is not { Name: "Row", Fields: [{ Name: "Value", FieldId: 1 } member] } ||
+    types[member.TypeIndex].Name != "int" || types[right.TypeIndex].Name != "int" ||
+    types[methodSchema.RequestTypeIndex].Fields is not [{ Slot: 0, Name: "weights", IsNullable: true } weights] ||
+    types[weights.TypeIndex].Name != "int[]")
+    throw new InvalidDataException("Unexpected named-stream projection.");
 
 string label = await ProductAsync();
 start = Stopwatch.GetTimestamp();
@@ -98,6 +113,12 @@ var inputs = new Dictionary<string, IAsyncEnumerable<object?>>
     ["left"] = Items<object?>(1, 2)
 };
 var total = (int)(await sum.InvokeClientStreamingAsync(sum.CreateArguments(5), inputs, ct))!;
+var rowInputs = new Dictionary<string, IAsyncEnumerable<object?>>(inputs)
+{
+    ["left"] = Items<object?>(merge.Create(left.TypeIndex, 1), merge.Create(left.TypeIndex, 2))
+};
+var unweighted = (int)(await merge.InvokeClientStreamingAsync(merge.CreateArguments((object?)null), rowInputs, ct))!;
+var weighted = (int)(await merge.InvokeClientStreamingAsync(merge.CreateArguments(new[] { 5, 7 }), rowInputs, ct))!;
 var arguments = join.CreateArguments(5);
 await ReadRowsAsync(() => join.InvokeDuplexAsync(arguments, inputs, ct), static value => (int)value!);
 #else
@@ -108,9 +129,17 @@ var inputs = new Dictionary<string, IAsyncEnumerable<ReadOnlyMemory<byte>>>
 };
 var arguments = """{"offset":5}"""u8.ToArray();
 var total = Number(await sum.InvokeUtf8ClientStreamingAsync(arguments, inputs, ct));
+var rowInputs = new Dictionary<string, IAsyncEnumerable<ReadOnlyMemory<byte>>>(inputs)
+{
+    ["left"] = Items<ReadOnlyMemory<byte>>("""{"Value":1}"""u8.ToArray(), """{"Value":2}"""u8.ToArray())
+};
+var unweighted = Number(await merge.InvokeUtf8ClientStreamingAsync("""{"weights":null}"""u8.ToArray(), rowInputs, ct));
+var weighted = Number(await merge.InvokeUtf8ClientStreamingAsync("""{"weights":[5,7]}"""u8.ToArray(), rowInputs, ct));
 await ReadRowsAsync(() => join.InvokeUtf8DuplexAsync(arguments, inputs, ct), Number);
 #endif
 Console.WriteLine($"{label} {total} {string.Join(',', joined)}");
+Console.WriteLine(FormattableString.Invariant(
+    $"{view.Schema.ContractId} {methodSchema.MethodId} {methodSchema.SignatureHash} {unweighted} {weighted}"));
 Console.WriteLine(FormattableString.Invariant(
     $"{discovery.TotalMicroseconds:R} {binding.TotalMicroseconds:R} {planning.TotalMicroseconds:R} {steady.TotalMicroseconds / 8:R}"));
 
