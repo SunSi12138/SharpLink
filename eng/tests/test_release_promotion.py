@@ -1,5 +1,6 @@
 """Offline, side-effect-free controls for rehearsal, selection and partial publication."""
 
+from io import BytesIO
 from pathlib import Path
 import re
 import runpy
@@ -114,6 +115,11 @@ class PromotionTests(unittest.TestCase):
         self.assertLess(publish.index("NuGet/login"), publish.index("nuget push"))
         self.assertGreater(publish.index("release_promotion.py confirm"), publish.index("nuget push"))
         self.assertEqual(workflow.count("id-token: write"), 1)
+        self.assertIn('symbols="${archive%.nupkg}.snupkg"', publish)
+        self.assertIn('if grep -Fxq "nuget/$archive" artifacts/missing.txt; then\n'
+                      '              dotnet nuget push "artifacts/nuget/$archive" --no-symbols ', publish)
+        self.assertIn('fi\n            if grep -Fxq "nuget/$symbols" artifacts/missing.txt; then\n'
+                      '              dotnet nuget push "artifacts/nuget/$symbols" ', publish)
 
     def test_prerelease_wrong_version_and_wrong_commit_cannot_be_promoted(self):
         gate["stable"]("5.0.0", SHA)
@@ -204,6 +210,65 @@ class PromotionTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     gate["same_contents"](original, remote)
 
+    def test_missing_only_symbols_blocks_confirmation_and_retries_only_the_symbols(self):
+        folder = self.root / "nuget"
+        folder.mkdir()
+        files = []
+        for kind, ext in (("library", "nupkg"), ("symbols", "snupkg")):
+            path = folder / f"SharpLink.Core.5.0.0.{ext}"
+            path.write_bytes(kind.encode())
+            files.append(dict(id="SharpLink.Core", file=path.name, kind=kind, sha256=gate["digest"](path)))
+        manifest = dict(version="5.0.0", files=files)
+        observed = {"library": "c" * 64}
+        plan = gate["plan"]
+
+        def offline_plan(root, frozen):
+            return plan(root, frozen, lambda item, *_: observed.get(item["kind"]))
+
+        def run(command):
+            main = gate["main"]
+            with patch.dict(main.__globals__, verify_evidence=lambda *_: manifest, plan=offline_plan), \
+                    patch("sys.argv", ["release_promotion.py", command, "--root", str(self.root)]), \
+                    patch("builtins.print"):
+                main()
+
+        run("audit")
+        self.assertEqual((self.root / "missing.txt").read_text(), f"nuget/{path.name}\n")
+        with self.assertRaisesRegex(ValueError, "snupkg"):
+            run("confirm")
+        observed["symbols"] = files[1]["sha256"]
+        run("confirm")
+        receipts = gate["read"](self.root / "confirm.json")
+        self.assertEqual(receipts[0]["signedSha256"], observed["library"])
+        self.assertEqual(receipts[1]["symbolSha256"], observed["symbols"])
+        self.assertNotIn("signedSha256", receipts[1])
+        path.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "Changed archive"):
+            run("audit")
+
+    def test_published_symbols_must_match_the_frozen_archive_exactly(self):
+        fetch = gate["published_copy"]
+        url = "https://globalcdn.nuget.org/symbol-packages/sharplink.core.5.0.0.snupkg"
+        path = self.root / "SharpLink.Core.5.0.0.snupkg"
+        path.write_bytes(b"pinned symbols")
+        item = dict(kind="symbols", id="SharpLink.Core", sha256=gate["digest"](path))
+        for content in (path.read_bytes(), b"changed", None):
+            def stub(location, **kwargs):
+                self.assertEqual(location, url)
+                if content is None:
+                    raise HTTPError(location, 404, "offline control", {}, None)
+                stream = BytesIO(content)
+                stream.status, stream.url = 200, location
+                return stream
+            with self.subTest(content=content), patch.dict(fetch.__globals__, urlopen=stub):
+                if content == b"changed":
+                    with self.assertRaisesRegex(ValueError, "Published symbols differ"):
+                        fetch(item, "5.0.0", path)
+                else:
+                    self.assertEqual(fetch(item, "5.0.0", path), item["sha256"] if content else None)
+        with self.assertRaisesRegex(ValueError, "identity"):
+            fetch(item, "5.0.1", path)
+
     def test_only_the_exact_missing_url_can_return_missing(self):
         url = "https://api.nuget.org/v3-flatcontainer/sharplink.core/5.0.0/sharplink.core.5.0.0.nupkg"
         fetch = gate["published_copy"]
@@ -222,21 +287,26 @@ class PromotionTests(unittest.TestCase):
         verify = gate["validate_soak"]
         report = dict(commit=SHA, run="1", attempt="2", status="Passed", mode="single-process", pid=123,
                       seconds=86400, cycles=3, rotations=3, disconnects=3, callbacks=3, unsubscribes=3,
-                      callbackDrains=3, confirmedUnsubscribes=3, leaseObservations=6,
+                      callbackDrains=3, confirmedUnsubscribes=3, leaseObservations=6, completedSessions=6,
                       duplex=3, errors=0, sessions=0, leases=0, lastUnreleased=None,
                       before=dict(rss=100), after=dict(rss=108))
         verify(report, 1, 2, SHA)
         for change in (dict(seconds=86399), dict(mode="segmented"), dict(disconnects=0), dict(leases=1),
                        dict(callbackDrains=2), dict(confirmedUnsubscribes=2), dict(leaseObservations=0),
-                       dict(lastUnreleased="plugin"), dict(sessions=1), dict(unsubscribes=0), dict(errors=1)):
+                       dict(lastUnreleased="plugin"), dict(sessions=1), dict(unsubscribes=0), dict(errors=1),
+                       dict(completedSessions=5), dict(completedSessions=7)):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 verify({**report, **change}, 1, 2, SHA)
 
     def test_three_required_hosted_soaks_cannot_be_substituted(self):
+        nightly = (ROOT / ".github/workflows/nightly.yml").read_text(encoding="utf-8")
+        self.assertIn("inputs.release_soak_1h && '60m' || '10m'", nightly)
+        self.assertIn("SHARPLINK_SOAK_OUTPUT: artifacts/chaos/release-"
+                      "${{ env.SHARPLINK_SOAK_DURATION }}-${{ matrix.transport }}.json", nightly)
         for transport in ("tcp", "sharedmemory"):
             directory = self.root / transport
             directory.mkdir()
-            gate["write"](directory / f"release-{transport}.json",
+            gate["write"](directory / f"release-60m-{transport}.json",
                           dict(Transport=transport, Status="Passed", IsFinal=True, ExitCode=0, Commit=SHA,
                                Success=1, DurationSeconds=3600, ActualElapsedSeconds=3600,
                                UnexpectedFailures=0, UnobservedTaskExceptions=0))
@@ -244,6 +314,12 @@ class PromotionTests(unittest.TestCase):
         path = self.root / "abi/summary.txt"
         path.write_text(f"commit={SHA}\nduration_seconds=3600\nrounds=1\ntest_processes=10\n")
         gate["hosted_soaks"](self.root, SHA)
+        full = self.root / "tcp/release-60m-tcp.json"
+        for substitute in ("release-10m-tcp.json", "release-tcp.json"):
+            other = full.rename(full.with_name(substitute))
+            with self.assertRaises(FileNotFoundError):
+                gate["hosted_soaks"](self.root, SHA)
+            other.rename(full)
         path.write_text(path.read_text().replace("3600", "3599"))
         with self.assertRaisesRegex(ValueError, "one-hour generated"):
             gate["hosted_soaks"](self.root, SHA)

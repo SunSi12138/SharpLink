@@ -9,7 +9,7 @@ import xml.etree.ElementTree as ET
 
 
 def publication_order(manifest, packages, version):
-    """Select only verified library archives in dependency order. NuGet pushes symbols with them."""
+    """Select verified libraries in dependency order. Promotion checks each matching symbol archive separately."""
     names = [f"{package}.{version}" for package in packages]
     expected = {f"{name}.{suffix}" for name in names for suffix in ("nupkg", "snupkg")}
     if not names or len(expected) != 2 * len(names) or set(manifest) != expected:

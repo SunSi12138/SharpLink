@@ -144,6 +144,7 @@ def validate_soak(report, run, attempt, commit):
             and report["leases"] == 0 and report["lastUnreleased"] is None and report["errors"] == 0
             and report["rotations"] == report["disconnects"] == report["cycles"]
             and report["callbackDrains"] == report["cycles"] and report["leaseObservations"] > 0
+            and report["completedSessions"] == 2 * report["cycles"]
             and report["confirmedUnsubscribes"] == report["unsubscribes"]
             and min(report["callbacks"], report["unsubscribes"], report["duplex"]) >= report["cycles"]
             and min(report["before"]["rss"], report["after"]["rss"]) > 0, "Missing full continuous RC soak")
@@ -151,7 +152,7 @@ def validate_soak(report, run, attempt, commit):
 
 def hosted_soaks(directory, commit):
     for transport in ("tcp", "sharedmemory"):
-        report = read(directory / transport / f"release-{transport}.json")
+        report = read(directory / transport / f"release-60m-{transport}.json")
         require(report["Transport"].lower() == transport and report["Status"] == "Passed" and report["IsFinal"]
                 and report["ExitCode"] == 0 and report["Commit"] == commit and report["Success"] > 0
                 and report["DurationSeconds"] >= 3600 and report["ActualElapsedSeconds"] >= 3600
@@ -212,7 +213,14 @@ def same_contents(candidate, published):
 
 def published_copy(item, version, candidate):
     package = item["id"].lower()
-    url = f"https://api.nuget.org/v3-flatcontainer/{package}/{version}/{candidate.name.lower()}"
+    symbols = item.get("kind") == "symbols"
+    # NuGet's flat container serves signed libraries and tools only. The
+    # symbol archive is distributed unchanged on the symbol-package CDN.
+    if symbols:
+        require(candidate.name == f"{item['id']}.{version}.snupkg", "Unexpected symbol archive identity")
+        url = f"https://globalcdn.nuget.org/symbol-packages/{candidate.name.lower()}"
+    else:
+        url = f"https://api.nuget.org/v3-flatcontainer/{package}/{version}/{candidate.name.lower()}"
     try:
         response = urlopen(url, timeout=45)
     except HTTPError as error:
@@ -226,6 +234,10 @@ def published_copy(item, version, candidate):
             while block := response.read(1024 * 1024):
                 output.write(block)
                 require(output.tell() <= candidate.stat().st_size + 4 * 1024 * 1024, "Unexpected archive size")
+        if symbols:
+            observed = digest(target)
+            require(observed == item["sha256"], f"Published symbols differ for {candidate.name}")
+            return observed
         subprocess.run(["dotnet", "nuget", "verify", "--all", target], check=True, timeout=120)
         same_contents(candidate, target)
         return digest(target)
@@ -234,14 +246,14 @@ def published_copy(item, version, candidate):
 def plan(root, manifest, observe=published_copy):
     decisions = []
     for item in manifest["files"]:
-        if item["kind"] == "symbols":
-            continue
         directory = "cli" if item["kind"] == "tool" else "nuget"
         candidate = root / directory / item["file"]
         require(digest(candidate) == item["sha256"], "Changed archive during preflight")
         existing = observe(item, manifest["version"], candidate)
-        decisions.append(dict(file=f"{directory}/{candidate.name}", sha256=item["sha256"],
-                              signedSha256=existing, action="present" if existing else "missing"))
+        decision = dict(file=f"{directory}/{candidate.name}", sha256=item["sha256"],
+                        kind=item["kind"], action="present" if existing else "missing")
+        decision["symbolSha256" if item["kind"] == "symbols" else "signedSha256"] = existing
+        decisions.append(decision)
     return decisions
 
 
@@ -262,7 +274,7 @@ def main():
     missing = [item["file"] for item in decisions if item["action"] == "missing"]
     print(json.dumps(decisions, indent=2))
     if args.command == "confirm":
-        require(not missing, f"Signed publication not yet complete: {missing}")
+        require(not missing, f"Package or symbol publication not yet complete: {missing}")
     else:
         (root / "missing.txt").write_text("".join(f"{name}\n" for name in missing), encoding="utf-8")
 

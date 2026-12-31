@@ -653,15 +653,19 @@ jobs:
           mapfile -t libraries < "$RUNNER_TEMP/library-order.txt"
           (( ${#libraries[@]} > 0 ))
           for archive in "${libraries[@]}"; do
+            symbols="${archive%.nupkg}.snupkg"
             if grep -Fxq "nuget/$archive" artifacts/missing.txt; then
-              dotnet nuget push "artifacts/nuget/$archive" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json
+              dotnet nuget push "artifacts/nuget/$archive" --no-symbols --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json
+            fi
+            if grep -Fxq "nuget/$symbols" artifacts/missing.txt; then
+              dotnet nuget push "artifacts/nuget/$symbols" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json
             fi
           done
           if grep -Fxq "cli/SharpLink.Cli.$TARGET_VERSION.nupkg" artifacts/missing.txt; then
             dotnet nuget push "artifacts/cli/SharpLink.Cli.$TARGET_VERSION.nupkg" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json
           fi
 
-      - name: Verify indexed NuGet signatures and all original package contents
+      - name: Verify signed NuGet packages and the frozen symbol archives
         run: |
           for delay in 15 30 60 120 180; do
             sleep "$delay"

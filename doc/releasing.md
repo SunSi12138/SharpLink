@@ -40,7 +40,7 @@ python3 eng/verify-public-api.py "$packages" --audit-hashes "$origin/packages.sh
    - Nightly 还会启动常规性能烟测和分配趋势，单独报告，另行记录针对性对照。[Release Gate](../.github/workflows/release-gate.yml) 的 120 秒 SharedMemory 烟测也不能抵销这两项长稳。
 
    两个开关默认均关闭。只打开 `release_soak` 时仍为 10 分钟（ABI 600 秒），不替代 正式长稳；只打开 `release_soak_1h` 不生效，仍与日常定时任务一样运行两小时常规长稳。发布前等待三项全部通过；非注入错误、崩溃、恢复超时或资源泄漏须先处理。2.0.0 的异步验收例外不沿用。
-   5.0 晋升前必须在受保护的 `main` 上显式选择 `release_soak_24h`。这项验证使用带 `sharplink-release-soak` 标签的专用 Linux 运行器，执行单进程的插件换代、断连、回调、取消订阅和双工校验。它记录每次换代的托管堆、RSS、线程和句柄，停止后核对剩余会话、租约和可回收程序集。跳过作业、缺少报告或运行不足 86400 秒都会阻断晋升。PR 的 10 秒演练和分段执行均不计入连续长稳。
+   5.0 晋升前必须在受保护的 `main` 上为同一次 Nightly 运行同时选择 `release_soak`、`release_soak_1h` 和 `release_soak_24h`。这项验证使用带 `sharplink-release-soak` 标签的专用 Linux 运行器，执行单进程的插件换代、断连、回调、取消订阅和双工校验。每轮换代记录托管堆、RSS、线程和句柄。等待双端会话的 `Completion`，要求 `completedSessions == 2 * cycles`，并核对双方物理会话登记表清空、租约归零、插件程序集回收。跳过作业、缺少报告或运行不足 86400 秒都会阻断晋升。PR 的 10 秒演练和分段执行均不计入连续长稳。
 7. 5.0 性能比较唯一基线为 3.x 最后一个正式版 `v3.3.0`（`a21e0a4ef2da74cc54bdf19fa9ed173e3b34b867`）。按[同机基准步骤](../eng/perf/v5/README.md)交错运行至少五轮，4.x 数据不进入性能采样、门禁或报告。分别记录该基线和候选版本的分配矩阵、六项分配预算、千连接空闲占用与针对性性能对照。保留提交、机器、运行时、原始报告与复测原因，覆盖基础传输、重试、准入、流式、真实载荷与并发延迟。分别报告产品分配与进程总分配、托管驻留量与 RSS、物理核数与并发度。完整 JIT 与 NativeAOT 性能矩阵独立运行。
 8. 执行传递依赖漏洞和弃用扫描；高危漏洞或运行时可达的中危漏洞必须在发布前解决。
 
@@ -109,9 +109,9 @@ OneWay 矩阵测量本地发送队列在背压约束下接受请求的速率。�
 在仓库设置中保留 `release` 环境的独立审批人，限制部署只来自受保护的 `main`。NuGet 的受信任发布策略仍绑定原工作流文件和环境。GitHub 的分支保护、环境审批和策略配置须由管理员逐项复核。
 
 1. **核验与冻结**。PR、标签推送和手动默认的 `verify` 都不请求发布凭据。正式标签的验证运行把同一次 `pack` 的库、符号、CLI 和原始散列清单保存为 `frozen-<run>-<attempt>`，将 `batch.json` 的 SHA-256 写入运行摘要。记录该摘要及验证运行 ID，等待所有必需作业通过。
-2. **无写入演练**。在同一提交的受保护 `main` 上手动启动 [Release Gate](../.github/workflows/release-gate.yml)，选择 `rehearse`，填写稳定版本 `version`、标签验证运行 `validation_run`、含三项一小时证据的 `soak_run`、与 v3.3.0 的 `full` 对照 `performance_run` 以及 `manifest_sha256`。演练只读取已有工件与 NuGet 索引。检查 `matrix.json`、`paired-review.json` 和 `audit.json`。缺少必需格、Skipped、Failed 或重复格均阻止晋升。平台例外单列 Unsupported，并记录原因。
-3. **审批与晋升**。新建一次运行并选择 `promote`，逐项复用演练的输入。只有存在未发布的库或工具才会进入 `release` 环境审批。审批后重新检查主分支、标签、提交、包 ID、稳定版本、库及符号的 SHA-256 和工具摘要。晋升过程不重建包。先依照 `eng/package_inventory.py` 的依赖顺序发布缺失的库及匹配符号，再发布 CLI。发布后的 `confirm.json` 记录 NuGet 签名包的实际摘要。另用空缓存核查符号服务和工具安装。
-4. **中断恢复**。等待 NuGet 索引更新后重新发起 `rehearse`，确认相同 ID 和版本的已签名包通过 `dotnet nuget verify --all`，并且除签名项外每个文件均与冻结包一致。冲突、身份不明和索引访问错误一律阻断。使用相同输入新建 `promote` 并重新审批，仅上传仍缺失的包。旧工作流的重跑不用于推送。符号服务独立于包索引，若库已发布而符号上传失败，须单独复核该批符号及服务状态。
+2. **无写入演练**。在同一提交的受保护 `main` 上手动启动 [Release Gate](../.github/workflows/release-gate.yml)，选择 `rehearse`，填写稳定版本 `version`、标签验证运行 `validation_run`、同时包含三项一小时证据和单进程 24 小时证据的 `soak_run`、与 v3.3.0 的 `full` 对照 `performance_run` 以及 `manifest_sha256`。演练只读取已有工件、NuGet 包和符号文件。检查 `matrix.json`、`paired-review.json` 和 `audit.json`。缺少必需格、Skipped、Failed 或重复格均阻止晋升。平台例外单列 Unsupported，并记录原因。
+3. **审批与晋升**。新建一次运行并选择 `promote`，逐项复用演练的输入。只有存在未发布的库、符号包或工具才会进入 `release` 环境审批。审批后重新检查主分支、标签、提交、包 ID、稳定版本、库及符号的 SHA-256 和工具摘要。晋升过程不重建包。先依照 `eng/package_inventory.py` 的依赖顺序发布缺失的库及匹配符号，再发布 CLI。发布后的 `confirm.json` 分别记录 NuGet 签名包的 `signedSha256` 和符号包的 `symbolSha256`。另用空缓存核查符号服务和工具安装。
+4. **中断恢复**。等待 NuGet 索引更新后重新发起 `rehearse`，确认相同 ID 和版本的已签名包通过 `dotnet nuget verify --all`，并且除签名项外每个文件均与冻结包一致。独立读取 NuGet CDN 上的 `.snupkg`，按原始字节核对冻结清单的 SHA-256。冲突、身份不明和索引访问错误一律阻断。使用相同输入新建 `promote` 并重新审批，仅上传仍缺失的包。旧工作流的重跑不用于推送。若库已发布而符号包缺失，确认会失败。复核符号服务状态后，重新审批的运行可单独补传缺失的符号包。
 
 用 `python3 -B -m unittest eng.tests.test_release_promotion` 离线检查错误版本、错误提交、缺包、重复运行和部分完成等路径。
 

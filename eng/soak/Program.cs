@@ -78,7 +78,7 @@ internal static class Program
 {
     private static long _leases, _observations, _callbacks, _duplex, _unsubscribes;
     private static long _confirmedUnsubscribes, _callbackDrains;
-    private static int _cycles, _sequence;
+    private static int _cycles, _sequence, _completedSessions;
     private static string? _last;
 
     public static async Task Main(string[] args)
@@ -135,10 +135,10 @@ internal static class Program
                     await Task.Delay(100, timeout.Token);
                 }
                 if (weak.IsAlive) throw new Exception("Collectible plugin was retained.");
-                while (server.Peers.Sessions.Count != 0 || caller.Peers.Sessions.Count != 0 ||
+                while (server.RegisteredSessionCount != 0 || caller.RegisteredSessionCount != 0 ||
                        Interlocked.Read(ref _leases) != 0)
                 {
-                    _last = $"cycle {_cycles + 1}, sessions {server.Peers.Sessions.Count}/{caller.Peers.Sessions.Count}, leases {Interlocked.Read(ref _leases)}";
+                    _last = $"cycle {_cycles + 1}, sessions {server.RegisteredSessionCount}/{caller.RegisteredSessionCount}, leases {Interlocked.Read(ref _leases)}";
                     await Task.Delay(50, timeout.Token);
                 }
                 _last = null;
@@ -151,7 +151,8 @@ internal static class Program
                     callbackDrains = _callbackDrains,
                     confirmedUnsubscribes = _confirmedUnsubscribes,
                     duplex = _duplex,
-                    sessions = server.Peers.Sessions.Count + caller.Peers.Sessions.Count,
+                    sessions = server.RegisteredSessionCount + caller.RegisteredSessionCount,
+                    completedSessions = _completedSessions,
                     leases = Interlocked.Read(ref _leases),
                     memory = Memory()
                 }) + "\n");
@@ -161,8 +162,10 @@ internal static class Program
             await callback.DisposeAsync();
             await caller.StopAsync(TimeSpan.FromSeconds(15));
             await server.StopAsync(TimeSpan.FromSeconds(15));
-            sessions = server.Peers.Sessions.Count + caller.Peers.Sessions.Count;
-            if (sessions != 0 || _leases != 0 || _observations == 0 ||
+            await caller.DisposeAsync();
+            await server.DisposeAsync();
+            sessions = server.RegisteredSessionCount + caller.RegisteredSessionCount;
+            if (sessions != 0 || _completedSessions != 2 * _cycles || _leases != 0 || _observations == 0 ||
                 _callbackDrains != _cycles || _unsubscribes != _confirmedUnsubscribes ||
                 server.State != NodeState.Stopped || caller.State != NodeState.Stopped)
                 throw new Exception("Stop did not reach the idle resource baseline.");
@@ -201,6 +204,7 @@ internal static class Program
                 errors = status == "Passed" ? 0 : 1,
                 leases = _leases,
                 sessions,
+                completedSessions = _completedSessions,
                 lastUnreleased = _last,
                 before,
                 after = Memory()
@@ -227,9 +231,10 @@ internal static class Program
             var assembly = context.LoadFromAssemblyPath(typeof(Probe).Assembly.Location);
             await using var service = await server.CreateServiceAsync(assembly, Expose.On("in"), token);
             await using var peer = await caller.OpenSessionAsync("out", token);
-            while (server.Peers.Sessions.Count == 0) await Task.Delay(10, token);
+            while (server.RegisteredSessionCount == 0) await Task.Delay(10, token);
             var forward = peer.GetProxy<ISoak>();
-            var reverse = server.Peers.Sessions.Single().GetProxy<ISoak>();
+            var accepted = server.Peers.Sessions.Single();
+            var reverse = accepted.GetProxy<ISoak>();
             var timer = Stopwatch.StartNew();
             do
             {
@@ -263,6 +268,14 @@ internal static class Program
             } while (timer.Elapsed < slice);
             _last = $"session {peer.SessionId}, callback {registration.RegistrationId}, revision {registration.Revision}";
             await DrainCallback(reverse, registration, current, replacement, token);
+            _last = $"physical sessions {peer.SessionId}/{accepted.SessionId}";
+            // A closed session disappears from Peers before its cleanup tail finishes.
+            peer.Abort();
+            await Task.WhenAll(peer.Completion, accepted.Completion).WaitAsync(token);
+            if (peer.State != PeerSessionState.Closed || accepted.State != PeerSessionState.Closed ||
+                server.RegisteredSessionCount != 0 || caller.RegisteredSessionCount != 0)
+                throw new Exception("A completed session is still registered.");
+            _completedSessions += 2;
             return weak;
         }
         finally

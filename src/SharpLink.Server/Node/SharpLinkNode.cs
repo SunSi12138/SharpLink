@@ -258,6 +258,12 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
         finally { lock (_gate) --_handshakes; }
     }
 
+    // Includes draining and closed sessions until their transport and business cleanup detach them.
+    internal int RegisteredSessionCount
+    {
+        get { lock (_gate) return _sessions.Count; }
+    }
+
     internal PeerSession[] Snapshot()
     {
         lock (_gate) return _state == NodeState.Running ? _sessions.Values.Where(p => p.IsActive).ToArray() : [];

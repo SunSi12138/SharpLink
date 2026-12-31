@@ -177,10 +177,10 @@ class PackedApiGateTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "friend"):
                 TOOLS["validate_metadata"](row | {"Grants": ["SharpLink.DynamicClient.Emit"]}, *args)
 
-    def test_4_0_friend_changes_are_scoped_to_the_new_line(self):
+    def test_friend_changes_are_scoped_to_the_new_line(self):
         commit, digest = "a" * 40, "b" * 64
         for version, grants in (("3.3.0", TOOLS["LEGACY_FRIENDS"]), ("4.0.0", TOOLS["V40_FRIENDS"]),
-                                ("4.1.0", TOOLS["FRIENDS"])):
+                                ("4.1.0", TOOLS["V41_FRIENDS"]), ("5.0.0", TOOLS["FRIENDS"])):
             for name in ("Abstractions", "Client", "Server"):
                 with self.subTest(version=version, assembly=name):
                     assembly = "SharpLink." + name
@@ -190,6 +190,12 @@ class PackedApiGateTests(unittest.TestCase):
                                TargetFramework=".NETCoreApp,Version=v11.0", Grants=friends, Forwarders=[])
                     validate = TOOLS["validate_metadata"]
                     validate(row, assembly, "net11.0", version, commit, digest)
+                    if name == "Server":
+                        probe = {"SharpLink.RcSoak"}
+                        self.assertEqual(bool(probe.intersection(friends)), version == "5.0.0")
+                        with self.assertRaisesRegex(ValueError, "friend"):
+                            validate(row | {"Grants": sorted(set(friends) ^ probe)},
+                                     assembly, "net11.0", version, commit, digest)
                     with self.assertRaisesRegex(ValueError, "friend"):
                         validate(row | {"Grants": friends + friends[:1]}, assembly, "net11.0", version, commit, digest)
                     other = TOOLS["FRIENDS"] if version == "3.3.0" else TOOLS["LEGACY_FRIENDS"]
