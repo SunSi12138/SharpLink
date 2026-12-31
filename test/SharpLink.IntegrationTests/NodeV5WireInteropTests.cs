@@ -363,6 +363,15 @@ public sealed partial class NodeV5Tests
             (await wire.ReadAsync(3, remote, transaction++)).End([7, 0, 0, 0, 0, 0, 0, 0]);
         }
 
+        // Compression applies only to a business envelope. A route-only Map
+        // has no scalar arguments, but its streams still use the normal framing.
+        await wire.WriteAsync(4, remote, 8, I64(0x1000002), fragment: true);
+        await wire.WriteAsync(9, remote, 8, [0, 0]);
+        (await wire.ReadAsync(9, remote, 8)).End([1, 0]);
+        await wire.WriteAsync(8, remote, 8, [1, 0]);
+        (await wire.ReadAsync(8, remote, 8)).End([0, 0]);
+        (await wire.ReadAsync(5, remote, 8)).End(new byte[9]);
+
         // Independently check what the generated client puts on the wire, including key bucketing.
         await peer.ReleaseBindingsAsync<INodeV5Counter>(ct);
         await ReadReleaseAsync(0x1000001);
@@ -459,11 +468,11 @@ public sealed partial class NodeV5Tests
         Check(BinaryPrimitives.ReadInt32LittleEndian(expanded) == expanded.Length - 4 &&
             expanded.AsSpan().EndsWith(data), "Wrong complex argument length or expanded contents.");
 
-        // Seven inbound requests and four outbound requests, including cancellation and errors.
+        // Eight inbound requests and four outbound requests, including cancellation and errors.
         // Both directions start closing before the last in-boundary result is available.
         var closing = peer.InitiateGoAwayAsync(cancellationToken: ct).AsTask();
         await wire.WriteAsync(10, local, 0, I64(4));
-        (await wire.ReadAsync(10, remote, 0)).End(I64(7));
+        (await wire.ReadAsync(10, remote, 0)).End(I64(8));
         await wire.WriteAsync(14, remote, 4, [0, 0xFF, 0x8B, 4]);
         (await wire.ReadAsync(15, remote, 4)).End([0, 0xFF, 0x8B, 4]);
         Check(!closing.IsCompleted && !echo.IsCompleted, "GoAway completed an in-boundary call.");

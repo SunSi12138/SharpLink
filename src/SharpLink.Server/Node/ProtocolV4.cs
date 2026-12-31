@@ -13,6 +13,26 @@ internal enum PeerOp : byte
 
 internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byte[] Body)
 {
+    internal const int MaxStreamCredit = 16;
+    internal int CreditCount
+    {
+        get
+        {
+            if (Body.Length == 2) return 1;
+            if (Body.Length != 4) throw Protocol();
+            int count = BinaryPrimitives.ReadUInt16LittleEndian(Body.AsSpan(2));
+            return count is >= 2 and <= MaxStreamCredit ? count : throw Protocol();
+        }
+    }
+
+    internal static PeerFrame Credit(byte origin, long id, ushort stream, int count)
+    {
+        var body = new byte[count == 1 ? 2 : 4];
+        BinaryPrimitives.WriteUInt16LittleEndian(body, stream);
+        if (count != 1) BinaryPrimitives.WriteUInt16LittleEndian(body.AsSpan(2), checked((ushort)count));
+        return new(PeerOp.Credit, origin, id, body);
+    }
+
     internal int Size => Body.Length + 16;
     internal int Lane => Kind switch
     {
@@ -83,6 +103,8 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
         }
         if (copied != frame.Body.Length)
             await FillAsync(reader, frame.Body.AsMemory(copied), token).ConfigureAwait(false);
+        // A malformed grant is invalid even if its call has already retired.
+        if (frame.Kind == PeerOp.Credit) _ = frame.CreditCount;
         return frame;
     }
 
@@ -113,7 +135,8 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
             kind == PeerOp.Item && bodySize < 2 ||
             kind == PeerOp.Control && bodySize < 6 ||
             kind is PeerOp.Cancel or PeerOp.Drained && bodySize != 0 ||
-            kind is PeerOp.Credit or PeerOp.End && bodySize != 2)
+            kind == PeerOp.Credit && bodySize is not (2 or 4) ||
+            kind == PeerOp.End && bodySize != 2)
             throw Protocol();
         return new(kind, header[2], id, bodySize == 0 ? [] : GC.AllocateUninitializedArray<byte>(bodySize));
     }

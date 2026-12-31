@@ -55,6 +55,6 @@ bash eng/perf/v5/run-transports.sh net11.0 "$(git rev-parse HEAD)" results-net11
 
 ### 观测开销
 
-在仓库根目录运行 `dotnet run --project eng/perf/v5/telemetry -c Release -- telemetry.json`。独立的 RFC-526 探针复用一条已准备的 TCP 回环会话。五轮中轮换关闭监听器、仅 Meter、Meter 加全部活动采样的顺序。每组预热 1024 次，以 8 个并发者校验 8192 次 Echo。吞吐和进程分配取测量区间，逻辑调用、物理尝试、活动和在途租约数量也核对预热部分。任一结果错误、重复记录或租约未归零均以非零状态退出。CI 在 `v5-integration-results` 工件保存原始数据。
+在仓库根目录运行 `dotnet run --project eng/perf/v5/telemetry -c Release -- telemetry.json`。独立的 RFC-526 探针每组新建并准备一条 TCP 回环会话，双端物理清理完成后再启动下一组。五轮中轮换关闭监听器、仅 Meter、Meter 加全部活动采样的顺序。每组预热 1024 次，以 8 个并发者校验 8192 次 Echo。吞吐和进程分配取测量区间，逻辑调用、物理尝试、活动和在途租约数量也核对预热部分。任一结果错误、重复记录或租约未归零均以非零状态退出。CI 在 `v5-integration-results` 工件保存原始数据。
 
 本探针只刻画同一候选在三种观测模式下的成本。跨版本验收只使用本页的 v3.3.0 同机交错矩阵。

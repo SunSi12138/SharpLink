@@ -21,6 +21,8 @@ public sealed partial class NodeV5Tests
             (7, 3, 1, 1, "02000007000000"),
             (8, 3, 1, 1, "0200"),
             (9, 0, 1, 1, "0200"),
+            (9, 0, 1, 1, "02000200"),
+            (9, 0, 0, 1, "00001000"),
             (10, 0, 1, 0, "0100000000000000"),
             (11, 0, 1, 0, ""),
             (12, 0, 0, 0, "0100000100000000"),
@@ -55,6 +57,21 @@ public sealed partial class NodeV5Tests
     }
 
     [Test]
+    public async Task CreditCountsHaveOneCanonicalBoundedEncoding()
+    {
+        foreach (var count in new[] { 0, 1, 17, 256, 65535 })
+        {
+            var pipe = new Pipe();
+            await pipe.Writer.WriteAsync(Convert.FromHexString("8B0900000400000001000000000000000200"));
+            await pipe.Writer.WriteAsync(new byte[] { (byte)count, (byte)(count >> 8) });
+            await pipe.Writer.CompleteAsync();
+            await ExpectAsync<SharpLinkException>(() => PeerFrame.ReadAsync(pipe.Reader, 256, default).AsTask(),
+                ex => ex.Code == SharpLinkErrorCode.ProtocolViolation);
+            await pipe.Reader.CompleteAsync();
+        }
+    }
+
+    [Test]
     public async Task InvalidV4HeadersAreRejectedBeforeWaitingForAnyBody()
     {
         string[] headers =
@@ -73,6 +90,7 @@ public sealed partial class NodeV5Tests
             "8B070003010000000100000000000000",
             "8B080003010000000100000000000000",
             "8B090000030000000100000000000000",
+            "8B090000050000000100000000000000",
             "8B0A0100080000000100000000000000",
             "8B0B0100010000000000000000000000",
             "8B0C0100090000000000000000000000",
