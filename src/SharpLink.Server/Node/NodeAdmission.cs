@@ -122,14 +122,27 @@ public sealed partial class SharpLinkNode
         }
     }
 
-    internal (ServiceGeneration Service, Expose Exposure) Select(PeerSession session, long contract)
+    internal (ServiceGeneration Service, Expose Exposure, long Revision) Select(PeerSession session, long contract,
+        RpcGenerationSelection? selection)
     {
         lock (_gate)
         {
             if (_state != NodeState.Running || !_directory.TryGetValue(contract, out var owner) ||
                 !Visible(owner, session.EndpointName, session.Authentication))
                 throw new SharpLinkException(SharpLinkErrorCode.NotFound, "The contract is unavailable.");
-            return (Select(owner, contract, session.SessionId), owner.Exposure);
+            if (selection != null && (owner.Exposure.GenerationScope is not { } scope || session.Authentication?.HasScope(scope) != true))
+                throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Generation selection is not permitted.");
+            ServiceGeneration service;
+            if (selection?.Target is { } target)
+            {
+                if (target.PublisherEpoch != PublisherEpoch || target.RegistrationId != owner.RegistrationId)
+                    throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "The target registration changed.");
+                ValidateGrant(session, contract, target.Generation);
+                var primary = owner.Primary[contract];
+                service = primary.Generation == target.Generation ? primary : owner.Staged![contract];
+            }
+            else service = Select(owner, contract, session.SessionId, selection?.GetBucket(session.Authentication));
+            return (service, owner.Exposure, owner.Version);
         }
     }
 
@@ -144,17 +157,21 @@ public sealed partial class SharpLinkNode
             throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "The route changed during binding.");
     }
 
-    internal PeerFrame GrantRoutes(PeerSession session, ServiceGeneration service, Func<PeerFrame> grant)
+    internal PeerFrame GrantRoutes(PeerSession session, ServiceGeneration service, long revision, Func<PeerFrame> grant)
     {
         lock (_gate)
         {
-            ValidateGrant(session, service.Contract.ContractId, service.Generation);
+            var contract = service.Contract.ContractId;
+            ValidateGrant(session, contract, service.Generation);
+            // The selected generation may still exist after a concurrent weight change.
+            if (_directory[contract].Version != revision)
+                throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "The rollout changed during binding.");
             return grant();
         }
     }
 
-    private static ServiceGeneration Select(RpcRegistration owner, long contract, string sessionId)
-        => owner.Staged != null && Random.Shared.Next(100) < owner.Weight &&
+    private static ServiceGeneration Select(RpcRegistration owner, long contract, string sessionId, int? bucket = null)
+        => owner.Staged != null && (bucket ?? Random.Shared.Next(100)) < owner.Weight &&
             owner.Rollout?.Windows.GetValueOrDefault((sessionId, contract))?.Current.Suspended != true
             ? owner.Staged[contract] : owner.Primary[contract];
 

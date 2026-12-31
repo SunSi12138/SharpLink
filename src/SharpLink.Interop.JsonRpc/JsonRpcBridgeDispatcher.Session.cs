@@ -131,7 +131,7 @@ public sealed partial class JsonRpcBridgeDispatcher
 
                 var snapshot = new SharpLinkCallContextSnapshot(connectionId, authentication,
                     RpcDeadline.Create(budget, TimeProvider.System), TimeProvider.System, facts);
-                call = new Call(snapshot, budget, transport, expiresFirst);
+                call = new Call(snapshot, budget, transport, expiresFirst) { Notification = !hasId };
                 if (key is not null && !_active.TryAdd(key, call))
                     throw new SharpLinkException(SharpLinkErrorCode.ProtocolViolation, "Duplicate request ID.");
 
@@ -187,7 +187,9 @@ public sealed partial class JsonRpcBridgeDispatcher
                     counted = false;
                     call.Token.ThrowIfCancellationRequested();
                     var value = await call.ExecuteAsync(route, arguments, incoming.Output).ConfigureAwait(false);
-                    return await incoming.SuccessAsync(id, value).ConfigureAwait(false);
+                    var message = await incoming.SuccessAsync(id, value).ConfigureAwait(false);
+                    call.CompleteHealth(null);
+                    return message;
                 }
                 if (route.Kind == RpcMethodKind.ServerStreaming)
                 {
@@ -206,10 +208,13 @@ public sealed partial class JsonRpcBridgeDispatcher
                 // needs. OneWay ignores the handler buffer and acknowledges with null.
                 if (result.Length > Options.MaxJsonPayloadBytes && route.Kind == RpcMethodKind.Unary)
                     throw Limit();
-                return ResponseMessage(Options.MaxJsonPayloadBytes, id, route, result);
+                var reply = ResponseMessage(Options.MaxJsonPayloadBytes, id, route, result);
+                call.CompleteHealth(null);
+                return reply;
             }
             catch (Exception e) when (call?.StreamAcknowledged != true)
             {
+                call?.CompleteHealth(e);
                 return hasId ? Error(id, incoming?.Finish() ?? call?.Map(e, Options.EnableDetailedErrors)
                     ?? Failure(e, Options.EnableDetailedErrors)) : null;
             }
@@ -340,7 +345,11 @@ public sealed partial class JsonRpcBridgeDispatcher
                 Interlocked.Decrement(ref _streamCount);
                 // The peer can submit more work as soon as it reads the terminal frame, even
                 // before our flush returns. Dispose keeps admission for detached work until it drains.
-                if (call.StreamAcknowledged) call.Dispose();
+                if (call.StreamAcknowledged)
+                {
+                    call.CompleteHealth(failure);
+                    call.Dispose();
+                }
             }
             await stream.CompleteAsync(failure, transport).ConfigureAwait(false);
         }
@@ -359,6 +368,16 @@ public sealed partial class JsonRpcBridgeDispatcher
         internal SemaphoreSlim? Credit { private get; set; }
         internal Session.IncomingCall? Upload { get; set; }
         internal IAsyncDisposable? NodeLease { get; set; }
+        internal bool Notification { get; init; }
+        internal RolloutWindow? Health { get; set; }
+        internal void CompleteHealth(Exception? failure)
+        {
+            if (Health is not { } sample) return;
+            Health = null;
+            var expired = !_expiresFirst && (_deadline.IsCancellationRequested || Context.LocalRpcDeadline.IsExpired(TimeProvider.System));
+            sample.Complete(failure, Token, expired);
+        }
+
         private const int Cancelled = 1;
         private const int Acknowledged = 2;
         private int _requestState;

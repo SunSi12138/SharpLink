@@ -9,7 +9,8 @@ public sealed partial class NodeV5Tests
     {
         await using var node = SharpLinkNode.CreateBuilder().UseLimits(new()
         {
-            MaxExpandedBytes = 4096, MaxDecoders = 1
+            MaxExpandedBytes = 4096,
+            MaxDecoders = 1
         }).Build();
         var provider = new TestCompressionProvider();
         var data = new ArrayBufferWriter<byte>();

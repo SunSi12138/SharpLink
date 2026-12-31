@@ -8,7 +8,7 @@ public sealed class RpcDeliveryException : SharpLinkException
 {
     internal RpcDeliveryException(bool unknown, Exception? cause = null)
         : base(SharpLinkErrorCode.Unavailable, unknown ? "The peer may have executed this request." :
-            "The request did not reach the transport.", cause) => OutcomeUnknown = unknown;
+            "The peer did not accept this request.", cause) => OutcomeUnknown = unknown;
 
     /// <summary>True when a partial write or missing response prevents determining remote execution.</summary>
     public bool OutcomeUnknown { get; }
@@ -56,6 +56,12 @@ public sealed partial class PeerEndpoint : IPeerEndpoint
     /// <summary>Creates a generated proxy and a handle for explicit preparation.</summary>
     public RpcProxy<T> CreateProxy<T>(RpcProxyOptions? options = null) where T : IService
         => PeerChannel.Create<T>(_node, Snapshot, options);
+    /// <summary>Creates a proxy whose bindings use the requested generation selection on every eligible session.</summary>
+    public RpcProxy<T> CreateRoutedProxy<T>(RpcGenerationSelection selection, RpcProxyOptions? options = null) where T : IService
+    {
+        ArgumentNullException.ThrowIfNull(selection);
+        return PeerChannel.Create<T>(_node, Snapshot, options, selection: selection);
+    }
     /// <summary>Creates a channel bound to the supplied schema owner and method signatures.</summary>
     public IRpcContractChannel CreateSchemaChannel(SharpLinkSchemaEntry entry, IReadOnlyList<SharpLinkGeneratedMethodDescriptor> methods)
         => new PeerChannel(_node, Snapshot, new(entry.ContractId, entry.AssemblyHash, methods.ToArray()), null);
@@ -75,10 +81,20 @@ public sealed partial class PeerSession
     public T GetProxy<T>() where T : IService => CreateProxy<T>().Service;
     /// <summary>Creates a generated proxy and a handle for explicit preparation.</summary>
     public RpcProxy<T> CreateProxy<T>(RpcProxyOptions? options = null) where T : IService
+        => CreateProxyCore<T>(null, options);
+
+    /// <summary>Creates a proxy whose bindings use the requested generation selection on this session only.</summary>
+    public RpcProxy<T> CreateRoutedProxy<T>(RpcGenerationSelection selection, RpcProxyOptions? options = null) where T : IService
+    {
+        ArgumentNullException.ThrowIfNull(selection);
+        return CreateProxyCore<T>(selection, options);
+    }
+
+    private RpcProxy<T> CreateProxyCore<T>(RpcGenerationSelection? selection, RpcProxyOptions? options) where T : IService
     {
         if (options is { WaitForReconnect: true } or { BalancePreparedEndpoints: true } or { AutoPrepareNewConnections: true })
             throw new ArgumentException("A fixed session does not accept pool or reconnect options.", nameof(options));
-        return PeerChannel.Create<T>(_node, Snapshot, options);
+        return PeerChannel.Create<T>(_node, Snapshot, options, selection: selection);
     }
 
     /// <summary>Creates a channel bound to the supplied schema owner and method signatures.</summary>
@@ -124,9 +140,9 @@ public sealed partial class PeerSession
                 // Take ownership before submission. A graceful stop during flush must
                 // allow this already admitted producer to finish.
                 if (method.HasClientStreams) call.ProducerLease = _node.HoldProducer();
-                return (call, _writer.Send(new(PeerOp.Request, _origin, id, payload), call.Token, deadline, routes, attempt));
+                return (call, _writer.Send(new(PeerOp.Request, _origin, id, payload), call.Token, deadline, routes, attempt, call));
             }
-            catch { _outgoing.TryRemove(id, out _); call.Finish(); throw; }
+            catch { _outgoing.Remove(id); call.Finish(); throw; }
         }
     }
 
@@ -154,7 +170,7 @@ public sealed partial class PeerSession
         }
         try { await producer.ConfigureAwait(false); }
         catch (Exception) { /* The logical completion already selected its result. */ }
-        _outgoing.TryRemove(call.Id, out _);
+        lock (_send) _outgoing.Remove(call.Id);
         call.Finish();
     }
 
@@ -164,7 +180,7 @@ public sealed partial class PeerSession
         {
             if (call.Result.Task.Exception?.InnerException is { } failure) error = failure;
             else if (call.TimedOut) error = Deadline();
-            else if (_closed.IsCancellationRequested) error = new RpcDeliveryException(!flush.IsCanceled, error);
+            else if (_closed.IsCancellationRequested) error = call.Disconnected(error);
         }
         if (error is SharpLinkException { Code: SharpLinkErrorCode.RouteRetired }) Forget(method.ContractId);
         return error;
@@ -288,7 +304,8 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
     /// <summary>Gets the runtime shared by every endpoint and direction.</summary>
     public IRpcRuntimeContext RuntimeContext => node.RuntimeContext;
 
-    internal static RpcProxy<T> Create<T>(SharpLinkNode node, Func<PeerSession[]> snapshot, RpcProxyOptions? options, RpcTarget? target = null)
+    internal static RpcProxy<T> Create<T>(SharpLinkNode node, Func<PeerSession[]> snapshot, RpcProxyOptions? options,
+        RpcTarget? target = null, RpcGenerationSelection? selection = null)
         where T : IService
     {
         if (options is { AutoPrepareNewConnections: true, BalancePreparedEndpoints: false } or
@@ -297,7 +314,9 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
         var (contract, provider) = node.ResolveContract(typeof(T), out var assets);
         try
         {
-            var channel = new PeerChannel(node, snapshot, new(contract.ContractId, default, contract.Methods), options)
+            var view = selection == null ? new ContractView(contract.ContractId, default, contract.Methods) :
+                new RoutedContractView(contract.ContractId, default, contract.Methods, selection);
+            var channel = new PeerChannel(node, snapshot, view, options)
             {
                 _module = assets,
                 _target = target
@@ -410,7 +429,14 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
                 throw new SharpLinkException(SharpLinkErrorCode.NotPrepared, "Prepare this proxy before calling it.");
             var remaining = deadline.GetRemaining(node.Clock);
             if (remaining <= TimeSpan.Zero) throw PeerSession.Deadline();
-            if (current.Length == 0) await Task.Delay(TimeSpan.FromMilliseconds(10), node.Clock, token).ConfigureAwait(false);
+            if (current.Length == 0)
+            {
+                // Subscribe before the second snapshot to avoid missing a reconnect.
+                var changed = node.ConnectionChanges(_target);
+                if (snapshot().Length != 0) continue;
+                try { await changed.WaitAsync(remaining, node.Clock, token).ConfigureAwait(false); }
+                catch (TimeoutException) { throw PeerSession.Deadline(); }
+            }
             else await PrepareAsync(remaining, token).ConfigureAwait(false);
         }
     }

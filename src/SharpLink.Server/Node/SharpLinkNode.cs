@@ -188,7 +188,9 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
             if (_state != NodeState.Running) throw new InvalidOperationException("Start the node before dialing.");
             if (!_dialers.TryGetValue(name, out var factory)) throw new ArgumentException("Unknown dialer.", nameof(name));
             var active = _sessions.Values.FirstOrDefault(s => s.EndpointName == name && s.IsActive);
-            if (active != null) return Task.FromResult(active);
+            if (active != null)
+                return _endpoints[name].RequiredContracts is { Length: > 0 } required
+                    ? active.VerifyRequiredAsync(required, cancellationToken) : Task.FromResult(active);
             if (!_connecting.TryGetValue(name, out var pending))
             {
                 if (!TryReserve()) throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Handshake capacity.");
@@ -288,6 +290,7 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
         foreach (var target in _targets.Values)
             target.Removed = RecordChange(target.RegistrationId, ++target.Version, target.Current.Retire());
         _targets.Clear();
+        SignalConnectionChanges();
         SignalCapacity();
         _retirements.Add(_inbound.Retire().WhenReleased);
         _retirements.Add(_outbound.Retire().WhenReleased);

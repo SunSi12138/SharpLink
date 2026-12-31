@@ -125,14 +125,27 @@ internal sealed class ServiceGeneration
         private HashSet<object>? _resolved;
         private bool _finished;
 
-        protected object? Record(object? value)
+        protected object? Record(Type serviceType, object? value)
+        {
+            Remember(value);
+            // Microsoft DI materializes GetServices and GetKeyedServices as
+            // arrays. Remember the actual elements without another resolution,
+            // changing the collection type or replaying a lazy enumeration.
+            if (value is IReadOnlyList<object> items && serviceType.IsConstructedGenericType &&
+                serviceType.GetGenericTypeDefinition() == typeof(IEnumerable<>))
+            {
+                for (var i = 0; i < items.Count; i++) Remember(items[i]);
+            }
+            return value;
+        }
+
+        private void Remember(object? value)
         {
             if (value is IService and (IDisposable or IAsyncDisposable))
             {
                 lock (_gate)
                     if (!_finished) (_resolved ??= new(ReferenceEqualityComparer.Instance)).Add(value);
             }
-            return value;
         }
 
         internal bool Finish(object? instance)
@@ -146,16 +159,16 @@ internal sealed class ServiceGeneration
             }
         }
 
-        public object? GetService(Type serviceType) => Record(provider.GetService(serviceType));
-        public object GetRequiredService(Type serviceType) => Record(provider.GetRequiredService(serviceType))!;
+        public object? GetService(Type serviceType) => Record(serviceType, provider.GetService(serviceType));
+        public object GetRequiredService(Type serviceType) => Record(serviceType, provider.GetRequiredService(serviceType))!;
     }
 
     private sealed class KeyedFactoryProvider(IKeyedServiceProvider keyed) : FactoryProvider(keyed), IKeyedServiceProvider
     {
         public object? GetKeyedService(Type serviceType, object? serviceKey)
-            => Record(keyed.GetKeyedService(serviceType, serviceKey));
+            => Record(serviceType, keyed.GetKeyedService(serviceType, serviceKey));
         public object GetRequiredKeyedService(Type serviceType, object? serviceKey)
-            => Record(keyed.GetRequiredKeyedService(serviceType, serviceKey))!;
+            => Record(serviceType, keyed.GetRequiredKeyedService(serviceType, serviceKey))!;
     }
 
     internal void HoldCleanup() => Interlocked.Increment(ref _leases);
@@ -209,23 +222,15 @@ internal sealed class RpcServiceCall<T>(SharpLinkNode node, ServiceGeneration se
             bridge = new InterceptingBridge(bridge);
             deadline = entry.WithTypedInterceptors(new(pipeline.Chain, requestId, null, null));
         }
-        return sample == null
-            ? Method.Execute(Instance!, bridge, Method.Descriptor, requestId, arguments, output, token, deadline)
-            : MeasureAsync();
-
-        async ValueTask MeasureAsync()
-        {
-            var failed = false;
-            try { await Method.Execute(Instance!, bridge, Method.Descriptor, requestId, arguments, output, token, deadline).ConfigureAwait(false); }
-            catch { failed = true; throw; }
-            finally
-            {
-                var call = deadline.GetCallContextValue();
-                var expired = call.Clock != null && call.Deadline.IsExpired(call.Clock);
-                if (expired || !token.IsCancellationRequested) node.RecordHealth(sample!, failed || expired);
-            }
-        }
+        return Method.Execute(Instance!, bridge, Method.Descriptor, requestId, arguments, output, token, deadline);
     }
+
+    // Only the terminal outcome counts. Activation and response encoding can
+    // fail outside ExecuteAsync, and a gateway can finish before its handler.
+    private RolloutWindow? _sample = sample;
+    internal RolloutWindow? DetachHealth() => _sample == null ? null : Interlocked.Exchange(ref _sample, null);
+    internal void CompleteHealth(Exception? failure, CancellationToken token, bool expired)
+        => DetachHealth()?.Complete(failure, token, expired);
 
     internal async ValueTask ActivateAsync(string sessionId)
         => _activated = await service.ActivateAsync(sessionId).ConfigureAwait(false);

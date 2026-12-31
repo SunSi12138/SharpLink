@@ -6,6 +6,23 @@ public sealed partial class SharpLinkNode
     // never pin a discarded proxy or its collectible generated assembly.
     private readonly List<WeakReference<PeerChannel>> _watchers = [];
 
+    private TaskCompletionSource? _connectionChanges;
+
+    internal Task ConnectionChanges(RpcTarget? target)
+    {
+        lock (_gate)
+        {
+            if (_state != NodeState.Running || target?.Removed != null) throw PeerSession.Unavailable();
+            return (_connectionChanges ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+        }
+    }
+
+    private void SignalConnectionChanges()
+    {
+        _connectionChanges?.TrySetResult();
+        _connectionChanges = null;
+    }
+
     internal void Watch(PeerChannel channel)
     {
         lock (_gate)
@@ -19,6 +36,7 @@ public sealed partial class SharpLinkNode
     {
         lock (_gate)
         {
+            SignalConnectionChanges();
             if (_state != NodeState.Running) return;
             for (int i = _watchers.Count - 1; i >= 0; --i)
             {

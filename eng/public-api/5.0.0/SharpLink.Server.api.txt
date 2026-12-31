@@ -20,6 +20,7 @@ namespace SharpLink
     }
     public sealed class Expose
     {
+        public SharpLink.Expose AllowGenerationSelection(string requiredScope) { }
         public SharpLink.Expose RequireMethodScope(string method, string scope) { }
         public SharpLink.Expose RequireScope(string scope) { }
         public static SharpLink.Expose On(params string[] endpoints) { }
@@ -139,6 +140,8 @@ namespace SharpLink
         public string? TenantId { get; }
         public SharpLink.Abstractions.RpcProxy<T> CreateProxy<T>(SharpLink.Abstractions.RpcProxyOptions? options = null)
             where T : SharpLink.Sdk.IService { }
+        public SharpLink.Abstractions.RpcProxy<T> CreateRoutedProxy<T>(SharpLink.RpcGenerationSelection selection, SharpLink.Abstractions.RpcProxyOptions? options = null)
+            where T : SharpLink.Sdk.IService { }
         public SharpLink.Abstractions.Generated.IRpcContractChannel CreateSchemaChannel(SharpLink.Abstractions.SharpLinkSchemaEntry entry, System.Collections.Generic.IReadOnlyList<SharpLink.Abstractions.Generated.SharpLinkGeneratedMethodDescriptor> methods) { }
         public T GetProxy<T>()
             where T : SharpLink.Sdk.IService { }
@@ -162,6 +165,8 @@ namespace SharpLink
         public SharpLink.Abstractions.PeerSessionState State { get; }
         public SharpLink.Abstractions.PeerTransportRole TransportRole { get; }
         public SharpLink.Abstractions.RpcProxy<T> CreateProxy<T>(SharpLink.Abstractions.RpcProxyOptions? options = null)
+            where T : SharpLink.Sdk.IService { }
+        public SharpLink.Abstractions.RpcProxy<T> CreateRoutedProxy<T>(SharpLink.RpcGenerationSelection selection, SharpLink.Abstractions.RpcProxyOptions? options = null)
             where T : SharpLink.Sdk.IService { }
         public SharpLink.Abstractions.Generated.IRpcContractChannel CreateSchemaChannel(SharpLink.Abstractions.SharpLinkSchemaEntry entry, System.Collections.Generic.IReadOnlyList<SharpLink.Abstractions.Generated.SharpLinkGeneratedMethodDescriptor> methods) { }
         public System.Threading.Tasks.ValueTask DisposeAsync() { }
@@ -205,6 +210,19 @@ namespace SharpLink
     public sealed class RpcDeliveryException : SharpLink.Abstractions.SharpLinkException
     {
         public bool OutcomeUnknown { get; }
+    }
+    public readonly struct RpcGenerationId : System.IEquatable<SharpLink.RpcGenerationId>
+    {
+        public RpcGenerationId(System.Guid PublisherEpoch, System.Guid RegistrationId, long Generation) { }
+        public long Generation { get; init; }
+        public System.Guid PublisherEpoch { get; init; }
+        public System.Guid RegistrationId { get; init; }
+    }
+    public sealed class RpcGenerationSelection
+    {
+        public static SharpLink.RpcGenerationSelection Exact(SharpLink.RpcGenerationId generation) { }
+        public static SharpLink.RpcGenerationSelection ForKey(string key) { }
+        public static SharpLink.RpcGenerationSelection ForTenant() { }
     }
     public enum RpcLifetime
     {
@@ -251,6 +269,7 @@ namespace SharpLink
         public System.Guid RegistrationId { get; }
         public long Revision { get; }
         public System.Threading.Tasks.ValueTask DisposeAsync() { }
+        public SharpLink.RpcGenerationId GetPrimaryGeneration(long contractId) { }
         public System.Threading.Tasks.ValueTask<SharpLink.ChangeReceipt> RemoveServiceAsync(long? expectedRevision = default, System.Threading.CancellationToken cancellationToken = default) { }
         public System.Threading.Tasks.ValueTask<SharpLink.ChangeResult<SharpLink.ChangeReceipt>> TryRemoveServiceAsync(long? expectedRevision = default, System.Threading.CancellationToken cancellationToken = default) { }
     }
@@ -259,9 +278,14 @@ namespace SharpLink
         public System.Guid RegistrationId { get; }
         public long Revision { get; }
         public System.Threading.Tasks.ValueTask<SharpLink.ChangeReceipt> DiscardAsync(long? expectedRevision = default, System.Threading.CancellationToken cancellationToken = default) { }
+        public SharpLink.RpcGenerationId GetCandidateGeneration(long contractId) { }
         public SharpLink.RpcRolloutHealth GetHealth(string sessionId, long contractId) { }
         public System.Threading.Tasks.ValueTask<SharpLink.ChangeReceipt> PromoteAsync(long? expectedRevision = default, System.Threading.CancellationToken cancellationToken = default) { }
         public System.Threading.Tasks.ValueTask<SharpLink.ChangeReceipt> SetWeightAsync(int percent, long? expectedRevision = default, System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Threading.Tasks.ValueTask<SharpLink.ChangeResult<SharpLink.ChangeReceipt>> TryDiscardAsync(long? expectedRevision = default, System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Threading.Tasks.ValueTask<SharpLink.ChangeResult<SharpLink.ChangeReceipt>> TryPromoteAsync(long? expectedRevision = default, System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Threading.Tasks.ValueTask<SharpLink.ChangeResult<SharpLink.ChangeReceipt>> TrySetWeightAsync(int percent, long? expectedRevision = default, System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Threading.Tasks.ValueTask<SharpLink.ChangeResult<SharpLink.ChangeReceipt>> TryUpdateHealthAsync(SharpLink.RpcRolloutHealthPolicy? policy, long? expectedRevision = default, System.Threading.CancellationToken cancellationToken = default) { }
         public System.Threading.Tasks.ValueTask<SharpLink.ChangeReceipt> UpdateHealthAsync(SharpLink.RpcRolloutHealthPolicy? policy, long? expectedRevision = default, System.Threading.CancellationToken cancellationToken = default) { }
     }
     public readonly struct RpcRolloutHealth : System.IEquatable<SharpLink.RpcRolloutHealth>
@@ -286,6 +310,7 @@ namespace SharpLink
         public System.Threading.Tasks.ValueTask<SharpLink.ChangeResult<SharpLink.ChangeReceipt>> TryReplaceServiceAsync(System.Reflection.Assembly assembly, long? expectedRevision = default, System.Threading.CancellationToken cancellationToken = default) { }
         public System.Threading.Tasks.ValueTask<SharpLink.ChangeResult<SharpLink.ChangeReceipt>> TryReplaceServiceAsync<T>(T instance, long? expectedRevision = default, System.Threading.CancellationToken cancellationToken = default)
             where T :  class, SharpLink.Sdk.IService { }
+        public System.Threading.Tasks.ValueTask<SharpLink.ChangeResult<SharpLink.RpcRollout>> TryStageServiceAsync(System.Reflection.Assembly assembly, long? expectedRevision = default, System.Threading.CancellationToken cancellationToken = default) { }
     }
     public sealed class RpcService<T> : SharpLink.RpcRegistration
         where T :  class, SharpLink.Sdk.IService
@@ -293,8 +318,11 @@ namespace SharpLink
         public System.Threading.Tasks.ValueTask<SharpLink.ChangeReceipt> ReplaceServiceAsync(T instance, long? expectedRevision = default, System.Threading.CancellationToken cancellationToken = default) { }
         public System.Threading.Tasks.ValueTask<SharpLink.ChangeReceipt> ReplaceServiceAsync(System.Func<System.IServiceProvider, T> factory, SharpLink.RpcLifetime lifetime, long? expectedRevision = default, System.Threading.CancellationToken cancellationToken = default) { }
         public System.Threading.Tasks.ValueTask<SharpLink.RpcRollout> StageServiceAsync(T instance, long? expectedRevision = default, System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Threading.Tasks.ValueTask<SharpLink.RpcRollout> StageServiceAsync(System.Func<System.IServiceProvider, T> factory, SharpLink.RpcLifetime lifetime, long? expectedRevision = default, System.Threading.CancellationToken cancellationToken = default) { }
         public System.Threading.Tasks.ValueTask<SharpLink.ChangeResult<SharpLink.ChangeReceipt>> TryReplaceServiceAsync(T instance, long? expectedRevision = default, System.Threading.CancellationToken cancellationToken = default) { }
         public System.Threading.Tasks.ValueTask<SharpLink.ChangeResult<SharpLink.ChangeReceipt>> TryReplaceServiceAsync(System.Func<System.IServiceProvider, T> factory, SharpLink.RpcLifetime lifetime, long? expectedRevision = default, System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Threading.Tasks.ValueTask<SharpLink.ChangeResult<SharpLink.RpcRollout>> TryStageServiceAsync(T instance, long? expectedRevision = default, System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Threading.Tasks.ValueTask<SharpLink.ChangeResult<SharpLink.RpcRollout>> TryStageServiceAsync(System.Func<System.IServiceProvider, T> factory, SharpLink.RpcLifetime lifetime, long? expectedRevision = default, System.Threading.CancellationToken cancellationToken = default) { }
     }
     public sealed class RpcTarget : System.IAsyncDisposable
     {

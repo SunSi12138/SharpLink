@@ -11,6 +11,12 @@ internal sealed class RolloutWindow(RpcRollout rollout, string session, long con
     internal readonly RpcRollout Rollout = rollout;
     internal readonly (string Session, long Contract) Key = (session, contract);
     internal RpcRolloutHealth Current;
+
+    internal void Complete(Exception? failure, CancellationToken token, bool expired)
+    {
+        if (expired || !token.IsCancellationRequested)
+            Rollout.Owner.Node.RecordHealth(this, expired || failure != null);
+    }
 }
 
 public sealed partial class RpcRollout
@@ -22,6 +28,11 @@ public sealed partial class RpcRollout
     public ValueTask<ChangeReceipt> UpdateHealthAsync(RpcRolloutHealthPolicy? policy, long? expectedRevision = null,
         CancellationToken cancellationToken = default)
         => new(Owner.Node.UpdateHealth(this, expectedRevision ?? Revision, policy, cancellationToken));
+
+    /// <summary>Attempts to replace the candidate health policy and reports expected rejections.</summary>
+    public ValueTask<ChangeResult<ChangeReceipt>> TryUpdateHealthAsync(RpcRolloutHealthPolicy? policy, long? expectedRevision = null,
+        CancellationToken cancellationToken = default)
+        => ChangeResult<ChangeReceipt>.TryAsync(() => UpdateHealthAsync(policy, expectedRevision, cancellationToken));
 
     /// <summary>Returns completed attempt counts for a session and contract. Suspension only affects this binding.</summary>
     public RpcRolloutHealth GetHealth(string sessionId, long contractId)

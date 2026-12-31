@@ -229,6 +229,18 @@ public sealed partial class SharpLinkNode
         finally { if (!published) lock (_gate) Retire(candidate.Values); }
     }
 
+    internal RpcGenerationId GetGeneration(RpcRegistration owner, RpcRollout? rollout, long contract)
+    {
+        lock (_gate)
+        {
+            if (owner.Removed != null || rollout != null && owner.Rollout != rollout) throw Conflict();
+            var services = rollout == null ? owner.Primary : owner.Staged!;
+            if (!services.TryGetValue(contract, out var service))
+                throw new RpcChangeException(RpcChangeCode.NotFound, "This registration does not own the contract.");
+            return new(PublisherEpoch, owner.RegistrationId, service.Generation);
+        }
+    }
+
     internal RpcRollout Stage(RpcRegistration owner, long expected, Func<Dictionary<long, ServiceGeneration>> build, CancellationToken token)
     {
         var rollout = new RpcRollout(owner);

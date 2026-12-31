@@ -4,12 +4,17 @@ using System.IO.Pipelines;
 
 namespace SharpLink;
 
+internal interface IRequestSubmission
+{
+    bool TrySubmit();
+}
+
 // All producers await physical flush. A dependent Cancel or End can never
 // overtake the request or item that precedes it, even across different lanes.
 internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPayload, TimeProvider? clock = null)
 {
     private sealed record Work(PeerFrame Frame, TaskCompletionSource Completion, long Started, CancellationToken Withdraw,
-        RpcDeadline? Deadline, RouteSelection? Selection, NodeTelemetry.Scope? Attempt);
+        RpcDeadline? Deadline, RouteSelection? Selection, NodeTelemetry.Scope? Attempt, IRequestSubmission? Submission);
     private readonly Queue<Work>[] _lanes = [new(), new(), new(), new()];
     private readonly SemaphoreSlim _ready = new(0);
     private readonly Lock _gate = new();
@@ -19,7 +24,7 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
     private bool _closed;
 
     internal Task Send(PeerFrame frame, CancellationToken withdraw = default, RpcDeadline? deadline = null,
-        RouteSelection? selection = null, NodeTelemetry.Scope? attempt = null)
+        RouteSelection? selection = null, NodeTelemetry.Scope? attempt = null, IRequestSubmission? submission = null)
     {
         lock (_gate)
         {
@@ -29,7 +34,7 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
             if (frame.Body.Length > maxPayload || frame.Size > available)
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
                     SharpLinkErrorDetails.ResourceExhausted.SendQueueCapacity, "Frame exceeds available send capacity.");
-            var work = new Work(frame, new(TaskCreationOptions.RunContinuationsAsynchronously), NodeTelemetry.Queued(), withdraw, deadline, selection, attempt);
+            var work = new Work(frame, new(TaskCreationOptions.RunContinuationsAsynchronously), NodeTelemetry.Queued(), withdraw, deadline, selection, attempt, submission);
             _bytes += frame.Size;
             _lanes[frame.Lane].Enqueue(work);
             _ready.Release();
@@ -104,6 +109,11 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
                         }
                         BinaryPrimitives.WriteInt64LittleEndian(work.Frame.Body.AsSpan(8), remaining.Ticks);
                     }
+                    if (work.Submission?.TrySubmit() == false)
+                    {
+                        work.Completion.TrySetException(new RpcDeliveryException(false));
+                        continue;
+                    }
                     if (work.Frame.Lane != 0) _served[work.Frame.Lane] += work.Frame.Size;
                     work.Attempt?.Submitted();
                     var flush = work.Frame.FlushAsync(output, linked.Token);
@@ -134,7 +144,7 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
                     while (queue.TryDequeue(out var discarded))
                     {
                         _bytes -= discarded.Frame.Size;
-                        discarded.Completion.TrySetException(PeerSession.Unavailable());
+                        discarded.Completion.TrySetException(new RpcDeliveryException(false));
                     }
             }
         }

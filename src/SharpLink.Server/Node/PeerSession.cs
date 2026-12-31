@@ -3,7 +3,7 @@ using System.IO;
 
 namespace SharpLink;
 
-internal sealed record ContractView(long Id, RpcHash128 Hash, IReadOnlyList<SharpLinkGeneratedMethodDescriptor> Methods)
+internal record ContractView(long Id, RpcHash128 Hash, IReadOnlyList<SharpLinkGeneratedMethodDescriptor> Methods)
 {
     internal byte[] Encode() => PeerFrame.Encode(writer =>
     {
@@ -16,8 +16,12 @@ internal sealed record ContractView(long Id, RpcHash128 Hash, IReadOnlyList<Shar
             writer.Write(method.MethodId);
             writer.Write(method.SignatureHash);
         }
+        if (this is RoutedContractView routed) routed.Selection.Write(writer);
     });
 }
+
+internal sealed record RoutedContractView(long Id, RpcHash128 Hash, IReadOnlyList<SharpLinkGeneratedMethodDescriptor> Methods,
+    RpcGenerationSelection Selection) : ContractView(Id, Hash, Methods);
 
 internal sealed record BoundRoutes(PeerSession Session, Dictionary<long, ulong> Routes)
 {
@@ -53,19 +57,38 @@ public sealed partial class PeerSession : IPeerSession
     }
 
     private readonly Dictionary<(long Contract, string Shape), Task<BoundRoutes>> _prepared = [];
-    private readonly Dictionary<ulong, (long Contract, long Generation, RpcMethodDescriptor Method)> _routes = [];
+    private sealed class InboundDirection
+    {
+        internal readonly Dictionary<ulong, (long Contract, long Generation, RpcMethodDescriptor Method)> Routes = [];
+        internal readonly Stack<ulong> Reusable = [];
+        internal readonly Dictionary<long, PeerCall> Calls = [];
+    }
+
+    private InboundDirection? _inbound;
+    private Dictionary<ulong, (long Contract, long Generation, RpcMethodDescriptor Method)> Routes => _inbound!.Routes;
+    private Stack<ulong> Reusable => _inbound!.Reusable;
     private readonly ConcurrentDictionary<(bool Query, long Id), TaskCompletionSource<byte[]>> _control = [];
-    private readonly ConcurrentDictionary<long, PeerCall> _outgoing = [];
-    private readonly ConcurrentDictionary<long, PeerCall> _incoming = [];
+    // _send serializes admission and both direction tables with the drain boundary.
+    private readonly Dictionary<long, PeerCall> _outgoing = [];
+    private long? _peerBoundary;
+
+    private PeerCall? FindCall(bool local, long id)
+    {
+        lock (_send) return (local ? _outgoing : _inbound?.Calls)?.GetValueOrDefault(id);
+    }
+
+    private bool HasCalls()
+    {
+        lock (_send) return _outgoing.Count != 0 || _inbound?.Calls.Count > 0;
+    }
     private readonly CancellationTokenSource _closed = new();
     private readonly TaskCompletionSource _remoteDrain = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private long _transaction, _sent, _received;
     private ulong _lastSlot;
-    private readonly Stack<ulong> _reusable = [];
     private void ReleaseRoute(ulong route)
     {
-        if (_routes.Remove(route) && (route >> 24) < 0xFFFFFFFFFFUL)
-            _reusable.Push(route + (1UL << 24));
+        if (_inbound != null && Routes.Remove(route) && (route >> 24) < 0xFFFFFFFFFFUL)
+            Reusable.Push(route + (1UL << 24));
     }
 
     private volatile PeerSessionState _state;
@@ -97,7 +120,7 @@ public sealed partial class PeerSession : IPeerSession
     /// <summary>Whether the peer accepts local business requests on this session.</summary>
     public bool CanInvoke { get; private set; }
     /// <summary>Whether the local endpoint accepts peer business requests on this session.</summary>
-    public bool CanReceive { get; private set; }
+    public bool CanReceive => _inbound != null;
     /// <summary>Whether the session still accepts new requests.</summary>
     public bool IsActive => _state == PeerSessionState.Active && Authentication?.IsExpiredOn(_node.Clock) != true;
     internal Task Completion { get; private set; } = Task.CompletedTask;
@@ -110,7 +133,8 @@ public sealed partial class PeerSession : IPeerSession
     {
         if (Authentication?.IsExpiredOn(_node.Clock) == true)
             throw new SharpLinkException(SharpLinkErrorCode.AuthenticationRejected, "Session identity expired.");
-        foreach (var route in _routes.Values)
+        if (!CanReceive) return;
+        foreach (var route in Routes.Values)
             _node.ValidateGrant(this, route.Contract, route.Generation);
     }
 
@@ -151,14 +175,20 @@ public sealed partial class PeerSession : IPeerSession
             catch (Exception error) when (_closed.IsCancellationRequested)
             { System.Diagnostics.Trace.TraceInformation("Peer closed: {0}", error.GetType().Name); }
             foreach (var pending in _control.Values) pending.TrySetCanceled(_closed.Token);
-            foreach (var call in _outgoing.Values) call.Fail(new RpcDeliveryException(true));
-            foreach (var call in _incoming.Values) call.Fail(Unavailable());
+            PeerCall[] incoming, outgoing;
+            lock (_send)
+            {
+                outgoing = [.. _outgoing.Values];
+                incoming = _inbound == null ? [] : [.. _inbound.Calls.Values];
+            }
+            foreach (var call in outgoing) call.Fail(call.Disconnected());
+            foreach (var call in incoming) call.Fail(Unavailable());
             try { await _transport.DisposeAsync().ConfigureAwait(false); }
             finally
             {
                 try
                 {
-                    await Task.WhenAll(_incoming.Values.Select(c => c.Finished.Task)).ConfigureAwait(false);
+                    await Task.WhenAll(incoming.Select(c => c.Finished)).ConfigureAwait(false);
                     await _node.CloseSessionAsync(SessionId).ConfigureAwait(false);
                 }
                 finally { _node.Detach(this); }
@@ -191,12 +221,13 @@ public sealed partial class PeerSession : IPeerSession
         {
             if (_state == PeerSessionState.Closed) return Task.CompletedTask;
             _state = PeerSessionState.Draining;
+            var boundary = _received;
             return _draining ??= Task.Run(async () =>
             {
                 try
                 {
-                    await _writer.Send(new(PeerOp.GoAway, Remote, 0, PeerFrame.Encode(w => w.Write(Volatile.Read(ref _received))))).ConfigureAwait(false);
-                    while (!_incoming.IsEmpty || !_outgoing.IsEmpty)
+                    await _writer.Send(new(PeerOp.GoAway, Remote, 0, PeerFrame.Encode(w => w.Write(boundary)))).ConfigureAwait(false);
+                    while (HasCalls())
                         await Task.Delay(5, _closed.Token).ConfigureAwait(false);
                     await _writer.Send(new(PeerOp.Drained, Remote, 0, [])).ConfigureAwait(false);
                     await _remoteDrain.Task.WaitAsync(_closed.Token).ConfigureAwait(false);
@@ -225,18 +256,23 @@ public sealed partial class PeerSession : IPeerSession
                     ReceiveQuery(frame, local);
                     break;
                 case PeerOp.Request when !local:
-                    if (frame.Id <= _received) throw PeerFrame.Protocol();
-                    _received = frame.Id;
-                    AcceptCall(frame);
+                    lock (_send)
+                    {
+                        if (!CanReceive || frame.Id <= _received) throw PeerFrame.Protocol();
+                        // GoAway already rejects all later IDs, without dispatch.
+                        if (_state == PeerSessionState.Draining) break;
+                        _received = frame.Id;
+                        AcceptCall(frame);
+                    }
                     break;
                 case PeerOp.Response when local:
-                    if (_outgoing.TryGetValue(frame.Id, out var response)) response.Complete(frame.Body);
+                    FindCall(true, frame.Id)?.Complete(frame.Body);
                     break;
                 case PeerOp.Cancel:
-                    if ((local ? _outgoing : _incoming).TryGetValue(frame.Id, out var cancelled)) cancelled.Cancel();
+                    FindCall(local, frame.Id)?.Cancel();
                     break;
                 case PeerOp.Credit or PeerOp.Item or PeerOp.End:
-                    if ((local ? _outgoing : _incoming).TryGetValue(frame.Id, out var stream)) stream.Receive(frame);
+                    FindCall(local, frame.Id)?.Receive(frame);
                     break;
                 case PeerOp.Release when !local:
                     lock (_bindings)
@@ -254,10 +290,18 @@ public sealed partial class PeerSession : IPeerSession
                     break;
                 case PeerOp.GoAway when local:
                     var boundary = BinaryPrimitives.ReadInt64LittleEndian(frame.Body);
-                    if (boundary < 0 || boundary > Volatile.Read(ref _sent)) throw PeerFrame.Protocol();
-                    _ = DrainAsync();
+                    PeerCall[] rejected;
+                    lock (_send)
+                    {
+                        if (boundary < 0 || boundary > _sent || _peerBoundary != null) throw PeerFrame.Protocol();
+                        _peerBoundary = boundary;
+                        _ = DrainAsync();
+                        rejected = _outgoing.Values.Where(call => call.Id > boundary).ToArray();
+                    }
+                    foreach (var call in rejected) call.Fail(new RpcDeliveryException(false));
                     break;
                 case PeerOp.Drained when local:
+                    if (_peerBoundary == null) throw PeerFrame.Protocol();
                     _remoteDrain.TrySetResult();
                     break;
                 case PeerOp.Ping when !local:
@@ -372,9 +416,12 @@ public sealed partial class PeerSession : IPeerSession
                 EnsureBusinessAllowed(contract);
             var hash = new RpcHash128(reader.ReadUInt64(), reader.ReadUInt64());
             var count = reader.ReadInt32();
-            if (count < 1 || count > _node.Limits.MaxRoutes || (long)count * 16 != frame.Body.Length - 28)
+            if (count < 1 || count > _node.Limits.MaxRoutes || (long)count * 16 > frame.Body.Length - 28)
                 throw PeerFrame.Protocol();
-            var (service, exposure) = _node.Select(this, contract);
+            var suffix = frame.Body.AsSpan(28 + 16 * count);
+            if (negotiating && !suffix.IsEmpty) throw PeerFrame.Protocol();
+            var selection = suffix.IsEmpty ? null : RpcGenerationSelection.Read(suffix);
+            var (service, exposure, revision) = _node.Select(this, contract, selection);
             if (PortableOnly && !service.Portable)
                 throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "Contract lacks portable schema proof.");
             if (!hash.IsEmpty && hash != service.Manifest.RpcAssemblyHash)
@@ -390,14 +437,14 @@ public sealed partial class PeerSession : IPeerSession
                     throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "Unknown method signature.");
                 if (!exposure.Permits(descriptor.Name, Authentication)) denied.Add(method);
             }
-            if (denied.Count == count || negotiating && denied.Count > 0)
+            if (denied.Count == count || (negotiating || !hash.IsEmpty) && denied.Count > 0)
                 throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Method access denied.");
-            return _node.GrantRoutes(this, service, () =>
+            return _node.GrantRoutes(this, service, revision, () =>
             {
                 lock (_bindings)
                 {
-                    if (_routes.Count + count - denied.Count > _node.Limits.MaxRoutes || 24L * count + 8 > _maxPayload ||
-                        _lastSlot + (uint)Math.Max(0, count - _reusable.Count) > 0xFFFFFF)
+                    if (Routes.Count + count - denied.Count > _node.Limits.MaxRoutes || 24L * count + 8 > _maxPayload ||
+                        _lastSlot + (uint)Math.Max(0, count - Reusable.Count) > 0xFFFFFF)
                         throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Route capacity exhausted.");
                     var reply = PeerFrame.Encode(writer =>
                     {
@@ -406,8 +453,8 @@ public sealed partial class PeerSession : IPeerSession
                             ulong route = 0;
                             if (!denied.Contains(method))
                             {
-                                route = _reusable.TryPop(out var recycled) ? recycled : (1UL << 24) | ++_lastSlot;
-                                _routes.Add(route, (contract, service.Generation, service.Methods[method].Descriptor));
+                                route = Reusable.TryPop(out var recycled) ? recycled : (1UL << 24) | ++_lastSlot;
+                                Routes.Add(route, (contract, service.Generation, service.Methods[method].Descriptor));
                             }
                             writer.Write(method);
                             writer.Write(signature);
@@ -421,6 +468,24 @@ public sealed partial class PeerSession : IPeerSession
         catch (Exception error) { return new(PeerOp.BindAck, Remote, frame.Id, PeerFrame.Result(error)); }
     }
 
+    internal async Task<PeerSession> VerifyRequiredAsync(Type[] required, CancellationToken token)
+    {
+        var verified = new BoundRoutes[required.Length];
+        for (var i = 0; i < required.Length; i++)
+        {
+            var (contract, _) = _node.ResolveContract(required[i]);
+            var view = new ContractView(contract.ContractId, default, contract.Methods);
+            var binding = await Bind(view).WaitAsync(token).ConfigureAwait(false);
+            binding.RequireAll(view);
+            verified[i] = binding;
+        }
+        lock (_bindings)
+        {
+            if (!IsActive || verified.Any(binding => binding.Retired)) throw Unavailable();
+            return this;
+        }
+    }
+
     internal Task<BoundRoutes> Bind(ContractView contract)
     {
         var bytes = contract.Encode();
@@ -432,7 +497,13 @@ public sealed partial class PeerSession : IPeerSession
             if (_prepared.TryGetValue(key, out var pending) && !pending.IsFaulted && !pending.IsCanceled)
                 return pending;
             if (_prepared.Count >= _node.Limits.MaxRoutes && !_prepared.ContainsKey(key))
-                throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Binding table full.");
+            {
+                // Rejected generation selectors hold no routes and must not crowd out a later valid binding.
+                foreach (var failed in _prepared.Where(x => x.Value.IsFaulted || x.Value.IsCanceled).Select(x => x.Key).ToArray())
+                    _prepared.Remove(failed);
+                if (_prepared.Count >= _node.Limits.MaxRoutes)
+                    throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Binding table full.");
+            }
             return _prepared[key] = BindCoreAsync();
         }
 
@@ -443,7 +514,11 @@ public sealed partial class PeerSession : IPeerSession
             var binding = ReadBinding(contract, response);
             // Schema channels bind an exact, already projected discovery view.
             // Generated proxies can still use a partially authorized interface.
-            if (!contract.Hash.IsEmpty) binding.RequireAll(contract);
+            if (!contract.Hash.IsEmpty && binding.Routes.Count != contract.Methods.Count)
+            {
+                await ReleaseAsync(binding).ConfigureAwait(false);
+                binding.RequireAll(contract);
+            }
             return binding;
         }
     }
@@ -482,12 +557,17 @@ public sealed partial class PeerSession : IPeerSession
             BoundRoutes bound;
             try { bound = await item.ConfigureAwait(false); }
             catch (Exception) when (item.IsFaulted || item.IsCanceled) { continue; }
-            var release = PeerFrame.Encode(writer =>
-            {
-                foreach (var route in bound.Routes.Values) writer.Write(route);
-            });
-            await _writer.Send(new(PeerOp.Release, _origin, 0, release)).ConfigureAwait(false);
+            await ReleaseAsync(bound).ConfigureAwait(false);
         }
+    }
+
+    private Task ReleaseAsync(BoundRoutes bound)
+    {
+        var release = PeerFrame.Encode(writer =>
+        {
+            foreach (var route in bound.Routes.Values) writer.Write(route);
+        });
+        return _writer.Send(new(PeerOp.Release, _origin, 0, release));
     }
 
     private void Forget(long contract)
@@ -511,9 +591,10 @@ public sealed partial class PeerSession : IPeerSession
         {
             if (signalCatalog && WatchingCatalog)
                 ControlSend(new(PeerOp.Invalidate, Remote, 0, new byte[8]));
+            if (!CanReceive) return;
             foreach (var contract in contracts)
             {
-                var stale = _routes.Where(x => x.Value.Contract == contract).Select(x => x.Key).ToArray();
+                var stale = Routes.Where(x => x.Value.Contract == contract).Select(x => x.Key).ToArray();
                 if (stale.Length == 0) continue;
                 foreach (var key in stale) ReleaseRoute(key);
                 ControlSend(new(PeerOp.Invalidate, Remote, 0, PeerFrame.Encode(w => w.Write(contract))));

@@ -45,11 +45,58 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
     // buffered can deadlock transports whose pause threshold is below MaxPayload.
     internal static async ValueTask<PeerFrame> ReadAsync(PipeReader reader, int maximum, CancellationToken token)
     {
-        var header = new byte[16];
-        await FillAsync(reader, header, token).ConfigureAwait(false);
+        var first = await reader.ReadAsync(token).ConfigureAwait(false);
+        var data = first.Buffer;
+        if (first.IsCanceled || data.IsEmpty && first.IsCompleted)
+        {
+            reader.AdvanceTo(data.Start);
+            throw new EndOfStreamException();
+        }
+
+        PeerFrame frame;
+        int copied = 0;
+        if (data.Length < 16)
+        {
+            var header = new byte[16];
+            data.CopyTo(header);
+            var received = (int)data.Length;
+            reader.AdvanceTo(data.End);
+            await FillAsync(reader, header.AsMemory(received), token).ConfigureAwait(false);
+            frame = ParseHeader(header, maximum);
+        }
+        else
+        {
+            // One read and one AdvanceTo for a complete buffered frame. Keep
+            // no pipe memory across a continuation or a dispatch.
+            var consumed = data.GetPosition(16);
+            try
+            {
+                frame = ParseHeader(data, maximum);
+                copied = (int)Math.Min(data.Length - 16, frame.Body.Length);
+                var fragment = data.Slice(consumed, copied);
+                fragment.CopyTo(frame.Body);
+                consumed = fragment.End;
+            }
+            finally { reader.AdvanceTo(consumed); }
+        }
+        if (copied != frame.Body.Length)
+            await FillAsync(reader, frame.Body.AsMemory(copied), token).ConfigureAwait(false);
+        return frame;
+    }
+
+    private static PeerFrame ParseHeader(in ReadOnlySequence<byte> data, int maximum)
+    {
+        if (data.FirstSpan.Length >= 16) return ParseHeader(data.FirstSpan, maximum);
+        Span<byte> header = stackalloc byte[16];
+        data.Slice(0, 16).CopyTo(header);
+        return ParseHeader(header, maximum);
+    }
+
+    private static PeerFrame ParseHeader(ReadOnlySpan<byte> header, int maximum)
+    {
         var kind = (PeerOp)header[1];
-        var bodySize = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(4));
-        var id = BinaryPrimitives.ReadInt64LittleEndian(header.AsSpan(8));
+        var bodySize = BinaryPrimitives.ReadInt32LittleEndian(header[4..]);
+        var id = BinaryPrimitives.ReadInt64LittleEndian(header[8..]);
         if (header[0] != 0x8B || !Enum.IsDefined(kind) || header[2] > 1 ||
             header[3] != new PeerFrame(kind, header[2], id, []).Lane ||
             bodySize < 0 || bodySize > maximum || id < 0 ||
@@ -66,9 +113,7 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
             kind is PeerOp.Cancel or PeerOp.Drained && bodySize != 0 ||
             kind is PeerOp.Credit or PeerOp.End && bodySize != 2)
             throw Protocol();
-        var body = new byte[bodySize];
-        await FillAsync(reader, body, token).ConfigureAwait(false);
-        return new(kind, header[2], id, body);
+        return new(kind, header[2], id, bodySize == 0 ? [] : GC.AllocateUninitializedArray<byte>(bodySize));
     }
 
     private static async ValueTask FillAsync(PipeReader reader, Memory<byte> target, CancellationToken token)
@@ -263,7 +308,7 @@ public sealed partial class PeerSession
         {
             PortableOnly = endpoint.Portable || (required & 2) != 0,
             CanInvoke = canInvoke,
-            CanReceive = !endpoint.OutboundOnly,
+            _inbound = endpoint.OutboundOnly ? null : new(),
             _approve = endpoint.Approve,
             _canCoordinate = identity != null && (supported & 4) != 0
         };

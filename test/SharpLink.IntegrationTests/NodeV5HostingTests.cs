@@ -184,6 +184,36 @@ public sealed partial class NodeV5Tests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task FactoryReturningAnEnumerableElementLeavesItsSingletonWithTheContainer(bool keyed)
+    {
+        var singleton = new Counter(3);
+        var services = new ServiceCollection();
+        if (keyed) services.AddKeyedSingleton<INodeV5Counter>("v5", (_, _) => singleton);
+        else services.AddSingleton<INodeV5Counter>(_ => singleton);
+        await using (var provider = services.BuildServiceProvider(validateScopes: true))
+        {
+            await using var node = SharpLinkNode.CreateBuilder().UseServiceProvider(provider)
+                .Gateway("gateway").AllowAnonymous("gateway").Build();
+            INodeV5Counter Resolve(IServiceProvider sp) => keyed
+                ? sp.GetKeyedServices<INodeV5Counter>("v5").Single() : sp.GetServices<INodeV5Counter>().Single();
+            await using var registration = await node.CreateServiceAsync<INodeV5Counter>(Resolve, RpcLifetime.Call, Expose.On("gateway"));
+            await node.StartAsync();
+            var method = node.ResolveContract(typeof(INodeV5Counter)).Contract.Methods.Single(x => x.Name == "Add");
+            for (var i = 0; i < 2; i++)
+            {
+                await using (var lease = await registration.AcquireGatewayAsync("gateway", method.MethodId, new("s", null), default))
+                    Check(ReferenceEquals(lease.Instance, singleton), "The selected service was not the container singleton.");
+                Check(singleton.Released == 0, "A call scope disposed the container singleton.");
+            }
+            await registration.RemoveServiceAsync();
+            Check(singleton.Released == 0, "Removing a service disposed a container-owned object.");
+        }
+        Check(singleton.Released == 1, "The root container did not release its singleton exactly once.");
+    }
+
+    [Test]
     public async Task HostCancellationStopsWaitingForPhysicalReleaseAndAnotherObserverCanRejoin()
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));

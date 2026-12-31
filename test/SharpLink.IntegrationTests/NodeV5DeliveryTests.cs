@@ -48,7 +48,7 @@ public sealed partial class NodeV5Tests
             error => error.Code == SharpLinkErrorCode.AuthorizationDenied);
 
         await using var target = await client.CreateTargetAsync("all", new(["hub"])
-            { RequiredContracts = [typeof(INodeV5Counter)] }, ct);
+        { RequiredContracts = [typeof(INodeV5Counter)] }, ct);
         await ExpectAsync<TimeoutException>(() => target.WaitForReadyAsync(TimeSpan.FromMilliseconds(500), ct), _ => true);
         Check(!target.Status.IsReady && target.Status.ReadySessions == 0, "A partial grant qualified a required contract.");
     }

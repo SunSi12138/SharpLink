@@ -115,9 +115,20 @@ public sealed class Expose
     internal string? Scope { get; }
 
     internal FrozenDictionary<string, string> MethodScopes { get; }
-    private Expose(IEnumerable<string> endpoints, string? scope, FrozenDictionary<string, string>? methods = null)
-        => (Endpoints, Scope, MethodScopes) = (endpoints.ToFrozenSet(StringComparer.Ordinal), scope,
-            methods ?? FrozenDictionary<string, string>.Empty);
+    internal string? GenerationScope { get; }
+
+    private Expose(IEnumerable<string> endpoints, string? scope, FrozenDictionary<string, string>? methods = null,
+        string? generationScope = null)
+        => (Endpoints, Scope, MethodScopes, GenerationScope) = (endpoints.ToFrozenSet(StringComparer.Ordinal), scope,
+            methods ?? FrozenDictionary<string, string>.Empty, generationScope);
+
+    /// <summary>Allows callers with this additional scope to select an exact generation or a stable cohort.
+    /// Contract and method permissions remain required. By default only publisher-selected bindings are allowed.</summary>
+    public Expose AllowGenerationSelection(string requiredScope)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(requiredScope);
+        return new(Endpoints, Scope, MethodScopes, requiredScope);
+    }
 
     /// <summary>Requires an additional scope on all overloads of the named method.</summary>
     public Expose RequireMethodScope(string method, string scope)
@@ -126,7 +137,7 @@ public sealed class Expose
         ArgumentException.ThrowIfNullOrWhiteSpace(scope);
         var methods = new Dictionary<string, string>(MethodScopes, StringComparer.Ordinal);
         methods.Add(method, scope);
-        return new(Endpoints, Scope, methods.ToFrozenDictionary(StringComparer.Ordinal));
+        return new(Endpoints, Scope, methods.ToFrozenDictionary(StringComparer.Ordinal), GenerationScope);
     }
 
     internal bool Permits(string method, SharpLinkAuthenticationContext? auth) =>
@@ -145,6 +156,6 @@ public sealed class Expose
     public Expose RequireScope(string scope)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(scope);
-        return new(Endpoints, scope, MethodScopes);
+        return new(Endpoints, scope, MethodScopes, GenerationScope);
     }
 }
