@@ -563,13 +563,33 @@ public sealed partial class PeerSession : IPeerSession
         }
     }
 
-    private Task ReleaseAsync(BoundRoutes bound)
+    private Task ReleaseAsync(BoundRoutes bound) => _writer.Send(ReleaseFrame(bound));
+
+    private PeerFrame ReleaseFrame(BoundRoutes bound)
     {
         var release = PeerFrame.Encode(writer =>
         {
             foreach (var route in bound.Routes.Values) writer.Write(route);
         });
-        return _writer.Send(new(PeerOp.Release, _origin, 0, release));
+        return new(PeerOp.Release, _origin, 0, release);
+    }
+
+    private void RetireBinding(BoundRoutes binding)
+    {
+        lock (_bindings)
+        {
+            if (binding.Retired) return;
+            foreach (var (key, pending) in _prepared)
+            {
+                if (!pending.IsCompletedSuccessfully || !ReferenceEquals(pending.Result, binding)) continue;
+                _prepared.Remove(key);
+                binding.Retired = true;
+                // Enqueue Release before another Bind can reuse this cache key.
+                // A forwarded retirement may leave the peer's own routes live.
+                ControlSend(ReleaseFrame(binding));
+                break;
+            }
+        }
     }
 
     private void Forget(long contract)

@@ -194,7 +194,7 @@ public sealed partial class PeerSession
         call.Finish();
     }
 
-    private Exception Classify(Exception error, PeerCall call, Task flush, RpcMethodDescriptor method, CancellationToken token)
+    private Exception Classify(Exception error, PeerCall call, BoundRoutes binding, CancellationToken token)
     {
         if (error is OperationCanceledException && !token.IsCancellationRequested)
         {
@@ -202,7 +202,7 @@ public sealed partial class PeerSession
             else if (call.TimedOut) error = Deadline();
             else if (_closed.IsCancellationRequested) error = call.Disconnected(error);
         }
-        if (error is SharpLinkException { Code: SharpLinkErrorCode.RouteRetired }) Forget(method.ContractId);
+        if (error is SharpLinkException { Code: SharpLinkErrorCode.RouteRetired }) RetireBinding(binding);
         return error;
     }
 
@@ -236,7 +236,7 @@ public sealed partial class PeerSession
         }
         catch (Exception error)
         {
-            failure = Classify(error, call, flush, method, token);
+            failure = Classify(error, call, routes.Binding, token);
             if (ReferenceEquals(error, failure)) throw;
             throw failure;
         }
@@ -258,7 +258,7 @@ public sealed partial class PeerSession
         try
         {
             using var watch = owner.Observe(call.Token,
-                () => Classify(new OperationCanceledException(call.Token), call, flush, method, token));
+                () => Classify(new OperationCanceledException(call.Token), call, routes.Binding, token));
             await using var reader = call.ReadStream(0, codec, method.ResponseNullable, token).GetAsyncEnumerator(token);
             var started = false;
             while (true)
@@ -282,7 +282,7 @@ public sealed partial class PeerSession
                 }
                 catch (Exception error)
                 {
-                    failure = Classify(error, call, flush, method, token);
+                    failure = Classify(error, call, routes.Binding, token);
                     if (ReferenceEquals(error, failure)) throw;
                     throw failure;
                 }
@@ -347,7 +347,10 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
         finally { assets?.Release(); }
     }
 
-    public async ValueTask PrepareAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
+    public ValueTask PrepareAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
+        => PrepareForAsync(timeout, cancellationToken, null);
+
+    private async ValueTask PrepareForAsync(TimeSpan timeout, CancellationToken cancellationToken, long? requiredMethod)
     {
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
         cancellationToken.ThrowIfCancellationRequested();
@@ -380,6 +383,9 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
             {
                 if (pending.All(t => !t.IsCompletedSuccessfully))
                     await pending[0].ConfigureAwait(false);
+                if (requiredMethod is { } method && pending.Any(t => t.IsCompletedSuccessfully && !t.Result.Retired) &&
+                    !pending.Any(t => t.IsCompletedSuccessfully && !t.Result.Retired && t.Result.Routes.ContainsKey(method)))
+                    throw DeniedMethod();
                 throw PeerSession.Unavailable();
             }
         }
@@ -394,7 +400,10 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
             var current = snapshot();
             var prepared = pending.Where(t => t.IsCompletedSuccessfully).Select(t => t.Result)
                 .Where(r => !r.Retired && current.Contains(r.Session)).ToArray();
-            if (!Qualifies(prepared)) return false;
+            // Keep other methods' grants for subsequent calls, but an on-demand
+            // preparation can return only when the requested method is ready.
+            if (!Qualifies(requiredMethod is { } id
+                ? prepared.Where(r => r.Routes.ContainsKey(id)).ToArray() : prepared)) return false;
             lock (_preparation)
             {
                 if (_publishedRevision <= revision)
@@ -429,21 +438,30 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
         }
     }
 
-    private async ValueTask<RouteSelection> ChooseAsync(RpcDeadline deadline, CancellationToken token)
+    private static SharpLinkException DeniedMethod()
+        => new(SharpLinkErrorCode.AuthorizationDenied, "The method is outside the permitted view.");
+
+    private async ValueTask<RouteSelection> ChooseAsync(long method, RpcDeadline deadline, CancellationToken token)
     {
         while (true)
         {
             token.ThrowIfCancellationRequested();
             var published = Volatile.Read(ref _routes);
             if (_fixedSession != null && published is [{ Retired: false } single] && _fixedSession.IsActive)
-                return new(single, null, published);
+                return single.Routes.ContainsKey(method) ? new(single, null, published) : throw DeniedMethod();
             var current = snapshot();
-            var ready = published.Where(x => !x.Retired && current.Contains(x.Session)).ToArray();
+            var active = published.Where(x => !x.Retired && current.Contains(x.Session)).ToArray();
+            var ready = active.Where(x => x.Routes.ContainsKey(method)).ToArray();
             if (Qualifies(ready))
             {
                 var selected = options is { BalancePreparedEndpoints: false }
                     ? ready[0] : ready[(uint)Interlocked.Increment(ref _cursor) % (uint)ready.Length];
                 return new(selected, _target, ready);
+            }
+            if (active.Length != 0 && (active.Length == current.Length || options?.RequireExplicitPreparation == true))
+            {
+                if (ready.Length == 0) throw DeniedMethod();
+                if (active.Length == current.Length) throw PeerSession.Unavailable();
             }
             if (current.Length == 0 && options?.WaitForReconnect != true) throw PeerSession.Unavailable();
             if (options?.RequireExplicitPreparation == true)
@@ -458,7 +476,7 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
                 try { await changed.WaitAsync(remaining, node.Clock, token).ConfigureAwait(false); }
                 catch (TimeoutException) { throw PeerSession.Deadline(); }
             }
-            else await PrepareAsync(remaining, token).ConfigureAwait(false);
+            else await PrepareForAsync(remaining, token, method).ConfigureAwait(false);
         }
     }
 
@@ -518,7 +536,7 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
     private async ValueTask NotifyAsync(RpcMethodDescriptor method, RpcDeadline deadline, PeerRequest request,
         IRpcClientStreamWriter streams, SharpLinkMetadata? metadata, CancellationToken token, NodeTelemetry.Scope? trace)
     {
-        var routes = await ChooseAsync(deadline, token).ConfigureAwait(false);
+        var routes = await ChooseAsync(method.MethodId, deadline, token).ConfigureAwait(false);
         trace?.Select(routes.Session.TransportRole);
         using var response = await routes.Session.InvokeAsync(routes, method, request, metadata, PinUpload(streams), deadline, token).ConfigureAwait(false);
     }
@@ -529,7 +547,7 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
     {
         for (int attempt = 1; ; ++attempt)
         {
-            var routes = await ChooseAsync(deadline, token).ConfigureAwait(false);
+            var routes = await ChooseAsync(method.MethodId, deadline, token).ConfigureAwait(false);
             trace?.Select(routes.Session.TransportRole);
             try
             {
@@ -574,7 +592,7 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
         IRpcCodec<T> codec, IRpcClientStreamWriter? streams, SharpLinkMetadata? metadata, NodeTelemetry.Scope? trace, IOutputLifetime owner,
         [EnumeratorCancellation] CancellationToken token)
     {
-        var routes = await ChooseAsync(deadline, token).ConfigureAwait(false);
+        var routes = await ChooseAsync(method.MethodId, deadline, token).ConfigureAwait(false);
         trace?.Select(routes.Session.TransportRole);
         await foreach (var item in routes.Session.StreamAsync(routes, method, request, metadata, PinUpload(streams), codec, deadline, owner, token)
             .ConfigureAwait(false)) yield return item;

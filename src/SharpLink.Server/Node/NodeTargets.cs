@@ -93,13 +93,24 @@ public sealed partial class SharpLinkNode
         return new(this, options with { Endpoints = names, RequiredContracts = contracts }, views, expires, _stopping.Token);
     }
 
-    internal ChangeReceipt PublishTarget(RpcTarget target, long revision, TargetSet? candidate, long? sourceRevision,
+    internal TargetChange BeginTargetChange(RpcTarget target, long? expectedRevision)
+    {
+        lock (_gate)
+        {
+            if (target.Removed != null || expectedRevision.HasValue && expectedRevision != target.Version)
+                throw Conflict();
+            CheckMutable(default);
+            return target.Current.TrackChange(target.Version);
+        }
+    }
+
+    internal ChangeReceipt PublishTarget(RpcTarget target, long? revision, TargetSet? candidate, long? sourceRevision,
         CancellationToken token)
     {
         lock (_gate)
         {
             token.ThrowIfCancellationRequested();
-            if (target.Revision != revision) throw Conflict();
+            if (revision.HasValue && target.Revision != revision) throw Conflict();
             if (candidate == null && target.Removed != null) return target.Removed;
             CheckMutable(token);
             if (!_targets.TryGetValue(target.Name, out var current) || current != target ||
@@ -167,66 +178,93 @@ public sealed class RpcTarget : IAsyncDisposable
     public T GetProxy<T>() where T : IService => CreateProxy<T>().Service;
 
     /// <summary>Warms a replacement pool, publishes on readiness and drains the old sessions.</summary>
-    public ValueTask<ChangeReceipt> ReplaceAsync(NodeTargetOptions options, TimeSpan timeout,
+    public async ValueTask<ChangeReceipt> ReplaceAsync(NodeTargetOptions options, TimeSpan timeout,
         long? expectedRevision = null, CancellationToken cancellationToken = default)
-        => ReplaceCoreAsync(options, timeout, expectedRevision ?? Revision, null, null, cancellationToken);
+        => (await ChangeAsync(options, null, timeout, expectedRevision, cancellationToken).ConfigureAwait(false))!;
 
     /// <summary>Ignores stale resolver results. Resolution failure leaves the unexpired snapshot intact.</summary>
-    public async ValueTask<ChangeReceipt?> RefreshAsync(Func<CancellationToken, ValueTask<NodeTargetResolution>> resolver,
+    public ValueTask<ChangeReceipt?> RefreshAsync(Func<CancellationToken, ValueTask<NodeTargetResolution>> resolver,
         TimeSpan timeout, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(resolver);
-        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
-        cancellationToken.ThrowIfCancellationRequested();
-        var revision = Revision;
-        var deadline = RpcDeadline.Create(timeout, _node.Clock);
-        using var limit = new CancellationTokenSource(timeout, _node.Clock);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(limit.Token, cancellationToken);
-        var token = linked.Token;
-        // Even a synchronous resolver can block. Only this observer can publish
-        // its result, and the candidate gets the remainder of the same budget.
-        var pending = Task.Run(async () => await resolver(token).ConfigureAwait(false), token);
-        try
-        {
-            var snapshot = await pending.WaitAsync(token).ConfigureAwait(false);
-            token.ThrowIfCancellationRequested();
-            if (snapshot.Revision <= Volatile.Read(ref SourceRevision)) return null;
-            var remaining = deadline.GetRemaining(_node.Clock);
-            if (remaining == TimeSpan.Zero) throw new TimeoutException("Target refresh timed out.");
-            return await ReplaceCoreAsync(snapshot.Options, remaining, revision, snapshot.Revision, snapshot.ExpiresAt, token)
-                .ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (limit.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
-        { throw new TimeoutException("Target refresh timed out."); }
-        finally
-        {
-            if (!pending.IsCompletedSuccessfully)
-                _ = pending.ContinueWith(static t => { _ = t.Exception; }, CancellationToken.None,
-                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-        }
+        return ChangeAsync(null, resolver, timeout, null, cancellationToken);
     }
 
-    private async ValueTask<ChangeReceipt> ReplaceCoreAsync(NodeTargetOptions options, TimeSpan timeout, long revision,
-        long? source, DateTimeOffset? expires, CancellationToken token)
+    private async ValueTask<ChangeReceipt?> ChangeAsync(NodeTargetOptions? options,
+        Func<CancellationToken, ValueTask<NodeTargetResolution>>? resolver, TimeSpan timeout,
+        long? expectedRevision, CancellationToken cancellationToken)
     {
-        token.ThrowIfCancellationRequested();
-        var next = _node.PrepareTarget(options, expires);
-        next.Start();
+        if (timeout != Timeout.InfiniteTimeSpan)
+            ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
+        cancellationToken.ThrowIfCancellationRequested();
+        using var change = _node.BeginTargetChange(this, expectedRevision);
+        var deadline = timeout == Timeout.InfiniteTimeSpan ? default : RpcDeadline.Create(timeout, _node.Clock);
+        using var limit = new CancellationTokenSource(timeout, _node.Clock);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(limit.Token, cancellationToken, change.Lifetime);
+        var token = linked.Token;
+        TargetSet? next = null;
         try
         {
-            if (options.Endpoints.Count != 0)
-                await next.Ready.Task.WaitAsync(timeout, _node.Clock, token).ConfigureAwait(false);
-            return _node.PublishTarget(this, revision, next, source, token);
+            NodeTargetResolution? snapshot = null;
+            if (resolver != null)
+            {
+                // A resolver may block synchronously or ignore cancellation. Only the
+                // observer publishes, and the old revision owns any physical tail.
+                var pending = Task.Run(async () => await resolver(token).ConfigureAwait(false), token);
+                try { snapshot = await pending.WaitAsync(token).ConfigureAwait(false); }
+                catch
+                {
+                    change.Tail = ObserveAsync(pending);
+                    throw;
+                }
+                token.ThrowIfCancellationRequested();
+                if (snapshot.Revision <= Volatile.Read(ref SourceRevision)) return null;
+                options = snapshot.Options;
+            }
+            if (deadline.IsExpired(_node.Clock)) throw new TimeoutException("Target change timed out.");
+            token.ThrowIfCancellationRequested();
+            next = _node.PrepareTarget(options!, snapshot?.ExpiresAt);
+            next.Start();
+            await next.WaitForPublicationAsync(token).ConfigureAwait(false);
+            if (deadline.IsExpired(_node.Clock)) throw new TimeoutException("Target change timed out.");
+            var receipt = _node.PublishTarget(this, change.Revision, next, snapshot?.Revision, token);
+            next = null; // Ownership moved to this target.
+            return receipt;
         }
-        catch { next.Retire(); throw; }
+        catch (OperationCanceledException) when (change.Lifetime.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        { throw new RpcChangeException(RpcChangeCode.Conflict, "The target revision was retired."); }
+        catch (OperationCanceledException) when (limit.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        { throw new TimeoutException("Target change timed out."); }
+        finally
+        {
+            if (next != null) change.Tail = next.Retire(unpublished: true).WhenReleased;
+        }
+
+        static async Task ObserveAsync(Task work)
+        {
+            try { await work.ConfigureAwait(false); }
+            catch (Exception) { /* The observer already chose the outcome. */ }
+        }
     }
 
     /// <summary>Closes this target to new calls and starts retiring its pool.</summary>
     public ValueTask<ChangeReceipt> RemoveAsync(long? expectedRevision = null, CancellationToken cancellationToken = default)
-        => new(_node.PublishTarget(this, expectedRevision ?? Revision, null, null, cancellationToken));
+        => new(_node.PublishTarget(this, expectedRevision, null, null, cancellationToken));
 
     /// <inheritdoc />
     public async ValueTask DisposeAsync() => await (await RemoveAsync().ConfigureAwait(false)).Retirement.WhenReleased.ConfigureAwait(false);
+}
+
+// Complete the observer promptly on cancellation, but keep physical cleanup
+// visible to the displaced revision, including work that has not returned yet.
+internal sealed class TargetChange(long revision, CancellationToken lifetime) : IDisposable
+{
+    private readonly TaskCompletionSource<Task> _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    internal long Revision => revision;
+    internal CancellationToken Lifetime => lifetime;
+    internal Task Released => _completion.Task.Unwrap();
+    internal Task Tail { get; set; } = Task.CompletedTask;
+    public void Dispose() => _completion.TrySetResult(Tail);
 }
 
 internal sealed class TargetSet(SharpLinkNode node, NodeTargetOptions options, ContractView[] contracts,
@@ -237,9 +275,44 @@ internal sealed class TargetSet(SharpLinkNode node, NodeTargetOptions options, C
     private readonly DrainCounter _drain = new();
     private Task _workers = Task.CompletedTask;
     private int _retired;
+    private readonly CancellationTokenSource _discard = new();
+    private readonly List<Task> _changes = [];
+
+    // Registration and displacement are serialized by the node gate. Once
+    // retired, this list is closed and can be awaited outside the gate.
+    internal TargetChange TrackChange(long revision)
+    {
+        var change = new TargetChange(revision, _stop.Token);
+        _changes.RemoveAll(task => task.IsCompletedSuccessfully);
+        _changes.Add(change.Released);
+        return change;
+    }
+
     internal readonly TaskCompletionSource Ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal bool Expired => expires <= node.Clock.GetUtcNow();
     internal bool CanPublish => options.Endpoints.Count == 0 || Status(0).IsReady;
+
+    internal async Task WaitForPublicationAsync(CancellationToken token)
+    {
+        if (options.Endpoints.Count == 0) return;
+        if (expires is not { } expiry)
+        {
+            await Ready.Task.WaitAsync(token).ConfigureAwait(false);
+            return;
+        }
+        while (true)
+        {
+            var remaining = expiry - node.Clock.GetUtcNow();
+            if (remaining <= TimeSpan.Zero) throw new RpcChangeException(RpcChangeCode.Conflict, "Target snapshot expired.");
+            var slice = TimeSpan.FromDays(30);
+            try
+            {
+                await Ready.Task.WaitAsync(remaining > slice ? slice : remaining, node.Clock, token).ConfigureAwait(false);
+                return;
+            }
+            catch (TimeoutException) { /* Recheck wall-clock expiry after the timer fires. */ }
+        }
+    }
 
     internal void Start()
     {
@@ -310,9 +383,18 @@ internal sealed class TargetSet(SharpLinkNode node, NodeTargetOptions options, C
                 if (peer != null)
                 {
                     _ready.TryRemove(peer, out _);
-                    try { await peer.DrainAsync().WaitAsync(node.Limits.CallTimeout, node.Clock).ConfigureAwait(false); }
+                    try
+                    {
+                        await peer.DrainAsync().WaitAsync(node.Limits.CallTimeout, node.Clock, _discard.Token)
+                            .ConfigureAwait(false);
+                    }
                     catch (Exception) { peer.Abort(); }
-                    await peer.Completion.ConfigureAwait(false);
+                    try { await peer.Completion.ConfigureAwait(false); }
+                    catch (Exception error)
+                    {
+                        System.Diagnostics.Trace.TraceError("Target peer cleanup failed for {0}: {1}", name, error.GetType().Name);
+                        if (token.IsCancellationRequested) throw;
+                    }
                 }
             }
             if (token.IsCancellationRequested) return;
@@ -322,20 +404,22 @@ internal sealed class TargetSet(SharpLinkNode node, NodeTargetOptions options, C
         }
     }
 
-    internal Retirement Retire()
+    internal Retirement Retire(bool unpublished = false)
     {
+        // Failed candidates have no submitted target work to drain. Abort even
+        // if a half-open peer never answers GoAway and the clock is frozen.
         if (Interlocked.Exchange(ref _retired, 1) == 0) _ = Task.Run(async () =>
         {
             Ready.TrySetCanceled();
             try
             {
-                await _stop.CancelAsync().ConfigureAwait(false);
-                await _workers.ConfigureAwait(false);
+                if (unpublished) _discard.Cancel();
+                await Task.WhenAll(_changes.Append(_workers).Append(_stop.CancelAsync())).ConfigureAwait(false);
                 _drain.Completion.TrySetResult();
             }
             catch (Exception error) { _drain.Completion.TrySetException(error); }
-            finally { _stop.Dispose(); }
+            finally { _stop.Dispose(); _discard.Dispose(); }
         });
-        return new([_drain]);
+        return new([_drain], node.Clock);
     }
 }
