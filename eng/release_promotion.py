@@ -99,12 +99,14 @@ def cells(label):
     if label == "performance":
         return [("v5-paired", "")]
     if label == "soak":
-        return [("generated-abi-dynamic-module-soak", ""),
+        return [("node-24h", ""), ("generated-abi-dynamic-module-soak", ""),
                 ("release-soak", "tcp"), ("release-soak", "sharedmemory")]
     return ([(name, "") for name in ("pack", "allocation-gate", "interop-smoke", "release-summary",
                                      "codec-compatibility / summary", "codec-mobile-evidence / android",
                                      "codec-mobile-evidence / desktop-reference", "codec-mobile-evidence / summary")] +
             [("codec-mobile-evidence / ios-coreclr", "ios-simulator-arm64")] +
+            [("v5-consumers", f"{host}, {tfm}") for host in ("ubuntu-24.04", "windows-2025")
+             for tfm in ("net10.0", "net11.0")] +
             [(job, host) for job, hosts in (
                 ("matrix-build-test", ("ubuntu-latest", "windows-latest", "macos-latest")),
                 ("chaos-smoke", ("ubuntu-latest", "windows-latest", "macos-15")),
@@ -118,6 +120,8 @@ def matrix(label, jobs):
     for name, axis in cells(label):
         def matches(job):
             key, _, axes = job["name"].partition(" (")
+            if name == "v5-consumers":
+                return job["name"] == f"{name} ({axis})"
             return key == name and (not axis or axis in axes.rstrip(")").split(", "))
 
         choices = [j for j in jobs if matches(j)]
@@ -139,6 +143,8 @@ def validate_soak(report, run, attempt, commit):
             and report["seconds"] >= 86400 and report["cycles"] >= 2 and report["sessions"] == 0
             and report["leases"] == 0 and report["lastUnreleased"] is None and report["errors"] == 0
             and report["rotations"] == report["disconnects"] == report["cycles"]
+            and report["callbackDrains"] == report["cycles"] and report["leaseObservations"] > 0
+            and report["confirmedUnsubscribes"] == report["unsubscribes"]
             and min(report["callbacks"], report["unsubscribes"], report["duplex"]) >= report["cycles"]
             and min(report["before"]["rss"], report["after"]["rss"]) > 0, "Missing full continuous RC soak")
 
@@ -171,18 +177,11 @@ def verify_evidence(root, env):
     for label in ("validation", "soak", "performance"):
         attempts[label], jobs = verify_run(receipts, label, env[label.upper() + "_RUN"], commit, version)
         rows.extend(matrix(label, jobs))
-        if label == "soak":
-            continuous = [job["conclusion"] for job in jobs if job["name"] == "node-24h"]
-            require(continuous in (["success"], ["skipped"]), "Unknown continuous soak result")
-            rows.append(dict(run=label, name="node-24h", axis="single process", optional=True,
-                             status="Passed" if continuous == ["success"] else "Skipped",
-                             reason="Optional dedicated runner evidence"))
-            if continuous == ["success"]:
-                validate_soak(read(root / "soak" / "final.json"), env["SOAK_RUN"], attempts["soak"], commit)
     write(root / "matrix.json", rows)
     for row in rows:
         print(row["run"], row["name"], row["axis"], row["status"], row.get("reason", ""))
-    require(all(row["status"] in ("Passed", "Unsupported") or row.get("optional") for row in rows), "Required job did not pass")
+    require(all(row["status"] in ("Passed", "Unsupported") for row in rows), "Required job did not pass")
+    validate_soak(read(root / "soak" / "final.json"), env["SOAK_RUN"], attempts["soak"], commit)
     hosted_soaks(root / "soak", commit)
     review = runpy.run_path(str(HERE / "perf/v5/compare.py"))["review"](root / "performance")
     require(review["candidate"] == commit and review["profile"] == "full" and review["status"] == "Measured"

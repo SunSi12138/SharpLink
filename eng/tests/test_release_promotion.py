@@ -146,7 +146,7 @@ class PromotionTests(unittest.TestCase):
 
     def test_each_matrix_cell_must_be_present_once_and_successful(self):
         for label in ("validation", "soak", "performance"):
-            jobs = [dict(name=f"{name} ({axis}, other)" if axis else name, conclusion="success")
+            jobs = [dict(name=f"{name} ({axis})" if axis else name, conclusion="success")
                     for name, axis in gate["cells"](label)]
 
             def first(rows):
@@ -158,6 +158,17 @@ class PromotionTests(unittest.TestCase):
             for conclusion, expected in (("skipped", "Skipped"), ("failure", "Failed"), ("cancelled", "Failed")):
                 jobs[0]["conclusion"] = conclusion
                 self.assertEqual(first(jobs), expected)
+
+    def test_required_continuous_soak_and_live_consumer_cells(self):
+        self.assertIn(("node-24h", ""), gate["cells"]("soak"))
+        for os in ("ubuntu-24.04", "windows-2025"):
+            for tfm in ("net10.0", "net11.0"):
+                self.assertIn(("v5-consumers", f"{os}, {tfm}"), gate["cells"]("validation"))
+        for label, name in (("soak", "node-24h"), ("validation", "v5-consumers")):
+            rows = gate["matrix"](label, [dict(name=name, conclusion="skipped")])
+            required = [r for r in rows if r["name"] == name]
+            self.assertTrue(required)
+            self.assertTrue(all(r["status"] in ("Missing", "Skipped") and not r.get("optional") for r in required))
 
     def test_repeat_is_empty_and_partial_plan_only_retries_missing_packages(self):
         files = []
@@ -211,10 +222,12 @@ class PromotionTests(unittest.TestCase):
         verify = gate["validate_soak"]
         report = dict(commit=SHA, run="1", attempt="2", status="Passed", mode="single-process", pid=123,
                       seconds=86400, cycles=3, rotations=3, disconnects=3, callbacks=3, unsubscribes=3,
+                      callbackDrains=3, confirmedUnsubscribes=3, leaseObservations=6,
                       duplex=3, errors=0, sessions=0, leases=0, lastUnreleased=None,
                       before=dict(rss=100), after=dict(rss=108))
         verify(report, 1, 2, SHA)
         for change in (dict(seconds=86399), dict(mode="segmented"), dict(disconnects=0), dict(leases=1),
+                       dict(callbackDrains=2), dict(confirmedUnsubscribes=2), dict(leaseObservations=0),
                        dict(lastUnreleased="plugin"), dict(sessions=1), dict(unsubscribes=0), dict(errors=1)):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 verify({**report, **change}, 1, 2, SHA)

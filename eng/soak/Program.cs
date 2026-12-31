@@ -25,8 +25,28 @@ public interface ISoak : IService
 [RpcService]
 public sealed class Probe : ISoak
 {
+    private TaskCompletionSource<int>? _unsubscribed;
+    internal readonly TaskCompletionSource CallbackEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    internal readonly TaskCompletionSource ReleaseCallback = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    internal Task<int> ExpectUnsubscribe()
+    {
+        var expected = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (Interlocked.CompareExchange(ref _unsubscribed, expected, null) != null)
+            throw new Exception("Previous subscription is still active.");
+        return expected.Task;
+    }
+
     /// <inheritdoc />
-    public ValueTask<int> Echo(int id, CancellationToken token) => new(id);
+    public async ValueTask<int> Echo(int id, CancellationToken token)
+    {
+        if (id == int.MinValue)
+        {
+            if (!CallbackEntered.TrySetResult()) throw new Exception("Duplicate drain callback.");
+            await ReleaseCallback.Task.WaitAsync(token);
+        }
+        return id;
+    }
 
     /// <inheritdoc />
     public async IAsyncEnumerable<int> Transform(IAsyncEnumerable<int> input,
@@ -38,14 +58,26 @@ public sealed class Probe : ISoak
     /// <inheritdoc />
     public async IAsyncEnumerable<int> Watch(int first, [EnumeratorCancellation] CancellationToken token)
     {
-        yield return first;
-        await Task.Delay(Timeout.InfiniteTimeSpan, token);
+        var completion = Volatile.Read(ref _unsubscribed) ?? throw new Exception("Unexpected watch.");
+        try
+        {
+            yield return first;
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+        }
+        finally
+        {
+            if (Interlocked.CompareExchange(ref _unsubscribed, null, completion) != completion)
+                throw new Exception("Duplicate subscription exit.");
+            if (token.IsCancellationRequested) completion.SetResult(first);
+            else completion.SetException(new Exception("Watch exited without cancellation."));
+        }
     }
 }
 
 internal static class Program
 {
     private static long _leases, _observations, _callbacks, _duplex, _unsubscribes;
+    private static long _confirmedUnsubscribes, _callbackDrains;
     private static int _cycles, _sequence;
     private static string? _last;
 
@@ -57,7 +89,8 @@ internal static class Program
         using var meter = new MeterListener();
         meter.InstrumentPublished = static (instrument, listener) =>
         {
-            if (instrument.Name == "rpc.active.leases") listener.EnableMeasurementEvents(instrument);
+            if (instrument.Meter == SharpLinkTelemetry.Meter && instrument.Name == "rpc.active.leases")
+                listener.EnableMeasurementEvents(instrument);
         };
         meter.SetMeasurementEventCallback<long>(static (_, delta, _, _) =>
         {
@@ -70,6 +103,7 @@ internal static class Program
         var watch = new Stopwatch();
         var status = "Failed";
         var sessions = -1;
+        string? failure = null;
         try
         {
             await using var server = SharpLinkNode.CreateBuilder().ListenTcp("in", IPAddress.Loopback, 0)
@@ -78,7 +112,8 @@ internal static class Program
             var port = ((IPEndPoint)server.GetLocalEndPoint("in")!).Port;
             await using var caller = SharpLinkNode.CreateBuilder().DialTcp("out", "127.0.0.1", port)
                 .AllowAnonymous("out").Build();
-            await using var callback = await caller.CreateServiceAsync<ISoak>(new Probe(), Expose.On("out"));
+            var current = new Probe();
+            await using var callback = await caller.CreateServiceAsync<ISoak>(current, Expose.On("out"));
             await caller.StartAsync();
             watch.Start();
             while (watch.Elapsed < duration || _cycles < 2)
@@ -86,7 +121,11 @@ internal static class Program
                 var slice = duration < TimeSpan.FromMinutes(2) ? TimeSpan.FromSeconds(3) : TimeSpan.FromMinutes(1);
                 using var timeout = new CancellationTokenSource(slice + TimeSpan.FromSeconds(45));
                 _last = $"plugin/session {_cycles + 1}";
-                var weak = await Exercise(server, caller, slice, timeout.Token).WaitAsync(timeout.Token);
+                var next = new Probe();
+                var weak = await Exercise(server, caller, callback, current, next, slice, timeout.Token)
+                    .WaitAsync(timeout.Token);
+                current = next;
+                _last = $"collectible context rc-plugin-{_cycles}";
                 await Task.Delay(100, timeout.Token);
                 for (var i = 0; weak.IsAlive && i < 20; i++)
                 {
@@ -98,7 +137,10 @@ internal static class Program
                 if (weak.IsAlive) throw new Exception("Collectible plugin was retained.");
                 while (server.Peers.Sessions.Count != 0 || caller.Peers.Sessions.Count != 0 ||
                        Interlocked.Read(ref _leases) != 0)
+                {
+                    _last = $"cycle {_cycles + 1}, sessions {server.Peers.Sessions.Count}/{caller.Peers.Sessions.Count}, leases {Interlocked.Read(ref _leases)}";
                     await Task.Delay(50, timeout.Token);
+                }
                 _last = null;
                 _cycles++;
                 File.AppendAllText(Path.Combine(output, "checkpoints.jsonl"), JsonSerializer.Serialize(new
@@ -106,23 +148,32 @@ internal static class Program
                     seconds = watch.Elapsed.TotalSeconds,
                     cycles = _cycles,
                     callbacks = _callbacks,
+                    callbackDrains = _callbackDrains,
+                    confirmedUnsubscribes = _confirmedUnsubscribes,
+                    duplex = _duplex,
+                    sessions = server.Peers.Sessions.Count + caller.Peers.Sessions.Count,
+                    leases = Interlocked.Read(ref _leases),
                     memory = Memory()
                 }) + "\n");
             }
             watch.Stop();
+            _last = $"callback {callback.RegistrationId}, revision {callback.Revision}";
             await callback.DisposeAsync();
             await caller.StopAsync(TimeSpan.FromSeconds(15));
             await server.StopAsync(TimeSpan.FromSeconds(15));
             sessions = server.Peers.Sessions.Count + caller.Peers.Sessions.Count;
             if (sessions != 0 || _leases != 0 || _observations == 0 ||
+                _callbackDrains != _cycles || _unsubscribes != _confirmedUnsubscribes ||
                 server.State != NodeState.Stopped || caller.State != NodeState.Stopped)
                 throw new Exception("Stop did not reach the idle resource baseline.");
+            _last = null;
             status = "Passed";
         }
         catch (Exception error)
         {
             status = "Failed";
-            _last ??= error.ToString();
+            failure = error.ToString();
+            _last ??= failure;
             throw;
         }
         finally
@@ -141,7 +192,11 @@ internal static class Program
                 rotations = _cycles,
                 disconnects = _cycles,
                 callbacks = _callbacks,
+                callbackDrains = _callbackDrains,
                 unsubscribes = _unsubscribes,
+                confirmedUnsubscribes = _confirmedUnsubscribes,
+                leaseObservations = _observations,
+                failure,
                 duplex = _duplex,
                 errors = status == "Passed" ? 0 : 1,
                 leases = _leases,
@@ -162,8 +217,8 @@ internal static class Program
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static async Task<WeakReference> Exercise(SharpLinkNode server, SharpLinkNode caller, TimeSpan slice,
-        CancellationToken token)
+    private static async Task<WeakReference> Exercise(SharpLinkNode server, SharpLinkNode caller,
+        RpcService<ISoak> registration, Probe current, Probe replacement, TimeSpan slice, CancellationToken token)
     {
         var context = new AssemblyLoadContext("rc-plugin-" + _cycles, isCollectible: true);
         var weak = new WeakReference(context);
@@ -178,7 +233,8 @@ internal static class Program
             var timer = Stopwatch.StartNew();
             do
             {
-                var id = ++_sequence;
+                var id = checked(++_sequence);
+                _last = $"session {peer.SessionId}, operation {id}";
                 var response = forward.Echo(id, token);
                 var callback = reverse.Echo(-id, token);
                 if (await response != id || await callback != -id) throw new Exception("Wrong callback result.");
@@ -190,6 +246,8 @@ internal static class Program
                 }
                 if (next != id + 16) throw new Exception("Dropped or duplicated stream items.");
                 _duplex++;
+                _last = $"session {peer.SessionId}, subscription {id}";
+                var unsubscribed = current.ExpectUnsubscribe();
                 var received = false;
                 await foreach (var item in reverse.Watch(id, token))
                 {
@@ -199,14 +257,47 @@ internal static class Program
                 }
                 if (!received) throw new Exception("Subscription ended before its first item.");
                 _unsubscribes++;
+                if (await unsubscribed.WaitAsync(token) != id) throw new Exception("Wrong subscription exited.");
+                _confirmedUnsubscribes++;
                 await Task.Delay(10, token);
             } while (timer.Elapsed < slice);
+            _last = $"session {peer.SessionId}, callback {registration.RegistrationId}, revision {registration.Revision}";
+            await DrainCallback(reverse, registration, current, replacement, token);
             return weak;
         }
         finally
         {
             context.Unload();
         }
+    }
+
+    private static async Task DrainCallback(ISoak reverse, RpcService<ISoak> registration, Probe current,
+        Probe replacement, CancellationToken token)
+    {
+        // Hold a real inbound callback across publication and verify both sides of the drain barrier.
+        var pending = reverse.Echo(int.MinValue, token).AsTask();
+        ChangeReceipt update;
+        try
+        {
+            if (await Task.WhenAny(pending, current.CallbackEntered.Task).WaitAsync(token) == pending)
+            {
+                await pending;
+                throw new Exception("Callback did not wait for retirement.");
+            }
+            update = await registration.ReplaceServiceAsync(replacement, registration.Revision, token);
+            if (update.Retirement.WhenReleased.IsCompleted || update.Retirement.RemainingCalls < 1)
+                throw new Exception("Callback lease was released during execution.");
+        }
+        finally
+        {
+            current.ReleaseCallback.TrySetResult();
+        }
+        if (await pending.WaitAsync(token) != int.MinValue) throw new Exception("Lost retiring callback.");
+        await update.Retirement.WaitAsync(token);
+        if (!update.Retirement.ReferencesReleased || update.Retirement.RemainingCalls != 0 ||
+            update.Retirement.RemainingStreams != 0)
+            throw new Exception("Retired callback generation still has active leases.");
+        _callbackDrains++;
     }
 
     private static async IAsyncEnumerable<int> Inputs(int first)

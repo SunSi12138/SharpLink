@@ -40,7 +40,8 @@ SharpLink 5.0 的 15 个[生产项目](project-reference-boundaries.md)交付 **
 
 - [包清单](../eng/package_inventory.py)按依赖顺序列出 12 个常规包。[包验证](../eng/verify-packages.sh)核对 12 对文件、版本、提交、各目标依赖、XML、符号和 SDK 生成器资产。常规包目录多出 CLI 或旧版本会导致验证失败。
 - [程序集审计](../eng/verify-public-api.py)将原构建的 26 个库 DLL 和 1 个生成器 DLL 与包内对应文件逐字节核对，记录 24 个包文件的哈希。API 审核分别检查两个目标的公开及受保护成员、友元授权和转发信息。
-- [包消费程序](../test/SharpLink.PackageSmoke/SharpLink.PackageSmoke.csproj)引用所有常规库。[隔离消费检查](../eng/verify-v5-consumers.py)在独立目录和全新包缓存中分别测试 Sdk、SharpLink、SharpLink 与 Sdk 并用、Hosting、Transport.Quic。每个项目都检查生成器只加载一次、依赖闭包和实际生成的契约，应用还执行回环 RPC。普通应用不能被动引入 ASP.NET Core、Emit、QUIC 或 Zstd。
+- [包消费程序](../test/SharpLink.PackageSmoke/SharpLink.PackageSmoke.csproj)引用所有常规库。[隔离消费检查](../eng/verify-v5-consumers.py)在独立目录和全新包缓存中分别测试 Sdk、SharpLink、SharpLink 与 Sdk 并用、Hosting、Interop.JsonRpc、Transport.Quic。每个项目都检查包文件摘要、生成器只加载一次、依赖闭包和实际生成的契约。Hosting 通过 DI 启停并检查节点可见性，网关用 PeerSession 挂载和调用 Schema，QUIC 通过本地测试证书执行真实 UDP 回环调用。Linux 运行前需要安装 libmsquic，Windows 需要支持 QUIC 与 TLS 1.3。普通应用不能被动引入 ASP.NET Core、Emit、QUIC 或 Zstd。
+- [节点消费测量](../eng/measure-v5-consumers.py)以相同 NuGet 包分别发布纯出站、纯入站、双向三种程序。每种程序都做自包含无裁剪和 NativeAOT 发布，记录依赖图、SharpLink 包字节和剔除调试符号的部署体积。两个独立进程通过 TCP 完成一次请求，再用双向程序互连完成一次带反调的请求。首调时间从会话建立后取得代理开始，以发起端收到结果为止。双端记录调用结束时的进程工作集。单次记录仅用于安装与体积分析，RFC-530 的回归判定另行执行。
 - [工具验证](../eng/verify-cli-package.py)单独核对 CLI 归档、安装及契约往返。常规包的 [Trim 和 NativeAOT 检查](../eng/run-packaged-trim-smoke.py)只覆盖各消费程序实际还原并执行的依赖。可选包和动态加载场景需要各自的验证记录。
 
 ## 历史证据

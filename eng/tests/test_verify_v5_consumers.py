@@ -1,0 +1,89 @@
+"""Negative controls for the isolated 5.0 package consumers."""
+
+import base64
+import hashlib
+from pathlib import Path
+import runpy
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ENG = Path(__file__).resolve().parents[1]
+with patch.object(sys, "path", [str(ENG), *sys.path]):
+    CONSUMERS = runpy.run_path(str(ENG / "verify-v5-consumers.py"))
+
+
+class ConsumerTests(unittest.TestCase):
+    version = "5.0.0"
+    framework = "net10.0"
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        self.feed = root / "feed"
+        self.feed.mkdir()
+        self.cache = root / "cache"
+        self.assets = {"libraries": {}, "targets": {self.framework: {}}}
+        self.targets = self.assets["targets"][self.framework]
+        self.references = CONSUMERS["CASES"]["Application"]
+        self.populate()
+
+    def populate(self):
+        for name in CONSUMERS["closure"](self.references):
+            identity = f"{name}/{self.version}"
+            path = self.cache / identity.lower()
+            path.mkdir(parents=True, exist_ok=True)
+            package = f"{name}.{self.version}.nupkg"
+            data = package.encode()
+            (self.feed / package).write_bytes(data)
+            (path / package.lower()).write_bytes(data)
+            self.assets["libraries"][identity] = {
+                "path": identity.lower(),
+                "sha512": base64.b64encode(hashlib.sha512(data).digest()).decode(),
+            }
+            self.targets[identity] = {"type": "package"}
+
+    def check(self):
+        CONSUMERS["verify_assets"](self.assets, self.framework, self.references, self.version, self.feed, self.cache)
+
+    def test_app_does_not_gain_optional_dependencies_or_generator_runtime_assets(self):
+        self.check()
+        for package in ("SharpLink.Transport.Quic", "SharpLink.DynamicClient.Emit", "SharpLink.Compression.Zstd",
+                        "SharpLink.Interop.JsonRpc", "Microsoft.AspNetCore.Http", "ZstdSharp.Port"):
+            with self.subTest(package=package):
+                key = f"{package}/{self.version}"
+                self.targets[key] = {"type": "package"}
+                with self.assertRaises(ValueError):
+                    self.check()
+                del self.targets[key]
+        app = self.targets[f"SharpLink/{self.version}"]
+        for extra in ({"type": "project"}, {"frameworkReferences": ["Microsoft.AspNetCore.App"]},
+                      {"runtime": {"lib/net10.0/SharpLink.Generator.dll": {}}}):
+            with self.subTest(extra=extra), patch.dict(app, extra), self.assertRaises(ValueError):
+                self.check()
+
+    def test_gateway_alone_requires_the_web_framework(self):
+        self.references = CONSUMERS["CASES"]["Gateway"]
+        self.populate()
+        with self.assertRaisesRegex(ValueError, "web framework"):
+            self.check()
+        self.targets[f"SharpLink.Interop.JsonRpc/{self.version}"]["frameworkReferences"] = ["Microsoft.AspNetCore.App"]
+        self.check()
+
+    def test_sdk_only_rejects_application_or_runtime(self):
+        self.references = CONSUMERS["CASES"]["Contracts"]
+        del self.targets[f"SharpLink/{self.version}"]
+        with self.assertRaisesRegex(ValueError, "SharpLink.Runtime"):
+            self.check()
+        del self.targets[f"SharpLink.Runtime/{self.version}"]
+        self.check()
+
+    def test_restored_package_and_assets_digest_both_match_the_candidate(self):
+        item = self.assets["libraries"][f"SharpLink/{self.version}"]
+        with patch.dict(item, sha512="wrong"), self.assertRaisesRegex(ValueError, "Package bytes"):
+            self.check()
+        (self.cache / item["path"] / "sharplink.5.0.0.nupkg").write_bytes(b"stale restore")
+        with self.assertRaisesRegex(ValueError, "Package bytes"):
+            self.check()

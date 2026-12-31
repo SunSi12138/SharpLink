@@ -1,0 +1,93 @@
+using System.Net;
+using SharpLink;
+using SharpLink.Abstractions;
+using SharpLink.Sdk;
+#if HOSTED
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using SharpLink.Hosting;
+#elif QUIC
+using SharpLink.Transport.Quic;
+using SharpLink.Transport.Quic.Tests;
+#elif GATEWAY
+using System.Text.Json;
+using SharpLink.Interop.JsonRpc;
+#endif
+
+if (SharpLinkGeneratedSchemas.Get<IEcho>().IsEmpty)
+    throw new InvalidOperationException("The generated schema is missing.");
+
+#if !CONTRACTS
+using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+var token = timeout.Token;
+#if HOSTED
+var services = new ServiceCollection();
+services.AddSingleton(typeof(ILogger<>), typeof(NullLogger<>));
+services.AddSharpLinkNode("local", builder => builder.ListenTcp("in", IPAddress.Loopback, 0).AllowAnonymous("in"))
+    .AddSharpLinkService<IEcho, Echo>("local", Expose.On("in"));
+await using var provider = services.BuildServiceProvider();
+var accessor = provider.GetRequiredService<ISharpLinkNodeAccessor>();
+var hosted = provider.GetServices<IHostedService>().ToArray();
+if (accessor.TryGetNode("local", out _)) throw new InvalidOperationException("Node visible before startup.");
+foreach (var service in hosted) await service.StartAsync(token);
+var listener = accessor.GetNode("local");
+#else
+#if QUIC
+if (!QuicNodeExtensions.IsSupported)
+    throw new PlatformNotSupportedException("The packaged QUIC test requires native QUIC and TLS 1.3.");
+using var certs = new TestCertificates();
+var builder = SharpLinkNode.CreateBuilder().ListenQuic("in", new IPEndPoint(IPAddress.Loopback, 0), certs.Server);
+#else
+var builder = SharpLinkNode.CreateBuilder().ListenTcp("in", IPAddress.Loopback, 0);
+#if GATEWAY
+builder.AllowDiscovery("in");
+#endif
+#endif
+await using var listener = builder.AllowAnonymous("in").Build();
+await using var local = await listener.CreateServiceAsync<IEcho>(new Echo(), Expose.On("in"), token);
+await listener.StartAsync(token);
+#endif
+
+var endpoint = (IPEndPoint)listener.GetLocalEndPoint("in")!;
+await using var dialer = SharpLinkNode.CreateBuilder()
+#if QUIC
+    .DialQuic("out", endpoint, "localhost", new() { PrivateRoot = certs.Root })
+#else
+    .DialTcp("out", "127.0.0.1", endpoint.Port)
+#endif
+    .AllowAnonymous("out").Build();
+await dialer.StartAsync(token);
+await using (var session = await dialer.OpenSessionAsync("out", token))
+{
+    if (await session.GetProxy<IEcho>().EchoAsync(42, token) != 42)
+        throw new InvalidOperationException("The generated proxy returned the wrong value.");
+#if GATEWAY
+    await using var gateway = new JsonRpcBridgeDispatcher();
+    await gateway.MountSchemasAsync(session, [typeof(IEcho).FullName!], token);
+    var reply = await gateway.HandleMessageAsync(
+        """{"jsonrpc":"2.0","id":7,"method":"IEcho.EchoAsync","params":[19]}"""u8.ToArray(), token);
+    using var json = JsonDocument.Parse(reply ?? throw new InvalidOperationException("No gateway reply."));
+    if (json.RootElement.GetProperty("result").GetInt32() != 19)
+        throw new InvalidOperationException("The mounted service returned the wrong value.");
+#endif
+}
+#if HOSTED
+foreach (var service in hosted.Reverse()) await service.StopAsync(token);
+if (accessor.TryGetNode("local", out _)) throw new InvalidOperationException("Stopped node still visible.");
+#endif
+
+[RpcService]
+public sealed class Echo : IEcho
+{
+    public ValueTask<int> EchoAsync(int value, CancellationToken cancellationToken)
+        => ValueTask.FromResult(value);
+}
+#endif
+
+[RpcContract, SharpLinkDiscoverable]
+public interface IEcho : IService
+{
+    ValueTask<int> EchoAsync(int value, CancellationToken cancellationToken);
+}
