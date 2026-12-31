@@ -28,7 +28,40 @@ public sealed partial class JsonRpcBridgeDispatcher
         private volatile StreamLimits? _limits;
         private readonly ConcurrentDictionary<string, IncomingCall> _uploads = new(StringComparer.Ordinal);
         private long _highestDialerCall;
-        private long _bufferedBytes;
+        private readonly ByteBudget _streamBytes = new();
+        internal long BufferedStreamBytes => Interlocked.Read(ref _streamBytes.Held);
+
+        private sealed class ByteBudget
+        {
+            internal long Held;
+        }
+
+        // A completed callback can still have an ordered prefix queued for its
+        // reader. Do not make the session root those buffers after retirement.
+        // The finalizer owns only counters, never a session, channel or callback.
+        private sealed class SlotCharge(ByteBudget budget)
+        {
+            private long _bytes;
+
+            internal bool TryAdd(int size, int limit)
+            {
+                if (Interlocked.Add(ref budget.Held, size) > limit)
+                {
+                    Interlocked.Add(ref budget.Held, -size);
+                    return false;
+                }
+                Interlocked.Add(ref _bytes, size);
+                return true;
+            }
+
+            internal void Release(int size)
+            {
+                Interlocked.Add(ref _bytes, -size);
+                Interlocked.Add(ref budget.Held, -size);
+            }
+
+            ~SlotCharge() => Interlocked.Add(ref budget.Held, -Interlocked.Exchange(ref _bytes, 0));
+        }
         internal bool NegotiatedStreams => _limits is not null;
 
         private byte[] Negotiate(JsonElement id, JsonElement parameters)
@@ -141,6 +174,7 @@ public sealed partial class JsonRpcBridgeDispatcher
         // counter is distinct from channel capacity because a read may precede credit publication.
         private sealed class ReceiveSlot(Session session, StreamLimits limits, Func<string> call, string slot)
         {
+            private readonly SlotCharge _charge = new(session._streamBytes);
             private readonly Channel<ReadOnlyMemory<byte>> _queue =
                 Channel.CreateBounded<ReadOnlyMemory<byte>>(limits.Window);
             private int _credit = limits.Window;
@@ -164,9 +198,11 @@ public sealed partial class JsonRpcBridgeDispatcher
                         _queue.Writer.TryComplete();
                         return;
                     }
-                    if (method != "$/stream/item" || _credit <= 0 ||
-                        !parameters.TryGetProperty("data", out var data) || !nullable && data.ValueKind == JsonValueKind.Null)
+                    if (method != "$/stream/item" || !parameters.TryGetProperty("data", out var data))
                         throw Invalid();
+                    if (_credit <= 0) throw slot == "$out" ? Limit() : Invalid();
+                    if (!nullable && data.ValueKind == JsonValueKind.Null)
+                        throw slot == "$out" ? UnexpectedNullResponse() : Invalid();
                     RequireNumber(parameters, "seq", Count);
                     var utf8 = Encoding.UTF8.GetBytes(data.GetRawText());
                     if (utf8.Length > limits.ItemBytes) throw Limit();
@@ -181,10 +217,10 @@ public sealed partial class JsonRpcBridgeDispatcher
                         throw Invalid();
                     }
                     var size = buffer.WrittenCount;
-                    if (Interlocked.Add(ref session._bufferedBytes, size) > session.Options.MaxBufferedStreamBytes ||
-                        !_queue.Writer.TryWrite(buffer.WrittenSpan.ToArray()))
+                    if (!_charge.TryAdd(size, session.Options.MaxBufferedStreamBytes)) throw Limit();
+                    if (!_queue.Writer.TryWrite(buffer.WrittenSpan.ToArray()))
                     {
-                        Interlocked.Add(ref session._bufferedBytes, -size);
+                        _charge.Release(size);
                         throw Limit();
                     }
                     --_credit;
@@ -199,7 +235,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                 using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, reader);
                 await foreach (var bytes in _queue.Reader.ReadAllAsync(linked.Token).ConfigureAwait(false))
                 {
-                    Interlocked.Add(ref session._bufferedBytes, -bytes.Length);
+                    _charge.Release(bytes.Length);
                     linked.Token.ThrowIfCancellationRequested();
                     var item = codec.Deserialize(new ReadOnlySequence<byte>(bytes));
                     if (!nullable && item is null) throw Invalid();
@@ -225,7 +261,10 @@ public sealed partial class JsonRpcBridgeDispatcher
                     _closed = true;
                     _queue.Writer.TryComplete();
                     if (discard)
-                        while (_queue.Reader.TryRead(out var bytes)) Interlocked.Add(ref session._bufferedBytes, -bytes.Length);
+                    {
+                        while (_queue.Reader.TryRead(out var bytes)) _charge.Release(bytes.Length);
+                        GC.SuppressFinalize(_charge);
+                    }
                 }
             }
         }
@@ -260,7 +299,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                     _inputs[field.Slot] = new ReceiveSlot(session, limits, () => name, field.Name);
                 if (route.HasOutput)
                 {
-                    Output = new OutputStream(call, name, session.Options, route, session, session._inputEnded,
+                    Output = new OutputStream(name, session.Options, route, session, session._inputEnded,
                         limits, outputCredit);
                     call.Credit = Output.Credit;
                 }

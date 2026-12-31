@@ -58,12 +58,11 @@ public sealed partial class JsonRpcBridgeDispatcher
 {
     internal sealed partial class Session
     {
-        private sealed class Callback(RpcDeadline deadline, CancellationToken cancellation, ReverseStream? stream = null,
+        private sealed class Callback(RpcDeadline deadline, CancellationToken cancellation,
             OutgoingCall? outgoing = null)
             : IDisposable
         {
             internal TaskCompletionSource<JsonElement> Reply { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            internal ReverseStream? Stream => stream;
             internal OutgoingCall? Outgoing => outgoing;
 
             // Decide on arrival. The writer can still be flushing when a reply
@@ -115,7 +114,6 @@ public sealed partial class JsonRpcBridgeDispatcher
             }
             finally
             {
-                _writingCancellation = null;
                 _sendGate.Release();
             }
         }
@@ -153,39 +151,40 @@ public sealed partial class JsonRpcBridgeDispatcher
             }
         }
 
-        private bool TryCompleteCallback(JsonElement id, JsonElement request, out string? cancelStream)
+        private async ValueTask CancelCallbackAsync(string id)
         {
-            cancelStream = null;
+            try
+            {
+                await SendAsync(default, _closed, () =>
+                {
+                    if (!_pending.TryRemove(id, out _)) return default;
+                    return Message(Math.Max(ErrorCapacity, Options.MaxJsonPayloadBytes), default, writer =>
+                    {
+                        writer.WriteString("method", "$/cancelRequest");
+                        writer.WriteStartObject("params");
+                        writer.WriteString("id", id);
+                        writer.WriteEndObject();
+                    });
+                }).ConfigureAwait(false);
+            }
+            catch (Exception) when (_closed.IsCancellationRequested) { }
+        }
+
+        private bool TryCompleteCallback(JsonElement id, JsonElement request)
+        {
             if (id.ValueKind != JsonValueKind.String || id.GetString() is not { } key ||
                 !key.StartsWith("s:", StringComparison.Ordinal)) return false;
+            if (!_pending.TryRemove(key, out var pending) || !pending.CanReceive) return true;
             var success = request.TryGetProperty("result", out var result);
             var failed = request.TryGetProperty("error", out var error);
-            lock (_peerGate)
+            if (success && !failed && pending.Outgoing is { } outgoing) outgoing.Reply(result);
+            else if (success && !failed) pending.Reply.TrySetResult(result.Clone());
+            else
             {
-                if (!_pending.TryRemove(key, out var pending))
-                {
-                    // A cancelled opening still owns its ID for one reply. Do not let
-                    // unsolicited, duplicate or malformed ACKs target another stream.
-                    if (_openings is not null && _openings.Remove(key, out var expiry) &&
-                        expiry.HasValue && !expiry.IsExpired(TimeProvider.System) && success && !failed &&
-                        ReadStreamId(result) is { } streamId && !_incoming!.ContainsKey(streamId))
-                        cancelStream = streamId;
-                    return true;
-                }
-                if (pending.Stream is not null) _openings!.Remove(key);
-                // A late ACK still identifies the stream to cancel. Keep its
-                // route until cancellation is serialized with the writer, but
-                // never accept late items, terminal values or errors.
-                if (success && !failed && pending.Stream is { } stream)
-                    stream.Open(result, pending);
-                else if (pending.CanReceive)
-                {
-                    if (success && !failed && pending.Outgoing is { } outgoing) outgoing.Reply(result);
-                    else if (success && !failed) pending.Reply.TrySetResult(result.Clone());
-                    else pending.Reply.TrySetException(!success && failed ? CallbackError(error) : InvalidReply());
-                }
-                return true;
+                pending.Outgoing?.Output?.Close(discard: false);
+                pending.Reply.TrySetException(!success && failed ? CallbackError(error) : InvalidReply());
             }
+            return true;
         }
 
         private static SharpLinkException InvalidReply()

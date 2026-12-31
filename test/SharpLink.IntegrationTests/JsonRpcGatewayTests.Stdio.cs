@@ -19,18 +19,26 @@ public sealed partial class JsonRpcGatewayTests
         gateway.RegisterService<IJsonGateway>(new JsonGateway());
         gateway.RegisterService<IJsonResponses>(new NullResponses());
         var request = failed
-            ? """{"jsonrpc":"2.0","id":7,"method":"IJsonResponses.RequiredItemsAsync"}"""
-            : """{"jsonrpc":"2.0","id":7,"method":"IJsonGateway.RangeAsync","params":[1]}""";
-        using var output = new PausedFrameOutput(3);
-        using var input = new FollowTerminalInput(request, output);
+            ? """{"jsonrpc":"2.0","id":7,"method":"IJsonResponses.RequiredItemsAsync","_meta":{"streams":{"version":1,"call":"d:1","inputs":[],"outputCredit":1}}}"""
+            : OpenRange(7, 1, 1);
+        var terminalIndex = failed ? 3 : 4;
+        using var output = new PausedFrameOutput(terminalIndex + 1);
+        using var input = new FollowTerminalInput(FlowCapabilities + "\n" + request, output);
         await gateway.RunStdioAsync(input, output, cancellationToken: guard.Token);
 
         var frames = Encoding.UTF8.GetString(output.ToArray()).Split('\n', StringSplitOptions.RemoveEmptyEntries)
             .Select(line => Parse(Encoding.UTF8.GetBytes(line))).ToArray();
-        Check(frames.Length == 5 && frames[2].GetProperty("method").ValueEquals("$/stream/complete"));
-        var terminal = frames[2].GetProperty("params");
-        Check(terminal.GetProperty("count").GetInt32() == 1 && terminal.TryGetProperty("error", out _) == failed);
-        var replies = frames.Skip(3).ToDictionary(frame => frame.GetProperty("id").GetInt32());
+        Check(frames.Length == terminalIndex + 3);
+        CheckOutputCapabilities(frames[0]);
+        CheckAcceptedOutput(frames[1], "d:1");
+        Check(OutputParams(frames[2], "item", "d:1").GetProperty("seq").GetInt32() == 0);
+        if (failed) Check(frames[3].GetProperty("id").GetInt32() == 7 && Error(frames[3]) != 0);
+        else
+        {
+            Check(OutputParams(frames[3], "complete", "d:1").GetProperty("count").GetInt32() == 1);
+            CheckOutputResult(frames[4], 7, "d:1", 1);
+        }
+        var replies = frames.Skip(terminalIndex + 1).ToDictionary(frame => frame.GetProperty("id").GetInt32());
         Check(Error(replies[8]) == -32001);
         Check(replies[1].GetProperty("result").GetInt32() == 42);
     }

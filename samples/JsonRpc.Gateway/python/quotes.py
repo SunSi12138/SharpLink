@@ -50,11 +50,22 @@ def answer(ws, message, value):
     ws.send({"jsonrpc": "2.0", "id": message["id"], "result": value})
 
 
-def check_stream_and_callback(ws, discount):
-    stream = call(ws, "IQuotes.WatchAsync", {"start": 110, "count": 3}, 10)["streamId"]
+def watch(peer, params, call_id):
+    descriptor = peer.stream_descriptor()
+    ws = peer.transport
+    ws.send(dict(request("IQuotes.WatchAsync", params, call_id), _meta=dict(streams=descriptor)))
+    stream = descriptor["call"]
+    accepted = ws.receive()
+    require(accepted == request("$/stream/accepted", {"call": stream, "inputCredit": {}}), accepted)
+    return stream
+
+
+def check_stream_and_callback(peer, discount):
+    ws = peer.transport
+    stream = watch(peer, {"start": 110, "count": 3}, 10)
     for seq in range(3):
         item = ws.receive()
-        require(item == request("$/stream/item", {"streamId": stream, "seq": seq, "data": 110 + seq}), item)
+        require(item == request("$/stream/item", {"call": stream, "slot": "$out", "seq": seq, "data": 110 + seq}), item)
         if seq == 0:
             # No more credit yet. Leave both admission slots occupied until the HTTP probe returns.
             ws.send(request("IQuotes.DiscountAsync", [750], 11))
@@ -64,20 +75,20 @@ def check_stream_and_callback(ws, discount):
             answer(ws, reverse, discount(reverse["params"]["subtotal"]))
             require(result(ws.receive(), 11) == 375, "Wrong callback result")
         if seq < 2:
-            ws.send(request("$/stream/credit", {"streamId": stream, "credit": 1}))
+            ws.send(request("$/stream/credit", {"call": stream, "slot": "$out", "credit": 1}))
     complete = ws.receive()
-    require(complete == request("$/stream/complete", {"streamId": stream, "count": 3}), complete)
+    require(complete == request("$/stream/complete", {"call": stream, "slot": "$out", "count": 3}), complete)
+
+    require(result(ws.receive(), 10) == {"call": stream, "count": 3}, "Wrong stream result")
 
 
-def check_cancellation(ws):
-    stream = call(ws, "IQuotes.WatchAsync", [200, 10], 20)["streamId"]
-    require(ws.receive() == request("$/stream/item", {"streamId": stream, "seq": 0, "data": 200}),
+def check_cancellation(peer):
+    ws = peer.transport
+    stream = watch(peer, [200, 10], 20)
+    require(ws.receive() == request("$/stream/item", {"call": stream, "slot": "$out", "seq": 0, "data": 200}),
             "Missing first quote")
-    ws.send(request("$/stream/cancel", {"streamId": stream}))
-    terminal = ws.receive()
-    params = terminal["params"]
-    require(terminal["method"] == "$/stream/complete" and params["streamId"] == stream
-            and params["count"] == 1 and params["error"]["code"] == -32001, terminal)
+    ws.send(request("$/stream/cancel", {"call": stream}))
+    error(ws.receive(), 20, -32001, "Cancelled")
 
     ws.send(request("IQuotes.WaitAsync", [], 21))
     answer(ws, callback(ws, "Client.Ready"), True)

@@ -68,23 +68,23 @@ public sealed partial class JsonRpcGatewayTests
             {"jsonrpc":"2.0","id":3,"method":"IHub.ReportAsync",
              "_meta":{"timeoutMs":10000,"X-SharpLink-Meta-batch":"web","subject":"forged","sessionId":"other"}}
             """;
+        await NegotiateOutputAsync(second, ct);
         await SendAsync(second, report, ct);
         var callback = await ReceiveAsync(second, ct);
         Check(callback.GetProperty("method").ValueEquals("ISensor.ReadAsync"));
         var meta = callback.GetProperty("_meta");
-        Check(meta.GetProperty("timeoutMs").GetInt32() is > 0 and <= 10000 && meta.EnumerateObject().Count() == 1);
-        var id = CallbackId(callback);
+        Check(meta.GetProperty("timeoutMs").GetInt32() is > 0 and <= 10000 && meta.EnumerateObject().Count() == 2);
+        var output = ReadReverseOutput(callback);
         // A forged reply from a different socket, even with the same subject, cannot win.
-        await ReplyAsync(first, id, "42", ct);
+        await ReplyAsync(first, output.Id, "42", ct);
+        await SendAsync(first, "[" + output.Accepted + "," + output.Item(0, "999") + "]", ct);
         await SendAsync(first, """{"jsonrpc":"2.0","id":4,"method":"sharplink.schema.list"}""", ct);
         Check((await ReceiveAsync(first, ct)).GetProperty("id").GetInt32() == 4);
-        await SendAsync(second, "[" + StreamAck(id) + "," + StreamItem(0, 8) + "]", ct);
-        var credit = await ReceiveAsync(second, ct);
-        Check(credit.GetProperty("method").ValueEquals("$/stream/credit"));
-        Check(credit.GetProperty("params").GetProperty("credit").GetInt32() == 1);
-        await SendAsync(second, StreamItem(1, 9), ct);
-        Check((await ReceiveAsync(second, ct)).GetProperty("method").ValueEquals("$/stream/credit"));
-        await SendAsync(second, """{"jsonrpc":"2.0","method":"$/stream/complete","params":{"streamId":"r","count":2}}""", ct);
+        await SendAsync(second, "[" + output.Accepted + "," + output.Item(0, "8") + "]", ct);
+        output.CheckCredit(await ReceiveAsync(second, ct));
+        await SendAsync(second, output.Item(1, "9"), ct);
+        output.CheckCredit(await ReceiveAsync(second, ct));
+        await SendAsync(second, output.Finish(2), ct);
         Check((await ReceiveAsync(second, ct)).GetProperty("result").GetString() == "device web 8,9");
 
         await first.CloseAsync(WebSocketCloseStatus.NormalClosure, null, ct);
@@ -172,36 +172,43 @@ public sealed partial class JsonRpcGatewayTests
         await socket.ConnectAsync(PeerAddress(app), ct);
         var peer = await ConnectedAsync(gateway, ct);
         var proxy = peer.GetProxy<IJsonGateway>();
+        await NegotiateOutputAsync(socket, ct);
         await using (var stream = proxy.RangeAsync(2, ct).GetAsyncEnumerator(ct))
         {
             var next = stream.MoveNextAsync().AsTask();
-            var id = CallbackId(await ReceiveAsync(socket, ct));
-            await SendAsync(socket, "[" + StreamAck(id) + "," + StreamItem(0, 42) + "]", ct);
+            var output = ReadReverseOutput(await ReceiveAsync(socket, ct));
+            await SendAsync(socket, "[" + output.Accepted + "," + output.Item(0, "42") + "]", ct);
             Check(await next.WaitAsync(ct) && stream.Current == 42);
-            await SendAsync(socket, StreamItem(1, 43), ct);
+            await SendAsync(socket, output.Item(1, "43"), ct);
             // A subsequent request acts as a barrier while the consumer still holds the first item.
             await SendAsync(socket, Add, ct);
-            Check(Error(await ReceiveAsync(socket, ct)) == -32601);
+            var first = await ReceiveAsync(socket, ct);
+            var second = await ReceiveAsync(socket, ct);
+            // The notification failure and the independent unary reply can race on the writer.
+            bool cancelledFirst = first.TryGetProperty("method", out _);
+            output.CheckCancel(cancelledFirst ? first : second);
+            Check(Error(cancelledFirst ? second : first) == -32601);
             await PeerFailureAsync(stream.MoveNextAsync().AsTask(), SharpLinkErrorCode.ResourceExhausted, ct);
         }
 
+        ReverseOutput abandoned;
         await using (var stream = proxy.RangeAsync(10, ct).GetAsyncEnumerator(ct))
         {
             var next = stream.MoveNextAsync().AsTask();
-            var id = CallbackId(await ReceiveAsync(socket, ct));
-            await SendAsync(socket, "[" + StreamAck(id) + "," + StreamItem(0, 11) + "]", ct);
+            abandoned = ReadReverseOutput(await ReceiveAsync(socket, ct));
+            await SendAsync(socket, "[" + abandoned.Accepted + "," + abandoned.Item(0, "11") + "]", ct);
             Check(await next.WaitAsync(ct) && stream.Current == 11);
         }
-        Check((await ReceiveAsync(socket, ct)).GetProperty("method").ValueEquals("$/stream/cancel"));
+        abandoned.CheckCancel(await ReceiveAsync(socket, ct));
 
         await using (var stream = proxy.RangeAsync(10, ct).GetAsyncEnumerator(ct))
         {
             var next = stream.MoveNextAsync().AsTask();
-            var id = CallbackId(await ReceiveAsync(socket, ct));
-            await SendAsync(socket, StreamAck(id), ct);
-            await SendAsync(socket, """
-                {"jsonrpc":"2.0","method":"$/stream/complete","params":{"streamId":"r","count":0,
-                "error":{"code":-32007,"message":"private","data":{"code":"PermissionDenied","detailCode":12}}}}
+            var output = ReadReverseOutput(await ReceiveAsync(socket, ct));
+            await SendAsync(socket, output.Accepted, ct);
+            await SendAsync(socket, $$$$"""
+                {"jsonrpc":"2.0","id":"{{{{output.Id}}}}","error":{"code":-32007,"message":"private",
+                "data":{"code":"PermissionDenied","detailCode":12}}}
                 """, ct);
             var error = await PeerFailureAsync(next, SharpLinkErrorCode.PermissionDenied, ct);
             Check(error.DetailCode == 12 && !error.Message.Contains("private", StringComparison.Ordinal));
@@ -273,13 +280,18 @@ public sealed partial class JsonRpcGatewayTests
         await ReplyAsync(socket, CallbackId(request), "42", ct);
         Check((await ReceiveAsync(socket, ct)).GetProperty("result").GetInt32() == 42);
 
-        await SendAsync(socket, """{"jsonrpc":"2.0","id":2,"method":"IJsonGateway.RangeAsync","params":[3]}""", ct);
-        var stream = (await ReceiveAsync(socket, ct)).GetProperty("result").GetProperty("streamId").GetString();
-        Check((await ReceiveAsync(socket, ct)).GetProperty("method").ValueEquals("$/stream/item"));
+        await NegotiateOutputAsync(socket, ct);
+        await SendAsync(socket, """
+            {"jsonrpc":"2.0","id":2,"method":"IJsonGateway.RangeAsync","params":[3],
+                "_meta":{"streams":{"version":1,"call":"d:1","inputs":[],"outputCredit":1}}}
+            """, ct);
+        CheckAcceptedOutput(await ReceiveAsync(socket, ct), "d:1");
+        Check(OutputParams(await ReceiveAsync(socket, ct), "item", "d:1").GetProperty("seq").GetInt32() == 0);
         await using (var reverse = proxy.RangeAsync(1, ct).GetAsyncEnumerator(ct))
             await PeerFailureAsync(reverse.MoveNextAsync().AsTask(), SharpLinkErrorCode.ResourceExhausted, ct);
-        await SendAsync(socket, $$$"""{"jsonrpc":"2.0","method":"$/stream/cancel","params":{"streamId":"{{{stream}}}"}}""", ct);
-        Check((await ReceiveAsync(socket, ct)).GetProperty("method").ValueEquals("$/stream/complete"));
+        await SendAsync(socket, """{"jsonrpc":"2.0","method":"$/stream/cancel","params":{"call":"d:1"}}""", ct);
+        var terminal = await ReceiveAsync(socket, ct);
+        Check(terminal.GetProperty("id").GetInt32() == 2 && Error(terminal) == -32001);
         await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, ct);
     }
 
@@ -299,10 +311,12 @@ public sealed partial class JsonRpcGatewayTests
         });
 
         await session.RunAsync(DriveAsync, guard.Token);
-        Check(frames.Count == 2 && gateway.Peers.ActiveSessionCount == 0);
+        Check(frames.Count == 3 && gateway.Peers.ActiveSessionCount == 0);
+        ReadReverseOutput(frames[0]).CheckCancel(frames[2]);
 
         async ValueTask<byte[]?> DriveAsync(CancellationToken token)
         {
+            await NegotiateOutputAsync(session, token);
             var proxy = (await ConnectedAsync(gateway, token)).GetProxy<ISensor>();
             var clock = new SharpLink.UnitTests.Runtime.ManualTimeProvider();
             var parent = new SharpLinkParentDeadline(RpcDeadline.Create(TimeSpan.FromSeconds(1), clock), clock);
@@ -314,8 +328,9 @@ public sealed partial class JsonRpcGatewayTests
 
             await using var active = proxy.ReadAsync(token).GetAsyncEnumerator(token);
             var first = active.MoveNextAsync().AsTask();
-            var ack = StreamAck(CallbackId(frames.Single()));
-            await session.DispatchAsync(Encoding.UTF8.GetBytes("[" + ack + "," + StreamItem(0, 3) + "]"), token);
+            var output = ReadReverseOutput(frames.Single());
+            var batch = "[" + output.Accepted + "," + output.Item(0, "3") + "]";
+            Check(await session.DispatchAsync(Encoding.UTF8.GetBytes(batch), token) is null);
             Check(await first.WaitAsync(token) && active.Current == 3);
             var blocked = session.SendAsync("{}"u8.ToArray(), token).AsTask();
             Task<bool> next;
@@ -323,7 +338,7 @@ public sealed partial class JsonRpcGatewayTests
             {
                 next = active.MoveNextAsync().AsTask();
                 Check(!blocked.IsCompleted && !next.IsCompleted && frames.Count == 2);
-                await session.DispatchAsync(Encoding.UTF8.GetBytes(StreamItem(1, 4)), token);
+                Check(await session.DispatchAsync(Encoding.UTF8.GetBytes(output.Item(1, "4")), token) is null);
             }
             finally { resume.TrySetResult(); }
             await blocked.WaitAsync(token);
@@ -385,9 +400,87 @@ public sealed partial class JsonRpcGatewayTests
     private static Task ReplyAsync(ClientWebSocket socket, string id, string result, CancellationToken ct)
         => SendAsync(socket, $$"""{"jsonrpc":"2.0","id":"{{id}}","result":{{result}} }""", ct);
 
-    private static string StreamAck(string id)
-        => $$$"""{"jsonrpc":"2.0","id":"{{{id}}}","result":{"streamId":"r"}}""";
+    private static async Task NegotiateOutputAsync(ClientWebSocket socket, CancellationToken ct)
+    {
+        await SendAsync(socket, FlowCapabilities, ct);
+        CheckOutputCapabilities(await ReceiveAsync(socket, ct));
+    }
 
-    private static string StreamItem(int sequence, int value)
-        => $$$"""{"jsonrpc":"2.0","method":"$/stream/item","params":{"streamId":"r","seq":{{{sequence}}},"data":{{{value}}} }}""";
+    private static async Task NegotiateOutputAsync(JsonRpcBridgeDispatcher.Session session, CancellationToken ct)
+    {
+        var bytes = await session.DispatchAsync(Encoding.UTF8.GetBytes(FlowCapabilities), ct);
+        CheckOutputCapabilities(Parse(bytes!));
+    }
+
+    private static void CheckOutputCapabilities(JsonElement frame)
+    {
+        Check(frame.GetProperty("id").GetInt32() == 16);
+        var limits = frame.GetProperty("result");
+        var extensions = limits.GetProperty("extensions");
+        Check(extensions.GetArrayLength() == 1 && extensions[0].ValueEquals("streams/1"));
+        Check(limits.GetProperty("window").GetInt32() == 1 &&
+            limits.GetProperty("maxActiveStreams").GetInt32() is > 0 and <= 4 &&
+            limits.GetProperty("maxItemBytes").GetInt32() is > 0 and <= 4096);
+    }
+
+    private static void CheckAcceptedOutput(JsonElement frame, string call)
+    {
+        Check(!frame.TryGetProperty("id", out _) && frame.GetProperty("method").ValueEquals("$/stream/accepted"));
+        var parameters = frame.GetProperty("params");
+        Check(parameters.GetProperty("call").ValueEquals(call) &&
+            !parameters.GetProperty("inputCredit").EnumerateObject().Any());
+    }
+
+    private static JsonElement OutputParams(JsonElement frame, string action, string call)
+    {
+        Check(!frame.TryGetProperty("id", out _) && frame.GetProperty("method").ValueEquals("$/stream/" + action));
+        var parameters = frame.GetProperty("params");
+        Check(parameters.GetProperty("call").ValueEquals(call) && parameters.GetProperty("slot").ValueEquals("$out"));
+        return parameters;
+    }
+
+    private static void CheckOutputResult(JsonElement frame, int id, string call, int count)
+    {
+        Check(frame.GetProperty("id").GetInt32() == id && !frame.TryGetProperty("error", out _));
+        var result = frame.GetProperty("result");
+        Check(result.GetProperty("call").ValueEquals(call) && result.GetProperty("count").GetInt32() == count);
+    }
+
+    private static ReverseOutput ReadReverseOutput(JsonElement request)
+    {
+        var id = CallbackId(request);
+        var descriptor = request.GetProperty("_meta").GetProperty("streams");
+        var call = descriptor.GetProperty("call").GetString()!;
+        Check(call.StartsWith("l:", StringComparison.Ordinal) && call.Length > 2 && call[2] != '0' &&
+            long.TryParse(call.AsSpan(2), System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out var ordinal) && ordinal > 0);
+        Check(descriptor.GetProperty("version").GetInt32() == 1 &&
+            descriptor.GetProperty("inputs").GetArrayLength() == 0 &&
+            descriptor.GetProperty("outputCredit").GetInt32() == 1);
+        return new(id, call);
+    }
+
+    private readonly record struct ReverseOutput(string Id, string Call)
+    {
+        internal string Accepted
+            => $$$"""{"jsonrpc":"2.0","method":"$/stream/accepted","params":{"call":"{{{Call}}}","inputCredit":{} }}""";
+
+        internal string Item(int seq, string data)
+            => $$$"""{"jsonrpc":"2.0","method":"$/stream/item","params":{"call":"{{{Call}}}","slot":"$out","seq":{{{seq}}},"data":{{{data}}} }}""";
+
+        internal string Complete(int count)
+            => $$$"""{"jsonrpc":"2.0","method":"$/stream/complete","params":{"call":"{{{Call}}}","slot":"$out","count":{{{count}}} }}""";
+
+        internal string Result(int count)
+            => $$$"""{"jsonrpc":"2.0","id":"{{{Id}}}","result":{"call":"{{{Call}}}","count":{{{count}}} }}""";
+
+        internal string Finish(int count) => "[" + Complete(count) + "," + Result(count) + "]";
+
+        internal void CheckCredit(JsonElement frame)
+            => Check(OutputParams(frame, "credit", Call).GetProperty("credit").GetInt32() == 1);
+
+        internal void CheckCancel(JsonElement frame)
+            => Check(frame.GetProperty("method").ValueEquals("$/cancelRequest") &&
+                frame.GetProperty("params").GetProperty("id").ValueEquals(Id));
+    }
 }

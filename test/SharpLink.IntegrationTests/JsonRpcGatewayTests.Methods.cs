@@ -98,7 +98,7 @@ public sealed partial class JsonRpcGatewayTests
                     : SharpLinkAuthenticationResult.Reject())),
             CanDiscover = static (identity, name) => identity?.Subject == "viewer" && name == contract,
             Authorize = static (identity, method) => identity?.Subject == "viewer" &&
-                (method == "sharplink.schema.methods" || method == contract + ".AddAsync" ||
+                (method is "sharplink.schema.methods" or "sharplink.capabilities" || method == contract + ".AddAsync" ||
                  method == contract + ".RangeAsync")
         });
         await gateway.MountSchemasAsync(client, [contract], ct);
@@ -117,6 +117,10 @@ public sealed partial class JsonRpcGatewayTests
 
         using var socket = CreateSocket();
         await socket.ConnectAsync(new UriBuilder(address) { Scheme = "ws", Path = "/rpc/ws" }.Uri, ct);
+        await SendAsync(socket, query, ct);
+        var before = (await ReceiveAsync(socket, ct)).GetProperty("result");
+        Check(before.GetArrayLength() == 1 && before[0].ValueEquals(contract + ".AddAsync"));
+        await NegotiateOutputAsync(socket, ct);
         await SendAsync(socket, query, ct);
         var methods = (await ReceiveAsync(socket, ct)).GetProperty("result");
         Check(methods.GetArrayLength() == 2 && methods[0].ValueEquals(contract + ".AddAsync") &&

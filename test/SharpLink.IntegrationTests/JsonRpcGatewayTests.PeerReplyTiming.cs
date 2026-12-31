@@ -47,6 +47,7 @@ public sealed partial class JsonRpcGatewayTests
 
         async ValueTask<byte[]?> DriveAsync(CancellationToken token)
         {
+            if (stream) await NegotiateOutputAsync(session, token);
             var proxy = (await ConnectedAsync(gateway, token)).GetProxy<IJsonTimedReplies>();
             using var call = CancellationTokenSource.CreateLinkedTokenSource(token);
             using var consumer = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -58,10 +59,10 @@ public sealed partial class JsonRpcGatewayTests
             {
                 var request = await published.Task.WaitAsync(token);
                 var id = CallbackId(request);
-                var ack = StreamAck(id);
+                var output = stream ? ReadReverseOutput(request) : default;
                 if (separateWrite)
                 {
-                    Check(await session.DispatchAsync(Encoding.UTF8.GetBytes(ack), token) is null);
+                    Check(await session.DispatchAsync(Encoding.UTF8.GetBytes(output.Accepted), token) is null);
                     blocked = session.SendAsync("{}"u8.ToArray(), token).AsTask();
                     Check(!blocked.IsCompleted);
                 }
@@ -70,9 +71,9 @@ public sealed partial class JsonRpcGatewayTests
                 if (order is PeerReplyOrder.ExpireFirst or PeerReplyOrder.ExpireAfterAck)
                     await ElapseAsync(request, token);
 
-                const string end = """{"jsonrpc":"2.0","method":"$/stream/complete","params":{"streamId":"r","count":1}}""";
                 var reply = stream
-                    ? "[" + (separateWrite ? "" : ack + ",") + StreamItem(0, 42) + "," + end + "]"
+                    ? "[" + (separateWrite ? "" : output.Accepted + ",") + output.Item(0, "42") + ","
+                        + output.Complete(1) + "," + output.Result(1) + "]"
                     : $$"""{"jsonrpc":"2.0","id":"{{id}}","result":42}""";
                 dispatch = session.DispatchAsync(Encoding.UTF8.GetBytes(reply), token).AsTask();
                 if (order is PeerReplyOrder.ReplyBeforeCancel or PeerReplyOrder.ReplyBeforeExpiry)
@@ -82,7 +83,7 @@ public sealed partial class JsonRpcGatewayTests
                     else await ElapseAsync(request, token);
                 }
             }
-            // A late ACK may itself need the writer to send a cancellation.
+            // A late accepted notification cannot override a cancellation already waiting for the writer.
             finally { release.TrySetResult(); }
             await blocked.WaitAsync(token);
             Check(await dispatch.WaitAsync(token) is null);

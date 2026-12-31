@@ -79,7 +79,6 @@ public sealed partial class JsonRpcBridgeDispatcher
             lock (Owner._publishedPeers)
             {
                 ObjectDisposedException.ThrowIf(Owner._disposed != 0, Owner);
-                _incoming = new(StringComparer.Ordinal);
                 _peer = new Peer(this, ConnectionId, authentication.Subject);
                 Owner._publishedPeers.Add(this);
                 Owner._peers.Register(_peer);

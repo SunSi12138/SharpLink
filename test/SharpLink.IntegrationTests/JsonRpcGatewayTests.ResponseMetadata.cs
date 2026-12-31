@@ -47,21 +47,20 @@ public sealed partial class JsonRpcGatewayTests
         await using var app = await StartPeerHostAsync(gateway, ct);
         using var socket = CreateSocket();
         await socket.ConnectAsync(PeerAddress(app), ct);
-        await SendAsync(socket, """{"jsonrpc":"2.0","id":1,"method":"IJsonResponseMetadata.ItemsAsync"}""", ct);
-        var ack = await ReceiveAsync(socket, ct);
-        var streamId = ack.GetProperty("result").GetProperty("streamId");
-        Check(!string.IsNullOrEmpty(streamId.GetString()));
-        var id = streamId.GetRawText();
-        CheckEnvelope(ack, $$$"""{"jsonrpc":"2.0","id":1,"result":{"streamId":{{{id}}} }}""");
+        await NegotiateOutputAsync(socket, ct);
+        await SendAsync(socket, """
+            {"jsonrpc":"2.0","id":1,"method":"IJsonResponseMetadata.ItemsAsync","_meta":{"streams":{"version":1,"call":"d:1","inputs":[],"outputCredit":1}}}
+            """, ct);
         CheckEnvelope(await ReceiveAsync(socket, ct),
-            $$$"""{"jsonrpc":"2.0","method":"$/stream/item","params":{"streamId":{{{id}}},"seq":0,"data":42}}""");
-
+            """{"jsonrpc":"2.0","method":"$/stream/accepted","params":{"call":"d:1","inputCredit":{}}}""");
+        CheckEnvelope(await ReceiveAsync(socket, ct),
+            """{"jsonrpc":"2.0","method":"$/stream/item","params":{"call":"d:1","slot":"$out","seq":0,"data":42}}""");
+        if (!oversized)
+            CheckEnvelope(await ReceiveAsync(socket, ct),
+                """{"jsonrpc":"2.0","method":"$/stream/complete","params":{"call":"d:1","slot":"$out","count":1}}""");
         CheckEnvelope(await ReceiveAsync(socket, ct), oversized
-            ? $$$"""
-                {"jsonrpc":"2.0","method":"$/stream/complete",
-                 "params":{"streamId":{{{id}}},"count":1,"error":{{{MetadataLimitError}}} }}
-                """
-            : $$$"""{"jsonrpc":"2.0","method":"$/stream/complete","params":{"streamId":{{{id}}},"count":1}}""");
+            ? $$"""{"jsonrpc":"2.0","id":1,"error":{{MetadataLimitError}} }"""
+            : """{"jsonrpc":"2.0","id":1,"result":{"call":"d:1","count":1}}""");
         await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, ct);
     }
 

@@ -89,7 +89,9 @@ class Peer:
             started = True
             if final:
                 message = json.loads(payload.decode("utf-8"))
-                require(message.get("jsonrpc") == "2.0", message)
+                frames = message if isinstance(message, list) else [message]
+                require(frames and all(isinstance(frame, dict) and frame.get("jsonrpc") == "2.0"
+                                       for frame in frames), message)
                 return message
 
 

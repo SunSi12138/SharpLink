@@ -364,7 +364,7 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
                 {
                     var route = catalog.Routes[name];
                     if (permitted?.Contains(route.Method.MethodId) == false ||
-                        route.HasInputs && !session.NegotiatedStreams || route.HasOutput && !session.SupportsStreams)
+                        (route.HasInputs || route.HasOutput) && !session.NegotiatedStreams)
                         continue;
                     if (CheckPolicy(_options.Authorize, session.Authentication, name))
                         writer.WriteStringValue(name);

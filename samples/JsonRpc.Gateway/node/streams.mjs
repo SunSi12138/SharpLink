@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
 import { withGateway } from './stdio-wire.mjs';
 
-async function exercise(wire) {
+export async function exercise(wire) {
   const jsonrpc = '2.0';
   const request = (id, method, params, streams) => wire.send({
     jsonrpc, id, method, params, ...(streams ? { _meta: { streams } } : {}),
@@ -63,9 +64,44 @@ async function exercise(wire) {
   send('complete', 'l:1', { slot: '$out', count: 1 });
   wire.send({ jsonrpc, id: opening.id, result: { call: 'l:1', count: 1 } });
   await result(19, 6);
+
+  function cancelled(reply, id) {
+    assert.equal(reply.id, id);
+    assert(!('result' in reply));
+    assert.equal(reply.error.code, -32001);
+    assert.equal(reply.error.data.code, 'Cancelled');
+  }
+
+  // Cancel before reading accepted. It may already be in flight.
+  request(21, 'IMath.Double', {}, { ...streams, call: 'd:9' });
+  send('cancel', 'd:9');
+  let reply = await wire.receive();
+  if (reply.method === '$/stream/accepted') {
+    assert.deepEqual(reply, { jsonrpc, method: '$/stream/accepted', params: { call: 'd:9', inputCredit: { x: 1 } } });
+    reply = await wire.receive();
+  }
+  cancelled(reply, 21);
+
+  // The first output exhausted its credit. Leave a second input waiting for output.
+  request(22, 'IMath.Double', {}, { ...streams, call: 'd:10' });
+  await read('accepted', 'd:10', { inputCredit: { x: 1 } });
+  send('item', 'd:10', { slot: 'x', seq: 0, data: 3 });
+  await read('item', 'd:10', { slot: '$out', seq: 0, data: 6 });
+  await read('credit', 'd:10', { slot: 'x', credit: 1 });
+  send('item', 'd:10', { slot: 'x', seq: 1, data: 4 });
+  send('complete', 'd:10', { slot: 'x', count: 2 });
+  wire.send({ jsonrpc, method: '$/cancelRequest', params: { id: 22 } });
+  cancelled(await wire.receive(), 22);
+  send('credit', 'd:10', { slot: '$out', credit: 1 });
+
+  // No trailing terminal response can be mistaken for a later call.
+  request(20, 'IQuotes.TotalAsync', [6, 7]);
+  await result(20, 42);
 }
 
-for (const mode of ['--stdio', '--stdio-content-length']) {
-  await withGateway([mode, ...process.argv.slice(2)], exercise);
-  console.log('Node', mode, 'streams/1 passed');
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  for (const mode of ['--stdio', '--stdio-content-length']) {
+    await withGateway([mode, ...process.argv.slice(2)], exercise);
+    console.log('Node', mode, 'streams/1 passed');
+  }
 }

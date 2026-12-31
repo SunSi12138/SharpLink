@@ -1,4 +1,5 @@
 """Single-reader JSON-RPC client for an injected blocking JSON transport."""
+import json
 from collections import deque
 from itertools import count
 
@@ -29,11 +30,9 @@ def http_call(post, method, params):
 
 
 class Pending:
-    def __init__(self, client, request_id, *, streaming=False):
+    def __init__(self, client, request_id):
         self.client = client
         self.id = request_id
-        self.streaming = streaming
-        self.queue = None
         self.reply = None
 
     def cancel(self):
@@ -46,12 +45,97 @@ class Pending:
         return _result(self.reply, self.id)
 
 
+class Stream(Pending):
+    """A one-item window in each direction. Each named input is a finite sequence."""
+    def __init__(self, client, request_id, descriptor, inputs):
+        super().__init__(client, request_id)
+        self.call = descriptor["call"]
+        self.inputs = inputs
+        self.positions = dict.fromkeys(inputs, 0)
+        self.accepted = False
+        self.output = "outputCredit" in descriptor
+        self.credit = self.output
+        self.queue = deque()
+        self.received = 0
+        self.closed = False
+
+    def send(self, event, **params):
+        self.client.notify("$/stream/" + event, dict(call=self.call, **params))
+
+    def check_size(self, item):
+        if len(json.dumps(item).encode()) > self.client.limits["maxItemBytes"]:
+            raise BufferError("Stream item exceeds negotiated size")
+
+    def produce(self, slot):
+        # A final credit can cross a half-close. Never restart a stopped input.
+        if slot not in self.positions:
+            return
+        seq = self.positions[slot]
+        values = self.inputs[slot]
+        if seq < len(values):
+            self.check_size(values[seq])
+            self.send("item", slot=slot, seq=seq, data=values[seq])
+            seq += 1
+            self.positions[slot] = seq
+        if seq == len(values):
+            self.send("complete", slot=slot, count=seq)
+            del self.positions[slot]
+
+    def frame(self, method, params):
+        if method == "$/stream/accepted":
+            credits = params["inputCredit"]
+            if self.accepted or credits != dict.fromkeys(self.inputs, 1):
+                raise ValueError("Unexpected stream acceptance")
+            self.accepted = True
+            for slot in self.inputs:
+                self.produce(slot)
+            return
+        if not self.accepted:
+            raise ValueError("Stream frame before acceptance")
+        slot = params["slot"]
+        if slot in self.inputs:
+            if method == "$/stream/credit" and params["credit"] == 1:
+                self.produce(slot)
+            elif method == "$/stream/stop":
+                self.positions.pop(slot, None)
+            else:
+                raise ValueError("Unexpected input control")
+            return
+        if slot != "$out" or not self.output or self.closed:
+            raise ValueError("Unexpected stream slot")
+        if method == "$/stream/item":
+            if not self.credit or params["seq"] != self.received:
+                raise ValueError("Unexpected stream credit or sequence")
+            self.check_size(params["data"])
+            self.queue.append(params["data"])
+            self.received += 1
+            self.credit = False
+        elif method == "$/stream/complete" and params == dict(call=self.call, slot=slot, count=self.received):
+            self.closed = True
+        else:
+            raise ValueError("Unexpected output control or count")
+
+    def result(self):
+        value = super().result()
+        if not self.accepted or self.positions:
+            raise ValueError("Premature stream result")
+        if self.output and (not self.closed or value != dict(call=self.call, count=self.received)):
+            raise ValueError("Expected matching output completion and final response")
+        return value
+
+    def release(self):
+        self.client.streams.pop(self.call, None)
+        self.client.pending.pop(self.id, None)
+
+
 class RpcClient:
     """Use one thread. Waiting for any reply also dispatches callbacks and stream frames."""
     def __init__(self, transport, max_buffered=64):
         self.transport = transport
         self.max_buffered = max_buffered
         self.ids = count(1)
+        self.calls = count(1)
+        self.limits = None
         self.pending = {}
         self.streams = {}
         self.handlers = {}
@@ -62,14 +146,44 @@ class RpcClient:
     def notify(self, method, params):
         self.transport.send(_message(method, params))
 
-    def start(self, method, params, *, streaming=False):
-        pending = Pending(self, next(self.ids), streaming=streaming)
+    def start(self, method, params):
+        pending = Pending(self, next(self.ids))
         self.transport.send(dict(_message(method, params), id=pending.id))
         self.pending[pending.id] = pending
         return pending
 
     def call(self, method, params):
         return self.start(method, params).result()
+
+    def negotiate(self):
+        if self.limits is None:
+            offer = dict(maxActiveStreams=min(2, self.max_buffered), maxItemBytes=1024, window=1)
+            limits = self.call("sharplink.capabilities", dict(extensions=["streams/1"], **offer))
+            if limits["extensions"] != ["streams/1"] or not all(
+                    type(limits[k]) is int and 0 < limits[k] <= v for k, v in offer.items()):
+                raise ValueError("Unexpected streams/1 capabilities")
+            self.limits = limits
+        return self.limits
+
+    def stream_descriptor(self, inputs=(), output=True):
+        if len(self.streams) >= self.negotiate()["maxActiveStreams"]:
+            raise BufferError("Too many active streams")
+        descriptor = dict(version=1, call=f"d:{next(self.calls)}", inputs=list(inputs))
+        if output:
+            descriptor["outputCredit"] = 1
+        return descriptor
+
+    def _open(self, method, params, inputs, output):
+        descriptor = self.stream_descriptor(inputs, output)
+        opening = Stream(self, next(self.ids), descriptor, inputs)
+        # Register before a callback's nested reader can consume accepted and the first item.
+        self.pending[opening.id] = self.streams[opening.call] = opening
+        try:
+            self.transport.send(dict(_message(method, params), id=opening.id, _meta=dict(streams=descriptor)))
+        except Exception:
+            opening.release()
+            raise
+        return opening
 
     def read(self):
         """Process one message even when no local request is waiting for a result."""
@@ -79,14 +193,6 @@ class RpcClient:
         if "method" not in message:
             pending = self.pending.pop(message["id"])
             pending.reply = message
-            # A callback can be waiting for a nested call on this same reader.
-            # Install the queue before it reads the next frame, even if stream()
-            # cannot resume until the callback replies.
-            if pending.streaming and "error" not in message:
-                result = message.get("result")
-                stream_id = result.get("streamId") if isinstance(result, dict) else None
-                if isinstance(stream_id, str) and stream_id and stream_id not in self.streams:
-                    pending.queue = self.streams[stream_id] = deque()
             return
         method = message["method"]
         params = message.get("params", {})
@@ -105,48 +211,41 @@ class RpcClient:
             # Finish this callback before allowing it to cancel its parent.
             if "result" in reply and after_reply:
                 after_reply()
-        elif method in ("$/stream/item", "$/stream/complete"):
-            queue = self.streams[params["streamId"]]
-            if len(queue) >= self.max_buffered:
-                raise BufferError("Too many unread stream messages")
-            queue.append((method, params))
+        elif method.startswith("$/stream/"):
+            opening = self.streams.get(params["call"])
+            if opening is not None and opening.reply is None:
+                opening.frame(method, params)
         elif method in self.handlers:
             self.handlers[method][0](params)
 
-    def stream(self, method, params):
-        opening = self.start(method, params, streaming=True)
-        result = opening.result()
-        queue = opening.queue
-        if queue is None:
-            raise ValueError("Invalid or duplicate stream ID")
-        stream_id = result["streamId"]
-        received = 0
-        complete = False
+    def upload(self, method, params, inputs):
+        opening = self._open(method, params, inputs, output=False)
+        try:
+            return opening.result()
+        finally:
+            opening.release()
+
+    def stream(self, method, params, inputs=None):
+        opening = self._open(method, params, inputs or {}, output=True)
         try:
             while True:
-                while not queue:
+                while not opening.queue and opening.reply is None:
                     self.read()
-                kind, frame = queue.popleft()
-                if kind == "$/stream/complete":
-                    complete = True
-                    if frame["count"] != received:
-                        raise ValueError("Unexpected stream count")
-                    if "error" in frame:
-                        raise RpcError(frame["error"])
+                if not opening.queue:
+                    opening.result()
                     return
-                if frame["seq"] != received:
-                    raise ValueError("Unexpected stream sequence")
-                received += 1
-                yield frame["data"]
-                self.notify("$/stream/credit", {"streamId": stream_id, "credit": 1})
+                yield opening.queue.popleft()
+                if not opening.closed and opening.reply is None:
+                    opening.send("credit", slot="$out", credit=1)
+                    opening.credit = True
+        except GeneratorExit:
+            if opening.reply is None:
+                opening.send("cancel")
+                try:
+                    opening.result()
+                except RpcError as error:
+                    if error.code != -32001:
+                        raise
+            raise
         finally:
-            try:
-                if not complete:
-                    self.notify("$/stream/cancel", {"streamId": stream_id})
-                    while True:
-                        if not queue:
-                            self.read()
-                        elif queue.popleft()[0] == "$/stream/complete":
-                            break
-            finally:
-                del self.streams[stream_id]
+            opening.release()

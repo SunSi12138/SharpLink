@@ -208,6 +208,10 @@ public sealed partial class NodeV5Tests
         approval = await service.StageServiceAsync(new Counter(11), cancellationToken: ct);
         var contract = node.ResolveContract(typeof(INodeV5Counter)).Contract;
         var candidate = approval.GetCandidateGeneration(contract.ContractId);
+        // The bound counter is deliberately private. Only the independently
+        // discoverable contract from this same generated assembly may be listed.
+        await using var visible = await node.CreateServiceAsync<IJsonGateway>(new JsonGateway(), Expose.On("wire"), ct);
+        var catalogContract = node.ResolveContract(typeof(IJsonGateway)).Contract;
         await node.StartAsync(ct);
         var opening = nodeDialer ? node.OpenSessionAsync("wire", ct) : published.Task;
         await using var connection = nodeDialer ? await listener.AcceptAsync(ct) : await factory.ConnectAsync(ct);
@@ -222,7 +226,7 @@ public sealed partial class NodeV5Tests
         await CheckWireRoutesAsync(wire, local, remote, contract, peer, candidate, ct);
         var hash = await CheckWirePromotionAsync(wire, local, remote, contract, candidate, service.Revision);
         Check(service.GetPrimaryGeneration(contract.ContractId) == candidate, "Commit published a different generation.");
-        await CheckWireSchemaAsync(wire, remote, contract, candidate.PublisherEpoch, hash);
+        await CheckWireSchemaAsync(wire, remote, catalogContract, candidate.PublisherEpoch, hash);
         await CheckWireDrainAsync(wire, local, remote, node, peer, ct);
     }
 

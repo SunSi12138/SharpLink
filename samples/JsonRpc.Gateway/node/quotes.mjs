@@ -51,10 +51,19 @@ function answer(ws, { id }, value) {
   ws.send({ jsonrpc: '2.0', id, result: value });
 }
 
-export async function checkStreamAndCallback(ws, discount) {
-  const { streamId } = await call(ws, 'IQuotes.WatchAsync', { start: 110, count: 3 }, 10);
+async function watch(peer, params, id) {
+  const streams = await peer.streamDescriptor();
+  const ws = peer.transport;
+  ws.send({ ...request('IQuotes.WatchAsync', params, id), _meta: { streams } });
+  assert.deepEqual(await ws.receive(), request('$/stream/accepted', { call: streams.call, inputCredit: {} }));
+  return streams.call;
+}
+
+export async function checkStreamAndCallback(peer, discount) {
+  const ws = peer.transport;
+  const stream = await watch(peer, { start: 110, count: 3 }, 10);
   for (let seq = 0; seq < 3; seq++) {
-    assert.deepEqual(await ws.receive(), request('$/stream/item', { streamId, seq, data: 110 + seq }));
+    assert.deepEqual(await ws.receive(), request('$/stream/item', { call: stream, slot: '$out', seq, data: 110 + seq }));
     if (seq === 0) {
       // The stream is waiting for credit. Hold the second admission slot with a callback.
       ws.send(request('IQuotes.DiscountAsync', [750], 11));
@@ -64,20 +73,18 @@ export async function checkStreamAndCallback(ws, discount) {
       answer(ws, reverse, discount(reverse.params.subtotal));
       assert.equal(result(await ws.receive(), 11), 375);
     }
-    if (seq < 2) ws.send(request('$/stream/credit', { streamId, credit: 1 }));
+    if (seq < 2) ws.send(request('$/stream/credit', { call: stream, slot: '$out', credit: 1 }));
   }
-  assert.deepEqual(await ws.receive(), request('$/stream/complete', { streamId, count: 3 }));
+  assert.deepEqual(await ws.receive(), request('$/stream/complete', { call: stream, slot: '$out', count: 3 }));
+  assert.deepEqual(result(await ws.receive(), 10), { call: stream, count: 3 });
 }
 
-export async function checkCancellation(ws) {
-  const { streamId } = await call(ws, 'IQuotes.WatchAsync', [200, 10], 20);
-  assert.deepEqual(await ws.receive(), request('$/stream/item', { streamId, seq: 0, data: 200 }));
-  ws.send(request('$/stream/cancel', { streamId }));
-  const terminal = await ws.receive();
-  assert.equal(terminal.method, '$/stream/complete');
-  assert.equal(terminal.params.streamId, streamId);
-  assert.equal(terminal.params.count, 1);
-  assert.equal(terminal.params.error.code, -32001);
+export async function checkCancellation(peer) {
+  const ws = peer.transport;
+  const stream = await watch(peer, [200, 10], 20);
+  assert.deepEqual(await ws.receive(), request('$/stream/item', { call: stream, slot: '$out', seq: 0, data: 200 }));
+  ws.send(request('$/stream/cancel', { call: stream }));
+  error(await ws.receive(), 20, -32001, 'Cancelled');
 
   ws.send(request('IQuotes.WaitAsync', [], 21));
   answer(ws, await callback(ws, 'Client.Ready'), true);

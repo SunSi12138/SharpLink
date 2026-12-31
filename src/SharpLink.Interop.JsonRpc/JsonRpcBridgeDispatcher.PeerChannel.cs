@@ -105,31 +105,18 @@ public sealed partial class JsonRpcBridgeDispatcher
                     ? CancellationTokenSource.CreateLinkedTokenSource(callToken)
                     : CancellationTokenSource.CreateLinkedTokenSource(callToken, readerToken);
                 var token = reader.Token;
-                var outgoing = inputs is not null || session.NegotiatedStreams
-                    ? new OutgoingCall(session, contract, schema, inputs, true) : null;
-                var stream = outgoing is null ? new ReverseStream(session) : null;
+                var outgoing = new OutgoingCall(session, contract, schema, inputs, true);
                 // The producer owns all transport leases. Its timer and disconnect cleanup
                 // keep running even while the consumer has suspended after a yield.
                 var producer = ProduceAsync();
                 try
                 {
-                    if (outgoing is not null)
+                    await foreach (var item in outgoing.Output!.ReadAsync(decoder, schema.ResponseNullable, token)
+                        .ConfigureAwait(false))
                     {
-                        await foreach (var item in outgoing.Output!.ReadAsync(decoder, schema.ResponseNullable, token)
-                            .ConfigureAwait(false))
-                        {
-                            if (session.Authentication!.IsExpired())
-                                throw new SharpLinkException(SharpLinkErrorCode.AuthenticationExpired, "Authentication expired.");
-                            yield return item;
-                        }
-                    }
-                    else await foreach (var value in stream!.Items.Reader.ReadAllAsync(token).ConfigureAwait(false))
-                    {
-                        token.ThrowIfCancellationRequested();
                         if (session.Authentication!.IsExpired())
                             throw new SharpLinkException(SharpLinkErrorCode.AuthenticationExpired, "Authentication expired.");
-                        yield return session.Decode(contract, schema, value, decoder);
-                        await stream.CreditAsync(token).ConfigureAwait(false);
+                        yield return item;
                     }
                     (await producer.ConfigureAwait(false))?.Throw();
                 }
@@ -145,14 +132,13 @@ public sealed partial class JsonRpcBridgeDispatcher
                     try
                     {
                         await session.InvokePeerAsync(contract, schema, method, request, encoder, metadata,
-                            token, parent, stream, deadline, outgoing).ConfigureAwait(false);
+                            token, parent, deadline, outgoing).ConfigureAwait(false);
                         return null;
                     }
                     // An abandoned enumerator must not leak an unobserved producer fault.
                     catch (Exception failure) { return ExceptionDispatchInfo.Capture(failure); }
                     finally
                     {
-                        stream?.Items.Writer.TryComplete();
                         outgoing?.Output?.Close(discard: false);
                     }
                 }
@@ -236,14 +222,14 @@ public sealed partial class JsonRpcBridgeDispatcher
 
         private async ValueTask<JsonElement> InvokePeerAsync<T>(PeerContract contract, SchemaMethodDescriptor schema,
             RpcMethodDescriptor method, T request, IRpcCodec<T> codec, SharpLinkMetadata? metadata,
-            CancellationToken token, SharpLinkParentDeadline parent, ReverseStream? stream = null,
+            CancellationToken token, SharpLinkParentDeadline parent,
             RpcDeadline streamDeadline = default, OutgoingCall? outgoing = null)
         {
             token.ThrowIfCancellationRequested();
             if (!TryEnter()) throw PeerUnavailable();
             var id = method.Kind == RpcMethodKind.OneWay && outgoing is null ? null : NextCallbackId();
             var callbacks = Interlocked.Increment(ref _callbackCount);
-            var streams = stream is null && outgoing is null ? 0 : Interlocked.Increment(ref _streamCount);
+            var streams = outgoing is null ? 0 : Interlocked.Increment(ref _streamCount);
             try
             {
                 if (callbacks > Options.MaxPendingCallbacks || streams > (_limits?.Active ?? Options.MaxActiveStreams)) throw Limit();
@@ -263,7 +249,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                 linked.CancelAfter(wait);
                 using var binary = new BoundedWriter(Options.MaxJsonPayloadBytes);
                 if (schema.RequestTypeIndex >= 0) codec.Serialize(request, binary);
-                using var pending = new Callback(deadline, linked.Token, stream, outgoing);
+                using var pending = new Callback(deadline, linked.Token, outgoing);
                 var sent = false;
                 try
                 {
@@ -276,7 +262,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                         outgoing?.Publish(pending);
                         var message = EncodeCallback(id, contract, schema, binary.WrittenMemory, metadata, remaining, outgoing);
                         linked.Token.ThrowIfCancellationRequested();
-                        if (id is not null) PublishCallback(id, pending);
+                        if (id is not null) _pending.TryAdd(id, pending);
                         return message;
                     }).ConfigureAwait(false);
                     if (id is null) return default;
@@ -288,19 +274,25 @@ public sealed partial class JsonRpcBridgeDispatcher
                 }
                 catch (OperationCanceledException) when (linked.IsCancellationRequested)
                 {
+                    // Local abandonment, deadline or disconnect can arrive while
+                    // MoveNext is suspended at yield. No future read is required
+                    // to release these bytes. Remote errors retain their prefix.
+                    outgoing?.Output?.Close(discard: true);
                     if (sent && !pending.Reply.Task.IsCompleted &&
                         !_closed.IsCancellationRequested && !_inputEnded.IsCancellationRequested)
-                        await CancelCallbackAsync(id!, stream).ConfigureAwait(false);
+                        await CancelCallbackAsync(id!).ConfigureAwait(false);
                     if (token.IsCancellationRequested) throw new OperationCanceledException(token);
                     if (_closed.IsCancellationRequested || _inputEnded.IsCancellationRequested) throw PeerUnavailable();
                     throw expiresFirst ? Expired() : PeerDeadlineExceeded();
                 }
                 finally
                 {
+                    if (linked.IsCancellationRequested || deadline.IsExpired(clock))
+                        outgoing?.Output?.Close(discard: true);
                     if (outgoing is not null && sent && _pending.ContainsKey(id!) &&
                         !_closed.IsCancellationRequested && !_inputEnded.IsCancellationRequested)
-                        await CancelCallbackAsync(id!, null).ConfigureAwait(false);
-                    if (id is not null) RetireCallback(id, stream);
+                        await CancelCallbackAsync(id!).ConfigureAwait(false);
+                    if (id is not null) _pending.TryRemove(id, out _);
                 }
             }
             finally

@@ -33,6 +33,8 @@ require(http(TOTAL, {"cents": 250, "units": 3}) == 750, "Unexpected HTTP result"
 
 with websocket() as transport:
     peer = RpcClient(transport)
+    require(peer.call("sharplink.schema.methods", [CONTRACT]) == [TOTAL], "Unnegotiated streams exposed")
+    peer.negotiate()
     methods = peer.call("sharplink.schema.methods", {"contract": CONTRACT})
     require(methods == [TOTAL, WATCH], "Unexpected WebSocket method set")
     expect_denied(peer.call)

@@ -119,7 +119,9 @@ class Peer {
       parts.push(await this.read(size));
       if (final) {
         const message = parseJson(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(parts)));
-        assert.equal(message.jsonrpc, '2.0');
+        const frames = Array.isArray(message) ? message : [message];
+        assert(frames.length > 0);
+        for (const frame of frames) assert.equal(frame.jsonrpc, '2.0');
         return message;
       }
     }

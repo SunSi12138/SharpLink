@@ -4,10 +4,15 @@ import subprocess
 import sys
 
 from stdio import Stdio
+from wire import require
 
 
 def request(identifier, method, params, **extra):
     return dict(jsonrpc="2.0", id=identifier, method=method, params=params, **extra)
+
+
+def check(actual, expected):
+    require(actual == expected, f"Expected {expected!r}, got {actual!r}")
 
 
 def exercise(wire):
@@ -16,63 +21,96 @@ def exercise(wire):
 
     def read(event, call="d:7"):
         message = wire.receive()
-        assert message.get("method") == "$/stream/" + event and "id" not in message, message
+        require(message.get("method") == "$/stream/" + event and "id" not in message, message)
         params = message["params"]
-        assert params.pop("call") == call
+        check(params.pop("call"), call)
         return params
 
     def result(identifier, expected):
         message = wire.receive()
-        assert message == dict(jsonrpc="2.0", id=identifier, result=expected), message
+        require(message == dict(jsonrpc="2.0", id=identifier, result=expected), message)
 
     wire.send([])
-    assert wire.receive()["error"]["code"] == -32600
+    check(wire.receive()["error"]["code"], -32600)
     wire.send([request("1", "IQuotes.TotalAsync", [6, 7]),
                dict(jsonrpc="2.0", method="IQuotes.MarkAsync", params=[8]),
                request(1, "IQuotes.TotalAsync", dict(units=7, cents=3))])
     batch = wire.receive()
-    assert isinstance(batch, list) and len(batch) == 2, batch
-    assert all("result" in item and "id" in item for item in batch), batch
-    assert {item["id"]: item["result"] for item in batch} == {"1": 42, 1: 21}, batch
+    require(isinstance(batch, list) and len(batch) == 2, batch)
+    require(all("result" in item and "id" in item for item in batch), batch)
+    require({item["id"]: item["result"] for item in batch} == {"1": 42, 1: 21}, batch)
     caps = dict(extensions=["streams/1"], maxActiveStreams=2, maxItemBytes=1024, window=1)
     wire.send(request(16, "sharplink.capabilities", caps))
     result(16, caps)
 
     descriptor = dict(version=1, call="d:7", inputs=["x"], outputCredit=1)
     wire.send(request(17, "IMath.Double", {}, _meta=dict(streams=descriptor)))
-    assert read("accepted") == {"inputCredit": {"x": 1}}
+    check(read("accepted"), {"inputCredit": {"x": 1}})
     send("item", slot="x", seq=0, data=3)
-    assert read("item") == dict(slot="$out", seq=0, data=6)
-    assert read("credit") == dict(slot="x", credit=1)
+    check(read("item"), dict(slot="$out", seq=0, data=6))
+    check(read("credit"), dict(slot="x", credit=1))
     wire.send(request(2, "IQuotes.TotalAsync", [6, 7]))
     result(2, 42)
     send("credit", slot="$out", credit=1)
     send("complete", slot="x", count=1)
-    assert read("complete") == dict(slot="$out", count=1)
+    check(read("complete"), dict(slot="$out", count=1))
     result(17, dict(call="d:7", count=1))
 
     descriptor = dict(version=1, call="d:8", inputs=["y", "x"])
     wire.send(request(18, "IMath.Sum", {}, _meta=dict(streams=descriptor)))
-    assert read("accepted", "d:8") == {"inputCredit": {"x": 1, "y": 1}}
+    check(read("accepted", "d:8"), {"inputCredit": {"x": 1, "y": 1}})
     send("item", "d:8", slot="y", seq=0, data=22)
     send("complete", "d:8", slot="y", count=1)
     send("item", "d:8", slot="x", seq=0, data=20)
-    assert read("credit", "d:8") == dict(slot="x", credit=1)
+    check(read("credit", "d:8"), dict(slot="x", credit=1))
     send("complete", "d:8", slot="x", count=1)
     result(18, 42)
 
     wire.send(request(19, "IMath.Reverse", {}))
     opening = wire.receive()
-    assert opening.get("method") == "PeerMath.Double", opening
-    assert opening["_meta"]["streams"] == dict(version=1, call="l:1", inputs=["x"], outputCredit=1)
+    require(opening.get("method") == "PeerMath.Double", opening)
+    check(opening["_meta"]["streams"], dict(version=1, call="l:1", inputs=["x"], outputCredit=1))
     send("accepted", "l:1", inputCredit={"x": 1})
-    assert read("item", "l:1") == dict(slot="x", seq=0, data=3)
-    assert read("complete", "l:1") == dict(slot="x", count=1)
+    check(read("item", "l:1"), dict(slot="x", seq=0, data=3))
+    check(read("complete", "l:1"), dict(slot="x", count=1))
     send("item", "l:1", slot="$out", seq=0, data=6)
-    assert read("credit", "l:1") == dict(slot="$out", credit=1)
+    check(read("credit", "l:1"), dict(slot="$out", credit=1))
     send("complete", "l:1", slot="$out", count=1)
     wire.send(dict(jsonrpc="2.0", id=opening["id"], result=dict(call="l:1", count=1)))
     result(19, 6)
+
+    def cancelled(reply, identifier):
+        require(reply.get("id") == identifier and "result" not in reply, reply)
+        check(reply["error"]["code"], -32001)
+        check(reply["error"]["data"]["code"], "Cancelled")
+
+    # Cancel before reading accepted. It may already be in flight.
+    duplex = dict(version=1, call="d:9", inputs=["x"], outputCredit=1)
+    wire.send(request(21, "IMath.Double", {}, _meta=dict(streams=duplex)))
+    send("cancel", "d:9")
+    reply = wire.receive()
+    if reply.get("method") == "$/stream/accepted":
+        check(reply, dict(jsonrpc="2.0", method="$/stream/accepted",
+                          params=dict(call="d:9", inputCredit={"x": 1})))
+        reply = wire.receive()
+    cancelled(reply, 21)
+
+    # The first output exhausted its credit. Leave a second input waiting for output.
+    duplex = dict(version=1, call="d:10", inputs=["x"], outputCredit=1)
+    wire.send(request(22, "IMath.Double", {}, _meta=dict(streams=duplex)))
+    check(read("accepted", "d:10"), {"inputCredit": {"x": 1}})
+    send("item", "d:10", slot="x", seq=0, data=3)
+    check(read("item", "d:10"), dict(slot="$out", seq=0, data=6))
+    check(read("credit", "d:10"), dict(slot="x", credit=1))
+    send("item", "d:10", slot="x", seq=1, data=4)
+    send("complete", "d:10", slot="x", count=2)
+    wire.send(dict(jsonrpc="2.0", method="$/cancelRequest", params={"id": 22}))
+    cancelled(wire.receive(), 22)
+    send("credit", "d:10", slot="$out", credit=1)
+
+    # No trailing terminal response can be mistaken for a later call.
+    wire.send(request(20, "IQuotes.TotalAsync", [6, 7]))
+    result(20, 42)
 
 
 def run(command, framed):

@@ -176,8 +176,13 @@ public sealed partial class JsonRpcBridgeDispatcher
                         }
                         else throw Invalid();
                     }
-                    catch (SharpLinkException error) { pending.Reply.TrySetException(error); }
-                    catch (SemaphoreFullException) { pending.Reply.TrySetException(Invalid()); }
+                    catch (Exception error) when (error is SharpLinkException or SemaphoreFullException)
+                    {
+                        // A credit queued behind another write must observe the fault
+                        // before cancellation joins the same writer queue.
+                        Output?.Close(discard: false);
+                        pending.Reply.TrySetException(error is SharpLinkException ? error : Invalid());
+                    }
                 }
                 if (stop is not null) _ = StopAsync(stop.Stop);
             }

@@ -105,3 +105,78 @@ test('a transport failure cannot trigger a second callback reply', async () => {
   await assert.rejects(peer.read(), error => error === failure);
   assert.equal(writes, 1);
 });
+
+const capabilities = { extensions: ['streams/1'], maxActiveStreams: 2, maxItemBytes: 1024, window: 1 };
+const response = (id, result) => ({ jsonrpc: '2.0', id, result });
+const control = (event, params) => ({
+  jsonrpc: '2.0', method: '$/stream/' + event, params: { call: 'd:1', ...params },
+});
+const accepted = control('accepted', { inputCredit: {} });
+const item = control('item', { slot: '$out', seq: 0, data: 110 });
+const complete = control('complete', { slot: '$out', count: 1 });
+const terminal = response(2, { call: 'd:1', count: 1 });
+
+function streamPeer(...messages) {
+  const sent = [];
+  const incoming = [response(1, capabilities), ...messages];
+  const peer = new RpcClient({
+    receive: async () => {
+      assert(incoming.length, 'Unexpected extra read');
+      return incoming.shift();
+    },
+    send: frame => sent.push(frame),
+  });
+  return { peer, sent, incoming };
+}
+
+test('a nested callback can read accepted and an item while awaiting a unary reply', async () => {
+  const callback = { jsonrpc: '2.0', id: 's:1', method: 'Client.Discount', params: { subtotal: 750 } };
+  const { peer, sent, incoming } = streamPeer(callback, accepted, item, response(3, 375), complete, terminal);
+  peer.on('Client.Discount', ({ subtotal }) => peer.call('IQuotes.TotalAsync', [1, subtotal / 2]));
+  const prices = peer.stream('IQuotes.WatchAsync', [110, 1]);
+  assert.deepEqual(await prices.next(), { value: 110, done: false });
+  assert.equal((await prices.next()).done, true);
+  assert.deepEqual(sent, [
+    { jsonrpc: '2.0', id: 1, method: 'sharplink.capabilities', params: capabilities },
+    { jsonrpc: '2.0', id: 2, method: 'IQuotes.WatchAsync', params: [110, 1],
+      _meta: { streams: { version: 1, call: 'd:1', inputs: [], outputCredit: 1 } } },
+    { jsonrpc: '2.0', id: 3, method: 'IQuotes.TotalAsync', params: [1, 375] },
+    response('s:1', 375),
+    control('credit', { slot: '$out', credit: 1 }),
+  ]);
+  assert.equal(incoming.length, 0);
+  assert.equal(peer.pending.size, 0);
+  assert.equal(peer.streams.size, 0);
+});
+
+test('output is bounded by credit and a matching half-close precedes the sole successful result', async () => {
+  for (const [frames, message] of [
+    [[item], /before acceptance/],
+    [[accepted, accepted], /Unexpected stream acceptance/],
+    [[accepted, control('item', { slot: '$out', seq: 1, data: 110 })], /sequence/],
+    [[accepted, complete], /count/],
+    [[accepted, item, terminal], /matching output/],
+    [[accepted, item, complete, response(2, { call: 'd:1', count: 2 })], /matching output/],
+  ]) {
+    const { peer } = streamPeer(...frames);
+    await assert.rejects(async () => {
+      for await (const price of peer.stream('IQuotes.WatchAsync', [110, 1])) assert.equal(price, 110);
+    }, message);
+    assert.equal(peer.pending.size, 0);
+    assert.equal(peer.streams.size, 0);
+  }
+});
+
+test('stopping a consumer cancels by call and drains the original request ID', async () => {
+  const cancelled = { jsonrpc: '2.0', id: 2, error: { code: -32001, message: 'Cancelled' } };
+  const { peer, sent, incoming } = streamPeer(accepted, item, cancelled, response(3, 42));
+  for await (const price of peer.stream('IQuotes.WatchAsync', [110, 3])) {
+    assert.equal(price, 110);
+    break;
+  }
+  assert.equal(incoming.length, 1);
+  assert.deepEqual(sent.at(-1), control('cancel'));
+  assert.equal(peer.pending.size, 0);
+  assert.equal(peer.streams.size, 0);
+  assert.equal(await peer.call('IQuotes.TotalAsync', [6, 7]), 42);
+});

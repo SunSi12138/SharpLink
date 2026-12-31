@@ -13,20 +13,26 @@ def check(actual, expected):
 
 
 def serve(wire):
+    negotiation = wire.receive()
+    check(negotiation["method"], "sharplink.capabilities")
+    check(negotiation["params"], dict(extensions=["streams/1"], maxActiveStreams=2, maxItemBytes=1024, window=1))
+    wire.send(dict(jsonrpc="2.0", id=negotiation["id"], result=negotiation["params"]))
     opening = wire.receive()
+    check(opening["_meta"]["streams"], dict(version=1, call="d:1", inputs=[], outputCredit=1))
     check(opening["method"], "IQuotes.WatchAsync")
     wire.send({"jsonrpc": "2.0", "id": "s:1", "method": "Client.Discount", "params": {"subtotal": 750}})
     nested = wire.receive()
     check(nested["method"], "IQuotes.TotalAsync")
     check(nested["params"], [1, 375])
 
-    # The inner call now owns the reader. Deliver the outer ACK and first item first.
-    wire.send({"jsonrpc": "2.0", "id": opening["id"], "result": {"streamId": "st:1"}})
-    wire.send({"jsonrpc": "2.0", "method": "$/stream/item", "params": {"streamId": "st:1", "seq": 0, "data": 110}})
+    # The inner call now owns the reader. Deliver the outer acceptance and first item first.
+    wire.send(dict(jsonrpc="2.0", method="$/stream/accepted", params=dict(call="d:1", inputCredit={})))
+    wire.send({"jsonrpc": "2.0", "method": "$/stream/item", "params": {"call": "d:1", "slot": "$out", "seq": 0, "data": 110}})
     wire.send({"jsonrpc": "2.0", "id": nested["id"], "result": 375})
     check(wire.receive(), {"jsonrpc": "2.0", "id": "s:1", "result": 375})
-    check(wire.receive(), {"jsonrpc": "2.0", "method": "$/stream/credit", "params": {"streamId": "st:1", "credit": 1}})
-    wire.send({"jsonrpc": "2.0", "method": "$/stream/complete", "params": {"streamId": "st:1", "count": 1}})
+    check(wire.receive(), {"jsonrpc": "2.0", "method": "$/stream/credit", "params": {"call": "d:1", "slot": "$out", "credit": 1}})
+    wire.send({"jsonrpc": "2.0", "method": "$/stream/complete", "params": {"call": "d:1", "slot": "$out", "count": 1}})
+    wire.send(dict(jsonrpc="2.0", id=opening["id"], result=dict(call="d:1", count=1)))
 
 
 def exercise(framed):

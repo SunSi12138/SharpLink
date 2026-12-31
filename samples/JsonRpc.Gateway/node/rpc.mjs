@@ -1,4 +1,4 @@
-import { JsonEncodingError } from './json.mjs';
+import { JsonEncodingError, stringifyJson } from './json.mjs';
 
 // Inject a JSON transport with send(message) and async receive().
 export class RpcError extends Error {
@@ -27,11 +27,104 @@ export async function httpCall(post, method, params) {
   return result(await post(request(method, params, 1)), 1);
 }
 
+// Each input is a finite array. Negotiate a one-item window per slot.
+class Stream {
+  constructor(client, id, descriptor, inputs) {
+    this.client = client;
+    this.id = id;
+    this.call = descriptor.call;
+    this.inputs = inputs;
+    this.positions = new Map(Object.keys(inputs).map(slot => [slot, 0]));
+    this.accepted = false;
+    this.output = 'outputCredit' in descriptor;
+    this.credit = this.output;
+    this.queue = [];
+    this.received = 0;
+    this.closed = false;
+  }
+
+  send(event, fields) {
+    this.client.notify('$/stream/' + event, { call: this.call, ...fields });
+  }
+
+  checkSize(item) {
+    if (Buffer.byteLength(stringifyJson(item)) > this.client.limits.maxItemBytes) {
+      throw new Error('Stream item exceeds negotiated size');
+    }
+  }
+
+  produce(slot) {
+    // A final credit can cross a half-close. Never restart a stopped input.
+    if (!this.positions.has(slot)) return;
+    let seq = this.positions.get(slot);
+    const values = this.inputs[slot];
+    if (seq < values.length) {
+      this.checkSize(values[seq]);
+      this.send('item', { slot, seq, data: values[seq] });
+      this.positions.set(slot, ++seq);
+    }
+    if (seq === values.length) {
+      this.send('complete', { slot, count: seq });
+      this.positions.delete(slot);
+    }
+  }
+
+  frame(method, params) {
+    if (method === '$/stream/accepted') {
+      const { inputCredit } = params;
+      const slots = Object.keys(this.inputs);
+      if (this.accepted || !inputCredit || Array.isArray(inputCredit) ||
+        Object.keys(inputCredit).length !== slots.length || slots.some(slot => inputCredit[slot] !== 1)) {
+        throw new Error('Unexpected stream acceptance');
+      }
+      this.accepted = true;
+      for (const slot of slots) this.produce(slot);
+      return;
+    }
+    if (!this.accepted) throw new Error('Stream frame before acceptance');
+    const { slot } = params;
+    if (Object.hasOwn(this.inputs, slot)) {
+      if (method === '$/stream/credit' && params.credit === 1) this.produce(slot);
+      else if (method === '$/stream/stop') this.positions.delete(slot);
+      else throw new Error('Unexpected input control');
+      return;
+    }
+    if (slot !== '$out' || !this.output || this.closed) throw new Error('Unexpected stream slot');
+    if (method === '$/stream/item') {
+      if (!this.credit || params.seq !== this.received) throw new Error('Unexpected stream credit or sequence');
+      this.checkSize(params.data);
+      this.queue.push(params.data);
+      this.received++;
+      this.credit = false;
+    } else if (method === '$/stream/complete' && params.count === this.received && !('error' in params)) {
+      this.closed = true;
+    } else {
+      throw new Error('Unexpected output control or count');
+    }
+  }
+
+  async result() {
+    while (!this.reply) await this.client.read();
+    const value = result(this.reply, this.id);
+    if (!this.accepted || this.positions.size) throw new Error('Premature stream result');
+    if (this.output && (!this.closed || value?.call !== this.call || value.count !== this.received)) {
+      throw new Error('Expected matching output completion and final response');
+    }
+    return value;
+  }
+
+  release() {
+    this.client.streams.delete(this.call);
+    this.client.pending.delete(this.id);
+  }
+}
+
 export class RpcClient {
   constructor(transport, maxBuffered = 64) {
     this.transport = transport;
     this.maxBuffered = maxBuffered;
     this.nextId = 1;
+    this.nextCall = 1;
     this.activeCallbacks = 0;
     this.pending = new Map();
     this.streams = new Map();
@@ -46,9 +139,9 @@ export class RpcClient {
     this.transport.send(request(method, params));
   }
 
-  start(method, params, streaming = false) {
+  start(method, params) {
     const id = this.nextId++;
-    const pending = { streaming };
+    const pending = {};
     this.transport.send(request(method, params, id));
     this.pending.set(id, pending);
     return {
@@ -64,6 +157,45 @@ export class RpcClient {
 
   call(method, params) {
     return this.start(method, params).result();
+  }
+
+  negotiate() {
+    this.negotiating ??= this.exchangeLimits();
+    return this.negotiating;
+  }
+
+  async exchangeLimits() {
+    const offer = { maxActiveStreams: Math.min(2, this.maxBuffered), maxItemBytes: 1024, window: 1 };
+    const limits = await this.call('sharplink.capabilities', { extensions: ['streams/1'], ...offer });
+    if (limits.extensions?.length !== 1 || limits.extensions[0] !== 'streams/1' ||
+      Object.entries(offer).some(([key, max]) => !Number.isInteger(limits[key]) || limits[key] < 1 || limits[key] > max)) {
+      throw new Error('Unexpected streams/1 capabilities');
+    }
+    this.limits = limits;
+    return limits;
+  }
+
+  async streamDescriptor(inputs = {}, output = true) {
+    await this.negotiate();
+    return {
+      version: 1, call: 'd:' + this.nextCall++, inputs: Object.keys(inputs), ...(output ? { outputCredit: 1 } : {}),
+    };
+  }
+
+  async open(method, params, inputs, output) {
+    const descriptor = await this.streamDescriptor(inputs, output);
+    if (this.streams.size >= this.limits.maxActiveStreams) throw new Error('Too many active streams');
+    const opening = new Stream(this, this.nextId++, descriptor, inputs);
+    // Register before a callback's nested reader can consume accepted and the first item.
+    this.pending.set(opening.id, opening);
+    this.streams.set(opening.call, opening);
+    try {
+      this.transport.send({ ...request(method, params, opening.id), _meta: { streams: descriptor } });
+    } catch (error) {
+      opening.release();
+      throw error;
+    }
+    return opening;
   }
 
   // A shared in-flight read lets Promise.all wait for out-of-order replies.
@@ -86,7 +218,6 @@ export class RpcClient {
       const pending = this.pending.get(id);
       if (!pending) throw new Error('Unexpected response ID');
       this.pending.delete(id);
-      if (pending.streaming && 'result' in message) this.streams.set(message.result.streamId, []);
       pending.reply = message;
       return;
     }
@@ -113,10 +244,9 @@ export class RpcClient {
       }
       // Sending the parent cancellation before answering would cancel the callback too.
       if ('result' in reply && afterReply) await afterReply();
-    } else if (['$/stream/item', '$/stream/complete'].includes(method)) {
-      const queue = this.streams.get(params.streamId);
-      if (!queue || queue.length >= this.maxBuffered) throw new Error('Invalid stream or buffer full');
-      queue.push(message);
+    } else if (method.startsWith('$/stream/')) {
+      const opening = this.streams.get(params.call);
+      if (opening && !opening.reply) opening.frame(method, params);
     } else if (handler) {
       if (this.activeCallbacks >= this.maxBuffered) throw new Error('Too many callbacks');
       await this.invoke(handler, params);
@@ -132,37 +262,45 @@ export class RpcClient {
     }
   }
 
-  async *stream(method, params) {
-    const { streamId } = await this.start(method, params, true).result();
-    const queue = this.streams.get(streamId);
-    let received = 0;
-    let complete = false;
+  async upload(method, params, inputs) {
+    const opening = await this.open(method, params, inputs, false);
+    try {
+      return await opening.result();
+    } finally {
+      opening.release();
+    }
+  }
+
+  async *stream(method, params, inputs = {}) {
+    const opening = await this.open(method, params, inputs, true);
     try {
       while (true) {
-        while (!queue.length) await this.read();
-        const { method: kind, params: frame } = queue.shift();
-        if (kind === '$/stream/complete') {
-          complete = true;
-          if (frame.count !== received) throw new Error('Unexpected stream count');
-          if (frame.error) throw new RpcError(frame.error);
+        while (!opening.queue.length && !opening.reply) await this.read();
+        if (!opening.queue.length) {
+          await opening.result();
           return;
         }
-        if (frame.seq !== received++) throw new Error('Unexpected stream sequence');
-        yield frame.data;
-        this.notify('$/stream/credit', { streamId, credit: 1 });
-      }
-    } finally {
-      try {
-        if (!complete) {
-          this.notify('$/stream/cancel', { streamId });
-          while (true) {
-            if (!queue.length) await this.read();
-            else if (queue.shift().method === '$/stream/complete') break;
+        let resumed = false;
+        try {
+          yield opening.queue.shift();
+          resumed = true;
+        } finally {
+          if (!resumed && !opening.reply) {
+            opening.send('cancel');
+            try {
+              await opening.result();
+            } catch (error) {
+              if (!(error instanceof RpcError) || error.code !== -32001) throw error;
+            }
           }
         }
-      } finally {
-        this.streams.delete(streamId);
+        if (!opening.closed && !opening.reply) {
+          opening.send('credit', { slot: '$out', credit: 1 });
+          opening.credit = true;
+        }
       }
+    } finally {
+      opening.release();
     }
   }
 }
