@@ -1,0 +1,144 @@
+using System.Buffers;
+using System.IO.Pipelines;
+using System.Net.Sockets;
+using SharpLink.Runtime;
+
+namespace SharpLink.Transport.Quic.Tests;
+
+internal static partial class TransportCases
+{
+    private enum Pressure { CancelBatch, DisconnectBatch, Race }
+
+    private const int PrefixBytes = 4096;
+    private static readonly Lazy<byte[]> Batch = new(() =>
+    {
+        // Exceed the default 8 MiB shared-memory ring and loopback send windows.
+        // A non-repeating payload exposes retries even at aligned offsets.
+        var bytes = new byte[PrefixBytes + 16 * 1024 * 1024];
+        new Random(524).NextBytes(bytes);
+        return bytes;
+    });
+
+    private static async Task ReadPartialBatchAsync(ITransportConnection caller, Pressure pressure,
+        Func<Task> resume, CancellationToken token)
+    {
+        var expected = Batch.Value;
+        var offset = PrefixBytes + 1;
+        // Prove progress into the last segment of this very submission. Even if
+        // the entire ring is readable, grant just one byte of tail credit.
+        var prefix = await caller.Input.ReadAtLeastAsync(offset, token);
+        var consumed = prefix.Buffer.Start;
+        try
+        {
+            if (prefix.IsCanceled || prefix.IsCompleted || prefix.Buffer.Length < offset)
+                throw new InvalidDataException("Missing partial batch prefix.");
+            VerifyBytes(prefix.Buffer, 0);
+            consumed = prefix.Buffer.GetPosition(offset);
+        }
+        finally { caller.Input.AdvanceTo(consumed); }
+
+        await resume();
+        if (pressure == Pressure.DisconnectBatch) return;
+
+        // Cancellation can leave any prefix on the wire. Drain through writer
+        // disposal so a retry by ordinary PipeWriter completion is visible too.
+        while (true)
+        {
+            ReadResult read;
+            try { read = await caller.Input.ReadAsync(token); }
+            catch (Exception error) when (IsDisconnect(error)) { break; }
+            try
+            {
+                offset = VerifyBytes(read.Buffer, offset);
+                if (read.IsCanceled) throw new InvalidDataException("Unexpected reader cancellation.");
+                if (read.IsCompleted) break;
+            }
+            finally { caller.Input.AdvanceTo(read.Buffer.End); }
+        }
+        token.ThrowIfCancellationRequested();
+
+        int VerifyBytes(ReadOnlySequence<byte> bytes, int position)
+        {
+            foreach (var segment in bytes)
+            {
+                if (segment.Length > expected.Length - position ||
+                    !segment.Span.SequenceEqual(expected.AsSpan(position, segment.Length)))
+                    throw new InvalidDataException($"Partial batch replay or corruption at byte {position}.");
+                position += segment.Length;
+            }
+            return position;
+        }
+    }
+
+    private static async Task WritePartialBatchAsync(ITransportConnection remote, Pressure pressure,
+        Task held, Action resume, CancellationToken token)
+    {
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var first = new SegmentLease(Batch.Value.AsMemory(0, PrefixBytes));
+        var last = new SegmentLease(Batch.Value.AsMemory(PrefixBytes));
+        var write = SubmitAsync();
+        if (await Task.WhenAny(held, write) == write || write.IsCompleted)
+        {
+            await write;
+            throw new InvalidDataException("The batch finished before the reader stalled.");
+        }
+        await held;
+        if (first.Returns != 0 || last.Returns != 0)
+            throw new InvalidDataException("A segment was released while the tail was outstanding.");
+
+        var cancel = pressure == Pressure.CancelBatch;
+        if (cancel) await stop.CancelAsync();
+        // Anonymous pipes may use blocking native writes. Let the reader drain
+        // that write after cancellation without closing its end of the pipe.
+        var drain = cancel && remote is AnonymousPipeTransportConnection;
+        if (!cancel || drain) resume();
+        FlushResult? flush = null;
+        try { flush = await write; }
+        catch (OperationCanceledException) when (cancel && stop.IsCancellationRequested) { }
+        catch (Exception error) when (IsDisconnect(error)) { }
+        token.ThrowIfCancellationRequested();
+        if (flush is { } result && (cancel ? !result.IsCanceled : !result.IsCompleted))
+            throw new InvalidDataException($"Unexpected batch result for {pressure}.");
+        if (first.Returns != 1 || last.Returns != 1)
+            throw new InvalidDataException("The completed batch did not release both leases exactly once.");
+        if (cancel && !drain) resume();
+
+        async Task<FlushResult> SubmitAsync()
+        {
+            // The sole caller owns both leases until the same WriteBatchAsync returns.
+            using (first)
+            using (last)
+            {
+                ReadOnlyMemory<byte>[] segments = [first.Memory, default, last.Memory];
+                return await remote.WriteBatchAsync(segments, Batch.Value.Length, stop.Token);
+            }
+        }
+    }
+
+    private static bool IsDisconnect(Exception error) => error is IOException or SocketException or
+        ObjectDisposedException or SharpLinkException { Code: SharpLinkErrorCode.ConnectionClosed };
+
+    private sealed class SegmentLease : IDisposable
+    {
+        private readonly byte[] _buffer;
+        private int _returns;
+        internal int Returns => Volatile.Read(ref _returns);
+        internal ReadOnlyMemory<byte> Memory { get; }
+
+        internal SegmentLease(ReadOnlyMemory<byte> source)
+        {
+            _buffer = ArrayPool<byte>.Shared.Rent(source.Length);
+            source.CopyTo(_buffer);
+            Memory = _buffer.AsMemory(0, source.Length);
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Increment(ref _returns) != 1)
+                throw new InvalidDataException("Duplicate segment return.");
+            // Make late consumption observable before the next renter arrives.
+            _buffer.AsSpan(0, Memory.Length).Fill(0xcd);
+            ArrayPool<byte>.Shared.Return(_buffer);
+        }
+    }
+}

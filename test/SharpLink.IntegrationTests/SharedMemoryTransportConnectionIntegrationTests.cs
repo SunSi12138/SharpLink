@@ -399,6 +399,24 @@ public partial class SharedMemoryTransportConnectionIntegrationTests
     }
 
     [Test]
+    public async Task SharedMemoryFailedBatchMustNotPublishItsReservedPrefix()
+    {
+        var (listener, factory, client, server) = await CreateRawPairAsync();
+        await using var listenerScope = listener;
+        await using var factoryScope = factory;
+        await using var clientScope = client;
+        await using var serverScope = server;
+
+        client.Output.CancelPendingFlush();
+        ReadOnlyMemory<byte>[] batch = [new byte[] { 1, 2 }, default, new byte[] { 3 }];
+        var result = await client.WriteBatchAsync(batch, 3);
+        Ensure(result.IsCanceled, "batch cancellation before ring publication");
+        var read = await server.Input.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2));
+        try { Ensure(read.IsCompleted && read.Buffer.IsEmpty, "failed completion must discard reservations"); }
+        finally { server.Input.AdvanceTo(read.Buffer.End); }
+    }
+
+    [Test]
     public async Task SharedMemoryConnectionDisposeShouldBeIdempotent()
     {
         var (listener, factory, client, server) = await CreateRawPairAsync();

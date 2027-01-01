@@ -7,56 +7,77 @@ internal static partial class TransportCases
 {
     internal static async Task RunAsync(TestCertificates certs, CancellationToken token)
     {
-        await RunProcessMatrixAsync(certs, token);
-        var name = $"sl-{Guid.NewGuid():N}";
-        var tcp = new SocketServerTransportListener(new IPEndPoint(IPAddress.Loopback, 0));
-        await ExerciseAsync("tcp", tcp, new SocketClientTransportFactory(tcp.LocalEndPoint!), token);
-        var tls = new SocketServerTransportListener(new IPEndPoint(IPAddress.Loopback, 0),
-            tlsOptions: new SslServerAuthenticationOptions { ServerCertificate = certs.Server, EnabledSslProtocols = SslProtocols.Tls13 });
-        await ExerciseAsync("tls", tls, new SocketClientTransportFactory(tls.LocalEndPoint!,
-            tlsOptions: TestCertificates.ClientTls(certs.Root)), token);
-        if (Socket.OSSupportsUnixDomainSockets)
+        // Each terminal case needs a fresh carrier (and its own anonymous pipe offer).
+        foreach (var pressure in new[] { Pressure.CancelBatch, Pressure.DisconnectBatch, Pressure.Race })
         {
-            var path = new UnixDomainSocketEndPoint(Path.Combine(Path.GetTempPath(), name));
-            await ExerciseAsync("uds", new SocketServerTransportListener(path), new SocketClientTransportFactory(path), token);
-        }
-        else Console.WriteLine("UNSUPPORTED Unix-domain sockets are unavailable.");
-        await ExerciseAsync("pipe", new NamedPipeServerTransportListener(name), new NamedPipeClientTransportFactory(name), token);
-        var listener = new AnonymousPipeServerTransportListener();
-        using var offer = await listener.AllocateAsync(token);
-        await ExerciseAsync("anonymous", listener, offer.CreateLocalClientTransportFactory(), token);
-        try
-        {
-            await ExerciseAsync("shared-memory", new SharedMemoryServerTransportListener(name),
-                new SharedMemoryClientTransportFactory(name), token);
-        }
-        catch (PlatformNotSupportedException unsupported)
-        {
-            Console.WriteLine($"UNSUPPORTED shared-memory: {unsupported.Message}");
+            await RunProcessMatrixAsync(certs, pressure, token);
+            await RunLocalMatrixAsync(certs, pressure, token);
         }
     }
 
-    internal static async Task ExerciseAsync(string name, IServerTransportListener listener,
-        IClientTransportFactory factory, CancellationToken token)
+    private static async Task RunLocalMatrixAsync(TestCertificates certs, Pressure pressure, CancellationToken token)
+    {
+        var name = $"sl-{Guid.NewGuid():N}";
+        var tcp = new SocketServerTransportListener(new IPEndPoint(IPAddress.Loopback, 0));
+        await ExerciseAsync("tcp", tcp, new SocketClientTransportFactory(tcp.LocalEndPoint!), pressure, token);
+        var tls = new SocketServerTransportListener(new IPEndPoint(IPAddress.Loopback, 0),
+            tlsOptions: new SslServerAuthenticationOptions { ServerCertificate = certs.Server, EnabledSslProtocols = SslProtocols.Tls13 });
+        await ExerciseAsync("tls", tls, new SocketClientTransportFactory(tls.LocalEndPoint!,
+            tlsOptions: TestCertificates.ClientTls(certs.Root)), pressure, token);
+        if (Socket.OSSupportsUnixDomainSockets)
+        {
+            var path = new UnixDomainSocketEndPoint(Path.Combine(Path.GetTempPath(), name));
+            await ExerciseAsync("uds", new SocketServerTransportListener(path), new SocketClientTransportFactory(path), pressure, token);
+        }
+        else if (pressure == Pressure.Race) Console.WriteLine("UNSUPPORTED Unix-domain sockets are unavailable.");
+        await ExerciseAsync("pipe", new NamedPipeServerTransportListener(name), new NamedPipeClientTransportFactory(name), pressure, token);
+        var listener = new AnonymousPipeServerTransportListener();
+        using var offer = await listener.AllocateAsync(token);
+        await ExerciseAsync("anonymous", listener, offer.CreateLocalClientTransportFactory(), pressure, token);
+        try
+        {
+            await ExerciseAsync("shared-memory", new SharedMemoryServerTransportListener(name),
+                new SharedMemoryClientTransportFactory(name), pressure, token);
+        }
+        catch (PlatformNotSupportedException unsupported)
+        {
+            if (pressure == Pressure.Race) Console.WriteLine($"UNSUPPORTED shared-memory: {unsupported.Message}");
+        }
+
+        // Program exercises the race on its existing authenticated QUIC listener.
+        if (pressure != Pressure.Race && QuicNodeExtensions.IsSupported)
+        {
+            var quic = await QuicServerTransportListener.ListenAsync(new IPEndPoint(IPAddress.Loopback, 0), certs.Server, token);
+            await ExerciseAsync("quic", quic, new QuicClientTransportFactory((IPEndPoint)quic.LocalEndPoint, "localhost",
+                new() { PrivateRoot = certs.Root }), pressure, token);
+        }
+    }
+
+    internal static Task ExerciseAsync(string name, IServerTransportListener listener,
+        IClientTransportFactory factory, CancellationToken token) =>
+        ExerciseAsync(name, listener, factory, Pressure.Race, token);
+
+    private static async Task ExerciseAsync(string name, IServerTransportListener listener,
+        IClientTransportFactory factory, Pressure pressure, CancellationToken token)
     {
         await using var server = listener;
         await using var client = factory;
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
         var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var close = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        Smoke.Progress($"{name} in-process");
-        var peer = Task.Run(() => RunCallerAsync(client, () =>
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Smoke.Progress($"{name} in-process {pressure}");
+        var peer = Task.Run(() => RunCallerAsync(client, pressure, () =>
         {
             held.TrySetResult();
-            return close.Task.WaitAsync(lifetime.Token);
+            return resume.Task.WaitAsync(lifetime.Token);
         }, lifetime.Token), lifetime.Token);
         try
         {
-            var exercise = RunServerAsync(server, held.Task, () => close.TrySetResult(), lifetime.Token);
+            var exercise = RunServerAsync(server, pressure, held.Task, () => resume.TrySetResult(), lifetime.Token);
             await JoinAsync(exercise, peer, lifetime);
         }
         finally { await lifetime.CancelAsync(); }
-        Passed(name, "in-process");
+        if (pressure == Pressure.Race) Passed(name, "in-process");
     }
 
     private static async Task<ITransportConnection> AcceptAsync(IServerTransportListener listener, CancellationToken token)

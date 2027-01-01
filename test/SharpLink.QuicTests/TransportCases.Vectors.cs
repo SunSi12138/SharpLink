@@ -37,7 +37,7 @@ internal static partial class TransportCases
         }
     }
 
-    private static async Task RunCallerAsync(IClientTransportFactory client, Func<Task> waitToClose, CancellationToken token)
+    private static async Task RunCallerAsync(IClientTransportFactory client, Pressure pressure, Func<Task> resume, CancellationToken token)
     {
         await using var caller = await client.ConnectAsync(token);
         ReadOnlyMemory<byte>[] segments = [new byte[] { 1 }, default, new byte[] { 2, 3 }];
@@ -74,13 +74,19 @@ internal static partial class TransportCases
         if (caller is IHalfCloseTransport half)
             await half.CompleteWritesAsync(token);
         await ReadMarkerAsync(caller, 9, token);
+        if (pressure != Pressure.Race)
+        {
+            await ReadPartialBatchAsync(caller, pressure, resume, token);
+            await caller.DisposeAsync();
+            return;
+        }
         // The first prefix is checked before deliberately stalling the reader.
         await ReadExactlyAsync(caller, Payload[..4096], token);
-        await waitToClose();
+        await resume();
         await caller.DisposeAsync();
     }
 
-    private static async Task RunServerAsync(IServerTransportListener listener, Task held, Action close, CancellationToken token)
+    private static async Task RunServerAsync(IServerTransportListener listener, Pressure pressure, Task held, Action resume, CancellationToken token)
     {
         await using var remote = await AcceptAsync(listener, token);
         await ReadExactlyAsync(remote, [1, 2, 3], token);
@@ -103,6 +109,12 @@ internal static partial class TransportCases
             if (!closed) throw new InvalidDataException("Missing half-close.");
         }
         CheckFlush(await remote.Output.WriteAsync(new byte[] { 9 }, token));
+        if (pressure != Pressure.Race)
+        {
+            await WritePartialBatchAsync(remote, pressure, held, resume, token);
+            await remote.DisposeAsync();
+            return;
+        }
         // The client verifies this prefix and stops reading. Wait until a write
         // is outstanding before racing cancellation against peer disposal.
         CheckFlush(await remote.Output.WriteAsync(Payload.AsMemory(0, 4096), token));
@@ -116,7 +128,7 @@ internal static partial class TransportCases
             throw new InvalidDataException("The writer exited without an outstanding flush.");
         }
         var cancellation = stop.CancelAsync();
-        close();
+        resume();
         await Task.WhenAll(cancellation, writer);
         token.ThrowIfCancellationRequested();
         if (remote is not IHalfCloseTransport)

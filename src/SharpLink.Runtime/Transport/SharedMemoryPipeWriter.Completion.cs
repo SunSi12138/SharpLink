@@ -36,7 +36,7 @@ internal sealed partial class SharedMemoryPipeWriter
     }
 
     public override ValueTask CompleteAsync(Exception? exception = null)
-        => CompleteWriterAsync(publishDirect: true);
+        => CompleteWriterAsync(publishDirect: exception is null);
 
     internal ValueTask CompleteWriterAsync(bool publishDirect)
     {

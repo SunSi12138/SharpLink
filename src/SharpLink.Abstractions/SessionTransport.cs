@@ -22,7 +22,9 @@ public static class SessionTransport
 {
     /// <summary>
     /// Validates the entire batch before the first write. The sole writer retains every segment until completion.
-    /// A failed or cancelled submission is terminal and must never be replayed on the connection.
+    /// Pre-cancellation and validation errors leave the writer untouched. Once submission starts,
+    /// failure or cancellation is terminal. The buffered path completes the writer with an error
+    /// to prevent ordinary disposal from replaying a partially delivered batch.
     /// </summary>
     public static ValueTask<FlushResult> WriteBatchAsync(this ITransportConnection transport,
         ReadOnlyMemory<ReadOnlyMemory<byte>> segments, int maxBytes, CancellationToken cancellationToken = default)
@@ -43,8 +45,41 @@ public static class SessionTransport
             throw new InvalidOperationException("Flush prior pipe writes before submitting a batch.");
         if (transport is IVectoredWriteTransport vectors)
             return vectors.WriteVectoredAsync(segments, cancellationToken);
-        foreach (var segment in segments.Span)
-            if (!segment.IsEmpty) output.Write(segment.Span);
-        return output.FlushAsync(cancellationToken);
+        return WriteBufferedAsync(output, segments, cancellationToken);
+    }
+
+    private static async ValueTask<FlushResult> WriteBufferedAsync(PipeWriter output,
+        ReadOnlyMemory<ReadOnlyMemory<byte>> segments, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        FlushResult result;
+        try
+        {
+            for (var i = 0; i < segments.Length; i++)
+            {
+                var segment = segments.Span[i];
+                if (!segment.IsEmpty) output.Write(segment.Span);
+            }
+            result = await output.FlushAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception error)
+        {
+            await DiscardAsync(output, error).ConfigureAwait(false);
+            throw;
+        }
+        if (result.IsCanceled || result.IsCompleted)
+            await DiscardAsync(output, result.IsCanceled
+                ? new OperationCanceledException(cancellationToken)
+                : new System.IO.IOException("Transport closed during the batch.")).ConfigureAwait(false);
+        return result;
+    }
+
+    private static async ValueTask DiscardAsync(PipeWriter output, Exception error)
+    {
+        // Stream writers may still buffer a prefix that reached the wire.
+        // Normal disposal would flush it again. The sole producer has joined
+        // the write, so it is now safe to discard any uncertain bytes.
+        try { await output.CompleteAsync(error).ConfigureAwait(false); }
+        catch (Exception) { /* Preserve the original submission outcome. */ }
     }
 }
