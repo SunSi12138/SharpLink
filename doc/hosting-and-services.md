@@ -1,5 +1,57 @@
 # Hosting 与服务生命周期
 
+## 5.0 命名节点与健康检查
+
+应用引用 `SharpLink.Hosting`，契约和实现可以直接使用[快速开始的计算器](getting-started.md)。下面的本机示例将服务发布到名为 `api` 的监听入口。在 `Host.CreateApplicationBuilder()` 与 `Build()` 之间配置注册。
+
+```csharp
+using System.Net;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using SharpLink;
+using SharpLink.Hosting;
+
+var builder = Host.CreateApplicationBuilder();
+builder.Services
+    .AddSharpLinkNode("worker", node => node
+        .ListenTcp("api", IPAddress.Loopback, 19090)
+        .AllowAnonymous("api"))
+    .AddSharpLinkService<ICalculator, Calculator>("worker", Expose.On("api"))
+    .AddSharpLinkReadinessCheck("worker", "calculator-ready",
+        local: [("api", typeof(ICalculator))]);
+using var host = builder.Build();
+await host.RunAsync();
+```
+
+启动后通过 `ISharpLinkNodeAccessor.GetNode("worker")` 取得同一节点。每个命名节点自动获得 `live` 检查。上例另注册标记为 `ready` 的本地检查。它读取当前目录，服务撤回后会报告不可用。合约参数为 `null` 时只检查入口。若指定的是拨号入口，必须仍有能接收反调的活跃会话。
+
+需要远端检查时，在 `AddSharpLinkReadinessCheck` 传入目标名 `target`，或单独调用 `AddSharpLinkTargetHealthCheck`。目标由应用在本地节点启动后创建。检查只采纳方向、绑定、身份和要求的作用域都符合条件的就绪会话，并分别核对端点数与会话数。
+
+### 业务探针
+
+在拨号端调用 `AddSharpLinkProbeHealthCheck<ICalculator>`，传入节点名、检查名、目标名、独立超时和探针委托。例如，以下代码假定已注册名为 `monitor` 的节点，其 `calculator` 目标通过配置了凭据的拨号入口连接服务端。
+
+```csharp
+services.AddSharpLinkProbeHealthCheck<ICalculator>(
+    "monitor", "calculator-rpc", "calculator", TimeSpan.FromSeconds(2),
+    async (proxy, ct) => await proxy.AddAsync(20, 22, ct) == 42);
+```
+
+发布者用 `Expose.On("api").AllowHealthProbes("probe")` 允许业务探针，并在已认证的调用方身份中授予 `probe` 作用域。原有的契约和方法权限、准入与容量约束仍然生效。探针不改变灰度健康样本。选用无副作用的业务方法，使用检查提供的代理和取消令牌，在委托返回前完成枚举。超时会结束本次等待，不能强制终止不响应取消的应用代码。
+
+组合检查按顺序返回最先阻塞的阶段。查看 `HealthReportEntry.Data["stage"]`，成功时无需读取此字段。
+
+| 值 | 检查结果 |
+|---|---|
+| `node` | 节点未运行 |
+| `endpoint` | 必需入口未开放，或拨号入口不能接收反调 |
+| `service` | 必需契约未在指定入口发布 |
+| `target` | 目标缺失、尚未就绪，或探针返回前目标已换代 |
+| `probe` | 业务验证失败 |
+| `probe_timeout` | 业务探针用尽独立期限 |
+
+[实包消费者](../eng/v5-consumers/Program.cs)展示从目标尚未建立、探针成功到撤回旧池的完整过程。[控制面变更](configuration-lifetimes.md#node-target-changes)说明如何处理拒绝与排空。
+
 ## Generic Host
 
 用 `AddSharpLinkServer` 和 `AddSharpLinkClient` 注册构建器、托管服务与就绪检查。配置阶段已经创建的监听器、传输工厂或解析器由构建器持有。保留返回值直至宿主运行结束，可以在宿主构建失败或从未启动时释放这些资源。

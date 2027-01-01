@@ -4,6 +4,22 @@
 
 逐项归属、去留裁决和剩余验证见[配置合同台账](configuration-contract-ledger.md)。
 
+<a id="node-target-changes"></a>
+## 5.0 目标组的配置变更
+
+目标名在本地节点内唯一。启动后调用 `CreateTargetAsync` 获得 `RpcTarget`，准备完成前可用 `WaitForReadyAsync` 等待。自动化可以通过以下入口读取 `ChangeResult<T>`。
+
+| 入口 | 成功值 | 需要留意的行为 |
+|---|---|---|
+| `SharpLinkNode.TryCreateTargetAsync` | `RpcTarget` | 重名为 `AlreadyExists`。成功创建后仍须等待目标就绪 |
+| `RpcTarget.TryReplaceAsync` | `ChangeReceipt` | 预热失败保留旧池。旧修订或旧句柄不能覆盖新配置 |
+| `RpcTarget.TryRefreshAsync` | `ChangeReceipt` | 解析结果的源修订须更新。迟到结果在直接入口返回 `null`，在 Try 入口返回 `Conflict` |
+| `RpcTarget.TryRemoveAsync` | `ChangeReceipt` | 撤回后不再接收新选择。重复撤回可取得原回执，显式修订仍需匹配 |
+
+先读 `Succeeded`，成功时读取 `Value`，拒绝时按 `Code` 处理。替换所需预热容量不足对应 `Unavailable`，框架判定的准备或解析超时对应 `DeadlineExceeded`。调用方取消、无效参数以及应用解析器自身的异常继续抛出。不要把解析器抛出的异常当成目标已撤回。有效的空端点清单表示主动撤销当前路由。
+
+成功回执的 `Revision` 是新修订。旧资源仍可能正在处理先前的调用。用 `Retirement.WaitAsync(ct)` 等待清理，取消此等待不会撤销提交。完整示例见[离线实包消费者](../eng/v5-consumers/Program.cs)和[变更回归用例](../test/SharpLink.IntegrationTests/NodeV5TargetChangeTests.cs)。
+
 ## 一、Build / Compile：冻结材料，不冻结外部对象内部状态
 
 | 配置与入口 | 所有者／优先级 | 生效点与既有对象 | 固定源码与既有用例 |
