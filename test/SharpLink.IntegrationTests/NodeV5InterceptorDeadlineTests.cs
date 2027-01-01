@@ -192,6 +192,39 @@ public sealed partial class NodeV5Tests
         Check(disposals == 1 && changed.Retirement.RemainingStreams == 0, "Late disposal did not finish exactly once.");
     }
 
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ReplacedStreamHonorsItemNullabilityWithoutRelyingOnMessageHooks(bool installHook)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var pipe = "n5-replaced-null-" + Guid.NewGuid().ToString("N");
+        await using var server = SharpLinkNode.CreateBuilder().ListenPipe("api", pipe).AllowAnonymous("api").Build();
+        await using var client = SharpLinkNode.CreateBuilder().DialPipe("hub", pipe).AllowAnonymous("hub").Build();
+        var hooks = new List<SharpLinkInterceptorRegistration>
+        {
+            SharpLinkInterceptorRegistration.Around<int, IAsyncEnumerable<string>>(
+                static (_, _, _) => ValueTask.FromResult(Items()))
+        };
+        if (installHook) hooks.Add(SharpLinkInterceptorRegistration.ResponseMessages<string>(static (item, _) => item));
+        await client.ReplaceInterceptorsAsync(hooks, outbound: true, cancellationToken: ct);
+        await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
+        var proxy = (await client.ConnectAsync("hub", ct)).GetProxy<ITestService>();
+        await using var reader = proxy.DownloadAsync(2).GetAsyncEnumerator(ct);
+        Check(await reader.MoveNextAsync() && reader.Current == "first", "The replacement stream was not selected.");
+        await ExpectAsync<SharpLinkException>(() => reader.MoveNextAsync().AsTask().WaitAsync(ct),
+            error => error.Code == SharpLinkErrorCode.Internal);
+        Check(reader.Current == "first", "The rejected null item was made visible.");
+
+        static async IAsyncEnumerable<string> Items()
+        {
+            await Task.Yield();
+            yield return "first";
+            yield return null!;
+        }
+    }
+
     private sealed class BlockedOutputCurrent(ManualResetEventSlim resume, CancellationToken guard, bool blockMove)
         : IAsyncEnumerable<int>, IAsyncEnumerator<int>
     {
