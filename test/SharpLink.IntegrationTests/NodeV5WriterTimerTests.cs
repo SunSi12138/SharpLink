@@ -2,12 +2,12 @@ namespace SharpLink.IntegrationTests;
 
 public sealed partial class NodeV5Tests
 {
-    private sealed class FailingSendClock : TimeProvider, ITimer
+    private sealed class FailingSendClock(bool failCreation = false) : TimeProvider, ITimer
     {
         internal readonly InvalidOperationException Failure = new("Cannot arm the send timeout.");
 
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
-            => this;
+            => failCreation ? throw Failure : this;
 
         public bool Change(TimeSpan dueTime, TimeSpan period)
             => dueTime == Timeout.InfiniteTimeSpan ? true : throw Failure;
@@ -34,6 +34,36 @@ public sealed partial class NodeV5Tests
             await Resume.Task;
             cancellationToken.ThrowIfCancellationRequested();
         }
+    }
+
+    [Test]
+    public async Task WriterRejectsPrequeuedFramesWhenCreatingSendTimerFails()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var clock = new FailingSendClock(failCreation: true);
+        var stream = new MemoryStream();
+        await using var transport = new StreamTransportConnection(stream);
+        var writer = new PeerWriter(transport.Output, new(), PeerPayload.Threshold + 8, clock);
+        var pool = new CountingPayloadPool();
+        var buffer = pool.Rent(PeerPayload.Threshold);
+        buffer.GetSpan(PeerPayload.Threshold)[..PeerPayload.Threshold].Fill(42);
+        buffer.Advance(PeerPayload.Threshold);
+        Task reply;
+        using (var owner = new PeerPayload(pool, buffer))
+            reply = writer.Send(new(PeerOp.Response, 0, 1, new byte[8], owner));
+        var control = writer.Send(new(PeerOp.Pong, 0, 2, []));
+        Check(!reply.IsCompleted && !control.IsCompleted && pool.Returns == 0 &&
+            writer.ResidentBytes == PeerPayload.Threshold + 40, "Frames were not retained before startup.");
+
+        await ExpectAsync<InvalidOperationException>(() => writer.RunAsync(guard.Token).WaitAsync(guard.Token),
+            e => ReferenceEquals(e, clock.Failure));
+        Check(reply.IsCompleted && control.IsCompleted, "Pump startup failure left outstanding receipts.");
+        await ExpectAsync<RpcDeliveryException>(() => reply, e => !e.OutcomeUnknown);
+        await ExpectAsync<RpcDeliveryException>(() => control, e => !e.OutcomeUnknown);
+        await ExpectAsync<SharpLinkException>(() => writer.Send(new(PeerOp.Pong, 0, 3, [])),
+            e => e.Code == SharpLinkErrorCode.Unavailable);
+        Check(pool.Returns == 1 && writer.ResidentBytes == 0 && stream.Length == 0,
+            "Pump startup failure leaked a lease, retained bytes or wrote a frame.");
     }
 
     [Test]

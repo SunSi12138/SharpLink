@@ -509,14 +509,16 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
 
     internal async Task RunAsync(CancellationToken token)
     {
-        // Only one flush can be pending. Reuse its timer and cancellation source
-        // for the session and leave the timer disarmed for synchronous writes.
-        using var progress = new CancellationTokenSource(Timeout.InfiniteTimeSpan, clock ?? TimeProvider.System);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, progress.Token);
-        // One cancellation registration for the entire lifetime of the pump.
-        using var shutdown = token.UnsafeRegister(static state => ((WakeupSignal)state!).Signal(), _ready);
         try
         {
+            // A custom clock can throw when creating even a disarmed timer.
+            // Prequeued frames already own leases, so teardown covers setup too.
+            // Only one flush can be pending. Reuse its timer and cancellation source
+            // for the session and leave the timer disarmed for synchronous writes.
+            using var progress = new CancellationTokenSource(Timeout.InfiniteTimeSpan, clock ?? TimeProvider.System);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, progress.Token);
+            // One cancellation registration for the entire lifetime of the pump.
+            using var shutdown = token.UnsafeRegister(static state => ((WakeupSignal)state!).Signal(), _ready);
             Work[]? batch = null;
             int reusable = 0;
             int burstTurns = 0;
