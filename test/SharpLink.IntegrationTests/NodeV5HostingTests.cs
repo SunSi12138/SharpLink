@@ -246,4 +246,71 @@ public sealed partial class NodeV5Tests
         await other;
         Check(service.Released == 1, "Rejoining host cleanup released the factory instance twice.");
     }
+
+    [Test]
+    public async Task NamedHostKeepsTheOldSessionScopeUntilItsStreamAndAsyncCleanupFinish()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = guard.Token;
+        var pipe = "n5-host-replace-" + Guid.NewGuid().ToString("N");
+        var previous = new HeldScope();
+        var replacements = new List<Counter>();
+        var builder = Host.CreateApplicationBuilder();
+        builder.Services.AddScoped(_ => previous);
+        builder.Services.AddScoped(_ =>
+        {
+            var counter = new Counter(30);
+            replacements.Add(counter);
+            return counter;
+        });
+        builder.Services.AddSharpLinkNode("server", b => b.ListenPipe("api", pipe).AllowAnonymous("api"))
+            .AddSharpLinkNode("client", b => b.DialPipe("hub", pipe).AllowAnonymous("hub"));
+        using (var host = builder.Build())
+        {
+            await host.StartAsync(ct);
+            var nodes = host.Services.GetRequiredService<ISharpLinkNodeAccessor>();
+            var server = nodes.GetNode("server");
+            await using var service = await server.CreateServiceAsync<INodeV5Counter>(
+                sp => sp.GetRequiredService<HeldScope>(), RpcLifetime.Session, Expose.On("api"), ct);
+            await using var session = await nodes.GetNode("client").ConnectAsync("hub", ct);
+            var proxy = session.GetProxy<INodeV5Counter>();
+            await using var stream = proxy.Count(3, ct).GetAsyncEnumerator(ct);
+            ChangeReceipt change;
+            try
+            {
+                Check(await stream.MoveNextAsync() && stream.Current == 7, "Missing original stream prefix.");
+                var invalidated = session.SchemaCatalogChanged;
+                change = await service.ReplaceServiceAsync(sp => sp.GetRequiredService<Counter>(),
+                    RpcLifetime.Session, service.Revision, ct);
+                // Wait for this session to forget the old route before calling the same proxy.
+                await invalidated.WaitAsync(ct);
+                Check(await proxy.Add(12, ct) == 42 && await proxy.Add(13, ct) == 43 && replacements.Count == 1,
+                    "The replacement did not reuse its own session scope.");
+                Check(change.Retirement.RemainingStreams == 1 && !change.Retirement.WhenReleased.IsCompleted &&
+                    previous.DisposeCalls == 0 && replacements.Single().Released == 0,
+                    "Replacing the service released an active session scope.");
+
+                previous.Release.SetResult();
+                Check(await stream.MoveNextAsync() && stream.Current == 8 &&
+                    await stream.MoveNextAsync() && stream.Current == 9 && !await stream.MoveNextAsync(),
+                    "Replacement interrupted or redirected the original stream.");
+                await previous.Disposing.Task.WaitAsync(ct);
+                Check(previous.Disposals == 1 && change.Retirement.RemainingCalls == 0 &&
+                    !change.Retirement.WhenReleased.IsCompleted, "Retirement passed an unfinished DI cleanup.");
+                Check(await proxy.Add(14, ct) == 44, "Old scope disposal blocked the replacement.");
+            }
+            finally
+            {
+                previous.Release.TrySetResult();
+                previous.DisposeRelease.TrySetResult();
+            }
+            await change.Retirement.WaitAsync(ct);
+            Check(previous.DisposeCalls == 1 && replacements.Single().Released == 0 && session.IsActive,
+                "Retiring the old generation affected the live session scope.");
+            await host.StopAsync(ct);
+            Check(replacements.Single().Released == 1, "Host shutdown left the replacement scope alive.");
+        }
+        Check(previous.DisposeCalls == 1 && replacements.Single().Released == 1,
+            "Host disposal repeated session cleanup.");
+    }
 }

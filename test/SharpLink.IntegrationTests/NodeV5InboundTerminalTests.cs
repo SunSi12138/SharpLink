@@ -49,9 +49,11 @@ public sealed partial class NodeV5Tests
     {
         internal readonly TaskCompletionSource Disposing = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource DisposeRelease = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal int DisposeCalls;
 
         public ValueTask DisposeAsync()
         {
+            Interlocked.Increment(ref DisposeCalls);
             Disposing.TrySetResult();
             return new(DisposeRelease.Task);
         }
