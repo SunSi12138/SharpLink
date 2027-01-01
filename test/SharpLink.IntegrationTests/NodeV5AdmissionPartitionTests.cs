@@ -2,6 +2,76 @@ namespace SharpLink.IntegrationTests;
 
 public sealed partial class NodeV5Tests
 {
+    private sealed class AdmissionReentryClock : TimeProvider
+    {
+        internal Action? OnTimestamp, OnUtcNow;
+
+        public override long GetTimestamp()
+        {
+            Interlocked.Exchange(ref OnTimestamp, null)?.Invoke();
+            return 1; // Keep every admission in the same rate window.
+        }
+
+        public override DateTimeOffset GetUtcNow()
+        {
+            Interlocked.Exchange(ref OnUtcNow, null)?.Invoke();
+            return DateTimeOffset.UnixEpoch;
+        }
+    }
+
+    [Test]
+    public async Task ClockWithdrawalCannotAdmitARetiredGenerationOrSpendItsPermit()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var clock = new AdmissionReentryClock();
+        await using var node = SharpLinkNode.CreateBuilder().Gateway("api").AllowAnonymous("api")
+            .ConfigureRuntime(runtime => runtime.UseTimeProvider(clock)).Build();
+        var exposure = Expose.On("api");
+        await using var other = await node.CreateServiceAsync<INodeV5Counter>(new Counter(1), exposure, ct);
+        await node.UpdateAdmissionAsync(new(4, 4, 4, 4, MaxCallsPerSecond: 3), cancellationToken: ct);
+        await node.StartAsync(ct);
+        var method = node.ResolveContract(typeof(IJsonQuotaProbe)).Contract.Methods.Single().MethodId;
+        var context = new SharpLinkCallContextSnapshot("session",
+            new SharpLinkAuthenticationContext("subject", expiresAt: DateTimeOffset.MaxValue));
+
+        foreach (var duringExpiryCheck in new[] { false, true })
+        {
+            await using var service = await node.CreateServiceAsync<IJsonQuotaProbe>(new QuotaProbe(), exposure, ct);
+            await using var held = await service.AcquireGatewayAsync("api", method, context, ct);
+            async Task<Retirement> WithdrawAsync()
+            {
+                var retirement = (await service.RemoveServiceAsync(cancellationToken: ct)).Retirement;
+                Check(!await retirement.DrainAsync(TimeSpan.Zero, ct), "Drain passed the held lease.");
+                return retirement;
+            }
+
+            Task<Retirement>? withdrawal = null;
+            void Withdraw() => withdrawal = WithdrawAsync();
+            if (duringExpiryCheck) clock.OnUtcNow = Withdraw;
+            else clock.OnTimestamp = Withdraw;
+            await ExpectAsync<SharpLinkException>(async () =>
+            {
+                await using var stale = await service.AcquireGatewayAsync("api", method, context, ct);
+            }, e => e.Code == SharpLinkErrorCode.RouteRetired);
+            var retired = await withdrawal!.WaitAsync(ct);
+            Check(retired.RemainingCalls == 1 && node.AdmissionSnapshot is { Active: 1, IdentityPartitions: 1 },
+                "Withdrawal changed the live lease count.");
+            await held.DisposeAsync();
+            await retired.WaitAsync(ct);
+        }
+
+        // The third permit is still available. Withdrawing another contract
+        // during its acquisition must not invalidate this service.
+        await using var current = await node.CreateServiceAsync<IJsonQuotaProbe>(new QuotaProbe(), exposure, ct);
+        Task<ChangeReceipt>? unrelated = null;
+        clock.OnTimestamp = () => unrelated = other.RemoveServiceAsync(cancellationToken: ct).AsTask();
+        await using var last = await current.AcquireGatewayAsync("api", method, context, ct);
+        await (await unrelated!.WaitAsync(ct)).Retirement.WaitAsync(ct);
+        Check(node.AdmissionSnapshot.Active == 1 && node.AdmissionRejections.Rate == 0,
+            "Stale admissions consumed capacity or an unrelated change invalidated the route.");
+    }
+
     [Test]
     public async Task OverlappingIdentitiesAndSessionCloseKeepTheLastPhysicalLease()
     {

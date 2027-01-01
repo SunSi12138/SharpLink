@@ -277,13 +277,26 @@ public sealed partial class SharpLinkNode
         }
     }
 
+    private void CheckAdmissionOpen(string sessionId)
+    {
+        if (_state != NodeState.Running || _sessionClosing.ContainsKey(sessionId))
+            throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "Node or session is draining.");
+    }
+
+    private static bool CheckCandidate(RpcRegistration owner, ServiceGeneration service, long contract, string sessionId)
+    {
+        var candidate = service == owner.Staged?.GetValueOrDefault(contract);
+        if (candidate && owner.Rollout?.Windows.GetValueOrDefault((sessionId, contract))?.Current.Suspended == true)
+            throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "This candidate binding is suspended.");
+        return candidate;
+    }
+
     private RpcServiceCall<T>? TryAcquire<T>(RpcRegistration? registration, string endpoint, SharpLinkAuthenticationContext? auth,
         string sessionId, long contract, long methodId, long? generation, DeadlineCancellation? cancellation,
         RpcServiceCall<T>? slot, out TimeSpan delay)
     {
         System.Diagnostics.Debug.Assert(_gate.IsHeldByCurrentThread);
-        if (_state != NodeState.Running || _sessionClosing.ContainsKey(sessionId))
-            throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "Node or session is draining.");
+        CheckAdmissionOpen(sessionId);
         if (registration != null)
         {
             if (!_endpoints.TryGetValue(endpoint, out var policy) || policy.Listen != null || policy.Dial != null)
@@ -294,6 +307,11 @@ public sealed partial class SharpLinkNode
             throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "The service was retired.");
         if (!Visible(owner, endpoint, auth))
             throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Method access denied.");
+        // An application clock can synchronously withdraw the contract
+        // during the credential expiry check, even while we hold the gate.
+        var applicationClock = !ReferenceEquals(Clock, TimeProvider.System);
+        if (applicationClock && auth?.ExpiresAt != null && !owner.Primary.ContainsKey(contract))
+            throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "The service was retired.");
         var service = generation == null ? Select(owner, contract, sessionId) : owner.Primary[contract];
         if (generation != null && service.Generation != generation) service = owner.Staged?[contract];
         if (service == null || generation != null && service.Generation != generation ||
@@ -301,12 +319,20 @@ public sealed partial class SharpLinkNode
             throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "The method route was retired.");
         if (owner.Exposure.MethodScopes.Count > 0 && !owner.Exposure.Permits(method.Name, auth))
             throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Method access denied.");
-        var candidate = service == owner.Staged?.GetValueOrDefault(contract);
-        if (candidate && owner.Rollout?.Windows.GetValueOrDefault((sessionId, contract))?.Current.Suspended == true)
-            throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "This candidate binding is suspended.");
+        var candidate = CheckCandidate(owner, service, contract, sessionId);
         var identity = auth?.Subject ?? string.Empty;
         var key = (contract, auth?.TenantId, identity);
         delay = RateDelay();
+        if (applicationClock)
+        {
+            // RateDelay is the last application clock read before charging.
+            // Revalidate the actual generation, allowing unrelated changes
+            // and promotion of a still-live candidate.
+            CheckAdmissionOpen(sessionId);
+            candidate = CheckCandidate(owner, service, contract, sessionId);
+            if (!candidate && owner.Primary.GetValueOrDefault(contract) != service)
+                throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "The method route was retired.");
+        }
         // Every active partition owns at least one call. Below each limit,
         // the node total proves capacity without a second key lookup. Still
         // charge every partition so tighter policies see existing calls.
