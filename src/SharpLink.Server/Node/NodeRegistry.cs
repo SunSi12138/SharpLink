@@ -111,17 +111,32 @@ public sealed partial class SharpLinkNode
     public ValueTask<ChangeResult<RpcServiceGroup>> TryCreateServiceAsync(Assembly assembly, Expose expose, CancellationToken cancellationToken = default)
         => ChangeResult<RpcServiceGroup>.TryAsync(() => CreateServiceAsync(assembly, expose, cancellationToken));
 
-    internal Dictionary<long, ServiceGeneration> Single<T>(T instance) where T : class, IService
+    internal Dictionary<long, ServiceGeneration> Single<T>(T instance, RpcService<T>? owner = null)
+        where T : class, IService
     {
         ArgumentNullException.ThrowIfNull(instance);
-        return Single<T>(_ => instance, RpcLifetime.Singleton, owned: false);
+        return Single<T>(_ => instance, RpcLifetime.Singleton, owner, owned: false);
     }
 
     internal Dictionary<long, ServiceGeneration> Single<T>(Func<IServiceProvider, T> factory, RpcLifetime lifetime,
-        bool owned = true) where T : class, IService
+        RpcService<T>? owner = null, bool owned = true) where T : class, IService
     {
         ArgumentNullException.ThrowIfNull(factory);
-        var assets = LoadAssets(typeof(T).Assembly, out var imported, requireStatic: true);
+        bool imported;
+        ModuleAssets assets;
+        if (owner == null) assets = LoadAssets(typeof(T).Assembly, out imported, requireStatic: true);
+        else
+        {
+            // Only this registration may borrow its current graph. A released
+            // explicit import must grant neither a new service nor a new proxy.
+            lock (_gate)
+            {
+                if (owner.Removed != null) throw Conflict();
+                var prior = owner.Primary.Values.Single();
+                assets = prior.Assets.Retain();
+                imported = prior.ReusedImport;
+            }
+        }
         try
         {
             var generation = new ServiceGeneration(Interlocked.Increment(ref _generation), _services,
@@ -230,7 +245,11 @@ public sealed partial class SharpLinkNode
                 if (!partial && candidate.Count > 0)
                 {
                     var graph = candidate.Values.First();
-                    ValidateImports(graph.Assets, graph.ReusedImport, includeServices: owner is RpcServiceGroup);
+                    // Current() established that a typed update still owns this
+                    // immutable graph. New publications must validate their imports.
+                    if (owner is RpcServiceGroup || !current.TryGetValue(graph.Contract.ContractId, out var prior) ||
+                        !ReferenceEquals(prior.Assets, graph.Assets))
+                        ValidateImports(graph.Assets, graph.ReusedImport, includeServices: owner is RpcServiceGroup);
                 }
                 if (!partial && owner.Exposure.MethodScopes.Keys.Any(method =>
                     !candidate.Values.Any(item => item.Contract.Methods.Any(m => m.Name == method))))

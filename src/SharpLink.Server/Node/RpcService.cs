@@ -54,12 +54,12 @@ public sealed class RpcService<T> : RpcRegistration where T : class, IService
 
     /// <summary>Publishes a replacement and returns a receipt for displaced resources.</summary>
     public ValueTask<ChangeReceipt> ReplaceServiceAsync(T instance, long? expectedRevision = null, CancellationToken cancellationToken = default)
-        => new(Node.Change(this, expectedRevision ?? Revision, () => Node.Single(instance), cancellationToken));
+        => new(Node.Change(this, expectedRevision ?? Revision, () => Node.Single(instance, this), cancellationToken));
 
     /// <summary>Publishes a replacement and returns a receipt for displaced resources.</summary>
     public ValueTask<ChangeReceipt> ReplaceServiceAsync(Func<IServiceProvider, T> factory, RpcLifetime lifetime,
         long? expectedRevision = null, CancellationToken cancellationToken = default)
-        => new(Node.Change(this, expectedRevision ?? Revision, () => Node.Single(factory, lifetime), cancellationToken));
+        => new(Node.Change(this, expectedRevision ?? Revision, () => Node.Single(factory, lifetime, this), cancellationToken));
 
     /// <summary>Attempts replacement without throwing on revision conflicts.</summary>
     public ValueTask<ChangeResult<ChangeReceipt>> TryReplaceServiceAsync(T instance, long? expectedRevision = null, CancellationToken cancellationToken = default)
@@ -72,12 +72,12 @@ public sealed class RpcService<T> : RpcRegistration where T : class, IService
 
     /// <summary>Stages a compatible generation with zero initial traffic.</summary>
     public ValueTask<RpcRollout> StageServiceAsync(T instance, long? expectedRevision = null, CancellationToken cancellationToken = default)
-        => new(Node.Stage(this, expectedRevision ?? Revision, () => Node.Single(instance), cancellationToken));
+        => new(Node.Stage(this, expectedRevision ?? Revision, () => Node.Single(instance, this), cancellationToken));
 
     /// <summary>Stages a candidate created according to its own service lifetime.</summary>
     public ValueTask<RpcRollout> StageServiceAsync(Func<IServiceProvider, T> factory, RpcLifetime lifetime,
         long? expectedRevision = null, CancellationToken cancellationToken = default)
-        => new(Node.Stage(this, expectedRevision ?? Revision, () => Node.Single(factory, lifetime), cancellationToken));
+        => new(Node.Stage(this, expectedRevision ?? Revision, () => Node.Single(factory, lifetime, this), cancellationToken));
 
     /// <summary>Attempts to stage a borrowed candidate and reports expected rejections.</summary>
     public ValueTask<ChangeResult<RpcRollout>> TryStageServiceAsync(T instance, long? expectedRevision = null,
