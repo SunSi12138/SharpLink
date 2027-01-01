@@ -9,6 +9,7 @@ public interface IMath : IService
 {
     IAsyncEnumerable<int> Double(IAsyncEnumerable<int> x, CancellationToken cancellationToken);
     ValueTask<int> Sum(IAsyncEnumerable<int> x, IAsyncEnumerable<int> y, CancellationToken cancellationToken);
+    IAsyncEnumerable<int> Subtract(IAsyncEnumerable<int> x, IAsyncEnumerable<int> y, CancellationToken cancellationToken);
     IAsyncEnumerable<int> JoinAsync(IAsyncEnumerable<int> left, IAsyncEnumerable<int> right,
         CancellationToken cancellationToken);
     ValueTask<int> Reverse(CancellationToken cancellationToken, SharpLinkCallContextValue call = default);
@@ -33,6 +34,18 @@ public sealed class StreamingMath : IMath
         await foreach (var value in x.WithCancellation(cancellationToken)) total = checked(total + value);
         await foreach (var value in y.WithCancellation(cancellationToken)) total = checked(total + value);
         return total;
+    }
+
+    // Emit each pair immediately and stop when either input runs out.
+    public async IAsyncEnumerable<int> Subtract(IAsyncEnumerable<int> x, IAsyncEnumerable<int> y,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        await using var right = y.GetAsyncEnumerator(cancellationToken);
+        await foreach (var left in x.WithCancellation(cancellationToken))
+        {
+            if (!await right.MoveNextAsync()) yield break;
+            yield return checked(left - right.Current);
+        }
     }
 
     // In the bounded replay, positive markers confirm reads before output credit

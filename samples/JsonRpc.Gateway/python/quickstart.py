@@ -16,6 +16,8 @@ with websocket() as ws:
     doubled = list(peer.stream("IMath.Double", {}, {"x": [3, 5, 8]}))
     require(doubled == [6, 10, 16], doubled)
     require(peer.upload("IMath.Sum", {}, {"y": [22], "x": [12, 8]}) == 42, "Unexpected input sum")
+    differences = list(peer.stream("IMath.Subtract", {}, {"y": [4, 7], "x": [10, 2]}))
+    require(differences == [6, -5], differences)
     require(not peer.streams and not peer.pending, "Stream calls not retired")
     discounted = peer.call("IQuotes.DiscountAsync", [total])
     require(discounted == 375, discounted)

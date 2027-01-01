@@ -2,7 +2,7 @@
 
 这个 SharpLink 5.0 样例把 `IQuotes` 和 `IMath` 注册到 JSON-RPC 网关。Python 和 Node.js 客户端都只用标准库，通过 HTTP、WebSocket 和标准输入输出验证报价、通知、流控、反向折扣计算和取消。网关只监听本机回环地址。
 
-先看 [Python 业务调用](python/quickstart.py) 或 [Node.js 业务调用](node/quickstart.mjs)。两个入口都从 HTTP 获取 750 分的总价，通过 WebSocket 标记订单、收取三笔报价，并在服务端反向请求时给出 375 分的折扣价。收到 `Client.Ready` 后，客户端取消正在等待的请求。两个客户端还会调用 `IMath.Double` 做双工传输，向 `IMath.Sum` 上传两个命名输入。协议处理和传输代码放在独立模块中。
+先看 [Python 业务调用](python/quickstart.py) 或 [Node.js 业务调用](node/quickstart.mjs)。两个入口都从 HTTP 获取 750 分的总价，通过 WebSocket 标记订单、收取三笔报价，并在服务端反向请求时给出 375 分的折扣价。收到 `Client.Ready` 后，客户端取消正在等待的请求。两个客户端还会调用 `IMath.Double` 做双工传输，向 `IMath.Sum` 上传两个命名输入，再用 `IMath.Subtract` 逐对计算 x − y。按 y、x 的顺序传入 [4, 7] 和 [10, 2]，两种客户端都应收到 [6, −5]。协议处理和传输代码放在独立模块中。
 
 接入自己的服务时，请看 [JSON-RPC 网关指南](../../doc/json-rpc.md)。要逐帧查看协商、上传、多输入和反向双工，请看 [streams/1 示例](streams.md)。
 
