@@ -5,6 +5,47 @@ namespace SharpLink.IntegrationTests;
 public sealed partial class NodeV5Tests
 {
     [Test]
+    public async Task CancellationDuringWakeupClockReadPreservesTheLastRatePermit()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var clock = new AdmissionReentryClock();
+        await using var node = SharpLinkNode.CreateBuilder().Gateway("api").AllowAnonymous("api")
+            .ConfigureRuntime(runtime => runtime.UseTimeProvider(clock)).Build();
+        int activations = 0;
+        await using var service = await node.CreateServiceAsync<IJsonQuotaProbe>(_ =>
+        {
+            Interlocked.Increment(ref activations);
+            return new QuotaProbe();
+        }, RpcLifetime.Call, Expose.On("api"), ct);
+        var policy = new NodeAdmissionPolicy(1, 1, 1, 1, MaxQueue: 1, MaxCallsPerSecond: 2);
+        await node.UpdateAdmissionAsync(policy, cancellationToken: ct);
+        await node.StartAsync(ct);
+        var method = node.ResolveContract(typeof(IJsonQuotaProbe)).Contract.Methods.Single().MethodId;
+        await using var held = await service.AcquireGatewayAsync("api", method, new("owner", null), ct);
+        var waiting = WaitAsync();
+        Check(node.AdmissionSnapshot.Queued == 1 && activations == 1, "Expected one waiting call.");
+
+        // Cancel inside the woken call's rate check, after it has checked its token.
+        clock.OnTimestamp = cancel.Cancel;
+        await held.DisposeAsync();
+        await ExpectAsync<OperationCanceledException>(() => waiting,
+            e => e.CancellationToken == cancel.Token && !ct.IsCancellationRequested);
+        Check(node.AdmissionSnapshot == default && activations == 1, "The cancelled waiter activated a handler.");
+
+        // The clock never advances. Disable queueing to make a lost permit fail immediately.
+        await node.UpdateAdmissionAsync(policy with { MaxQueue = 0 }, cancellationToken: ct);
+        await using var last = await service.AcquireGatewayAsync("api", method, new("next", null), ct);
+        Check(activations == 2 && node.AdmissionRejections == default, "The cancelled waiter consumed rate capacity.");
+
+        async Task WaitAsync()
+        {
+            await using var unexpected = await service.AcquireGatewayAsync("api", method, new("waiter", null), cancel.Token);
+        }
+    }
+
+    [Test]
     public async Task QueuedGatewayRechecksCredentialExpiryAndStopWakesTheNextWaiter()
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));

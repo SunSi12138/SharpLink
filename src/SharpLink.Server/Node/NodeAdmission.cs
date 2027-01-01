@@ -262,7 +262,8 @@ public sealed partial class SharpLinkNode
                 lock (_gate)
                 {
                     token.ThrowIfCancellationRequested();
-                    var lease = TryAcquire<T>(registration, endpoint, auth, sessionId, contract, methodId, generation, cancellation, slot, probe, out delay);
+                    var lease = TryAcquire<T>(registration, endpoint, auth, sessionId, contract, methodId, generation, token,
+                        cancellation, slot, probe, out delay);
                     if (lease != null) return lease;
                     if (!queued)
                     {
@@ -304,8 +305,8 @@ public sealed partial class SharpLinkNode
     }
 
     private RpcServiceCall<T>? TryAcquire<T>(RpcRegistration? registration, string endpoint, SharpLinkAuthenticationContext? auth,
-        string sessionId, long contract, long methodId, long? generation, DeadlineCancellation? cancellation,
-        RpcServiceCall<T>? slot, bool probe, out TimeSpan delay)
+        string sessionId, long contract, long methodId, long? generation, CancellationToken token,
+        DeadlineCancellation? cancellation, RpcServiceCall<T>? slot, bool probe, out TimeSpan delay)
     {
         System.Diagnostics.Debug.Assert(_gate.IsHeldByCurrentThread);
         CheckAdmissionOpen(sessionId);
@@ -339,6 +340,8 @@ public sealed partial class SharpLinkNode
         delay = RateDelay();
         if (applicationClock)
         {
+            // The application clock can cancel a waiter synchronously during revalidation.
+            token.ThrowIfCancellationRequested();
             // RateDelay is the last application clock read before charging.
             // Revalidate the actual generation, allowing unrelated changes
             // and promotion of a still-live candidate.
