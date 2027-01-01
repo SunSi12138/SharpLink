@@ -202,4 +202,51 @@ public sealed partial class NodeV5Tests
             }
         }
     }
+
+    [Test]
+    public async Task BusySamplingSlotsDoNotCoupleTwoIndependentIdentities()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var clock = new AdmissionReentryClock();
+        await using var node = SharpLinkNode.CreateBuilder().Gateway("api").AllowAnonymous("api")
+            .ConfigureRuntime(runtime => runtime.UseTimeProvider(clock)).Build();
+        await using var service = await node.CreateServiceAsync<IJsonQuotaProbe>(new QuotaProbe(), Expose.On("api"), ct);
+        await node.UpdateAdmissionAsync(new(4, 4, 4, 1, MaxActiveIdentities: 2), cancellationToken: ct);
+        await node.StartAsync(ct);
+        var method = node.ResolveContract(typeof(IJsonQuotaProbe)).Contract.Methods.Single().MethodId;
+
+        // Both tracking slots stay occupied while Alice samples. Only Bob's
+        // own quota becomes full. Bound a broken retry loop at its second read.
+        Task? middle = null, alice = null;
+        int samples = 0;
+        clock.OnTimestamp = () =>
+        {
+            clock.OnTimestamp = () =>
+            {
+                clock.OnTimestamp = Compete;
+                alice = UseAsync("alice", cancel.Token);
+                clock.OnTimestamp = null;
+            };
+            middle = UseAsync("middle", ct);
+        };
+        await UseAsync("outer", ct);
+        await middle!.WaitAsync(ct);
+        await alice!.WaitAsync(ct);
+        Check(samples == 1 && node.AdmissionSnapshot == default, "A busy sampling table coupled unrelated identities.");
+
+        void Compete()
+        {
+            Check(UseAsync("bob", ct).IsCompletedSuccessfully, "Bob did not release his slot.");
+            if (++samples == 2) cancel.Cancel();
+            else clock.OnTimestamp = Compete;
+        }
+
+        async Task UseAsync(string subject, CancellationToken token)
+        {
+            await using var lease = await service.AcquireGatewayAsync("api", method,
+                new("session", new SharpLinkAuthenticationContext(subject)), token);
+        }
+    }
 }
