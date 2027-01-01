@@ -88,9 +88,11 @@ internal sealed partial class WakeupSignal : IValueTaskSource<bool>, IThreadPool
 
     // Only the send pump uses this source, via ConfigureAwait(false). Keep the
     // general ValueTask paths on Core for context-aware consumers.
-    internal ValueTask<bool> WaitForPumpAsync()
+    internal ValueTask<bool> WaitForPumpAsync() => WaitForPumpAsync(preferLocal: false);
+
+    internal ValueTask<bool> WaitForPumpAsync(bool preferLocal)
     {
-        var wait = _pump.Reset();
+        var wait = _pump.Reset(preferLocal);
         var arm = (++_generation << GenerationShift) | PumpSourceBit;
         var prev = Interlocked.Exchange(ref _state, arm);
         if (prev == Latched &&
@@ -322,6 +324,7 @@ internal sealed partial class WakeupSignal : IValueTaskSource<bool>, IThreadPool
         private const int Failed = 4;
 
         private short _version;
+        private bool _preferLocal;
         private int _phase;
         private Action<object?>? _continuation;
         private object? _continuationState;
@@ -329,11 +332,12 @@ internal sealed partial class WakeupSignal : IValueTaskSource<bool>, IThreadPool
         internal ExceptionDispatchInfo? Failure { get; private set; }
         internal bool IsRegistered => Volatile.Read(ref _phase) == Registered;
 
-        internal ValueTask<bool> Reset()
+        internal ValueTask<bool> Reset(bool preferLocal = false)
         {
             // The single consumer must consume the previous wait before rearming.
             // Execute clears the fields before invoking that consumer.
             unchecked { _version++; }
+            _preferLocal = preferLocal;
             Failure = null;
             Volatile.Write(ref _phase, Pending);
             return new ValueTask<bool>(this, _version);
@@ -356,8 +360,9 @@ internal sealed partial class WakeupSignal : IValueTaskSource<bool>, IThreadPool
             // The exchange is the result publication. If there is no registered
             // continuation, a synchronous consumer may rearm immediately, so
             // only the returned local phase may be inspected after publication.
+            var preferLocal = _preferLocal;
             if (Interlocked.Exchange(ref _phase, phase) == Registered)
-                ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+                ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal);
         }
 
         ValueTaskSourceStatus IValueTaskSource<bool>.GetStatus(short token)
@@ -398,8 +403,9 @@ internal sealed partial class WakeupSignal : IValueTaskSource<bool>, IThreadPool
             _continuationState = state;
             // Either this CAS registers before Complete or it observes completion.
             // The winning side queues the retained work item, never a wrapper.
+            var preferLocal = _preferLocal;
             if (Interlocked.CompareExchange(ref _phase, Registered, Pending) >= Signalled)
-                ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+                ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal);
             // A queued continuation can already consume and rearm this source.
         }
 

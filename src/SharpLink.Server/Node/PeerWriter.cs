@@ -104,8 +104,10 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
     internal const int MaxProgressWaitersPerLane = 1024;
     private Queue<Work>[]? _waiting;
     private int _waitingBurst;
-    // An idle turn and orderly shutdown may each have one wake pending.
-    private readonly SemaphoreSlim _ready = new(0, 2);
+    // The only producer wake is the idle-to-busy transition. A concurrent
+    // shutdown can share this latch because the pump checks cancellation on
+    // either wake. The pump always resumes asynchronously from a signal.
+    private readonly WakeupSignal _ready = new();
     private readonly Lock _gate = new();
     private readonly long[] _served = new long[4];
     private int _bytes, _burst, _next, _pending;
@@ -157,7 +159,7 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
                 if (!_closed) AdmitWaiting();
                 wake = idle && _pending != 0;
             }
-            if (wake) _ready.Release();
+            if (wake) _ready.Signal();
             throw;
         }
         return Enqueue(frame, default, null, null, null, null, null, reserved: true);
@@ -285,8 +287,8 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
             }
         }
         // Schedule the pump outside the queue lock. A second producer can
-        // append to this turn without competing with the semaphore wakeup.
-        if (wake) _ready.Release();
+        // append to this turn without competing with the wakeup.
+        if (wake) _ready.Signal();
         return receipt;
     }
 
@@ -421,18 +423,19 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
         using var progress = new CancellationTokenSource(Timeout.InfiniteTimeSpan, clock ?? TimeProvider.System);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, progress.Token);
         // One cancellation registration for the entire lifetime of the pump.
-        using var shutdown = token.UnsafeRegister(static state => ((SemaphoreSlim)state!).Release(), _ready);
+        using var shutdown = token.UnsafeRegister(static state => ((WakeupSignal)state!).Signal(), _ready);
         try
         {
             Work[]? batch = null;
             int reusable = 0;
+            int burstTurns = 0;
             bool idle = true;
             while (true)
             {
                 token.ThrowIfCancellationRequested();
                 if (idle)
                 {
-                    await _ready.WaitAsync().ConfigureAwait(false);
+                    await _ready.WaitForPumpAsync(preferLocal: burstTurns == 0).ConfigureAwait(false);
                     token.ThrowIfCancellationRequested();
                 }
                 batch ??= new Work[BatchFrames];
@@ -515,7 +518,16 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
                 {
                     // Hold every byte reservation until the one physical flush
                     // settles. Any prefix may have reached the remote endpoint.
-                    if (count > 0) idle = Release(count, bytes, failure != null);
+                    if (count > 0)
+                    {
+                        idle = Release(count, bytes, failure != null);
+                        // After overlapping writes, use the global queue so a
+                        // producer's ready continuations can contribute to the
+                        // next flush. Restore local scheduling after one batch
+                        // worth of isolated turns. Never wait for more frames.
+                        if (!idle || count > 1) burstTurns = BatchFrames;
+                        else if (burstTurns > 0) --burstTurns;
+                    }
                     for (int i = 0; i < count; ++i)
                     {
                         var submitted = batch[i];
