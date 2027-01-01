@@ -357,7 +357,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                                 {
                                     // Compete with cancellation after validating the last count.
                                     // Finish takes this lock before observing the decision.
-                                    if (!_call.Cancellation.TryReserveReceipt()) return;
+                                    if (!_call.Cancellation.TryFinishStream()) return;
                                     _terminal = true;
                                     _receipt.SetResult();
                                 }
@@ -385,18 +385,28 @@ public sealed partial class JsonRpcBridgeDispatcher
                 lock (_gate)
                 {
                     if (Received) return default;
-                    _terminal = true;
+                    FinishLocked();
                 }
                 // Early completion still needs stop frames for unfinished producers.
                 await execution.ConfigureAwait(false);
                 return default;
             }
 
+            // Closing the stream and closing its JSON request to explicit
+            // cancellation must have the same decision point. An early
+            // return can still need a stop frame for each unfinished input.
+            private void FinishLocked()
+            {
+                if (_terminal) return;
+                _call.Cancellation.TryFinishStream();
+                _terminal = true;
+            }
+
             internal SharpLinkException? Finish()
             {
                 lock (_gate)
                 {
-                    _terminal = true;
+                    FinishLocked();
                     return _error;
                 }
             }

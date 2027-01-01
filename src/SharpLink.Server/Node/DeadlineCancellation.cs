@@ -13,7 +13,7 @@ internal interface ICallCancellationObserver
 internal sealed class DeadlineCancellation : IDisposable
 {
     private const int Deadline = 1, Caller = 2, Stopped = 3, CauseMask = 3;
-    private const int Disposed = 4, CallbacksDone = 8, Received = 16;
+    private const int Disposed = 4, CallbacksDone = 8, Finished = 16;
     private int _state;
     private IDisposable? _timer;
     private readonly CancellationTokenRegistration _callerRegistration, _closedRegistration;
@@ -100,14 +100,15 @@ internal sealed class DeadlineCancellation : IDisposable
     private void Signal(int cause)
     {
         var prior = Interlocked.CompareExchange(ref _state, cause, 0);
-        if (prior == 0 || prior == Received &&
-            Interlocked.CompareExchange(ref _state, Received | cause, Received) == Received)
+        if (prior == 0 || prior == Finished &&
+            Interlocked.CompareExchange(ref _state, Finished | cause, Finished) == Finished)
             PublishCancellation();
     }
 
-    // A OneWay upload receipt closes the logical call to further stop
-    // requests. A deadline or disconnect can still cancel physical work.
-    internal bool TryReserveReceipt() => Interlocked.CompareExchange(ref _state, Received, 0) == 0;
+    // A completed stream or OneWay receipt ignores later protocol
+    // cancellations by either ID. Physical work still observes deadlines
+    // and disconnection through Signal.
+    internal bool TryFinishStream() => Interlocked.CompareExchange(ref _state, Finished, 0) == 0;
 
     // A stream may need to publish a specific failure under its own lock.
     // Reserve the same decision as Stop, then run callbacks outside that lock.

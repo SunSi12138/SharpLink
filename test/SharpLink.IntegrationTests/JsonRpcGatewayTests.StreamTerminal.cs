@@ -8,6 +8,62 @@ namespace SharpLink.IntegrationTests;
 public sealed partial class JsonRpcGatewayTests
 {
     [Test]
+    [Arguments(true)]
+    [Arguments(false)]
+    public async Task EarlyReturnStopsBothInputsWhenCancellationArrivesDuringCleanup(bool byId)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var service = new HeldIncoming(ct) { ReturnEarly = true };
+        await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions
+        {
+            ConfigureAdmission = static policy => policy.Global.UseConcurrency(1)
+        });
+        gateway.RegisterService<IJsonInboundLifetime>(service);
+        gateway.RegisterService<IJsonGateway>(new JsonGateway());
+        var firstStop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var flush = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var frames = new List<JsonElement>();
+        var session = new JsonRpcBridgeDispatcher.Session(gateway, "early-return", null, send: (bytes, token) =>
+        {
+            var frame = Parse(bytes);
+            frames.Add(frame);
+            if (frame.GetProperty("method").ValueEquals("$/stream/stop") && firstStop.TrySetResult())
+                return new ValueTask(flush.Task.WaitAsync(token));
+            return default;
+        });
+        await NegotiateOutputAsync(session, ct);
+        var response = session.DispatchAsync(Encoding.UTF8.GetBytes(SaveOpen), ct).AsTask();
+        try
+        {
+            await service.Entered.Task.WaitAsync(ct);
+            Check(await session.DispatchAsync(Encoding.UTF8.GetBytes(FlowItem), ct) is null);
+            service.Release.TrySetResult();
+            await firstStop.Task.WaitAsync(ct);
+            const string stop = """{"jsonrpc":"2.0","method":"$/stream/cancel","params":{"call":"d:7"}}""";
+            Check(await session.DispatchAsync(Encoding.UTF8.GetBytes(byId ? Cancel : stop), ct) is null);
+            Check(!response.IsCompleted && frames.Count == 2);
+        }
+        finally
+        {
+            service.Release.TrySetResult();
+            flush.TrySetResult();
+        }
+        CheckEnvelope(Parse((await response.WaitAsync(ct))!), """{"jsonrpc":"2.0","id":8,"result":null}""");
+        Check(frames.Count == 3 && frames[0].GetProperty("method").ValueEquals("$/stream/accepted"));
+        var slots = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var frame in frames.Skip(1))
+        {
+            Check(frame.GetProperty("method").ValueEquals("$/stream/stop"));
+            var args = frame.GetProperty("params");
+            Check(args.GetProperty("call").ValueEquals("d:7") && slots.Add(args.GetProperty("slot").GetString()!));
+        }
+        Check(slots.SetEquals(["x", "y"]) && Active(session).IsEmpty && ActiveStreams(session) == 0 &&
+            session.BufferedStreamBytes == 0);
+        await CheckAdmissionReleasedAsync(gateway, ct);
+    }
+
+    [Test]
     [Arguments("deadline", -32002)]
     [Arguments("credential", -32006)]
     [Arguments("request", -32001)]
