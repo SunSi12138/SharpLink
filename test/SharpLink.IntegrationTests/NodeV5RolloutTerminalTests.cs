@@ -84,6 +84,34 @@ public sealed partial class NodeV5Tests
 public sealed partial class JsonRpcGatewayTests
 {
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task V5CancellationStillWinsWhenTheGatewayContinuationRunsPastDeadline(bool lateAttachment)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        await using var node = SharpLinkNode.CreateBuilder().Gateway("json").AllowAnonymous("json").Build();
+        await using var service = await node.CreateServiceAsync<IJsonGateway>(new JsonGateway(), Expose.On("json"), ct);
+        var contract = service.LastChange.AffectedContracts.Single();
+        var rollout = await service.StageServiceAsync(new JsonGateway(), cancellationToken: ct);
+        await rollout.UpdateHealthAsync(new(), cancellationToken: ct);
+        var sample = rollout.Sample("peer", contract)!;
+
+        // Model the clock at continuation time while keeping the call timer from winning the race.
+        var snapshot = new SharpLinkCallContextSnapshot("peer", null,
+            RpcDeadline.Create(TimeSpan.Zero, TimeProvider.System), TimeProvider.System);
+        using var call = new JsonRpcBridgeDispatcher.Call(snapshot, TimeSpan.FromHours(1), default, expiresFirst: false);
+        IGatewayHealthObserver observer = call;
+        if (!lateAttachment) observer.AttachHealth(sample);
+        call.Cancel();
+        var failure = new OperationCanceledException(call.Token);
+        call.CompleteHealth(failure);
+        if (lateAttachment) observer.AttachHealth(sample);
+        Check(rollout.GetHealth("peer", contract) == default);
+        Check(JsonRpcErrorCodeMapper.ToJsonRpcCode(call.Map(failure, false).Code) == -32001);
+    }
+
+    [Test]
     public async Task V5HealthIncludesJsonExpansionButExcludesNotifications()
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
