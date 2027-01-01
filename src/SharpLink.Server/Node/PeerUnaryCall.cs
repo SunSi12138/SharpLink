@@ -27,6 +27,7 @@ public sealed partial class PeerSession
         bool IRequestProgress.Flushed => FlushedSuccessfully;
         internal abstract bool FlushedSuccessfully { get; }
 
+        bool IRequestSubmission.Withdrawn => Volatile.Read(ref _submission) == 2;
         bool IRequestSubmission.TrySubmit() =>
             !Token.IsCancellationRequested && Interlocked.CompareExchange(ref _submission, 1, 0) == 0;
         void IRequestSubmission.WriteFailed(Exception error) => WriteFailed(error);

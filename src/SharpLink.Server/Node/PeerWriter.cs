@@ -7,6 +7,9 @@ namespace SharpLink;
 
 internal interface IRequestSubmission
 {
+    // A budget can withdraw its queued request before the cancellation
+    // signal reaches the physical call's token.
+    bool Withdrawn => false;
     bool TrySubmit();
     // Must only signal an asynchronous waiter. Can run during writer teardown.
     void WriteFailed(Exception error);
@@ -457,6 +460,7 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
             var remaining = deadline.GetRemaining(clock ?? TimeProvider.System);
             if (remaining <= TimeSpan.Zero)
             {
+                if (work.Submission?.Withdrawn == true) return Withdraw(work);
                 work.Fail(PeerSession.Deadline());
                 return false;
             }
@@ -468,7 +472,7 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
             ? selection.Session.TrySubmit(selection, work.Submission, ref work.Frame)
             : work.Submission?.TrySubmit() != false;
         if (accepted) return true;
-        if (work.Withdraw.IsCancellationRequested) return Withdraw(work);
+        if (work.Withdraw.IsCancellationRequested || work.Submission?.Withdrawn == true) return Withdraw(work);
         work.Fail(new RpcDeliveryException(false));
         return false;
     }
