@@ -15,7 +15,19 @@ public sealed partial class JsonRpcGatewayTests
     [Arguments("ServerStreaming", "ok")]
     [Arguments("ServerStreaming", "cancelled")]
     [Arguments("OneWay", "ok")]
-    public async Task MountedNodeReportsOneInboundCallAtTheGatewayTerminal(string kind, string outcome)
+    public Task MountedNodeReportsOneInboundCallAtTheGatewayTerminal(string kind, string outcome)
+        => CheckMountedTerminalAsync(kind, outcome, failingNotification: false);
+
+    [Test]
+    public Task MountedNodeTracesNotificationFailuresWithoutReadingDetailedMessages()
+        => CheckMountedTerminalAsync("Unary", "error", failingNotification: true);
+
+    private sealed class UnreadableMessageException : Exception
+    {
+        public override string Message => throw new InvalidOperationException("Message must not be read.");
+    }
+
+    private static async Task CheckMountedTerminalAsync(string kind, string outcome, bool failingNotification)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = guard.Token;
@@ -24,7 +36,10 @@ public sealed partial class JsonRpcGatewayTests
         await using var node = SharpLinkNode.CreateBuilder().Gateway("json").AllowAnonymous("json").Build();
         await using var registration = await node.CreateServiceAsync<IJsonGateway>(service, Expose.On("json"), ct);
         await node.StartAsync(ct);
-        await using var gateway = new JsonRpcBridgeDispatcher();
+        await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions
+        {
+            EnableDetailedErrors = failingNotification
+        });
         gateway.RegisterService(registration, "json");
         var first = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var session = new JsonRpcBridgeDispatcher.Session(gateway, "private-session",
@@ -62,7 +77,14 @@ public sealed partial class JsonRpcGatewayTests
         await NegotiateOutputAsync(session, ct);
         try
         {
-            if (kind == "OneWay")
+            if (failingNotification)
+            {
+                var pending = Dispatch(Label.Replace("\"id\":2,", "", StringComparison.Ordinal));
+                await service.Started.Task.WaitAsync(ct);
+                held.SetException(new UnreadableMessageException());
+                Check(await pending.WaitAsync(ct) is null && service.LabelCalls == 1);
+            }
+            else if (kind == "OneWay")
                 Check(await Dispatch(Notify) is null && service.Observed == 35);
             else if (kind == "ServerStreaming")
             {
