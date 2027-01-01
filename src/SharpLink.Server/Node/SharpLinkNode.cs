@@ -24,7 +24,8 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
     private readonly IServiceProvider _services;
     private volatile NodeState _state;
     private Task? _start, _stop, _dispose;
-    private int _handshakes;
+    // A failed handshake can leave a transport pending asynchronous disposal.
+    private int _handshakes, _discardingConnections;
     private sealed class NoServices : IServiceProvider { public object? GetService(Type serviceType) => null; }
 
     internal SharpLinkNode(SharpLinkRuntimeContext runtime, bool ownsRuntime,
@@ -163,7 +164,6 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
                         {
                             try { await OpenAsync(endpoint, connection, false).ConfigureAwait(false); }
                             catch (Exception ex) { System.Diagnostics.Trace.TraceWarning("Peer rejected: {0}", ex.GetType().Name); }
-                            finally { lock (_gate) --_handshakes; }
                         }));
                         continue;
                     }
@@ -198,7 +198,7 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
             _rejections = _rejections with { Handshake = _rejections.Handshake + 1 };
             return false;
         }
-        if (_handshakes + _sessions.Count >= Limits.MaxSessions)
+        if (_handshakes + _discardingConnections + _sessions.Count >= Limits.MaxSessions)
         {
             _rejections = _rejections with { Session = _rejections.Session + 1 };
             return false;
@@ -271,36 +271,66 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
         }
     }
 
+    // Called under _gate at the same boundary as the node-wide handshake count.
+    private void EndHandshake(TargetPool? pool)
+    {
+        --_handshakes;
+        pool?.EndDial();
+    }
+
     private async Task<PeerSession> DialAsync(string name, IClientTransportFactory factory, CancellationToken token,
         TargetPool? pool = null)
     {
+        DeadlineCancellation? linked = null;
+        ITransportConnection connection;
         try
         {
-            using var linked = new DeadlineCancellation(Limits.HandshakeTimeout, Clock, token, _stopping.Token);
-            var connection = await factory.ConnectAsync(linked.Token).ConfigureAwait(false);
-            return await OpenAsync(_endpoints[name], connection, true, linked.Token).ConfigureAwait(false);
+            linked = new(Limits.HandshakeTimeout, Clock, token, _stopping.Token);
+            connection = await factory.ConnectAsync(linked.Token).ConfigureAwait(false);
         }
-        finally
+        catch
         {
-            // Keep per-target concurrency on the same admission boundary as
-            // the node. A supervisor can resume well after another dial starts.
-            lock (_gate)
-            {
-                --_handshakes;
-                pool?.EndDial();
-            }
+            // No transport to clean up. OpenAsync takes ownership only after Connect succeeds.
+            lock (_gate) EndHandshake(pool);
+            linked?.Dispose();
+            throw;
         }
+        using (linked)
+            return await OpenAsync(_endpoints[name], connection, true, linked.Token, pool).ConfigureAwait(false);
     }
 
-    private async Task<PeerSession> OpenAsync(NodeEndpoint endpoint, ITransportConnection connection, bool dialer, CancellationToken token = default)
+    private async Task<PeerSession> OpenAsync(NodeEndpoint endpoint, ITransportConnection connection, bool dialer,
+        CancellationToken token = default, TargetPool? pool = null)
     {
+        DeadlineCancellation? linked = null;
+        PeerSession session;
         try
         {
-            using var linked = new DeadlineCancellation(Limits.HandshakeTimeout, Clock, token, _stopping.Token);
+            linked = new(Limits.HandshakeTimeout, Clock, token, _stopping.Token);
             if (connection is ITransportSecurityHandshake handshake)
                 await handshake.AuthenticateAsync(linked.Token).ConfigureAwait(false);
-            var session = await PeerSession.NegotiateAsync(this, endpoint, connection, dialer, linked.Token).ConfigureAwait(false);
-            CheckReady(session, linked.Token, publishing: true);
+            session = await PeerSession.NegotiateAsync(this, endpoint, connection, dialer, linked.Token).ConfigureAwait(false);
+            CheckReady(session, linked.Token, publishing: true, pool);
+        }
+        catch
+        {
+            // Return only the handshake permit. Cleanup can block or fail, and still
+            // owns one connection until DisposeAsync finishes in either direction.
+            lock (_gate)
+            {
+                EndHandshake(pool);
+                ++_discardingConnections;
+            }
+            try
+            {
+                linked?.Dispose();
+                await connection.DisposeAsync().ConfigureAwait(false);
+            }
+            finally { lock (_gate) --_discardingConnections; }
+            throw;
+        }
+        using (linked)
+        {
             session.StartExpiry();
             SessionsChanged();
             foreach (var observer in _observers)
@@ -311,7 +341,6 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
                 });
             return session;
         }
-        catch { await connection.DisposeAsync().ConfigureAwait(false); throw; }
     }
 
     // A custom clock can stop the node or change a registration. Read it
@@ -325,7 +354,7 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
 
     // A BindAck is provisional. A catalog change during the other end's turn
     // is not delivered to this session yet, as it is still outside _sessions.
-    internal void CheckReady(PeerSession session, CancellationToken token, bool publishing)
+    internal void CheckReady(PeerSession session, CancellationToken token, bool publishing, TargetPool? pool = null)
     {
         token.ThrowIfCancellationRequested();
         var now = SampleExpiryClock(session);
@@ -337,7 +366,9 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
             session.CheckNegotiatedRoutes(publishing, now);
             if (!publishing) return;
             _sessions.Add(session.SessionId, session);
+            // Transfer the connection from negotiation to the directory atomically.
             session.Start();
+            EndHandshake(pool);
         }
     }
 
