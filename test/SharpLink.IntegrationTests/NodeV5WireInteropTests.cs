@@ -401,8 +401,7 @@ public sealed partial class NodeV5Tests
         (await wire.ReadAsync(5, remote, 8)).End(new byte[9]);
 
         // Independently check what the generated client puts on the wire, including key bucketing.
-        await peer.ReleaseBindingsAsync<INodeV5Counter>(ct);
-        await ReadReleaseAsync(0x1000001);
+        await ReleaseAndCheckAsync(0x1000001);
         await PrepareAsync(3, RpcGenerationSelection.Exact(candidate), exact);
         await PrepareAsync(4, RpcGenerationSelection.ForKey("invoice-1"), key);
         await PrepareAsync(5, RpcGenerationSelection.ForTenant(), tenant);
@@ -414,16 +413,19 @@ public sealed partial class NodeV5Tests
             long first = (id << 24) + 1;
             await wire.GrantAsync(local, id, contract, first, suffix);
             await preparing;
-            await peer.ReleaseBindingsAsync<INodeV5Counter>(ct);
-            await ReadReleaseAsync(first);
+            await ReleaseAndCheckAsync(first);
         }
 
-        async Task ReadReleaseAsync(long first)
+        async Task ReleaseAndCheckAsync(long first)
         {
+            // A Windows pipe write can require the remote read to complete.
+            // Drive both ends and require both the bytes and the physical receipt.
+            var receipt = peer.ReleaseBindingsAsync<INodeV5Counter>(ct).AsTask();
             var release = await wire.ReadAsync(12, local, 0);
             var grants = Enumerable.Range(0, contract.Methods.Count).Select(i => first + i).ToHashSet();
             while (release.Remaining > 0) Check(grants.Remove(release.Long()), "Released an unknown or duplicate grant.");
             Check(grants.Count == 0, "A contract release omitted a route.");
+            await receipt.WaitAsync(ct);
         }
     }
 

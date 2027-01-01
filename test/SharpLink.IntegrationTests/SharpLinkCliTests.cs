@@ -441,7 +441,7 @@ public sealed class SharpLinkCliTests
                 {"type":"item","seq":0,"data":17}
                 {"type":"item","seq":1,"data":25}
                 {"type":"terminal","count":2,"status":"ok"}
-                """);
+                """.ReplaceLineEndings("\n"));
             await Command(["get", endpoint, "IMissing", .. auth], guard.Token, 4);
             await Command(["call", endpoint, nameof(ICliCalculator), "SumAsync", "--json", "[2]",
                 "--streams", """{"unknown":[1]}""", .. auth], guard.Token, 2);
