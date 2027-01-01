@@ -108,7 +108,10 @@ public sealed class SharpLinkCliTests
         {
             try { ContractSource.Generate(candidate); }
             catch (InvalidDataException error) when (error.Message ==
-                "Reconstructed signature differs from the advertised signature of ImportAsync.") { return; }
+                "Reconstructed signature differs from the advertised signature of ImportAsync.")
+            {
+                return;
+            }
             throw new InvalidOperationException("An old signature survived a named parameter change.");
         }
 
