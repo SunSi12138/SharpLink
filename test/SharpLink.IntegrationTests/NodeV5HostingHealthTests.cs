@@ -118,6 +118,7 @@ public sealed partial class NodeV5Tests
             if (context.Call.Metadata == null) observedDeadline.TrySetResult(context.GetRemainingDeadline());
             return value;
         })], cancellationToken: ct);
+        IAsyncEnumerator<int>? deferred = null;
         var calls = 0;
         var candidate = new Counter(2)
         {
@@ -137,6 +138,13 @@ public sealed partial class NodeV5Tests
                 .AllowAnonymous("monitor", "ordinary"))
             .AddSharpLinkProbeHealthCheck<INodeV5Counter>("client", "pass", "monitor", TimeSpan.FromSeconds(5),
                 async (proxy, token) => await proxy.Add(40, token) == 42)
+            .AddSharpLinkProbeHealthCheck<INodeV5Counter>("client", "stream", "monitor", TimeSpan.FromSeconds(5),
+                async (proxy, token) =>
+                {
+                    deferred = proxy.Count(1, token).GetAsyncEnumerator(token);
+                    await using var reader = proxy.Count(1, token).GetAsyncEnumerator(token);
+                    return await reader.MoveNextAsync() && reader.Current == 2 && !await reader.MoveNextAsync();
+                })
             .AddSharpLinkProbeHealthCheck<INodeV5Counter>("client", "fail", "monitor", TimeSpan.FromSeconds(5),
                 async (proxy, token) => await proxy.Add(-10, token) == 42)
             .AddSharpLinkProbeHealthCheck<INodeV5Counter>("client", "negative", "monitor", TimeSpan.FromSeconds(5),
@@ -156,6 +164,11 @@ public sealed partial class NodeV5Tests
             "The authenticated probe missed the candidate or an unauthorized probe entered it.");
         Check(observedDeadline.Task.IsCompletedSuccessfully && await observedDeadline.Task <= TimeSpan.FromSeconds(5),
             "The transport leaked probe headers to the handler or ignored the shorter probe deadline.");
+        Check(health.Entries["stream"].Status == HealthStatus.Healthy && candidate.Produced == 1,
+            "The stream probe failed to complete on the candidate.");
+        await using (var reader = deferred!)
+            await ExpectAsync<InvalidOperationException>(() => reader.MoveNextAsync().AsTask(),
+                error => error is not ObjectDisposedException && candidate.Produced == 1);
         CheckBlocked(health, "fail", "probe");
         CheckBlocked(health, "denied", "probe");
         CheckBlocked(health, "negative", "probe");
