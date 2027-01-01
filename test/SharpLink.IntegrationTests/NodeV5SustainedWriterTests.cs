@@ -24,7 +24,7 @@ public sealed partial class NodeV5Tests
         var served = new int[4];
         var last = new int[4];
         var longest = new int[4];
-        int resident = 0, position = 0;
+        int resident = 0, position = 0, maxLead = 0;
         const int total = 100_000;
         int leftToIssue = total;
 
@@ -79,9 +79,10 @@ public sealed partial class NodeV5Tests
                         longest[lane] = Math.Max(longest[lane], position - last[lane]);
                         last[lane] = position;
                         served[lane] += size;
-                        Check(Math.Max(served[1], Math.Max(served[2], served[3])) -
-                            Math.Min(served[1], Math.Min(served[2], served[3])) <= 128,
-                            "Sustained replies displaced more than one maximum-size frame.");
+                        int lead = Math.Max(served[1], Math.Max(served[2], served[3])) -
+                            Math.Min(served[1], Math.Min(served[2], served[3]));
+                        Check(lead <= 128, "Sustained replies displaced more than one maximum-size frame.");
+                        maxLead = Math.Max(maxLead, lead);
                         QueueFrame(lane);
                     }
                     offset += size;
@@ -105,6 +106,9 @@ public sealed partial class NodeV5Tests
                 longest[3] is > 0 and <= 6, $"Longest gaps between lane turns: {string.Join(",", longest)}.");
             Check(position == total && issued.SequenceEqual(seen) && resident == 0 &&
                 pending.All(queue => queue.Count == 0), "The writer did not drain exactly the submitted workload.");
+            Console.WriteLine($"RFC511 replenished frames={position} maxBusinessLeadBytes={maxLead} " +
+                $"maxFrameGaps(Ping,Response,Request,Item)={string.Join(",", longest)} " +
+                $"returnedRequestLeases={pool.Returns} residentBytes={writer.ResidentBytes}");
             await guard.CancelAsync();
             await ExpectAsync<OperationCanceledException>(() => pump.WaitAsync(TimeSpan.FromSeconds(5)), _ => true);
         }
