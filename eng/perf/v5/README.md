@@ -55,7 +55,18 @@ bash eng/perf/v5/run-transports.sh net11.0 "$(git rev-parse HEAD)" results-net11
 
 ### 观测开销
 
-在仓库根目录运行 `dotnet run --project eng/perf/v5/telemetry -c Release -- telemetry.json`。独立的 RFC-526 探针每组新建并准备一条 TCP 回环会话，双端物理清理完成后再启动下一组。五轮中轮换关闭监听器、仅 Meter、Meter 加全部活动采样的顺序。每组预热 1024 次，以 8 个并发者校验 8192 次 Echo。吞吐和进程分配取测量区间，逻辑调用、物理尝试、活动和在途租约数量也核对预热部分。任一结果错误、重复记录或租约未归零均以非零状态退出。CI 在 `v5-integration-results` 工件保存原始数据。
+在干净的候选检出中运行下列命令。
+
+```bash
+python3 -B -m unittest discover -s eng/tests -p test_v5_telemetry.py
+dotnet run --project eng/perf/v5/telemetry -c Release -- --test-observer-guard
+dotnet run --project eng/perf/v5/telemetry -c Release --no-build -- telemetry.json
+python3 -B eng/perf/v5/telemetry/replay.py telemetry.json --sha "$(git rev-parse HEAD)"
+```
+
+独立的 RFC-526 探针每组新建并准备一条 TCP 回环会话，双端物理清理完成后再启动下一组。五轮中轮换关闭监听器、仅 Meter、Meter 加全部活动采样的顺序。每组预热 1024 次，以 8 个并发者校验 8192 次 Echo。吞吐和进程分配取测量区间，逻辑调用、物理尝试、活动和在途租约数量也核对预热部分。任一结果错误、重复记录或租约未归零均以非零状态退出。探针通过只枚举、不启用测量的临时监听器取得节点的七种指标。安装本行监听器前、预热前、计时前、排空后和卸载后，分别核对实际启用的指标数和 ActivitySource 的监听状态。负例在单独进程注入背景指标和活动监听器，确认关闭模式及仅 Meter 模式会拒绝干扰。检查点无法排除两次检查之间短暂挂接又退出的监听器，测量仍须使用独立进程。
+
+CI 核对探针与节点程序集的源码提交、检出提交和工作流 SHA，并在归档前根据原始时钟、进程分配读数与计数重算每行和五轮中位数。`v5-integration-results` 工件内的 `telemetry.json` 与 `telemetry-replay.json` 通过原始文件 SHA-256 关联。重新验收时应从受信任的工作流取得完整检出提交，重新运行脚本并核对输出。旧工件仅可附加 `--historical` 核对历史计数及派生值，缺少实际监听状态，不能用于候选验收。
 
 本探针只刻画同一候选在三种观测模式下的成本。跨版本验收只使用本页的 v3.3.0 同机交错矩阵。
 

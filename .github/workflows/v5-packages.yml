@@ -27,7 +27,14 @@ jobs:
           exit "$result"
       - name: Check native observer counts and retain all five rotations
         if: always() && steps.build.outcome == 'success'
-        run: dotnet run --project eng/perf/v5/telemetry -c Release -- telemetry.json
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -B -m unittest discover -s eng/tests -p test_v5_telemetry.py
+          dotnet run --project eng/perf/v5/telemetry -c Release -- --test-observer-guard
+          dotnet run --project eng/perf/v5/telemetry -c Release --no-build -- "$RUNNER_TEMP/telemetry.json"
+          python3 -B eng/perf/v5/telemetry/replay.py "$RUNNER_TEMP/telemetry.json" --sha "$GITHUB_SHA" > "$RUNNER_TEMP/telemetry-replay.json"
+          mv "$RUNNER_TEMP/telemetry.json" "$RUNNER_TEMP/telemetry-replay.json" .
       - name: Verify bidirectional Zstd decisions and transport bytes
         if: always() && steps.build.outcome == 'success'
         run: dotnet run --project eng/perf/v5/compression -c Release -- compression.json
@@ -57,6 +64,7 @@ jobs:
           path: |
             integration.log
             telemetry.json
+            telemetry-replay.json
             compression.json
             test/SharpLink.IntegrationTests/bin/Release/net10.0/TestResults/
           if-no-files-found: error

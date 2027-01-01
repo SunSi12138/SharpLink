@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Net;
+using System.Reflection;
 using System.Text.Json;
 using SharpLink.Abstractions;
 using SharpLink.Sdk;
@@ -30,6 +31,16 @@ internal static class Program
     private static async Task Main(string[] args)
     {
         if (args.Length != 1) throw new ArgumentException("Specify the JSON output path.");
+        var instruments = DiscoverInstruments();
+        if (args[0] == "--test-observer-guard")
+        {
+            TestObserverGuard(instruments);
+            return;
+        }
+        var commit = Revision(typeof(Program).Assembly);
+        var serverCommit = Revision(typeof(SharpLinkNode).Assembly);
+        if (commit != serverCommit || Environment.GetEnvironmentVariable("GITHUB_SHA") is { } sha && commit != sha)
+            throw new InvalidOperationException("Telemetry probe, node and checkout revisions differ.");
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(3));
         var ct = deadline.Token;
         var rows = new List<object>();
@@ -45,7 +56,10 @@ internal static class Program
 
         var result = new
         {
-            commit = Environment.GetEnvironmentVariable("GITHUB_SHA"),
+            commit,
+            serverCommit,
+            instruments = instruments.Select(i => i.Name).ToArray(),
+            frequency = Stopwatch.Frequency,
             runtime = Environment.Version.ToString(),
             cores = Environment.ProcessorCount,
             serverGc = System.Runtime.GCSettings.IsServerGC,
@@ -72,21 +86,44 @@ internal static class Program
             var peer = await client.OpenSessionAsync("client", ct);
             var proxy = peer.CreateProxy<IMeasure>();
             await proxy.PrepareAsync(TimeSpan.FromSeconds(10), ct);
-            using var counters = new Listeners(mode);
-            await ExerciseAsync(Warmup);
-            await counters.DrainAsync(Warmup, ct);
-            var startBytes = GC.GetTotalAllocatedBytes(true);
-            var start = Stopwatch.GetTimestamp();
-            await ExerciseAsync(Measured);
-            var elapsed = Stopwatch.GetElapsedTime(start);
-            var bytes = GC.GetTotalAllocatedBytes(true) - startBytes;
-            await counters.DrainAsync(Warmup + Measured, ct);
+            var before = CheckObservers(instruments, 0);
+            ObserverState warmup, measured, drained;
+            object warmupCounters;
+            long startBytes, endBytes, startTimestamp, endTimestamp;
+            int warmupValidated, validated;
+            var counters = new Listeners(mode);
+            using (counters)
+            {
+                warmup = CheckObservers(instruments, mode);
+                warmupValidated = await ExerciseAsync(Warmup);
+                await counters.DrainAsync(Warmup, ct);
+                warmupCounters = new { counters.Calls, counters.Attempts, counters.Activities,
+                    counters.Acquired, counters.Returned, counters.Active };
+                measured = CheckObservers(instruments, mode);
+                startBytes = GC.GetTotalAllocatedBytes(true);
+                startTimestamp = Stopwatch.GetTimestamp();
+                validated = await ExerciseAsync(Measured);
+                endTimestamp = Stopwatch.GetTimestamp();
+                endBytes = GC.GetTotalAllocatedBytes(true);
+                await counters.DrainAsync(Warmup + Measured, ct);
+                drained = CheckObservers(instruments, mode);
+            }
+            var after = CheckObservers(instruments, 0);
+            var elapsed = Stopwatch.GetElapsedTime(startTimestamp, endTimestamp);
+            var bytes = endBytes - startBytes;
             rows.Add(new
             {
                 round = round + 1,
                 position = position + 1,
                 mode = new[] { "disabled", "meter", "meter-and-all-activities" }[mode],
-                validated = Measured,
+                observers = new { before, warmup, measured, drained, after },
+                warmupCounters,
+                warmupValidated,
+                validated,
+                startTimestamp,
+                endTimestamp,
+                startBytes,
+                endBytes,
                 elapsedSeconds = elapsed.TotalSeconds,
                 throughput = Measured / elapsed.TotalSeconds,
                 allocatedBytes = bytes,
@@ -99,11 +136,96 @@ internal static class Program
                 counters.Active
             });
 
-            Task ExerciseAsync(int count) => Task.WhenAll(Enumerable.Range(0, Workers).Select(async worker =>
+            async Task<int> ExerciseAsync(int count)
             {
-                for (int i = worker; i < count; i += Workers)
-                    if (await proxy.Service.Echo(i, ct) != i) throw new InvalidOperationException("Echo validation failed.");
-            }));
+                var completed = await Task.WhenAll(Enumerable.Range(0, Workers).Select(async worker =>
+                {
+                    var verified = 0;
+                    for (int i = worker; i < count; i += Workers)
+                    {
+                        if (await proxy.Service.Echo(i, ct) != i) throw new InvalidOperationException("Echo validation failed.");
+                        ++verified;
+                    }
+                    return verified;
+                }));
+                var total = completed.Sum();
+                if (total != count) throw new InvalidOperationException("Incomplete Echo validation.");
+                return total;
+            }
+        }
+    }
+
+    private static string Revision(Assembly assembly)
+    {
+        var version = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+        var revision = version?.Split('+').Last();
+        return revision is { Length: 40 } && revision.All(char.IsAsciiHexDigit)
+            ? revision : throw new InvalidOperationException($"Missing source revision on {assembly.FullName}.");
+    }
+
+    private readonly record struct ObserverState(int enabledInstruments, bool activityListener);
+
+    private static bool IsNodeInstrument(Instrument instrument) =>
+        ReferenceEquals(instrument.Meter, SharpLinkTelemetry.Meter) && instrument.Name.StartsWith("rpc.", StringComparison.Ordinal);
+
+    private static Instrument[] DiscoverInstruments()
+    {
+        // Force node instrument publication. The temporary listener only enumerates
+        // instruments, without enabling any measurements or remaining in a timed row.
+        _ = NodeTelemetry.ActivitySource;
+        var instruments = new List<Instrument>();
+        using (var discovery = new MeterListener())
+        {
+            discovery.InstrumentPublished = (instrument, _) =>
+            {
+                if (IsNodeInstrument(instrument)) instruments.Add(instrument);
+            };
+            discovery.Start();
+        }
+        if (instruments.Count != 7 || instruments.DistinctBy(i => i.Name).Count() != 7)
+            throw new InvalidOperationException("Unexpected node instrument inventory.");
+        return instruments.OrderBy(i => i.Name, StringComparer.Ordinal).ToArray();
+    }
+
+    private static ObserverState CheckObservers(Instrument[] instruments, int mode)
+    {
+        var state = new ObserverState(instruments.Count(i => i.Enabled), NodeTelemetry.ActivitySource.HasListeners());
+        if (state.enabledInstruments != (mode == 0 ? 0 : instruments.Length) || state.activityListener != (mode == 2))
+            throw new InvalidOperationException($"Unexpected process observers in mode {mode}: {state}.");
+        return state;
+    }
+
+    private static void TestObserverGuard(Instrument[] instruments)
+    {
+        CheckObservers(instruments, 0);
+        using (var meter = new MeterListener())
+        {
+            meter.InstrumentPublished = (instrument, owner) =>
+            {
+                if (instrument == instruments[0]) owner.EnableMeasurementEvents(instrument);
+            };
+            meter.Start();
+            ExpectRejection(0);
+        }
+        CheckObservers(instruments, 0);
+        using (var activity = new ActivityListener
+        {
+            ShouldListenTo = static s => ReferenceEquals(s, NodeTelemetry.ActivitySource),
+            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded
+        })
+        {
+            ActivitySource.AddActivityListener(activity);
+            ExpectRejection(0);
+            using var meterOnly = new Listeners(1);
+            ExpectRejection(1);
+        }
+        CheckObservers(instruments, 0);
+
+        void ExpectRejection(int mode)
+        {
+            try { CheckObservers(instruments, mode); }
+            catch (InvalidOperationException) { return; }
+            throw new InvalidOperationException($"Ambient observer accepted in mode {mode}.");
         }
     }
 
@@ -128,7 +250,7 @@ internal static class Program
             {
                 InstrumentPublished = static (instrument, owner) =>
                 {
-                    if (instrument.Meter.Name == "SharpLink" && instrument.Name.StartsWith("rpc.", StringComparison.Ordinal))
+                    if (IsNodeInstrument(instrument))
                         owner.EnableMeasurementEvents(instrument);
                 }
             };
