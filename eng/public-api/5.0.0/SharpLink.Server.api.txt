@@ -21,6 +21,7 @@ namespace SharpLink
     public sealed class Expose
     {
         public SharpLink.Expose AllowGenerationSelection(string requiredScope) { }
+        public SharpLink.Expose AllowHealthProbes(string requiredScope) { }
         public SharpLink.Expose RequireMethodScope(string method, string scope) { }
         public SharpLink.Expose RequireScope(string scope) { }
         public static SharpLink.Expose On(params string[] endpoints) { }
@@ -229,6 +230,8 @@ namespace SharpLink
         Incompatible = 8,
         RolloutInProgress = 9,
         PlatformNotSupported = 10,
+        Unavailable = 11,
+        DeadlineExceeded = 12,
     }
     public sealed class RpcChangeException : System.InvalidOperationException
     {
@@ -367,6 +370,9 @@ namespace SharpLink
         public System.Threading.Tasks.ValueTask<SharpLink.ChangeReceipt?> RefreshAsync(System.Func<System.Threading.CancellationToken, System.Threading.Tasks.ValueTask<SharpLink.NodeTargetResolution>> resolver, System.TimeSpan timeout, System.Threading.CancellationToken cancellationToken = default) { }
         public System.Threading.Tasks.ValueTask<SharpLink.ChangeReceipt> RemoveAsync(long? expectedRevision = default, System.Threading.CancellationToken cancellationToken = default) { }
         public System.Threading.Tasks.ValueTask<SharpLink.ChangeReceipt> ReplaceAsync(SharpLink.NodeTargetOptions options, System.TimeSpan timeout, long? expectedRevision = default, System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Threading.Tasks.ValueTask<SharpLink.ChangeResult<SharpLink.ChangeReceipt>> TryRefreshAsync(System.Func<System.Threading.CancellationToken, System.Threading.Tasks.ValueTask<SharpLink.NodeTargetResolution>> resolver, System.TimeSpan timeout, System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Threading.Tasks.ValueTask<SharpLink.ChangeResult<SharpLink.ChangeReceipt>> TryRemoveAsync(long? expectedRevision = default, System.Threading.CancellationToken cancellationToken = default) { }
+        public System.Threading.Tasks.ValueTask<SharpLink.ChangeResult<SharpLink.ChangeReceipt>> TryReplaceAsync(SharpLink.NodeTargetOptions options, System.TimeSpan timeout, long? expectedRevision = default, System.Threading.CancellationToken cancellationToken = default) { }
         public System.Threading.Tasks.Task WaitForReadyAsync(System.TimeSpan timeout, System.Threading.CancellationToken cancellationToken = default) { }
     }
     public sealed class SharpLinkNode : System.IAsyncDisposable
@@ -405,6 +411,7 @@ namespace SharpLink
             where T :  class, SharpLink.Sdk.IService { }
         public System.Threading.Tasks.ValueTask<SharpLink.ChangeResult<SharpLink.RpcService<T>>> TryCreateServiceAsync<T>(System.Func<System.IServiceProvider, T> factory, SharpLink.RpcLifetime lifetime, SharpLink.Expose expose, System.Threading.CancellationToken cancellationToken = default)
             where T :  class, SharpLink.Sdk.IService { }
+        public System.Threading.Tasks.ValueTask<SharpLink.ChangeResult<SharpLink.RpcTarget>> TryCreateTargetAsync(string name, SharpLink.NodeTargetOptions options, System.Threading.CancellationToken cancellationToken = default) { }
         public SharpLink.ChangeResult<SharpLink.ChangeReceipt> TryGetChange(System.Guid operationId) { }
         public bool TryGetTarget(string name, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out SharpLink.RpcTarget? target) { }
         public System.Threading.Tasks.ValueTask<SharpLink.ChangeResult<SharpLink.ChangeReceipt>> TryReplaceInterceptorsAsync(System.Collections.Generic.IEnumerable<SharpLink.Abstractions.SharpLinkInterceptorRegistration> registrations, bool outbound = false, long? expectedRevision = default, System.Threading.CancellationToken cancellationToken = default) { }

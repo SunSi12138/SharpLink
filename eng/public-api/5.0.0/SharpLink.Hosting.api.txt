@@ -4,6 +4,13 @@ namespace SharpLink.Hosting
     {
         public static Microsoft.Extensions.DependencyInjection.IServiceCollection AddSharpLink(this Microsoft.Extensions.DependencyInjection.IServiceCollection services, System.Action<SharpLink.Runtime.SharpLinkRuntimeContextBuilder>? configure = null) { }
         public static Microsoft.Extensions.DependencyInjection.IServiceCollection AddSharpLinkNode(this Microsoft.Extensions.DependencyInjection.IServiceCollection services, string name, System.Action<SharpLink.SharpLinkNodeBuilder> configure) { }
+        public static Microsoft.Extensions.DependencyInjection.IServiceCollection AddSharpLinkProbeHealthCheck<TContract>(this Microsoft.Extensions.DependencyInjection.IServiceCollection services, string name, string checkName, string target, System.TimeSpan timeout, System.Func<TContract, System.Threading.CancellationToken, System.Threading.Tasks.ValueTask<bool>> probe, [System.Runtime.CompilerServices.TupleElementNames(new string[] {
+                "Endpoint",
+                "Contract"})] System.Collections.Generic.IReadOnlyList<System.ValueTuple<string, System.Type?>>? local = null)
+            where TContract :  class, SharpLink.Sdk.IService { }
+        public static Microsoft.Extensions.DependencyInjection.IServiceCollection AddSharpLinkReadinessCheck(this Microsoft.Extensions.DependencyInjection.IServiceCollection services, string name, string checkName, [System.Runtime.CompilerServices.TupleElementNames(new string[] {
+                "Endpoint",
+                "Contract"})] System.Collections.Generic.IReadOnlyList<System.ValueTuple<string, System.Type?>>? local = null, string? target = null) { }
         public static Microsoft.Extensions.DependencyInjection.IServiceCollection AddSharpLinkService<TContract, [System.Diagnostics.CodeAnalysis.DynamicallyAccessedMembers(System.Diagnostics.CodeAnalysis.DynamicallyAccessedMemberTypes.PublicConstructors)]  TImplementation>(this Microsoft.Extensions.DependencyInjection.IServiceCollection services, string name, SharpLink.Expose expose, SharpLink.RpcLifetime lifetime = 0)
             where TContract :  class, SharpLink.Sdk.IService
             where TImplementation :  class, TContract { }
