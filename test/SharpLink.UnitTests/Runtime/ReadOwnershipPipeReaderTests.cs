@@ -371,6 +371,28 @@ public class ReadOwnershipPipeReaderTests
     }
 
     [Test]
+    public async Task TryReadMissReleasesOwnershipAndHitHoldsItThroughShutdown()
+    {
+        var pipe = new Pipe();
+        var reader = new ReadOwnershipPipeReader(pipe.Reader);
+        Ensure(!reader.TryRead(out _), "no bytes should be available initially");
+        await pipe.Writer.WriteAsync(new byte[] { 42 });
+        Ensure(reader.TryRead(out var result), "a miss must leave the next read free to acquire");
+        Ensure(Capture(() => reader.ReadAsync()) is InvalidOperationException,
+            "a successful TryRead must exclude a second reader");
+
+        var completion = reader.CompleteAsync().AsTask();
+        Ensure(ReferenceEquals(completion, reader.CompleteAsync().AsTask()) && !completion.IsCompleted,
+            "all shutdown callers must wait for the same outstanding read");
+        Ensure(!reader.TryRead(out _) && result.Buffer.ToArray()[0] == 42,
+            "closing must refuse new reads while preserving the successful result");
+        reader.AdvanceTo(result.Buffer.End);
+        await completion.WaitAsync(Timeout);
+        Ensure(!reader.TryRead(out _), "releasing the final result must not reopen admission");
+        await pipe.Writer.CompleteAsync();
+    }
+
+    [Test]
     public async Task CompleteAsyncRacingPendingReadShouldCompleteInnerExactlyOnce()
     {
         // CompleteAsync and the inner publication are released from two different threads behind a
