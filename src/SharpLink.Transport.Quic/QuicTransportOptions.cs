@@ -13,6 +13,8 @@ public sealed record QuicTransportOptions
     public int SessionsPerConnection { get; init; } = 64;
 
     /// <summary>Maximum pending dials or accepted sessions waiting for handoff on this endpoint.</summary>
+    /// <remarks>All listener connections share this budget. Each parent may wait with one native stream
+    /// before acquiring a slot and constructing a session. Accepting the session returns its slot.</remarks>
     public int PendingSessions { get; init; } = 64;
 
     /// <summary>Budget for local capacity, TLS establishment and opening the bidirectional stream.</summary>

@@ -80,6 +80,8 @@ internal static partial class Smoke
         await VerifyNativeOpenAsync(certs, token);
         Progress("VerifyFullQueueShutdownAsync");
         await VerifyFullQueueShutdownAsync(certs, token);
+        Progress("VerifySharedQueueBudgetAsync");
+        await VerifySharedQueueBudgetAsync(certs, token);
         Progress("VerifyParentReplacementAsync");
         await VerifyParentReplacementAsync(certs, token);
         Progress("VerifyNodeAsync");

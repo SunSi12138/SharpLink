@@ -6,6 +6,7 @@ namespace SharpLink.Transport.Quic;
 public sealed class QuicServerTransportListener : IServerTransportListener
 {
     private readonly Channel<ITransportConnection> _ready;
+    private readonly SemaphoreSlim _pending;
     private readonly QuicListener _listener;
     private readonly CancellationTokenSource _stop = new();
     private readonly Lock _disposeGate = new();
@@ -15,12 +16,15 @@ public sealed class QuicServerTransportListener : IServerTransportListener
     private int _rejected;
 
     // A full handoff queue must be observable without guessing when UDP packets arrive.
-    internal TaskCompletionSource? ReadyWriterBlocked { private get; set; }
+    internal ChannelWriter<SharedConnection>? ReadyWriterBlocked { private get; set; }
+    internal int AvailablePendingSessions => _pending.CurrentCount;
+    internal ValueTask<bool> WaitForReadyAsync(CancellationToken token) => _ready.Reader.WaitToReadAsync(token);
 
     private QuicServerTransportListener(QuicListener listener, QuicTransportOptions options)
     {
         _listener = listener;
         _ready = Channel.CreateBounded<ITransportConnection>(options.PendingSessions);
+        _pending = new SemaphoreSlim(options.PendingSessions, options.PendingSessions);
         LocalEndPoint = listener.LocalEndPoint;
         _acceptLoop = AcceptConnectionsAsync(options.ListenConnections, _stop.Token);
     }
@@ -76,7 +80,9 @@ public sealed class QuicServerTransportListener : IServerTransportListener
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _shutdown) is not null, this);
         try
         {
-            return await _ready.Reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+            var session = await _ready.Reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+            _pending.Release();
+            return session;
         }
         catch (ChannelClosedException ex) when (ex.InnerException is null)
         {
@@ -126,25 +132,48 @@ public sealed class QuicServerTransportListener : IServerTransportListener
             while (!token.IsCancellationRequested)
             {
                 var stream = await connection.AcceptInboundStreamAsync(token).ConfigureAwait(false);
-                var session = await shared.AttachAsync(stream).ConfigureAwait(false);
-                try
-                {
-                    token.ThrowIfCancellationRequested();
-                    var handoff = _ready.Writer.WriteAsync(session, token);
-                    if (!handoff.IsCompleted)
-                        ReadyWriterBlocked?.TrySetResult();
-                    await handoff.ConfigureAwait(false);
-                }
-                catch
-                {
-                    await session.DisposeAsync().ConfigureAwait(false);
-                    throw;
-                }
+                await QueueAsync(shared, stream, token).ConfigureAwait(false);
             }
         }
         catch (Exception ex)
         {
             await HandleFailureAsync(ex, token).ConfigureAwait(false);
+        }
+    }
+
+    // An idle parent cannot reserve a slot. Once a native stream arrives, reserve
+    // before attaching it so blocked parents hold no extra sessions or leases.
+    private async ValueTask QueueAsync(SharedConnection parent, QuicStream stream, CancellationToken token)
+    {
+        QuicSessionConnection? session = null;
+        var reserved = false;
+        try
+        {
+            var admission = _pending.WaitAsync(token);
+            if (!admission.IsCompleted)
+                ReadyWriterBlocked?.TryWrite(parent);
+            await admission.ConfigureAwait(false);
+            reserved = true;
+            token.ThrowIfCancellationRequested();
+            session = parent.Attach(stream);
+            // Each reservation owns a channel slot until AcceptAsync or shutdown takes it.
+            if (!_ready.Writer.TryWrite(session))
+                throw new ChannelClosedException();
+        }
+        catch
+        {
+            try
+            {
+                if (session is null)
+                    await stream.DisposeAsync().ConfigureAwait(false);
+                else
+                    await session.DisposeAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                if (reserved) _pending.Release();
+            }
+            throw;
         }
     }
 
@@ -199,9 +228,15 @@ public sealed class QuicServerTransportListener : IServerTransportListener
                 _stop.Dispose();
                 var unclaimed = new List<Task>();
                 while (_ready.Reader.TryRead(out var session))
-                    unclaimed.Add(session.DisposeAsync().AsTask());
+                    unclaimed.Add(DiscardAsync(session));
                 await Task.WhenAll(unclaimed).ConfigureAwait(false);
             }
         }
+    }
+
+    private async Task DiscardAsync(ITransportConnection session)
+    {
+        try { await session.DisposeAsync().ConfigureAwait(false); }
+        finally { _pending.Release(); }
     }
 }

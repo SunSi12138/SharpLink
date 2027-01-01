@@ -1,3 +1,5 @@
+using System.Threading.Channels;
+
 namespace SharpLink.Transport.Quic.Tests;
 
 internal static partial class Smoke
@@ -97,8 +99,8 @@ internal static partial class Smoke
     {
         await using var listener = await QuicServerTransportListener.ListenAsync(
             new IPEndPoint(IPAddress.Loopback, 0), certs.Server, token, new() { PendingSessions = 1 });
-        var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        listener.ReadyWriterBlocked = blocked;
+        var blocked = Channel.CreateBounded<SharedConnection>(1);
+        listener.ReadyWriterBlocked = blocked.Writer;
         await using var peer = await ConnectPeerAsync(listener, certs, token);
         await using var held = await peer.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, token);
         await held.WriteAsync(new byte[] { 1 }, token);
@@ -109,7 +111,9 @@ internal static partial class Smoke
         await queued.WriteAsync(new byte[] { 2 }, token);
         await using var waiting = await peer.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, token);
         await waiting.WriteAsync(new byte[] { 3 }, token);
-        await blocked.Task.WaitAsync(TimeSpan.FromSeconds(8), token);
+        var parent = await blocked.Reader.ReadAsync(token).AsTask().WaitAsync(TimeSpan.FromSeconds(8), token);
+        if (parent.SessionCount != 2 || listener.AvailablePendingSessions != 0)
+            throw new InvalidDataException("A blocked stream acquired a session lease.");
         await Task.WhenAll(listener.DisposeAsync().AsTask(), listener.DisposeAsync().AsTask()).WaitAsync(token);
 
         // The delivered stream keeps the parent alive. Connection teardown cannot mask a leaked handoff.
@@ -124,5 +128,58 @@ internal static partial class Smoke
         var close = peer.AcceptInboundStreamAsync(token).AsTask();
         await remote.DisposeAsync();
         await ExpectServerCloseAsync(close, token);
+    }
+
+    private static async Task VerifySharedQueueBudgetAsync(TestCertificates certs, CancellationToken token)
+    {
+        using var guard = CancellationTokenSource.CreateLinkedTokenSource(token);
+        guard.CancelAfter(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        await using var listener = await QuicServerTransportListener.ListenAsync(
+            new IPEndPoint(IPAddress.Loopback, 0), certs.Server, ct, new() { ListenConnections = 2, PendingSessions = 1 });
+        var blocked = Channel.CreateBounded<SharedConnection>(2);
+        listener.ReadyWriterBlocked = blocked.Writer;
+        await using var left = await ConnectPeerAsync(listener, certs, ct);
+        await using var first = await left.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, ct);
+        await first.WriteAsync(new byte[] { 1 }, ct);
+        await using var remoteLeft = await listener.AcceptAsync(ct);
+        await ReceiveAsync(remoteLeft, 1, ct);
+
+        // The first parent is idle after its handoff. It must leave the only slot for the second.
+        await using var right = await ConnectPeerAsync(listener, certs, ct);
+        await using var second = await right.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, ct);
+        await second.WriteAsync(new byte[] { 2 }, ct);
+        await using var remoteRight = await listener.AcceptAsync(ct);
+        await ReceiveAsync(remoteRight, 2, ct);
+
+        await using var queued = await left.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, ct);
+        await queued.WriteAsync(new byte[] { 3 }, ct);
+        if (!await listener.WaitForReadyAsync(ct))
+            throw new InvalidDataException("The handoff queue closed unexpectedly.");
+        await using var nextLeft = await left.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, ct);
+        await using var nextRight = await right.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, ct);
+        await nextLeft.WriteAsync(new byte[] { 4 }, ct);
+        await nextRight.WriteAsync(new byte[] { 5 }, ct);
+        var parent1 = await blocked.Reader.ReadAsync(ct);
+        var parent2 = await blocked.Reader.ReadAsync(ct);
+        if (parent1.Id == parent2.Id || parent1.SessionCount + parent2.SessionCount != 3 ||
+            listener.AvailablePendingSessions != 0)
+            throw new InvalidDataException("Blocked parents exceeded the shared pending session budget.");
+
+        await using var delivered = await listener.AcceptAsync(ct);
+        await ReceiveAsync(delivered, 3, ct);
+        if (!await listener.WaitForReadyAsync(ct) || parent1.SessionCount + parent2.SessionCount != 4 ||
+            listener.AvailablePendingSessions != 0)
+            throw new InvalidDataException("One handoff must admit exactly one waiting session.");
+        await listener.DisposeAsync().AsTask().WaitAsync(ct);
+        var buffer = new byte[1];
+        if (listener.AvailablePendingSessions != 1 || await nextLeft.ReadAsync(buffer, ct) != 0 ||
+            await nextRight.ReadAsync(buffer, ct) != 0)
+            throw new InvalidDataException("Shutdown leaked a pending slot or an unclaimed stream.");
+        await first.WriteAsync(new byte[] { 6 }, ct);
+        await ReceiveAsync(remoteLeft, 6, ct);
+        await SendAsync(remoteRight, 7, ct);
+        if (await second.ReadAsync(buffer, ct) != 1 || buffer[0] != 7)
+            throw new InvalidDataException("Shutdown interrupted a delivered sibling.");
     }
 }

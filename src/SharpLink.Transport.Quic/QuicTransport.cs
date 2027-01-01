@@ -33,7 +33,7 @@ internal sealed class SharedConnection(QuicConnection connection) : IAsyncDispos
     internal QuicConnection Connection { get; } = connection;
     internal Guid Id { get; } = Guid.NewGuid();
 
-    // Only sampled while the factory still owns the connection.
+    // Only sampled while the factory or the listener loop still owns the connection.
     internal int SessionCount => Volatile.Read(ref _owners) - 1;
 
     // The caller owns the stream until this succeeds.
@@ -42,20 +42,6 @@ internal sealed class SharedConnection(QuicConnection connection) : IAsyncDispos
         var session = new QuicSessionConnection(this, stream, capacity);
         Interlocked.Increment(ref _owners);
         return session;
-    }
-
-    // Only called by the owning loop before it releases its reference.
-    internal async ValueTask<QuicSessionConnection> AttachAsync(QuicStream stream)
-    {
-        try
-        {
-            return Attach(stream);
-        }
-        catch
-        {
-            await stream.DisposeAsync().ConfigureAwait(false);
-            throw;
-        }
     }
 
     public async ValueTask DisposeAsync()
