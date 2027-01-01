@@ -5,7 +5,6 @@ namespace SharpLink.Abstractions;
 /// </summary>
 internal readonly struct RpcDeadline
 {
-    private static readonly UInt128 TimestampHalfRing = (UInt128)1 << 63;
     private const long AbsoluteTimestampMode = -1;
 
     private readonly long _timestampOrigin;
@@ -69,12 +68,16 @@ internal readonly struct RpcDeadline
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(timeBudget, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timestampFrequency, 0);
-        timeBudget = NormalizeFiniteBudget(timeBudget, timestampFrequency);
-        // NormalizeFiniteBudget guarantees that this exact ceiling fits inside half a ring.
-        var numerator = (UInt128)(ulong)timeBudget.Ticks * (ulong)timestampFrequency;
-        var timestampUnits = (ulong)((numerator + (uint)TimeSpan.TicksPerSecond - 1) /
-            (uint)TimeSpan.TicksPerSecond);
-        return new RpcDeadline(timestampUnits, timestampNow, timestampFrequency, timeBudget);
+        // Even uint.MaxValue squared leaves room in a ulong for the ceiling bias.
+        // Dividing by TicksPerSecond then puts the result strictly inside half a ring.
+        if (timeBudget.Ticks <= uint.MaxValue && timestampFrequency <= uint.MaxValue)
+        {
+            var numerator = (ulong)timeBudget.Ticks * (ulong)timestampFrequency;
+            var units = (numerator + (TimeSpan.TicksPerSecond - 1)) / TimeSpan.TicksPerSecond;
+            return new RpcDeadline(units, timestampNow, timestampFrequency, timeBudget);
+        }
+
+        return CreateWide(timeBudget, timestampNow, timestampFrequency);
     }
 
     internal static RpcDeadline FromTimestamp(long timestamp)
@@ -151,41 +154,41 @@ internal readonly struct RpcDeadline
         return _timeBudget - elapsed;
     }
 
-    private static TimeSpan NormalizeFiniteBudget(TimeSpan timeBudget, long timestampFrequency)
+    private static RpcDeadline CreateWide(TimeSpan timeBudget, long timestampNow, long timestampFrequency)
     {
-        if (timeBudget == TimeSpan.Zero)
-            return timeBudget;
-
         // A 64-bit timestamp alone cannot recover how many complete counter rings elapsed between
         // observations. Use the standard modular-clock contract: every ordinary finite RPC
         // lifetime must fit strictly inside one half ring, where elapsed/ordering remains
         // unambiguous. TimeSpan.MaxValue is the existing public "far future" saturation value;
         // preserve that API contract by saturating it to the largest unambiguous budget for the
-        // supplied provider instead of rejecting it. On normal Stopwatch-backed providers that
-        // remains many millennia; pathological high-frequency providers still cannot create a
-        // multi-ring finite deadline.
+        // supplied provider instead of rejecting it (about 292 years at 1 GHz).
         var numerator = (UInt128)(ulong)timeBudget.Ticks * (ulong)timestampFrequency;
         var denominator = (UInt128)TimeSpan.TicksPerSecond;
-        var timestampDelta = (numerator + denominator - 1) / denominator;
-        if (timestampDelta < TimestampHalfRing)
-            return timeBudget;
-
-        if (timeBudget == TimeSpan.MaxValue)
+        // ceil(n / d) < 2^63 iff n <= (2^63 - 1) * d. Compare before dividing so
+        // the only rounded conversion uses the final, possibly saturated budget.
+        var maximumNumerator = (UInt128)long.MaxValue * denominator;
+        if (numerator > maximumNumerator)
         {
-            var maximumTicks = ((TimestampHalfRing - 1) * denominator) /
-                (ulong)timestampFrequency;
+            if (timeBudget != TimeSpan.MaxValue)
+            {
+                throw new ArgumentOutOfRangeException(
+                    nameof(timeBudget),
+                    "The finite RPC lifetime must fit within half of the TimeProvider timestamp counter ring.");
+            }
+
+            var maximumTicks = maximumNumerator / (ulong)timestampFrequency;
             if (maximumTicks == 0)
             {
                 throw new ArgumentOutOfRangeException(
                     nameof(timeBudget),
                     "The TimeProvider timestamp frequency cannot represent a positive finite RPC lifetime.");
             }
-            return TimeSpan.FromTicks((long)maximumTicks);
+            timeBudget = TimeSpan.FromTicks((long)maximumTicks);
+            numerator = maximumTicks * (ulong)timestampFrequency;
         }
 
-        throw new ArgumentOutOfRangeException(
-            nameof(timeBudget),
-            "The finite RPC lifetime must fit within half of the TimeProvider timestamp counter ring.");
+        var units = (ulong)((numerator + denominator - 1) / denominator);
+        return new RpcDeadline(units, timestampNow, timestampFrequency, timeBudget);
     }
 
     internal static TimeSpan GetRemaining(
