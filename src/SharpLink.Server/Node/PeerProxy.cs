@@ -616,11 +616,14 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
                 if (ready.Length == 0) throw DeniedMethod();
                 if (active == current.Length) throw PeerSession.Unavailable();
             }
+            // A strict identity proxy also needs preparation after losing its last
+            // session. Preserve the delivery outcome of an already submitted call.
+            if (options?.RequireExplicitPreparation == true &&
+                (current.Length != 0 || !submitted && snapshot.Target is PeerEndpoint && node.State == NodeState.Running))
+                throw new SharpLinkException(SharpLinkErrorCode.NotPrepared, "Prepare this proxy before calling it.");
             // Retry policy permits a fresh selection after backoff, not a new
             // reconnect wait once any attempt of this logical call was sent.
             if (current.Length == 0 && (submitted || options?.WaitForReconnect != true)) throw PeerSession.Unavailable();
-            if (options?.RequireExplicitPreparation == true)
-                throw new SharpLinkException(SharpLinkErrorCode.NotPrepared, "Prepare this proxy before calling it.");
             if (current.Length == 0)
             {
                 // Subscribe before the second snapshot to avoid missing a reconnect.
