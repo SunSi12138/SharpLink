@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""Verify RFC-510 replay and measure RFC-520/521 on one 5.0 package batch."""
+
+import argparse
+import asyncio
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import runpy
+import shutil
+from statistics import median
+import subprocess
+import sys
+import tempfile
+import uuid
+
+from package_inventory import TARGETS, consumer_config
+
+ENG = Path(__file__).resolve().parent
+CONSUMER = runpy.run_path(str(ENG / "verify-v5-consumers.py"))
+METADATA = runpy.run_path(str(ENG / "verify-package-identities.py"))["metadata"]
+PACKAGE = "SharpLink.DynamicClient.Emit"
+BACKENDS = ("static", "interpreted", "emit")
+METHODS = {"ProductAsync": 0, "RowsAsync": 16, "SumAsync": 0, "PostAsync": 0, "JoinAsync": 16}
+TRACES = ["uploads", "fault-before", "fault-after", "oversize", "single-reader-empty", "producer-before",
+          "half-close",
+          "producer-fault", "cancel", "dispose", "credit-race", "retire"]
+
+
+def build(root, framework, feed, version):
+    cache = root / "packages"
+    config = root / "NuGet.config"
+    consumer_config(feed).write(config, encoding="utf-8")
+    shutil.copyfile(ENG.parent / "global.json", root / "global.json")
+    for source in (ENG / "dynamic-matrix").glob("*.cs"):
+        shutil.copyfile(source, root / source.name)
+    reference = f'    <PackageReference Include="{PACKAGE}" Version="[{version}]" />'
+    (root / "Matrix.csproj").write_text(CONSUMER["PROJECT"].format(
+        framework=framework, case="MATRIX", references=reference))
+    env = {**os.environ, "NUGET_PACKAGES": str(cache)}
+    flags = ["--disable-build-servers", "-m:1"]
+    subprocess.run(["dotnet", "restore", "--configfile", config, "--no-http-cache", *flags],
+                   check=True, cwd=root, env=env)
+    CONSUMER["verify_assets"](json.loads((root / "obj/project.assets.json").read_text()),
+                              framework, (PACKAGE,), version, feed, cache)
+    subprocess.run(["dotnet", "build", "-c", "Release", "--no-restore", *flags], check=True, cwd=root, env=env)
+    return root / "bin/Release" / framework / "Matrix.dll"
+
+
+def validate_matrix(result):
+    rows = result["results"]
+    if set(rows) != set(BACKENDS) or result["disconnects"] != list(BACKENDS):
+        raise ValueError("Incomplete replay")
+    for row in rows.values():
+        if row != dict(traces=TRACES, counts=dict(Products=2, Rows=4, Sums=1, Posts=1, ValidPosts=1, Joins=7, JoinExits=7),
+                       ReservedStreamBytes=0, remoteBytes=0):
+            raise ValueError(f"Unexpected replay: {row}")
+    unload = result["unload"]
+    if unload["generations"] != 8 or any(unload[key] != 0 for key in ("types", "assemblies", "contexts")):
+        raise ValueError(f"Live Emit references: {unload}")
+
+
+async def run(binary, *args):
+    return await asyncio.create_subprocess_exec("dotnet", str(binary), *map(str, args),
+                                                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+
+
+async def stop(process):
+    if process is not None and process.returncode is None:
+        process.kill()
+        await process.wait()
+
+
+async def read(process, data=None):
+    stdout, _ = await asyncio.wait_for(process.communicate(data), 100)
+    if process.returncode:
+        raise RuntimeError(f"Matrix exited with {process.returncode}")
+    return json.loads(stdout)
+
+
+def positive(values):
+    if any(not math.isfinite(value) or value <= 0 for value in values):
+        raise ValueError("Invalid measurement")
+
+
+def distribution(values, n):
+    if len(values) != n:
+        raise ValueError("Incomplete samples")
+    positive(values)
+    samples = sorted(values)
+    return {key: samples[math.ceil(n * fraction) - 1]
+            for key, fraction in (("p50", .5), ("p99", .99), ("p999", .999))}
+
+
+def summarize(result, backend, calls):
+    setup = result["setup"]
+    expected = {"proxy", "prepare"} if backend == "static" else {"discover", "prepare", "plan", "bindMethods"}
+    cold, hot = (result["samples"][k] for k in ("cold", "hot"))
+    if (result["backend"] != backend or set(setup) != expected or
+            set(cold) != set(METHODS) or set(hot) != set(METHODS)):
+        raise ValueError(f"Incomplete {backend} measurements")
+    metrics = {}
+    for name, stage in setup.items():
+        positive((stage["Us"], stage["Bytes"]))
+        metrics[name] = dict(us=stage["Us"], bytes=stage["Bytes"])
+    for name, outputs in METHODS.items():
+        first, batch = cold[name], hot[name]
+        positive((first["Us"], first["Bytes"], batch["batchUs"], batch["Bytes"], batch["rssBytes"]))
+        if batch["Outputs"] != outputs or not math.isfinite(batch["cpuMs"]) or batch["cpuMs"] < 0:
+            raise ValueError(f"Wrong {name} workload")
+        metrics[name] = value = dict(coldUs=first["Us"], coldBytes=first["Bytes"],
+                                     callsPerSecond=calls * 1e6 / batch["batchUs"],
+                                     bytesPerCall=batch["Bytes"] / calls,
+                                     cpuMs=batch["cpuMs"], rssBytes=batch["rssBytes"])
+        value.update({k + "Us": v for k, v in distribution(batch["latenciesUs"], calls).items()})
+        if outputs:
+            positive([first["firstUs"]])
+            value.update(coldFirstUs=first["firstUs"], bytesPerOutput=batch["Bytes"] / (calls * outputs),
+                         outputsPerSecond=value["callsPerSecond"] * outputs)
+            value.update({k + "FirstUs": v for k, v in distribution(batch["firstUs"], calls).items()})
+            if first["firstUs"] > first["Us"] or any(a > b for a, b in zip(batch["firstUs"], batch["latenciesUs"], strict=True)):
+                raise ValueError("First output occurred after completion")
+        elif first["firstUs"] is not None or batch["firstUs"] is not None:
+            raise ValueError("Only output streams have first-item latency")
+    return metrics
+
+
+async def exercise(binary, framework, calls, warmup, rounds):
+    def payload(row):
+        if not row["runtime"].startswith(f".NET {framework[3:]}."):
+            raise ValueError("Runtime differs from the requested target")
+        return row["result"]
+
+    replay = await run(binary, "matrix", uuid.uuid4().hex)
+    try:
+        matrix = await read(replay)
+        validate_matrix(payload(matrix))
+    finally:
+        await stop(replay)
+    raw = []
+    metrics = {name: [] for name in BACKENDS}
+    for i in range(rounds):
+        offset = i % len(BACKENDS)
+        for backend in BACKENDS[offset:] + BACKENDS[:offset]:
+            pipe = uuid.uuid4().hex
+            total = calls + warmup + 1
+            host = await run(binary, "host", pipe, total)
+            peer = None
+            try:
+                if (await asyncio.wait_for(host.stdout.readline(), 30)).strip() != b"ready":
+                    raise RuntimeError("Matrix host did not start")
+                peer = await run(binary, "profile", pipe, backend, warmup, calls)
+                result = await read(peer)
+                service = await read(host, b"done\n")
+                if payload(service) != {key: total for key in ("Products", "Rows", "Sums", "Posts", "ValidPosts", "Joins", "JoinExits")}:
+                    raise ValueError("Missing or duplicated business calls")
+                metrics[backend].append(summarize(payload(result), backend, calls))
+                raw.append(dict(round=i + 1, host=service, client=result))
+            finally:
+                await stop(peer)
+                await stop(host)
+
+    def bounds(values):
+        return dict(min=min(values), median=median(values), max=max(values))
+
+    summary = {backend: {stage: {key: bounds([row[stage][key] for row in rows]) for key in fields}
+                         for stage, fields in rows[0].items()} for backend, rows in metrics.items()}
+    return dict(matrix=matrix, summary=summary, raw=raw)
+
+
+def verify(feed, framework, output, calls, warmup, rounds):
+    if calls < 100 or warmup < 1 or rounds < 5:
+        raise ValueError("At least 100 samples after warmup and five interleaved rounds are required")
+    version = json.loads((ENG / "release-versions.json").read_text())["release"]
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ENG, text=True).strip()
+    feed = feed.resolve(strict=True)
+    packages = {}
+    for name in sorted(CONSUMER["closure"]((PACKAGE,))):
+        path = feed / f"{name}.{version}.nupkg"
+        if METADATA(path, name) != (name, version, commit):
+            raise ValueError(f"Unexpected package identity: {path}")
+        packages[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    with tempfile.TemporaryDirectory(prefix="sharplink-matrix-") as temporary:
+        binary = build(Path(temporary), framework, feed, version)
+        data = asyncio.run(exercise(binary, framework, calls, warmup, rounds))
+    if any(hashlib.sha256((feed / name).read_bytes()).hexdigest() != digest for name, digest in packages.items()):
+        raise ValueError("Packages changed during measurement")
+    evidence = dict(scope="5.0 JIT diagnostics only", transport="named pipe", concurrency=1,
+                    commit=commit, framework=framework, packages=packages, command=sys.argv,
+                    sdk=subprocess.check_output(["dotnet", "--version"], cwd=ENG, text=True).strip(),
+                    platform=platform.platform(), affinity=sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
+                    calls=calls, warmup=warmup, rounds=rounds, **data)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("x", encoding="utf-8") as stream:
+        json.dump(evidence, stream, allow_nan=False, separators=(",", ":"))
+        stream.write("\n")
+    print(f"Verified {framework} replay, measurements and multi-generation unload: {output}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("feed", type=Path)
+    parser.add_argument("--framework", required=True, choices=TARGETS)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--calls", type=int, default=1000)
+    parser.add_argument("--warmup", type=int, default=100)
+    parser.add_argument("--rounds", type=int, default=5)
+    verify(**vars(parser.parse_args()))
