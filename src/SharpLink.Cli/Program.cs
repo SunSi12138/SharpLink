@@ -53,18 +53,20 @@ internal static partial class Program
             return 0;
         }
         var connecting = false;
-        var offline = false;
+        var readingSchema = false;
         try
         {
             var options = Options.Parse(args);
-            offline = options.SchemaFile is not null;
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(options.Timeout));
             timeout.Token.ThrowIfCancellationRequested();
             if (options.SchemaFile is not null)
             {
+                readingSchema = true;
                 var schema = await ReadSchemaAsync(options.SchemaFile, timeout.Token);
-                await WriteAsync(ContractSource.Generate(schema), options, output, timeout.Token);
+                var source = ContractSource.Generate(schema);
+                readingSchema = false;
+                await WriteAsync(source, options, output, timeout.Token);
             }
             else
             {
@@ -86,7 +88,7 @@ internal static partial class Program
         }
         catch (Exception ex)
         {
-            var code = ExitCode(ex, cancellationToken, connecting, offline);
+            var code = ExitCode(ex, cancellationToken, connecting, readingSchema);
             var message = code switch
             {
                 2 => "Invalid input or unsupported schema.",
@@ -108,13 +110,14 @@ internal static partial class Program
         }
     }
 
-    private static int ExitCode(Exception error, CancellationToken token, bool connecting = false, bool offline = false)
+    private static int ExitCode(Exception error, CancellationToken token, bool connecting = false, bool readingSchema = false)
     {
         if (token.IsCancellationRequested) return 130;
         if (error is OperationCanceledException or TimeoutException ||
             error is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded }) return 6;
-        if (error is JsonException or UsageException or InvalidDataException or FileNotFoundException ||
-            offline && error is SharpLinkException) return 2;
+        if (error is JsonException or UsageException or InvalidDataException ||
+            readingSchema && error is (SharpLinkException or FileNotFoundException or DirectoryNotFoundException
+                or UnauthorizedAccessException or PathTooLongException or ArgumentException)) return 2;
         if (error is SharpLinkException rpc)
         {
             return rpc.Code switch

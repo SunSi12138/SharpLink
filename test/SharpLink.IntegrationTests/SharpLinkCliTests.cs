@@ -377,6 +377,54 @@ public sealed class SharpLinkCliTests
     }
 
     [Test]
+    public async Task OfflinePullIdentifiesUnrepresentableCSharpNamesBeforeReplacingTheOutput()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var folder = Directory.CreateTempSubdirectory("sharplink-cli-names-");
+        try
+        {
+            var input = Path.Combine(folder.FullName, "schema.json");
+            var output = Path.Combine(folder.FullName, "Contract.cs");
+            await File.WriteAllTextAsync(output, "original", guard.Token);
+            var schema = Read<ICliProducts>();
+            await RejectAt(schema with { ContractName = "class" }, "contractName");
+            await RejectAt(schema with { Namespace = "Example.class" }, "namespace");
+            await RejectAt(schema with { AssemblyName = "invalid\nname" }, "assemblyName");
+
+            var declaration = schema.Enums!.Single();
+            var members = declaration.Members.ToArray();
+            members[1] = members[1] with { Name = "value__" };
+            await RejectAt(schema with { Enums = [declaration with { Members = members }] }, "enums[0].members[1].name");
+
+            // Keep the method shape self-consistent so the conflict reaches C# generation.
+            var types = schema.Types.ToArray();
+            var index = Array.FindIndex(types, type => type.Name == typeof(CliProduct).FullName);
+            var fields = types[index].Fields!.ToArray();
+            fields[0] = fields[0] with { Name = nameof(CliProduct) };
+            types[index] = types[index] with { Fields = fields };
+            var shapes = new RpcSchemaShape(types);
+            var methods = schema.Methods.Select(method => method with
+            {
+                SignatureHash = Convert.ToUInt64(shapes.Signature(method, method.CodecIdentity!)[..16], 16)
+            }).ToArray();
+            await RejectAt(schema with { Types = types, Methods = methods }, $"types[{index}].fields[0].name");
+
+            async Task RejectAt(SharpLinkContractSchema invalid, string path)
+            {
+                await File.WriteAllBytesAsync(input, SharpLinkSchemaCodec.Encode(invalid), guard.Token);
+                using var stdout = new StringWriter();
+                using var stderr = new StringWriter();
+                var code = await CliProgram.RunAsync(["pull", "--schema", input, "--output", output, "--force"],
+                    stdout, stderr, guard.Token);
+                Check(code == 2 && stdout.ToString().Length == 0);
+                Check(stderr.ToString() == $"Invalid input or unsupported schema. Check {path}.{Environment.NewLine}");
+                Check(await File.ReadAllTextAsync(output, guard.Token) == "original" && folder.GetFiles().Length == 2);
+            }
+        }
+        finally { folder.Delete(recursive: true); }
+    }
+
+    [Test]
     public async Task OfflinePullValidatesBeforeReplacingAnExplicitOutputFile()
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -392,6 +440,9 @@ public sealed class SharpLinkCliTests
             var expected = ContractSource.Generate(schema);
             Check(await File.ReadAllTextAsync(output, guard.Token) == expected);
             await Command(args, guard.Token, 5);
+            var missing = Path.Combine(folder.FullName, "missing", "file");
+            await Command(["pull", "--schema", missing, "--output", output, "--force"], guard.Token, 2);
+            await Command(["pull", "--schema", input, "--output", missing], guard.Token, 5);
             await File.WriteAllTextAsync(input, "{}", guard.Token);
             await Command([.. args, "--force"], guard.Token, 2);
             Check(await File.ReadAllTextAsync(output, guard.Token) == expected);
