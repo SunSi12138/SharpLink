@@ -18,11 +18,36 @@
 
 ## 公共操作的契约
 
-直接创建返回资源句柄，替换、移除和策略更新返回 `ChangeReceipt`。成功句柄可读取 `RegistrationId` 与 `Revision`。回执保存 OperationId、发布者 Epoch、新 Revision、旧资源的 `Retirement` 和需要刷新的范围。未指定 expectedRevision 时，操作以开始时捕获的修订为前提。所有者变更或者提交前修订变化返回 Conflict，禁止自动覆盖。
+直接创建返回资源句柄，替换、移除和策略更新返回 `ChangeReceipt`。成功句柄可读取 `RegistrationId` 与 `Revision`。回执保存 OperationId、发布者 Epoch、新 Revision、旧资源的 `Retirement` 和需要刷新的范围。省略更新条件时，操作以开始时捕获的修订为前提。所有者变更或者提交前修订变化返回 Conflict，禁止自动覆盖。
 
 - 简明入口将预期拒绝映射为带稳定 Code 的 `RpcChangeException`。自动化通过相应 `Try…Async` 获得 `ChangeResult<T>`。二者调用相同的提交逻辑。无效参数、编程错误和调用方取消继续使用明确异常。
 - 取消在提交点前生效则撤回候选并释放暂存资源。提交与取消以同一个裁决点排序。提交胜出必须交付句柄或回执，不能把已经发布的创建伪装成取消。外部观察者可以用 OperationId 查询最近的有限记录，超出保留范围返回 Unknown。
 - `Retirement.WaitAsync(ct)` 只取消观察。宽限期耗尽触发合作取消，并报告 RemainingCalls、RemainingStreams、ReferencesReleased；仍持租约时另有 `WhenReleased` 表示实际归还。禁止用超时强制释放在用对象。`DisposeAsync` 触发移除并等待本地清理，已有移除则复用任务。
+
+## 保存并核对更新条件
+
+**跨节点传递、持久化或按名称重新获取句柄时，强烈建议使用 `expectedChange`。** 导入 `SharpLink` 命名空间后，服务、灰度、目标和节点策略的条件写入都可使用同名扩展方法。保存观察时取得的 `RpcChangeRevision(PublisherEpoch, RegistrationId, Revision)`。入口首先核对发布者、所有者和修订号，提交时用同一个数字复核当前修订。即使节点重启或同名资源重建后数字相同，旧条件也会返回 `Conflict`。
+
+原有的 `expectedRevision` 只接收数字，假定该值来自接收者。甲、乙两节点的新服务都处于修订 1 时，把甲的数字 1 传给乙可能更新乙。数字不携带来源。不要用乙的标识和甲的数字重新拼装条件。使用命名参数 `expectedChange` 也能明确选择带完整条件的入口。`expectedChange: default` 会被拒绝。
+
+| 修订来源 | 适用范围 |
+|---|---|
+| 服务、组、灰度或目标的 `RevisionStamp` | 句柄最近观察的修订。整组及局部替换共用组修订。灰度仅在对应候选仍处于暂存状态时可写。 |
+| `receipt.RevisionStamp` | 回执记录的那一次提交，后续更新不会改写它。 |
+| `node.AdmissionRevisionStamp` | 准入策略，从 0 开始。 |
+| `node.InterceptorRevisionStamp` | 入站和出站拦截器共享，从 0 开始。 |
+| `node.CompressionRevisionStamp` | 请求和响应压缩策略共享，从 0 开始。 |
+
+```csharp
+var observed = node.AdmissionRevisionStamp;
+var policy = new NodeAdmissionPolicy(128, 64, 32, 8);
+var result = await node.TryUpdateAdmissionAsync(policy,
+    expectedChange: observed, cancellationToken: ct);
+if (result.Code == RpcChangeCode.Conflict)
+    Console.WriteLine("准入策略已变更，请重新核对限额。");
+```
+
+目标的 `RefreshAsync` 和 `TryRefreshAsync` 先检查本地目标的 `expectedChange`，再调用解析器。解析器返回的 `NodeTargetResolution.Revision` 只用于判断解析结果的新旧。对于过期的解析结果，直接入口返回 `null`，Try 入口报告 `Conflict`。解析器自身抛出的异常仍会传给调用方。
 
 ## 5.0 观察服务排空
 

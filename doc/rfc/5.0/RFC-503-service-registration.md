@@ -19,15 +19,17 @@
 
 ## 启动前与运行中使用同一笔事务
 
+引入 `SharpLink` 命名空间后，使用 `expectedChange` 传入完整修订。下面的整组替换沿用上次局部替换的回执。若等待排空期间另一个写者更新了该组，整组替换会报告 `Conflict`。示例中的 `await using` 适用于负责最终撤销整个注册的所有者。只负责条件更新的写者应保留原所有者对句柄的管理权。
+
 ```csharp
 await using var group = await node.CreateServiceAsync(pluginV1,
     expose: Expose.On("shop"), cancellationToken: ct);
 await node.StartAsync(ct);
 var change = await group.ReplaceServiceAsync<IOrders>(newOrders,
-    expectedRevision: group.Revision, cancellationToken: ct);
+    expectedChange: group.RevisionStamp, cancellationToken: ct);
 await change.Retirement.WaitAsync(ct);
 var next = await group.ReplaceServiceAsync(pluginV2,
-    expectedRevision: change.Revision, cancellationToken: ct);
+    expectedChange: change.RevisionStamp, cancellationToken: ct);
 ```
 
 1. 从当前快照捕获 owner、revision 和依赖。创建唯一键取 `(NodeId, ContractId)`，端点范围只是可见性过滤。同一节点要提供多个版本走 [RFC-505](./RFC-505-generations.md)。重复 Create 报 `AlreadyExists`，不得覆盖。
@@ -41,9 +43,10 @@ var next = await group.ReplaceServiceAsync(pluginV2,
 await using var service = await node.CreateServiceAsync<IOrders>(
     v1, expose: Expose.On("shop"), cancellationToken: ct);
 var swapped = await service.ReplaceServiceAsync(v2,
-    expectedRevision: service.Revision, cancellationToken: ct);
+    expectedChange: service.RevisionStamp, cancellationToken: ct);
 await swapped.Retirement.WhenReleased;
-var removed = await service.RemoveServiceAsync(cancellationToken: ct);
+var removed = await service.RemoveServiceAsync(
+    expectedChange: swapped.RevisionStamp, cancellationToken: ct);
 await removed.Retirement.WhenReleased;
 ```
 
