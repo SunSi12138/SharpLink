@@ -19,9 +19,14 @@ jobs:
       - name: Node, dynamic emission and JSON-RPC gateway
         shell: bash
         run: |
+          mkdir session-tests
+          dotnet test/SharpLink.IntegrationTests/bin/Release/net10.0/SharpLink.IntegrationTests.dll \
+            --list-tests json > session-tests/discovery.json
           result=0
-          for tests in 'NodeV5*/*' 'IntegrationBehaviorTests/EmitV5*' 'JsonRpcGatewayTests/*'; do
+          for selection in 'node:NodeV5*/*' 'emit:IntegrationBehaviorTests/EmitV5*' 'gateway:JsonRpcGatewayTests/*'; do
+            tests="${selection#*:}"
             dotnet run -c Release --no-build --project test/SharpLink.IntegrationTests -- \
+              --results-directory "$GITHUB_WORKSPACE/session-tests/${selection%%:*}" \
               --maximum-parallel-tests 1 --timeout 360s --fail-on-unobserved-task-exceptions --treenode-filter "/*/*/$tests" || result=1
           done
           exit "$result"
@@ -47,6 +52,7 @@ jobs:
         run: |
           set -o pipefail
           dotnet run -c Release --no-build --project test/SharpLink.IntegrationTests -- \
+            --results-directory "$GITHUB_WORKSPACE/session-tests/full" \
             --maximum-parallel-tests 1 --timeout 360s 2>&1 | tee integration.log
       - name: Exchange the same codec vectors with a NativeAOT child
         if: always() && steps.build.outcome == 'success'
@@ -57,8 +63,12 @@ jobs:
           export SHARPLINK_V5_NATIVE_LAYOUT_ECHO="$RUNNER_TEMP/layout-echo/SharpLink.AotSmoke"
           test -x "$SHARPLINK_V5_NATIVE_LAYOUT_ECHO"
           dotnet run -c Release --no-build --project test/SharpLink.IntegrationTests -- \
+            --results-directory "$GITHUB_WORKSPACE/session-tests/native" \
             --maximum-parallel-tests 1 --timeout 120s --fail-on-unobserved-task-exceptions \
             --treenode-filter '/*/*/IntegrationBehaviorTests/EmitV5AndInterpreterExchangeWireVectorsWithStaticProcess'
+      - name: Verify all five integration reports against discovery
+        if: always() && steps.build.outcome == 'success'
+        run: python3 -B eng/verify_session_reports.py session-tests "$GITHUB_SHA"
       - name: Retain per-test reports and full output
         if: always() && steps.build.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -70,7 +80,7 @@ jobs:
             telemetry-replay.json
             compression.json
             compression-replay.json
-            test/SharpLink.IntegrationTests/bin/Release/net10.0/TestResults/
+            session-tests/
           if-no-files-found: error
 
   quic:
