@@ -5,11 +5,13 @@ public sealed partial class NodeV5Tests
     private sealed class AdmissionReentryClock : TimeProvider
     {
         internal Action? OnTimestamp, OnUtcNow;
+        internal long Timestamp = 1;
 
         public override long GetTimestamp()
         {
+            var sample = Timestamp;
             Interlocked.Exchange(ref OnTimestamp, null)?.Invoke();
-            return 1; // Keep every admission in the same rate window.
+            return sample;
         }
 
         public override DateTimeOffset GetUtcNow()
@@ -17,6 +19,49 @@ public sealed partial class NodeV5Tests
             Interlocked.Exchange(ref OnUtcNow, null)?.Invoke();
             return DateTimeOffset.UnixEpoch;
         }
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ReentrantAdmissionCannotSpendOneRatePermitTwice(bool rollover)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var clock = new AdmissionReentryClock();
+        await using var node = SharpLinkNode.CreateBuilder().Gateway("api").AllowAnonymous("api")
+            .ConfigureRuntime(runtime => runtime.UseTimeProvider(clock)).Build();
+        await using var service = await node.CreateServiceAsync<IJsonQuotaProbe>(new QuotaProbe(), Expose.On("api"), ct);
+        await node.UpdateAdmissionAsync(new(4, 4, 4, 4, MaxCallsPerSecond: 1), cancellationToken: ct);
+        await node.StartAsync(ct);
+        var method = node.ResolveContract(typeof(IJsonQuotaProbe)).Contract.Methods.Single().MethodId;
+        ValueTask<RpcServiceCall<IJsonQuotaProbe>> Acquire(string session)
+            => service.AcquireGatewayAsync("api", method, new(session, null), ct);
+        static bool RateLimited(SharpLinkException error) => error.Code == SharpLinkErrorCode.ResourceExhausted &&
+            error.DetailCode == SharpLinkErrorDetails.ResourceExhausted.AdmissionRate;
+
+        if (rollover)
+        {
+            await using var initial = await Acquire("initial");
+            clock.Timestamp += clock.TimestampFrequency;
+        }
+
+        Task<RpcServiceCall<IJsonQuotaProbe>>? inner = null;
+        clock.OnTimestamp = () =>
+        {
+            // On rollover the outer timestamp is already stale when its getter returns.
+            if (rollover) clock.Timestamp += clock.TimestampFrequency;
+            inner = Acquire("inner").AsTask();
+        };
+        var outer = Acquire("outer");
+        await using var winner = await inner!;
+        await ExpectAsync<SharpLinkException>(async () => { await using var extra = await outer; }, RateLimited);
+        clock.Timestamp += clock.TimestampFrequency - 1;
+        await ExpectAsync<SharpLinkException>(async () => { await using var early = await Acquire("early"); }, RateLimited);
+        clock.Timestamp++;
+        await using var next = await Acquire("next");
+        Check(node.AdmissionSnapshot.Active == 2 && node.AdmissionRejections.Rate == 2,
+            "The nested winner must hold its permit for exactly one full window.");
     }
 
     [Test]
