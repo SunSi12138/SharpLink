@@ -9,7 +9,10 @@ public partial class RpcGenerator
         bool hasDirectString,
         bool hasComplex)
     {
-        sb.AppendLine($"    public void Serialize(in {model.TypeName} value, IBufferWriter<byte> writer)");
+        if (hasComplex)
+            AppendCompositeWriteSignature(sb, model.TypeName);
+        else
+            sb.AppendLine($"    public void Serialize(in {model.TypeName} value, IBufferWriter<byte> writer)");
         sb.AppendLine("    {");
         sb.AppendLine("        ArgumentNullException.ThrowIfNull(writer);");
         if (hasComplex)
@@ -163,7 +166,7 @@ public partial class RpcGenerator
                 var index = complexIndexes[member.Name];
                 sb.AppendLine($"{indent}RpcGeneratedCodecWire.WriteFieldKey(writer, {fieldId}, RpcGeneratedWireType.LengthDelimited);");
                 sb.AppendLine($"{indent}var lengthToken_{index} = RpcGeneratedCodecWire.BeginLength(rpcWriter);");
-                sb.AppendLine($"{indent}__codec_{index}.Serialize({value}!, writer);");
+                sb.AppendLine($"{indent}__codec_{index}.Serialize({value}!, writer, ref budget);");
                 sb.AppendLine($"{indent}RpcGeneratedCodecWire.EndLength(rpcWriter, lengthToken_{index});");
                 break;
         }

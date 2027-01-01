@@ -8,7 +8,10 @@ public partial class RpcGenerator
         Dictionary<string, int> complexIndexes)
     {
         var returnType = model.IsReferenceType ? model.TypeName + "?" : model.TypeName;
-        sb.AppendLine($"    public {returnType} Deserialize(in ReadOnlySequence<byte> buffer)");
+        if (complexIndexes.Count != 0)
+            AppendCompositeReadSignature(sb, returnType);
+        else
+            sb.AppendLine($"    public {returnType} Deserialize(in ReadOnlySequence<byte> buffer)");
         sb.AppendLine("    {");
         sb.AppendLine("        var reader = new SequenceReader<byte>(buffer);");
         if (model.IsReferenceType)
@@ -116,7 +119,7 @@ public partial class RpcGenerator
             default:
                 var index = complexIndexes[member.Name];
                 sb.AppendLine("                    RpcGeneratedCodecWire.EnsureWireType(wireType, RpcGeneratedWireType.LengthDelimited);");
-                sb.AppendLine($"                    local_{member.Identifier} = __codec_{index}.Deserialize(RpcGeneratedCodecWire.ReadLengthDelimited(ref reader))!;");
+                sb.AppendLine($"                    local_{member.Identifier} = __codec_{index}.Deserialize(RpcGeneratedCodecWire.ReadLengthDelimited(ref reader), ref budget)!;");
                 break;
         }
         sb.AppendLine("                    break;");

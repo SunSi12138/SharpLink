@@ -26,7 +26,8 @@ public partial class RpcGenerator
         for (var index = 0; index < complexMembers.Length; index++)
             complexIndexes.Add(complexMembers[index].Name, index);
 
-        sb.AppendLine($"internal sealed class {model.CodecName} : IRpcCodec<{model.TypeName}>, IRpcSizedCodec<{model.TypeName}>");
+        var composite = hasComplex ? $", IRpcGeneratedCompositeCodec<{model.TypeName}>" : "";
+        sb.AppendLine($"internal sealed class {model.CodecName} : IRpcCodec<{model.TypeName}>, IRpcSizedCodec<{model.TypeName}>{composite}");
         sb.AppendLine("{");
         sb.AppendLine("    private readonly RpcGeneratedSnapshotPool? __snapshotPool;");
         sb.AppendLine();

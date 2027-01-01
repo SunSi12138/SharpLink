@@ -157,6 +157,11 @@ namespace SharpLink.Abstractions.Generated
         SharpLink.Abstractions.IRpcCodec Create(SharpLink.Abstractions.IRpcCodecProvider provider, SharpLink.Abstractions.IRpcCodecAdapterScope? adapterScope);
         bool IsCompatibleCodec(SharpLink.Abstractions.IRpcCodec codec);
     }
+    public interface IRpcGeneratedCompositeCodec<T> : SharpLink.Abstractions.IRpcCodec, SharpLink.Abstractions.IRpcCodec<T>
+    {
+        T? Deserialize(in System.Buffers.ReadOnlySequence<byte> buffer, ref SharpLink.Abstractions.Generated.RpcGeneratedCollectionBudget budget);
+        void Serialize(in T value, System.Buffers.IBufferWriter<byte> writer, ref SharpLink.Abstractions.Generated.RpcGeneratedCollectionBudget budget);
+    }
     public interface IRpcGeneratedServerBridge
     {
         System.Collections.Generic.IAsyncEnumerable<T> CreateInboundStream<T>(long requestId, ushort streamId, SharpLink.Abstractions.IRpcCodec<T> codec, bool payloadNullable, System.Threading.CancellationToken cancellationToken, SharpLink.Abstractions.SharpLinkCallContextSnapshot? callContext = null);
@@ -253,6 +258,7 @@ namespace SharpLink.Abstractions.Generated
         public const int MaximumStringPayloadBytes = 67108860;
         public static SharpLink.Abstractions.Generated.RpcGeneratedLengthToken BeginLength(SharpLink.Abstractions.Generated.IRpcByteBufferWriter writer) { }
         public static SharpLink.Abstractions.SharpLinkException DataLoss(string message) { }
+        public static T? Deserialize<T>(this SharpLink.Abstractions.IRpcCodec<T> codec, in System.Buffers.ReadOnlySequence<byte> buffer, ref SharpLink.Abstractions.Generated.RpcGeneratedCollectionBudget budget) { }
         public static void EndLength(SharpLink.Abstractions.Generated.IRpcByteBufferWriter writer, SharpLink.Abstractions.Generated.RpcGeneratedLengthToken token) { }
         public static void EnsureFullyConsumed(in System.Buffers.SequenceReader<byte> reader) { }
         public static void EnsureWireType(SharpLink.Abstractions.Generated.RpcGeneratedWireType actual, SharpLink.Abstractions.Generated.RpcGeneratedWireType expected) { }
@@ -272,6 +278,7 @@ namespace SharpLink.Abstractions.Generated
         public static System.TimeOnly ReadTimeOnly(ref System.Buffers.SequenceReader<byte> reader) { }
         public static T ReadUnmanaged<T>(ref System.Buffers.SequenceReader<byte> reader)
             where T :  unmanaged { }
+        public static void Serialize<T>(this SharpLink.Abstractions.IRpcCodec<T> codec, in T value, System.Buffers.IBufferWriter<byte> writer, ref SharpLink.Abstractions.Generated.RpcGeneratedCollectionBudget budget) { }
         public static void SkipField(ref System.Buffers.SequenceReader<byte> reader, SharpLink.Abstractions.Generated.RpcGeneratedWireType wireType) { }
         public static bool TryReadField(ref System.Buffers.SequenceReader<byte> reader, out uint fieldId, out SharpLink.Abstractions.Generated.RpcGeneratedWireType wireType) { }
         public static void WriteBoolean(System.Buffers.IBufferWriter<byte> writer, bool value) { }
@@ -290,6 +297,10 @@ namespace SharpLink.Abstractions.Generated
         public static void WriteTimeOnly(System.Buffers.IBufferWriter<byte> writer, System.TimeOnly value) { }
         public static void WriteUnmanaged<T>(System.Buffers.IBufferWriter<byte> writer, in T value)
             where T :  unmanaged { }
+    }
+    public struct RpcGeneratedCollectionBudget
+    {
+        public void Charge(int count) { }
     }
     public readonly struct RpcGeneratedEntryDeadline
     {

@@ -151,7 +151,11 @@ public sealed class MyTypeCodec : IRpcCodec<MyType>
 
 解释器与 Emit 共用可空槽和集合计算。SharpPack 的可空 Int32 值 7 占用 `01 00 00 00 07 00 00 00`，内建布局为 `01 07 00 00 00`。无值时，SharpPack 和内建定宽槽全部清零，生成布局仅保留缺席标记。两种动态执行方式都会拒绝非零填充。每次转换最多展开 1,048,576 个集合项，嵌套数组、映射和独立分帧共享同一计数。映射键按原文比较，重复键或空引用均拒绝。
 
-可运行向量见 [WireShapeV5Tests](../test/SharpLink.UnitTests/Protocol/WireShapeV5Tests.cs) 和 [Emit 字节测试](../test/SharpLink.IntegrationTests/DynamicClientEmitV5Codecs.cs)。测试输出记录目标框架、操作系统、进程架构和 Schema 版本。跨平台验证须保留每个实际运行目标的结果。
+静态生成的编解码器和内建集合编解码器也执行同一限额。根值的一次读写共用一个计数器，涵盖 DTO 的各字段和同一请求的各参数。每个映射键值对计一项，内建的 `byte[]` 按字节串处理。举例来说，`int[][]` 的两行各有 524,287 项时，连同外层的两项恰好达到上限。两行各增加一项后，读写均返回 `ResourceExhausted`。新的根调用会重新计数，即使前一次读写失败也不受影响。
+
+[生成代码的预算接口](../src/SharpLink.Abstractions/RpcGeneratedCollectionBudget.cs)放在 `SharpLink.Abstractions.Generated`，让不同程序集的编解码器能按引用传递同一个计数器。它是 Generated API 7 的可选能力，原有 `IRpcCodec<T>`、清单签名和线格式保持不变。要让整个生成图共享限额，须使用同一版 5.0 SDK 重新生成所有相关程序集。未实现该能力的手写编解码器和适配器自行负责其内部的集合限额。
+
+可运行向量见 [静态集合边界测试](../test/SharpLink.IntegrationTests/GeneratedCollectionBudgetTests.cs)、[WireShapeV5Tests](../test/SharpLink.UnitTests/Protocol/WireShapeV5Tests.cs) 和 [Emit 字节测试](../test/SharpLink.IntegrationTests/DynamicClientEmitV5Codecs.cs)。测试输出记录目标框架、操作系统、进程架构和 Schema 版本。跨平台验证须保留每个实际运行目标的结果。
 
 ## Codec Adapter 与 SharpPack
 

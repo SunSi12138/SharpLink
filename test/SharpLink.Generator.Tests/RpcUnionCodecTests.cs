@@ -158,100 +158,6 @@ using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 
-namespace SharpLink.Sdk
-{
-    public interface IService { }
-
-    [AttributeUsage(AttributeTargets.Interface)]
-    public sealed class RpcContractAttribute : Attribute { }
-
-    [AttributeUsage(AttributeTargets.Class | AttributeTargets.Interface, AllowMultiple = true)]
-    public sealed class RpcUnionCaseAttribute(int tag, Type caseType) : Attribute
-    {
-        public int Tag { get; } = tag;
-        public Type CaseType { get; } = caseType;
-    }
-
-    [AttributeUsage(AttributeTargets.Class | AttributeTargets.Struct)]
-    public sealed class RpcCodecAttribute(Type codecType) : Attribute
-    {
-        public Type CodecType { get; } = codecType;
-    }
-
-    [AttributeUsage(AttributeTargets.Class)]
-    public sealed class RpcCodecSemanticIdentityAttribute(ulong high, ulong low) : Attribute
-    {
-        public ulong High { get; } = high;
-        public ulong Low { get; } = low;
-    }
-}
-
-namespace SharpLink.Abstractions
-{
-    public interface IRpcCodec { }
-
-    public interface IRpcCodec<T> : IRpcCodec
-    {
-        void Serialize(in T value, IBufferWriter<byte> buffer);
-        T? Deserialize(in ReadOnlySequence<byte> buffer);
-    }
-
-    public interface IRpcCodecProvider
-    {
-        IRpcCodec<T> GetCodec<T>();
-    }
-
-    public interface IRpcCodecAdapter { }
-    public interface IRpcCodecAdapterScope { }
-
-    public readonly record struct RpcHash128(ulong High, ulong Low);
-
-}
-
-namespace SharpLink.Abstractions.Generated
-{
-    public interface IRpcGeneratedCodecFactory
-    {
-        Type TargetType { get; }
-        RpcHash128 CodecHash { get; }
-        string? AdapterId { get; }
-        IRpcCodecAdapter? Adapter { get; }
-        IRpcCodec Create(IRpcCodecProvider provider, IRpcCodecAdapterScope? adapterScope);
-        bool IsCompatibleCodec(IRpcCodec codec);
-    }
-
-}
-
-namespace SharpLink.Abstractions
-{
-    public enum SharpLinkErrorCode
-    {
-        InvalidArgument,
-        DataLoss
-    }
-
-    public sealed class SharpLinkException(SharpLinkErrorCode code, string message) : Exception(message)
-    {
-        public SharpLinkErrorCode Code { get; } = code;
-    }
-
-}
-
-namespace SharpLink.Abstractions.Generated
-{
-    public static class RpcGeneratedCodecWire
-    {
-        public static void EnsureFullyConsumed(in SequenceReader<byte> reader)
-        {
-            if (reader.Remaining != 0)
-                throw DataLoss("trailing bytes");
-        }
-
-        public static SharpLinkException DataLoss(string message)
-            => new(SharpLinkErrorCode.DataLoss, message);
-    }
-}
-
 [SharpLink.Sdk.RpcUnionCase(1, typeof(Alpha))]
 [SharpLink.Sdk.RpcUnionCase(2, typeof(Beta))]
 public interface ITestUnion { }
@@ -396,9 +302,10 @@ public static class UnionRuntimeProbe
 }
 """;
 
+        var abstractions = RealAbstractionsCompilationReference.Create();
         var compilation = GeneratorTestHarness.CreateCompilation(
             "NativeUnionCodecRuntimeProbe_" + Guid.NewGuid().ToString("N"),
-            source);
+            source, [abstractions]);
         IIncrementalGenerator generator = new RpcGenerator();
         GeneratorDriver driver = CSharpGeneratorDriver.Create(generator);
         driver = driver.RunGeneratorsAndUpdateCompilation(
@@ -427,6 +334,7 @@ public static class UnionRuntimeProbe
             isCollectible: true);
         try
         {
+            loadContext.LoadFromAssemblyPath(abstractions.Display!);
             var assembly = loadContext.LoadFromStream(image);
             assembly.GetType("UnionRuntimeProbe", throwOnError: true)!
                 .GetMethod("Run", BindingFlags.Public | BindingFlags.Static)!

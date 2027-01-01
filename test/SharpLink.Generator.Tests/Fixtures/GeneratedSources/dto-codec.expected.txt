@@ -35,7 +35,7 @@ internal static class __SharpLinkGeneratedUtf16
     }
 }
 
-internal sealed class __SharpLinkGeneratedCodec_A2C1A7F2F97244B4 : IRpcCodec<global::FixturePayload>, IRpcSizedCodec<global::FixturePayload>
+internal sealed class __SharpLinkGeneratedCodec_A2C1A7F2F97244B4 : IRpcCodec<global::FixturePayload>, IRpcSizedCodec<global::FixturePayload>, IRpcGeneratedCompositeCodec<global::FixturePayload>
 {
     private readonly RpcGeneratedSnapshotPool? __snapshotPool;
 
@@ -70,6 +70,12 @@ internal sealed class __SharpLinkGeneratedCodec_A2C1A7F2F97244B4 : IRpcCodec<glo
     public bool CanExactSize => __canExactSize;
 
     public void Serialize(in global::FixturePayload value, IBufferWriter<byte> writer)
+    {
+        var budget = new RpcGeneratedCollectionBudget();
+        Serialize(value, writer, ref budget);
+    }
+
+    public void Serialize(in global::FixturePayload value, IBufferWriter<byte> writer, ref RpcGeneratedCollectionBudget budget)
     {
         ArgumentNullException.ThrowIfNull(writer);
         var rpcWriter = writer as IRpcByteBufferWriter ?? throw new InvalidOperationException("Generated DTO Codecs require the SharpLink packet writer.");
@@ -124,7 +130,7 @@ internal sealed class __SharpLinkGeneratedCodec_A2C1A7F2F97244B4 : IRpcCodec<glo
         RpcGeneratedCodecWire.WriteUnmanaged<int>(writer, __fixed_1);
         RpcGeneratedCodecWire.WriteFieldKey(writer, 381526208U, RpcGeneratedWireType.LengthDelimited);
         var lengthToken_0 = RpcGeneratedCodecWire.BeginLength(rpcWriter);
-        __codec_0.Serialize(__complex_2!, writer);
+        __codec_0.Serialize(__complex_2!, writer, ref budget);
         RpcGeneratedCodecWire.EndLength(rpcWriter, lengthToken_0);
         RpcGeneratedCodecWire.WriteObjectEnd(writer);
     }
@@ -283,6 +289,12 @@ internal sealed class __SharpLinkGeneratedCodec_A2C1A7F2F97244B4 : IRpcCodec<glo
 
     public global::FixturePayload? Deserialize(in ReadOnlySequence<byte> buffer)
     {
+        var budget = new RpcGeneratedCollectionBudget();
+        return Deserialize(buffer, ref budget);
+    }
+
+    public global::FixturePayload? Deserialize(in ReadOnlySequence<byte> buffer, ref RpcGeneratedCollectionBudget budget)
+    {
         var reader = new SequenceReader<byte>(buffer);
         if (!RpcGeneratedCodecWire.ReadPresence(ref reader))
         {
@@ -313,7 +325,7 @@ internal sealed class __SharpLinkGeneratedCodec_A2C1A7F2F97244B4 : IRpcCodec<glo
                     break;
                 case 381526208U:
                     RpcGeneratedCodecWire.EnsureWireType(wireType, RpcGeneratedWireType.LengthDelimited);
-                    local_Tags = __codec_0.Deserialize(RpcGeneratedCodecWire.ReadLengthDelimited(ref reader))!;
+                    local_Tags = __codec_0.Deserialize(RpcGeneratedCodecWire.ReadLengthDelimited(ref reader), ref budget)!;
                     break;
                 default:
                     RpcGeneratedCodecWire.SkipField(ref reader, wireType);
@@ -347,7 +359,7 @@ internal sealed class __SharpLinkGeneratedCodec_A2C1A7F2F97244B4 : IRpcCodec<glo
     }
 }
 
-internal sealed class __SharpLinkGeneratedCodec_E73FF795487FA4FB : IRpcCodec<global::System.Collections.Generic.List<string>>
+internal sealed class __SharpLinkGeneratedCodec_E73FF795487FA4FB : IRpcCodec<global::System.Collections.Generic.List<string>>, IRpcGeneratedCompositeCodec<global::System.Collections.Generic.List<string>>
 {
     private readonly IRpcCodec<string> __elementCodec;
 
@@ -359,6 +371,12 @@ internal sealed class __SharpLinkGeneratedCodec_E73FF795487FA4FB : IRpcCodec<glo
 
     public void Serialize(in global::System.Collections.Generic.List<string> value, IBufferWriter<byte> writer)
     {
+        var budget = new RpcGeneratedCollectionBudget();
+        Serialize(value, writer, ref budget);
+    }
+
+    public void Serialize(in global::System.Collections.Generic.List<string> value, IBufferWriter<byte> writer, ref RpcGeneratedCollectionBudget budget)
+    {
         ArgumentNullException.ThrowIfNull(writer);
         var rpcWriter = writer as IRpcByteBufferWriter ?? throw new InvalidOperationException("Generated collection Codecs require the SharpLink packet writer.");
         if (value is null)
@@ -366,8 +384,7 @@ internal sealed class __SharpLinkGeneratedCodec_E73FF795487FA4FB : IRpcCodec<glo
             RpcGeneratedCodecWire.WriteCollectionCount(writer, 0, true);
             return;
         }
-        if ((uint)value.Count > RpcGeneratedCodecWire.MaximumCollectionItems)
-            throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, $"Generated collection contains more than {RpcGeneratedCodecWire.MaximumCollectionItems} items.");
+        budget.Charge(value.Count);
         var __countMarker = checked((uint)value.Count + 1U);
         var __encodedSize = 1;
         while (__countMarker >= 0x80)
@@ -396,6 +413,12 @@ internal sealed class __SharpLinkGeneratedCodec_E73FF795487FA4FB : IRpcCodec<glo
 
     public global::System.Collections.Generic.List<string>? Deserialize(in ReadOnlySequence<byte> buffer)
     {
+        var budget = new RpcGeneratedCollectionBudget();
+        return Deserialize(buffer, ref budget);
+    }
+
+    public global::System.Collections.Generic.List<string>? Deserialize(in ReadOnlySequence<byte> buffer, ref RpcGeneratedCollectionBudget budget)
+    {
         var reader = new SequenceReader<byte>(buffer);
         var count = RpcGeneratedCodecWire.ReadCollectionCount(ref reader);
         if (count < 0)
@@ -403,6 +426,7 @@ internal sealed class __SharpLinkGeneratedCodec_E73FF795487FA4FB : IRpcCodec<glo
             RpcGeneratedCodecWire.EnsureFullyConsumed(reader);
             return null;
         }
+        budget.Charge(count);
         var result = new global::System.Collections.Generic.List<string>(count);
         for (var index = 0; index < count; index++)
             result.Add(__elementCodec.Deserialize(RpcGeneratedCodecWire.ReadLengthDelimited(ref reader))!);

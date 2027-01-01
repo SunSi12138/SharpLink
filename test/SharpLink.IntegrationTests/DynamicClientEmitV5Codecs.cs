@@ -1,5 +1,6 @@
 using System.Collections;
 using System.Text;
+using System.Text.Json;
 using SharpLink.DynamicClient;
 using SharpLink.DynamicClient.Emit;
 using SharpLink.Schema;
@@ -9,6 +10,56 @@ namespace SharpLink.IntegrationTests;
 
 public partial class IntegrationBehaviorTests
 {
+    [Test]
+    public async Task StaticEmitAndInterpreterCountOuterAndInnerArrayEntries()
+    {
+        await using var client = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", 1)
+            .UseRequestTimeout().BuildSchemaOnlyClient();
+        var document = CachedSchema(SchemaManifest());
+        var schema = SharpLinkSchemaCodec.Decode(document.Utf8Json.Span) with
+        {
+            Types = [new("int", K.Int32), new("int[]", K.Array, ElementTypeIndex: 0),
+                new("int[][]", K.GeneratedArray, false, 1)],
+            Enums = null,
+            Methods = [new("Get", 100, 100, -1, 2)]
+        };
+        var view = SharpLinkDynamicClient.Create(client, document with { Utf8Json = SharpLinkSchemaCodec.Encode(schema) });
+        using var emit = new SharpLinkEmitClient(view);
+        using var context = new SharpLinkRuntimeContextBuilder().Build();
+        var generated = context.Codecs.GetCodec<int[][]>();
+        var emitted = emit.GetCodec(2);
+        const int half = RpcGeneratedCodecWire.MaximumCollectionItems / 2;
+        var bytes = GeneratedCollectionBudgetTests.Rows(half);
+        var sequence = new ReadOnlySequence<byte>(bytes);
+        GeneratedCollectionBudgetTests.ExpectExhausted(() => generated.Deserialize(sequence));
+        GeneratedCollectionBudgetTests.ExpectExhausted(() => emitted.Deserialize(sequence));
+        using var json = new Utf8JsonWriter(Stream.Null);
+        GeneratedCollectionBudgetTests.ExpectExhausted(() =>
+            StreamingJsonSharpPackTranscoder.TranscodeBinaryToJson(bytes, schema, 2, json));
+
+        int[][] value = [new int[half], new int[half]];
+        using var writer = new PooledByteBufferWriter();
+        GeneratedCollectionBudgetTests.ExpectExhausted(() => generated.Serialize(value, writer));
+        writer.Clear();
+        GeneratedCollectionBudgetTests.ExpectExhausted(() => emitted.Serialize(value, writer));
+        writer.Clear();
+        var input = JsonSerializer.SerializeToUtf8Bytes(value);
+        GeneratedCollectionBudgetTests.ExpectExhausted(() =>
+            StreamingJsonSharpPackTranscoder.TranscodeJsonToBinary(input, schema, 2, writer));
+
+        // The next value starts fresh in each backend and uses identical wire bytes.
+        writer.Clear();
+        StreamingJsonSharpPackTranscoder.TranscodeJsonToBinary("[[7],[]]"u8, schema, 2, writer);
+        var expected = writer.WrittenSpan.ToArray();
+        sequence = new ReadOnlySequence<byte>(expected);
+        writer.Clear();
+        emitted.Serialize(generated.Deserialize(sequence), writer);
+        Ensure(writer.WrittenSpan.SequenceEqual(expected), "generated to Emit after a rejected value");
+        writer.Clear();
+        generated.Serialize((int[][])emitted.Deserialize(sequence)!, writer);
+        Ensure(writer.WrittenSpan.SequenceEqual(expected), "Emit to generated after a rejected value");
+    }
+
     [Test]
     public async Task EmitV5MatchesNullableMapAndClrScalarVectors()
     {

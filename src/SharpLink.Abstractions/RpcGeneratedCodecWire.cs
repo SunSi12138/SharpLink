@@ -29,11 +29,28 @@ public readonly record struct RpcGeneratedLengthToken(int Offset);
 /// <summary>Provides allocation-free primitives used only by source-generated Codecs.</summary>
 public static class RpcGeneratedCodecWire
 {
-    /// <summary>The hard maximum number of items allocated by one generated collection Codec.</summary>
+    /// <summary>The maximum total number of collection entries in one generated payload.</summary>
     public const int MaximumCollectionItems = 1_048_576;
 
     /// <summary>The largest UTF-16 payload, in bytes, accepted by the generated string Codec.</summary>
     public const int MaximumStringPayloadBytes = 64 * 1024 * 1024 - sizeof(int);
+
+    // Concrete generated children bind their own overload directly. Interface-typed
+    // children include built-in codecs and codecs owned by other assemblies.
+    /// <summary>Writes a nested value through its resolved codec, sharing the root budget when supported.</summary>
+    public static void Serialize<T>(this IRpcCodec<T> codec, in T value, IBufferWriter<byte> writer, ref RpcGeneratedCollectionBudget budget)
+    {
+        if (codec is IRpcGeneratedCompositeCodec<T> composite)
+            composite.Serialize(value, writer, ref budget);
+        else
+            codec.Serialize(value, writer);
+    }
+
+    /// <summary>Reads a nested value through its resolved codec, sharing the root budget when supported.</summary>
+    public static T? Deserialize<T>(this IRpcCodec<T> codec, in ReadOnlySequence<byte> buffer, ref RpcGeneratedCollectionBudget budget)
+        => codec is IRpcGeneratedCompositeCodec<T> composite
+            ? composite.Deserialize(buffer, ref budget)
+            : codec.Deserialize(buffer);
 
     /// <summary>Writes one DTO field key.</summary>
     public static void WriteFieldKey(IBufferWriter<byte> writer, uint fieldId, RpcGeneratedWireType wireType)

@@ -263,6 +263,9 @@ public partial class RpcGenerator
             sb.AppendLine($"{indent}var reader = new SequenceReader<byte>(args);");
             AppendStubFixedReads(sb, blittableParams, indent);
 
+            var budgetArgument = complexParams.Length > 1 ? ", ref budget" : "";
+            if (complexParams.Length > 1)
+                sb.AppendLine("                var budget = new RpcGeneratedCollectionBudget();");
             foreach (var item in complexParams)
             {
                 var p = item.Parameter;
@@ -272,11 +275,11 @@ public partial class RpcGenerator
                 sb.AppendLine($"                var seq_{p.Name} = reader.UnreadSequence.Slice(0, len_{p.Name});");
                 if (p.IsValueType || p.IsNullableReference)
                 {
-                    sb.AppendLine($"                arg_{p.Name} = {codecField}.Deserialize(in seq_{p.Name});");
+                    sb.AppendLine($"                arg_{p.Name} = {codecField}.Deserialize(in seq_{p.Name}{budgetArgument});");
                 }
                 else
                 {
-                    sb.AppendLine($"                arg_{p.Name} = {codecField}.Deserialize(in seq_{p.Name}) ?? throw RpcGeneratedCodecWire.DataLoss(\"Argument {p.Name} is null.\");");
+                    sb.AppendLine($"                arg_{p.Name} = {codecField}.Deserialize(in seq_{p.Name}{budgetArgument}) ?? throw RpcGeneratedCodecWire.DataLoss(\"Argument {p.Name} is null.\");");
                 }
 
                 sb.AppendLine($"                reader.Advance(len_{p.Name});");

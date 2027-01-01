@@ -2,6 +2,30 @@ namespace SharpLink.Generator;
 
 public partial class RpcGenerator
 {
+    // Only root calls create a fresh budget. Nested calls use the same local by
+    // reference, including when a writer or a property getter re-enters a root.
+    private static void AppendCompositeWriteSignature(StringBuilder sb, string typeName)
+    {
+        sb.AppendLine($"    public void Serialize(in {typeName} value, IBufferWriter<byte> writer)");
+        sb.AppendLine("    {");
+        sb.AppendLine("        var budget = new RpcGeneratedCollectionBudget();");
+        sb.AppendLine("        Serialize(value, writer, ref budget);");
+        sb.AppendLine("    }");
+        sb.AppendLine();
+        sb.AppendLine($"    public void Serialize(in {typeName} value, IBufferWriter<byte> writer, ref RpcGeneratedCollectionBudget budget)");
+    }
+
+    private static void AppendCompositeReadSignature(StringBuilder sb, string returnType)
+    {
+        sb.AppendLine($"    public {returnType} Deserialize(in ReadOnlySequence<byte> buffer)");
+        sb.AppendLine("    {");
+        sb.AppendLine("        var budget = new RpcGeneratedCollectionBudget();");
+        sb.AppendLine("        return Deserialize(buffer, ref budget);");
+        sb.AppendLine("    }");
+        sb.AppendLine();
+        sb.AppendLine($"    public {returnType} Deserialize(in ReadOnlySequence<byte> buffer, ref RpcGeneratedCollectionBudget budget)");
+    }
+
     private static string GenerateCodecs(
         ImmutableArray<GeneratedCodecModel> globalCodecs,
         ImmutableArray<GeneratedCodecModel> contractCodecs,
