@@ -19,8 +19,8 @@ public sealed partial class NodeV5Tests
     private sealed class HeldReplyStream(bool failCancellation) : MemoryStream
     {
         internal readonly TaskCompletionSource Resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        internal ReadOnlyMemory<byte> Tail;
-        internal CancellationToken Token;
+        internal ReadOnlyMemory<byte> Tail { get; private set; }
+        internal CancellationToken Token { get; private set; }
 
         public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
         {
