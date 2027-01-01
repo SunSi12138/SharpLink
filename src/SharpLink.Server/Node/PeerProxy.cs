@@ -266,7 +266,10 @@ public sealed partial class PeerSession
                 if (!pinned)
                     routes = await channel.ChooseAsync(method.MethodId, deadline, token, submitted).ConfigureAwait(false);
             }
-            catch (SharpLinkException error) when (uncertain != null && error.Code == SharpLinkErrorCode.Unavailable)
+            // A replacement can be connected but still outside the prepared
+            // cohort. Failed reselection cannot settle the original delivery.
+            catch (SharpLinkException error) when (uncertain != null &&
+                error.Code is SharpLinkErrorCode.Unavailable or SharpLinkErrorCode.NotPrepared)
             { throw uncertain; }
             var session = routes.Session;
             trace?.Select(session.TransportRole);
