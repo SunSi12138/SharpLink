@@ -79,19 +79,20 @@ public sealed partial class SharpLinkNode
         }
     }
 
-    internal PromotionTarget Offer(PeerSession session, RpcRollout rollout, Guid operation)
+    internal PromotionTarget Offer(PeerSession session, RpcRollout rollout, Guid operation, long expectedRevision)
     {
         var now = SampleExpiryClock(session);
         lock (_gate)
         {
             var owner = rollout.Owner;
-            if (owner.Node != this || owner.Rollout != rollout || owner.Staged == null || !session.IsActiveAt(now))
+            if (owner.Node != this || owner.Rollout != rollout || owner.Version != expectedRevision ||
+                owner.Staged == null || !session.IsActiveAt(now))
                 throw Conflict();
             if (!Visible(owner, session.EndpointName, session.Authentication, now) ||
                 !owner.Staged.Values.All(service =>
                     service.Contract.Methods.All(method => owner.Exposure.Permits(method.Name, session.Authentication))))
                 throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Promotion is outside the permitted scope.");
-            var offer = new RpcPromotionOffer(operation, PublisherEpoch, owner.RegistrationId, owner.Version,
+            var offer = new RpcPromotionOffer(operation, PublisherEpoch, owner.RegistrationId, expectedRevision,
                 Array.AsReadOnly(owner.Staged.Keys.ToArray()));
             return new(offer, owner.Staged.Values.Select(generation => new ContractView(generation.Contract.ContractId,
                 generation.Manifest.RpcAssemblyHash, generation.Contract.Methods).Encode()).ToArray(),
@@ -138,13 +139,15 @@ public sealed partial class PeerSession
     {
         ArgumentNullException.ThrowIfNull(rollout);
         cancellationToken.ThrowIfCancellationRequested();
+        // Both session expiry and deadline setup can call the application's clock.
+        var expectedRevision = rollout.Revision;
         using var control = BeginControl();
         if (!IsActive) throw Unavailable();
         if (!_canCoordinate) throw new SharpLinkException(SharpLinkErrorCode.Unimplemented, "The peer has not enabled coordinated promotion.");
         using var deadline = new CancellationTokenSource(_node.Limits.HandshakeTimeout, _node.Clock);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token, _closed.Token);
         var op = Guid.NewGuid();
-        var local = _node.Offer(this, rollout, op);
+        var local = _node.Offer(this, rollout, op, expectedRevision);
         var pending = new Coordination(rollout, local, null);
         if (Interlocked.CompareExchange(ref _coordination, pending, null) != null)
             throw new SharpLinkException(SharpLinkErrorCode.Aborted, "Another coordination is active.");
@@ -198,8 +201,9 @@ public sealed partial class PeerSession
             var rollout = await _approve(this, proposal.Offer, linked.Token).ConfigureAwait(false);
             if (rollout == null)
                 throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Promotion declined.");
+            var expectedRevision = rollout.Revision;
             linked.Token.ThrowIfCancellationRequested();
-            var local = _node.Offer(this, rollout, proposal.Offer.OperationId);
+            var local = _node.Offer(this, rollout, proposal.Offer.OperationId, expectedRevision);
             var encoded = local.Encode();
             // Do not install a proposal whose approval can never reach the peer.
             if (encoded.Length > _writer.MaxBodySize(PeerOp.Control) - 14) throw PeerWriter.Capacity();
