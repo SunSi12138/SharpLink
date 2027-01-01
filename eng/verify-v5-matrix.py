@@ -56,11 +56,13 @@ def validate_matrix(result):
     if set(rows) != set(BACKENDS) or result["disconnects"] != list(BACKENDS):
         raise ValueError("Incomplete replay")
     for row in rows.values():
-        if row != dict(traces=TRACES, counts=dict(Products=2, Rows=4, Sums=1, Posts=1, ValidPosts=1, Joins=7, JoinExits=7),
-                       ReservedStreamBytes=0, remoteBytes=0):
+        counts = dict(Products=2, Rows=4, Sums=1, Posts=1, ValidPosts=1, Joins=7, JoinExits=7)
+        if (row != dict(traces=TRACES, counts=counts, ReservedStreamBytes=0, remoteBytes=0) or
+                any(type(n) is not int for n in (*row["counts"].values(), row["ReservedStreamBytes"], row["remoteBytes"]))):
             raise ValueError(f"Unexpected replay: {row}")
     unload = result["unload"]
-    if unload["generations"] != 8 or any(unload[key] != 0 for key in ("types", "assemblies", "contexts")):
+    expected = dict(generations=8, types=0, assemblies=0, contexts=0)
+    if any(type(unload.get(key)) is not int or unload[key] != n for key, n in expected.items()):
         raise ValueError(f"Live Emit references: {unload}")
 
 
@@ -123,13 +125,23 @@ async def read(process, data=None):
     return json.loads(stdout)
 
 
+def finite(value):
+    # JSON booleans compare equal to 0 and 1 in Python.
+    return type(value) in (int, float) and math.isfinite(value)
+
+
 def positive(values):
-    if any(not math.isfinite(value) or value <= 0 for value in values):
+    if any(not finite(value) or value <= 0 for value in values):
         raise ValueError("Invalid measurement")
 
 
+def positive_bytes(*values):
+    if any(type(value) is not int or value <= 0 for value in values):
+        raise ValueError("Invalid byte count")
+
+
 def distribution(values, n):
-    if len(values) != n:
+    if not isinstance(values, list) or len(values) != n:
         raise ValueError("Incomplete samples")
     positive(values)
     samples = sorted(values)
@@ -146,18 +158,25 @@ def summarize(result, backend, calls):
         raise ValueError(f"Incomplete {backend} measurements")
     metrics = {}
     for name, stage in setup.items():
-        positive((stage["Us"], stage["Bytes"]))
+        positive((stage["Us"],))
+        positive_bytes(stage["Bytes"])
         metrics[name] = dict(us=stage["Us"], bytes=stage["Bytes"])
     for name, outputs in METHODS.items():
         first, batch = cold[name], hot[name]
-        positive((first["Us"], first["Bytes"], batch["batchUs"], batch["Bytes"], batch["rssBytes"]))
-        if batch["Outputs"] != outputs or not math.isfinite(batch["cpuMs"]) or batch["cpuMs"] < 0:
+        positive((first["Us"], batch["batchUs"]))
+        positive_bytes(first["Bytes"], batch["Bytes"], batch["rssBytes"])
+        if (type(batch["Outputs"]) is not int or batch["Outputs"] != outputs or
+                not finite(batch["cpuMs"]) or batch["cpuMs"] < 0):
             raise ValueError(f"Wrong {name} workload")
         metrics[name] = value = dict(coldUs=first["Us"], coldBytes=first["Bytes"],
                                      callsPerSecond=calls * 1e6 / batch["batchUs"],
                                      bytesPerCall=batch["Bytes"] / calls,
                                      cpuMs=batch["cpuMs"], rssBytes=batch["rssBytes"])
         value.update({k + "Us": v for k, v in distribution(batch["latenciesUs"], calls).items()})
+        # Profile.Measure awaits each call before starting the next one. Allow
+        # one floating-point step for summing decimal microseconds from JSON.
+        if math.fsum(batch["latenciesUs"]) > math.nextafter(batch["batchUs"], math.inf):
+            raise ValueError(f"Serial {name} latencies exceed the measured batch")
         if outputs:
             positive([first["firstUs"]])
             value.update(coldFirstUs=first["firstUs"], bytesPerOutput=batch["Bytes"] / (calls * outputs),

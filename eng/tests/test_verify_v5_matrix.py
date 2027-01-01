@@ -24,7 +24,9 @@ class MatrixTests(unittest.TestCase):
         check(result)
         for target, change in ((result, dict(disconnects=["static"])), (unload, dict(types=1)),
                                (unload, dict(generations=0)), (results["interpreted"], dict(remoteBytes=1)),
-                               (results["static"], dict(traces=[])), (results["emit"]["counts"], dict(Joins=8))):
+                               (results["static"], dict(traces=[])), (results["emit"]["counts"], dict(Joins=8)),
+                               (unload, dict(contexts=False)), (results["static"], dict(ReservedStreamBytes=False)),
+                               (results["interpreted"]["counts"], dict(ValidPosts=True))):
             with self.subTest(change=change), patch.dict(target, change), self.assertRaises(ValueError):
                 check(result)
 
@@ -67,9 +69,19 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual((join["bytesPerCall"], join["bytesPerOutput"]), (320, 20))
         self.assertEqual((join["callsPerSecond"], join["outputsPerSecond"]), (10_000, 160_000))
         for change in (dict(firstUs=[1] * 99), dict(latenciesUs=[float("nan")] * 100),
-                       dict(firstUs=[101] * 100), dict(Outputs=0), dict(batchUs=0)):
+                       dict(firstUs=[101] * 100), dict(Outputs=0), dict(batchUs=0),
+                       dict(batchUs=5049), dict(latenciesUs=[True] * 100), dict(firstUs=[True] * 100),
+                       dict(Bytes=1.5), dict(cpuMs=False), dict(rssBytes=True)):
             with self.subTest(change=change), patch.dict(hot["JoinAsync"], change), self.assertRaises(ValueError):
                 summary()
+        # A valid serial window may have no measurable overhead. Use decimal
+        # microseconds to exercise the Stopwatch to JSON conversion boundary.
+        with patch.dict(hot["JoinAsync"], latenciesUs=[1.1] * 100, batchUs=110):
+            self.assertEqual(summary()["JoinAsync"]["p99Us"], 1.1)
+        with patch.dict(cold["RowsAsync"], firstUs=True), self.assertRaises(ValueError):
+            summary()
+        with patch.dict(result["setup"]["plan"], Bytes=True), self.assertRaises(ValueError):
+            summary()
         with patch.dict(result, backend="interpreted"), self.assertRaises(ValueError):
             summary()
 
