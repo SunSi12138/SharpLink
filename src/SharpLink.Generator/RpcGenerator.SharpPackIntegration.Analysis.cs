@@ -44,7 +44,7 @@ public partial class RpcGenerator
                 _diagnostics.ToImmutableArray(),
                 HasBindings: true);
 
-        private bool AnalyzeType(ITypeSymbol type, string path, Location? location)
+        private bool AnalyzeType(ITypeSymbol type, string path, Location? location, INamedTypeSymbol? owner = null)
         {
             var typeName = GetTypeName(type);
             if (_states.TryGetValue(typeName, out var existingState))
@@ -55,14 +55,14 @@ public partial class RpcGenerator
             if (type.TypeKind is TypeKind.Pointer or TypeKind.FunctionPointer || type.IsRefLikeType)
                 return Fail(typeName, path, "pointer, function-pointer, and ref-like shapes are not supported", location);
 
-            RecordCollection(type);
+            RecordCollection(type, owner);
 
             if (type is IArrayTypeSymbol array)
             {
                 if (array.Rank is < 1 or > 4)
                     return Fail(typeName, path, $"SharpPack does not provide an array formatter for rank {array.Rank}", location);
                 _states[typeName] = 1;
-                var ok = AnalyzeType(array.ElementType, path + " -> element", location);
+                var ok = AnalyzeType(array.ElementType, path + " -> element", location, owner);
                 _states[typeName] = ok ? 2 : 3;
                 return ok;
             }
@@ -92,7 +92,8 @@ public partial class RpcGenerator
                     ok &= AnalyzeType(
                         dependency.Type,
                         path + " -> " + dependency.PathSegment,
-                        dependency.Location ?? location);
+                        dependency.Location ?? location,
+                        _compilation.IsSymbolAccessibleWithin(named, _compilation.Assembly) ? named : owner);
                 }
 
                 _states[typeName] = ok ? 2 : 3;
@@ -121,7 +122,7 @@ public partial class RpcGenerator
                     ok &= AnalyzeType(
                         named.TypeArguments[index],
                         path + $" -> type argument {index + 1}",
-                        location);
+                        location, owner);
                 }
                 _states[typeName] = ok ? 2 : 3;
                 return ok;
@@ -183,16 +184,50 @@ public partial class RpcGenerator
             return true;
         }
 
-        private void RecordCollection(ITypeSymbol type)
+        private void RecordCollection(ITypeSymbol type, INamedTypeSymbol? owner = null)
         {
             // Use the same closed collection shapes as SchemaBuilder. Byte sequences
             // are scalar Bytes, and Nullable is a presence marker, not an entry.
-            if (DtoAnalysisState.TryGetCollection(type, out var kind, out var element, out _, out _) &&
-                kind != GeneratedCodecKind.Nullable && element?.SpecialType != SpecialType.System_Byte &&
-                _compilation.IsSymbolAccessibleWithin(type, _compilation.Assembly))
+            if (!DtoAnalysisState.TryGetCollection(type, out var kind, out var element, out _, out _) ||
+                kind == GeneratedCodecKind.Nullable || element?.SpecialType == SpecialType.System_Byte)
+                return;
+
+            SharpPackCollectionBridge? bridge = null;
+            if (!_compilation.IsSymbolAccessibleWithin(type, _compilation.Assembly))
             {
-                _collections.Add(new SharpPackCollectionModel(GetTypeName(type), kind));
+                if (owner is null || !_compilation.IsSymbolAccessibleWithin(type, owner))
+                    return;
+                bridge = GetCollectionBridge(owner);
+                if (bridge is null)
+                    return;
             }
+            _collections.Add(new SharpPackCollectionModel(GetTypeName(type), kind, bridge));
+        }
+
+        // SharpPackInclude permits a private member such as an array of a nested
+        // private enum. Only its partial owner can name that closed collection.
+        private static SharpPackCollectionBridge? GetCollectionBridge(INamedTypeSymbol owner)
+        {
+            var scopes = new Stack<string>();
+            for (var current = owner; current is not null; current = current.ContainingType)
+            {
+                if (current.IsFileLocal ||
+                    current.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is not TypeDeclarationSyntax declaration ||
+                    !declaration.Modifiers.Any(static modifier => modifier.ValueText == "partial"))
+                    return null;
+
+                var kind = declaration is RecordDeclarationSyntax record
+                    ? "record " + record.ClassOrStructKeyword.ValueText
+                    : declaration.Keyword.ValueText;
+                var parameters = declaration.TypeParameterList is { } list
+                    ? "<" + string.Join(", ", list.Parameters.Select(static p =>
+                        (p.VarianceKeyword.ValueText.Length == 0 ? "" : p.VarianceKeyword.ValueText + " ") + p.Identifier.Text)) + ">"
+                    : "";
+                scopes.Push($"partial {kind} {declaration.Identifier.Text}{parameters} {{");
+            }
+            if (!owner.ContainingNamespace.IsGlobalNamespace)
+                scopes.Push($"namespace {owner.ContainingNamespace.ToDisplayString()} {{");
+            return new SharpPackCollectionBridge(GetTypeName(owner), string.Join("\n", scopes), new string('}', scopes.Count));
         }
 
         // A referenced SharpPack-generated object supplies its own formatter, but

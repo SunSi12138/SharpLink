@@ -17,7 +17,9 @@ public partial class RpcGenerator
         sb.AppendLine("using SharpLink.Abstractions;");
         sb.AppendLine("using SharpLink.Abstractions.Generated;");
         sb.AppendLine();
-        sb.AppendLine("namespace SharpLink.Generated;");
+        var bridges = new StringBuilder();
+        sb.AppendLine("namespace SharpLink.Generated");
+        sb.AppendLine("{");
         sb.AppendLine();
 
         foreach (var sidecar in analysis.Sidecars)
@@ -54,7 +56,26 @@ public partial class RpcGenerator
                         _ => "value.Length"
                     };
                     var type = collection.TypeName;
-                    sb.AppendLine($"            builder.Register<{type}>(new CollectionFormatter<{type}>(defaults.GetFormatter<{type}>(), static value => {count}));");
+                    var formatter = collection.Bridge is null
+                        ? "CollectionFormatter"
+                        : "global::SharpLink.Generated.__SharpLinkGeneratedSharpPackIntegration.CollectionFormatter";
+                    var registration = $"builder.Register<{type}>(new {formatter}<{type}>(defaults.GetFormatter<{type}>(), static value => {count}));";
+                    if (collection.Bridge is not { } bridge)
+                    {
+                        sb.AppendLine("            " + registration);
+                        continue;
+                    }
+                    // A nested helper can name private types without running the DTO's
+                    // static constructor while the adapter scope is being configured.
+                    var helper = "__SharpLinkCollection_" + Hashing.GetIdentifierHash(type);
+                    sb.AppendLine($"            {bridge.Owner}.{helper}.Register(builder, defaults);");
+                    bridges.AppendLine(bridge.OpenScopes);
+                    bridges.AppendLine($"    internal static class {helper}");
+                    bridges.AppendLine("    {");
+                    bridges.AppendLine("        internal static void Register(global::SharpPack.SharpPackSerializerContextBuilder builder, global::SharpPack.SharpPackSerializerContext defaults)");
+                    bridges.AppendLine("            => " + registration);
+                    bridges.AppendLine("    }");
+                    bridges.AppendLine(bridge.CloseScopes);
                 }
             }
             sb.AppendLine("        });");
@@ -65,6 +86,8 @@ public partial class RpcGenerator
         else
             sb.AppendLine(SharpPackCollectionBudgetSource);
         sb.AppendLine("}");
+        sb.AppendLine("}");
+        sb.Append(bridges);
         return sb.ToString();
     }
 

@@ -49,7 +49,7 @@ public partial class RpcGenerator
         }
     }
 
-    private sealed class CollectionFormatter<T>(global::SharpPack.SharpPackFormatter<T> inner, Func<T, int> count)
+    internal sealed class CollectionFormatter<T>(global::SharpPack.SharpPackFormatter<T> inner, Func<T, int> count)
         : global::SharpPack.SharpPackFormatter<T>
     {
         public override void Serialize<TBufferWriter>(ref global::SharpPack.SharpPackWriter<TBufferWriter> writer,

@@ -14,12 +14,26 @@ public interface ISharpPackBudgetProbe : IService
 
     [NonCancellable]
     ValueTask<SharpPackGroups> GroupsAsync();
+
+    [NonCancellable]
+    ValueTask<SharpPackPrivateCollection> FlagsAsync();
 }
 
 [SharpPackable]
 public sealed partial class SharpPackGroups
 {
     public Dictionary<string, List<int[]>> Rows { get; set; } = [];
+}
+
+[SharpPackable]
+public sealed partial class SharpPackPrivateCollection
+{
+    private enum Flag : short { First = 1, Second = 2 }
+
+    [SharpPackInclude]
+    private Flag[] Flags { get; set; } = [];
+
+    internal static SharpPackPrivateCollection Create() => new() { Flags = [Flag.First, Flag.Second] };
 }
 
 public sealed class SharpPackBudgetEnvelope
@@ -146,6 +160,36 @@ public sealed class SharpPackCollectionBudgetTests
             catch (SharpLinkException e) when (e.Code == expected) { return; }
             throw new InvalidDataException($"Accepted a collection payload that should report {expected}.");
         }
+    }
+
+    [Test]
+    public void PrivateSharpPackEnumArraysKeepTheirSchemaAndChargeTheRoot()
+    {
+        var schema = SharpLinkSchemaCodec.Decode(SharpLinkGeneratedSchemas.Get<ISharpPackBudgetProbe>().ToArray());
+        var root = schema.Methods.Single(m => m.Name == nameof(ISharpPackBudgetProbe.FlagsAsync)).ResponseTypeIndex;
+        var array = schema.Types[schema.Types[root].Fields!.Single().TypeIndex];
+        if (array.Kind != SchemaTypeKind.Array || schema.Types[array.ElementTypeIndex].Kind != SchemaTypeKind.Enum)
+            throw new InvalidDataException("The included private member lost its array or enum schema.");
+
+        using var context = new SharpLinkRuntimeContextBuilder().Build();
+        var codec = context.Codecs.GetCodec<SharpPackPrivateCollection>();
+        var value = SharpPackPrivateCollection.Create();
+        var bytes = SharpPackSerializer.Serialize(value, new SharpPackSerializerContext());
+        var input = Split(bytes, 2);
+        using var writer = new PooledByteBufferWriter();
+        var budget = new RpcGeneratedCollectionBudget();
+        budget.Charge(Limit - 1);
+        ExpectExhausted(() => codec.Serialize(value, writer, ref budget));
+        ExpectExhausted(() => codec.Deserialize(input, ref budget));
+
+        writer.Clear();
+        budget = default;
+        budget.Charge(Limit - 4);
+        var decoded = codec.Deserialize(input, ref budget);
+        codec.Serialize(decoded!, writer, ref budget);
+        ExpectExhausted(() => budget.Charge(1));
+        if (!writer.WrittenSpan.SequenceEqual(bytes))
+            throw new InvalidDataException("The private array registration changed the SharpPack wire format.");
     }
 
     [Test]

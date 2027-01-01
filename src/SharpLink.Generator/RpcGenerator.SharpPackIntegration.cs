@@ -14,7 +14,10 @@ internal sealed record SharpPackSidecarModel(
     ImmutableArray<SharpPackSidecarMemberModel> Members,
     ImmutableArray<string> ConstructorMembers);
 
-internal readonly record struct SharpPackCollectionModel(string TypeName, GeneratedCodecKind Kind);
+internal sealed record SharpPackCollectionBridge(string Owner, string OpenScopes, string CloseScopes);
+
+internal readonly record struct SharpPackCollectionModel(
+    string TypeName, GeneratedCodecKind Kind, SharpPackCollectionBridge? Bridge);
 
 internal readonly record struct SharpPackIntegrationDiagnosticModel(
     string TypeName,
@@ -167,7 +170,8 @@ public partial class RpcGenerator
             .OrderBy(static item => item.TypeName, StringComparer.Ordinal)
             .ToImmutableArray();
         var collections = standalone.Collections.Concat(contract.Collections)
-            .Distinct()
+            .GroupBy(static item => item.TypeName, StringComparer.Ordinal)
+            .Select(static group => group.First())
             .OrderBy(static item => item.TypeName, StringComparer.Ordinal)
             .ToImmutableArray();
         var diagnostics = standalone.Diagnostics
