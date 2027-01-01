@@ -270,12 +270,45 @@ public sealed partial class PeerSession
         }
     }
 
+    // 0 idle, 1 checking expiry, 2 a catalog signal is due. At most one
+    // worker per session can be inside the application clock at a time.
+    private int _catalogSignal;
+
+    private void SignalCatalog()
+    {
+        if (Authentication?.ExpiresAt == null || ReferenceEquals(_node.Clock, TimeProvider.System))
+        {
+            if (Authentication?.IsExpiredOn(_node.Clock) != true) SendCatalogSignal();
+            return;
+        }
+        // A custom clock may reenter registration or throw. Never call it
+        // during the catalog commit. Coalesce pending notifications, not
+        // route invalidations, which must be ordered with the current swap.
+        if (Interlocked.Exchange(ref _catalogSignal, 2) == 0)
+            ThreadPool.UnsafeQueueUserWorkItem(static peer => peer.CheckCatalogSignal(), this, preferLocal: false);
+    }
+
+    private void CheckCatalogSignal()
+    {
+        try
+        {
+            do
+            {
+                Interlocked.Exchange(ref _catalogSignal, 1);
+                if (IsActive) SendCatalogSignal();
+            }
+            while (Interlocked.CompareExchange(ref _catalogSignal, 0, 1) != 1);
+        }
+        catch { Abort(); }
+    }
+
+    private void SendCatalogSignal() => ControlSend(new(PeerOp.Invalidate, Remote, 0, new byte[8]));
+
     internal void Invalidate(long[] contracts, bool signalCatalog = false)
     {
         lock (_bindings)
         {
-            if (signalCatalog && WatchingCatalog)
-                ControlSend(new(PeerOp.Invalidate, Remote, 0, new byte[8]));
+            if (signalCatalog && WatchingCatalog) SignalCatalog();
             if (!CanReceive) return;
             foreach (var contract in contracts)
             {

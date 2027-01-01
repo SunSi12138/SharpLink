@@ -315,7 +315,7 @@ public sealed partial class SharpLinkNode
             owner.Primary = [];
             owner.Staged = null;
             owner.Rollout = null;
-            return owner.Removed = Commit(owner, retired, keys);
+            return Commit(owner, retired, keys, withdrawing: true);
         }
     }
 
@@ -339,7 +339,8 @@ public sealed partial class SharpLinkNode
         return retirement;
     }
 
-    private ChangeReceipt Commit(RpcRegistration owner, IEnumerable<ServiceGeneration> retired, IEnumerable<long> affected)
+    private ChangeReceipt Commit(RpcRegistration owner, IEnumerable<ServiceGeneration> retired, IEnumerable<long> affected,
+        bool withdrawing = false)
     {
         ++_catalogRevision;
         var keys = affected.Distinct().ToArray();
@@ -347,12 +348,13 @@ public sealed partial class SharpLinkNode
             ++owner.Version, Retire(retired), Array.AsReadOnly(keys));
         if (owner.Rollout != null) owner.Rollout.Version = receipt.Revision;
         owner.LastChange = receipt;
+        if (withdrawing) owner.Removed = receipt;
         SignalCapacity();
         if (_history.Count == 256) _history.Dequeue();
         _history.Enqueue(receipt);
         if (_state == NodeState.Running)
             foreach (var peer in _sessions.Values)
-                peer.Invalidate(keys, peer.WatchingCatalog && Visible(owner, peer.EndpointName, peer.Authentication));
+                peer.Invalidate(keys, peer.WatchingCatalog && InScope(owner, peer.EndpointName, peer.Authentication));
         return receipt;
     }
 }

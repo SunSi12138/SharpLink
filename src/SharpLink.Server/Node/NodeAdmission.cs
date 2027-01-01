@@ -130,8 +130,11 @@ public sealed partial class SharpLinkNode
     private readonly Dictionary<string, TaskCompletionSource> _sessionClosing = [];
 
     private bool Visible(RpcRegistration owner, string endpoint, SharpLinkAuthenticationContext? auth)
+        => InScope(owner, endpoint, auth) && auth?.IsExpiredOn(Clock) != true;
+
+    private bool InScope(RpcRegistration owner, string endpoint, SharpLinkAuthenticationContext? auth)
         => owner.Exposure.Endpoints.Contains(endpoint) && _endpoints.TryGetValue(endpoint, out var policy)
-           && (policy.Anonymous || auth != null) && auth?.IsExpiredOn(Clock) != true
+           && (policy.Anonymous || auth != null)
            && (owner.Exposure.Scope is not { } scope || auth?.HasScope(scope) == true);
 
     private long _catalogRevision;
