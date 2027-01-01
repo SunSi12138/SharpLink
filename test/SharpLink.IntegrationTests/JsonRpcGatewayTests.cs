@@ -665,7 +665,7 @@ public sealed partial class JsonRpcGatewayTests
                 options.RequestTimeout, transport, expiresFirst: false);
             var stream = new JsonRpcBridgeDispatcher.OutputStream("d:1", options, route, session, transport,
                 new JsonRpcBridgeDispatcher.Session.StreamLimits(1, 4096, 1), 1);
-            call.Credit = stream.Credit;
+            using var credit = stream.Credit;
             await stream.WaitForCreditAsync(call.Token);
             var item = stream.SendItemAsync(new byte[sizeof(int)], call.Token).AsTask();
             Task terminalSend;
