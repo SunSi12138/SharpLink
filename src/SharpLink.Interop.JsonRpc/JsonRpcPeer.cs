@@ -65,6 +65,9 @@ public sealed partial class JsonRpcBridgeDispatcher
             internal TaskCompletionSource<JsonElement> Reply { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
             internal OutgoingCall? Outgoing => outgoing;
 
+            // Only the writer updates this, before publishing the callback.
+            internal void RestrictDeadline(RpcDeadline value) => deadline = value;
+
             // Decide on arrival. The writer can still be flushing when a reply
             // arrives, so waiting with a token after SendAsync is too late.
             internal bool CanReceive => !cancellation.IsCancellationRequested && !deadline.IsExpired(TimeProvider.System);

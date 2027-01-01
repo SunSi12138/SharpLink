@@ -216,16 +216,24 @@ public sealed partial class JsonRpcBridgeDispatcher
                 if (method.MethodTimeout is { } value && value > TimeSpan.Zero && value < budget) budget = value;
                 deadline = RpcDeadline.Create(budget, clock);
             }
-            if (!parent.Deadline.HasValue || parent.Clock is not { } source) return deadline;
+            if (ReferenceEquals(parent.Clock, clock))
+                return parent.Deadline.IsEarlierOrEqual(deadline, clock.GetTimestamp()) ? parent.Deadline : deadline;
+            TightenFromSource(parent, ref deadline);
+            return deadline;
+        }
 
-            // Preserve a shared clock's absolute boundary. Another clock may have advanced independently
-            // since stream creation. Project its remaining time from before the sample, never extending the call.
+        // A foreign clock may advance independently after projection. Charge
+        // time spent sampling it to the existing budget as well.
+        private static bool TightenFromSource(in SharpLinkParentDeadline parent, ref RpcDeadline deadline)
+        {
+            if (!parent.Deadline.HasValue || parent.Clock is not { } source ||
+                ReferenceEquals(source, TimeProvider.System)) return false;
+            var clock = TimeProvider.System;
             var now = clock.GetTimestamp();
-            if (ReferenceEquals(source, clock))
-                return parent.Deadline.IsEarlierOrEqual(deadline, now) ? parent.Deadline : deadline;
             var remaining = parent.Deadline.GetRemaining(source);
-            return remaining < deadline.GetRemainingAt(now, clock.TimestampFrequency)
-                ? RpcDeadline.Create(remaining, now, clock.TimestampFrequency) : deadline;
+            if (remaining >= deadline.GetRemainingAt(now, clock.TimestampFrequency)) return false;
+            deadline = RpcDeadline.Create(remaining, now, clock.TimestampFrequency);
+            return true;
         }
 
         private void RequireParentScope(in SharpLinkParentDeadline parent)
@@ -274,8 +282,16 @@ public sealed partial class JsonRpcBridgeDispatcher
                     {
                         // Recheck permissions, expiry and parent budget after waiting for the writer.
                         RequirePermission(contract);
+                        RequireParentScope(parent);
+                        var tightened = TightenFromSource(parent, ref deadline);
+                        if (tightened) expiresFirst = false;
                         var remaining = deadline.GetRemaining(TimeProvider.System);
                         if (remaining <= TimeSpan.Zero) throw expiresFirst ? Expired() : PeerDeadlineExceeded();
+                        if (tightened)
+                        {
+                            pending.RestrictDeadline(deadline);
+                            linked.CancelAfter(remaining);
+                        }
                         outgoing?.Publish(pending);
                         var message = EncodeCallback(id, contract, schema, binary.WrittenMemory, metadata, remaining, outgoing);
                         linked.Token.ThrowIfCancellationRequested();

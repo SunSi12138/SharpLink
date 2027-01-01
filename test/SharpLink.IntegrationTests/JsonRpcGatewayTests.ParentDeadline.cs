@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using PeerRpc;
 using SharpLink.Interop.JsonRpc;
+using SharpLink.UnitTests.Runtime;
 
 namespace SharpLink.IntegrationTests;
 
@@ -138,6 +139,77 @@ public sealed partial class JsonRpcGatewayTests
                 await FinishEmptyAsync(target, request, first, token);
                 frames.Clear();
             }
+        }
+    }
+
+    [Test]
+    [Arguments("identity")]
+    [Arguments("deadline")]
+    [Arguments("reduced")]
+    public async Task QueuedCallbackRechecksParentBeforePublishingAnyStream(string scenario)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await using var gateway = PeerGateway(capacity: 1);
+        gateway.RegisterPeerContract<ISensor>(facts => facts.HasScope("read"));
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var request = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var writes = 0;
+        var session = new JsonRpcBridgeDispatcher.Session(gateway, "writer", new("device", "fleet", ["read"]),
+            send: (message, token) =>
+            {
+                if (Interlocked.Increment(ref writes) == 1) return new ValueTask(resume.Task.WaitAsync(token));
+                request.TrySetResult(Parse(message));
+                return ValueTask.CompletedTask;
+            });
+        await session.RunAsync(DriveAsync, guard.Token);
+        Check(writes == 2 && gateway.Peers.ActiveSessionCount == 0);
+
+        async ValueTask<byte[]?> DriveAsync(CancellationToken token)
+        {
+            await NegotiateOutputAsync(session, token);
+            var proxy = (await ConnectedAsync(gateway, token)).GetProxy<ISensor>();
+            var clock = new ManualTimeProvider();
+            var source = new SharpLinkAuthenticationContext("device", "fleet", ["read"],
+                expiresAt: scenario == "identity" ? clock.GetUtcNow().AddSeconds(1) : null);
+            var parent = new SharpLinkParentDeadline(RpcDeadline.Create(TimeSpan.FromSeconds(5), clock) with
+            {
+                Origin = new(source, clock)
+            }, clock);
+            await using var reader = proxy.ReadAsync(token, parent).GetAsyncEnumerator(token);
+            var samples = clock.TimestampReadCount;
+            var blocked = session.SendAsync("{}"u8.ToArray(), token).AsTask();
+            Task<bool> first;
+            try
+            {
+                first = reader.MoveNextAsync().AsTask();
+                // MoveNext has sampled the parent, and only the writer is blocked.
+                Check(clock.TimestampReadCount > samples && writes == 1 && !blocked.IsCompleted && !first.IsCompleted);
+                clock.Advance(TimeSpan.FromSeconds(scenario == "identity" ? 1 : scenario == "deadline" ? 5 : 3));
+            }
+            finally { resume.TrySetResult(); }
+            await blocked.WaitAsync(token);
+            var winner = await Task.WhenAny(first, request.Task).WaitAsync(token);
+            if (scenario == "reduced")
+            {
+                Check(winner == request.Task);
+                var frame = await request.Task;
+                Check(frame.GetProperty("_meta").GetProperty("timeoutMs").GetInt32() is > 0 and <= 2000);
+                await FinishEmptyAsync(session, frame, first, token);
+            }
+            else
+            {
+                Check(winner == first && writes == 1 && !request.Task.IsCompleted);
+                await PeerFailureAsync(first, scenario == "identity" ? SharpLinkErrorCode.AuthenticationExpired
+                    : SharpLinkErrorCode.DeadlineExceeded, token);
+                // Both pending callback and stream limits are one. A fresh call
+                // can use both immediately, with the first unpublished stream ID.
+                await using var fresh = proxy.ReadAsync(token).GetAsyncEnumerator(token);
+                var next = fresh.MoveNextAsync().AsTask();
+                var frame = await request.Task.WaitAsync(token);
+                Check(ReadReverseOutput(frame).Call == "l:1");
+                await FinishEmptyAsync(session, frame, next, token);
+            }
+            return null;
         }
     }
 
