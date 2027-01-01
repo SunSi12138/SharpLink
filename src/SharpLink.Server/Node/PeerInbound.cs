@@ -22,7 +22,18 @@ public sealed partial class PeerSession
                 // A short budget may expire before admission returns. No user
                 // code can run before attaching the sample and trace here.
                 if (TimedOut) ExpireInbound();
+                else if (Token.IsCancellationRequested) CancelInboundTrace();
             }
+        }
+
+        // Called under _gate, before Reply or ExpireInbound owns completion.
+        // The handler may ignore cancellation. Its lease and physical response
+        // still belong to dispatch until the handler actually returns.
+        private void CancelInboundTrace()
+        {
+            if (_finished || _trace == null) return;
+            _trace.CancelInbound(_session._closed.IsCancellationRequested);
+            _trace = null;
         }
 
         internal RpcGeneratedEntryDeadline CreateEntry(in RpcDeadline deadline, SharpLinkMetadata? metadata,
@@ -170,12 +181,13 @@ public sealed partial class PeerSession
             {
                 if (TimedOut || expired && !Token.IsCancellationRequested) ExpireInbound();
                 if (_deadlineReply != null) return _deadlineReply;
-                _finished = true;
                 if (Token.IsCancellationRequested || _session._closed.IsCancellationRequested)
                 {
+                    CancelInboundTrace();
                     _sample = null;
                     failure ??= new OperationCanceledException(Token);
                 }
+                _finished = true;
             }
 
             if (_method.Kind == RpcMethodKind.OneWay)

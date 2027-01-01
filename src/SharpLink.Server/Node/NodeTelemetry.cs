@@ -51,6 +51,19 @@ public static class NodeTelemetry
 
         internal void Submitted() => _submitted = true;
 
+        internal Task? CancellationReport { get; private set; }
+
+        // The session reader owns remote cancellation. Capture the terminal
+        // immediately but never run observers on that reader or under a lock.
+        internal void CancelInbound(bool disconnected)
+            => CancellationReport = PublishCancellationAsync(disconnected, Stopwatch.GetTimestamp());
+
+        private async Task PublishCancellationAsync(bool disconnected, long ended)
+        {
+            await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+            Publish(disconnected ? "unavailable" : "cancelled", ended);
+        }
+
         internal void Complete(Exception? error = null, bool abandoned = false)
         {
             var result = abandoned ? "abandoned" : error switch
@@ -62,10 +75,15 @@ public static class NodeTelemetry
                 SharpLinkException { Code: SharpLinkErrorCode.Unavailable } => "unavailable",
                 _ => "error"
             };
+            Publish(result, _attempt ? 0 : Stopwatch.GetTimestamp());
+        }
+
+        private void Publish(string result, long ended)
+        {
             try
             {
                 _activity?.SetTag("rpc.outcome", result);
-                _activity?.SetStatus(error == null ? ActivityStatusCode.Ok : ActivityStatusCode.Error);
+                _activity?.SetStatus(result is "ok" or "abandoned" ? ActivityStatusCode.Ok : ActivityStatusCode.Error);
                 var tags = new TagList
                 {
                     { "rpc.direction", _direction },
@@ -82,7 +100,7 @@ public static class NodeTelemetry
                 }
                 else
                 {
-                    var elapsed = Stopwatch.GetElapsedTime(_started).TotalSeconds;
+                    var elapsed = Stopwatch.GetElapsedTime(_started, ended).TotalSeconds;
                     SharpLinkTelemetryObserverIsolation.Add(Calls, 1, tags);
                     SharpLinkTelemetryObserverIsolation.Record(Duration, elapsed, tags);
                 }

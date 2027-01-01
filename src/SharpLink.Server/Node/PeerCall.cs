@@ -153,6 +153,8 @@ public sealed partial class PeerSession
             }
             if (reason.TimedOut)
                 lock (_gate) ExpireInbound();
+            else if (!Volatile.Read(ref _finished))
+                lock (_gate) CancelInboundTrace();
         }
 
         internal void Cancel() => _stop.Stop();
@@ -468,6 +470,7 @@ public sealed partial class PeerSession
             Interlocked.Add(ref _buffered, -request.Bytes);
             try { if (lease != null) await lease.DisposeAsync().ConfigureAwait(false); }
             catch (Exception ex) { System.Diagnostics.Trace.TraceError("Service release failed: {0}", ex); }
+            if (trace?.CancellationReport is { } report) await report.ConfigureAwait(false);
             if (flush != null) await flush.ConfigureAwait(false);
         }
     }
