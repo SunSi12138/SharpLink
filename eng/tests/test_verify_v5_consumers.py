@@ -4,6 +4,7 @@ import base64
 import hashlib
 from pathlib import Path
 import runpy
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -50,6 +51,18 @@ class ConsumerTests(unittest.TestCase):
 
     def check(self):
         CONSUMERS["verify_assets"](self.assets, self.framework, self.references, self.version, self.feed, self.cache)
+
+    def test_old_abi_control_requires_the_specific_generator_error_and_no_other_failure(self):
+        diagnostic = ("CSC : error SHARPLINK068: Assembly 'Api6Plugin, Version=1.0.0.0' uses an incompatible "
+                      "SharpLink generated ABI. Rebuild/regenerate with the SharpLink 5 SDK (API 7, Protocol 4).")
+        check = CONSUMERS["check_legacy_diagnostic"]
+        with patch("builtins.print"):
+            check(subprocess.CompletedProcess([], 1, diagnostic + "\n" + diagnostic))
+        for status, log in ((0, diagnostic), (1, ""), (1, diagnostic.replace("068", "069")),
+                            (1, diagnostic.replace("Api6Plugin", "Other")), (1, diagnostic.replace("7,", "6,")),
+                            (1, diagnostic + "\nCSC : error CS0433: Ambiguous reference")):
+            with self.subTest(status=status, log=log), self.assertRaises(ValueError):
+                check(subprocess.CompletedProcess([], status, log))
 
     def test_every_library_is_the_only_reference_in_one_case(self):
         cases = list(CONSUMERS["CASES"].values())
