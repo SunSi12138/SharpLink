@@ -120,6 +120,8 @@ def exercise(wire):
     result("sum", 42)
 
     def cancelled(reply, identifier):
+        check(reply["jsonrpc"], "2.0")
+        require("method" not in reply, reply)
         require(reply.get("id") == identifier and "result" not in reply, reply)
         check(reply["error"]["code"], -32001)
         check(reply["error"]["data"]["code"], "Cancelled")
@@ -149,6 +151,46 @@ def exercise(wire):
     wire.send(dict(jsonrpc="2.0", method="$/cancelRequest", params={"id": 22}))
     cancelled(wire.receive(), 22)
     send("credit", "d:10", slot="$out", credit=1)
+
+    for identifier, call in (("paired", "d:11"), ("stop", "d:12"), ("cancel", "d:13"), ("race", "d:14")):
+        descriptor = dict(version=1, call=call, inputs=["y", "x"], outputCredit=1)
+        wire.send(request(identifier, "IMath.Subtract", {}, _meta=dict(streams=descriptor)))
+        check(read("accepted", call), {"inputCredit": {"x": 1, "y": 1}})
+        send("item", call, slot="y", seq=0, data=4)
+        send("item", call, slot="x", seq=0, data=10)
+        check(read("item", call), dict(slot="$out", seq=0, data=6))
+
+        # Both inputs advance while the consumer holds the only output credit.
+        check(read("credit", call), dict(slot="x", credit=1))
+        send("item", call, slot="x", seq=1, data=2)
+        check(read("credit", call), dict(slot="y", credit=1))
+        send("item", call, slot="y", seq=1, data=7)
+        if identifier != "stop":
+            send("complete", call, slot="y", count=2)
+        wire.send(request("quote", "IQuotes.TotalAsync", [6, 7]))
+        result("quote", 42)
+        send("credit", call, slot="$out", credit=1)
+        check(read("item", call), dict(slot="$out", seq=1, data=-5))
+        check(read("credit", call), dict(slot="x", credit=1))
+
+        if identifier == "cancel":
+            send("cancel", call)
+            cancelled(wire.receive(), identifier)
+            send("complete", call, slot="x", count=2)
+            continue
+        send("complete", call, slot="x", count=2)
+        if identifier == "stop":
+            check(read("stop", call), dict(slot="y"))
+        if identifier == "race":
+            # A cancellation immediately after the last half-close may lose to success.
+            send("cancel", call)
+        terminal = wire.receive()
+        if identifier == "race" and "error" in terminal:
+            cancelled(terminal, identifier)
+            continue
+        check(terminal, dict(jsonrpc="2.0", method="$/stream/complete",
+                             params=dict(call=call, slot="$out", count=2)))
+        result(identifier, dict(call=call, count=2))
 
     # No trailing terminal response can be mistaken for a later call.
     wire.send(request(20, "IQuotes.TotalAsync", [6, 7]))

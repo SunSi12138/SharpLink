@@ -105,6 +105,8 @@ export async function exercise(wire) {
   await result('sum', 42);
 
   function cancelled(reply, id) {
+    assert.equal(reply.jsonrpc, jsonrpc);
+    assert(!('method' in reply));
     assert.equal(reply.id, id);
     assert(!('result' in reply));
     assert.equal(reply.error.code, -32001);
@@ -134,6 +136,46 @@ export async function exercise(wire) {
   wire.send({ jsonrpc, method: '$/cancelRequest', params: { id: 22 } });
   cancelled(await wire.receive(), 22);
   send('credit', 'd:10', { slot: '$out', credit: 1 });
+
+  for (const [id, call] of [['paired', 'd:11'], ['stop', 'd:12'], ['cancel', 'd:13'], ['race', 'd:14']]) {
+    request(id, 'IMath.Subtract', {}, { version: 1, call, inputs: ['y', 'x'], outputCredit: 1 });
+    await read('accepted', call, { inputCredit: { x: 1, y: 1 } });
+    send('item', call, { slot: 'y', seq: 0, data: 4 });
+    send('item', call, { slot: 'x', seq: 0, data: 10 });
+    await read('item', call, { slot: '$out', seq: 0, data: 6 });
+
+    // Both inputs advance while the consumer holds the only output credit.
+    await read('credit', call, { slot: 'x', credit: 1 });
+    send('item', call, { slot: 'x', seq: 1, data: 2 });
+    await read('credit', call, { slot: 'y', credit: 1 });
+    send('item', call, { slot: 'y', seq: 1, data: 7 });
+    if (id !== 'stop') send('complete', call, { slot: 'y', count: 2 });
+    request('quote', 'IQuotes.TotalAsync', [6, 7]);
+    await result('quote', 42);
+    send('credit', call, { slot: '$out', credit: 1 });
+    await read('item', call, { slot: '$out', seq: 1, data: -5 });
+    await read('credit', call, { slot: 'x', credit: 1 });
+
+    if (id === 'cancel') {
+      send('cancel', call);
+      cancelled(await wire.receive(), id);
+      send('complete', call, { slot: 'x', count: 2 });
+      continue;
+    }
+    send('complete', call, { slot: 'x', count: 2 });
+    if (id === 'stop') await read('stop', call, { slot: 'y' });
+    // A cancellation immediately after the last half-close may lose to success.
+    if (id === 'race') send('cancel', call);
+    const terminal = await wire.receive();
+    if (id === 'race' && 'error' in terminal) {
+      cancelled(terminal, id);
+      continue;
+    }
+    assert.deepEqual(terminal, {
+      jsonrpc, method: '$/stream/complete', params: { call, slot: '$out', count: 2 },
+    });
+    await result(id, { call, count: 2 });
+  }
 
   // No trailing terminal response can be mistaken for a later call.
   request(20, 'IQuotes.TotalAsync', [6, 7]);
