@@ -148,7 +148,7 @@ public sealed partial class SharpLinkNode
             foreach (var (id, registration) in _directory)
             {
                 if (!Visible(registration, session.EndpointName, session.Authentication)) continue;
-                var service = registration.Primary[id];
+                var service = SelectSchema(registration, id, session.SessionId);
                 if (session.PortableOnly && !service.Portable) continue;
                 var permitted = service.Contract.Methods.Where(m => registration.Exposure.Permits(m.Name, session.Authentication)).ToArray();
                 if (permitted.Length != 0)
@@ -173,7 +173,7 @@ public sealed partial class SharpLinkNode
     }
 
     internal (ServiceGeneration Service, Expose Exposure, long Revision) Select(PeerSession session, long contract,
-        RpcGenerationSelection? selection)
+        RpcGenerationSelection? selection, bool schema)
     {
         lock (_gate)
         {
@@ -191,6 +191,7 @@ public sealed partial class SharpLinkNode
                 var primary = owner.Primary[contract];
                 service = primary.Generation == target.Generation ? primary : owner.Staged![contract];
             }
+            else if (schema && selection == null) service = SelectSchema(owner, contract, session.SessionId);
             else service = Select(owner, contract, session.SessionId, selection?.GetBucket(session.Authentication));
             return (service, owner.Exposure, owner.Version);
         }
@@ -219,6 +220,13 @@ public sealed partial class SharpLinkNode
             return grant();
         }
     }
+
+    // List, Get and owner-bound Bind must select the same side of a rollout.
+    // Keep the bucket local to the serving process and this session. A changed
+    // weight or health window still applies on every lookup and may retire it.
+    private static ServiceGeneration SelectSchema(RpcRegistration owner, long contract, string sessionId)
+        => owner.Staged == null ? owner.Primary[contract] :
+            Select(owner, contract, sessionId, (HashCode.Combine(sessionId, contract) & int.MaxValue) % 100);
 
     private static ServiceGeneration Select(RpcRegistration owner, long contract, string sessionId, int? bucket = null)
         => owner.Staged != null && (bucket ?? Random.Shared.Next(100)) < owner.Weight &&

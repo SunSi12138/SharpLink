@@ -58,6 +58,25 @@ public sealed partial class NodeV5Tests
         Check(staged.CatalogRevision > entry.CatalogRevision && staged.AssemblyHash == entry.AssemblyHash,
             "Staging the zero-weight candidate changed the discovered owner.");
         await CheckPrimaryAsync();
+        await rollout.SetWeightAsync(100, cancellationToken: ct);
+        var weighted = (await endpoint.ListSchemasAsync(ct)).Single();
+        Check(weighted.AssemblyHash != entry.AssemblyHash && weighted.CatalogRevision > staged.CatalogRevision,
+            "Discovery still returned the primary while the session selected the candidate.");
+        await ExpectAsync<SharpLinkException>(() => convert.InvokeUtf8Async(args, ct).AsTask(),
+            e => e.Code == SharpLinkErrorCode.FailedPrecondition);
+        Check(counter.Calls == 2, "The old plan reached the staged service.");
+        await VerifySelectedOwnerAsync(weighted.AssemblyHash);
+
+        await rollout.SetWeightAsync(50, cancellationToken: ct);
+        var mixed = (await endpoint.ListSchemasAsync(ct)).Single();
+        Check(mixed.AssemblyHash == entry.AssemblyHash || mixed.AssemblyHash == weighted.AssemblyHash,
+            "Expected a live owner at partial weight.");
+        await VerifySelectedOwnerAsync(mixed.AssemblyHash);
+
+        await rollout.SetWeightAsync(0, cancellationToken: ct);
+        var reset = (await endpoint.ListSchemasAsync(ct)).Single();
+        Check(reset.AssemblyHash == entry.AssemblyHash, "Discovery did not follow the reset.");
+        await CheckPrimaryAsync();
         if (reconnect) await session.DisposeAsync();
         var promotion = await rollout.PromoteAsync(cancellationToken: ct);
         await promotion.Retirement.WaitAsync(ct);
@@ -65,13 +84,13 @@ public sealed partial class NodeV5Tests
         var promoted = (await endpoint.ListSchemasAsync(ct)).Single();
         Check(current.IsActive && (current.SessionId != session.SessionId) == reconnect &&
             promoted.ContractId == entry.ContractId && promoted.PublisherEpoch == entry.PublisherEpoch &&
-            promoted.CatalogRevision > staged.CatalogRevision && promoted.AssemblyHash != entry.AssemblyHash,
+            promoted.CatalogRevision > reset.CatalogRevision && promoted.AssemblyHash == weighted.AssemblyHash,
             "The promotion did not change the owner on the expected connection.");
         await ExpectAsync<SharpLinkException>(() => convert.InvokeUtf8Async(args, ct).AsTask(),
             e => e.Code == SharpLinkErrorCode.FailedPrecondition);
         await ExpectAsync<SharpLinkException>(() => view.PrepareAsync(timeout, ct).AsTask(),
             e => e.Code == SharpLinkErrorCode.FailedPrecondition);
-        Check(counter.Calls == 2, "The retired plan reached a business handler.");
+        Check(counter.Calls == 5, "The retired plan reached a business handler.");
 
         var refreshed = await SharpLinkDynamicClient.CreateAsync(endpoint, entry.ContractId, ct);
         var next = refreshed.BindMethod("ConvertAsync");
@@ -81,7 +100,20 @@ public sealed partial class NodeV5Tests
         Check(result?["Name"]?.GetValue<string>() == "B", "Rediscovery did not reach the promoted service.");
         await ExpectAsync<SharpLinkException>(() => convert.InvokeUtf8Async(args, ct).AsTask(),
             e => e.Code == SharpLinkErrorCode.FailedPrecondition);
-        Check(counter.Calls == 3, "The old plan borrowed the new plan's grant.");
+        Check(counter.Calls == 6, "The old plan borrowed the new plan's grant.");
+
+        async Task VerifySelectedOwnerAsync(RpcHash128 owner)
+        {
+            var selected = await endpoint.GetSchemaAsync(entry.ContractId, ct);
+            Check(selected.Entry.AssemblyHash == owner, "List and Get disagreed on the owner.");
+            var discovered = SharpLinkDynamicClient.Create(endpoint, selected);
+            await discovered.PrepareAsync(timeout, ct);
+            var selectedMethod = discovered.BindMethod("ConvertAsync");
+            var result = JsonNode.Parse(await selectedMethod.InvokeUtf8Async(args, ct));
+            Check(result is JsonObject row && row.ContainsKey("Name") &&
+                row["Name"]?.GetValue<string>() == (owner == entry.AssemblyHash ? null : "B"),
+                "The selected service did not match the document.");
+        }
 
         async Task CheckPrimaryAsync()
         {

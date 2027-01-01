@@ -51,7 +51,7 @@ public sealed partial class PeerSession
             var suffix = frame.Body.AsSpan(28 + 16 * count);
             if (negotiating && !suffix.IsEmpty) throw PeerFrame.Protocol();
             var selection = suffix.IsEmpty ? null : RpcGenerationSelection.Read(suffix);
-            var (service, exposure, revision) = _node.Select(this, contract, selection);
+            var (service, exposure, revision) = _node.Select(this, contract, selection, schema: !hash.IsEmpty);
             if (PortableOnly && !service.Portable)
                 throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "Contract lacks portable schema proof.");
             if (!hash.IsEmpty && hash != service.Manifest.RpcAssemblyHash)
