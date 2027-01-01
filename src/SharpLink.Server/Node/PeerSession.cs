@@ -76,7 +76,7 @@ public sealed partial class PeerSession : IPeerSession
         (_node, _transport, EndpointName, Authentication, _origin, _maxPayload) =
             (node, transport, endpoint, identity, origin, maxPayload);
         _writer = new(transport.Output, node.Limits, maxPayload, node.Clock);
-        _receiveSlots = new(node.Limits.ReceiveBytes / maxPayload);
+        _receiveWindow = new(node.Limits.ReceiveBytes, maxPayload);
     }
 
     /// <summary>Gets the unique local session incarnation.</summary>

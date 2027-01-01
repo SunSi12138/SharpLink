@@ -231,7 +231,7 @@ public sealed class SharpLinkEmitClient : IDynamicExecution
         // Creating the native stream captures the same monotonic deadline as
         // generated proxies and the interpreter. It does not send a request.
         object? value = arguments;
-        var codec = Transport(response);
+        var codec = SchemaChannelProjection.StreamOutput(state.Client.Schema, schema.ResponseTypeIndex, Transport(response));
         var output = streams is null
             ? channel.InvokeServerStreamingAsync(method, value, request, codec, metadata, token)
             : channel.InvokeDuplexStreamingAsync(method, value, request, codec, inputs, metadata, token);

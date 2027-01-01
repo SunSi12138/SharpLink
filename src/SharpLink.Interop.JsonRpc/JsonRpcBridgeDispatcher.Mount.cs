@@ -188,7 +188,8 @@ public sealed partial class JsonRpcBridgeDispatcher
                 : client!.CreateSchemaChannel(entry.ContractName, entry.ContractId, entry.AssemblyHash, descriptors);
             var methods = descriptors.ToDictionary(static item => item.Invocation.MethodId);
             Register(next, entry.ContractName, schema, document.Utf8Json.ToArray(),
-                method => Forward(channel, codec, methods[method.MethodId].Invocation), forwarded: true, entry: entry);
+                method => Forward(channel, codec, methods[method.MethodId].Invocation, schema, method.ResponseTypeIndex),
+                forwarded: true, entry: entry);
         }
         return next;
     }

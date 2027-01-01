@@ -1,3 +1,4 @@
+using System.Buffers;
 using SharpLink.Abstractions;
 using SharpLink.Abstractions.Generated;
 using SharpLink.Client;
@@ -8,6 +9,24 @@ namespace SharpLink.Schema;
 // methods. The native client binds only the resulting generated method descriptors.
 internal static class SchemaChannelProjection
 {
+    // Keep the validated wire width when projecting a scalar stream into a
+    // variable-sized local representation. A generated nullable can omit its
+    // entire payload, unlike the two fixed nullable layouts.
+    internal static IRpcCodec<T> StreamOutput<T>(SharpLinkContractSchema schema, int index, IRpcCodec<T> codec)
+    {
+        var shape = WireShape.Get(schema, index);
+        int width = shape.Descriptor.Kind is SchemaTypeKind.Nullable or SchemaTypeKind.BuiltInNullable
+            ? shape.MarkerBytes + shape.AbsentPayloadBytes : shape.ScalarBytes;
+        return width == 0 ? codec : new ScalarOutput<T>(codec, width);
+    }
+
+    private sealed class ScalarOutput<T>(IRpcCodec<T> codec, int width) : IRpcCodec<T>, IScalarStreamCodec
+    {
+        public int ScalarBytes => width;
+        public void Serialize(in T value, IBufferWriter<byte> buffer) => codec.Serialize(value, buffer);
+        public T? Deserialize(in ReadOnlySequence<byte> buffer) => codec.Deserialize(buffer);
+    }
+
     internal static IRpcContractChannel Create(SharpLinkClient client, SharpLinkSchemaEntry entry,
         SharpLinkContractSchema schema, out SharpLinkGeneratedMethodDescriptor[] descriptors)
     {

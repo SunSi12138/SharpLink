@@ -143,11 +143,14 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
         var (schema, bytes, _, methods) = ResolveContract<TContract>();
         var codec = new PayloadCodec(_options.MaxJsonPayloadBytes);
         Register(schema, bytes, method => Forward(proxy.Channel, codec,
-            methods[method.MethodId].Invocation), forwarded: true);
+            methods[method.MethodId].Invocation, schema, method.ResponseTypeIndex), forwarded: true);
     }
 
-    private Invoke Forward(IRpcContractChannel channel, PayloadCodec codec, RpcMethodDescriptor descriptor)
+    private Invoke Forward(IRpcContractChannel channel, PayloadCodec codec, RpcMethodDescriptor descriptor,
+        SharpLinkContractSchema schema, int responseIndex)
     {
+        var output = descriptor.Kind is RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming
+            ? SchemaChannelProjection.StreamOutput(schema, responseIndex, codec) : codec;
         return async (call, request, stream) =>
         {
             var metadata = call.Context.Metadata is { } supplied
@@ -177,9 +180,9 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
                 return await channel.InvokeUnaryAsync(descriptor, request, codec, codec, metadata,
                     call.Token, deadline).ConfigureAwait(false);
             var responses = call.Upload is { } duplex
-                ? channel.InvokeDuplexStreamingAsync(descriptor, request, codec, codec, new ForwardInputs(duplex, codec),
+                ? channel.InvokeDuplexStreamingAsync(descriptor, request, codec, output, new ForwardInputs(duplex, codec),
                     metadata, call.Token, deadline)
-                : channel.InvokeServerStreamingAsync(descriptor, request, codec, codec, metadata, call.Token, deadline);
+                : channel.InvokeServerStreamingAsync(descriptor, request, codec, output, metadata, call.Token, deadline);
             await foreach (var item in responses.WithCancellation(call.Token).ConfigureAwait(false))
             {
                 await stream.WaitForCreditAsync(call.Token).ConfigureAwait(false);

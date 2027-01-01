@@ -42,8 +42,10 @@ public sealed partial class SharpLinkDynamicClient
         for (var i = 0; i < methods.Length; i++)
         {
             var method = schema.Methods[i];
-            methods[i] = new(method, descriptors[i].Invocation,
-                new ValueCodec(schema, method.ResponseTypeIndex, method.ResponseNullable),
+            IRpcCodec<byte[]> response = new ValueCodec(schema, method.ResponseTypeIndex, method.ResponseNullable);
+            if (descriptors[i].Invocation.Kind is RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming)
+                response = SchemaChannelProjection.StreamOutput(schema, method.ResponseTypeIndex, response);
+            methods[i] = new(method, descriptors[i].Invocation, response,
                 method.Streams?.Select(f => new ValueCodec(schema, f.TypeIndex, f.IsNullable)).ToArray() ?? []);
         }
         _methods = methods.ToFrozenDictionary(static method => method.Schema.Name, StringComparer.Ordinal);
