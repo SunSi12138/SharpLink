@@ -176,7 +176,7 @@ public sealed partial class JsonRpcGatewayTests
         var expected = deadline ? new RpcRolloutHealth(1, 1, false) : default;
         try
         {
-            var request = deadline ? Label.Insert(1, ""_meta":{"timeoutMs":750},") : Label;
+            var request = deadline ? Label.Insert(1, "\"_meta\":{\"timeoutMs\":750},") : Label;
             var pending = gateway.HandleMessageAsync(Encoding.UTF8.GetBytes(request), ct).AsTask();
             await entered.Task.WaitAsync(ct);
             Check(rollout.GetHealth(gateway.LocalSessionId, contract) == default);
