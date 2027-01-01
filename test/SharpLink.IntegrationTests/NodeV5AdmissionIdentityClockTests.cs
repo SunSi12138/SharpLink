@@ -51,6 +51,21 @@ public sealed partial class NodeV5Tests
             e => e.DetailCode == SharpLinkErrorDetails.ResourceExhausted.AdmissionRate);
         Check(node.AdmissionRejections is { Rate: 1, Identity: 0 }, "The shared rate ledger lost a call.");
 
+        // A single release also fits the fallback log. Three distinct releases
+        // overflow that log if the two earlier failures leaked both samples.
+        // At most four more calls are needed, including Alice, in this window.
+        await node.UpdateAdmissionAsync(policy, cancellationToken: ct);
+        bool retried = false;
+        clock.OnTimestamp = () =>
+        {
+            foreach (var subject in new[] { "one", "two", "three" })
+                Check(UseAsync(new(subject), ct).IsCompletedSuccessfully, "An independent caller retained a lease.");
+            clock.OnTimestamp = () => retried = true;
+        };
+        try { await UseAsync(outer, ct); }
+        finally { clock.OnTimestamp = null; }
+        Check(!retried && node.AdmissionSnapshot == default, "Failed clock samples exhausted the tracking slots.");
+
         async Task UseAsync(SharpLinkAuthenticationContext identity, CancellationToken token)
         {
             await using var lease = await service.AcquireGatewayAsync("api", method, new("session", identity), token);
