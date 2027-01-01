@@ -31,7 +31,7 @@ public sealed class GeneratedCollectionBudgetTests
         {
             var decoded = codec.Deserialize(new ReadOnlySequence<byte>(bytes));
             using var writer = new PooledByteBufferWriter();
-            codec.Serialize(decoded, writer);
+            codec.Serialize(decoded!, writer);
             if (!writer.WrittenSpan.SequenceEqual(bytes))
                 throw new InvalidDataException("A canonical generated count changed on round-trip.");
 
