@@ -48,35 +48,41 @@ internal static class Scalars
         return new PortableUuid(new Guid(bytes, true));
     }, RpcGeneratedWireType.Fixed16);
 
-    internal static Codec Text(bool generated) => new Codec<string?>(
-        (output, value) => WriteString(output, value, generated),
-        (ref SequenceReader<byte> input) => ReadString(ref input, generated));
+    // GeneratedString stores CLR code units verbatim. Only its null marker
+    // sits outside the generated DTO helpers. SharpPack text stays strict.
+    internal static Codec Text(bool generated) => generated
+        ? new Codec<string?>(static (output, value) =>
+        {
+            if (value is null) Wire.WriteUnmanaged(output, -1);
+            else Wire.WriteString(output, value);
+        }, static (ref SequenceReader<byte> input) =>
+            input.IsNext([0xff, 0xff, 0xff, 0xff], advancePast: true) ? null : Wire.ReadString(ref input))
+        : new Codec<string?>(WriteSharpPackString, ReadSharpPackString);
 
-    private static void WriteString(IBufferWriter<byte> output, string? value, bool generated)
+    private static void WriteSharpPackString(IBufferWriter<byte> output, string? value)
     {
         if (value is null) { Wire.WriteUnmanaged(output, -1); return; }
         if (value.Length == 0) { Wire.WriteUnmanaged(output, 0); return; }
         try
         {
-            Encoding encoding = generated ? Utf16 : Utf8;
-            var length = encoding.GetByteCount(value);
+            var length = Utf8.GetByteCount(value);
             CheckWrite(length);
-            Wire.WriteUnmanaged(output, generated ? length : ~length);
-            if (!generated) Wire.WriteUnmanaged(output, value.Length);
-            encoding.GetBytes(value, output.GetSpan(length));
+            Wire.WriteUnmanaged(output, ~length);
+            Wire.WriteUnmanaged(output, value.Length);
+            Utf8.GetBytes(value, output.GetSpan(length));
             output.Advance(length);
         }
         catch (EncoderFallbackException) { throw Codec.Invalid("Invalid Unicode text."); }
     }
 
-    private static string? ReadString(ref SequenceReader<byte> input, bool generated)
+    private static string? ReadSharpPackString(ref SequenceReader<byte> input)
     {
         var length = Wire.ReadUnmanaged<int>(ref input);
         if (length == -1) return null;
         if (length == 0) return "";
-        var utf8 = !generated && length < 0;
+        var utf8 = length < 0;
         var chars = utf8 ? Wire.ReadUnmanaged<int>(ref input) : -1;
-        var size = utf8 ? ~length : generated ? length :
+        var size = utf8 ? ~length :
             length <= Wire.MaximumStringPayloadBytes / 2 ? length * 2 : throw Wire.DataLoss("String is too large.");
         var payload = Take(ref input, size);
         try
