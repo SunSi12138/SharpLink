@@ -83,6 +83,11 @@ public sealed partial class NodeV5Tests
             var joined = Enumerable.Range(0, 32).Select(_ => Task.Run(async () => await target.DisposeAsync())).ToArray();
             var removal = await target.RemoveAsync(cancellationToken: ct);
             Check(!removal.Retirement.WhenReleased.IsCompleted, "Failed candidate cleanup was dropped.");
+            var released = removal.Retirement.WhenReleased;
+            Check(ReferenceEquals(released, target.DisposeAsync().AsTask()),
+                "Disposal did not join the physical task of the existing withdrawal.");
+            await ExpectAsync<RpcChangeException>(() => target.RemoveAsync(1, ct).AsTask(),
+                error => error.Code == RpcChangeCode.Conflict);
             dial.Return.TrySetResult();
             await Task.WhenAll(joined).WaitAsync(ct);
             Check(target.Revision == 2 && removal.Retirement.ReferencesReleased &&

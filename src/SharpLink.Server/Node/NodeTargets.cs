@@ -279,7 +279,10 @@ public sealed class RpcTarget : IAsyncDisposable
         => new(_node.PublishTarget(this, expectedRevision ?? Revision, null, null, cancellationToken));
 
     /// <inheritdoc />
-    public async ValueTask DisposeAsync() => await (await RemoveAsync().ConfigureAwait(false)).Retirement.WhenReleased.ConfigureAwait(false);
+    public ValueTask DisposeAsync()
+        // Disposal joins this owner's removal even if its revision changed
+        // while waiting for the registry lock. Explicit changes still use CAS.
+        => new(_node.PublishTarget(this, null, null, null, default).Retirement.WhenReleased);
 }
 
 // Complete the observer promptly on cancellation, but keep physical cleanup
