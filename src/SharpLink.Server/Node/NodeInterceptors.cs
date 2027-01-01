@@ -345,7 +345,7 @@ internal sealed partial class PeerChannel
                 // A replacement's Current is user code too. Keep it inside the
                 // same pending operation so disposal cannot race a blocked getter.
                 current = reader.Current;
-                if (!stages.IsEmpty)
+                if (!stages.IsEmpty || current is null && !method.ResponseNullable)
                     current = RpcGeneratedUnaryInterceptors.TransformMessage(current, context, stages.Span,
                         response: true, method.ResponseNullable, context.CancellationToken);
                 budget.Check();
