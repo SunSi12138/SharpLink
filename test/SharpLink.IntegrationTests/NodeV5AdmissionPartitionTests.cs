@@ -118,6 +118,50 @@ public sealed partial class NodeV5Tests
     }
 
     [Test]
+    public async Task QueuedIdentityKeepsTheLastPartitionWhenActiveCallsReachZero()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var clock = new AdmissionReentryClock();
+        await using var node = SharpLinkNode.CreateBuilder().Gateway("api").AllowAnonymous("api")
+            .ConfigureRuntime(runtime => runtime.UseTimeProvider(clock)).Build();
+        await using var service = await node.CreateServiceAsync<IJsonQuotaProbe>(new QuotaProbe(), Expose.On("api"), ct);
+        await node.UpdateAdmissionAsync(new(4, 4, 4, 1, MaxQueue: 1, MaxActiveIdentities: 1), cancellationToken: ct);
+        await node.StartAsync(ct);
+        var method = node.ResolveContract(typeof(IJsonQuotaProbe)).Contract.Methods.Single().MethodId;
+
+        ValueTask<RpcServiceCall<IJsonQuotaProbe>> Acquire(string session, string tenant)
+            => service.AcquireGatewayAsync("api", method, new(session, new SharpLinkAuthenticationContext("user", tenant)), ct);
+
+        await using var owner = await Acquire("owner", "north");
+        var waiting = UseAsync("waiting", "north");
+        Check(node.AdmissionSnapshot is { Active: 1, Queued: 1, IdentityPartitions: 1 },
+            "The second north session did not fill the queue.");
+
+        // Return north's only lease during south's rate check. South still holds
+        // the node gate, so the awakened waiter cannot reacquire its lease yet.
+        Task? returned = null;
+        clock.OnTimestamp = () =>
+        {
+            returned = owner.DisposeAsync().AsTask();
+            Check(node.AdmissionSnapshot is { Active: 0, Queued: 1, IdentityPartitions: 1 },
+                "The queued identity lost its partition between leases.");
+        };
+        await ExpectAsync<SharpLinkException>(() => UseAsync("other", "south"),
+            error => error.Code == SharpLinkErrorCode.ResourceExhausted &&
+                error.DetailCode == SharpLinkErrorDetails.ResourceExhausted.AdmissionQueue);
+        await returned!.WaitAsync(ct);
+        await waiting.WaitAsync(ct);
+        Check(node.AdmissionSnapshot == default && node.AdmissionRejections.Queue == 1,
+            "The original waiter did not reclaim and release the partition after one queue rejection.");
+
+        async Task UseAsync(string session, string tenant)
+        {
+            await using var lease = await Acquire(session, tenant);
+        }
+    }
+
+    [Test]
     public async Task OverlappingIdentitiesAndSessionCloseKeepTheLastPhysicalLease()
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
