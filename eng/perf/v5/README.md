@@ -74,6 +74,17 @@ Nightly 和 Release Gate 的 Linux 桌面作业在同一次 Release 构建后执
 
 ### 双向压缩
 
-运行 `dotnet run --project eng/perf/v5/compression -c Release -- compression.json`。RFC-529 探针使用真实 Zstd 提供程序，分别在 TCP 回环和命名管道上对调发起方。每个方向轮换原始发送、只压请求、只压响应、双向压缩、随机输入和阈值以下的小载荷。原始发送组仍在同一条已协商的会话上。每组先预热 16 次，再执行 128 次串行 Echo，重复五轮。
+在干净的候选检出中运行下列命令。
+
+```bash
+python3 -B -m unittest discover -s eng/tests -p test_v5_compression.py
+sha="$(git rev-parse HEAD)"
+GITHUB_SHA="$sha" dotnet run --project eng/perf/v5/compression -c Release -- compression.json
+python3 -B eng/perf/v5/compression/replay.py compression.json --sha "$sha"
+```
+
+RFC-529 探针使用真实 Zstd 提供程序，分别在 TCP 回环和命名管道上对调发起方。每个方向轮换原始发送、只压请求、只压响应、双向压缩、随机输入和阈值以下的小载荷。原始发送组仍在同一条已协商的会话上。每组先预热 16 次，再执行 128 次串行 Echo，重复五轮。
 
 探针分别统计双端 PipeWriter 接收的协议字节，包含帧头，不含底层 TCP、IP 或管道开销。CPU 和分配包含同一进程的两端，延迟包含逐字节核对。输出保留每轮全部延迟样本、压缩方向和字节数。任何回显不一致、计数与线长不符或残留解码占用都会失败。此探针只验证同一候选内的方向性行为，不参与跨版本汇总。
+
+V5 会话作业核对检出提交与工作流 SHA，将 `compression.json` 和带原始文件 SHA-256 的 `compression-replay.json` 一起保存至 `v5-integration-results`。复核下载的工件时，给 `--sha` 传入受信任的实际检出提交全长 SHA（PR 作业通常是临时合并提交）。脚本逐行核对 120 行的轮换顺序、回显验证次数、两端编码次数及协议字节与载荷字节的大小关系，从每行 128 个有序样本重算 P50、P99 和最大值，分别取 24 组的五轮中位数。CPU、分配和协议字节均为单轮总量。回显内容和解码预算归零由探针现场断言，归档文件无法独立重放这两项。
