@@ -116,4 +116,48 @@ public sealed partial class NodeV5Tests
         Check(activations == (ok ? 1 : 0) && node.AdmissionSnapshot == default,
             "A late admission activated a handler or failed to release its lease.");
     }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task InboundRateClockFailureHonorsAnEarlierCancel(bool cancel)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var requests = new Pipe();
+        var replies = new Pipe();
+        var clock = new InboundClock();
+        await using var remote = new DrainPipe(replies, requests);
+        await using var node = SharpLinkNode.CreateBuilder().ConfigureRuntime(b => b.UseTimeProvider(clock))
+            .Dial("wire", () => new DrainPipeFactory(new DrainPipe(requests, replies))).AllowAnonymous("wire").Build();
+        await using var service = await node.CreateServiceAsync<INodeV5Counter>(new Counter(1), Expose.On("wire"), ct);
+        var wire = new WirePeer(remote, ct);
+        await using var peer = await OpenBudgetPeerAsync(node, wire, ct);
+        await BindInboundAsync(wire, node.ResolveContract(typeof(INodeV5Counter)).Contract, nameof(INodeV5Counter.Add));
+
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var resume = new ManualResetEventSlim();
+        // Arm after deadline creation so the failure occurs in admission.
+        clock.OnTimer = () => clock.OnRate = () =>
+        {
+            entered.TrySetResult();
+            resume.Wait(ct);
+            throw new InvalidOperationException("Rate sampling failed.");
+        };
+        try
+        {
+            await wire.WriteAsync(4, 1, 1, [.. I64(0x1000001), .. I64(300_000_000), 0, 0, .. I32(41)]);
+            await entered.Task.WaitAsync(ct);
+            if (cancel) await wire.WriteAsync(6, 1, 1, []);
+            // Pong proves the sole reader has processed the preceding Cancel.
+            await wire.WriteAsync(14, 1, 1, [42]);
+            (await wire.ReadAsync(15, 1, 1)).End([42]);
+        }
+        finally { resume.Set(); }
+
+        var code = cancel ? SharpLinkErrorCode.Cancelled : SharpLinkErrorCode.RemoteError;
+        (await wire.ReadAsync(5, 1, 1)).End([.. I32((int)code), .. new byte[4]]);
+        await FinishInboundWireAsync(peer, wire, ct);
+        Check(node.AdmissionSnapshot == default, "A failed rate sample retained a lease or waiter.");
+    }
 }
