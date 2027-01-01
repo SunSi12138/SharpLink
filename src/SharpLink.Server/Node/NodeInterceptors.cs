@@ -340,6 +340,8 @@ internal sealed partial class PeerChannel
                     reader = output.GetAsyncEnumerator(context.CancellationToken);
                 }
                 if (!await reader.MoveNextAsync().ConfigureAwait(false)) return false;
+                // A delayed move can complete after the logical caller has already left.
+                budget.Check();
                 // A replacement's Current is user code too. Keep it inside the
                 // same pending operation so disposal cannot race a blocked getter.
                 current = reader.Current;
