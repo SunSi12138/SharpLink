@@ -65,6 +65,10 @@ public sealed partial class RuntimeAssemblyIntegrationTests
             FrozenDictionary<Type, SharpLinkClusterRouteRegistration>.Empty,
             []);
 
+        var prior = client.ConnectAsync(new CancellationToken(canceled: true)).AsTask();
+        await EnsureCancelledAsync(prior, "pre-cancelled coordinator connect");
+        Ensure(!child.ConnectStarted.Task.IsCompleted, "a cancelled caller started a child connection");
+
         using var cancellation = new CancellationTokenSource();
         var cancelledWaiter = client.ConnectAsync(cancellation.Token).AsTask();
         await child.ConnectStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));

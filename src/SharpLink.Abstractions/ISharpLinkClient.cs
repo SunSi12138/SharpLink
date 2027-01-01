@@ -23,7 +23,8 @@ public interface ISharpLinkClient : IAsyncDisposable
     /// Establishing a connection does not define <see cref="LifecycleState"/>.
     /// </summary>
     /// <param name="cancellationToken">
-    /// Cancels only this caller's wait; the shared client-owned connection attempt continues.
+    /// A token already cancelled on entry prevents starting or joining a connection attempt.
+    /// Later cancellation ends only this caller's wait. The shared client-owned attempt continues.
     /// </param>
     /// <exception cref="SharpLinkException">The transport or handshake failed.</exception>
     ValueTask ConnectAsync(CancellationToken cancellationToken = default);

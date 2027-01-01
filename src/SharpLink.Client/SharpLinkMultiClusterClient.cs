@@ -57,6 +57,9 @@ internal sealed partial class SharpLinkMultiClusterClient : ISharpLinkMultiClust
 
     public ValueTask ConnectAsync(CancellationToken cancellationToken = default)
     {
+        if (cancellationToken.IsCancellationRequested)
+            return ValueTask.FromCanceled(cancellationToken);
+
         Task operation;
         lock (_gate)
         {

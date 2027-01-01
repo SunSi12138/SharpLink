@@ -16,6 +16,16 @@ public sealed class SharpLinkClientLifecycleStartStopTests
         var transport = new TestClientTransportFactory();
         await using var client = ClientBuilderTestHelper.Build(transport);
 
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        try
+        {
+            await client.ConnectAsync(cancelled.Token);
+            throw new InvalidOperationException("A pre-cancelled connect reached the transport.");
+        }
+        catch (OperationCanceledException error) when (error.CancellationToken == cancelled.Token) { }
+        Ensure(transport.ConnectCount == 0, "a pre-cancelled connect must not begin an initial dial");
+
         var connects = new Task[16];
         for (var index = 0; index < connects.Length; index++)
             connects[index] = client.ConnectAsync().AsTask();

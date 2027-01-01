@@ -56,7 +56,7 @@ RPC deadline 只在 RPC logical call 创建时出现。因此下面这些**此�
 - protocol/TLS handshake；
 - `WaitForReadinessAsync`。
 
-它们有各自的生命周期与取消边界：`ConnectAsync` 的 caller token 只取消当前 caller 的等待，共享的 client-owned connection attempt 可以继续；`WaitForReadinessAsync` 的 token 取消 readiness wait；SharpLink RPC handshake 由独立的 `SharpLinkProtocolOptions.HandshakeTimeout` 约束，启用 TLS 的 transport 还可能有独立的 TLS handshake timeout。transport dial 服从 transport/client lifecycle 的取消机制，而不是某个尚未创建的 RPC deadline。
+调用 `ConnectAsync` 前令牌已经取消时，客户端直接返回携带原令牌的取消结果，不启动或加入拨号。拨号开始之后，调用方取消只结束自己的等待，客户端持有的共享连接操作继续运行。`WaitForReadinessAsync` 的 token 取消 readiness wait；SharpLink RPC handshake 由独立的 `SharpLinkProtocolOptions.HandshakeTimeout` 约束，启用 TLS 的 transport 还可能有独立的 TLS handshake timeout。transport dial 服从 transport/client lifecycle 的取消机制，而不是某个尚未创建的 RPC deadline。
 
 应用当然可以用同一个外部 `CancellationToken` 或更高层 orchestrator 同时限制“启动 + readiness + RPC”的总时间，但那是应用级 budget，不会把 SharpLink 的 RPC deadline 改造成 connect timeout。
 
