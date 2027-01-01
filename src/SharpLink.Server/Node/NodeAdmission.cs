@@ -76,13 +76,19 @@ public sealed partial class SharpLinkNode
     private int _windowCalls;
     private TimeSpan RateDelay()
     {
-        if (_windowCalls == 0 || Clock.GetElapsedTime(_windowStart) >= TimeSpan.FromSeconds(1))
+        // Either clock getter can synchronously admit another call. Sample both
+        // before inspecting the window. A nested admission may already have
+        // opened a newer window, in which case none of its time has elapsed here.
+        var now = Clock.GetTimestamp();
+        var frequency = Clock.TimestampFrequency;
+        var elapsed = Math.Max(0, unchecked(now - _windowStart));
+        if (_windowCalls == 0 || elapsed >= frequency)
         {
-            _windowStart = Clock.GetTimestamp();
+            _windowStart = now;
             _windowCalls = 0;
         }
         return _windowCalls < _policy.MaxCallsPerSecond ? Timeout.InfiniteTimeSpan :
-            TimeSpan.FromTicks(Math.Max(1, TimeSpan.TicksPerSecond - Clock.GetElapsedTime(_windowStart).Ticks));
+            SharpLinkTime.GetRemaining(frequency, elapsed, frequency);
     }
     private TaskCompletionSource? _capacity;
 
