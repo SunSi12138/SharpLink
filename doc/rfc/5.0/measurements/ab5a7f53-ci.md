@@ -58,6 +58,10 @@
 | Emit | 4 / 4 | `a507ceb36825287fc153f939ce1f1c7e20fa79188110198b79e2c60e96bcdd44` |
 | NativeAOT | 1 / 1 | `fdcc16023fefbf199c41b448e2a20379f039916a6eefccd346c445c72d769ba9` |
 
+## 单接口发布
+
+运行 53146544613 第一次尝试检出 PR 临时合并提交 `6f97e912`。[Linux x64](https://github.com/SunSi12138/SharpLink/actions/runs/53146544613/artifacts/18403669252) 和 [macOS Arm64](https://github.com/SunSi12138/SharpLink/actions/runs/53146544613/artifacts/18404787170) 的 `codecs.json` 各含四条 `singleService` 记录，分别为 .NET 10、11 的 JIT 和 NativeAOT。八条记录中，类型化单服务路径均读取组清单 0 次，准备桩、执行桩和调用实例各 1 次。另行调用程序集注册作对照，在 JIT 上返回 Created 并读取 4 次，在 NativeAOT 上返回 PlatformNotSupported 并读取 0 次。程序集登记的限制单列，不能据此推断 AOT 支持动态加载。
+
 ## 传输与打包
 
 - Ubuntu 和 Windows 的 .NET 10、11 各 14 条 QUIC 用例通过，活连接成功。此前 Windows 的跨进程 TCP 部分写入问题在 [.NET 10](https://github.com/SunSi12138/SharpLink/actions/runs/53146544613/job/164575948726) 和 [.NET 11](https://github.com/SunSi12138/SharpLink/actions/runs/53146544613/job/164575948709) 上均通过复跑。两个框架的回环和弱网对照各含三种传输方式和五轮轮换。
