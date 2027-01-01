@@ -16,6 +16,8 @@ if ! command -v jq >/dev/null 2>&1; then
 fi
 
 mkdir -p "$OUTPUT"
+# A failed discovery or interrupted rotation must not retain a previous pass.
+rm -f "$OUTPUT/summary.txt"
 dotnet build "$PROJECT" -c Release -m:1 -p:UseSharedCompilation=false -nodeReuse:false -v minimal
 dotnet run -c Release --no-build --no-restore --project "$PROJECT" -- \
   --list-tests json >"$OUTPUT/tests.json"
@@ -43,19 +45,28 @@ if [[ -z "$replacement_uid" || "$replacement_uid" == "null" ||
   exit 2
 fi
 
+# One continuous clock across serial invocations, including dotnet startup.
+monotonic_ns() {
+  python3 -S -c 'import time; print(time.monotonic_ns())'
+}
+
 run_test() {
   local uid="$1"
   printf 'round=%s uid=%s\n' "$((rounds + 1))" "$uid" >>"$OUTPUT/test.log"
   dotnet run -c Release --no-build --no-restore --project "$PROJECT" -- \
     --maximum-parallel-tests 1 --timeout 120s --filter-uid "$uid" \
     >>"$OUTPUT/test.log" 2>&1
+  ended_ns="$(monotonic_ns)"
+  printf 'ended_ns=%s\n' "$ended_ns" >>"$OUTPUT/test.log"
 }
 
-started_epoch="$(date +%s)"
-deadline_epoch=$((started_epoch + DURATION_SECONDS))
+commit="$(git -C "$ROOT" rev-parse HEAD)"
 rounds=0
-: >"$OUTPUT/test.log"
-while (( $(date +%s) < deadline_epoch )); do
+started_ns="$(monotonic_ns)"
+ended_ns="$started_ns"
+printf 'commit=%s run=%s attempt=%s started_ns=%s\n' \
+  "$commit" "${GITHUB_RUN_ID:-}" "${GITHUB_RUN_ATTEMPT:-}" "$started_ns" >"$OUTPUT/test.log"
+while (( (ended_ns - started_ns) / 1000000000 < DURATION_SECONDS )); do
   run_test "$replacement_uid"
   run_test "$route_drain_uid"
   for stream_uid in "${stream_uids[@]}"; do
@@ -68,15 +79,14 @@ while (( $(date +%s) < deadline_epoch )); do
   rounds=$((rounds + 1))
 done
 
-ended_epoch="$(date +%s)"
-elapsed_seconds=$((ended_epoch - started_epoch))
+elapsed_seconds=$(((ended_ns - started_ns) / 1000000000))
 if (( rounds == 0 || elapsed_seconds < DURATION_SECONDS )); then
   echo "Dynamic-module soak ended without the requested coverage." >&2
   exit 3
 fi
 
 printf 'commit=%s\nduration_seconds=%s\nrounds=%s\ntest_processes=%s\nclient_registration_replacements=%s\nroute_publication_before_old_drain=%s\napi4_stream_exits=%s\napi4_stream_exit_modes=%s\nregistration_rejections=%s\nframework_reference_unloads=%s\n' \
-  "$(git -C "$ROOT" rev-parse HEAD)" \
+  "$commit" \
   "$elapsed_seconds" \
   "$rounds" \
   "$((rounds * (3 + ${#stream_uids[@]} + ${#framework_unload_uids[@]})))" \
@@ -89,3 +99,9 @@ printf 'commit=%s\nduration_seconds=%s\nrounds=%s\ntest_processes=%s\nclient_reg
   >"$OUTPUT/summary.txt"
 printf 'run=%s\nattempt=%s\n' "${GITHUB_RUN_ID:-}" "${GITHUB_RUN_ATTEMPT:-}" >>"$OUTPUT/summary.txt"
 cat "$OUTPUT/summary.txt"
+check_mode=()
+if [[ -z "${GITHUB_ACTIONS:-}${GITHUB_RUN_ID:-}${GITHUB_RUN_ATTEMPT:-}" ]]; then
+  check_mode=(--local)
+fi
+python3 "$ROOT/eng/check_abi_churn.py" "$OUTPUT" "$commit" "${GITHUB_RUN_ID:-}" "${GITHUB_RUN_ATTEMPT:-}" \
+  "$DURATION_SECONDS" "${check_mode[@]}"
