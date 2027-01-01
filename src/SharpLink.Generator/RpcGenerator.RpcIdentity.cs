@@ -82,7 +82,7 @@ public partial class RpcGenerator
             .ToArray();
         var parts = new List<string>
         {
-            "method/v1",
+            "method/v2",
             method.Hash.ToString(InvariantCulture),
             GetMethodKind(method),
             method.HasCancellationToken ? "cancellable" : "non-cancellable",
@@ -99,6 +99,9 @@ public partial class RpcGenerator
                     $"Streaming RPC parameter '{parameter.Name}' has no item type.")
                 : parameter.Type;
             parts.Add(index.ToString(InvariantCulture));
+            // Named callers bind slots by their exact schema names. Reordering
+            // equal-typed slots must invalidate the old plan while retaining MethodId.
+            parts.Add(parameter.Name);
             parts.Add(parameter.IsStream ? "stream" : "unary");
             parts.Add(parameter.PayloadNullable ? "nullable" : "non-nullable");
             parts.Add(GetRequiredCodecHash(payloadType, codecHashes).ToHex());

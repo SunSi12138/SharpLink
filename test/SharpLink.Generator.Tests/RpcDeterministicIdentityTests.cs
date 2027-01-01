@@ -10,6 +10,44 @@ namespace SharpLink.Generator.Tests;
 public partial class RpcAnalyzerTests
 {
     [Test]
+    public void NamedArgumentsAndInputStreamsArePartOfTheBindingIdentity()
+    {
+        var baseline = Manifest("from", "to", "left", "right", "ct");
+        var arguments = Manifest("to", "from", "left", "right", "ct");
+        var streams = Manifest("from", "to", "right", "left", "ct");
+        var injection = Manifest("from", "to", "left", "right", "cancellationToken");
+        var id = ExtractGeneratedMethodId(baseline, "Merge");
+        foreach (var changed in new[] { arguments, streams })
+        {
+            Ensure(ExtractGeneratedMethodId(changed, "Merge") == id, "Business slot names changed dispatch identity.");
+            Ensure(Signature(changed) != Signature(baseline), "A stale name-based plan still matches the reordered slots.");
+            Ensure(ExtractGeneratedRpcAssemblyHash(changed) != ExtractGeneratedRpcAssemblyHash(baseline),
+                "The owner fingerprint did not reflect the name-based plan change.");
+        }
+        Ensure(Signature(injection) == Signature(baseline) &&
+            ExtractGeneratedRpcAssemblyHash(injection) == ExtractGeneratedRpcAssemblyHash(baseline),
+            "An injected parameter name became part of the business schema.");
+
+        static string Manifest(string first, string second, string left, string right, string control)
+        {
+            var source = BuildSource($$"""
+                [SharpLink.Sdk.RpcContract]
+                public interface IPositions : SharpLink.Sdk.IService
+                {
+                    ValueTask<int> Merge(int {{first}}, int {{second}},
+                        System.Collections.Generic.IAsyncEnumerable<int> {{left}},
+                        System.Collections.Generic.IAsyncEnumerable<int> {{right}}, CancellationToken {{control}});
+                }
+                """);
+            return GenerateIdentityManifest("PositionContracts", source, Platform.AnyCpu);
+        }
+
+        static string Signature(string manifest) => CSharpSyntaxTree.ParseText(manifest).GetRoot()
+            .DescendantNodes().OfType<AssignmentExpressionSyntax>()
+            .Single(expression => expression.Left.ToString() == "SignatureHash").Right.ToString();
+    }
+
+    [Test]
     public Task DeterministicIdentityShouldBeStableAcrossRepeatedGeneration()
     {
         var first = GenerateDtoIdentityManifest(includeExtraMember: false, idempotent: false);

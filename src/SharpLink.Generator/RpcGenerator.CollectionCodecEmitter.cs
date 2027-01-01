@@ -110,8 +110,16 @@ public partial class RpcGenerator
 
         if (model.Kind == GeneratedCodecKind.Dictionary)
         {
+            // Custom equality may admit multiple keys that are identical to
+            // the receiving dictionary. Reject the input before submission.
+            sb.AppendLine($"        var __defaultComparer = global::System.Collections.Generic.EqualityComparer<{model.KeyType!}>.Default;");
+            sb.AppendLine("        var __seen = global::System.Object.ReferenceEquals(value.Comparer, __defaultComparer) ||");
+            sb.AppendLine("            global::System.Object.ReferenceEquals(value.Comparer, global::System.StringComparer.Ordinal)");
+            sb.AppendLine($"            ? null : new global::System.Collections.Generic.HashSet<{model.KeyType!}>(__defaultComparer);");
             sb.AppendLine("        foreach (var pair in value)");
             sb.AppendLine("        {");
+            sb.AppendLine("            if (__seen is not null && !__seen.Add(pair.Key))");
+            sb.AppendLine("                throw new SharpLinkException(SharpLinkErrorCode.InvalidArgument, \"Duplicate map key.\");");
             AppendLengthWrappedWrite(sb, "__keyCodec", "pair.Key", "key", 12);
             AppendLengthWrappedWrite(sb, "__valueCodec", "pair.Value", "value", 12);
             sb.AppendLine("        }");
