@@ -660,13 +660,23 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
         if (method.ContractId != contract.Id) throw new ArgumentException("Wrong contract.", nameof(method));
         var budget = node.Limits.CallTimeout;
         if (method.MethodTimeout is { } timeout && timeout > TimeSpan.Zero && timeout < budget) budget = timeout;
-        if (parent.Clock != null)
-        {
-            var remaining = parent.Deadline.GetRemaining(parent.Clock);
-            if (remaining < budget) budget = remaining;
-        }
         if (budget <= TimeSpan.Zero) throw PeerSession.Deadline();
-        return RpcDeadline.Create(budget, node.Clock);
+        var clock = node.Clock;
+        if (parent.Clock is not { } source || !parent.Deadline.HasValue)
+            return RpcDeadline.Create(budget, clock);
+
+        // Keep an earlier shared-clock boundary exactly, even between TimeSpan ticks.
+        // For distinct clocks, charge the child for time spent sampling the parent.
+        var started = clock.GetTimestamp();
+        var frequency = clock.TimestampFrequency;
+        var shared = ReferenceEquals(source, clock);
+        var remaining = shared ? parent.Deadline.GetRemainingAt(started, frequency)
+            : parent.Deadline.GetRemaining(source);
+        if (remaining <= TimeSpan.Zero) throw PeerSession.Deadline();
+        var deadline = shared && remaining <= budget ? parent.Deadline
+            : RpcDeadline.Create(remaining < budget ? remaining : budget, started, frequency);
+        if (deadline.IsExpired(clock)) throw PeerSession.Deadline();
+        return deadline;
     }
 
     private PeerRequest Serialize<T>(IRpcCodec<T> codec, in T request, bool allowRetention = false)
