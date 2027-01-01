@@ -621,25 +621,40 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
                 }
             }
         }
-        finally
+        finally { FailPending(); }
+    }
+
+    private void FailPending()
+    {
+        // All unselected frames leave the queue together. Return every
+        // receipt before invoking listeners and keep only the timestamps.
+        List<long>? starts = null;
+        long ended;
+        lock (_gate)
         {
-            lock (_gate)
-            {
-                _closed = true;
-                foreach (var queue in _lanes)
-                    while (queue.TryDequeue(out var discarded))
-                    {
-                        --_pending;
-                        _bytes -= discarded.Size;
-                        discarded.Fail(new RpcDeliveryException(false));
-                    }
-                if (_waiting != null)
+            _closed = true;
+            ended = NodeTelemetry.Queued();
+            foreach (var queue in _lanes)
+                while (queue.TryDequeue(out var discarded))
                 {
-                    foreach (var queue in _waiting)
-                        while (queue.TryDequeue(out var waiter)) waiter.Fail(new RpcDeliveryException(false));
-                    _waiting = null;
+                    --_pending;
+                    _bytes -= discarded.Size;
+                    Reject(discarded);
                 }
+            if (_waiting != null)
+            {
+                foreach (var queue in _waiting)
+                    while (queue.TryDequeue(out var waiter)) Reject(waiter);
+                _waiting = null;
             }
+        }
+        if (starts != null)
+            foreach (var started in starts) NodeTelemetry.FinishQueue(started, "send", ended);
+
+        void Reject(Work work)
+        {
+            if (ended != 0 && work.Started != 0) (starts ??= []).Add(work.Started);
+            work.Fail(new RpcDeliveryException(false));
         }
     }
 }
