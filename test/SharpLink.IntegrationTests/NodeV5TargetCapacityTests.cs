@@ -21,7 +21,9 @@ public sealed partial class NodeV5Tests
         await Task.WhenAll(server.StartAsync(ct), node.StartAsync(ct));
         await using var target = await node.CreateTargetAsync("cluster", new(["a", "b"])
         {
-            MinimumReadyEndpoints = 2, SessionsPerEndpoint = 3, AllowDegraded = allowDegraded,
+            MinimumReadyEndpoints = 2,
+            SessionsPerEndpoint = 3,
+            AllowDegraded = allowDegraded,
             RequiredContracts = [typeof(INodeV5Counter)]
         }, ct);
         await gate.AllEntered.Task.WaitAsync(ct);
@@ -83,7 +85,7 @@ public sealed partial class NodeV5Tests
             .AllowAnonymous("a", "b").UseLimits(new() { MaxTargetSurgeSessions = 1, MaxSessions = 4 }).Build();
         await Task.WhenAll(server.StartAsync(ct), other.StartAsync(ct), node.StartAsync(ct));
         await using var target = await node.CreateTargetAsync("payments", new(["a"])
-            { SessionsPerEndpoint = 3, MinimumReadySessions = 3 }, ct);
+        { SessionsPerEndpoint = 3, MinimumReadySessions = 3 }, ct);
         await target.WaitForReadyAsync(Timeout.InfiniteTimeSpan, ct);
         var proxy = target.GetProxy<INodeV5Counter>();
         await using var items = proxy.Count(3, ct).GetAsyncEnumerator(ct);
@@ -217,8 +219,11 @@ public sealed partial class NodeV5Tests
         await Task.WhenAll(server.StartAsync(ct), node.StartAsync(ct));
         await using var target = await node.CreateTargetAsync("payments", new(["a"])
         {
-            SessionsPerEndpoint = 3, MinimumReadySessions = 3, DialFailureThreshold = 1,
-            CircuitOpenDuration = TimeSpan.FromSeconds(5), RequiredContracts = [typeof(INodeV5Counter)]
+            SessionsPerEndpoint = 3,
+            MinimumReadySessions = 3,
+            DialFailureThreshold = 1,
+            CircuitOpenDuration = TimeSpan.FromSeconds(5),
+            RequiredContracts = [typeof(INodeV5Counter)]
         }, ct);
         await dial.Initial.Task.WaitAsync(ct);
         while (target.Statistics.ActiveDials != 3) await Task.Delay(1, ct);
