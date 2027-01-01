@@ -76,7 +76,37 @@ public sealed partial class SharpLinkNode
     private int _queued;
     // Under _gate, mark changes that could release a previously full quota.
     // A newly free slot must not use a timestamp from before the release.
-    private long _capacityRevision;
+    private long _capacityRevision, _identityReleaseRevision;
+
+    // Only custom clocks have an interval between validation and charging.
+    // Keep identity-specific release versions just for the duration of these
+    // samples. Overlapping samples of one key share a slot until the last exits.
+    private Dictionary<IdentityKey, (int Readers, long Revision)>? _samplingIdentities;
+    private readonly record struct CapacitySample(long Shared, long Identity, IdentityKey? Key);
+
+    private CapacitySample BeginCapacitySample(IdentityKey key)
+    {
+        var samples = _samplingIdentities ??= [];
+        // Beyond the partition bound, conservatively check all identity releases.
+        if (samples.Count >= _policy.MaxActiveIdentities && !samples.ContainsKey(key))
+            return new(_capacityRevision, _identityReleaseRevision, null);
+        ref var sample = ref CollectionsMarshal.GetValueRefOrAddDefault(samples, key, out _);
+        ++sample.Readers;
+        return new(_capacityRevision, sample.Revision, key);
+    }
+
+    private bool EndCapacitySample(in CapacitySample before)
+    {
+        long revision = _identityReleaseRevision;
+        if (before.Key is { } key)
+        {
+            var samples = _samplingIdentities!;
+            ref var sample = ref CollectionsMarshal.GetValueRefOrNullRef(samples, key);
+            revision = sample.Revision;
+            if (--sample.Readers == 0) samples.Remove(key);
+        }
+        return before.Shared != _capacityRevision || before.Identity != revision;
+    }
 
     private long _windowStart;
     private int _windowCalls;
@@ -310,7 +340,8 @@ public sealed partial class SharpLinkNode
                 TimeSpan delay;
                 var clock = Clock;
                 var custom = !ReferenceEquals(clock, TimeProvider.System);
-                long timestamp = 0, frequency = 0, capacityRevision = 0;
+                long timestamp = 0, frequency = 0;
+                CapacitySample sample = default;
                 int expiryRevision = 0;
                 DateTimeOffset? now = null;
                 if (custom)
@@ -318,18 +349,27 @@ public sealed partial class SharpLinkNode
                     // Preserve the order of eligibility checks and pin the generation
                     // across the rate callbacks, including weighted gateway selection.
                     selected = SelectBeforeRateSample(registration, endpoint, auth, sessionId, contract, methodId,
-                        selected, token, probe, out capacityRevision);
-                    timestamp = clock.GetTimestamp();
-                    frequency = clock.TimestampFrequency;
-                    if (auth?.ExpiresAt != null)
+                        selected, token, probe, out sample);
+                    try
                     {
-                        token.ThrowIfCancellationRequested();
-                        expiryRevision = Volatile.Read(ref _sessionExpiryRevision);
-                        now = clock.GetUtcNow();
+                        timestamp = clock.GetTimestamp();
+                        frequency = clock.TimestampFrequency;
+                        if (auth?.ExpiresAt != null)
+                        {
+                            token.ThrowIfCancellationRequested();
+                            expiryRevision = Volatile.Read(ref _sessionExpiryRevision);
+                            now = clock.GetUtcNow();
+                        }
+                    }
+                    catch
+                    {
+                        lock (_gate) EndCapacitySample(sample);
+                        throw;
                     }
                 }
                 lock (_gate)
                 {
+                    var capacityChanged = custom && EndCapacitySample(sample);
                     token.ThrowIfCancellationRequested();
                     var service = ResolveAdmission(registration, endpoint, auth, sessionId, ref contract, methodId,
                         selected, probe, now, out var owner, out var method, out var candidate);
@@ -338,8 +378,8 @@ public sealed partial class SharpLinkNode
                     // A release can make a previously impossible admission appear
                     // to have happened in an earlier rate window. Retry only for a
                     // free slot. Also avoid missing an expiry wakeup before queueing.
-                    if (custom && (limit == CapacityLimit.None && capacityRevision != _capacityRevision ||
-                        now.HasValue && expiryRevision != _sessionExpiryRevision))
+                    if (limit == CapacityLimit.None && capacityChanged ||
+                        now.HasValue && expiryRevision != _sessionExpiryRevision)
                     {
                         ++resamples;
                         continue;
@@ -406,7 +446,7 @@ public sealed partial class SharpLinkNode
 
     private long SelectBeforeRateSample(RpcRegistration? registration, string endpoint, SharpLinkAuthenticationContext? auth,
         string sessionId, long contract, long methodId, long? generation, CancellationToken token, bool probe,
-        out long capacityRevision)
+        out CapacitySample sample)
     {
         DateTimeOffset? now = null;
         if (auth?.ExpiresAt != null)
@@ -421,9 +461,10 @@ public sealed partial class SharpLinkNode
         lock (_gate)
         {
             token.ThrowIfCancellationRequested();
-            capacityRevision = _capacityRevision;
-            return ResolveAdmission(registration, endpoint, auth, sessionId, ref contract, methodId, generation, probe,
-                now, out _, out _, out _).Generation;
+            var service = ResolveAdmission(registration, endpoint, auth, sessionId, ref contract, methodId, generation,
+                probe, now, out _, out _, out _);
+            sample = BeginCapacitySample((contract, auth?.TenantId, auth?.Subject ?? string.Empty));
+            return service.Generation;
         }
     }
 
@@ -542,10 +583,19 @@ public sealed partial class SharpLinkNode
         {
             var contract = service.Contract.ContractId;
             var key = (contract, tenant, identity);
-            if (!ReferenceEquals(Clock, TimeProvider.System) &&
-                (CapacityLimitFor(contract, methodId, key) != CapacityLimit.None ||
-                 IdentityPartitions == _policy.MaxActiveIdentities && _byIdentity.Get(key) == 1))
-                ++_capacityRevision;
+            if (!ReferenceEquals(Clock, TimeProvider.System))
+            {
+                var limit = CapacityLimitFor(contract, methodId, key);
+                if (limit is CapacityLimit.Node or CapacityLimit.Contract or CapacityLimit.Method ||
+                    IdentityPartitions == _policy.MaxActiveIdentities && _byIdentity.Get(key) == 1)
+                    ++_capacityRevision;
+                else if (limit == CapacityLimit.Identity)
+                {
+                    ++_identityReleaseRevision;
+                    if (_samplingIdentities != null && _samplingIdentities.TryGetValue(key, out var sample))
+                        _samplingIdentities[key] = (sample.Readers, _identityReleaseRevision);
+                }
+            }
             --_calls;
             if (_physicalCalls.Leave(sessionId)) _sessionClosing.GetValueOrDefault(sessionId)?.TrySetResult();
             _byMethod.Leave((contract, methodId));
