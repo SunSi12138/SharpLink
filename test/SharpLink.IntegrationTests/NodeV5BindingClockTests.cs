@@ -96,9 +96,17 @@ public sealed partial class NodeV5Tests
             }
             if (operation is "drain" or "stop")
             {
-                await ExpectAsync<SharpLinkException>(() => client.ConnectAsync("hub", ct),
-                    error => error.Code == SharpLinkErrorCode.Unavailable);
-                await closing!.WaitAsync(ct);
+                try
+                {
+                    await ExpectAsync<SharpLinkException>(() => client.ConnectAsync("hub", ct),
+                        error => error.Code == SharpLinkErrorCode.Unavailable);
+                    Check(closing != null, "The clock never initiated shutdown.");
+                }
+                finally
+                {
+                    // Observe shutdown even if the assertion about session reuse fails.
+                    if (closing != null) await closing.WaitAsync(ct);
+                }
                 return;
             }
             Check(await client.ConnectAsync("hub", ct) == peer, "The required binding lost its session.");
