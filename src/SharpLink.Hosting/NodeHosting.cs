@@ -161,7 +161,7 @@ public static partial class HostExtensions
             }
             catch (Exception error)
             {
-                var failures = await BeginRelease().ConfigureAwait(false);
+                var failures = await BeginRelease(rollback: true, default).ConfigureAwait(false);
                 if (failures.Count > 0) throw new AggregateException(new[] { error }.Concat(failures));
                 throw;
             }
@@ -171,29 +171,34 @@ public static partial class HostExtensions
         {
             // Host cancellation bounds the whole wait, including DisposeAsync. A later
             // observer can join the same cleanup and recover any release failures.
-            var failures = await BeginRelease().WaitAsync(cancellationToken).ConfigureAwait(false);
+            var failures = await BeginRelease(rollback: false, cancellationToken).WaitAsync(cancellationToken).ConfigureAwait(false);
             if (failures.Count > 0) throw new AggregateException(failures);
         }
 
-        private Task<List<Exception>> BeginRelease()
+        private Task<List<Exception>> BeginRelease(bool rollback, CancellationToken deadline)
         {
             lock (_gate)
             {
                 _running.Clear();
-                return _cleanup ??= ReleaseAsync();
+                return _cleanup ??= ReleaseAsync(rollback, deadline);
             }
         }
 
-        private async Task<List<Exception>> ReleaseAsync()
+        private async Task<List<Exception>> ReleaseAsync(bool rollback, CancellationToken deadline)
         {
             var failures = new List<Exception>();
-            var drains = _owned.Select(node => node.StopAsync(node.Limits.CallTimeout)).ToArray();
-            var combined = Task.WhenAll(drains);
-            try { await combined.ConfigureAwait(false); }
-            catch (Exception error)
+            // During failed startup an earlier node may still be needed by
+            // the next node's cleanup. Normal shutdown closes all admissions
+            // together and shares the host's remaining grace period.
+            if (!rollback)
             {
-                if (combined.Exception != null) failures.AddRange(combined.Exception.InnerExceptions);
-                else failures.Add(error);
+                var combined = Task.WhenAll(_owned.Select(node => node.StopHostedAsync(deadline)));
+                try { await combined.ConfigureAwait(false); }
+                catch (Exception error)
+                {
+                    if (combined.Exception != null) failures.AddRange(combined.Exception.InnerExceptions);
+                    else failures.Add(error);
+                }
             }
             for (var i = _owned.Count - 1; i >= 0; --i)
                 try { await _owned[i].DisposeAsync().ConfigureAwait(false); }

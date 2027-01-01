@@ -1,0 +1,163 @@
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
+using Microsoft.Extensions.Hosting;
+using SharpLink.Hosting;
+
+namespace SharpLink.IntegrationTests;
+
+public sealed partial class NodeV5Tests
+{
+    private sealed class RollbackDialer(Func<ValueTask> dispose) : IClientTransportFactory
+    {
+        public ValueTask<ITransportConnection> ConnectAsync(CancellationToken cancellationToken = default)
+            => throw new InvalidOperationException("Unexpected dial.");
+
+        public ValueTask DisposeAsync() => dispose();
+    }
+
+    [Test]
+    public async Task FailedHostStartupRollsBackNamedNodesInReverseOrder()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        using var runtime = new SharpLinkRuntimeContextBuilder().Build();
+        var startup = new InvalidOperationException("Third node failed.");
+        var releasing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstReleased = 0;
+        var secondReleased = 0;
+        var services = new ServiceCollection();
+        services.AddSharpLinkNode("first", b => b.UseRuntimeContext(runtime).AllowAnonymous("api")
+            .Dial("api", () => new RollbackDialer(() =>
+            {
+                Interlocked.Increment(ref firstReleased);
+                return default;
+            })));
+        services.AddSharpLinkNode("second", b => b.UseRuntimeContext(runtime).AllowAnonymous("api")
+            .Dial("api", () => new RollbackDialer(async () =>
+            {
+                releasing.TrySetResult();
+                await finish.Task.WaitAsync(ct);
+                Interlocked.Increment(ref secondReleased);
+            })));
+        services.AddSharpLinkNode("third", b => b.UseRuntimeContext(runtime).AllowAnonymous("api")
+            .Dial("api", () => throw startup));
+        await using var provider = services.BuildServiceProvider();
+        var first = provider.GetRequiredKeyedService<SharpLinkNode>("first");
+        var second = provider.GetRequiredKeyedService<SharpLinkNode>("second");
+        var third = provider.GetRequiredKeyedService<SharpLinkNode>("third");
+        var hosted = (IHostedService)provider.GetRequiredService<ISharpLinkNodeAccessor>();
+        runtime.Dispose();
+        var start = hosted.StartAsync(ct);
+        bool reversed;
+        try
+        {
+            await releasing.Task.WaitAsync(ct);
+            reversed = first.State == NodeState.Running && firstReleased == 0;
+        }
+        finally { finish.TrySetResult(); }
+        await ExpectAsync<InvalidOperationException>(() => start, e => ReferenceEquals(e, startup));
+        Check(reversed, "Rollback stopped an earlier node before its dependent had released its transport.");
+        Check(firstReleased == 1 && secondReleased == 1 && first.State == NodeState.Stopped &&
+            second.State == NodeState.Stopped && third.State == NodeState.Faulted, "Rollback leaked a named node.");
+        await ExpectAsync<ObjectDisposedException>(() => Task.FromResult(runtime.Codecs.GetCodec<int>()), _ => true);
+    }
+
+    [Test]
+    public async Task HostDeadlineEndsBothNodeDrainsButKeepsTheSharedRuntimeUntilLastReturn()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        using var runtime = new SharpLinkRuntimeContextBuilder().Build();
+        var services = new ServiceCollection();
+        foreach (var name in new[] { "first", "second" })
+            services.AddSharpLinkNode(name, b => b.UseRuntimeContext(runtime).Gateway("api").AllowAnonymous("api"));
+        await using var provider = services.BuildServiceProvider();
+        var accessor = provider.GetRequiredService<ISharpLinkNodeAccessor>();
+        var hosted = (IHostedService)accessor;
+        await hosted.StartAsync(ct);
+        var first = accessor.GetNode("first");
+        var second = accessor.GetNode("second");
+        runtime.Dispose();
+        var a = new Counter(1);
+        var b = new Counter(2);
+        async Task<RpcServiceCall<INodeV5Counter>> Hold(SharpLinkNode node, Counter service, DeadlineCancellation source)
+        {
+            var registration = await node.CreateServiceAsync<INodeV5Counter>(_ => service, RpcLifetime.Call, Expose.On("api"), ct);
+            var method = node.ResolveContract(typeof(INodeV5Counter)).Contract.Methods.Single(x => x.Name == "Add");
+            return await registration.AcquireGatewayAsync("api", method.MethodId, new("s", null), source.Token,
+                cancellation: source);
+        }
+
+        using var left = new DeadlineCancellation(Timeout.InfiniteTimeSpan, runtime.TimeProvider, ct);
+        using var right = new DeadlineCancellation(Timeout.InfiniteTimeSpan, runtime.TimeProvider, ct);
+        await using var firstLease = await Hold(first, a, left);
+        await using var secondLease = await Hold(second, b, right);
+        using var deadline = new CancellationTokenSource();
+        var stop = hosted.StopAsync(deadline.Token);
+        Check(first.State == NodeState.Draining && second.State == NodeState.Draining &&
+            !left.Token.IsCancellationRequested && !right.Token.IsCancellationRequested, "Drains did not start together.");
+        await deadline.CancelAsync();
+        await ExpectAsync<OperationCanceledException>(() => stop, _ => !ct.IsCancellationRequested);
+        await Task.WhenAll(first.StopAsync(TimeSpan.Zero), second.StopAsync(TimeSpan.Zero)).WaitAsync(ct);
+        var cleanup = hosted.StopAsync(ct);
+        Check(left.Token.IsCancellationRequested && right.Token.IsCancellationRequested &&
+            !cleanup.IsCompleted && a.Released == 0 && b.Released == 0, "The host lost physical ownership at its deadline.");
+        await secondLease.DisposeAsync();
+        await second.DisposeAsync();
+        Check(b.Released == 1 && a.Released == 0 && !cleanup.IsCompleted, "The first node lost its lease.");
+        _ = runtime.Codecs.GetCodec<int>();
+        await firstLease.DisposeAsync();
+        await cleanup;
+        Check(a.Released == 1 && b.Released == 1, "A call was released more than once.");
+        await ExpectAsync<ObjectDisposedException>(() => Task.FromResult(runtime.Codecs.GetCodec<int>()), _ => true);
+    }
+
+    [Test]
+    [Arguments(RpcLifetime.Singleton, ServiceLifetime.Singleton)]
+    [Arguments(RpcLifetime.Session, ServiceLifetime.Scoped)]
+    [Arguments(RpcLifetime.Call, ServiceLifetime.Transient)]
+    public async Task NamedHostLeavesServiceDisposalWithTheCorrectContainer(RpcLifetime rpc, ServiceLifetime lifetime)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = guard.Token;
+        var pipe = "n5-host-lifetime-" + Guid.NewGuid().ToString("N");
+        var builder = Host.CreateApplicationBuilder();
+        var created = new List<Counter>();
+        builder.Services.Add(ServiceDescriptor.Describe(typeof(Counter), _ =>
+        {
+            var instance = new Counter(created.Count + 1);
+            created.Add(instance);
+            return instance;
+        }, lifetime));
+        builder.Services.AddSharpLinkNode("api", b => b.ListenPipe("pipe", pipe).AllowAnonymous("pipe"))
+            .AddSharpLinkService<INodeV5Counter, Counter>("api", Expose.On("pipe"), rpc)
+            .AddSharpLinkNode("client", b => b.DialPipe("hub", pipe).AllowAnonymous("hub"))
+            .AddSharpLinkTargetHealthCheck("client", "cluster");
+        using (var host = builder.Build())
+        {
+            await host.StartAsync(ct);
+            var client = host.Services.GetRequiredService<ISharpLinkNodeAccessor>().GetNode("client");
+            var checks = host.Services.GetRequiredService<HealthCheckService>();
+            var health = await checks.CheckHealthAsync(ct);
+            Check(health.Entries["sharplink_node:client"].Status == HealthStatus.Healthy &&
+                health.Entries["sharplink_target:client:cluster"].Status == HealthStatus.Unhealthy,
+                "A missing target changed local liveness.");
+            await using var target = await client.CreateTargetAsync("cluster", new(["hub"]), ct);
+            await target.WaitForReadyAsync(TimeSpan.FromSeconds(10), ct);
+            health = await checks.CheckHealthAsync(ct);
+            Check(health.Entries["sharplink_target:client:cluster"].Status == HealthStatus.Healthy && created.Count == 0,
+                "Target readiness failed or eagerly activated a business service.");
+            var proxy = target.GetProxy<INodeV5Counter>();
+            Check(await proxy.Add(0, ct) == 1 && await proxy.Add(0, ct) == (rpc == RpcLifetime.Call ? 2 : 1),
+                "Repeated calls used the wrong activation.");
+            var other = (await client.OpenSessionAsync("hub", ct)).GetProxy<INodeV5Counter>();
+            var expected = rpc == RpcLifetime.Singleton ? 1 : rpc == RpcLifetime.Session ? 2 : 3;
+            Check(await other.Add(0, ct) == expected && created.Count == expected, "Session ownership crossed scopes.");
+            await host.StopAsync(ct);
+            Check(created.All(c => c.Released == (rpc == RpcLifetime.Singleton ? 0 : 1)),
+                "Stopping the host released a root singleton or lost a scope.");
+        }
+        Check(created.All(c => c.Released == 1), "Disposing the host leaked or double-disposed a DI service.");
+    }
+}

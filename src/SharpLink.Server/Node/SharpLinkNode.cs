@@ -321,7 +321,14 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
         lock (_gate) return BeginStop(gracePeriod).WaitAsync(cancellationToken);
     }
 
-    private Task BeginStop(TimeSpan grace)
+    // A hosting deadline bounds the node's grace period. Public StopAsync
+    // cancellation still affects only the caller observing the shared stop.
+    internal Task StopHostedAsync(CancellationToken deadline)
+    {
+        lock (_gate) return BeginStop(Limits.CallTimeout, deadline);
+    }
+
+    private Task BeginStop(TimeSpan grace, CancellationToken hostDeadline = default)
     {
         if (_stop != null) return _stop;
         if (_state != NodeState.Faulted) _state = NodeState.Draining;
@@ -334,10 +341,10 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
         _retirements.Add(_outbound.Retire().WhenReleased);
         if (_preparing == 0) _prepared.TrySetResult();
         foreach (var owner in _directory.Values.Distinct().ToArray()) Remove(owner, null, default);
-        return _stop = Task.Run(() => StopCoreAsync(grace));
+        return _stop = Task.Run(() => StopCoreAsync(grace, hostDeadline));
     }
 
-    private async Task StopCoreAsync(TimeSpan grace)
+    private async Task StopCoreAsync(TimeSpan grace, CancellationToken hostDeadline)
     {
         var deadline = RpcDeadline.Create(grace, Clock);
         PeerSession[] sessions;
@@ -357,8 +364,9 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
         // Dispose still owns the physical tail even when the observer's grace
         // expires during an uncooperative listener or credential callback.
         lock (_gate) _retirements.Add(stopWork);
-        try { await stopWork.WaitAsync(deadline.GetRemaining(Clock), Clock).ConfigureAwait(false); }
+        try { await stopWork.WaitAsync(deadline.GetRemaining(Clock), Clock, hostDeadline).ConfigureAwait(false); }
         catch (TimeoutException) when (!stopWork.IsFaulted) { }
+        catch (OperationCanceledException) when (hostDeadline.IsCancellationRequested) { }
         finally
         {
             // Gateway executions have no transport to abort. Signal them and
