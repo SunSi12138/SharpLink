@@ -172,6 +172,8 @@ public sealed partial class PeerSession : IPeerSession
                 await Task.Delay(TimeSpan.FromTicks(Math.Min(delay.Ticks, TimeSpan.TicksPerDay)),
                     _node.Clock, _closed.Token).ConfigureAwait(false);
             }
+            // Drain waits for inbound calls, including those still in admission.
+            _node.WakeAdmissionOnSessionExpiry();
             await DrainAsync().WaitAsync(_node.Limits.CallTimeout, _node.Clock, _closed.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (_closed.IsCancellationRequested) { }

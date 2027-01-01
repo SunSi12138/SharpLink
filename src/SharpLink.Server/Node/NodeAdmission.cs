@@ -131,6 +131,13 @@ public sealed partial class SharpLinkNode
         _capacity = null;
     }
 
+    // A session can expire while a call is waiting indefinitely for a method
+    // slot. Recheck queued calls without cancelling already admitted handlers.
+    internal void WakeAdmissionOnSessionExpiry()
+    {
+        lock (_gate) SignalCapacity();
+    }
+
     private readonly ActiveCounts<long> _byContract = new();
     private readonly ActiveCounts<IdentityKey> _byIdentity = new();
     // A new waiter cannot claim a partition until admitted. Once admitted, the
