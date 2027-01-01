@@ -29,6 +29,7 @@ def run_probe(scenario, output_dir):
     command = ["dotnet", "run", "-c", "Release", "--no-build", "--no-launch-profile",
                "--project", "test/SharpLink.UnitTests", "--", "--treenode-filter",
                f"/*/*/{worker}/Run", "--maximum-parallel-tests", "1"]
+    command += ["--fail-on-unobserved-task-exceptions", "--results-directory", str(output_dir / scenario)]
     with log_path.open("w", encoding="utf-8") as log:
         process = subprocess.Popen(command, cwd=ROOT, env=environment, stdout=log,
                                    stderr=subprocess.STDOUT, start_new_session=True)

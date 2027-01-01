@@ -38,6 +38,7 @@ def main():
         "--project", "test/SharpLink.UnitTests", "--", "--treenode-filter",
         "/*/*/DateTimeOffsetPerformanceValidationProbe/Run", "--maximum-parallel-tests", "1"
     ]
+    command += ["--fail-on-unobserved-task-exceptions", "--results-directory", str(output / "performance")]
     with log_path.open("w", encoding="utf-8") as log:
         process = subprocess.Popen(
             command, cwd=ROOT, env=environment, stdout=log,
