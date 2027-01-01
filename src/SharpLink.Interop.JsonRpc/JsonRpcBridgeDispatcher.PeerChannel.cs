@@ -106,6 +106,14 @@ public sealed partial class JsonRpcBridgeDispatcher
                     : CancellationTokenSource.CreateLinkedTokenSource(callToken, readerToken);
                 var token = reader.Token;
                 var outgoing = new OutgoingCall(session, contract, schema, inputs, true);
+                // A final reply retires the callback before a paused reader has
+                // drained its prefix. Keep cancellation active for that reader
+                // without rooting a dropped enumerator through the caller token.
+                using var discard = token.UnsafeRegister(static state =>
+                {
+                    if (((WeakReference<ReceiveSlot>)state!).TryGetTarget(out var output))
+                        output.Close(discard: true);
+                }, new WeakReference<ReceiveSlot>(outgoing.Output!));
                 // The producer owns all transport leases. Its timer and disconnect cleanup
                 // keep running even while the consumer has suspended after a yield.
                 var producer = ProduceAsync();

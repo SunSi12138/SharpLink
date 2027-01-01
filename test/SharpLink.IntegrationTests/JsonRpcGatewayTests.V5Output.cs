@@ -134,7 +134,9 @@ public sealed partial class JsonRpcGatewayTests
     }
 
     [Test]
-    public async Task SuspendedReverseReaderReleasesBufferedBytesOnCancellation()
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task SuspendedReverseReaderReleasesBufferedBytesOnCancellation(bool afterReply)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions { StreamWindow = 2 });
@@ -146,7 +148,7 @@ public sealed partial class JsonRpcGatewayTests
         {
             if (!request.TrySetResult(Parse(message))) cancel.SetResult(Parse(message));
             return default;
-        });
+        }, closeOutput: _ => Task.CompletedTask);
         await session.RunAsync(DriveAsync, guard.Token);
 
         async ValueTask<byte[]?> DriveAsync(CancellationToken token)
@@ -154,7 +156,8 @@ public sealed partial class JsonRpcGatewayTests
             var caps = FlowCapabilities.Replace("\"window\":1", "\"window\":2", StringComparison.Ordinal);
             Check(Parse((await session.DispatchAsync(Encoding.UTF8.GetBytes(caps), token))!)
                 .GetProperty("result").GetProperty("window").GetInt32() == 2);
-            var proxy = (await ConnectedAsync(gateway, token)).GetProxy<IJsonGateway>();
+            var peer = await ConnectedAsync(gateway, token);
+            var proxy = peer.GetProxy<IJsonGateway>();
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
             await using var reader = proxy.RangeAsync(3, stop.Token).GetAsyncEnumerator(token);
             var first = reader.MoveNextAsync().AsTask();
@@ -165,9 +168,17 @@ public sealed partial class JsonRpcGatewayTests
             foreach (var control in new[] { output.Accepted, output.Item(0, "42"), output.Item(1, "43") })
                 Check(await session.DispatchAsync(Encoding.UTF8.GetBytes(control), token) is null);
             Check(await first.WaitAsync(token) && reader.Current == 42 && session.BufferedStreamBytes > 0);
+            if (afterReply)
+            {
+                Check(await session.DispatchAsync(Encoding.UTF8.GetBytes(output.Finish(2)), token) is null);
+                // Join callback cleanup without cancelling the session or moving the reader.
+                await peer.InitiateGoAwayAsync(cancellationToken: token);
+                Check(session.BufferedStreamBytes == sizeof(int));
+            }
             await stop.CancelAsync();
-            output.CheckCancel(await cancel.Task.WaitAsync(token));
-            Check(session.BufferedStreamBytes == 0);
+            if (afterReply) Check(!cancel.Task.IsCompleted);
+            else output.CheckCancel(await cancel.Task.WaitAsync(token));
+            Check(session.BufferedStreamBytes == 0 && reader.Current == 42);
             return null;
         }
     }
