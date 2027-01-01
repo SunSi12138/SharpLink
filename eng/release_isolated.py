@@ -99,8 +99,9 @@ def check_outputs(root):
             and len(pending["reports"]) == len(PENDING["SCENARIOS"]), "Incomplete pending regression")
     for name, report in zip(PENDING["SCENARIOS"], pending["reports"]):
         raw = load("pending/" + name)
-        require(raw["scenario"] == name and raw["exitCode"] == 0 and report["selectedModePassed"] is True
-                and all(report[k] == v for k, v in raw.items()), f"Unverified pending scenario {name}")
+        require(PENDING["regression_matches"](name, raw) and report["selectedModePassed"] is True
+                and all(k in report and type(report[k]) is type(v) and report[k] == v for k, v in raw.items()),
+                f"Unverified pending scenario {name}")
     codec = read(root / "codec/summary.json")
     require(codec["mode"] == "regression" and codec["infrastructureErrors"] == []
             and len(codec["dateTime"]) == 12 and len(codec["dateTimeBoundary"]) == 1, "Incomplete time zone grid")

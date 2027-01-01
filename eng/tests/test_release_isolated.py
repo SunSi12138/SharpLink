@@ -70,6 +70,21 @@ class IsolatedTests(unittest.TestCase):
         probes = []
         for name in scenarios:
             item = dict(complete, scenario=name, exitCode=0)
+            if name.startswith("deadline-"):
+                item.update(firstId=1, secondId=3, sameReference=True, futureBefore=True, futureAfter=True,
+                            pendingAfterScan=True, oldReason="DeadlineExceeded", reasonAfterScan="DeadlineExceeded",
+                            firstError="DeadlineExceeded", secondError=None, active=0, count=0)
+            elif name.startswith("logger-"):
+                item.update(escaped=None, completed=True, returned=True, policyAcquires=1, policyReports=1,
+                            loggerReports=1, countAfter=0, activeAfter=0, connectionsOpened=0, nextSucceeded=True)
+            elif name == "metric-plus":
+                item.update(registered=1, ownerRegistered=1, activeBefore=1, countBefore=1, escaped=None,
+                            operationError="ConnectionClosed", active=0, count=0, positiveHits=1, negativeHits=0, hits=1)
+            else:
+                calls = int(name != "no-listener")
+                item.update(escaped=None, operationError=None, ownerRegisteredBeforeNext=1, nextSucceeded=True,
+                            nextError=None, activeBefore=0, countBefore=0, active=0, count=0,
+                            positiveHits=calls, negativeHits=calls, hits=2 * calls)
             write(self.root / "pending" / (name + ".json"), item)
             probes.append(dict(item, selectedModePassed=True))
         write(self.root / "pending/summary.json", dict(mode="regression", scenarios=scenarios, reports=probes))
@@ -178,6 +193,36 @@ class IsolatedTests(unittest.TestCase):
         write(path, row)
         with self.assertRaisesRegex(ValueError, "commit"):
             self.receipt()
+
+    def test_pending_workers_must_prove_their_claim_even_when_summary_agrees(self):
+        summary = self.root / "pending/summary.json"
+        original = summary.read_bytes()
+        for name, key, bad in (("deadline-response", "secondError", "DeadlineExceeded"),
+                               ("deadline-cancel", "firstError", "Cancelled"),
+                               ("deadline-disconnect", "pendingAfterScan", False),
+                               ("deadline-response", "secondId", 1), ("deadline-response", "firstId", True),
+                               ("deadline-cancel", "active", 1), ("deadline-disconnect", "futureAfter", False),
+                               ("metric-control", "negativeHits", 0), ("no-listener", "hits", 1),
+                               ("metric-minus", "countBefore", 1), ("metric-plus", "ownerRegistered", True),
+                               ("logger-control", "returned", False), ("logger-throw", "policyReports", 0)):
+            with self.subTest(name=name, key=key):
+                path = self.root / "pending" / (name + ".json")
+                source = path.read_bytes()
+                data = read(summary)
+                row = next(r for r in data["reports"] if r["scenario"] == name)
+                row[key] = bad
+                write(path, dict(read(path), **{key: bad}))
+                write(summary, data)
+                with self.assertRaisesRegex(ValueError, "pending scenario"):
+                    self.receipt()
+                path.write_bytes(source)
+                summary.write_bytes(original)
+        valid = read(self.root / "pending/deadline-response.json")
+        for field in valid:
+            with self.subTest(missing=field):
+                partial = valid.copy()
+                del partial[field]
+                self.assertFalse(gate["PENDING"]["regression_matches"]("deadline-response", partial))
 
     def test_degraded_or_unrelated_sidecars_fail_before_attestation(self):
         for relative, key, bad in (("pending/summary.json", "mode", "characterize"),

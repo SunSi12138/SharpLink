@@ -92,6 +92,9 @@ public sealed class PendingLifecycleValidationProbe
             if (table.Contains(secondId))
                 Respond(table, secondId);
             var secondError = await Observe(second);
+            var active = table.ActiveCount;
+            var count = table.Count;
+            const string expired = nameof(SharpLinkErrorCode.DeadlineExceeded);
             Write(new
             {
                 phase = "complete",
@@ -105,9 +108,12 @@ public sealed class PendingLifecycleValidationProbe
                 firstError,
                 reasonAfterScan,
                 secondError,
-                invariant = pending,
-                active = table.ActiveCount,
-                count = table.Count
+                pendingAfterScan = pending,
+                active,
+                count,
+                invariant = sameReference && firstId != secondId && futureBefore && futureAfter && pending &&
+                    oldReason == expired && firstError == expired && reasonAfterScan == expired &&
+                    secondError is null && active == 0 && count == 0
             });
         }
         finally
@@ -248,7 +254,7 @@ public sealed class PendingLifecycleValidationProbe
             ownerRegisteredBeforeNext,
             nextSucceeded,
             nextError,
-            invariant = escaped is null && operationError is null &&
+            invariant = escaped is null && operationError is null && countBefore == 0 && activeBefore == 0 &&
                 (scenario == "no-listener" ? hits == 0 : hits == 2 && positiveHits == 1 && negativeHits == 1) &&
                 ownerRegisteredBeforeNext == 1 && nextSucceeded &&
                 table.ActiveCount == 0 && table.Count == 0

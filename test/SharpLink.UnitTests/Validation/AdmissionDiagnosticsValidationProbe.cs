@@ -76,7 +76,9 @@ public sealed class AdmissionDiagnosticsValidationProbe
             activeAfter,
             nextSucceeded,
             connectionsOpened = transport.ConnectCount,
-            invariant = completed && returned && escaped is null && nextSucceeded
+            invariant = completed && returned && escaped is null && nextSucceeded &&
+                policy.Acquires == 1 && policy.Reports == 1 && logs.Logger.Reports == 1 &&
+                countAfter == 0 && activeAfter == 0 && transport.ConnectCount == 0
         });
     }
 
