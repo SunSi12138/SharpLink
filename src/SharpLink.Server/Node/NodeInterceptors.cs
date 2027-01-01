@@ -308,7 +308,7 @@ internal sealed partial class PeerChannel
         where TStreams : struct, IRpcClientStreamWriter
     {
         var watch = owner.ObserveBudget(budget);
-        var next = new PeerOutput<TResponse>.Continuation();
+        var next = new PeerOutput<TResponse>.Continuation(budget.Token);
         IAsyncEnumerator<TResponse>? reader = null;
         try
         {
@@ -352,7 +352,7 @@ internal sealed partial class PeerChannel
                     throw;
                 }
                 var source = StreamAsync(method, deadline, encoded, response,
-                    method.HasClientStreams ? new TrackedInputs(streams, pipeline) : null, headers, trace, owner, context.CancellationToken);
+                    method.HasClientStreams ? new TrackedInputs(streams, pipeline) : null, headers, trace, owner, default);
                 // The stream is lazy. Control returns to the interceptor until
                 // the first pull starts preparation.
                 progress?.Stage(RpcFailureStage.Interceptor);
@@ -362,7 +362,7 @@ internal sealed partial class PeerChannel
         finally
         {
             watch.Dispose();
-            await budget.CloseAsync(() => reader?.DisposeAsync() ?? default, next.Close()).ConfigureAwait(false);
+            await budget.CloseAsync(() => reader?.DisposeAsync() ?? default, next.Close(budget)).ConfigureAwait(false);
         }
     }
 }
@@ -393,7 +393,19 @@ internal sealed class InterceptorBudget
     // After CloseAsync returns, an interrupted read or disposal can still own the iterator.
     internal Task? Pending => Volatile.Read(ref _pending);
 
-    internal void ObserveOutput(IOutputInterruption? output) => Volatile.Write(ref _output, output);
+    internal void ObserveOutput(IOutputInterruption? output) => Interlocked.Exchange(ref _output, output);
+
+    internal volatile bool AbandoningOutput;
+
+    internal Task AbandonOutput(CancellationTokenSource stop)
+    {
+        AbandoningOutput = true;
+        // CancelAsync publishes immediately but a blocked callback can delay
+        // propagation to the wire call. Withdraw its queue entry directly.
+        var callbacks = stop.CancelAsync();
+        Volatile.Read(ref _output)?.Interrupt(stop.Token);
+        return callbacks;
+    }
 
     internal Exception Failure()
     {

@@ -75,7 +75,8 @@ public sealed partial class PeerSession
         => new PeerChannel(_node, Snapshot, new(entry.ContractId, entry.AssemblyHash, methods.ToArray()), null);
 
     private WireCall OpenCall(RouteSelection routes, RpcMethodDescriptor method, PeerRequest request,
-        SharpLinkMetadata? metadata, RpcDeadline deadline, CancellationToken token, NodeTelemetry.Scope? observation, int? outputWidth = null)
+        SharpLinkMetadata? metadata, RpcDeadline deadline, CancellationToken token, NodeTelemetry.Scope? observation,
+        IOutputLifetime? output = null, int outputWidth = 0)
     {
         if (!routes.Binding.Routes.TryGetValue(method.MethodId, out var route))
             throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "The method is outside the permitted view.");
@@ -113,7 +114,7 @@ public sealed partial class PeerSession
         // Reserve physical capacity, but leave the wire identity unassigned
         // until the writer has checked the final route, deadline and cancellation.
         observation?.Failure?.Stage(RpcFailureStage.Admission);
-        WireCall call = outputWidth == null && method.Kind == RpcMethodKind.Unary &&
+        WireCall call = output == null && method.Kind == RpcMethodKind.Unary &&
             !method.HasClientStreams && method.ClientStreamCount == 0
             ? new UnaryCall(this, remaining, token)
             : new PeerCall(this, _origin, 0, method, remaining, token, policy);
@@ -128,7 +129,14 @@ public sealed partial class PeerSession
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Pending call capacity exhausted.");
             if (call is PeerCall peer)
             {
-                if (outputWidth is int width) peer.PrepareOutput(width);
+                if (output != null)
+                {
+                    // Publish before the final check. Abandonment either sees
+                    // this call to withdraw it or has already cancelled token.
+                    output.ObserveOutput(peer);
+                    token.ThrowIfCancellationRequested();
+                    peer.PrepareOutput(outputWidth);
+                }
                 if (method.HasClientStreams) peer.ProducerLease = _node.HoldProducer();
                 if (observation?.Failure != null && (method.HasClientStreams || method.Kind == RpcMethodKind.OneWay))
                     peer.ObserveOutbound(observation);
@@ -416,10 +424,11 @@ public sealed partial class PeerSession
         try
         {
             call = (PeerCall)OpenCall(routes, method, request, metadata, deadline, token, observation,
-                PeerCall.ItemWidth(this, codec));
+                owner, PeerCall.ItemWidth(this, codec));
         }
         catch (Exception error)
         {
+            owner.ObserveOutput(null);
             progress?.FinishAttempt(error);
             attempt?.Complete(error, caller: token, progress: progress, interceptor: request.Interceptor);
             if (request.Interceptor != null) logical?.Failure?.NextFailed(error);
@@ -430,7 +439,6 @@ public sealed partial class PeerSession
         Exception? failure = null;
         try
         {
-            owner.ObserveOutput(call);
             using var watch = owner.Observe(call.WaitToken,
                 () => Classify(new OperationCanceledException(call.Token), call, routes.Binding, token));
             await using var reader = call.ReadStream(0, codec, method.ResponseNullable, token).GetAsyncEnumerator(token);

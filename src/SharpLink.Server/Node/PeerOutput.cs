@@ -36,11 +36,13 @@ internal sealed class PeerOutput<T>(Func<IOutputLifetime, IAsyncEnumerable<T>> c
     // A stage can keep either next's enumerable or an unstarted reader.
     // Serialize claiming it with closing the enclosing call, then let the
     // reader's own gate arbitrate the first pull and physical disposal.
-    internal sealed class Continuation : IAsyncEnumerable<T>
+    internal sealed class Continuation(CancellationToken token) : IAsyncEnumerable<T>
     {
         private readonly Lock _gate = new();
         private IAsyncEnumerable<T>? _source;
         private Reader? _reader;
+        private CancellationTokenSource? _stop;
+        private CancellationToken _token = token;
         private bool _closed;
 
         internal IAsyncEnumerable<T> Attach(IAsyncEnumerable<T> source)
@@ -59,19 +61,36 @@ internal sealed class PeerOutput<T>(Func<IOutputLifetime, IAsyncEnumerable<T>> c
             {
                 var source = _source ?? throw new InvalidOperationException("The RPC stream is no longer available.");
                 _source = null;
-                return _reader = new Reader(source.GetAsyncEnumerator(cancellationToken));
+                // Give the physical pull its own signal. Closing a replacement
+                // must not cancel the interceptor's successful logical call.
+                _stop = cancellationToken.CanBeCanceled && cancellationToken != _token
+                    ? CancellationTokenSource.CreateLinkedTokenSource(_token, cancellationToken)
+                    : CancellationTokenSource.CreateLinkedTokenSource(_token);
+                return _reader = new Reader(source.GetAsyncEnumerator(_stop.Token));
             }
         }
 
-        internal Task? Close()
+        internal Task? Close(InterceptorBudget budget)
         {
             lock (_gate)
             {
                 _closed = true;
+                _token = default;
                 _source = null;
                 var reader = _reader;
                 _reader = null;
-                return reader?.Close();
+                var stop = _stop;
+                _stop = null;
+                if (stop == null) return null;
+                var pending = reader?.Close(budget, stop);
+                if (pending is { IsCompleted: false }) return DisposeAfterAsync(pending, stop);
+                stop.Dispose();
+                return pending;
+            }
+
+            static async Task DisposeAfterAsync(Task pending, CancellationTokenSource stop)
+            {
+                using (stop) await pending.ConfigureAwait(false);
             }
         }
     }
@@ -107,7 +126,7 @@ internal sealed class PeerOutput<T>(Func<IOutputLifetime, IAsyncEnumerable<T>> c
             {
                 lock (_gate)
                 {
-                    if (_finished || _release != null) return;
+                    if (_finished || _release != null || _budget?.AbandoningOutput == true) return;
                     Failure ??= _budget is { Token.IsCancellationRequested: true } budget ? budget.Failure() : classify();
                     if (!_moving) _release = Task.Run(ReleaseAsync);
                 }
@@ -171,7 +190,7 @@ internal sealed class PeerOutput<T>(Func<IOutputLifetime, IAsyncEnumerable<T>> c
 
         // Only used for next's private reader. A detached MoveNext owns
         // the iterator until it exits, even if the replacement reached EOF.
-        internal Task? Close()
+        internal Task? Close(InterceptorBudget budget, CancellationTokenSource stop)
         {
             lock (_gate)
             {
@@ -180,7 +199,7 @@ internal sealed class PeerOutput<T>(Func<IOutputLifetime, IAsyncEnumerable<T>> c
                 if (!_moving) return _release = Task.Run(ReleaseAsync);
                 var drained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 _onReleased = drained.SetResult;
-                return drained.Task;
+                return Task.WhenAll(drained.Task, budget.AbandonOutput(stop));
             }
         }
 
