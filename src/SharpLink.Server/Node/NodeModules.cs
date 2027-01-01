@@ -157,7 +157,7 @@ public sealed partial class SharpLinkNode
             CheckMutable(cancellationToken);
             // Another importer may have published this exact assembly while the private
             // graph was being prepared. Only the winner's graph enters the directory.
-            var current = FindImport(assembly);
+            var current = FindModule(assembly);
             if (imported && current != candidate) throw Conflict();
             if (current == null) ValidateImports(candidate, false);
             var lease = new RpcModule(this, current ?? candidate);
@@ -187,11 +187,29 @@ public sealed partial class SharpLinkNode
         return null;
     }
 
-    private void ValidateImports(ModuleAssets assets, bool reusedImport)
+    // Service publications also own complete module graphs, but do not grant
+    // proxy rights. Look through live generations only while preparing or
+    // committing a module. A static single-service stub has no dependency graph.
+    private ModuleAssets? FindModule(Assembly assembly, bool includeServices = true)
+    {
+        var imported = FindImport(assembly);
+        if (imported != null || !includeServices) return imported;
+        foreach (var (id, owner) in _directory)
+        {
+            var primary = owner.Primary[id];
+            if ((owner is RpcServiceGroup || primary.ReusedImport) &&
+                primary.Assets.Items.TryGetValue(assembly, out var assets)) return assets;
+            if (owner.Staged?[id] is { } staged && (owner is RpcServiceGroup || staged.ReusedImport) &&
+                staged.Assets.Items.TryGetValue(assembly, out assets)) return assets;
+        }
+        return null;
+    }
+
+    private void ValidateImports(ModuleAssets assets, bool reusedImport, bool includeServices = true)
     {
         if (reusedImport)
         {
-            if (FindImport(assets.Owner) != assets) throw Conflict();
+            if (FindModule(assets.Owner, includeServices) != assets) throw Conflict();
             return;
         }
         // A private owner must still be absent. A borrowed owner must still be
@@ -199,7 +217,7 @@ public sealed partial class SharpLinkNode
         foreach (var (assembly, owner) in assets.Items)
         {
             var expected = owner.Preparation == assets.Preparation ? null : owner;
-            if (FindImport(assembly) != expected) throw Conflict();
+            if (FindModule(assembly, includeServices) != expected) throw Conflict();
         }
     }
 
@@ -207,7 +225,7 @@ public sealed partial class SharpLinkNode
     {
         lock (_gate)
         {
-            var current = FindImport(root);
+            var current = FindModule(root, includeServices: !requireStatic);
             reusedImport = current != null;
             if (current != null) return current.Retain();
         }
@@ -226,7 +244,7 @@ public sealed partial class SharpLinkNode
             {
                 lock (_gate)
                 {
-                    if (FindImport(owner) is { } imported)
+                    if (FindModule(owner) is { } imported)
                     {
                         prepared.Add(owner, imported);
                         return imported.Retain();

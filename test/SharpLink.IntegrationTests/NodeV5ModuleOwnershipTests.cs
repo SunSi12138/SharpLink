@@ -449,4 +449,44 @@ public sealed partial class NodeV5Tests
         await group.DisposeAsync();
         Check((int)after.GetProperty("Disposed")!.GetValue(null)! == 0, "The node disposed a borrowed override.");
     }
+
+    [Test, NotInParallel]
+    public async Task LateImportsObserveBothImplicitServiceGraphsWithoutGrantingProxyRights()
+    {
+        using var load = new ModuleLoadContext();
+        var contracts = load.LoadFixture("AotContracts");
+        using var pluginA = new ModuleLoadContext(contracts);
+        using var pluginB = new ModuleLoadContext(contracts);
+        var first = pluginA.LoadFixture("AotSmoke");
+        var second = pluginB.LoadFixture("AotServices");
+        var identify = contracts.GetType("SharpLink.AotContracts.IReferencedAssemblyService", true)!;
+        await using var node = SharpLinkNode.CreateBuilder().Gateway("api").AllowAnonymous("api").Build();
+        await using var a = await node.CreateServiceAsync(first, Expose.On("api"));
+        await using var b = await node.CreateServiceAsync(second, Expose.On("api"));
+        CheckProxyWithdrawn(node, identify);
+        await using var shared = await node.ImportModuleAsync(contracts);
+        await using var implementation = await node.ImportModuleAsync(second);
+        Check(shared.Usage == new RpcModuleUsage(1, 2, 0, 0) &&
+            implementation.Usage == new RpcModuleUsage(1, 0, 1, 0),
+            $"Late imports lost implicit owners: contracts {shared.Usage}, implementation {implementation.Usage}.");
+        await shared.DisposeAsync();
+        await implementation.DisposeAsync();
+        CheckProxyWithdrawn(node, identify);
+        await a.DisposeAsync();
+        Check(shared.Usage == new RpcModuleUsage(0, 1, 0, 0) && implementation.Usage.Services == 1,
+            "The remaining service must still block unloading.");
+        using var upgrade = new ModuleLoadContext(contracts);
+        var next = upgrade.LoadFixture("AotServices");
+        var rollout = await b.StageServiceAsync(next);
+        await using var candidate = await node.ImportModuleAsync(next);
+        Check(shared.Usage.Dependents == 2 && candidate.Usage.Services == 1,
+            "The staged plugin lost its implicit contract or duplicated its own graph.");
+        await candidate.DisposeAsync();
+        await (await rollout.DiscardAsync()).Retirement.WhenReleased;
+        Check(candidate.Usage == default && shared.Usage.Dependents == 1 && implementation.Usage.Services == 1,
+            "Discarding the candidate changed the primary plugin's leases.");
+        CheckProxyWithdrawn(node, identify);
+        await b.DisposeAsync();
+        Check(shared.Usage == default && implementation.Usage == default, "Implicit module holders leaked.");
+    }
 }

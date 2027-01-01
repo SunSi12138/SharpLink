@@ -204,18 +204,19 @@ public sealed partial class SharpLinkNode
                 if (owner.Staged != null)
                     throw new RpcChangeException(RpcChangeCode.RolloutInProgress, "Finish the current rollout first.");
                 var current = owner.Primary;
-                // Partial replacements borrow the current owner, already checked by revision.
-                if (!partial && candidate.Count > 0)
-                {
-                    var graph = candidate.Values.First();
-                    ValidateImports(graph.Assets, graph.ReusedImport);
-                }
                 foreach (var (id, item) in candidate)
                 {
                     if (_directory.TryGetValue(id, out var existing) && existing != owner)
                         throw new RpcChangeException(RpcChangeCode.AlreadyExists, "The contract already has an owner.");
                     if (partial && (!current.TryGetValue(id, out var old) || old.Contract.ContractType != item.Contract.ContractType))
                         throw new RpcChangeException(RpcChangeCode.NotFound, "This group does not own that exact contract.");
+                }
+                // Check duplicate owners before graph conflicts: a concurrent
+                // create may have published the same service and its module.
+                if (!partial && candidate.Count > 0)
+                {
+                    var graph = candidate.Values.First();
+                    ValidateImports(graph.Assets, graph.ReusedImport, includeServices: owner is RpcServiceGroup);
                 }
                 if (!partial && owner.Exposure.MethodScopes.Keys.Any(method =>
                     !candidate.Values.Any(item => item.Contract.Methods.Any(m => m.Name == method))))
