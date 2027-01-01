@@ -36,6 +36,12 @@ public sealed partial class NodeV5Tests
         Check(service.RevisionStamp == receipt.RevisionStamp && initial.RevisionStamp == stamp &&
             (await service.TryRemoveServiceAsync(stamp, ct)).Code == RpcChangeCode.Conflict,
             "A historical receipt followed the current revision.");
+        await ExpectAsync<ArgumentNullException>(() => service.TryReplaceServiceAsync(instance: null!, expectedChange: stamp).AsTask(),
+            e => e.ParamName == "instance");
+        await ExpectAsync<OperationCanceledException>(() => service.TryReplaceServiceAsync(instance: null!,
+            expectedChange: stamp, cancellationToken: cancelled).AsTask(), e => e.CancellationToken == cancelled);
+        await ExpectAsync<ArgumentOutOfRangeException>(() => service.StageServiceAsync(_ => new Counter(6),
+            (RpcLifetime)(-1), stamp, ct).AsTask(), e => e.ParamName == "lifetime");
         var removed = await service.RemoveServiceAsync(receipt.RevisionStamp, ct);
         await using var next = await b.CreateServiceAsync<INodeV5Counter>(new Counter(6), exposure, ct);
         Check(next.Revision == stamp.Revision && (await next.TryRemoveServiceAsync(stamp, ct)).Code == RpcChangeCode.Conflict &&
@@ -60,6 +66,12 @@ public sealed partial class NodeV5Tests
             (await rollout.TryDiscardAsync(foreign)).Code == RpcChangeCode.Conflict, "Rollout accepted another publisher.");
         await ExpectAsync<ArgumentOutOfRangeException>(() => rollout.TrySetWeightAsync(101, original).AsTask(), _ => true);
         var weighted = await rollout.SetWeightAsync(40, original);
+        await ExpectAsync<ArgumentOutOfRangeException>(() => rollout.TrySetWeightAsync(101, original.Revision).AsTask(),
+            e => e.ParamName == "percent");
+        await ExpectAsync<ArgumentOutOfRangeException>(() => rollout.TrySetWeightAsync(101, original).AsTask(),
+            e => e.ParamName == "percent");
+        await ExpectAsync<ArgumentOutOfRangeException>(() => rollout.UpdateHealthAsync(new(0), original, new(true)).AsTask(),
+            e => e.ParamName == "policy");
         var policy = await rollout.UpdateHealthAsync(new(), weighted.RevisionStamp);
         var promoted = await rollout.PromoteAsync(policy.RevisionStamp);
         var next = await service.StageServiceAsync(new Counter(3), promoted.RevisionStamp);
@@ -113,6 +125,14 @@ public sealed partial class NodeV5Tests
             winner = node.ReplaceInterceptorsAsync([], pipeline, outbound: true);
             yield break;
         }
+        await ExpectAsync<ArgumentOutOfRangeException>(() => node.TryUpdateAdmissionAsync(policy with { MaxCalls = 0 },
+            admission).AsTask(), e => e.ParamName == nameof(NodeAdmissionPolicy));
+        await ExpectAsync<ArgumentOutOfRangeException>(() => node.TryUpdateCompressionAsync(new() { MinimumSavingsRatio = 2 },
+            compression).AsTask(), e => e.ParamName == "minimumSavingsRatio");
+        await ExpectAsync<ArgumentNullException>(() => node.TryReplaceInterceptorsAsync(null!, admission).AsTask(),
+            e => e.ParamName == "registrations");
+        Check((await node.TryReplaceInterceptorsAsync(Interleaved(), admission)).Code == RpcChangeCode.Conflict &&
+            winner == null, "A foreign condition enumerated interceptors.");
         var refused = await node.TryReplaceInterceptorsAsync(Interleaved(), pipeline);
         var published = await winner!.Value;
         Check(refused.Code == RpcChangeCode.Conflict && published.RevisionStamp == node.InterceptorRevisionStamp &&
@@ -137,6 +157,10 @@ public sealed partial class NodeV5Tests
             Interlocked.Increment(ref calls);
             return new(new NodeTargetResolution(100, new([])));
         }
+        await ExpectAsync<ArgumentOutOfRangeException>(() => target.TryRefreshAsync(Resolve, TimeSpan.Zero, foreign, new(true)).AsTask(),
+            e => e.ParamName == "timeout");
+        await ExpectAsync<ArgumentOutOfRangeException>(() => target.ReplaceAsync(new([]), TimeSpan.Zero, foreign, ct).AsTask(),
+            e => e.ParamName == "timeout");
         Check((await target.TryRefreshAsync(Resolve, timeout, foreign, ct)).Code == RpcChangeCode.Conflict &&
             (await target.TryReplaceAsync(new([]), timeout, foreign, ct)).Code == RpcChangeCode.Conflict &&
             (await target.TryRemoveAsync(foreign, ct)).Code == RpcChangeCode.Conflict && calls == 0,

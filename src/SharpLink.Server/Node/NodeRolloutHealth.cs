@@ -24,6 +24,12 @@ public sealed partial class RpcRollout
     internal readonly Dictionary<(string Session, long Contract), RolloutWindow> Windows = [];
     internal RpcRolloutHealthPolicy? Policy;
 
+    internal static void ValidateHealthPolicy(RpcRolloutHealthPolicy? policy)
+    {
+        if (policy is { WindowSize: < 1 } or { FailurePercent: < 1 or > 100 })
+            throw new ArgumentOutOfRangeException(nameof(policy));
+    }
+
     /// <summary>Replaces the candidate policy and starts new sample windows. Null disables automatic suspension.</summary>
     public ValueTask<ChangeReceipt> UpdateHealthAsync(RpcRolloutHealthPolicy? policy, long? expectedRevision = null,
         CancellationToken cancellationToken = default)
@@ -51,8 +57,7 @@ public sealed partial class SharpLinkNode
 {
     internal ChangeReceipt UpdateHealth(RpcRollout rollout, long expected, RpcRolloutHealthPolicy? policy, CancellationToken token)
     {
-        if (policy is { WindowSize: < 1 } or { FailurePercent: < 1 or > 100 })
-            throw new ArgumentOutOfRangeException(nameof(policy));
+        RpcRollout.ValidateHealthPolicy(policy);
         lock (_gate)
         {
             CheckMutable(token);

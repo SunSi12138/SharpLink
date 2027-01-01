@@ -172,10 +172,15 @@ public sealed partial class RpcRollout
     /// <summary>Gets this rollout's candidate generation for one contract while it is staged.</summary>
     public RpcGenerationId GetCandidateGeneration(long contractId) => Owner.Node.GetGeneration(Owner, this, contractId);
 
+    internal static void ValidateWeight(int percent)
+    {
+        if (percent is < 0 or > 100) throw new ArgumentOutOfRangeException(nameof(percent));
+    }
+
     /// <summary>Sets the percentage of future weighted bindings assigned to the staged generation.</summary>
     public ValueTask<ChangeReceipt> SetWeightAsync(int percent, long? expectedRevision = null, CancellationToken cancellationToken = default)
     {
-        if (percent is < 0 or > 100) throw new ArgumentOutOfRangeException(nameof(percent));
+        ValidateWeight(percent);
         return new(Owner.Node.UpdateRollout(this, expectedRevision ?? Revision, percent, false, cancellationToken));
     }
     /// <summary>Makes the staged generation primary and retires the old one.</summary>

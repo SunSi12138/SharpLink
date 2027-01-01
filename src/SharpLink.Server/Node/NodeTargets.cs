@@ -250,13 +250,22 @@ public sealed class RpcTarget : IAsyncDisposable
         TimeSpan timeout, long? expectedRevision, CancellationToken cancellationToken)
         => ChangeAsync(null, resolver, timeout, expectedRevision, cancellationToken);
 
+    internal static void ValidateChangeTimeout(TimeSpan timeout)
+    {
+        if (timeout != Timeout.InfiniteTimeSpan)
+            ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
+    }
+
     // Preserve structured timeout/capacity errors and the resolver's own exceptions.
     internal ValueTask<ChangeResult<ChangeReceipt>> TryChangeAtAsync(NodeTargetOptions? options,
         Func<CancellationToken, ValueTask<NodeTargetResolution>>? resolver, TimeSpan timeout,
         RpcChangeRevision expectedChange, CancellationToken cancellationToken)
-        => expectedChange.Matches(RevisionStamp, cancellationToken)
+    {
+        ValidateChangeTimeout(timeout);
+        return expectedChange.Matches(RevisionStamp, cancellationToken)
             ? TryChangeAsync(options, resolver, timeout, expectedChange.Revision, cancellationToken)
             : new(new ChangeResult<ChangeReceipt>(null, SharpLinkNode.Conflict()));
+    }
 
     private async ValueTask<ChangeResult<ChangeReceipt>> TryChangeAsync(NodeTargetOptions? options,
         Func<CancellationToken, ValueTask<NodeTargetResolution>>? resolver, TimeSpan timeout,
@@ -285,8 +294,7 @@ public sealed class RpcTarget : IAsyncDisposable
         Func<CancellationToken, ValueTask<NodeTargetResolution>>? resolver, TimeSpan timeout,
         long? expectedRevision, CancellationToken cancellationToken, bool structured = false)
     {
-        if (timeout != Timeout.InfiniteTimeSpan)
-            ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
+        ValidateChangeTimeout(timeout);
         cancellationToken.ThrowIfCancellationRequested();
         using var change = _node.BeginTargetChange(this, expectedRevision);
         var deadline = timeout == Timeout.InfiniteTimeSpan ? default : RpcDeadline.Create(timeout, _node.Clock);

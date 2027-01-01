@@ -17,11 +17,22 @@ public static class RpcChangeExtensions
         RpcChangeRevision expectedChange, CancellationToken cancellationToken = default)
         => ChangeResult<ChangeReceipt>.TryAsync(() => service.RemoveServiceAsync(expectedChange, cancellationToken));
 
+    // Service changes check cancellation before inspecting their arguments.
+    // Preserve that order without loading a manifest for a rejected condition.
+    private static long RequireServiceChange(RpcRegistration service, RpcChangeRevision expectedChange,
+        object value, string paramName, CancellationToken token, RpcLifetime? lifetime = null)
+    {
+        token.ThrowIfCancellationRequested();
+        ArgumentNullException.ThrowIfNull(value, paramName);
+        if (lifetime.HasValue) ServiceGeneration.ValidateLifetime(lifetime.Value);
+        return expectedChange.Require(service.RevisionStamp, token);
+    }
+
     /// <summary>Replaces a service instance at the specified revision.</summary>
     public static ValueTask<ChangeReceipt> ReplaceServiceAsync<T>(this RpcService<T> service, T instance,
         RpcChangeRevision expectedChange, CancellationToken cancellationToken = default) where T : class, IService
         => service.ReplaceServiceAsync(instance,
-            expectedChange.Require(service.RevisionStamp, cancellationToken), cancellationToken);
+            RequireServiceChange(service, expectedChange, instance, nameof(instance), cancellationToken), cancellationToken);
 
     /// <summary>Attempts to replace a service instance at the specified revision.</summary>
     public static ValueTask<ChangeResult<ChangeReceipt>> TryReplaceServiceAsync<T>(this RpcService<T> service, T instance,
@@ -34,7 +45,8 @@ public static class RpcChangeExtensions
         Func<IServiceProvider, T> factory, RpcLifetime lifetime,
         RpcChangeRevision expectedChange, CancellationToken cancellationToken = default) where T : class, IService
         => service.ReplaceServiceAsync(factory, lifetime,
-            expectedChange.Require(service.RevisionStamp, cancellationToken), cancellationToken);
+            RequireServiceChange(service, expectedChange, factory, nameof(factory), cancellationToken, lifetime),
+            cancellationToken);
 
     /// <summary>Attempts to replace a factory-backed service at the specified revision.</summary>
     public static ValueTask<ChangeResult<ChangeReceipt>> TryReplaceServiceAsync<T>(this RpcService<T> service,
@@ -47,7 +59,7 @@ public static class RpcChangeExtensions
     public static ValueTask<ChangeReceipt> ReplaceServiceAsync(this RpcServiceGroup group, Assembly assembly,
         RpcChangeRevision expectedChange, CancellationToken cancellationToken = default)
         => group.ReplaceServiceAsync(assembly,
-            expectedChange.Require(group.RevisionStamp, cancellationToken), cancellationToken);
+            RequireServiceChange(group, expectedChange, assembly, nameof(assembly), cancellationToken), cancellationToken);
 
     /// <summary>Attempts to replace a service group at the specified revision.</summary>
     public static ValueTask<ChangeResult<ChangeReceipt>> TryReplaceServiceAsync(this RpcServiceGroup group,
@@ -60,7 +72,7 @@ public static class RpcChangeExtensions
     public static ValueTask<ChangeReceipt> ReplaceServiceAsync<T>(this RpcServiceGroup group, T instance,
         RpcChangeRevision expectedChange, CancellationToken cancellationToken = default) where T : class, IService
         => group.ReplaceServiceAsync(instance,
-            expectedChange.Require(group.RevisionStamp, cancellationToken), cancellationToken);
+            RequireServiceChange(group, expectedChange, instance, nameof(instance), cancellationToken), cancellationToken);
 
     /// <summary>Attempts to replace one service at the specified group revision.</summary>
     public static ValueTask<ChangeResult<ChangeReceipt>> TryReplaceServiceAsync<T>(this RpcServiceGroup group, T instance,
@@ -72,7 +84,7 @@ public static class RpcChangeExtensions
     public static ValueTask<RpcRollout> StageServiceAsync<T>(this RpcService<T> service, T instance,
         RpcChangeRevision expectedChange, CancellationToken cancellationToken = default) where T : class, IService
         => service.StageServiceAsync(instance,
-            expectedChange.Require(service.RevisionStamp, cancellationToken), cancellationToken);
+            RequireServiceChange(service, expectedChange, instance, nameof(instance), cancellationToken), cancellationToken);
 
     /// <summary>Attempts to stage a service instance at the specified revision.</summary>
     public static ValueTask<ChangeResult<RpcRollout>> TryStageServiceAsync<T>(this RpcService<T> service, T instance,
@@ -84,7 +96,8 @@ public static class RpcChangeExtensions
         Func<IServiceProvider, T> factory, RpcLifetime lifetime,
         RpcChangeRevision expectedChange, CancellationToken cancellationToken = default) where T : class, IService
         => service.StageServiceAsync(factory, lifetime,
-            expectedChange.Require(service.RevisionStamp, cancellationToken), cancellationToken);
+            RequireServiceChange(service, expectedChange, factory, nameof(factory), cancellationToken, lifetime),
+            cancellationToken);
 
     /// <summary>Attempts to stage a factory-backed service at the specified revision.</summary>
     public static ValueTask<ChangeResult<RpcRollout>> TryStageServiceAsync<T>(this RpcService<T> service,
@@ -97,7 +110,7 @@ public static class RpcChangeExtensions
     public static ValueTask<RpcRollout> StageServiceAsync(this RpcServiceGroup group, Assembly assembly,
         RpcChangeRevision expectedChange, CancellationToken cancellationToken = default)
         => group.StageServiceAsync(assembly,
-            expectedChange.Require(group.RevisionStamp, cancellationToken), cancellationToken);
+            RequireServiceChange(group, expectedChange, assembly, nameof(assembly), cancellationToken), cancellationToken);
 
     /// <summary>Attempts to stage a service group at the specified revision.</summary>
     public static ValueTask<ChangeResult<RpcRollout>> TryStageServiceAsync(this RpcServiceGroup group, Assembly assembly,
@@ -107,8 +120,11 @@ public static class RpcChangeExtensions
     /// <summary>Sets the candidate weight at the specified revision.</summary>
     public static ValueTask<ChangeReceipt> SetWeightAsync(this RpcRollout rollout, int percent,
         RpcChangeRevision expectedChange, CancellationToken cancellationToken = default)
-        => rollout.SetWeightAsync(percent,
+    {
+        RpcRollout.ValidateWeight(percent);
+        return rollout.SetWeightAsync(percent,
             expectedChange.Require(rollout.RevisionStamp, cancellationToken), cancellationToken);
+    }
 
     /// <summary>Attempts to set the candidate weight at the specified revision.</summary>
     public static ValueTask<ChangeResult<ChangeReceipt>> TrySetWeightAsync(this RpcRollout rollout, int percent,
@@ -118,8 +134,11 @@ public static class RpcChangeExtensions
     /// <summary>Updates the candidate health policy at the specified revision.</summary>
     public static ValueTask<ChangeReceipt> UpdateHealthAsync(this RpcRollout rollout, RpcRolloutHealthPolicy? policy,
         RpcChangeRevision expectedChange, CancellationToken cancellationToken = default)
-        => rollout.UpdateHealthAsync(policy,
+    {
+        RpcRollout.ValidateHealthPolicy(policy);
+        return rollout.UpdateHealthAsync(policy,
             expectedChange.Require(rollout.RevisionStamp, cancellationToken), cancellationToken);
+    }
 
     /// <summary>Attempts to update the candidate health policy at the specified revision.</summary>
     public static ValueTask<ChangeResult<ChangeReceipt>> TryUpdateHealthAsync(this RpcRollout rollout,
@@ -151,8 +170,12 @@ public static class RpcChangeExtensions
     /// <summary>Updates the matching admission policy.</summary>
     public static ValueTask<ChangeReceipt> UpdateAdmissionAsync(this SharpLinkNode node, NodeAdmissionPolicy policy,
         RpcChangeRevision expectedChange, CancellationToken cancellationToken = default)
-        => node.UpdateAdmissionAsync(policy,
+    {
+        ArgumentNullException.ThrowIfNull(policy);
+        policy.Validate();
+        return node.UpdateAdmissionAsync(policy,
             expectedChange.Require(node.AdmissionRevisionStamp, cancellationToken), cancellationToken);
+    }
 
     /// <summary>Attempts to update the matching admission policy.</summary>
     public static ValueTask<ChangeResult<ChangeReceipt>> TryUpdateAdmissionAsync(this SharpLinkNode node,
@@ -165,8 +188,11 @@ public static class RpcChangeExtensions
     public static ValueTask<ChangeReceipt> ReplaceInterceptorsAsync(this SharpLinkNode node,
         IEnumerable<SharpLinkInterceptorRegistration> registrations,
         RpcChangeRevision expectedChange, bool outbound = false, CancellationToken cancellationToken = default)
-        => node.ReplaceInterceptorsAsync(registrations, outbound,
+    {
+        ArgumentNullException.ThrowIfNull(registrations);
+        return node.ReplaceInterceptorsAsync(registrations, outbound,
             expectedChange.Require(node.InterceptorRevisionStamp, cancellationToken), cancellationToken);
+    }
 
     /// <summary>Attempts to replace one direction of the matching interceptor catalog.</summary>
     public static ValueTask<ChangeResult<ChangeReceipt>> TryReplaceInterceptorsAsync(this SharpLinkNode node,
@@ -179,8 +205,11 @@ public static class RpcChangeExtensions
     public static ValueTask<ChangeReceipt> UpdateCompressionAsync(this SharpLinkNode node,
         SharpLinkCompressionSendPolicy policy,
         RpcChangeRevision expectedChange, bool responses = false, CancellationToken cancellationToken = default)
-        => node.UpdateCompressionAsync(policy, responses,
+    {
+        CompressionSendPolicySnapshot.Validate(policy);
+        return node.UpdateCompressionAsync(policy, responses,
             expectedChange.Require(node.CompressionRevisionStamp, cancellationToken), cancellationToken);
+    }
 
     /// <summary>Attempts to update one direction of the matching compression policy.</summary>
     public static ValueTask<ChangeResult<ChangeReceipt>> TryUpdateCompressionAsync(this SharpLinkNode node,
@@ -192,8 +221,11 @@ public static class RpcChangeExtensions
     /// <summary>Replaces the matching target snapshot.</summary>
     public static ValueTask<ChangeReceipt> ReplaceAsync(this RpcTarget target, NodeTargetOptions options, TimeSpan timeout,
         RpcChangeRevision expectedChange, CancellationToken cancellationToken = default)
-        => target.ReplaceAsync(options, timeout,
+    {
+        RpcTarget.ValidateChangeTimeout(timeout);
+        return target.ReplaceAsync(options, timeout,
             expectedChange.Require(target.RevisionStamp, cancellationToken), cancellationToken);
+    }
 
     /// <summary>Attempts to replace the matching target snapshot.</summary>
     public static ValueTask<ChangeResult<ChangeReceipt>> TryReplaceAsync(this RpcTarget target,
@@ -217,6 +249,7 @@ public static class RpcChangeExtensions
         RpcChangeRevision expectedChange, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(resolver);
+        RpcTarget.ValidateChangeTimeout(timeout);
         return target.RefreshAtAsync(resolver, timeout,
             expectedChange.Require(target.RevisionStamp, cancellationToken), cancellationToken);
     }

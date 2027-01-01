@@ -60,11 +60,16 @@ internal sealed partial class ServiceGeneration
     private ActivatedService? _singleton;
     internal ActivatedService? Singleton => Volatile.Read(ref _singleton);
 
+    internal static void ValidateLifetime(RpcLifetime lifetime)
+    {
+        if (!Enum.IsDefined(lifetime)) throw new ArgumentOutOfRangeException(nameof(lifetime));
+    }
+
     internal ServiceGeneration(long generation, IServiceProvider services, ModuleAssets assets, Type type,
         Func<IServiceProvider, object> factory, RpcLifetime lifetime, bool owned, bool reusedImport = false,
         bool trackResolution = false)
     {
-        if (!Enum.IsDefined(lifetime)) throw new ArgumentOutOfRangeException(nameof(lifetime));
+        ValidateLifetime(lifetime);
         if (!assets.Items.TryGetValue(type.Assembly, out var contractOwner))
             throw new RpcChangeException(RpcChangeCode.InvalidManifest, $"Missing contract assembly for '{type}'.");
         Manifest = contractOwner.Manifest;
