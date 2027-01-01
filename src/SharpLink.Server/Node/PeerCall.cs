@@ -47,8 +47,8 @@ public sealed partial class PeerSession
         private bool _finished;
         private bool _outgoing => _origin == _session._origin;
         private bool HasOutput => _method.Kind is RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming;
-        private readonly TaskCompletionSource<ReceivedReply>? _result;
-        internal TaskCompletionSource<ReceivedReply> Result => _result ?? throw new InvalidOperationException();
+        private readonly PeerWriter.RequestCompletion<ReceivedReply>? _result;
+        internal PeerWriter.RequestCompletion<ReceivedReply> Result => _result ?? throw new InvalidOperationException();
         private TaskCompletionSource? _cleanup;
         private bool _released;
         internal Task Finished
@@ -121,7 +121,7 @@ public sealed partial class PeerSession
         {
             _policy = policy;
             (_session, _origin, _id, _method) = (session, origin, id, method);
-            if (_outgoing) _result = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (_outgoing) _result = new();
             _stop = new(remaining, session._node.Clock, token, session._closed.Token,
                 separateWait: _outgoing && method.HasClientStreams,
                 observer: this);

@@ -120,7 +120,7 @@ public sealed partial class PeerSession
     public IRpcContractChannel CreateSchemaChannel(SharpLinkSchemaEntry entry, IReadOnlyList<SharpLinkGeneratedMethodDescriptor> methods)
         => new PeerChannel(_node, Snapshot, new(entry.ContractId, entry.AssemblyHash, methods.ToArray()), null);
 
-    private (PeerCall Call, Task Flush) OpenCall(RouteSelection routes, RpcMethodDescriptor method, PeerRequest request,
+    private PeerCall OpenCall(RouteSelection routes, RpcMethodDescriptor method, PeerRequest request,
         SharpLinkMetadata? metadata, RpcDeadline deadline, CancellationToken token, NodeTelemetry.Scope? attempt,
         int? outputWidth = null)
     {
@@ -170,7 +170,8 @@ public sealed partial class PeerSession
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Pending call capacity exhausted.");
             if (outputWidth is int width) call.PrepareOutput(width);
             if (method.HasClientStreams) call.ProducerLease = _node.HoldProducer();
-            return (call, _writer.Send(new(PeerOp.Request, _origin, 0, payload, tail), call.Token, deadline, routes, attempt, call));
+            _writer.SendRequest(new(PeerOp.Request, _origin, 0, payload, tail), call.Token, deadline, routes, attempt, call, call.Result);
+            return call;
         }
         catch
         {
@@ -223,8 +224,9 @@ public sealed partial class PeerSession
         catch (Exception error) { call.FailUpload(error); throw; }
     }
 
-    private async Task FinishAsync(PeerCall call, Task flush, Task producer, bool completed, bool unary = false)
+    private async Task FinishAsync(PeerCall call, Task producer, bool completed, bool unary = false)
     {
+        var flush = call.Result.RequestFlush;
         // A received and flushed scalar reply has no first credit or
         // producer left to join. Finish still cancels the call token.
         if (unary && completed && flush.IsCompletedSuccessfully)
@@ -325,17 +327,16 @@ public sealed partial class PeerSession
             bool retry = number < maxAttempts;
             var attempt = NodeTelemetry.Begin(false, method, session.TransportRole, attempt: true);
             PeerCall? call = null;
-            Task? flush = null;
             var producer = Task.CompletedTask;
             bool completed = false;
             Exception? failure = null;
             DecodedPayload decoded = default;
             try
             {
-                (call, flush) = session.OpenCall(routes, method, request, metadata, deadline, token, attempt);
+                call = session.OpenCall(routes, method, request, metadata, deadline, token, attempt);
                 if (method.Kind == RpcMethodKind.OneWay)
                 {
-                    await flush.WaitAsync(call.Token).ConfigureAwait(false);
+                    await call.Result.RequestFlush.WaitAsync(call.Token).ConfigureAwait(false);
                     producer = session.UploadAsync(call, streams);
                     await producer.WaitAsync(call.WaitToken).ConfigureAwait(false);
                     completed = true;
@@ -344,6 +345,7 @@ public sealed partial class PeerSession
 
                 if (method.HasClientStreams)
                 {
+                    var flush = call.Result.RequestFlush;
                     // Do not start the producer after a response closed the upload.
                     if (!flush.IsCompleted && !call.Result.Task.IsCompleted)
                         await Task.WhenAny(flush, call.Result.Task).ConfigureAwait(false);
@@ -367,7 +369,7 @@ public sealed partial class PeerSession
             finally
             {
                 attempt?.Complete(failure);
-                if (call != null) _ = session.FinishAsync(call, flush!, producer, completed,
+                if (call != null) _ = session.FinishAsync(call, producer, completed,
                     unary: method.Kind == RpcMethodKind.Unary && !method.HasClientStreams);
             }
 
@@ -386,10 +388,9 @@ public sealed partial class PeerSession
     {
         var attempt = NodeTelemetry.Begin(false, method, TransportRole, attempt: true);
         PeerCall call;
-        Task flush;
         try
         {
-            (call, flush) = OpenCall(routes, method, request, metadata, deadline, token, attempt,
+            call = OpenCall(routes, method, request, metadata, deadline, token, attempt,
                 PeerCall.ItemWidth(this, codec));
         }
         catch (Exception error) { attempt?.Complete(error); throw; }
@@ -408,7 +409,7 @@ public sealed partial class PeerSession
                 {
                     if (!started)
                     {
-                        await flush.WaitAsync(call.Token).ConfigureAwait(false);
+                        await call.Result.RequestFlush.WaitAsync(call.Token).ConfigureAwait(false);
                         producer = UploadAsync(call, streams);
                         started = true;
                     }
@@ -436,7 +437,7 @@ public sealed partial class PeerSession
         {
             failure ??= owner.Failure;
             attempt?.Complete(failure, abandoned: failure == null && !completed);
-            _ = FinishAsync(call, flush, producer, completed);
+            _ = FinishAsync(call, producer, completed);
         }
     }
 }

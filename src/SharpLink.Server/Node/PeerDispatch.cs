@@ -5,7 +5,7 @@ public sealed partial class PeerSession
     // The dispatch joins the handler and the physical response receipt.
     // Its private lease slot can be reused. The call, its cancellation
     // source and any application-visible objects have independent lifetimes.
-    private sealed class InboundDispatch : IThreadPoolWorkItem, IReplyCompletion
+    private sealed class InboundDispatch : IThreadPoolWorkItem, IWriteCompletion
     {
         private readonly PeerSession _session;
         internal readonly RpcServiceCall<object> Lease;
@@ -74,7 +74,7 @@ public sealed partial class PeerSession
             catch { _holds = 1; throw; }
         }
 
-        void IReplyCompletion.Flushed(Exception? error)
+        void IWriteCompletion.Flushed(Exception? error)
         {
             _failed = error != null;
             if (Interlocked.Decrement(ref _holds) == 0)

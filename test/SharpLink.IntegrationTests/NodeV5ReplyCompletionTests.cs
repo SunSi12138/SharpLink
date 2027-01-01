@@ -5,7 +5,7 @@ namespace SharpLink.IntegrationTests;
 
 public sealed partial class NodeV5Tests
 {
-    private sealed class ReplyProbe : IReplyCompletion
+    private sealed class ReplyProbe : IWriteCompletion
     {
         internal readonly TaskCompletionSource<Exception?> Outcome = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal int Signals;
@@ -15,6 +15,50 @@ public sealed partial class NodeV5Tests
             Interlocked.Increment(ref Signals);
             Outcome.TrySetResult(error);
         }
+    }
+
+    [Test]
+    public async Task RequestReceiptRemainsIndependentOfTheLogicalResult()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var early = new PeerWriter.RequestCompletion<int>();
+        var before = early.RequestFlush;
+        early.SetResult(42);
+        Check(!before.IsCompleted, "A logical response released the physical request.");
+        ((IWriteCompletion)early).Flushed(new RpcDeliveryException(true));
+        await ExpectAsync<RpcDeliveryException>(() => before.WaitAsync(ct), error => error.OutcomeUnknown);
+        Check(await early.Task.WaitAsync(ct) == 42, "A late write failure replaced the acknowledged response.");
+
+        var withdrawn = new PeerWriter.RequestCompletion<int>();
+        var cancelled = new CancellationToken(true);
+        ((IWriteCompletion)withdrawn).Flushed(new OperationCanceledException(cancelled));
+        await ExpectAsync<OperationCanceledException>(() => withdrawn.RequestFlush.WaitAsync(ct),
+            error => error.CancellationToken == cancelled);
+        Check(withdrawn.RequestFlush.IsCanceled && !withdrawn.Task.IsCompleted,
+            "A withdrawn frame published an unrelated terminal.");
+
+        var written = new PeerWriter.RequestCompletion<int>();
+        ((IWriteCompletion)written).Flushed(null);
+        Check(written.RequestFlush.IsCompletedSuccessfully && !written.Task.IsCompleted,
+            "A successful write completed the logical result.");
+        var pending = new PeerWriter.RequestCompletion<int>();
+        var waiter = pending.RequestFlush;
+        Check(!waiter.IsCompleted, "An earlier write satisfied a pending request.");
+        ((IWriteCompletion)pending).Flushed(null);
+        await waiter.WaitAsync(ct);
+
+        // Start the observer and the single writer in opposite orders.
+        // Either publication must release the same waiter without a lost wake.
+        var requests = Enumerable.Range(0, 512).Select(_ => new PeerWriter.RequestCompletion<int>()).ToArray();
+        var publishing = Task.Run(() =>
+        {
+            foreach (IWriteCompletion request in requests) request.Flushed(null);
+        }, ct);
+        var receipts = requests.Reverse().Select(request => request.RequestFlush).ToArray();
+        await Task.WhenAll(receipts).WaitAsync(ct);
+        await publishing.WaitAsync(ct);
+        Check(requests.All(request => !request.Task.IsCompleted), "A physical flush published a response.");
     }
 
     [Test]
