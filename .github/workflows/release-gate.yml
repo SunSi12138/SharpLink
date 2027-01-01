@@ -586,9 +586,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-dotnet
+      - name: Require the original package artifact
+        shell: bash
+        env:
+          NUGET_ID: ${{ needs.pack.outputs.nuget_id }}
+        run: '[[ "$NUGET_ID" =~ ^[1-9][0-9]*$ ]]'
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: nuget-packages
+          artifact-ids: ${{ needs.pack.outputs.nuget_id }}
+          merge-multiple: true
           path: artifacts/nuget
       - name: Install MsQuic
         if: runner.os == 'Linux'
@@ -618,9 +624,10 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: runner.os == 'Linux'
         with:
-          name: release-dynamic-${{ matrix.framework }}
+          name: release-dynamic-${{ matrix.framework }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: artifacts/dynamic.json
           if-no-files-found: error
+          retention-days: 30
 
   packaged-trim-aot:
     needs: pack
@@ -749,6 +756,7 @@ jobs:
                 done
                 for framework in net10.0 net11.0; do
                   gh run download "$id" -R "$GITHUB_REPOSITORY" -n "stream-matrix-$framework-$id-$attempt" -D "artifacts/interop/$framework"
+                  gh run download "$id" -R "$GITHUB_REPOSITORY" -n "release-dynamic-$framework-$id-$attempt" -D "artifacts/interop/$framework"
                 done
                 for platform in Linux Windows macOS; do
                   gh run download "$id" -R "$GITHUB_REPOSITORY" -n "tunit-$platform-$id-$attempt" -D "artifacts/tunit/$platform"

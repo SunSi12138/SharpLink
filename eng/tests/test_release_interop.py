@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from itertools import product
+import hashlib
 import json
 from pathlib import Path
 import runpy
@@ -9,6 +10,8 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+
+from eng.tests.test_verify_v5_dynamic import dynamic_fixture
 
 ENG = Path(__file__).resolve().parents[1]
 with patch.object(sys, "path", [str(ENG), *sys.path]):
@@ -56,6 +59,14 @@ class ReleaseInteropTests(unittest.TestCase):
                     self.assertEqual([r["status"] for r in rows if (r["name"], r["axis"]) == (job, axis)], [status])
         self.assertIn('-n "codecs-$axis-$id-$attempt" -D "artifacts/interop/$axis"', workflow)
         self.assertIn('-n "stream-matrix-$framework-$id-$attempt" -D "artifacts/interop/$framework"', workflow)
+        block = workflow.split("\n  v5-consumers:\n")[1].split("\n  packaged-trim-aot:")[0]
+        self.assertIn("v5-consumers", required)
+        for text in ("needs: pack", "artifact-ids: ${{ needs.pack.outputs.nuget_id }}", gate["STEPS"]["dynamic"],
+                     "--output artifacts/dynamic.json", "if-no-files-found: error",
+                     "release-dynamic-${{ matrix.framework }}-${{ github.run_id }}-${{ github.run_attempt }}"):
+            self.assertIn(text, block)
+        self.assertNotIn("continue-on-error", block)
+        self.assertIn('-n "release-dynamic-$framework-$id-$attempt" -D "artifacts/interop/$framework"', workflow)
         self.assertIn('"release_interop.py"))["verify_release"](root, observed, validation_jobs)',
                       (ENG / "release_promotion.py").read_text())
 
@@ -98,6 +109,13 @@ class ReleaseInteropTests(unittest.TestCase):
                     files[filename] = data["packages"][filename] = "b" * 64
                 (folder / axis).mkdir(parents=True)
                 cells[folder / axis / f"{kind}.json"] = data
+            for axis in targets:
+                jobs.append(dict(name=f"v5-consumers (ubuntu-24.04, {axis})", conclusion="success",
+                                 steps=[dict(name=gate["STEPS"]["dynamic"], conclusion="success")]))
+                cells[folder / axis / "dynamic.json"] = dict(
+                    framework=axis, rid="linux-x64", results=dynamic_fixture(axis),
+                    commit=batch["commit"], run="7", attempt="2",
+                    packages=cells[folder / axis / "stream-matrix.json"]["packages"].copy())
             batch["files"] = [dict(file=k, sha256=v) for k, v in files.items()]
 
             def check():
@@ -110,6 +128,29 @@ class ReleaseInteropTests(unittest.TestCase):
                 self.assertEqual(calls, [(t, 1000, 100, 5) for t in targets])
 
             check()
+            receipt = json.loads((folder / "replay.json").read_text())
+            for axis in targets:
+                path = folder / axis / "dynamic.json"
+                self.assertEqual(receipt["sha256"][f"dynamic-{axis}"], hashlib.sha256(path.read_bytes()).hexdigest())
+                self.assertEqual(receipt["dynamicMerge"], cells[path]["results"]["merge"])
+            dynamic = cells[folder / "net10.0/dynamic.json"]
+            for change in (dict(run="8"), dict(attempt="1"), dict(commit="stale"), dict(packages={}),
+                           dict(rid="osx-arm64"), dict(framework="net11.0"), dict(results={})):
+                with patch.dict(dynamic, change), self.assertRaises(ValueError):
+                    check()
+            stale = dynamic["packages"].copy()
+            stale[next(iter(stale))] = "c" * 64
+            with patch.dict(dynamic, packages=stale), self.assertRaises(ValueError):
+                check()
+            other = deepcopy(dynamic["results"])
+            for row in (other, other["aot"], other["emitted"]):
+                row["merge"]["signatureHash"] = "234"
+            with patch.dict(dynamic, results=other), self.assertRaisesRegex(ValueError, "cross-target dynamic"):
+                check()
+            with patch.dict(jobs[-1]["steps"][0], conclusion="skipped"), self.assertRaises(ValueError):
+                check()
+            with patch.dict(jobs[-1], name="v5-consumers (windows-2025, net11.0)"), self.assertRaises(ValueError):
+                check()
             first = cells[folder / "ubuntu-24.04/codecs.json"]
             for change in (dict(run="8"), dict(attempt="1"), dict(commit="stale"), dict(packages={})):
                 with patch.dict(first, change), self.assertRaises(ValueError):

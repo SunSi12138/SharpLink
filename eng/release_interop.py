@@ -1,4 +1,4 @@
-"""Replay the frozen RFC-517/518/520/521 package evidence without rebuilding a consumer."""
+"""Replay the frozen RFC-517 through RFC-521 package evidence without rebuilding a consumer."""
 
 import hashlib
 from itertools import product
@@ -9,10 +9,12 @@ import runpy
 
 ENG = Path(__file__).resolve().parent
 CODECS = runpy.run_path(str(ENG / "verify-v5-codecs.py"))
+DYNAMIC = runpy.run_path(str(ENG / "verify-v5-dynamic.py"))
 MATRIX = CODECS["MATRIX"]
 TARGETS = CODECS["TARGETS"]
 RIDS = {"ubuntu-24.04": "linux-x64", "macos-15": "osx-arm64"}
 STEPS = {"codecs": "Exchange packaged wire vectors and projections on both runtimes",
+         "dynamic": "Compare typed, emitted and contract-free NativeAOT pipe clients",
          "stream-matrix": "Replay one-credit faults and five backend rotations on the packaged clients"}
 decode = runpy.run_path(str(ENG / "release_measurements.py"))["decode"]
 
@@ -65,15 +67,16 @@ def check_codecs(data, rid):
 
 
 def read_cell(root, batch, jobs, kind, axis):
-    name = f"v5-{kind} ({axis})"
+    name = f"v5-consumers (ubuntu-24.04, {axis})" if kind == "dynamic" else f"v5-{kind} ({axis})"
     (job,) = (j for j in jobs if j["name"] == name)
     (step,) = (s for s in job["steps"] if s["name"] == STEPS[kind])
     require(job["conclusion"] == step["conclusion"] == "success", name)
     raw = (root / axis / f"{kind}.json").read_bytes()
     data = decode(raw)
     for key in ("commit", "run", "attempt"):
-        require(data[key] == str(batch[key]), f"{name} {key}")
-    ids = CODECS["PEER"] + CODECS["STATIC"] if kind == "codecs" else (MATRIX["PACKAGE"],)
+        require(data.get(key) == str(batch[key]), f"{name} {key}")
+    ids = {"codecs": CODECS["PEER"] + CODECS["STATIC"], "stream-matrix": (MATRIX["PACKAGE"],),
+           "dynamic": DYNAMIC["ROLES"].values()}[kind]
     files = {item["file"]: item["sha256"] for item in batch["files"]}
     expected = {}
     for package in CODECS["CONSUMER"]["closure"](ids):
@@ -93,10 +96,18 @@ def verify_release(root, batch, jobs):
         if reference is None:
             reference = current
         require(current == reference, "cross-architecture signature or wire drift")
+    merge = None
     for framework in TARGETS:
         data, hashes[framework] = read_cell(directory, batch, jobs, "stream-matrix", framework)
         require((data["scope"], data["transport"], data["concurrency"]) ==
                 ("5.0 JIT diagnostics only", "named pipe", 1), "stream matrix shape")
         MATRIX["validate_results"](data, framework, 1000, 100, 5)
-    report = dict(commit=batch["commit"], run=batch["run"], attempt=batch["attempt"], sha256=hashes, **reference)
+        data, hashes[f"dynamic-{framework}"] = read_cell(directory, batch, jobs, "dynamic", framework)
+        require(data["framework"] == framework and data["rid"] == RIDS["ubuntu-24.04"], "dynamic target")
+        current = DYNAMIC["validate_results"](data["results"], framework, data["rid"])
+        if merge is None:
+            merge = current
+        require(current == merge, "cross-target dynamic Merge projection")
+    report = dict(commit=batch["commit"], run=batch["run"], attempt=batch["attempt"],
+                  sha256=hashes, dynamicMerge=merge, **reference)
     (directory / "replay.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")

@@ -16,9 +16,11 @@ import uuid
 from package_inventory import TARGETS, consumer_config
 
 ENG = Path(__file__).resolve().parent
-CONSUMER = runpy.run_path(str(ENG / "verify-v5-consumers.py"))
+MATRIX = runpy.run_path(str(ENG / "verify-v5-matrix.py"))
+CONSUMER = MATRIX["CONSUMER"]
 TRIM = runpy.run_path(str(ENG / "run-packaged-trim-smoke.py"))
-METADATA = runpy.run_path(str(ENG / "verify-package-identities.py"))["metadata"]
+METADATA = MATRIX["METADATA"]
+REFERENCE = "茶 29 6,7,-2,-1"
 ROLES = {"host": "SharpLink.Core", "emitted": "SharpLink.DynamicClient.Emit", "aot": "SharpLink.DynamicClient"}
 TIMINGS = ("discovery", "create", "prepare", "plan", "bindMethods", "coldUnary")
 WARMUP, CALLS = 100, 100
@@ -47,12 +49,15 @@ def publish(root, role, framework, rid, feed, version, env):
     binary = output / ("Consumer.exe" if rid.startswith("win-") else "Consumer")
     if not binary.is_file() or (role == "aot" and any(output.glob("*.dll"))):
         raise ValueError(f"Unexpected publish layout at {output}")
+    if role != "aot":
+        MATRIX["verify_binaries"](output, framework, feed, version, (package,))
     return binary
 
 
 def projection(line):
     contract, method, signature, unweighted, weighted = map(int, line.split())
-    if not 0 < signature < 2**64 or (unweighted, weighted) != (73, 64):
+    if (not all(-2**63 <= n < 2**63 for n in (contract, method)) or
+            not 0 < signature < 2**64 or (unweighted, weighted) != (73, 64)):
         raise ValueError(f"Invalid Merge projection: {line}")
     # Keep the 64-bit identities exact even in JSON tools backed by doubles.
     return dict(contractId=str(contract), methodId=str(method), signatureHash=str(signature),
@@ -64,10 +69,11 @@ async def exercise(binaries):
     host = await asyncio.create_subprocess_exec(binaries["host"], pipe, stdin=asyncio.subprocess.PIPE,
                                                  stdout=asyncio.subprocess.PIPE)
     results = {}
+    runtimes = {}
     peer = None
     try:
         expected = (await asyncio.wait_for(host.stdout.readline(), timeout=25)).decode().strip()
-        if expected != "茶 29 6,7,-2,-1":
+        if expected != REFERENCE:
             raise ValueError(f"Incorrect static output: {expected}")
         reference = projection((await asyncio.wait_for(host.stdout.readline(), timeout=25)).decode())
         for role in ("emitted", "aot"):
@@ -75,7 +81,7 @@ async def exercise(binaries):
             data, _ = await asyncio.wait_for(peer.communicate(), timeout=50)
             if peer.returncode:
                 raise RuntimeError(f"{role} exited with {peer.returncode}")
-            result, merge, elapsed, latencies = data.decode().splitlines()
+            result, merge, elapsed, latencies, runtimes[role] = data.decode().splitlines()
             observed = projection(merge)
             if observed != reference:
                 raise ValueError(f"{role} disagrees with the generated Merge manifest: {observed}")
@@ -85,7 +91,9 @@ async def exercise(binaries):
         counts, _ = await asyncio.wait_for(host.communicate(b"done\n"), timeout=15)
         if host.returncode:
             raise RuntimeError(f"Host exited with {host.returncode}")
-        return {"static": expected, "merge": reference, "dispatches": dispatches(counts), **results}
+        counts, runtimes["host"] = counts.decode().splitlines()
+        return {"static": expected, "merge": reference, "dispatches": dispatches(counts),
+                "runtimes": runtimes, **results}
     finally:
         for process in (peer, host):
             if process and process.returncode is None:
@@ -119,6 +127,29 @@ def dispatches(line):
     return counts
 
 
+def validate_results(results, framework, rid):
+    """Rebuild both peer summaries and compare each observation with the static host."""
+    def fields(row, keys):
+        return " ".join(str(row[key]) for key in keys)
+
+    try:
+        merge = projection(fields(results["merge"], ("contractId", "methodId", "signatureHash", "unweighted", "weighted")))
+        counts = dispatches(fields(results["dispatches"], ("ProductAsync", "SumAsync", "JoinAsync", "Merge")))
+        runtimes = {role: f"{framework} {rid} {'nativeaot' if role == 'aot' else 'jit'}" for role in ROLES}
+        expected = dict(static=REFERENCE, merge=merge, dispatches=counts, runtimes=runtimes)
+        for role in ("emitted", "aot"):
+            peer = results[role]
+            ticks = peer["ticks"]
+            elapsed = f'{peer["backend"]} {peer["frequencyHz"]} {fields(ticks, TIMINGS)} {peer["warmup"]} {ticks["batch"]}'
+            timing = measurements(role, elapsed, " ".join(map(str, ticks["latencies"])))
+            expected[role] = dict(result=REFERENCE, merge=merge, **timing)
+        if not MATRIX["exact"](results, expected):
+            raise ValueError("Dynamic results, runtimes or timing summaries differ from observations")
+        return merge
+    except (KeyError, TypeError, AttributeError, OverflowError) as error:
+        raise ValueError("Malformed dynamic results") from error
+
+
 def verify(feed, framework, output):
     rid = TRIM["native_rid"]()
     version = json.loads((ENG / "release-versions.json").read_text())["release"]
@@ -139,7 +170,9 @@ def verify(feed, framework, output):
         results = asyncio.run(exercise(binaries))
     if any(hashlib.sha256((feed / name).read_bytes()).hexdigest() != digest for name, digest in packages.items()):
         raise ValueError("The package batch changed during execution")
-    evidence = dict(commit=commit, framework=framework, rid=rid, packages=packages, results=results)
+    validate_results(results, framework, rid)
+    evidence = dict(commit=commit, framework=framework, rid=rid, packages=packages, results=results,
+                    run=os.getenv("GITHUB_RUN_ID"), attempt=os.getenv("GITHUB_RUN_ATTEMPT"))
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("x", encoding="utf-8") as file:
         json.dump(evidence, file, indent=2)

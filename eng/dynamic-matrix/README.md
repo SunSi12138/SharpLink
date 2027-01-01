@@ -30,6 +30,11 @@ python3 -B eng/verify-v5-dynamic.py artifacts/nuget --framework net10.0 --output
 `ticks.batch` 包含计时和循环开销，`meanUnaryUs` 由整批耗时除以采样数得到。
 `ticks` 中所有计时均为 Stopwatch 原始差值，每秒刻度数见 `frequencyHz`。
 `results.dispatches` 保存宿主实测的业务调用总数。该宿主还运行一次静态结果对照。
+`results.runtimes` 保存宿主和两个客户端各自报告的实际框架、运行时标识和 JIT 或 NativeAOT 模式。
+在 GitHub Actions 下，`run` 和 `attempt` 记录运行编号与尝试编号。本地执行时，未设置的编号为 null。
+发布复核按编号下载 Linux 双框架报告，对照冻结包摘要和成功的验证步骤，重算计时并比对
+静态结果、两种动态结果、调用次数和跨框架的 Merge 投影。缺少编号的报告不能用于发布复核。
+
 下文的独立 JIT 矩阵按多轮计量静态、解释、Emit 三条路径，其中 `discover` 包含创建视图。
 
 ## 故障轨迹

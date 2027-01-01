@@ -19,7 +19,7 @@ jobs:
         run: >-
           python3 -B -m unittest eng.tests.test_release_tests eng.tests.test_release_isolated eng.tests.test_release_promotion eng.tests.test_publication_order
           eng.tests.test_release_versions eng.tests.test_verify_release_boundary eng.tests.test_package_pairs
-          eng.tests.test_v5_performance eng.tests.test_v5_transport_receipts eng.tests.test_release_interop
+          eng.tests.test_v5_performance eng.tests.test_v5_transport_receipts eng.tests.test_release_interop eng.tests.test_verify_v5_dynamic
       - name: Exercise the Node soak without issuing release evidence
         run: |
           dotnet run --project eng/soak -c Release -- 10 artifacts/short-probe

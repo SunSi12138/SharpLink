@@ -163,6 +163,9 @@ Console.WriteLine(FormattableString.Invariant(
 Console.WriteLine(FormattableString.Invariant(
     $"{product.Backend} {Stopwatch.Frequency} {discovery} {creation} {binding} {planning} {lookup} {cold} {warmup} {steady}"));
 Console.WriteLine(string.Join(" ", samples));
+var runtime = $"net{Environment.Version.Major}.{Environment.Version.Minor}";
+var mode = RuntimeFeature.IsDynamicCodeSupported ? "jit" : "nativeaot";
+Console.WriteLine($"{runtime} {System.Runtime.InteropServices.RuntimeInformation.RuntimeIdentifier} {mode}");
 
 // Only the active reader may dispatch. The verifier checks the host's Join
 // count after the dormant and cancelled attempts in both peers.

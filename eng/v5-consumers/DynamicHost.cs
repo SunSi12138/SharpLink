@@ -62,6 +62,9 @@ await using (var client = SharpLinkNode.CreateBuilder().DialPipe("out", args.Sin
 if (await Console.In.ReadLineAsync(ct) != "done")
     throw new InvalidOperationException("Dynamic clients did not finish.");
 Console.WriteLine(FormattableString.Invariant($"{service.Unary} {service.Sum} {service.Join} {service.Merges}"));
+var runtime = $"net{Environment.Version.Major}.{Environment.Version.Minor}";
+var mode = RuntimeFeature.IsDynamicCodeSupported ? "jit" : "nativeaot";
+Console.WriteLine($"{runtime} {System.Runtime.InteropServices.RuntimeInformation.RuntimeIdentifier} {mode}");
 
 static IAsyncEnumerable<Row> Rows() => Items(new Row { Value = 1 }, new Row { Value = 2 });
 

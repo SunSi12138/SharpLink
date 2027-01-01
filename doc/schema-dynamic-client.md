@@ -35,7 +35,7 @@ python3 -B eng/verify-v5-dynamic.py artifacts/nuget --framework net10.0 --output
 python3 -B eng/verify-v5-dynamic.py artifacts/nuget --framework net11.0 --output artifacts/dynamic-net11.json
 ```
 
-仅[服务进程](../eng/v5-consumers/DynamicHost.cs)编译契约和静态代理。[动态客户端](../eng/v5-consumers/DynamicPeer.cs)分别使用 NativeAOT 解释器和 JIT Emit，通过已认证的本机命名管道访问同一服务，逐项核对字典与可空库存、双输入求和及双工输出。客户端还会尝试用另一租户的会话绑定已有文档，服务必须拒绝。结果文件记录包摘要、冷发现、首次绑定、计划创建及一次预热后八次普通调用的平均耗时。这些计时只用于定位各阶段开销。
+仅[服务进程](../eng/v5-consumers/DynamicHost.cs)编译契约和静态代理。[动态客户端](../eng/v5-consumers/DynamicPeer.cs)分别使用 NativeAOT 解释器和 JIT Emit，通过已认证的本机命名管道访问同一服务，逐项核对字典与可空库存、双输入求和及双工输出。客户端还会尝试用另一租户的会话绑定已有文档，服务必须拒绝。结果文件记录包摘要、三个进程报告的目标框架、运行时标识和执行模式，以及冷发现、首次绑定、计划创建和首次普通调用的耗时。首次调用后预热 100 次，随后记录 100 次普通调用的原始计时和批次平均耗时。这些计时只用于定位各阶段开销。
 
 Windows 上的可执行文件带 `.exe` 后缀。在独立客户端项目中只需安装同版本的动态调用包，它会引入 `SharpLink.Core` 和 `SharpLink.Schema`。
 
