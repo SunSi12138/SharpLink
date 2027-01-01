@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Xml.Linq;
+using SharpLink.Schema;
 using CliProgram = SharpLink.Cli.Program;
 
 namespace SharpLink.IntegrationTests;
@@ -221,7 +222,44 @@ public sealed class SharpLinkCliRoundTripTests
             throw new InvalidOperationException($"Expected two contracts with one shared enum. {error}");
     }
 
-    private sealed class PairManifest(ISharpLinkGeneratedSchemaManifest original, RpcHash128 hash)
+    [Test]
+    [Arguments("get", true)]
+    [Arguments("get", false)]
+    [Arguments("pull", true)]
+    [Arguments("pull", false)]
+    public async Task OnlineExportRejectsStaleDocumentBeforeReplacingDestination(string command, bool byId)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = guard.Token;
+        var original = SharpLinkGeneratedAssemblyCatalog.CreateSnapshot().OfType<ISharpLinkGeneratedSchemaManifest>()
+            .Single(item => item.OwnerAssembly == typeof(ICliSibling).Assembly);
+        var hash = original.RpcAssemblyHash;
+        var manifest = new PairManifest(original, hash, new RpcHash128(hash.High ^ 1, hash.Low));
+        await using var server = SharpLinkNode.CreateBuilder().ListenTcp("cli", IPAddress.Loopback, 0)
+            .AllowAnonymous("cli").AllowDiscovery("cli").UseGeneratedManifests([manifest]).Build();
+        await using var service = await server.CreateServiceAsync<ICliSibling>(new Store(), Expose.On("cli"), ct);
+        await server.StartAsync(ct);
+        var endpoint = (IPEndPoint)server.GetLocalEndPoint("cli")!;
+        var contract = manifest.Contracts.Single(item => item.ContractType == typeof(ICliSibling));
+        var selection = byId ? contract.ContractId.ToString(CultureInfo.InvariantCulture) : contract.ContractName;
+        var directory = Directory.CreateTempSubdirectory("sl-cli-owner-");
+        try
+        {
+            var destination = Path.Combine(directory.FullName, command == "get" ? "schema.json" : "Contract.cs");
+            await File.WriteAllTextAsync(destination, "keep", ct);
+            using var output = new StringWriter();
+            using var error = new StringWriter();
+            var exit = await CliProgram.RunAsync([command, endpoint.ToString(), selection, "--force", "--output", destination],
+                output, error, ct);
+            if (exit != 2 || output.ToString().Length != 0 || !error.ToString().Contains("assemblyHash", StringComparison.Ordinal)
+                || await File.ReadAllTextAsync(destination, ct) != "keep" || directory.GetFiles().Length != 1)
+                throw new InvalidOperationException($"Stale {command} export did not preserve the destination. Exit {exit}, {error}");
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    private sealed class PairManifest(ISharpLinkGeneratedSchemaManifest original, RpcHash128 hash,
+        RpcHash128? documentHash = null)
         : ISharpLinkGeneratedSchemaManifest
     {
         public int ApiVersion => original.ApiVersion;
@@ -237,8 +275,13 @@ public sealed class SharpLinkCliRoundTripTests
         public IReadOnlyList<IRpcGeneratedCodecFactory> ContractCodecs => original.ContractCodecs;
         public IReadOnlyList<string> Dependencies => original.Dependencies;
         public IReadOnlyList<string> ContractDependencies => original.ContractDependencies;
-        public ReadOnlySpan<byte> GetSchema(Type type) => original.GetSchema(type);
-        public ReadOnlySpan<byte> GetSchemaWithEnumMembers(Type type) => original.GetSchemaWithEnumMembers(type);
+        public ReadOnlySpan<byte> GetSchema(Type type) => WithOwner(original.GetSchema(type));
+        public ReadOnlySpan<byte> GetSchemaWithEnumMembers(Type type) => WithOwner(original.GetSchemaWithEnumMembers(type));
+
+        // The published pair has a different fingerprint from the complete test assembly.
+        private ReadOnlySpan<byte> WithOwner(ReadOnlySpan<byte> bytes)
+            => bytes.IsEmpty ? default : SharpLinkSchemaCodec.Encode(
+                SharpLinkSchemaCodec.Decode(bytes) with { AssemblyHash = documentHash ?? hash });
     }
 
     private static void PrepareConsumer(string directory)
