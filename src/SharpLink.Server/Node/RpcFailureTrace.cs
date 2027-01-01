@@ -156,6 +156,7 @@ internal sealed class RpcFailureTrace
             };
             var source = origin ?? error switch
             {
+                SharpLinkException { FromPeerResult: true } when !_inbound && stage == RpcFailureStage.Prepare => "remote",
                 RpcDeliveryException when !_inbound => "transport",
                 OperationCanceledException cancelled when caller.IsCancellationRequested &&
                     cancelled.CancellationToken == caller => "caller",

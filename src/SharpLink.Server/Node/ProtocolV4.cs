@@ -363,7 +363,7 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
         else observation?.RecordHeaders(metadata);
         if (status != default)
         {
-            var failure = new SharpLinkException(status, detail, $"Peer returned {status}.");
+            var failure = new SharpLinkException(status, detail, $"Peer returned {status}.") { FromPeerResult = true };
             progress?.Reply(failure, IsAdmissionRefusal(result.Span));
             throw failure;
         }

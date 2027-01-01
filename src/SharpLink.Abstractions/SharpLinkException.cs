@@ -16,6 +16,10 @@ public class SharpLinkException : Exception
     /// </remarks>
     public ushort DetailCode { get; }
 
+    // Immutable wire provenance only. A failed bind may be shared by unrelated
+    // callers, so an exception cannot own a call, its trace, or its lifetime.
+    internal bool FromPeerResult { get; init; }
+
     /// <summary>Creates a SharpLink failure with a message.</summary>
     /// <param name="code">A concrete non-unknown wire error code.</param>
     /// <param name="message">The diagnostic error message.</param>
