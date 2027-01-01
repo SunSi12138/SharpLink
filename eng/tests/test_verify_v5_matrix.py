@@ -3,7 +3,9 @@
 from pathlib import Path
 import runpy
 import sys
+import tempfile
 import unittest
+from zipfile import ZipFile
 from unittest.mock import patch
 
 ENG = Path(__file__).resolve().parents[1]
@@ -12,6 +14,36 @@ with patch.object(sys, "path", [str(ENG), *sys.path]):
 
 
 class MatrixTests(unittest.TestCase):
+    def test_build_checks_deployed_dlls_against_the_requested_framework_in_each_package(self):
+        version = "5.0.0"
+        with tempfile.TemporaryDirectory() as temp:
+            feed = Path(temp)
+            output = feed / "out"
+            output.mkdir()
+            for name in MATRIX["CONSUMER"]["closure"]((MATRIX["PACKAGE"],)):
+                with ZipFile(feed / f"{name}.{version}.nupkg", "w") as package:
+                    for assembly in MATRIX["assemblies"](name):
+                        dll = f"{assembly}.dll"
+                        for framework in MATRIX["TARGETS"]:
+                            package.writestr(f"lib/{framework}/{dll}", f"{framework}/{dll}")
+                        (output / dll).write_bytes(f"net11.0/{dll}".encode())
+
+            def check():
+                MATRIX["verify_binaries"](output, "net11.0", feed, version)
+
+            check()
+            extra = output / "SharpLink.Generator.dll"
+            extra.write_bytes(b"analyzer")
+            with self.assertRaises(ValueError):
+                check()
+            extra.unlink()
+            for dll in ("SharpLink.Client.dll", "SharpLink.Server.dll", "SharpLink.DynamicClient.Emit.dll"):
+                original = (output / dll).read_bytes()
+                (output / dll).write_bytes(f"net10.0/{dll}".encode())
+                with self.subTest(dll=dll), self.assertRaises(ValueError):
+                    check()
+                (output / dll).write_bytes(original)
+
     def test_replay_requires_three_matching_backends_and_physical_release(self):
         def row():
             return dict(traces=MATRIX["TRACES"], ReservedStreamBytes=0, remoteBytes=0,

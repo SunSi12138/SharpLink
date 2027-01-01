@@ -12,6 +12,7 @@ python3 -B eng/verify-v5-matrix.py artifacts/nuget --framework net11.0 --output 
 ```
 
 程序在临时目录内创建单独的 NuGet 缓存，核对依赖闭包、包提交、还原字节和生成器数量。
+编译后逐个比对输出目录内的 SharpLink DLL 与对应包的目标框架资产，拒绝缺失、多余或字节不符的 DLL。
 只在全部检查通过后创建 JSON。原有 `verify-v5-dynamic.py` 继续负责无契约 DLL 的 NativeAOT 验证。
 
 ## 故障轨迹

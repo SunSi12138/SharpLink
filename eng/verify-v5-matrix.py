@@ -17,8 +17,9 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from zipfile import ZipFile
 
-from package_inventory import TARGETS, consumer_config
+from package_inventory import TARGETS, assemblies, consumer_config, is_product
 
 ENG = Path(__file__).resolve().parent
 CONSUMER = runpy.run_path(str(ENG / "verify-v5-consumers.py"))
@@ -29,6 +30,23 @@ METHODS = {"ProductAsync": 0, "RowsAsync": 16, "SumAsync": 0, "PostAsync": 0, "J
 TRACES = ["uploads", "fault-before", "fault-after", "oversize", "single-reader-empty", "producer-before",
           "half-close",
           "producer-fault", "cancel", "dispose", "credit-race", "retire"]
+
+
+def verify_binaries(output, framework, feed, version):
+    # Restore verifies archives, but the client and host load the build output.
+    expected = set()
+    for name in CONSUMER["closure"]((PACKAGE,)):
+        with ZipFile(feed / f"{name}.{version}.nupkg") as package:
+            for assembly in assemblies(name):
+                dll = output / f"{assembly}.dll"
+                expected.add(dll.name)
+                asset = f"lib/{framework}/{dll.name}"
+                if (package.namelist().count(asset) != 1 or not dll.is_file() or
+                        dll.read_bytes() != package.read(asset)):
+                    raise ValueError(f"Built {dll.name} differs from {name}/{version} {asset}")
+    actual = {path.name for path in output.glob("*.dll") if is_product(path.stem)}
+    if actual != expected:
+        raise ValueError(f"Unexpected SharpLink assemblies: {sorted(actual ^ expected)}")
 
 
 def build(root, framework, feed, version):
@@ -48,7 +66,9 @@ def build(root, framework, feed, version):
     CONSUMER["verify_assets"](json.loads((root / "obj/project.assets.json").read_text()),
                               framework, (PACKAGE,), version, feed, cache)
     subprocess.run(["dotnet", "build", "-c", "Release", "--no-restore", *flags], check=True, cwd=root, env=env)
-    return root / "bin/Release" / framework / "Matrix.dll"
+    output = root / "bin/Release" / framework
+    verify_binaries(output, framework, feed, version)
+    return output / "Matrix.dll"
 
 
 def validate_matrix(result):
