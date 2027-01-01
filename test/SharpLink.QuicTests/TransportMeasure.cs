@@ -38,7 +38,8 @@ internal static class TransportMeasure
 
     private sealed class Window : IDisposable
     {
-        private readonly ConcurrentQueue<double> _samples = new();
+        private readonly ConcurrentQueue<double> _send = new();
+        private readonly ConcurrentQueue<double> _admission = new();
         private readonly MeterListener _listener = new();
         private readonly Process _process = Process.GetCurrentProcess();
         private readonly TimeSpan _cpu;
@@ -53,7 +54,11 @@ internal static class TransportMeasure
             _listener.SetMeasurementEventCallback<double>((_, seconds, labels, _) =>
             {
                 foreach (var label in labels)
-                    if (label.Key == "rpc.stage" && label.Value is "send") _samples.Enqueue(seconds * 1e6);
+                {
+                    if (label.Key != "rpc.stage") continue;
+                    if (label.Value is "send") _send.Enqueue(seconds * 1e6);
+                    if (label.Value is "admission") _admission.Enqueue(seconds * 1e6);
+                }
             });
             _listener.Start();
             _cpu = _process.TotalProcessorTime;
@@ -66,7 +71,8 @@ internal static class TransportMeasure
             {
                 cpuMs = (_process.TotalProcessorTime - _cpu).TotalMilliseconds,
                 rss = _process.WorkingSet64,
-                sendQueueUs = _samples.ToArray()
+                sendQueueUs = _send.ToArray(),
+                admissionQueueUs = _admission.ToArray()
             };
         }
 
@@ -100,13 +106,15 @@ internal static class TransportMeasure
     {
         using var certs = new TestCertificates();
         var builder = SharpLinkNode.CreateBuilder();
+        QuicServerTransportListener? listener = null;
         if (transport == "tls")
             builder.ListenTcp("in", IPAddress.Loopback, 0, new()
             {
                 ServerCertificate = certs.Server,
                 EnabledSslProtocols = SslProtocols.Tls13
             });
-        else builder.ListenQuic("in", new(IPAddress.Loopback, 0), certs.Server);
+        else builder.Listen("in", async ct =>
+            listener = await QuicServerTransportListener.ListenAsync(new(IPAddress.Loopback, 0), certs.Server, ct));
         await using var server = builder.AllowAnonymous("in").Build();
         var instance = new EchoService();
         await using var service = await server.CreateServiceAsync<ITransportMeasure>(instance, Expose.On("in"), token);
@@ -115,11 +123,17 @@ internal static class TransportMeasure
         Report(new { port = endpoint.Port, root = Convert.ToBase64String(certs.Root.RawData) });
         await WaitAsync("start", token);
         using var window = new Window();
-        Report(new { ready = server.Peers.Sessions.Count });
+        Report(new { ready = server.Peers.Sessions.Count, parents = listener?.ConnectionsAccepted ?? server.Peers.Sessions.Count });
         await WaitAsync("finish", token);
         var metrics = window.Finish();
         if (instance.Seen.Any(count => count != 1)) throw new InvalidDataException("Missing or duplicate execution.");
-        Report(new { metrics, executed = instance.Seen.Length });
+        Report(new
+        {
+            metrics,
+            executed = instance.Seen.Length,
+            sessions = server.Peers.Sessions.Count,
+            parents = listener?.ConnectionsAccepted ?? server.Peers.Sessions.Count
+        });
         await WaitAsync("quit", token);
     }
 
@@ -171,7 +185,7 @@ internal static class TransportMeasure
             first[i] = await EchoAsync(i);
         }
         for (int i = 0; i < Warmup; i++) await EchoAsync(Sessions + i);
-        Report(new { ready = client.Peers.Sessions.Count, parents = factory?.ConnectionsOpened ?? Sessions });
+        Report(new { ready = client.Peers.Sessions.Count, parents = factory?.ConnectionsOpened ?? client.Peers.Sessions.Count });
         await WaitAsync("start", token);
         using var window = new Window();
         var samples = new double[Operations];
@@ -197,7 +211,7 @@ internal static class TransportMeasure
             workers = Workers,
             bytes = Size,
             sessions = client.Peers.Sessions.Count,
-            parents = factory?.ConnectionsOpened ?? Sessions
+            parents = factory?.ConnectionsOpened ?? client.Peers.Sessions.Count
         });
         await WaitAsync("quit", token);
     }

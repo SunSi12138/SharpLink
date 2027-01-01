@@ -22,13 +22,14 @@ def require(condition, message):
 
 def link(condition):
     qdisc = subprocess.check_output(["tc", "-s", "qdisc", "show", "dev", "lo"], text=True)
-    if condition == "loopback":
-        require("netem" not in qdisc, "loopback has an unexpected impairment")
-        return dict(qdisc=qdisc, dropped=0)
-    require(qdisc.startswith("qdisc netem ") and re.search(r"delay 10(?:\.0+)?ms\b", qdisc)
-            and re.search(r"loss (?:random )?0\.50*%", qdisc), f"unexpected link: {qdisc}")
     dropped = re.search(r"dropped (\d+)", qdisc)
-    require(dropped, "missing netem drop counters")
+    require(dropped, "missing kernel drop counters")
+    if condition == "loopback":
+        require(qdisc.startswith("qdisc noqueue ") and int(dropped[1]) == 0,
+                f"loopback has an unexpected impairment: {qdisc}")
+    else:
+        require(qdisc.startswith("qdisc netem ") and re.search(r"delay 10(?:\.0+)?ms\b", qdisc)
+                and re.search(r"loss (?:random )?0\.50*%", qdisc), f"unexpected link: {qdisc}")
     return dict(qdisc=qdisc, dropped=int(dropped[1]))
 
 
@@ -38,7 +39,8 @@ def p99(samples):
 
 
 def summarize(mapping, client, server):
-    require(client["sessions"] == SESSIONS and client["parents"] == (1 if mapping == "shared" else SESSIONS),
+    require(client["sessions"] == server["sessions"] == SESSIONS
+            and client["parents"] == server["parents"] == (1 if mapping == "shared" else SESSIONS),
             "physical connection count changed")
     require(len(client["latencyUs"]) == OPERATIONS and client["bytes"] == 256 and client["workers"] == 8
             and server["executed"] == SESSIONS + 32 + OPERATIONS, "incomplete message validation")
@@ -49,9 +51,13 @@ def summarize(mapping, client, server):
                   handshakeP99Us=p99(client["handshakeUs"]), firstCallP99Us=p99(client["firstUs"]))
     for role, result in (("client", client), ("server", server)):
         m = result["metrics"]
-        require(len(m["sendQueueUs"]) == OPERATIONS and m["rss"] > 0 and m["cpuMs"] >= 0,
+        require(len(m["sendQueueUs"]) == OPERATIONS
+                and len(m["admissionQueueUs"]) == (OPERATIONS if role == "server" else 0)
+                and math.isfinite(m["rss"]) and m["rss"] > 0 and math.isfinite(m["cpuMs"]) and m["cpuMs"] >= 0,
                 f"incomplete {role} telemetry")
         values[role + "QueueP99Us"] = p99(m["sendQueueUs"])
+        if role == "server":
+            values["serverAdmissionQueueP99Us"] = p99(m["admissionQueueUs"])
         values[role + "RssBytes"] = m["rss"]
         values[role + "CpuMs"] = m["cpuMs"]
     # Every request and response was validated. A missing, duplicated or failed
@@ -61,7 +67,13 @@ def summarize(mapping, client, server):
     return values
 
 
-async def run_pair(dotnet, dll, mapping):
+def drop_counts(initial, steady_start, steady_end, final):
+    a, b, c, d = (reading["dropped"] for reading in (initial, steady_start, steady_end, final))
+    require(a <= b <= c <= d, "kernel drop counter regressed during the run")
+    return d - a, c - b
+
+
+async def run_pair(dotnet, dll, mapping, condition):
     active = []
 
     async def launch(role):
@@ -87,18 +99,22 @@ async def run_pair(dotnet, dll, mapping):
         ready = await read(client)
         require(ready == {"ready": SESSIONS, "parents": 1 if mapping == "shared" else SESSIONS},
                 f"unexpected client topology {ready}")
+        # Keep tc out of both CPU windows and exclude handshakes, warmup and teardown.
+        steady_start = link(condition)
         await send(server, "start")
-        require(await read(server) == {"ready": SESSIONS}, "missing server sessions")
+        require(await read(server) == ready, "server and client topologies differ")
         await send(client, "start")
         measured = await read(client)
         require(measured["failures"] == 0,
                 f'{measured["failures"]}/{OPERATIONS} RPCs failed (rate={measured["failures"] / OPERATIONS})')
         await send(server, "finish")
         executed = await read(server)
+        steady_end = link(condition)
         await asyncio.gather(*(send(child, "quit") for child in active))
         codes = await asyncio.wait_for(asyncio.gather(*(child.wait() for child in active)), 30)
         require(codes == [0, 0], f"endpoint exit codes {codes}")
-        return {"client": measured, "server": executed, "values": summarize(mapping, measured, executed)}
+        return {"client": measured, "server": executed, "values": summarize(mapping, measured, executed),
+                "steadyLinkBefore": steady_start, "steadyLinkAfter": steady_end}
     finally:
         for child in active:
             if child.returncode is None:
@@ -128,16 +144,19 @@ def main():
     save("link-before", before)
     groups = {mapping: [] for mapping in CASES}
     drops = dict.fromkeys(CASES, 0)
+    steady_drops = dict.fromkeys(CASES, 0)
     for index, order in enumerate(itertools.islice(itertools.permutations(CASES), 5)):
         for position, mapping in enumerate(order):
             name = f"round-{index}-{position}-{mapping}"
             print(name, flush=True)
             try:
                 initial = link(args.condition)
-                pair = asyncio.run(run_pair(args.dotnet, args.dll, mapping))
+                pair = asyncio.run(run_pair(args.dotnet, args.dll, mapping, args.condition))
                 final = link(args.condition)
                 pair.update(linkBefore=initial, linkAfter=final)
-                drops[mapping] += final["dropped"] - initial["dropped"]
+                total, steady = drop_counts(initial, pair["steadyLinkBefore"], pair["steadyLinkAfter"], final)
+                drops[mapping] += total
+                steady_drops[mapping] += steady
             except Exception as error:
                 save(name, dict(status="Failed", reason=str(error), commit=args.commit))
                 raise
@@ -154,7 +173,8 @@ def main():
         for key in rows[0]:
             values = [row[key] for row in rows]
             summary[mapping][key] = dict(median=statistics.median(values), min=min(values), max=max(values))
-    report = dict(commit=args.commit, condition=args.condition, command=sys.argv, measurements=summary, kernelDrops=drops)
+    report = dict(commit=args.commit, condition=args.condition, command=sys.argv, measurements=summary,
+                  kernelDrops=drops, steadyKernelDrops=steady_drops)
     save("summary", report)
     print(json.dumps(report, indent=2))
 
