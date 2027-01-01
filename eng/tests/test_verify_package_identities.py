@@ -141,6 +141,31 @@ class PackageInventoryTests(unittest.TestCase):
                 with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                     check(name, invalid, symbols)
 
+    def test_historical_sdk_does_not_use_current_private_analyzer_list(self):
+        files = [f"lib/{tfm}/SharpLink.Sdk.{ext}" for tfm in INVENTORY["TARGETS"] for ext in ("dll", "xml")]
+        files += ["analyzers/dotnet/cs/SharpLink.Generator.dll"]
+        check = INVENTORY["verify_assets"]
+        check("SharpLink.Sdk", files, False, "4.1.0")
+        with self.assertRaisesRegex(ValueError, "System.Text.Json.dll"):
+            check("SharpLink.Sdk", files, False, "5.0.0")
+
+    def test_library_cannot_bundle_cli_or_undeclared_analyzers(self):
+        check = INVENTORY["verify_assets"]
+        name = "SharpLink.Core"
+        for symbols, extensions in ((True, ("pdb",)), (False, ("dll", "xml"))):
+            files = [f"lib/{tfm}/{assembly}.{ext}" for tfm in INVENTORY["TARGETS"]
+                     for assembly in INVENTORY["assemblies"](name) for ext in extensions]
+            check(name, files, symbols)
+            for extra in ("tools/net10.0/any/SharpLink.Cli.dll", "TOOLS/net10.0/any/DotnetToolSettings.xml",
+                          "analyzers/dotnet/cs/SharpLink.Cli.dll", "buildTransitive/SharpLink.Generator.dll"):
+                with self.subTest(extra=extra, symbols=symbols), self.assertRaises(ValueError):
+                    check(name, files + [extra], symbols)
+        metadata = self.metadata(name, "5.0.0")
+        types = ET.SubElement(metadata, "packageTypes")
+        ET.SubElement(types, "packageType", name="DotnetTool")
+        with self.assertRaisesRegex(ValueError, "DotnetTool"):
+            INVENTORY["verify_dependencies"](metadata, name, "5.0.0")
+
     def metadata(self, name, version):
         metadata = ET.Element("metadata")
         dependencies = ET.SubElement(metadata, "dependencies")

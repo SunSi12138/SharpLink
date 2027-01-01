@@ -6,7 +6,9 @@ SharpLink 5.0 的 15 个[生产项目](project-reference-boundaries.md)交付 **
 
 ## 主包名称
 
-[NuGet 上的 SharpLink](https://www.nuget.org/packages/SharpLink/1.0.0-beta-0005) 归 NovusTheory 所有，[包元数据](https://api.nuget.org/v3-flatcontainer/sharplink/1.0.0-beta-0005/sharplink.nuspec) 指向另一个 Discord.Net 项目。[SharpLink.Sdk](https://www.nuget.org/packages/SharpLink.Sdk) 的所有者为 SunSi12138。按照 [RFC-527](rfc/5.0/RFC-527-packages.md) 的备用方案，5.0 应用包使用 `SharpLink.Core`。本次查询[公开索引](https://api.nuget.org/v3-flatcontainer/sharplink.core/index.json) 返回 HTTP 404。首次发布前仍需核实该名称可用及实际发布权限。
+[NuGet 上的 SharpLink](https://www.nuget.org/packages/SharpLink/1.0.0-beta-0005) 归 NovusTheory 所有，[包元数据](https://api.nuget.org/v3-flatcontainer/sharplink/1.0.0-beta-0005/sharplink.nuspec) 指向另一个 Discord.Net 项目。[SharpLink.Sdk](https://www.nuget.org/packages/SharpLink.Sdk) 的所有者为 SunSi12138。按照 [RFC-527](rfc/5.0/RFC-527-packages.md) 的备用方案，5.0 应用包使用 `SharpLink.Core`。
+
+2027-01-01 查询 NuGet 公开索引时，[SharpLink.Core](https://api.nuget.org/v3-flatcontainer/sharplink.core/index.json) 和 [SharpLink.Transport.Quic](https://api.nuget.org/v3-flatcontainer/sharplink.transport.quic/index.json) 均返回 HTTP 404。其余 10 个库和 CLI 的索引均列出 4.1.0。404 只能说明当时未查到公开版本。首次发布前，管理员仍需核实这两个新包名的可用性、前缀保留情况及全部包的[实际发布权限](releasing.md)。
 
 ## 资产和依赖闭包
 
@@ -43,9 +45,11 @@ SharpLink 5.0 的 15 个[生产项目](project-reference-boundaries.md)交付 **
 
 ## 5.0 验证范围
 
-- [包清单](../eng/package_inventory.py)按依赖顺序列出 12 个常规包。[包验证](../eng/verify-packages.sh)核对 12 对文件、版本、提交、各目标依赖、XML、符号和 SDK 生成器资产。常规包目录多出 CLI 或旧版本会导致验证失败。
+- [包清单](../eng/package_inventory.py)按依赖顺序列出 12 个常规包。[包验证](../eng/verify-packages.sh)核对 12 对文件、版本、提交、各目标依赖、XML、符号和 SDK 生成器资产。常规包目录多出 CLI 或旧版本、库包声明 DotnetTool 或夹带工具文件、非 Sdk 包携带生成器均会导致验证失败。
 - [程序集审计](../eng/verify-public-api.py)将原构建的 26 个库 DLL 和 1 个生成器 DLL 与包内对应文件逐字节核对，记录 24 个包文件的哈希。API 审核分别检查两个目标的公开及受保护成员、友元授权和转发信息。
-- [包消费程序](../test/SharpLink.PackageSmoke/SharpLink.PackageSmoke.csproj)引用所有常规库。[隔离消费检查](../eng/verify-v5-consumers.py)在独立目录和全新包缓存中分别测试 Sdk、Core、Core 与 Sdk 并用、Hosting、Interop.JsonRpc、Transport.Quic。每个项目都检查包文件摘要、生成器只加载一次、依赖闭包和实际生成的契约。Hosting 通过 DI 启停并检查节点可见性，网关用 PeerSession 挂载和调用 Schema，QUIC 通过本地测试证书执行真实 UDP 回环调用。Linux 运行前需要安装 libmsquic，Windows 需要支持 QUIC 与 TLS 1.3。普通应用不能被动引入 ASP.NET Core、Emit、QUIC 或 Zstd。
+- [包消费程序](../test/SharpLink.PackageSmoke/SharpLink.PackageSmoke.csproj)引用所有常规库。[隔离消费检查](../eng/verify-v5-consumers.py)使用临时目录和全新包缓存，分别在 .NET 10、11 上运行 12 个单包项目，另测 Core 与 Sdk 并用。每个项目都检查包文件摘要、实际直接引用和依赖闭包。Core 单包与双引用的闭包相同，必须通过实际直接引用区分两种安装方式。
+- 依赖 Sdk 的项目检查生成器恰好加载一次，并使用生成的契约。其余 5 个[独立项目](../eng/v5-consumers/Standalone.cs)要求生成器加载次数为零，分别检查 Abstractions 的清单目录、Runtime 的流控预算、Schema 编解码、SharpPack 序列化和 Zstd 压缩往返。两个适配包的第三方依赖也按包单独核对。
+- DynamicClient 和 DynamicClient.Emit 分别通过解释器和 Emit 调用本机服务。Hosting 通过 DI 启停并检查节点可见性，网关用 PeerSession 挂载和调用 Schema，QUIC 通过本地测试证书执行真实 UDP 回环调用。Linux 运行前需要安装 libmsquic，Windows 需要支持 QUIC 与 TLS 1.3。普通应用不能被动引入 ASP.NET Core、Emit、QUIC 或 Zstd。
 - [节点消费测量](../eng/measure-v5-consumers.py)以相同 NuGet 包分别发布纯出站、纯入站、双向三种程序。每种程序都做自包含无裁剪和 NativeAOT 发布，记录依赖图、SharpLink 包字节和剔除调试符号的部署体积。两个独立进程通过 TCP 完成一次请求，再用双向程序互连完成一次带反调的请求。首调时间从会话建立后取得代理开始，以发起端收到结果为止。双端记录调用结束时的进程工作集。单次记录仅用于安装与体积分析，RFC-530 的回归判定另行执行。
 - [工具验证](../eng/verify-cli-package.py)单独核对 CLI 归档、安装及契约往返。常规包的 [Trim 和 NativeAOT 检查](../eng/run-packaged-trim-smoke.py)只覆盖各消费程序实际还原并执行的依赖。可选包和动态加载场景需要各自的验证记录。
 

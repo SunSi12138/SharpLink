@@ -14,6 +14,11 @@ using SharpLink.Transport.Quic.Tests;
 #elif GATEWAY
 using System.Text.Json;
 using SharpLink.Interop.JsonRpc;
+#elif DYNAMIC || EMIT
+using SharpLink.DynamicClient;
+#if EMIT
+using SharpLink.DynamicClient.Emit;
+#endif
 #endif
 
 if (SharpLinkGeneratedSchemas.Get<IEcho>().IsEmpty)
@@ -41,7 +46,7 @@ using var certs = new TestCertificates();
 var builder = SharpLinkNode.CreateBuilder().ListenQuic("in", new IPEndPoint(IPAddress.Loopback, 0), certs.Server);
 #else
 var builder = SharpLinkNode.CreateBuilder().ListenTcp("in", IPAddress.Loopback, 0);
-#if GATEWAY
+#if GATEWAY || DYNAMIC || EMIT
 builder.AllowDiscovery("in");
 #endif
 #endif
@@ -71,6 +76,19 @@ await using (var session = await dialer.OpenSessionAsync("out", token))
     using var json = JsonDocument.Parse(reply ?? throw new InvalidOperationException("No gateway reply."));
     if (json.RootElement.GetProperty("result").GetInt32() != 19)
         throw new InvalidOperationException("The mounted service returned the wrong value.");
+#elif DYNAMIC || EMIT
+    var view = await SharpLinkDynamicClient.CreateAsync(session, nameof(IEcho), token);
+#if EMIT
+    using var plan = view.CreatePlan(DynamicExecutionPolicy.EmitRequired, new SharpLinkEmitProvider());
+    var echo = plan.BindMethod(nameof(IEcho.EchoAsync));
+    if (await echo.InvokeAsync(echo.CreateArguments(19), token) is not 19)
+        throw new InvalidOperationException("The emitted proxy returned the wrong value.");
+#else
+    var echo = view.BindMethod(nameof(IEcho.EchoAsync));
+    var reply = await echo.InvokeUtf8Async("""{"value":19}"""u8.ToArray(), token);
+    if (!reply.AsSpan().SequenceEqual("19"u8))
+        throw new InvalidOperationException("The interpreter returned the wrong value.");
+#endif
 #endif
 }
 #if HOSTED

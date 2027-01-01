@@ -14,16 +14,14 @@ import tempfile
 from package_inventory import DEPENDENCIES, TARGETS, consumer_config, is_product
 
 ROOT = Path(__file__).resolve().parents[1]
-CASES = {
-    "Contracts": ("SharpLink.Sdk",),
-    "Application": ("SharpLink.Core",),
-    "ExplicitSdk": ("SharpLink.Core", "SharpLink.Sdk"),
-    "Hosted": ("SharpLink.Hosting",),
-    "Gateway": ("SharpLink.Interop.JsonRpc",),
-    "Quic": ("SharpLink.Transport.Quic",),
+# SharpPack is a meta-package. Its core and generator can also leak separately
+# into a restore graph without an explicit SharpPack dependency.
+OPTIONAL_PACKAGES = {
+    "SharpLink.Serializer.SharpPack": {"sharppack", "sharppack.core", "sharppack.generator"},
+    "SharpLink.Compression.Zstd": {"zstdsharp.port"},
 }
 
-PROJECT = """<Project Sdk="Microsoft.NET.Sdk">
+PROJECT_TEMPLATE = """<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>{framework}</TargetFramework>
@@ -35,14 +33,16 @@ PROJECT = """<Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
 {references}
   </ItemGroup>
-  <Target Name="VerifyOneGenerator" BeforeTargets="CoreCompile" DependsOnTargets="ResolvePackageAssets">
+  <Target Name="VerifyGeneratorCount" BeforeTargets="CoreCompile" DependsOnTargets="ResolvePackageAssets">
     <ItemGroup>
       <_Generator Include="@(Analyzer)" Condition="'%(Analyzer.Filename)' == 'SharpLink.Generator'" />
     </ItemGroup>
-    <Error Condition="'@(_Generator->Count())' != '1'" Text="Expected exactly one SharpLink.Generator. Got @(_Generator)" />
+    <Error Condition="'@(_Generator->Count())' != '{generators}'" Text="Expected {generators} SharpLink.Generator instances. Got @(_Generator)" />
   </Target>
 </Project>
 """
+# The footprint and dynamic publishers all consume Core and require one generator.
+PROJECT = PROJECT_TEMPLATE.replace("{generators}", "1")
 
 
 def closure(references):
@@ -54,6 +54,12 @@ def closure(references):
 
 
 def verify_assets(assets, framework, references, version, feed, cache):
+    # Core-only and Core+Sdk have identical transitive graphs. Check the actual
+    # entry points as well so an implicit SDK reference cannot mask a broken Core.
+    project = assets["project"]["frameworks"][framework.partition("/")[0]]
+    direct = {name for name in project["dependencies"] if is_product(name)}
+    if direct != set(references):
+        raise ValueError(f"Expected direct references {references}, got {sorted(direct)}")
     expected = {f"{name}/{version}" for name in closure(references)}
     libraries = assets["targets"][framework]
     actual = {key for key in libraries if is_product(key.split("/")[0])}
@@ -74,14 +80,36 @@ def verify_assets(assets, framework, references, version, feed, cache):
     expected_web = {f"SharpLink.Interop.JsonRpc/{version}"} if "SharpLink.Interop.JsonRpc" in references else set()
     if web != expected_web:
         raise ValueError(f"Unexpected web framework dependency: {web}")
-    container = any(key.casefold().startswith("microsoft.extensions.dependencyinjection/") for key in libraries)
-    if container != ("SharpLink.Hosting" in references):
+    packages = {key.partition("/")[0].casefold() for key in libraries}
+    if ("microsoft.extensions.dependencyinjection" in packages) != ("SharpLink.Hosting" in references):
         raise ValueError(f"{references}: only SharpLink.Hosting should restore the DI container")
+    optional = {name for name in packages if name.partition(".")[0] in {"sharppack", "zstdsharp"}}
+    required = {name for adapter in references for name in OPTIONAL_PACKAGES.get(adapter, ())}
+    if optional != required:
+        raise ValueError(f"{references}: expected optional dependencies {sorted(required)}, got {sorted(optional)}")
     for key, item in libraries.items():
-        if key.casefold().startswith(("microsoft.aspnetcore.", "microsoft.codeanalysis.", "zstdsharp.", "sharppack/")):
+        if key.casefold().startswith(("microsoft.aspnetcore.", "microsoft.codeanalysis.")):
             raise ValueError(f"Unexpected consumer dependency: {key}")
-        if any(Path(asset).name.casefold() == "sharplink.generator.dll" for asset in item.get("runtime", {})):
+        if any(Path(asset).name.casefold() == "sharplink.generator.dll" for group in ("runtime", "runtimeTargets")
+               for asset in item.get(group, {})):
             raise ValueError("Generator leaked into runtime assets")
+
+
+CASES = {
+    "Abstractions": ("SharpLink.Abstractions",),
+    "Runtime": ("SharpLink.Runtime",),
+    "Schema": ("SharpLink.Schema",),
+    "SharpPack": ("SharpLink.Serializer.SharpPack",),
+    "Zstd": ("SharpLink.Compression.Zstd",),
+    "Dynamic": ("SharpLink.DynamicClient",),
+    "Emit": ("SharpLink.DynamicClient.Emit",),
+    "Contracts": ("SharpLink.Sdk",),
+    "Application": ("SharpLink.Core",),
+    "ExplicitSdk": ("SharpLink.Core", "SharpLink.Sdk"),
+    "Hosted": ("SharpLink.Hosting",),
+    "Gateway": ("SharpLink.Interop.JsonRpc",),
+    "Quic": ("SharpLink.Transport.Quic",),
+}
 
 
 def run(feed, version, *, quic_only=False, frameworks=TARGETS):
@@ -100,9 +128,11 @@ def run(feed, version, *, quic_only=False, frameworks=TARGETS):
                 project.mkdir(parents=True)
                 items = "\n".join(f'    <PackageReference Include="{package}" Version="[{version}]" />'
                                   for package in references)
-                (project / "Consumer.csproj").write_text(PROJECT.format(
-                    framework=framework, references=items, case=name.upper()))
-                shutil.copyfile(ROOT / "eng/v5-consumers/Program.cs", project / "Program.cs")
+                generated = "SharpLink.Sdk" in closure(references)
+                (project / "Consumer.csproj").write_text(PROJECT_TEMPLATE.format(
+                    framework=framework, references=items, case=name.upper(), generators=int(generated)))
+                source = "Program.cs" if generated else "Standalone.cs"
+                shutil.copyfile(ROOT / "eng/v5-consumers" / source, project / "Program.cs")
                 if name == "Quic":
                     shutil.copyfile(ROOT / "experiments/SharpLink.Transport.Quic.Tests/TestCertificates.cs",
                                     project / "TestCertificates.cs")

@@ -26,11 +26,14 @@ class ConsumerTests(unittest.TestCase):
         self.feed.mkdir()
         self.cache = root / "cache"
         self.assets = {"libraries": {}, "targets": {self.framework: {}}}
+        self.project = {}
+        self.assets["project"] = {"frameworks": {self.framework: self.project}}
         self.targets = self.assets["targets"][self.framework]
         self.references = CONSUMERS["CASES"]["Application"]
         self.populate()
 
     def populate(self):
+        self.project["dependencies"] = dict.fromkeys(self.references, {"target": "Package"})
         for name in CONSUMERS["closure"](self.references):
             identity = f"{name}/{self.version}"
             path = self.cache / identity.lower()
@@ -48,10 +51,43 @@ class ConsumerTests(unittest.TestCase):
     def check(self):
         CONSUMERS["verify_assets"](self.assets, self.framework, self.references, self.version, self.feed, self.cache)
 
+    def test_every_library_is_the_only_reference_in_one_case(self):
+        cases = list(CONSUMERS["CASES"].values())
+        self.assertCountEqual(cases, [(name,) for name in CONSUMERS["DEPENDENCIES"]] +
+                              [("SharpLink.Core", "SharpLink.Sdk")])
+
+    def test_transitive_sdk_does_not_mask_the_wrong_entry_points(self):
+        self.check()
+        self.project["dependencies"]["SharpLink.Sdk"] = {"target": "Package"}
+        with self.assertRaisesRegex(ValueError, "direct references"):
+            self.check()
+        self.references = CONSUMERS["CASES"]["ExplicitSdk"]
+        self.check()
+        del self.project["dependencies"]["SharpLink.Sdk"]
+        with self.assertRaisesRegex(ValueError, "direct references"):
+            self.check()
+
+    def test_adapter_packages_require_only_their_own_optional_dependency(self):
+        sharp_pack = ("SharpPack/2.0.0", "SharpPack.Core/2.0.0", "SharpPack.Generator/2.0.0")
+        zstd = ("ZstdSharp.Port/0.9.1",)
+        for case, dependencies, other in (("SharpPack", sharp_pack, zstd), ("Zstd", zstd, sharp_pack)):
+            with self.subTest(case=case):
+                self.targets.clear()
+                self.references = CONSUMERS["CASES"][case]
+                self.populate()
+                with self.assertRaisesRegex(ValueError, "optional dependencies"):
+                    self.check()
+                self.targets.update(dict.fromkeys(dependencies, {"type": "package"}))
+                self.check()
+                self.targets.update(dict.fromkeys(other, {"type": "package"}))
+                with self.assertRaisesRegex(ValueError, "optional dependencies"):
+                    self.check()
+
     def test_app_does_not_gain_optional_dependencies_or_generator_runtime_assets(self):
         self.check()
         for package in ("SharpLink.Transport.Quic", "SharpLink.DynamicClient.Emit", "SharpLink.Compression.Zstd",
-                        "SharpLink.Interop.JsonRpc", "Microsoft.AspNetCore.Http", "ZstdSharp.Port",
+                        "SharpLink.Interop.JsonRpc", "Microsoft.AspNetCore.Http", "ZstdSharp.Port", "ZstdSharp.Other",
+                        "SharpPack", "SharpPack.Core", "SharpPack.Generator",
                         "Microsoft.Extensions.DependencyInjection"):
             with self.subTest(package=package):
                 key = f"{package}/{self.version}"
@@ -61,7 +97,8 @@ class ConsumerTests(unittest.TestCase):
                 del self.targets[key]
         app = self.targets[f"SharpLink.Core/{self.version}"]
         for extra in ({"type": "project"}, {"frameworkReferences": ["Microsoft.AspNetCore.App"]},
-                      {"runtime": {"lib/net10.0/SharpLink.Generator.dll": {}}}):
+                      {"runtime": {"lib/net10.0/SharpLink.Generator.dll": {}}},
+                      {"runtimeTargets": {"runtimes/win/lib/net10.0/SharpLink.Generator.dll": {}}}):
             with self.subTest(extra=extra), patch.dict(app, extra), self.assertRaises(ValueError):
                 self.check()
 
@@ -84,6 +121,7 @@ class ConsumerTests(unittest.TestCase):
 
     def test_sdk_only_rejects_application_or_runtime(self):
         self.references = CONSUMERS["CASES"]["Contracts"]
+        self.populate()
         del self.targets[f"SharpLink.Core/{self.version}"]
         with self.assertRaisesRegex(ValueError, "SharpLink.Runtime"):
             self.check()

@@ -83,6 +83,9 @@ def dependency_groups(metadata, name, section):
 def verify_dependencies(metadata, name, version):
     expected = dependencies_for_version(version)[name]
 
+    for item in metadata.findall("./{*}packageTypes/{*}packageType"):
+        if item.get("name", "").casefold() == "dotnettool":
+            raise ValueError(f"{name}: a regular library cannot declare DotnetTool")
     if metadata.findall("./{*}dependencies/{*}dependency"):
         raise ValueError(f"{name}: unexpected ungrouped dependency")
     for group in dependency_groups(metadata, name, "dependencies"):
@@ -111,12 +114,27 @@ def verify_dependencies(metadata, name, version):
                 raise ValueError(f"{name}/{group.get('targetFramework')}: expected Microsoft.AspNetCore.App")
 
 
-def verify_assets(name, entries, symbols):
+def verify_assets(name, entries, symbols, version=None):
     extensions = (".pdb",) if symbols else (".dll", ".xml")
     expected = [f"lib/{tfm}/{assembly}{extension}" for tfm in TARGETS
                 for assembly in assemblies(name) for extension in extensions]
-    actual = [item for item in entries if item.casefold().endswith((".dll", ".pdb", ".xml"))
-              and item.casefold().startswith(("lib/", "ref/", "runtimes/"))]
+    # A tool or compiler binary outside lib can be invisible in the restore
+    # graph. Only use today's analyzer list when inspecting current packages.
+    current = version is None or packages_for_version(version) == PACKAGES
+    if current and name == "SharpLink.Sdk" and not symbols:
+        source = Path(__file__).resolve().parents[1] / "src/SharpLink.Generator"
+        props = ET.parse(source / "SharpLink.Generator.AnalyzerDependencies.props")
+        analyzers = ["SharpLink.Generator"]
+        for item in props.findall(".//_SharpLinkAnalyzerDependencyName"):
+            analyzers.extend(item.attrib["Include"].split(";"))
+        expected.extend(f"analyzers/dotnet/cs/{assembly}.dll" for assembly in analyzers)
+    actual = []
+    for item in entries:
+        path = item.casefold()
+        if path.startswith(("lib/", "ref/", "runtimes/")) and path.endswith((".dll", ".pdb", ".xml")):
+            actual.append(item)
+        elif current and (path.endswith((".dll", ".exe", ".pdb")) or path.startswith("tools/")):
+            actual.append(item)
     if sorted(actual) != sorted(expected):
         raise ValueError(f"{name}: expected {expected}, got {actual}")
 
@@ -124,13 +142,13 @@ def verify_assets(name, entries, symbols):
 def verify_contents(directory, version):
     for name in packages_for_version(version):
         with ZipFile(directory / f"{name}.{version}.nupkg") as package:
-            verify_assets(name, package.namelist(), symbols=False)
+            verify_assets(name, package.namelist(), symbols=False, version=version)
             metadata = ET.fromstring(package.read(f"{name}.nuspec")).find("./{*}metadata")
             if metadata is None:
                 raise ValueError(f"{name}: missing nuspec metadata")
             verify_dependencies(metadata, name, version)
         with ZipFile(directory / f"{name}.{version}.snupkg") as symbols:
-            verify_assets(name, symbols.namelist(), symbols=True)
+            verify_assets(name, symbols.namelist(), symbols=True, version=version)
 
 
 def consumer_config(feed):
