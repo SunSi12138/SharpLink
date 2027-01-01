@@ -102,6 +102,91 @@ public sealed partial class NodeV5Tests
     }
 
     [Test]
+    [NotInParallel]
+    public async Task InterceptedWithdrawalPrecedesPhysicalCancellationAtSubmission()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        using var caller = new CancellationTokenSource();
+        using var clock = new PausedSubmissionClock(ct);
+        using var release = new ManualResetEventSlim();
+        var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var queued = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var incoming = new Pipe();
+        var outgoing = new Pipe(new PipeOptions(pauseWriterThreshold: 1, resumeWriterThreshold: 1));
+        await using var remote = new DrainPipe(outgoing, incoming);
+        await using var node = SharpLinkNode.CreateBuilder()
+            .Dial("wire", () => new DrainPipeFactory(new DrainPipe(incoming, outgoing)))
+            .AllowAnonymous("wire").ConfigureRuntime(builder => builder.UseTimeProvider(clock)).Build();
+        await node.ReplaceInterceptorsAsync([SharpLinkInterceptorRegistration.Around<int, IAsyncEnumerable<int>>(
+            async (value, context, next) => Forward(await next.InvokeAsync(value), context))], outbound: true);
+        var wire = new WirePeer(remote, ct);
+        await using var peer = await OpenBudgetPeerAsync(node, wire, ct);
+        var contract = node.ResolveContract(typeof(INodeV5Counter)).Contract;
+        var proxy = peer.CreateProxy<INodeV5Counter>();
+        var preparing = proxy.PrepareAsync(TimeSpan.FromSeconds(10), ct).AsTask();
+        await wire.GrantAsync(0, 1, contract, 0x1000001);
+        await preparing.WaitAsync(ct);
+
+        // Hold the writer on a Pong until the prepared stream is waiting on
+        // its request receipt. The next clock sample belongs to Prepare.
+        using var samples = new FailureSamples();
+        await wire.WriteAsync(14, 1, 1, [41]);
+        var first = await outgoing.Reader.ReadAtLeastAsync(17, ct);
+        await using var output = proxy.Service.Count(1, caller.Token).GetAsyncEnumerator();
+        var pending = output.MoveNextAsync().AsTask();
+        var budget = await queued.Task.WaitAsync(ct);
+        // Register last so CancelAsync pauses before it notifies the physical
+        // call. The budget's independent wait token must still end the pull.
+        using var callback = budget.Register(() =>
+        {
+            blocked.TrySetResult();
+            release.Wait(ct);
+        });
+        clock.Arm();
+        outgoing.Reader.AdvanceTo(first.Buffer.End);
+        try
+        {
+            await clock.Entered.Task.WaitAsync(ct);
+            caller.Cancel();
+            await blocked.Task.WaitAsync(ct);
+            await ExpectAsync<OperationCanceledException>(() => pending.WaitAsync(ct),
+                error => error.CancellationToken == caller.Token);
+            clock.Resume();
+            await ended.Task.WaitAsync(ct);
+            var attempt = samples.Attempts.Single();
+            Check(Equals(attempt.GetTagItem("rpc.stage"), "unsent") &&
+                Equals(attempt.GetTagItem("rpc.outcome"), "cancelled"),
+                "The writer classified a withdrawn stream as a failed delivery.");
+            CheckFailureEvent(attempt, SharpLinkErrorCode.Cancelled, "Queue", "caller", false, submitted: false);
+            CheckFailureEvent(samples.Calls.Single(), SharpLinkErrorCode.Cancelled, "Queue", "caller", false, submitted: false);
+        }
+        finally
+        {
+            release.Set();
+            clock.Resume();
+        }
+
+        // No Request, Credit or Cancel should precede the next control reply.
+        await wire.WriteAsync(14, 1, 2, [42]);
+        (await wire.ReadAsync(15, 1, 2)).End([42]);
+        var accepted = proxy.Service.Add(41, ct).AsTask();
+        await wire.ReadAsync(4, 0, 1);
+        await wire.WriteAsync(5, 0, 1, [.. new byte[8], .. I32(42)]);
+        Check(await accepted.WaitAsync(ct) == 42 && peer.IsActive, "The withdrawn stream consumed a request ID.");
+
+        async IAsyncEnumerable<int> Forward(IAsyncEnumerable<int> source, SharpLinkUnaryCallContext context)
+        {
+            await using var reader = source.GetAsyncEnumerator(context.CancellationToken);
+            var read = reader.MoveNextAsync();
+            queued.TrySetResult(context.CancellationToken);
+            try { if (await read) yield return reader.Current; }
+            finally { ended.TrySetResult(); }
+        }
+    }
+
+    [Test]
     public async Task RecheckTargetAfterTheSubmissionClockResumes()
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
