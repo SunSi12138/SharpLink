@@ -341,7 +341,17 @@ public sealed partial class NodeV5Tests
     }
 
     [Test]
-    public async Task SingleSlotSurvivesDisconnectUntilAnActiveItemDecoderExits()
+    public Task SingleSlotSurvivesDisconnectUntilAnActiveItemDecoderExits()
+        => CheckPausedDecoderTerminalAsync(cancelFirst: null);
+
+    [Test]
+    [NotInParallel]
+    [Arguments(true)]
+    [Arguments(false)]
+    public Task PausedItemDecoderKeepsTheFirstOfCancellationAndDisconnect(bool cancelFirst)
+        => CheckPausedDecoderTerminalAsync(cancelFirst);
+
+    private static async Task CheckPausedDecoderTerminalAsync(bool? cancelFirst)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = guard.Token;
@@ -356,19 +366,36 @@ public sealed partial class NodeV5Tests
             .UseRuntimeContext(runtime).UseLimits(new() { MaxPayloadBytes = 4096, ReceiveBytes = 4096 }).Build();
         await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
         var peer = await client.OpenSessionAsync("hub", ct);
-        await using var output = peer.GetProxy<ICompressionService>().DownloadBytesAsync(1, 2048).GetAsyncEnumerator(ct);
+        using var caller = new CancellationTokenSource();
+        using var samples = cancelFirst.HasValue ? new FailureSamples() : null;
+        await using var output = peer.GetProxy<ICompressionService>().DownloadBytesAsync(1, 2048)
+            .GetAsyncEnumerator(cancelFirst.HasValue ? caller.Token : ct);
         var pending = output.MoveNextAsync().AsTask();
         try
         {
             await decoder.Entered.Task.WaitAsync(ct);
+            // Let both signals arrive before the item reader resumes. Completion
+            // includes the disconnect notification for every outstanding call.
+            if (cancelFirst == true) caller.Cancel();
             peer.Abort();
             await peer.Completion.WaitAsync(ct);
+            if (cancelFirst == false) caller.Cancel();
             Check(peer.ReservedStreamBytes == 4096 &&
                 client.CompressionSnapshot is { ActiveDecoders: 1, CompressedBytes: > 0, ExpandedBytes: > 0 },
                 "Disconnect released the item while it was being decoded.");
         }
         finally { decoder.Release.TrySetResult(); }
-        await ExpectAsync<RpcDeliveryException>(() => pending.WaitAsync(ct), e => e.OutcomeUnknown);
+        if (cancelFirst == true)
+            await ExpectAsync<OperationCanceledException>(() => pending.WaitAsync(ct), e => e.CancellationToken == caller.Token);
+        else
+            await ExpectAsync<RpcDeliveryException>(() => pending.WaitAsync(ct), e => e.OutcomeUnknown);
+        if (samples != null)
+        {
+            var code = cancelFirst == true ? SharpLinkErrorCode.Cancelled : SharpLinkErrorCode.Unavailable;
+            var source = cancelFirst == true ? "caller" : "transport";
+            CheckFailureEvent(samples.Calls.Single(), code, "Stream", source, true);
+            CheckFailureEvent(samples.Attempts.Single(), code, "Stream", source, true);
+        }
         Check(peer.ReservedStreamBytes == 0 && client.CompressionSnapshot == default,
             "The decoder failed to return its reservations after disconnect.");
     }
