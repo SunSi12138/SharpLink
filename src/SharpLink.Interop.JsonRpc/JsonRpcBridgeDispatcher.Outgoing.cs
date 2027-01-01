@@ -31,7 +31,7 @@ public sealed partial class JsonRpcBridgeDispatcher
             private readonly Lock _gate = new();
             private readonly TaskCompletionSource _accepted = new(TaskCreationOptions.RunContinuationsAsynchronously);
             private readonly CancellationTokenSource _finished = new();
-            private Task? _production;
+            private Task? _production, _stopping;
             private Callback? _pending;
             private long _ordinal;
             private string _name = "";
@@ -121,7 +121,18 @@ public sealed partial class JsonRpcBridgeDispatcher
                                 field.TypeIndex, w);
                             if (w.BytesCommitted + w.BytesPending - start > _limits.ItemBytes) throw Limit();
                         });
-                        await _session.SendAsync(frame, token).ConfigureAwait(false);
+                        // Stop and protocol faults can arrive while this item waits for the writer.
+                        var published = false;
+                        await _session.SendAsync(default, token, () =>
+                        {
+                            lock (_gate)
+                            {
+                                if (_terminal || producer.Closed) return default;
+                                published = true;
+                                return frame;
+                            }
+                        }).ConfigureAwait(false);
+                        if (!published) return;
                         sequence++;
                     }
                     await _session.SendAsync(default, token, () =>
@@ -183,10 +194,12 @@ public sealed partial class JsonRpcBridgeDispatcher
                     }
                     catch (Exception error) when (error is SharpLinkException or SemaphoreFullException)
                     {
-                        // A credit queued behind another write must observe the fault
-                        // before cancellation joins the same writer queue.
+                        // Fence queued writes and preserve the original failure before stopping
+                        // uploads. The cancellation frame may itself be blocked on the writer.
+                        _terminal = true;
                         Output?.Close(discard: false);
                         pending.Reply.TrySetException(error is SharpLinkException ? error : Invalid());
+                        _stopping = StopAsync(_finished);
                     }
                 }
                 if (stop is not null) _ = StopAsync(stop.Stop);
@@ -231,7 +244,7 @@ public sealed partial class JsonRpcBridgeDispatcher
             {
                 try
                 {
-                    await StopAsync(_finished).ConfigureAwait(false);
+                    await (_stopping ?? StopAsync(_finished)).ConfigureAwait(false);
                     if (_production is not null) await _production.ConfigureAwait(false);
                 }
                 finally

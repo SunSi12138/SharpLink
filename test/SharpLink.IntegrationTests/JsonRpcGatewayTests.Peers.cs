@@ -188,7 +188,7 @@ public sealed partial class JsonRpcGatewayTests
             bool cancelledFirst = first.TryGetProperty("method", out _);
             output.CheckCancel(cancelledFirst ? first : second);
             Check(Error(cancelledFirst ? second : first) == -32601);
-            await PeerFailureAsync(stream.MoveNextAsync().AsTask(), SharpLinkErrorCode.ResourceExhausted, ct);
+            await PeerFailureAsync(stream.MoveNextAsync().AsTask(), SharpLinkErrorCode.InvalidArgument, ct);
         }
 
         ReverseOutput abandoned;
@@ -342,7 +342,7 @@ public sealed partial class JsonRpcGatewayTests
             }
             finally { resume.TrySetResult(); }
             await blocked.WaitAsync(token);
-            await PeerFailureAsync(next, SharpLinkErrorCode.ResourceExhausted, token);
+            await PeerFailureAsync(next, SharpLinkErrorCode.InvalidArgument, token);
             return null;
         }
     }

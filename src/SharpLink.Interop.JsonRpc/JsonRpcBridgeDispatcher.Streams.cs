@@ -200,7 +200,8 @@ public sealed partial class JsonRpcBridgeDispatcher
                     }
                     if (method != "$/stream/item" || !parameters.TryGetProperty("data", out var data))
                         throw Invalid();
-                    if (_credit <= 0) throw slot == "$out" ? Limit() : Invalid();
+                    // Spending ungranted credit is a protocol error in either direction.
+                    if (_credit <= 0) throw Invalid();
                     if (!nullable && data.ValueKind == JsonValueKind.Null)
                         throw slot == "$out" ? UnexpectedNullResponse() : Invalid();
                     RequireNumber(parameters, "seq", Count);
