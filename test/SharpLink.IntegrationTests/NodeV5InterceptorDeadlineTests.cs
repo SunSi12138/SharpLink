@@ -328,4 +328,97 @@ public sealed partial class NodeV5Tests
         Check(source.Reads == (blockMove ? 1 : 2) && source.Disposals == 1 && stream.Current == 41,
             "The late item escaped or the reader was accessed more than once per item.");
     }
+
+    private sealed class DelayedReplacementOpening(bool blockFactory, ManualResetEventSlim resume, CancellationToken guard)
+        : IAsyncEnumerable<int>, IAsyncEnumerator<int>
+    {
+        internal readonly TaskCompletionSource<CancellationToken> Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal int Factories, Moves, Disposals;
+
+        internal ValueTask<IAsyncEnumerable<int>> Open(int value, SharpLinkUnaryCallContext context,
+            SharpLinkUnaryNext<int, IAsyncEnumerable<int>> next)
+        {
+            if (!blockFactory) Pause(context.CancellationToken);
+            return new(this);
+        }
+
+        public IAsyncEnumerator<int> GetAsyncEnumerator(CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref Factories);
+            if (blockFactory) Pause(cancellationToken);
+            return this;
+        }
+
+        private void Pause(CancellationToken token)
+        {
+            Entered.TrySetResult(token);
+            resume.Wait(guard);
+        }
+
+        public int Current => 42;
+
+        public ValueTask<bool> MoveNextAsync()
+        {
+            Interlocked.Increment(ref Moves);
+            return new(true);
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            Interlocked.Increment(ref Disposals);
+            throw new InvalidOperationException("Late replacement cleanup failed.");
+        }
+    }
+
+    [Test]
+    [Arguments(false, false)]
+    [Arguments(false, true)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public async Task LateReplacementOpeningCannotStartNewWork(bool blockFactory, bool cancel)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var caller = new CancellationTokenSource();
+        using var resume = new ManualResetEventSlim();
+        var ct = guard.Token;
+        var source = new DelayedReplacementOpening(blockFactory, resume, ct);
+        var clock = new ManualTimeProvider();
+        var limit = TimeSpan.FromMilliseconds(100);
+        var pipe = "n5-intercept-opening-" + Guid.NewGuid().ToString("N");
+        await using var server = SharpLinkNode.CreateBuilder().ListenPipe("api", pipe).AllowAnonymous("api").Build();
+        await using var client = SharpLinkNode.CreateBuilder().DialPipe("hub", pipe).AllowAnonymous("hub")
+            .ConfigureRuntime(b => b.UseTimeProvider(clock)).UseLimits(new() { CallTimeout = limit }).Build();
+        await client.ReplaceInterceptorsAsync([
+            SharpLinkInterceptorRegistration.Around<int, IAsyncEnumerable<int>>(source.Open),
+            SharpLinkInterceptorRegistration.ResponseMessages<int>(static (item, _) => item)
+        ], outbound: true);
+        await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
+        var proxy = (await client.ConnectAsync("hub", ct)).GetProxy<INodeV5Counter>();
+        await using var stream = proxy.Count(2, caller.Token).GetAsyncEnumerator();
+        ChangeReceipt change;
+        try
+        {
+            var read = Task.Run(async () => await stream.MoveNextAsync());
+            var token = await source.Entered.Task.WaitAsync(ct);
+            Check(!read.IsCompleted && !token.IsCancellationRequested, "The opening stopped before cancellation.");
+            if (cancel)
+            {
+                await caller.CancelAsync();
+                await ExpectAsync<OperationCanceledException>(() => read.WaitAsync(ct), e => e.CancellationToken == caller.Token);
+            }
+            else
+            {
+                clock.Advance(limit);
+                await ExpectAsync<SharpLinkException>(() => read.WaitAsync(ct), e => e.Code == SharpLinkErrorCode.DeadlineExceeded);
+            }
+            await stream.DisposeAsync().AsTask().WaitAsync(ct);
+            change = await client.ReplaceInterceptorsAsync([], outbound: true);
+            Check(token.IsCancellationRequested && source.Disposals == 0 && change.Retirement.RemainingStreams == 1,
+                "The blocked opening lost its lease or overlapped disposal.");
+        }
+        finally { resume.Set(); }
+        await change.Retirement.WaitAsync(ct);
+        Check(source.Factories == (blockFactory ? 1 : 0) && source.Moves == 0 && source.Disposals == source.Factories,
+            "The cancelled opening started new work or failed to release the acquired reader exactly once.");
+    }
 }
