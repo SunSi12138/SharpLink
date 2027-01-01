@@ -85,28 +85,50 @@ def parse(log, peer, child, rid):
     return dict(peer=parent_tag, child=child_tag, vectors=rows)
 
 
-def exchange(binaries, rid):
-    results = []
+def diagnostic(value):
+    # TimeoutExpired may carry bytes even in text mode.
+    return value.decode("utf-8", "replace") if isinstance(value, bytes) else value or ""
+
+
+def exchange(binaries, rid, results=None):
+    if results is None:
+        results = []
+    reference = None
+    failures = []
     for peer in TARGETS:
         for child in TARGETS:
             for mode in ("jit", "nativeaot"):
                 command = [binaries[peer, "peer"], peer, "jit", binaries[child, mode], child, mode]
-                log = subprocess.check_output(command, text=True, encoding="utf-8", timeout=70)
-                row = parse(log, peer, child, rid)
-                if results:
+                row = dict(peerFramework=peer, childFramework=child, staticRuntime=mode, status="failed")
+                results.append(row)
+                stdout = stderr = ""
+                try:
+                    process = subprocess.run(command, text=True, encoding="utf-8", timeout=70,
+                                             capture_output=True, check=True)
+                    stdout, stderr = process.stdout, process.stderr
+                    row.update(parse(stdout, peer, child, rid))
+                    if reference is None:
+                        reference = row["vectors"]
                     for name, vector in row["vectors"].items():
-                        if vector != results[0]["vectors"][name]:
-                            raise ValueError(f"Wire drift in {name} for {peer} vs {child} {mode}: {vector}")
-                results.append(dict(staticRuntime=mode, **row))
+                        if vector != reference[name]:
+                            raise ValueError(f"Wire drift in {name}: {vector}")
+                    row["status"] = "passed"
+                except (subprocess.SubprocessError, OSError, ValueError) as error:
+                    row.update(error=str(error), stdout=diagnostic(getattr(error, "output", stdout)),
+                               stderr=diagnostic(getattr(error, "stderr", stderr)))
+                    failures.append(f"{peer} vs {child} {mode}: {error}")
+    if failures:
+        raise ValueError("\n".join(failures))
     return results
 
 
-def verify(feed, output):
+def collect(feed, evidence):
     rid = TRIM["native_rid"]()
     version = json.loads((ENG / "release-versions.json").read_text())["release"]
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ENG, text=True).strip()
-    feed = feed.resolve(strict=True)
     packages = {}
+    evidence.update(commit=commit, rid=rid, packages=packages)
+    feed = feed.resolve(strict=True)
     for name in sorted(CONSUMER["closure"](PEER + STATIC)):
         path = feed / f"{name}.{version}.nupkg"
         if MATRIX["METADATA"](path, name) != (name, version, commit):
@@ -119,15 +141,25 @@ def verify(feed, output):
         env = {**os.environ, "NUGET_PACKAGES": str(root / "packages")}
         binaries = {(framework, role): publish(root, framework, role, rid, feed, version, env)
                     for framework in TARGETS for role in ("peer", "jit", "nativeaot")}
-        results = exchange(binaries, rid)
+        exchange(binaries, rid, evidence["results"])
     if any(hashlib.sha256((feed / name).read_bytes()).hexdigest() != digest for name, digest in packages.items()):
         raise ValueError("The package batch changed during execution")
-    evidence = dict(commit=commit, rid=rid, packages=packages, peerBackends=["interpreted", "emit"], results=results)
+
+
+def verify(feed, output):
+    evidence = dict(status="failed", peerBackends=["interpreted", "emit"], results=[])
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("x", encoding="utf-8") as file:
-        json.dump(evidence, file, indent=2)
-        file.write("\n")
-    print(f"Verified {len(results)} exchanges of {len(KINDS)} codec vectors on {rid}: {output}")
+        try:
+            collect(feed, evidence)
+            evidence["status"] = "passed"
+        except Exception as error:
+            evidence["error"] = str(error)
+            raise
+        finally:
+            json.dump(evidence, file, indent=2)
+            file.write("\n")
+    print(f"Verified {len(evidence['results'])} exchanges of {len(KINDS)} codec vectors on {evidence['rid']}: {output}")
 
 
 if __name__ == "__main__":

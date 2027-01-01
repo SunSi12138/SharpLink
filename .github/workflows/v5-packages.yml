@@ -199,6 +199,7 @@ jobs:
           python3 -B -m unittest eng.tests.test_verify_v5_codecs
           python3 -B eng/verify-v5-codecs.py artifacts/nuget --output artifacts/codecs.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
         with:
           name: v5-codecs-${{ matrix.os }}
           path: artifacts/codecs.json

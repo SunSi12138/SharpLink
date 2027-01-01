@@ -1,8 +1,11 @@
 """Negative controls for the packaged RFC-518 exchange."""
 
+import json
 from pathlib import Path
 import runpy
+import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -41,13 +44,55 @@ class CodecTests(unittest.TestCase):
             client, peer, runtime, server, child, mode = command
             self.assertEqual((client, runtime, server), ((peer, "peer"), "jit", (child, mode)))
             calls.append((peer, child, mode))
-            return self.transcript(peer, child)
+            return subprocess.CompletedProcess(command, 0, self.transcript(peer, child), "")
 
-        with patch("subprocess.check_output", side_effect=output):
+        with patch("subprocess.run", side_effect=output):
             rows = CODECS["exchange"](binaries, "linux-x64")
         self.assertCountEqual(calls, expected)
         self.assertEqual(len(rows), len(expected))
-        logs = [self.transcript(peer, child) for peer, child, _ in calls]
-        logs[-1] = logs[-1][:-2] + "FF"
-        with patch("subprocess.check_output", side_effect=logs), self.assertRaisesRegex(ValueError, "Wire drift"):
+        self.assertTrue(all(row["status"] == "passed" for row in rows))
+        logs = [subprocess.CompletedProcess([], 0, self.transcript(peer, child), "") for peer, child, _ in calls]
+        logs[-1].stdout = logs[-1].stdout[:-2] + "FF"
+        with patch("subprocess.run", side_effect=logs), self.assertRaisesRegex(ValueError, "Wire drift"):
             CODECS["exchange"](binaries, "linux-x64")
+
+    def test_failed_exchanges_keep_diagnostics_and_later_rows_without_passing(self):
+        binaries = {(tfm, role): (tfm, role) for tfm in CODECS["TARGETS"] for role in ("peer", "jit", "nativeaot")}
+
+        def collect(feed, evidence):
+            CODECS["exchange"](binaries, "linux-x64", evidence["results"])
+
+        def run(command, **_):
+            _, peer, _, _, child, mode = command
+            if (peer, child, mode) == ("net10.0", "net10.0", "jit"):
+                raise subprocess.CalledProcessError(42, command, output="partial", stderr="codec exception")
+            if (peer, child, mode) == ("net10.0", "net11.0", "nativeaot"):
+                raise subprocess.TimeoutExpired(command, 70, output=b"before timeout", stderr=b"timeout log")
+            if (peer, child, mode) == ("net11.0", "net10.0", "jit"):
+                return subprocess.CompletedProcess(command, 0, "invalid", "bad transcript")
+            return subprocess.CompletedProcess(command, 0, self.transcript(peer, child), "")
+
+        with tempfile.TemporaryDirectory() as temporary, patch("subprocess.run", side_effect=run), \
+                patch.dict(CODECS["verify"].__globals__, collect=collect):
+            output = Path(temporary) / "codecs.json"
+            with self.assertRaisesRegex(ValueError, "42"):
+                CODECS["verify"](Path(temporary), output)
+            evidence = json.loads(output.read_text())
+        self.assertEqual(evidence["status"], "failed")
+        rows = evidence["results"]
+        self.assertEqual(len(rows), 8)
+        self.assertEqual([(row["stdout"], row["stderr"]) for row in rows if row["status"] == "failed"],
+                         [("partial", "codec exception"), ("before timeout", "timeout log"), ("invalid", "bad transcript")])
+        self.assertEqual(rows[-1]["status"], "passed")
+        self.assertEqual(len(rows[-1]["vectors"]), 23)
+
+    def test_missing_feed_returns_nonzero_and_saves_failure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "codecs.json"
+            process = subprocess.run([sys.executable, "-B", ENG / "verify-v5-codecs.py",
+                                      Path(temporary) / "missing", "--output", output], capture_output=True)
+            self.assertNotEqual(process.returncode, 0)
+            evidence = json.loads(output.read_text())
+        self.assertEqual(evidence["status"], "failed")
+        self.assertTrue(evidence["error"])
+        self.assertEqual(evidence["results"], [])

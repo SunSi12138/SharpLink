@@ -9,6 +9,8 @@ public partial class IntegrationBehaviorTests
         var start = new ProcessStartInfo(native ?? "dotnet");
         if (native == null)
             start.ArgumentList.Add(Path.Combine(BuildPaths.Output("SharpLink.AotSmoke"), "SharpLink.AotSmoke.dll"));
+        else
+            start.ArgumentList.Add("--require-nativeaot");
 
         await CodecVectorExchange.RunAsync(CachedSchema(SchemaManifest()), start, CodecVectorChecks.EnvironmentTag);
     }
