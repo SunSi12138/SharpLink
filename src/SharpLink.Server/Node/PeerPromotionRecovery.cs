@@ -198,7 +198,7 @@ public sealed partial class PeerSession
         catch (SharpLinkException error)
         {
             var rejected = new PeerFrame(PeerOp.Control, Remote, 0, Envelope(13, PeerFrame.Result(error)));
-            await rejected.FlushAsync(_transport.Output, token).ConfigureAwait(false);
+            await RejectHandshakeAsync(rejected, token).ConfigureAwait(false);
             throw;
         }
         _checkedLocal.Add(item);

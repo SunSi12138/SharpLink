@@ -32,6 +32,35 @@ public sealed partial class PeerSession
         await exchange.AcceptAsync(new PeerFrame(PeerOp.Control, _origin, 0, Envelope(3, []))).ConfigureAwait(false);
     }
 
+    // After rejecting a request there is no further protocol work. The
+    // opposite reader may itself be blocked on flushing its last reply.
+    private async ValueTask RejectHandshakeAsync(PeerFrame response, CancellationToken token)
+    {
+        try
+        {
+            var send = response.FlushAsync(_transport.Output, token);
+            if (send.IsCompleted)
+            {
+                await send.ConfigureAwait(false);
+                return;
+            }
+            var writing = send.AsTask();
+            // Drain at most one crossed frame. Do not dispatch it or wait for
+            // the remote endpoint to send anything once our reply is flushed.
+            var reading = PeerFrame.ReadAsync(_transport.Input, _maxPayload, token).AsTask();
+            if (await Task.WhenAny(writing, reading).ConfigureAwait(false) == writing && !reading.IsCompleted)
+                _transport.Input.CancelPendingRead();
+            try { await reading.ConfigureAwait(false); }
+            catch (Exception) { /* The handshake has already failed. */ }
+            await writing.ConfigureAwait(false);
+        }
+        catch (IOException) when (!token.IsCancellationRequested)
+        {
+            // Concurrent rejection can close the pipe as our flush completes.
+            // Keep the original local rejection, even if delivery failed.
+        }
+    }
+
     // One reader and at most one request per direction. Neither the binding
     // transaction numbers nor the recovery receipts are globally unique.
     private sealed class RequiredExchange(PeerSession peer, CancellationToken token)
@@ -77,7 +106,7 @@ public sealed partial class PeerSession
             try { PeerFrame.ReadResult(reply.Body, out _); }
             catch (SharpLinkException)
             {
-                await reply.FlushAsync(peer._transport.Output, token).ConfigureAwait(false);
+                await peer.RejectHandshakeAsync(reply, token).ConfigureAwait(false);
                 throw;
             }
             return reply;
