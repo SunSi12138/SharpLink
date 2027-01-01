@@ -16,18 +16,46 @@ public sealed partial class JsonRpcGatewayTests
     [Arguments("ServerStreaming", "cancelled")]
     [Arguments("OneWay", "ok")]
     public Task MountedNodeReportsOneInboundCallAtTheGatewayTerminal(string kind, string outcome)
-        => CheckMountedTerminalAsync(kind, outcome, failingNotification: false);
+        => CheckMountedTerminalAsync(kind, outcome);
 
     [Test]
     public Task MountedNodeTracesNotificationFailuresWithoutReadingDetailedMessages()
-        => CheckMountedTerminalAsync("Unary", "error", failingNotification: true);
+        => CheckMountedTerminalAsync("Unary", "error", new UnreadableMessageException(), notification: true);
+
+    [Test]
+    public Task MountedNodeKeepsTheRequestIdAndFailureWhenDetailedMessageThrows()
+        => CheckMountedTerminalAsync("Unary", "error", new UnreadableMessageException());
+
+    [Test]
+    public void DetailedGatewayErrorUsesTheSameMessageItCheckedAndKeepsTheDetailCode()
+    {
+        var failure = new ChangingMessageException();
+        var mapped = JsonRpcWire.Failure(failure, detailed: true);
+        Check(mapped.Code == failure.Code && mapped.DetailCode == failure.DetailCode);
+        Check(mapped.Message == "first" && failure.Reads == 1);
+    }
+
+    private sealed class ChangingMessageException() : SharpLinkException(SharpLinkErrorCode.InvalidArgument, 42, "invalid")
+    {
+        internal int Reads;
+        public override string Message => ++Reads == 1 ? "first" : new string('x', 1025);
+    }
 
     private sealed class UnreadableMessageException : Exception
     {
-        public override string Message => throw new InvalidOperationException("Message must not be read.");
+        internal int Reads;
+        public override string Message
+        {
+            get
+            {
+                ++Reads;
+                throw new InvalidOperationException("Message is unavailable.");
+            }
+        }
     }
 
-    private static async Task CheckMountedTerminalAsync(string kind, string outcome, bool failingNotification)
+    private static async Task CheckMountedTerminalAsync(string kind, string outcome,
+        UnreadableMessageException? failure = null, bool notification = false)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = guard.Token;
@@ -38,7 +66,7 @@ public sealed partial class JsonRpcGatewayTests
         await node.StartAsync(ct);
         await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions
         {
-            EnableDetailedErrors = failingNotification
+            EnableDetailedErrors = failure is not null
         });
         gateway.RegisterService(registration, "json");
         var first = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -77,12 +105,20 @@ public sealed partial class JsonRpcGatewayTests
         await NegotiateOutputAsync(session, ct);
         try
         {
-            if (failingNotification)
+            if (failure is not null)
             {
-                var pending = Dispatch(Label.Replace("\"id\":2,", "", StringComparison.Ordinal));
+                var pending = Dispatch(notification ? Label.Replace("\"id\":2,", "", StringComparison.Ordinal) : Label);
                 await service.Started.Task.WaitAsync(ct);
-                held.SetException(new UnreadableMessageException());
-                Check(await pending.WaitAsync(ct) is null && service.LabelCalls == 1);
+                held.SetException(failure);
+                var response = await pending.WaitAsync(ct);
+                Check(service.LabelCalls == 1);
+                if (notification) Check(response is null && failure.Reads == 0);
+                else
+                {
+                    var reply = Parse(response!);
+                    Check(reply.GetProperty("id").GetInt32() == 2 && Error(reply) == -32603);
+                    Check(reply.GetProperty("error").GetProperty("message").ValueEquals("Internal") && failure.Reads == 1);
+                }
             }
             else if (kind == "OneWay")
                 Check(await Dispatch(Notify) is null && service.Observed == 35);

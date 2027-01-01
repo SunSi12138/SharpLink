@@ -202,6 +202,8 @@ public sealed partial class JsonRpcGatewayTests
             Check(call.Map(failure, false).Code == SharpLinkErrorCode.DeadlineExceeded);
             Check(!call.Token.IsCancellationRequested && !identity.IsExpired() &&
                 !snapshot.LocalRpcDeadline.IsExpired(TimeProvider.System));
+            call.Cancel();
+            Check(call.Map(failure, false).Code == SharpLinkErrorCode.DeadlineExceeded);
         }
         Check(admission.ActivePermits == 0);
     }

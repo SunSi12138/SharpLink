@@ -112,6 +112,33 @@ public sealed partial class JsonRpcGatewayTests
     }
 
     [Test]
+    [Arguments("request", -32001)]
+    [Arguments("transport", -32001)]
+    [Arguments("deadline", -32002)]
+    [Arguments("credential", -32006)]
+    [Arguments("clock", -32006)]
+    public void V5GatewayMapsTheFirstCauseWhenCredentialsExpireBeforeTheContinuation(string cause, int expected)
+    {
+        // Model the continuation after expiry. Only the two timer cases publish
+        // a timeout, and only the credential timer was set by the identity.
+        var identity = new SharpLinkAuthenticationContext("alice", expiresAt: DateTimeOffset.UnixEpoch);
+        var budget = cause is "deadline" or "credential" ? TimeSpan.Zero : TimeSpan.FromHours(1);
+        var snapshot = new SharpLinkCallContextSnapshot("peer", identity,
+            RpcDeadline.Create(budget, TimeProvider.System), TimeProvider.System);
+        using var transport = new CancellationTokenSource();
+        using var call = new JsonRpcBridgeDispatcher.Call(snapshot, budget, transport.Token,
+            expiresFirst: cause != "deadline");
+        if (cause == "request") call.Cancel();
+        if (cause == "transport") transport.Cancel();
+        Check(call.Token.IsCancellationRequested == (cause != "clock"));
+        var failure = new OperationCanceledException(call.Token);
+        Check(JsonRpcErrorCodeMapper.ToJsonRpcCode(call.Map(failure, false).Code) == expected);
+        // Admission can report its own deadline after waking up to a cancelled caller.
+        var admission = new SharpLinkException(SharpLinkErrorCode.DeadlineExceeded, "Admission expired.");
+        Check(JsonRpcErrorCodeMapper.ToJsonRpcCode(call.Map(admission, false).Code) == expected);
+    }
+
+    [Test]
     public async Task V5HealthIncludesJsonExpansionButExcludesNotifications()
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
