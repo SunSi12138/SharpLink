@@ -215,8 +215,10 @@ public sealed partial class PeerSession
 
     private Exception Classify(Exception error, PeerCall call, BoundRoutes binding, CancellationToken token)
     {
-        if (error is OperationCanceledException && !token.IsCancellationRequested)
+        if (error is OperationCanceledException cancelled)
         {
+            if (token.IsCancellationRequested && !call.TimedOut)
+                return cancelled.CancellationToken == token ? cancelled : new OperationCanceledException(token);
             if (call.Result.Task.Exception?.InnerException is { } failure) error = failure;
             else if (call.TimedOut) error = Deadline();
             else if (_closed.IsCancellationRequested) error = call.Disconnected(error);
@@ -249,7 +251,7 @@ public sealed partial class PeerSession
                 producer = UploadAsync(call, streams);
                 if (method.Kind == RpcMethodKind.OneWay)
                 {
-                    await producer.WaitAsync(call.Token).ConfigureAwait(false);
+                    await producer.WaitAsync(call.WaitToken).ConfigureAwait(false);
                     completed = true;
                     return default;
                 }
@@ -289,7 +291,7 @@ public sealed partial class PeerSession
         Exception? failure = null;
         try
         {
-            using var watch = owner.Observe(call.Token,
+            using var watch = owner.Observe(call.WaitToken,
                 () => Classify(new OperationCanceledException(call.Token), call, routes.Binding, token));
             await using var reader = call.ReadStream(0, codec, method.ResponseNullable, token).GetAsyncEnumerator(token);
             var started = false;

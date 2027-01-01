@@ -40,7 +40,7 @@ internal sealed class PeerOutput<T>(Func<IOutputLifetime, IAsyncEnumerable<T>> c
         public CancellationTokenRegistration ObserveBudget(InterceptorBudget budget)
         {
             _budget = budget;
-            return Observe(budget.Token, budget.Failure);
+            return Observe(budget.WaitToken, budget.Failure);
         }
 
         public CancellationTokenRegistration Observe(CancellationToken token, Func<Exception> classify) =>

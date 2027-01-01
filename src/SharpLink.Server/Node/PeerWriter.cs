@@ -19,13 +19,39 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
     // large frame behind submitted work in the same physical flush.
     private const int BatchFrames = 16;
     private const int BatchBytes = 4096;
+    // A stream producer can be suspended between two items. Keep its hold
+    // until it stops enqueueing, plus one for every accepted physical write.
+    // Only the producer awaits the result, once, before any terminal frame.
+    internal sealed class ItemWindow() : TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+    {
+        private int _remaining = 1;
+        private Exception? _failure;
+
+        internal void AddItem() => Interlocked.Increment(ref _remaining);
+
+        internal void Release(Exception? error = null)
+        {
+            if (error != null) Interlocked.CompareExchange(ref _failure, error, null);
+            if (Interlocked.Decrement(ref _remaining) != 0) return;
+            if (_failure == null) TrySetResult();
+            else TrySetException(_failure);
+        }
+
+        internal Task Finish()
+        {
+            Release();
+            return Task;
+        }
+    }
+
     private sealed record Work(PeerFrame Frame, TaskCompletionSource Completion, long Started, CancellationToken Withdraw,
         RpcDeadline? Deadline, RouteSelection? Selection, NodeTelemetry.Scope? Attempt, IRequestSubmission? Submission)
     {
         internal void Fail(Exception error)
         {
             Frame.Tail?.Dispose();
-            Completion.TrySetException(error);
+            if (Completion is ItemWindow window) window.Release(error);
+            else Completion.TrySetException(error);
             Submission?.WriteFailed(error);
         }
     }
@@ -40,6 +66,18 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
     internal Task Send(PeerFrame frame, CancellationToken withdraw = default, RpcDeadline? deadline = null,
         RouteSelection? selection = null, NodeTelemetry.Scope? attempt = null, IRequestSubmission? submission = null)
     {
+        return Enqueue(frame, withdraw, deadline, selection, attempt, submission, null);
+    }
+
+    internal void SendItem(PeerFrame frame, ItemWindow window)
+    {
+        if (frame.Kind != PeerOp.Item) throw new ArgumentException("Expected a stream item.", nameof(frame));
+        _ = Enqueue(frame, default, null, null, null, null, window);
+    }
+
+    private Task Enqueue(PeerFrame frame, CancellationToken withdraw, RpcDeadline? deadline, RouteSelection? selection,
+        NodeTelemetry.Scope? attempt, IRequestSubmission? submission, ItemWindow? window)
+    {
         bool wake;
         Work work;
         lock (_gate)
@@ -50,8 +88,10 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
             if (frame.BodySize > maxPayload || frame.Size > available)
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
                     SharpLinkErrorDetails.ResourceExhausted.SendQueueCapacity, "Frame exceeds available send capacity.");
-            work = new Work(frame, new(TaskCreationOptions.RunContinuationsAsynchronously), NodeTelemetry.Queued(), withdraw, deadline, selection, attempt, submission);
+            work = new Work(frame, window ?? new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
+                NodeTelemetry.Queued(), withdraw, deadline, selection, attempt, submission);
             frame.Tail?.Retain();
+            window?.AddItem();
             _bytes += frame.Size;
             _lanes[frame.Lane].Enqueue(work);
             // Only an idle pump needs a wakeup. The in-flight turn remains
@@ -249,7 +289,8 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
                         if (failure == null)
                         {
                             submitted.Frame.Tail?.Dispose();
-                            submitted.Completion.TrySetResult();
+                            if (submitted.Completion is ItemWindow window) window.Release();
+                            else submitted.Completion.TrySetResult();
                         }
                         else submitted.Fail(new RpcDeliveryException(true, failure));
                     }

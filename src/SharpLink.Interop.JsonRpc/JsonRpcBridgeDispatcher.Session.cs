@@ -272,8 +272,7 @@ public sealed partial class JsonRpcBridgeDispatcher
 
     internal sealed class Call : IDisposable
     {
-        private readonly CancellationTokenSource _deadline;
-        private readonly CancellationTokenSource _source;
+        private readonly DeadlineCancellation _deadline;
         private readonly bool _expiresFirst;
         private Task<ReadOnlyMemory<byte>>? _execution;
         private ResponseMetadataSlot? _responseMetadata;
@@ -284,13 +283,13 @@ public sealed partial class JsonRpcBridgeDispatcher
         internal Session.IncomingCall? Upload { get; set; }
         internal IAsyncDisposable? NodeLease { get; set; }
         internal bool Notification { get; init; }
-        internal CancellationTokenSource Cancellation => _source;
+        internal DeadlineCancellation Cancellation => _deadline;
         internal RolloutWindow? Health { get; set; }
         internal void CompleteHealth(Exception? failure)
         {
             if (Health is not { } sample) return;
             Health = null;
-            var expired = !_expiresFirst && (_deadline.IsCancellationRequested || Context.LocalRpcDeadline.IsExpired(TimeProvider.System));
+            var expired = !_expiresFirst && (_deadline.TimedOut || Context.LocalRpcDeadline.IsExpired(TimeProvider.System));
             sample.Complete(failure, Token, expired);
         }
 
@@ -301,9 +300,8 @@ public sealed partial class JsonRpcBridgeDispatcher
         {
             Context = context;
             _expiresFirst = expiresFirst;
-            _deadline = new CancellationTokenSource(budget);
-            _source = CancellationTokenSource.CreateLinkedTokenSource(transport, _deadline.Token);
-            Token = _source.Token;
+            _deadline = new(budget, TimeProvider.System, transport, separateWait: true);
+            Token = _deadline.Token;
         }
 
         internal RpcGeneratedEntryDeadline CreateGeneratedEntry(in RpcGeneratedPreparedMethod method, int metadataLimit)
@@ -327,15 +325,10 @@ public sealed partial class JsonRpcBridgeDispatcher
             // Convert an IValueTaskSource only once. The transport may have to stop waiting
             // before the method returns, including methods that declare no CancellationToken.
             _execution = pending.AsTask();
-            return new ValueTask<ReadOnlyMemory<byte>>(_execution.WaitAsync(Token));
+            return new ValueTask<ReadOnlyMemory<byte>>(_execution.WaitAsync(_deadline.WaitToken));
         }
 
-        internal void Cancel()
-        {
-            try { _source.Cancel(); }
-            catch (ObjectDisposedException) { }
-            catch (AggregateException) { }
-        }
+        internal void Cancel() => _deadline.Stop();
 
         internal SharpLinkException Map(Exception e, bool detailed)
         {
@@ -343,7 +336,7 @@ public sealed partial class JsonRpcBridgeDispatcher
             // before the call timer fires. Keep a service's own DeadlineExceeded distinct.
             var admissionDeadline = (Lease is null || Program is not null && SharedLease is null) &&
                 e is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded };
-            var deadline = admissionDeadline || _deadline.IsCancellationRequested ||
+            var deadline = admissionDeadline || _deadline.TimedOut ||
                 Context.LocalRpcDeadline.IsExpired(TimeProvider.System);
             if (e is OperationCanceledException or SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded }
                 && (_expiresFirst && deadline || Context.Authentication?.IsExpired() == true))
@@ -377,7 +370,6 @@ public sealed partial class JsonRpcBridgeDispatcher
         private void Release()
         {
             Credit?.Dispose();
-            _source.Dispose();
             _deadline.Dispose();
             // Release the server permit before its generation. The gateway runtime stays
             // alive until the final local lease drains, including detached execution.

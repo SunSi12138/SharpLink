@@ -199,7 +199,7 @@ public sealed partial class SharpLinkNode
 
     internal async ValueTask<RpcServiceCall<T>> AcquireAsync<T>(RpcRegistration? registration, string endpoint,
         SharpLinkAuthenticationContext? auth, string sessionId, long contract, long methodId, long? generation, CancellationToken token,
-        CancellationTokenSource? cancellation = null)
+        DeadlineCancellation? cancellation = null)
     {
         var queued = false;
         var started = NodeTelemetry.Queued();
@@ -239,7 +239,7 @@ public sealed partial class SharpLinkNode
     }
 
     private RpcServiceCall<T>? TryAcquire<T>(RpcRegistration? registration, string endpoint, SharpLinkAuthenticationContext? auth,
-        string sessionId, long contract, long methodId, long? generation, CancellationTokenSource? cancellation, out TimeSpan delay)
+        string sessionId, long contract, long methodId, long? generation, DeadlineCancellation? cancellation, out TimeSpan delay)
     {
         lock (_gate)
         {

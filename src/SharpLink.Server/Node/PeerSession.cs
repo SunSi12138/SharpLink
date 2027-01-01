@@ -250,6 +250,8 @@ public sealed partial class PeerSession : IPeerSession
     /// Each Protocol v4 GoAway announces the last request accepted in one direction.
     /// Cancellation before the drain starts leaves admission open. Once started,
     /// cancellation only stops this caller's wait. Other callers may join the drain.
+    /// Once the local Drained frame is flushed, the peer has one
+    /// <see cref="NodeLimits.HandshakeTimeout"/> interval to acknowledge it.
     /// </remarks>
     /// <exception cref="SharpLinkException">The session became unavailable before both directions acknowledged drain.</exception>
     public async ValueTask InitiateGoAwayAsync(CancellationToken cancellationToken = default)
@@ -300,7 +302,7 @@ public sealed partial class PeerSession : IPeerSession
             // cannot acquire new grants during drain or report a clean close.
             if (Volatile.Read(ref _coordination) != null || _closed.IsCancellationRequested) return false;
             await _writer.Send(new(PeerOp.Drained, Remote, 0, [])).ConfigureAwait(false);
-            await _remoteDrain.Task.ConfigureAwait(false);
+            await _remoteDrain.Task.WaitAsync(_node.Limits.HandshakeTimeout, _node.Clock).ConfigureAwait(false);
             return true;
         }
         catch (Exception error)
@@ -313,26 +315,39 @@ public sealed partial class PeerSession : IPeerSession
 
     // Bind can enter from inside _bindings. Use a separate admission gate to
     // avoid taking _send in the reverse order from inbound request dispatch.
-    private int _activeControls;
+    private const int MaxConcurrentQueries = 8;
+    private int _activeControls, _outgoingQueries;
     private TaskCompletionSource? _controlsDrained;
 
-    private readonly struct ControlWork(PeerSession? owner) : IDisposable
+    private readonly struct ControlWork(PeerSession? owner, bool outgoingQuery) : IDisposable
     {
         public void Dispose()
         {
             if (owner == null) return;
             lock (owner._control)
+            {
+                if (outgoingQuery) --owner._outgoingQueries;
                 if (--owner._activeControls == 0) owner._controlsDrained?.TrySetResult();
+            }
         }
     }
 
-    private ControlWork BeginControl()
+    private ControlWork BeginControl(bool outgoingQuery = false)
     {
         lock (_control)
         {
             if (_state != PeerSessionState.Active) return default;
+            // Reject before allocating a transaction or a waiter. Replies,
+            // Bind and shutdown use independent capacity in both directions.
+            if (outgoingQuery)
+            {
+                if (_outgoingQueries >= MaxConcurrentQueries)
+                    throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
+                        SharpLinkErrorDetails.ResourceExhausted.PendingRequestCapacity, "Pending control capacity exhausted.");
+                ++_outgoingQueries;
+            }
             ++_activeControls;
-            return new(this);
+            return new(this, outgoingQuery);
         }
     }
 
@@ -448,7 +463,8 @@ public sealed partial class PeerSession : IPeerSession
 
     private async Task<byte[]> ExchangeAsync(bool query, byte[] body, CancellationToken token)
     {
-        using var control = BeginControl();
+        token.ThrowIfCancellationRequested();
+        using var control = BeginControl(outgoingQuery: query);
         if (!IsActive) throw Unavailable();
         var id = Interlocked.Increment(ref _transaction);
         var promise = new PendingControl(query ? BinaryPrimitives.ReadUInt16LittleEndian(body) : (ushort)0);
@@ -482,15 +498,35 @@ public sealed partial class PeerSession : IPeerSession
         w.Write(payload);
     });
 
+    private async Task RejectBusyQueryAsync(long id, ushort operation)
+    {
+        using var control = BeginControl();
+        try
+        {
+            var error = new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
+                SharpLinkErrorDetails.ResourceExhausted.PerConnectionCallCapacity, "Concurrent control capacity exhausted.");
+            await _writer.Send(new(PeerOp.Control, Remote, id, Envelope(operation, PeerFrame.Result(error))))
+                .ConfigureAwait(false);
+        }
+        catch (Exception) { Abort(); }
+    }
+
     private int _queries;
     private void ReceiveQuery(PeerFrame frame, bool local)
     {
         using var reader = PeerFrame.Decode(frame.Body);
         var op = reader.ReadUInt16();
         if (frame.Id == 0 || reader.ReadInt32() != frame.Body.Length - 6) throw PeerFrame.Protocol();
+        if (local) { CompleteControl(true, frame.Id, frame.Body[6..], op); return; }
+        // Only the reader admits queries. An overloaded peer can still
+        // complete our own exchanges and send the controls needed to drain.
+        if (Volatile.Read(ref _queries) >= MaxConcurrentQueries)
+        {
+            _ = RejectBusyQueryAsync(frame.Id, op);
+            return;
+        }
         var data = frame.Body[6..];
-        if (local) { CompleteControl(true, frame.Id, data, op); return; }
-        if (Interlocked.Increment(ref _queries) > 8) throw PeerFrame.Protocol();
+        Interlocked.Increment(ref _queries);
         var control = BeginControl();
         _ = Task.Run(async () =>
         {

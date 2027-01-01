@@ -90,10 +90,10 @@ internal sealed class DrainCounter
     // itself stays the same size and no extra cancellation source is needed.
     private Lock? _gate;
     private object? _first;
-    private CancellationTokenSource? _source;
-    private Dictionary<object, CancellationTokenSource>? _others;
+    private DeadlineCancellation? _source;
+    private Dictionary<object, DeadlineCancellation>? _others;
 
-    internal void Track(Lock gate, object lease, CancellationTokenSource? source)
+    internal void Track(Lock gate, object lease, DeadlineCancellation? source)
     {
         if (source == null) return;
         _gate = gate;
@@ -112,8 +112,8 @@ internal sealed class DrainCounter
     internal void RequestCancellation()
     {
         if (_gate is not { } gate) return;
-        CancellationTokenSource? first;
-        Dictionary<object, CancellationTokenSource>? others;
+        DeadlineCancellation? first;
+        Dictionary<object, DeadlineCancellation>? others;
         lock (gate)
         {
             first = _source;
@@ -122,16 +122,9 @@ internal sealed class DrainCounter
             _source = null;
             _others = null;
         }
-        if (first != null) _ = CancelAsync(first);
+        first?.Stop();
         if (others != null)
-            foreach (var source in others.Values) _ = CancelAsync(source);
-
-        static async Task CancelAsync(CancellationTokenSource source)
-        {
-            try { await source.CancelAsync().ConfigureAwait(false); }
-            catch (ObjectDisposedException) { /* The operation finished concurrently. */ }
-            catch (Exception error) { System.Diagnostics.Trace.TraceError("Retirement callback failed: {0}", error.GetType().Name); }
-        }
+            foreach (var source in others.Values) source.Stop();
     }
 
     internal void Clear()

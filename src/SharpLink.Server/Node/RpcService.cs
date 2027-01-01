@@ -89,7 +89,7 @@ public sealed class RpcService<T> : RpcRegistration where T : class, IService
 
     internal async ValueTask<RpcServiceCall<T>> AcquireGatewayAsync(string endpoint, long methodId,
         SharpLinkCallContextSnapshot context, CancellationToken token, bool notification = false,
-        CancellationTokenSource? cancellation = null)
+        DeadlineCancellation? cancellation = null)
     {
         token.ThrowIfCancellationRequested();
         var lease = await Node.AcquireAsync<T>(this, endpoint, context.Authentication, context.SessionId, 0, methodId, null, token, cancellation)

@@ -1,0 +1,81 @@
+namespace SharpLink;
+
+// Never link a user-visible token directly to a timer or a caller's token.
+// CancelAsync publishes cancellation synchronously, then invokes registrations
+// off the timer/caller thread. Only a cancellation with callbacks needs a task.
+internal sealed class DeadlineCancellation : IDisposable
+{
+    private const int Deadline = 1, Caller = 2, Stopped = 3, CauseMask = 3;
+    private const int Disposed = 4, CallbacksDone = 8;
+    private int _state;
+    private readonly ITimer? _timer;
+    private readonly CancellationTokenRegistration _callerRegistration, _closedRegistration;
+    private readonly CancellationToken _caller;
+    private readonly CancellationTokenSource? _wait;
+
+    private readonly CancellationTokenSource _source = new();
+    internal CancellationToken Token => _source.Token;
+    internal bool TimedOut => (Volatile.Read(ref _state) & CauseMask) == Deadline;
+    internal CancellationToken CallerCancellation =>
+        (Volatile.Read(ref _state) & CauseMask) == Caller ? _caller : default;
+    internal CancellationToken WaitToken => (_wait ?? _source).Token;
+
+    internal DeadlineCancellation(TimeSpan remaining, TimeProvider clock, CancellationToken caller,
+        CancellationToken closed = default, bool separateWait = false)
+    {
+        _caller = caller;
+        // Interceptors can register a blocking callback after WaitAsync has
+        // started. Keep that waiter's token private to the framework.
+        if (separateWait) _wait = new();
+        if (remaining > TimeSpan.Zero)
+            _timer = clock.CreateTimer(static state => ((DeadlineCancellation)state!).Signal(Deadline),
+                this, remaining, Timeout.InfiniteTimeSpan);
+        _callerRegistration = caller.UnsafeRegister(static state => ((DeadlineCancellation)state!).Signal(Caller), this);
+        _closedRegistration = closed.UnsafeRegister(static state => ((DeadlineCancellation)state!).Stop(), this);
+        if (remaining == TimeSpan.Zero) Signal(Deadline);
+    }
+
+    internal void Stop() => Signal(Stopped);
+
+    private void Signal(int cause)
+    {
+        if (Interlocked.CompareExchange(ref _state, cause, 0) != 0) return;
+        var callbacks = _source.CancelAsync();
+        _wait?.Cancel();
+        if (callbacks.IsCompletedSuccessfully) CompleteCallbacks();
+        else _ = ObserveAsync(callbacks);
+    }
+
+    private async Task ObserveAsync(Task callbacks)
+    {
+        try { await callbacks.ConfigureAwait(false); }
+        catch (Exception error)
+        {
+            System.Diagnostics.Trace.TraceError("RPC cancellation callback failed: {0}", error.GetType().Name);
+        }
+        finally { CompleteCallbacks(); }
+    }
+
+    // Disposing a CTS can discard callbacks queued by CancelAsync. Neither a
+    // timer nor a returning RPC should wait for application registrations.
+    private void CompleteCallbacks()
+    {
+        if ((Interlocked.Or(ref _state, CallbacksDone) & Disposed) != 0) Release();
+    }
+
+    public void Dispose()
+    {
+        var prior = Interlocked.Or(ref _state, Disposed);
+        if ((prior & Disposed) != 0) return;
+        _timer?.Dispose();
+        _callerRegistration.Unregister();
+        _closedRegistration.Unregister();
+        if (prior == 0 || (prior & CallbacksDone) != 0) Release();
+    }
+
+    private void Release()
+    {
+        _wait?.Dispose();
+        _source.Dispose();
+    }
+}

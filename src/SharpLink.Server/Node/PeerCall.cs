@@ -66,8 +66,7 @@ public sealed partial class PeerSession
         private readonly long _id;
         private readonly RpcMethodDescriptor _method;
         private readonly CompressionSendPolicySnapshot? _policy;
-        private readonly CancellationTokenSource _stop;
-        private readonly CancellationTokenSource _timeout;
+        private readonly DeadlineCancellation _stop;
         private readonly CancellationTokenSource? _upload;
         internal CancellationToken UploadToken => _upload?.Token ?? Token;
         // Allocate slot state only for active streams. Never await under _gate.
@@ -126,7 +125,8 @@ public sealed partial class PeerSession
             }
         }
         internal CancellationToken Token { get; }
-        internal CancellationTokenSource Cancellation => _stop;
+        internal DeadlineCancellation Cancellation => _stop;
+        internal CancellationToken WaitToken => _stop.WaitToken;
         private int _submission; // 0 queued, 1 submitted, 2 withdrawn by disconnect
         bool IRequestSubmission.TrySubmit() => Interlocked.CompareExchange(ref _submission, 1, 0) == 0;
         void IRequestSubmission.WriteFailed(Exception error)
@@ -138,7 +138,7 @@ public sealed partial class PeerSession
 
         internal RpcDeliveryException Disconnected(Exception? cause = null)
             => new(Interlocked.CompareExchange(ref _submission, 2, 0) == 1, cause);
-        internal bool TimedOut => _timeout.IsCancellationRequested;
+        internal bool TimedOut => _stop.TimedOut;
         internal long Id => _id;
 
         internal PeerCall(PeerSession session, byte origin, long id, RpcMethodDescriptor method,
@@ -146,10 +146,8 @@ public sealed partial class PeerSession
         {
             _policy = policy;
             (_session, _origin, _id, _method) = (session, origin, id, method);
-            _timeout = new(remaining, session._node.Clock);
-            _stop = token.CanBeCanceled
-                ? CancellationTokenSource.CreateLinkedTokenSource(token, _timeout.Token, session._closed.Token)
-                : CancellationTokenSource.CreateLinkedTokenSource(_timeout.Token, session._closed.Token);
+            _stop = new(remaining, session._node.Clock, token, session._closed.Token,
+                separateWait: _outgoing && method.HasClientStreams);
             Token = _stop.Token;
             if (_outgoing) _result = new(TaskCreationOptions.RunContinuationsAsynchronously);
             if (_outgoing && method.HasClientStreams && method.Kind != RpcMethodKind.OneWay)
@@ -178,7 +176,7 @@ public sealed partial class PeerSession
             }
         }
 
-        internal void Cancel() => CancelObserved(_stop);
+        internal void Cancel() => _stop.Stop();
 
         internal void FailUpload(Exception error)
         {
@@ -203,10 +201,12 @@ public sealed partial class PeerSession
         }
 
         internal CancellationTokenRegistration ObserveResultCancellation()
-            => Token.UnsafeRegister(static state =>
+            => WaitToken.UnsafeRegister(static state =>
             {
                 var call = (PeerCall)state!;
                 if (call.TimedOut) call.Result.TrySetException(Deadline());
+                else if (call._stop.CallerCancellation is { IsCancellationRequested: true } caller)
+                    call.Result.TrySetCanceled(caller);
                 else if (call._session._closed.IsCancellationRequested) call.Result.TrySetException(call.Disconnected());
                 else call.Result.TrySetCanceled(call.Token);
             }, this);
@@ -327,7 +327,6 @@ public sealed partial class PeerSession
             ReleaseReaders();
             _upload?.Dispose();
             _stop.Dispose();
-            _timeout.Dispose();
             ProducerLease?.Dispose();
             lock (_gate)
             {
@@ -355,7 +354,7 @@ public sealed partial class PeerSession
                 if (stream.Claimed) throw new InvalidOperationException("A stream slot already has a reader.");
                 stream.Claimed = true;
             }
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(Token, cancellationToken);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(WaitToken, cancellationToken);
             // A service can pause a named input after an item and cancel just
             // its enumeration token. Discard that batch without waiting for
             // another MoveNext, disposal or the other input slots to finish.
@@ -474,7 +473,6 @@ public sealed partial class PeerSession
             try
             {
                 var credits = Credit(id);
-                Task[]? pending = null;
                 int width = 0;
                 while (true)
                 {
@@ -487,7 +485,7 @@ public sealed partial class PeerSession
                     var limits = _session._node.Limits;
                     bool pipeline = count > 1 && (width + 16) * count <=
                         limits.SendBytes - limits.ControlReserve - limits.ResponseReserve;
-                    int sent = 0;
+                    PeerWriter.ItemWindow? pending = null;
                     bool ended = false;
                     try
                     {
@@ -514,20 +512,16 @@ public sealed partial class PeerSession
                             if (width == 0) width = body.Length;
                             if (count > 1 && body.Length != width) throw PeerFrame.Protocol();
                             credits.Spend();
-                            var write = _session._writer.Send(new(PeerOp.Item, _origin, _id, body));
-                            if (pipeline) (pending ??= new Task[PeerFrame.MaxStreamCredit])[sent++] = write;
-                            else await write.ConfigureAwait(false);
+                            var item = new PeerFrame(PeerOp.Item, _origin, _id, body);
+                            if (pipeline) _session._writer.SendItem(item, pending ??= new());
+                            else await _session._writer.Send(item).ConfigureAwait(false);
                         }
                     }
                     finally
                     {
                         // Neither an End nor an error response may overtake a
                         // previously submitted item on a different writer lane.
-                        if (sent != 0)
-                        {
-                            await Task.WhenAll(pending.AsSpan(0, sent)).ConfigureAwait(false);
-                            Array.Clear(pending!, 0, sent);
-                        }
+                        if (pending != null) await pending.Finish().ConfigureAwait(false);
                     }
                     if (ended) break;
                 }
@@ -586,8 +580,17 @@ public sealed partial class PeerSession
         catch (Exception error)
         {
             if (reserved) Interlocked.Add(ref _buffered, -frame.Body.Length);
-            ControlSend(new(PeerOp.Response, Remote, frame.Id, PeerFrame.Result(error)));
+            _ = RejectBeforeDispatchAsync(frame.Id, error);
         }
+    }
+
+    private async Task RejectBeforeDispatchAsync(long id, Exception error)
+    {
+        // AcceptCall still owns the admission lock. Register before returning
+        // to the reader so Drained cannot pass a queued rejection.
+        using var pending = BeginControl();
+        try { await _writer.Send(new(PeerOp.Response, Remote, id, PeerFrame.Result(error))).ConfigureAwait(false); }
+        catch (Exception) { Abort(); }
     }
 
     private async Task DispatchAsync(PeerCall call, ValueTask<RpcServiceCall<object>> pending, RpcMethodDescriptor method,
@@ -607,8 +610,8 @@ public sealed partial class PeerSession
             {
                 terminal = error;
                 if (method.Kind != RpcMethodKind.OneWay)
-                    ControlSend(new(PeerOp.Response, Remote, call.Id, PeerFrame.AdmissionResult(call.TimedOut ? Deadline() : error)));
-                else if (call.NeedsInputStop) ControlSend(new(PeerOp.Cancel, Remote, call.Id, []));
+                    flush = _writer.Send(new(PeerOp.Response, Remote, call.Id, PeerFrame.AdmissionResult(call.TimedOut ? Deadline() : error)));
+                else if (call.NeedsInputStop) flush = _writer.Send(new(PeerOp.Cancel, Remote, call.Id, []));
                 return;
             }
             NodeTelemetry.Lease(1);
@@ -635,7 +638,7 @@ public sealed partial class PeerSession
                 terminal = failure;
                 if (method.Kind == RpcMethodKind.OneWay)
                 {
-                    if (call.NeedsInputStop) ControlSend(new(PeerOp.Cancel, Remote, call.Id, []));
+                    if (call.NeedsInputStop) flush = _writer.Send(new(PeerOp.Cancel, Remote, call.Id, []));
                 }
                 else
                 {

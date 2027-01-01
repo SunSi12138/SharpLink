@@ -156,6 +156,13 @@ public sealed partial class PeerSession
             // A refusal is definitive. Any ambiguous partial commit requires
             // a new handshake against the latest inventory on each side.
             if (receipt == null && error is SharpLinkException { Code: SharpLinkErrorCode.AuthorizationDenied }) throw;
+            if (receipt == null && pending.Remote == null && error is SharpLinkException
+                {
+                    Code: SharpLinkErrorCode.ResourceExhausted,
+                    DetailCode: SharpLinkErrorDetails.ResourceExhausted.PendingRequestCapacity or
+                        SharpLinkErrorDetails.ResourceExhausted.PerConnectionCallCapacity or
+                        SharpLinkErrorDetails.ResourceExhausted.SendQueueCapacity
+                }) throw;
             Abort();
             if (receipt == null) throw;
             var code = error is SharpLinkException rpc ? rpc.Code :

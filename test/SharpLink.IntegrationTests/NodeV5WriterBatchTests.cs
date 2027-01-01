@@ -6,6 +6,58 @@ namespace SharpLink.IntegrationTests;
 public sealed partial class NodeV5Tests
 {
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ItemWindowWaitsForProducerAndEveryAcceptedFlush(bool timeout)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var ct = guard.Token;
+        var clock = new ManualTimeProvider();
+        var limits = new NodeLimits { SendTimeout = TimeSpan.FromSeconds(2) };
+        var pipe = new Pipe(new PipeOptions(pauseWriterThreshold: 1, resumeWriterThreshold: 1));
+        var writer = new PeerWriter(pipe.Writer, limits, 1024, clock);
+        var window = new PeerWriter.ItemWindow();
+        var item = new PeerFrame(PeerOp.Item, 0, 1, [0, 0, 42]);
+        writer.SendItem(item, window);
+        var pump = writer.RunAsync(ct);
+        var first = await pipe.Reader.ReadAsync(ct);
+        pipe.Reader.AdvanceTo(first.Buffer.End);
+        // A following flush is a fence for completion of the first write.
+        var fence = writer.Send(new(PeerOp.Pong, 0, 2, []));
+        var pong = await pipe.Reader.ReadAsync(ct);
+        pipe.Reader.AdvanceTo(pong.Buffer.End);
+        await fence.WaitAsync(ct);
+        Check(!window.Task.IsCompleted, "The writer completed a live producer's window.");
+        writer.SendItem(item, window);
+        var second = await pipe.Reader.ReadAsync(ct);
+        writer.SendItem(item, window);
+        var done = window.Finish();
+        Check(!done.IsCompleted && writer.ResidentBytes == 2 * item.Size,
+            "The producer returned before its final flush.");
+        if (timeout)
+        {
+            while (!clock.HasActiveTimerAt(limits.SendTimeout.Ticks)) await Task.Delay(1, ct);
+            clock.Advance(limits.SendTimeout);
+            await ExpectAsync<RpcDeliveryException>(() => done.WaitAsync(ct), error => error.OutcomeUnknown);
+            await ExpectAsync<OperationCanceledException>(() => pump, _ => !guard.IsCancellationRequested);
+            pipe.Reader.AdvanceTo(second.Buffer.End);
+        }
+        else
+        {
+            pipe.Reader.AdvanceTo(second.Buffer.End);
+            var third = await pipe.Reader.ReadAsync(ct);
+            Check(!done.IsCompleted, "The last blocked item lost its completion hold.");
+            pipe.Reader.AdvanceTo(third.Buffer.End);
+            await done.WaitAsync(ct);
+            await guard.CancelAsync();
+            await ExpectAsync<OperationCanceledException>(() => pump, _ => true);
+        }
+        Check(writer.ResidentBytes == 0, "The completed window retained its byte budget.");
+        await pipe.Writer.CompleteAsync();
+        await pipe.Reader.CompleteAsync();
+    }
+
+    [Test]
     public async Task WriterKeepsTheWholeBatchChargedAndDistinguishesUnsubmittedWorkOnTimeout()
     {
         var clock = new ManualTimeProvider();

@@ -296,8 +296,7 @@ internal sealed class InterceptorBudget
 {
     private readonly RpcDeadline _deadline;
     private readonly TimeProvider _clock;
-    private readonly CancellationToken _caller;
-    private readonly CancellationTokenSource _timer, _linked;
+    private readonly DeadlineCancellation _stop;
     private Task? _pending;
     internal CancellationToken Token { get; }
 
@@ -305,13 +304,14 @@ internal sealed class InterceptorBudget
     {
         _deadline = deadline;
         _clock = clock;
-        _caller = caller;
-        _timer = new(deadline.GetRemaining(clock), clock);
-        _linked = CancellationTokenSource.CreateLinkedTokenSource(caller, _timer.Token);
-        Token = _linked.Token;
+        _stop = new(deadline.GetRemaining(clock), clock, caller, separateWait: true);
+        Token = _stop.Token;
     }
 
-    internal Exception Failure() => _caller.IsCancellationRequested ? new OperationCanceledException(_caller) : PeerSession.Deadline();
+    internal CancellationToken WaitToken => _stop.WaitToken;
+
+    internal Exception Failure() => _stop.CallerCancellation is { IsCancellationRequested: true } caller
+        ? new OperationCanceledException(caller) : PeerSession.Deadline();
 
     internal void Check()
     {
@@ -327,7 +327,7 @@ internal sealed class InterceptorBudget
             return await action().ConfigureAwait(false);
         });
         _pending = pending;
-        try { return await pending.WaitAsync(Token).ConfigureAwait(false); }
+        try { return await pending.WaitAsync(_stop.WaitToken).ConfigureAwait(false); }
         catch (OperationCanceledException) when (Token.IsCancellationRequested) { throw Failure(); }
     }
 
@@ -342,7 +342,7 @@ internal sealed class InterceptorBudget
             await dispose().ConfigureAwait(false);
         });
         _pending = closing;
-        try { await closing.WaitAsync(Token).ConfigureAwait(false); }
+        try { await closing.WaitAsync(_stop.WaitToken).ConfigureAwait(false); }
         catch (OperationCanceledException) when (Token.IsCancellationRequested) { }
     }
 
@@ -371,8 +371,7 @@ internal sealed class InterceptorBudget
     private void Finish(NodePipeline pipeline, bool streaming)
     {
         _pending = null;
-        _linked.Dispose();
-        _timer.Dispose();
+        _stop.Dispose();
         pipeline.Leave(streaming);
     }
 }
