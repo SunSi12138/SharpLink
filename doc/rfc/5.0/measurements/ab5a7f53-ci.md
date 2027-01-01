@@ -80,3 +80,18 @@
 | `disabled` | 60,150.24 | 1,377.33 |
 | `meter` | 56,832.77 | 1,961.36 |
 | `meter-and-all-activities` | 47,984.47 | 3,832.83 |
+
+## 桌面运行时互读
+
+[手动运行 53151301756](https://github.com/SunSi12138/SharpLink/actions/runs/53151301756) 对每种系统和架构分别使用 .NET 10 和 11 的 CoreCLR、NativeAOT 生成样本，再由四种执行方式依次互读。每台主机核对 4 × 4 × 58 = 928 个有向组合，含每种执行方式的自读。这里验证同一主机的运行时组合，未跨主机交换样本。
+
+逐份比对作业结论、上传摘要、包内文件清单和摘要，检查提交、平台、运行时、样本文件与读端报告。5,568 个组合均能反序列化且逻辑相等，221 个组合的本地编码字节与生产端不同。5,376 个多字节样本的分段解码与逻辑比较也通过。单字节 Byte 和 ByteEnum 无内部分割点，192 条记录的两项分段结果均为空。
+
+| 主机及作业 | 文件数（不含摘要清单） | 字节相同 | 字节不同且互读成功 | 工件及 ZIP SHA-256 |
+|---|---:|---:|---:|---|
+| [linux-x64](https://github.com/SunSi12138/SharpLink/actions/runs/53151301756/job/164590875643) | 283 | 894 | 34 | [18406815689](https://github.com/SunSi12138/SharpLink/actions/runs/53151301756/artifacts/18406815689) `bdda09ae94f1e3c6518b287c77078e077f73c402d8be4f6e1de934c675f8cb19` |
+| [linux-arm64](https://github.com/SunSi12138/SharpLink/actions/runs/53151301756/job/164590875773) | 283 | 898 | 30 | [18405733168](https://github.com/SunSi12138/SharpLink/actions/runs/53151301756/artifacts/18405733168) `ab80a911a1b5aee8f722fc71f548d3f002701533d942dfecc4f56765211609b1` |
+| [windows-x64](https://github.com/SunSi12138/SharpLink/actions/runs/53151301756/job/164590875670) | 283 | 878 | 50 | [18406552907](https://github.com/SunSi12138/SharpLink/actions/runs/53151301756/artifacts/18406552907) `1e525d43d2762129e7d7a8cd8cf432695502d659ed456de5447f0de3c8b98930` |
+| [windows-arm64](https://github.com/SunSi12138/SharpLink/actions/runs/53151301756/job/164590875616) | 283 | 887 | 41 | [18405519083](https://github.com/SunSi12138/SharpLink/actions/runs/53151301756/artifacts/18405519083) `f03ff0e1be121733c175878238d649a71df2ed8b071186828cc2b3637d287185` |
+| [macos-x64](https://github.com/SunSi12138/SharpLink/actions/runs/53151301756/job/164590875751) | 287 | 890 | 38 | [18407115437](https://github.com/SunSi12138/SharpLink/actions/runs/53151301756/artifacts/18407115437) `d92070f8caf2deaedcbbc4956c27be80a45e3b1f110b4e146861f6088d3fd22f` |
+| [macos-arm64](https://github.com/SunSi12138/SharpLink/actions/runs/53151301756/job/164590875648) | 287 | 900 | 28 | [18406697095](https://github.com/SunSi12138/SharpLink/actions/runs/53151301756/artifacts/18406697095) `7161cb989a82de6fb44ab03f76c25a39c964490bc9fc88988c7e45af9a580513` |
