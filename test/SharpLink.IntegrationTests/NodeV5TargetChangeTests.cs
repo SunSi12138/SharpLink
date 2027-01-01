@@ -1,7 +1,144 @@
+using SharpLink.UnitTests.Runtime;
+
 namespace SharpLink.IntegrationTests;
 
 public sealed partial class NodeV5Tests
 {
+    [Test]
+    public async Task TargetChangeResultsShareReceiptsAndProtectThePublishedRevision()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var timeout = Timeout.InfiniteTimeSpan;
+        await using var node = SharpLinkNode.CreateBuilder().Build();
+        var early = await node.TryCreateTargetAsync("target", new([]), ct);
+        Check(early.Code == RpcChangeCode.InvalidState && !early.Succeeded, "An unstarted node accepted a target.");
+        await node.StartAsync(ct);
+        var created = await node.TryCreateTargetAsync("target", new([]), ct);
+        await using var target = created.Value!;
+        var duplicate = await node.TryCreateTargetAsync("target", new([]), ct);
+        Check(created.Succeeded && duplicate.Code == RpcChangeCode.AlreadyExists &&
+            node.GetTarget("target") == target, "A duplicate creation replaced the registered target.");
+
+        var replaced = await target.TryReplaceAsync(new([]), timeout, 1, ct);
+        var stale = await target.TryReplaceAsync(new([]), timeout, 1, ct);
+        Check(replaced.Succeeded && replaced.Value!.Revision == 2 && stale.Code == RpcChangeCode.Conflict &&
+            target.Revision == 2, "A stale replacement rewrote a published target.");
+        ValueTask<NodeTargetResolution> Resolve(CancellationToken _) => new(new NodeTargetResolution(12, new([])));
+        var refreshed = await target.TryRefreshAsync(Resolve, timeout, ct);
+        var ignored = await target.TryRefreshAsync(Resolve, timeout, ct);
+        Check(refreshed.Succeeded && refreshed.Value!.Revision == 3 && ignored.Code == RpcChangeCode.Conflict &&
+            await target.RefreshAsync(Resolve, timeout, ct) == null && target.Revision == 3,
+            "A duplicate resolver result changed the publication.");
+        var conflict = await target.TryRemoveAsync(2, ct);
+        var removed = await target.TryRemoveAsync(3, ct);
+        var repeated = await target.TryRemoveAsync(cancellationToken: ct);
+        Check(conflict.Code == RpcChangeCode.Conflict && removed.Succeeded && removed.Value!.Revision == 4 &&
+            repeated.Value == removed.Value && !node.TryGetTarget("target", out _), "Unexpected removal receipt.");
+        foreach (var receipt in new[] { replaced.Value!, refreshed.Value!, removed.Value! })
+        {
+            Check(receipt.RegistrationId == target.RegistrationId && receipt.PublisherEpoch == node.PublisherEpoch &&
+                node.GetChange(receipt.OperationId) == receipt, "Target change history lost the published receipt.");
+            await receipt.Retirement.WaitAsync(ct);
+        }
+    }
+
+    [Test]
+    public async Task TargetChangeResultsPreserveCancellationArgumentsAndResolverFailures()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var cancelled = new CancellationToken(true);
+        var timeout = Timeout.InfiniteTimeSpan;
+        await using var node = SharpLinkNode.CreateBuilder().Build();
+        await node.StartAsync(ct);
+        await using var target = await node.CreateTargetAsync("target", new([]), ct);
+        await ExpectAsync<OperationCanceledException>(() => node.TryCreateTargetAsync("other", new([]), cancelled).AsTask(),
+            e => e.CancellationToken == cancelled);
+        await ExpectAsync<OperationCanceledException>(() => target.TryReplaceAsync(new([]), timeout, 1, cancelled).AsTask(),
+            e => e.CancellationToken == cancelled);
+        await ExpectAsync<OperationCanceledException>(() => target.TryRefreshAsync(_ => throw new InvalidOperationException(),
+            timeout, cancelled).AsTask(), e => e.CancellationToken == cancelled);
+        await ExpectAsync<OperationCanceledException>(() => target.TryRemoveAsync(1, cancelled).AsTask(),
+            e => e.CancellationToken == cancelled);
+        await ExpectAsync<ArgumentException>(() => target.TryReplaceAsync(new(["unknown"]), timeout, 1, ct).AsTask(), _ => true);
+        Exception[] failures =
+        [
+            new IOException("Resolver failed."),
+            new TimeoutException("Resolver timed out."),
+            new SharpLinkException(SharpLinkErrorCode.Unavailable, "Resolver is unavailable."),
+            new RpcChangeException(RpcChangeCode.Conflict, "Resolver reported a conflict.")
+        ];
+        foreach (var failure in failures)
+            await ExpectAsync<Exception>(() => target.TryRefreshAsync(_ => ValueTask.FromException<NodeTargetResolution>(failure),
+                timeout, ct).AsTask(), e => ReferenceEquals(e, failure));
+        Check(!node.TryGetTarget("other", out _) && node.GetTarget("target") == target && target.Revision == 1,
+            "A failed or cancelled change altered the target registry.");
+    }
+
+    [Test]
+    public async Task TargetChangeResultsDistinguishPreparationTimeoutAndWarmupCapacity()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var clock = new ManualTimeProvider();
+        var dial = new FrozenTargetDialer();
+        await using var node = SharpLinkNode.CreateBuilder().ConfigureRuntime(b => b.UseTimeProvider(clock))
+            .UseLimits(new() { MaxTargetSurgeSessions = 0 }).Dial("wait", () => dial).AllowAnonymous("wait").Build();
+        await node.StartAsync(ct);
+        await using var target = await node.CreateTargetAsync("target", new([]), ct);
+        var timeout = TimeSpan.FromSeconds(1);
+        var options = new NodeTargetOptions(["wait"]);
+        try
+        {
+            var pending = target.TryReplaceAsync(options, timeout, 1, ct).AsTask();
+            await dial.Started.Task.WaitAsync(ct);
+            clock.Advance(timeout);
+            var expired = await pending.WaitAsync(ct);
+            await dial.Cancelled.Task.WaitAsync(ct);
+            // The timed-out dial still holds the only physical slot.
+            var blocked = await target.TryReplaceAsync(options, timeout, 1, ct);
+            var refresh = await target.TryRefreshAsync(_ => ValueTask.FromResult(new NodeTargetResolution(4, options)), timeout, ct);
+            await ExpectAsync<SharpLinkException>(() => target.ReplaceAsync(options, timeout, 1, ct).AsTask(),
+                e => e.Code == SharpLinkErrorCode.Unavailable);
+            Check(expired.Code == RpcChangeCode.DeadlineExceeded && blocked.Code == RpcChangeCode.Unavailable &&
+                refresh.Code == RpcChangeCode.Unavailable && dial.Count == 1 && target.Revision == 1,
+                "Warm-up refusal or timeout changed the published pool.");
+        }
+        finally { dial.Return.TrySetResult(); }
+    }
+
+    [Test]
+    public async Task TargetRefreshTimeoutKeepsLateResolverInTheRetirement()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var clock = new ManualTimeProvider();
+        await using var node = SharpLinkNode.CreateBuilder().ConfigureRuntime(b => b.UseTimeProvider(clock)).Build();
+        await node.StartAsync(ct);
+        await using var target = await node.CreateTargetAsync("target", new([]), ct);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<NodeTargetResolution>(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            var timeout = TimeSpan.FromSeconds(1);
+            var pending = target.TryRefreshAsync(_ =>
+            {
+                started.TrySetResult();
+                return new(release.Task);
+            }, timeout, ct).AsTask();
+            await started.Task.WaitAsync(ct);
+            clock.Advance(timeout);
+            var result = await pending.WaitAsync(ct);
+            var removed = await target.TryRemoveAsync(1, ct);
+            Check(result.Code == RpcChangeCode.DeadlineExceeded && removed.Succeeded &&
+                !removed.Value!.Retirement.WhenReleased.IsCompleted, "The resolver escaped physical retirement.");
+            release.SetException(new RpcChangeException(RpcChangeCode.Conflict, "Late resolver failure."));
+            await removed.Value!.Retirement.WaitAsync(ct);
+        }
+        finally { release.TrySetCanceled(); }
+    }
+
     [Test]
     [Arguments("remove")]
     [Arguments("replace")]

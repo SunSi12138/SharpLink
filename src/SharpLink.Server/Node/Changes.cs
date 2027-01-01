@@ -51,6 +51,10 @@ public enum RpcChangeCode
     RolloutInProgress,
     /// <summary>Dynamic registration unavailable.</summary>
     PlatformNotSupported,
+    /// <summary>The target cannot reserve the capacity required to warm a replacement pool.</summary>
+    Unavailable,
+    /// <summary>The target change exceeded its resolution and preparation deadline.</summary>
+    DeadlineExceeded,
 }
 
 /// <summary>An expected control plane rejection.</summary>
