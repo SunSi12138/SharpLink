@@ -120,14 +120,28 @@ def exercise(work, options):
             port, fingerprint = ready(work, server)
             address = f"127.0.0.1:{port}"
 
-            def invoke(method, *flags):
-                result = subprocess.run([cli, "call", address, "IStore", method, *flags,
-                                         "--auth-env", "SCHEMA_MODES_TOKEN", "--verbose"],
+            def command(action, *args, expect=0):
+                result = subprocess.run([cli, action, address, *args, "--auth-env", "SCHEMA_MODES_TOKEN", "--verbose"],
                                         cwd=work, env=rpc_env, capture_output=True, text=True, timeout=45)
-                if result.returncode != 0 or rpc_env["SCHEMA_MODES_TOKEN"] in result.stderr:
-                    raise ValueError(f"CLI call failed or disclosed credentials for {method}")
-                if "Endpoint" not in result.stderr or "shape" not in result.stderr:
-                    raise ValueError("Missing endpoint or method diagnostic")
+                if result.returncode != expect or rpc_env["SCHEMA_MODES_TOKEN"] in result.stderr + result.stdout:
+                    raise ValueError(f"CLI {action} returned an unexpected status or disclosed credentials")
+                if "Endpoint" not in result.stderr or address not in result.stderr or (expect and result.stdout):
+                    raise ValueError(f"CLI {action} did not separate data and diagnostics")
+                return result
+
+            descriptor = json.loads((work / "local.json").read_bytes())
+            contract_id = str(descriptor["contractId"])
+            methods = {entry["name"]: entry["methodId"] for entry in descriptor["methods"]}
+            listing = json.loads(command("list").stdout)
+            if listing != [dict(contractName="SchemaModes.IStore", contractId=contract_id, assemblyHash=fingerprint)]:
+                raise ValueError("Discovered contract or owner differs from the producer")
+
+            def invoke(method, *flags):
+                result = command("call", "IStore", method, *flags)
+                shape = "NamedStream" if method == "CombineAsync" else "Unary"
+                if (f"Contract {contract_id} owner {fingerprint}" not in result.stderr or
+                        f"Method {methods[method]} shape {shape}" not in result.stderr):
+                    raise ValueError("Missing contract or method diagnostic")
                 return [json.loads(line) for line in result.stdout.splitlines()]
 
             tiny = dict(A=2, B=-1, Timestamp=9007199254740993)
@@ -142,8 +156,12 @@ def exercise(work, options):
             if records != [*items, dict(type="terminal", count=4, status="ok")]:
                 raise ValueError("Wrong named stream or missing terminal")
             schema = work / "schema.json"
-            run(cli, "get", f"127.0.0.1:{port}", "SchemaModes.IStore",
-                "--auth-env", "SCHEMA_MODES_TOKEN", "--output", schema, rpc=True)
+            if command("get", "SchemaModes.IStore", "--output", schema).stdout:
+                raise ValueError("File output unexpectedly wrote to stdout")
+            previous = schema.read_bytes()
+            rejected = command("get", "SchemaModes.IMissing", "--output", schema, "--force", expect=4)
+            if "NotFound" not in rejected.stderr or schema.read_bytes() != previous:
+                raise ValueError("An unknown contract modified the schema or lost the rejection diagnostic")
             if schema.read_bytes() != (work / "local.json").read_bytes():
                 raise ValueError("Refusing to compile a schema different from this sample's local contract")
             print("Canonical schema SHA-256", hashlib.sha256(schema.read_bytes()).hexdigest(), flush=True)
@@ -158,6 +176,8 @@ def exercise(work, options):
             server.communicate("verify\n", timeout=45)
             if server.returncode != 0:
                 raise RuntimeError(f"Server verification failed ({server.returncode})")
+            print(f"CLI_PACKAGE_LIVE_PASS framework={options.framework} owner={fingerprint} "
+                  "list=1 unknown=4 int64=exact bytes=exact streams=4 terminal=ok stderr=isolated", flush=True)
         finally:
             if server.poll() is None:
                 server.kill()

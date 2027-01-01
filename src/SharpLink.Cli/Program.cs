@@ -174,15 +174,22 @@ internal static partial class Program
             return;
         }
 
-        var destination = Path.GetFullPath(options.Output);
+        await WriteFileAsync(options.Output, options.Force,
+            (file, token) => file.WriteAsync(Encoding.UTF8.GetBytes(value), token), ct);
+    }
+
+    internal static async Task WriteFileAsync(string path, bool overwrite,
+        Func<Stream, CancellationToken, ValueTask> write, CancellationToken ct)
+    {
+        var destination = Path.GetFullPath(path);
         var temporary = Path.Combine(Path.GetDirectoryName(destination)!, Path.GetRandomFileName());
         var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None);
         try
         {
             await using (file)
-                await file.WriteAsync(Encoding.UTF8.GetBytes(value), ct);
+                await write(file, ct);
             ct.ThrowIfCancellationRequested();
-            File.Move(temporary, destination, options.Force);
+            File.Move(temporary, destination, overwrite);
         }
         catch
         {

@@ -372,6 +372,20 @@ jobs:
           --hashes "$RUNNER_TEMP/pack-origin/packages.sha256" --commit "$GITHUB_SHA"
           --publish-list "$RUNNER_TEMP/library-order.txt"
 
+      - name: Rehearse every interruption of the original batch offline
+        env:
+          CLI_SHA256: ${{ steps.cli.outputs.sha256 }}
+        run: >-
+          python3 -B eng/rehearse-package-batch.py --commit "$GITHUB_SHA"
+          --hashes "$RUNNER_TEMP/pack-origin/packages.sha256" --cli-sha256 "$CLI_SHA256"
+          --output artifacts/offline-rehearsal.json
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: offline-rehearsal-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/offline-rehearsal.json
+          if-no-files-found: error
+
       - name: Seal the original packages, symbols and tool
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         env:

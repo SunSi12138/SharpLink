@@ -241,6 +241,49 @@ public sealed class SharpLinkCliTests
     }
 
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task InterruptedFileWritePreservesUserEditsAndRemovesTheTemporaryFile(bool cancel)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var folder = Directory.CreateTempSubdirectory("sharplink-cli-write-");
+        try
+        {
+            var path = Path.Combine(folder.FullName, "Contract.cs");
+            var original = "// Existing user edits\r\n"u8.ToArray();
+            await File.WriteAllBytesAsync(path, original, guard.Token);
+            var prefixWritten = false;
+            async ValueTask Interrupt(Stream file, CancellationToken token)
+            {
+                await file.WriteAsync("// partially generated"u8.ToArray(), token);
+                await file.FlushAsync(token);
+                Check(file.Length > 0 && folder.GetFiles().Length == 2);
+                var duringWrite = await File.ReadAllBytesAsync(path, token);
+                Check(original.SequenceEqual(duringWrite));
+                prefixWritten = true;
+                if (!cancel) throw new IOException("Injected write failure.");
+                // The commit check must observe cancellation even if the writer returns normally.
+                await guard.CancelAsync();
+            }
+
+            try
+            {
+                await CliProgram.WriteFileAsync(path, overwrite: true, Interrupt, guard.Token);
+                throw new InvalidOperationException("An incomplete output was committed.");
+            }
+            catch (OperationCanceledException error) when (cancel && error.CancellationToken == guard.Token) { }
+            catch (IOException error) when (!cancel && error.Message == "Injected write failure.") { }
+            Check(prefixWritten && folder.GetFiles().Length == 1);
+            var afterFailure = await File.ReadAllBytesAsync(path, CancellationToken.None);
+            Check(original.SequenceEqual(afterFailure));
+        }
+        finally
+        {
+            folder.Delete(recursive: true);
+        }
+    }
+
+    [Test]
     public async Task OfflinePullValidatesBeforeReplacingAnExplicitOutputFile()
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));

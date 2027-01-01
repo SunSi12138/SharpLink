@@ -5,6 +5,9 @@ import json
 from pathlib import Path
 import re
 import runpy
+import subprocess
+import sys
+import textwrap
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -14,6 +17,8 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[2]
 gate = runpy.run_path(str(ROOT / "eng/release_promotion.py"))
+with patch.object(sys, "path", [str(ROOT / "eng"), *sys.path]):
+    rehearsal = runpy.run_path(str(ROOT / "eng/rehearse-package-batch.py"))
 SHA = "a" * 40
 
 
@@ -47,6 +52,9 @@ class ReleaseWiringTests(unittest.TestCase):
         self.assertIn("if not results or failed:", jobs["release-summary"])
         self.assertIn("raise SystemExit", jobs["release-summary"])
         self.assertEqual(field("pack", "if"), verify)
+        self.assertIn('eng/rehearse-package-batch.py --commit "$GITHUB_SHA"', jobs["pack"])
+        self.assertIn('--hashes "$RUNNER_TEMP/pack-origin/packages.sha256" --cli-sha256 "$CLI_SHA256"', jobs["pack"])
+        self.assertLess(jobs["pack"].index("eng/rehearse-package-batch.py"), jobs["pack"].index("release_promotion.py seal"))
         self.assertEqual(field("retrieve-evidence", "if"),
                          "github.event_name == 'workflow_dispatch' && "
                          "(inputs.operation == 'rehearse' || inputs.operation == 'promote')")
@@ -69,6 +77,37 @@ class ReleaseWiringTests(unittest.TestCase):
         self.assertIn(("codec-mobile-evidence / android", ""), gate["cells"]("validation"))
         self.assertIn(("codec-mobile-evidence / ios-coreclr", "ios-simulator-arm64"), gate["cells"]("validation"))
 
+    def test_offline_batch_uses_original_digests_and_has_no_publication_step(self):
+        workflow = (ROOT / ".github/workflows/v5-packages.yml").read_text(encoding="utf-8")
+        job = workflow.split("\n  packages:\n", 1)[1].split("\n  packaged-quic-windows:\n", 1)[0]
+        self.assertIn("permissions:\n  contents: read", workflow)
+        self.assertIn('CLI_SHA256: ${{ steps.cli.outputs.sha256 }}', job)
+        self.assertIn('--hashes artifacts/public-api/packages.sha256 --cli-sha256 "$CLI_SHA256"', job)
+        self.assertIn('eng/rehearse-package-batch.py --commit "$GITHUB_SHA"', job)
+        self.assertIn("path: artifacts/offline-rehearsal.json", job)
+        self.assertLess(job.index("> artifacts/public-api/packages.sha256"), job.index("eng/rehearse-package-batch.py"))
+        self.assertLess(job.index("uses: ./.github/actions/verify-cli"), job.index("eng/rehearse-package-batch.py"))
+        for forbidden in ("nuget push", "NuGet/login", "id-token: write", "secrets.NUGET_USER",
+                          "release_promotion.py seal", "release_promotion.py audit"):
+            self.assertNotIn(forbidden, workflow)
+
+    def test_offline_process_rejects_network_and_children_and_separates_job_identity(self):
+        for event in ("socket.connect", "socket.getaddrinfo", "subprocess.Popen", "os.exec", "os.posix_spawn",
+                      "os.system", "os.spawn"):
+            with self.subTest(event=event), self.assertRaisesRegex(RuntimeError, "Offline rehearsal"):
+                rehearsal["offline_only"](event, ())
+        local = rehearsal["provenance"](SHA, {})
+        self.assertEqual(local["kind"], "local")
+        self.assertNotIn("runId", local)
+        self.assertNotIn("runAttempt", local)
+        env = dict(GITHUB_ACTIONS="true", GITHUB_SHA=SHA, GITHUB_RUN_ID="24", GITHUB_RUN_ATTEMPT="2",
+                   GITHUB_WORKFLOW_REF="v5-packages.yml", GITHUB_JOB="packages")
+        origin = rehearsal["provenance"](SHA, env)
+        self.assertEqual((origin["runId"], origin["runAttempt"]), ("24", "2"))
+        for changed in (dict(GITHUB_SHA="b" * 40), dict(GITHUB_RUN_ID=""), dict(GITHUB_RUN_ATTEMPT="0")):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                rehearsal["provenance"](SHA, {**env, **changed})
+
     def test_skip_direct_push_and_missing_approval_mutations_fail(self):
         for before, after in (
             ("codec-compatibility, codec-mobile-evidence,", "codec-compatibility,"),
@@ -76,6 +115,7 @@ class ReleaseWiringTests(unittest.TestCase):
             ("codec-mobile-evidence:\n    if: ", "codec-mobile-evidence:\n    if: false && "),
             ("job['result'] != 'success'", "job['result'] == 'failure'"),
             ("default: verify", "default: promote"),
+            ("eng/rehearse-package-batch.py", "eng/verify-package-batch.py"),
             ("needs: promotion-review", "needs: pack"),
             ("success() && github.event_name == 'workflow_dispatch'", "success() && github.event_name == 'push'"),
             ("inputs.operation == 'promote' &&\n      github.ref", "true &&\n      github.ref"),
@@ -131,6 +171,11 @@ class PromotionTests(unittest.TestCase):
             (self.root / "nuget").mkdir()
             gate["batch"](self.root, "5.0.0", SHA, 1, 1, "a" * 64)
 
+    def test_local_inventory_cannot_replace_the_tag_run_identity(self):
+        for run, attempt in (("", ""), ("local", 1), (1, 0), (1, "2a")):
+            with self.subTest(run=run, attempt=attempt), self.assertRaisesRegex(ValueError, "Missing validation run"):
+                gate["batch"](self.root, "5.0.0", SHA, run, attempt, "a" * 64)
+
     def test_only_the_successful_attempt_of_the_selected_tag_may_supply_evidence(self):
         repo = dict(full_name="SunSi12138/SharpLink")
         run = dict(repository=repo, head_repository=repo, id=34, run_attempt=2, status="completed",
@@ -150,6 +195,48 @@ class PromotionTests(unittest.TestCase):
                 verify({**run, **entry}, job)
         with self.assertRaises(ValueError):
             verify(run, job, total=2)
+
+    def test_only_a_measured_older_xcode_version_takes_the_exception_path(self):
+        workflow = (ROOT / ".github/workflows/codec-mobile-compatibility.yml").read_text(encoding="utf-8")
+        step = workflow.split("- name: Inspect the installed Xcode version\n", 1)[1]
+        source, following = step.split("<<'PY'\n", 1)[1].split("\n          PY\n", 1)
+        self.assertTrue(following.lstrip().startswith(
+            "- name: Require Xcode 27.2 for the GA iOS workload\n        if: steps.xcode.outputs.supported == 'false'\n"))
+        for version, supported in (("26.6", False), ("27.1.99", False), ("27.2", True), ("27.3.1", True),
+                                   ("28", True), ("27.x", None), ("", None)):
+            with self.subTest(version=version):
+                result = subprocess.run([sys.executable, "-", version], input=textwrap.dedent(source),
+                                        text=True, capture_output=True)
+                if supported is None:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, "")
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, "supported=" + str(supported).lower() + "\n")
+
+    def test_intel_simulator_exception_needs_an_actual_xcode_prerequisite_failure(self):
+        name = "codec-mobile-evidence / ios-coreclr (ios-simulator-x64, macos-26-intel, iossimulator-x64, true)"
+        inspection = dict(name="Inspect the installed Xcode version", conclusion="success")
+        prerequisite = dict(name="Require Xcode 27.2 for the GA iOS workload", conclusion="failure")
+        test = dict(name="Validate iOS CoreCLR semantic evidence", conclusion="failure")
+
+        def cell(jobs):
+            return next(row for row in gate["matrix"]("validation", jobs) if row["axis"] == "ios-simulator-x64")
+
+        missing = cell([])
+        self.assertEqual(missing["status"], "Missing")
+        for conclusion, steps, expected in (
+                ("failure", [inspection, prerequisite], "Unsupported"), ("failure", [test], "Failed"),
+                ("failure", [prerequisite], "Failed"), ("failure", [dict(inspection, conclusion="failure")], "Failed"),
+                ("failure", [inspection, prerequisite, test], "Failed"), ("failure", [], "Failed"),
+                ("success", [], "Passed"), ("skipped", [], "Skipped"), ("cancelled", [], "Failed")):
+            report = cell([dict(name=name, conclusion=conclusion, steps=steps)])
+            self.assertEqual(report["status"], expected)
+            self.assertEqual(report["conclusion"], conclusion)
+        job = dict(name=name, conclusion="failure", steps=[inspection, prerequisite])
+        self.assertEqual(cell([job, job])["status"], "Duplicate")
+        other = dict(job, name=name.replace("macos-26-intel", "unexpected"))
+        self.assertEqual(cell([other])["status"], "Failed")
 
     def test_each_matrix_cell_must_be_present_once_and_successful(self):
         for label in ("validation", "soak", "performance"):
@@ -286,16 +373,19 @@ class PromotionTests(unittest.TestCase):
 
     def test_different_process_slices_cannot_count_as_one_continuous_day(self):
         verify = gate["validate_soak"]
+        memory = dict(managed=80, rss=100, handles=51, threads=4)
         report = dict(commit=SHA, run="1", attempt="2", status="Passed", mode="single-process", pid=123,
                       seconds=86400, cycles=3, rotations=3, disconnects=3, callbacks=3, unsubscribes=3,
                       callbackDrains=3, confirmedUnsubscribes=3, leaseObservations=6, completedSessions=6,
                       duplex=3, errors=0, sessions=0, leases=0, lastUnreleased=None,
-                      before=dict(rss=100), after=dict(rss=108))
+                      failure=None, before=memory, after={**memory, "rss": 108})
         verify(report, 1, 2, SHA)
         for change in (dict(seconds=86399), dict(seconds=float("inf")), dict(mode="segmented"), dict(disconnects=0), dict(leases=1),
                        dict(callbackDrains=2), dict(confirmedUnsubscribes=2), dict(leaseObservations=0),
                        dict(lastUnreleased="plugin"), dict(sessions=1), dict(unsubscribes=0), dict(errors=1), dict(duplex=4),
-                       dict(completedSessions=5), dict(completedSessions=7)):
+                       dict(completedSessions=5), dict(completedSessions=7), dict(failure="unexpected exception"),
+                       dict(before=dict(rss=1)), dict(after={**memory, "threads": 0}),
+                       dict(after={**memory, "rss": float("inf")})):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 verify({**report, **change}, 1, 2, SHA)
 
@@ -336,15 +426,24 @@ class PromotionTests(unittest.TestCase):
     def test_three_required_hosted_soaks_cannot_be_substituted(self):
         nightly = (ROOT / ".github/workflows/nightly.yml").read_text(encoding="utf-8")
         self.assertIn("inputs.release_soak_1h && '60m' || '10m'", nightly)
+        self.assertIn("release_promotion.py check-soak --root artifacts/node-24h", nightly)
         self.assertIn("SHARPLINK_SOAK_OUTPUT: artifacts/chaos/release-"
                       "${{ env.SHARPLINK_SOAK_DURATION }}-${{ matrix.transport }}.json", nightly)
+        operations = dict.fromkeys(("Unary", "ServerStreamingEarlyBreak", "ClientStreaming", "Cancellation",
+                                    "OneWay", "DuplexStreaming"), 1)
+        idle = dict.fromkeys(("sharplink.connections.active", "sharplink.calls.active", "sharplink.requests.pending",
+                              "sharplink.streams.active", "sharplink.send.queue.bytes"), 0)
+        drain = dict(Drained=True, Metrics=idle, ActiveCallBreakdown={})
         for transport in ("tcp", "sharedmemory"):
             directory = self.root / transport
             directory.mkdir()
             gate["write"](directory / f"release-60m-{transport}.json",
                           dict(Transport=transport, Status="Passed", IsFinal=True, ExitCode=0, Commit=SHA, RunId="12", RunAttempt="3",
                                Success=1, DurationSeconds=3600, ActualElapsedSeconds=3600,
-                               UnexpectedFailures=0, UnobservedTaskExceptions=0))
+                               UnexpectedFailures=0, UnobservedTaskExceptions=0, WorkingTreeDirty=False,
+                               Phase="Completed", TerminalFailure=None, RestartCount=1, ExpectedFailures=1,
+                               OperationAttempts=operations, Drain=drain, FinalMetrics=idle, ActiveCallBreakdown={},
+                               ClientErrors=[], ServerErrors=[]))
         (self.root / "abi").mkdir()
         path = self.root / "abi/summary.txt"
         path.write_text(f"commit={SHA}\nrun=12\nattempt=3\nduration_seconds=3600\nrounds=1\ntest_processes=10\n")
@@ -359,6 +458,16 @@ class PromotionTests(unittest.TestCase):
                 gate["hosted_soaks"](self.root, SHA, 12, 3)
         path.write_text(evidence)
         full = self.root / "tcp/release-60m-tcp.json"
+        original = gate["read"](full)
+        for change in (dict(WorkingTreeDirty=True), dict(Phase="Running"), dict(TerminalFailure="failed"),
+                       dict(RestartCount=0), dict(ExpectedFailures=0), dict(DurationSeconds=3601),
+                       dict(OperationAttempts={**operations, "DuplexStreaming": 0}),
+                       dict(Drain={**drain, "Drained": False}), dict(ActiveCallBreakdown={"pending": 1}),
+                       dict(FinalMetrics={**idle, "sharplink.calls.active": 1}), dict(ServerErrors=["error"])):
+            gate["write"](full, {**original, **change})
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "one-hour tcp"):
+                gate["hosted_soaks"](self.root, SHA, 12, 3)
+        gate["write"](full, original)
         for substitute in ("release-10m-tcp.json", "release-tcp.json"):
             other = full.rename(full.with_name(substitute))
             with self.assertRaises(FileNotFoundError):

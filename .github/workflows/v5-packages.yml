@@ -148,7 +148,20 @@ jobs:
         run: python3 -B eng/verify-v5-consumers.py artifacts/nuget
       - name: Verify the installed CLI and live cross-process schema consumers
         if: success() || failure()
+        id: cli
         uses: ./.github/actions/verify-cli
+      - name: Rehearse the whole package batch without a registry
+        env:
+          CLI_SHA256: ${{ steps.cli.outputs.sha256 }}
+        run: >-
+          python3 -B eng/rehearse-package-batch.py --commit "$GITHUB_SHA"
+          --hashes artifacts/public-api/packages.sha256 --cli-sha256 "$CLI_SHA256"
+          --output artifacts/offline-rehearsal.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: v5-offline-rehearsal
+          path: artifacts/offline-rehearsal.json
+          if-no-files-found: error
 
   packaged-quic-windows:
     needs: packages

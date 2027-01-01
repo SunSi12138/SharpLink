@@ -49,9 +49,15 @@ def stable(version, commit):
 
 
 def batch(root, version, commit, run, attempt, cli_sha):
-    stable(version, commit)
     require(re.fullmatch("[1-9][0-9]*", str(run)) and re.fullmatch("[1-9][0-9]*", str(attempt)),
             "Missing validation run identity")
+    return dict(format=1, run=int(run), attempt=int(attempt),
+                **verified_archives(root, version, commit, cli_sha))
+
+
+def verified_archives(root, version, commit, cli_sha):
+    """Verify a local batch without assigning a tag validation run to it."""
+    stable(version, commit)
     packages = root / "nuget"
     manifest = PAIRS["smoke"]["package_manifest"](packages, version, commit)
     PAIRS["check_pins"](root / "packages.sha256", manifest)
@@ -67,8 +73,7 @@ def batch(root, version, commit, run, attempt, cli_sha):
             items.append(dict(id=package, kind="library" if ext == "nupkg" else "symbols",
                               file=name, sha256=manifest[name]["sha256"]))
     items.append(dict(id=TOOL["TOOL"], file=cli.name, kind="tool", sha256=cli_sha))
-    return dict(format=1, version=version, commit=commit, run=int(run), attempt=int(attempt),
-                inventory=digest(root / "packages.sha256"), files=items)
+    return dict(version=version, commit=commit, inventory=digest(root / "packages.sha256"), files=items)
 
 
 def verify_run(directory, label, run, commit, version):
@@ -105,7 +110,8 @@ def cells(label):
     return ([(name, "") for name in ("pack", "allocation-gate", "interop-smoke", "release-summary",
                                      "codec-compatibility / summary", "codec-mobile-evidence / android",
                                      "codec-mobile-evidence / desktop-reference", "codec-mobile-evidence / summary")] +
-            [("codec-mobile-evidence / ios-coreclr", "ios-simulator-arm64")] +
+            [("codec-mobile-evidence / ios-coreclr", "ios-simulator-arm64"),
+             ("codec-mobile-evidence / ios-coreclr", "ios-simulator-x64")] +
             [("v5-consumers", f"{host}, {tfm}") for host in ("ubuntu-24.04", "windows-2025")
              for tfm in ("net10.0", "net11.0")] +
             [(job, host) for job, hosts in (
@@ -131,11 +137,27 @@ def matrix(label, jobs):
             outcome = {"success": "Passed", "skipped": "Skipped"}.get(choices[0]["conclusion"], "Failed")
         elif choices:
             outcome = "Duplicate"
-        reports.append(dict(run=label, name=name, axis=axis, status=outcome))
-    if label == "validation":
-        reports.append(dict(run=label, name="codec-mobile-evidence / ios-coreclr", axis="ios-simulator-x64",
-                            status="Unsupported", reason="Xcode 27.2 on Intel hosts is outside the required matrix"))
+        report = dict(run=label, name=name, axis=axis, status=outcome)
+        if len(choices) == 1:
+            job = choices[0]
+            report["conclusion"] = job["conclusion"]
+            if axis == "ios-simulator-x64" and job["conclusion"] == "failure":
+                # The Intel runner may lack the required workload. A later
+                # compilation, simulator or codec failure is still a failure.
+                failures = [s["name"] for s in job.get("steps", []) if s["conclusion"] == "failure"]
+                inspected = [s["conclusion"] for s in job.get("steps", [])
+                             if s["name"] == "Inspect the installed Xcode version"]
+                if ("macos-26-intel" in job["name"].partition(" (")[2].rstrip(")").split(", ")
+                        and inspected == ["success"] and
+                        failures == ["Require Xcode 27.2 for the GA iOS workload"]):
+                    report.update(status="Unsupported",
+                                  reason="Experimental Intel simulator failed the Xcode 27.2 prerequisite")
+        reports.append(report)
     return reports
+
+
+def valid_memory(sample):
+    return all(type(sample.get(key)) is int and sample[key] > 0 for key in ("managed", "rss", "handles", "threads"))
 
 
 def validate_soak(report, run, attempt, commit):
@@ -148,7 +170,8 @@ def validate_soak(report, run, attempt, commit):
             and report["completedSessions"] == 2 * report["cycles"]
             and report["confirmedUnsubscribes"] == report["unsubscribes"] == report["callbacks"] == report["duplex"]
             and min(report["callbacks"], report["unsubscribes"], report["duplex"]) >= report["cycles"]
-            and min(report["before"]["rss"], report["after"]["rss"]) > 0, "Missing full continuous RC soak")
+            and report["failure"] is None and valid_memory(report["before"]) and valid_memory(report["after"]),
+            "Missing full continuous RC soak")
 
 
 def validate_checkpoints(directory, report):
@@ -171,7 +194,7 @@ def validate_checkpoints(directory, report):
                     and row["seconds"] <= report["seconds"]
                     and row["callbacks"] == row["duplex"] == row["confirmedUnsubscribes"]
                     and all(row[key] > totals[key] for key in counters)
-                    and all(row["memory"][key] > 0 for key in ("managed", "rss", "handles", "threads")),
+                    and valid_memory(row["memory"]),
                     f"Invalid soak checkpoint {count}")
             elapsed = row["seconds"]
             totals = {key: row[key] for key in counters}
@@ -180,15 +203,30 @@ def validate_checkpoints(directory, report):
             "Incomplete soak checkpoints")
 
 
+def node_soak(directory, run, attempt, commit):
+    report = read(directory / "final.json")
+    validate_soak(report, run, attempt, commit)
+    validate_checkpoints(directory, report)
+
+
 def hosted_soaks(directory, commit, run, attempt):
+    operations = ("Unary", "ServerStreamingEarlyBreak", "ClientStreaming", "Cancellation", "OneWay", "DuplexStreaming")
+    idle = dict.fromkeys(("sharplink.connections.active", "sharplink.calls.active", "sharplink.requests.pending",
+                          "sharplink.streams.active", "sharplink.send.queue.bytes"), 0)
     for transport in ("tcp", "sharedmemory"):
         report = read(directory / transport / f"release-60m-{transport}.json")
-        require(report["Transport"].lower() == transport and report["Status"] == "Passed" and report["IsFinal"]
+        require(report["Transport"].lower() == transport and report["Status"] == "Passed" and report["IsFinal"] is True
                 and report["ExitCode"] == 0 and report["Commit"] == commit and report["Success"] > 0
                 and report["RunId"] == str(run) and report["RunAttempt"] == str(attempt)
                 and math.isfinite(report["DurationSeconds"]) and math.isfinite(report["ActualElapsedSeconds"])
-                and report["DurationSeconds"] >= 3600 and report["ActualElapsedSeconds"] >= 3600
-                and report["UnexpectedFailures"] == report["UnobservedTaskExceptions"] == 0,
+                and report["ActualElapsedSeconds"] >= report["DurationSeconds"] >= 3600
+                and report["UnexpectedFailures"] == report["UnobservedTaskExceptions"] == 0
+                and report["WorkingTreeDirty"] is False and report["Phase"] == "Completed"
+                and report["TerminalFailure"] is None and report["RestartCount"] > 0 and report["ExpectedFailures"] > 0
+                and all(report["OperationAttempts"].get(key, 0) > 0 for key in operations)
+                and report["Drain"]["Drained"] is True and report["Drain"]["Metrics"] == report["FinalMetrics"] == idle
+                and report["Drain"]["ActiveCallBreakdown"] == report["ActiveCallBreakdown"] == {}
+                and report["ClientErrors"] == report["ServerErrors"] == [],
                 f"Missing successful one-hour {transport} evidence")
     lines = (directory / "abi/summary.txt").read_text(encoding="utf-8").splitlines()
     values = dict(line.split("=", 1) for line in lines)
@@ -215,9 +253,7 @@ def verify_evidence(root, env):
     for row in rows:
         print(row["run"], row["name"], row["axis"], row["status"], row.get("reason", ""))
     require(all(row["status"] in ("Passed", "Unsupported") for row in rows), "Required job did not pass")
-    soak = read(root / "soak" / "final.json")
-    validate_soak(soak, env["SOAK_RUN"], attempts["soak"], commit)
-    validate_checkpoints(root / "soak", soak)
+    node_soak(root / "soak", env["SOAK_RUN"], attempts["soak"], commit)
     hosted_soaks(root / "soak", commit, env["SOAK_RUN"], attempts["soak"])
     review = runpy.run_path(str(HERE / "perf/v5/compare.py"))["review"](root / "performance")
     require(review["candidate"] == commit and review["profile"] == "full" and review["status"] == "Measured"
@@ -294,10 +330,13 @@ def plan(root, manifest, observe=published_copy):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("seal", "audit", "confirm"))
+    parser.add_argument("command", choices=("seal", "audit", "confirm", "check-soak"))
     parser.add_argument("--root", type=Path, default=Path("artifacts"))
     args = parser.parse_args()
     root, env = args.root, os.environ
+    if args.command == "check-soak":
+        node_soak(root, env["GITHUB_RUN_ID"], env["GITHUB_RUN_ATTEMPT"], env["GITHUB_SHA"])
+        return
     if args.command == "seal":
         manifest = batch(root, TOOL["VERSION"], env["GITHUB_SHA"], env["GITHUB_RUN_ID"],
                          env["GITHUB_RUN_ATTEMPT"], env["CLI_SHA256"])

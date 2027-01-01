@@ -216,7 +216,8 @@ jobs:
       - name: Setup .NET 11 GA
         uses: ./.github/actions/setup-dotnet11
 
-      - name: Require Xcode 27.2 for the GA iOS workload
+      - name: Inspect the installed Xcode version
+        id: xcode
         shell: bash
         run: |
           if [[ -d /Applications/Xcode_27.2.app/Contents/Developer ]]; then
@@ -226,11 +227,20 @@ jobs:
           xcode="$(xcodebuild -version)"
           echo "$xcode"
           version="$(awk 'NR == 1 {print $2}' <<< "$xcode")"
-          python3 - "$version" <<'PY'
+          python3 - "$version" >> "$GITHUB_OUTPUT" <<'PY'
+          import re
           import sys
-          if tuple(map(int, sys.argv[1].split('.'))) < (27, 2):
-              raise SystemExit('The .NET 11 GA iOS workload requires Xcode 27.2 or later; upgrade the runner image.')
+          if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", sys.argv[1]):
+              raise SystemExit("Unable to read the installed Xcode version.")
+          supported = tuple(map(int, sys.argv[1].split("."))) >= (27, 2)
+          print("supported=" + str(supported).lower())
           PY
+
+      - name: Require Xcode 27.2 for the GA iOS workload
+        if: steps.xcode.outputs.supported == 'false'
+        run: |
+          echo "::error::The .NET 11 GA iOS workload requires Xcode 27.2 or later. Upgrade the runner image."
+          exit 1
 
       - name: Install .NET 11 GA iOS workload set
         run: |

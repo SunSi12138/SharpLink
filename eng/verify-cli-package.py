@@ -340,12 +340,16 @@ def offline_roundtrip(work, path, version):
     consumer = work / "consumer"
     consumer.mkdir()
 
-    def run(*args, expect=0):
+    def run(*args, expect=0, diagnostic=None):
         result = subprocess.run([str(arg) for arg in args], cwd=work, env=env, text=True, encoding="utf-8",
                                 errors="replace", capture_output=True, timeout=120, check=False)
         if result.returncode != expect:
             raise RuntimeError(f"{args[0]} {args[1]} returned {result.returncode}, expected {expect}\n"
                                f"{result.stdout}\n{result.stderr}")
+        if expect:
+            require(not result.stdout and result.stderr.strip(), "Expected an error on stderr alone")
+        if diagnostic:
+            require(diagnostic in result.stderr, f"Missing CLI diagnostic {diagnostic!r}: {result.stderr}")
         return result.stdout.strip()
 
     run("dotnet", "tool", "install", TOOL, "--tool-path", tools, "--configfile", config, "--version", version)
@@ -375,18 +379,36 @@ def offline_roundtrip(work, path, version):
     (producer / "Contract.cs").write_text(CONTRACT, encoding="utf-8")
     original = build(producer, schema)
     source = consumer / "Contract.cs"
-    run(cli, "pull", "--schema", schema, "--output", source)
+    pull = (cli, "pull", "--schema", schema, "--output", source)
+    require(not run(*pull), "File output unexpectedly wrote to stdout")
     text = source.read_text(encoding="utf-8")
     require("public interface IStore " in text and "public sealed class Product" in text, "No pulled declarations")
     require(all(token in text for token in ("class TinyDto", "class OrderDto", "class BulkDto", "enum State : ulong",
                                             "Complete = 18446744073709551615,")), "Incomplete generated DTOs or enum")
     require(build(consumer) == original, "Pulled contract changed the generated assembly identity")
-    run(cli, "pull", "--schema", schema, "--output", source, expect=5)
+    previous = b"// Existing user edits\r\n"
+    source.write_bytes(previous)
+    entries = set(consumer.iterdir())
+
+    def preserved():
+        require(source.read_bytes() == previous and set(consumer.iterdir()) == entries,
+                "A rejected pull replaced the old output or leaked its temporary file")
+
+    run(*pull, expect=5)
+    preserved()
+    require(not run(*pull, "--force") and source.read_text(encoding="utf-8") == text,
+            "An authorized replacement did not regenerate the expected source")
+    source.write_bytes(previous)
     invalid = json.loads(schema.read_bytes())
+    missing_enum = dict(invalid)
+    del missing_enum["enums"]
+    schema.write_text(json.dumps(missing_enum), encoding="utf-8")
+    run(*pull, "--force", expect=2, diagnostic="Check types[")
+    preserved()
     invalid["assemblyName"] = "Offline.Contracts\n#error invalid"
     schema.write_text(json.dumps(invalid), encoding="utf-8")
-    run(cli, "pull", "--schema", schema, "--output", source, "--force", expect=2)
-    require(source.read_text(encoding="utf-8") == text, "A rejected pull modified the previous output")
+    run(*pull, "--force", expect=2)
+    preserved()
     return original
 
 
