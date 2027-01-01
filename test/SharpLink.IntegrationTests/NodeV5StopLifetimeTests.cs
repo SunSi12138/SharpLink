@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Text;
 using SharpLink.Interop.JsonRpc;
 using SharpLink.UnitTests.Runtime;
@@ -90,16 +91,28 @@ public sealed partial class JsonRpcGatewayTests
 
 public sealed partial class NodeV5Tests
 {
+    // Sample only at quiescent boundaries, after all concurrent disposals have joined.
+    private static int EndpointLeases(SharpLinkRuntimeContext runtime)
+    {
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        var owner = typeof(SharpLinkRuntimeContext).GetField("_sharing", flags)!.GetValue(runtime)!;
+        return (int)owner.GetType().GetField("Endpoints", flags)!.GetValue(owner)!;
+    }
+
     [Test]
     public async Task DisposingUnstartedNodesReturnsOnlyTheirSharedRuntimeLeases()
     {
         using var runtime = new SharpLinkRuntimeContextBuilder().Build();
         await using var first = SharpLinkNode.CreateBuilder().UseRuntimeContext(runtime).Build();
         await using var last = SharpLinkNode.CreateBuilder().UseRuntimeContext(runtime).Build();
+        Check(EndpointLeases(runtime) == 2, "Each unstarted node must hold a runtime lease.");
         runtime.Dispose();
+        Check(EndpointLeases(runtime) == 2, "Closing the owner reclaimed a node's lease.");
         await Task.WhenAll(first.DisposeAsync().AsTask(), first.DisposeAsync().AsTask());
+        Check(EndpointLeases(runtime) == 1, "Repeated disposal must return only the first lease.");
         _ = runtime.Codecs.GetCodec<int>();
         await last.DisposeAsync();
+        Check(EndpointLeases(runtime) == 0, "The last unstarted node leaked its lease.");
         await ExpectAsync<ObjectDisposedException>(() => Task.FromResult(runtime.Codecs.GetCodec<int>()), _ => true);
         Check(first.State == NodeState.Stopped && last.State == NodeState.Stopped, "Unstarted nodes did not stop.");
     }
