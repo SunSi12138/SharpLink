@@ -448,18 +448,23 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
         finally { assets?.Release(); }
     }
 
-    public ValueTask PrepareAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
-        => PrepareForAsync(timeout, cancellationToken, null);
-
-    private async ValueTask PrepareForAsync(TimeSpan timeout, CancellationToken cancellationToken, long? requiredMethod)
+    public async ValueTask PrepareAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
     {
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
         cancellationToken.ThrowIfCancellationRequested();
+        await PrepareForAsync(RpcDeadline.Create(timeout, node.Clock), cancellationToken, null).ConfigureAwait(false);
+    }
+
+    private async ValueTask PrepareForAsync(RpcDeadline deadline, CancellationToken cancellationToken, long? requiredMethod)
+    {
         using var module = node.PinModule(_module);
         var revision = Interlocked.Increment(ref _preparingRevision);
         var eligible = snapshot();
+        // Sampling eligibility can itself consume part or all of the original
+        // budget. Never restart the clock when switching from selection to binding.
+        cancellationToken.ThrowIfCancellationRequested();
+        if (deadline.IsExpired(node.Clock)) throw PeerSession.Deadline();
         if (eligible.Length == 0) throw PeerSession.Unavailable();
-        var deadline = RpcDeadline.Create(timeout, node.Clock);
         var pending = eligible.Select(peer => PrepareOne(peer)).ToArray();
         // A cancelled observer must not cancel shared binds or leave later failures unobserved.
         foreach (var bind in pending)
@@ -475,7 +480,7 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
             catch (TimeoutException) { throw PeerSession.Deadline(); }
             cancellationToken.ThrowIfCancellationRequested();
             remaining.RemoveAll(t => t.IsCompleted);
-            if (Publish())
+            if (Publish(deadline, cancellationToken))
             {
                 if (remaining.Count != 0) _ = ExtendAsync();
                 break;
@@ -496,15 +501,20 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
             if (snapshot().Any(peer => !eligible.Contains(peer))) Refresh();
         }
 
-        bool Publish()
+        bool Publish(RpcDeadline observer = default, CancellationToken token = default)
         {
             var current = snapshot();
             var prepared = pending.Where(t => t.IsCompletedSuccessfully).Select(t => t.Result)
                 .Where(r => !r.Retired && current.Contains(r.Session)).ToArray();
             // Keep other methods' grants for subsequent calls, but an on-demand
             // preparation can return only when the requested method is ready.
-            if (!Qualifies(requiredMethod is { } id
-                ? prepared.Where(r => r.Routes.ContainsKey(id)).ToArray() : prepared)) return false;
+            var qualifies = Qualifies(requiredMethod is { } id
+                ? prepared.Where(r => r.Routes.ContainsKey(id)).ToArray() : prepared);
+            // Revalidation can run an application clock. Until the first
+            // publication the observer still owns its deadline and cancellation.
+            if (observer.IsExpired(node.Clock)) throw PeerSession.Deadline();
+            token.ThrowIfCancellationRequested();
+            if (!qualifies) return false;
             lock (_preparation)
             {
                 if (_publishedRevision <= revision)
@@ -599,17 +609,18 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
             if (current.Length == 0 && options?.WaitForReconnect != true) throw PeerSession.Unavailable();
             if (options?.RequireExplicitPreparation == true)
                 throw new SharpLinkException(SharpLinkErrorCode.NotPrepared, "Prepare this proxy before calling it.");
-            var remaining = deadline.GetRemaining(node.Clock);
-            if (remaining <= TimeSpan.Zero) throw PeerSession.Deadline();
             if (current.Length == 0)
             {
                 // Subscribe before the second snapshot to avoid missing a reconnect.
                 var changed = node.ConnectionChanges(_target);
-                if (snapshot().Length != 0) continue;
+                var connected = snapshot().Length != 0;
+                var remaining = deadline.GetRemaining(node.Clock);
+                if (remaining <= TimeSpan.Zero) throw PeerSession.Deadline();
+                if (connected) continue;
                 try { await changed.WaitAsync(remaining, node.Clock, token).ConfigureAwait(false); }
                 catch (TimeoutException) { throw PeerSession.Deadline(); }
             }
-            else await PrepareForAsync(remaining, token, method).ConfigureAwait(false);
+            else await PrepareForAsync(deadline, token, method).ConfigureAwait(false);
         }
     }
 
