@@ -16,6 +16,33 @@ public sealed partial class NodeV5Tests
     }
 
     [Test]
+    public async Task DisposingAnUnstartedHostReturnsNamedNodeLeasesWithoutBindingTcp()
+    {
+        // Keep the port occupied through disposal so any eager bind fails without a free-port race.
+        using var occupied = new TcpListener(IPAddress.Loopback, 0) { ExclusiveAddressUse = true };
+        occupied.Start();
+        var port = ((IPEndPoint)occupied.LocalEndpoint).Port;
+        using var runtime = new SharpLinkRuntimeContextBuilder().Build();
+        var builder = Host.CreateApplicationBuilder();
+        builder.Services.AddSharpLinkNode("local", b => b.UseRuntimeContext(runtime)
+                .ListenTcp("api", IPAddress.Loopback, port).AllowAnonymous("api"))
+            .AddSharpLinkNode("remote", b => b.UseRuntimeContext(runtime).Gateway("api").AllowAnonymous("api"));
+        SharpLinkNode local, remote;
+        using (var host = builder.Build())
+        {
+            local = host.Services.GetRequiredKeyedService<SharpLinkNode>("local");
+            remote = host.Services.GetRequiredKeyedService<SharpLinkNode>("remote");
+            Check(local.State == NodeState.Created && remote.State == NodeState.Created && EndpointLeases(runtime) == 2,
+                "Resolving named nodes started them or lost a runtime lease.");
+            runtime.Dispose();
+            _ = runtime.Codecs.GetCodec<int>();
+        }
+        Check(local.State == NodeState.Stopped && remote.State == NodeState.Stopped && EndpointLeases(runtime) == 0,
+            "Host disposal left an unstarted node or its runtime lease behind.");
+        await ExpectAsync<ObjectDisposedException>(() => Task.FromResult(runtime.Codecs.GetCodec<int>()), _ => true);
+    }
+
+    [Test]
     public async Task FailedHostStartupRollsBackNamedNodesInReverseOrder()
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
