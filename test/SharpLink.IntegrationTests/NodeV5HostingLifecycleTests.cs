@@ -43,9 +43,10 @@ public sealed partial class NodeV5Tests
         services.AddSharpLinkNode("third", b => b.UseRuntimeContext(runtime).AllowAnonymous("api")
             .Dial("api", () => throw startup));
         await using var provider = services.BuildServiceProvider();
-        var first = provider.GetRequiredKeyedService<SharpLinkNode>("first");
-        var second = provider.GetRequiredKeyedService<SharpLinkNode>("second");
+        // Force the opposite construction order. Rollback must follow actual startup.
         var third = provider.GetRequiredKeyedService<SharpLinkNode>("third");
+        var second = provider.GetRequiredKeyedService<SharpLinkNode>("second");
+        var first = provider.GetRequiredKeyedService<SharpLinkNode>("first");
         var hosted = (IHostedService)provider.GetRequiredService<ISharpLinkNodeAccessor>();
         runtime.Dispose();
         var start = hosted.StartAsync(ct);
@@ -229,6 +230,90 @@ public sealed partial class NodeV5Tests
             "The host started or lost a node constructed during shutdown.");
         runtime.Dispose();
         await ExpectAsync<ObjectDisposedException>(() => Task.FromResult(runtime.Codecs.GetCodec<int>()), _ => true);
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task FailedConfigurationReleasesOnlyItsProvidersNestedNodes(bool preResolve)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        using var runtime = new SharpLinkRuntimeContextBuilder().Build();
+        var failure = new InvalidOperationException("Failure after resolving the next node.");
+        IServiceProvider root = null!;
+        SharpLinkNode nested = null!;
+        var services = new ServiceCollection();
+        services.AddSharpLinkNode("first", _ =>
+        {
+            nested = root.GetRequiredKeyedService<SharpLinkNode>("second");
+            throw failure;
+        }).AddSharpLinkNode("second", b => b.UseRuntimeContext(runtime).Gateway("api").AllowAnonymous("api"));
+        await using var provider = services.BuildServiceProvider();
+        await using var other = services.BuildServiceProvider();
+        root = provider;
+        var unrelated = other.GetRequiredKeyedService<SharpLinkNode>("second");
+        if (preResolve) _ = provider.GetRequiredKeyedService<SharpLinkNode>("second");
+        var hosted = (IHostedService)provider.GetRequiredService<ISharpLinkNodeAccessor>();
+        await ExpectAsync<InvalidOperationException>(() => hosted.StartAsync(ct).WaitAsync(ct), e => ReferenceEquals(e, failure));
+        Check(nested.State == NodeState.Stopped && unrelated.State == NodeState.Created,
+            "Rollback lost a nested node or crossed provider boundaries.");
+        await hosted.StopAsync(ct);
+        runtime.Dispose();
+        _ = runtime.Codecs.GetCodec<int>();
+        await ((IHostedService)other.GetRequiredService<ISharpLinkNodeAccessor>()).StopAsync(ct);
+        Check(unrelated.State == NodeState.Stopped, "Stopping before startup lost a pre-resolved node.");
+        await ExpectAsync<ObjectDisposedException>(() => Task.FromResult(runtime.Codecs.GetCodec<int>()), _ => true);
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task ListenerCannotJoinItsOwnHostLifecycle(bool stop)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var observer = new CancellationTokenSource();
+        var services = new ServiceCollection();
+        IHostedService hosted = null!;
+        services.AddSharpLinkNode("api", b => b.Listen("in", async _ =>
+        {
+            await Task.Yield();
+            var join = stop ? hosted.StopAsync(observer.Token) : hosted.StartAsync(observer.Token);
+            // Break the cycle on a regression so provider disposal never hangs.
+            if (!join.IsCompleted) await observer.CancelAsync();
+            await join;
+            return new FailingAcceptLoop();
+        }).AllowAnonymous("in"));
+        await using var provider = services.BuildServiceProvider();
+        hosted = (IHostedService)provider.GetRequiredService<ISharpLinkNodeAccessor>();
+        await ExpectAsync<InvalidOperationException>(() => hosted.StartAsync(guard.Token).WaitAsync(guard.Token),
+            error => error.Message.Contains("cannot await its own host", StringComparison.Ordinal));
+        await hosted.StopAsync(guard.Token);
+        Check(!observer.IsCancellationRequested, "A listener waited on its own host.");
+    }
+
+    [Test]
+    public async Task TransportDisposalCannotJoinItsOwnHostShutdown()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var observer = new CancellationTokenSource();
+        var services = new ServiceCollection();
+        IHostedService hosted = null!;
+        var disposed = 0;
+        services.AddSharpLinkNode("api", b => b.AllowAnonymous("out").Dial("out", () => new RollbackDialer(async () =>
+        {
+            await Task.Yield();
+            var join = hosted.StopAsync(observer.Token);
+            if (!join.IsCompleted) await observer.CancelAsync();
+            await ExpectAsync<InvalidOperationException>(() => join,
+                error => error.Message.Contains("cannot await its own host", StringComparison.Ordinal));
+            Interlocked.Increment(ref disposed);
+        })));
+        await using var provider = services.BuildServiceProvider();
+        hosted = (IHostedService)provider.GetRequiredService<ISharpLinkNodeAccessor>();
+        await hosted.StartAsync(guard.Token);
+        await hosted.StopAsync(guard.Token);
+        Check(disposed == 1 && !observer.IsCancellationRequested, "A disposal callback waited on its own shutdown.");
     }
 
     [Test]

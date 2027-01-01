@@ -77,15 +77,8 @@ public static partial class HostExtensions
             throw new InvalidOperationException($"Duplicate node registration for '{name}'.");
         definition = new(name);
         services.AddSingleton(definition);
-        services.AddKeyedSingleton<NodeSlot>(name, (_, _) => new());
         services.AddKeyedSingleton<SharpLinkNode>(name, (provider, _) =>
-        {
-            var builder = SharpLinkNode.CreateBuilder().UseServiceProvider(provider);
-            if (definition.Configure.Count == 0) throw new InvalidOperationException($"Missing configuration for node '{name}'.");
-            foreach (var configure in definition.Configure) configure(builder);
-            var slot = provider.GetRequiredKeyedService<NodeSlot>(name);
-            return slot.Created = builder.Build();
-        });
+            provider.GetRequiredService<NodeHost>().BuildNode(definition));
         services.TryAddSingleton<NodeHost>();
         services.TryAddSingleton<ISharpLinkNodeAccessor>(sp => sp.GetRequiredService<NodeHost>());
         services.AddHostedService<NodeHost>(sp => sp.GetRequiredService<NodeHost>());
@@ -114,25 +107,10 @@ public static partial class HostExtensions
         }
     }
 
-    // A later keyed DI registration can shadow our factory. Only take ownership
-    // of the instance built by this provider for this exact name.
     private sealed class NodeSlot
     {
-        private readonly TaskCompletionSource<SharpLinkNode?> _acquired = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        internal Task<SharpLinkNode?> Acquired => _acquired.Task;
-        internal SharpLinkNode? Created;
-
-        internal SharpLinkNode Acquire(IServiceProvider provider, string name)
-        {
-            try
-            {
-                var node = provider.GetRequiredKeyedService<SharpLinkNode>(name);
-                if (!ReferenceEquals(Created, node))
-                    throw new InvalidOperationException($"Conflicting node registration for '{name}'.");
-                return node;
-            }
-            finally { _acquired.SetResult(Created); }
-        }
+        internal readonly TaskCompletionSource<SharpLinkNode?> Built = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal int StartOrder;
     }
 
     private sealed class NodeDefinition(string name)
@@ -146,10 +124,48 @@ public static partial class HostExtensions
         : IHostedService, ISharpLinkNodeAccessor
     {
         private readonly ConcurrentDictionary<string, SharpLinkNode> _running = new(StringComparer.Ordinal);
-        private readonly List<Task<SharpLinkNode?>> _owned = [];
+        private readonly Dictionary<string, NodeSlot> _owned = new(StringComparer.Ordinal);
+        private int _startOrder;
+        // Task.Run flows the execution context into node transport factories and disposal callbacks.
+        private enum Callback { None, Configuring, Starting, Releasing }
+        private readonly AsyncLocal<Callback> _callback = new();
         private readonly Lock _gate = new();
         private Task? _startup;
         private Task<List<Exception>>? _cleanup;
+
+        internal SharpLinkNode BuildNode(NodeDefinition plan)
+        {
+            // DI may build another named node recursively, or before StartAsync. Reserve
+            // each construction in this provider before the first application callback.
+            var slot = new NodeSlot();
+            lock (_gate)
+            {
+                if (_cleanup != null) throw new InvalidOperationException("Host shutdown already started.");
+                if (!_owned.TryAdd(plan.Name, slot))
+                    throw new InvalidOperationException($"Circular node configuration for '{plan.Name}'.");
+            }
+
+            var previous = _callback.Value;
+            _callback.Value = Callback.Configuring;
+            try
+            {
+                var builder = SharpLinkNode.CreateBuilder().UseServiceProvider(provider);
+                if (plan.Configure.Count == 0) throw new InvalidOperationException($"Missing configuration for node '{plan.Name}'.");
+                foreach (var configure in plan.Configure) configure(builder);
+                var node = builder.Build();
+                slot.Built.SetResult(node);
+                return node;
+            }
+            catch
+            {
+                // DI does not cache failed singleton factories. Permit a later resolution
+                // to retry while completing any shutdown already waiting on this attempt.
+                lock (_gate) _owned.Remove(plan.Name);
+                slot.Built.SetResult(null);
+                throw;
+            }
+            finally { _callback.Value = previous; }
+        }
 
         public SharpLinkNode GetNode(string name) => TryGetNode(name, out var node) ? node :
             throw new InvalidOperationException($"Node '{name}' is not running.");
@@ -170,6 +186,8 @@ public static partial class HostExtensions
                 // After rollback, replay the original failure to later observers.
                 if (_cleanup != null && _startup?.IsFaulted != true)
                     return Task.FromException(new InvalidOperationException("Host shutdown already started."));
+                if ((_callback.Value is Callback.Configuring or Callback.Starting) && _startup?.IsCompleted != true)
+                    return Task.FromException(new InvalidOperationException("A node callback cannot await its own host startup."));
                 if (_startup != null) return _startup.WaitAsync(cancellationToken);
                 // Publish the shared attempt before user configuration can reenter the host.
                 return _startup = Task.Run(() => StartCoreAsync(cancellationToken));
@@ -183,20 +201,23 @@ public static partial class HostExtensions
                 foreach (var plan in definitions)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    // Reserve ownership before DI invokes application code. Shutdown can
-                    // drain earlier nodes immediately and still join this resolution.
-                    var slot = provider.GetRequiredKeyedService<NodeSlot>(plan.Name);
+                    lock (_gate)
+                        if (_cleanup != null) throw new InvalidOperationException("Host shutdown already started.");
+                    var node = provider.GetRequiredKeyedService<SharpLinkNode>(plan.Name);
                     lock (_gate)
                     {
-                        if (_cleanup != null) throw new InvalidOperationException("Host shutdown already started.");
-                        _owned.Add(slot.Acquired);
-                    }
-                    var node = slot.Acquire(provider, plan.Name);
-                    lock (_gate)
                         if (_cleanup != null) throw new InvalidOperationException("Host shutdown interrupted startup.");
+                        // A later keyed registration may shadow our factory. Never adopt its instance.
+                        if (!_owned.TryGetValue(plan.Name, out var slot) || !slot.Built.Task.IsCompletedSuccessfully ||
+                            !ReferenceEquals(slot.Built.Task.Result, node))
+                            throw new InvalidOperationException($"Conflicting node registration for '{plan.Name}'.");
+                        slot.StartOrder = ++_startOrder;
+                    }
                     foreach (var publish in plan.Publish.Values)
                         await publish(node, provider, cancellationToken).ConfigureAwait(false);
-                    await node.StartAsync(cancellationToken).ConfigureAwait(false);
+                    _callback.Value = Callback.Starting;
+                    try { await node.StartAsync(cancellationToken).ConfigureAwait(false); }
+                    finally { _callback.Value = Callback.None; }
                     lock (_gate)
                     {
                         if (_cleanup != null) throw new InvalidOperationException("Host shutdown interrupted startup.");
@@ -224,20 +245,30 @@ public static partial class HostExtensions
         {
             lock (_gate)
             {
+                // A synchronous configuration may hand its stop task to an observer.
+                // Async transport callbacks cannot wait for their own release.
+                if (!rollback && (_callback.Value == Callback.Starting && _startup is { IsCompleted: false } ||
+                                  _callback.Value == Callback.Releasing && _cleanup?.IsCompleted != true))
+                    throw new InvalidOperationException("A node callback cannot await its own host shutdown.");
+                if (_cleanup != null) return _cleanup;
                 _running.Clear();
-                return _cleanup ??= ReleaseAsync(rollback, deadline);
+                // Dispose in reverse startup order regardless of DI construction order.
+                var owned = _owned.Values.OrderBy(slot => slot.StartOrder).Select(slot => slot.Built.Task).ToArray();
+                _owned.Clear();
+                return _cleanup = ReleaseAsync(owned, rollback, deadline);
             }
         }
 
-        private async Task<List<Exception>> ReleaseAsync(bool rollback, CancellationToken deadline)
+        private async Task<List<Exception>> ReleaseAsync(Task<SharpLinkNode?>[] owned, bool rollback, CancellationToken deadline)
         {
+            _callback.Value = Callback.Releasing;
             var failures = new List<Exception>();
             // During failed startup an earlier node may still be needed by
             // the next node's cleanup. Normal shutdown closes all admissions
             // together and shares the host's remaining grace period.
             if (!rollback)
             {
-                var combined = Task.WhenAll(_owned.Select(async acquired =>
+                var combined = Task.WhenAll(owned.Select(async acquired =>
                 {
                     if (await acquired.ConfigureAwait(false) is { } node)
                         await node.StopHostedAsync(deadline).ConfigureAwait(false);
@@ -249,14 +280,13 @@ public static partial class HostExtensions
                     else failures.Add(error);
                 }
             }
-            for (var i = _owned.Count - 1; i >= 0; --i)
+            for (var i = owned.Length - 1; i >= 0; --i)
                 try
                 {
-                    if (await _owned[i].ConfigureAwait(false) is { } node)
+                    if (await owned[i].ConfigureAwait(false) is { } node)
                         await node.DisposeAsync().ConfigureAwait(false);
                 }
                 catch (Exception error) { if (!failures.Contains(error)) failures.Add(error); }
-            _owned.Clear();
             return failures;
         }
     }
