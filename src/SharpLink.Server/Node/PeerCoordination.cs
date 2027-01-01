@@ -106,7 +106,16 @@ public sealed partial class PeerSession
         internal readonly RpcRollout Rollout = rollout;
         internal readonly PromotionTarget Local = local;
         internal volatile PromotionTarget? Remote = remote;
+        // 0 = proposed, 1 = applying, 2 = ready for the peer's verification Bind.
         internal int Committed;
+
+        internal bool CanVerify(byte[] view, long generation, long revision)
+        {
+            if (Volatile.Read(ref Committed) != 2 || revision != Local.Offer.Revision + 1) return false;
+            for (var i = 0; i < Local.Views.Length; ++i)
+                if (Local.Generations[i] == generation && view.AsSpan().SequenceEqual(Local.Views[i])) return true;
+            return false;
+        }
     }
 
     private Coordination? _coordination;
@@ -146,6 +155,7 @@ public sealed partial class PeerSession
             pending.Remote = remote;
             if (!IsActive) throw Unavailable();
             receipt = _node.CommitCoordinated(this, rollout, local, remote, linked.Token);
+            Volatile.Write(ref pending.Committed, 2);
             await QueryAsync(11, accepted, linked.Token).ConfigureAwait(false);
             await VerifyPromotionAsync(remote, linked.Token).ConfigureAwait(false);
             _node.VerifyCommittedTarget(this, rollout, local);

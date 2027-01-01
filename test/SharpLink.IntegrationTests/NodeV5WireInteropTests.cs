@@ -448,6 +448,10 @@ public sealed partial class NodeV5Tests
         var hash = proposal.Take(16).ToArray();
         Check(hash.Any(b => b != 0), "Missing promotion assembly hash.");
         proposal.End(view[24..]);
+        // Both generations have identical method and owner hashes. Echoing the
+        // approved view before commit must not allocate a route to the old primary.
+        await wire.WriteAsync(2, remote, 9, [.. I64(contract.ContractId), .. hash, .. view[24..]]);
+        (await wire.ReadAsync(3, remote, 9)).End([10, 0, 0, 0, 0, 0, 0, 0]);
         await wire.QueryAsync(remote, 11, 11, commit);
         (await wire.ReadAsync(13, remote, 0)).End(I64(contract.ContractId));
         await wire.GrantAsync(local, 6, contract, 0x6000001);

@@ -41,9 +41,6 @@ public sealed partial class PeerSession
             if (!CanReceive) throw new SharpLinkException(SharpLinkErrorCode.Unimplemented, "Inbound calls are disabled.");
             using var reader = PeerFrame.Decode(frame.Body);
             var contract = reader.ReadInt64();
-            var pending = Volatile.Read(ref _coordination);
-            if (pending != null && !pending.Local.Views.Any(view => view.AsSpan().SequenceEqual(frame.Body)))
-                EnsureBusinessAllowed(contract);
             var hash = new RpcHash128(reader.ReadUInt64(), reader.ReadUInt64());
             var count = reader.ReadInt32();
             if (count < 1 || count > _node.Limits.MaxRoutes || (long)count * 16 > frame.Body.Length - 28)
@@ -74,6 +71,11 @@ public sealed partial class PeerSession
             if (24L * count + 8 > _writer.MaxBodySize(PeerOp.BindAck)) throw PeerWriter.Capacity();
             return _node.GrantRoutes(this, service, revision, () =>
             {
+                // A schema Bind may be byte-for-byte identical on both generations.
+                // Only a verification of the committed target can bypass the freeze.
+                var pending = Volatile.Read(ref _coordination);
+                if (pending != null && !pending.CanVerify(frame.Body, service.Generation, revision))
+                    EnsureBusinessAllowed(contract);
                 lock (_bindings)
                 {
                     if (Routes.Count + count - denied.Count > _node.Limits.MaxRoutes ||
