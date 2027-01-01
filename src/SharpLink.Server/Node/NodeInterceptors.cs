@@ -350,11 +350,16 @@ internal sealed partial class PeerChannel
                         if (forwarded != null) context = context.WithMetadata(forwarded.Metadata);
                     }
                     finally { forwarded?.Close(); }
+                    // A late opening must not start the replacement's enumerator factory.
+                    budget.Check();
                     // An await-foreach wrapper disposes its source inside MoveNext.
                     // Keep replacement disposal here so it cannot mask a read error.
                     if (ReferenceEquals(output, next)) output = chain.InterceptResponseMessages(output, context);
                     else stages = chain.ResponseMessageStages<TResponse>();
                     reader = output.GetAsyncEnumerator(context.CancellationToken);
+                    // The factory can block too. Keep the acquired reader for CloseAsync
+                    // even if the budget ran out before the first pull.
+                    budget.Check();
                 }
                 if (!await reader.MoveNextAsync().ConfigureAwait(false)) return false;
                 // A delayed move can complete after the logical caller has already left.
