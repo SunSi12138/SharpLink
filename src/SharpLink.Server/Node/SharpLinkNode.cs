@@ -278,14 +278,8 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
             if (connection is ITransportSecurityHandshake handshake)
                 await handshake.AuthenticateAsync(linked.Token).ConfigureAwait(false);
             var session = await PeerSession.NegotiateAsync(this, endpoint, connection, dialer, linked.Token).ConfigureAwait(false);
-            lock (_gate)
-            {
-                linked.Token.ThrowIfCancellationRequested();
-                if (_state != NodeState.Running) throw new OperationCanceledException();
-                session.CheckNegotiatedRoutes(publishing: true);
-                _sessions.Add(session.SessionId, session);
-                session.Start();
-            }
+            CheckReady(session, linked.Token, publishing: true);
+            session.StartExpiry();
             SessionsChanged();
             foreach (var observer in _observers)
                 _ = Task.Run(async () =>
@@ -300,13 +294,23 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
 
     // A BindAck is provisional. A catalog change during the other end's turn
     // is not delivered to this session yet, as it is still outside _sessions.
-    internal void CheckReady(PeerSession session, CancellationToken token)
+    internal void CheckReady(PeerSession session, CancellationToken token, bool publishing)
     {
+        // A custom clock can stop the node or withdraw an earlier grant. Take
+        // one sample before the gate and check the entire snapshot after it.
+        token.ThrowIfCancellationRequested();
+        var expires = session.Authentication?.ExpiresAt;
+        DateTimeOffset? now = expires != null && !ReferenceEquals(Clock, TimeProvider.System)
+            ? Clock.GetUtcNow() : null;
         lock (_gate)
         {
             token.ThrowIfCancellationRequested();
             if (_state != NodeState.Running) throw new OperationCanceledException();
-            session.CheckNegotiatedRoutes(publishing: false);
+            if (expires != null) now ??= TimeProvider.System.GetUtcNow();
+            session.CheckNegotiatedRoutes(publishing, now);
+            if (!publishing) return;
+            _sessions.Add(session.SessionId, session);
+            session.Start();
         }
     }
 
@@ -417,7 +421,7 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
                 {
                     try
                     {
-                        await _prepared.Task.ConfigureAwait(false);
+                        await ProducersDrained.ConfigureAwait(false);
                         Task[] tails;
                         RpcModule[] imports;
                         lock (_gate)

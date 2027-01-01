@@ -104,7 +104,7 @@ public sealed partial class SharpLinkNode
             return _recoveries.Count == 0 ? [] : _recoveries.Where(item => item.Matches(peer)).ToArray();
     }
 
-    internal void VerifyInventory(PeerSession peer, PromotionInventory target)
+    internal void VerifyInventory(PeerSession peer, PromotionInventory target, DateTimeOffset? now = null)
     {
         lock (_gate)
         {
@@ -112,7 +112,7 @@ public sealed partial class SharpLinkNode
                 PublisherEpoch != target.Epoch ||
                 !_directory.TryGetValue(target.Contracts[0], out var owner) ||
                 owner.RegistrationId != target.Registration || owner.Revision < target.Revision ||
-                owner.Primary.Count != target.Contracts.Count || !Visible(owner, peer.EndpointName, peer.Authentication))
+                owner.Primary.Count != target.Contracts.Count || !Visible(owner, peer.EndpointName, peer.Authentication, now))
                 throw StalePromotion();
             // A subsequent staging/weight change can advance the revision
             // without replacing this primary. Every generation must still match.
@@ -133,14 +133,14 @@ public sealed partial class SharpLinkNode
     // Both checks run under _gate. Only publication consumes obligations.
     // A failed Ready write must leave the next handshake responsible for them.
     internal void CheckRecovery(PeerSession peer, PromotionRecovery[] checkedPeers,
-        List<PromotionInventory>? checkedLocal, bool publishing)
+        List<PromotionInventory>? checkedLocal, bool publishing, DateTimeOffset? now)
     {
         if (checkedLocal != null)
-            foreach (var inventory in checkedLocal) VerifyInventory(peer, inventory);
+            foreach (var inventory in checkedLocal) VerifyInventory(peer, inventory, now);
         if (_recoveries.Count != 0)
             foreach (var active in _recoveries)
                 if (active.Matches(peer) && !checkedPeers.Contains(active)) throw StalePromotion();
-        foreach (var item in checkedPeers) VerifyInventory(peer, item.Local);
+        foreach (var item in checkedPeers) VerifyInventory(peer, item.Local, now);
         if (publishing)
             foreach (var item in checkedPeers) _recoveries.Remove(item);
     }
@@ -152,9 +152,9 @@ public sealed partial class PeerSession
     private List<PromotionInventory>? _checkedLocal;
     private int _checkedContracts;
 
-    private void CheckRecovery(bool publishing)
+    private void CheckRecovery(bool publishing, DateTimeOffset? now)
     {
-        _node.CheckRecovery(this, _checkedPeers, _checkedLocal, publishing);
+        _node.CheckRecovery(this, _checkedPeers, _checkedLocal, publishing, now);
         if (!publishing) return;
         _checkedPeers = [];
         _checkedLocal = null;

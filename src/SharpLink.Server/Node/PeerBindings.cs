@@ -292,10 +292,18 @@ public sealed partial class PeerSession
     {
         try
         {
+            // A clock callback can outlive transport shutdown. Disposal must
+            // wait for it, but the peer's drain must not depend on its return.
+            using var lifetime = _node.TryHoldProducer();
+            if (lifetime == null) return;
             do
             {
                 Interlocked.Exchange(ref _catalogSignal, 1);
-                if (IsActive) SendCatalogSignal();
+                if (!IsActive) continue;
+                // IsActive may have blocked in the clock after reading Active.
+                // Serialize the final enqueue with the GoAway boundary.
+                lock (_send)
+                    if (_state == PeerSessionState.Active && !_closed.IsCancellationRequested) SendCatalogSignal();
             }
             while (Interlocked.CompareExchange(ref _catalogSignal, 0, 1) != 1);
         }

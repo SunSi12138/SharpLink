@@ -130,29 +130,37 @@ public sealed partial class PeerSession : IPeerSession
 
     // Called under the publication lock before the reader starts. Earlier BindAck
     // frames may predate a concurrent service replacement on this node.
-    internal void CheckNegotiatedRoutes(bool publishing)
+    internal void CheckNegotiatedRoutes(bool publishing, DateTimeOffset? now)
     {
-        if (Authentication?.IsExpiredOn(_node.Clock) == true)
+        if (Authentication?.IsExpiredOn(_node.Clock, now) == true)
             throw new SharpLinkException(SharpLinkErrorCode.AuthenticationRejected, "Session identity expired.");
         if (CanReceive)
             foreach (var route in Routes.Values)
-                _node.ValidateGrant(this, route.Contract, route.Generation);
-        CheckRecovery(publishing);
+                _node.ValidateGrant(this, route.Contract, route.Generation, now);
+        CheckRecovery(publishing, now);
     }
 
     internal void Start()
     {
         _state = PeerSessionState.Active;
         Completion = Task.Run(RunAsync);
+    }
+
+    // Both GetUtcNow and CreateTimer can enter application code.
+    internal void StartExpiry()
+    {
         if (Authentication?.ExpiresAt is { } expires) _ = ExpireAsync(expires);
     }
 
     private async Task ExpireAsync(DateTimeOffset expires)
     {
+        using var lifetime = _node.TryHoldProducer();
+        if (lifetime == null) return;
         try
         {
             while (true)
             {
+                _closed.Token.ThrowIfCancellationRequested();
                 var delay = expires - _node.Clock.GetUtcNow();
                 if (delay <= TimeSpan.Zero) break;
                 await Task.Delay(TimeSpan.FromTicks(Math.Min(delay.Ticks, TimeSpan.TicksPerDay)),

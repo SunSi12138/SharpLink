@@ -129,8 +129,9 @@ public sealed partial class SharpLinkNode
     private readonly ActiveCounts<string> _physicalCalls = new();
     private readonly Dictionary<string, TaskCompletionSource> _sessionClosing = [];
 
-    private bool Visible(RpcRegistration owner, string endpoint, SharpLinkAuthenticationContext? auth)
-        => InScope(owner, endpoint, auth) && auth?.IsExpiredOn(Clock) != true;
+    private bool Visible(RpcRegistration owner, string endpoint, SharpLinkAuthenticationContext? auth,
+        DateTimeOffset? now = null)
+        => InScope(owner, endpoint, auth) && auth?.IsExpiredOn(Clock, now) != true;
 
     private bool InScope(RpcRegistration owner, string endpoint, SharpLinkAuthenticationContext? auth)
         => owner.Exposure.Endpoints.Contains(endpoint) && _endpoints.TryGetValue(endpoint, out var policy)
@@ -201,10 +202,10 @@ public sealed partial class SharpLinkNode
     }
 
     // The caller holds _gate during both route creation and session publication.
-    internal void ValidateGrant(PeerSession session, long contract, long generation)
+    internal void ValidateGrant(PeerSession session, long contract, long generation, DateTimeOffset? now = null)
     {
         if (_state != NodeState.Running || !_directory.TryGetValue(contract, out var owner) ||
-            !Visible(owner, session.EndpointName, session.Authentication) ||
+            !Visible(owner, session.EndpointName, session.Authentication, now) ||
             owner.Primary[contract].Generation != generation &&
             (owner.Staged?.GetValueOrDefault(contract)?.Generation != generation ||
              owner.Rollout?.Windows.GetValueOrDefault((session.SessionId, contract))?.Current.Suspended == true))

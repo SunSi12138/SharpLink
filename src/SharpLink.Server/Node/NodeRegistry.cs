@@ -44,11 +44,15 @@ public sealed partial class SharpLinkNode
         }
     }
 
-    internal IDisposable HoldProducer()
+    internal Task ProducersDrained => _prepared.Task;
+
+    internal IDisposable HoldProducer() => TryHoldProducer() ?? throw PeerSession.Unavailable();
+
+    internal IDisposable? TryHoldProducer()
     {
         lock (_gate)
         {
-            if (_state != NodeState.Running) throw PeerSession.Unavailable();
+            if (_state != NodeState.Running) return null;
             ++_preparing;
             return new Preparation(this);
         }

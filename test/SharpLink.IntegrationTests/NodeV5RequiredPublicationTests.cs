@@ -96,4 +96,50 @@ public sealed partial class NodeV5Tests
               await incoming.GetProxy<INodeV5Counter>().Add(40, ct) == 42,
             "The failed handshake leaked into the next publication.");
     }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task StopFromHandshakeClockPreventsReadyOrPublication(bool stopDialer)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var clock = new AdmissionReentryClock();
+        var wire = new RecoveryWire();
+        var dialer = new RequiredPublicationDialer(wire);
+        var verifier = SharpLinkAuthenticator.CreateServer((_, _) => ValueTask.FromResult(
+            SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext("peer", expiresAt: DateTimeOffset.MaxValue))));
+        var listener = SharpLinkNode.CreateBuilder().Listen("api", _ => ValueTask.FromResult<IServerTransportListener>(wire));
+        var caller = SharpLinkNode.CreateBuilder().Dial("hub", () => dialer);
+        if (stopDialer)
+        {
+            caller.Authenticate("hub", verifier).ConfigureRuntime(runtime => runtime.UseTimeProvider(clock));
+            listener.AllowAnonymous("api");
+        }
+        else
+        {
+            listener.Authenticate("api", verifier).ConfigureRuntime(runtime => runtime.UseTimeProvider(clock));
+            caller.AllowAnonymous("hub");
+        }
+        await using var server = listener.Build();
+        await using var client = caller.Build();
+        await Task.WhenAll(client.StartAsync(ct), server.StartAsync(ct));
+        var pending = client.ConnectAsync("hub", ct);
+        var target = stopDialer ? client : server;
+        Task? stopping = null;
+        try
+        {
+            await dialer.BeforeReady.Task.WaitAsync(ct);
+            // The dialer's next sample is at publication. The listener's
+            // next sample is before its Ready. Neither side has any grants.
+            clock.OnUtcNow = () => stopping = target.StopAsync(TimeSpan.Zero);
+        }
+        finally { dialer.Resume.TrySetResult(); }
+
+        await ExpectAsync<Exception>(() => pending, e => !ct.IsCancellationRequested &&
+            (stopDialer ? e is OperationCanceledException : e is IOException or SharpLinkException));
+        await stopping!.WaitAsync(ct);
+        Check(target.State == NodeState.Stopped && target.RegisteredSessionCount == 0,
+            "Handshake continued after its clock stopped the node.");
+    }
 }
