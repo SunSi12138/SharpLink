@@ -118,7 +118,12 @@ public sealed partial class NodeV5Tests
     public Task SubmittedStrictRetryKeepsUncertainDeliveryWithAnUnpreparedReplacement()
         => CheckSubmittedRetryAsync(replacementDuringBackoff: true, strict: true);
 
-    private static async Task CheckSubmittedRetryAsync(bool replacementDuringBackoff, bool strict)
+    [Test]
+    [NotInParallel]
+    public Task RejectedReplacementBindingCannotSettleAnEarlierUnknownDelivery()
+        => CheckSubmittedRetryAsync(replacementDuringBackoff: true, strict: false, withdraw: true);
+
+    private static async Task CheckSubmittedRetryAsync(bool replacementDuringBackoff, bool strict, bool withdraw = false)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = guard.Token;
@@ -150,7 +155,7 @@ public sealed partial class NodeV5Tests
             await wire.GrantAsync(0, 1, contract, 0x1000001);
             await preparing.WaitAsync(ct);
         }
-        using var samples = strict ? new FailureSamples() : null;
+        using var samples = strict || withdraw ? new FailureSamples() : null;
         var pending = proxy.Load(ct).AsTask();
         if (!strict) await wire.GrantAsync(0, 1, contract, 0x1000001);
         await wire.ReadAsync(4, 0, 1);
@@ -159,8 +164,25 @@ public sealed partial class NodeV5Tests
         var backoff = TimeSpan.FromMilliseconds(10);
         while (!clock.HasActiveTimerAt(backoff.Ticks) && !pending.IsCompleted) await Task.Delay(1, ct);
         Check(!pending.IsCompleted, "An idempotent retry failed before its backoff.");
+        if (withdraw) await service.RemoveServiceAsync(cancellationToken: ct);
         if (replacementDuringBackoff) await node.OpenSessionAsync("replacement", ct);
         clock.Advance(backoff);
+        if (withdraw)
+        {
+            await ExpectAsync<RpcDeliveryException>(() => pending.WaitAsync(ct), e => e.OutcomeUnknown);
+            // A fresh call sees the actual Bind rejection. Neither Bind may
+            // create a second attempt or execute business code.
+            await ExpectAsync<SharpLinkException>(() => proxy.Load(ct).AsTask().WaitAsync(ct),
+                e => e.Code == SharpLinkErrorCode.NotFound && e.FromPeerResult);
+            var failures = samples!.Calls;
+            Check(failures.Length == 2 && samples.Attempts.Length == 1 && handler.Executions == 0,
+                "A failed replacement binding changed the attempt count.");
+            CheckFailureEvent(failures[0], SharpLinkErrorCode.Unavailable, "AwaitReply", "transport", true,
+                alternateStage: "Write");
+            CheckFailureEvent(failures[1], SharpLinkErrorCode.NotFound, "Prepare", "remote", false,
+                number: 0, submitted: false);
+            return;
+        }
         if (strict)
         {
             // The first call reached the wire. Only a fresh call can report missing preparation.
@@ -193,5 +215,100 @@ public sealed partial class NodeV5Tests
         await node.OpenSessionAsync("replacement", ct);
         Check((await next.WaitAsync(ct)).Length == 4096 && handler.Executions == 1,
             "Reconnection replayed the old call or failed to release the fresh call.");
+    }
+
+    [Test]
+    [NotInParallel]
+    [Arguments("encode")]
+    [Arguments("queue")]
+    [Arguments("bind-timeout")]
+    [Arguments("call-timeout")]
+    [Arguments("cancel")]
+    public async Task ReplacementPreparationAndLocalRefusalsKeepTheOriginalDelivery(string scenario)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var caller = new CancellationTokenSource();
+        var ct = guard.Token;
+        var clock = new ManualTimeProvider();
+        var a = new Pipe();
+        var b = new Pipe();
+        var c = new Pipe();
+        var d = new Pipe();
+        await using var original = new DrainPipe(b, a);
+        await using var replacement = new DrainPipe(d, c);
+        var first = new WirePeer(original, ct);
+        var second = new WirePeer(replacement, ct);
+        var verifier = SharpLinkAuthenticator.CreateServer((_, _) => ValueTask.FromResult(
+            SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext("peer"))));
+        var limits = new NodeLimits
+        {
+            MaxIdempotentAttempts = 2,
+            HandshakeTimeout = TimeSpan.FromSeconds(1),
+            CallTimeout = scenario == "call-timeout" ? TimeSpan.FromMilliseconds(100) : TimeSpan.FromSeconds(30)
+        };
+        await using var node = SharpLinkNode.CreateBuilder().UseLimits(limits)
+            .ConfigureRuntime(builder => builder.UseTimeProvider(clock))
+            .Dial("wire", () => new DrainPipeFactory(new DrainPipe(a, b))).Authenticate("wire", verifier)
+            .Dial("next", () => new DrainPipeFactory(new DrainPipe(c, d))).Authenticate("next", verifier).Build();
+        await using var peer = await OpenBudgetPeerAsync(node, first, ct);
+        var contract = node.ResolveContract(typeof(IObservedRead)).Contract;
+        var proxy = node.Peers.GetEndpoint("peer").GetProxy<IObservedRead>();
+        using var samples = new FailureSamples();
+        // 240 bytes fit the negotiated body on their own but exceed it
+        // together with the request prefix. 1024 fails before queueing.
+        var pending = proxy.Read(new byte[scenario == "queue" ? 240 : 1024], caller.Token).AsTask();
+        await first.GrantAsync(0, 1, contract, 0x1000001);
+        await first.ReadAsync(4, 0, 1);
+        peer.Abort();
+        await peer.Completion.WaitAsync(ct);
+        var backoff = TimeSpan.FromMilliseconds(10);
+        while (!clock.HasActiveTimerAt(backoff.Ticks) && !pending.IsCompleted) await Task.Delay(1, ct);
+        Check(!pending.IsCompleted, "The submitted attempt did not reach backoff.");
+
+        var opening = node.OpenSessionAsync("next", ct);
+        byte[] hello = [.. WireHello(3), 1, 0, 0, 0, 0, 0];
+        (await second.ReadAsync(0, 0, 0)).End(hello);
+        BinaryPrimitives.WriteInt32LittleEndian(hello.AsSpan(18), 256);
+        await second.WriteAsync(1, 0, 0, hello);
+        (await second.ReadAsync(16, 0, 0)).End([3, 0, 0, 0, 0, 0]);
+        await second.QueryAsync(1, 0, 3, []);
+        await using var next = await opening.WaitAsync(ct);
+        clock.Advance(backoff);
+        if (scenario is "queue" or "encode")
+            await second.GrantAsync(0, 1, contract, 0x1000001);
+        else
+        {
+            await second.ReadAsync(2, 0, 1);
+            while (!clock.HasActiveTimerAt(limits.CallTimeout.Ticks) && !pending.IsCompleted) await Task.Delay(1, ct);
+            Check(!pending.IsCompleted, "The replacement Bind did not wait for its receipt.");
+            if (scenario == "cancel")
+            {
+                caller.Cancel();
+                await ExpectAsync<OperationCanceledException>(() => pending.WaitAsync(ct), e => e.CancellationToken == caller.Token);
+                return;
+            }
+            if (scenario == "call-timeout")
+            {
+                clock.Advance(limits.CallTimeout - backoff);
+                await ExpectAsync<SharpLinkException>(() => pending.WaitAsync(ct), e => e.Code == SharpLinkErrorCode.DeadlineExceeded);
+                return;
+            }
+            clock.Advance(limits.HandshakeTimeout);
+        }
+        await ExpectAsync<RpcDeliveryException>(() => pending.WaitAsync(ct), e => e.OutcomeUnknown);
+        CheckFailureEvent(samples.Calls.Single(), SharpLinkErrorCode.Unavailable, "AwaitReply", "transport", true,
+            alternateStage: "Write");
+        var attempts = samples.Attempts;
+        if (scenario == "bind-timeout")
+            Check(attempts.Length == 1, "Binding timeout was counted as a business attempt.");
+        else
+        {
+            Check(attempts.Length == 2, "A local refusal lost its own attempt.");
+            var queue = scenario == "queue";
+            CheckFailureEvent(attempts[1], SharpLinkErrorCode.ResourceExhausted, queue ? "Queue" : "Encode", "framework",
+                false, queue ? SharpLinkErrorDetails.ResourceExhausted.SendQueueCapacity : 0, number: 2, submitted: false);
+            await second.WriteAsync(14, 1, 1, [42]);
+            (await second.ReadAsync(15, 1, 1)).End([42]);
+        }
     }
 }

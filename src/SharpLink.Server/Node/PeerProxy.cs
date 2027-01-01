@@ -306,11 +306,16 @@ public sealed partial class PeerSession
                 if (!pinned)
                     routes = await channel.ChooseAsync(method.MethodId, deadline, token, submitted).ConfigureAwait(false);
             }
-            // A replacement can be connected but still outside the prepared
-            // cohort. Failed reselection cannot settle the original delivery.
-            catch (SharpLinkException error) when (uncertain != null &&
-                error.Code is SharpLinkErrorCode.Unavailable or SharpLinkErrorCode.NotPrepared)
+            // A rejection during replacement binding says nothing about the
+            // submitted attempt. Preserve its delivery outcome unless the
+            // caller's own budget terminated the logical call.
+            catch (SharpLinkException error) when (uncertain != null)
             {
+                // A shared Bind has its own HandshakeTimeout. The assignment
+                // above has not completed, so routes still names the prior attempt.
+                token.ThrowIfCancellationRequested();
+                if (!error.FromPeerResult && error.Code == SharpLinkErrorCode.DeadlineExceeded &&
+                    deadline.IsExpired(routes.Session._node.Clock)) throw;
                 trace?.Failure?.PreserveLost(uncertain);
                 throw uncertain;
             }
@@ -379,7 +384,11 @@ public sealed partial class PeerSession
                 if (!retry || failure is not SharpLinkException
                     { Code: SharpLinkErrorCode.ResourceExhausted or SharpLinkErrorCode.Unavailable })
                 {
-                    if (!completed && uncertain != null && failure is SharpLinkException { Code: SharpLinkErrorCode.Unavailable })
+                    // A new grant can still fail local encoding, admission or
+                    // queueing. Report that failure on its physical attempt only.
+                    if (!completed && uncertain != null && failure is SharpLinkException rejection &&
+                        (rejection.Code == SharpLinkErrorCode.Unavailable || call?.Submitted != true &&
+                            rejection.Code is not (SharpLinkErrorCode.Cancelled or SharpLinkErrorCode.DeadlineExceeded)))
                     {
                         progress?.PreserveLost(uncertain);
                         throw uncertain;
