@@ -387,10 +387,18 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
             _retirements.ExceptWith(retirements);
             _retirements.Add(stopWork);
         }
-        try { await stopWork.WaitAsync(deadline.GetRemaining(Clock), Clock, hostDeadline).ConfigureAwait(false); }
-        catch (Exception) when (stopWork.Exception is { InnerExceptions.Count: > 1 } failures) { throw failures; }
-        catch (TimeoutException) when (!stopWork.IsFaulted) { }
-        catch (OperationCanceledException) when (hostDeadline.IsCancellationRequested && !stopWork.IsFaulted) { }
+        try
+        {
+            // Race the deadline against a completion signal. A late cleanup
+            // failure cannot change the outcome of the observation.
+            var observation = Task.WhenAny(stopWork).WaitAsync(deadline.GetRemaining(Clock), Clock, hostDeadline);
+            try { await observation.ConfigureAwait(false); }
+            catch (TimeoutException) { return; }
+            catch (OperationCanceledException) when (hostDeadline.IsCancellationRequested) { return; }
+
+            if (stopWork.Exception is { InnerExceptions.Count: > 1 } failures) throw failures;
+            await stopWork.ConfigureAwait(false);
+        }
         finally
         {
             // Gateway executions have no transport to abort. Signal them and
