@@ -162,7 +162,7 @@ internal sealed partial class PeerChannel
                     token, pipeline, trace).ConfigureAwait(false);
 
             trace?.Failure?.Stage(RpcFailureStage.Interceptor);
-            budget = new(deadline, Node.Clock, token);
+            budget = new(deadline, Node.Clock, token, trace);
             return await InterceptScalarAsync(method, deadline, request, codec, response, streams, metadata,
                 pipeline, budget, trace).ConfigureAwait(false);
         }
@@ -190,7 +190,29 @@ internal sealed partial class PeerChannel
         ValueTask<TResponse> Send(TRequest value, SharpLinkMetadata? headers)
         {
             budget.Check();
-            return SendScalarAsync(method, deadline, value, codec, response, streams, headers, budget.Token, pipeline, trace);
+            try
+            {
+                var pending = SendScalarAsync(method, deadline, value, codec, response, streams, headers, budget.Token, pipeline, trace);
+                return trace?.Failure is { } progress && !pending.IsCompletedSuccessfully
+                    ? ObserveNextAsync(pending, progress) : pending;
+            }
+            catch (Exception error)
+            {
+                trace?.Failure?.NextFailed(error);
+                throw;
+            }
+        }
+    }
+
+    // Only the sampled interceptor path needs the identity at the boundary
+    // of next. The interceptor may recover, rethrow or substitute a failure.
+    private static async ValueTask<T> ObserveNextAsync<T>(ValueTask<T> pending, RpcFailureTrace progress)
+    {
+        try { return await pending.ConfigureAwait(false); }
+        catch (Exception error)
+        {
+            progress.NextFailed(error);
+            throw;
         }
     }
 
@@ -238,7 +260,7 @@ internal sealed partial class PeerChannel
                 if (pipeline.Chain?.AppliesTo(method) == true)
                 {
                     trace?.Failure?.Stage(RpcFailureStage.Interceptor);
-                    budget = new(deadline, Node.Clock, token);
+                    budget = new(deadline, Node.Clock, token, trace);
                     output = InterceptOutputAsync(method, deadline, request, codec, response, streams,
                         metadata, pipeline, trace, owner, budget);
                 }
@@ -336,11 +358,12 @@ internal sealed class InterceptorBudget
     private Task? _pending;
     internal CancellationToken Token { get; }
 
-    internal InterceptorBudget(RpcDeadline deadline, TimeProvider clock, CancellationToken caller)
+    internal InterceptorBudget(RpcDeadline deadline, TimeProvider clock, CancellationToken caller, NodeTelemetry.Scope? trace = null)
     {
         _deadline = deadline;
         _clock = clock;
         _stop = new(deadline.GetRemaining(clock), clock, caller, separateWait: true);
+        if (trace != null) trace.InterceptorCancellation = _stop;
         Token = _stop.Token;
     }
 

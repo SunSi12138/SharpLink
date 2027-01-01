@@ -29,7 +29,7 @@ internal sealed class RpcFailureTrace
     private string? _source;
     private WeakReference<Exception>? _upload;
     private Snapshot? _lost;
-    private WeakReference<Exception>? _preserved, _remote;
+    private WeakReference<Exception>? _preserved, _remote, _nextFailure;
     private bool _expired, _admission;
 
     internal RpcFailureTrace(bool inbound)
@@ -123,6 +123,11 @@ internal sealed class RpcFailureTrace
         }
     }
 
+    internal void NextFailed(Exception error)
+    {
+        lock (_gate) _nextFailure = new(error);
+    }
+
     internal void PreserveLost(RpcDeliveryException lost)
     {
         lock (_gate) _preserved = new(lost);
@@ -132,7 +137,8 @@ internal sealed class RpcFailureTrace
         _stage != RpcFailureStage.Queue || !submitted ? _stage :
         _request?.Flushed == true ? RpcFailureStage.AwaitReply : RpcFailureStage.Write;
 
-    internal Snapshot Capture(Exception error, bool attempt, CancellationToken caller = default)
+    internal Snapshot Capture(Exception error, bool attempt, CancellationToken caller = default,
+        bool attemptDeadline = false, bool logicalDeadline = false)
     {
         lock (_gate)
         {
@@ -140,26 +146,32 @@ internal sealed class RpcFailureTrace
             var submitted = _request?.Submitted ?? _submitted;
             var stage = CurrentStage(submitted);
             var origin = _source;
-            if (_known && _remote != null && !Matches(_remote, error))
+            var cancelledByCaller = error is OperationCanceledException cancelled && caller.IsCancellationRequested &&
+                cancelled.CancellationToken == caller;
+            if (!attempt && _nextFailure != null && !Matches(_nextFailure, error) && !cancelledByCaller &&
+                !(logicalDeadline && error is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded }))
             {
-                // An interceptor can replace a failure from next.
+                origin = "application";
+                stage = RpcFailureStage.Interceptor;
+            }
+            else if (_known && _remote != null && !Matches(_remote, error))
+            {
                 origin = null;
                 stage = RpcFailureStage.Interceptor;
             }
             var upload = Matches(_upload, error);
             if (upload) stage = RpcFailureStage.Upload;
-            var code = error switch
+            var code = attemptDeadline ? SharpLinkErrorCode.DeadlineExceeded : error switch
             {
                 SharpLinkException sharp => sharp.Code,
                 OperationCanceledException => SharpLinkErrorCode.Cancelled,
                 _ => _inbound ? SharpLinkErrorCode.RemoteError : SharpLinkErrorCode.Internal
             };
-            var source = origin ?? error switch
+            var source = attemptDeadline ? "deadline" : origin ?? error switch
             {
                 SharpLinkException { FromPeerResult: true } when !_inbound && stage == RpcFailureStage.Prepare => "remote",
                 RpcDeliveryException when !_inbound => "transport",
-                OperationCanceledException cancelled when caller.IsCancellationRequested &&
-                    cancelled.CancellationToken == caller => "caller",
+                _ when cancelledByCaller => "caller",
                 _ when upload => "application",
                 SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded } => "deadline",
                 _ when stage is RpcFailureStage.Execute or RpcFailureStage.Upload or RpcFailureStage.Interceptor => "application",

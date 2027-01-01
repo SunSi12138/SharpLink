@@ -379,7 +379,8 @@ public sealed partial class PeerSession
             finally
             {
                 progress?.FinishAttempt(failure);
-                attempt?.Complete(failure, submitted: call?.Submitted == true, caller: token, progress: progress);
+                attempt?.Complete(failure, submitted: call?.Submitted == true, caller: token, progress: progress,
+                    interceptor: trace?.InterceptorCancellation);
                 if (call != null) _ = session.FinishAsync(call, producer, completed);
             }
 
@@ -417,7 +418,8 @@ public sealed partial class PeerSession
         catch (Exception error)
         {
             progress?.FinishAttempt(error);
-            attempt?.Complete(error, caller: token, progress: progress);
+            attempt?.Complete(error, caller: token, progress: progress, interceptor: logical?.InterceptorCancellation);
+            if (logical?.InterceptorCancellation != null) logical.Failure?.NextFailed(error);
             throw;
         }
         var producer = Task.CompletedTask;
@@ -467,7 +469,12 @@ public sealed partial class PeerSession
             failure ??= owner.Failure;
             progress?.FinishAttempt(failure);
             attempt?.Complete(failure, abandoned: failure == null && !completed, submitted: call.Submitted,
-                caller: token, progress: progress);
+                caller: token, progress: progress, interceptor: logical?.InterceptorCancellation);
+            if (logical?.InterceptorCancellation != null)
+            {
+                if (failure == null) logical.Failure?.Stage(RpcFailureStage.Interceptor);
+                else logical.Failure?.NextFailed(failure);
+            }
             _ = FinishAsync(call, producer, completed);
         }
     }
