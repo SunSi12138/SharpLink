@@ -33,7 +33,7 @@ internal readonly struct RpcDeadline
         _timeBudget = timeBudget;
     }
 
-    // Set only by a native inbound direction. Explicit gateway mounts create
+    // Set by a receiving native or JSON session. Explicit gateway mounts create
     // their own budget under independent ingress and upstream authorization.
     internal RpcDeadlineOrigin? Origin { get; init; }
 

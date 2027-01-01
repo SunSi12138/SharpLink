@@ -228,6 +228,14 @@ public sealed partial class JsonRpcBridgeDispatcher
                 ? RpcDeadline.Create(remaining, now, clock.TimestampFrequency) : deadline;
         }
 
+        private void RequireParentScope(in SharpLinkParentDeadline parent)
+        {
+            if (parent.Deadline.Origin is not { } origin) return;
+            origin.CheckExpiry();
+            if (!ReferenceEquals(origin, _deadlineOrigin) && !origin.Allows(Authentication))
+                throw RpcDeadlineOrigin.Denied();
+        }
+
         private async ValueTask<JsonElement> InvokePeerAsync<T>(PeerContract contract, SchemaMethodDescriptor schema,
             RpcMethodDescriptor method, T request, IRpcCodec<T> codec, SharpLinkMetadata? metadata,
             CancellationToken token, SharpLinkParentDeadline parent,
@@ -242,13 +250,7 @@ public sealed partial class JsonRpcBridgeDispatcher
             {
                 if (callbacks > Options.MaxPendingCallbacks || streams > (_limits?.Active ?? Options.MaxActiveStreams)) throw Limit();
                 RequirePermission(contract);
-                // A native handler may explicitly nest a callback to a JSON
-                // session. The peer still needs its own callback permission.
-                if (parent.Deadline.Origin is { } origin)
-                {
-                    origin.CheckExpiry();
-                    if (!origin.Allows(Authentication)) throw RpcDeadlineOrigin.Denied();
-                }
+                RequireParentScope(parent);
                 var clock = TimeProvider.System;
                 var deadline = ResolvePeerDeadline(Options.RequestTimeout, method, parent, streamDeadline);
                 var now = clock.GetTimestamp();

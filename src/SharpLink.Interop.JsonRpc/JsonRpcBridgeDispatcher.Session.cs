@@ -17,6 +17,7 @@ public sealed partial class JsonRpcBridgeDispatcher
         Func<CancellationToken, Task>? closeOutput = null)
     {
         private readonly ConcurrentDictionary<string, Call> _active = new(StringComparer.Ordinal);
+        private readonly RpcDeadlineOrigin _deadlineOrigin = new(authentication, TimeProvider.System);
         private int _running;
         private int _streamCount;
 
@@ -126,8 +127,14 @@ public sealed partial class JsonRpcBridgeDispatcher
                 if (budget <= TimeSpan.Zero)
                     throw new SharpLinkException(SharpLinkErrorCode.AuthenticationExpired, "Authentication expired.");
 
+                // A local handler receives the calling session's scope. Explicit
+                // forwarding grants the upstream its own identity, and in-process
+                // HandleMessageAsync has no incoming transport identity.
+                var deadline = RpcDeadline.Create(budget, TimeProvider.System);
+                if (route?.Forwarded != true && !ReferenceEquals(this, owner._local))
+                    deadline = deadline with { Origin = _deadlineOrigin };
                 var snapshot = new SharpLinkCallContextSnapshot(connectionId, authentication,
-                    RpcDeadline.Create(budget, TimeProvider.System), TimeProvider.System, facts);
+                    deadline, TimeProvider.System, facts);
                 call = new Call(snapshot, budget, transport, expiresFirst) { Notification = !hasId };
                 if (key is not null && !_active.TryAdd(key, call))
                     throw new SharpLinkException(SharpLinkErrorCode.ProtocolViolation, "Duplicate request ID.");
