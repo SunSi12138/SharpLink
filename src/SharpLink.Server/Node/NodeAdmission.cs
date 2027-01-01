@@ -76,36 +76,107 @@ public sealed partial class SharpLinkNode
     private int _queued;
     // Under _gate, mark changes that could release a previously full quota.
     // A newly free slot must not use a timestamp from before the release.
-    private long _capacityRevision, _identityReleaseRevision;
+    private long _capacityRevision, _partitionRevision, _partitionOwner;
+    private int _capacitySamples;
+    private QuotaSamples<long> _samplingContracts;
+    private QuotaSamples<(long Contract, long Method)> _samplingMethods;
+    private QuotaSamples<IdentityKey> _samplingIdentities;
+    private Dictionary<IdentityKey, long>? _sampledPartitions;
 
     // Only custom clocks have an interval between validation and charging.
-    // Keep identity-specific release versions just for the duration of these
-    // samples. Overlapping samples of one key share a slot until the last exits.
-    private Dictionary<IdentityKey, (int Readers, long Revision)>? _samplingIdentities;
-    private readonly record struct CapacitySample(long Shared, long Identity, IdentityKey? Key);
-
-    private CapacitySample BeginCapacitySample(IdentityKey key)
+    // Keep a shared release stamp for overlapping samples of the same quota.
+    private readonly record struct QuotaStamp(long Revision, bool Overflow);
+    private struct QuotaSamples<TKey> where TKey : notnull
     {
-        var samples = _samplingIdentities ??= [];
-        // Beyond the partition bound, conservatively check all identity releases.
-        if (samples.Count >= _policy.MaxActiveIdentities && !samples.ContainsKey(key))
-            return new(_capacityRevision, _identityReleaseRevision, null);
-        ref var sample = ref CollectionsMarshal.GetValueRefOrAddDefault(samples, key, out _);
-        ++sample.Readers;
-        return new(_capacityRevision, sample.Revision, key);
+        private Dictionary<TKey, (int Readers, long Revision)>? _samples;
+        private long _revision, _overflowReset;
+        private int _overflowReaders;
+        private Dictionary<TKey, long>? _overflowReleases;
+
+        internal QuotaStamp Begin(TKey key, int bound)
+        {
+            var samples = _samples ??= [];
+            if (samples.Count >= bound && !samples.ContainsKey(key))
+            {
+                ++_overflowReaders;
+                return new(_revision, true);
+            }
+            ref var sample = ref CollectionsMarshal.GetValueRefOrAddDefault(samples, key, out _);
+            ++sample.Readers;
+            return new(_revision, false);
+        }
+
+        internal void Release(TKey key, int bound)
+        {
+            ++_revision;
+            var samples = _samples!;
+            if (samples.TryGetValue(key, out var sample)) samples[key] = (sample.Readers, _revision);
+            if (_overflowReaders == 0) return;
+
+            // Slow readers can occupy every slot. For other readers remember
+            // releases instead, falling back to a retry only on overflow of
+            // this second bound. A key may have both kinds of reader.
+            var releases = _overflowReleases ??= [];
+            if (releases.Count >= bound && !releases.ContainsKey(key))
+            {
+                _overflowReset = _revision;
+                _overflowReleases = null;
+            }
+            else releases[key] = _revision;
+        }
+
+        internal bool End(TKey key, QuotaStamp stamp)
+        {
+            if (stamp.Overflow)
+            {
+                var changed = _overflowReset > stamp.Revision || _overflowReleases?.GetValueOrDefault(key) > stamp.Revision;
+                if (--_overflowReaders == 0) _overflowReleases = null;
+                return changed;
+            }
+            ref var sample = ref CollectionsMarshal.GetValueRefOrNullRef(_samples!, key);
+            var released = sample.Revision > stamp.Revision;
+            if (--sample.Readers == 0) _samples!.Remove(key);
+            return released;
+        }
+    }
+
+    private readonly record struct CapacitySample(IdentityKey Key, long Method, long Shared, long Partitions, long? Owner,
+        QuotaStamp ContractStamp, QuotaStamp MethodStamp, QuotaStamp IdentityStamp);
+
+    private CapacitySample BeginCapacitySample(IdentityKey key, long method)
+    {
+        // An existing partition remains usable across unrelated partition
+        // releases only if ownership is continuous, including queued holds.
+        long? owner = null;
+        if (_byIdentity.Get(key) != 0 || _idleIdentities?.Contains(key) == true)
+        {
+            ref var stamp = ref CollectionsMarshal.GetValueRefOrAddDefault(_sampledPartitions ??= [], key, out var exists);
+            if (!exists) stamp = ++_partitionOwner;
+            owner = stamp;
+        }
+        ++_capacitySamples;
+        var bound = _policy.MaxActiveIdentities;
+        return new(key, method, _capacityRevision, _partitionRevision, owner, _samplingContracts.Begin(key.Contract, bound),
+            _samplingMethods.Begin((key.Contract, method), bound), _samplingIdentities.Begin(key, bound));
     }
 
     private bool EndCapacitySample(in CapacitySample before)
     {
-        long revision = _identityReleaseRevision;
-        if (before.Key is { } key)
-        {
-            var samples = _samplingIdentities!;
-            ref var sample = ref CollectionsMarshal.GetValueRefOrNullRef(samples, key);
-            revision = sample.Revision;
-            if (--sample.Readers == 0) samples.Remove(key);
-        }
-        return before.Shared != _capacityRevision || before.Identity != revision;
+        --_capacitySamples;
+        var key = before.Key;
+        // All three readers must leave even if a higher-level quota changed.
+        var changed = _samplingContracts.End(key.Contract, before.ContractStamp);
+        changed |= _samplingMethods.End((key.Contract, before.Method), before.MethodStamp);
+        changed |= _samplingIdentities.End(key, before.IdentityStamp);
+        return changed || before.Shared != _capacityRevision ||
+            before.Partitions != _partitionRevision && (before.Owner == null || _sampledPartitions == null ||
+                !_sampledPartitions.TryGetValue(key, out var owner) || before.Owner != owner);
+    }
+
+    private void ReleasePartition(IdentityKey key)
+    {
+        _sampledPartitions?.Remove(key);
+        if (IdentityPartitions == _policy.MaxActiveIdentities - 1) ++_partitionRevision;
     }
 
     private long _windowStart;
@@ -152,9 +223,10 @@ public sealed partial class SharpLinkNode
                 Relaxed(_calls, _policy.MaxCallsPerContract, policy.MaxCallsPerContract) ||
                 Relaxed(_calls, _policy.MaxCallsPerMethod, policy.MaxCallsPerMethod) ||
                 Relaxed(_calls, _policy.MaxCallsPerIdentity, policy.MaxCallsPerIdentity) ||
-                Relaxed(IdentityPartitions, _policy.MaxActiveIdentities, policy.MaxActiveIdentities) ||
                 Relaxed(_windowCalls, _policy.MaxCallsPerSecond, policy.MaxCallsPerSecond))
                 ++_capacityRevision;
+            if (Relaxed(IdentityPartitions, _policy.MaxActiveIdentities, policy.MaxActiveIdentities))
+                ++_partitionRevision;
             _policy = policy;
             SignalCapacity();
             return new(RecordChange(_admissionOwner, ++_admissionRevision, new Retirement([])));
@@ -420,7 +492,7 @@ public sealed partial class SharpLinkNode
                     --_queued;
                     if (_waitingByIdentity!.Leave(waiting) && _idleIdentities?.Remove(waiting) == true)
                     {
-                        if (IdentityPartitions == _policy.MaxActiveIdentities - 1) ++_capacityRevision;
+                        ReleasePartition(waiting);
                         SignalCapacity();
                     }
                 }
@@ -463,7 +535,7 @@ public sealed partial class SharpLinkNode
             token.ThrowIfCancellationRequested();
             var service = ResolveAdmission(registration, endpoint, auth, sessionId, ref contract, methodId, generation,
                 probe, now, out _, out _, out _);
-            sample = BeginCapacitySample((contract, auth?.TenantId, auth?.Subject ?? string.Empty));
+            sample = BeginCapacitySample((contract, auth?.TenantId, auth?.Subject ?? string.Empty), methodId);
             return service.Generation;
         }
     }
@@ -583,17 +655,18 @@ public sealed partial class SharpLinkNode
         {
             var contract = service.Contract.ContractId;
             var key = (contract, tenant, identity);
-            if (!ReferenceEquals(Clock, TimeProvider.System))
+            if (_capacitySamples != 0)
             {
-                var limit = CapacityLimitFor(contract, methodId, key);
-                if (limit is CapacityLimit.Node or CapacityLimit.Contract or CapacityLimit.Method ||
-                    IdentityPartitions == _policy.MaxActiveIdentities && _byIdentity.Get(key) == 1)
-                    ++_capacityRevision;
-                else if (limit == CapacityLimit.Identity)
+                if (_calls == _policy.MaxCalls) ++_capacityRevision;
+                else if (_byContract.Get(contract) == _policy.MaxCallsPerContract)
+                    _samplingContracts.Release(contract, _policy.MaxActiveIdentities);
+                else
                 {
-                    ++_identityReleaseRevision;
-                    if (_samplingIdentities != null && _samplingIdentities.TryGetValue(key, out var sample))
-                        _samplingIdentities[key] = (sample.Readers, _identityReleaseRevision);
+                    // Identity quotas span methods. A single release can open both.
+                    if (_byMethod.Get((contract, methodId)) == _policy.MaxCallsPerMethod)
+                        _samplingMethods.Release((contract, methodId), _policy.MaxActiveIdentities);
+                    if (_byIdentity.Get(key) == _policy.MaxCallsPerIdentity)
+                        _samplingIdentities.Release(key, _policy.MaxActiveIdentities);
                 }
             }
             --_calls;
@@ -601,8 +674,11 @@ public sealed partial class SharpLinkNode
             _byMethod.Leave((contract, methodId));
             SignalCapacity();
             _byContract.Leave(contract);
-            if (_byIdentity.Leave(key) && _queued != 0 && _waitingByIdentity!.Get(key) != 0)
-                (_idleIdentities ??= []).Add(key);
+            if (_byIdentity.Leave(key))
+            {
+                if (_queued != 0 && _waitingByIdentity!.Get(key) != 0) (_idleIdentities ??= []).Add(key);
+                else if (_capacitySamples != 0 || _sampledPartitions != null) ReleasePartition(key);
+            }
             service.Drain.Untrack(lease);
             service.Release(stream);
         }
