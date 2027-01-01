@@ -217,7 +217,7 @@ public sealed partial class NodeV5Tests
         await lifetime.Unloading.WaitAsync(ct);
         await CollectEmitReferences(() => lifetime.Alive, ct);
         Check(!lifetime.Alive && exits == 1, "Replacement cleanup retained or disposed the stream twice.");
-
+        await CheckSharedEmitDisposal(view, client, ct);
         async IAsyncEnumerable<object?> Replacement()
         {
             try
@@ -366,4 +366,42 @@ public sealed partial class NodeV5Tests
 
         static async IAsyncEnumerable<object?> Empty() { await Task.Yield(); yield break; }
     });
+
+    private static async Task CheckSharedEmitDisposal(SharpLinkDynamicClient view, SharpLinkNode client, CancellationToken ct)
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int exits = 0;
+        await client.ReplaceInterceptorsAsync([SharpLinkInterceptorRegistration.Around<object?, IAsyncEnumerable<object?>>(
+            (_, _, _) => ValueTask.FromResult(Held()))], outbound: true, cancellationToken: ct);
+        using var plan = view.CreatePlan(DynamicExecutionPolicy.EmitRequired, new SharpLinkEmitProvider());
+        var lifetime = ObserveEmitPlan(plan.BindMethod("ProductAsync"));
+        await using var reader = plan.BindMethod("EmptyAsync").InvokeServerStreamingAsync(cancellationToken: ct)
+            .GetAsyncEnumerator();
+        Check(await reader.MoveNextAsync() && reader.Current is 42, "Expected a paused emitted reader.");
+        plan.Dispose();
+        var first = reader.DisposeAsync().AsTask();
+        Task second;
+        try
+        {
+            await entered.Task.WaitAsync(ct);
+            second = reader.DisposeAsync().AsTask();
+            Check(!first.IsCompleted && !second.IsCompleted && !lifetime.Unloading.IsCompleted,
+                "An overlapping disposer returned before physical exit.");
+        }
+        finally { release.TrySetResult(); }
+        await Task.WhenAll(first, second, lifetime.Unloading).WaitAsync(ct);
+        Check(exits == 1, "Overlapping disposers ran cleanup twice.");
+
+        async IAsyncEnumerable<object?> Held()
+        {
+            try { yield return 42; }
+            finally
+            {
+                entered.TrySetResult();
+                await release.Task.WaitAsync(ct);
+                Interlocked.Increment(ref exits);
+            }
+        }
+    }
 }

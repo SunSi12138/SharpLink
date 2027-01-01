@@ -109,6 +109,8 @@ public sealed class SharpLinkEmitClient : IDynamicExecution
         private SharpLinkEmitClient? _owner = owner;
         private IAsyncEnumerator<object?>? _active;
         private CancellationToken _token;
+        private readonly Lock _disposeGate = new();
+        private Task? _release;
 
         public IAsyncEnumerator<object?> GetAsyncEnumerator(CancellationToken cancellationToken = default)
         {
@@ -126,10 +128,16 @@ public sealed class SharpLinkEmitClient : IDynamicExecution
 
         public ValueTask DisposeAsync()
         {
-            _owner?._pending.Remove(this);
-            _owner = null;
-            _token = default;
-            return _active?.DisposeAsync() ?? default;
+            // A paused Read iterator may suspend in the native reader's
+            // DisposeAsync. Only its first disposer can drive that iterator
+            // and consume the returned ValueTask. All others share its exit.
+            lock (_disposeGate)
+            {
+                _owner?._pending.Remove(this);
+                _owner = null;
+                _token = default;
+                return new(_release ??= _active?.DisposeAsync().AsTask() ?? Task.CompletedTask);
+            }
         }
 
         // Keep acquisition out of the iterator state machine. After a native
