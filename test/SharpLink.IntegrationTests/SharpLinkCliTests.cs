@@ -95,10 +95,23 @@ public sealed class SharpLinkCliTests
         var field = request.Fields!.Single();
         // A legal identifier cannot silently change the schema under an
         // existing method signature, including on the named upload slot.
-        var renamed = import with { Streams = [import.Streams!.Single() with { Name = "replacement" }] };
-        Reject(schema with { Methods = schema.Methods.Select(m => m == import ? renamed : m).ToArray() });
+        var renamed = import with
+        {
+            StreamParameterName = "replacement",
+            Streams = [import.Streams!.Single() with { Name = "replacement" }]
+        };
+        RejectRenamed(schema with { Methods = schema.Methods.Select(m => m == import ? renamed : m).ToArray() });
         types[import.RequestTypeIndex] = request with { Fields = [field with { Name = "replacement" }] };
-        Reject(schema with { Types = types });
+        RejectRenamed(schema with { Types = types });
+
+        static void RejectRenamed(SharpLinkContractSchema candidate)
+        {
+            try { ContractSource.Generate(candidate); }
+            catch (InvalidDataException error) when (error.Message ==
+                "Reconstructed signature differs from the advertised signature of ImportAsync.") { return; }
+            throw new InvalidOperationException("An old signature survived a named parameter change.");
+        }
+
         foreach (var invalid in new[] { "class", "__arglist", "@file", "record", "0file", "file;", "文件", new string('a', 129) })
         {
             // The stream already owns the unescaped name "record".
