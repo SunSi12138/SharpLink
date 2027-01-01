@@ -98,10 +98,15 @@ public sealed partial class SharpLinkNode
     {
         lock (_decodeGate)
         {
-            if (_decoders >= Limits.MaxDecoders || _expandedBytes + size > Limits.MaxExpandedBytes ||
-                _compressedBytes + data.Length > Limits.MaxCompressedBytes)
+            if (_decoders >= Limits.MaxDecoders)
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
-                    SharpLinkErrorDetails.ResourceExhausted.ServerDecodeConcurrency, "Decoder or byte capacity exhausted.");
+                    SharpLinkErrorDetails.ResourceExhausted.ServerDecodeConcurrency, "Decoder capacity exhausted.");
+            if (_expandedBytes + size > Limits.MaxExpandedBytes)
+                throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
+                    SharpLinkErrorDetails.ResourceExhausted.ServerDecodedBytes, "Expanded byte capacity exhausted.");
+            if (_compressedBytes + data.Length > Limits.MaxCompressedBytes)
+                throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
+                    SharpLinkErrorDetails.ResourceExhausted.ServerRetainedCompressedBytes, "Compressed byte capacity exhausted.");
             ++_decoders;
             _compressedBytes += data.Length;
             _expandedBytes += size;
