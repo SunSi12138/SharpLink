@@ -407,16 +407,7 @@ public sealed partial class PeerSession : IPeerSession
                     Interlocked.Exchange(ref _catalogChanged, new(TaskCreationOptions.RunContinuationsAsynchronously)).TrySetResult();
                     break;
                 case PeerOp.GoAway when local:
-                    var boundary = BinaryPrimitives.ReadInt64LittleEndian(frame.Body);
-                    PeerCall[] rejected;
-                    lock (_send)
-                    {
-                        if (boundary < 0 || boundary > _sent || _peerBoundary != null) throw PeerFrame.Protocol();
-                        _peerBoundary = boundary;
-                        _ = DrainAsync();
-                        rejected = _outgoing.Values.Where(call => call.Id > boundary).ToArray();
-                    }
-                    foreach (var call in rejected) call.Fail(new RpcDeliveryException(false));
+                    ReceiveGoAway(BinaryPrimitives.ReadInt64LittleEndian(frame.Body));
                     break;
                 case PeerOp.Drained when local:
                     if (_peerBoundary == null || !_remoteDrain.TrySetResult()) throw PeerFrame.Protocol();
@@ -429,6 +420,21 @@ public sealed partial class PeerSession : IPeerSession
                 default: throw PeerFrame.Protocol();
             }
         }
+    }
+
+    // Keep the captured boundary out of the per-frame read loop. Only a
+    // GoAway needs a snapshot of calls rejected by the remote endpoint.
+    private void ReceiveGoAway(long boundary)
+    {
+        PeerCall[] rejected;
+        lock (_send)
+        {
+            if (boundary < 0 || boundary > _sent || _peerBoundary != null) throw PeerFrame.Protocol();
+            _peerBoundary = boundary;
+            _ = DrainAsync();
+            rejected = _outgoing.Values.Where(call => call.Id > boundary).ToArray();
+        }
+        foreach (var call in rejected) call.Fail(new RpcDeliveryException(false));
     }
 
     // Never wait on the reader. A delayed Bind retains its incoming view
