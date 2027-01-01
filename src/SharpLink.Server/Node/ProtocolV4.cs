@@ -102,7 +102,8 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
     // Consume each fragment as we copy it. Waiting for a whole body to be
     // buffered can deadlock transports whose pause threshold is below MaxPayload.
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    internal static async ValueTask<PeerFrame> ReadAsync(PipeReader reader, int maximum, CancellationToken token)
+    internal static async ValueTask<PeerFrame> ReadAsync(PipeReader reader, int maximum, CancellationToken token,
+        IRpcBufferWriterPool? pool = null)
     {
         var first = await reader.ReadAsync(token).ConfigureAwait(false);
         var data = first.Buffer;
@@ -113,7 +114,7 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
         }
 
         PeerFrame frame;
-        int copied = 0;
+        int copied = 0, length;
         if (data.Length < 16)
         {
             var header = new byte[16];
@@ -121,7 +122,7 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
             var received = (int)data.Length;
             reader.AdvanceTo(data.End);
             await FillAsync(reader, header.AsMemory(received), token).ConfigureAwait(false);
-            frame = ParseHeader(header, maximum);
+            frame = ParseHeader(header, maximum, pool != null, out length);
         }
         else
         {
@@ -130,7 +131,7 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
             var consumed = data.GetPosition(16);
             try
             {
-                frame = ParseHeader(data, maximum);
+                frame = ParseHeader(data, maximum, pool != null, out length);
                 copied = (int)Math.Min(data.Length - 16, frame.Body.Length);
                 var fragment = data.Slice(consumed, copied);
                 fragment.CopyTo(frame.Body);
@@ -138,6 +139,11 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
             }
             finally { reader.AdvanceTo(consumed); }
         }
+        // Controls and stream items can be cached, queued or relayed with
+        // lifetimes unrelated to one dispatch. Only the active request and
+        // response paths explicitly transfer a large read lease.
+        if (length != frame.Body.Length)
+            return await ReadLeasedAsync(reader, pool!, frame, length, token).ConfigureAwait(false);
         if (copied != frame.Body.Length)
             await FillAsync(reader, frame.Body.AsMemory(copied), token).ConfigureAwait(false);
         // A malformed grant is invalid even if its call has already retired.
@@ -145,15 +151,33 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
         return frame;
     }
 
-    private static PeerFrame ParseHeader(in ReadOnlySequence<byte> data, int maximum)
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private static async ValueTask<PeerFrame> ReadLeasedAsync(PipeReader reader, IRpcBufferWriterPool pool, PeerFrame frame,
+        int length, CancellationToken token)
     {
-        if (data.FirstSpan.Length >= 16) return ParseHeader(data.FirstSpan, maximum);
-        Span<byte> header = stackalloc byte[16];
-        data.Slice(0, 16).CopyTo(header);
-        return ParseHeader(header, maximum);
+        var buffer = pool.Rent(length);
+        try
+        {
+            await FillAsync(reader, buffer.GetMemory(length)[..length], token).ConfigureAwait(false);
+            buffer.Advance(length);
+            return frame with { Tail = new PeerPayload(pool, buffer) };
+        }
+        catch
+        {
+            pool.Return(buffer);
+            throw;
+        }
     }
 
-    private static PeerFrame ParseHeader(ReadOnlySpan<byte> header, int maximum)
+    private static PeerFrame ParseHeader(in ReadOnlySequence<byte> data, int maximum, bool allowLease, out int length)
+    {
+        if (data.FirstSpan.Length >= 16) return ParseHeader(data.FirstSpan, maximum, allowLease, out length);
+        Span<byte> header = stackalloc byte[16];
+        data.Slice(0, 16).CopyTo(header);
+        return ParseHeader(header, maximum, allowLease, out length);
+    }
+
+    private static PeerFrame ParseHeader(ReadOnlySpan<byte> header, int maximum, bool allowLease, out int length)
     {
         var kind = (PeerOp)header[1];
         var bodySize = BinaryPrimitives.ReadInt32LittleEndian(header[4..]);
@@ -175,7 +199,9 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
             kind == PeerOp.Credit && bodySize is not (2 or 4) ||
             kind == PeerOp.End && bodySize != 2)
             throw Protocol();
-        return new(kind, header[2], id, bodySize == 0 ? [] : GC.AllocateUninitializedArray<byte>(bodySize));
+        length = bodySize;
+        bool lease = allowLease && bodySize >= PeerPayload.Threshold && kind is PeerOp.Request or PeerOp.Response;
+        return new(kind, header[2], id, lease || bodySize == 0 ? [] : GC.AllocateUninitializedArray<byte>(bodySize));
     }
 
     private static async ValueTask FillAsync(PipeReader reader, Memory<byte> target, CancellationToken token)
@@ -203,6 +229,13 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
     }
 
     internal static BinaryReader Decode(byte[] body) => new(new MemoryStream(body, false), Encoding.UTF8);
+    internal static BinaryReader Decode(ReadOnlyMemory<byte> body)
+    {
+        if (!System.Runtime.InteropServices.MemoryMarshal.TryGetArray(body, out var segment))
+            return Decode(body.ToArray());
+        return new(new MemoryStream(segment.Array!, segment.Offset, segment.Count, false), Encoding.UTF8);
+    }
+
     internal static void Finish(BinaryReader reader)
     {
         if (reader.BaseStream.Position != reader.BaseStream.Length) throw Protocol();
@@ -278,15 +311,15 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
         });
     }
 
-    internal static ReadOnlyMemory<byte> ReadResult(byte[] result, out SharpLinkMetadata? metadata,
+    internal static ReadOnlyMemory<byte> ReadResult(ReadOnlyMemory<byte> result, out SharpLinkMetadata? metadata,
         SharpLinkInvocationObservation? observation = null, bool trailers = false)
     {
-        if (result.Length >= 8 && BinaryPrimitives.ReadUInt64LittleEndian(result) == 0)
+        if (result.Length >= 8 && BinaryPrimitives.ReadUInt64LittleEndian(result.Span) == 0)
         {
             metadata = null;
             if (trailers) observation?.RecordTrailers(null);
             else observation?.RecordHeaders(null);
-            return result.AsMemory(8);
+            return result[8..];
         }
         using var reader = Decode(result);
         var status = (SharpLinkErrorCode)reader.ReadInt32();
@@ -298,7 +331,7 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
         if (trailers) observation?.RecordTrailers(metadata);
         else observation?.RecordHeaders(metadata);
         if (status != default) throw new SharpLinkException(status, detail, $"Peer returned {status}.");
-        return result.AsMemory((int)reader.BaseStream.Position);
+        return result[(int)reader.BaseStream.Position..];
     }
 }
 

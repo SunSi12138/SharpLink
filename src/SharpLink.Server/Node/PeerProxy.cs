@@ -79,7 +79,7 @@ internal sealed class RetryGuard
 {
     internal bool FinalReply;
 
-    internal void Observe(byte[] reply) => FinalReply = !PeerFrame.IsAdmissionRefusal(reply);
+    internal void Observe(ReadOnlySpan<byte> reply) => FinalReply = !PeerFrame.IsAdmissionRefusal(reply);
 }
 
 internal readonly record struct RouteSelection(BoundRoutes Binding, RpcTarget? Target, BoundRoutes[] Cohort)
@@ -220,6 +220,11 @@ public sealed partial class PeerSession
     private async Task FinishAsync(PeerCall call, Task flush, Task producer, bool completed)
     {
         call.Cancel();
+        // A consumer can retire a stream before its trailer arrives. Settle
+        // its waiter before releasing the result so a concurrent late frame
+        // must either lose TrySetResult or transfer its reference here.
+        if (!call.Result.Task.IsCompleted) call.Result.TrySetCanceled(call.Token);
+        if (call.Result.Task.IsCompletedSuccessfully) call.Result.Task.Result.Owner?.Dispose();
         // A valid response can arrive while the request flush is still
         // pending. Retain the physical slot until its receipt settles even
         // though the logical result has already been delivered.
@@ -284,11 +289,17 @@ public sealed partial class PeerSession
                 if (flush.IsCompletedSuccessfully && !call.Result.Task.IsCompleted)
                     producer = UploadAsync(call, streams);
             }
-            var bytes = await call.Result.Task.ConfigureAwait(false);
+            var reply = await call.Result.Task.ConfigureAwait(false);
             completed = true;
-            retry?.Observe(bytes);
+            var bytes = reply.Bytes;
+            retry?.Observe(bytes.Span);
             var response = PeerFrame.ReadResult(bytes, out _, metadata?.Observation);
-            return DecodeBusiness(response, CancellationToken.None);
+            var decoded = DecodeBusiness(response, CancellationToken.None);
+            // The proxy decodes after this attempt releases its references.
+            // Expanded data has a separate owner independent of the wire bytes.
+            if (reply.Owner == null || decoded.Owner != null) return decoded;
+            reply.Owner.Retain();
+            return new(decoded.Bytes, reply.Owner);
         }
         catch (Exception error)
         {
@@ -331,7 +342,7 @@ public sealed partial class PeerSession
                     {
                         var result = await call.Result.Task.ConfigureAwait(false);
                         completed = true;
-                        var tail = PeerFrame.ReadResult(result, out _, metadata?.Observation, trailers: true);
+                        var tail = PeerFrame.ReadResult(result.Bytes, out _, metadata?.Observation, trailers: true);
                         call.ValidateOutputEnd();
                         using var decoded = DecodeBusiness(tail, call.Token);
                         if (!decoded.Bytes.IsEmpty) throw PeerFrame.Protocol();

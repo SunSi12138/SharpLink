@@ -237,7 +237,7 @@ public sealed partial class PeerSession
         return raw;
     }
 
-    internal readonly record struct DecodedPayload(ReadOnlyMemory<byte> Bytes, SharpLinkNode.Expansion? Owner = null) : IDisposable
+    internal readonly record struct DecodedPayload(ReadOnlyMemory<byte> Bytes, IDisposable? Owner = null) : IDisposable
     {
         public void Dispose() => Owner?.Dispose();
     }

@@ -332,7 +332,11 @@ public sealed partial class PeerSession : IPeerSession
     {
         while (true)
         {
-            var frame = await PeerFrame.ReadAsync(_transport.Input, _maxPayload, _closed.Token).ConfigureAwait(false);
+            var frame = await PeerFrame.ReadAsync(_transport.Input, _maxPayload, _closed.Token,
+                _node.RuntimeContext.Buffers).ConfigureAwait(false);
+            // Even stale replies and requests beyond GoAway return their
+            // initial reference here. An accepted consumer retains its own.
+            using var received = frame.Tail;
             bool local = frame.Origin == _origin;
             switch (frame.Kind)
             {
@@ -356,7 +360,7 @@ public sealed partial class PeerSession : IPeerSession
                     }
                     break;
                 case PeerOp.Response when local:
-                    FindCall(true, frame.Id)?.Complete(frame.Body);
+                    FindCall(true, frame.Id)?.Complete(new ReceivedReply(frame.Body, received));
                     break;
                 case PeerOp.Cancel:
                     FindCall(local, frame.Id)?.Cancel();
