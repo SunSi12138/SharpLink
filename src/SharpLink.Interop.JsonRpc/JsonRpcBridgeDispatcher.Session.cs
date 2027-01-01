@@ -173,10 +173,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                 using var scope = JsonRpcPeer.Enter(send is null ? null : new JsonRpcPeer(
                     (callback, data, token) => InvokeCallbackAsync(callback, data, token, call.Token)), _peer);
                 if (route.Acquire is { } acquire)
-                {
-                    if (incoming is null) call.NodeLease = await acquire(call).ConfigureAwait(false);
-                    else await call.AcquireStreamAsync(acquire).ConfigureAwait(false);
-                }
+                    await call.AcquireNodeLeaseAsync(acquire).ConfigureAwait(false);
                 call.Token.ThrowIfCancellationRequested();
                 if (incoming is not null)
                 {
@@ -214,8 +211,6 @@ public sealed partial class JsonRpcBridgeDispatcher
                 call?.Dispose();
                 if (counted) Interlocked.Decrement(ref _running);
                 if (counted) batch?.Release();
-                if (incoming is null && call?.NodeLease is { } unusedLease)
-                    await unusedLease.DisposeAsync().ConfigureAwait(false);
             }
         }
 
@@ -320,9 +315,9 @@ public sealed partial class JsonRpcBridgeDispatcher
             return entry.WithResponseWriter(slot, slot.Generation);
         }
 
-        // A node service factory can block before accepted. Publish neither acceptance
-        // nor the lease on the wire path if cancellation wins while activation runs.
-        internal Task AcquireStreamAsync(Func<Call, ValueTask<IAsyncDisposable>> acquire)
+        // A node service factory can block synchronously. The physical task owns
+        // any late lease until DrainAsync can return it after activation exits.
+        internal Task AcquireNodeLeaseAsync(Func<Call, ValueTask<IAsyncDisposable>> acquire)
         {
             _execution = ActivateAsync();
             return _execution.WaitAsync(_deadline.WaitToken);
@@ -334,12 +329,11 @@ public sealed partial class JsonRpcBridgeDispatcher
             }
         }
 
-        // Stream handlers and their first MoveNext can block before returning a ValueTask.
-        // Transfer lease, health and metadata ownership first, then let ExecuteAsync install
-        // a private deadline wait independently of the physical stream execution.
-        internal ConfiguredTaskAwaitable YieldForStream()
-            => Task.CompletedTask.ConfigureAwait(Stream is not null
-                ? ConfigureAwaitOptions.ForceYielding : ConfigureAwaitOptions.None);
+        // A handler can block before it returns a ValueTask. Transfer lease, health
+        // and metadata ownership first, then let ExecuteAsync install its private
+        // deadline wait independently of the physical execution.
+        internal static ConfiguredTaskAwaitable YieldForExecution()
+            => Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
 
         internal ValueTask<ReadOnlyMemory<byte>> ExecuteAsync(Route route, ReadOnlyMemory<byte> arguments, OutputStream? stream)
         {
@@ -376,7 +370,7 @@ public sealed partial class JsonRpcBridgeDispatcher
         {
             // A timed-out method may still be running when its response closes.
             _responseMetadata?.Close(null);
-            if (_execution is { } pending && (!pending.IsCompleted || Stream is not null && NodeLease is not null))
+            if (_execution is { } pending && (!pending.IsCompleted || NodeLease is not null))
             {
                 _ = DrainAsync(pending);
                 return;
@@ -391,9 +385,9 @@ public sealed partial class JsonRpcBridgeDispatcher
             try
             {
                 await pending.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-                // Activation can finish after the terminal, or acceptance can fail
+                // Activation can finish after the terminal, or cancellation can win
                 // before the generated route takes ownership of this lease.
-                if (Stream is not null && NodeLease is { } unused)
+                if (NodeLease is { } unused)
                 {
                     await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
                     await unused.DisposeAsync().ConfigureAwait(false);
