@@ -2,6 +2,34 @@ using System.Runtime.CompilerServices;
 
 namespace SharpLink;
 
+// A one-time projection cannot track independently advancing clocks.
+// Retain the original budget for this call, never the session or its credentials.
+internal sealed class ForeignParentDeadline(SharpLinkParentDeadline parent) : IRpcDeadlineSource
+{
+    private readonly SharpLinkParentDeadline _parent = parent;
+    public RpcDeadlineOrigin? Origin { get; } = parent.Deadline.Origin;
+
+    internal void Refresh(ref RpcDeadline local, TimeProvider clock)
+    {
+        // Anchor before sampling foreign clocks so a slow callback spends
+        // local time too. An interceptor can pass its own projection onward.
+        var now = clock.GetTimestamp();
+        var frequency = clock.TimestampFrequency;
+        var limit = local.GetRemainingAt(now, frequency);
+        var budget = limit;
+        for (ForeignParentDeadline? source = this; source != null;
+             source = source._parent.Deadline.Source as ForeignParentDeadline)
+        {
+            var remaining = source._parent.Deadline.GetRemaining(source._parent.Clock!);
+            if (remaining < budget) budget = remaining;
+        }
+        // Record even a zero budget before reporting expiry. Retry arbitration
+        // distinguishes this deadline from a replacement binding's timeout.
+        if (budget < limit) local = RpcDeadline.Create(budget, now, frequency) with { Source = this };
+        if (local.IsExpired(clock)) throw PeerSession.Deadline();
+    }
+}
+
 internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]> snapshot, ContractView contract,
     RpcProxyOptions? options) : IRpcContractChannel
 {
@@ -181,10 +209,11 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
     private static SharpLinkException DeniedMethod()
         => new(SharpLinkErrorCode.AuthorizationDenied, "The method is outside the permitted view.");
 
-    internal ValueTask<RouteSelection> ChooseAsync(long method, RpcDeadline deadline, CancellationToken token,
+    internal ValueTask<RouteSelection> ChooseAsync(long method, ref RpcDeadline deadline, CancellationToken token,
         bool submitted = false)
     {
         token.ThrowIfCancellationRequested();
+        if (deadline.Source is ForeignParentDeadline parent) parent.Refresh(ref deadline, node.Clock);
         if (_fixedSession != null && Volatile.Read(ref _routes) is [{ Retired: false } single] published &&
             _fixedSession.IsActive)
         {
@@ -289,7 +318,10 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
         var deadline = shared && remaining <= budget ? parent.Deadline
             : RpcDeadline.Create(remaining < budget ? remaining : budget, started, frequency);
         if (deadline.IsExpired(clock)) throw PeerSession.Deadline();
-        return (_probe?.Limit(deadline) ?? deadline) with { Origin = parent.Deadline.Origin };
+        return (_probe?.Limit(deadline) ?? deadline) with
+        {
+            Source = shared ? parent.Deadline.Source : new ForeignParentDeadline(parent)
+        };
     }
 
     private PeerRequest Serialize<T>(IRpcCodec<T> codec, in T request, bool allowRetention = false,
@@ -394,7 +426,7 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
         NodeTelemetry.Scope? trace, IOutputLifetime owner, CancellationToken token)
     {
         trace?.Failure?.Stage(RpcFailureStage.Prepare);
-        var routes = await ChooseAsync(method.MethodId, deadline, token).ConfigureAwait(false);
+        var routes = await ChooseAsync(method.MethodId, ref deadline, token).ConfigureAwait(false);
         trace?.Select(routes.Session.TransportRole);
         return routes.Session.StreamAsync(routes, method, request, metadata, PinUpload(streams), codec, deadline, owner, trace, token);
     }

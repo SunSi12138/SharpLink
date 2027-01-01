@@ -35,7 +35,14 @@ internal readonly struct RpcDeadline
 
     // Set by a receiving native or JSON session. Explicit gateway mounts create
     // their own budget under independent ingress and upstream authorization.
-    internal RpcDeadlineOrigin? Origin { get; init; }
+    // Keep a single reference on the deadline. Only a projection between
+    // different clocks needs more than the original direction's identity.
+    internal IRpcDeadlineSource? Source { get; init; }
+    internal RpcDeadlineOrigin? Origin
+    {
+        get => Source?.Origin;
+        init => Source = value;
+    }
 
     internal bool HasValue => _timestampFrequency != 0;
     private bool UsesTimeBudget => _timestampFrequency > 0;
@@ -202,10 +209,16 @@ internal readonly struct RpcDeadline
         => SharpLinkTime.GetRemaining(deadlineTimestamp, timestampNow, timestampFrequency);
 }
 
+internal interface IRpcDeadlineSource
+{
+    RpcDeadlineOrigin? Origin { get; }
+}
+
 // One local restriction per receiving direction, never serialized. Do not
 // retain the session, credentials, claims or metadata on a saved deadline.
-internal sealed class RpcDeadlineOrigin
+internal sealed class RpcDeadlineOrigin : IRpcDeadlineSource
 {
+    RpcDeadlineOrigin IRpcDeadlineSource.Origin => this;
     private readonly string? _subject, _tenant;
     private readonly IReadOnlySet<string>? _scopes;
     private readonly DateTimeOffset? _expires;

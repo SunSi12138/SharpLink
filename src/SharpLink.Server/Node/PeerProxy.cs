@@ -73,7 +73,7 @@ public sealed partial class PeerSession
         => new PeerChannel(_node, Snapshot, new(entry.ContractId, entry.AssemblyHash, methods.ToArray()), null);
 
     private WireCall OpenCall(RouteSelection routes, RpcMethodDescriptor method, PeerRequest request,
-        SharpLinkMetadata? metadata, RpcDeadline deadline, CancellationToken token, NodeTelemetry.Scope? observation,
+        SharpLinkMetadata? metadata, ref RpcDeadline deadline, CancellationToken token, NodeTelemetry.Scope? observation,
         IOutputLifetime? output = null, int outputWidth = 0)
     {
         if (!routes.Binding.Routes.TryGetValue(method.MethodId, out var route))
@@ -83,6 +83,8 @@ public sealed partial class PeerSession
         var encoded = MayCompress(body.Length, policy)
             ? EncodeRequest(body, policy, deadline, token)
             : EncodeBusiness(body, false, policy, token);
+        // Preserve any tighter local boundary for the writer and later retries.
+        if (deadline.Source is ForeignParentDeadline parent) parent.Refresh(ref deadline, _node.Clock);
         var remaining = deadline.GetRemaining(_node.Clock);
         if (remaining == TimeSpan.Zero) throw Deadline();
         byte[] payload;
@@ -304,7 +306,7 @@ public sealed partial class PeerSession
             {
                 trace?.Failure?.Stage(RpcFailureStage.Prepare);
                 if (!pinned)
-                    routes = await channel.ChooseAsync(method.MethodId, deadline, token, submitted).ConfigureAwait(false);
+                    routes = await channel.ChooseAsync(method.MethodId, ref deadline, token, submitted).ConfigureAwait(false);
             }
             // A rejection during replacement binding says nothing about the
             // submitted attempt. Preserve its delivery outcome unless the
@@ -333,7 +335,7 @@ public sealed partial class PeerSession
             DecodedPayload decoded = default;
             try
             {
-                call = session.OpenCall(routes, method, request, metadata, deadline, token, observation);
+                call = session.OpenCall(routes, method, request, metadata, ref deadline, token, observation);
                 ReceivedReply reply;
                 if (call is UnaryCall unary)
                     reply = await unary.Reply.ConfigureAwait(false);
@@ -420,6 +422,7 @@ public sealed partial class PeerSession
             request = request with { OwnsPrefix = false };
             trace?.Failure?.Stage(RpcFailureStage.Backoff);
             var delay = TimeSpan.FromMilliseconds(10 * number);
+            if (deadline.Source is ForeignParentDeadline parent) parent.Refresh(ref deadline, session._node.Clock);
             if (deadline.WouldExpireBeforeOrAt(delay, session._node.Clock)) throw Deadline();
             await Task.Delay(delay, session._node.Clock, token).ConfigureAwait(false);
             if (deadline.IsExpired(session._node.Clock)) throw Deadline();
@@ -438,7 +441,7 @@ public sealed partial class PeerSession
         PeerCall call;
         try
         {
-            call = (PeerCall)OpenCall(routes, method, request, metadata, deadline, token, observation,
+            call = (PeerCall)OpenCall(routes, method, request, metadata, ref deadline, token, observation,
                 owner, PeerCall.ItemWidth(this, codec));
         }
         catch (Exception error)

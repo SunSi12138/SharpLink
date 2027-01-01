@@ -253,6 +253,7 @@ internal sealed partial class PeerChannel
         // The probe may have returned between creating the enumerable and
         // its first pull. A deferred stream must not start a new probe then.
         if (_probe != null) deadline = _probe.Limit(deadline);
+        if (deadline.Source is ForeignParentDeadline parent) parent.Refresh(ref deadline, Node.Clock);
         using var module = Node.PinModule(_module);
         var pipeline = Node.CaptureOutbound(true);
         var trace = NodeTelemetry.Begin(false, method);

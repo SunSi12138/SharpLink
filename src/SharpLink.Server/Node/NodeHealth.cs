@@ -91,6 +91,6 @@ internal sealed class NodeHealthProbe(TimeProvider clock, TimeSpan timeout)
         if (_closed) throw new InvalidOperationException("The health probe has ended.");
         var now = clock.GetTimestamp();
         if (_deadline.IsExpired(now)) throw PeerSession.Deadline();
-        return _deadline.IsEarlierOrEqual(deadline, now) ? _deadline with { Origin = deadline.Origin } : deadline;
+        return _deadline.IsEarlierOrEqual(deadline, now) ? _deadline with { Source = deadline.Source } : deadline;
     }
 }
