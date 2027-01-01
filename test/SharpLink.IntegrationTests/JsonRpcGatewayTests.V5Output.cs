@@ -134,9 +134,14 @@ public sealed partial class JsonRpcGatewayTests
     }
 
     [Test]
-    [Arguments(false)]
-    [Arguments(true)]
-    public async Task SuspendedReverseReaderReleasesBufferedBytesOnCancellation(bool afterReply)
+    public Task SuspendedReverseReaderReleasesBufferedBytesOnCancellation()
+        => VerifySuspendedReaderCancellationAsync(afterReply: false);
+
+    [Test]
+    public Task SuspendedReverseReaderReturnsUnreadBytesAfterFinalReply()
+        => VerifySuspendedReaderCancellationAsync(afterReply: true);
+
+    private static async Task VerifySuspendedReaderCancellationAsync(bool afterReply)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions { StreamWindow = 2 });
@@ -148,7 +153,7 @@ public sealed partial class JsonRpcGatewayTests
         {
             if (!request.TrySetResult(Parse(message))) cancel.SetResult(Parse(message));
             return default;
-        }, closeOutput: _ => Task.CompletedTask);
+        }, closeOutput: afterReply ? _ => Task.CompletedTask : null);
         await session.RunAsync(DriveAsync, guard.Token);
 
         async ValueTask<byte[]?> DriveAsync(CancellationToken token)
