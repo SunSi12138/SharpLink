@@ -12,7 +12,7 @@ public sealed partial class PeerSession
         private readonly Action _resumed;
         private PeerCall _call = null!;
         private InboundInvocation _request;
-        private (long Contract, long Generation, bool Probe)? _admission;
+        private (long Contract, long Generation, bool Probe, TimeSpan Budget)? _admission;
         private ExecutionContext? _context;
         private ValueTask _execution;
         private int _holds;
@@ -25,8 +25,8 @@ public sealed partial class PeerSession
             _resumed = Resume;
         }
 
-        internal void DeferAdmission(long contract, long generation, bool probe)
-            => _admission = (contract, generation, probe);
+        internal void DeferAdmission(long contract, long generation, bool probe, TimeSpan budget)
+            => _admission = (contract, generation, probe, budget);
 
         internal void Queue(PeerCall call, in InboundInvocation request)
         {

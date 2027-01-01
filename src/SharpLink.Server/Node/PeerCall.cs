@@ -377,7 +377,7 @@ public sealed partial class PeerSession
         {
             var customClock = !ReferenceEquals(_node.Clock, TimeProvider.System);
             if (_state != PeerSessionState.Active || _closed.IsCancellationRequested ||
-                !customClock && Authentication?.IsExpiredOn(TimeProvider.System) == true) throw Unavailable();
+                !customClock && Authentication?.IsExpiredOn(_node.Clock) == true) throw Unavailable();
             if (body.Length is > 8 and < PeerRequest.Prefix) throw PeerFrame.Protocol();
             var route = BinaryPrimitives.ReadUInt64LittleEndian(body.Span);
             var remaining = body.Length == 8 ? _node.Limits.CallTimeout :
@@ -408,13 +408,13 @@ public sealed partial class PeerSession
             // Register before the reader can encounter Cancel, Credit or End,
             // and before GoAway can publish the boundary. A custom clock can
             // reenter drain even from the first timestamp or timer creation.
-            var deadline = RpcDeadline.Create(remaining, TimeProvider.System);
+            var deadline = customClock ? default : RpcDeadline.Create(remaining, _node.Clock);
             var call = new PeerCall(this, Remote, frame.Id, target.Method,
                 customClock ? Timeout.InfiniteTimeSpan : remaining, default, CapturePolicy(true));
             var dispatch = _inbound!.Register(this, call);
             var timing = NodeTelemetry.StartAdmission();
             ValueTask<RpcServiceCall<object>> pending = default;
-            if (customClock) dispatch.DeferAdmission(target.Contract, target.Generation, probe);
+            if (customClock) dispatch.DeferAdmission(target.Contract, target.Generation, probe, remaining);
             else pending = _node.AcquireAsync<object>(null, EndpointName, Authentication, SessionId, target.Contract,
                 target.Method.MethodId, target.Generation, call.Token, call.Cancellation, timing, dispatch.Lease, probe);
             frame.Tail?.Retain();
@@ -430,22 +430,29 @@ public sealed partial class PeerSession
     // Run on the existing dispatch worker. The session has already accepted
     // this ID, so a concurrent GoAway must still allow its terminal to flush.
     private ValueTask StartInboundAdmission(PeerCall call, InboundInvocation request, InboundDispatch dispatch,
-        (long Contract, long Generation, bool Probe) target)
+        (long Contract, long Generation, bool Probe, TimeSpan Budget) target)
     {
         RpcDeadline deadline;
         try
         {
+            // The wire carries a duration. Start the receiver's single budget
+            // at the first safe node-clock sample, before checking credentials.
             var clock = _node.Clock;
+            call.Token.ThrowIfCancellationRequested();
+            var origin = clock.GetTimestamp();
+            call.Token.ThrowIfCancellationRequested();
+            deadline = RpcDeadline.Create(target.Budget, origin, clock.TimestampFrequency);
+            call.Token.ThrowIfCancellationRequested();
             if (Authentication?.IsExpiredOn(clock) == true) throw Unavailable();
-            // Charge the dispatch delay before handing the remaining budget
-            // to the node clock. Never compare timestamps from different clocks.
-            var remaining = request.Deadline.GetRemaining(TimeProvider.System);
-            deadline = RpcDeadline.Create(remaining, clock);
             call.Cancellation.ArmInbound(deadline, clock);
         }
         catch (Exception error)
         {
-            return new(RejectBeforeDispatchAsync(call.Id, error, request.Input, request.Bytes));
+            if (!call.Token.IsCancellationRequested)
+                return new(RejectBeforeDispatchAsync(call.Id, error, request.Input, request.Bytes));
+            // A Cancel, disconnect or inline timer tick already won. Preserve
+            // the normal cancelled admission path, including OneWay semantics.
+            deadline = default;
         }
         var pending = _node.AcquireAsync<object>(null, EndpointName, Authentication, SessionId, target.Contract,
             call.Method.MethodId, target.Generation, call.Token, call.Cancellation, request.Timing, dispatch.Lease, target.Probe);

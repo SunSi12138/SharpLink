@@ -52,12 +52,21 @@ internal sealed class DeadlineCancellation : IDisposable
         System.Diagnostics.Debug.Assert(_timer == null);
         if (_source.IsCancellationRequested) return;
         var remaining = deadline.GetRemaining(clock);
-        if (remaining > TimeSpan.Zero)
+        if (_source.IsCancellationRequested) return;
+        if (remaining <= TimeSpan.Zero) { Signal(Deadline); return; }
+        _timer = clock.CreateTimer(static state => ((DeadlineCancellation)state!).Signal(Deadline),
+            this, remaining, Timeout.InfiniteTimeSpan);
+        if (_source.IsCancellationRequested) return;
+        // Creation can consume part of the budget before the timer starts.
+        // Correct once against the original deadline. A moving clock must
+        // never cause an unbounded sequence of relative timer changes.
+        var adjusted = deadline.GetRemaining(clock);
+        if (_source.IsCancellationRequested || adjusted >= remaining) return;
+        if (adjusted > TimeSpan.Zero)
         {
-            _timer = clock.CreateTimer(static state => ((DeadlineCancellation)state!).Signal(Deadline),
-                this, remaining, Timeout.InfiniteTimeSpan);
-            // A provider may block before its timer even starts counting.
-            if (!deadline.IsExpired(clock)) return;
+            if (!_timer.Change(adjusted, Timeout.InfiniteTimeSpan))
+                throw new InvalidOperationException("The inbound deadline timer could not be armed.");
+            if (_source.IsCancellationRequested || !deadline.IsExpired(clock)) return;
         }
         Signal(Deadline);
     }

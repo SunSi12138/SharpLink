@@ -191,7 +191,7 @@ public sealed partial class PeerSession
                 catch (Exception error) { failure = error; }
             }
 
-            bool expired = TimedOut || deadline.IsExpired(_session._node.Clock);
+            bool expired = TimedOut || !Token.IsCancellationRequested && deadline.IsExpired(_session._node.Clock);
             lock (_gate)
             {
                 if (TimedOut || expired && !Token.IsCancellationRequested) ExpireInbound();
