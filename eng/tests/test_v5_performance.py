@@ -127,13 +127,77 @@ class PairedTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "failed collection"):
             paired.review(self.root)
 
+    def test_closed_window_cannot_exceed_the_combined_worker_time(self):
+        path = next((self.root / "raw").glob("c00*candidate.json"))
+        record = json.loads(path.read_text())
+        # Eight workers doing sixteen serial 100-tick calls each fit exactly.
+        record["data"]["elapsedTicks"] = 1600
+        path.write_text(json.dumps(record))
+        paired.review(self.root)
+        record["data"]["samples"][-1] += 1
+        path.write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError, "worker time"):
+            paired.review(self.root)
+
+    def test_scheduled_arrivals_include_backlog_before_a_worker_is_free(self):
+        path = next((self.root / "raw").glob("c01*candidate.json"))
+        record = json.loads(path.read_text())
+        # At 500 ticks per arrival, eight 8000-tick workers accumulate
+        # another 4000 ticks of queueing for each batch of eight calls.
+        data = record["data"]
+        data.update(samples=[8000 + i // 8 * 4000 for i in range(128)], elapsedTicks=131500)
+        self.assertGreater(sum(data["samples"]), data["workers"] * data["elapsedTicks"])
+        path.write_text(json.dumps(record))
+        paired.review(self.root)
+        data["elapsedTicks"] -= 1
+        path.write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError, "completion outside planned window"):
+            paired.review(self.root)
+
+    def test_process_includes_the_separate_closed_warmup_in_both_modes(self):
+        for cell in ("c00", "c01"):
+            path = next((self.root / "raw").glob(cell + "*candidate.json"))
+            record = json.loads(path.read_text())
+            # The longest call and the rounded-up total per worker are
+            # independent lower bounds for the unreported warmup duration.
+            for longest, minimum in ((40, 40), (6, 11)):
+                record["data"]["warm"] = [5] * 15 + [longest]
+                ticks = 100 + 125 + minimum + 100000
+                record["endNs"] = record["startNs"] + ticks * 1000
+                path.write_text(json.dumps(record))
+                paired.review(self.root)
+                record["endNs"] -= 1
+                path.write_text(json.dumps(record))
+                with self.subTest(cell=cell, minimum=minimum), self.assertRaisesRegex(ValueError, "process duration"):
+                    paired.review(self.root)
+            record["endNs"] += 1
+            path.write_text(json.dumps(record))
+
+    def test_replay_requires_the_original_summary_to_match_raw_data(self):
+        path = self.root / "summary.json"
+        report = paired.review(self.root)
+        with self.assertRaises(FileNotFoundError):
+            paired.check(self.root)
+        paired.write(path, report)
+        self.assertEqual(paired.check(self.root), report)
+        report["results"][0]["candidate"]["p99Us"]["median"] += 1
+        path.write_text(json.dumps(report))
+        with self.assertRaisesRegex(ValueError, "summary differs"):
+            paired.check(self.root)
+        report = paired.review(self.root)
+        report["results"][0]["candidate"]["errors"]["min"] = False
+        path.write_text(json.dumps(report))
+        with self.assertRaisesRegex(ValueError, "summary differs"):
+            paired.check(self.root)
+
     def test_invalid_raw_samples_cannot_pass(self):
         path = next((self.root / "raw").glob("c01*candidate.json"))
         record = json.loads(path.read_text())
         for bad in ({"errors": 1}, {"samples": []}, {"samples": [-1] * 128}, {"elapsedTicks": 500},
                     {"runtime": "10.other"}, {"serverGC": True}, {"cpuMs": float("nan")}, {"workers": 1},
                     {"serverVersion": "4.1.0"}, {"clientVersion": "3.3.0"}, {"cores": 1}, {"firstCallTicks": 0},
-                    {"samples": [100] * 127 + [50000]}, {"clientSessions": 0}):
+                    {"samples": [100] * 127 + [50000]}, {"clientSessions": 0}, {"frequency": 1000000.0},
+                    {"connectTicks": True}, {"elapsedTicks": 100000.5}):
             path.write_text(json.dumps(record | {"data": record["data"] | bad}))
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 paired.review(self.root)

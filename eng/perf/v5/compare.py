@@ -103,6 +103,12 @@ def build(tree, role, identity, output, env):
                 binaries={f.name: digest(f) for f in files}, workload=digest(HERE / "Workload.cs"))
 
 
+def minimum_closed_ticks(times, workers):
+    # Window(..., 0) measures serial calls on each worker. The span must
+    # fit the longest call and the total work spread over all workers.
+    return max(max(times), (sum(times) + workers - 1) // workers)
+
+
 def sample(cell, data, version):
     require(data["clientVersion"] == data["serverVersion"] == version, "endpoint version mismatch")
     require(all(data[k] == v for k, v in cell.items()), "workload mismatch")
@@ -114,7 +120,8 @@ def sample(cell, data, version):
     require(data["sessions"] == data["clientSessions"] == count and
             data["contextCount"] == client_contexts + 1, "session/context mismatch")
     freq = data["frequency"]
-    require(freq > 0 and data["connectTicks"] > 0, "invalid timing")
+    require(type(freq) is int and freq > 0 and type(data["connectTicks"]) is int and data["connectTicks"] > 0,
+            "invalid timing")
     require(data["rss"] > 0 and data["emptyRss"] > 0 and data["readyRss"] > 0, "invalid RSS")
     require(all(type(x) is int and x > 0 for x in data["samples"] + data["warm"]), "invalid sample")
     require(len(data["samples"]) == n and len(data["warm"]) == (max(16, cell["workers"] * 2) if n else 0),
@@ -135,14 +142,17 @@ def sample(cell, data, version):
     require(type(data["firstCallTicks"]) is int and data["firstCallTicks"] > 0, "missing cold call")
     result["firstCallUs"] = data["firstCallTicks"] * 1e6 / freq
     result["warmMedianUs"] = statistics.median(data["warm"]) * 1e6 / freq
-    require(data["elapsedTicks"] > 0 and data["allocated"] >= 0 and
+    require(type(data["elapsedTicks"]) is int and data["elapsedTicks"] > 0 and data["allocated"] >= 0 and
             math.isfinite(data["cpuMs"]) and data["cpuMs"] >= 0, "invalid resource or timing counters")
     seconds = data["elapsedTicks"] / freq
     samples = sorted(data["samples"])
-    require(samples[-1] <= data["elapsedTicks"], "sample outside timing window")
     if cell["rate"]:
+        # Scheduled latency includes backlog before a worker becomes available.
         require(all(i * freq // cell["rate"] + ticks <= data["elapsedTicks"]
                     for i, ticks in enumerate(data["samples"])), "completion outside planned window")
+    else:
+        require(minimum_closed_ticks(samples, cell["workers"]) <= data["elapsedTicks"],
+                "sample outside timing window or total exceeds available worker time")
     for name, percentile in [("p50Us", .5), ("p99Us", .99), ("p999Us", .999)]:
         result[name] = samples[math.ceil(n * percentile) - 1] * 1e6 / freq
     result.update(throughput=n / seconds, cpuMs=data["cpuMs"], allocatedBytesPerOperation=data["allocated"] / n)
@@ -206,7 +216,12 @@ def review(output):
                 require(runtime in (None, info), "runtime or core count mismatch")
                 runtime = info
                 rows[role].append(sample(cell, data, builds[role]["version"]))
-                measured = data["connectTicks"] + data.get("firstCallTicks", 0) + data.get("elapsedTicks", 0)
+                measured = data["connectTicks"]
+                if cell["operations"]:
+                    # First call, closed warmup and measurement run consecutively.
+                    # Only the last Window returns its elapsed time in the receipt.
+                    warm = minimum_closed_ticks(data["warm"], cell["workers"])
+                    measured += data["firstCallTicks"] + warm + data["elapsedTicks"]
                 require(measured * 10**9 <= (end - start) * data["frequency"], "impossible process duration")
         item = {"cell": cell, "candidate": summarize(rows["candidate"])}
         if shape in UNSUPPORTED:
@@ -227,6 +242,14 @@ def review(output):
             "runtime": runtime[0], "profile": profile, "rounds": rounds, "results": results,
             "status": "Review" if needs_review else "Measured",
             "skipped": [c for c in plan("full") if c not in cells]}
+
+
+def check(output):
+    report = review(output)
+    summary = json.loads((output / "summary.json").read_text(encoding="utf-8"))
+    require(json.dumps(report, sort_keys=True) == json.dumps(summary, sort_keys=True),
+            "summary differs from raw samples")
+    return report
 
 
 def command(build_info, cell):
@@ -300,8 +323,7 @@ def main():
     if not args.output:
         parser.error("--output is required")
     if args.action == "check":
-        report = review(args.output)
-        require(report == json.loads((args.output / "summary.json").read_text()), "summary differs from raw samples")
+        report = check(args.output)
     else:
         try:
             report = run(args)

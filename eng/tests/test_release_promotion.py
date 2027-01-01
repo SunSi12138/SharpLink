@@ -176,6 +176,28 @@ class PromotionTests(unittest.TestCase):
             with self.subTest(run=run, attempt=attempt), self.assertRaisesRegex(ValueError, "Missing validation run"):
                 gate["batch"](self.root, "5.0.0", SHA, run, attempt, "a" * 64)
 
+    def test_promotion_reconciles_the_archived_summary_before_accepting_full_measurements(self):
+        # Stub raw collection replay only. Exercise the same summary check as compare.py check.
+        with patch.object(sys, "path", sys.path.copy()):
+            paired = runpy.run_path(str(ROOT / "eng/perf/v5/compare.py"))
+        observed = dict(candidate=SHA, profile="full", status="Measured", skipped=[])
+        path = self.root / "summary.json"
+        with patch.object(runpy, "run_path", return_value=paired), \
+                patch.dict(paired["check"].__globals__, review=lambda _: observed):
+            with self.assertRaises(FileNotFoundError):
+                gate["paired_performance"](self.root, SHA)
+            gate["write"](path, dict(observed, status="Review"))
+            with self.assertRaisesRegex(ValueError, "summary differs"):
+                gate["paired_performance"](self.root, SHA)
+            gate["write"](path, observed)
+            self.assertEqual(gate["paired_performance"](self.root, SHA), observed)
+            for change in (dict(status="Review"), dict(profile="smoke"), dict(skipped=["idle"]),
+                           dict(candidate="b" * 40)):
+                with self.subTest(change=change), patch.dict(observed, change):
+                    gate["write"](path, observed)
+                    with self.assertRaisesRegex(ValueError, "Full v3.3.0"):
+                        gate["paired_performance"](self.root, SHA)
+
     def test_only_the_successful_attempt_of_the_selected_tag_may_supply_evidence(self):
         repo = dict(full_name="SunSi12138/SharpLink")
         run = dict(repository=repo, head_repository=repo, id=34, run_attempt=2, status="completed",

@@ -241,6 +241,13 @@ def hosted_soaks(directory, commit, run, attempt):
             "Missing one-hour generated ABI evidence")
 
 
+def paired_performance(directory, commit):
+    review = runpy.run_path(str(HERE / "perf/v5/compare.py"))["check"](directory)
+    require(review["candidate"] == commit and review["profile"] == "full" and review["status"] == "Measured"
+            and not review["skipped"], "Full v3.3.0 paired performance evidence required")
+    return review
+
+
 def verify_evidence(root, env):
     version, commit = env["TARGET_VERSION"], env["GITHUB_SHA"]
     stable(version, commit)
@@ -266,10 +273,7 @@ def verify_evidence(root, env):
         root / "isolated", root / "tunit/Linux", commit, env["VALIDATION_RUN"], attempts["validation"], validation_jobs)
     node_soak(root / "soak", env["SOAK_RUN"], attempts["soak"], commit)
     hosted_soaks(root / "soak", commit, env["SOAK_RUN"], attempts["soak"])
-    review = runpy.run_path(str(HERE / "perf/v5/compare.py"))["review"](root / "performance")
-    require(review["candidate"] == commit and review["profile"] == "full" and review["status"] == "Measured"
-            and not review["skipped"], "Full v3.3.0 paired performance evidence required")
-    write(root / "paired-review.json", review)
+    write(root / "paired-review.json", paired_performance(root / "performance", commit))
     frozen = root / "batch.json"
     require(digest(frozen) == env["MANIFEST_SHA256"], "Frozen manifest digest mismatch")
     original = read(frozen)
