@@ -368,6 +368,7 @@ internal sealed class InterceptorBudget
     private readonly TimeProvider _clock;
     private readonly DeadlineCancellation _stop;
     private Task? _pending;
+    private IOutputInterruption? _output;
     internal CancellationToken Token { get; }
 
     internal DeadlineCancellation Cancellation => _stop;
@@ -384,8 +385,16 @@ internal sealed class InterceptorBudget
     // After CloseAsync returns, an interrupted read or disposal can still own the iterator.
     internal Task? Pending => Volatile.Read(ref _pending);
 
-    internal Exception Failure() => _stop.CallerCancellation is { IsCancellationRequested: true } caller
-        ? new OperationCanceledException(caller) : PeerSession.Deadline();
+    internal void ObserveOutput(IOutputInterruption? output) => Volatile.Write(ref _output, output);
+
+    internal Exception Failure()
+    {
+        // Never wait for an interrupted MoveNext or a user cancellation callback.
+        if (Token.IsCancellationRequested && Volatile.Read(ref _output)?.Interrupt(Token) is { } failure)
+            return failure;
+        return _stop.CallerCancellation is { IsCancellationRequested: true } caller
+            ? new OperationCanceledException(caller) : PeerSession.Deadline();
+    }
 
     internal void Check()
     {

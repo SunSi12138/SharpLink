@@ -23,7 +23,8 @@ public sealed partial class PeerSession
         internal ReadOnlyMemory<byte> Bytes => Owner == null ? Body : Owner.Bytes;
     }
 
-    private sealed partial class PeerCall : WireCall, IRpcClientStreamSink, IRpcGeneratedServerBridge, ICallCancellationObserver
+    private sealed partial class PeerCall : WireCall, IRpcClientStreamSink, IRpcGeneratedServerBridge,
+        ICallCancellationObserver, IOutputInterruption
     {
         private readonly RpcMethodDescriptor _method;
         private readonly CompressionSendPolicySnapshot? _policy;
@@ -179,6 +180,18 @@ public sealed partial class PeerSession
             // The consumer can be paused after yielding an item. Session
             // completion cannot depend on its next MoveNext or disposal.
             if (_outgoing) ReleaseReaders();
+        }
+
+        Exception? IOutputInterruption.Interrupt(CancellationToken token)
+        {
+            // The budget token's physical cancellation callbacks may still be
+            // queued. Claim cancellation before a later disconnect can win.
+            if (!Result.Task.IsCompleted)
+            {
+                WithdrawIfQueued();
+                Result.TrySetCanceled(token);
+            }
+            return Failure;
         }
 
         private void CancelResult(DeadlineCancellation reason)

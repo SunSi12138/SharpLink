@@ -4,9 +4,17 @@ using SharpLink.Client;
 
 namespace SharpLink;
 
+// The interceptor may stop waiting while a physical read is inside a codec.
+// Arbitrate with the same result source the reader will inspect on return.
+internal interface IOutputInterruption
+{
+    Exception? Interrupt(CancellationToken token);
+}
+
 internal interface IOutputLifetime
 {
     Exception? Failure { get; }
+    void ObserveOutput(IOutputInterruption? output);
     CancellationTokenRegistration Observe(CancellationToken token, Func<Exception> classify);
     CancellationTokenRegistration ObserveBudget(InterceptorBudget budget);
 }
@@ -40,6 +48,8 @@ internal sealed class PeerOutput<T>(Func<IOutputLifetime, IAsyncEnumerable<T>> c
             => _source = create(this).GetAsyncEnumerator(token);
 
         void IPhysicalOutput.OnReleased(Action release) => _onReleased = release;
+
+        public void ObserveOutput(IOutputInterruption? output) => _budget?.ObserveOutput(output);
 
         public CancellationTokenRegistration ObserveBudget(InterceptorBudget budget)
         {

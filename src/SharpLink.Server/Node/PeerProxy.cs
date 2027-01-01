@@ -430,6 +430,7 @@ public sealed partial class PeerSession
         Exception? failure = null;
         try
         {
+            owner.ObserveOutput(call);
             using var watch = owner.Observe(call.WaitToken,
                 () => Classify(new OperationCanceledException(call.Token), call, routes.Binding, token));
             await using var reader = call.ReadStream(0, codec, method.ResponseNullable, token).GetAsyncEnumerator(token);
@@ -469,6 +470,7 @@ public sealed partial class PeerSession
         }
         finally
         {
+            owner.ObserveOutput(null);
             failure ??= owner.Failure;
             progress?.FinishAttempt(failure);
             attempt?.Complete(failure, abandoned: failure == null && !completed, submitted: call.Submitted,
