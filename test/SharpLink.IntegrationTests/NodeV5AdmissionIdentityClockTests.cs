@@ -146,4 +146,60 @@ public sealed partial class NodeV5Tests
                 new("session", new SharpLinkAuthenticationContext(subject)), token);
         }
     }
+
+    [Test]
+    [Arguments("partition")]
+    [Arguments("contract")]
+    [Arguments("method")]
+    public async Task IndependentQuotaReleasesCannotStarveAnEligibleCaller(string quota)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var clock = new AdmissionReentryClock();
+        await using var node = SharpLinkNode.CreateBuilder().Gateway("api").AllowAnonymous("api")
+            .ConfigureRuntime(runtime => runtime.UseTimeProvider(clock)).Build();
+        await using var service = await node.CreateServiceAsync<INodeV5Counter>(new Counter(1), Expose.On("api"), ct);
+        await using var other = await node.CreateServiceAsync<IJsonQuotaProbe>(new QuotaProbe(), Expose.On("api"), ct);
+        await node.UpdateAdmissionAsync(new(4, quota == "contract" ? 1 : 4, quota == "method" ? 1 : 4, 2,
+            MaxActiveIdentities: 2), cancellationToken: ct);
+        await node.StartAsync(ct);
+        var methods = node.ResolveContract(typeof(INodeV5Counter)).Contract.Methods;
+        var add = methods.Single(m => m.Name == nameof(INodeV5Counter.Add)).MethodId;
+        var observe = methods.Single(m => m.Name == nameof(INodeV5Counter.Observe)).MethodId;
+        var hold = node.ResolveContract(typeof(IJsonQuotaProbe)).Contract.Methods.Single().MethodId;
+        var alice = new SharpLinkCallContextSnapshot("alice", new SharpLinkAuthenticationContext("alice"));
+        var bob = new SharpLinkCallContextSnapshot("bob", new SharpLinkAuthenticationContext("bob"));
+
+        // Alice continuously owns her partition while Bob takes and returns the last one.
+        await using var held = quota == "partition" ? await service.AcquireGatewayAsync("api", add, alice, ct) : null;
+        int samples = 0;
+        clock.OnTimestamp = Compete;
+        void Compete()
+        {
+            Check(ReturnAsync().IsCompletedSuccessfully, "Bob could not return the independent quota.");
+            if (++samples == 2) cancel.Cancel();
+            else clock.OnTimestamp = Compete;
+        }
+        try
+        {
+            await using var next = await service.AcquireGatewayAsync("api", add, alice, cancel.Token);
+            Check(samples == 1, "An unrelated release invalidated the sample.");
+        }
+        finally { clock.OnTimestamp = null; }
+        if (held != null) await held.DisposeAsync();
+        Check(node.AdmissionSnapshot == default && node.AdmissionRejections == default, "Unexpected quota ownership.");
+
+        async Task ReturnAsync()
+        {
+            if (quota == "contract")
+            {
+                await using var lease = await other.AcquireGatewayAsync("api", hold, bob, ct);
+            }
+            else
+            {
+                await using var lease = await service.AcquireGatewayAsync("api", quota == "method" ? observe : add, bob, ct);
+            }
+        }
+    }
 }
