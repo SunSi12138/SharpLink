@@ -291,23 +291,33 @@ public sealed partial class NodeV5Tests
         var session = await client.OpenSessionAsync("out", ct);
         handler.Callback = (await accepted.Task.WaitAsync(ct)).GetProxy<INodeV5Counter>();
         var calls = new ConcurrentBag<string>();
+        var durations = new ConcurrentBag<string>();
+        static string Signature(string name, long count, IEnumerable<KeyValuePair<string, object?>> labels)
+        {
+            var fields = labels.ToDictionary(x => x.Key, x => x.Value);
+            if (fields.Count != (name == "rpc.attempts" ? 5 : 4) || fields["rpc.kind"] is not "Unary")
+                return $"Unexpected dimensions for {name}: {string.Join(", ", fields.Keys)}";
+            return $"{name}/{count}/{fields["rpc.direction"]}/{fields["transport.role"]}/" +
+                $"{fields["rpc.outcome"]}/{fields.GetValueOrDefault("rpc.stage")}";
+        }
         using var meter = new MeterListener();
         meter.InstrumentPublished = static (instrument, listener) =>
         {
-            if (instrument.Meter.Name == "SharpLink" && instrument.Name is "rpc.calls" or "rpc.attempts")
+            if (instrument.Meter.Name == "SharpLink" && instrument.Name is "rpc.calls" or "rpc.attempts" or "rpc.duration")
                 listener.EnableMeasurementEvents(instrument);
         };
         meter.SetMeasurementEventCallback<long>((instrument, count, tags, _) =>
-        {
-            var fields = tags.ToArray().ToDictionary(x => x.Key, x => x.Value);
-            calls.Add($"{instrument.Name}/{count}/{fields["rpc.direction"]}/{fields["transport.role"]}/" +
-                $"{fields["rpc.outcome"]}/{fields.GetValueOrDefault("rpc.stage")}");
-        });
+            calls.Add(Signature(instrument.Name, count, tags.ToArray())));
+        meter.SetMeasurementEventCallback<double>((_, seconds, tags, _) =>
+            durations.Add(double.IsFinite(seconds) && seconds >= 0 ? Signature("rpc.calls", 1, tags.ToArray()) : "invalid"));
         meter.Start();
+        // Initialize before registration. The first ShouldListenTo callback can run
+        // while the static source is still being constructed in an isolated test.
+        var activitySource = NodeTelemetry.ActivitySource;
         var spans = new ConcurrentBag<Activity>();
         using var listener = new ActivityListener
         {
-            ShouldListenTo = source => source == NodeTelemetry.ActivitySource,
+            ShouldListenTo = source => source == activitySource,
             Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
             ActivityStopped = spans.Add
         };
@@ -323,6 +333,10 @@ public sealed partial class NodeV5Tests
             "rpc.attempts/1/outbound/dialer/ok/submitted", "rpc.attempts/1/outbound/listener/ok/submitted"
         ];
         Check(calls.Order().SequenceEqual(expected.Order()), string.Join(", ", calls));
+        Check(durations.Order().SequenceEqual(expected.Where(item => item.StartsWith("rpc.calls/", StringComparison.Ordinal)).Order()),
+            $"Logical duration dimensions differ: {string.Join(", ", durations)}");
+        var observed = spans.Select(a => Signature(a.OperationName + "s", 1, a.TagObjects)).Order().ToArray();
+        Check(observed.SequenceEqual(calls.Order()), $"Meter and activity dimensions differ: {string.Join(", ", observed)}");
         Activity Call(string role, string direction) => spans.Single(a => a.OperationName == "rpc.call" &&
             Equals(a.GetTagItem("transport.role"), role) && Equals(a.GetTagItem("rpc.direction"), direction));
         var outer = Call("dialer", "outbound");

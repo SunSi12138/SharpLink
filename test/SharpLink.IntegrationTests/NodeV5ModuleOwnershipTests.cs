@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Diagnostics.Metrics;
 using System.Reflection;
 using System.Runtime.Loader;
 using Microsoft.Extensions.DependencyInjection;
@@ -298,6 +300,36 @@ public sealed partial class NodeV5Tests
     [Test, NotInParallel]
     public async Task RetiredModuleKeepsContractUntilStreamEnumeratorFinishesDisposal()
     {
+        // Keep both observers and their captured data alive across shutdown and collection.
+        // Initialize before registration. The first ShouldListenTo callback can run
+        // while the static source is still being constructed in an isolated test.
+        var activitySource = NodeTelemetry.ActivitySource;
+        var spans = new ConcurrentBag<Activity>();
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = source => source == activitySource,
+            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = spans.Add
+        };
+        ActivitySource.AddActivityListener(listener);
+        var measurements = new ConcurrentBag<KeyValuePair<string, object?>[]>();
+        using var meter = new MeterListener();
+        meter.InstrumentPublished = static (instrument, owner) =>
+        {
+            if (instrument.Meter.Name == "SharpLink" && instrument.Name is "rpc.calls" or "rpc.attempts")
+                owner.EnableMeasurementEvents(instrument);
+        };
+        meter.SetMeasurementEventCallback<long>((_, _, tags, _) => measurements.Add(tags.ToArray()));
+        meter.Start();
+        var weak = await RetireObservedStreamAsync();
+        await CheckModuleCollected(weak);
+        Check(spans.Count == 3 && measurements.Count == 3,
+            $"Expected two stream calls and one attempt, got {spans.Count} spans and {measurements.Count} measurements.");
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task<WeakReference> RetireObservedStreamAsync()
+    {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var ct = timeout.Token;
         using var load = new ModuleLoadContext();
@@ -341,6 +373,7 @@ public sealed partial class NodeV5Tests
             (int)control.GetProperty("ServerOutputCleanupCount")!.GetValue(null)! == 1 &&
             (int)control.GetProperty("Disposed")!.GetValue(null)! == 1,
             "The physical tail did not release its module, dependency and service exactly once.");
+        return new WeakReference(load);
     }
 
     [Test, NotInParallel]

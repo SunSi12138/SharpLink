@@ -1,3 +1,4 @@
+using System.Diagnostics.Metrics;
 using System.Text;
 using SharpLink.Interop.JsonRpc;
 using SharpLink.UnitTests.Runtime;
@@ -6,7 +7,7 @@ namespace SharpLink.IntegrationTests;
 
 public sealed partial class NodeV5Tests
 {
-    [Test]
+    [Test, NotInParallel]
     public async Task GraceExpirySignalsOnlyRetiredCallsAndNeverReleasesTheirLeasesEarly()
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
@@ -42,6 +43,18 @@ public sealed partial class NodeV5Tests
         var proxy = peer.GetProxy<INodeV5Counter>();
         var first = proxy.Add(10, ct).AsTask();
         var second = proxy.Add(20, ct).AsTask();
+        long overdue = 0;
+        var duration = new TaskCompletionSource<double>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var meter = new MeterListener();
+        meter.InstrumentPublished = static (instrument, owner) =>
+        {
+            if (instrument.Meter.Name == "SharpLink" &&
+                instrument.Name is "rpc.retirement.grace_exceeded" or "rpc.retirement.duration")
+                owner.EnableMeasurementEvents(instrument);
+        };
+        meter.SetMeasurementEventCallback<long>((_, count, _, _) => Interlocked.Add(ref overdue, count));
+        meter.SetMeasurementEventCallback<double>((_, seconds, _, _) => duration.TrySetResult(seconds));
+        meter.Start();
         Retirement retirement;
         try
         {
@@ -60,6 +73,8 @@ public sealed partial class NodeV5Tests
             await cancelled.Task.WaitAsync(ct);
             Check(!await retirement.DrainAsync(TimeSpan.Zero, ct) && !retirement.ReferencesReleased &&
                 retirement.RemainingCalls == 2 && old.Released == 0, "A repeated drain disposed a live generation.");
+            Check(Interlocked.Read(ref overdue) == 1 && !duration.Task.IsCompleted,
+                "Grace expiry must emit one event without reporting physical release.");
             var fresh = await client.OpenSessionAsync("hub", ct);
             Check(await fresh.GetProxy<INodeV5Counter>().Add(40, ct) == 42, "Cancellation escaped the retired generation.");
         }
@@ -67,6 +82,9 @@ public sealed partial class NodeV5Tests
         foreach (var call in new[] { first, second })
             await ExpectAsync<SharpLinkException>(() => call.WaitAsync(ct), e => e.Code == SharpLinkErrorCode.Cancelled);
         await retirement.WaitAsync(ct);
+        var seconds = await duration.Task.WaitAsync(ct);
+        Check(double.IsFinite(seconds) && seconds >= 0 && Interlocked.Read(ref overdue) == 1,
+            "Expected retirement duration after physical release and exactly one grace expiry.");
         Check(await retirement.DrainAsync(TimeSpan.Zero, ct) && retirement.ReferencesReleased &&
             retirement.RemainingCalls == 0 && old.Released == 1 && signals == 2, "Physical release was not exactly once.");
     }
