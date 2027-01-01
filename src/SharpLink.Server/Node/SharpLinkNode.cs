@@ -211,26 +211,44 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
     public Task<PeerSession> ConnectAsync(string name, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        lock (_gate)
+        PeerSession? active;
+        DateTimeOffset? now = null;
+        while (true)
         {
-            if (_state != NodeState.Running) throw new InvalidOperationException("Start the node before dialing.");
-            if (!_dialers.TryGetValue(name, out var factory)) throw new ArgumentException("Unknown dialer.", nameof(name));
-            var active = _sessions.Values.FirstOrDefault(s => s.EndpointName == name && s.IsActive);
-            if (active != null)
-                return _endpoints[name].RequiredContracts is { Length: > 0 } required
-                    ? active.VerifyRequiredAsync(required, cancellationToken) : Task.FromResult(active);
-            if (!_connecting.TryGetValue(name, out var pending))
+            lock (_gate)
             {
-                if (!TryReserve()) throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Handshake capacity.");
-                pending = Task.Run(async () =>
+                if (now.HasValue) cancellationToken.ThrowIfCancellationRequested();
+                if (_state != NodeState.Running) throw new InvalidOperationException("Start the node before dialing.");
+                if (!_dialers.TryGetValue(name, out var factory)) throw new ArgumentException("Unknown dialer.", nameof(name));
+                if (now.HasValue || !NeedsSessionClock(name))
                 {
-                    try { return await DialAsync(name, factory, default).ConfigureAwait(false); }
-                    finally { lock (_gate) _connecting.Remove(name); }
-                });
-                _connecting.Add(name, pending);
+                    active = _sessions.Values.FirstOrDefault(s => s.EndpointName == name && s.IsActiveAt(now));
+                    if (active == null) return JoinDial(name, factory, cancellationToken);
+                    break;
+                }
             }
-            return pending.WaitAsync(cancellationToken);
+            // The clock may cancel the caller, stop the node or change the session set.
+            now = Clock.GetUtcNow();
         }
+        // A cached binding may verify synchronously, including another expiry check.
+        return _endpoints[name].RequiredContracts is { Length: > 0 } required
+            ? active.VerifyRequiredAsync(required, cancellationToken) : Task.FromResult(active);
+    }
+
+    // Called under _gate, in the same check that found no reusable session.
+    private Task<PeerSession> JoinDial(string name, IClientTransportFactory factory, CancellationToken cancellationToken)
+    {
+        if (!_connecting.TryGetValue(name, out var pending))
+        {
+            if (!TryReserve()) throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Handshake capacity.");
+            pending = Task.Run(async () =>
+            {
+                try { return await DialAsync(name, factory, default).ConfigureAwait(false); }
+                finally { lock (_gate) _connecting.Remove(name); }
+            });
+            _connecting.Add(name, pending);
+        }
+        return pending.WaitAsync(cancellationToken);
     }
 
     /// <summary>Opens an additional independent session even if this target already has a ready session.</summary>
@@ -299,7 +317,10 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
     // A custom clock can stop the node or change a registration. Read it
     // before taking _gate. A null sample leaves system time to the locked check.
     private DateTimeOffset? SampleExpiryClock(PeerSession session)
-        => session.Authentication?.ExpiresAt != null && !ReferenceEquals(Clock, TimeProvider.System)
+        => SampleExpiryClock(session.Authentication);
+
+    private DateTimeOffset? SampleExpiryClock(SharpLinkAuthenticationContext? auth)
+        => auth?.ExpiresAt != null && !ReferenceEquals(Clock, TimeProvider.System)
             ? Clock.GetUtcNow() : null;
 
     // A BindAck is provisional. A catalog change during the other end's turn
@@ -326,9 +347,25 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
         get { lock (_gate) return _sessions.Count; }
     }
 
+    // Called under _gate. No application clock is needed for non-expiring peers.
+    private bool NeedsSessionClock(string? endpoint)
+    {
+        if (ReferenceEquals(Clock, TimeProvider.System)) return false;
+        foreach (var session in _sessions.Values)
+            if ((endpoint == null || endpoint == session.EndpointName) && session.State == PeerSessionState.Active &&
+                session.Authentication?.ExpiresAt != null) return true;
+        return false;
+    }
+
     internal PeerSession[] Snapshot()
     {
-        lock (_gate) return _state == NodeState.Running ? _sessions.Values.Where(p => p.IsActive).ToArray() : [];
+        lock (_gate)
+        {
+            if (_state != NodeState.Running) return [];
+            if (!NeedsSessionClock(null)) return _sessions.Values.Where(static p => p.IsActive).ToArray();
+        }
+        var now = Clock.GetUtcNow();
+        lock (_gate) return _state == NodeState.Running ? _sessions.Values.Where(p => p.IsActiveAt(now)).ToArray() : [];
     }
 
     internal void Detach(PeerSession session)

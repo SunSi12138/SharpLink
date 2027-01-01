@@ -165,6 +165,7 @@ public sealed partial class SharpLinkNode
     internal IReadOnlyList<(SharpLinkGeneratedContractDescriptor Contract, ISharpLinkGeneratedAssemblyManifest Manifest)>
         Discover(PeerSession session, out long revision)
     {
+        var now = SampleExpiryClock(session);
         lock (_gate)
         {
             revision = _catalogRevision;
@@ -173,7 +174,7 @@ public sealed partial class SharpLinkNode
             var result = new List<(SharpLinkGeneratedContractDescriptor, ISharpLinkGeneratedAssemblyManifest)>();
             foreach (var (id, registration) in _directory)
             {
-                if (!Visible(registration, session.EndpointName, session.Authentication)) continue;
+                if (!Visible(registration, session.EndpointName, session.Authentication, now)) continue;
                 var service = SelectSchema(registration, id, session.SessionId);
                 if (session.PortableOnly && !service.Portable) continue;
                 var permitted = service.Contract.Methods.Where(m => registration.Exposure.Permits(m.Name, session.Authentication)).ToArray();
@@ -187,12 +188,13 @@ public sealed partial class SharpLinkNode
     internal IReadOnlyList<SharpLinkGeneratedMethodDescriptor> DiscoverGateway(RpcRegistration registration,
         string endpoint, SharpLinkAuthenticationContext? auth, out long revision)
     {
+        var now = SampleExpiryClock(auth);
         lock (_gate)
         {
             revision = _catalogRevision;
             if (_state != NodeState.Running || registration.Removed != null ||
                 !_endpoints.TryGetValue(endpoint, out var policy) || policy is not { Listen: null, Dial: null, Discoverable: true } ||
-                !Visible(registration, endpoint, auth)) return [];
+                !Visible(registration, endpoint, auth, now)) return [];
             return registration.Primary.Values.SelectMany(item => item.Contract.Methods)
                 .Where(m => registration.Exposure.Permits(m.Name, auth)).ToArray();
         }
@@ -267,9 +269,10 @@ public sealed partial class SharpLinkNode
 
     internal bool CanDiscoverGateway(RpcRegistration registration, string endpoint, SharpLinkAuthenticationContext? auth)
     {
+        var now = SampleExpiryClock(auth);
         lock (_gate) return _state == NodeState.Running && registration.Removed == null &&
             _endpoints.TryGetValue(endpoint, out var policy) && policy is { Listen: null, Dial: null, Discoverable: true } &&
-            Visible(registration, endpoint, auth) &&
+            Visible(registration, endpoint, auth, now) &&
             registration.Primary.Values.All(item => item.Contract.Methods.All(m => registration.Exposure.Permits(m.Name, auth)));
     }
 
