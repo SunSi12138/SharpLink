@@ -113,10 +113,14 @@ jobs:
         if: runner.os == 'Linux'
         run: ./eng/verify-generated-assembly-dependencies.sh
 
+      - name: Discover all Release tests in the built assemblies
+        id: discovery
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -B eng/release_tests.py discover artifacts/test-results
+
       - name: Unit Tests
         run: >-
           dotnet test --project test/SharpLink.UnitTests/SharpLink.UnitTests.csproj -c Release --no-build
-          --results-directory artifacts/test-results/unit
+          --results-directory "${{ github.workspace }}/artifacts/test-results/unit"
 
       - name: Upload Unit Test Diagnostics
         if: always()
@@ -128,15 +132,25 @@ jobs:
           retention-days: 7
 
       - name: Generator Tests
-        run: dotnet test --project test/SharpLink.Generator.Tests/SharpLink.Generator.Tests.csproj -c Release --no-build
+        if: "!cancelled() && steps.discovery.outcome == 'success'"
+        run: >-
+          dotnet test --project test/SharpLink.Generator.Tests/SharpLink.Generator.Tests.csproj -c Release --no-build
+          --results-directory "${{ github.workspace }}/artifacts/test-results/generator"
 
       - name: Load Test Tests
-        run: dotnet test --project test/SharpLink.LoadTest.Tests/SharpLink.LoadTest.Tests.csproj -c Release --no-build
+        if: "!cancelled() && steps.discovery.outcome == 'success'"
+        run: >-
+          dotnet test --project test/SharpLink.LoadTest.Tests/SharpLink.LoadTest.Tests.csproj -c Release --no-build
+          --results-directory "${{ github.workspace }}/artifacts/test-results/load"
 
       - name: Stream Load Test Tests
-        run: dotnet test --project test/SharpLink.StreamLoadTest.Tests/SharpLink.StreamLoadTest.Tests.csproj -c Release --no-build
+        if: "!cancelled() && steps.discovery.outcome == 'success'"
+        run: >-
+          dotnet test --project test/SharpLink.StreamLoadTest.Tests/SharpLink.StreamLoadTest.Tests.csproj -c Release --no-build
+          --results-directory "${{ github.workspace }}/artifacts/test-results/stream-load"
 
       - name: Integration Tests
+        if: "!cancelled() && steps.discovery.outcome == 'success'"
         env:
           SHARPLINK_PORTABLE_PYTHON: ${{ runner.os == 'Windows' && 'python' || 'python3' }}
         # TUnit's timeout caps the entire serial session, not each test.
@@ -149,11 +163,26 @@ jobs:
           --output Detailed
           --github-reporter-style full
           --no-progress
-          --results-directory artifacts/test-results/integration-${{ runner.os }}
-          --junit-output-path artifacts/test-results/integration-${{ runner.os }}/junit.xml
+          --results-directory "${{ github.workspace }}/artifacts/test-results/integration-${{ runner.os }}"
+          --junit-output-path "${{ github.workspace }}/artifacts/test-results/integration-${{ runner.os }}/junit.xml"
           --diagnostic
           --diagnostic-verbosity Trace
-          --diagnostic-output-directory artifacts/test-results/integration-${{ runner.os }}
+          --diagnostic-output-directory "${{ github.workspace }}/artifacts/test-results/integration-${{ runner.os }}"
+
+      - name: Reconcile native TUnit executions and reviewed discovery
+        if: "!cancelled() && steps.discovery.outcome == 'success'"
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} -B eng/release_tests.py check artifacts/test-results
+
+      - name: Preserve test discovery and raw results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tunit-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            artifacts/test-results/**/*.json
+            artifacts/test-results/**/junit.xml
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Upload Integration Diagnostics
         if: failure()
@@ -294,7 +323,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B -m unittest eng.tests.test_release_versions eng.tests.test_compare_published_api \
-            eng.tests.test_package_pairs eng.tests.test_publication_order eng.tests.test_release_promotion eng.tests.test_verify_release_boundary eng.tests.test_dependency_reports
+            eng.tests.test_package_pairs eng.tests.test_publication_order eng.tests.test_release_tests eng.tests.test_release_promotion eng.tests.test_verify_release_boundary eng.tests.test_dependency_reports
           origin="$RUNNER_TEMP/pack-origin"
           unzip -q "$RUNNER_TEMP/pack-origin.zip" -d "$origin"
           python3 -B eng/verify-public-api.py artifacts/nuget --audit-hashes "$origin/packages.sha256" \
@@ -583,6 +612,9 @@ jobs:
               validation)
                 gh run download "$id" -R "$GITHUB_REPOSITORY" -n "frozen-$id-$attempt" -D artifacts
                 echo "$MANIFEST_SHA256  artifacts/batch.json" | sha256sum -c -
+                for platform in Linux Windows macOS; do
+                  gh run download "$id" -R "$GITHUB_REPOSITORY" -n "tunit-$platform-$id-$attempt" -D "artifacts/tunit/$platform"
+                done
                 ;;
               soak)
                 for mode in tcp sharedmemory; do
@@ -638,6 +670,7 @@ jobs:
             artifacts/batch.json
             artifacts/matrix.json
             artifacts/paired-review.json
+            artifacts/tunit/*/receipt.json
             artifacts/audit.json
             artifacts/missing.txt
           if-no-files-found: error

@@ -29,7 +29,9 @@ python3 eng/verify-public-api.py "$packages" --audit-hashes "$origin/packages.sh
 在干净工作区记录分支、完整提交 SHA、SDK/runtime、OS、架构和 CPU，然后依次完成：
 
 1. 强制还原并执行非增量 Release 构建，要求零警告、零错误。
-2. 执行 Generator、Unit、Integration 全套测试；Integration 必须覆盖真实传输、TLS/mTLS、认证授权、取消、deadline、流式背压、接入控制、优雅排空和故障恢复。
+2. 在 Linux、Windows、macOS 执行 net10.0 的 Generator、Unit、LoadTest、StreamLoadTest、Integration 全套测试。Integration 必须覆盖真实传输、TLS/mTLS、认证授权、取消、deadline、流式背压、接入控制、优雅排空和故障恢复。
+   - `tunit-<平台>-<运行编号>-<尝试次数>` 保存五份独立发现清单与 TUnit 原生报告。每个普通用例的 ID、参数显示名、通过状态和执行轨迹必须一一对应，任何跳过均阻断发布。五个需专用输入的单元探针和两个需独立进程的集成探针带有 `[Explicit]`，必须出现在发现清单中，`receipt.json` 的 `explicitNotRun` 单列其 ID 和原因，不计作通过。晋升审计重新核对原件、提交、作业步骤和执行时间。
+   - 用例变更后，在 Release 构建完成的仓库根目录运行 `python3 -B eng/release_tests.py discover artifacts/new-discovery`，指定全新目录。比较新旧清单中的 `uid` 与 `displayName` 后，再评审并更新 [各套件的发现数和摘要](../eng/release-tests.json)，计数包括上述探针。CI 不会自动刷新基线。离线复核可将同一工件解压到新目录，指定原始 `GITHUB_SHA`、`GITHUB_RUN_ID`、`GITHUB_RUN_ATTEMPT`、`RUNNER_OS` 后运行 `python3 -B eng/release_tests.py check <目录>`，脚本会重算并核对已有收据。
 3. 打包 12 个库和对应的符号，核对版本、依赖、仓库提交、XML 文档、portable PDB 和 SDK 内的生成器。`SharpLink.Cli` 单独打包为 .NET 工具。从 `sharplink-cli` 工件取工具包，与同次 `pack` 给出的 SHA-256 比对。按 [CLI 验收说明](cli.md)执行隔离安装、拉取和重新编译。
 4. 使用空 NuGet 缓存执行 `SharpLink.PackageSmoke` 和 `python3 -B eng/verify-v5-consumers.py artifacts/nuget`，避免项目引用或开发机缓存掩盖缺包。
 5. 在支持的平台执行独立进程 SharedMemory NativeAOT 验证。`interop-smoke` 在 Linux 上另验同连接双向回调、NativeAOT 动态客户端、Python 与 Node.js 对托管和原生网关的调用。

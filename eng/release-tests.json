@@ -1,0 +1,22 @@
+{
+  "SharpLink.UnitTests": {
+    "total": 3553,
+    "sha256": "e9c7a2f9bd53a688abe66e753aa296c4d416c9d50fad144411e78ea0efda629d"
+  },
+  "SharpLink.Generator.Tests": {
+    "total": 360,
+    "sha256": "5c60206dfec190d50a1eb0f409d96717efec149ec6eb977b6ed0cf3298e247f2"
+  },
+  "SharpLink.LoadTest.Tests": {
+    "total": 77,
+    "sha256": "f455e344bd63c262b9fafa87db1d55fa620aad32888c94e16634bbc9ae8b3877"
+  },
+  "SharpLink.StreamLoadTest.Tests": {
+    "total": 23,
+    "sha256": "6a6a8de96af99045bcaaa40591feae1874a74201a9f07be19b7070065b34562e"
+  },
+  "SharpLink.IntegrationTests": {
+    "total": 1816,
+    "sha256": "873de8034a68977186aa58c2037d0de3f8189670946576b4982507dcd8bb6b96"
+  }
+}

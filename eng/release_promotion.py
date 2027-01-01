@@ -253,11 +253,15 @@ def verify_evidence(root, env):
     rows, attempts = [], {}
     for label in ("validation", "soak", "performance"):
         attempts[label], jobs = verify_run(receipts, label, env[label.upper() + "_RUN"], commit, version)
+        if label == "validation":
+            validation_jobs = jobs
         rows.extend(matrix(label, jobs))
     write(root / "matrix.json", rows)
     for row in rows:
         print(row["run"], row["name"], row["axis"], row["status"], row.get("reason", ""))
     require(all(row["status"] in ("Passed", "Unsupported") for row in rows), "Required job did not pass")
+    runpy.run_path(str(HERE / "release_tests.py"))["replay"](
+        root / "tunit", commit, env["VALIDATION_RUN"], attempts["validation"], validation_jobs)
     node_soak(root / "soak", env["SOAK_RUN"], attempts["soak"], commit)
     hosted_soaks(root / "soak", commit, env["SOAK_RUN"], attempts["soak"])
     review = runpy.run_path(str(HERE / "perf/v5/compare.py"))["review"](root / "performance")
