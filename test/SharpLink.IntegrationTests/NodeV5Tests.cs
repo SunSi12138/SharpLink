@@ -229,7 +229,8 @@ public sealed partial class NodeV5Tests
             await wire.WriteAsync(0, 0, 0, hello);
             await wire.WriteAsync(2, 0, 1, WireView(contract.ContractId, add));
             await wire.QueryAsync(0, 0, 3, []);
-            await wire.WriteAsync(4, 0, 1, WireRequest(route, I32(41)));
+            // Hello offers no compression, so neither payload carries a profile byte.
+            await wire.WriteAsync(4, 0, 1, [.. I64(route), .. I64(100_000_000), 0, 0, .. I32(41)]);
             Check(node.State == NodeState.Starting && !start.IsCompleted && !joined.IsCompleted &&
                 first.Accepts == 0 && activations == 0 && calls == 0, "The first listener opened admission early.");
         }
@@ -252,7 +253,7 @@ public sealed partial class NodeV5Tests
         (await wire.ReadAsync(1, 0, 0)).End(hello);
         (await wire.ReadAsync(3, 0, 1)).End([.. new byte[8], .. MethodBytes(add), .. I64(route)]);
         (await wire.ReadAsync(16, 1, 0)).End([3, 0, 0, 0, 0, 0]);
-        (await wire.ReadAsync(5, 0, 1)).End([.. new byte[9], .. I32(42)]);
+        (await wire.ReadAsync(5, 0, 1)).End([.. new byte[8], .. I32(42)]);
         Check(node.State == NodeState.Running && first.Accepts > 0 && activations == 1 && calls == 1,
             "The queued call was not dispatched exactly once after publication.");
     }
