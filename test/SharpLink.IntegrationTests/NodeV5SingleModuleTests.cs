@@ -42,6 +42,8 @@ public sealed partial class NodeV5Tests
         CheckProxyWithdrawn(server, typeof(T));
         Check(imported.Usage == new RpcModuleUsage(0, 0, 1, 0), "The publication lost its contract import.");
         await Call();
+        var contract = client.ResolveContract(typeof(T)).Contract;
+        var bound = await session.Bind(new(contract.ContractId, default, contract.Methods)).WaitAsync(ct);
 
         ChangeReceipt change;
         if (stage)
@@ -65,6 +67,9 @@ public sealed partial class NodeV5Tests
         Check((await owner.TryReplaceServiceAsync(Create(), initial, ct)).Code == RpcChangeCode.Conflict,
             "A stale owner version was accepted after a service change.");
         CheckProxyWithdrawn(server, typeof(T));
+        // Local retirement does not acknowledge delivery of the invalidation
+        // frame to the client. Ensure the original route was actually revoked.
+        while (!bound.Retired) await Task.Delay(1, ct);
         await Call();
         await owner.DisposeAsync();
         Check(imported.Usage == default, "The last publication leaked a contract lease.");
