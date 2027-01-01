@@ -28,9 +28,7 @@ public sealed class RpcDeliveryException : SharpLinkException
 // The immutable business bytes are serialized once. Only the first attempt
 // may use the reserved header, so a retry never mutates an in-flight frame.
 internal readonly record struct PeerRequest(byte[] Buffer, bool OwnsPrefix = true, PeerPayload? Tail = null, bool Probe = false,
-    // An attempt may outlive the logical scope or only rpc.attempts may be enabled.
-    // Read just the permanent cancellation cause, independent of that scope.
-    DeadlineCancellation? Interceptor = null)
+    InterceptorBudget? Interceptor = null)
 {
     internal const int Prefix = 18;
     // Request-only bit in the little-endian metadata count. Admission
@@ -121,6 +119,9 @@ public sealed partial class PeerSession
         var reserved = Interlocked.Increment(ref _pendingCalls);
         try
         {
+            // Publish before rechecking the budget. Either the observer
+            // withdraws this attempt or cancellation prevents its enqueue.
+            if (output == null) request.Interceptor?.ObserveAttempt(call);
             token.ThrowIfCancellationRequested();
             EnsureBusinessAllowed(method.ContractId);
             if (!IsActive || routes.Binding.Retired) throw Unavailable();
@@ -147,6 +148,7 @@ public sealed partial class PeerSession
         }
         catch
         {
+            if (output == null) request.Interceptor?.ForgetAttempt(call);
             Interlocked.Decrement(ref _pendingCalls);
             call.Finish();
             throw;
@@ -391,8 +393,12 @@ public sealed partial class PeerSession
             {
                 progress?.FinishAttempt(failure);
                 attempt?.Complete(failure, submitted: call?.Submitted == true, caller: token, progress: progress,
-                    interceptor: request.Interceptor);
-                if (call != null) _ = session.FinishAsync(call, producer, completed);
+                    interceptor: request.Interceptor?.Cancellation);
+                if (call != null)
+                {
+                    request.Interceptor?.ForgetAttempt(call);
+                    _ = session.FinishAsync(call, producer, completed);
+                }
             }
 
             // Deserialization runs after attempt cleanup and is never retried.
@@ -430,7 +436,7 @@ public sealed partial class PeerSession
         {
             owner.ObserveOutput(null);
             progress?.FinishAttempt(error);
-            attempt?.Complete(error, caller: token, progress: progress, interceptor: request.Interceptor);
+            attempt?.Complete(error, caller: token, progress: progress, interceptor: request.Interceptor?.Cancellation);
             if (request.Interceptor != null) logical?.Failure?.NextFailed(error);
             throw;
         }
@@ -482,7 +488,7 @@ public sealed partial class PeerSession
             failure ??= owner.Failure;
             progress?.FinishAttempt(failure);
             attempt?.Complete(failure, abandoned: failure == null && !completed, submitted: call.Submitted,
-                caller: token, progress: progress, interceptor: request.Interceptor);
+                caller: token, progress: progress, interceptor: request.Interceptor?.Cancellation);
             if (request.Interceptor != null && logical?.Failure is { } failureTrace)
             {
                 if (failure == null) failureTrace.Stage(RpcFailureStage.Interceptor);
@@ -756,7 +762,7 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
     }
 
     private PeerRequest Serialize<T>(IRpcCodec<T> codec, in T request, bool allowRetention = false,
-        DeadlineCancellation? interceptor = null)
+        InterceptorBudget? interceptor = null)
     {
         var pool = RuntimeContext.Buffers;
         var writer = pool.Rent(node.Limits.MaxPayloadBytes);

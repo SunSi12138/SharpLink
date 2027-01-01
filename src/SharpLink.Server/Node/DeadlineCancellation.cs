@@ -40,11 +40,12 @@ internal sealed class DeadlineCancellation : IDisposable
         if (remaining > TimeSpan.Zero)
             _timer = clock.CreateTimer(static state => ((DeadlineCancellation)state!).Signal(Deadline),
                 this, remaining, Timeout.InfiniteTimeSpan);
-        _callerRegistration = caller.UnsafeRegister(static state => ((DeadlineCancellation)state!).Signal(Caller), this);
+        _callerRegistration = caller.UnsafeRegister(static state => ((DeadlineCancellation)state!).SignalCaller(), this);
         _closedRegistration = closed.UnsafeRegister(static state => ((DeadlineCancellation)state!).Stop(), this);
         if (remaining == TimeSpan.Zero) Signal(Deadline);
     }
 
+    internal void SignalCaller() => Signal(Caller);
     internal void Stop() => Signal(Stopped);
 
     private void Signal(int cause)

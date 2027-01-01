@@ -193,7 +193,7 @@ internal sealed partial class PeerChannel
             try
             {
                 var pending = SendScalarAsync(method, deadline, value, codec, response, streams, headers, budget.Token, pipeline, trace,
-                    budget.Cancellation);
+                    budget);
                 return trace?.Failure is { } progress && !pending.IsCompletedSuccessfully
                     ? ObserveNextAsync(pending, progress) : pending;
             }
@@ -220,7 +220,7 @@ internal sealed partial class PeerChannel
     private ValueTask<TResponse> SendScalarAsync<TRequest, TResponse, TStreams>(RpcMethodDescriptor method,
         RpcDeadline deadline, TRequest value, IRpcCodec<TRequest> codec, IRpcCodec<TResponse>? response,
         TStreams streams, SharpLinkMetadata? headers, CancellationToken token, NodePipeline pipeline,
-        NodeTelemetry.Scope? trace, DeadlineCancellation? interceptor = null) where TStreams : struct, IRpcClientStreamWriter
+        NodeTelemetry.Scope? trace, InterceptorBudget? interceptor = null) where TStreams : struct, IRpcClientStreamWriter
     {
         var inputs = method.HasClientStreams ? new TrackedInputs(streams, pipeline) : null;
         trace?.Failure?.Stage(RpcFailureStage.Encode);
@@ -358,7 +358,7 @@ internal sealed partial class PeerChannel
                 var progress = trace?.Failure;
                 progress?.Stage(RpcFailureStage.Encode);
                 PeerRequest encoded;
-                try { encoded = Serialize(codec, value, interceptor: budget.Cancellation); }
+                try { encoded = Serialize(codec, value, interceptor: budget); }
                 catch (Exception error)
                 {
                     progress?.NextFailed(error);
@@ -383,13 +383,14 @@ internal sealed partial class PeerChannel
 // User stages may block synchronously, never observe cancellation, or stall
 // while disposing a replacement stream. Bound the observation independently
 // while preserving the original interceptor and plugin leases until they exit.
-internal sealed class InterceptorBudget
+internal sealed class InterceptorBudget : ICallCancellationObserver
 {
     private readonly RpcDeadline _deadline;
     private readonly TimeProvider _clock;
     private readonly DeadlineCancellation _stop;
     private Task? _pending;
     private IOutputInterruption? _output;
+    private IQueuedAttempt? _attempt;
     internal CancellationToken Token { get; }
 
     internal DeadlineCancellation Cancellation => _stop;
@@ -398,13 +399,22 @@ internal sealed class InterceptorBudget
     {
         _deadline = deadline;
         _clock = clock;
-        _stop = new(deadline.GetRemaining(clock), clock, caller, shutdown, separateWait: true);
+        _stop = new(deadline.GetRemaining(clock), clock, caller, shutdown, separateWait: true, observer: this);
         Token = _stop.Token;
     }
 
     internal CancellationToken WaitToken => _stop.WaitToken;
     // After CloseAsync returns, an interrupted read or disposal can still own the iterator.
     internal Task? Pending => Volatile.Read(ref _pending);
+
+    // User callbacks on Token can block indefinitely. Arbitrate the queued
+    // attempt before signalling the private waiter. Only this physical call
+    // can be withdrawn, even if its cleanup overlaps a subsequent retry.
+    void ICallCancellationObserver.OnCancellation(DeadlineCancellation reason)
+        => Volatile.Read(ref _attempt)?.Withdraw();
+
+    internal void ObserveAttempt(IQueuedAttempt attempt) => Interlocked.Exchange(ref _attempt, attempt);
+    internal void ForgetAttempt(IQueuedAttempt attempt) => Interlocked.CompareExchange(ref _attempt, null, attempt);
 
     internal void ObserveOutput(IOutputInterruption? output) => Interlocked.Exchange(ref _output, output);
 

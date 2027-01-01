@@ -2,11 +2,16 @@ using System.Threading.Tasks.Sources;
 
 namespace SharpLink;
 
+internal interface IQueuedAttempt
+{
+    void Withdraw();
+}
+
 public sealed partial class PeerSession
 {
     // Admission, withdrawal and disconnect classification have one linearization
     // point for every call shape. Only the writer assigns IDs under _send.
-    private abstract class WireCall : IRequestSubmission, IRequestProgress
+    private abstract class WireCall : IRequestSubmission, IRequestProgress, IQueuedAttempt
     {
         protected readonly PeerSession _session;
         protected readonly byte _origin;
@@ -32,6 +37,12 @@ public sealed partial class PeerSession
             !Token.IsCancellationRequested && Interlocked.CompareExchange(ref _submission, 1, 0) == 0;
         void IRequestSubmission.WriteFailed(Exception error) => WriteFailed(error);
         protected int WithdrawIfQueued() => Interlocked.CompareExchange(ref _submission, 2, 0);
+        void IQueuedAttempt.Withdraw()
+        {
+            // Leave a submitted call to the regular first-terminal path.
+            if (WithdrawIfQueued() == 0) Cancellation.SignalCaller();
+        }
+
         internal RpcDeliveryException Disconnected(Exception? cause = null) => new(WithdrawIfQueued() == 1, cause);
         internal void Cancel() => Cancellation.Stop();
 
