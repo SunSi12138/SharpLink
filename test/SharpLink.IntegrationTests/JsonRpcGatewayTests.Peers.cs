@@ -320,6 +320,11 @@ public sealed partial class JsonRpcGatewayTests
             var proxy = (await ConnectedAsync(gateway, token)).GetProxy<ISensor>();
             var clock = new SharpLink.UnitTests.Runtime.ManualTimeProvider();
             var parent = new SharpLinkParentDeadline(RpcDeadline.Create(TimeSpan.FromSeconds(1), clock), clock);
+            var other = new SharpLinkAuthenticationContext("device", "elsewhere", ["read"]);
+            var scoped = new SharpLinkParentDeadline(parent.Deadline with { Origin = new(other, clock) }, clock);
+            await using (var denied = proxy.ReadAsync(token, scoped).GetAsyncEnumerator(token))
+                await PeerFailureAsync(denied.MoveNextAsync().AsTask(), SharpLinkErrorCode.AuthorizationDenied, token);
+            Check(frames.Count == 0);
             var expired = proxy.ReadAsync(token, parent);
             clock.Advance(TimeSpan.FromSeconds(2));
             await using (var late = expired.GetAsyncEnumerator(token))

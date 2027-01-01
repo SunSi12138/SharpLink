@@ -457,6 +457,18 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
         if (work.Withdraw.IsCancellationRequested) return Withdraw(work);
         if (work.Deadline is { } deadline)
         {
+            // A parent credential can expire while this request waits behind
+            // another flush. Never enter its clock under the session send lock.
+            if (deadline.Origin is { } origin)
+            {
+                try { origin.CheckExpiry(); }
+                catch (Exception error)
+                {
+                    if (work.Withdraw.IsCancellationRequested || work.Submission?.Withdrawn == true) return Withdraw(work);
+                    work.Fail(error);
+                    return false;
+                }
+            }
             var remaining = deadline.GetRemaining(clock ?? TimeProvider.System);
             if (remaining <= TimeSpan.Zero)
             {

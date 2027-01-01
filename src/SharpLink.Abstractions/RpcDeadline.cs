@@ -33,6 +33,10 @@ internal readonly struct RpcDeadline
         _timeBudget = timeBudget;
     }
 
+    // Set only by a native inbound direction. Explicit gateway mounts create
+    // their own budget under independent ingress and upstream authorization.
+    internal RpcDeadlineOrigin? Origin { get; init; }
+
     internal bool HasValue => _timestampFrequency != 0;
     private bool UsesTimeBudget => _timestampFrequency > 0;
 
@@ -196,4 +200,37 @@ internal readonly struct RpcDeadline
         long timestampNow,
         long timestampFrequency)
         => SharpLinkTime.GetRemaining(deadlineTimestamp, timestampNow, timestampFrequency);
+}
+
+// One local restriction per receiving direction, never serialized. Do not
+// retain the session, credentials, claims or metadata on a saved deadline.
+internal sealed class RpcDeadlineOrigin
+{
+    private readonly string? _subject, _tenant;
+    private readonly IReadOnlySet<string>? _scopes;
+    private readonly DateTimeOffset? _expires;
+    private readonly TimeProvider? _clock;
+
+    internal RpcDeadlineOrigin(SharpLinkAuthenticationContext? identity, TimeProvider clock)
+    {
+        _subject = identity?.Subject;
+        _tenant = identity?.TenantId;
+        _scopes = identity?.Scopes;
+        _expires = identity?.ExpiresAt;
+        if (_expires != null) _clock = clock;
+    }
+
+    internal bool Allows(SharpLinkAuthenticationContext? target)
+        => target != null && !string.IsNullOrWhiteSpace(_subject) &&
+            _subject == target.Subject && _tenant == target.TenantId &&
+            (ReferenceEquals(_scopes, target.Scopes) || _scopes!.SetEquals(target.Scopes));
+
+    internal void CheckExpiry()
+    {
+        if (_expires is { } expires && expires <= _clock!.GetUtcNow())
+            throw new SharpLinkException(SharpLinkErrorCode.AuthenticationExpired, "The parent identity has expired.");
+    }
+
+    internal static SharpLinkException Denied()
+        => new(SharpLinkErrorCode.AuthorizationDenied, "The child session is outside the parent identity scope.");
 }

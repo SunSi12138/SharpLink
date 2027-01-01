@@ -472,7 +472,7 @@ public sealed partial class PeerSession
         {
             PortableOnly = endpoint.Portable || (required & 2) != 0,
             CanInvoke = canInvoke,
-            _inbound = endpoint.OutboundOnly ? null : new(),
+            _inbound = endpoint.OutboundOnly ? null : new() { Origin = new(identity, node.Clock) },
             _approve = endpoint.Approve,
             _canCoordinate = identity != null && (supported & 4) != 0
         };

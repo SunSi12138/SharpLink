@@ -242,6 +242,13 @@ public sealed partial class JsonRpcBridgeDispatcher
             {
                 if (callbacks > Options.MaxPendingCallbacks || streams > (_limits?.Active ?? Options.MaxActiveStreams)) throw Limit();
                 RequirePermission(contract);
+                // A native handler may explicitly nest a callback to a JSON
+                // session. The peer still needs its own callback permission.
+                if (parent.Deadline.Origin is { } origin)
+                {
+                    origin.CheckExpiry();
+                    if (!origin.Allows(Authentication)) throw RpcDeadlineOrigin.Denied();
+                }
                 var clock = TimeProvider.System;
                 var deadline = ResolvePeerDeadline(Options.RequestTimeout, method, parent, streamDeadline);
                 var now = clock.GetTimestamp();

@@ -65,7 +65,7 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
     {
         using var module = node.PinModule(_module);
         var revision = Interlocked.Increment(ref _preparingRevision);
-        var eligible = snapshot();
+        var eligible = Eligible(deadline.Origin);
         // Sampling eligibility can itself consume part or all of the original
         // budget. Never restart the clock when switching from selection to binding.
         cancellationToken.ThrowIfCancellationRequested();
@@ -155,6 +155,29 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
         }
     }
 
+    private PeerSession[] Eligible(RpcDeadlineOrigin? origin)
+    {
+        var current = snapshot();
+        if (origin == null || current.Length == 0) return current;
+        origin.CheckExpiry();
+        // The snapshot may be owned by a shared proxy. Filter only this
+        // invocation and leave its other callers' session arrays intact.
+        var count = 0;
+        var eligible = current;
+        for (int index = 0; index < current.Length; ++index)
+        {
+            if (!current[index].AcceptsParent(origin)) continue;
+            if (count != index)
+            {
+                if (eligible == current) eligible = (PeerSession[])current.Clone();
+                eligible[count] = current[index];
+            }
+            ++count;
+        }
+        if (count == 0) throw RpcDeadlineOrigin.Denied();
+        return count == current.Length ? current : eligible[..count];
+    }
+
     private static SharpLinkException DeniedMethod()
         => new(SharpLinkErrorCode.AuthorizationDenied, "The method is outside the permitted view.");
 
@@ -165,6 +188,11 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
         if (_fixedSession != null && Volatile.Read(ref _routes) is [{ Retired: false } single] published &&
             _fixedSession.IsActive)
         {
+            if (deadline.Origin is { } origin)
+            {
+                origin.CheckExpiry();
+                if (!_fixedSession.AcceptsParent(origin)) throw RpcDeadlineOrigin.Denied();
+            }
             if (!single.Routes.ContainsKey(method)) throw DeniedMethod();
             return new(new RouteSelection(single, null, published));
         }
@@ -201,7 +229,7 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
         {
             token.ThrowIfCancellationRequested();
             var published = Volatile.Read(ref _routes);
-            var current = snapshot();
+            var current = Eligible(deadline.Origin);
             var ready = ReadyRoutes(published, current, method, out var active);
             if (Qualifies(ready))
             {
@@ -261,7 +289,7 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
         var deadline = shared && remaining <= budget ? parent.Deadline
             : RpcDeadline.Create(remaining < budget ? remaining : budget, started, frequency);
         if (deadline.IsExpired(clock)) throw PeerSession.Deadline();
-        return _probe?.Limit(deadline) ?? deadline;
+        return (_probe?.Limit(deadline) ?? deadline) with { Origin = parent.Deadline.Origin };
     }
 
     private PeerRequest Serialize<T>(IRpcCodec<T> codec, in T request, bool allowRetention = false,

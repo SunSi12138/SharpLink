@@ -28,6 +28,7 @@ public sealed partial class PeerSession : IPeerSession
     private readonly Dictionary<(long Contract, string Shape), (BoundRoutes View, Task<BoundRoutes> Ready)> _prepared = [];
     private sealed class InboundDirection
     {
+        internal required RpcDeadlineOrigin Origin;
         internal readonly Dictionary<ulong, (long Contract, long Generation, RpcMethodDescriptor Method)> Routes = [];
         internal readonly Stack<ulong> Reusable = [];
         private readonly Lock _gate = new();
@@ -58,6 +59,10 @@ public sealed partial class PeerSession : IPeerSession
     }
 
     private InboundDirection? _inbound;
+
+    internal bool AcceptsParent(RpcDeadlineOrigin origin)
+        => ReferenceEquals(origin, _inbound?.Origin) || origin.Allows(Authentication);
+
     private Dictionary<ulong, (long Contract, long Generation, RpcMethodDescriptor Method)> Routes => _inbound!.Routes;
     private Stack<ulong> Reusable => _inbound!.Reusable;
     private sealed class PendingControl(ushort operation) : TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously)

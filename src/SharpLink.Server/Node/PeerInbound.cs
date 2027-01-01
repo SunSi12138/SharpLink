@@ -55,11 +55,12 @@ public sealed partial class PeerSession
             // Even a handler without a context parameter may have typed
             // interceptors. Both paths carry the original admission deadline.
             var clock = _session._node.Clock;
+            var scoped = deadline with { Origin = _session._inbound!.Origin };
             var entry = _method.Kind == RpcMethodKind.Unary && method.CanOmitCallContext
                 ? new RpcGeneratedEntryDeadline(new SharpLinkCallContextValue(
-                    _session.SessionId, _session.Authentication, metadata, deadline, clock))
+                    _session.SessionId, _session.Authentication, metadata, scoped, clock))
                 : new RpcGeneratedEntryDeadline(new SharpLinkCallContextSnapshot(
-                    _session.SessionId, _session.Authentication, deadline, clock, metadata), default);
+                    _session.SessionId, _session.Authentication, scoped, clock, metadata), default);
             if (!method.UsesCallContextValue || _method.Kind == RpcMethodKind.OneWay) return entry;
             lock (_gate)
             {
