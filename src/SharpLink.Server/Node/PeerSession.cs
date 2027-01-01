@@ -110,9 +110,10 @@ public sealed partial class PeerSession : IPeerSession
     {
         if (Authentication?.IsExpiredOn(_node.Clock) == true)
             throw new SharpLinkException(SharpLinkErrorCode.AuthenticationRejected, "Session identity expired.");
-        if (!CanReceive) return;
-        foreach (var route in Routes.Values)
-            _node.ValidateGrant(this, route.Contract, route.Generation);
+        if (CanReceive)
+            foreach (var route in Routes.Values)
+                _node.ValidateGrant(this, route.Contract, route.Generation);
+        CheckRecovery();
     }
 
     internal void Start()

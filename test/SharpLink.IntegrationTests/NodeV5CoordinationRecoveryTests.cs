@@ -1,0 +1,211 @@
+using System.Buffers;
+using System.IO.Pipelines;
+using System.Threading.Channels;
+
+namespace SharpLink.IntegrationTests;
+
+public sealed partial class NodeV5Tests
+{
+    // Connect two real sessions. Drop a complete outbound control before
+    // the other end can observe any of it, without editing node state.
+    private sealed class RecoveryWire : IClientTransportFactory, IServerTransportListener
+    {
+        private readonly Channel<ITransportConnection> _waiting = Channel.CreateUnbounded<ITransportConnection>();
+        internal readonly Channel<PeerSession> Accepted = Channel.CreateUnbounded<PeerSession>();
+        internal int DropOperation, Checks, Dropped;
+        internal byte Initiator;
+        internal byte[]? Challenge;
+        public EndPoint? LocalEndPoint => null;
+
+        public ValueTask<ITransportConnection> AcceptAsync(CancellationToken cancellationToken = default)
+            => _waiting.Reader.ReadAsync(cancellationToken);
+
+        public ValueTask<ITransportConnection> ConnectAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var toListener = new Pipe();
+            var toDialer = new Pipe();
+            if (!_waiting.Writer.TryWrite(new End(this, toListener, toDialer, 1)))
+                throw new IOException("Listener closed.");
+            return new(new End(this, toDialer, toListener, 0));
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            _waiting.Writer.TryComplete();
+            return default;
+        }
+
+        private sealed class End(RecoveryWire wire, Pipe input, Pipe output, byte direction) : ITransportConnection
+        {
+            public string Id { get; } = Guid.NewGuid().ToString("N");
+            public PipeReader Input => input.Reader;
+            public PipeWriter Output { get; } = new CutWriter(wire, output.Writer, direction);
+            public EndPoint? LocalEndPoint => null;
+            public EndPoint? RemoteEndPoint => null;
+            public async ValueTask DisposeAsync()
+            {
+                await Output.CompleteAsync();
+                await Input.CompleteAsync();
+            }
+        }
+
+        private sealed class CutWriter(RecoveryWire wire, PipeWriter output, byte direction) : PipeWriter
+        {
+            private ArrayBufferWriter<byte> _batch = new();
+            public override Memory<byte> GetMemory(int sizeHint = 0) => _batch.GetMemory(sizeHint);
+            public override Span<byte> GetSpan(int sizeHint = 0) => _batch.GetSpan(sizeHint);
+            public override void Advance(int bytes) => _batch.Advance(bytes);
+            public override void CancelPendingFlush() => output.CancelPendingFlush();
+            public override void Complete(Exception? exception = null) => output.Complete(exception);
+            public override ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default)
+            {
+                var sent = _batch;
+                _batch = new();
+                var bytes = sent.WrittenSpan;
+                while (!bytes.IsEmpty)
+                {
+                    int size = BinaryPrimitives.ReadInt32LittleEndian(bytes[4..]);
+                    if (bytes[1] == 16 && bytes[2] == wire.Initiator && direction == wire.Initiator)
+                    {
+                        int op = BinaryPrimitives.ReadUInt16LittleEndian(bytes[16..]);
+                        if (op == 13)
+                        {
+                            Check(BinaryPrimitives.ReadInt64LittleEndian(bytes[8..]) == 0, "Recovery used an active transaction.");
+                            wire.Challenge = bytes.Slice(16, size).ToArray();
+                            Interlocked.Increment(ref wire.Checks);
+                        }
+                        if (op is 10 or 11 or 12 && Interlocked.CompareExchange(ref wire.DropOperation, 0, op) == op)
+                        {
+                            Interlocked.Increment(ref wire.Dropped);
+                            return ValueTask.FromException<FlushResult>(new IOException("Lost the control before delivery."));
+                        }
+                    }
+                    bytes = bytes[(16 + size)..];
+                }
+                return output.WriteAsync(sent.WrittenMemory, cancellationToken);
+            }
+        }
+    }
+
+    [Test]
+    [Arguments(false, 10, true)]
+    [Arguments(true, 10, true)]
+    [Arguments(false, 11, true)]
+    [Arguments(true, 11, true)]
+    [Arguments(false, 12, true)]
+    [Arguments(true, 12, true)]
+    [Arguments(false, 11, false)]
+    [Arguments(true, 11, false)]
+    public async Task ReconnectChecksBothPublicationInventoriesAfterInterruptedPromotion(bool reverse, int drop, bool required)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var ct = guard.Token;
+        var wire = new RecoveryWire { Initiator = (byte)(reverse ? 1 : 0) };
+        string tenant = "shop";
+        var verifier = SharpLinkAuthenticator.CreateServer((_, _) => ValueTask.FromResult(
+            SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext(required ? "principal" : null,
+                Volatile.Read(ref tenant), ["deploy"]))));
+        var serverBuilder = SharpLinkNode.CreateBuilder()
+            .Listen("api", _ => ValueTask.FromResult<IServerTransportListener>(wire))
+            .Authenticate("api", verifier)
+            .OnPeerConnected(peer => { wire.Accepted.Writer.TryWrite(peer); return default; });
+        var clientBuilder = SharpLinkNode.CreateBuilder().Dial("hub", () => wire)
+            .Authenticate("hub", verifier);
+        if (required)
+        {
+            serverBuilder.RequireContract<INodeV5Counter>("api");
+            clientBuilder.RequireContract<INodeV5Counter>("hub");
+        }
+        int approvals = 0;
+        RpcRollout? approved = null;
+        (reverse ? clientBuilder : serverBuilder).AllowCoordinatedPromotion(reverse ? "hub" : "api", (_, _, _) =>
+        {
+            Interlocked.Increment(ref approvals);
+            return ValueTask.FromResult(approved);
+        });
+        await using var server = serverBuilder.Build();
+        await using var client = clientBuilder.Build();
+        await using var service = await server.CreateServiceAsync<INodeV5Counter>(new Counter(1), Expose.On("api"), ct);
+        await using var callback = await client.CreateServiceAsync<INodeV5Counter>(new Counter(2), Expose.On("hub"), ct);
+        var staged = await service.StageServiceAsync(new Counter(11), cancellationToken: ct);
+        var back = await callback.StageServiceAsync(new Counter(22), cancellationToken: ct);
+        var local = reverse ? staged : back;
+        approved = reverse ? back : staged;
+        var contract = service.LastChange.AffectedContracts.Single();
+        var before = service.GetPrimaryGeneration(contract);
+        var prior = callback.GetPrimaryGeneration(contract);
+        var target = staged.GetCandidateGeneration(contract);
+        var returnTarget = back.GetCandidateGeneration(contract);
+        await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
+        await using var outgoing = await client.OpenSessionAsync("hub", ct);
+        await using var incoming = await wire.Accepted.Reader.ReadAsync(ct);
+        var session = reverse ? incoming : outgoing;
+        wire.DropOperation = drop;
+        byte[]? expectedChallenge = null;
+        if (drop == 10)
+        {
+            await ExpectAsync<Exception>(() => session.PromoteTogetherAsync(local, ct).AsTask(),
+                e => !ct.IsCancellationRequested && e is SharpLinkException or IOException);
+            Check(service.GetPrimaryGeneration(contract) == before && callback.GetPrimaryGeneration(contract) == prior,
+                "A disconnect before approval changed one of the primaries.");
+        }
+        else
+        {
+            var result = await session.PromoteTogetherAsync(local, ct);
+            Check(!result.PeerReady && result.RecoveryError != null && result.OperationId == result.Remote.OperationId &&
+                result.Local.RegistrationId == (reverse ? service : callback).RegistrationId &&
+                result.Remote.RegistrationId == (reverse ? callback : service).RegistrationId,
+                "The receipt lost the distinction between local commit and peer readiness.");
+            await result.Local.Retirement.WaitAsync(ct);
+            var expectedRemote = reverse ? returnTarget : target;
+            expectedChallenge =
+            [
+                13, 0, .. I32(76), .. result.OperationId.ToByteArray(), .. expectedRemote.PublisherEpoch.ToByteArray(),
+                .. expectedRemote.RegistrationId.ToByteArray(), .. I64(result.Remote.Revision + 1), .. I32(1),
+                .. I64(contract), .. I64(expectedRemote.Generation)
+            ];
+            Check(service.GetPrimaryGeneration(contract) == (reverse || drop == 12 ? target : before) &&
+                callback.GetPrimaryGeneration(contract) == (!reverse || drop == 12 ? returnTarget : prior),
+                "A disconnect replayed or rolled back a committed promotion.");
+        }
+        await Task.WhenAll(outgoing.Completion, incoming.Completion).WaitAsync(ct);
+        Check(wire.Dropped == 1, "The selected break point was not reached.");
+        if (drop == 11)
+        {
+            // A different tenant on this same endpoint must neither receive
+            // this operation's proof nor consume the recovery requirement.
+            Volatile.Write(ref tenant, "independent");
+            await using (var unrelated = await client.OpenSessionAsync("hub", ct))
+            await using (var otherTenant = await wire.Accepted.Reader.ReadAsync(ct))
+                Check(wire.Checks == 0 && otherTenant.IsActive && unrelated.IsActive, "Recovery crossed a tenant boundary.");
+            Volatile.Write(ref tenant, "shop");
+
+            // Both generations have exactly the same method signatures. A
+            // successful Bind alone cannot establish the publication identity.
+            await ExpectAsync<Exception>(() => client.OpenSessionAsync("hub", ct),
+                e => !ct.IsCancellationRequested && e is SharpLinkException or IOException);
+            Check(wire.Checks == 1 && !wire.Accepted.Reader.TryPeek(out _) &&
+                client.RegisteredSessionCount == 0 && server.RegisteredSessionCount == 0,
+                "A mismatched generation became ready on reconnect.");
+            var committed = await approved.PromoteAsync(cancellationToken: ct);
+            await committed.Retirement.WaitAsync(ct);
+        }
+
+        await using var next = await client.OpenSessionAsync("hub", ct);
+        await using var other = await wire.Accepted.Reader.ReadAsync(ct);
+        Check(expectedChallenge == null ? wire.Challenge == null : wire.Challenge.AsSpan().SequenceEqual(expectedChallenge),
+            "The recovery proof did not name the approved remote registration and generation.");
+        Check(wire.Checks == (drop == 10 ? 0 : drop == 11 ? 2 : 1) && approvals == (drop == 10 ? 0 : 1),
+            "Recovery skipped inventory validation or replayed the approval.");
+        Check(await next.GetProxy<INodeV5Counter>().Add(0, ct) == (drop == 10 ? 1 : 11) &&
+            await other.GetProxy<INodeV5Counter>().Add(0, ct) == (drop == 10 ? 2 : 22),
+            "The two directions disagree about the committed inventory.");
+
+        var checks = wire.Checks;
+        await using var ordinary = await client.OpenSessionAsync("hub", ct);
+        await using var accepted = await wire.Accepted.Reader.ReadAsync(ct);
+        Check(wire.Checks == checks && ordinary.IsActive && accepted.IsActive,
+            "A resolved recovery requirement leaked into an unrelated handshake.");
+    }
+}

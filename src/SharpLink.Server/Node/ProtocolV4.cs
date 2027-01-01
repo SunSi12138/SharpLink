@@ -432,6 +432,7 @@ public sealed partial class PeerSession
     {
         if (!CanInvoke && required is { Length: > 0 })
             throw new SharpLinkException(SharpLinkErrorCode.Unimplemented, "The peer disabled a required direction.");
+        await CheckPeerInventoryAsync(token).ConfigureAwait(false);
         foreach (var type in required ?? [])
         {
             var (contract, _) = _node.ResolveContract(type);
@@ -461,6 +462,11 @@ public sealed partial class PeerSession
             CheckRejection(frame);
             if (frame.Origin != Remote) throw PeerFrame.Protocol();
             if (frame is { Kind: PeerOp.Control, Id: 0 } && frame.Body is [3, 0, 0, 0, 0, 0]) return;
+            if (previous == 0 && frame is { Kind: PeerOp.Control, Id: 0 } && frame.Body is [13, 0, ..])
+            {
+                await ConfirmInventoryAsync(frame, token).ConfigureAwait(false);
+                continue;
+            }
             if (frame.Kind != PeerOp.Bind || frame.Id <= previous) throw PeerFrame.Protocol();
             previous = frame.Id;
             var reply = CreateBindingResponse(frame, negotiating: true);

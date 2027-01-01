@@ -35,7 +35,8 @@ internal sealed record PromotionTarget(RpcPromotionOffer Offer, byte[][] Views, 
         var count = reader.ReadInt32();
         if (count <= 0 || count > maximum || count > payload.Length / 48 || revision <= 0 ||
             operation == Guid.Empty || epoch == Guid.Empty || registration == Guid.Empty) throw PeerFrame.Protocol();
-        var ids = new HashSet<long>();
+        var unique = new HashSet<long>();
+        var ids = new long[count];
         var views = new byte[count][];
         var generations = new long[count];
         for (int i = 0; i < count; i++)
@@ -46,12 +47,13 @@ internal sealed record PromotionTarget(RpcPromotionOffer Offer, byte[][] Views, 
             if (size < 44 || size > payload.Length - reader.BaseStream.Position) throw PeerFrame.Protocol();
             views[i] = reader.ReadBytes(size);
             using var view = PeerFrame.Decode(views[i]);
-            if (!ids.Add(view.ReadInt64())) throw PeerFrame.Protocol();
+            ids[i] = view.ReadInt64();
+            if (!unique.Add(ids[i])) throw PeerFrame.Protocol();
             view.BaseStream.Position = 24;
             if (view.ReadInt32() * 16L != size - 28) throw PeerFrame.Protocol();
         }
         PeerFrame.Finish(reader);
-        return new(new(operation, epoch, registration, revision, Array.AsReadOnly(ids.ToArray())), views, generations);
+        return new(new(operation, epoch, registration, revision, Array.AsReadOnly(ids)), views, generations);
     }
 }
 
@@ -143,12 +145,13 @@ public sealed partial class PeerSession
             if (remote.Offer.OperationId != op) throw PeerFrame.Protocol();
             pending.Remote = remote;
             if (!IsActive) throw Unavailable();
-            receipt = await rollout.PromoteAsync(local.Offer.Revision, linked.Token).ConfigureAwait(false);
+            receipt = _node.CommitCoordinated(this, rollout, local, remote, linked.Token);
             await QueryAsync(11, accepted, linked.Token).ConfigureAwait(false);
             await VerifyPromotionAsync(remote, linked.Token).ConfigureAwait(false);
             _node.VerifyCommittedTarget(this, rollout, local);
             await QueryAsync(12, op.ToByteArray(), linked.Token).ConfigureAwait(false);
             _node.VerifyCommittedTarget(this, rollout, local);
+            _node.ConfirmCoordinated(op);
             return new(op, receipt, remote.Offer, true, null);
         }
         catch (Exception error)

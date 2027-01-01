@@ -294,6 +294,9 @@ public sealed partial class SharpLinkNode
             if (owner.Removed != null) return owner.Removed;
             var keys = owner.Primary.Keys.ToArray();
             var retired = AllGenerations(owner).ToArray();
+            // Explicit withdrawal ends the registration's recovery scope.
+            // A future registration cannot resume an earlier operation.
+            if (_recoveries.Count != 0) _recoveries.RemoveAll(item => item.Local.Registration == owner.RegistrationId);
             foreach (var id in keys) _directory.Remove(id);
             owner.Primary = [];
             owner.Staged = null;
