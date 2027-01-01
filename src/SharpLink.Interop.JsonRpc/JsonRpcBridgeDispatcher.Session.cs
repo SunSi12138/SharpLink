@@ -298,19 +298,24 @@ public sealed partial class JsonRpcBridgeDispatcher
         private static readonly object HealthClosed = new();
         private object? _health; // null, the admitted RolloutWindow, or HealthClosed
 
+        // Once cancellation has been published, its first cause wins even if the
+        // continuation resumes after the local deadline.
+        private bool DeadlineExpired =>
+            (!Token.IsCancellationRequested && Context.LocalRpcDeadline.IsExpired(TimeProvider.System)) || _deadline.TimedOut;
+
         void IGatewayHealthObserver.AttachHealth(RolloutWindow sample)
         {
             // Only cancellation of the private wait can win before this handoff.
             // Use the winning cause, not the time at which late admission resumed.
             if (Interlocked.CompareExchange(ref _health, sample, null) == HealthClosed &&
-                _deadline.TimedOut && !_expiresFirst)
+                !_expiresFirst && DeadlineExpired)
                 sample.Complete(null, Token, expired: true);
         }
 
         internal void CompleteHealth(Exception? failure)
         {
             if (Interlocked.Exchange(ref _health, HealthClosed) is not RolloutWindow sample) return;
-            var expired = !_expiresFirst && (_deadline.TimedOut || Context.LocalRpcDeadline.IsExpired(TimeProvider.System));
+            var expired = !_expiresFirst && DeadlineExpired;
             sample.Complete(failure, Token, expired);
         }
 
@@ -380,8 +385,7 @@ public sealed partial class JsonRpcBridgeDispatcher
             // before the call timer fires. Keep a service's own DeadlineExceeded distinct.
             var admissionDeadline = (Lease is null || Program is not null && SharedLease is null) &&
                 e is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded };
-            var deadline = admissionDeadline || _deadline.TimedOut ||
-                Context.LocalRpcDeadline.IsExpired(TimeProvider.System);
+            var deadline = admissionDeadline || DeadlineExpired;
             if (e is OperationCanceledException or SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded }
                 && (_expiresFirst && deadline || Context.Authentication?.IsExpired() == true))
                 return new SharpLinkException(SharpLinkErrorCode.AuthenticationExpired, "Authentication expired.");
