@@ -15,7 +15,7 @@ internal sealed class DeadlineCancellation : IDisposable
     private const int Deadline = 1, Caller = 2, Stopped = 3, CauseMask = 3;
     private const int Disposed = 4, CallbacksDone = 8;
     private int _state;
-    private ITimer? _timer;
+    private IDisposable? _timer;
     private readonly CancellationTokenRegistration _callerRegistration, _closedRegistration;
     private readonly CancellationToken _caller;
     private readonly ICallCancellationObserver? _observer;
@@ -54,21 +54,41 @@ internal sealed class DeadlineCancellation : IDisposable
         var remaining = deadline.GetRemaining(clock);
         if (_source.IsCancellationRequested) return;
         if (remaining <= TimeSpan.Zero) { Signal(Deadline); return; }
-        _timer = clock.CreateTimer(static state => ((DeadlineCancellation)state!).Signal(Deadline),
+        var first = clock.CreateTimer(static state => ((DeadlineCancellation)state!).Signal(Deadline),
             this, remaining, Timeout.InfiniteTimeSpan);
+        _timer = first;
         if (_source.IsCancellationRequested) return;
-        // Creation can consume part of the budget before the timer starts.
-        // Correct once against the original deadline. A moving clock must
-        // never cause an unbounded sequence of relative timer changes.
+
+        // A custom factory can advance the clock before OR after registering
+        // the timer. Changing a timer that already started may postpone its
+        // tick. Keep it armed and allow at most one independent correction.
         var adjusted = deadline.GetRemaining(clock);
         if (_source.IsCancellationRequested || adjusted >= remaining) return;
         if (adjusted > TimeSpan.Zero)
         {
-            if (!_timer.Change(adjusted, Timeout.InfiniteTimeSpan))
-                throw new InvalidOperationException("The inbound deadline timer could not be armed.");
-            if (_source.IsCancellationRequested || !deadline.IsExpired(clock)) return;
+            var correction = clock.CreateTimer(static state => ((DeadlineCancellation)state!).Signal(Deadline),
+                this, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            if (!ReferenceEquals(first, correction)) _timer = new InboundTimers(first, correction);
+            if (_source.IsCancellationRequested) return;
+            adjusted = deadline.GetRemaining(clock);
+            if (_source.IsCancellationRequested) return;
+            if (adjusted > TimeSpan.Zero)
+            {
+                if (!correction.Change(adjusted, Timeout.InfiniteTimeSpan))
+                    throw new InvalidOperationException("The inbound deadline timer could not be armed.");
+                if (_source.IsCancellationRequested || !deadline.IsExpired(clock)) return;
+            }
         }
         Signal(Deadline);
+    }
+
+    private sealed class InboundTimers(IDisposable first, IDisposable correction) : IDisposable
+    {
+        public void Dispose()
+        {
+            try { first.Dispose(); }
+            finally { correction.Dispose(); }
+        }
     }
 
     internal void SignalCaller() => Signal(Caller);
