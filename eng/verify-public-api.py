@@ -54,8 +54,9 @@ V41_FRIENDS = {
 FRIENDS = {
     **V41_FRIENDS,
     "Runtime": V41_FRIENDS["Runtime"] + " QuicTests",
-    # The RC probe waits for both physical session tails, including after StopAsync.
-    "Server": V41_FRIENDS["Server"] + " RcSoak",
+    # RcSoak waits for physical session tails. NodeTelemetryProbe measures the
+    # internal disabled instrumentation path in a process without test listeners.
+    "Server": V41_FRIENDS["Server"] + " NodeTelemetryProbe RcSoak",
     "Transport.Quic": "QuicTests",
 }
 GENERATOR = "analyzers/dotnet/cs/SharpLink.Generator.dll"

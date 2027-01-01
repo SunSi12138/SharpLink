@@ -190,11 +190,10 @@ class PackedApiGateTests(unittest.TestCase):
                                TargetFramework=".NETCoreApp,Version=v11.0", Grants=friends, Forwarders=[])
                     validate = TOOLS["validate_metadata"]
                     validate(row, assembly, "net11.0", version, commit, digest)
-                    if name == "Server":
-                        probe = {"SharpLink.RcSoak"}
-                        self.assertEqual(bool(probe.intersection(friends)), version == "5.0.0")
+                    for probe in ("SharpLink.RcSoak", "SharpLink.NodeTelemetryProbe"):
+                        self.assertEqual(probe in friends, name == "Server" and version == "5.0.0")
                         with self.assertRaisesRegex(ValueError, "friend"):
-                            validate(row | {"Grants": sorted(set(friends) ^ probe)},
+                            validate(row | {"Grants": sorted(set(friends) ^ {probe})},
                                      assembly, "net11.0", version, commit, digest)
                     with self.assertRaisesRegex(ValueError, "friend"):
                         validate(row | {"Grants": friends + friends[:1]}, assembly, "net11.0", version, commit, digest)
