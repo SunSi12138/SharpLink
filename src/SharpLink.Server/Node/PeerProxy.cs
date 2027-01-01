@@ -220,10 +220,7 @@ public sealed partial class PeerSession
     private async Task UploadAsync(PeerCall call, IRpcClientStreamWriter? streams)
     {
         if (streams == null) return;
-        try
-        {
-            await streams.WriteAsync(call, call.Id, call.UploadToken).ConfigureAwait(false);
-        }
+        try { await streams.WriteAsync(call, call.Id, call.UploadToken).ConfigureAwait(false); }
         catch (Exception error) { call.FailUpload(error); throw; }
     }
 
@@ -322,9 +319,14 @@ public sealed partial class PeerSession
         SharpLinkMetadata? metadata, CancellationToken token, NodeTelemetry.Scope? trace, int maxAttempts = 1)
     {
         using var payload = request.Tail;
+        RouteSelection routes = default;
+        bool pinned = false;
+        RpcDeliveryException? uncertain = null;
         for (int number = 1; ; ++number)
         {
-            var routes = await channel.ChooseAsync(method.MethodId, deadline, token).ConfigureAwait(false);
+            try { if (!pinned) routes = await channel.ChooseAsync(method.MethodId, deadline, token).ConfigureAwait(false); }
+            catch (SharpLinkException error) when (uncertain != null && error.Code == SharpLinkErrorCode.Unavailable)
+            { throw uncertain; }
             var session = routes.Session;
             trace?.Select(session.TransportRole);
             bool retry = number < maxAttempts;
@@ -362,12 +364,22 @@ public sealed partial class PeerSession
             catch (Exception error)
             {
                 failure = call == null ? error : session.Classify(error, call, routes.Binding, token);
+                // Only unsent callbacks can change sessions. A submitted
+                // retry keeps its exact grant, including the retirement check.
+                if (retry && call?.Submitted == true && (channel.IsFixed || session.TransportRole == PeerTransportRole.Listener))
+                {
+                    pinned = true;
+                    if (failure is RpcDeliveryException) retry = false;
+                }
                 if (!retry || failure is not SharpLinkException
                     { Code: SharpLinkErrorCode.ResourceExhausted or SharpLinkErrorCode.Unavailable })
                 {
+                    if (!completed && uncertain != null && failure is SharpLinkException { Code: SharpLinkErrorCode.Unavailable })
+                        throw uncertain;
                     if (ReferenceEquals(error, failure)) throw;
                     throw failure;
                 }
+                if (failure is RpcDeliveryException { OutcomeUnknown: true } lost) uncertain = lost;
             }
             finally
             {
@@ -382,6 +394,8 @@ public sealed partial class PeerSession
             var delay = TimeSpan.FromMilliseconds(10 * number);
             if (deadline.WouldExpireBeforeOrAt(delay, session._node.Clock)) throw Deadline();
             await Task.Delay(delay, session._node.Clock, token).ConfigureAwait(false);
+            if (deadline.IsExpired(session._node.Clock)) throw Deadline();
+            if (pinned && !routes.CanSubmit) throw Unavailable();
         }
     }
 
@@ -470,6 +484,7 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
     private readonly Lock _preparation = new();
     private long _preparingRevision, _publishedRevision;
     private readonly PeerSession? _fixedSession = snapshot.Target as PeerSession;
+    internal bool IsFixed => _fixedSession != null;
     /// <summary>Gets the runtime shared by every endpoint and direction.</summary>
     public IRpcRuntimeContext RuntimeContext => node.RuntimeContext;
 
