@@ -278,8 +278,10 @@ public sealed class SharpLinkEmitClient : IDynamicExecution
         state.Retain();
         try
         {
+            token.ThrowIfCancellationRequested();
+            var request = state.Method(name);
             var (channel, method, schema) = state.Client.ResolveNative(name, streams is not null, false, token);
-            var request = Request(state, schema, arguments);
+            ValidateRequest(request, schema, arguments);
             var inputs = streams is null ? default :
                 NativeStreams<object?>.Bind(schema, streams, request.Inputs, state);
             object? value = arguments;
@@ -325,8 +327,10 @@ public sealed class SharpLinkEmitClient : IDynamicExecution
         CancellationToken token)
     {
         var state = Current;
+        token.ThrowIfCancellationRequested();
+        var request = state.Method(name);
         var (channel, method, schema) = state.Client.ResolveNative(name, streams is not null, true, token);
-        var request = Request(state, schema, arguments);
+        ValidateRequest(request, schema, arguments);
         var response = At(state, schema.ResponseTypeIndex);
         var inputs = streams is null ? default :
             NativeStreams<object?>.Bind(schema, streams, request.Inputs, state);
@@ -348,13 +352,11 @@ public sealed class SharpLinkEmitClient : IDynamicExecution
         return new SingleReader<object?>(reader);
     }
 
-    private static RequestCodec Request(State state,
+    private static void ValidateRequest(RequestCodec method,
         SchemaMethodDescriptor schema, ITuple? arguments)
     {
-        var method = state.Method(schema.Name);
         if (schema.RequestTypeIndex < 0 ? arguments is not null : arguments?.GetType() != method.Payload.ValueType)
             throw Codec.Invalid("Expected this method's argument vector from the same Emit client.");
-        return method;
     }
 
     private static IRpcCodec<object?> Transport(Codec response)

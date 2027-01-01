@@ -347,7 +347,11 @@ public sealed partial class SharpLinkNode
         _byIdentity.Enter(key);
         var stream = method.Descriptor.HasClientStreams || method.Descriptor.Kind is RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming;
         service.Acquire(stream);
-        var sample = candidate && method.Descriptor.Kind != RpcMethodKind.OneWay ? owner.Rollout?.Sample(sessionId, contract) : null;
+        // A gateway OneWay upload has a correlated receipt, unlike a plain notification.
+        // The gateway completes the sample on that receipt, independently of physical drain.
+        var acknowledgedUpload = registration is not null && method.Descriptor.HasClientStreams;
+        var sample = candidate && (method.Descriptor.Kind != RpcMethodKind.OneWay || acknowledgedUpload)
+            ? owner.Rollout?.Sample(sessionId, contract) : null;
         var lease = slot ?? new RpcServiceCall<T>(this);
         lease.Initialize(service, method, identity, auth?.TenantId, sessionId, stream, _inbound.Enter(stream), sample);
         service.Drain.Track(_gate, lease, cancellation);
