@@ -51,11 +51,12 @@ internal sealed class ServiceGeneration
         bool trackResolution = false)
     {
         if (!Enum.IsDefined(lifetime)) throw new ArgumentOutOfRangeException(nameof(lifetime));
-        var (manifest, codecs) = assets.Items[type.Assembly];
-        Manifest = manifest;
-        Contract = manifest.Contracts.SingleOrDefault(x => x.ContractType == type)
+        if (!assets.Items.TryGetValue(type.Assembly, out var contractOwner))
+            throw new RpcChangeException(RpcChangeCode.InvalidManifest, $"Missing contract assembly for '{type}'.");
+        Manifest = contractOwner.Manifest;
+        Contract = Manifest.Contracts.SingleOrDefault(x => x.ContractType == type)
             ?? throw new RpcChangeException(RpcChangeCode.NotFound, $"No generated descriptor for '{type}'.");
-        var stub = Contract.StubFactory(codecs);
+        var stub = Contract.StubFactory(contractOwner.Provider);
         Methods = Contract.Methods.ToFrozenDictionary(x => x.MethodId, x =>
             stub.TryPrepareMethod(x.MethodId, out var method) && method.Descriptor == x.Invocation
                 ? method : throw new RpcChangeException(RpcChangeCode.InvalidManifest, "Stub and manifest disagree."));

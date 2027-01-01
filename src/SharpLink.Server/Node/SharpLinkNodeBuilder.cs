@@ -298,8 +298,7 @@ public sealed class SharpLinkNodeBuilder
             throw new InvalidOperationException("Negotiation requires a named transport endpoint.");
         if (!_discovery.IsSubsetOf(endpoints.Keys) || endpoints.Count != _identity.Count) throw new InvalidOperationException("Unknown endpoint identity policy.");
         if (_shared != null && _privateRuntime) throw new InvalidOperationException("Configure the shared context on its owner.");
-        var context = _shared ?? _runtime.Build(_source ?? SharpLinkGeneratedAssemblyCatalog.CreateSnapshot()
-            .Where(manifest => !manifest.OwnerAssembly.IsCollectible).ToArray());
+        var context = _shared ?? (_source == null ? _runtime.Build() : _runtime.Build(_source));
         try
         {
             var manifests = context.GetSharedPlan().GeneratedManifests;

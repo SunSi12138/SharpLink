@@ -43,16 +43,18 @@ public sealed class RpcModule : IAsyncDisposable
 
 internal enum ModuleHolder { Operation, Import, Dependency, Service }
 
-// References are local to the generation. Do not publish a speculative Codec
-// graph to the context-wide registry or use assembly names as lookup keys.
-internal sealed class ModuleAssets(SharpLinkRuntimeContext context) : IDisposable
+// Every assembly owns a provider and retains only its direct dependencies. The
+// lookup table projects their closure, never a backlink to an importing graph.
+internal sealed class ModuleAssets(ISharpLinkGeneratedAssemblyManifest manifest, object preparation) : IDisposable
 {
-    internal readonly Dictionary<Assembly, (ISharpLinkGeneratedAssemblyManifest Manifest, IRpcCodecProvider Provider)>
-        Items = new(ReferenceEqualityComparer.Instance);
-    internal readonly List<RpcGeneratedManifestRegistration> Owned = [];
-    internal readonly HashSet<ModuleAssets> Dependencies = [];
+    internal readonly Assembly Owner = manifest.OwnerAssembly;
+    internal readonly ISharpLinkGeneratedAssemblyManifest Manifest = manifest;
+    internal readonly object Preparation = preparation;
+    internal readonly Dictionary<Assembly, ModuleAssets> Items = new(ReferenceEqualityComparer.Instance);
+    internal IRpcCodecProvider Provider { get; private set; } = null!;
+    private readonly HashSet<ModuleAssets> _dependencies = [];
+    private RpcGeneratedManifestRegistration? _registration;
     private RpcCodecProvider? _provider;
-    internal RpcCodecProvider Provider => _provider ??= context.CreateModuleProvider();
     private readonly Lock _holders = new();
     private readonly int[] _counts = [1, 0, 0, 0];
     internal int References { get { lock (_holders) return _references; } }
@@ -67,16 +69,36 @@ internal sealed class ModuleAssets(SharpLinkRuntimeContext context) : IDisposabl
     }
 
     public void Dispose() => Release();
-    internal void Borrow(ModuleAssets imported)
+    internal void Borrow(ModuleAssets dependency)
     {
-        if (!Dependencies.Add(imported)) return;
-        imported.Retain(ModuleHolder.Dependency);
-        foreach (var (assembly, value) in imported.Items) Items.TryAdd(assembly, value);
-        foreach (var registration in imported.Provider.CreateGeneratedRegistrationSnapshot().Values
-            .Select(codec => codec.Owner).Distinct())
+        if (_dependencies.Add(dependency)) dependency.Retain(ModuleHolder.Dependency);
+    }
+
+    internal void Bind(SharpLinkRuntimeContext context, bool frozen)
+    {
+        if (!frozen) _provider = context.CreateModuleProvider();
+        foreach (var dependency in _dependencies) Attach(dependency);
+        if (_provider == null) Provider = context.GetManifestCodecProvider(Owner);
+        else
         {
-            if (imported.Items.ContainsKey(registration.OwnerAssembly))
-                SharpLinkRuntimeContext.AttachModuleDependency(Provider, registration);
+            _registration = SharpLinkRuntimeContext.PrepareModuleManifest(Manifest, _provider);
+            Provider = RpcGeneratedCodecResolver.GetProvider(_registration);
+        }
+        Items.Add(Owner, this);
+
+        void Attach(ModuleAssets dependency)
+        {
+            if (Items.TryGetValue(dependency.Owner, out var current))
+            {
+                if (current != dependency)
+                    throw new RpcChangeException(RpcChangeCode.Conflict, "A dependency changed during preparation.");
+                return;
+            }
+            // A referenced codec must see its own providers before validation.
+            foreach (var child in dependency._dependencies) Attach(child);
+            if (_provider != null && dependency._registration != null)
+                SharpLinkRuntimeContext.AttachModuleDependency(_provider, dependency._registration);
+            Items.Add(dependency.Owner, dependency);
         }
     }
 
@@ -101,21 +123,17 @@ internal sealed class ModuleAssets(SharpLinkRuntimeContext context) : IDisposabl
             if (--_references != 0) return;
         }
         List<Exception>? errors = null;
-        for (var i = Owned.Count - 1; i >= 0; --i)
-        {
-            try { Owned[i].Dispose(); }
-            catch (Exception error) { (errors ??= []).Add(error); }
-        }
+        try { _registration?.Dispose(); }
+        catch (Exception error) { (errors ??= []).Add(error); }
         try { _provider?.Dispose(); }
         catch (Exception error) { (errors ??= []).Add(error); }
-        foreach (var dependency in Dependencies)
+        foreach (var dependency in _dependencies)
         {
             try { dependency.Release(ModuleHolder.Dependency); }
             catch (Exception error) { (errors ??= []).Add(error); }
         }
-        Dependencies.Clear();
+        _dependencies.Clear();
         Items.Clear();
-        Owned.Clear();
         if (errors != null) throw new AggregateException(errors);
     }
 }
@@ -160,22 +178,29 @@ public sealed partial class SharpLinkNode
         assets?.Release(ModuleHolder.Import);
     }
 
-    // All three lookups run under the node lock. A retained graph stays physically
-    // alive through preparation, but withdrawal must still invalidate its authority.
+    // Only explicit imports and their dependency closures grant proxy rights.
+    // Always return the exact owner, even when reached through a consumer.
     private ModuleAssets? FindImport(Assembly assembly)
-        => _imports.Select(item => item.Assets!).FirstOrDefault(graph => graph.Items.ContainsKey(assembly));
+    {
+        foreach (var lease in _imports)
+            if (lease.Assets!.Items.TryGetValue(assembly, out var assets)) return assets;
+        return null;
+    }
 
     private void ValidateImports(ModuleAssets assets, bool reusedImport)
     {
         if (reusedImport)
         {
-            if (!_imports.Any(reference => reference.Assets == assets)) throw Conflict();
+            if (FindImport(assets.Owner) != assets) throw Conflict();
             return;
         }
-        foreach (var dependency in assets.Dependencies)
-            if (!_imports.Any(reference => reference.Assets == dependency)) throw Conflict();
-        foreach (var registration in assets.Owned)
-            if (FindImport(registration.OwnerAssembly) != null) throw Conflict();
+        // A private owner must still be absent. A borrowed owner must still be
+        // visible as that exact generation. The token holds no graph references.
+        foreach (var (assembly, owner) in assets.Items)
+        {
+            var expected = owner.Preparation == assets.Preparation ? null : owner;
+            if (FindImport(assembly) != expected) throw Conflict();
+        }
     }
 
     private ModuleAssets LoadAssets(Assembly root, out bool reusedImport, bool requireStatic = false)
@@ -186,64 +211,74 @@ public sealed partial class SharpLinkNode
             reusedImport = current != null;
             if (current != null) return current.Retain();
         }
-        var assets = new ModuleAssets(RuntimeContext);
+        var preparation = new object();
+        var prepared = new Dictionary<Assembly, ModuleAssets>(ReferenceEqualityComparer.Instance);
         var path = new Stack<Assembly>();
-        try
-        {
-            Add(root);
-            return assets;
-        }
-        catch { assets.Release(); throw; }
+        return Load(root);
 
-        void Add(Assembly owner)
+        ModuleAssets Load(Assembly owner)
         {
-            if (assets.Items.ContainsKey(owner)) return;
+            if (prepared.TryGetValue(owner, out var existing)) return existing.Retain();
             if (path.Contains(owner))
                 throw new RpcChangeException(RpcChangeCode.InvalidManifest,
                     $"Cyclic module dependency: {string.Join(" -> ", path.Reverse().Append(owner).Select(a => a.FullName))}");
-            var manifest = _staticManifests.FirstOrDefault(x => ReferenceEquals(x.OwnerAssembly, owner));
-            if (manifest != null)
-            {
-                assets.Items.Add(owner, (manifest, RuntimeContext.GetManifestCodecProvider(owner)));
-                return;
-            }
             if (!ReferenceEquals(root, owner))
             {
-                ModuleAssets? imported;
                 lock (_gate)
-                    imported = FindImport(owner)?.Retain();
-                if (imported != null)
                 {
-                    try { assets.Borrow(imported); }
-                    finally { imported.Release(); }
-                    return;
+                    if (FindImport(owner) is { } imported)
+                    {
+                        prepared.Add(owner, imported);
+                        return imported.Retain();
+                    }
                 }
             }
-            if (requireStatic) throw new RpcChangeException(RpcChangeCode.NotFound, "Import the generated contract assembly first.");
+
+            var manifest = _staticManifests.FirstOrDefault(x => ReferenceEquals(x.OwnerAssembly, owner));
+            var frozen = manifest != null;
             if (manifest == null)
             {
+                if (requireStatic)
+                    throw new RpcChangeException(RpcChangeCode.NotFound, "Import the generated contract assembly first.");
                 var result = SharpLinkAssemblyManifestLoader.TryLoad(owner, out manifest);
                 if (!result.Succeeded || manifest == null)
                     throw new RpcChangeException(result.Error?.Code == SharpLinkAssemblyRegistrationErrorCode.PlatformNotSupported
                         ? RpcChangeCode.PlatformNotSupported : RpcChangeCode.InvalidManifest, result.Error?.Message ?? "Missing manifest.");
             }
-            path.Push(owner);
-            foreach (var identity in manifest.Dependencies.Concat(manifest.ContractDependencies))
+
+            var assets = new ModuleAssets(manifest, preparation);
+            try
             {
-                var dependency = SharpLinkGeneratedDependencyBinding.Resolve(owner, identity)
-                    ?? throw new RpcChangeException(RpcChangeCode.InvalidManifest, $"Missing dependency {identity}.");
-                if (!ReferenceEquals(dependency, owner)) Add(dependency);
+                // An instance registration needs only its own frozen descriptor.
+                // Assembly groups also need external contracts of static services.
+                if (!requireStatic)
+                {
+                    path.Push(owner);
+                    foreach (var assembly in Dependencies(manifest))
+                    {
+                        if (ReferenceEquals(assembly, owner)) continue;
+                        using var dependency = Load(assembly);
+                        assets.Borrow(dependency);
+                    }
+                    path.Pop();
+                }
+                assets.Bind(RuntimeContext, frozen);
+                prepared.Add(owner, assets);
+                return assets;
             }
-            if (manifest is ISharpLinkReferencedCodecDependencyManifest referenced)
-                foreach (var dependency in referenced.ReferencedCodecDependencies)
-                    if (!ReferenceEquals(dependency.TargetType.Assembly, owner)) Add(dependency.TargetType.Assembly);
-            foreach (var service in manifest.Services)
-                if (!ReferenceEquals(service.ContractType.Assembly, owner)) Add(service.ContractType.Assembly);
-            path.Pop();
-            var registration = SharpLinkRuntimeContext.PrepareModuleManifest(manifest, assets.Provider);
-            assets.Owned.Add(registration);
-            assets.Items.Add(owner, (registration.Manifest, RpcGeneratedCodecResolver.GetProvider(registration)));
+            catch { assets.Release(); throw; }
         }
+    }
+
+    private static IEnumerable<Assembly> Dependencies(ISharpLinkGeneratedAssemblyManifest manifest)
+    {
+        foreach (var identity in manifest.Dependencies.Concat(manifest.ContractDependencies))
+            yield return SharpLinkGeneratedDependencyBinding.Resolve(manifest.OwnerAssembly, identity)
+                ?? throw new RpcChangeException(RpcChangeCode.InvalidManifest, $"Missing dependency {identity}.");
+        if (manifest is ISharpLinkReferencedCodecDependencyManifest referenced)
+            foreach (var dependency in referenced.ReferencedCodecDependencies)
+                yield return dependency.TargetType.Assembly;
+        foreach (var service in manifest.Services) yield return service.ContractType.Assembly;
     }
 
     internal ModuleAssets? PinModule(ModuleAssets? assets)
@@ -251,7 +286,7 @@ public sealed partial class SharpLinkNode
         if (assets == null) return null;
         lock (_gate)
         {
-            if (!_imports.Any(module => module.Assets == assets))
+            if (FindImport(assets.Owner) != assets)
                 throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "The proxy module has been withdrawn.");
             return assets.Retain();
         }
@@ -271,17 +306,11 @@ public sealed partial class SharpLinkNode
         using var preparation = Prepare();
         var manifest = _staticManifests.FirstOrDefault(x => ReferenceEquals(x.OwnerAssembly, type.Assembly));
         if (manifest != null) return (FindContract(manifest, type), RuntimeContext.GetManifestCodecProvider(type.Assembly));
-        lock (_gate)
-        {
-            foreach (var import in _imports)
-                if (import.Assets!.Items.TryGetValue(type.Assembly, out var entry))
-                {
-                    var contract = FindContract(entry.Manifest, type);
-                    assets = import.Assets.Retain();
-                    return (contract, entry.Provider);
-                }
-        }
-        throw new RpcChangeException(RpcChangeCode.NotFound, "No manifest for this contract generation.");
+        lock (_gate) assets = FindImport(type.Assembly)?.Retain();
+        if (assets == null)
+            throw new RpcChangeException(RpcChangeCode.NotFound, "No manifest for this contract generation.");
+        try { return (FindContract(assets.Manifest, type), assets.Provider); }
+        catch { assets.Release(); assets = null; throw; }
     }
 
     private static SharpLinkGeneratedContractDescriptor FindContract(ISharpLinkGeneratedAssemblyManifest manifest, Type type)
