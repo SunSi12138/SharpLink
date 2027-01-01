@@ -160,7 +160,7 @@ public sealed partial class PeerSession
         _checkedLocal = null;
     }
 
-    private async Task CheckPeerInventoryAsync(CancellationToken token)
+    private async Task CheckPeerInventoryAsync(RequiredExchange exchange)
     {
         _checkedPeers = _node.PendingRecovery(this);
         foreach (var item in _checkedPeers)
@@ -169,9 +169,7 @@ public sealed partial class PeerSession
             _node.VerifyInventory(this, item.Local);
             var request = new PeerFrame(PeerOp.Control, _origin, 0, Envelope(13, item.Remote.Encode()));
             if (request.Body.Length > _maxPayload) throw PeerWriter.Capacity();
-            await request.FlushAsync(_transport.Output, token).ConfigureAwait(false);
-            var reply = await PeerFrame.ReadAsync(_transport.Input, _maxPayload, token).ConfigureAwait(false);
-            CheckRejection(reply);
+            var reply = await exchange.RequestAsync(request).ConfigureAwait(false);
             var payload = InventoryPayload(reply, _origin);
             if (!PeerFrame.ReadResult(payload, out _).Span.SequenceEqual(item.Local.Operation.ToByteArray()))
                 throw PeerFrame.Protocol();
@@ -187,7 +185,7 @@ public sealed partial class PeerSession
         return frame.Body[6..];
     }
 
-    private async Task ConfirmInventoryAsync(PeerFrame frame, CancellationToken token)
+    private async Task<PeerFrame> ConfirmInventoryAsync(PeerFrame frame, CancellationToken token)
     {
         // Only the authenticated endpoint that supports explicit promotion
         // may answer. The handshake never executes or replays a promotion.
@@ -205,7 +203,6 @@ public sealed partial class PeerSession
         }
         _checkedLocal.Add(item);
         _checkedContracts += item.Contracts.Count;
-        var ack = new PeerFrame(PeerOp.Control, Remote, 0, Envelope(13, PeerFrame.Result(null, item.Operation.ToByteArray())));
-        await ack.FlushAsync(_transport.Output, token).ConfigureAwait(false);
+        return new PeerFrame(PeerOp.Control, Remote, 0, Envelope(13, PeerFrame.Result(null, item.Operation.ToByteArray())));
     }
 }

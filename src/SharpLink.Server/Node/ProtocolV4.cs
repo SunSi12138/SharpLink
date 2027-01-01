@@ -437,11 +437,7 @@ public sealed partial class PeerSession
             _approve = endpoint.Approve,
             _canCoordinate = identity != null && (supported & 4) != 0
         };
-        // The dialer takes the first turn. A BindAck failure aborts on both
-        // sides before either endpoint can publish a partially prepared session.
-        if (!dialer) await peer.AcceptRequiredAsync(token).ConfigureAwait(false);
-        await peer.BindRequiredAsync(endpoint.RequiredContracts, token).ConfigureAwait(false);
-        if (dialer) await peer.AcceptRequiredAsync(token).ConfigureAwait(false);
+        await peer.ExchangeRequiredAsync(dialer, endpoint.RequiredContracts, token).ConfigureAwait(false);
         if (profiles != null)
         {
             foreach (var match in providers.OrderBy(p => p.WireProfile, StringComparer.Ordinal))
@@ -458,54 +454,5 @@ public sealed partial class PeerSession
     {
         if (frame is { Kind: PeerOp.Control, Id: 0 } && frame.Body is [4, 0, 8, 0, 0, 0, ..] && frame.Body.Length == 14)
             throw new SharpLinkException(SharpLinkErrorCode.AuthenticationRejected, "Peer authentication failed.");
-    }
-
-    private async Task BindRequiredAsync(Type[]? required, CancellationToken token)
-    {
-        if (!CanInvoke && required is { Length: > 0 })
-            throw new SharpLinkException(SharpLinkErrorCode.Unimplemented, "The peer disabled a required direction.");
-        await CheckPeerInventoryAsync(token).ConfigureAwait(false);
-        foreach (var type in required ?? [])
-        {
-            var (contract, _) = _node.ResolveContract(type);
-            var view = new ContractView(contract.ContractId, default, contract.Methods);
-            var request = new PeerFrame(PeerOp.Bind, _origin, ++_transaction, view.Encode());
-            if (request.Body.Length > _maxPayload) throw PeerFrame.Protocol();
-            await request.FlushAsync(_transport.Output, token).ConfigureAwait(false);
-            var reply = await PeerFrame.ReadAsync(_transport.Input, _maxPayload, token).ConfigureAwait(false);
-            CheckRejection(reply);
-            if (reply.Kind != PeerOp.BindAck || reply.Id != request.Id || reply.Origin != _origin)
-                throw PeerFrame.Protocol();
-            var routes = new BoundRoutes(this, []);
-            ReadBinding(view, PeerFrame.ReadResult(reply.Body, out _).ToArray(), routes);
-            routes.RequireAll(view);
-            _prepared.Add((view.Id, Convert.ToBase64String(request.Body)), (routes, Task.FromResult(routes)));
-        }
-        _node.CheckReady(this, token, publishing: false);
-        var ready = new PeerFrame(PeerOp.Control, _origin, 0, Envelope(3, []));
-        await ready.FlushAsync(_transport.Output, token).ConfigureAwait(false);
-    }
-
-    private async Task AcceptRequiredAsync(CancellationToken token)
-    {
-        long previous = 0;
-        while (true)
-        {
-            var frame = await PeerFrame.ReadAsync(_transport.Input, _maxPayload, token).ConfigureAwait(false);
-            CheckRejection(frame);
-            if (frame.Origin != Remote) throw PeerFrame.Protocol();
-            if (frame is { Kind: PeerOp.Control, Id: 0 } && frame.Body is [3, 0, 0, 0, 0, 0]) return;
-            if (previous == 0 && frame is { Kind: PeerOp.Control, Id: 0 } && frame.Body is [13, 0, ..])
-            {
-                await ConfirmInventoryAsync(frame, token).ConfigureAwait(false);
-                continue;
-            }
-            if (frame.Kind != PeerOp.Bind || frame.Id <= previous) throw PeerFrame.Protocol();
-            previous = frame.Id;
-            var reply = CreateBindingResponse(frame, negotiating: true);
-            if (reply.Body.Length > _maxPayload) throw PeerFrame.Protocol();
-            await reply.FlushAsync(_transport.Output, token).ConfigureAwait(false);
-            PeerFrame.ReadResult(reply.Body, out _);
-        }
     }
 }
