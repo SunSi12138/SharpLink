@@ -103,7 +103,7 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
     // buffered can deadlock transports whose pause threshold is below MaxPayload.
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     internal static async ValueTask<PeerFrame> ReadAsync(PipeReader reader, int maximum, CancellationToken token,
-        IRpcBufferWriterPool? pool = null)
+        IRpcBufferWriterPool? pool = null, Action<PeerFrame>? submitPrefix = null)
     {
         var first = await reader.ReadAsync(token).ConfigureAwait(false);
         var data = first.Buffer;
@@ -123,6 +123,36 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
             reader.AdvanceTo(data.End);
             await FillAsync(reader, header.AsMemory(received), token).ConfigureAwait(false);
             frame = ParseHeader(header, maximum, pool != null, out length);
+        }
+        else if (submitPrefix != null && data.IsSingleSegment)
+        {
+            // A plaintext TCP read owns one bounded block. Submit only complete
+            // business frames with independent bodies, in order, while there
+            // is another header in this block. Dispatch sees only copied bytes.
+            // Release the block before awaiting any more input.
+            int consumed = 0;
+            try
+            {
+                var bytes = data.FirstSpan;
+                var owner = reader as ReadOwnershipPipeReader;
+                while (true)
+                {
+                    consumed += 16;
+                    frame = ParseHeader(bytes, maximum, pool != null, out length);
+                    copied = Math.Min(bytes.Length - 16, frame.Body.Length);
+                    bytes.Slice(16, copied).CopyTo(frame.Body);
+                    consumed += copied;
+                    bytes = bytes[(16 + copied)..];
+                    if (bytes.Length < 16 || copied != length ||
+                        frame.Kind is not (PeerOp.Request or PeerOp.Response) || owner is { CanBatch: false })
+                        break;
+
+                    submitPrefix(frame);
+                    token.ThrowIfCancellationRequested();
+                    if (owner is { CanBatch: false }) throw new EndOfStreamException();
+                }
+            }
+            finally { reader.AdvanceTo(data.GetPosition(consumed)); }
         }
         else
         {

@@ -60,7 +60,7 @@ public sealed partial class PeerSession
     public IRpcContractChannel CreateSchemaChannel(SharpLinkSchemaEntry entry, IReadOnlyList<SharpLinkGeneratedMethodDescriptor> methods)
         => new PeerChannel(_node, Snapshot, new(entry.ContractId, entry.AssemblyHash, methods.ToArray()), null);
 
-    private PeerCall OpenCall(RouteSelection routes, RpcMethodDescriptor method, PeerRequest request,
+    private WireCall OpenCall(RouteSelection routes, RpcMethodDescriptor method, PeerRequest request,
         SharpLinkMetadata? metadata, RpcDeadline deadline, CancellationToken token, int? outputWidth = null)
     {
         if (!routes.Binding.Routes.TryGetValue(method.MethodId, out var route))
@@ -98,7 +98,10 @@ public sealed partial class PeerSession
         token.ThrowIfCancellationRequested();
         // Reserve physical capacity, but leave the wire identity unassigned
         // until the writer has checked the final route, deadline and cancellation.
-        var call = new PeerCall(this, _origin, 0, method, remaining, token, policy);
+        WireCall call = outputWidth == null && method.Kind == RpcMethodKind.Unary &&
+            !method.HasClientStreams && method.ClientStreamCount == 0
+            ? new UnaryCall(this, remaining, token)
+            : new PeerCall(this, _origin, 0, method, remaining, token, policy);
         var reserved = Interlocked.Increment(ref _pendingCalls);
         try
         {
@@ -108,9 +111,12 @@ public sealed partial class PeerSession
             if (call.TimedOut) throw Deadline();
             if (reserved > _node.Limits.MaxCalls)
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Pending call capacity exhausted.");
-            if (outputWidth is int width) call.PrepareOutput(width);
-            if (method.HasClientStreams) call.ProducerLease = _node.HoldProducer();
-            _writer.SendRequest(new(PeerOp.Request, _origin, 0, payload, tail), call.Token, deadline, routes, call, call.Result);
+            if (call is PeerCall peer)
+            {
+                if (outputWidth is int width) peer.PrepareOutput(width);
+                if (method.HasClientStreams) peer.ProducerLease = _node.HoldProducer();
+            }
+            _writer.SendRequest(new(PeerOp.Request, _origin, 0, payload, tail), call.Token, deadline, routes, call, call.Receipt);
             return call;
         }
         catch
@@ -134,7 +140,7 @@ public sealed partial class PeerSession
                 return false;
             }
             if (!selection.TrySubmit(submission)) return false;
-            if (submission is PeerCall call)
+            if (submission is WireCall call)
             {
                 var id = ++_sent;
                 call.AssignId(id);
@@ -161,14 +167,13 @@ public sealed partial class PeerSession
         catch (Exception error) { call.FailUpload(error); throw; }
     }
 
-    private async Task FinishAsync(PeerCall call, Task producer, bool completed, bool unary = false)
+    private async Task FinishAsync(WireCall call, Task producer, bool completed)
     {
-        var flush = call.Result.RequestFlush;
+        var flush = call.RequestFlush;
         // A received and flushed scalar reply has no first credit or
         // producer left to join. Finish still cancels the call token.
-        if (unary && completed && flush.IsCompletedSuccessfully)
+        if (call is UnaryCall && completed && flush.IsCompletedSuccessfully)
         {
-            call.Result.Task.Result.Owner?.Dispose();
             ReleaseCall(call);
             return;
         }
@@ -176,8 +181,11 @@ public sealed partial class PeerSession
         // A consumer can retire a stream before its trailer arrives. Settle
         // its waiter before releasing the result so a concurrent late frame
         // must either lose TrySetResult or transfer its reference here.
-        if (!call.Result.Task.IsCompleted) call.Result.TrySetCanceled(call.Token);
-        if (call.Result.Task.IsCompletedSuccessfully) call.Result.Task.Result.Owner?.Dispose();
+        if (call is PeerCall peer)
+        {
+            if (!peer.Result.Task.IsCompleted) peer.Result.TrySetCanceled(call.Token);
+            if (peer.Result.Task.IsCompletedSuccessfully) peer.Result.Task.Result.Owner?.Dispose();
+        }
         // A valid response can arrive while the request flush is still
         // pending. Retain the physical slot until its receipt settles even
         // though the logical result has already been delivered.
@@ -188,7 +196,7 @@ public sealed partial class PeerSession
         }
         // A cancelled request can leave its first credit unobserved
         // before the stream reader starts. Join its physical receipt too.
-        if (!completed && call.FirstCredit is { IsCompletedSuccessfully: false } credit)
+        if (!completed && call is PeerCall output && output.FirstCredit is { IsCompletedSuccessfully: false } credit)
         {
             try { await credit.ConfigureAwait(false); }
             catch (Exception) { /* The logical call already terminated. */ }
@@ -200,20 +208,20 @@ public sealed partial class PeerSession
         ReleaseCall(call);
     }
 
-    private void ReleaseCall(PeerCall call)
+    private void ReleaseCall(WireCall call)
     {
         call.Finish();
         if (call.Id != 0) _outgoing.TryRemove(call.Id, out _);
         Interlocked.Decrement(ref _pendingCalls);
     }
 
-    private Exception Classify(Exception error, PeerCall call, BoundRoutes binding, CancellationToken token)
+    private Exception Classify(Exception error, WireCall call, BoundRoutes binding, CancellationToken token)
     {
         if (error is OperationCanceledException cancelled)
         {
             if (token.IsCancellationRequested && !call.TimedOut)
                 return cancelled.CancellationToken == token ? cancelled : new OperationCanceledException(token);
-            if (call.Result.Task.Exception?.InnerException is { } failure) error = failure;
+            if (call.Failure is { } failure) error = failure;
             else if (call.TimedOut) error = Deadline();
             else if (_closed.IsCancellationRequested) error = call.Disconnected(error);
         }
@@ -275,7 +283,7 @@ public sealed partial class PeerSession
             trace?.Select(session.TransportRole);
             bool retry = number < maxAttempts;
             var attempt = NodeTelemetry.Begin(false, method, session.TransportRole, attempt: true);
-            PeerCall? call = null;
+            WireCall? call = null;
             var producer = Task.CompletedTask;
             bool completed = false;
             Exception? failure = null;
@@ -283,27 +291,35 @@ public sealed partial class PeerSession
             try
             {
                 call = session.OpenCall(routes, method, request, metadata, deadline, token);
-                if (method.Kind == RpcMethodKind.OneWay)
+                ReceivedReply reply;
+                if (call is UnaryCall unary)
+                    reply = await unary.Reply.ConfigureAwait(false);
+                else
                 {
-                    await call.Result.RequestFlush.WaitAsync(call.Token).ConfigureAwait(false);
-                    producer = session.UploadAsync(call, streams);
-                    await producer.WaitAsync(call.WaitToken).ConfigureAwait(false);
-                    completed = true;
-                    return default!;
-                }
+                    var peer = (PeerCall)call;
+                    if (method.Kind == RpcMethodKind.OneWay)
+                    {
+                        await peer.Result.RequestFlush.WaitAsync(peer.Token).ConfigureAwait(false);
+                        producer = session.UploadAsync(peer, streams);
+                        await producer.WaitAsync(peer.WaitToken).ConfigureAwait(false);
+                        completed = true;
+                        return default!;
+                    }
 
-                if (method.HasClientStreams)
-                {
-                    var flush = call.Result.RequestFlush;
-                    // Do not start the producer after a response closed the upload.
-                    if (!flush.IsCompleted && !call.Result.Task.IsCompleted)
-                        await Task.WhenAny(flush, call.Result.Task).ConfigureAwait(false);
-                    if (flush.IsCompletedSuccessfully && !call.Result.Task.IsCompleted)
-                        producer = session.UploadAsync(call, streams);
+                    if (method.HasClientStreams)
+                    {
+                        var flush = peer.Result.RequestFlush;
+                        // Do not start the producer after a response closed the upload.
+                        if (!flush.IsCompleted && !peer.Result.Task.IsCompleted)
+                            await Task.WhenAny(flush, peer.Result.Task).ConfigureAwait(false);
+                        if (flush.IsCompletedSuccessfully && !peer.Result.Task.IsCompleted)
+                            producer = session.UploadAsync(peer, streams);
+                    }
+                    reply = await peer.Result.Task.ConfigureAwait(false);
                 }
-                var reply = await call.Result.Task.ConfigureAwait(false);
                 completed = true;
-                decoded = session.DecodeReply(reply, metadata, call.Token, ref retry);
+                try { decoded = session.DecodeReply(reply, metadata, call.Token, ref retry); }
+                finally { if (call is UnaryCall) reply.Owner?.Dispose(); }
             }
             catch (Exception error)
             {
@@ -332,8 +348,7 @@ public sealed partial class PeerSession
             finally
             {
                 attempt?.Complete(failure, submitted: call?.Submitted == true);
-                if (call != null) _ = session.FinishAsync(call, producer, completed,
-                    unary: method.Kind == RpcMethodKind.Unary && !method.HasClientStreams);
+                if (call != null) _ = session.FinishAsync(call, producer, completed);
             }
 
             // Deserialization runs after attempt cleanup and is never retried.
@@ -355,7 +370,7 @@ public sealed partial class PeerSession
         PeerCall call;
         try
         {
-            call = OpenCall(routes, method, request, metadata, deadline, token,
+            call = (PeerCall)OpenCall(routes, method, request, metadata, deadline, token,
                 PeerCall.ItemWidth(this, codec));
         }
         catch (Exception error) { attempt?.Complete(error); throw; }

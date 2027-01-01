@@ -68,11 +68,11 @@ public sealed partial class PeerSession : IPeerSession
     private readonly ConcurrentDictionary<(bool Query, long Id), PendingControl> _control = [];
     // Only admission is serialized with the drain boundary. Cleanup must not
     // block the opposite reader or the next attempt entering the send queue.
-    private readonly ConcurrentDictionary<long, PeerCall> _outgoing = [];
+    private readonly ConcurrentDictionary<long, WireCall> _outgoing = [];
     private int _pendingCalls;
     private long? _peerBoundary;
 
-    private PeerCall? FindCall(bool local, long id)
+    private WireCall? FindCall(bool local, long id)
     {
         return local ? _outgoing.GetValueOrDefault(id) : _inbound?.Find(id);
     }
@@ -193,7 +193,8 @@ public sealed partial class PeerSession : IPeerSession
             catch (Exception error) when (_closed.IsCancellationRequested)
             { System.Diagnostics.Trace.TraceInformation("Peer closed: {0}", error.GetType().Name); }
             foreach (var pending in _control.Values) pending.TrySetCanceled(_closed.Token);
-            PeerCall[] incoming, outgoing;
+            PeerCall[] incoming;
+            WireCall[] outgoing;
             lock (_send)
             {
                 outgoing = [.. _outgoing.Values];
@@ -370,71 +371,78 @@ public sealed partial class PeerSession : IPeerSession
 
     private async Task ReadAsync()
     {
+        Action<PeerFrame>? prefix = _transport is SocketTransportConnection { IsPlainTcp: true }
+            ? DispatchFrame : null;
         while (true)
         {
             var frame = await PeerFrame.ReadAsync(_transport.Input, _maxPayload, _closed.Token,
-                _node.RuntimeContext.Buffers).ConfigureAwait(false);
-            // Even stale replies and requests beyond GoAway return their
-            // initial reference here. An accepted consumer retains its own.
-            using var received = frame.Tail;
-            bool local = frame.Origin == _origin;
-            switch (frame.Kind)
-            {
-                case PeerOp.Bind when !local:
-                    _ = ReplyToInputAsync(frame);
-                    break;
-                case PeerOp.BindAck when local:
-                    CompleteControl(false, frame.Id, frame.Body);
-                    break;
-                case PeerOp.Control:
-                    ReceiveQuery(frame, local);
-                    break;
-                case PeerOp.Request when !local:
-                    lock (_send)
-                    {
-                        if (!CanReceive || frame.Id <= _received) throw PeerFrame.Protocol();
-                        // GoAway already rejects all later IDs, without dispatch.
-                        if (_state == PeerSessionState.Draining) break;
-                        _received = frame.Id;
-                        AcceptCall(frame);
-                    }
-                    break;
-                case PeerOp.Response when local:
-                    FindCall(true, frame.Id)?.Complete(new ReceivedReply(frame.Body, received));
-                    break;
-                case PeerOp.Cancel:
-                    FindCall(local, frame.Id)?.Cancel();
-                    break;
-                case PeerOp.Credit or PeerOp.Item or PeerOp.End:
-                    FindCall(local, frame.Id)?.Receive(frame);
-                    break;
-                case PeerOp.Release when !local:
-                    lock (_bindings)
-                    {
-                        for (var i = 0; i < frame.Body.Length; i += 8)
-                            ReleaseRoute(BinaryPrimitives.ReadUInt64LittleEndian(frame.Body.AsSpan(i)));
-                    }
-                    break;
-                case PeerOp.Invalidate when local:
-                    if (frame.Body.Length != 8) throw PeerFrame.Protocol();
-                    var contract = BinaryPrimitives.ReadInt64LittleEndian(frame.Body);
-                    if (contract != 0) Forget(contract);
-                    _node.SessionsChanged();
-                    Interlocked.Exchange(ref _catalogChanged, new(TaskCreationOptions.RunContinuationsAsynchronously)).TrySetResult();
-                    break;
-                case PeerOp.GoAway when local:
-                    ReceiveGoAway(BinaryPrimitives.ReadInt64LittleEndian(frame.Body));
-                    break;
-                case PeerOp.Drained when local:
-                    if (_peerBoundary == null || !_remoteDrain.TrySetResult()) throw PeerFrame.Protocol();
-                    break;
-                case PeerOp.Ping when !local:
-                    if (frame.Body.Length <= sizeof(long)) ControlSend(new(PeerOp.Pong, Remote, frame.Id, frame.Body));
-                    else _ = ReplyToInputAsync(frame);
-                    break;
-                case PeerOp.Pong when local: break;
-                default: throw PeerFrame.Protocol();
-            }
+                _node.RuntimeContext.Buffers, prefix).ConfigureAwait(false);
+            DispatchFrame(frame);
+        }
+    }
+
+    private void DispatchFrame(PeerFrame frame)
+    {
+        // Even stale replies and requests beyond GoAway return their
+        // initial reference here. An accepted consumer retains its own.
+        using var received = frame.Tail;
+        bool local = frame.Origin == _origin;
+        switch (frame.Kind)
+        {
+            case PeerOp.Bind when !local:
+                _ = ReplyToInputAsync(frame);
+                break;
+            case PeerOp.BindAck when local:
+                CompleteControl(false, frame.Id, frame.Body);
+                break;
+            case PeerOp.Control:
+                ReceiveQuery(frame, local);
+                break;
+            case PeerOp.Request when !local:
+                lock (_send)
+                {
+                    if (!CanReceive || frame.Id <= _received) throw PeerFrame.Protocol();
+                    // GoAway already rejects all later IDs, without dispatch.
+                    if (_state == PeerSessionState.Draining) break;
+                    _received = frame.Id;
+                    AcceptCall(frame);
+                }
+                break;
+            case PeerOp.Response when local:
+                FindCall(true, frame.Id)?.Complete(new ReceivedReply(frame.Body, received));
+                break;
+            case PeerOp.Cancel:
+                FindCall(local, frame.Id)?.Cancel();
+                break;
+            case PeerOp.Credit or PeerOp.Item or PeerOp.End:
+                FindCall(local, frame.Id)?.Receive(frame);
+                break;
+            case PeerOp.Release when !local:
+                lock (_bindings)
+                {
+                    for (var i = 0; i < frame.Body.Length; i += 8)
+                        ReleaseRoute(BinaryPrimitives.ReadUInt64LittleEndian(frame.Body.AsSpan(i)));
+                }
+                break;
+            case PeerOp.Invalidate when local:
+                if (frame.Body.Length != 8) throw PeerFrame.Protocol();
+                var contract = BinaryPrimitives.ReadInt64LittleEndian(frame.Body);
+                if (contract != 0) Forget(contract);
+                _node.SessionsChanged();
+                Interlocked.Exchange(ref _catalogChanged, new(TaskCreationOptions.RunContinuationsAsynchronously)).TrySetResult();
+                break;
+            case PeerOp.GoAway when local:
+                ReceiveGoAway(BinaryPrimitives.ReadInt64LittleEndian(frame.Body));
+                break;
+            case PeerOp.Drained when local:
+                if (_peerBoundary == null || !_remoteDrain.TrySetResult()) throw PeerFrame.Protocol();
+                break;
+            case PeerOp.Ping when !local:
+                if (frame.Body.Length <= sizeof(long)) ControlSend(new(PeerOp.Pong, Remote, frame.Id, frame.Body));
+                else _ = ReplyToInputAsync(frame);
+                break;
+            case PeerOp.Pong when local: break;
+            default: throw PeerFrame.Protocol();
         }
     }
 
@@ -442,7 +450,7 @@ public sealed partial class PeerSession : IPeerSession
     // GoAway needs a snapshot of calls rejected by the remote endpoint.
     private void ReceiveGoAway(long boundary)
     {
-        PeerCall[] rejected;
+        WireCall[] rejected;
         lock (_send)
         {
             if (boundary < 0 || boundary > _sent || _peerBoundary != null) throw PeerFrame.Protocol();

@@ -32,6 +32,15 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
     internal sealed class RequestCompletion<T>() :
         TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously), IWriteCompletion
     {
+        private RequestReceipt _receipt;
+        internal Task RequestFlush => _receipt.RequestFlush;
+        void IWriteCompletion.Flushed(Exception? error) => _receipt.Flushed(error);
+    }
+
+    // Embed this field in the attempt that owns the receipt. Always access
+    // it in place, since the writer and the observer race on the same word.
+    internal struct RequestReceipt
+    {
         // Only the writer publishes a physical outcome. A waiter racing a
         // successful write either installs its own asynchronous source or
         // sees the immutable completed receipt. Failure and withdrawal always
@@ -46,22 +55,22 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
         }
 
         private TaskCompletionSource? _requestFlush;
-        private TaskCompletionSource RequestReceipt()
+        private TaskCompletionSource GetSource()
         {
             if (Volatile.Read(ref _requestFlush) is { } existing) return existing;
             var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             return Interlocked.CompareExchange(ref _requestFlush, pending, null) ?? pending;
         }
 
-        internal Task RequestFlush => RequestReceipt().Task;
+        internal Task RequestFlush => GetSource().Task;
 
-        void IWriteCompletion.Flushed(Exception? error)
+        internal void Flushed(Exception? error)
         {
             if (error == null)
                 Interlocked.CompareExchange(ref _requestFlush, Written, null)?.TrySetResult();
             else if (error is OperationCanceledException cancelled)
-                RequestReceipt().TrySetCanceled(cancelled.CancellationToken);
-            else RequestReceipt().TrySetException(error);
+                GetSource().TrySetCanceled(cancelled.CancellationToken);
+            else GetSource().TrySetException(error);
         }
     }
 
@@ -184,8 +193,8 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
 
     // A request already has a call to hold its physical receipt. For a
     // scalar response the first observer usually arrives after the flush.
-    internal void SendRequest<T>(PeerFrame frame, CancellationToken withdraw, RpcDeadline deadline,
-        RouteSelection selection, IRequestSubmission call, RequestCompletion<T> result)
+    internal void SendRequest(PeerFrame frame, CancellationToken withdraw, RpcDeadline deadline,
+        RouteSelection selection, IRequestSubmission call, IWriteCompletion result)
     {
         if (frame.Kind != PeerOp.Request) throw new ArgumentException("Expected a request.", nameof(frame));
         _ = EnqueueCore(frame, withdraw, deadline, selection, call, null, direct: result);

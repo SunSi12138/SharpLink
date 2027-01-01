@@ -23,11 +23,8 @@ public sealed partial class PeerSession
         internal ReadOnlyMemory<byte> Bytes => Owner == null ? Body : Owner.Bytes;
     }
 
-    private sealed partial class PeerCall : IRpcClientStreamSink, IRpcGeneratedServerBridge, ICallCancellationObserver, IRequestSubmission
+    private sealed partial class PeerCall : WireCall, IRpcClientStreamSink, IRpcGeneratedServerBridge, ICallCancellationObserver
     {
-        private readonly PeerSession _session;
-        private readonly byte _origin;
-        private long _id;
         private readonly RpcMethodDescriptor _method;
         private readonly CompressionSendPolicySnapshot? _policy;
         private readonly DeadlineCancellation _stop;
@@ -45,7 +42,6 @@ public sealed partial class PeerSession
             get { lock (_gate) return _method.ClientStreamCount > _endedInputs; }
         }
         private bool _finished;
-        private bool _outgoing => _origin == _session._origin;
         private bool HasOutput => _method.Kind is RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming;
         private readonly PeerWriter.RequestCompletion<ReceivedReply>? _result;
         internal PeerWriter.RequestCompletion<ReceivedReply> Result => _result ?? throw new InvalidOperationException();
@@ -59,16 +55,12 @@ public sealed partial class PeerSession
                     (_cleanup ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
             }
         }
-        internal CancellationToken Token { get; }
-        internal DeadlineCancellation Cancellation => _stop;
+        internal override DeadlineCancellation Cancellation => _stop;
         internal CancellationToken WaitToken => _stop.WaitToken;
-        private int _submission; // 0 queued, 1 submitted, 2 withdrawn
-        // Attempt telemetry reads this decision directly. Cancellation can
-        // settle the caller before the writer gets as far as encoding a frame.
-        internal bool Submitted => Volatile.Read(ref _submission) == 1;
-        bool IRequestSubmission.TrySubmit() =>
-            !Token.IsCancellationRequested && Interlocked.CompareExchange(ref _submission, 1, 0) == 0;
-        void IRequestSubmission.WriteFailed(Exception error)
+        internal override IWriteCompletion Receipt => Result;
+        internal override Task RequestFlush => Result.RequestFlush;
+        internal override Exception? Failure => Result.Task.Exception?.InnerException;
+        internal override void WriteFailed(Exception error)
         {
             // Unary and client-streaming calls wait directly on the response.
             // The first terminal, including a response before FlushAsync
@@ -77,17 +69,10 @@ public sealed partial class PeerSession
                 _ = Result.Task.Exception;
         }
 
-        internal RpcDeliveryException Disconnected(Exception? cause = null)
-            => new(Interlocked.CompareExchange(ref _submission, 2, 0) == 1, cause);
-        internal bool TimedOut => _stop.TimedOut;
         internal RpcMethodDescriptor Method => _method;
-        internal long Id => _id;
-        // Only the session writer assigns an ID under the admission lock.
-        // The timer may fire before publication but never reads this ID.
-        internal void AssignId(long id)
+        internal override void AssignId(long id)
         {
-            if (!_outgoing || _id != 0 || id <= 0) throw new InvalidOperationException();
-            _id = id;
+            base.AssignId(id);
             // StreamAsync has already been pulled. Only the single pump
             // reaches this point, after checking cancellation and the route,
             // before publishing the call. The independent control frame can
@@ -121,9 +106,10 @@ public sealed partial class PeerSession
 
         internal PeerCall(PeerSession session, byte origin, long id, RpcMethodDescriptor method,
             TimeSpan remaining, CancellationToken token, CompressionSendPolicySnapshot? policy)
+            : base(session, origin, id)
         {
             _policy = policy;
-            (_session, _origin, _id, _method) = (session, origin, id, method);
+            _method = method;
             if (_outgoing) _result = new();
             _stop = new(remaining, session._node.Clock, token, session._closed.Token,
                 separateWait: _outgoing && method.HasClientStreams,
@@ -144,7 +130,7 @@ public sealed partial class PeerSession
                 {
                     // Publish withdrawal before releasing the caller. Prepare
                     // can be suspended in eligibility or a clock callback.
-                    Interlocked.CompareExchange(ref _submission, 2, 0);
+                    WithdrawIfQueued();
                     CancelResult(reason);
                 }
                 // The request may still be flushing. Until ReadStream takes
@@ -160,8 +146,6 @@ public sealed partial class PeerSession
                 lock (_gate) CancelInboundTrace();
         }
 
-        internal void Cancel() => _stop.Stop();
-
         internal void FailUpload(Exception error)
         {
             // A terminal response owns the remaining output and its trailers.
@@ -172,7 +156,7 @@ public sealed partial class PeerSession
             Cancel();
         }
 
-        internal void Fail(Exception error)
+        internal override void Fail(Exception error)
         {
             // A producer or transport failure can win before the response await is
             // reached. Observe the fault here too, without consuming it for awaiters.
@@ -197,7 +181,7 @@ public sealed partial class PeerSession
             if (faulted) _ = Result.Task.Exception;
         }
 
-        internal void Complete(ReceivedReply result)
+        internal override void Complete(ReceivedReply result)
         {
             // A pre-dispatch rejection can arrive before the first upload credit.
             if (_method.Kind == RpcMethodKind.OneWay)
@@ -262,7 +246,7 @@ public sealed partial class PeerSession
             }
         }
 
-        internal void Receive(PeerFrame frame)
+        internal override void Receive(PeerFrame frame)
         {
             if (frame.Body.Length < 2) throw PeerFrame.Protocol();
             var stream = BinaryPrimitives.ReadUInt16LittleEndian(frame.Body);
@@ -333,7 +317,7 @@ public sealed partial class PeerSession
                     foreach (var (_, input) in _streams) Abandon(input);
         }
 
-        internal void Finish()
+        internal override void Finish()
         {
             CloseReaders(null);
             Cancel();
