@@ -77,7 +77,17 @@ internal sealed class DeadlineCancellation : IDisposable
     {
         var prior = Interlocked.Or(ref _state, Disposed);
         if ((prior & Disposed) != 0) return;
-        _timer?.Dispose();
+        // Disposed already excludes late ticks. A custom timer must not strand
+        // the registrations, the outbound call slot or a disconnect waiter.
+        try { _timer?.Dispose(); }
+        catch (Exception error)
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(static name =>
+            {
+                try { System.Diagnostics.Trace.TraceError("RPC deadline timer disposal failed: {0}", name); }
+                catch (Exception) { /* A failing listener cannot interfere with cleanup. */ }
+            }, error.GetType().Name, preferLocal: false);
+        }
         _callerRegistration.Unregister();
         _closedRegistration.Unregister();
         if (prior == 0 || (prior & CallbacksDone) != 0) Release();
