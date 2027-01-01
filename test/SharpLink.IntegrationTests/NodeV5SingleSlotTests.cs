@@ -388,7 +388,13 @@ public sealed partial class NodeV5Tests
             await decoder.Entered.Task.WaitAsync(ct);
             // Let both signals arrive before the item reader resumes. Completion
             // includes the disconnect notification for every outstanding call.
-            if (cancelFirst == true) caller.Cancel();
+            if (cancelFirst == true)
+            {
+                caller.Cancel();
+                // Cancellation alone must end the observer without waiting for
+                // a fault, the decoder or the peer's completion.
+                if (intercept) await CheckResultAsync();
+            }
             peer.Abort();
             await peer.Completion.WaitAsync(ct);
             if (cancelFirst == false) caller.Cancel();
@@ -396,7 +402,7 @@ public sealed partial class NodeV5Tests
             {
                 // The budget must release the observer even while the decoder
                 // owns the buffer and the intercepted MoveNext is still running.
-                await CheckResultAsync();
+                if (cancelFirst == false) await CheckResultAsync();
                 replaced = await client.ReplaceInterceptorsAsync([], outbound: true, cancellationToken: ct);
                 Check(replaced.Retirement.RemainingStreams > 0, "The blocked decoder lost its pipeline.");
             }
