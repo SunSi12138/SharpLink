@@ -27,7 +27,10 @@ public sealed class RpcDeliveryException : SharpLinkException
 
 // The immutable business bytes are serialized once. Only the first attempt
 // may use the reserved header, so a retry never mutates an in-flight frame.
-internal readonly record struct PeerRequest(byte[] Buffer, bool OwnsPrefix = true, PeerPayload? Tail = null, bool Probe = false)
+internal readonly record struct PeerRequest(byte[] Buffer, bool OwnsPrefix = true, PeerPayload? Tail = null, bool Probe = false,
+    // An attempt may outlive the logical scope or only rpc.attempts may be enabled.
+    // Read just the permanent cancellation cause, independent of that scope.
+    DeadlineCancellation? Interceptor = null)
 {
     internal const int Prefix = 18;
     // Request-only bit in the little-endian metadata count. Admission
@@ -380,7 +383,7 @@ public sealed partial class PeerSession
             {
                 progress?.FinishAttempt(failure);
                 attempt?.Complete(failure, submitted: call?.Submitted == true, caller: token, progress: progress,
-                    interceptor: trace?.InterceptorCancellation);
+                    interceptor: request.Interceptor);
                 if (call != null) _ = session.FinishAsync(call, producer, completed);
             }
 
@@ -418,8 +421,8 @@ public sealed partial class PeerSession
         catch (Exception error)
         {
             progress?.FinishAttempt(error);
-            attempt?.Complete(error, caller: token, progress: progress, interceptor: logical?.InterceptorCancellation);
-            if (logical?.InterceptorCancellation != null) logical.Failure?.NextFailed(error);
+            attempt?.Complete(error, caller: token, progress: progress, interceptor: request.Interceptor);
+            if (request.Interceptor != null) logical?.Failure?.NextFailed(error);
             throw;
         }
         var producer = Task.CompletedTask;
@@ -469,11 +472,11 @@ public sealed partial class PeerSession
             failure ??= owner.Failure;
             progress?.FinishAttempt(failure);
             attempt?.Complete(failure, abandoned: failure == null && !completed, submitted: call.Submitted,
-                caller: token, progress: progress, interceptor: logical?.InterceptorCancellation);
-            if (logical?.InterceptorCancellation != null)
+                caller: token, progress: progress, interceptor: request.Interceptor);
+            if (request.Interceptor != null && logical?.Failure is { } failureTrace)
             {
-                if (failure == null) logical.Failure?.Stage(RpcFailureStage.Interceptor);
-                else logical.Failure?.NextFailed(failure);
+                if (failure == null) failureTrace.Stage(RpcFailureStage.Interceptor);
+                else failureTrace.NextFailed(failure);
             }
             _ = FinishAsync(call, producer, completed);
         }
@@ -742,7 +745,8 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
         return _probe?.Limit(deadline) ?? deadline;
     }
 
-    private PeerRequest Serialize<T>(IRpcCodec<T> codec, in T request, bool allowRetention = false)
+    private PeerRequest Serialize<T>(IRpcCodec<T> codec, in T request, bool allowRetention = false,
+        DeadlineCancellation? interceptor = null)
     {
         var pool = RuntimeContext.Buffers;
         var writer = pool.Rent(node.Limits.MaxPayloadBytes);
@@ -753,12 +757,12 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
             if (allowRetention && PeerPayload.ShouldRetain(writer))
             {
                 owner = new(pool, writer);
-                return new([], false, owner, _probe != null);
+                return new([], false, owner, _probe != null, interceptor);
             }
             var bytes = GC.AllocateUninitializedArray<byte>(checked(PeerRequest.Prefix + writer.WrittenCount));
             bytes.AsSpan(0, PeerRequest.Prefix).Clear();
             writer.WrittenSpan.CopyTo(bytes.AsSpan(PeerRequest.Prefix));
-            return new(bytes, Probe: _probe != null);
+            return new(bytes, Probe: _probe != null, Interceptor: interceptor);
         }
         finally { if (owner == null) pool.Return(writer); }
     }

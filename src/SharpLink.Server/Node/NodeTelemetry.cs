@@ -26,9 +26,6 @@ public static class NodeTelemetry
         private readonly string _direction, _kind;
         private string? _role;
         internal RpcFailureTrace? Failure { get; }
-        // Only inspect the permanent first-cause bits. A detached attempt may
-        // report after its logical scope has already published and stopped.
-        internal DeadlineCancellation? InterceptorCancellation { get; set; }
 
         internal Scope(bool inbound, RpcMethodDescriptor method, PeerTransportRole? role, bool attempt, long started,
             RpcFailureTrace? shared)
@@ -81,7 +78,7 @@ public static class NodeTelemetry
         {
             // An attempt observes the budget's token. It can be signalled by
             // the outer timer before the transport's own timer has run.
-            var expired = interceptor?.TimedOut == true && error is OperationCanceledException cancelled &&
+            var expired = _attempt && interceptor?.TimedOut == true && error is OperationCanceledException cancelled &&
                 cancelled.CancellationToken == caller;
             var result = abandoned ? "abandoned" : expired ? "deadline" : error switch
             {
@@ -94,7 +91,7 @@ public static class NodeTelemetry
             };
             Publish(result, _attempt ? 0 : Stopwatch.GetTimestamp(), submitted,
                 error == null || Failure == null ? null : (progress ?? Failure).Capture(error, _attempt, caller, expired,
-                    InterceptorCancellation?.TimedOut == true));
+                    !_attempt && interceptor?.TimedOut == true));
         }
 
         private void Publish(string result, long ended, bool submitted, RpcFailureTrace.Snapshot? failure)

@@ -162,14 +162,14 @@ internal sealed partial class PeerChannel
                     token, pipeline, trace).ConfigureAwait(false);
 
             trace?.Failure?.Stage(RpcFailureStage.Interceptor);
-            budget = new(deadline, Node.Clock, token, trace);
+            budget = new(deadline, Node.Clock, token);
             return await InterceptScalarAsync(method, deadline, request, codec, response, streams, metadata,
                 pipeline, budget, trace).ConfigureAwait(false);
         }
         catch (Exception error) { failure = error; throw; }
         finally
         {
-            trace?.Complete(failure, caller: token);
+            trace?.Complete(failure, caller: token, interceptor: budget?.Cancellation);
             if (budget == null) pipeline.Leave(method.HasClientStreams);
             else budget.Release(pipeline, method.HasClientStreams, module);
         }
@@ -192,7 +192,8 @@ internal sealed partial class PeerChannel
             budget.Check();
             try
             {
-                var pending = SendScalarAsync(method, deadline, value, codec, response, streams, headers, budget.Token, pipeline, trace);
+                var pending = SendScalarAsync(method, deadline, value, codec, response, streams, headers, budget.Token, pipeline, trace,
+                    budget.Cancellation);
                 return trace?.Failure is { } progress && !pending.IsCompletedSuccessfully
                     ? ObserveNextAsync(pending, progress) : pending;
             }
@@ -219,11 +220,11 @@ internal sealed partial class PeerChannel
     private ValueTask<TResponse> SendScalarAsync<TRequest, TResponse, TStreams>(RpcMethodDescriptor method,
         RpcDeadline deadline, TRequest value, IRpcCodec<TRequest> codec, IRpcCodec<TResponse>? response,
         TStreams streams, SharpLinkMetadata? headers, CancellationToken token, NodePipeline pipeline,
-        NodeTelemetry.Scope? trace) where TStreams : struct, IRpcClientStreamWriter
+        NodeTelemetry.Scope? trace, DeadlineCancellation? interceptor = null) where TStreams : struct, IRpcClientStreamWriter
     {
         var inputs = method.HasClientStreams ? new TrackedInputs(streams, pipeline) : null;
         trace?.Failure?.Stage(RpcFailureStage.Encode);
-        var bytes = Serialize(codec, value, allowRetention: response != null);
+        var bytes = Serialize(codec, value, allowRetention: response != null, interceptor: interceptor);
         if (response != null)
             return InvokeAsync(method, deadline, bytes, response, inputs, headers, token, trace);
         return FinishNotification(NotifyAsync(method, deadline, bytes,
@@ -260,7 +261,7 @@ internal sealed partial class PeerChannel
                 if (pipeline.Chain?.AppliesTo(method) == true)
                 {
                     trace?.Failure?.Stage(RpcFailureStage.Interceptor);
-                    budget = new(deadline, Node.Clock, token, trace);
+                    budget = new(deadline, Node.Clock, token);
                     output = InterceptOutputAsync(method, deadline, request, codec, response, streams,
                         metadata, pipeline, trace, owner, budget);
                 }
@@ -293,7 +294,7 @@ internal sealed partial class PeerChannel
             finally
             {
                 failure ??= owner.Failure;
-                trace?.Complete(failure, !completed && failure == null, caller: token);
+                trace?.Complete(failure, !completed && failure == null, caller: token, interceptor: budget?.Cancellation);
                 if (budget == null) pipeline.Leave(true);
                 else budget.Release(pipeline, true, module);
             }
@@ -334,7 +335,7 @@ internal sealed partial class PeerChannel
                 // A stage can invoke next once but enumerate its result twice.
                 // Claim the inner stream before it can select a route or start an upload.
                 trace?.Failure?.Stage(RpcFailureStage.Encode);
-                var source = StreamAsync(method, deadline, Serialize(codec, value), response,
+                var source = StreamAsync(method, deadline, Serialize(codec, value, interceptor: budget.Cancellation), response,
                     method.HasClientStreams ? new TrackedInputs(streams, pipeline) : null, headers, trace, owner, context.CancellationToken);
                 return new(new SingleUseStream<TResponse>(source));
             }
@@ -358,12 +359,13 @@ internal sealed class InterceptorBudget
     private Task? _pending;
     internal CancellationToken Token { get; }
 
-    internal InterceptorBudget(RpcDeadline deadline, TimeProvider clock, CancellationToken caller, NodeTelemetry.Scope? trace = null)
+    internal DeadlineCancellation Cancellation => _stop;
+
+    internal InterceptorBudget(RpcDeadline deadline, TimeProvider clock, CancellationToken caller)
     {
         _deadline = deadline;
         _clock = clock;
         _stop = new(deadline.GetRemaining(clock), clock, caller, separateWait: true);
-        if (trace != null) trace.InterceptorCancellation = _stop;
         Token = _stop.Token;
     }
 
