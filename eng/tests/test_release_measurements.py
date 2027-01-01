@@ -152,6 +152,19 @@ class MeasurementTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate"):
             self.verify()
 
+    def test_pr_rehearses_measurements_with_the_original_libraries_and_symbols(self):
+        workflow = (ENG.parent / ".github/workflows/v5-packages.yml").read_text()
+        producer = workflow.split("\n  packages:\n")[1].split("\n  packaged-quic-windows:")[0]
+        for field in ("id: nuget", "nuget_id: ${{ steps.nuget.outputs.artifact-id }}",
+                      "artifacts/nuget/*.nupkg", "artifacts/nuget/*.snupkg"):
+            self.assertIn(field, producer)
+        job = workflow.split("\n  packaged-node-footprint:\n")[1]
+        for field in ("needs: packages", "artifact-ids: ${{ needs.packages.outputs.nuget_id }}",
+                      "framework: [net10.0, net11.0]", "- name: " + measure["STEP"],
+                      "eng/release_measurements.py artifacts/nuget", "path: artifacts/measurements/*.json"):
+            self.assertIn(field, job)
+        self.assertNotIn("continue-on-error", job)
+
     def test_release_gate_uses_original_artifact_and_blocks_missing_cells(self):
         workflow = (ENG.parent / ".github/workflows/release-gate.yml").read_text()
         job = workflow.split("\n  v5-package-measurements:\n")[1].split("\n  v5-consumers:")[0]
