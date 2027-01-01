@@ -17,7 +17,7 @@ with patch.object(sys, "path", [str(ENG), *sys.path]):
 class CodecTests(unittest.TestCase):
     def transcript(self, peer, child):
         tags = [f"TFM=.NETCoreApp,Version=v{tfm[3:]} OS=Linux arch=X64 schema=1" for tfm in (peer, child)]
-        rows = [f"{name} layout={256 + kind} 00" for name, kind in CODECS["KINDS"].items()]
+        rows = [f"{name} layout={256 + kind} {CODECS['WIRE'][name]}" for name, kind in CODECS["KINDS"].items()]
         return "\n".join(tags + rows)
 
     def test_single_service_uses_generated_body_and_only_jit_group_control_reads_the_graph(self):
@@ -39,6 +39,9 @@ class CodecTests(unittest.TestCase):
             return CODECS["parse"](log, "net11.0", "net10.0", "linux-x64")
 
         self.assertEqual(len(parse(raw)["vectors"]), 23)
+        self.assertEqual(CODECS["KINDS"].keys(), CODECS["WIRE"].keys())
+        with self.assertRaisesRegex(ValueError, "Wire drift in aligned"):
+            parse(raw.replace("0100000007000000", "00"))
         for bad in (raw.replace("v10.0", "v11.0"), raw.replace("v11.0", "v10.0"),
                     raw.replace("X64", "Arm64"), raw.replace("schema=1", "schema=2"),
                     raw.replace("layout=265", "layout=286"), raw[:-1], raw.rsplit("\n", 1)[0],

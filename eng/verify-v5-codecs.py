@@ -31,6 +31,24 @@ KINDS = {
     "bytes-empty": 6, "bytes": 6, "packed-map": 19, "framed-map": 26,
 }
 
+# Reviewed schema-v1 bytes from CodecVectorExchange.cs. Replay must reject
+# uniform drift even if every runtime on both architectures agrees.
+WIRE = {
+    "aligned": "0100000007000000", "aligned-null": "0000000000000000",
+    "fixed": "0107000000", "fixed-null": "0000000000",
+    "optional-absent": "00", "optional-default": "01FFFFFFFF", "optional-empty": "0100000000",
+    "optional-value": "010100000007000000",
+    "uuid": "00112233445566778899AABBCCDDEEFF", "guid": "33221100554477668899AABBCCDDEEFF",
+    "timestamp": "0100000000000000", "datetime": "0100000000000040",
+    "minimum": "00000080", "maximum": "FFFFFF7F",
+    "utf8": "F7FFFFFF0400000041E88CB6F09F8D8E", "utf16": "08000000410036833CD84EDF",
+    "strings": "04040000000000000004000000FFFFFFFF06000000020000004100", "strings-empty": "01",
+    "nested": "0304000000000000000C0000000200000000000080FFFFFF7F",
+    "bytes-empty": "00000000", "bytes": "0300000000FF10",
+    "packed-map": "02000000FEFFFFFF010000004B00000000FEFFFFFF010000006BFCFFFFFF01000000E88CB6",
+    "framed-map": "0306000000020000007A00080000000100000007000000060000000200000061000400000000000000",
+}
+
 
 def publish(root, framework, role, rid, feed, version, env):
     project = root / framework / role
@@ -80,6 +98,8 @@ def parse(log, peer, child, rid):
         if (name not in KINDS or name in rows or layout != f"layout={256 + KINDS[name]}" or
                 not re.fullmatch(r"(?:[0-9A-F]{2})+", wire)):
             raise ValueError(f"Unexpected codec vector: {line}")
+        if wire != WIRE[name]:
+            raise ValueError(f"Wire drift in {name}: {wire}")
         rows[name] = dict(layout=int(layout[7:]), wire=wire)
     if rows.keys() != KINDS.keys():
         raise ValueError(f"Missing codec vectors: {sorted(KINDS.keys() - rows.keys())}")

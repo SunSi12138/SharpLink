@@ -25,7 +25,7 @@ def codec_fixture(rid):
 
     results = [dict(status="passed", peerFramework=a, childFramework=b, staticRuntime=mode,
                     peer=tag(a), child=tag(b),
-                    vectors={key: dict(layout=256 + kind, wire="00") for key, kind in codecs["KINDS"].items()})
+                    vectors={key: dict(layout=256 + kind, wire=codecs["WIRE"][key]) for key, kind in codecs["KINDS"].items()})
                for a, b, mode in product(targets, targets, modes)]
     names = ("DoubleAsync", "SumAsync", "FollowAsync", "SplitAsync", "IdentifyAsync", "MergeAsync", "NotifyAsync")
     signature = "1\n" + "".join(f"{name} {i} 123\n" for i, name in enumerate(names))
@@ -116,7 +116,16 @@ class ReleaseInteropTests(unittest.TestCase):
                     check()
             with patch.dict(jobs[0]["steps"][0], conclusion="skipped"), self.assertRaises(ValueError):
                 check()
-            for row in first["results"]:
-                row["vectors"]["aligned"]["wire"] = "DD"
+            for platform in gate["RIDS"]:
+                data = cells[folder / platform / "codecs.json"]
+                for row in data["results"]:
+                    row["vectors"]["aligned"]["wire"] = "00"
+            with self.assertRaisesRegex(ValueError, "Wire drift"):
+                check()
+            for platform, rid in gate["RIDS"].items():
+                data = cells[folder / platform / "codecs.json"]
+                data["results"] = codec_fixture(rid)["results"]
+            for target in targets:
+                first["projections"][target] = first["projections"][target].replace("123", "124")
             with self.assertRaisesRegex(ValueError, "cross-architecture"):
                 check()
