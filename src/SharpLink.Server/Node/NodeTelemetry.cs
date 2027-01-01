@@ -25,7 +25,6 @@ public static class NodeTelemetry
         private readonly bool _attempt;
         private readonly string _direction, _kind;
         private string? _role;
-        private volatile bool _submitted;
 
         internal Scope(bool inbound, RpcMethodDescriptor method, PeerTransportRole? role, bool attempt, long started)
         {
@@ -49,8 +48,6 @@ public static class NodeTelemetry
             _activity?.SetTag("transport.role", _role);
         }
 
-        internal void Submitted() => _submitted = true;
-
         internal Task? CancellationReport { get; private set; }
 
         // The session reader owns remote cancellation. Capture the terminal
@@ -61,10 +58,10 @@ public static class NodeTelemetry
         private async Task PublishCancellationAsync(bool disconnected, long ended)
         {
             await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
-            Publish(disconnected ? "unavailable" : "cancelled", ended);
+            Publish(disconnected ? "unavailable" : "cancelled", ended, false);
         }
 
-        internal void Complete(Exception? error = null, bool abandoned = false)
+        internal void Complete(Exception? error = null, bool abandoned = false, bool submitted = false)
         {
             var result = abandoned ? "abandoned" : error switch
             {
@@ -75,10 +72,10 @@ public static class NodeTelemetry
                 SharpLinkException { Code: SharpLinkErrorCode.Unavailable } => "unavailable",
                 _ => "error"
             };
-            Publish(result, _attempt ? 0 : Stopwatch.GetTimestamp());
+            Publish(result, _attempt ? 0 : Stopwatch.GetTimestamp(), submitted);
         }
 
-        private void Publish(string result, long ended)
+        private void Publish(string result, long ended, bool submitted)
         {
             try
             {
@@ -93,7 +90,7 @@ public static class NodeTelemetry
                 if (_role != null) tags.Add("transport.role", _role);
                 if (_attempt)
                 {
-                    var stage = _submitted ? "submitted" : "unsent";
+                    var stage = submitted ? "submitted" : "unsent";
                     _activity?.SetTag("rpc.stage", stage);
                     tags.Add("rpc.stage", stage);
                     Attempts.Add(1, tags);

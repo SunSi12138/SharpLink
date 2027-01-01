@@ -110,7 +110,6 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
         internal CancellationToken Withdraw;
         internal RpcDeadline? Deadline;
         internal RouteSelection? Selection;
-        internal NodeTelemetry.Scope? Attempt;
         internal IRequestSubmission? Submission;
 
         internal void Reset()
@@ -122,7 +121,6 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
             Withdraw = default;
             Deadline = null;
             Selection = null;
-            Attempt = null;
             Submission = null;
         }
 
@@ -179,18 +177,18 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
         SharpLinkErrorDetails.ResourceExhausted.SendQueueCapacity, "Frame exceeds available send capacity.");
 
     internal Task Send(PeerFrame frame, CancellationToken withdraw = default, RpcDeadline? deadline = null,
-        RouteSelection? selection = null, NodeTelemetry.Scope? attempt = null, IRequestSubmission? submission = null)
+        RouteSelection? selection = null, IRequestSubmission? submission = null)
     {
-        return Enqueue(frame, withdraw, deadline, selection, attempt, submission, null);
+        return Enqueue(frame, withdraw, deadline, selection, submission, null);
     }
 
     // A request already has a call to hold its physical receipt. For a
     // scalar response the first observer usually arrives after the flush.
     internal void SendRequest<T>(PeerFrame frame, CancellationToken withdraw, RpcDeadline deadline,
-        RouteSelection selection, NodeTelemetry.Scope? attempt, IRequestSubmission call, RequestCompletion<T> result)
+        RouteSelection selection, IRequestSubmission call, RequestCompletion<T> result)
     {
         if (frame.Kind != PeerOp.Request) throw new ArgumentException("Expected a request.", nameof(frame));
-        _ = EnqueueCore(frame, withdraw, deadline, selection, attempt, call, null, direct: result);
+        _ = EnqueueCore(frame, withdraw, deadline, selection, call, null, direct: result);
     }
 
     // No withdrawal, deferred encoding, or submission callback for replies.
@@ -198,7 +196,7 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
     internal void SendResponse(PeerFrame frame, IWriteCompletion reply)
     {
         if (frame.Kind != PeerOp.Response) throw new ArgumentException("Expected a reply.", nameof(frame));
-        _ = EnqueueCore(frame, default, null, null, null, null, null, direct: reply);
+        _ = EnqueueCore(frame, default, null, null, null, null, direct: reply);
     }
 
     // A successful result can still turn into a capacity failure. Reserve
@@ -229,7 +227,7 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
             if (wake) _ready.Signal();
             throw;
         }
-        return Enqueue(frame, default, null, null, null, null, null, reserved: true);
+        return Enqueue(frame, default, null, null, null, null, reserved: true);
     }
 
     internal Task SendWhenReady(PeerOp kind, byte origin, long id, int bodySize, Func<byte[]> encode,
@@ -238,7 +236,7 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
         var header = new PeerFrame(kind, origin, id, []);
         if (header.Lane > 1) throw new ArgumentException("Only controls and replies may wait.", nameof(kind));
         if (bodySize < 0 || bodySize > MaxBodySize(kind)) throw Capacity();
-        return Enqueue(header, withdraw, null, null, null, null, null, new Deferred(header.Size + bodySize, encode));
+        return Enqueue(header, withdraw, null, null, null, null, new Deferred(header.Size + bodySize, encode));
     }
 
     internal Task SendControl(PeerFrame frame, CancellationToken withdraw = default)
@@ -246,7 +244,7 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
         if (frame.Kind is not (PeerOp.Cancel or PeerOp.Credit or PeerOp.GoAway or PeerOp.Drained or
             PeerOp.Invalidate or PeerOp.Pong) || frame.Tail != null || frame.Body.Length > sizeof(long))
             throw new ArgumentException("Expected a fixed-size control.", nameof(frame));
-        return Enqueue(frame, withdraw, null, null, null, null, null, canDefer: true);
+        return Enqueue(frame, withdraw, null, null, null, null, canDefer: true);
     }
 
     internal Task SendError(byte origin, long id, Exception error, bool admission = false,
@@ -256,7 +254,7 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
             throw new ArgumentException("Expected a result message.", nameof(kind));
         var status = admission ? PeerFrame.AdmissionResult(error) : PeerFrame.Result(error);
         if (kind == PeerOp.Control) status = PeerSession.Envelope(operation, status);
-        return Enqueue(new(kind, origin, id, status), default, null, null, null, null, null, canDefer: true);
+        return Enqueue(new(kind, origin, id, status), default, null, null, null, null, canDefer: true);
     }
 
     // Retain only the protocol fields, never an exception, buffer or lease.
@@ -295,16 +293,16 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
     {
         if (frame.Kind is not (PeerOp.Item or PeerOp.End))
             throw new ArgumentException("Expected a stream item or end.", nameof(frame));
-        _ = Enqueue(frame, withdraw, null, null, null, null, window);
+        _ = Enqueue(frame, withdraw, null, null, null, window);
     }
 
     private Task Enqueue(PeerFrame frame, CancellationToken withdraw, RpcDeadline? deadline, RouteSelection? selection,
-        NodeTelemetry.Scope? attempt, IRequestSubmission? submission, ItemWindow? window, Deferred? deferred = null,
+        IRequestSubmission? submission, ItemWindow? window, Deferred? deferred = null,
         bool canDefer = false, bool reserved = false)
-        => EnqueueCore(frame, withdraw, deadline, selection, attempt, submission, window, deferred, canDefer, reserved)!;
+        => EnqueueCore(frame, withdraw, deadline, selection, submission, window, deferred, canDefer, reserved)!;
 
     private Task? EnqueueCore(PeerFrame frame, CancellationToken withdraw, RpcDeadline? deadline, RouteSelection? selection,
-        NodeTelemetry.Scope? attempt, IRequestSubmission? submission, ItemWindow? window, Deferred? deferred = null,
+        IRequestSubmission? submission, ItemWindow? window, Deferred? deferred = null,
         bool canDefer = false, bool reserved = false, IWriteCompletion? direct = null)
     {
         bool wake;
@@ -337,7 +335,6 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
             work.Withdraw = withdraw;
             work.Deadline = deadline;
             work.Selection = selection;
-            work.Attempt = attempt;
             work.Submission = submission;
             receipt = completion?.Task;
             if (wait)
@@ -553,7 +550,6 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
                         batch[count++] = work;
                         bytes += work.Size;
                         if (frame.Lane != 0) _served[frame.Lane] += frame.Size;
-                        work.Attempt?.Submitted();
                         if (frame.Size > BatchBytes && frame.Tail != null)
                         {
                             frame.WritePrefix(output);

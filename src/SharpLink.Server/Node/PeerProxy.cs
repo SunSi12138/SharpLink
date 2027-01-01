@@ -121,8 +121,7 @@ public sealed partial class PeerSession
         => new PeerChannel(_node, Snapshot, new(entry.ContractId, entry.AssemblyHash, methods.ToArray()), null);
 
     private PeerCall OpenCall(RouteSelection routes, RpcMethodDescriptor method, PeerRequest request,
-        SharpLinkMetadata? metadata, RpcDeadline deadline, CancellationToken token, NodeTelemetry.Scope? attempt,
-        int? outputWidth = null)
+        SharpLinkMetadata? metadata, RpcDeadline deadline, CancellationToken token, int? outputWidth = null)
     {
         if (!routes.Binding.Routes.TryGetValue(method.MethodId, out var route))
             throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "The method is outside the permitted view.");
@@ -170,7 +169,7 @@ public sealed partial class PeerSession
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Pending call capacity exhausted.");
             if (outputWidth is int width) call.PrepareOutput(width);
             if (method.HasClientStreams) call.ProducerLease = _node.HoldProducer();
-            _writer.SendRequest(new(PeerOp.Request, _origin, 0, payload, tail), call.Token, deadline, routes, attempt, call, call.Result);
+            _writer.SendRequest(new(PeerOp.Request, _origin, 0, payload, tail), call.Token, deadline, routes, call, call.Result);
             return call;
         }
         catch
@@ -333,7 +332,7 @@ public sealed partial class PeerSession
             DecodedPayload decoded = default;
             try
             {
-                call = session.OpenCall(routes, method, request, metadata, deadline, token, attempt);
+                call = session.OpenCall(routes, method, request, metadata, deadline, token);
                 if (method.Kind == RpcMethodKind.OneWay)
                 {
                     await call.Result.RequestFlush.WaitAsync(call.Token).ConfigureAwait(false);
@@ -368,7 +367,7 @@ public sealed partial class PeerSession
             }
             finally
             {
-                attempt?.Complete(failure);
+                attempt?.Complete(failure, submitted: call?.Submitted == true);
                 if (call != null) _ = session.FinishAsync(call, producer, completed,
                     unary: method.Kind == RpcMethodKind.Unary && !method.HasClientStreams);
             }
@@ -390,7 +389,7 @@ public sealed partial class PeerSession
         PeerCall call;
         try
         {
-            call = OpenCall(routes, method, request, metadata, deadline, token, attempt,
+            call = OpenCall(routes, method, request, metadata, deadline, token,
                 PeerCall.ItemWidth(this, codec));
         }
         catch (Exception error) { attempt?.Complete(error); throw; }
@@ -436,7 +435,7 @@ public sealed partial class PeerSession
         finally
         {
             failure ??= owner.Failure;
-            attempt?.Complete(failure, abandoned: failure == null && !completed);
+            attempt?.Complete(failure, abandoned: failure == null && !completed, submitted: call.Submitted);
             _ = FinishAsync(call, producer, completed);
         }
     }

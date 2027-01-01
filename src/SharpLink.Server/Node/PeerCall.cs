@@ -63,6 +63,9 @@ public sealed partial class PeerSession
         internal DeadlineCancellation Cancellation => _stop;
         internal CancellationToken WaitToken => _stop.WaitToken;
         private int _submission; // 0 queued, 1 submitted, 2 withdrawn
+        // Attempt telemetry reads this decision directly. Cancellation can
+        // settle the caller before the writer gets as far as encoding a frame.
+        internal bool Submitted => Volatile.Read(ref _submission) == 1;
         bool IRequestSubmission.TrySubmit() =>
             !Token.IsCancellationRequested && Interlocked.CompareExchange(ref _submission, 1, 0) == 0;
         void IRequestSubmission.WriteFailed(Exception error)

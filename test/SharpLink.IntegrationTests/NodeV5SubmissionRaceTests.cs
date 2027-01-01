@@ -1,4 +1,6 @@
 using System.Buffers;
+using System.Collections.Concurrent;
+using System.Diagnostics.Metrics;
 using System.IO.Pipelines;
 using SharpLink.UnitTests.Runtime;
 
@@ -28,6 +30,7 @@ public sealed partial class NodeV5Tests
     }
 
     [Test]
+    [NotInParallel]
     public async Task CancellationBeforeFinalSubmissionDoesNotWriteTheRequest()
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -48,6 +51,22 @@ public sealed partial class NodeV5Tests
         await wire.GrantAsync(0, 1, contract, 0x1000001);
         await preparing.WaitAsync(ct);
 
+        var attempts = new ConcurrentQueue<string>();
+        using var meter = new MeterListener
+        {
+            InstrumentPublished = static (instrument, owner) =>
+            {
+                if (instrument.Meter.Name == "SharpLink" && instrument.Name == "rpc.attempts")
+                    owner.EnableMeasurementEvents(instrument);
+            }
+        };
+        meter.SetMeasurementEventCallback<long>((_, value, tags, _) =>
+        {
+            var fields = tags.ToArray().ToDictionary(pair => pair.Key, pair => pair.Value);
+            attempts.Enqueue($"{value}/{fields["rpc.stage"]}/{fields["rpc.outcome"]}");
+        });
+        meter.Start();
+
         // Keep the pump occupied while the caller queues a prepared request.
         await wire.WriteAsync(14, 1, 1, [41]);
         var first = await outgoing.Reader.ReadAtLeastAsync(17, ct);
@@ -60,6 +79,7 @@ public sealed partial class NodeV5Tests
             await caller.CancelAsync();
             await ExpectAsync<OperationCanceledException>(() => cancelled.WaitAsync(ct),
                 error => error.CancellationToken == caller.Token);
+            Check(attempts.SequenceEqual(["1/unsent/cancelled"]), "Cancellation was not recorded at withdrawal.");
             await wire.WriteAsync(14, 1, 2, [42]);
         }
         finally { clock.Resume(); }
@@ -74,6 +94,8 @@ public sealed partial class NodeV5Tests
         next.End(I32(41));
         await wire.WriteAsync(5, 0, 1, [.. new byte[8], .. I32(42)]);
         Check(await accepted.WaitAsync(ct) == 42 && peer.IsActive, "A withdrawal broke the next request.");
+        Check(attempts.SequenceEqual(["1/unsent/cancelled", "1/submitted/ok"]),
+            "Writer resumption changed or duplicated the withdrawn attempt.");
     }
 
     [Test]
