@@ -54,10 +54,13 @@ public partial class RpcGenerator
             foreach (var attribute in assembly.GetAttributes())
             {
                 var attributeName = attribute.AttributeClass?.ToDisplayString();
+                // When a 4.x reference is rebound to 5.x Abstractions, Roslyn resolves
+                // the attribute type but not its removed five-argument constructor.
+                // ConstructorArguments is empty in that case, including the API number.
                 if (attributeName == LegacyAssemblyManifestAttributeMetadataName ||
                     attributeName == GeneratedAssemblyManifestAttributeMetadataName &&
-                    attribute.ConstructorArguments.Length >= 2 &&
-                    attribute.ConstructorArguments[1].Value is 6)
+                    (attribute.AttributeConstructor is null ||
+                     attribute.ConstructorArguments.Length >= 2 && attribute.ConstructorArguments[1].Value is 6))
                 {
                     legacy.Add(assembly.Identity.ToString());
                     continue;
