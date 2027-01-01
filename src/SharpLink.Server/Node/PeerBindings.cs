@@ -113,9 +113,12 @@ public sealed partial class PeerSession
             var view = new ContractView(contract.ContractId, default, contract.Methods);
             verified[i] = await RequireBindingAsync(view, token).ConfigureAwait(false);
         }
+        var now = _node.SampleExpiryClock(this);
         lock (_bindings)
         {
-            if (!IsActive || verified.Any(binding => binding.Retired)) throw Unavailable();
+            token.ThrowIfCancellationRequested();
+            if (_node.State != NodeState.Running || !IsActiveAt(now) || verified.Any(binding => binding.Retired))
+                throw Unavailable();
             return this;
         }
     }
@@ -152,9 +155,12 @@ public sealed partial class PeerSession
     {
         var bytes = contract.Encode();
         var key = (contract.Id, Convert.ToBase64String(bytes));
+        var now = _node.SampleExpiryClock(this);
+        TaskCompletionSource? start = null;
+        Task<BoundRoutes> ready;
         lock (_bindings)
         {
-            if (!IsActive) throw Unavailable();
+            if (_node.State != NodeState.Running || !IsActiveAt(now)) throw Unavailable();
             if (!CanInvoke) throw new SharpLinkException(SharpLinkErrorCode.Unimplemented, "The peer disabled inbound calls.");
             if (_prepared.TryGetValue(key, out var pending) && !pending.Ready.IsFaulted && !pending.Ready.IsCanceled)
                 return pending.Ready;
@@ -169,15 +175,21 @@ public sealed partial class PeerSession
             // Publish a stable view even while the acknowledgement is in flight.
             // Retirement can then happen before any waiter observes a grant.
             var view = new BoundRoutes(this, []);
-            var ready = BindCoreAsync(view);
+            // ExchangeAsync can synchronously enter an application clock, including
+            // CreateTimer on a non-expiring session. Publish one shared task first.
+            if (!ReferenceEquals(_node.Clock, TimeProvider.System)) start = new();
+            ready = BindCoreAsync(view, start?.Task);
             _prepared[key] = (view, ready);
-            return ready;
         }
+        start?.SetResult();
+        return ready;
 
-        async Task<BoundRoutes> BindCoreAsync(BoundRoutes binding)
+        async Task<BoundRoutes> BindCoreAsync(BoundRoutes binding, Task? begin)
         {
+            if (begin != null) await begin.ConfigureAwait(false);
             var response = await ExchangeAsync(false, bytes, _closed.Token).ConfigureAwait(false);
-            if (!IsActive) throw Unavailable();
+            var sampled = _node.SampleExpiryClock(this);
+            if (_node.State != NodeState.Running || !IsActiveAt(sampled)) throw Unavailable();
             ReadBinding(contract, response, binding);
             // Schema channels bind an exact, already projected discovery view.
             // Generated proxies can still use a partially authorized interface.

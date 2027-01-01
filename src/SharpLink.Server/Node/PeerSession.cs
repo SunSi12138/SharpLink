@@ -523,12 +523,16 @@ public sealed partial class PeerSession : IPeerSession
     {
         token.ThrowIfCancellationRequested();
         using var control = BeginControl(outgoingQuery: query);
-        if (!IsActive) throw Unavailable();
+        if (_state != PeerSessionState.Active || _closed.IsCancellationRequested) throw Unavailable();
+        // Timer setup can reenter drain or throw. Recheck after both application
+        // callbacks, before allocating a transaction or registering a waiter.
+        using var timeout = new CancellationTokenSource(_node.Limits.HandshakeTimeout, _node.Clock);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, _closed.Token, timeout.Token);
+        var now = _node.SampleExpiryClock(this);
+        if (_node.State != NodeState.Running || !IsActiveAt(now)) throw Unavailable();
         var id = Interlocked.Increment(ref _transaction);
         var promise = new PendingControl(query ? BinaryPrimitives.ReadUInt16LittleEndian(body) : (ushort)0);
         if (!_control.TryAdd((query, id), promise)) throw PeerFrame.Protocol();
-        using var timeout = new CancellationTokenSource(_node.Limits.HandshakeTimeout, _node.Clock);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, _closed.Token, timeout.Token);
         try
         {
             linked.Token.ThrowIfCancellationRequested();

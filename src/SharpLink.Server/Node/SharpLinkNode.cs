@@ -316,7 +316,7 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
 
     // A custom clock can stop the node or change a registration. Read it
     // before taking _gate. A null sample leaves system time to the locked check.
-    private DateTimeOffset? SampleExpiryClock(PeerSession session)
+    internal DateTimeOffset? SampleExpiryClock(PeerSession session)
         => SampleExpiryClock(session.Authentication);
 
     private DateTimeOffset? SampleExpiryClock(SharpLinkAuthenticationContext? auth)
