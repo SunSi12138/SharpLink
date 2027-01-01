@@ -2,6 +2,12 @@ namespace SharpLink.Generator;
 
 public partial class RpcGenerator
 {
+    private static string DtoWriteValue(DtoMemberAnalysisModel member)
+    {
+        var value = $"value.{EscapeIdentifier(member.Identifier)}";
+        return member.GuardNull ? $"__ForWrite_{member.FieldId}({value})" : value;
+    }
+
     private static void AppendDtoSerializeMethod(
         StringBuilder sb,
         DtoCodecAnalysisModel model,
@@ -110,7 +116,7 @@ public partial class RpcGenerator
         string indent)
     {
         var value = cachedMemberIndex < 0
-            ? $"value.{EscapeIdentifier(member.Identifier)}"
+            ? DtoWriteValue(member)
             : member.Kind switch
             {
                 GeneratedMemberKind.String => $"__string_{cachedMemberIndex}",
@@ -177,7 +183,7 @@ public partial class RpcGenerator
         for (var memberIndex = 0; memberIndex < model.Members.Length; memberIndex++)
         {
             var member = model.Members[memberIndex];
-            var value = $"value.{EscapeIdentifier(member.Identifier)}";
+            var value = DtoWriteValue(member);
             if (member.Kind == GeneratedMemberKind.String)
             {
                 sb.AppendLine($"        var __string_{memberIndex} = {value};");

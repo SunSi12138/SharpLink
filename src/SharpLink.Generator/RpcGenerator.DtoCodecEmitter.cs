@@ -82,6 +82,18 @@ public partial class RpcGenerator
                     item.slot, BindingType(item.member), item.member.TypeName)).ToArray(), dto: true);
         sb.AppendLine("    public bool CanExactSize => __canExactSize;");
         sb.AppendLine();
+        foreach (var member in model.Members.Where(static member => member.GuardNull))
+        {
+            var initial = member.Required ? " = SharpLinkErrorCode.InvalidArgument" : "";
+            sb.AppendLine($"    private readonly SharpLinkErrorCode? __nullError_{member.FieldId}{initial};");
+            sb.AppendLine($"    private {member.TypeName} __ForWrite_{member.FieldId}({member.TypeName} item)");
+            sb.AppendLine("    {");
+            sb.AppendLine($"        if (item is null && __nullError_{member.FieldId} is {{ }} error)");
+            sb.AppendLine($"            throw new SharpLinkException(error, \"RPC member '{EscapeString(member.Name)}' cannot be null.\");");
+            sb.AppendLine("        return item!;");
+            sb.AppendLine("    }");
+            sb.AppendLine();
+        }
         AppendDtoSerializeMethod(sb, model, complexIndexes, hasDirectString, hasComplex);
         sb.AppendLine();
         AppendDtoEncodedSizeMethod(sb, model, complexIndexes);

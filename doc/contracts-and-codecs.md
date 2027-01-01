@@ -98,6 +98,8 @@ DTO 演进规则：
 
 - 字段 id 是 wire identity；发布后不要重用或改变含义。
 - 带标签的原生 DTO 解码器能跳过未知字段。新增可选字段仍可能改变 `CodecHash`，发布前要验证实际方法签名能否绑定。
+- `[RpcRequired]` 和 C# `required` 要求带标签的字段出现。可空注解决定出现时能否显式为 `null`。例如必填的 `string?` 可以传 `null`，可选的 `string` 在原生解码时允许缺席，但 RPC 传入该字段时必须提供字符串，空串也有效。
+- 生成的代理和服务存根按契约使用点检查字段。直接通过 `GetCodec<T>()` 获取的 CLR 编解码器没有调用位置，仍会拒绝必填非空字段的空值，但不会替可选字段推断泛型实参的可空性。解释器和 Emit 的当前输入格式要求提供完整字段列表。
 - required、nullable、wire type 或嵌套 schema 变化可能不兼容。
 - 可空引用注解保留在相应的参数、响应和 DTO 成员上。例如 `Dictionary<string, string?>?` 允许字典本身和其中的值为空。它和 `Dictionary<string, string>` 使用同一个 CLR 类型的 Codec 注册。
 - 使用空集合时按内容判断，不要依赖每次解码都创建新数组。详见[生成的空集合解码](generated-empty-collections.md)。

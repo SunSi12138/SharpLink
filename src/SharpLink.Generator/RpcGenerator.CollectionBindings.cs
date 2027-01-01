@@ -3,7 +3,7 @@ namespace SharpLink.Generator;
 // A codec is registered once per CLR type. An edge into that codec can carry a
 // different annotation at every level, including through a generic DTO.
 internal sealed record CollectionBinding(
-    string DisplayType, bool RejectNull, EquatableArray<string> Children);
+    string DisplayType, bool RejectNull, EquatableArray<string> Children, EquatableArray<uint> NonNullFields);
 
 public partial class RpcGenerator
 {
@@ -21,7 +21,7 @@ public partial class RpcGenerator
                     GeneratedCodecKind.ReadOnlyMemory or GeneratedCodecKind.ImmutableArray or GeneratedCodecKind.Nullable)
                 .GroupBy(static c => c.TypeName, StringComparer.Ordinal)
                 .ToDictionary(static group => group.Key, static group => group.First(), StringComparer.Ordinal);
-            if (!codecs.Values.Any(static c => c.Kind != GeneratedCodecKind.Dto))
+            if (codecs.Count == 0)
                 return (global, contract);
 
             var uses = new Dictionary<string, SortedDictionary<string, CollectionBinding>>(StringComparer.Ordinal);
@@ -31,7 +31,7 @@ public partial class RpcGenerator
 
             // Do not add dispatch or checks to graphs with only value types or
             // exclusively nullable elements. Include all uses of each affected codec.
-            var affected = new HashSet<string>(uses.Where(static pair => pair.Value.Values.Any(static u => u.RejectNull))
+            var affected = new HashSet<string>(uses.Where(static pair => pair.Value.Values.Any(static u => u.RejectNull || u.NonNullFields.Length != 0))
                 .Select(static pair => pair.Key), StringComparer.Ordinal);
             ExpandAffected();
             return (Bind(global), Bind(contract));
@@ -61,6 +61,7 @@ public partial class RpcGenerator
                     return display;
                 var children = ImmutableArray.CreateBuilder<string>();
                 var rejectNull = false;
+                var nonNullFields = ImmutableArray.CreateBuilder<uint>();
                 if (TryGetCollection(type, out _, out var element, out var key, out var value))
                 {
                     if (key is not null)
@@ -75,14 +76,18 @@ public partial class RpcGenerator
                     {
                         // A contract policy can promote a scalar to a child codec.
                         // Use its position in the full, field-ID ordered DTO.
-                        children.Add(member.Kind == GeneratedMemberKind.Complex
-                            ? VisitUse(GetMemberType(named.GetMembers(member.Name).First()))
-                            : string.Empty);
+                        var symbol = SharpPackSidecarAnalysis.FindMember(named, member.Name)!;
+                        var memberType = GetMemberType(symbol);
+                        // Required rejection belongs to the CLR codec. Optional fields
+                        // inherit their policy from the closed use (Box<string> vs Box<string?>).
+                        if (member.Required ? member.NonNullableReference : IsNonNullableReference(symbol, memberType))
+                            nonNullFields.Add(member.FieldId);
+                        children.Add(member.Kind == GeneratedMemberKind.Complex ? VisitUse(memberType) : string.Empty);
                     }
                 }
                 if (!uses.TryGetValue(codec.TypeName, out var entries))
                     uses.Add(codec.TypeName, entries = new(StringComparer.Ordinal));
-                entries.Add(display, new CollectionBinding(display, rejectNull, children.ToImmutable()));
+                entries.Add(display, new CollectionBinding(display, rejectNull, children.ToImmutable(), nonNullFields.ToImmutable()));
                 return display;
             }
         }
@@ -127,6 +132,11 @@ public partial class RpcGenerator
             sb.AppendLine($"        __nullError = binding is {string.Join(" or ", strict)} ? error : null;");
         if (dto)
         {
+            foreach (var field in uses.SelectMany(static use => use.NonNullFields).Distinct())
+            {
+                var bindings = Enumerable.Range(0, uses.Length).Where(i => uses[i].NonNullFields.Contains(field));
+                sb.AppendLine($"        __nullError_{field} = binding is {string.Join(" or ", bindings)} ? error : null;");
+            }
             sb.AppendLine("        __snapshotPool = source.__snapshotPool;");
             sb.AppendLine("        __canExactSize = source.__canExactSize;");
         }

@@ -46,7 +46,7 @@ public partial class RpcGenerator
         {
             sb.AppendLine($"        if (!seen_{member.Identifier})");
             sb.AppendLine($"            throw RpcGeneratedCodecWire.DataLoss(\"Missing required RPC member '{EscapeString(member.Name)}'.\");");
-            if (member.NonNullableReference)
+            if (member.GuardNull)
             {
                 sb.AppendLine($"        if (local_{member.Identifier} is null)");
                 sb.AppendLine($"            throw RpcGeneratedCodecWire.DataLoss(\"Required RPC member '{EscapeString(member.Name)}' cannot be null.\");");
@@ -121,6 +121,11 @@ public partial class RpcGenerator
                 sb.AppendLine("                    RpcGeneratedCodecWire.EnsureWireType(wireType, RpcGeneratedWireType.LengthDelimited);");
                 sb.AppendLine($"                    local_{member.Identifier} = __codec_{index}.Deserialize(RpcGeneratedCodecWire.ReadLengthDelimited(ref reader), ref budget)!;");
                 break;
+        }
+        if (member.GuardNull && !member.Required)
+        {
+            sb.AppendLine($"                    if (__nullError_{member.FieldId}.HasValue && local_{member.Identifier} is null)");
+            sb.AppendLine($"                        throw RpcGeneratedCodecWire.DataLoss(\"RPC member '{EscapeString(member.Name)}' cannot be null.\");");
         }
         sb.AppendLine("                    break;");
     }
