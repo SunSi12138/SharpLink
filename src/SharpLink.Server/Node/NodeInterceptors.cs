@@ -161,6 +161,7 @@ internal sealed partial class PeerChannel
                 return await SendScalarAsync(method, deadline, request, codec, response, streams, metadata,
                     token, pipeline, trace).ConfigureAwait(false);
 
+            trace?.Failure?.Stage(RpcFailureStage.Interceptor);
             budget = new(deadline, Node.Clock, token);
             return await InterceptScalarAsync(method, deadline, request, codec, response, streams, metadata,
                 pipeline, budget, trace).ConfigureAwait(false);
@@ -168,7 +169,7 @@ internal sealed partial class PeerChannel
         catch (Exception error) { failure = error; throw; }
         finally
         {
-            trace?.Complete(failure);
+            trace?.Complete(failure, caller: token);
             if (budget == null) pipeline.Leave(method.HasClientStreams);
             else budget.Release(pipeline, method.HasClientStreams, module);
         }
@@ -199,6 +200,7 @@ internal sealed partial class PeerChannel
         NodeTelemetry.Scope? trace) where TStreams : struct, IRpcClientStreamWriter
     {
         var inputs = method.HasClientStreams ? new TrackedInputs(streams, pipeline) : null;
+        trace?.Failure?.Stage(RpcFailureStage.Encode);
         var bytes = Serialize(codec, value, allowRetention: response != null);
         if (response != null)
             return InvokeAsync(method, deadline, bytes, response, inputs, headers, token, trace);
@@ -235,6 +237,7 @@ internal sealed partial class PeerChannel
                 IAsyncEnumerable<TResponse> output;
                 if (pipeline.Chain?.AppliesTo(method) == true)
                 {
+                    trace?.Failure?.Stage(RpcFailureStage.Interceptor);
                     budget = new(deadline, Node.Clock, token);
                     output = InterceptOutputAsync(method, deadline, request, codec, response, streams,
                         metadata, pipeline, trace, owner, budget);
@@ -244,6 +247,7 @@ internal sealed partial class PeerChannel
                     // The first pull already owns the pipeline and module.
                     // Without any matching interceptor there is no replacement
                     // stream or late next to guard on every subsequent item.
+                    trace?.Failure?.Stage(RpcFailureStage.Encode);
                     output = await OpenOutputAsync(method, deadline, Serialize(codec, request), response,
                         method.HasClientStreams ? new TrackedInputs(streams, pipeline) : null,
                         metadata, trace, owner, token).ConfigureAwait(false);
@@ -267,7 +271,7 @@ internal sealed partial class PeerChannel
             finally
             {
                 failure ??= owner.Failure;
-                trace?.Complete(failure, !completed && failure == null);
+                trace?.Complete(failure, !completed && failure == null, caller: token);
                 if (budget == null) pipeline.Leave(true);
                 else budget.Release(pipeline, true, module);
             }
@@ -307,6 +311,7 @@ internal sealed partial class PeerChannel
                 budget.Check();
                 // A stage can invoke next once but enumerate its result twice.
                 // Claim the inner stream before it can select a route or start an upload.
+                trace?.Failure?.Stage(RpcFailureStage.Encode);
                 var source = StreamAsync(method, deadline, Serialize(codec, value), response,
                     method.HasClientStreams ? new TrackedInputs(streams, pipeline) : null, headers, trace, owner, context.CancellationToken);
                 return new(new SingleUseStream<TResponse>(source));

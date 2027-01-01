@@ -190,14 +190,18 @@ public sealed partial class JsonRpcBridgeDispatcher
                     Interlocked.Decrement(ref _running);
                     counted = false;
                     call.Token.ThrowIfCancellationRequested();
+                    trace?.Failure?.Stage(RpcFailureStage.Execute, "application");
                     var value = await call.ExecuteAsync(route, arguments, incoming.Output).ConfigureAwait(false);
+                    trace?.Failure?.Stage(RpcFailureStage.Stream);
                     var message = await incoming.SuccessAsync(id, value).ConfigureAwait(false);
                     call.CompleteHealth(null);
                     return message;
                 }
+                trace?.Failure?.Stage(RpcFailureStage.Execute, "application");
                 var result = await call.ExecuteAsync(route, arguments, null).ConfigureAwait(false);
                 call.Token.ThrowIfCancellationRequested();
                 if (!hasId) return null;
+                trace?.Failure?.Stage(RpcFailureStage.Encode);
                 // A raw binary handler can return more bytes than the JSON result
                 // needs. OneWay ignores the handler buffer and acknowledges with null.
                 if (result.Length > Options.MaxJsonPayloadBytes && route.Kind == RpcMethodKind.Unary)
@@ -213,6 +217,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                 // Telemetry needs only the error code. A notification has no error payload.
                 var detailed = hasId && Options.EnableDetailedErrors;
                 failure = incoming?.Finish() ?? call?.Map(e, detailed) ?? Failure(e, detailed);
+                if (trace?.Failure is { } progress) call?.TraceInterruption(progress, e, failure.Code);
                 return hasId ? Error(id, failure) : null;
             }
             finally
@@ -379,6 +384,13 @@ public sealed partial class JsonRpcBridgeDispatcher
         }
 
         internal void Cancel() => _deadline.Stop();
+
+        internal void TraceInterruption(RpcFailureTrace progress, Exception error, SharpLinkErrorCode code)
+        {
+            if (Token.IsCancellationRequested && (error is OperationCanceledException ||
+                error is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded } && code == SharpLinkErrorCode.Cancelled))
+                progress.Interrupted(code, _deadline.CallerCancellation.IsCancellationRequested);
+        }
 
         internal SharpLinkException Map(Exception e, bool detailed)
         {

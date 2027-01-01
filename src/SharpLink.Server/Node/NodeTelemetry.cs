@@ -25,6 +25,7 @@ public static class NodeTelemetry
         private readonly bool _attempt;
         private readonly string _direction, _kind;
         private string? _role;
+        internal RpcFailureTrace? Failure { get; }
 
         internal Scope(bool inbound, RpcMethodDescriptor method, PeerTransportRole? role, bool attempt, long started)
         {
@@ -46,6 +47,7 @@ public static class NodeTelemetry
                     inbound ? ActivityKind.Server : ActivityKind.Client);
                 _activity?.SetTag("rpc.direction", _direction);
                 _activity?.SetTag("rpc.kind", _kind);
+                if (_activity?.IsAllDataRequested == true) Failure = new(inbound);
             }
             if (role.HasValue) Select(role.Value);
         }
@@ -61,15 +63,16 @@ public static class NodeTelemetry
         // The session reader owns remote cancellation. Capture the terminal
         // immediately but never run observers on that reader or under a lock.
         internal void CancelInbound(bool disconnected)
-            => CancellationReport = PublishCancellationAsync(disconnected, Stopwatch.GetTimestamp());
+            => CancellationReport = PublishCancellationAsync(disconnected, Stopwatch.GetTimestamp(), Failure?.CancelInbound(disconnected));
 
-        private async Task PublishCancellationAsync(bool disconnected, long ended)
+        private async Task PublishCancellationAsync(bool disconnected, long ended, RpcFailureTrace.Snapshot? failure)
         {
             await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
-            Publish(disconnected ? "unavailable" : "cancelled", ended, false);
+            Publish(disconnected ? "unavailable" : "cancelled", ended, false, failure);
         }
 
-        internal void Complete(Exception? error = null, bool abandoned = false, bool submitted = false)
+        internal void Complete(Exception? error = null, bool abandoned = false, bool submitted = false,
+            CancellationToken caller = default, RpcFailureTrace? progress = null)
         {
             var result = abandoned ? "abandoned" : error switch
             {
@@ -80,13 +83,15 @@ public static class NodeTelemetry
                 SharpLinkException { Code: SharpLinkErrorCode.Unavailable } => "unavailable",
                 _ => "error"
             };
-            Publish(result, _attempt ? 0 : Stopwatch.GetTimestamp(), submitted);
+            Publish(result, _attempt ? 0 : Stopwatch.GetTimestamp(), submitted,
+                error == null || Failure == null ? null : (progress ?? Failure).Capture(error, _attempt, caller));
         }
 
-        private void Publish(string result, long ended, bool submitted)
+        private void Publish(string result, long ended, bool submitted, RpcFailureTrace.Snapshot? failure)
         {
             try
             {
+                failure?.Publish(_activity!);
                 _activity?.SetTag("rpc.outcome", result);
                 _activity?.SetStatus(result is "ok" or "abandoned" ? ActivityStatusCode.Ok : ActivityStatusCode.Error);
                 var tags = new TagList

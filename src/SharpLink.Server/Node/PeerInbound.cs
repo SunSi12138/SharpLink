@@ -124,6 +124,7 @@ public sealed partial class PeerSession
             // asynchronous callbacks run. Do not strand it on Completion.
             if (_streams != null) CloseReaders(new OperationCanceledException(Token));
             if (_session._closed.IsCancellationRequested) _sample = null;
+            _trace?.Failure?.ExpireInbound();
             _deadlineReply = SendTimeoutAsync(FinishOutput(), _metadata?.Close());
         }
 
@@ -182,6 +183,7 @@ public sealed partial class PeerSession
             {
                 try
                 {
+                    _trace?.Failure?.Stage(RpcFailureStage.Encode);
                     var sealedMetadata = _metadata?.Seal();
                     var encoded = _session.EncodeBusiness(body, true, _policy, Token);
                     response = new(PeerOp.Response, _origin, _id, PeerFrame.Result(null, encoded, sealedMetadata), owner);
@@ -220,6 +222,7 @@ public sealed partial class PeerSession
                 }
                 catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.ResourceExhausted)
                 {
+                    _trace?.Failure?.Stage(RpcFailureStage.Queue);
                     failure = error;
                 }
             }

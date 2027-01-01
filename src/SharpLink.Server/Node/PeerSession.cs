@@ -458,7 +458,7 @@ public sealed partial class PeerSession : IPeerSession
             _ = DrainAsync();
             rejected = _outgoing.Values.Where(call => call.Id > boundary).ToArray();
         }
-        foreach (var call in rejected) call.Fail(new RpcDeliveryException(false));
+        foreach (var call in rejected) call.Fail(new RpcDeliveryException(call));
     }
 
     // Never wait on the reader. A delayed Bind retains its incoming view

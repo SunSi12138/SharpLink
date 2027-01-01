@@ -6,7 +6,7 @@ public sealed partial class PeerSession
 {
     // Admission, withdrawal and disconnect classification have one linearization
     // point for every call shape. Only the writer assigns IDs under _send.
-    private abstract class WireCall : IRequestSubmission
+    private abstract class WireCall : IRequestSubmission, IRequestProgress
     {
         protected readonly PeerSession _session;
         protected readonly byte _origin;
@@ -22,6 +22,10 @@ public sealed partial class PeerSession
         internal abstract DeadlineCancellation Cancellation { get; }
         internal bool TimedOut => Cancellation.TimedOut;
         internal bool Submitted => Volatile.Read(ref _submission) == 1;
+
+        bool IRequestProgress.Submitted => Submitted;
+        bool IRequestProgress.Flushed => FlushedSuccessfully;
+        internal abstract bool FlushedSuccessfully { get; }
 
         bool IRequestSubmission.TrySubmit() =>
             !Token.IsCancellationRequested && Interlocked.CompareExchange(ref _submission, 1, 0) == 0;
@@ -67,6 +71,7 @@ public sealed partial class PeerSession
         internal override DeadlineCancellation Cancellation { get; }
         internal override IWriteCompletion Receipt => this;
         internal override Task RequestFlush => _receipt.RequestFlush;
+        internal override bool FlushedSuccessfully => _receipt.FlushedSuccessfully;
         void IWriteCompletion.Flushed(Exception? error) => _receipt.Flushed(error);
 
         internal override Exception? Failure => _failure;

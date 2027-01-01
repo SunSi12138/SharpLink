@@ -34,6 +34,7 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
     {
         private RequestReceipt _receipt;
         internal Task RequestFlush => _receipt.RequestFlush;
+        internal bool FlushedSuccessfully => _receipt.FlushedSuccessfully;
         void IWriteCompletion.Flushed(Exception? error) => _receipt.Flushed(error);
     }
 
@@ -63,6 +64,7 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
         }
 
         internal Task RequestFlush => GetSource().Task;
+        internal bool FlushedSuccessfully => Volatile.Read(ref _requestFlush)?.Task.IsCompletedSuccessfully == true;
 
         internal void Flushed(Exception? error)
         {

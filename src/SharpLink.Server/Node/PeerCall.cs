@@ -59,6 +59,7 @@ public sealed partial class PeerSession
         internal CancellationToken WaitToken => _stop.WaitToken;
         internal override IWriteCompletion Receipt => Result;
         internal override Task RequestFlush => Result.RequestFlush;
+        internal override bool FlushedSuccessfully => Result.FlushedSuccessfully;
         internal override Exception? Failure => Result.Task.Exception?.InnerException;
         internal override void WriteFailed(Exception error)
         {
@@ -150,7 +151,19 @@ public sealed partial class PeerSession
         {
             // A terminal response owns the remaining output and its trailers.
             // A producer that exits late must not cancel that output.
-            if (UploadToken.IsCancellationRequested || !Result.TrySetException(error)) return;
+            if (UploadToken.IsCancellationRequested) return;
+            if (_trace?.Failure is { } progress)
+            {
+                // More than one named input can fail. Publish its identity
+                // before waking the waiter, without waiting for other inputs.
+                lock (_gate)
+                {
+                    if (Result.Task.IsCompleted) return;
+                    progress.UploadFailed(error);
+                    if (!Result.TrySetException(error)) return;
+                }
+            }
+            else if (!Result.TrySetException(error)) return;
             _ = Result.Task.Exception;
             CloseReaders(error);
             Cancel();
@@ -181,12 +194,16 @@ public sealed partial class PeerSession
             if (faulted) _ = Result.Task.Exception;
         }
 
+        // Outgoing calls never own an incoming trace. Use this slot to
+        // distinguish upload errors from rejections before the first credit.
+        internal void ObserveOutbound(NodeTelemetry.Scope scope) => _trace = scope;
+
         internal override void Complete(ReceivedReply result)
         {
             // A pre-dispatch rejection can arrive before the first upload credit.
             if (_method.Kind == RpcMethodKind.OneWay)
             {
-                try { PeerFrame.ReadResult(result.Bytes, out _); }
+                try { PeerFrame.ReadResult(result.Bytes, out _, progress: _trace?.Failure, rejectionOnly: true); }
                 catch (Exception error) { Fail(error); return; }
                 throw PeerFrame.Protocol();
             }
@@ -333,7 +350,10 @@ public sealed partial class PeerSession
         }
 
         public void EnsureUserCodeEntry(long requestId, SharpLinkCallContextSnapshot? callContext = null)
-            => Token.ThrowIfCancellationRequested();
+        {
+            Token.ThrowIfCancellationRequested();
+            _trace?.Failure?.Stage(RpcFailureStage.Execute, "application");
+        }
     }
 
     private void AcceptCall(PeerFrame frame)
@@ -431,9 +451,14 @@ public sealed partial class PeerSession
                     // The eight-byte form has no business envelope, even when
                     // compression was selected. Longer requests must still carry
                     // the negotiated discriminator for an empty argument list.
+                    trace?.Failure?.Stage(RpcFailureStage.Decode);
                     using var decoded = request.Bytes == sizeof(ulong) ? new DecodedPayload(default) :
                         DecodeBusiness(request.Arguments, call.Token);
+                    trace?.Failure?.Stage(RpcFailureStage.Execute, "application");
                     await lease.ActivateAsync(SessionId).ConfigureAwait(false);
+                    // The generated stub still has to validate the argument
+                    // vector before calling EnsureUserCodeEntry.
+                    trace?.Failure?.Stage(RpcFailureStage.Decode);
                     var entry = call.CreateEntry(request.Deadline, request.Metadata, lease.Method);
                     await lease.ExecuteAsync(call, call.Id, new(decoded.Bytes), buffer, call.Token, entry)
                         .ConfigureAwait(false);

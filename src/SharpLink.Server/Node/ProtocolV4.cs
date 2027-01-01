@@ -341,11 +341,13 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
     }
 
     internal static ReadOnlyMemory<byte> ReadResult(ReadOnlyMemory<byte> result, out SharpLinkMetadata? metadata,
-        SharpLinkInvocationObservation? observation = null, bool trailers = false)
+        SharpLinkInvocationObservation? observation = null, bool trailers = false,
+        RpcFailureTrace? progress = null, bool rejectionOnly = false)
     {
         if (result.Length >= 8 && BinaryPrimitives.ReadUInt64LittleEndian(result.Span) == 0)
         {
             metadata = null;
+            if (!trailers && !rejectionOnly) progress?.Reply(null, admission: false);
             if (trailers) observation?.RecordTrailers(null);
             else observation?.RecordHeaders(null);
             return result[8..];
@@ -359,7 +361,13 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
         // well-formed application failures observed by outbound interceptors.
         if (trailers) observation?.RecordTrailers(metadata);
         else observation?.RecordHeaders(metadata);
-        if (status != default) throw new SharpLinkException(status, detail, $"Peer returned {status}.");
+        if (status != default)
+        {
+            var failure = new SharpLinkException(status, detail, $"Peer returned {status}.");
+            progress?.Reply(failure, IsAdmissionRefusal(result.Span));
+            throw failure;
+        }
+        if (!trailers && !rejectionOnly) progress?.Reply(null, admission: false);
         return result[(int)reader.BaseStream.Position..];
     }
 }
