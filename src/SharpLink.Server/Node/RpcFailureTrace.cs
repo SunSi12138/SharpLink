@@ -177,9 +177,10 @@ internal sealed class RpcFailureTrace
                 _ when stage is RpcFailureStage.Execute or RpcFailureStage.Upload or RpcFailureStage.Interceptor => "application",
                 _ => "framework"
             };
-            // While a detached interceptor is still in the send path, no
-            // withdrawal has proved that the writer cannot take the request.
-            var unknown = !attempt && _priorUnknown || (submitted || _request != null) && !_known;
+            // A detached attempt can still reach the writer until the
+            // withdrawal wins. Its physical receipt may settle much later.
+            var pending = _request != null && _request is not IRequestSubmission { Withdrawn: true };
+            var unknown = !attempt && _priorUnknown || (submitted || pending) && !_known;
             if (_inbound && source is "deadline" or "caller" or "transport")
                 unknown = stage != RpcFailureStage.Admission;
             return new(code, (error as SharpLinkException)?.DetailCode ?? 0, stage, source, _number, submitted, unknown);
