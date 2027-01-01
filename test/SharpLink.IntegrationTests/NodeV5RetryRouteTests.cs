@@ -106,4 +106,56 @@ public sealed partial class NodeV5Tests
         peer.Abort();
         await ExpectAsync<RpcDeliveryException>(() => pending.WaitAsync(ct), e => e.OutcomeUnknown);
     }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task SubmittedRetryCanReselectButCannotWaitForReconnect(bool replacementDuringBackoff)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var clock = new ManualTimeProvider();
+        var pipe = "n5-forward-retry-" + Guid.NewGuid().ToString("N");
+        var incoming = new Pipe();
+        var outgoing = new Pipe();
+        await using var remote = new DrainPipe(outgoing, incoming);
+        var verifier = SharpLinkAuthenticator.CreateServer((_, _) => ValueTask.FromResult(
+            SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext("peer"))));
+        await using var server = SharpLinkNode.CreateBuilder().ListenPipe("api", pipe).AllowAnonymous("api").Build();
+        var handler = new ObservedRead();
+        await using var service = await server.CreateServiceAsync<IObservedRead>(handler, Expose.On("api"), ct);
+        await server.StartAsync(ct);
+        await using var node = SharpLinkNode.CreateBuilder().UseLimits(new() { MaxIdempotentAttempts = 2 })
+            .ConfigureRuntime(b => b.UseTimeProvider(clock))
+            .Dial("wire", () => new DrainPipeFactory(new DrainPipe(incoming, outgoing))).Authenticate("wire", verifier)
+            .DialPipe("replacement", pipe).Authenticate("replacement", verifier).Build();
+        var wire = new WirePeer(remote, ct);
+        await using var peer = await OpenBudgetPeerAsync(node, wire, ct);
+        var contract = node.ResolveContract(typeof(IObservedRead)).Contract;
+        var proxy = node.Peers.GetEndpoint("peer").CreateProxy<IObservedRead>(new() { WaitForReconnect = true }).Service;
+        var pending = proxy.Load(ct).AsTask();
+        await wire.GrantAsync(0, 1, contract, 0x1000001);
+        await wire.ReadAsync(4, 0, 1);
+        peer.Abort();
+        await peer.Completion.WaitAsync(ct);
+        var backoff = TimeSpan.FromMilliseconds(10);
+        while (!clock.HasActiveTimerAt(backoff.Ticks) && !pending.IsCompleted) await Task.Delay(1, ct);
+        Check(!pending.IsCompleted, "An idempotent retry failed before its backoff.");
+        if (replacementDuringBackoff) await node.OpenSessionAsync("replacement", ct);
+        clock.Advance(backoff);
+        if (replacementDuringBackoff)
+        {
+            Check((await pending.WaitAsync(ct)).Length == 4096 && handler.Executions == 1,
+                "An eligible replacement was unavailable at the retry boundary.");
+            return;
+        }
+
+        // No candidate is ready. The completed write must not become a pre-send wait.
+        await ExpectAsync<RpcDeliveryException>(() => pending.WaitAsync(ct), e => e.OutcomeUnknown);
+        var next = proxy.Load(ct).AsTask();
+        Check(!next.IsCompleted, "A new, unsubmitted call lost its reconnect option.");
+        await node.OpenSessionAsync("replacement", ct);
+        Check((await next.WaitAsync(ct)).Length == 4096 && handler.Executions == 1,
+            "Reconnection replayed the old call or failed to release the fresh call.");
+    }
 }
