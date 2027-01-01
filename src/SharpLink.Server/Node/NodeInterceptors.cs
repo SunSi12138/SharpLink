@@ -304,8 +304,11 @@ internal sealed partial class PeerChannel
             ValueTask<IAsyncEnumerable<TResponse>> Send(TRequest value, SharpLinkMetadata? headers)
             {
                 budget.Check();
-                return new(StreamAsync(method, deadline, Serialize(codec, value), response,
-                    method.HasClientStreams ? new TrackedInputs(streams, pipeline) : null, headers, trace, owner, context.CancellationToken));
+                // A stage can invoke next once but enumerate its result twice.
+                // Claim the inner stream before it can select a route or start an upload.
+                var source = StreamAsync(method, deadline, Serialize(codec, value), response,
+                    method.HasClientStreams ? new TrackedInputs(streams, pipeline) : null, headers, trace, owner, context.CancellationToken);
+                return new(new SingleUseStream<TResponse>(source));
             }
         }
         finally
