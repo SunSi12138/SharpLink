@@ -158,7 +158,8 @@ internal static partial class TransportCases
             }
         }
         catch (Exception error) when (token.IsCancellationRequested && error is
-            OperationCanceledException or IOException or SocketException or ObjectDisposedException) { }
+            OperationCanceledException or IOException or SocketException or ObjectDisposedException)
+        { }
     }
 
     private static async Task ObserveDisconnectAsync(ITransportConnection carrier, CancellationToken token)
