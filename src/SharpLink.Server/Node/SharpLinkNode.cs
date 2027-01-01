@@ -282,7 +282,7 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
             {
                 linked.Token.ThrowIfCancellationRequested();
                 if (_state != NodeState.Running) throw new OperationCanceledException();
-                session.CheckNegotiatedRoutes();
+                session.CheckNegotiatedRoutes(publishing: true);
                 _sessions.Add(session.SessionId, session);
                 session.Start();
             }
@@ -296,6 +296,18 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
             return session;
         }
         catch { await connection.DisposeAsync().ConfigureAwait(false); throw; }
+    }
+
+    // A BindAck is provisional. A catalog change during the other end's turn
+    // is not delivered to this session yet, as it is still outside _sessions.
+    internal void CheckReady(PeerSession session, CancellationToken token)
+    {
+        lock (_gate)
+        {
+            token.ThrowIfCancellationRequested();
+            if (_state != NodeState.Running) throw new OperationCanceledException();
+            session.CheckNegotiatedRoutes(publishing: false);
+        }
     }
 
     // Includes draining and closed sessions until their transport and business cleanup detach them.

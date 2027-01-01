@@ -482,6 +482,7 @@ public sealed partial class PeerSession
             routes.RequireAll(view);
             _prepared.Add((view.Id, Convert.ToBase64String(request.Body)), (routes, Task.FromResult(routes)));
         }
+        _node.CheckReady(this, token);
         var ready = new PeerFrame(PeerOp.Control, _origin, 0, Envelope(3, []));
         await ready.FlushAsync(_transport.Output, token).ConfigureAwait(false);
     }

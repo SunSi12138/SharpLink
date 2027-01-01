@@ -130,11 +130,10 @@ public sealed partial class SharpLinkNode
     private static SharpLinkException StalePromotion()
         => new(SharpLinkErrorCode.RouteRetired, "Coordinated publication is not current.");
 
-    // Called under _gate after checking ordinary negotiated grants, immediately
-    // before the session is published. A concurrently added obligation cannot
-    // be cleared by a handshake which never checked it.
-    internal void AcceptRecovery(PeerSession peer, PromotionRecovery[] checkedPeers,
-        List<PromotionInventory>? checkedLocal)
+    // Both checks run under _gate. Only publication consumes obligations.
+    // A failed Ready write must leave the next handshake responsible for them.
+    internal void CheckRecovery(PeerSession peer, PromotionRecovery[] checkedPeers,
+        List<PromotionInventory>? checkedLocal, bool publishing)
     {
         if (checkedLocal != null)
             foreach (var inventory in checkedLocal) VerifyInventory(peer, inventory);
@@ -142,7 +141,8 @@ public sealed partial class SharpLinkNode
             foreach (var active in _recoveries)
                 if (active.Matches(peer) && !checkedPeers.Contains(active)) throw StalePromotion();
         foreach (var item in checkedPeers) VerifyInventory(peer, item.Local);
-        foreach (var item in checkedPeers) _recoveries.Remove(item);
+        if (publishing)
+            foreach (var item in checkedPeers) _recoveries.Remove(item);
     }
 }
 
@@ -152,9 +152,10 @@ public sealed partial class PeerSession
     private List<PromotionInventory>? _checkedLocal;
     private int _checkedContracts;
 
-    private void CheckRecovery()
+    private void CheckRecovery(bool publishing)
     {
-        _node.AcceptRecovery(this, _checkedPeers, _checkedLocal);
+        _node.CheckRecovery(this, _checkedPeers, _checkedLocal, publishing);
+        if (!publishing) return;
         _checkedPeers = [];
         _checkedLocal = null;
     }

@@ -130,14 +130,14 @@ public sealed partial class PeerSession : IPeerSession
 
     // Called under the publication lock before the reader starts. Earlier BindAck
     // frames may predate a concurrent service replacement on this node.
-    internal void CheckNegotiatedRoutes()
+    internal void CheckNegotiatedRoutes(bool publishing)
     {
         if (Authentication?.IsExpiredOn(_node.Clock) == true)
             throw new SharpLinkException(SharpLinkErrorCode.AuthenticationRejected, "Session identity expired.");
         if (CanReceive)
             foreach (var route in Routes.Values)
                 _node.ValidateGrant(this, route.Contract, route.Generation);
-        CheckRecovery();
+        CheckRecovery(publishing);
     }
 
     internal void Start()
