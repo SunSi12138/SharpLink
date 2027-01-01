@@ -8,6 +8,11 @@ public sealed partial class SharpLinkNode
     // publish under the same gate. Never activate a service just to test publication.
     internal NodeHealthStage CheckLocalHealth((string Endpoint, Type? Contract)[] requirements)
     {
+        // A dialed callback entry can have an expiring identity. An application
+        // clock may stop the node, so finish that callback before taking the snapshot.
+        DateTimeOffset? now = !ReferenceEquals(Clock, TimeProvider.System) &&
+            requirements.Any(r => _endpoints.TryGetValue(r.Endpoint, out var entry) && entry.Dial != null)
+            ? Clock.GetUtcNow() : null;
         lock (_gate)
         {
             if (_state != NodeState.Running || Fault != null) return NodeHealthStage.Node;
@@ -15,7 +20,7 @@ public sealed partial class SharpLinkNode
             {
                 if (!_endpoints.TryGetValue(name, out var endpoint) || endpoint.OutboundOnly ||
                     endpoint.Listen != null && !_listeners.ContainsKey(name) ||
-                    endpoint.Dial != null && !_sessions.Values.Any(s => s.EndpointName == name && s.CanReceive && s.IsActive))
+                    endpoint.Dial != null && !_sessions.Values.Any(s => s.EndpointName == name && s.CanReceive && s.IsActiveAt(now)))
                     return NodeHealthStage.Endpoint;
             }
             foreach (var (name, contract) in requirements)

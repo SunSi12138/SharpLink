@@ -61,6 +61,31 @@ public sealed partial class NodeV5Tests
     }
 
     [Test]
+    public async Task CallbackReadinessCannotOutliveStopDuringTheClockSample()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var clock = new AdmissionReentryClock();
+        var wire = new RecoveryWire();
+        var verifier = SharpLinkAuthenticator.CreateServer((_, _) => ValueTask.FromResult(
+            SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext("peer", expiresAt: DateTimeOffset.MaxValue))));
+        await using var server = SharpLinkNode.CreateBuilder()
+            .Listen("api", _ => ValueTask.FromResult<IServerTransportListener>(wire))
+            .AllowAnonymous("api").Build();
+        await using var client = SharpLinkNode.CreateBuilder().Dial("hub", () => wire).Authenticate("hub", verifier)
+            .ConfigureRuntime(runtime => runtime.UseTimeProvider(clock)).Build();
+        await Task.WhenAll(client.StartAsync(ct), server.StartAsync(ct));
+        await using var session = await client.ConnectAsync("hub", ct);
+        Check(client.CheckLocalHealth([("hub", null)]) == NodeHealthStage.Ready,
+            "The authenticated callback entry was not ready.");
+        Task? stopping = null;
+        clock.OnUtcNow = () => stopping = client.StopAsync(TimeSpan.Zero);
+        Check(client.CheckLocalHealth([("hub", null)]) == NodeHealthStage.Node && stopping != null,
+            "A callback session certified readiness while its clock stopped the node.");
+        await stopping!.WaitAsync(ct);
+    }
+
+    [Test]
     public async Task HostedReadinessStopsBeforeProbingATargetWithExpiredAuthorization()
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
