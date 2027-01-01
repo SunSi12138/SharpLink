@@ -15,12 +15,11 @@ import sys
 import tempfile
 from zipfile import ZipFile
 
-from exercise import exercise, require
-
 HERE = Path(__file__).resolve().parent
 ENG = HERE.parent
 sys.path.insert(0, str(ENG))
 from package_inventory import TARGETS, assemblies, consumer_config
+from rollout.exercise import exercise, require
 
 CONSUMER = runpy.run_path(str(ENG / "verify-v5-consumers.py"))
 METADATA = runpy.run_path(str(ENG / "verify-package-identities.py"))["metadata"]
@@ -128,6 +127,8 @@ def run(options, framework, packages):
     output = options.output / framework
     output.mkdir()
     receipt = dict(framework=framework, commit=options.commit, version=options.version, packages=packages,
+                   run=os.getenv("GITHUB_RUN_ID"), attempt=os.getenv("GITHUB_RUN_ATTEMPT"),
+                   tools={file.name: digest(file) for file in sorted(HERE.glob("*.py"))},
                    sources={file.name: digest(file) for file in sorted(HERE.glob("*.cs"))},
                    commands=[], deployments={}, events=[], status="failed")
     try:

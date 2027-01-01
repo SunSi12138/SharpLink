@@ -111,7 +111,7 @@ async def exercise(root, framework, env, events, recover):
                 extra, _ = await asyncio.wait_for(worker.communicate(), timeout=20)
                 require(worker.returncode == 0 and not extra, "Unclean process exit")
                 draining = result["draining"]
-                require(type(draining) is int and 0 <= draining <= self.expected_closed, "Invalid drain count")
+                require(type(draining) is int and 0 <= draining <= len(self.sessions[role]), "Invalid drain count")
                 expected = dict(closed=self.expected_closed, entries=self.expected[role], draining=draining,
                                 state="Stopped", active=0, queued=0, partitions=0, dropped=0, sessions=0, open=0)
                 require(result == expected and all(type(result[k]) is type(v) for k, v in expected.items()),
