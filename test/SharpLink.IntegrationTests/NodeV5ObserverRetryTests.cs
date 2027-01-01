@@ -57,6 +57,7 @@ public sealed partial class NodeV5Tests
     }
 
     [Test]
+    [NotInParallel]
     public async Task SuccessfulRemoteCallIsNotRetriedOnLocalResponseCapacityFailure()
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -73,8 +74,11 @@ public sealed partial class NodeV5Tests
         await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
         var session = await client.OpenSessionAsync("out", ct);
         var proxy = session.GetProxy<IObservedRead>();
+        using var samples = new FailureSamples();
         await ExpectAsync<SharpLinkException>(() => proxy.Load(ct).AsTask(),
             e => e.Code == SharpLinkErrorCode.ResourceExhausted);
+        CheckFailureEvent(samples.Calls.Single(), SharpLinkErrorCode.ResourceExhausted,
+            "Decode", "framework", false, SharpLinkErrorDetails.ResourceExhausted.ServerDecodedBytes);
         Check(handler.Executions == 1 && server.CompressionSnapshot.CompressedResponses == 1 &&
             client.CompressionSnapshot is { CompressedBytes: 0, ExpandedBytes: 0, ActiveDecoders: 0 },
             "A local decode failure replayed an acknowledged call or leaked a decoder.");
@@ -86,6 +90,7 @@ public sealed partial class NodeV5Tests
             handler.RemoteFailure = code;
             await ExpectAsync<SharpLinkException>(() => proxy.Load(ct).AsTask(), e => e.Code == code && e.DetailCode == 0);
             Check(handler.Executions == before + 1, "An application error was retried as an admission rejection.");
+            CheckFailureEvent(samples.Calls.Last(), code, "RemoteReply", "remote", false);
         }
     }
 

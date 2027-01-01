@@ -178,6 +178,12 @@ public sealed partial class JsonRpcGatewayTests
             Check(records.Order().SequenceEqual(["rpc.calls", "rpc.duration"]));
             var span = spans.Single();
             Check(span.OperationName == "rpc.call" && span.Kind == ActivityKind.Server && Valid(span.TagObjects));
+            if (outcome == "ok") Check(!span.Events.Any(item => item.Name == "rpc.failure"));
+            else if (outcome == "error")
+                NodeV5Tests.CheckFailureEvent(span, SharpLinkErrorCode.Internal, "Execute", "application", false);
+            else if (outcome == "deadline")
+                NodeV5Tests.CheckFailureEvent(span, SharpLinkErrorCode.DeadlineExceeded, "Execute", "deadline", true);
+            else NodeV5Tests.CheckFailureEvent(span, SharpLinkErrorCode.Cancelled, "Execute", "caller", true);
             Check(span.Status == (outcome == "ok" ? ActivityStatusCode.Ok : ActivityStatusCode.Error)
                 && span.StatusDescription is null && span.ParentSpanId == parent.SpanId && Activity.Current == parent);
         }

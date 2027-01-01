@@ -5,6 +5,7 @@ namespace SharpLink.IntegrationTests;
 public sealed partial class NodeV5Tests
 {
     [Test]
+    [NotInParallel]
     [Arguments("service", false)]
     [Arguments("service", true)]
     [Arguments("upload", false)]
@@ -73,6 +74,7 @@ public sealed partial class NodeV5Tests
         await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
         var session = await client.ConnectAsync("hub", ct);
         var proxy = session.GetProxy<INodeV5Counter>();
+        using var samples = stage == "oneway" ? new FailureSamples() : null;
         Task call = stage == "oneway" ? session.GetProxy<IEmitV5>().PostAsync(Upload(), caller.Token).AsTask()
             : stage == "upload" ? proxy.Sum(Upload(), instance.Count(0, ct), caller.Token).AsTask()
             : proxy.Add(39, caller.Token).AsTask();
@@ -95,6 +97,10 @@ public sealed partial class NodeV5Tests
                 await ExpectAsync<SharpLinkException>(() => call.WaitAsync(ct),
                     error => error.Code == SharpLinkErrorCode.DeadlineExceeded);
             }
+            if (samples != null)
+                CheckFailureEvent(samples.Calls.Single(),
+                    cancel ? SharpLinkErrorCode.Cancelled : SharpLinkErrorCode.DeadlineExceeded,
+                    "Upload", cancel ? "caller" : "deadline", true);
             await notified.Task.WaitAsync(ct);
             Check(business.IsCancellationRequested && !ct.IsCancellationRequested, "Wrong token cancelled.");
         }

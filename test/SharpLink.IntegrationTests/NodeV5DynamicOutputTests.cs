@@ -131,6 +131,7 @@ public sealed partial class NodeV5Tests
     }
 
     [Test]
+    [NotInParallel]
     public async Task DuplexProducerFailurePreservesPrefixAndCancelsSiblingWithoutReplay()
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(30));
@@ -150,6 +151,7 @@ public sealed partial class NodeV5Tests
         var interpreted = view.BindMethod("JoinAsync");
         Check(emitted.Backend == DynamicBackend.Emit, "Expected a compiled method.");
 
+        using var samples = new FailureSamples();
         await Replay<int, int>(7, (a, b) => proxy.JoinAsync(a, b, ct), static n => n);
         await Replay<ReadOnlyMemory<byte>, byte[]>("7"u8.ToArray(),
             (a, b) => interpreted.InvokeUtf8DuplexAsync(default, OutputInputs(a, b), ct),
@@ -157,6 +159,9 @@ public sealed partial class NodeV5Tests
         await Replay<object?, object?>(7, (a, b) => emitted.InvokeDuplexAsync(null, OutputInputs(a, b), ct),
             static n => (int)n!);
         Check(service.Joins == 3, "A failed duplex request was replayed.");
+        Check(samples.Calls.Length == 3 && samples.Attempts.Length == 3, "Missing dynamic duplex terminal.");
+        foreach (var span in samples.Calls.Concat(samples.Attempts))
+            CheckFailureEvent(span, SharpLinkErrorCode.Internal, "Upload", "application", true);
 
         async Task Replay<T, TResult>(T prefix,
             Func<IAsyncEnumerable<T>, IAsyncEnumerable<T>, IAsyncEnumerable<TResult>> invoke, Func<TResult, int> decode)
@@ -166,12 +171,18 @@ public sealed partial class NodeV5Tests
             var stopped = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             var remote = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             service.Stopped = remote;
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var fault = new InvalidOperationException("input failed after the prefix");
             var output = invoke(Fail(), Block());
             await using var reader = output.GetAsyncEnumerator(ct);
             Check(await reader.MoveNextAsync() && decode(reader.Current) == 7, "Lost the delivered prefix.");
             Check(!started.Task.IsCompleted, "The right input was pulled before receiving credit.");
-            await ExpectAsync<InvalidOperationException>(() => reader.MoveNextAsync().AsTask(), e => ReferenceEquals(e, fault));
+            try
+            {
+                await ExpectAsync<InvalidOperationException>(() => reader.MoveNextAsync().AsTask(), e => ReferenceEquals(e, fault));
+                CheckFailureEvent(samples.Calls.Last(), SharpLinkErrorCode.Internal, "Upload", "application", true);
+            }
+            finally { release.TrySetResult(); }
             Check(await stopped.Task.WaitAsync(ct) && await remote.Task.WaitAsync(ct) && !ct.IsCancellationRequested,
                 "Producer failure did not cancel the sibling and remote service.");
             Check(service.Joins == before + 1, "Unexpected retry after the first output.");
@@ -187,7 +198,13 @@ public sealed partial class NodeV5Tests
             {
                 started.TrySetResult();
                 try { await Task.Delay(Timeout.InfiniteTimeSpan, token); }
-                finally { stopped.TrySetResult(token.IsCancellationRequested); }
+                finally
+                {
+                    // The call and its diagnostics must finish before the
+                    // generated writer joins this sibling.
+                    await release.Task.WaitAsync(ct);
+                    stopped.TrySetResult(token.IsCancellationRequested);
+                }
                 yield break;
             }
         }

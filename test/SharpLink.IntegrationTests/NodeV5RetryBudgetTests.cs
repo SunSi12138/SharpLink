@@ -50,6 +50,7 @@ public sealed partial class NodeV5Tests
         var contract = node.ResolveContract(typeof(IObservedRead)).Contract;
         var route = 0x1000001 + contract.Methods.TakeWhile(m => m.Name != nameof(IObservedRead.Read)).Count();
         var proxy = peer.GetProxy<IObservedRead>();
+        using var samples = new FailureSamples();
         var records = new ConcurrentQueue<string>();
         using var meter = new MeterListener
         {
@@ -77,6 +78,8 @@ public sealed partial class NodeV5Tests
         // ResourceExhausted / AdmissionRate, no metadata, explicit admission marker.
         await wire.WriteAsync(5, 0, 1, [9, 0, 0, 0, 5, 0, 0, 0, 1]);
         await clock.BackoffArmed.Task.WaitAsync(ct);
+        CheckFailureEvent(samples.Attempts.Single(), SharpLinkErrorCode.ResourceExhausted,
+            "Admission", "remote", false, SharpLinkErrorDetails.ResourceExhausted.AdmissionRate);
         clock.Advance(backoffMs - 1);
         Check(!pending.IsCompleted && records.SequenceEqual(["rpc.attempts/1/capacity/submitted"]),
             "An attempt escaped the retry wait or completed the logical call early.");
@@ -88,6 +91,7 @@ public sealed partial class NodeV5Tests
                 error => error.Code == SharpLinkErrorCode.DeadlineExceeded);
             Check(records.SequenceEqual(["rpc.attempts/1/capacity/submitted", "rpc.calls/1/deadline/"]),
                 "A retry was started at expiry or logical completion was recorded twice.");
+            CheckFailureEvent(samples.Calls.Single(), SharpLinkErrorCode.DeadlineExceeded, "Backoff", "deadline", false);
             // Prove that request number two still belongs to a fresh call.
             pending = proxy.Read([42], ct).AsTask();
         }
@@ -97,6 +101,8 @@ public sealed partial class NodeV5Tests
         second.End(payload);
         await wire.WriteAsync(5, 0, 2, [.. new byte[8], .. I32(42)]);
         Check(await pending.WaitAsync(ct) == 42, "The second request did not complete.");
+        Check(!samples.Calls.Last().Events.Any(item => item.Name == "rpc.failure"),
+            "A successful call inherited a failed attempt.");
         if (backoffMs == 29)
             Check(records.SequenceEqual(["rpc.attempts/1/capacity/submitted", "rpc.attempts/1/ok/submitted",
                 "rpc.calls/1/ok/"]), "A successful retry was counted as a separate logical call.");

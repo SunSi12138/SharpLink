@@ -103,6 +103,14 @@ public sealed partial class NodeV5Tests
                 spans.All(a => a.Status == ActivityStatusCode.Error && a.StatusDescription == null),
                 "Activity and meter outcomes differ or expose error detail.");
             var call = spans.Single(a => a.OperationName == "rpc.call" && a.Kind == ActivityKind.Client);
+            foreach (var span in spans)
+            {
+                var incoming = span.Kind == ActivityKind.Server;
+                var stage = incoming ? "Execute" : cancel ? "AwaitReply" : "RemoteReply";
+                CheckFailureEvent(span, cancel ? SharpLinkErrorCode.Cancelled : SharpLinkErrorCode.ResourceExhausted,
+                    stage, cancel ? "caller" : incoming ? "application" : "remote", cancel,
+                    alternateStage: cancel && !incoming ? "Write" : null);
+            }
             Check(Activity.Current == parent && call.ParentSpanId == parent.SpanId &&
                 spans.Single(a => a.OperationName == "rpc.attempt").ParentSpanId == call.SpanId,
                 "The logical call or physical attempt lost its local parent.");

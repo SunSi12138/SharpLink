@@ -51,6 +51,7 @@ public sealed partial class NodeV5Tests
         await wire.GrantAsync(0, 1, contract, 0x1000001);
         await preparing.WaitAsync(ct);
 
+        using var samples = new FailureSamples();
         var attempts = new ConcurrentQueue<string>();
         using var meter = new MeterListener
         {
@@ -80,6 +81,8 @@ public sealed partial class NodeV5Tests
             await ExpectAsync<OperationCanceledException>(() => cancelled.WaitAsync(ct),
                 error => error.CancellationToken == caller.Token);
             Check(attempts.SequenceEqual(["1/unsent/cancelled"]), "Cancellation was not recorded at withdrawal.");
+            CheckFailureEvent(samples.Calls.Single(), SharpLinkErrorCode.Cancelled, "Queue", "caller", false,
+                submitted: false);
             await wire.WriteAsync(14, 1, 2, [42]);
         }
         finally { clock.Resume(); }

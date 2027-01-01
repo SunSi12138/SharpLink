@@ -114,6 +114,7 @@ public sealed partial class NodeV5Tests
         => CheckSubmittedRetryAsync(replacementDuringBackoff, strict: false);
 
     [Test]
+    [NotInParallel]
     public Task SubmittedStrictRetryKeepsUncertainDeliveryWithAnUnpreparedReplacement()
         => CheckSubmittedRetryAsync(replacementDuringBackoff: true, strict: true);
 
@@ -149,6 +150,7 @@ public sealed partial class NodeV5Tests
             await wire.GrantAsync(0, 1, contract, 0x1000001);
             await preparing.WaitAsync(ct);
         }
+        using var samples = strict ? new FailureSamples() : null;
         var pending = proxy.Load(ct).AsTask();
         if (!strict) await wire.GrantAsync(0, 1, contract, 0x1000001);
         await wire.ReadAsync(4, 0, 1);
@@ -166,6 +168,12 @@ public sealed partial class NodeV5Tests
             await ExpectAsync<SharpLinkException>(() => proxy.Load(ct).AsTask(),
                 e => e.Code == SharpLinkErrorCode.NotPrepared);
             Check(handler.Executions == 0, "A strict retry used an unprepared replacement.");
+            var failures = samples!.Calls;
+            Check(failures.Length == 2, "Strict retry created an extra logical call.");
+            CheckFailureEvent(failures[0], SharpLinkErrorCode.Unavailable, "AwaitReply", "transport", true,
+                alternateStage: "Write");
+            CheckFailureEvent(failures[1], SharpLinkErrorCode.NotPrepared, "Prepare", "framework", false,
+                number: 0, submitted: false);
             await handle.PrepareAsync(timeout, ct);
             Check((await proxy.Load(ct)).Length == 4096 && handler.Executions == 1,
                 "The explicitly prepared replacement was unavailable.");

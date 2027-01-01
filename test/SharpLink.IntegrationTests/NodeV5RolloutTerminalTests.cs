@@ -129,13 +129,23 @@ public sealed partial class JsonRpcGatewayTests
         using var call = new JsonRpcBridgeDispatcher.Call(snapshot, budget, transport.Token,
             expiresFirst: cause != "deadline");
         if (cause == "request") call.Cancel();
-        if (cause == "transport") transport.Cancel();
+        if (cause is "request" or "transport") transport.Cancel();
         Check(call.Token.IsCancellationRequested == (cause != "clock"));
         var failure = new OperationCanceledException(call.Token);
         Check(JsonRpcErrorCodeMapper.ToJsonRpcCode(call.Map(failure, false).Code) == expected);
         // Admission can report its own deadline after waking up to a cancelled caller.
         var admission = new SharpLinkException(SharpLinkErrorCode.DeadlineExceeded, "Admission expired.");
         Check(JsonRpcErrorCodeMapper.ToJsonRpcCode(call.Map(admission, false).Code) == expected);
+        if (cause is "request" or "transport")
+        {
+            foreach (var error in new Exception[] { failure, admission })
+            {
+                var mapped = call.Map(error, false);
+                var progress = new RpcFailureTrace(inbound: true);
+                call.TraceInterruption(progress, error, mapped.Code);
+                Check(progress.Capture(mapped, attempt: false).Source == (cause == "request" ? "caller" : "transport"));
+            }
+        }
     }
 
     [Test]
