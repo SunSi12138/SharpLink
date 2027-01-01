@@ -110,7 +110,13 @@ public sealed partial class JsonRpcBridgeDispatcher
                 }
                 // A cancelled call can start its terminal send while an item is still being
                 // flushed. Commit the count before the next frame can observe it.
-                item?.CommitItem();
+                if (item is not null)
+                {
+                    item.CommitItem();
+                    // The flush belongs to the transport, but the next MoveNext
+                    // belongs to the call. Stop before re-entering its producer.
+                    token.ThrowIfCancellationRequested();
+                }
             }
             finally
             {

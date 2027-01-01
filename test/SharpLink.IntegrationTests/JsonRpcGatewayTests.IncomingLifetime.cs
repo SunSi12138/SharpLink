@@ -21,6 +21,7 @@ public sealed partial class JsonRpcGatewayTests
         internal readonly TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource<int> Saved = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource<bool> Advanced = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal CancellationToken Seen;
         internal bool IgnoreInputs { get; init; }
         internal bool ReturnEarly { get; init; }
@@ -32,7 +33,13 @@ public sealed partial class JsonRpcGatewayTests
             // Hold the first MoveNext synchronously, ignoring the call token.
             Release.Task.Wait(guard);
             await Task.Yield();
-            yield return 1;
+            var advanced = false;
+            try
+            {
+                yield return 1;
+                advanced = true;
+            }
+            finally { Advanced.SetResult(advanced); }
         }
 
         public async ValueTask Save(IAsyncEnumerable<int> x, IAsyncEnumerable<int> y)
@@ -47,6 +54,47 @@ public sealed partial class JsonRpcGatewayTests
             Saved.SetResult(sum);
             throw new InvalidOperationException("Business failure after receiving the upload.");
         }
+    }
+
+    [Test]
+    public async Task CancellingDuringTheLastOutputFlushDisposesWithoutPullingAgain()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var service = new HeldIncoming(ct);
+        service.Release.SetResult();
+        await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions
+        {
+            ConfigureAdmission = static policy => policy.Global.UseConcurrency(1)
+        });
+        gateway.RegisterService<IJsonInboundLifetime>(service);
+        gateway.RegisterService<IJsonGateway>(new JsonGateway());
+        var flushing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var frames = new List<JsonElement>();
+        var session = new JsonRpcBridgeDispatcher.Session(gateway, "last-output", null, send: (message, token) =>
+        {
+            frames.Add(Parse(message));
+            if (frames.Count != 2) return ValueTask.CompletedTask;
+            flushing.SetResult();
+            return new ValueTask(resume.Task.WaitAsync(token));
+        });
+        await NegotiateOutputAsync(session, ct);
+        var response = session.DispatchAsync("""
+            {"jsonrpc":"2.0","id":8,"method":"IJsonInboundLifetime.Block","_meta":{"streams":{"version":1,"call":"d:1","inputs":[],"outputCredit":1}}}
+            """u8.ToArray(), ct).AsTask();
+        try
+        {
+            await flushing.Task.WaitAsync(ct);
+            CheckAcceptedOutput(frames[0], "d:1");
+            Check(OutputParams(frames[1], "item", "d:1").GetProperty("data").GetInt32() == 1);
+            Check(await session.DispatchAsync(Encoding.UTF8.GetBytes(Cancel), ct) is null);
+            Check(Error(Parse((await response.WaitAsync(ct))!)) == -32001);
+            Check(service.Seen.IsCancellationRequested && !service.Advanced.Task.IsCompleted);
+        }
+        finally { resume.TrySetResult(); }
+        Check(!await service.Advanced.Task.WaitAsync(ct) && frames.Count == 2);
+        await CheckAdmissionReleasedAsync(gateway, ct);
     }
 
     [Test]
@@ -300,8 +348,12 @@ public sealed partial class JsonRpcGatewayTests
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = guard.Token;
         var service = new HeldIncoming(ct) { ReturnEarly = true };
-        await using var gateway = new JsonRpcBridgeDispatcher();
+        await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions
+        {
+            ConfigureAdmission = static policy => policy.Global.UseConcurrency(1)
+        });
         gateway.RegisterService<IJsonInboundLifetime>(service);
+        gateway.RegisterService<IJsonGateway>(new JsonGateway());
         var frames = new List<JsonElement>();
         var session = new JsonRpcBridgeDispatcher.Session(gateway, "early-stop", null, send: (frame, _) =>
         {
