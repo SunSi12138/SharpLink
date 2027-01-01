@@ -32,10 +32,10 @@ TRACES = ["uploads", "fault-before", "fault-after", "oversize", "single-reader-e
           "producer-fault", "cancel", "dispose", "credit-race", "retire"]
 
 
-def verify_binaries(output, framework, feed, version):
+def verify_binaries(output, framework, feed, version, references=(PACKAGE,)):
     # Restore verifies archives, but the client and host load the build output.
     expected = set()
-    for name in CONSUMER["closure"]((PACKAGE,)):
+    for name in CONSUMER["closure"](references):
         with ZipFile(feed / f"{name}.{version}.nupkg") as package:
             for assembly in assemblies(name):
                 dll = output / f"{assembly}.dll"

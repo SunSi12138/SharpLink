@@ -179,6 +179,31 @@ jobs:
       - name: Require packaged QUIC traffic on .NET 10 and .NET 11
         run: python -B eng/verify-v5-consumers.py artifacts/nuget --quic-only
 
+  packaged-codecs:
+    needs: packages
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-dotnet
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: v5-consumer-packages
+          path: artifacts/nuget
+      - name: Exchange packaged codec vectors across .NET 10 and 11 with JIT and NativeAOT children
+        run: |
+          python3 -B -m unittest eng.tests.test_verify_v5_codecs
+          python3 -B eng/verify-v5-codecs.py artifacts/nuget --output artifacts/codecs.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: v5-codecs-${{ matrix.os }}
+          path: artifacts/codecs.json
+          if-no-files-found: error
+
   packaged-node-footprint:
     needs: packages
     strategy:

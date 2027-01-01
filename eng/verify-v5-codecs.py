@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Exchange RFC-518 wire fixtures between .NET 10 and 11 consumers of one package batch."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import shutil
+import subprocess
+import tempfile
+
+from package_inventory import TARGETS, consumer_config
+
+ENG = Path(__file__).resolve().parent
+TEST = ENG.parent / "test"
+MATRIX = runpy.run_path(str(ENG / "verify-v5-matrix.py"))
+CONSUMER = MATRIX["CONSUMER"]
+TRIM = runpy.run_path(str(ENG / "run-packaged-trim-smoke.py"))
+PEER = ("SharpLink.DynamicClient.Emit",)
+STATIC = ("SharpLink.Core", "SharpLink.Serializer.SharpPack")
+# The shared C# fixtures assert the bytes. Pin the schema-v1 physical kinds and
+# fixture names separately so losing a nullable state cannot shorten the gate.
+KINDS = {
+    "aligned": 9, "aligned-null": 9, "fixed": 30, "fixed-null": 30,
+    "optional-absent": 27, "optional-default": 27, "optional-empty": 27, "optional-value": 27,
+    "uuid": 21, "guid": 29, "timestamp": 20, "datetime": 28, "minimum": 18, "maximum": 18,
+    "utf8": 5, "utf16": 24, "strings": 25, "strings-empty": 25, "nested": 25,
+    "bytes-empty": 6, "bytes": 6, "packed-map": 19, "framed-map": 26,
+}
+
+
+def publish(root, framework, role, rid, feed, version, env):
+    project = root / framework / role
+    project.mkdir(parents=True)
+    print(f"Publishing {role} for {framework}/{rid}", flush=True)
+    references = PEER if role == "peer" else STATIC
+    items = "\n".join(f'    <PackageReference Include="{name}" Version="[{version}]" />' for name in references)
+    (project / "Consumer.csproj").write_text(CONSUMER["PROJECT"].format(
+        framework=framework, case=role.upper(), references=items))
+    sources = [ENG / "v5-consumers/CodecPeer.cs", TEST / "Shared/CodecVectorChecks.cs"]
+    if role == "peer":
+        sources.append(TEST / "SharpLink.IntegrationTests/CodecVectorExchange.cs")
+    else:
+        sources.extend(TEST / "SharpLink.AotSmoke" / name for name in ("LayoutEcho.cs", "GlobalUsings.cs"))
+    for source in sources:
+        shutil.copyfile(source, project / source.name)
+
+    flags = ["-p:Configuration=Release", "-r", rid, *TRIM["WARNINGS"]]
+    if role == "nativeaot":
+        flags.extend(["-p:SelfContained=true", "-p:PublishAot=true"])
+    subprocess.run(["dotnet", "restore", "--configfile", root / "NuGet.config", "--no-http-cache", *flags],
+                   check=True, cwd=project, env=env)
+    assets = json.loads((project / "obj/project.assets.json").read_text())
+    for target in (framework, f"{framework}/{rid}"):
+        CONSUMER["verify_assets"](assets, target, references, version, feed, root / "packages")
+    output = project / "published"
+    subprocess.run(["dotnet", "publish", "--no-restore", "-o", output, *flags], check=True, cwd=project, env=env)
+    if role == "nativeaot":
+        if any(output.glob("*.dll")):
+            raise ValueError(f"Unexpected managed output at {output}")
+    else:
+        MATRIX["verify_binaries"](output, framework, feed, version, references)
+    return output / ("Consumer.exe" if rid.startswith("win-") else "Consumer")
+
+
+def parse(log, peer, child, rid):
+    parent_tag, child_tag, *lines = log.splitlines()
+    architecture = rid.split("-")[-1].upper()
+    for tag, framework in ((parent_tag, peer), (child_tag, child)):
+        if (not tag.startswith(f"TFM=.NETCoreApp,Version=v{framework[3:]} OS=") or
+                not tag.upper().endswith(f" ARCH={architecture} SCHEMA=1")):
+            raise ValueError(f"Unexpected runtime for {framework}/{rid}: {tag}")
+    rows = {}
+    for line in lines:
+        name, layout, wire = line.split()
+        if (name not in KINDS or name in rows or layout != f"layout={256 + KINDS[name]}" or
+                not re.fullmatch(r"(?:[0-9A-F]{2})+", wire)):
+            raise ValueError(f"Unexpected codec vector: {line}")
+        rows[name] = dict(layout=int(layout[7:]), wire=wire)
+    if rows.keys() != KINDS.keys():
+        raise ValueError(f"Missing codec vectors: {sorted(KINDS.keys() - rows.keys())}")
+    return dict(peer=parent_tag, child=child_tag, vectors=rows)
+
+
+def exchange(binaries, rid):
+    results = []
+    for peer in TARGETS:
+        for child in TARGETS:
+            for mode in ("jit", "nativeaot"):
+                command = [binaries[peer, "peer"], peer, "jit", binaries[child, mode], child, mode]
+                log = subprocess.check_output(command, text=True, encoding="utf-8", timeout=70)
+                row = parse(log, peer, child, rid)
+                if results:
+                    for name, vector in row["vectors"].items():
+                        if vector != results[0]["vectors"][name]:
+                            raise ValueError(f"Wire drift in {name} for {peer} vs {child} {mode}: {vector}")
+                results.append(dict(staticRuntime=mode, **row))
+    return results
+
+
+def verify(feed, output):
+    rid = TRIM["native_rid"]()
+    version = json.loads((ENG / "release-versions.json").read_text())["release"]
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ENG, text=True).strip()
+    feed = feed.resolve(strict=True)
+    packages = {}
+    for name in sorted(CONSUMER["closure"](PEER + STATIC)):
+        path = feed / f"{name}.{version}.nupkg"
+        if MATRIX["METADATA"](path, name) != (name, version, commit):
+            raise ValueError(f"Unexpected package identity: {path}")
+        packages[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    with tempfile.TemporaryDirectory(prefix="sharplink-codecs-") as temporary:
+        root = Path(temporary)
+        shutil.copyfile(ENG.parent / "global.json", root / "global.json")
+        consumer_config(feed).write(root / "NuGet.config", encoding="utf-8")
+        env = {**os.environ, "NUGET_PACKAGES": str(root / "packages")}
+        binaries = {(framework, role): publish(root, framework, role, rid, feed, version, env)
+                    for framework in TARGETS for role in ("peer", "jit", "nativeaot")}
+        results = exchange(binaries, rid)
+    if any(hashlib.sha256((feed / name).read_bytes()).hexdigest() != digest for name, digest in packages.items()):
+        raise ValueError("The package batch changed during execution")
+    evidence = dict(commit=commit, rid=rid, packages=packages, peerBackends=["interpreted", "emit"], results=results)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("x", encoding="utf-8") as file:
+        json.dump(evidence, file, indent=2)
+        file.write("\n")
+    print(f"Verified {len(results)} exchanges of {len(KINDS)} codec vectors on {rid}: {output}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("feed", type=Path)
+    parser.add_argument("--output", type=Path, required=True)
+    verify(**vars(parser.parse_args()))

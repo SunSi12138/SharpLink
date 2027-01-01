@@ -9,11 +9,9 @@ namespace SharpLink;
 
 internal static class CodecVectorChecks
 {
-    internal static string EnvironmentTag =>
-        $"TFM={AppContext.TargetFrameworkName} OS={RuntimeInformation.OSDescription} " +
-        $"arch={RuntimeInformation.ProcessArchitecture} schema={SharpLinkGeneratedManifestVersions.Schema}";
+    internal static string EnvironmentTag => EnvironmentTagFor(AppContext.TargetFrameworkName);
 
-    // The parent passes Emit's projected value. The child constructs the static CLR value independently.
+    // The parent checks Emit against the echoed bytes. The child constructs the static CLR value independently.
     internal static byte[] RoundTrip<T>(string name, IRpcCodec<T> codec, T value, byte[] expected)
     {
         using var writer = new Runtime.PooledByteBufferWriter(expected.Length + 16);
@@ -52,6 +50,10 @@ internal static class CodecVectorChecks
             throw new InvalidDataException($"{name} accepted {invalid.Length} bytes instead of {expected.Length}.");
         }
     }
+
+    internal static string EnvironmentTagFor(string? framework) =>
+        $"TFM={framework} OS={RuntimeInformation.OSDescription} " +
+        $"arch={RuntimeInformation.ProcessArchitecture} schema={SharpLinkGeneratedManifestVersions.Schema}";
 
     private sealed class Segment : ReadOnlySequenceSegment<byte>
     {
