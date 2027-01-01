@@ -102,6 +102,8 @@ def ready(work, server):
 
 
 def exercise(work, options):
+    import socket
+
     env = isolate(work)
     rpc_env = dict(env, SCHEMA_MODES_TOKEN=secrets.token_hex(32))
 
@@ -120,14 +122,27 @@ def exercise(work, options):
             port, fingerprint = ready(work, server)
             address = f"127.0.0.1:{port}"
 
-            def command(action, *args, expect=0):
-                result = subprocess.run([cli, action, address, *args, "--auth-env", "SCHEMA_MODES_TOKEN", "--verbose"],
-                                        cwd=work, env=rpc_env, capture_output=True, text=True, timeout=45)
-                if result.returncode != expect or rpc_env["SCHEMA_MODES_TOKEN"] in result.stderr + result.stdout:
-                    raise ValueError(f"CLI {action} returned an unexpected status or disclosed credentials")
-                if "Endpoint" not in result.stderr or address not in result.stderr or (expect and result.stdout):
+            def command(action, *args, expect=0, target=address, stream=False, interrupt=None):
+                argv = [cli, action, target, *args, "--auth-env", "SCHEMA_MODES_TOKEN", "--verbose"]
+                if interrupt is None:
+                    result = subprocess.run(argv, cwd=work, env=rpc_env, capture_output=True, text=True, timeout=45)
+                else:
+                    result = interrupt_after_prefix(argv, work, rpc_env, interrupt)
+                if rpc_env["SCHEMA_MODES_TOKEN"] in result.stderr + result.stdout:
+                    raise ValueError(f"CLI {action} disclosed credentials")
+                if result.returncode != expect:
+                    raise ValueError(f"CLI {action} returned {result.returncode}, expected {expect}")
+                if ("Endpoint" not in result.stderr or target not in result.stderr or
+                        (expect and not stream and result.stdout)):
                     raise ValueError(f"CLI {action} did not separate data and diagnostics")
                 return result
+
+            # Keeping the port bound avoids a race with other local listeners.
+            with socket.socket() as unavailable:
+                unavailable.bind(("127.0.0.1", 0))
+                target = f"127.0.0.1:{unavailable.getsockname()[1]}"
+                if "Endpoint unavailable." not in command("list", target=target, expect=3).stderr:
+                    raise ValueError("Missing unavailable endpoint diagnostic")
 
             descriptor = json.loads((work / "local.json").read_bytes())
             contract_id = str(descriptor["contractId"])
@@ -136,12 +151,15 @@ def exercise(work, options):
             if listing != [dict(contractName="SchemaModes.IStore", contractId=contract_id, assemblyHash=fingerprint)]:
                 raise ValueError("Discovered contract or owner differs from the producer")
 
-            def invoke(method, *flags):
-                result = command("call", "IStore", method, *flags)
-                shape = "NamedStream" if method == "CombineAsync" else "Unary"
+            def invoke(method, *flags, expect=0, interrupt=None):
+                stream = method in ("CombineAsync", "ProbeAsync")
+                result = command("call", "IStore", method, *flags, expect=expect, stream=stream, interrupt=interrupt)
+                shape = "NamedStream" if stream else "Unary"
                 if (f"Contract {contract_id} owner {fingerprint}" not in result.stderr or
                         f"Method {methods[method]} shape {shape}" not in result.stderr):
                     raise ValueError("Missing contract or method diagnostic")
+                if stream:
+                    return result
                 return [json.loads(line) for line in result.stdout.splitlines()]
 
             tiny = dict(A=2, B=-1, Timestamp=9007199254740993)
@@ -151,10 +169,24 @@ def exercise(work, options):
             if invoke("BulkAsync", "--json", json.dumps(dict(value=bulk))) != [
                     dict(bulk, Info=dict(Tag="cli", Revision=8), Payload="AwIB")]:
                 raise ValueError("CLI lost byte payload")
-            records = invoke("CombineAsync", "--streams", '{"right":[17,25],"left":[19,23]}')
-            items = [dict(type="item", seq=i, data=n) for i, n in enumerate([19, 23, 17, 25])]
-            if records != [*items, dict(type="terminal", count=4, status="ok")]:
-                raise ValueError("Wrong named stream or missing terminal")
+            invalid = command("call", "IStore", "CombineAsync", "--streams", '{"left":[],"other":[]}', expect=2)
+            if "stream names do not match" not in invalid.stderr:
+                raise ValueError("Expected invalid stream names to fail before invocation")
+            streams = '{"right":[17,25],"left":[19,23]}'
+            success = invoke("CombineAsync", "--streams", streams)
+            check_stream(success, [19, 23, 17, 25], "ok")
+            prefix = [19, 17]
+            for status, exit_code, diagnostic in (
+                ("error", 5, "Execution or output failed. (DataLoss)"),
+                ("timeout", 6, "Timed out."),
+                ("cancelled", 130, "Cancelled."),
+            ):
+                result = invoke("ProbeAsync", "--json", json.dumps({"fail": status == "error"}),
+                                "--streams", streams, "--timeout", "5" if status == "timeout" else "60",
+                                expect=exit_code, interrupt=prefix if status == "cancelled" else None)
+                check_stream(result, prefix, status)
+                if diagnostic not in result.stderr or "private probe failure" in result.stderr:
+                    raise ValueError(f"Wrong or unsafe diagnostic for {status}")
             schema = work / "schema.json"
             if command("get", "SchemaModes.IStore", "--output", schema).stdout:
                 raise ValueError("File output unexpectedly wrote to stdout")
@@ -177,10 +209,71 @@ def exercise(work, options):
             if server.returncode != 0:
                 raise RuntimeError(f"Server verification failed ({server.returncode})")
             print(f"CLI_PACKAGE_LIVE_PASS framework={options.framework} owner={fingerprint} "
-                  "list=1 unknown=4 int64=exact bytes=exact streams=4 terminal=ok stderr=isolated", flush=True)
+                  "list=1 unknown=4 int64=exact bytes=exact streams=4 terminal=ok stderr=isolated "
+                  "input=2 unavailable=3 error=5 timeout=6 cancelled=130 prefix=2 uploads_cancelled=6", flush=True)
         finally:
             if server.poll() is None:
                 server.kill()
+
+
+def items(values):
+    return "".join(f'{{"type":"item","seq":{i},"data":{n}}}\n' for i, n in enumerate(values))
+
+
+def check_stream(result, values, status):
+    terminal = f'{{"type":"terminal","count":{len(values)},"status":"{status}"}}\n'
+    if result.stdout != items(values) + terminal:
+        raise ValueError(f"Wrong stream prefix, count or terminal for {status}")
+    uploads = sorted(line for line in result.stderr.splitlines() if line.startswith("Upload "))
+    exit_state = "count=2 status=completed" if status == "ok" else "count=1 status=cancelled"
+    if uploads != [f"Upload slot {slot} exited {exit_state}" for slot in (0, 1)]:
+        raise ValueError(f"Missing or unexpected upload exits for {status}")
+
+
+def interrupt_after_prefix(argv, work, env, prefix):
+    import signal
+
+    # Windows targets Ctrl+Break at a console process group. Allocate a temporary
+    # shared console for a headless runner, never broadcast to the parent group.
+    allocated = False
+    if os.name == "nt":
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        if not kernel.GetConsoleProcessList(ctypes.byref(ctypes.c_ulong()), 1):
+            if not kernel.AllocConsole():
+                raise ctypes.WinError(ctypes.get_last_error())
+            allocated = True
+    try:
+        flags = (dict(creationflags=subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == "nt"
+                 else dict(start_new_session=True))
+        stdout, stderr = work / "interrupt.out", work / "interrupt.err"
+        # File capture avoids blocking on readline or filling either pipe. Wait
+        # for complete flushed records, never guess a startup delay.
+        with stdout.open("wb") as out, stderr.open("wb") as err, subprocess.Popen(
+                argv, cwd=work, env=env, stdout=out, stderr=err, stdin=subprocess.DEVNULL, **flags) as process:
+            try:
+                deadline = time.monotonic() + 30
+                while True:
+                    data = stdout.read_bytes()
+                    if data.count(b"\n") >= len(prefix):
+                        if data.replace(b"\r\n", b"\n") != items(prefix).encode():
+                            raise ValueError("Unexpected output before interrupt")
+                        break
+                    if process.poll() is not None:
+                        raise RuntimeError(f"CLI exited before interrupt ({process.returncode})")
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("Timed out waiting for CLI stream prefix")
+                    time.sleep(0.02)
+                process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+                process.wait(timeout=15)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+        return subprocess.CompletedProcess(argv, process.returncode, stdout.read_text(encoding="utf-8"),
+                                           stderr.read_text(encoding="utf-8"))
+    finally:
+        if allocated:
+            kernel.FreeConsole()
 
 
 def main():

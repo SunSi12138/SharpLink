@@ -12,6 +12,8 @@ public interface IStore : IService
     [NonCancellable] ValueTask<ProductDto> ProductAsync();
     IAsyncEnumerable<int> CombineAsync(IAsyncEnumerable<int> left, IAsyncEnumerable<int> right,
         CancellationToken cancellationToken);
+    IAsyncEnumerable<int> ProbeAsync(bool fail, IAsyncEnumerable<int> left, IAsyncEnumerable<int> right,
+        CancellationToken cancellationToken);
 }
 
 public sealed class TinyDto

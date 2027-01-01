@@ -114,22 +114,26 @@ internal static partial class Program
         var arguments = options.Json is null ? ReadOnlyMemory<byte>.Empty : Encoding.UTF8.GetBytes(options.Json);
         if (input != (options.Streams is not null))
             throw new UsageException("Supply --streams only for methods with input streams.");
-        using var document = options.Streams is null ? null :
-            JsonDocument.Parse(options.Streams, new JsonDocumentOptions { AllowDuplicateProperties = false });
         var streams = new Dictionary<string, IAsyncEnumerable<ReadOnlyMemory<byte>>>(StringComparer.Ordinal);
-        if (document is not null)
+        if (options.Streams is not null)
         {
-            if (document.RootElement.ValueKind != JsonValueKind.Object)
+            // A terminal response can release the reader before the node has joined every
+            // upload. Let the iterators own their JSON instead of disposing it with this call.
+            var root = JsonElement.Parse(options.Streams, new JsonDocumentOptions { AllowDuplicateProperties = false });
+            if (root.ValueKind != JsonValueKind.Object)
                 throw new UsageException("Expected a JSON object containing named stream arrays.");
-            foreach (var property in document.RootElement.EnumerateObject())
-            {
-                if (property.Value.ValueKind != JsonValueKind.Array)
-                    throw new UsageException("Expected a JSON array for every input stream.");
-                streams.Add(property.Name, Values(property.Value, ct));
-            }
             var expected = method.Streams!;
-            if (expected.Count != streams.Count || expected.Any(f => !streams.ContainsKey(f.Name)))
+            if (root.GetPropertyCount() != expected.Count)
                 throw new UsageException("The supplied stream names do not match the method.");
+            var diagnostics = options.Verbose ? TextWriter.Synchronized(error) : null;
+            foreach (var field in expected)
+            {
+                if (!root.TryGetProperty(field.Name, out var array))
+                    throw new UsageException("The supplied stream names do not match the method.");
+                if (array.ValueKind != JsonValueKind.Array)
+                    throw new UsageException("Expected a JSON array for every input stream.");
+                streams.Add(field.Name, Values(array, field.Slot, diagnostics, ct));
+            }
         }
         if (!streaming)
         {
@@ -174,13 +178,29 @@ internal static partial class Program
     }
 
     private static async IAsyncEnumerable<ReadOnlyMemory<byte>> Values(
-        JsonElement array, [EnumeratorCancellation] CancellationToken ct)
+        JsonElement array, int slot, TextWriter? diagnostics, [EnumeratorCancellation] CancellationToken ct)
     {
-        await Task.CompletedTask;
-        foreach (var item in array.EnumerateArray())
+        var count = 0;
+        var completed = false;
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            yield return Encoding.UTF8.GetBytes(item.GetRawText());
+            foreach (var item in array.EnumerateArray())
+            {
+                ct.ThrowIfCancellationRequested();
+                var bytes = Encoding.UTF8.GetBytes(item.GetRawText());
+                count++;
+                yield return bytes;
+            }
+            completed = true;
+        }
+        finally
+        {
+            if (diagnostics is not null)
+            {
+                var status = completed ? "completed" : ct.IsCancellationRequested ? "cancelled" : "stopped";
+                await diagnostics.WriteLineAsync(FormattableString.Invariant(
+                    $"Upload slot {slot} exited count={count} status={status}"));
+            }
         }
     }
 }

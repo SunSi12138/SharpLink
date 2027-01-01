@@ -1,10 +1,11 @@
-"""Offline ZIP-only tests for the SharpLink dotnet tool release gate. No .NET invocation."""
+"""Offline archive and stream evidence checks for the CLI gate. No .NET invocation."""
 
 import hashlib
 import importlib.util
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import xml.etree.ElementTree as ET
@@ -240,6 +241,32 @@ class CliPackageTests(unittest.TestCase):
         self.assertEqual([item.get("value") for item in sources], [str(self.root / "feed")])
         self.assertEqual(env["NUGET_PACKAGES"], str(self.root / "packages"))
         self.assertNotIn("NUGET_FALLBACK_PACKAGES", env)
+
+
+class CliStreamEvidenceTests(unittest.TestCase):
+    def test_rejects_wrong_prefix_terminal_or_producer_exits(self):
+        sample = VERIFY.ROOT / "samples/SchemaModes/run.py"
+        spec = importlib.util.spec_from_file_location("schema_modes", sample)
+        modes = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(modes)
+        prefix = '{"type":"item","seq":0,"data":19}\n{"type":"item","seq":1,"data":17}\n'
+        terminal = '{"type":"terminal","count":2,"status":"cancelled"}\n'
+        output = prefix + terminal
+        uploads = ("Upload slot 1 exited count=1 status=cancelled\n"
+                   "Upload slot 0 exited count=1 status=cancelled\n")
+
+        def check(stdout, stderr):
+            modes.check_stream(SimpleNamespace(stdout=stdout, stderr=stderr), [19, 17], "cancelled")
+
+        check(output, uploads)
+        for stdout in (prefix, output + terminal, terminal + prefix, output.replace("19", "20"),
+                       output.replace('"count":2', '"count":1'), output.replace("cancelled", "ok")):
+            with self.subTest(stdout=stdout), self.assertRaises(ValueError):
+                check(stdout, uploads)
+        for stderr in ("", uploads + uploads, uploads.replace("slot 0", "slot 1"),
+                       uploads.replace("count=1", "count=2"), uploads.replace("cancelled", "completed")):
+            with self.subTest(stderr=stderr), self.assertRaises(ValueError):
+                check(output, stderr)
 
 
 if __name__ == "__main__":

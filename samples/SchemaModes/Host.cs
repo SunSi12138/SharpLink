@@ -25,11 +25,12 @@ File.WriteAllBytes("local.json", SharpLinkSchemaCodec.Encode(local));
 File.WriteAllLines("ready.tmp", new[] { port.ToString(), Typed.Fingerprint });
 File.Move("ready.tmp", "ready");
 if (Console.ReadLine() != "verify") throw new InvalidOperationException("Clients did not finish.");
-store.Verify();
+await store.VerifyAsync();
 
 internal sealed class Store : IStore
 {
-    private int _tiny, _order, _bulk, _product, _combined;
+    private int _tiny, _order, _bulk, _product, _combined, _probes, _cancelled;
+    private readonly TaskCompletionSource _stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public async IAsyncEnumerable<int> CombineAsync(IAsyncEnumerable<int> left, IAsyncEnumerable<int> right,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
@@ -37,6 +38,30 @@ internal sealed class Store : IStore
         Interlocked.Increment(ref _combined);
         await foreach (var value in left.WithCancellation(cancellationToken)) yield return value;
         await foreach (var value in right.WithCancellation(cancellationToken)) yield return value;
+    }
+
+    public async IAsyncEnumerable<int> ProbeAsync(bool fail, IAsyncEnumerable<int> left, IAsyncEnumerable<int> right,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        Interlocked.Increment(ref _probes);
+        // Request exactly one item from each slot. Both upload producers still have
+        // unread input and need another grant to resume when the call terminates.
+        await using var a = left.GetAsyncEnumerator(cancellationToken);
+        await using var b = right.GetAsyncEnumerator(cancellationToken);
+        if (!await a.MoveNextAsync() || !await b.MoveNextAsync())
+            throw new InvalidDataException("Both probe inputs require a prefix.");
+        try
+        {
+            yield return a.Current;
+            yield return b.Current;
+            if (fail) throw new SharpLinkException(SharpLinkErrorCode.DataLoss, "private probe failure");
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+        }
+        finally
+        {
+            if (!fail && cancellationToken.IsCancellationRequested && Interlocked.Increment(ref _cancelled) == 2)
+                _stopped.TrySetResult();
+        }
     }
 
     public ValueTask<TinyDto> TinyAsync(TinyDto value)
@@ -68,11 +93,14 @@ internal sealed class Store : IStore
         return ValueTask.FromResult(new ProductDto { Stock = null, Labels = { ["tea"] = "茶" } });
     }
 
-    internal void Verify()
+    internal async Task VerifyAsync()
     {
+        await _stopped.Task.WaitAsync(TimeSpan.FromSeconds(10));
         var expected = 5 * Input.Cases.Count();
-        Console.WriteLine($"Server calls Tiny={_tiny}, Order={_order}, Bulk={_bulk}, Product={_product}.");
-        if (_tiny != expected + 1 || _order != expected || _bulk != expected + 1 || _product != 1 || _combined != 3)
+        Console.WriteLine($"Server calls Tiny={_tiny}, Order={_order}, Bulk={_bulk}, Product={_product}, " +
+            $"Probes={_probes}, Cancelled={_cancelled}.");
+        if (_tiny != expected + 1 || _order != expected || _bulk != expected + 1 || _product != 1 ||
+            _combined != 3 || _probes != 3 || _cancelled != 2)
             throw new InvalidDataException("Missing or duplicate calls.");
     }
 }
