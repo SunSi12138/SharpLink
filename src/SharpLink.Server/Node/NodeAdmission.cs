@@ -76,13 +76,10 @@ public sealed partial class SharpLinkNode
     private int _queued;
     private long _windowStart;
     private int _windowCalls;
-    private TimeSpan RateDelay()
+    private TimeSpan RateDelay(long now, long frequency)
     {
-        // Either clock getter can synchronously admit another call. Sample both
-        // before inspecting the window. A nested admission may already have
-        // opened a newer window, in which case none of its time has elapsed here.
-        var now = Clock.GetTimestamp();
-        var frequency = Clock.TimestampFrequency;
+        // A nested or concurrent admission may already have opened a newer
+        // window, in which case none of its time has elapsed here.
         var elapsed = Math.Max(0, unchecked(now - _windowStart));
         if (_windowCalls == 0 || elapsed >= frequency)
         {
@@ -135,9 +132,14 @@ public sealed partial class SharpLinkNode
 
     // A session can expire while a call is waiting indefinitely for a method
     // slot. Recheck queued calls without cancelling already admitted handlers.
+    private int _sessionExpiryRevision;
     internal void WakeAdmissionOnSessionExpiry()
     {
-        lock (_gate) SignalCapacity();
+        lock (_gate)
+        {
+            ++_sessionExpiryRevision;
+            SignalCapacity();
+        }
     }
 
     private readonly ActiveCounts<long> _byContract = new();
@@ -290,11 +292,39 @@ public sealed partial class SharpLinkNode
             {
                 Task wait;
                 TimeSpan delay;
+                var clock = Clock;
+                var custom = !ReferenceEquals(clock, TimeProvider.System);
+                var selected = generation;
+                long timestamp = 0, frequency = 0;
+                int expiryRevision = 0;
+                DateTimeOffset? now = null;
+                if (custom)
+                {
+                    // Preserve the order of eligibility checks and pin the generation
+                    // across the rate callbacks, including weighted gateway selection.
+                    selected = SelectBeforeRateSample(registration, endpoint, auth, sessionId, contract, methodId,
+                        generation, token, probe);
+                    timestamp = clock.GetTimestamp();
+                    frequency = clock.TimestampFrequency;
+                    if (auth?.ExpiresAt != null)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        expiryRevision = Volatile.Read(ref _sessionExpiryRevision);
+                        now = clock.GetUtcNow();
+                    }
+                }
                 lock (_gate)
                 {
                     token.ThrowIfCancellationRequested();
-                    var lease = TryAcquire<T>(registration, endpoint, auth, sessionId, contract, methodId, generation, token,
-                        cancellation, slot, probe, out delay, out var key);
+                    var service = ResolveAdmission(registration, endpoint, auth, sessionId, ref contract, methodId,
+                        selected, probe, now, out var owner, out var method, out var candidate);
+                    // An expiry wakeup between sampling and joining the queue would
+                    // be lost. Recheck before charging or waiting on a new signal.
+                    if (now.HasValue && expiryRevision != _sessionExpiryRevision) continue;
+                    delay = custom ? RateDelay(timestamp, frequency)
+                        : RateDelay(TimeProvider.System.GetTimestamp(), TimeProvider.System.TimestampFrequency);
+                    var lease = TryAcquire<T>(registration, auth, sessionId, contract, methodId, cancellation, slot, probe,
+                        owner, service, method, candidate, delay, out var key);
                     if (lease != null) return lease;
                     if (queued is null)
                     {
@@ -344,9 +374,29 @@ public sealed partial class SharpLinkNode
         return candidate;
     }
 
-    private RpcServiceCall<T>? TryAcquire<T>(RpcRegistration? registration, string endpoint, SharpLinkAuthenticationContext? auth,
-        string sessionId, long contract, long methodId, long? generation, CancellationToken token,
-        DeadlineCancellation? cancellation, RpcServiceCall<T>? slot, bool probe, out TimeSpan delay, out IdentityKey key)
+    private long SelectBeforeRateSample(RpcRegistration? registration, string endpoint, SharpLinkAuthenticationContext? auth,
+        string sessionId, long contract, long methodId, long? generation, CancellationToken token, bool probe)
+    {
+        DateTimeOffset? now = null;
+        if (auth?.ExpiresAt != null)
+        {
+            lock (_gate)
+            {
+                token.ThrowIfCancellationRequested();
+                CheckAdmissionScope(registration, endpoint, auth, sessionId, ref contract);
+            }
+            now = Clock.GetUtcNow();
+        }
+        lock (_gate)
+        {
+            token.ThrowIfCancellationRequested();
+            return ResolveAdmission(registration, endpoint, auth, sessionId, ref contract, methodId, generation, probe,
+                now, out _, out _, out _).Generation;
+        }
+    }
+
+    private RpcRegistration CheckAdmissionScope(RpcRegistration? registration, string endpoint,
+        SharpLinkAuthenticationContext? auth, string sessionId, ref long contract)
     {
         System.Diagnostics.Debug.Assert(_gate.IsHeldByCurrentThread);
         CheckAdmissionOpen(sessionId);
@@ -354,42 +404,47 @@ public sealed partial class SharpLinkNode
         {
             if (!_endpoints.TryGetValue(endpoint, out var policy) || policy.Listen != null || policy.Dial != null)
                 throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Invalid gateway endpoint.");
-            contract = registration.Primary.Keys.SingleOrDefault();
+            // A gateway owns one contract. Keep repeated scope checks on the
+            // dictionary's value-type enumerator, without boxing through LINQ.
+            var entries = registration.Primary.GetEnumerator();
+            if (!entries.MoveNext() || registration.Primary.Count != 1)
+                throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "The service was retired.");
+            contract = entries.Current.Key;
         }
         if (!_directory.TryGetValue(contract, out var owner) || registration != null && registration != owner)
             throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "The service was retired.");
-        if (!Visible(owner, endpoint, auth))
+        if (!InScope(owner, endpoint, auth))
             throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Method access denied.");
-        // An application clock can synchronously withdraw the contract
-        // during the credential expiry check, even while we hold the gate.
-        var applicationClock = !ReferenceEquals(Clock, TimeProvider.System);
-        if (applicationClock && auth?.ExpiresAt != null && !owner.Primary.ContainsKey(contract))
-            throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "The service was retired.");
+        return owner;
+    }
+
+    private ServiceGeneration ResolveAdmission(RpcRegistration? registration, string endpoint,
+        SharpLinkAuthenticationContext? auth, string sessionId, ref long contract, long methodId, long? generation,
+        bool probe, DateTimeOffset? now, out RpcRegistration owner, out ServiceMethod method, out bool candidate)
+    {
+        owner = CheckAdmissionScope(registration, endpoint, auth, sessionId, ref contract);
+        if (auth?.IsExpiredOn(TimeProvider.System, now) == true)
+            throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Method access denied.");
         var service = generation == null ? Select(owner, contract, sessionId) : owner.Primary[contract];
         if (generation != null && service.Generation != generation) service = owner.Staged?[contract];
         if (service == null || generation != null && service.Generation != generation ||
-            !service.Methods.TryGetValue(methodId, out var method))
+            !service.Methods.TryGetValue(methodId, out method!))
             throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "The method route was retired.");
         if (owner.Exposure.MethodScopes.Count > 0 && !owner.Exposure.Permits(method.Name, auth))
             throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Method access denied.");
         if (probe && (owner.Exposure.HealthProbeScope is not { } scope || auth?.HasScope(scope) != true))
             throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Health probes are not permitted.");
-        var candidate = CheckCandidate(owner, service, contract, sessionId);
+        candidate = CheckCandidate(owner, service, contract, sessionId);
+        return service;
+    }
+
+    private RpcServiceCall<T>? TryAcquire<T>(RpcRegistration? registration, SharpLinkAuthenticationContext? auth,
+        string sessionId, long contract, long methodId, DeadlineCancellation? cancellation, RpcServiceCall<T>? slot,
+        bool probe, RpcRegistration owner, ServiceGeneration service, ServiceMethod method, bool candidate,
+        TimeSpan delay, out IdentityKey key)
+    {
         var identity = auth?.Subject ?? string.Empty;
         key = (contract, auth?.TenantId, identity);
-        delay = RateDelay();
-        if (applicationClock)
-        {
-            // The application clock can cancel a waiter synchronously during revalidation.
-            token.ThrowIfCancellationRequested();
-            // RateDelay is the last application clock read before charging.
-            // Revalidate the actual generation, allowing unrelated changes
-            // and promotion of a still-live candidate.
-            CheckAdmissionOpen(sessionId);
-            candidate = CheckCandidate(owner, service, contract, sessionId);
-            if (!candidate && owner.Primary.GetValueOrDefault(contract) != service)
-                throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "The method route was retired.");
-        }
         // The node total bounds active calls per key, but an identity can
         // still own a partition when only its queued callers remain.
         var contractLimited = _calls >= _policy.MaxCallsPerContract &&
