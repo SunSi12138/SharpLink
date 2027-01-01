@@ -66,6 +66,8 @@ def exercise(gateway, log, node, *, mount=False, require_aot=False):
             [node, "node/client.mjs"],
             [sys.executable, "-B", "python/streams.py", *command],
             [node, "node/streams.mjs", *command],
+            [sys.executable, "-B", "python/lifecycle.py", *command],
+            [node, "node/lifecycle.mjs", *command],
             [sys.executable, "-B", "python/stdio.py", *command],
             [node, "node/stdio.mjs", "--stdio", *command],
             [node, "node/stdio.mjs", "--stdio-content-length", *command],

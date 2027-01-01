@@ -30,14 +30,28 @@ Python 提前结束迭代时请显式调用 `close()`，或使用 [contextlib.cl
 
 ## 逐帧检查
 
-客户端先验证空批次、混合通知和同值异型 ID，然后请求 `sharplink.capabilities`。只有返回的扩展名包含 `streams/1` 时才启用。每个连接使用协商后的 `window`、`maxActiveStreams` 和 `maxItemBytes`。网关还按 `MaxBufferedStreamBytes` 限制该连接排队的二进制数据。
+客户端先验证空批次、含无效项和显式 null ID 的批次、混合通知和同值异型 ID。协商前直接开流会返回 `-32601`。客户端通过 `sharplink.capabilities` 协商，只有返回的扩展名包含 `streams/1` 时才启用。协商成功后将开流请求放入批次仍会返回 `-32601`。每个连接使用协商后的 `window`、`maxActiveStreams` 和 `maxItemBytes`。网关还按 `MaxBufferedStreamBytes` 限制该连接排队的二进制数据。
 
 * `IMath.Double` 在上传结束前返回首项。输出无剩余额度时插入一次 Unary 调用，验证普通请求仍能返回。
 * 两次取消分别发生在读到 `accepted` 之前和末个输入发送后。后者已消费第一项，输出信用耗尽。客户端校验原请求 ID 的 `-32001`，再补发迟到的信用并检查后续普通请求的响应。
 * `IMath.Sum` 先完成命名输入 y，再上传 x。输入名区分大小写，声明顺序不影响槽位。
-* `IMath.Reverse` 由网关发起 `PeerMath.Double`。监听端使用 `l:` 序号，拨号端使用 `d:` 序号。两个方向拥有独立的请求 ID。
+* `IMath.Reverse` 由网关发起 `PeerMath.Double`。监听端使用 `l:` 序号，拨号端使用 `d:` 序号。两个方向拥有独立的请求 ID。`IMath.ReverseSum` 再发起反向双输入上传。客户端等 y 结束后才给 x 补充信用，最终计算 12 + 8 + 22 并回传 42。
 * 对带输入的 OneWay，使用 `sharplink.stream.open`，其 `params` 为 `{"method":"契约.方法","params":{}}`，流描述仍放在请求根对象的 `_meta.streams`。最终 null 只代表网关接收完成。
 
 `$/stream/complete` 仅关闭指定方向。每次调用只处理一次原请求 ID 的最终 result 或 error。处理器提前返回时，收到 `$/stream/stop` 的输入槽必须停止生产。取消整次调用可发送 `$/cancelRequest` 加原请求 ID，或发送 `$/stream/cancel` 加 call。断连后禁止自动重放。
 
 通过 `RegisterService(registration, "json")` 挂载 Node 注册句柄时，先在 Node 声明 `Gateway("json")` 和身份策略。网关负责验证入口凭据，Node 再检查授权范围和准入。需要发现时，在 Node 端同时配置 `AllowDiscovery("json")`。代理和 Schema 挂载只向上游传播 `ForwardedMetadataKeys` 中列出的元数据，默认不传播。
+
+## 跨进程检查
+
+[Python](python/lifecycle.py) 与 [Node.js](node/lifecycle.mjs) 各自启动临时网关。沿用上面的凭据和发布路径，可分别运行以下命令。两个脚本也由 [smoke.py](smoke.py) 调用。
+
+```sh
+python3 -B python/lifecycle.py dotnet bin/Release/net10.0/JsonRpc.Gateway.dll
+node node/lifecycle.mjs dotnet bin/Release/net10.0/JsonRpc.Gateway.dll
+```
+
+* `--rollover --stdio` 通过独立认证的 TCP 会话挂载报价目录。首笔 3 件的总价为 6。发布每件 3 分的新价格，并撤回原 `IQuotes` 契约。等目录仅剩 `IPriceBook` 后，原契约的方法返回 `-32601`。同一连接上，新旧两条流分别上传 4 件，新流返回 12，旧流返回 8。两个方向分别半关闭，网关退出前等待旧服务释放。
+* `--expiry --stdio` 给通过认证的会话设置 4 秒有效期。客户端读取首项后保持输入打开。原流和后续普通请求都必须返回 `-32006` 与 `AuthenticationExpired`。
+* `--bounded` 分别搭配两种 stdio 分帧。两条活动上传占满准入名额，第三条流在队列里取消，不能出现 `accepted`。客户端还在第一项和第二项输出后分别取消，随后补发迟到的输入结束通知。反向的 `PeerMath.Double` 分别在确认前、输入信用耗尽时、首项输出和末项输出后取消。每次反向调用取消前，并行报价必须返回 42。客户端逐次核对回调取消通知和外层请求唯一的错误终态。
+* 在 `--bounded` 中，排队的二进制流项合计上限为 4 字节。让 `IMath.Sum` 等待 x，y 暂存一个 Int32。此时另一条上传或反向输出再提交一个整数会收到 `-32004`。取消占用者后重新上传，求和返回 42。最后在 y 暂存和反向输入等待信用时关闭标准输入，分别核对 `Cancelled` 和 `Unavailable`。网关检查节点活动调用数、队列和已登记的对端会话，客户端检查没有多余帧且进程正常退出。这里验证的是会话缓冲配额，未测量整个进程的内存峰值。

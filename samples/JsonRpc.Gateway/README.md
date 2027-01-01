@@ -15,7 +15,7 @@ python3 samples/JsonRpc.Gateway/smoke.py
 python3 samples/JsonRpc.Gateway/smoke.py --aot
 ```
 
-脚本将网关发布到临时目录，生成只供本次运行使用的随机凭据，让 Kestrel 在 IPv4 回环地址选择空闲端口。Python 和 Node.js 依次访问同一进程。随后两个客户端各自启动 NDJSON 和 `Content-Length` 子进程，验证双向 stdio 调用。脚本还会用同一发布产物启动一次 `--mount`，通过回环 TCP 自动挂载原生报价服务，验证成功后输出 `JSONRPC_TCP_MOUNT_OK`。使用 `--aot` 时，脚本还会检查该进程报告的 `RuntimeFeature.IsDynamicCodeSupported` 为 `false`。脚本会关闭所有网关。全部通过时输出 `JSONRPC_SMOKE_OK`。启动失败、超时、错误码不符或回调顺序异常都会让脚本以非零状态退出。
+脚本将网关发布到临时目录，生成只供本次运行使用的随机凭据，让 Kestrel 在 IPv4 回环地址选择空闲端口。Python 和 Node.js 依次访问同一进程。随后两个客户端各自启动 NDJSON 和 `Content-Length` 子进程，验证双向 stdio 调用。[跨进程检查](streams.md#跨进程检查)还会验证身份到期、价格更新时旧流继续计价、取消时点和会话缓冲上限。脚本还会用同一发布产物启动一次 `--mount`，通过回环 TCP 自动挂载原生报价服务，验证成功后输出 `JSONRPC_TCP_MOUNT_OK`。使用 `--aot` 时，脚本还会检查该进程报告的 `RuntimeFeature.IsDynamicCodeSupported` 为 `false`。脚本会关闭所有网关。全部通过时输出 `JSONRPC_SMOKE_OK`。启动失败、超时、错误码不符或回调顺序异常都会让脚本以非零状态退出。
 
 已有发布产物时可跳过构建。把路径换成本机的 DLL 或 NativeAOT 可执行文件。
 

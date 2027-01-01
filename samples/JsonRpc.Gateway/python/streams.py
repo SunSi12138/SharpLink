@@ -31,7 +31,16 @@ def exercise(wire):
         require(message == dict(jsonrpc="2.0", id=identifier, result=expected), message)
 
     wire.send([])
-    check(wire.receive()["error"]["code"], -32600)
+    invalid = wire.receive()
+    check(invalid["id"], None)
+    check(invalid["error"]["code"], -32600)
+    wire.send([False, request(None, "IQuotes.TotalAsync", [6, 7]),
+               dict(jsonrpc="2.0", method="IQuotes.Missing", params=[])])
+    batch = wire.receive()
+    check(len(batch), 2)
+    require(all(reply["id"] is None for reply in batch), batch)
+    check(next(reply for reply in batch if "result" in reply)["result"], 42)
+    check(next(reply for reply in batch if "error" in reply)["error"]["code"], -32600)
     wire.send([request("1", "IQuotes.TotalAsync", [6, 7]),
                dict(jsonrpc="2.0", method="IQuotes.MarkAsync", params=[8]),
                request(1, "IQuotes.TotalAsync", dict(units=7, cents=3))])
@@ -40,8 +49,16 @@ def exercise(wire):
     require(all("result" in item and "id" in item for item in batch), batch)
     require({item["id"]: item["result"] for item in batch} == {"1": 42, 1: 21}, batch)
     caps = dict(extensions=["streams/1"], maxActiveStreams=2, maxItemBytes=1024, window=1)
+    attempted = request(15, "IMath.Double", {}, _meta=dict(streams=dict(
+        version=1, call="d:1", inputs=["x"], outputCredit=1)))
+    wire.send(attempted)
+    denied = wire.receive()
+    check((denied["id"], denied["error"]["code"]), (15, -32601))
     wire.send(request(16, "sharplink.capabilities", caps))
     result(16, caps)
+    wire.send([attempted])
+    denied, = wire.receive()
+    check((denied["id"], denied["error"]["code"]), (15, -32601))
 
     descriptor = dict(version=1, call="d:7", inputs=["x"], outputCredit=1)
     wire.send(request(17, "IMath.Double", {}, _meta=dict(streams=descriptor)))
@@ -79,6 +96,29 @@ def exercise(wire):
     wire.send(dict(jsonrpc="2.0", id=opening["id"], result=dict(call="l:1", count=1)))
     result(19, 6)
 
+    # Withhold x credit until y has independently completed.
+    wire.send(request("sum", "IMath.ReverseSum", {}))
+    opening = wire.receive()
+    check(opening["method"], "PeerMath.Sum")
+    check(opening["_meta"]["streams"], dict(version=1, call="l:2", inputs=["x", "y"]))
+    send("accepted", "l:2", inputCredit={"x": 1, "y": 1})
+    frames = [wire.receive() for _ in range(3)]
+    x, = [frame for frame in frames if frame["params"]["slot"] == "x"]
+    frames.remove(x)
+
+    def expected(event, slot, **fields):
+        return dict(jsonrpc="2.0", method="$/stream/" + event, params=dict(call="l:2", slot=slot, **fields))
+
+    check(x, expected("item", "x", seq=0, data=12))
+    check(frames, [expected("item", "y", seq=0, data=22), expected("complete", "y", count=1)])
+    send("credit", "l:2", slot="x", credit=1)
+    second = read("item", "l:2")
+    check(second, dict(slot="x", seq=1, data=8))
+    check(read("complete", "l:2"), dict(slot="x", count=2))
+    total = x["params"]["data"] + second["data"] + frames[0]["params"]["data"]
+    wire.send(dict(jsonrpc="2.0", id=opening["id"], result=total))
+    result("sum", 42)
+
     def cancelled(reply, identifier):
         require(reply.get("id") == identifier and "result" not in reply, reply)
         check(reply["error"]["code"], -32001)
@@ -104,6 +144,8 @@ def exercise(wire):
     check(read("credit", "d:10"), dict(slot="x", credit=1))
     send("item", "d:10", slot="x", seq=1, data=4)
     send("complete", "d:10", slot="x", count=2)
+    wire.send(request("parallel", "IQuotes.TotalAsync", [6, 7]))
+    result("parallel", 42)
     wire.send(dict(jsonrpc="2.0", method="$/cancelRequest", params={"id": 22}))
     cancelled(wire.receive(), 22)
     send("credit", "d:10", slot="$out", credit=1)
@@ -113,19 +155,20 @@ def exercise(wire):
     result(20, 42)
 
 
-def run(command, framed):
+def run(command, framed, scenario=exercise):
     mode = "--stdio-content-length" if framed else "--stdio"
     env = dict(os.environ, SHARPLINK_STDIO_TOKEN=os.environ["SHARPLINK_SAMPLE_TOKEN"])
     with subprocess.Popen([*command, mode], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env) as server:
         try:
-            exercise(Stdio(server, framed))
-            server.stdin.close()
+            scenario(Stdio(server, framed))
+            if not server.stdin.closed:
+                server.stdin.close()
             if server.wait(timeout=10) or server.stdout.read(1):
                 raise RuntimeError("Unexpected trailing data or gateway failure")
         finally:
             if server.poll() is None:
                 server.kill()
-    print("Python", mode, "streams/1 passed")
+    print("Python", mode, scenario.__name__, "streams/1 passed")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,188 @@
+"""Cross-process acceptance for live prices, expiring identities and bounded streams."""
+import sys
+import time
+
+from streams import check, request, run
+from wire import require
+
+
+def control(event, call, **fields):
+    return dict(jsonrpc="2.0", method="$/stream/" + event, params=dict(call=call, **fields))
+
+
+def result(identifier, value):
+    return dict(jsonrpc="2.0", id=identifier, result=value)
+
+
+def failed(reply, identifier, code, reason):
+    check(reply["jsonrpc"], "2.0")
+    check(reply["id"], identifier)
+    require("result" not in reply, reply)
+    check(reply["error"]["code"], code)
+    check(reply["error"]["data"]["code"], reason)
+
+
+def negotiate(wire):
+    limits = dict(extensions=["streams/1"], maxActiveStreams=3, maxItemBytes=1024, window=1)
+    wire.send(request(1, "sharplink.capabilities", limits))
+    check(wire.receive(), result(1, limits))
+
+
+def opening(identifier, method="IMath.Double", slots=("x",), output=True):
+    streams = dict(version=1, call=f"d:{identifier}", inputs=list(slots))
+    if output:
+        streams["outputCredit"] = 1
+    return request(identifier, method, {}, _meta=dict(streams=streams))
+
+
+def rollover(wire):
+    negotiate(wire)
+    book = "JsonRpc.Gateway.IPriceBook"
+    quotes = "JsonRpc.Gateway.IQuotes"
+
+    def catalog():
+        wire.send(request("catalog", "sharplink.schema.list", {}))
+        reply = wire.receive()
+        check(reply, result("catalog", reply["result"]))
+        return sorted(reply["result"])
+
+    def start(identifier):
+        wire.send(opening(identifier, book + ".Totals", ["units"]))
+        check(wire.receive(), control("accepted", f"d:{identifier}", inputCredit={"units": 1}))
+
+    def quote(identifier, seq, units, expected):
+        name = f"d:{identifier}"
+        wire.send(control("item", name, slot="units", seq=seq, data=units))
+        # TCP can consume the input before or after forwarding its result.
+        frames = [wire.receive(), wire.receive()]
+        check(sorted(frames, key=lambda m: m["method"]), [
+            control("credit", name, slot="units", credit=1),
+            control("item", name, slot="$out", seq=seq, data=expected)])
+        wire.send(control("credit", name, slot="$out", credit=1))
+
+    def finish(identifier, count):
+        name = f"d:{identifier}"
+        wire.send(control("complete", name, slot="units", count=count))
+        check(wire.receive(), control("complete", name, slot="$out", count=count))
+        check(wire.receive(), result(identifier, dict(call=name, count=count)))
+
+    check(catalog(), [book, quotes])
+    start(2)
+    quote(2, 0, 3, 6)
+    wire.send(request("change", book + ".PublishAsync", {}))
+    check(wire.receive(), result("change", None))
+    deadline = time.monotonic() + 5
+    while catalog() != [book]:
+        require(time.monotonic() < deadline, "New catalog did not arrive")
+        time.sleep(.01)
+    wire.send(request("old", quotes + ".TotalAsync", [6, 7]))
+    failed(wire.receive(), "old", -32601, "Unimplemented")
+    start(3)
+    quote(3, 0, 4, 12)
+    quote(2, 1, 4, 8)
+    finish(3, 1)
+    finish(2, 2)
+
+
+def expiry(wire):
+    negotiate(wire)
+    wire.send(opening(2))
+    check(wire.receive(), control("accepted", "d:2", inputCredit={"x": 1}))
+    wire.send(control("item", "d:2", slot="x", seq=0, data=3))
+    check(wire.receive(), control("item", "d:2", slot="$out", seq=0, data=6))
+    check(wire.receive(), control("credit", "d:2", slot="x", credit=1))
+    failed(wire.receive(), 2, -32006, "AuthenticationExpired")
+    wire.send(request(3, "IQuotes.TotalAsync", [6, 7]))
+    failed(wire.receive(), 3, -32006, "AuthenticationExpired")
+
+
+def bounded(wire):
+    negotiate(wire)
+
+    def upload(identifier):
+        name = f"d:{identifier}"
+        wire.send(opening(identifier, "IMath.Sum", ["x", "y"], False))
+        check(wire.receive(), control("accepted", name, inputCredit={"x": 1, "y": 1}))
+        # Sum consumes x before y. This leaves exactly one Int32 buffered.
+        wire.send(control("item", name, slot="y", seq=0, data=42))
+
+    upload(2)
+    wire.send(opening(3, "IMath.Sum", ["x", "y"], False))
+    check(wire.receive(), control("accepted", "d:3", inputCredit={"x": 1, "y": 1}))
+    # Both admission permits are held. The queued stream cannot reach accepted.
+    wire.send(opening(4))
+    wire.send(control("cancel", "d:4"))
+    failed(wire.receive(), 4, -32001, "Cancelled")
+    wire.send(control("item", "d:3", slot="y", seq=0, data=7))
+    failed(wire.receive(), 3, -32004, "ResourceExhausted")
+    wire.send(control("cancel", "d:2"))
+    failed(wire.receive(), 2, -32001, "Cancelled")
+    upload(5)
+    wire.send(control("complete", "d:5", slot="y", count=1))
+    wire.send(control("complete", "d:5", slot="x", count=0))
+    check(wire.receive(), result(5, 42))
+
+    for identifier, count in [(6, 1), (7, 2)]:
+        name = f"d:{identifier}"
+        wire.send(opening(identifier))
+        check(wire.receive(), control("accepted", name, inputCredit={"x": 1}))
+        for seq in range(count):
+            if seq:
+                wire.send(control("credit", name, slot="$out", credit=1))
+            wire.send(control("item", name, slot="x", seq=seq, data=3 + seq))
+            check(wire.receive(), control("item", name, slot="$out", seq=seq, data=6 + seq * 2))
+            check(wire.receive(), control("credit", name, slot="x", credit=1))
+        wire.send(control("cancel", name))
+        failed(wire.receive(), identifier, -32001, "Cancelled")
+        wire.send(control("complete", name, slot="x", count=count))
+
+    def reverse(name, phase):
+        wire.send(request(phase, "IMath.ReversePair", {}))
+        callback = wire.receive()
+        check(callback["method"], "PeerMath.Double")
+        require(callback["id"].startswith("s:"), callback)
+        check(callback["_meta"]["streams"], dict(version=1, call=name, inputs=["x"], outputCredit=1))
+        if phase != "opening":
+            wire.send(control("accepted", name, inputCredit={"x": 1}))
+            check(wire.receive(), control("item", name, slot="x", seq=0, data=3))
+        return callback["id"]
+
+    def reverse_failure(identifier, phase, code, reason):
+        replies = [wire.receive(), wire.receive()]
+        replies.remove(dict(jsonrpc="2.0", method="$/cancelRequest", params={"id": identifier}))
+        failed(replies[0], phase, code, reason)
+        wire.send(dict(jsonrpc="2.0", id=identifier, error=dict(code=-32001, message="Cancelled")))
+
+    for ordinal, phase in enumerate(("opening", "blocked", "first", "last"), 1):
+        name = f"l:{ordinal}"
+        callback_id = reverse(name, phase)
+        if phase in ("first", "last"):
+            wire.send(control("item", name, slot="$out", seq=0, data=6))
+            check(wire.receive(), control("credit", name, slot="$out", credit=1))
+        if phase == "last":
+            wire.send(control("credit", name, slot="x", credit=1))
+            check(wire.receive(), control("item", name, slot="x", seq=1, data=4))
+            check(wire.receive(), control("complete", name, slot="x", count=2))
+            wire.send(control("item", name, slot="$out", seq=1, data=8))
+            check(wire.receive(), control("credit", name, slot="$out", credit=1))
+        wire.send(request("parallel", "IQuotes.TotalAsync", [6, 7]))
+        check(wire.receive(), result("parallel", 42))
+        wire.send(dict(jsonrpc="2.0", method="$/cancelRequest", params={"id": phase}))
+        reverse_failure(callback_id, phase, -32001, "Cancelled")
+
+    # An upload and a reverse output on the same connection share the byte limit.
+    upload(8)
+    callback_id = reverse("l:5", "shared")
+    wire.send(control("item", "l:5", slot="$out", seq=0, data=6))
+    reverse_failure(callback_id, "shared", -32004, "ResourceExhausted")
+    reverse("l:6", "eof")
+    wire.writer.close()
+    replies = sorted([wire.receive(), wire.receive()], key=lambda m: str(m["id"]))
+    failed(replies[0], 8, -32001, "Cancelled")
+    failed(replies[1], "eof", -32003, "Unavailable")
+
+
+if __name__ == "__main__":
+    for scenario in (rollover, expiry, bounded):
+        run([*sys.argv[1:], "--" + scenario.__name__], False, scenario)
+    run([*sys.argv[1:], "--bounded"], True, bounded)

@@ -11,25 +11,43 @@ var token = Environment.GetEnvironmentVariable("SHARPLINK_SAMPLE_TOKEN");
 if (string.IsNullOrWhiteSpace(token))
     throw new InvalidOperationException("Set SHARPLINK_SAMPLE_TOKEN before starting the gateway.");
 var expected = Encoding.UTF8.GetBytes($"Bearer {token}");
-var stdio = args is ["--stdio"] or ["--stdio-content-length"];
+var scenario = args is ["--bounded" or "--rollover" or "--expiry", "--stdio" or "--stdio-content-length"]
+    ? args[0] : null;
+var stdio = scenario is not null || args is ["--stdio"] or ["--stdio-content-length"];
+var bounded = scenario == "--bounded";
 var options = new JsonRpcBridgeOptions
 {
-    StdioFraming = args is ["--stdio-content-length"]
+    StdioFraming = args is [.., "--stdio-content-length"]
         ? JsonRpcStdioFraming.ContentLength : JsonRpcStdioFraming.Ndjson,
     ExtractCredentials = static context => Encoding.UTF8.GetBytes(context.Request.Headers.Authorization.ToString()),
     Authenticator = SharpLinkAuthenticator.CreateServer((request, _) => ValueTask.FromResult(
         CryptographicOperations.FixedTimeEquals(request.Payload.Span, expected)
-            ? SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext(subject: "sample"))
+            ? SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext(subject: "sample",
+                expiresAt: scenario == "--expiry" ? DateTimeOffset.UtcNow.AddSeconds(4) : null))
             : SharpLinkAuthenticationResult.Reject())),
     EnableSchemaIntrospection = true,
-    CanDiscover = static (identity, name) => identity?.Subject == "sample" && name == nameof(IQuotes),
-    ConfigureAdmission = static policy => policy.Global.UseConcurrency(2),
+    CanDiscover = (identity, name) => identity?.Subject == "sample" && (scenario == "--rollover"
+        ? name is "JsonRpc.Gateway.IQuotes" or "JsonRpc.Gateway.IPriceBook" : name == nameof(IQuotes)),
+    ConfigureAdmission = policy =>
+    {
+        policy.Global.UseConcurrency(2);
+        if (!bounded) return;
+        policy.MaxQueuedCalls = 1;
+        policy.MaxQueuedBytes = 1024;
+        policy.MaxQueueDelay = TimeSpan.FromSeconds(10);
+    },
+    MaxBufferedStreamBytes = bounded ? sizeof(int) : new JsonRpcBridgeOptions().MaxBufferedStreamBytes,
     // Queue a third item in a mixed batch before it reaches the two-call admission limit.
     MaxConcurrentRequests = 2,
     StreamWindow = 1,
     MaxBatchSize = 4,
     RequestTimeout = TimeSpan.FromSeconds(20)
 };
+if (scenario == "--rollover")
+{
+    await MountedGateway.RunAsync(options, 0, ServeStdioAsync);
+    return;
+}
 if (args is ["--mount"])
 {
     await MountedGateway.RunAsync(options, SamplePort());
@@ -48,10 +66,22 @@ bridge.RegisterPeerContract<IMath>(static identity => identity.Subject == "sampl
 
 if (stdio)
 {
-    var credential = Environment.GetEnvironmentVariable("SHARPLINK_STDIO_TOKEN");
-    await bridge.RunStdioAsync(Console.OpenStandardInput(), Console.OpenStandardOutput(),
-        Encoding.UTF8.GetBytes($"Bearer {credential}"));
+    await ServeStdioAsync(bridge);
+    if (bounded)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (node.AdmissionSnapshot is not { Active: 0, Queued: 0 } ||
+               bridge.Peers.TryGetSession("sample", out _))
+            await Task.Delay(10, deadline.Token);
+    }
     return;
+}
+
+static Task ServeStdioAsync(JsonRpcBridgeDispatcher dispatcher)
+{
+    var credential = Environment.GetEnvironmentVariable("SHARPLINK_STDIO_TOKEN");
+    return dispatcher.RunStdioAsync(Console.OpenStandardInput(), Console.OpenStandardOutput(),
+        Encoding.UTF8.GetBytes($"Bearer {credential}"));
 }
 
 static int SamplePort() => int.Parse(Environment.GetEnvironmentVariable("SHARPLINK_SAMPLE_PORT") ?? "5088",

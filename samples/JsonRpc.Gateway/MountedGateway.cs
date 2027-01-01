@@ -11,7 +11,8 @@ internal static class MountedGateway
 {
     private const string Contract = "JsonRpc.Gateway.IQuotes";
 
-    internal static async Task RunAsync(JsonRpcBridgeOptions external, int port)
+    internal static async Task RunAsync(JsonRpcBridgeOptions external, int port,
+        Func<JsonRpcBridgeDispatcher, Task>? rollover = null)
     {
         // The native connection has its own credential. Neither the token nor the
         // ephemeral TCP port is supplied by the external JSON caller.
@@ -37,6 +38,27 @@ internal static class MountedGateway
             .Build();
         await client.StartAsync();
         await using var session = await client.OpenSessionAsync("upstream");
+
+        if (rollover is not null)
+        {
+            // This one-shot price change is available only on an authenticated local pipe.
+            var first = new PriceBook(2);
+            await using var book = await server.CreateServiceAsync<IPriceBook>(
+                first, Expose.On("backend").RequireScope("quotes"));
+            Task? retired = null;
+            first.Publish = async ct =>
+            {
+                var change = await book.ReplaceServiceAsync(new PriceBook(3), cancellationToken: ct);
+                retired = change.Retirement.WhenReleased;
+                await service.RemoveServiceAsync(cancellationToken: ct);
+            };
+            await using var pipe = new JsonRpcBridgeDispatcher(external);
+            await pipe.MountSchemasAsync(session, [Contract, "JsonRpc.Gateway.IPriceBook"]);
+            await rollover(pipe);
+            if (retired is null) throw new InvalidOperationException("No price change was published.");
+            await retired.WaitAsync(TimeSpan.FromSeconds(5));
+            return;
+        }
 
         await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions
         {

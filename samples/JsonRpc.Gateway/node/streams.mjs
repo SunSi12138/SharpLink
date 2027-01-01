@@ -16,7 +16,16 @@ export async function exercise(wire) {
   const result = async (id, value) => assert.deepEqual(await wire.receive(), { jsonrpc, id, result: value });
 
   wire.send([]);
-  assert.equal((await wire.receive()).error.code, -32600);
+  const invalid = await wire.receive();
+  assert.equal(invalid.id, null);
+  assert.equal(invalid.error.code, -32600);
+  wire.send([false, { jsonrpc, id: null, method: 'IQuotes.TotalAsync', params: [6, 7] },
+    { jsonrpc, method: 'IQuotes.Missing', params: [] }]);
+  const mixed = await wire.receive();
+  assert.equal(mixed.length, 2);
+  assert(mixed.every(reply => reply.id === null));
+  assert.equal(mixed.find(reply => 'result' in reply).result, 42);
+  assert.equal(mixed.find(reply => 'error' in reply).error.code, -32600);
   wire.send([
     { jsonrpc, id: '1', method: 'IQuotes.TotalAsync', params: [6, 7] },
     { jsonrpc, method: 'IQuotes.MarkAsync', params: [8] },
@@ -27,8 +36,17 @@ export async function exercise(wire) {
   assert.ok(batch.every(reply => 'result' in reply && 'id' in reply), JSON.stringify(batch));
   assert.deepEqual(new Map(batch.map(r => [r.id, r.result])), new Map([['1', 42], [1, 21]]));
   const limits = { extensions: ['streams/1'], maxActiveStreams: 2, maxItemBytes: 1024, window: 1 };
+  const attempted = { jsonrpc, id: 15, method: 'IMath.Double', params: {},
+    _meta: { streams: { version: 1, call: 'd:1', inputs: ['x'], outputCredit: 1 } } };
+  wire.send(attempted);
+  const denied = await wire.receive();
+  assert.deepEqual([denied.id, denied.error.code], [15, -32601]);
   request(16, 'sharplink.capabilities', limits);
   await result(16, limits);
+  wire.send([attempted]);
+  const replies = await wire.receive();
+  assert.equal(replies.length, 1);
+  assert.deepEqual([replies[0].id, replies[0].error.code], [15, -32601]);
 
   const streams = { version: 1, call: 'd:7', inputs: ['x'], outputCredit: 1 };
   request(17, 'IMath.Double', {}, streams);
@@ -65,6 +83,27 @@ export async function exercise(wire) {
   wire.send({ jsonrpc, id: opening.id, result: { call: 'l:1', count: 1 } });
   await result(19, 6);
 
+  // Withhold x credit until y has independently completed.
+  request('sum', 'IMath.ReverseSum', {});
+  const sum = await wire.receive();
+  assert.equal(sum.method, 'PeerMath.Sum');
+  assert.deepEqual(sum._meta.streams, { version: 1, call: 'l:2', inputs: ['x', 'y'] });
+  send('accepted', 'l:2', { inputCredit: { x: 1, y: 1 } });
+  const frames = [await wire.receive(), await wire.receive(), await wire.receive()];
+  const x = frames.find(m => m.params.slot === 'x');
+  const y = frames.filter(m => m.params.slot === 'y');
+  const expected = (event, slot, fields) => ({
+    jsonrpc, method: '$/stream/' + event, params: { call: 'l:2', slot, ...fields },
+  });
+  assert.deepEqual(x, expected('item', 'x', { seq: 0, data: 12 }));
+  assert.deepEqual(y, [expected('item', 'y', { seq: 0, data: 22 }), expected('complete', 'y', { count: 1 })]);
+  send('credit', 'l:2', { slot: 'x', credit: 1 });
+  const second = await wire.receive();
+  assert.deepEqual(second, expected('item', 'x', { seq: 1, data: 8 }));
+  await read('complete', 'l:2', { slot: 'x', count: 2 });
+  wire.send({ jsonrpc, id: sum.id, result: x.params.data + second.params.data + y[0].params.data });
+  await result('sum', 42);
+
   function cancelled(reply, id) {
     assert.equal(reply.id, id);
     assert(!('result' in reply));
@@ -90,6 +129,8 @@ export async function exercise(wire) {
   await read('credit', 'd:10', { slot: 'x', credit: 1 });
   send('item', 'd:10', { slot: 'x', seq: 1, data: 4 });
   send('complete', 'd:10', { slot: 'x', count: 2 });
+  request('parallel', 'IQuotes.TotalAsync', [6, 7]);
+  await result('parallel', 42);
   wire.send({ jsonrpc, method: '$/cancelRequest', params: { id: 22 } });
   cancelled(await wire.receive(), 22);
   send('credit', 'd:10', { slot: '$out', credit: 1 });
