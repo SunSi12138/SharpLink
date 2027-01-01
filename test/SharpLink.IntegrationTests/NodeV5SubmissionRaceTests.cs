@@ -8,15 +8,23 @@ namespace SharpLink.IntegrationTests;
 
 public sealed partial class NodeV5Tests
 {
-    private sealed class PausedSubmissionClock(CancellationToken guard) : TimeProvider, IDisposable
+    private sealed class PausedSubmissionClock(CancellationToken guard, TimeProvider? inner = null) : TimeProvider, IDisposable
     {
         private int _pause;
         private readonly ManualResetEventSlim _release = new();
         internal readonly TaskCompletionSource Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal void Arm() => Volatile.Write(ref _pause, 1);
         internal void Resume() => _release.Set();
+        public override long TimestampFrequency => inner?.TimestampFrequency ?? base.TimestampFrequency;
+        public override DateTimeOffset GetUtcNow() => inner?.GetUtcNow() ?? base.GetUtcNow();
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+            => (inner ?? TimeProvider.System).CreateTimer(callback, state, dueTime, period);
+
         public override long GetTimestamp()
         {
+            // An injected clock can expire the budget after the writer took
+            // its sample but before it acts on that still-positive value.
+            var sampled = inner?.GetTimestamp();
             // All prepare/selection timestamps have already been read by the
             // caller. The next read refreshes the wire deadline in Prepare.
             if (Interlocked.Exchange(ref _pause, 0) == 1)
@@ -24,7 +32,7 @@ public sealed partial class NodeV5Tests
                 Entered.TrySetResult();
                 _release.Wait(guard);
             }
-            return base.GetTimestamp();
+            return sampled ?? base.GetTimestamp();
         }
         public void Dispose() => _release.Dispose();
     }
@@ -184,6 +192,93 @@ public sealed partial class NodeV5Tests
             try { if (await read) yield return reader.Current; }
             finally { ended.TrySetResult(); }
         }
+    }
+
+    [Test]
+    [NotInParallel]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task InterceptedScalarWithdrawsBeforeDelayedBudgetCallbacks(bool expire)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        using var caller = new CancellationTokenSource();
+        var timers = new OuterBudgetClock();
+        using var clock = new PausedSubmissionClock(ct, timers);
+        using var release = new ManualResetEventSlim();
+        var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var queued = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var incoming = new Pipe();
+        var outgoing = new Pipe(new PipeOptions(pauseWriterThreshold: 1, resumeWriterThreshold: 1));
+        await using var remote = new DrainPipe(outgoing, incoming);
+        var limit = TimeSpan.FromSeconds(1);
+        await using var node = SharpLinkNode.CreateBuilder().UseLimits(new() { CallTimeout = limit })
+            .Dial("wire", () => new DrainPipeFactory(new DrainPipe(incoming, outgoing)))
+            .AllowAnonymous("wire").ConfigureRuntime(builder => builder.UseTimeProvider(clock)).Build();
+        await node.ReplaceInterceptorsAsync([SharpLinkInterceptorRegistration.Around<int, int>(
+            (value, context, next) =>
+            {
+                var pending = next.InvokeAsync(value);
+                queued.TrySetResult(context.CancellationToken);
+                return pending;
+            })], outbound: true);
+        var wire = new WirePeer(remote, ct);
+        await using var peer = await OpenBudgetPeerAsync(node, wire, ct);
+        var contract = node.ResolveContract(typeof(INodeV5Counter)).Contract;
+        var proxy = peer.CreateProxy<INodeV5Counter>();
+        var preparing = proxy.PrepareAsync(TimeSpan.FromSeconds(10), ct).AsTask();
+        await wire.GrantAsync(0, 1, contract, 0x1000001);
+        await preparing.WaitAsync(ct);
+
+        using var samples = new FailureSamples();
+        await wire.WriteAsync(14, 1, 1, [41]);
+        var first = await outgoing.Reader.ReadAtLeastAsync(17, ct);
+        timers.Arm();
+        var call = proxy.Service.Add(1, caller.Token).AsTask();
+        var budget = await queued.Task.WaitAsync(ct);
+        using var callback = budget.Register(() =>
+        {
+            blocked.TrySetResult();
+            release.Wait(ct);
+        });
+        clock.Arm();
+        outgoing.Reader.AdvanceTo(first.Buffer.End);
+        try
+        {
+            await clock.Entered.Task.WaitAsync(ct);
+            Check(timers.Timers == 2, "Expected independent budget and physical timers.");
+            if (expire) timers.Advance(limit);
+            else caller.Cancel();
+            await blocked.Task.WaitAsync(ct);
+            if (expire)
+                await ExpectAsync<SharpLinkException>(() => call.WaitAsync(ct),
+                    error => error.Code == SharpLinkErrorCode.DeadlineExceeded);
+            else
+                await ExpectAsync<OperationCanceledException>(() => call.WaitAsync(ct),
+                    error => error.CancellationToken == caller.Token);
+
+            // Keep propagation blocked through the next transport turn.
+            // A late request would precede this Pong and consume ID 1.
+            await wire.WriteAsync(14, 1, 2, [42]);
+            clock.Resume();
+            (await wire.ReadAsync(15, 1, 2)).End([42]);
+            var code = expire ? SharpLinkErrorCode.DeadlineExceeded : SharpLinkErrorCode.Cancelled;
+            var source = expire ? "deadline" : "caller";
+            CheckFailureEvent(samples.Calls.Single(), code, "Queue", source, false, submitted: false);
+            var change = await node.ReplaceInterceptorsAsync([], outbound: true);
+            await change.Retirement.WaitAsync(ct);
+            CheckFailureEvent(samples.Attempts.Single(), code, "Queue", source, false, submitted: false);
+        }
+        finally
+        {
+            release.Set();
+            clock.Resume();
+        }
+
+        var accepted = proxy.Service.Add(41, ct).AsTask();
+        await wire.ReadAsync(4, 0, 1);
+        await wire.WriteAsync(5, 0, 1, [.. new byte[8], .. I32(42)]);
+        Check(await accepted.WaitAsync(ct) == 42 && peer.IsActive, "Withdrawal damaged the next invocation.");
     }
 
     [Test]
