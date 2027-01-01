@@ -460,6 +460,38 @@ class PromotionTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 verify({**report, **change}, 1, 2, SHA)
 
+    def test_short_probe_replays_actual_work_but_never_qualifies_for_rc(self):
+        identity = dict(commit=SHA, run="12", attempt="3", pid=678)
+        idle, tick = gate["IDLE_ADMISSION"], gate["TICKS_PER_SECOND"]
+        memory = dict(managed=80, rss=200, handles=51, threads=4)
+        delta = dict.fromkeys(memory, 0)
+        rows = [dict(**identity, cycles=i, callbackDrains=i, completedSessions=2 * i, sessions=0, leases=0,
+                     serverAdmission=idle, callerAdmission=idle, collectibleAlive=False,
+                     seconds=5 * i, callbacks=i, confirmedUnsubscribes=i, duplex=i,
+                     workStartTicks=(5 * i - 4) * tick, workEndTicks=(5 * i - 1) * tick,
+                     workSeconds=3 * i, overheadSeconds=2 * i, memory=memory) for i in range(1, 5)]
+        report = dict(rows[-1], status="Passed", mode="single-process", rotations=4, disconnects=4, errors=0,
+                      serverState="Stopped", callerState="Stopped", lastUnreleased=None, failure=None,
+                      leaseObservations=8, unsubscribes=4, before=memory, after=memory,
+                      firstIdle=memory, checkpointPeak=memory, afterMinusBefore=delta,
+                      afterMinusFirstIdle=delta, afterMinusPeak=delta)
+
+        def check(records, **change):
+            gate["write"](self.root / "final.json", {**report, **change})
+            (self.root / "checkpoints.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+            gate["short_probe"](self.root, "12", "3", SHA)
+
+        check(rows)
+        with self.assertRaises(ValueError):
+            gate["node_soak"](self.root, "12", "3", SHA)
+        for change in (dict(workSeconds=9, overheadSeconds=11), dict(workSeconds=13, overheadSeconds=7),
+                       dict(run="11"), dict(callerState="Starting"), dict(seconds=3600, overheadSeconds=3588)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check(rows, **change)
+        for change in (dict(workStartTicks=tick + 1), dict(sessions=1), dict(pid=679), dict(overheadSeconds=1)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check([dict(rows[0], **change), *rows[1:]])
+
     def test_every_rotation_must_be_from_the_same_run_attempt_and_process(self):
         identity = dict(commit=SHA, run="12", attempt="3", pid=678)
         idle = dict(Active=0, Queued=0, IdentityPartitions=0, DroppedNotifications=0)

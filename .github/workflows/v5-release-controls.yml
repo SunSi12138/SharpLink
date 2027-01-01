@@ -23,6 +23,7 @@ jobs:
       - name: Exercise the Node soak without issuing release evidence
         run: |
           dotnet run --project eng/soak -c Release -- 10 artifacts/short-probe
+          python3 -B eng/release_promotion.py check-short-probe --root artifacts/short-probe
           jq -e '.status=="Passed" and .cycles>=2 and .leases==0 and .sessions==0 and .seconds>=10 and .seconds<3600' artifacts/short-probe/final.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

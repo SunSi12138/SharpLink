@@ -178,9 +178,14 @@ def validate_soak(report, run, attempt, commit):
 
 
 def validate_node_workload(report):
+    _validate_node_report(report)
+    require(report["workSeconds"] >= 3600, "Missing full continuous RC soak")
+
+
+def _validate_node_report(report):
     require(report["status"] == "Passed" and report["mode"] == "single-process" and report["pid"] > 0
             and ticks(report["seconds"]) == ticks(report.get("workSeconds")) + ticks(report.get("overheadSeconds"))
-            and report["seconds"] >= report["workSeconds"] >= 3600 and report["cycles"] >= 2 and report["sessions"] == 0
+            and report["seconds"] >= report["workSeconds"] and report["cycles"] >= 2 and report["sessions"] == 0
             and report.get("serverState") == report.get("callerState") == "Stopped"
             and report.get("serverAdmission") == report.get("callerAdmission") == IDLE_ADMISSION
             and report["leases"] == 0 and report["lastUnreleased"] is None and report["errors"] == 0
@@ -194,11 +199,14 @@ def validate_node_workload(report):
 
 
 def validate_checkpoints(directory, report):
+    _validate_windows(directory, report, 60)
+
+
+def _validate_windows(directory, report, slice_seconds):
     # Every completed rotation produces one entry after both sessions and
     # all leases have retired. Never combine fragments across retries.
     counters = ("callbacks", "confirmedUnsubscribes", "duplex")
-    # The RC probe runs a 60-second traffic window and has a 45-second
-    # deadline for rotation, disposal and the idle baseline.
+    # Both probes allow 45 extra seconds for rotation, disposal and the idle baseline.
     elapsed, count, work = 0, 0, 0
     peak = dict.fromkeys(RESOURCE_KEYS, 0)
     first = None
@@ -209,7 +217,8 @@ def validate_checkpoints(directory, report):
             start, end = row.get("workStartTicks"), row.get("workEndTicks")
             current = ticks(row["seconds"])
             require(type(start) is int and type(end) is int and elapsed <= start < end <= current
-                    and 60 * TICKS_PER_SECOND <= end - start <= current - elapsed <= 105 * TICKS_PER_SECOND,
+                    and slice_seconds * TICKS_PER_SECOND <= end - start <= current - elapsed
+                    <= (slice_seconds + 45) * TICKS_PER_SECOND,
                     f"Invalid Node work window {count}")
             work += end - start
             require(all(row[key] == report[key] for key in ("commit", "run", "attempt", "pid"))
@@ -236,6 +245,16 @@ def validate_checkpoints(directory, report):
                           ("afterMinusPeak", peak)):
         require(report.get(key) == {k: report["after"][k] - baseline[k] for k in RESOURCE_KEYS},
                 f"Invalid Node resource change: {key}")
+
+
+def short_probe(directory, run, attempt, commit):
+    # The PR smoke has separate three-second windows and cannot issue RC evidence.
+    report = read(directory / "final.json")
+    require(report["commit"] == commit and report["run"] == str(run) and report["attempt"] == str(attempt),
+            "Short probe belongs to a different run, attempt or commit")
+    _validate_node_report(report)
+    require(10 <= report["workSeconds"] <= report["seconds"] < 3600, "Invalid short probe duration")
+    _validate_windows(directory, report, 3)
 
 
 def node_soak(directory, run, attempt, commit):
@@ -377,12 +396,13 @@ def plan(root, manifest, observe=published_copy):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("seal", "audit", "confirm", "check-soak"))
+    parser.add_argument("command", choices=("seal", "audit", "confirm", "check-soak", "check-short-probe"))
     parser.add_argument("--root", type=Path, default=Path("artifacts"))
     args = parser.parse_args()
     root, env = args.root, os.environ
-    if args.command == "check-soak":
-        node_soak(root, env["GITHUB_RUN_ID"], env["GITHUB_RUN_ATTEMPT"], env["GITHUB_SHA"])
+    if args.command in ("check-short-probe", "check-soak"):
+        check = short_probe if args.command == "check-short-probe" else node_soak
+        check(root, env["GITHUB_RUN_ID"], env["GITHUB_RUN_ATTEMPT"], env["GITHUB_SHA"])
         return
     if args.command == "seal":
         manifest = batch(root, TOOL["VERSION"], env["GITHUB_SHA"], env["GITHUB_RUN_ID"],
