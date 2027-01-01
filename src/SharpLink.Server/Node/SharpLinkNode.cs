@@ -347,6 +347,7 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
     private Task BeginStop(TimeSpan grace, CancellationToken hostDeadline = default)
     {
         if (_stop != null) return _stop;
+        SealRetirements();
         if (_state != NodeState.Faulted) _state = NodeState.Draining;
         foreach (var target in _targets.Values)
             target.Removed = RecordChange(target.RegistrationId, ++target.Version, target.Current.Retire());
@@ -379,8 +380,15 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
             .Append(Task.Run(() => CloseTransportsAsync(workers))));
         // Dispose still owns the physical tail even when the observer's grace
         // expires during an uncooperative listener or credential callback.
-        lock (_gate) _retirements.Add(stopWork);
+        lock (_gate)
+        {
+            // When reporting overflow, count the snapshot only through stopWork.
+            // Any cleanup registered since the snapshot still belongs to disposal.
+            if (_omittedFailures != 0) _retirements.ExceptWith(retirements);
+            _retirements.Add(stopWork);
+        }
         try { await stopWork.WaitAsync(deadline.GetRemaining(Clock), Clock, hostDeadline).ConfigureAwait(false); }
+        catch (Exception) when (_omittedFailures != 0 && stopWork.IsFaulted) { throw stopWork.Exception!; }
         catch (TimeoutException) when (!stopWork.IsFaulted) { }
         catch (OperationCanceledException) when (hostDeadline.IsCancellationRequested) { }
         finally
@@ -429,7 +437,9 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
                             tails = [.. _retirements, .. _sessions.Values.Select(s => s.Completion)];
                             imports = [.. _imports];
                         }
-                        try { await Task.WhenAll(tails).ConfigureAwait(false); }
+                        var cleanup = Task.WhenAll(tails);
+                        try { await cleanup.ConfigureAwait(false); }
+                        catch (Exception) when (_omittedFailures != 0 && cleanup.IsFaulted) { throw cleanup.Exception!; }
                         finally { foreach (var module in imports) DropModule(module); }
                     }
                     finally

@@ -7,6 +7,9 @@ public sealed partial class SharpLinkNode
     private readonly Dictionary<long, RpcRegistration> _directory = [];
     private readonly Queue<ChangeReceipt> _history = [];
     private readonly HashSet<Task> _retirements = [];
+    private Queue<Exception>? _retirementFailures;
+    private long _omittedFailures;
+
     private long _generation;
     private int _preparing;
     private readonly TaskCompletionSource _prepared = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -326,13 +329,71 @@ public sealed partial class SharpLinkNode
     private static IEnumerable<ServiceGeneration> AllGenerations(RpcRegistration owner)
         => owner.Staged == null ? owner.Primary.Values : owner.Primary.Values.Concat(owner.Staged.Values);
 
+    internal sealed class RetirementFailureSummary(long count) : Exception($"{count} earlier retirement failures omitted.")
+    {
+        internal long Count { get; } = count;
+    }
+
+    // The public receipt keeps its original task. Bound the node's separate
+    // shutdown history by failures, including multiple errors in one group.
+    private bool CollectRetirement(Task task)
+    {
+        if (!task.IsFaulted) return task.IsCompletedSuccessfully;
+        _retiringCalls.RemoveAll(static counter => counter.Calls == 0);
+        var failures = _retirementFailures ??= new();
+        foreach (var error in task.Exception!.InnerExceptions)
+        {
+            if (failures.Count == 256)
+            {
+                failures.Dequeue();
+                ++_omittedFailures;
+            }
+            failures.Enqueue(error);
+        }
+        return true;
+    }
+
+    // Called under the node gate. Sweep on registration as well as completion
+    // so a delayed callback cannot move an older failure past a newer one.
+    private void TrackRetirement(Task task)
+    {
+        if (_state is NodeState.Draining or NodeState.Stopped or NodeState.Faulted)
+        {
+            if (!task.IsCompletedSuccessfully) _retirements.Add(task);
+            return;
+        }
+        _retirements.RemoveWhere(CollectRetirement);
+        if (CollectRetirement(task) || !_retirements.Add(task)) return;
+        using var flow = ExecutionContext.IsFlowSuppressed() ? default : ExecutionContext.SuppressFlow();
+        _ = task.ContinueWith(static (completed, state) =>
+        {
+            var node = (SharpLinkNode)state!;
+            lock (node._gate)
+                if (node._state is (NodeState.Created or NodeState.Starting or NodeState.Running) &&
+                    node._retirements.Remove(completed))
+                    node.CollectRetirement(completed);
+        }, this, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted |
+            TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+    }
+
+    private void SealRetirements()
+    {
+        _retirements.RemoveWhere(CollectRetirement);
+        if (_retirementFailures == null) return;
+        if (_omittedFailures != 0)
+            _retirementFailures.Enqueue(new RetirementFailureSummary(_omittedFailures));
+        var history = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        history.SetException(_retirementFailures);
+        _retirements.Add(history.Task);
+        _retirementFailures = null;
+    }
+
     private Retirement Retire(IEnumerable<ServiceGeneration> retired)
     {
         var items = retired.ToArray();
         var retirement = new Retirement(items.Select(x => x.Drain), Clock);
         if (items.Length == 0) return retirement;
-        _retirements.RemoveWhere(task => task.IsCompletedSuccessfully);
-        _retirements.Add(retirement.WhenReleased);
+        TrackRetirement(retirement.WhenReleased);
         NodeTelemetry.ObserveRetirement(retirement.WhenReleased);
         _retiringCalls.RemoveAll(counter => counter.Calls == 0);
         foreach (var service in items)

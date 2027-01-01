@@ -447,8 +447,7 @@ public sealed partial class SharpLinkNode
                 var idle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 _sessionClosing.Add(sessionId, idle);
                 var release = ReleaseAfterCallsAsync(idle.Task);
-                _retirements.RemoveWhere(task => task.IsCompletedSuccessfully);
-                _retirements.Add(release);
+                TrackRetirement(release);
                 return deferBusy ? ValueTask.CompletedTask : new(release);
             }
         }

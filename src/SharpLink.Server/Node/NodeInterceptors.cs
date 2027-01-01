@@ -77,8 +77,7 @@ public sealed partial class SharpLinkNode
         var receipt = new ChangeReceipt(Guid.NewGuid(), PublisherEpoch, owner, revision, retirement, []);
         if (_history.Count == 256) _history.Dequeue();
         _history.Enqueue(receipt);
-        _retirements.RemoveWhere(t => t.IsCompletedSuccessfully);
-        if (!retirement.ReferencesReleased) _retirements.Add(retirement.WhenReleased);
+        TrackRetirement(retirement.WhenReleased);
         return receipt;
     }
 
