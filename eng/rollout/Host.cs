@@ -80,10 +80,25 @@ while (await Console.In.ReadLineAsync(ct) is { } command)
             break;
         case ["stop"]:
             await node.StopAsync(TimeSpan.FromSeconds(10), ct);
-            if (node.State != NodeState.Stopped || node.AdmissionSnapshot != default ||
-                node.Peers.Sessions.Count != 0 || observed.Any(p => p.State != PeerSessionState.Closed))
+            if (node.State != NodeState.Stopped)
+                throw new InvalidDataException("Stop did not finish.");
+            // Stop initiates abort after the graceful exchange. Disposal owns
+            // physical completion. A stopped node hides even lingering sessions
+            // from the directory, so also check every observed object directly.
+            int draining = observed.Count(p => p.State != PeerSessionState.Closed);
+            await node.DisposeAsync().AsTask().WaitAsync(ct);
+            var admission = node.AdmissionSnapshot;
+            int open = observed.Count(p => p.State != PeerSessionState.Closed);
+            int sessions = node.Peers.Sessions.Count;
+            if (node.State != NodeState.Stopped || admission != default || sessions != 0 || open != 0)
                 throw new InvalidDataException("Incomplete drain.");
-            Reply(new { closed = observed.Count, entries = journal.Entries.ToArray() });
+            Reply(new
+            {
+                closed = observed.Count, entries = journal.Entries.ToArray(), draining,
+                state = node.State.ToString(), active = admission.Active, queued = admission.Queued,
+                partitions = admission.IdentityPartitions, dropped = admission.DroppedNotifications,
+                sessions, open
+            });
             return;
         default:
             throw new InvalidDataException("Unexpected command.");
