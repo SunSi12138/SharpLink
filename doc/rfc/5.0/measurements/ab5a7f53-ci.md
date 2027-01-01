@@ -64,7 +64,7 @@
 
 ## 传输与打包
 
-- Ubuntu 和 Windows 的 .NET 10、11 各 14 条 QUIC 用例通过，活连接成功。此前 Windows 的跨进程 TCP 部分写入问题在 [.NET 10](https://github.com/SunSi12138/SharpLink/actions/runs/53146544613/job/164575948726) 和 [.NET 11](https://github.com/SunSi12138/SharpLink/actions/runs/53146544613/job/164575948709) 上均通过复跑。两个框架的回环和弱网对照各含三种传输方式和五轮轮换。
+- Ubuntu 和 Windows 分别在 .NET 10、11 上验证 7 种传输后端。每个系统和框架组合有 14 条 TRANSPORT_PASS，含 QUIC 进程内、跨进程各 1 条，另有 1 条 QUIC_PASS 活连接记录。此前 Windows 的跨进程 TCP 部分写入问题在 [.NET 10](https://github.com/SunSi12138/SharpLink/actions/runs/53146544613/job/164575948726) 和 [.NET 11](https://github.com/SunSi12138/SharpLink/actions/runs/53146544613/job/164575948709) 上均通过复跑。回环和弱网对照仅在 Ubuntu 运行，两种框架分别对 TCP/TLS、共享 QUIC 父连接和独占 QUIC 父连接执行五轮轮换。
 - [打包](https://github.com/SunSi12138/SharpLink/actions/runs/53146544613/job/164575948690) 核对了 12 个 5.0.0 包及各自的符号包、27 个程序集和两个框架的 API 清单。另核对 Linux 和 macOS 编解码互读、动态客户端、流矩阵的原始数据及使用的包摘要。动态调用报告本身没有运行号与尝试号，仅能通过 ZIP 元数据关联运行。
 - [.NET 10](https://github.com/SunSi12138/SharpLink/actions/runs/53146544613/job/164577599341) 和 [.NET 11](https://github.com/SunSi12138/SharpLink/actions/runs/53146544613/job/164577599303) 的部署与压缩使用 `eng/release_measurements.py` 按作业步骤和实际包重放，结果与原始工件中的 `replay.json` 一致。下列为 Linux x64 部署字节数，排除符号。
 
