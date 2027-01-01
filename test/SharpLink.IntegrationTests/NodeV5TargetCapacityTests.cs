@@ -141,7 +141,7 @@ public sealed partial class NodeV5Tests
         var pipe = "n5-spread-" + Guid.NewGuid().ToString("N");
         await using var server = SharpLinkNode.CreateBuilder().ListenPipe("api", pipe).AllowAnonymous("api").Build();
         await using var node = SharpLinkNode.CreateBuilder().DialPipe("a", pipe).DialPipe("b", pipe)
-            .AllowAnonymous("a", "b").UseLimits(new() { MaxTargetSurgeSessions = 2, MaxSessions = 4 }).Build();
+            .AllowAnonymous("a", "b").UseLimits(new() { MaxTargetSurgeSessions = 2, MaxSessions = 4, MaxHandshakes = 1 }).Build();
         await Task.WhenAll(server.StartAsync(ct), node.StartAsync(ct));
         await using var target = await node.CreateTargetAsync("cluster", new(["a"]) { SessionsPerEndpoint = 2, MinimumReadySessions = 2 }, ct);
         await target.WaitForReadyAsync(Timeout.InfiniteTimeSpan, ct);
@@ -150,7 +150,7 @@ public sealed partial class NodeV5Tests
         await receipt.Retirement.WaitAsync(ct);
         while (target.Status.ReadySessions != 4) await Task.Delay(1, ct);
         Check(target.Status is { ReadyEndpoints: 2, Revision: 2 } && node.RegisteredSessionCount == 4 &&
-            target.Statistics.DrainedSessions == 2, "A duplicate dialer consumed another endpoint's slot.");
+            target.Statistics is { DrainedSessions: 2, PeakConcurrentDials: 1 }, "An endpoint or dial exceeded its quota.");
     }
 
     [Test]

@@ -159,6 +159,7 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
                         {
                             try { await OpenAsync(endpoint, connection, false).ConfigureAwait(false); }
                             catch (Exception ex) { System.Diagnostics.Trace.TraceWarning("Peer rejected: {0}", ex.GetType().Name); }
+                            finally { lock (_gate) --_handshakes; }
                         }));
                         continue;
                     }
@@ -230,6 +231,9 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
 
     /// <summary>Opens an additional independent session even if this target already has a ready session.</summary>
     public Task<PeerSession> OpenSessionAsync(string name, CancellationToken cancellationToken = default)
+        => OpenSessionAsync(name, null, cancellationToken);
+
+    internal Task<PeerSession> OpenSessionAsync(string name, TargetPool? pool, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         lock (_gate)
@@ -237,20 +241,33 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
             if (_state != NodeState.Running) throw new InvalidOperationException("Start the node before dialing.");
             if (!_dialers.TryGetValue(name, out var factory)) throw new ArgumentException("Unknown dialer.", nameof(name));
             if (!TryReserve()) throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Handshake capacity.");
-            var worker = Task.Run(() => DialAsync(name, factory, cancellationToken));
+            pool?.StartDial();
+            var worker = Task.Run(() => DialAsync(name, factory, cancellationToken, pool));
             _workers.RemoveWhere(t => t.IsCompleted);
             _workers.Add(worker);
             return worker;
         }
     }
 
-    private async Task<PeerSession> DialAsync(string name, IClientTransportFactory factory, CancellationToken token)
+    private async Task<PeerSession> DialAsync(string name, IClientTransportFactory factory, CancellationToken token,
+        TargetPool? pool = null)
     {
-        using var linked = new DeadlineCancellation(Limits.HandshakeTimeout, Clock, token, _stopping.Token);
-        ITransportConnection connection;
-        try { connection = await factory.ConnectAsync(linked.Token).ConfigureAwait(false); }
-        catch { lock (_gate) --_handshakes; throw; }
-        return await OpenAsync(_endpoints[name], connection, true, linked.Token).ConfigureAwait(false);
+        try
+        {
+            using var linked = new DeadlineCancellation(Limits.HandshakeTimeout, Clock, token, _stopping.Token);
+            var connection = await factory.ConnectAsync(linked.Token).ConfigureAwait(false);
+            return await OpenAsync(_endpoints[name], connection, true, linked.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            // Keep per-target concurrency on the same admission boundary as
+            // the node. A supervisor can resume well after another dial starts.
+            lock (_gate)
+            {
+                --_handshakes;
+                pool?.EndDial();
+            }
+        }
     }
 
     private async Task<PeerSession> OpenAsync(NodeEndpoint endpoint, ITransportConnection connection, bool dialer, CancellationToken token = default)
@@ -279,7 +296,6 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
             return session;
         }
         catch { await connection.DisposeAsync().ConfigureAwait(false); throw; }
-        finally { lock (_gate) --_handshakes; }
     }
 
     // Includes draining and closed sessions until their transport and business cleanup detach them.

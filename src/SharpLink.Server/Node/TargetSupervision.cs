@@ -82,16 +82,14 @@ internal sealed partial class TargetSet
         try
         {
             Task<PeerSession> dial;
-            try { dial = node.OpenSessionAsync(name, token); }
+            try { dial = node.OpenSessionAsync(name, pool, token); }
             catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.ResourceExhausted)
             {
                 // Rejected locally before a dial was scheduled.
                 outcome = null;
                 return false;
             }
-            pool.StartDial();
-            try { peer = await dial.ConfigureAwait(false); }
-            finally { pool.EndDial(); }
+            peer = await dial.ConfigureAwait(false);
             while (Eligible(peer) && !Expired && !token.IsCancellationRequested)
             {
                 // Join all the observers even on cancellation. A later
