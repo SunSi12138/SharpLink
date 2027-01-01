@@ -111,26 +111,32 @@ public sealed partial class NodeV5Tests
 
     [Test]
     [NotInParallel]
-    public void DisabledNodeTelemetryDoesNotAllocateAfterWarmup()
+    public async Task DisabledNodeTelemetryDoesNotAllocateAfterWarmup()
     {
-        static void Exercise()
+        // TUnit installs observers to produce the test report. Measure the
+        // disabled path before the test framework starts in a fresh process.
+        var start = new ProcessStartInfo("dotnet")
         {
-            NodeTelemetry.Begin(true, default);
-            NodeTelemetry.Begin(false, default);
-            NodeTelemetry.Begin(false, default, attempt: true);
-            NodeTelemetry.StartAdmission();
-            NodeTelemetry.FinishQueue(NodeTelemetry.Queued(), "send");
-            NodeTelemetry.Lease(1);
-            NodeTelemetry.Lease(-1);
-            NodeTelemetry.RetirementOverdue();
-            NodeTelemetry.ObserveRetirement(Task.CompletedTask);
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            ArgumentList = { Path.Combine(BuildPaths.Output("SharpLink.NodeTelemetryProbe"), "SharpLink.NodeTelemetryProbe.dll") }
+        };
+        using var process = Process.Start(start) ?? throw new InvalidOperationException("Telemetry worker failed to start.");
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        try
+        {
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+            var output = await stdout;
+            Check(process.ExitCode == 0 && output.Trim() == "disabled calls=20000 bytes=0",
+                $"Disabled telemetry probe exited {process.ExitCode}: {output} {await stderr}");
         }
-
-        Exercise();
-        var start = GC.GetAllocatedBytesForCurrentThread();
-        for (int i = 0; i < 20_000; ++i) Exercise();
-        var bytes = GC.GetAllocatedBytesForCurrentThread() - start;
-        Check(bytes == 0, $"Disabled node diagnostics allocated {bytes} bytes.");
+        finally
+        {
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
+            await process.WaitForExitAsync();
+        }
     }
 
     [Test]

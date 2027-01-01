@@ -28,6 +28,7 @@
     <ProjectReference Include="..\..\src\SharpLink.Serializer.SharpPack\SharpLink.Serializer.SharpPack.csproj" />
     <ProjectReference Include="..\..\src\SharpLink.Generator\SharpLink.Generator.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
     <ProjectReference Include="../SharpLink.CodecPublicationProbe/SharpLink.CodecPublicationProbe.csproj" />
+    <ProjectReference Include="../SharpLink.NodeTelemetryProbe/SharpLink.NodeTelemetryProbe.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="../SharpLink.CodecPublicationDrainConsumer/SharpLink.CodecPublicationDrainConsumer.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\SharpLink.AotSmoke\SharpLink.AotSmoke.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\SharpLink.BreakingContracts\SharpLink.BreakingContracts.csproj" ReferenceOutputAssembly="false" />

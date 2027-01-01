@@ -54,6 +54,7 @@
     <Project Path="test/SharpLink.StreamLoadTest/SharpLink.StreamLoadTest.csproj" />
     <Project Path="test/SharpLink.StreamLoadTest.Tests/SharpLink.StreamLoadTest.Tests.csproj" />
     <Project Path="test/SharpLink.ChaosTests/SharpLink.ChaosTests.csproj" />
+    <Project Path="test/SharpLink.NodeTelemetryProbe/SharpLink.NodeTelemetryProbe.csproj" />
     <Project Path="test/SharpLink.IntegrationTests/SharpLink.IntegrationTests.csproj" />
     <Project Path="test/SharpLink.VersionInventorySmoke/SharpLink.VersionInventorySmoke.csproj" />
     <Project Path="test/SharpLink.BreakingContracts/SharpLink.BreakingContracts.csproj" />
