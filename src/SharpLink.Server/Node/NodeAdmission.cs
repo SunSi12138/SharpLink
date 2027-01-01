@@ -74,6 +74,10 @@ public sealed partial class SharpLinkNode
     private NodeAdmissionPolicy _policy;
     private long _admissionRevision, _dropped;
     private int _queued;
+    // Under _gate, mark changes that could release a previously full quota.
+    // A newly free slot must not use a timestamp from before the release.
+    private long _capacityRevision;
+
     private long _windowStart;
     private int _windowCalls;
     private TimeSpan RateDelay(long now, long frequency)
@@ -113,6 +117,14 @@ public sealed partial class SharpLinkNode
         {
             CheckMutable(cancellationToken);
             if (revision != _admissionRevision) throw Conflict();
+            static bool Relaxed(int count, int current, int next) => count >= current && next > current;
+            if (Relaxed(_calls, _policy.MaxCalls, policy.MaxCalls) ||
+                Relaxed(_calls, _policy.MaxCallsPerContract, policy.MaxCallsPerContract) ||
+                Relaxed(_calls, _policy.MaxCallsPerMethod, policy.MaxCallsPerMethod) ||
+                Relaxed(_calls, _policy.MaxCallsPerIdentity, policy.MaxCallsPerIdentity) ||
+                Relaxed(IdentityPartitions, _policy.MaxActiveIdentities, policy.MaxActiveIdentities) ||
+                Relaxed(_windowCalls, _policy.MaxCallsPerSecond, policy.MaxCallsPerSecond))
+                ++_capacityRevision;
             _policy = policy;
             SignalCapacity();
             return new(RecordChange(_admissionOwner, ++_admissionRevision, new Retirement([])));
@@ -288,14 +300,17 @@ public sealed partial class SharpLinkNode
         var started = registration == null ? 0 : NodeTelemetry.Queued();
         try
         {
+            var selected = generation;
+            var resamples = 0;
             while (true)
             {
+                if (resamples > 1)
+                    await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
                 Task wait;
                 TimeSpan delay;
                 var clock = Clock;
                 var custom = !ReferenceEquals(clock, TimeProvider.System);
-                var selected = generation;
-                long timestamp = 0, frequency = 0;
+                long timestamp = 0, frequency = 0, capacityRevision = 0;
                 int expiryRevision = 0;
                 DateTimeOffset? now = null;
                 if (custom)
@@ -303,7 +318,7 @@ public sealed partial class SharpLinkNode
                     // Preserve the order of eligibility checks and pin the generation
                     // across the rate callbacks, including weighted gateway selection.
                     selected = SelectBeforeRateSample(registration, endpoint, auth, sessionId, contract, methodId,
-                        generation, token, probe);
+                        selected, token, probe, out capacityRevision);
                     timestamp = clock.GetTimestamp();
                     frequency = clock.TimestampFrequency;
                     if (auth?.ExpiresAt != null)
@@ -318,13 +333,21 @@ public sealed partial class SharpLinkNode
                     token.ThrowIfCancellationRequested();
                     var service = ResolveAdmission(registration, endpoint, auth, sessionId, ref contract, methodId,
                         selected, probe, now, out var owner, out var method, out var candidate);
-                    // An expiry wakeup between sampling and joining the queue would
-                    // be lost. Recheck before charging or waiting on a new signal.
-                    if (now.HasValue && expiryRevision != _sessionExpiryRevision) continue;
+                    IdentityKey key = (contract, auth?.TenantId, auth?.Subject ?? string.Empty);
+                    var limit = CapacityLimitFor(contract, methodId, key);
+                    // A release can make a previously impossible admission appear
+                    // to have happened in an earlier rate window. Retry only for a
+                    // free slot. Also avoid missing an expiry wakeup before queueing.
+                    if (custom && (limit == CapacityLimit.None && capacityRevision != _capacityRevision ||
+                        now.HasValue && expiryRevision != _sessionExpiryRevision))
+                    {
+                        ++resamples;
+                        continue;
+                    }
                     delay = custom ? RateDelay(timestamp, frequency)
                         : RateDelay(TimeProvider.System.GetTimestamp(), TimeProvider.System.TimestampFrequency);
-                    var lease = TryAcquire<T>(registration, auth, sessionId, contract, methodId, cancellation, slot, probe,
-                        owner, service, method, candidate, delay, out var key);
+                    var lease = TryAcquire<T>(registration, sessionId, methodId, cancellation, slot, probe,
+                        owner, service, method, candidate, delay, key, limit);
                     if (lease != null) return lease;
                     if (queued is null)
                     {
@@ -340,6 +363,10 @@ public sealed partial class SharpLinkNode
                     }
                     wait = (_capacity ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
                 }
+                // A real queue wakeup starts a new selection. Clock retries above
+                // keep the generation selected for this attempt.
+                selected = generation;
+                resamples = 0;
                 try { await wait.WaitAsync(delay, Clock, token).ConfigureAwait(false); }
                 catch (TimeoutException) { /* A rate window opened. Recheck all quotas and identity. */ }
             }
@@ -352,7 +379,10 @@ public sealed partial class SharpLinkNode
                 {
                     --_queued;
                     if (_waitingByIdentity!.Leave(waiting) && _idleIdentities?.Remove(waiting) == true)
+                    {
+                        if (IdentityPartitions == _policy.MaxActiveIdentities - 1) ++_capacityRevision;
                         SignalCapacity();
+                    }
                 }
             }
             timing?.Stop();
@@ -375,7 +405,8 @@ public sealed partial class SharpLinkNode
     }
 
     private long SelectBeforeRateSample(RpcRegistration? registration, string endpoint, SharpLinkAuthenticationContext? auth,
-        string sessionId, long contract, long methodId, long? generation, CancellationToken token, bool probe)
+        string sessionId, long contract, long methodId, long? generation, CancellationToken token, bool probe,
+        out long capacityRevision)
     {
         DateTimeOffset? now = null;
         if (auth?.ExpiresAt != null)
@@ -390,6 +421,7 @@ public sealed partial class SharpLinkNode
         lock (_gate)
         {
             token.ThrowIfCancellationRequested();
+            capacityRevision = _capacityRevision;
             return ResolveAdmission(registration, endpoint, auth, sessionId, ref contract, methodId, generation, probe,
                 now, out _, out _, out _).Generation;
         }
@@ -438,38 +470,41 @@ public sealed partial class SharpLinkNode
         return service;
     }
 
-    private RpcServiceCall<T>? TryAcquire<T>(RpcRegistration? registration, SharpLinkAuthenticationContext? auth,
-        string sessionId, long contract, long methodId, DeadlineCancellation? cancellation, RpcServiceCall<T>? slot,
-        bool probe, RpcRegistration owner, ServiceGeneration service, ServiceMethod method, bool candidate,
-        TimeSpan delay, out IdentityKey key)
+    private enum CapacityLimit { None, Node, Contract, Method, Partition, Identity }
+
+    private CapacityLimit CapacityLimitFor(long contract, long methodId, IdentityKey key)
     {
-        var identity = auth?.Subject ?? string.Empty;
-        key = (contract, auth?.TenantId, identity);
-        // The node total bounds active calls per key, but an identity can
-        // still own a partition when only its queued callers remain.
-        var contractLimited = _calls >= _policy.MaxCallsPerContract &&
-            _byContract.Get(contract) >= _policy.MaxCallsPerContract;
-        var methodLimited = _calls >= _policy.MaxCallsPerMethod &&
-            _byMethod.Get((contract, methodId)) >= _policy.MaxCallsPerMethod;
+        if (_calls >= _policy.MaxCalls) return CapacityLimit.Node;
+        if (_calls >= _policy.MaxCallsPerContract && _byContract.Get(contract) >= _policy.MaxCallsPerContract)
+            return CapacityLimit.Contract;
+        if (_calls >= _policy.MaxCallsPerMethod && _byMethod.Get((contract, methodId)) >= _policy.MaxCallsPerMethod)
+            return CapacityLimit.Method;
+        // A key may still own a partition when only its queued callers remain.
         var partitionsFull = IdentityPartitions >= _policy.MaxActiveIdentities;
         var identityCalls = partitionsFull || _calls >= _policy.MaxCallsPerIdentity ? _byIdentity.Get(key) : 0;
-        var partitionLimited = partitionsFull && identityCalls == 0 && _idleIdentities?.Contains(key) != true;
-        if (_calls >= _policy.MaxCalls || contractLimited || methodLimited || partitionLimited ||
-            identityCalls >= _policy.MaxCallsPerIdentity || delay != Timeout.InfiniteTimeSpan)
+        if (partitionsFull && identityCalls == 0 && _idleIdentities?.Contains(key) != true) return CapacityLimit.Partition;
+        return identityCalls >= _policy.MaxCallsPerIdentity ? CapacityLimit.Identity : CapacityLimit.None;
+    }
+
+    private RpcServiceCall<T>? TryAcquire<T>(RpcRegistration? registration, string sessionId, long methodId,
+        DeadlineCancellation? cancellation, RpcServiceCall<T>? slot, bool probe, RpcRegistration owner,
+        ServiceGeneration service, ServiceMethod method, bool candidate, TimeSpan delay, IdentityKey key, CapacityLimit limit)
+    {
+        if (limit != CapacityLimit.None || delay != Timeout.InfiniteTimeSpan)
         {
             if (method.Descriptor.Kind == RpcMethodKind.OneWay) ++_dropped;
             else if (_policy.MaxQueue > 0) return null;
             var detail = SharpLinkErrorDetails.ResourceExhausted.AdmissionConcurrency;
-            if (_calls >= _policy.MaxCalls)
+            if (limit == CapacityLimit.Node)
                 _rejections = _rejections with { Node = _rejections.Node + 1 };
-            else if (contractLimited)
+            else if (limit == CapacityLimit.Contract)
                 _rejections = _rejections with { Contract = _rejections.Contract + 1 };
-            else if (methodLimited)
+            else if (limit == CapacityLimit.Method)
                 _rejections = _rejections with { Method = _rejections.Method + 1 };
-            else if (partitionLimited || identityCalls >= _policy.MaxCallsPerIdentity)
+            else if (limit is CapacityLimit.Partition or CapacityLimit.Identity)
             {
                 detail = SharpLinkErrorDetails.ResourceExhausted.AdmissionPartitionCapacity;
-                _rejections = partitionLimited
+                _rejections = limit == CapacityLimit.Partition
                     ? _rejections with { Partition = _rejections.Partition + 1 }
                     : _rejections with { Identity = _rejections.Identity + 1 };
             }
@@ -480,6 +515,7 @@ public sealed partial class SharpLinkNode
             }
             throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, detail, "Business capacity exhausted.");
         }
+        var contract = key.Contract;
         ++_windowCalls;
         _byMethod.Enter((contract, methodId));
         _calls++;
@@ -495,7 +531,7 @@ public sealed partial class SharpLinkNode
         var sample = candidate && !probe && (method.Descriptor.Kind != RpcMethodKind.OneWay || acknowledgedUpload)
             ? owner.Rollout?.Sample(sessionId, contract) : null;
         var lease = slot ?? new RpcServiceCall<T>(this);
-        lease.Initialize(service, method, identity, auth?.TenantId, sessionId, stream, _inbound.Enter(stream), sample);
+        lease.Initialize(service, method, key.Subject, key.Tenant, sessionId, stream, _inbound.Enter(stream), sample);
         service.Drain.Track(_gate, lease, cancellation);
         return lease;
     }
@@ -506,6 +542,10 @@ public sealed partial class SharpLinkNode
         {
             var contract = service.Contract.ContractId;
             var key = (contract, tenant, identity);
+            if (!ReferenceEquals(Clock, TimeProvider.System) &&
+                (CapacityLimitFor(contract, methodId, key) != CapacityLimit.None ||
+                 IdentityPartitions == _policy.MaxActiveIdentities && _byIdentity.Get(key) == 1))
+                ++_capacityRevision;
             --_calls;
             if (_physicalCalls.Leave(sessionId)) _sessionClosing.GetValueOrDefault(sessionId)?.TrySetResult();
             _byMethod.Leave((contract, methodId));
