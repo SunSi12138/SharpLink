@@ -97,6 +97,43 @@ async function expiry(wire) {
   failed(await wire.receive(), 3, -32006, 'AuthenticationExpired');
 }
 
+async function waitForMark(wire, marker) {
+  wire.send(request('mark', 'IQuotes.WaitForMarkAsync', [marker]));
+  assert.deepEqual(await wire.receive(), result('mark', marker));
+}
+
+async function join(wire, id, { cancel }) {
+  const call = 'd:' + id;
+  wire.send(opening(id, 'IMath.JoinAsync', ['right', 'left']));
+  assert.deepEqual(await wire.receive(), control('accepted', call, { inputCredit: { left: 1, right: 1 } }));
+  for (const [seq, data] of [3, 4].entries()) {
+    wire.send(control('item', call, { slot: 'left', seq, data }));
+    assert.deepEqual(await wire.receive(), control('credit', call, { slot: 'left', credit: 1 }));
+  }
+  wire.send(control('complete', call, { slot: 'left', count: 2 }));
+  assert.deepEqual(await wire.receive(), control('item', call, { slot: '$out', seq: 0, data: 7 }));
+
+  // Wait for the right reader itself, then quote before returning output credit.
+  for (const [seq, data] of [8, 9].entries()) {
+    wire.send(control('item', call, { slot: 'right', seq, data }));
+    if (seq === 1) wire.send(control('complete', call, { slot: 'right', count: 2 }));
+    await waitForMark(wire, data);
+    wire.send(request('parallel', 'IQuotes.TotalAsync', [6, 7]));
+    assert.deepEqual(await wire.receive(), result('parallel', 42));
+    if (seq === 1 && cancel) {
+      wire.send(control('cancel', call));
+      failed(await wire.receive(), id, -32001, 'Cancelled');
+      wire.send(control('credit', call, { slot: '$out', credit: 1 }));
+      return;
+    }
+    wire.send(control('credit', call, { slot: '$out', credit: 1 }));
+    assert.deepEqual(await wire.receive(), control('item', call, { slot: '$out', seq: seq + 1, data: -data }));
+    if (seq === 0) assert.deepEqual(await wire.receive(), control('credit', call, { slot: 'right', credit: 1 }));
+  }
+  assert.deepEqual(await wire.receive(), control('complete', call, { slot: '$out', count: 3 }));
+  assert.deepEqual(await wire.receive(), result(id, { call, count: 3 }));
+}
+
 async function bounded(wire) {
   await negotiate(wire);
 
@@ -181,15 +218,26 @@ async function bounded(wire) {
     await reverseFailure(callbackId, phase, -32001, 'Cancelled');
   }
 
+  await join(wire, 8, { cancel: true });
+  await waitForMark(wire, -1);
+  await join(wire, 9, { cancel: false });
+  await waitForMark(wire, -2);
+  wire.send(opening(10, 'IMath.JoinAsync', ['right', 'left']));
+  assert.deepEqual(await wire.receive(), control('accepted', 'd:10', { inputCredit: { left: 1, right: 1 } }));
+  for (const slot of ['right', 'left']) wire.send(control('complete', 'd:10', { slot, count: 0 }));
+  assert.deepEqual(await wire.receive(), control('complete', 'd:10', { slot: '$out', count: 0 }));
+  assert.deepEqual(await wire.receive(), result(10, { call: 'd:10', count: 0 }));
+  await waitForMark(wire, -3);
+
   // An upload and a reverse output on the same connection share the byte limit.
-  await upload(8);
+  await upload(11);
   const callbackId = await reverse('l:5', 'shared');
   wire.send(control('item', 'l:5', { slot: '$out', seq: 0, data: 6 }));
   await reverseFailure(callbackId, 'shared', -32004, 'ResourceExhausted');
   await reverse('l:6', 'eof');
   wire.writer.end();
   const replies = [await wire.receive(), await wire.receive()];
-  failed(replies.find(m => m.id === 8), 8, -32001, 'Cancelled');
+  failed(replies.find(m => m.id === 11), 11, -32001, 'Cancelled');
   failed(replies.find(m => m.id === 'eof'), 'eof', -32003, 'Unavailable');
 }
 

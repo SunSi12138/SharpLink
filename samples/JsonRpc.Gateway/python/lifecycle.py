@@ -96,6 +96,42 @@ def expiry(wire):
     failed(wire.receive(), 3, -32006, "AuthenticationExpired")
 
 
+def wait_for_mark(wire, marker):
+    wire.send(request("mark", "IQuotes.WaitForMarkAsync", [marker]))
+    check(wire.receive(), result("mark", marker))
+
+
+def join(wire, identifier, *, cancel):
+    name = f"d:{identifier}"
+    wire.send(opening(identifier, "IMath.JoinAsync", ["right", "left"]))
+    check(wire.receive(), control("accepted", name, inputCredit={"left": 1, "right": 1}))
+    for seq, value in enumerate((3, 4)):
+        wire.send(control("item", name, slot="left", seq=seq, data=value))
+        check(wire.receive(), control("credit", name, slot="left", credit=1))
+    wire.send(control("complete", name, slot="left", count=2))
+    check(wire.receive(), control("item", name, slot="$out", seq=0, data=7))
+
+    # Wait for the right reader itself, then quote before returning output credit.
+    for seq, value in enumerate((8, 9)):
+        wire.send(control("item", name, slot="right", seq=seq, data=value))
+        if seq == 1:
+            wire.send(control("complete", name, slot="right", count=2))
+        wait_for_mark(wire, value)
+        wire.send(request("parallel", "IQuotes.TotalAsync", [6, 7]))
+        check(wire.receive(), result("parallel", 42))
+        if seq == 1 and cancel:
+            wire.send(control("cancel", name))
+            failed(wire.receive(), identifier, -32001, "Cancelled")
+            wire.send(control("credit", name, slot="$out", credit=1))
+            return
+        wire.send(control("credit", name, slot="$out", credit=1))
+        check(wire.receive(), control("item", name, slot="$out", seq=seq + 1, data=-value))
+        if seq == 0:
+            check(wire.receive(), control("credit", name, slot="right", credit=1))
+    check(wire.receive(), control("complete", name, slot="$out", count=3))
+    check(wire.receive(), result(identifier, dict(call=name, count=3)))
+
+
 def bounded(wire):
     negotiate(wire)
 
@@ -170,15 +206,27 @@ def bounded(wire):
         wire.send(dict(jsonrpc="2.0", method="$/cancelRequest", params={"id": phase}))
         reverse_failure(callback_id, phase, -32001, "Cancelled")
 
+    join(wire, 8, cancel=True)
+    wait_for_mark(wire, -1)
+    join(wire, 9, cancel=False)
+    wait_for_mark(wire, -2)
+    wire.send(opening(10, "IMath.JoinAsync", ["right", "left"]))
+    check(wire.receive(), control("accepted", "d:10", inputCredit={"left": 1, "right": 1}))
+    for slot in ("right", "left"):
+        wire.send(control("complete", "d:10", slot=slot, count=0))
+    check(wire.receive(), control("complete", "d:10", slot="$out", count=0))
+    check(wire.receive(), result(10, dict(call="d:10", count=0)))
+    wait_for_mark(wire, -3)
+
     # An upload and a reverse output on the same connection share the byte limit.
-    upload(8)
+    upload(11)
     callback_id = reverse("l:5", "shared")
     wire.send(control("item", "l:5", slot="$out", seq=0, data=6))
     reverse_failure(callback_id, "shared", -32004, "ResourceExhausted")
     reverse("l:6", "eof")
     wire.writer.close()
     replies = sorted([wire.receive(), wire.receive()], key=lambda m: str(m["id"]))
-    failed(replies[0], 8, -32001, "Cancelled")
+    failed(replies[0], 11, -32001, "Cancelled")
     failed(replies[1], "eof", -32003, "Unavailable")
 
 

@@ -57,8 +57,14 @@ if (args is ["--mount"])
 await using var bridge = new JsonRpcBridgeDispatcher(options);
 bridge.RegisterPeerContract<IQuoteClient>(static identity => identity.Subject == "sample", "Client");
 await using var node = SharpLinkNode.CreateBuilder().Gateway("json").AllowAnonymous("json").AllowDiscovery("json").Build();
-await using var quotes = await node.CreateServiceAsync<IQuotes>(new Quotes { Peers = bridge.Peers }, Expose.On("json"));
-await using var math = await node.CreateServiceAsync<IMath>(new StreamingMath { Peers = bridge.Peers }, Expose.On("json"));
+var quoteService = new Quotes { Peers = bridge.Peers };
+await using var quotes = await node.CreateServiceAsync<IQuotes>(quoteService, Expose.On("json"));
+var streamingMath = new StreamingMath
+{
+    Peers = bridge.Peers,
+    MarkJoinProgress = bounded ? quoteService.MarkAsync : null
+};
+await using var math = await node.CreateServiceAsync<IMath>(streamingMath, Expose.On("json"));
 await node.StartAsync();
 bridge.RegisterService(quotes, "json");
 bridge.RegisterService(math, "json");
@@ -73,6 +79,7 @@ if (stdio)
         while (node.AdmissionSnapshot is not { Active: 0, Queued: 0 } ||
                bridge.Peers.TryGetSession("sample", out _))
             await Task.Delay(10, deadline.Token);
+        streamingMath.VerifyJoinExits();
     }
     return;
 }

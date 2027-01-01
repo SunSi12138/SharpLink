@@ -9,6 +9,8 @@ public interface IMath : IService
 {
     IAsyncEnumerable<int> Double(IAsyncEnumerable<int> x, CancellationToken cancellationToken);
     ValueTask<int> Sum(IAsyncEnumerable<int> x, IAsyncEnumerable<int> y, CancellationToken cancellationToken);
+    IAsyncEnumerable<int> JoinAsync(IAsyncEnumerable<int> left, IAsyncEnumerable<int> right,
+        CancellationToken cancellationToken);
     ValueTask<int> Reverse(CancellationToken cancellationToken, SharpLinkCallContextValue call = default);
     ValueTask<int> ReversePair(CancellationToken cancellationToken, SharpLinkCallContextValue call = default);
     ValueTask<int> ReverseSum(CancellationToken cancellationToken, SharpLinkCallContextValue call = default);
@@ -31,6 +33,53 @@ public sealed class StreamingMath : IMath
         await foreach (var value in x.WithCancellation(cancellationToken)) total = checked(total + value);
         await foreach (var value in y.WithCancellation(cancellationToken)) total = checked(total + value);
         return total;
+    }
+
+    // In the bounded replay, positive markers confirm reads before output credit
+    // returns. Negative markers count physical exits after both readers are disposed.
+    internal Func<int, ValueTask>? MarkJoinProgress { get; init; }
+    private int _joins, _leftExits, _rightEntries, _rightExits, _joinExits;
+
+    internal void VerifyJoinExits()
+    {
+        if (_leftExits != _joins || _rightExits != _rightEntries || _joinExits != _joins)
+            throw new InvalidOperationException(
+                $"JoinAsync exits/entries: left={_leftExits}/{_joins}, right={_rightExits}/{_rightEntries}, " +
+                $"output={_joinExits}/{_joins}.");
+    }
+
+    // Same prefix and signed tail as Store.JoinAsync in eng/dynamic-matrix.
+    public async IAsyncEnumerable<int> JoinAsync(IAsyncEnumerable<int> left, IAsyncEnumerable<int> right,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        Interlocked.Increment(ref _joins);
+        try
+        {
+            int? sum = null;
+            try
+            {
+                await foreach (var item in left.WithCancellation(cancellationToken))
+                    sum = checked(sum.GetValueOrDefault() + item);
+            }
+            finally { Interlocked.Increment(ref _leftExits); }
+            if (sum.HasValue) yield return sum.Value;
+
+            Interlocked.Increment(ref _rightEntries);
+            try
+            {
+                await foreach (var item in right.WithCancellation(cancellationToken))
+                {
+                    if (MarkJoinProgress is { } mark) await mark(item);
+                    yield return checked(-item);
+                }
+            }
+            finally { Interlocked.Increment(ref _rightExits); }
+        }
+        finally
+        {
+            var exits = Interlocked.Increment(ref _joinExits);
+            if (MarkJoinProgress is { } mark) await mark(-exits);
+        }
     }
 
     public ValueTask<int> Reverse(CancellationToken cancellationToken, SharpLinkCallContextValue call = default)
