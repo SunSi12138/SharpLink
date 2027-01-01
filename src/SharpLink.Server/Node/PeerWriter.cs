@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.IO;
 using System.IO.Pipelines;
+using System.Runtime.CompilerServices;
 
 namespace SharpLink;
 
@@ -226,7 +227,8 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
 
     internal void SendItem(PeerFrame frame, ItemWindow window)
     {
-        if (frame.Kind != PeerOp.Item) throw new ArgumentException("Expected a stream item.", nameof(frame));
+        if (frame.Kind is not (PeerOp.Item or PeerOp.End))
+            throw new ArgumentException("Expected a stream item or end.", nameof(frame));
         _ = Enqueue(frame, default, null, null, null, null, window);
     }
 
@@ -318,6 +320,7 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
 
     // A cancelled logical control/credit wait can leave a physical write
     // queued. Its receipt still belongs to this session until the pump exits.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     internal static async ValueTask WaitForFlushAsync(Task flush, CancellationToken token)
     {
         try { await flush.WaitAsync(token).ConfigureAwait(false); }
@@ -444,7 +447,6 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
                 Exception? failure = null;
                 try
                 {
-                    bool more;
                     PeerPayload? direct = null;
                     do
                     {
@@ -458,7 +460,6 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
                                 if (_spare.Count < BatchFrames * 2) _spare.Push(spare);
                             }
                             current = Select(count == 0 ? int.MaxValue : BatchBytes - bytes);
-                            more = _pending > count + 1;
                         }
                         if (current == null) break;
 
@@ -485,7 +486,10 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
                         }
                         // Retain the lease until the physical batch completes.
                         frame.Write(output);
-                    } while (more && count < BatchFrames && bytes < BatchBytes && !token.IsCancellationRequested);
+                        // Submission may have made a dependent control ready.
+                        // Recheck after writing without waiting for more work.
+                    } while (count < BatchFrames && bytes < BatchBytes && Volatile.Read(ref _pending) > count &&
+                        !token.IsCancellationRequested);
 
                     if (count == 0) continue;
                     // WriteAsync flushes both the already buffered prefix and

@@ -35,6 +35,11 @@ public sealed partial class PeerSession
 
         // PeerCall may enter this lock, never the reverse. A queued grant,
         // rejection or withdrawal completes its private waiter asynchronously.
+        internal bool TryAcquireFirst(PeerCall.Incoming output)
+        {
+            lock (_gate) return _pending.Count == 0 && TryReserve(output, false) == 1;
+        }
+
         internal ValueTask<int> Acquire(PeerCall.Incoming stream, bool allowBatch)
         {
             lock (_gate)

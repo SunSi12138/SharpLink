@@ -118,7 +118,8 @@ public sealed partial class PeerSession
         => new PeerChannel(_node, Snapshot, new(entry.ContractId, entry.AssemblyHash, methods.ToArray()), null);
 
     private (PeerCall Call, Task Flush) OpenCall(RouteSelection routes, RpcMethodDescriptor method, PeerRequest request,
-        SharpLinkMetadata? metadata, RpcDeadline deadline, CancellationToken token, NodeTelemetry.Scope? attempt)
+        SharpLinkMetadata? metadata, RpcDeadline deadline, CancellationToken token, NodeTelemetry.Scope? attempt,
+        int? outputWidth = null)
     {
         var policy = CapturePolicy(false);
         var encoded = MayCompress(request.Body.Length, policy)
@@ -163,6 +164,7 @@ public sealed partial class PeerSession
             if (call.TimedOut) throw Deadline();
             if (reserved > _node.Limits.MaxCalls)
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Pending call capacity exhausted.");
+            if (outputWidth is int width) call.PrepareOutput(width);
             if (method.HasClientStreams) call.ProducerLease = _node.HoldProducer();
             return (call, _writer.Send(new(PeerOp.Request, _origin, 0, payload, tail), call.Token, deadline, routes, attempt, call));
         }
@@ -232,6 +234,13 @@ public sealed partial class PeerSession
         {
             try { await flush.ConfigureAwait(false); }
             catch (Exception) { /* A failed or withdrawn write needs no Cancel. */ }
+        }
+        // A cancelled request can leave its first credit unobserved
+        // before the stream reader starts. Join its physical receipt too.
+        if (!completed && call.FirstCredit is { IsCompletedSuccessfully: false } credit)
+        {
+            try { await credit.ConfigureAwait(false); }
+            catch (Exception) { /* The logical call already terminated. */ }
         }
         if (!completed && flush.IsCompletedSuccessfully && !_closed.IsCancellationRequested)
             ControlSend(new(PeerOp.Cancel, _origin, call.Id, []));
@@ -317,7 +326,11 @@ public sealed partial class PeerSession
         var attempt = NodeTelemetry.Begin(false, method, TransportRole, attempt: true);
         PeerCall call;
         Task flush;
-        try { (call, flush) = OpenCall(routes, method, request, metadata, deadline, token, attempt); }
+        try
+        {
+            (call, flush) = OpenCall(routes, method, request, metadata, deadline, token, attempt,
+                PeerCall.ItemWidth(this, codec));
+        }
         catch (Exception error) { attempt?.Complete(error); throw; }
         var producer = Task.CompletedTask;
         bool completed = false;
@@ -681,9 +694,18 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
         IRpcCodec<T> codec, IRpcClientStreamWriter? streams, SharpLinkMetadata? metadata, NodeTelemetry.Scope? trace, IOutputLifetime owner,
         [EnumeratorCancellation] CancellationToken token)
     {
+        var output = await OpenOutputAsync(method, deadline, request, codec, streams, metadata,
+            trace, owner, token).ConfigureAwait(false);
+        await foreach (var item in output.ConfigureAwait(false)) yield return item;
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<IAsyncEnumerable<T>> OpenOutputAsync<T>(RpcMethodDescriptor method, RpcDeadline deadline,
+        PeerRequest request, IRpcCodec<T> codec, IRpcClientStreamWriter? streams, SharpLinkMetadata? metadata,
+        NodeTelemetry.Scope? trace, IOutputLifetime owner, CancellationToken token)
+    {
         var routes = await ChooseAsync(method.MethodId, deadline, token).ConfigureAwait(false);
         trace?.Select(routes.Session.TransportRole);
-        await foreach (var item in routes.Session.StreamAsync(routes, method, request, metadata, PinUpload(streams), codec, deadline, owner, token)
-            .ConfigureAwait(false)) yield return item;
+        return routes.Session.StreamAsync(routes, method, request, metadata, PinUpload(streams), codec, deadline, owner, token);
     }
 }

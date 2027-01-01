@@ -1,6 +1,6 @@
 using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
-using System.Threading.Channels;
+using System.Threading.Tasks.Sources;
 
 namespace SharpLink;
 
@@ -38,45 +38,96 @@ public sealed partial class PeerSession
         private Dictionary<ushort, CreditWindow>? _credits;
         private Dictionary<ushort, Incoming>? _streams;
         private readonly Lock _gate = new();
-        private HashSet<ushort>? _endedInputs;
+        private int _endedInputs;
+
+        // A slot has a single waiter. Inspect state and arm or signal under the
+        // call lock. No cancellation callback can be left on a previous wait,
+        // and the continuation must never run on the session reader.
+        internal abstract class StreamSignal : IValueTaskSource
+        {
+            private ManualResetValueTaskSourceCore<bool> _ready = new() { RunContinuationsAsynchronously = true };
+            private bool _waiting;
+
+            internal ValueTask Wait()
+            {
+                if (_waiting) throw new InvalidOperationException("Concurrent stream waits are forbidden.");
+                _ready.Reset();
+                _waiting = true;
+                return new(this, _ready.Version);
+            }
+
+            internal void Wake()
+            {
+                if (!_waiting) return;
+                _waiting = false;
+                _ready.SetResult(true);
+            }
+
+            void IValueTaskSource.GetResult(short token) => _ready.GetResult(token);
+            ValueTaskSourceStatus IValueTaskSource.GetStatus(short token) => _ready.GetStatus(token);
+            void IValueTaskSource.OnCompleted(Action<object?> continuation, object? state, short token,
+                ValueTaskSourceOnCompletedFlags flags) => _ready.OnCompleted(continuation, state, token, flags);
+        }
 
         // The session reader submits grants and exactly one producer consumes
         // them. A second grant cannot extend an unspent window.
-        private sealed class CreditWindow
+        private sealed class CreditWindow(PeerCall owner) : StreamSignal
         {
-            internal readonly SemaphoreSlim Ready = new(0, 1);
             private int _remaining;
             private bool _started;
             internal int Remaining => Volatile.Read(ref _remaining);
 
             internal void Grant(int count)
             {
-                if (!_started && count != 1 || Interlocked.CompareExchange(ref _remaining, count, 0) != 0)
-                    throw PeerFrame.Protocol();
-                _started = true;
-                Ready.Release();
+                lock (owner._gate)
+                {
+                    if (!_started && count != 1 || Interlocked.CompareExchange(ref _remaining, count, 0) != 0)
+                        throw PeerFrame.Protocol();
+                    _started = true;
+                    Wake();
+                }
             }
 
+            internal ValueTask WaitAsync(CancellationToken token)
+            {
+                lock (owner._gate)
+                {
+                    token.ThrowIfCancellationRequested();
+                    return Remaining > 0 ? default : Wait();
+                }
+            }
+
+            internal void Cancel() { lock (owner._gate) Wake(); }
             internal void Spend() => Interlocked.Decrement(ref _remaining);
+        }
+
+        // A fresh grant is possible only after consuming the previous one.
+        // Therefore each slot holds at most one window, in exact wire order.
+        [InlineArray(PeerFrame.MaxStreamCredit)]
+        internal struct Items
+        {
+            private byte[]? _first;
         }
 
         // Only ReceiveWindow touches the per-call and per-stream byte charges
         // and Pending. The remaining stream state belongs to this call's lock.
         internal int ReceiveBytes;
-        internal sealed class Incoming(PeerCall owner)
+        internal sealed class Incoming(PeerCall owner) : StreamSignal
         {
             internal PeerCall Owner => owner;
             internal bool Output => owner._outgoing;
             internal LinkedListNode<ReceiveWindow.Waiter>? Pending;
             internal void Cancel() => owner.Abandon(this);
-            internal readonly Channel<byte[]> Items = Channel.CreateBounded<byte[]>(PeerFrame.MaxStreamCredit);
-            internal int Remaining, Width, Charged;
+            internal Items Items;
+            internal int Received, Remaining, Width, Charged;
             internal bool Claimed, Abandoned, Ended, Decoding, Batch, Refused;
+            internal Task? FirstCredit;
+            internal Exception? Failure;
         }
         internal IDisposable? ProducerLease;
         internal bool NeedsInputStop
         {
-            get { lock (_gate) return _method.ClientStreamCount > (_endedInputs?.Count ?? 0); }
+            get { lock (_gate) return _method.ClientStreamCount > _endedInputs; }
         }
         private bool _finished;
         private bool _outgoing => _origin == _session._origin;
@@ -118,7 +169,36 @@ public sealed partial class PeerSession
         {
             if (!_outgoing || _id != 0 || id <= 0) throw new InvalidOperationException();
             _id = id;
+            // StreamAsync has already been pulled. Only the single pump
+            // reaches this point, after checking cancellation and the route,
+            // before publishing the call. The independent control frame can
+            // be selected immediately after this request, never before it.
+            if (_streams == null) return;
+            lock (_gate)
+            {
+                if (Token.IsCancellationRequested) return;
+                var output = _streams[0];
+                if (!_session._receiveWindow.TryAcquireFirst(output)) return;
+                try
+                {
+                    output.FirstCredit = _session._writer.Send(PeerFrame.Credit(_origin, id, 0, 1), Token);
+                    output.Remaining = 1;
+                }
+                catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.ResourceExhausted)
+                {
+                    // Progress waiters or other controls may already own the
+                    // reserve. Retry normally after the request flush.
+                    _session._receiveWindow.Release(output);
+                }
+            }
         }
+
+        internal void PrepareOutput(int width)
+        {
+            lock (_gate) GetStream(0).Width = width;
+        }
+
+        internal Task? FirstCredit => HasOutput ? _streams?[0].FirstCredit : null;
 
         internal PeerCall(PeerSession session, byte origin, long id, RpcMethodDescriptor method,
             TimeSpan remaining, CancellationToken token, CompressionSendPolicySnapshot? policy)
@@ -145,6 +225,11 @@ public sealed partial class PeerSession
                     Interlocked.CompareExchange(ref _submission, 2, 0);
                     CancelResult(reason);
                 }
+                // The request may still be flushing. Until ReadStream takes
+                // ownership there is no reader cancellation registration.
+                if (HasOutput)
+                    lock (_gate)
+                        if (_streams?[0] is { Claimed: false } output) Abandon(output);
                 return;
             }
             if (reason.TimedOut)
@@ -221,9 +306,10 @@ public sealed partial class PeerSession
             {
                 _finished = true;
                 if (_streams != null)
-                    foreach (var stream in _streams.Values)
+                    foreach (var (_, stream) in _streams)
                     {
-                        stream.Items.Writer.TryComplete(error);
+                        if (!stream.Ended) stream.Failure ??= error;
+                        stream.Wake();
                         _session._receiveWindow.Withdraw(stream);
                     }
             }
@@ -231,14 +317,10 @@ public sealed partial class PeerSession
 
         private Incoming GetStream(ushort id)
         {
-            lock (_gate)
-            {
-                _streams ??= [];
-                if (!_streams.TryGetValue(id, out var stream))
-                    _streams.Add(id, stream = new(this));
-                if (_finished) stream.Items.Writer.TryComplete();
-                return stream;
-            }
+            _streams ??= [];
+            if (!_streams.TryGetValue(id, out var stream))
+                _streams.Add(id, stream = new(this));
+            return stream;
         }
 
         private CreditWindow Credit(ushort id)
@@ -247,7 +329,7 @@ public sealed partial class PeerSession
             {
                 _credits ??= [];
                 if (!_credits.TryGetValue(id, out var signal))
-                    _credits.Add(id, signal = new());
+                    _credits.Add(id, signal = new(this));
                 return signal;
             }
         }
@@ -266,16 +348,16 @@ public sealed partial class PeerSession
                 Credit(stream).Grant(count);
                 return;
             }
-            var input = GetStream(stream);
             lock (_gate)
             {
                 if (_finished || Token.IsCancellationRequested) return;
+                var input = GetStream(stream);
                 if (input.Ended) throw PeerFrame.Protocol();
                 if (frame.Kind == PeerOp.End)
                 {
-                    if (stream != 0) (_endedInputs ??= []).Add(stream);
+                    if (stream != 0) ++_endedInputs;
                     input.Ended = true;
-                    input.Items.Writer.TryComplete();
+                    input.Wake();
                     _session._receiveWindow.Withdraw(input);
                     return;
                 }
@@ -284,7 +366,9 @@ public sealed partial class PeerSession
                 --input.Remaining;
                 // Already authorized items can arrive after a named input was
                 // dropped. Never retain them or grant more credit for that slot.
-                if (!input.Abandoned && !input.Items.Writer.TryWrite(frame.Body)) throw PeerFrame.Protocol();
+                if (input.Abandoned) return;
+                input.Items[input.Received++] = frame.Body;
+                input.Wake();
             }
         }
 
@@ -293,8 +377,9 @@ public sealed partial class PeerSession
             lock (_gate)
             {
                 input.Abandoned = true;
-                while (input.Items.Reader.TryRead(out _)) { }
-                // A decoder may still own the item it removed from the channel.
+                input.Items = default;
+                input.Wake();
+                // A decoder may still own the item it removed from its slot.
                 if (!input.Decoding) _session._receiveWindow.Release(input);
             }
         }
@@ -305,12 +390,11 @@ public sealed partial class PeerSession
         // a single reader still abandons just that input.
         private void RefuseDependentReads()
         {
-            foreach (var stream in _streams!.Values)
+            foreach (var (_, stream) in _streams!)
             {
                 if (!stream.Claimed || stream.Abandoned || stream.Ended) continue;
                 stream.Refused = true;
                 Abandon(stream);
-                stream.Items.Writer.TryComplete();
             }
         }
 
@@ -318,7 +402,7 @@ public sealed partial class PeerSession
         {
             lock (_gate)
                 if (_streams != null)
-                    foreach (var input in _streams.Values) Abandon(input);
+                    foreach (var (_, input) in _streams) Abandon(input);
         }
 
         internal void Finish()
@@ -360,11 +444,11 @@ public sealed partial class PeerSession
             }
         }
 
-        private int ItemWidth<T>(IRpcCodec<T> codec)
+        internal static int ItemWidth<T>(PeerSession session, IRpcCodec<T> codec)
         {
             // A negotiated compression envelope does not guarantee a fixed
             // encoded size, even for a fixed-width logical value.
-            if (_session._compression != null) return 0;
+            if (session._compression != null) return 0;
             int size = codec switch
             {
                 SharpLink.Client.IScalarStreamCodec scalar => scalar.ScalarBytes,
@@ -378,10 +462,12 @@ public sealed partial class PeerSession
         internal async IAsyncEnumerable<T> ReadStream<T>(ushort id, IRpcCodec<T> codec, bool nullable,
             [EnumeratorCancellation] CancellationToken cancellationToken)
         {
-            var stream = GetStream(id);
-            var width = ItemWidth(codec);
+            Incoming stream;
+            var width = id == 0 ? 0 : ItemWidth(_session, codec);
             lock (_gate)
             {
+                stream = GetStream(id);
+                if (id == 0) width = stream.Width;
                 if (stream.Claimed) throw new InvalidOperationException("A stream slot already has a reader.");
                 stream.Claimed = true;
                 stream.Width = width;
@@ -391,49 +477,74 @@ public sealed partial class PeerSession
             // its enumeration token. Discard that batch without waiting for
             // another MoveNext, disposal or the other input slots to finish.
             using var drop = linked.Token.UnsafeRegister(static state => ((Incoming)state!).Cancel(), stream);
-            var input = stream.Items.Reader;
-            var grant = PeerFrame.Credit(_origin, _id, id, 1);
+            PeerFrame grant = default;
             bool canBatch = width != 0 && ReferenceEquals(SharedRpcCodec<T>.Instance, codec);
             bool allowBatch = false;
-            while (!input.Completion.IsCompleted)
+            var first = stream.FirstCredit;
+            while (true)
             {
-                ValueTask<int> pending;
-                lock (_gate)
-                {
-                    linked.Token.ThrowIfCancellationRequested();
-                    if (_finished || stream.Ended || stream.Abandoned) break;
-                    pending = _session._receiveWindow.Acquire(stream, allowBatch);
-                }
-                int count = await pending.ConfigureAwait(false);
+                int count = 1;
                 bool consumed = false;
                 try
                 {
                     Task flush;
-                    lock (_gate)
+                    if (first != null)
                     {
-                        linked.Token.ThrowIfCancellationRequested();
-                        if (_finished || stream.Ended || stream.Abandoned) break;
-                        if (count < 0)
+                        // An item and its terminal can already be buffered
+                        // before this request's flush continuation runs.
+                        flush = first;
+                        first = null;
+                    }
+                    else
+                    {
+                        ValueTask<int> pending;
+                        lock (_gate)
                         {
-                            RefuseDependentReads();
-                            break;
+                            linked.Token.ThrowIfCancellationRequested();
+                            if (_finished || stream.Ended || stream.Abandoned) break;
+                            pending = _session._receiveWindow.Acquire(stream, allowBatch);
                         }
-                        stream.Remaining = count;
-                        if (grant.CreditCount != count) grant = PeerFrame.Credit(_origin, _id, id, count);
-                        flush = _session._writer.SendControl(grant, linked.Token);
+                        count = await pending.ConfigureAwait(false);
+                        lock (_gate)
+                        {
+                            linked.Token.ThrowIfCancellationRequested();
+                            if (_finished || stream.Ended || stream.Abandoned) break;
+                            if (count < 0)
+                            {
+                                RefuseDependentReads();
+                                break;
+                            }
+                            stream.Received = 0;
+                            stream.Remaining = count;
+                            if (grant.Body == null || grant.CreditCount != count)
+                                grant = PeerFrame.Credit(_origin, _id, id, count);
+                            flush = _session._writer.SendControl(grant, linked.Token);
+                        }
                     }
                     await PeerWriter.WaitForFlushAsync(flush, linked.Token).ConfigureAwait(false);
                     for (int i = 0; i < count; i++)
                     {
-                        if (!await input.WaitToReadAsync(linked.Token).ConfigureAwait(false)) break;
-                        byte[]? item;
-                        lock (_gate)
+                        byte[]? item = null;
+                        while (true)
                         {
-                            linked.Token.ThrowIfCancellationRequested();
-                            if (stream.Abandoned) break;
-                            if (!input.TryRead(out item)) throw PeerFrame.Protocol();
-                            stream.Decoding = true;
+                            ValueTask ready;
+                            lock (_gate)
+                            {
+                                linked.Token.ThrowIfCancellationRequested();
+                                if (stream.Abandoned) break;
+                                item = stream.Items[i];
+                                if (item != null)
+                                {
+                                    stream.Items[i] = null;
+                                    stream.Decoding = true;
+                                    break;
+                                }
+                                if (_finished || stream.Ended) break;
+                                ready = stream.Wait();
+                            }
+                            await ready.ConfigureAwait(false);
                         }
+                        if (item == null) break;
                         T? value;
                         try
                         {
@@ -462,7 +573,8 @@ public sealed partial class PeerSession
                     if (!consumed) Abandon(stream);
                 }
             }
-            await input.Completion.ConfigureAwait(false);
+            if (stream.Failure is { } failure)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
             if (stream.Refused)
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
                     "Insufficient receive capacity for dependent streams.");
@@ -486,9 +598,50 @@ public sealed partial class PeerSession
         public ValueTask PumpOutboundStreamAsync<T>(long requestId, ushort streamId, IAsyncEnumerable<T> stream,
             IRpcCodec<T> codec, RpcMethodDescriptor method, CancellationToken cancellationToken,
             SharpLinkCallContextSnapshot? callContext = null)
-            => new(ProduceAsync(streamId, stream, codec, cancellationToken));
+            => ProduceAsync(streamId, stream, codec, cancellationToken);
 
-        private async Task ProduceAsync<T>(ushort id, IAsyncEnumerable<T> stream, IRpcCodec<T> codec, CancellationToken token)
+        // A built-in fixed-width codec can encode into the final Item body.
+        // Keep the real codec (including its nullable and portable layout).
+        // Neither a pooled scratch buffer nor a body is held across MoveNext.
+        private sealed class ScalarItemWriter : IBufferWriter<byte>
+        {
+            private Memory<byte> _remaining;
+
+            internal byte[] Encode<T>(ushort id, T value, IRpcCodec<T> codec, int width)
+            {
+                var body = new byte[width];
+                BinaryPrimitives.WriteUInt16LittleEndian(body, id);
+                _remaining = body.AsMemory(sizeof(ushort));
+                codec.Serialize(value, this);
+                if (!_remaining.IsEmpty) throw PeerFrame.Protocol();
+                _remaining = default;
+                return body;
+            }
+
+            public void Advance(int count) => _remaining = _remaining[count..];
+            public Memory<byte> GetMemory(int sizeHint = 0) =>
+                (uint)sizeHint <= _remaining.Length && !_remaining.IsEmpty ? _remaining : throw PeerFrame.Protocol();
+            public Span<byte> GetSpan(int sizeHint = 0) => GetMemory(sizeHint).Span;
+        }
+
+        private byte[] EncodeItem<T>(ushort id, T value, IRpcCodec<T> codec, CancellationToken token)
+        {
+            var pool = _session._node.RuntimeContext.Buffers;
+            var writer = pool.Rent(_session._maxPayload);
+            try
+            {
+                codec.Serialize(value, writer);
+                var encoded = _session.EncodeBusiness(writer.WrittenMemory, !_outgoing, _policy, token);
+                var body = new byte[encoded.Length + 2];
+                BinaryPrimitives.WriteUInt16LittleEndian(body, id);
+                encoded.CopyTo(body.AsMemory(2));
+                return body;
+            }
+            finally { pool.Return(writer); }
+        }
+
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        private async ValueTask ProduceAsync<T>(ushort id, IAsyncEnumerable<T> stream, IRpcCodec<T> codec, CancellationToken token)
         {
             // The generated upload writer has already pinned its module and
             // pipeline. Do not let synchronous user enumeration block receipt
@@ -499,10 +652,13 @@ public sealed partial class PeerSession
             try
             {
                 var credits = Credit(id);
+                using var cancel = token.UnsafeRegister(static state => ((CreditWindow)state!).Cancel(), credits);
                 int width = 0;
+                ScalarItemWriter? scalar = null;
                 while (true)
                 {
-                    await credits.Ready.WaitAsync(token).ConfigureAwait(false);
+                    await credits.WaitAsync(token).ConfigureAwait(false);
+                    token.ThrowIfCancellationRequested();
                     int count = credits.Remaining;
                     if (count > 1 && (width == 0 || width > _session._maxPayload / count))
                         throw PeerFrame.Protocol();
@@ -520,33 +676,43 @@ public sealed partial class PeerSession
                             token.ThrowIfCancellationRequested();
                             if (!await source.MoveNextAsync().ConfigureAwait(false)) { ended = true; break; }
                             token.ThrowIfCancellationRequested();
-                            var pool = _session._node.RuntimeContext.Buffers;
-                            var writer = pool.Rent(_session._maxPayload);
-                            byte[] body;
-                            try
-                            {
-                                codec.Serialize(source.Current, writer);
-                                var encoded = _session.EncodeBusiness(writer.WrittenMemory, !_outgoing, _policy, token);
-                                body = new byte[encoded.Length + 2];
-                                BinaryPrimitives.WriteUInt16LittleEndian(body, id);
-                                encoded.CopyTo(body.AsMemory(2));
-                            }
-                            finally { pool.Return(writer); }
-                            // The receiver establishes eligibility from its own codec.
+                            var body = scalar != null ? scalar.Encode(id, source.Current, codec, width)
+                                : EncodeItem(id, source.Current, codec, token);
                             // A dynamic sender may expose the same scalar through a
-                            // JSON or object wrapper. Its first wire item pins the width.
-                            if (width == 0) width = body.Length;
+                            // JSON or object wrapper. The first wire item pins the
+                            // width, but only a trusted codec may use it for writing.
+                            if (width == 0)
+                            {
+                                width = body.Length;
+                                if (_session._compression == null && ReferenceEquals(SharedRpcCodec<T>.Instance, codec) &&
+                                    Scalar<T>.Size == width - sizeof(ushort) && Scalar<T>.Size > 0)
+                                    scalar = new();
+                            }
                             if (count > 1 && body.Length != width) throw PeerFrame.Protocol();
                             credits.Spend();
                             var item = new PeerFrame(PeerOp.Item, _origin, _id, body);
                             if (pipeline) QueueStreamItem(item, ref pending);
                             else await SendStreamFrame(item).ConfigureAwait(false);
                         }
+                        if (ended && pending != null)
+                        {
+                            // End uses the same FIFO lane. It consumes no credit
+                            // and can share the window receipt if it fits now.
+                            try
+                            {
+                                QueueStreamItem(EndFrame(id), ref pending);
+                                return;
+                            }
+                            catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.ResourceExhausted)
+                            {
+                                // Retry after releasing this window's byte charge.
+                            }
+                        }
                     }
                     finally
                     {
-                        // Neither an End nor an error response may overtake a
-                        // previously submitted item on a different writer lane.
+                        // A response on another lane must follow every accepted
+                        // item and End, even on error or deadline expiry.
                         if (pending != null)
                             await (_outgoing ? pending.Finish() : FinishOutput()).ConfigureAwait(false);
                     }
@@ -560,9 +726,14 @@ public sealed partial class PeerSession
                 if (_outgoing) FailUpload(error);
                 throw;
             }
+            await SendStreamFrame(EndFrame(id)).ConfigureAwait(false);
+        }
+
+        private PeerFrame EndFrame(ushort id)
+        {
             var end = new byte[2];
             BinaryPrimitives.WriteUInt16LittleEndian(end, id);
-            await SendStreamFrame(new(PeerOp.End, _origin, _id, end)).ConfigureAwait(false);
+            return new(PeerOp.End, _origin, _id, end);
         }
     }
 

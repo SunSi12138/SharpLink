@@ -224,59 +224,41 @@ internal sealed partial class PeerChannel
         var completed = false;
         InterceptorBudget? budget = null;
         IAsyncEnumerator<TResponse>? reader = null;
-        CancellationTokenRegistration watch = default;
         try
         {
-            if (pipeline.Chain?.AppliesTo(method) == true)
+            try
             {
-                budget = new(deadline, Node.Clock, token);
-                watch = owner.ObserveBudget(budget);
+                IAsyncEnumerable<TResponse> output;
+                if (pipeline.Chain?.AppliesTo(method) == true)
+                {
+                    budget = new(deadline, Node.Clock, token);
+                    output = InterceptOutputAsync(method, deadline, request, codec, response, streams,
+                        metadata, pipeline, trace, owner, budget);
+                }
+                else
+                {
+                    // The first pull already owns the pipeline and module.
+                    // Without any matching interceptor there is no replacement
+                    // stream or late next to guard on every subsequent item.
+                    output = await OpenOutputAsync(method, deadline, Serialize(codec, request), response,
+                        method.HasClientStreams ? new TrackedInputs(streams, pipeline) : null,
+                        metadata, trace, owner, token).ConfigureAwait(false);
+                }
+                reader = output.GetAsyncEnumerator(token);
             }
-            var context = new SharpLinkUnaryCallContext(method, new(null, null, metadata, deadline, Node.Clock), budget?.Token ?? token);
-            if (method.HasClientStreams && pipeline.Chain is { HasRequestMessages: true } chain)
-                streams = streams.WithRequestInterceptors<TStreams>(chain, context);
+            catch (Exception error) { failure = error; throw; }
+
             while (true)
             {
-                try
-                {
-                    var next = budget == null ? MoveAsync() : budget.RunAsync(MoveAsync);
-                    if (!await next.ConfigureAwait(false)) break;
-                }
+                try { if (!await reader.MoveNextAsync().ConfigureAwait(false)) break; }
                 catch (Exception error) { failure = error; throw; }
-                yield return reader!.Current;
+                yield return reader.Current;
             }
             completed = true;
-
-            [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-            async ValueTask<bool> MoveAsync()
-            {
-                if (reader == null)
-                {
-                    var output = await Intercept<TRequest, IAsyncEnumerable<TResponse>>(pipeline.Chain, request, codec, context, Send)
-                        .ConfigureAwait(false);
-                    if (pipeline.Chain != null) output = pipeline.Chain.InterceptResponseMessages(output, context);
-                    reader = output.GetAsyncEnumerator(context.CancellationToken);
-                }
-                return await reader.MoveNextAsync().ConfigureAwait(false);
-            }
-
-            ValueTask<IAsyncEnumerable<TResponse>> Send(TRequest value, SharpLinkMetadata? headers)
-            {
-                budget?.Check();
-                return new(StreamAsync(method, deadline, Serialize(codec, value), response,
-                    method.HasClientStreams ? new TrackedInputs(streams, pipeline) : null, headers, trace, owner, context.CancellationToken));
-            }
         }
         finally
         {
-            watch.Dispose();
-            try
-            {
-                if (budget != null)
-                    await budget.CloseAsync(() => reader?.DisposeAsync() ?? default).ConfigureAwait(false);
-                else if (reader != null)
-                    await reader.DisposeAsync().ConfigureAwait(false);
-            }
+            try { if (reader != null) await reader.DisposeAsync().ConfigureAwait(false); }
             catch (Exception error) { failure = error; throw; }
             finally
             {
@@ -285,6 +267,48 @@ internal sealed partial class PeerChannel
                 if (budget == null) pipeline.Leave(true);
                 else budget.Release(pipeline, true, module);
             }
+        }
+    }
+
+    private async IAsyncEnumerable<TResponse> InterceptOutputAsync<TRequest, TResponse, TStreams>(
+        RpcMethodDescriptor method, RpcDeadline deadline, TRequest request, IRpcCodec<TRequest> codec,
+        IRpcCodec<TResponse> response, TStreams streams, SharpLinkMetadata? metadata, NodePipeline pipeline,
+        NodeTelemetry.Scope? trace, IOutputLifetime owner, InterceptorBudget budget)
+        where TStreams : struct, IRpcClientStreamWriter
+    {
+        var watch = owner.ObserveBudget(budget);
+        IAsyncEnumerator<TResponse>? reader = null;
+        try
+        {
+            var context = new SharpLinkUnaryCallContext(method, new(null, null, metadata, deadline, Node.Clock), budget.Token);
+            if (method.HasClientStreams && pipeline.Chain!.HasRequestMessages)
+                streams = streams.WithRequestInterceptors<TStreams>(pipeline.Chain, context);
+            while (await budget.RunAsync(MoveAsync).ConfigureAwait(false)) yield return reader!.Current;
+
+            [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+            async ValueTask<bool> MoveAsync()
+            {
+                if (reader == null)
+                {
+                    var output = await Intercept<TRequest, IAsyncEnumerable<TResponse>>(pipeline.Chain, request, codec, context, Send)
+                        .ConfigureAwait(false);
+                    output = pipeline.Chain!.InterceptResponseMessages(output, context);
+                    reader = output.GetAsyncEnumerator(context.CancellationToken);
+                }
+                return await reader.MoveNextAsync().ConfigureAwait(false);
+            }
+
+            ValueTask<IAsyncEnumerable<TResponse>> Send(TRequest value, SharpLinkMetadata? headers)
+            {
+                budget.Check();
+                return new(StreamAsync(method, deadline, Serialize(codec, value), response,
+                    method.HasClientStreams ? new TrackedInputs(streams, pipeline) : null, headers, trace, owner, context.CancellationToken));
+            }
+        }
+        finally
+        {
+            watch.Dispose();
+            await budget.CloseAsync(() => reader?.DisposeAsync() ?? default).ConfigureAwait(false);
         }
     }
 }
