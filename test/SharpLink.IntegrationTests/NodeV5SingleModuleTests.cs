@@ -82,4 +82,25 @@ public sealed partial class NodeV5Tests
             Check(await operation.AsTask().WaitAsync(ct) == "internal-referenced-service", "The typed plugin did not respond.");
         }
     }
+
+    [Test]
+    public async Task RemovedServiceStillValidatesFactoryLifetimeBeforeReportingAConflict()
+    {
+        await using var node = SharpLinkNode.CreateBuilder().Gateway("api").AllowAnonymous("api").Build();
+        await using var service = await node.CreateServiceAsync<INodeV5Counter>(new Counter(1), Expose.On("api"));
+        var stamp = service.RevisionStamp;
+        await service.DisposeAsync();
+        var invalid = (RpcLifetime)12345;
+        await ExpectAsync<ArgumentOutOfRangeException>(
+            () => service.TryReplaceServiceAsync(_ => new Counter(2), invalid, stamp.Revision).AsTask(),
+            error => error.ParamName == "lifetime");
+        await ExpectAsync<ArgumentOutOfRangeException>(
+            () => service.StageServiceAsync(_ => new Counter(3), invalid, stamp.Revision).AsTask(),
+            error => error.ParamName == "lifetime");
+        await ExpectAsync<ArgumentOutOfRangeException>(
+            () => service.TryStageServiceAsync(_ => new Counter(4), invalid, stamp).AsTask(),
+            error => error.ParamName == "lifetime");
+        Check((await service.TryReplaceServiceAsync(_ => new Counter(5), RpcLifetime.Singleton,
+            stamp.Revision)).Code == RpcChangeCode.Conflict, "Removal did not invalidate the numeric condition.");
+    }
 }

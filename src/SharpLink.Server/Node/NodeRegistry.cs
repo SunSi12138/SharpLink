@@ -122,6 +122,7 @@ public sealed partial class SharpLinkNode
         RpcService<T>? owner = null, bool owned = true) where T : class, IService
     {
         ArgumentNullException.ThrowIfNull(factory);
+        ServiceGeneration.ValidateLifetime(lifetime);
         bool imported;
         ModuleAssets assets;
         if (owner == null) assets = LoadAssets(typeof(T).Assembly, out imported, requireStatic: true);
