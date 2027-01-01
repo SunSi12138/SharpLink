@@ -530,8 +530,12 @@ public class ProtocolV2WireGenerationBoundaryTests
                Encoding.UTF8.GetString(unaryResp).Contains("\"total\":42.5", StringComparison.Ordinal),
             "JSON-RPC unary bridge must invoke binary handler and encode JSON result");
 
-        var oneWayResp = await bridge.HandleMessageAsync(
+        var invalidNotification = await bridge.HandleMessageAsync(
             """{"jsonrpc":"2.0","method":"Pricing.Notify","params":8888}"""u8.ToArray());
+        Ensure(invalidNotification is null && Volatile.Read(ref oneWayObserved) == 0,
+            "a scalar params notification must neither invoke the handler nor receive a response");
+        var oneWayResp = await bridge.HandleMessageAsync(
+            """{"jsonrpc":"2.0","method":"Pricing.Notify","params":[8888]}"""u8.ToArray());
         Ensure(oneWayResp is null && Volatile.Read(ref oneWayObserved) == 8888,
             "JSON-RPC notification must invoke OneWay handler without sending a reply");
 

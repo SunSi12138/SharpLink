@@ -150,13 +150,13 @@ public sealed partial class JsonRpcGatewayTests
         Check(required.GetProperty("error").GetProperty("data").GetProperty("code").ValueEquals("DataLoss"));
         var optional = await CallAsync(gateway, """{"jsonrpc":"2.0","id":2,"method":"Values.Optional"}""");
         Check(optional.GetProperty("result").ValueKind == JsonValueKind.Null);
-        await CheckBinaryHandlerParametersAsync();
 
         static ValueTask<ReadOnlyMemory<byte>> Null(ReadOnlyMemory<byte> _, CancellationToken token)
             => ValueTask.FromResult<ReadOnlyMemory<byte>>(new byte[] { 255, 255, 255, 255 });
     }
 
-    private static async Task CheckBinaryHandlerParametersAsync()
+    [Test]
+    public async Task BinaryHandlerParametersRequireAnObjectOrArrayEvenForScalarRoots()
     {
         await using var gateway = new JsonRpcBridgeDispatcher();
         var schema = new SharpLinkContractSchema("Values", "1", 11,
@@ -187,10 +187,12 @@ public sealed partial class JsonRpcGatewayTests
         gateway.RegisterContract(schema, handlers);
 
         Check((await InvokeAsync("Echo", "[42]")).GetProperty("result").GetInt32() == 42);
-        Check((await InvokeAsync("Echo", "42")).GetProperty("result").GetInt32() == 42);
+        Check(Error(await InvokeAsync("Echo", "42")) == -32602);
+        Check(Error(await InvokeAsync("Text", "\"hello\"")) == -32602);
+        Check(Error(await InvokeAsync("Maybe", "null")) == -32602);
         foreach (var invalid in new[] { "[]", "[1,2]", "[\"42\"]", "[null]", "[[42]]", "{}" })
             Check(Error(await InvokeAsync("Echo", invalid)) == -32602);
-        Check(calls == 2);
+        Check(calls == 1);
         Check((await InvokeAsync("Text", "[\"hello\"]")).GetProperty("result").ValueEquals("hello"));
         Check((await InvokeAsync("Maybe", "[null]")).GetProperty("result").ValueKind == JsonValueKind.Null);
 
