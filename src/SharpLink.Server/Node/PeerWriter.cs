@@ -53,9 +53,29 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
         internal readonly Func<byte[]> Encode = encode;
     }
 
-    private sealed record Work(PeerFrame Frame, TaskCompletionSource Completion, long Started, CancellationToken Withdraw,
-        RpcDeadline? Deadline, RouteSelection? Selection, NodeTelemetry.Scope? Attempt, IRequestSubmission? Submission)
+    private sealed class Work
     {
+        internal PeerFrame Frame;
+        internal TaskCompletionSource Completion = null!;
+        internal long Started;
+        internal CancellationToken Withdraw;
+        internal RpcDeadline? Deadline;
+        internal RouteSelection? Selection;
+        internal NodeTelemetry.Scope? Attempt;
+        internal IRequestSubmission? Submission;
+
+        internal void Reset()
+        {
+            Frame = default;
+            Completion = null!;
+            Started = 0;
+            Withdraw = default;
+            Deadline = null;
+            Selection = null;
+            Attempt = null;
+            Submission = null;
+        }
+
         internal int Size => Completion is Deferred pending ? pending.Size : Frame.Size;
 
         internal PeerFrame Materialize()
@@ -74,13 +94,17 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
             Submission?.WriteFailed(error);
         }
     }
+    // Bounded per session. The caller only ever holds the receipt, never
+    // the recycled work item or its pre-materialization inputs.
+    private readonly Stack<Work> _spare = new();
     private readonly Queue<Work>[] _lanes = [new(), new(), new(), new()];
     // Bound metadata independently in each direction of progress. A peer
     // flooding rejected requests cannot consume the control waiters too.
     internal const int MaxProgressWaitersPerLane = 1024;
     private Queue<Work>[]? _waiting;
     private int _waitingBurst;
-    private readonly SemaphoreSlim _ready = new(0, 1);
+    // An idle turn and orderly shutdown may each have one wake pending.
+    private readonly SemaphoreSlim _ready = new(0, 2);
     private readonly Lock _gate = new();
     private readonly long[] _served = new long[4];
     private int _bytes, _burst, _next, _pending;
@@ -177,7 +201,7 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
         bool canDefer = false)
     {
         bool wake;
-        Work work;
+        Task receipt;
         lock (_gate)
         {
             if (_closed) throw PeerSession.Unavailable();
@@ -195,7 +219,16 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
             }
             TaskCompletionSource completion = (TaskCompletionSource?)deferred ?? window ??
                 new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            work = new Work(frame, completion, NodeTelemetry.Queued(), withdraw, deadline, selection, attempt, submission);
+            var work = _spare.TryPop(out var spare) ? spare : new Work();
+            work.Frame = frame;
+            work.Completion = completion;
+            work.Started = NodeTelemetry.Queued();
+            work.Withdraw = withdraw;
+            work.Deadline = deadline;
+            work.Selection = selection;
+            work.Attempt = attempt;
+            work.Submission = submission;
+            receipt = completion.Task;
             if (wait)
             {
                 // At least one admitted write owns the pump whenever a
@@ -215,7 +248,7 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
         // Schedule the pump outside the queue lock. A second producer can
         // append to this turn without competing with the semaphore wakeup.
         if (wake) _ready.Release();
-        return work.Completion.Task;
+        return receipt;
     }
 
     // Called under _gate. Accumulate room for the next eligible head so
@@ -348,14 +381,21 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
         // for the session and leave the timer disarmed for synchronous writes.
         using var progress = new CancellationTokenSource(Timeout.InfiniteTimeSpan, clock ?? TimeProvider.System);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, progress.Token);
+        // One cancellation registration for the entire lifetime of the pump.
+        using var shutdown = token.UnsafeRegister(static state => ((SemaphoreSlim)state!).Release(), _ready);
         try
         {
             Work[]? batch = null;
+            int reusable = 0;
             bool idle = true;
             while (true)
             {
                 token.ThrowIfCancellationRequested();
-                if (idle) await _ready.WaitAsync(token).ConfigureAwait(false);
+                if (idle)
+                {
+                    await _ready.WaitAsync().ConfigureAwait(false);
+                    token.ThrowIfCancellationRequested();
+                }
                 batch ??= new Work[BatchFrames];
                 int count = 0, bytes = 0;
                 Work? current = null;
@@ -363,10 +403,18 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
                 try
                 {
                     bool more;
+                    PeerPayload? direct = null;
                     do
                     {
                         lock (_gate)
                         {
+                            // Return cleared entries under the next selection lock.
+                            while (reusable != 0)
+                            {
+                                var spare = batch[--reusable];
+                                batch[reusable] = null!;
+                                if (_spare.Count < BatchFrames * 2) _spare.Push(spare);
+                            }
                             current = Select(count == 0 ? int.MaxValue : BatchBytes - bytes);
                             more = _pending > count + 1;
                         }
@@ -387,16 +435,21 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
                         bytes += work.Size;
                         if (frame.Lane != 0) _served[frame.Lane] += frame.Size;
                         work.Attempt?.Submitted();
-                        frame.WritePrefix(output);
-                        if (frame.Tail != null) break;
+                        if (frame.Size > BatchBytes && frame.Tail != null)
+                        {
+                            frame.WritePrefix(output);
+                            direct = frame.Tail;
+                            break;
+                        }
+                        // Retain the lease until the physical batch completes.
+                        frame.Write(output);
                     } while (more && count < BatchFrames && bytes < BatchBytes && !token.IsCancellationRequested);
 
                     if (count == 0) continue;
                     // WriteAsync flushes both the already buffered prefix and
                     // the retained tail. Keep the same progress timeout and
                     // do not release the owner until this single write settles.
-                    var tail = batch[count - 1].Frame.Tail;
-                    var flush = tail == null ? output.FlushAsync(linked.Token) : output.WriteAsync(tail.Bytes, linked.Token);
+                    var flush = direct == null ? output.FlushAsync(linked.Token) : output.WriteAsync(direct.Bytes, linked.Token);
                     FlushResult result;
                     if (!flush.IsCompleted)
                     {
@@ -427,7 +480,6 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
                     for (int i = 0; i < count; ++i)
                     {
                         var submitted = batch[i];
-                        batch[i] = null!;
                         if (failure == null)
                         {
                             submitted.Frame.Tail?.Dispose();
@@ -435,7 +487,9 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
                             else submitted.Completion.TrySetResult();
                         }
                         else submitted.Fail(new RpcDeliveryException(true, failure));
+                        submitted.Reset();
                     }
+                    reusable = count;
                 }
             }
         }

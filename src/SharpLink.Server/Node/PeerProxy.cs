@@ -149,31 +149,36 @@ public sealed partial class PeerSession
             BinaryPrimitives.WriteUInt16LittleEndian(payload.AsSpan(16), 0);
         }
         else payload = EncodeWithMetadata(route, remaining, metadata, encoded);
-        lock (_send)
+        token.ThrowIfCancellationRequested();
+        // Timer creation, cancellation registration and object initialization
+        // need not serialize all concurrent callers. Only publication and
+        // submission order must be atomic with GoAway and disconnect.
+        var call = new PeerCall(this, _origin, 0, method, remaining, token, policy);
+        try
         {
-            token.ThrowIfCancellationRequested();
-            EnsureBusinessAllowed(method.ContractId);
-            if (!IsActive || routes.Binding.Retired || _sent == long.MaxValue) throw Unavailable();
-            if (Volatile.Read(ref _pendingCalls) >= _node.Limits.MaxCalls)
-                throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Pending call capacity exhausted.");
-            var id = ++_sent;
-            var call = new PeerCall(this, _origin, id, method, remaining, token, policy);
-            _outgoing[id] = call;
-            Interlocked.Increment(ref _pendingCalls);
-            try
+            lock (_send)
             {
+                token.ThrowIfCancellationRequested();
+                EnsureBusinessAllowed(method.ContractId);
+                if (!IsActive || routes.Binding.Retired || _sent == long.MaxValue) throw Unavailable();
+                if (call.TimedOut) throw Deadline();
+                if (Volatile.Read(ref _pendingCalls) >= _node.Limits.MaxCalls)
+                    throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Pending call capacity exhausted.");
                 // Take ownership before submission. A graceful stop during flush must
                 // allow this already admitted producer to finish.
                 if (method.HasClientStreams) call.ProducerLease = _node.HoldProducer();
+                var id = ++_sent;
+                call.AssignId(id);
+                _outgoing[id] = call;
+                Interlocked.Increment(ref _pendingCalls);
                 return (call, _writer.Send(new(PeerOp.Request, _origin, id, payload, tail), call.Token, deadline, routes, attempt, call));
             }
-            catch
-            {
-                _outgoing.TryRemove(id, out _);
-                Interlocked.Decrement(ref _pendingCalls);
-                call.Finish();
-                throw;
-            }
+        }
+        catch
+        {
+            if (call.Id != 0 && _outgoing.TryRemove(call.Id, out _)) Interlocked.Decrement(ref _pendingCalls);
+            call.Finish();
+            throw;
         }
     }
 
@@ -542,7 +547,7 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
         return RpcDeadline.Create(budget, node.Clock);
     }
 
-    private PeerRequest Serialize<T>(IRpcCodec<T> codec, in T request, bool retainLarge = false)
+    private PeerRequest Serialize<T>(IRpcCodec<T> codec, in T request, bool allowRetention = false)
     {
         var pool = RuntimeContext.Buffers;
         var writer = pool.Rent(node.Limits.MaxPayloadBytes);
@@ -550,7 +555,7 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
         try
         {
             codec.Serialize(request, writer);
-            if (retainLarge && writer.WrittenCount >= PeerPayload.Threshold)
+            if (allowRetention && PeerPayload.ShouldRetain(writer))
             {
                 owner = new(pool, writer);
                 return new([], false, owner);

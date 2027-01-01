@@ -11,11 +11,21 @@ internal enum PeerOp : byte
     GoAway, Drained, Release, Invalidate, Ping, Pong, Control
 }
 
-// Large, uncompressed payloads can stay in their context-owned codec writer.
+// Uncompressed payloads can stay in their context-owned codec writer.
 // The logical invocation and every accepted physical write each own a reference.
 internal sealed class PeerPayload(IRpcBufferWriterPool pool, IRpcByteBufferWriter buffer) : IDisposable
 {
     internal const int Threshold = 64 * 1024;
+
+    // A separate owner and envelope cost more than copying a few bytes.
+    // For smaller frames also avoid pinning a large scratch writer behind
+    // a small payload while the physical write or a retry is outstanding.
+    internal static bool ShouldRetain(IRpcByteBufferWriter writer)
+    {
+        var length = writer.WrittenCount;
+        return length >= Threshold || length >= 64 && writer.Capacity <= 4 * length;
+    }
+
     private int _owners = 1;
     internal readonly int Length = buffer.WrittenCount;
     internal ReadOnlyMemory<byte> Bytes => buffer.WrittenMemory;

@@ -198,7 +198,7 @@ internal sealed partial class PeerChannel
         NodeTelemetry.Scope? trace) where TStreams : struct, IRpcClientStreamWriter
     {
         var inputs = method.HasClientStreams ? new TrackedInputs(streams, pipeline) : null;
-        var bytes = Serialize(codec, value, retainLarge: response != null);
+        var bytes = Serialize(codec, value, allowRetention: response != null);
         if (response != null)
             return InvokeAsync(method, deadline, bytes, response, inputs, headers, token, trace);
         return FinishNotification(NotifyAsync(method, deadline, bytes,

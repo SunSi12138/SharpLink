@@ -63,7 +63,7 @@ public sealed partial class PeerSession
     {
         private readonly PeerSession _session;
         private readonly byte _origin;
-        private readonly long _id;
+        private long _id;
         private readonly RpcMethodDescriptor _method;
         private readonly CompressionSendPolicySnapshot? _policy;
         private readonly DeadlineCancellation _stop;
@@ -141,6 +141,13 @@ public sealed partial class PeerSession
             => new(Interlocked.CompareExchange(ref _submission, 2, 0) == 1, cause);
         internal bool TimedOut => _stop.TimedOut;
         internal long Id => _id;
+        // Only the session's admission lock can assign an outgoing ID.
+        // The timer may fire before publication but never reads this ID.
+        internal void AssignId(long id)
+        {
+            if (!_outgoing || _id != 0 || id <= 0) throw new InvalidOperationException();
+            _id = id;
+        }
 
         internal PeerCall(PeerSession session, byte origin, long id, RpcMethodDescriptor method,
             TimeSpan remaining, CancellationToken token, CompressionSendPolicySnapshot? policy)
@@ -687,7 +694,7 @@ public sealed partial class PeerSession
                 else
                 {
                     byte[] response;
-                    if (failure == null && _compression == null && buffer.WrittenCount >= PeerPayload.Threshold)
+                    if (failure == null && _compression == null && PeerPayload.ShouldRetain(buffer))
                         owner = new(pool, buffer);
                     try { response = call.Response(failure, failure == null && owner == null ? buffer.WrittenMemory : default); }
                     catch (Exception error) { terminal = error; response = PeerFrame.Result(error); }
