@@ -586,7 +586,17 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
                     FlushResult result;
                     if (!flush.IsCompleted)
                     {
-                        progress.CancelAfter(limits.SendTimeout);
+                        try { progress.CancelAfter(limits.SendTimeout); }
+                        catch
+                        {
+                            // A custom timer can fail after the transport took the tail.
+                            // Cancel the write directly and join it before releasing the batch.
+                            try { linked.Cancel(); }
+                            catch (AggregateException) { /* A callback cannot skip the join. */ }
+                            try { await flush.ConfigureAwait(false); }
+                            catch (Exception) { /* Preserve the timer failure. */ }
+                            throw;
+                        }
                         try { result = await flush.ConfigureAwait(false); }
                         finally { progress.CancelAfter(Timeout.InfiniteTimeSpan); }
                     }
