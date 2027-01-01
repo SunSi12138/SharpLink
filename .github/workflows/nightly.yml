@@ -162,6 +162,19 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Measure node telemetry on Linux
+        if: runner.os == 'Linux'
+        run: bash eng/perf/v5/telemetry/run.sh artifacts/telemetry
+
+      - name: Preserve the raw observer measurements and replay
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: telemetry-Linux-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/telemetry/*.json
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Preserve test discovery and raw results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import tempfile
 import unittest
 
 spec = importlib.util.spec_from_file_location(
@@ -14,6 +15,7 @@ SHA = "a" * 40
 
 def synthetic():
     data = dict(commit=SHA, serverCommit=SHA, instruments=list(telemetry.INSTRUMENTS), frequency=10**9,
+                run="4312", attempt="2", startedMs=1000, completedMs=92000,
                 runtime="10.0.16", cores=4, serverGc=False, transport="TCP loopback", workers=8,
                 warmupPerRow=1024, countsIncludeWarmup=True, rows=[])
     for i in range(15):
@@ -117,3 +119,55 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(telemetry.replay(raw, SHA, historical=True)["evidence"], "historical-counts-only")
         with self.assertRaises(ValueError):
             telemetry.replay(encode(synthetic()), SHA, historical=True)
+
+    def test_process_window_and_optional_local_identity(self):
+        self.reject(lambda d: d.update(completedMs=89998))
+        self.reject(lambda d: d.update(startedMs=True))
+        self.reject(lambda d: d.update(run=None))
+        self.reject(lambda d: d.update(attempt="0"))
+        self.reject(lambda d: d.update(run=4312))
+        local = synthetic() | dict(run=None, attempt=None)
+        self.assertEqual(telemetry.replay(encode(local), SHA)["commit"], SHA)
+
+    def test_promotion_requires_an_exact_live_attempt_and_matching_summary(self):
+        step = dict(name=telemetry.STEP, conclusion="success",
+                    started_at="1970-01-01T00:00:00Z", completed_at="1970-01-01T00:01:32Z")
+        job = dict(name="matrix-build-test (ubuntu-latest)", conclusion="success", steps=[step])
+        with tempfile.TemporaryDirectory() as path:
+            folder = Path(path)
+
+            def verify(**fields):
+                raw = encode(synthetic() | fields)
+                (folder / "telemetry.json").write_bytes(raw)
+                (folder / "telemetry-replay.json").write_bytes(encode(telemetry.replay(raw, SHA)))
+                return telemetry.verify_release(folder, SHA, 4312, 2, [job])
+
+            self.assertEqual(verify()["evidence"], "listener-checkpoints")
+            for fields in (dict(run=None, attempt=None), dict(run="4311"), dict(attempt="1"),
+                           dict(startedMs=2000, completedMs=93000)):
+                with self.subTest(fields=fields), self.assertRaises(ValueError):
+                    verify(**fields)
+            step["conclusion"] = "skipped"
+            with self.assertRaisesRegex(ValueError, "Linux measurement"):
+                verify()
+            step["conclusion"] = "success"
+            result = verify()
+            result["medians"]["meter"]["throughput"] *= 2
+            (folder / "telemetry-replay.json").write_bytes(encode(result))
+            with self.assertRaisesRegex(ValueError, "archived replay"):
+                telemetry.verify_release(folder, SHA, 4312, 2, [job])
+
+    def test_ci_binds_linux_measurements_to_the_validation_run(self):
+        root = Path(__file__).resolve().parents[2]
+        for name in ("nightly", "release-gate"):
+            workflow = (root / ".github/workflows" / (name + ".yml")).read_text(encoding="utf-8")
+            matrix = workflow.split("\n  matrix-build-test:\n")[1].split("\n  aot-smoke:")[0]
+            self.assertIn("- name: " + telemetry.STEP, matrix)
+            self.assertIn("run: bash eng/perf/v5/telemetry/run.sh artifacts/telemetry", matrix)
+            self.assertIn("name: telemetry-Linux-${{ github.run_id }}-${{ github.run_attempt }}", matrix)
+            self.assertIn("path: artifacts/telemetry/*.json", matrix)
+            self.assertNotIn("continue-on-error", matrix)
+        self.assertIn('-n "telemetry-Linux-$id-$attempt" -D artifacts/telemetry', workflow)
+        review = (root / "eng/release_promotion.py").read_text(encoding="utf-8")
+        self.assertIn('"perf/v5/telemetry/replay.py"))["verify_release"]', review)
+        self.assertIn('root / "telemetry", commit, env["VALIDATION_RUN"], attempts["validation"], validation_jobs', review)

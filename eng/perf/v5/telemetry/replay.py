@@ -1,5 +1,6 @@
 """Replay one RFC-526 diagnostic from raw rows. Historical files lack listener evidence."""
 import argparse
+from datetime import datetime
 import hashlib
 import json
 import math
@@ -11,6 +12,7 @@ MODES = ("disabled", "meter", "meter-and-all-activities")
 INSTRUMENTS = sorted(("rpc.calls", "rpc.attempts", "rpc.duration", "rpc.queue.duration",
                       "rpc.active.leases", "rpc.retirement.duration", "rpc.retirement.grace_exceeded"))
 WARMUP, MEASURED = 1024, 8192
+STEP = "Measure node telemetry on Linux"
 HEADER = {"commit", "runtime", "cores", "serverGc", "transport", "workers", "warmupPerRow",
           "countsIncludeWarmup", "rows"}
 ROW = {"round", "position", "mode", "validated", "elapsedSeconds", "throughput", "allocatedBytes",
@@ -47,7 +49,7 @@ def counters(mode, count):
 def replay(raw, sha, *, historical=False):
     data = json.loads(raw, object_pairs_hook=unique)
     require(type(data) is dict and set(data) == (HEADER if historical else HEADER | {
-        "instruments", "frequency", "serverCommit"}), "header")
+        "instruments", "frequency", "serverCommit", "run", "attempt", "startedMs", "completedMs"}), "header")
     require(re.fullmatch("[0-9a-f]{40}", sha) and sha != "0" * 40 and data["commit"] == sha, "commit")
     require(isinstance(data["runtime"], str) and re.fullmatch(r"10\.0\.\d+", data["runtime"])
             and integer(data["cores"], 1) and type(data["serverGc"]) is bool, "runtime")
@@ -59,6 +61,11 @@ def replay(raw, sha, *, historical=False):
     if not historical:
         require(data["serverCommit"] == sha and data["instruments"] == INSTRUMENTS
                 and integer(data["frequency"], 1), "node build or instrument inventory")
+        ids = data["run"], data["attempt"]
+        require(ids == (None, None) or all(type(v) is str and re.fullmatch("[1-9][0-9]*", v) for v in ids),
+                "run and attempt")
+        require(integer(data["startedMs"], 1) and integer(data["completedMs"], data["startedMs"] + 1),
+                "process times")
     previous_end = previous_bytes = 0
     samples = {name: [] for name in MODES}
     for i, row in enumerate(rows):
@@ -107,11 +114,32 @@ def replay(raw, sha, *, historical=False):
                 and positive(row["allocatedBytesPerCall"]) and row["allocatedBytesPerCall"] == per_call,
                 where + " derived values")
         samples[mode].append((throughput, per_call))
+    if not historical:
+        # Only the aggregate wall clock window may include the gaps between RPC rows.
+        wall_ms = data["completedMs"] - data["startedMs"]
+        require((previous_end - origin) * 1000 <= (wall_ms + 1) * data["frequency"], "process window")
     return dict(commit=sha, rawSha256=hashlib.sha256(raw).hexdigest(),
                 evidence="historical-counts-only" if historical else "listener-checkpoints",
                 medians={key: dict(throughput=median(t for t, _ in values),
                                    allocatedBytesPerCall=median(b for _, b in values))
                          for key, values in samples.items()})
+
+
+def verify_release(directory, sha, run_id, attempt, jobs):
+    """Replay the exact Linux artifact from the selected validation attempt."""
+    (job,) = (j for j in jobs if j["name"] == "matrix-build-test (ubuntu-latest)")
+    (step,) = (s for s in job["steps"] if s["name"] == STEP)
+    require(job["conclusion"] == step["conclusion"] == "success", "Linux measurement step")
+    raw = (directory / "telemetry.json").read_bytes()
+    result = replay(raw, sha)
+    data = json.loads(raw, object_pairs_hook=unique)
+    require(data["run"] == str(run_id) and data["attempt"] == str(attempt), "different validation attempt")
+    start, end = (datetime.fromisoformat(step[k].replace("Z", "+00:00")).timestamp() * 1000
+                  for k in ("started_at", "completed_at"))
+    require(start <= data["startedMs"] < data["completedMs"] < end + 1000, "stale measurement")
+    summary = json.loads((directory / "telemetry-replay.json").read_bytes(), object_pairs_hook=unique)
+    require(json.dumps(summary, sort_keys=True) == json.dumps(result, sort_keys=True), "archived replay")
+    return result
 
 
 if __name__ == "__main__":

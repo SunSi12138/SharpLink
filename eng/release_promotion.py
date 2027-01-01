@@ -271,6 +271,8 @@ def verify_evidence(root, env):
         root / "tunit", commit, env["VALIDATION_RUN"], attempts["validation"], validation_jobs)
     runpy.run_path(str(HERE / "release_isolated.py"))["replay"](
         root / "isolated", root / "tunit/Linux", commit, env["VALIDATION_RUN"], attempts["validation"], validation_jobs)
+    runpy.run_path(str(HERE / "perf/v5/telemetry/replay.py"))["verify_release"](
+        root / "telemetry", commit, env["VALIDATION_RUN"], attempts["validation"], validation_jobs)
     node_soak(root / "soak", env["SOAK_RUN"], attempts["soak"], commit)
     hosted_soaks(root / "soak", commit, env["SOAK_RUN"], attempts["soak"])
     write(root / "paired-review.json", paired_performance(root / "performance", commit))

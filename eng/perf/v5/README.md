@@ -68,6 +68,8 @@ python3 -B eng/perf/v5/telemetry/replay.py telemetry.json --sha "$(git rev-parse
 
 CI 核对探针与节点程序集的源码提交、检出提交和工作流 SHA，并在归档前根据原始时钟、进程分配读数与计数重算每行和五轮中位数。`v5-integration-results` 工件内的 `telemetry.json` 与 `telemetry-replay.json` 通过原始文件 SHA-256 关联。重新验收时应从受信任的工作流取得完整检出提交，重新运行脚本并核对输出。旧工件仅可附加 `--historical` 核对历史计数及派生值，缺少实际监听状态，不能用于候选验收。
 
+Nightly 和 Release Gate 的 Linux 桌面作业在同一次 Release 构建后执行 `bash eng/perf/v5/telemetry/run.sh artifacts/telemetry`。工件 `telemetry-Linux-<运行编号>-<尝试次数>` 保存原始记录与重算结果。晋升复核从选定验证运行下载这两份文件，核对提交、运行编号、尝试次数和作业步骤时间，重新计算 15 行并比较归档摘要。脱机记录的运行编号和尝试次数为空，只供本地检查。
+
 本探针只刻画同一候选在三种观测模式下的成本。跨版本验收只使用本页的 v3.3.0 同机交错矩阵。
 
 ### 双向压缩

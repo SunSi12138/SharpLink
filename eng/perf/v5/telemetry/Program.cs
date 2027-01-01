@@ -41,6 +41,7 @@ internal static class Program
         var serverCommit = Revision(typeof(SharpLinkNode).Assembly);
         if (commit != serverCommit || Environment.GetEnvironmentVariable("GITHUB_SHA") is { } sha && commit != sha)
             throw new InvalidOperationException("Telemetry probe, node and checkout revisions differ.");
+        var startedMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(3));
         var ct = deadline.Token;
         var rows = new List<object>();
@@ -58,6 +59,10 @@ internal static class Program
         {
             commit,
             serverCommit,
+            run = Environment.GetEnvironmentVariable("GITHUB_RUN_ID"),
+            attempt = Environment.GetEnvironmentVariable("GITHUB_RUN_ATTEMPT"),
+            startedMs,
+            completedMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
             instruments = instruments.Select(i => i.Name).ToArray(),
             frequency = Stopwatch.Frequency,
             runtime = Environment.Version.ToString(),

@@ -29,6 +29,7 @@ python3 eng/verify-public-api.py "$packages" --audit-hashes "$origin/packages.sh
 在干净工作区记录分支、完整提交 SHA、SDK/runtime、OS、架构和 CPU，然后依次完成：
 
 1. 强制还原并执行非增量 Release 构建，要求零警告、零错误。
+   Linux 须在本次构建上完成[三种观测模式的计数、分配及吞吐核验](../eng/perf/v5/README.md#观测开销)。验证作业保留 `telemetry-Linux-<运行编号>-<尝试次数>`，晋升复核使用同一次验证的原始记录及步骤时间。
 2. 在 Linux、Windows、macOS 执行 net10.0 的 Generator、Unit、LoadTest、StreamLoadTest、Integration 全套测试。Integration 必须覆盖真实传输、TLS/mTLS、认证授权、取消、deadline、流式背压、接入控制、优雅排空和故障恢复。
    - `tunit-<平台>-<运行编号>-<尝试次数>` 保存五份独立发现清单与 TUnit 原生报告。每个普通用例的 ID、参数显示名、通过状态和执行轨迹必须一一对应，任何跳过均阻断发布。五个需专用输入的单元探针和两个需独立进程的集成探针带有 `[Explicit]`，必须出现在发现清单中，`receipt.json` 的 `explicitNotRun` 单列其 ID 和原因，不计作通过。晋升审计重新核对原件、提交、作业步骤和执行时间。
    - Linux 在默认套件之外运行 [显式探针驱动](../eng/release_isolated.py)。单独的 `tunit-isolated-Linux-<运行编号>-<尝试次数>` 工件覆盖 33 个独立进程，包括待处理请求及诊断 9 个、跨时区日期读写 20 个、分段与集合算法正确性各 1 个、隔离回收 2 个。每个进程须有唯一的 TUnit 实际执行记录。晋升时核对测试标识、提交、尝试次数、步骤时间及每份原始 JSON 的摘要，缺少任一格即拒绝。集合算法的进程内计时只用于单项诊断。跨版本性能验收只认同机的 v3.3.0 与 5.0。
