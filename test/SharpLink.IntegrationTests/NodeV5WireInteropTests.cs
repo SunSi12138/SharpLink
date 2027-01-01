@@ -566,7 +566,6 @@ public sealed partial class NodeV5Tests
     [Test]
     [Arguments("minor")]
     [Arguments("required-capability")]
-    [Arguments("coordination-disabled")]
     [Arguments("required-extension")]
     [Arguments("duplicate-credentials")]
     [Arguments("short-extension")]
@@ -574,6 +573,7 @@ public sealed partial class NodeV5Tests
     [Arguments("auth-rejection")]
     [Arguments("wrong-ready")]
     [Arguments("selector-before-ready")]
+    [Arguments("coordination-disabled")]
     public async Task IndependentPeerRejectsInvalidNegotiationBeforePublication(string failure)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
