@@ -9,6 +9,11 @@ internal static partial class TransportCases
 {
     private enum Pressure { CancelBatch, DisconnectBatch, Race }
 
+    // Bound both ends of TCP loopback for the partial-write probes. The
+    // regular transport race still exercises the operating system defaults.
+    private static SocketTransportOptions? TcpWindow(Pressure pressure) => pressure == Pressure.Race
+        ? null : new SocketTransportOptions { SendBufferBytes = 64 * 1024, ReceiveBufferBytes = 64 * 1024 };
+
     private const int PrefixBytes = 4096;
     private static readonly Lazy<byte[]> Batch = new(() =>
     {
@@ -110,11 +115,11 @@ internal static partial class TransportCases
             using (last)
             {
                 ReadOnlyMemory<byte>[] segments;
-                if (remote is QuicSessionConnection)
+                if (remote is IVectoredWriteTransport)
                 {
-                    // A single large native QUIC send may be completely buffered
-                    // before the peer reads a byte. Slice the same lease within
-                    // one batch to observe backpressure between native sends.
+                    // QUIC and Windows scatter/gather may accept one entire native
+                    // send before the peer stalls. Keep a single transport batch,
+                    // but require several native sends from the same tail lease.
                     const int chunk = 16 * 1024;
                     segments = new ReadOnlyMemory<byte>[2 + last.Memory.Length / chunk];
                     segments[0] = first.Memory;

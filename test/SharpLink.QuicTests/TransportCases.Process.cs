@@ -10,9 +10,10 @@ internal static partial class TransportCases
         bool sharedMemory, CancellationToken token)
     {
         var name = $"sl-child-{Guid.NewGuid():N}";
-        await RunProcessAsync("tcp", new SocketServerTransportListener(new IPEndPoint(IPAddress.Loopback, 0)),
+        await RunProcessAsync("tcp", new SocketServerTransportListener(new IPEndPoint(IPAddress.Loopback, 0), options: TcpWindow(pressure)),
             "", certs, pressure, token);
         await RunProcessAsync("tls", new SocketServerTransportListener(new IPEndPoint(IPAddress.Loopback, 0),
+            options: TcpWindow(pressure),
             tlsOptions: new SslServerAuthenticationOptions { ServerCertificate = certs.Server, EnabledSslProtocols = SslProtocols.Tls13 }),
             "", certs, pressure, token);
         if (Socket.OSSupportsUnixDomainSockets)
@@ -111,8 +112,9 @@ internal static partial class TransportCases
         using var root = backend is "tls" or "quic" ? X509CertificateLoader.LoadCertificate(Convert.FromBase64String(extra)) : null;
         await using IClientTransportFactory factory = backend switch
         {
-            "tcp" => new SocketClientTransportFactory(IPEndPoint.Parse(address)),
-            "tls" => new SocketClientTransportFactory(IPEndPoint.Parse(address), tlsOptions: TestCertificates.ClientTls(root!)),
+            "tcp" => new SocketClientTransportFactory(IPEndPoint.Parse(address), TcpWindow(pressure)),
+            "tls" => new SocketClientTransportFactory(IPEndPoint.Parse(address), TcpWindow(pressure),
+                tlsOptions: TestCertificates.ClientTls(root!)),
             "uds" => new SocketClientTransportFactory(new UnixDomainSocketEndPoint(address)),
             "pipe" => new NamedPipeClientTransportFactory(address),
             "anonymous" => new AnonymousPipeClientTransportFactory(address, extra),

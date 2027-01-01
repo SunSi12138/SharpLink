@@ -40,11 +40,12 @@ internal static partial class TransportCases
         bool sharedMemory, CancellationToken token)
     {
         var name = $"sl-{Guid.NewGuid():N}";
-        var tcp = new SocketServerTransportListener(new IPEndPoint(IPAddress.Loopback, 0));
-        await ExerciseAsync("tcp", tcp, new SocketClientTransportFactory(tcp.LocalEndPoint!), pressure, token);
+        var tcp = new SocketServerTransportListener(new IPEndPoint(IPAddress.Loopback, 0), options: TcpWindow(pressure));
+        await ExerciseAsync("tcp", tcp, new SocketClientTransportFactory(tcp.LocalEndPoint!, TcpWindow(pressure)), pressure, token);
         var tls = new SocketServerTransportListener(new IPEndPoint(IPAddress.Loopback, 0),
+            options: TcpWindow(pressure),
             tlsOptions: new SslServerAuthenticationOptions { ServerCertificate = certs.Server, EnabledSslProtocols = SslProtocols.Tls13 });
-        await ExerciseAsync("tls", tls, new SocketClientTransportFactory(tls.LocalEndPoint!,
+        await ExerciseAsync("tls", tls, new SocketClientTransportFactory(tls.LocalEndPoint!, TcpWindow(pressure),
             tlsOptions: TestCertificates.ClientTls(certs.Root)), pressure, token);
         if (Socket.OSSupportsUnixDomainSockets)
         {
