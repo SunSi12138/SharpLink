@@ -20,6 +20,50 @@ public sealed partial class NodeV5Tests
         }
     }
 
+    private sealed class DelayedTimerClock : TimeProvider
+    {
+        internal readonly ManualTimeProvider Time = new();
+        public override long TimestampFrequency => Time.TimestampFrequency;
+        public override long GetTimestamp() => Time.GetTimestamp();
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = Time.CreateTimer(callback, state, dueTime, period);
+            // The timer is already ticking before its handle reaches the caller.
+            Time.Advance(TimeSpan.FromMilliseconds(10));
+            return new DelayedChange(Time, timer);
+        }
+
+        private sealed class DelayedChange(ManualTimeProvider clock, ITimer timer) : ITimer
+        {
+            public bool Change(TimeSpan dueTime, TimeSpan period)
+            {
+                clock.Advance(TimeSpan.FromMilliseconds(20));
+                return timer.Change(dueTime, period);
+            }
+
+            public void Dispose() => timer.Dispose();
+            public ValueTask DisposeAsync() => timer.DisposeAsync();
+        }
+    }
+
+    [Test]
+    public void InboundTimerCorrectionCannotPostponeAnAlreadyArmedTick()
+    {
+        var clock = new DelayedTimerClock();
+        var limit = TimeSpan.FromMilliseconds(100);
+        var deadline = RpcDeadline.Create(limit, clock);
+        using (var stop = new DeadlineCancellation(Timeout.InfiniteTimeSpan, clock, default))
+        {
+            stop.ArmInbound(deadline, clock);
+            clock.Time.Advance(TimeSpan.FromTicks(limit.Ticks - clock.GetTimestamp() - 1));
+            Check(!stop.Token.IsCancellationRequested, "The inbound timer fired early.");
+            clock.Time.Advance(TimeSpan.FromTicks(1));
+            Check(stop.Token.IsCancellationRequested && stop.TimedOut, "Correction postponed an armed deadline.");
+        }
+        Check(clock.Time.ActiveTimerCount == 0, "An inbound deadline timer survived cleanup.");
+    }
+
     [Test]
     [Arguments(0)]
     [Arguments(37)]
