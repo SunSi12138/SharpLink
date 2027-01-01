@@ -826,8 +826,18 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
         IRpcCodec<T> codec, IRpcClientStreamWriter? streams, SharpLinkMetadata? metadata, NodeTelemetry.Scope? trace, IOutputLifetime owner,
         [EnumeratorCancellation] CancellationToken token)
     {
-        var output = await OpenOutputAsync(method, deadline, request, codec, streams, metadata,
-            trace, owner, token).ConfigureAwait(false);
+        IAsyncEnumerable<T> output;
+        try
+        {
+            output = await OpenOutputAsync(method, deadline, request, codec, streams, metadata,
+                trace, owner, token).ConfigureAwait(false);
+        }
+        catch (Exception error)
+        {
+            // A wrapper can replace this failure before an attempt exists.
+            trace?.Failure?.NextFailed(error);
+            throw;
+        }
         await foreach (var item in output.ConfigureAwait(false)) yield return item;
     }
 

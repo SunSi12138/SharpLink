@@ -334,9 +334,20 @@ internal sealed partial class PeerChannel
                 budget.Check();
                 // A stage can invoke next once but enumerate its result twice.
                 // Claim the inner stream before it can select a route or start an upload.
-                trace?.Failure?.Stage(RpcFailureStage.Encode);
-                var source = StreamAsync(method, deadline, Serialize(codec, value, interceptor: budget.Cancellation), response,
+                var progress = trace?.Failure;
+                progress?.Stage(RpcFailureStage.Encode);
+                PeerRequest encoded;
+                try { encoded = Serialize(codec, value, interceptor: budget.Cancellation); }
+                catch (Exception error)
+                {
+                    progress?.NextFailed(error);
+                    throw;
+                }
+                var source = StreamAsync(method, deadline, encoded, response,
                     method.HasClientStreams ? new TrackedInputs(streams, pipeline) : null, headers, trace, owner, context.CancellationToken);
+                // The stream is lazy. Control returns to the interceptor until
+                // the first pull starts preparation.
+                progress?.Stage(RpcFailureStage.Interceptor);
                 return new(new SingleUseStream<TResponse>(source));
             }
         }
