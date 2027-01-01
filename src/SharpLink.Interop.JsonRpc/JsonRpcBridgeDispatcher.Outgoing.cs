@@ -100,6 +100,9 @@ public sealed partial class JsonRpcBridgeDispatcher
                 var token = linked.Token;
                 try
                 {
+                    // The generated writer starts inputs in order. A synchronous MoveNext
+                    // can depend on a sibling, so let the writer start all of them.
+                    if (_slots.Count > 1) await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
                     token.ThrowIfCancellationRequested();
                     long sequence = 0;
                     using var binary = new BoundedWriter(_limits.ItemBytes);
