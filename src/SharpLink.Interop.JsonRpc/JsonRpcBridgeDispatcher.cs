@@ -190,6 +190,8 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
             {
                 await stream.WaitForCreditAsync(call.Token).ConfigureAwait(false);
                 await stream.SendItemAsync(item, call.Token).ConfigureAwait(false);
+                // The transport committed this item. Do not pull another one after cancellation.
+                call.Token.ThrowIfCancellationRequested();
             }
             return default;
         };
@@ -486,6 +488,7 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
                 writer.Clear();
                 codec.Serialize(item, writer);
                 await output.SendItemAsync(writer.WrittenMemory, cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
             }
         }
     }
