@@ -56,6 +56,75 @@ public sealed partial class NodeV5Tests
         }
     }
 
+    private sealed class ProbeHeaders : ISharpLinkInterceptor
+    {
+        internal SharpLinkMetadata? Headers;
+        internal SharpLinkInvocationObservation? Observation;
+
+        public ValueTask<TResponse> InvokeAsync<TRequest, TResponse>(TRequest request,
+            SharpLinkUnaryCallContext context, SharpLinkUnaryNext<TRequest, TResponse> next)
+        {
+            Observation = next.Observe();
+            return next.InvokeAsync(request, Headers);
+        }
+    }
+
+    [Test]
+    public async Task HealthProbeBitIsRequestOnlyAndPreservesAllMetadataSlots()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var requests = new Pipe();
+        var replies = new Pipe();
+        await using var remote = new DrainPipe(replies, requests);
+        await using var node = SharpLinkNode.CreateBuilder()
+            .Dial("wire", () => new DrainPipeFactory(new DrainPipe(requests, replies)))
+            .Authenticate("wire", RolloutIdentity("tenant", "health")).Build();
+        await using var service = await node.CreateServiceAsync<INodeV5Counter>(new Counter(1), Expose.On("wire"), ct);
+        var stage = new ProbeHeaders();
+        await node.ReplaceInterceptorsAsync([SharpLinkInterceptorRegistration.Around(stage)], outbound: true,
+            cancellationToken: ct);
+        var wire = new WirePeer(remote, ct);
+        await using var peer = await OpenBudgetPeerAsync(node, wire, ct);
+        var contract = node.ResolveContract(typeof(INodeV5Counter)).Contract;
+        var add = contract.Methods.Single(m => m.Name == "Add");
+        var route = 0x1000001 + contract.Methods.TakeWhile(m => m.Name != "Add").Count();
+        var proxy = PeerChannel.Create<INodeV5Counter>(node, () => [peer], null,
+            probe: new NodeHealthProbe(node.Clock, TimeSpan.FromSeconds(10))).Service;
+        for (int id = 1; id <= 2; ++id)
+        {
+            int count = id == 1 ? 0 : 128;
+            if (count != 0)
+                stage.Headers = new SharpLinkMetadata(Enumerable.Repeat(new KeyValuePair<string, string>("a", "b"), count).ToArray());
+            var pending = proxy.Add(41, ct).AsTask();
+            if (id == 1) await wire.GrantAsync(0, 1, contract, 0x1000001);
+            var request = await wire.ReadAsync(4, 0, id);
+            Check(request.Long() == route && request.Long() is > 0 and <= 100_000_000 &&
+                request.Short() == (0x8000 | count), "Incorrect probe request prefix.");
+            for (int i = 0; i < count; ++i)
+                Check(request.Int() == 0x62016101, "An interceptor header was changed.");
+            request.End(I32(41));
+            await wire.WriteAsync(5, 0, id, [.. new byte[6], 1, 0, 1, 97, 1, 98, .. I32(42)]);
+            Check(await pending.WaitAsync(ct) == 42 && stage.Observation?.ResponseHeaders?[0].Value == "b",
+                "The probe lost its response observation.");
+        }
+
+        // A scope alone cannot opt this service in. Only the high bit of
+        // Request is defined, and the remaining count may never exceed 128.
+        await wire.WriteAsync(2, 1, 1, WireView(contract.ContractId, add));
+        (await wire.ReadAsync(3, 1, 1)).End([.. new byte[8], .. MethodBytes(add), .. I64(0x1000001)]);
+        long next = 0;
+        foreach (var field in new[] { 0x8000, 0x4000, 0x0081, 0x8081, 0xC000 })
+        {
+            await wire.WriteAsync(4, 1, ++next, [.. I64(0x1000001), .. I64(100_000_000),
+                (byte)(field & 255), (byte)(field >> 8), .. I32(41)]);
+            (await wire.ReadAsync(5, 1, next)).End([.. I32(field == 0x8000 ? 4 : 7), .. I32(0)]);
+        }
+        await ExpectAsync<SharpLinkException>(() => Task.FromResult(
+            PeerFrame.ReadResult(new byte[] { 0, 0, 0, 0, 0, 0, 0, 128 }, out _)),
+            e => e.Code == SharpLinkErrorCode.ProtocolViolation);
+    }
+
     [Test]
     public async Task CreditCountsHaveOneCanonicalBoundedEncoding()
     {

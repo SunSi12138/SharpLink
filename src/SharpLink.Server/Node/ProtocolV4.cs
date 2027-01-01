@@ -253,9 +253,8 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
         }
     }
 
-    internal static SharpLinkMetadata? ReadMetadata(BinaryReader reader)
+    internal static SharpLinkMetadata? ReadMetadata(BinaryReader reader, int count)
     {
-        int count = reader.ReadUInt16();
         if (count == 0) return null;
         if (count > 128) throw Protocol();
         var entries = new KeyValuePair<string, string>[count];
@@ -324,7 +323,7 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
         using var reader = Decode(result);
         var status = (SharpLinkErrorCode)reader.ReadInt32();
         var detail = reader.ReadUInt16();
-        metadata = ReadMetadata(reader);
+        metadata = ReadMetadata(reader, reader.ReadUInt16());
         if (!Enum.IsDefined(status)) throw Protocol();
         // Headers and trailers belong to the received terminal, including
         // well-formed application failures observed by outbound interceptors.

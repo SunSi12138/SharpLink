@@ -79,9 +79,12 @@ public sealed partial class PeerEndpoint : IPeerEndpoint
 
 // The immutable business bytes are serialized once. Only the first attempt
 // may use the reserved header, so a retry never mutates an in-flight frame.
-internal readonly record struct PeerRequest(byte[] Buffer, bool OwnsPrefix = true, PeerPayload? Tail = null)
+internal readonly record struct PeerRequest(byte[] Buffer, bool OwnsPrefix = true, PeerPayload? Tail = null, bool Probe = false)
 {
     internal const int Prefix = 18;
+    // Request-only bit in the little-endian metadata count. Admission
+    // still requires the publisher's opt-in and the caller's scope.
+    internal const ushort ProbeFlag = 0x8000;
     internal ReadOnlyMemory<byte> Body => Tail?.Bytes ?? Buffer.AsMemory(Prefix);
 }
 
@@ -154,6 +157,7 @@ public sealed partial class PeerSession
             BinaryPrimitives.WriteUInt16LittleEndian(payload.AsSpan(16), 0);
         }
         else payload = EncodeWithMetadata(route, remaining, metadata, encoded);
+        if (request.Probe) payload[PeerRequest.Prefix - 1] |= (byte)(PeerRequest.ProbeFlag >> 8);
         token.ThrowIfCancellationRequested();
         // Reserve physical capacity, but leave the wire identity unassigned
         // until the writer has checked the final route, deadline and cancellation.
@@ -695,12 +699,12 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
             if (allowRetention && PeerPayload.ShouldRetain(writer))
             {
                 owner = new(pool, writer);
-                return new([], false, owner);
+                return new([], false, owner, _probe != null);
             }
             var bytes = GC.AllocateUninitializedArray<byte>(checked(PeerRequest.Prefix + writer.WrittenCount));
             bytes.AsSpan(0, PeerRequest.Prefix).Clear();
             writer.WrittenSpan.CopyTo(bytes.AsSpan(PeerRequest.Prefix));
-            return new(bytes);
+            return new(bytes, Probe: _probe != null);
         }
         finally { if (owner == null) pool.Return(writer); }
     }
@@ -730,20 +734,16 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
         => RpcGeneratedUnaryInterceptors.WriteCompletionAsync(ScalarAsync<TRequest, SharpLinkNoResponse, TStreams>(
             method, Budget(method, parentDeadline), request, requestCodec, null, streams, metadata ?? options?.Metadata, cancellationToken));
 
-    // Mark the final outgoing headers, including replacements supplied by interceptors.
-    private SharpLinkMetadata? ProbeMetadata(SharpLinkMetadata? metadata)
-        => _probe == null ? metadata : NodeHealthProbe.Mark(metadata);
-
     private async ValueTask NotifyAsync(RpcMethodDescriptor method, RpcDeadline deadline, PeerRequest request,
         IRpcClientStreamWriter streams, SharpLinkMetadata? metadata, CancellationToken token, NodeTelemetry.Scope? trace)
     {
         await PeerSession.InvokeAsync<SharpLinkNoResponse>(this, method, deadline, request, null,
-            PinUpload(streams), ProbeMetadata(metadata), token, trace).ConfigureAwait(false);
+            PinUpload(streams), metadata, token, trace).ConfigureAwait(false);
     }
 
     private ValueTask<T> InvokeAsync<T>(RpcMethodDescriptor method, RpcDeadline deadline, PeerRequest request,
         IRpcCodec<T> codec, IRpcClientStreamWriter? streams, SharpLinkMetadata? metadata, CancellationToken token, NodeTelemetry.Scope? trace)
-        => PeerSession.InvokeAsync(this, method, deadline, request, codec, PinUpload(streams), ProbeMetadata(metadata), token, trace,
+        => PeerSession.InvokeAsync(this, method, deadline, request, codec, PinUpload(streams), metadata, token, trace,
             method.IsIdempotent && method.Kind == RpcMethodKind.Unary ? node.Limits.MaxIdempotentAttempts : 1);
 
     public IAsyncEnumerable<TResponse> InvokeServerStreamingAsync<TRequest, TResponse>(RpcMethodDescriptor method,
@@ -780,6 +780,6 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
     {
         var routes = await ChooseAsync(method.MethodId, deadline, token).ConfigureAwait(false);
         trace?.Select(routes.Session.TransportRole);
-        return routes.Session.StreamAsync(routes, method, request, ProbeMetadata(metadata), PinUpload(streams), codec, deadline, owner, token);
+        return routes.Session.StreamAsync(routes, method, request, metadata, PinUpload(streams), codec, deadline, owner, token);
     }
 }

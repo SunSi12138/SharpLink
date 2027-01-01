@@ -74,20 +74,4 @@ internal sealed class NodeHealthProbe(TimeProvider clock, TimeSpan timeout)
         if (_deadline.IsExpired(now)) throw PeerSession.Deadline();
         return _deadline.IsEarlierOrEqual(deadline, now) ? _deadline : deadline;
     }
-
-    // A one-hop marker is a request, never authority. Admission verifies the
-    // authenticated caller against the publisher's opt-in scope on every call.
-    private static readonly KeyValuePair<string, string> Marker = new("sharplink.health-probe", "1");
-    private static readonly SharpLinkMetadata EmptyProbe = new(Marker);
-
-    internal static SharpLinkMetadata Mark(SharpLinkMetadata? metadata)
-        => metadata is { Count: > 0 } ? new SharpLinkMetadata([Marker, .. metadata]) : EmptyProbe;
-
-    internal static bool Extract(ref SharpLinkMetadata? metadata)
-    {
-        if (metadata is not { Count: > 0 } || metadata[0].Key != Marker.Key || metadata[0].Value != Marker.Value)
-            return false;
-        metadata = metadata.Count == 1 ? null : new SharpLinkMetadata([.. metadata.Skip(1)]);
-        return true;
-    }
 }

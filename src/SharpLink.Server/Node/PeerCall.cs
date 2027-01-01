@@ -355,22 +355,24 @@ public sealed partial class PeerSession
         try
         {
             if (!IsActive) throw Unavailable();
-            if (body.Length is > 8 and < 18) throw PeerFrame.Protocol();
+            if (body.Length is > 8 and < PeerRequest.Prefix) throw PeerFrame.Protocol();
             var route = BinaryPrimitives.ReadUInt64LittleEndian(body.Span);
             var remaining = body.Length == 8 ? _node.Limits.CallTimeout :
                 TimeSpan.FromTicks(BinaryPrimitives.ReadInt64LittleEndian(body.Span[8..]));
             if (remaining <= TimeSpan.Zero) throw Deadline();
             if (remaining > _node.Limits.CallTimeout) remaining = _node.Limits.CallTimeout;
-            var offset = body.Length == 8 ? 8 : 18;
+            var offset = body.Length == 8 ? 8 : PeerRequest.Prefix;
+            var countAndFlags = offset == 8 ? 0 : BinaryPrimitives.ReadUInt16LittleEndian(body.Span[16..]);
+            var probe = (countAndFlags & PeerRequest.ProbeFlag) != 0;
+            var count = countAndFlags & ~PeerRequest.ProbeFlag;
             SharpLinkMetadata? metadata = null;
-            if (offset == 18 && BinaryPrimitives.ReadUInt16LittleEndian(body.Span[16..]) != 0)
+            if (count != 0)
             {
                 using var reader = PeerFrame.Decode(body);
-                reader.BaseStream.Position = 16;
-                metadata = PeerFrame.ReadMetadata(reader);
+                reader.BaseStream.Position = offset;
+                metadata = PeerFrame.ReadMetadata(reader, count);
                 offset = checked((int)reader.BaseStream.Position);
             }
-            var probe = NodeHealthProbe.Extract(ref metadata);
             var args = body[offset..];
             (long Contract, long Generation, RpcMethodDescriptor Method) target;
             lock (_bindings)

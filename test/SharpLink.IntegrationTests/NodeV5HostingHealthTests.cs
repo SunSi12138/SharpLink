@@ -161,10 +161,15 @@ public sealed partial class NodeV5Tests
         CheckBlocked(health, "negative", "probe");
         var binding = server.Peers.Sessions.Single(s => s.EndpointName == "monitor").SessionId;
         Check(rollout.GetHealth(binding, contract) == default, "A successful or failed probe changed candidate health.");
-        Check(await monitor.GetProxy<INodeV5Counter>().Add(40, ct) == 42 &&
+        var headers = new RpcProxyOptions
+        {
+            Metadata = new SharpLinkMetadata(new KeyValuePair<string, string>("sharplink.health-probe", "1"))
+        };
+        Check(await monitor.CreateProxy<INodeV5Counter>(headers).Service.Add(40, ct) == 42 &&
             rollout.GetHealth(binding, contract) == new RpcRolloutHealth(1, 0, false),
             "An ordinary request on the same binding lost its sample.");
-        Check(await ordinary.GetProxy<INodeV5Counter>().Add(40, ct) == 42, "Probe permission affected ordinary access.");
+        Check(await ordinary.CreateProxy<INodeV5Counter>(headers).Service.Add(40, ct) == 42,
+            "An application metadata key required probe permission.");
         await host.StopAsync(ct);
     }
 
