@@ -1,0 +1,99 @@
+using System.IO.Pipelines;
+
+namespace SharpLink.IntegrationTests;
+
+public sealed partial class NodeV5Tests
+{
+    // Hold the dialer's first Ready before it reaches the listener. The dialer
+    // has read a successful BindAck, but the listener has not begun its turn.
+    private sealed class RequiredPublicationDialer(RecoveryWire wire) : IClientTransportFactory
+    {
+        internal readonly TaskCompletionSource BeforeReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource Resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async ValueTask<ITransportConnection> ConnectAsync(CancellationToken cancellationToken = default)
+            => new GatedEnd(await wire.ConnectAsync(cancellationToken), this);
+
+        public ValueTask DisposeAsync() => default;
+
+        private sealed class GatedEnd(ITransportConnection connection, RequiredPublicationDialer gate) : ITransportConnection
+        {
+            public string Id => connection.Id;
+            public EndPoint? LocalEndPoint => connection.LocalEndPoint;
+            public EndPoint? RemoteEndPoint => connection.RemoteEndPoint;
+            public PipeReader Input => connection.Input;
+            public PipeWriter Output { get; } = new ReadyWriter(connection.Output, gate);
+            public ValueTask DisposeAsync() => connection.DisposeAsync();
+        }
+
+        private sealed class ReadyWriter(PipeWriter output, RequiredPublicationDialer gate) : PipeWriter
+        {
+            private readonly ArrayBufferWriter<byte> _buffer = new();
+
+            public override Memory<byte> GetMemory(int sizeHint = 0) => _buffer.GetMemory(sizeHint);
+            public override Span<byte> GetSpan(int sizeHint = 0) => _buffer.GetSpan(sizeHint);
+            public override void Advance(int bytes) => _buffer.Advance(bytes);
+            public override void CancelPendingFlush() => output.CancelPendingFlush();
+            public override void Complete(Exception? exception = null) => output.Complete(exception);
+
+            public override async ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default)
+            {
+                var bytes = _buffer.WrittenMemory;
+                if (bytes.Length == 22 && bytes.Span[1] == (byte)PeerOp.Control &&
+                    bytes.Span[16..] is [3, 0, 0, 0, 0, 0] && gate.BeforeReady.TrySetResult())
+                    await gate.Resume.Task.WaitAsync(cancellationToken);
+                var result = await output.WriteAsync(bytes, cancellationToken);
+                _buffer.Clear();
+                return result;
+            }
+        }
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task RequiredGrantWithdrawnBeforeListenerReadyCannotPublishEitherPeer(bool requireCallback)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var wire = new RecoveryWire();
+        var dialer = new RequiredPublicationDialer(wire);
+        var connected = new TaskCompletionSource<PeerSession>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var listener = SharpLinkNode.CreateBuilder()
+            .Listen("api", _ => ValueTask.FromResult<IServerTransportListener>(wire)).AllowAnonymous("api")
+            .OnPeerConnected(peer => { wire.Accepted.Writer.TryWrite(peer); return default; });
+        if (requireCallback) listener.RequireContract<INodeV5Counter>("api");
+        await using var server = listener.Build();
+        await using var client = SharpLinkNode.CreateBuilder().Dial("hub", () => dialer).AllowAnonymous("hub")
+            .RequireContract<INodeV5Counter>("hub")
+            .OnPeerConnected(peer => { connected.TrySetResult(peer); return default; }).Build();
+        await using var service = await server.CreateServiceAsync<INodeV5Counter>(new Counter(1), Expose.On("api"), ct);
+        await using var callback = await client.CreateServiceAsync<INodeV5Counter>(new Counter(2), Expose.On("hub"), ct);
+        await Task.WhenAll(client.StartAsync(ct), server.StartAsync(ct));
+
+        var pending = client.ConnectAsync("hub", ct);
+        try
+        {
+            await dialer.BeforeReady.Task.WaitAsync(ct);
+            Check(!pending.IsCompleted && client.RegisteredSessionCount == 0 && server.RegisteredSessionCount == 0,
+                "A session was published before either Ready was delivered.");
+            var removed = await service.RemoveServiceAsync(cancellationToken: ct);
+            await removed.Retirement.WaitAsync(ct);
+        }
+        finally { dialer.Resume.TrySetResult(); }
+
+        await ExpectAsync<Exception>(() => pending, e => !ct.IsCancellationRequested && e is IOException or SharpLinkException);
+        Check(!connected.Task.IsCompleted && !wire.Accepted.Reader.TryPeek(out _) &&
+              client.RegisteredSessionCount == 0 && server.RegisteredSessionCount == 0,
+            "A peer observed a stale required grant as ready.");
+
+        // A fresh handshake must be able to bind the new registration in both directions.
+        await using var next = await server.CreateServiceAsync<INodeV5Counter>(new Counter(3), Expose.On("api"), ct);
+        await using var outgoing = await client.ConnectAsync("hub", ct);
+        await using var incoming = await wire.Accepted.Reader.ReadAsync(ct);
+        Check(ReferenceEquals(outgoing, await connected.Task.WaitAsync(ct)) &&
+              await outgoing.GetProxy<INodeV5Counter>().Add(39, ct) == 42 &&
+              await incoming.GetProxy<INodeV5Counter>().Add(40, ct) == 42,
+            "The failed handshake leaked into the next publication.");
+    }
+}
