@@ -17,6 +17,7 @@ public sealed partial class NodeV5Tests
         internal byte Initiator;
         internal byte[]? Challenge;
         internal TaskCompletionSource? CommitInTransit;
+        internal Func<byte, PipeWriter, ReadOnlyMemory<byte>, CancellationToken, ValueTask<FlushResult>>? WriteBatch;
         public EndPoint? LocalEndPoint => null;
 
         public ValueTask<ITransportConnection> AcceptAsync(CancellationToken cancellationToken = default)
@@ -64,6 +65,7 @@ public sealed partial class NodeV5Tests
             {
                 var sent = _batch;
                 _batch = new();
+                if (wire.WriteBatch is { } write) return write(direction, output, sent.WrittenMemory, cancellationToken);
                 var bytes = sent.WrittenSpan;
                 while (!bytes.IsEmpty)
                 {
