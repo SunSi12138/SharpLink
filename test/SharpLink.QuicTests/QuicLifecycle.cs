@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Threading.Channels;
 
 namespace SharpLink.Transport.Quic.Tests;
@@ -13,12 +14,13 @@ internal static partial class Smoke
             Progress($"VerifyNativeOpenAsync.{mode}");
             await using var listener = await QuicServerTransportListener.ListenAsync(
                 new IPEndPoint(IPAddress.Loopback, 0), certs.Server, token, new() { SessionsPerConnection = 1 });
+            var openTimeout = TimeSpan.FromSeconds(mode == OpenInterruption.Deadline ? 3 : 20);
             await using var pool = new QuicClientTransportFactory((IPEndPoint)listener.LocalEndPoint, "localhost",
                 new()
                 {
                     PrivateRoot = certs.Root,
                     SessionsPerConnection = 2,
-                    OpenTimeout = TimeSpan.FromSeconds(mode == OpenInterruption.Deadline ? 3 : 20)
+                    OpenTimeout = openTimeout
                 });
             await using var first = await pool.ConnectAsync(token);
             await SendAsync(first, 1, token);
@@ -27,6 +29,7 @@ internal static partial class Smoke
 
             // The local permit and slot gate are available. Only the peer's stream limit blocks this open.
             using var caller = CancellationTokenSource.CreateLinkedTokenSource(token);
+            var started = Stopwatch.GetTimestamp();
             var waiting = pool.ConnectAsync(caller.Token).AsTask();
             if (waiting.IsCompleted || pool.AvailableSessions != 0)
                 throw new InvalidDataException("Expected a native stream open holding the second permit.");
@@ -44,6 +47,14 @@ internal static partial class Smoke
                         .WaitAsync(TimeSpan.FromSeconds(8), token);
                 // In deadline mode only the pool's OpenTimeout can cancel the pending open.
                 await ExpectCancelledAsync();
+                if (mode == OpenInterruption.Deadline)
+                {
+                    var elapsed = Stopwatch.GetElapsedTime(started);
+                    // CancelAfter uses the system timer. Allow two coarse Windows ticks (2 × 15.625 ms).
+                    if (caller.IsCancellationRequested || pool.Stopping.IsCancellationRequested ||
+                        elapsed < openTimeout - TimeSpan.FromMilliseconds(32))
+                        throw new InvalidDataException($"Expected only the {openTimeout} open deadline to cancel, elapsed {elapsed}.");
+                }
                 if (pool.AvailableSessions != 1)
                     throw new InvalidDataException("The cancelled open leaked a local permit.");
                 await SendAsync(remote, 2, token);

@@ -37,24 +37,28 @@ public sealed partial class NodeV5Tests
         });
         meter.Start();
 
-        var submitted = writer.Send(new(PeerOp.Response, 1, 1, new byte[8]));
-        var pump = writer.RunAsync(ct);
-        var read = await pipe.Reader.ReadAsync(ct);
-        // The second reply fits the lane. The third needs the whole 128-byte
-        // response allowance and must remain a recipe until capacity returns.
-        var queued = writer.Send(new(PeerOp.Response, 1, 2, new byte[8]));
-        var encoded = 0;
-        var deferred = writer.SendWhenReady(PeerOp.Response, 1, 3, 112, () =>
-        {
-            Interlocked.Increment(ref encoded);
-            return new byte[112];
-        });
-        Check(samples.Count == 1 && writer.ResidentBytes == 48 && !queued.IsCompleted && !deferred.IsCompleted,
-            "Only the selected frame should have a queue measurement.");
-        while (!clock.HasActiveTimerAt(limits.SendTimeout.Ticks)) await Task.Delay(1, ct);
-        clock.Advance(limits.SendTimeout);
+        Task? pump = null;
+        SequencePosition? held = null;
+        Task submitted = Task.CompletedTask, queued = Task.CompletedTask, deferred = Task.CompletedTask;
         try
         {
+            submitted = writer.Send(new(PeerOp.Response, 1, 1, new byte[8]));
+            pump = writer.RunAsync(ct);
+            held = (await pipe.Reader.ReadAsync(ct)).Buffer.End;
+            // The second reply fits the lane. The third needs the whole 128-byte
+            // response allowance and must remain a recipe until capacity returns.
+            queued = writer.Send(new(PeerOp.Response, 1, 2, new byte[8]));
+            var encoded = 0;
+            deferred = writer.SendWhenReady(PeerOp.Response, 1, 3, 112, () =>
+            {
+                Interlocked.Increment(ref encoded);
+                return new byte[112];
+            });
+            Check(samples.Count == 1 && writer.ResidentBytes == 48 && !queued.IsCompleted && !deferred.IsCompleted,
+                "Only the selected frame should have a queue measurement.");
+            while (!clock.HasActiveTimerAt(limits.SendTimeout.Ticks)) await Task.Delay(1, ct);
+            clock.Advance(limits.SendTimeout);
+
             Check(await Task.WhenAny(observing.Task, pump).WaitAsync(ct) == observing.Task,
                 "Writer shutdown lost queue measurements for unselected frames.");
             await ExpectAsync<RpcDeliveryException>(() => submitted.WaitAsync(ct), e => e.OutcomeUnknown);
@@ -62,13 +66,15 @@ public sealed partial class NodeV5Tests
                 await ExpectAsync<RpcDeliveryException>(() => pending.WaitAsync(ct), e => !e.OutcomeUnknown);
             Check(writer.ResidentBytes == 0 && !pump.IsCompleted && !ct.IsCancellationRequested,
                 "A queue observer held the writer gate or delayed the refund.");
+            resume.Set();
+            await ExpectAsync<OperationCanceledException>(() => pump.WaitAsync(ct), _ => !ct.IsCancellationRequested);
+            Check(encoded == 0 && samples.Count == 3 && samples.All(value => double.IsFinite(value) && value >= 0),
+                $"Expected one send duration per accepted frame, got [{string.Join(", ", samples)}].");
         }
-        finally { resume.Set(); }
-        await ExpectAsync<OperationCanceledException>(() => pump.WaitAsync(ct), _ => !ct.IsCancellationRequested);
-        Check(encoded == 0 && samples.Count == 3 && samples.All(value => double.IsFinite(value) && value >= 0),
-            $"Expected one send duration per accepted frame, got [{string.Join(", ", samples)}].");
-        pipe.Reader.AdvanceTo(read.Buffer.End);
-        await pipe.Writer.CompleteAsync();
-        await pipe.Reader.CompleteAsync();
+        finally
+        {
+            resume.Set();
+            await DrainWriterAsync(writer, pipe, guard, pump, held, [submitted, queued, deferred]);
+        }
     }
 }

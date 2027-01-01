@@ -45,64 +45,95 @@ public sealed partial class NodeV5Tests
             --leftToIssue;
         }
 
-        for (int lane = 0; lane < depth.Length; ++lane)
-            for (int i = 0; i < depth[lane]; ++i) QueueFrame(lane);
-        var pump = writer.RunAsync(ct);
+        Task? pump = null;
+        SequencePosition? held = null;
         var receipts = new List<Task>(16);
-        while (position < total)
+        try
         {
-            var read = await pipe.Reader.ReadAsync(ct);
-            var bytes = read.Buffer.ToArray();
-            Check(writer.ResidentBytes == resident && pool.Returns == seen[2],
-                "A pending flush lost its reservation or returned a request lease early.");
-            var returned = seen[2];
-            bool replenish = leftToIssue != 0;
-            receipts.Clear();
-            for (int offset = 0; offset < bytes.Length;)
+            for (int lane = 0; lane < depth.Length; ++lane)
+                for (int i = 0; i < depth[lane]; ++i) QueueFrame(lane);
+            pump = writer.RunAsync(ct);
+            while (position < total)
             {
-                int lane = bytes[offset + 3];
-                int size = 16 + BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(offset + 4));
-                long id = BinaryPrimitives.ReadInt64LittleEndian(bytes.AsSpan(offset + 8));
-                Check(bytes[offset + 1] == (byte)kinds[lane] && size == sizes[lane] && id == ++seen[lane],
-                    "A lane changed size, lost a frame or violated FIFO.");
-                if (lane == 2)
-                    Check(!bytes.AsSpan(offset + 34, size - 34).ContainsAnyExcept((byte)id), "A lease changed in flight.");
-                receipts.Add(pending[lane].Dequeue());
-                ++position;
-                if (replenish)
+                var read = await pipe.Reader.ReadAsync(ct);
+                held = read.Buffer.End;
+                var bytes = read.Buffer.ToArray();
+                Check(writer.ResidentBytes == resident && pool.Returns == seen[2],
+                    "A pending flush lost its reservation or returned a request lease early.");
+                var returned = seen[2];
+                bool replenish = leftToIssue != 0;
+                receipts.Clear();
+                for (int offset = 0; offset < bytes.Length;)
                 {
-                    longest[lane] = Math.Max(longest[lane], position - last[lane]);
-                    last[lane] = position;
-                    served[lane] += size;
-                    Check(Math.Max(served[1], Math.Max(served[2], served[3])) -
-                        Math.Min(served[1], Math.Min(served[2], served[3])) <= 128,
-                        "Sustained replies displaced more than one maximum-size frame.");
-                    QueueFrame(lane);
+                    int lane = bytes[offset + 3];
+                    int size = 16 + BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(offset + 4));
+                    long id = BinaryPrimitives.ReadInt64LittleEndian(bytes.AsSpan(offset + 8));
+                    Check(bytes[offset + 1] == (byte)kinds[lane] && size == sizes[lane] && id == ++seen[lane],
+                        "A lane changed size, lost a frame or violated FIFO.");
+                    if (lane == 2)
+                        Check(!bytes.AsSpan(offset + 34, size - 34).ContainsAnyExcept((byte)id), "A lease changed in flight.");
+                    receipts.Add(pending[lane].Dequeue());
+                    ++position;
+                    if (replenish)
+                    {
+                        longest[lane] = Math.Max(longest[lane], position - last[lane]);
+                        last[lane] = position;
+                        served[lane] += size;
+                        Check(Math.Max(served[1], Math.Max(served[2], served[3])) -
+                            Math.Min(served[1], Math.Min(served[2], served[3])) <= 128,
+                            "Sustained replies displaced more than one maximum-size frame.");
+                        QueueFrame(lane);
+                    }
+                    offset += size;
                 }
-                offset += size;
+                Check(receipts.Count == 16 && receipts.All(t => !t.IsCompleted) && writer.ResidentBytes == resident &&
+                    pool.Returns == returned,
+                    "A blocked batch released its receipts, charge or leases.");
+                pipe.Reader.AdvanceTo(read.Buffer.End);
+                held = null;
+                foreach (var receipt in receipts) await receipt.WaitAsync(ct);
+                resident -= bytes.Length;
+                Check(writer.ResidentBytes == resident && pool.Returns == seen[2],
+                    "Flush completion disagreed with the byte or lease ledger.");
             }
-            Check(receipts.Count == 16 && receipts.All(t => !t.IsCompleted) && writer.ResidentBytes == resident &&
-                pool.Returns == returned,
-                "A blocked batch released its receipts, charge or leases.");
-            pipe.Reader.AdvanceTo(read.Buffer.End);
-            await Task.WhenAll(receipts).WaitAsync(ct);
-            resident -= bytes.Length;
-            Check(writer.ResidentBytes == resident && pool.Returns == seen[2],
-                "Flush completion disagreed with the byte or lease ledger.");
-        }
 
-        // At equal byte service, a 128-byte request can be passed by at
-        // most five 32-byte replies and three 64-byte items (including ties).
-        // The same calculation for either smaller lane permits four passes.
-        // Each interval can additionally include one control frame.
-        Check(longest[0] == 16 && longest[1] is > 0 and <= 6 && longest[2] is > 0 and <= 10 &&
-            longest[3] is > 0 and <= 6, $"Longest gaps between lane turns: {string.Join(",", longest)}.");
-        Check(position == total && issued.SequenceEqual(seen) && resident == 0 &&
-            pending.All(queue => queue.Count == 0), "The writer did not drain exactly the submitted workload.");
+            // At equal byte service, a 128-byte request can be passed by at
+            // most five 32-byte replies and three 64-byte items (including ties).
+            // The same calculation for either smaller lane permits four passes.
+            // Each interval can additionally include one control frame.
+            Check(longest[0] == 16 && longest[1] is > 0 and <= 6 && longest[2] is > 0 and <= 10 &&
+                longest[3] is > 0 and <= 6, $"Longest gaps between lane turns: {string.Join(",", longest)}.");
+            Check(position == total && issued.SequenceEqual(seen) && resident == 0 &&
+                pending.All(queue => queue.Count == 0), "The writer did not drain exactly the submitted workload.");
+            await guard.CancelAsync();
+            await ExpectAsync<OperationCanceledException>(() => pump.WaitAsync(TimeSpan.FromSeconds(5)), _ => true);
+        }
+        finally
+        {
+            await DrainWriterAsync(writer, pipe, guard, pump, held, receipts.Concat(pending.SelectMany(queue => queue)));
+        }
+    }
+
+    private static async Task DrainWriterAsync(PeerWriter writer, Pipe pipe, CancellationTokenSource guard,
+        Task? pump, SequencePosition? held, IEnumerable<Task> receipts)
+    {
         await guard.CancelAsync();
-        await ExpectAsync<OperationCanceledException>(() => pump, _ => true);
+        // A failure while filling the first batch still needs the pump's FailPending.
+        pump ??= writer.RunAsync(guard.Token);
+        if (held is { } end) pipe.Reader.AdvanceTo(end);
         await pipe.Reader.CompleteAsync();
+        await ObserveAfterCancellationAsync(receipts.Prepend(pump));
         await pipe.Writer.CompleteAsync();
+    }
+
+    private static async Task ObserveAfterCancellationAsync(IEnumerable<Task> pending)
+    {
+        // Observe each fault independently, even if a regression strands another
+        // receipt. Bound teardown without replacing the original test failure.
+        await Task.WhenAll(pending.Select(ObserveAsync)).WaitAsync(TimeSpan.FromSeconds(5))
+            .ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+
+        static async Task ObserveAsync(Task task) => await task.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
     }
 
     [Test]
@@ -132,13 +163,15 @@ public sealed partial class NodeV5Tests
             return new byte[112];
         }
 
+        Task reply = Task.CompletedTask, control = Task.CompletedTask, late = Task.CompletedTask;
+        SequencePosition? held = null;
         try
         {
             await reserved.Task.WaitAsync(ct);
             // The unpublished response owns the entire response allowance.
             // Both recipes must wait even though the physical writer is idle.
-            var reply = writer.SendWhenReady(PeerOp.Response, 1, 2, 112, Encode);
-            var control = writer.SendWhenReady(PeerOp.Pong, 1, 3, 112, Encode);
+            reply = writer.SendWhenReady(PeerOp.Response, 1, 2, 112, Encode);
+            control = writer.SendWhenReady(PeerOp.Pong, 1, 3, 112, Encode);
             Check(writer.ResidentBytes == 128 && !reply.IsCompleted && !control.IsCompleted,
                 "An unpublished response lost capacity to a waiting recipe.");
             await stop.CancelAsync();
@@ -146,17 +179,24 @@ public sealed partial class NodeV5Tests
             foreach (var waiter in new[] { reply, control })
                 await ExpectAsync<RpcDeliveryException>(() => waiter.WaitAsync(ct), error => !error.OutcomeUnknown);
             Check(encoded == 0 && !publishing.IsCompleted, "Stopping an idle pump ran a deferred encoder.");
-        }
-        finally { resume.Set(); }
+            resume.Set();
 
-        if (observerFails)
-            await ExpectAsync<InvalidOperationException>(() => publishing.WaitAsync(ct), error => ReferenceEquals(error, failure));
-        else
-            await ExpectAsync<SharpLinkException>(() => publishing.WaitAsync(ct), error => error.Code == SharpLinkErrorCode.Unavailable);
-        await ExpectAsync<SharpLinkException>(() => writer.Send(new(PeerOp.Ping, 0, 4, [])),
-            error => error.Code == SharpLinkErrorCode.Unavailable);
-        Check(writer.ResidentBytes == 0 && !pipe.Reader.TryRead(out _), "A late reply leaked or revived the stopped writer.");
-        await pipe.Reader.CompleteAsync();
-        await pipe.Writer.CompleteAsync();
+            if (observerFails)
+                await ExpectAsync<InvalidOperationException>(() => publishing.WaitAsync(ct), error => ReferenceEquals(error, failure));
+            else
+                await ExpectAsync<SharpLinkException>(() => publishing.WaitAsync(ct), error => error.Code == SharpLinkErrorCode.Unavailable);
+            await ExpectAsync<SharpLinkException>(() =>
+            {
+                late = writer.Send(new(PeerOp.Ping, 0, 4, []));
+                return late.WaitAsync(ct);
+            }, error => error.Code == SharpLinkErrorCode.Unavailable);
+            if (pipe.Reader.TryRead(out var read)) held = read.Buffer.End;
+            Check(writer.ResidentBytes == 0 && held is null, "A late reply leaked or revived the stopped writer.");
+        }
+        finally
+        {
+            resume.Set();
+            await DrainWriterAsync(writer, pipe, stop, pump, held, [publishing, reply, control, late]);
+        }
     }
 }

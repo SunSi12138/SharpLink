@@ -33,6 +33,7 @@ public sealed partial class NodeV5Tests
 
         var contract = client.ResolveContract(typeof(INodeV5Counter)).Contract;
         var view = WireView(contract.ContractId, contract.Methods.ToArray());
+        using var exchanges = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var opening = client.OpenSessionAsync("b", ct);
         await using (var connection = await listener.AcceptAsync(ct))
         {
@@ -40,15 +41,29 @@ public sealed partial class NodeV5Tests
             await using var peer = await OpenDrainPeerAsync(opening, rejected, 3, ct);
             // Observe the unsolicited Bind before making any other call.
             (await rejected.ReadAsync(2, 0, 1)).End(view);
-            await rejected.WriteAsync(3, 0, 1, [14, 0, 0, 0, 0, 0, 0, 0]);
+            // Join that same transaction on B. A's ready route cannot satisfy this observer.
+            var preparing = peer.CreateProxy<INodeV5Counter>()
+                .PrepareAsync(TimeSpan.FromSeconds(5), exchanges.Token).AsTask();
+            try
+            {
+                Check(!preparing.IsCompleted, "B completed preparation before its BindAck.");
+                await rejected.WriteAsync(3, 0, 1, [14, 0, 0, 0, 0, 0, 0, 0]);
+                await ExpectAsync<SharpLinkException>(() => preparing, error => error.Code == SharpLinkErrorCode.NotFound);
+            }
+            catch
+            {
+                await CancelExchangesAsync(preparing);
+                throw;
+            }
             await rejected.WriteAsync(14, 1, 1, [7]);
             (await rejected.ReadAsync(15, 1, 1)).End([7]);
+            Check(peer.IsActive, "The rejected binding closed B.");
             Check(await proxy.Service.Add(40, ct) == 41, "B's rejection displaced A.");
         }
 
         var reopening = client.OpenSessionAsync("b", ct);
         await using var transport = await listener.AcceptAsync(ct);
-        var wire = new WirePeer(transport, ct);
+        var wire = new WirePeer(transport, exchanges.Token);
         await using var replacement = await OpenDrainPeerAsync(reopening, wire, 3, ct);
         (await wire.ReadAsync(2, 0, 1)).End(view);
         for (int i = 0; i < 3; i++)
@@ -82,21 +97,36 @@ public sealed partial class NodeV5Tests
             // BindAck processing and publication are asynchronous. Wait for the
             // first actual request on B without assuming a scheduler delay.
             var incoming = wire.ReadAsync(4, 0, id);
-            while (true)
+            Task<int>? call = null;
+            try
             {
-                var call = proxy.Service.Add(40, ct).AsTask();
-                if (await Task.WhenAny(incoming, call) == incoming)
+                while (true)
                 {
-                    var request = await incoming;
-                    request.Request(route);
-                    request.End(I32(40));
-                    await wire.WriteAsync(5, 0, id, [.. new byte[8], .. I32(42)]);
-                    Check(await call == 42, "The replacement's reply was lost.");
-                    return;
+                    call = proxy.Service.Add(40, exchanges.Token).AsTask();
+                    if (await Task.WhenAny(incoming, call) == incoming)
+                    {
+                        var request = await incoming;
+                        request.Request(route);
+                        request.End(I32(40));
+                        await wire.WriteAsync(5, 0, id, [.. new byte[8], .. I32(42)]);
+                        Check(await call == 42, "The replacement's reply was lost.");
+                        return;
+                    }
+                    Check(await call == 41 && allowInitialCallsOnA, "The prepared sessions did not alternate.");
+                    await Task.Delay(5, ct);
                 }
-                Check(await call == 41 && allowInitialCallsOnA, "The prepared sessions did not alternate.");
-                await Task.Delay(5, ct);
             }
+            catch
+            {
+                await CancelExchangesAsync(incoming, call ?? Task.CompletedTask);
+                throw;
+            }
+        }
+
+        async Task CancelExchangesAsync(params Task[] pending)
+        {
+            await exchanges.CancelAsync();
+            await ObserveAfterCancellationAsync(pending);
         }
     }
 }
