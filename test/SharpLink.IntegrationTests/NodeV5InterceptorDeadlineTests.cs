@@ -5,6 +5,56 @@ namespace SharpLink.IntegrationTests;
 public sealed partial class NodeV5Tests
 {
     [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task OutboundInterceptorCannotReplayTheStreamReturnedByNext(bool concurrent)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var pipe = "n5-intercept-reader-" + Guid.NewGuid().ToString("N");
+        await using var server = SharpLinkNode.CreateBuilder().ListenPipe("api", pipe).AllowAnonymous("api").Build();
+        var counter = new Counter(42);
+        await using var service = await server.CreateServiceAsync<INodeV5Counter>(counter, Expose.On("api"), ct);
+        await using var client = SharpLinkNode.CreateBuilder().DialPipe("hub", pipe).AllowAnonymous("hub").Build();
+        await client.ReplaceInterceptorsAsync([SharpLinkInterceptorRegistration.Around<int, IAsyncEnumerable<int>>(
+            async (value, _, next) => Probe(await next.InvokeAsync(value)))], outbound: true);
+        await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
+        var proxy = (await client.ConnectAsync("hub", ct)).GetProxy<INodeV5Counter>();
+        var results = new List<int>();
+        await foreach (var item in proxy.Count(1, ct)) results.Add(item);
+
+        Check(counter.Produced == 1, "One invocation of next replayed a non-idempotent server stream.");
+        Check(results is [42], "The interceptor did not preserve the winning reader's item.");
+
+        async IAsyncEnumerable<int> Probe(IAsyncEnumerable<int> source)
+        {
+            var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var first = ReadAsync();
+            var second = concurrent ? ReadAsync() : null;
+            start.SetResult();
+            var left = await first;
+            var right = await (second ?? ReadAsync());
+            if (left.HasValue) yield return left.Value;
+            if (right.HasValue) yield return right.Value;
+
+            async Task<int?> ReadAsync()
+            {
+                await start.Task;
+                IAsyncEnumerator<int> reader;
+                try { reader = source.GetAsyncEnumerator(ct); }
+                catch (InvalidOperationException) { return null; }
+                await using (reader)
+                {
+                    Check(await reader.MoveNextAsync(), "Missing stream item.");
+                    var value = reader.Current;
+                    Check(!await reader.MoveNextAsync(), "Unexpected extra stream item.");
+                    return value;
+                }
+            }
+        }
+    }
+
+    [Test]
     [Arguments(true, false)]
     [Arguments(false, false)]
     [Arguments(false, true)]
