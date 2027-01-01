@@ -5,7 +5,6 @@ import argparse
 import asyncio
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import runpy
@@ -21,7 +20,8 @@ CONSUMER = runpy.run_path(str(ENG / "verify-v5-consumers.py"))
 TRIM = runpy.run_path(str(ENG / "run-packaged-trim-smoke.py"))
 METADATA = runpy.run_path(str(ENG / "verify-package-identities.py"))["metadata"]
 ROLES = {"host": "SharpLink.Core", "emitted": "SharpLink.DynamicClient.Emit", "aot": "SharpLink.DynamicClient"}
-TIMINGS = ("discoveryUs", "prepareUs", "planUs", "meanUnaryUs")
+TIMINGS = ("discovery", "create", "prepare", "plan", "bindMethods", "coldUnary")
+WARMUP, CALLS = 100, 100
 
 
 def publish(root, role, framework, rid, feed, version, env):
@@ -75,25 +75,48 @@ async def exercise(binaries):
             data, _ = await asyncio.wait_for(peer.communicate(), timeout=50)
             if peer.returncode:
                 raise RuntimeError(f"{role} exited with {peer.returncode}")
-            result, merge, elapsed = data.decode().splitlines()
+            result, merge, elapsed, latencies = data.decode().splitlines()
             observed = projection(merge)
             if observed != reference:
                 raise ValueError(f"{role} disagrees with the generated Merge manifest: {observed}")
             if result != expected:
                 raise ValueError(f"{role} disagrees with the static proxy: {result}")
-            timings = dict(zip(TIMINGS, map(float, elapsed.split()), strict=True))
-            if any(not math.isfinite(value) or value <= 0 for value in timings.values()):
-                raise ValueError(f"Invalid {role} timings: {timings}")
-            results[role] = {"result": result, "merge": observed, **timings}
-        await asyncio.wait_for(host.communicate(b"done\n"), timeout=15)
+            results[role] = {"result": result, "merge": observed, **measurements(role, elapsed, latencies)}
+        counts, _ = await asyncio.wait_for(host.communicate(b"done\n"), timeout=15)
         if host.returncode:
-            raise RuntimeError(f"Host failed dispatch count checks ({host.returncode})")
-        return {"static": expected, "merge": reference, **results}
+            raise RuntimeError(f"Host exited with {host.returncode}")
+        return {"static": expected, "merge": reference, "dispatches": dispatches(counts), **results}
     finally:
         for process in (peer, host):
             if process and process.returncode is None:
                 process.kill()
                 await process.wait()
+
+
+def measurements(role, elapsed, latencies):
+    backend, *fields = elapsed.split()
+    frequency, *stages, warmup, batch = map(int, fields)
+    ticks = dict(zip(TIMINGS, stages, strict=True))
+    samples = list(map(int, latencies.split()))
+    if (backend != {"emitted": "Emit", "aot": "Interpreted"}[role] or
+            warmup != WARMUP or len(samples) != CALLS or
+            any(not 0 < n < 2**63 for n in (frequency, *stages, batch, *samples)) or
+            sum(samples) > batch):
+        raise ValueError(f"Invalid {role} ProductAsync timings: {elapsed}")
+    # Derive the original microsecond fields from the same clock as the raw
+    # serial samples. The batch includes the loop and timestamp overhead.
+    timings = {stage + "Us": value * 1_000_000 / frequency for stage, value in ticks.items()}
+    return dict(backend=backend, method="ProductAsync", warmup=warmup, calls=len(samples),
+                frequencyHz=frequency, ticks=dict(**ticks, batch=batch, latencies=samples),
+                meanUnaryUs=batch * 1_000_000 / frequency / len(samples), **timings)
+
+
+def dispatches(line):
+    counts = dict(zip(("ProductAsync", "SumAsync", "JoinAsync", "Merge"), map(int, line.split()), strict=True))
+    # One static call and the cold, warmup and timed calls of each dynamic peer.
+    if counts != dict(ProductAsync=1 + 2 * (1 + WARMUP + CALLS), SumAsync=3, JoinAsync=3, Merge=6):
+        raise ValueError(f"Unexpected invocation counts: {counts}")
+    return counts
 
 
 def verify(feed, framework, output):

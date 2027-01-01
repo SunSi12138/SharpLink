@@ -29,14 +29,16 @@ await using var session = await node.OpenSessionAsync("reader", ct);
 long start = Stopwatch.GetTimestamp();
 var entry = (await session.ListSchemasAsync(ct)).Single();
 var document = await session.GetSchemaAsync(entry.ContractId, ct);
-var discovery = Stopwatch.GetElapsedTime(start);
+long discovery = Stopwatch.GetTimestamp() - start;
 if (entry != document.Entry || entry.ContractName != "IStore" || entry.AssemblyHash.IsEmpty ||
     entry.PublisherEpoch == Guid.Empty)
     throw new InvalidDataException("Unexpected authorized schema.");
+start = Stopwatch.GetTimestamp();
 var view = SharpLinkDynamicClient.Create(session, document);
+long creation = Stopwatch.GetTimestamp() - start;
 start = Stopwatch.GetTimestamp();
 await view.PrepareAsync(TimeSpan.FromSeconds(5), ct);
-var binding = Stopwatch.GetElapsedTime(start);
+long binding = Stopwatch.GetTimestamp() - start;
 
 await using (var restricted = await node.OpenSessionAsync("guest", ct))
 {
@@ -59,29 +61,27 @@ await using (var restricted = await node.OpenSessionAsync("guest", ct))
     catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.NotFound) { }
 }
 
+#if !EMITTED
+if (RuntimeFeature.IsDynamicCodeSupported)
+    throw new InvalidOperationException("Expected NativeAOT.");
+#endif
 start = Stopwatch.GetTimestamp();
 #if EMITTED
 using var plan = view.CreatePlan(DynamicExecutionPolicy.EmitRequired, new SharpLinkEmitProvider());
 const DynamicBackend backend = DynamicBackend.Emit;
 const DynamicValueShape shape = DynamicValueShape.Clr;
 #else
-if (RuntimeFeature.IsDynamicCodeSupported)
-    throw new InvalidOperationException("Expected NativeAOT.");
-try
-{
-    using var invalid = view.CreatePlan(DynamicExecutionPolicy.EmitRequired);
-    throw new InvalidOperationException("EmitRequired succeeded without an Emit provider.");
-}
-catch (NotSupportedException error) when (error.Message.Contains("No Emit provider")) { }
 using var plan = view.CreatePlan(DynamicExecutionPolicy.PreferEmit);
 const DynamicBackend backend = DynamicBackend.Interpreted;
 const DynamicValueShape shape = DynamicValueShape.Utf8JsonOrNode;
 #endif
-var planning = Stopwatch.GetElapsedTime(start);
+long planning = Stopwatch.GetTimestamp() - start;
+start = Stopwatch.GetTimestamp();
 var product = plan.BindMethod("ProductAsync");
 var sum = plan.BindMethod("SumAsync");
 var join = plan.BindMethod("JoinAsync");
 var merge = plan.BindMethod("Merge");
+long lookup = Stopwatch.GetTimestamp() - start;
 foreach (var method in new[] { product, sum, join, merge })
     if (method.Backend != backend || method.ValueShape != shape ||
         (method.Reason == null) != (backend == DynamicBackend.Emit))
@@ -100,11 +100,31 @@ if (methodSchema.Kind != SchemaMethodKind.NamedStream || methodSchema.ParameterL
     types[weights.TypeIndex].Name != "int[]")
     throw new InvalidDataException("Unexpected named-stream projection.");
 
-string label = await ProductAsync();
 start = Stopwatch.GetTimestamp();
-for (int i = 0; i < 8; i++)
+string label = await ProductAsync();
+long cold = Stopwatch.GetTimestamp() - start;
+const int warmup = 100;
+for (int i = 0; i < warmup; i++)
     if (await ProductAsync() != label) throw new InvalidDataException("Unary result changed.");
-var steady = Stopwatch.GetElapsedTime(start);
+var samples = new long[100];
+start = Stopwatch.GetTimestamp();
+for (int i = 0; i < samples.Length; i++)
+{
+    long begin = Stopwatch.GetTimestamp();
+    if (await ProductAsync() != label) throw new InvalidDataException("Unary result changed.");
+    samples[i] = Stopwatch.GetTimestamp() - begin;
+}
+long steady = Stopwatch.GetTimestamp() - start;
+
+#if !EMITTED
+// Keep the negative control out of both the first plan and the timed calls.
+try
+{
+    using var invalid = view.CreatePlan(DynamicExecutionPolicy.EmitRequired);
+    throw new InvalidOperationException("EmitRequired succeeded without an Emit provider.");
+}
+catch (NotSupportedException error) when (error.Message.Contains("No Emit provider")) { }
+#endif
 var joined = new List<int>();
 #if EMITTED
 var inputs = new Dictionary<string, IAsyncEnumerable<object?>>
@@ -141,10 +161,11 @@ Console.WriteLine($"{label} {total} {string.Join(',', joined)}");
 Console.WriteLine(FormattableString.Invariant(
     $"{view.Schema.ContractId} {methodSchema.MethodId} {methodSchema.SignatureHash} {unweighted} {weighted}"));
 Console.WriteLine(FormattableString.Invariant(
-    $"{discovery.TotalMicroseconds:R} {binding.TotalMicroseconds:R} {planning.TotalMicroseconds:R} {steady.TotalMicroseconds / 8:R}"));
+    $"{product.Backend} {Stopwatch.Frequency} {discovery} {creation} {binding} {planning} {lookup} {cold} {warmup} {steady}"));
+Console.WriteLine(string.Join(" ", samples));
 
-// The host counts exactly one Join per process, including these dormant
-// and cancelled attempts. A second dispatch or a retry fails its final check.
+// Only the active reader may dispatch. The verifier checks the host's Join
+// count after the dormant and cancelled attempts in both peers.
 async Task ReadRowsAsync<T>(Func<IAsyncEnumerable<T>> open, Func<T, int> decode)
 {
     var output = open();

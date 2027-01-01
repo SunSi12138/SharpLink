@@ -59,9 +59,9 @@ await using (var client = SharpLinkNode.CreateBuilder().DialPipe("out", args.Sin
     Console.WriteLine(FormattableString.Invariant(
         $"{contract.ContractId} {registrationMethod.MethodId} {registrationMethod.SignatureHash} {unweighted} {weighted}"));
 }
-if (await Console.In.ReadLineAsync(ct) != "done" || service.Unary != 19 || service.Sum != 3 || service.Join != 3 ||
-    service.Merges != 6)
-    throw new InvalidOperationException($"Unexpected invocation counts ({service.Unary}, {service.Sum}, {service.Join}, {service.Merges}).");
+if (await Console.In.ReadLineAsync(ct) != "done")
+    throw new InvalidOperationException("Dynamic clients did not finish.");
+Console.WriteLine(FormattableString.Invariant($"{service.Unary} {service.Sum} {service.Join} {service.Merges}"));
 
 static IAsyncEnumerable<Row> Rows() => Items(new Row { Value = 1 }, new Row { Value = 2 });
 

@@ -15,6 +15,23 @@ python3 -B eng/verify-v5-matrix.py artifacts/nuget --framework net11.0 --output 
 编译后逐个比对输出目录内的 SharpLink DLL 与对应包的目标框架资产，拒绝缺失、多余或字节不符的 DLL。
 只在全部检查通过后创建 JSON。原有 `verify-v5-dynamic.py` 继续负责无契约 DLL 的 NativeAOT 验证。
 
+## RFC-519 包外客户端计时
+
+```sh
+python3 -B -m unittest eng.tests.test_verify_v5_dynamic
+python3 -B eng/verify-v5-dynamic.py artifacts/nuget --framework net10.0 --output artifacts/dynamic-net10.0.json
+```
+
+`results.emitted` 和 `results.aot` 分别记录无契约 DLL 的 JIT Emit 与 NativeAOT 解释客户端。
+每个新客户端在认证完成后，计量首次列目录及取文档（`discovery`）、校验并创建视图（`create`）、
+首次会话绑定（`prepare`）、创建计划（`plan`）、查找四个方法（`bindMethods`）和首次
+`ProductAsync`（`coldUnary`）。访客授权检查与缺少 Emit 提供者的拒绝检查都在计时之外。
+首次调用后预热 100 次，再串行采样 100 次。`ticks.latencies` 按调用顺序保留每次耗时，
+`ticks.batch` 包含计时和循环开销，`meanUnaryUs` 由整批耗时除以采样数得到。
+`ticks` 中所有计时均为 Stopwatch 原始差值，每秒刻度数见 `frequencyHz`。
+`results.dispatches` 保存宿主实测的业务调用总数。该宿主还运行一次静态结果对照。
+下文的独立 JIT 矩阵按多轮计量静态、解释、Emit 三条路径，其中 `discover` 包含创建视图。
+
 ## 故障轨迹
 
 `matrix` 在同一进程使用分离的 Node、真实命名管道、身份验证和受限服务。
