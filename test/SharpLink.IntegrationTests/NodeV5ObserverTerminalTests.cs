@@ -161,4 +161,50 @@ public sealed partial class NodeV5Tests
         Check(!await observed.Task.WaitAsync(TimeSpan.FromSeconds(5)),
             "A deferred retirement measurement retained the publisher's execution context.");
     }
+
+    [Test]
+    [NotInParallel]
+    public void DescriptorChurnKeepsMethodKindLabelsBounded()
+    {
+        using var meter = new MeterListener
+        {
+            InstrumentPublished = static (instrument, owner) =>
+            {
+                if (instrument.Meter.Name == "SharpLink" && instrument.Name == "rpc.calls")
+                    owner.EnableMeasurementEvents(instrument);
+            }
+        };
+        var kinds = new HashSet<string>();
+        int valid = 0;
+        meter.SetMeasurementEventCallback<long>((_, value, tags, _) =>
+        {
+            if (value != 1 || tags.Length != 4) return;
+            string? kind = null;
+            foreach (var tag in tags)
+            {
+                switch (tag.Key, tag.Value)
+                {
+                    case ("rpc.kind", string shape): kind = shape; break;
+                    case ("rpc.direction", "outbound"):
+                    case ("transport.role", "dialer"):
+                    case ("rpc.outcome", "ok"): break;
+                    default: return;
+                }
+            }
+            if (kind == null) return;
+            kinds.Add(kind);
+            ++valid;
+        });
+        meter.Start();
+        const int count = 20_000;
+        for (int i = 0; i < count; ++i)
+        {
+            // Schema channels can supply raw descriptors, including unknown
+            // shape bytes. Neither identifiers nor numeric enum text are labels.
+            var method = new RpcMethodDescriptor { ContractId = i + 1, MethodId = count - i, Kind = (RpcMethodKind)(i & 255) };
+            NodeTelemetry.Begin(false, method, PeerTransportRole.Dialer)!.Complete();
+        }
+        Check(valid == count && kinds.SetEquals(["Unary", "OneWay", "ClientStreaming", "ServerStreaming", "DuplexStreaming", "Unknown"]),
+            $"Observed {kinds.Count} shape labels across {valid} valid calls.");
+    }
 }

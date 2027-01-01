@@ -31,7 +31,15 @@ public static class NodeTelemetry
             _started = started != 0 ? started : Stopwatch.GetTimestamp();
             _attempt = attempt;
             _direction = inbound ? "inbound" : "outbound";
-            _kind = method.Kind.ToString();
+            _kind = method.Kind switch
+            {
+                RpcMethodKind.Unary => nameof(RpcMethodKind.Unary),
+                RpcMethodKind.OneWay => nameof(RpcMethodKind.OneWay),
+                RpcMethodKind.ClientStreaming => nameof(RpcMethodKind.ClientStreaming),
+                RpcMethodKind.ServerStreaming => nameof(RpcMethodKind.ServerStreaming),
+                RpcMethodKind.DuplexStreaming => nameof(RpcMethodKind.DuplexStreaming),
+                _ => "Unknown"
+            };
             if (ActivitySource.HasListeners())
             {
                 _activity = SharpLinkTelemetryObserverIsolation.StartActivity(ActivitySource, attempt ? "rpc.attempt" : "rpc.call",
