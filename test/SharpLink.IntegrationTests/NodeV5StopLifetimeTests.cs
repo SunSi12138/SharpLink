@@ -87,3 +87,79 @@ public sealed partial class JsonRpcGatewayTests
         finally { hold.TrySetResult("late"); }
     }
 }
+
+public sealed partial class NodeV5Tests
+{
+    [Test]
+    public async Task DisposingUnstartedNodesReturnsOnlyTheirSharedRuntimeLeases()
+    {
+        using var runtime = new SharpLinkRuntimeContextBuilder().Build();
+        await using var first = SharpLinkNode.CreateBuilder().UseRuntimeContext(runtime).Build();
+        await using var last = SharpLinkNode.CreateBuilder().UseRuntimeContext(runtime).Build();
+        runtime.Dispose();
+        await Task.WhenAll(first.DisposeAsync().AsTask(), first.DisposeAsync().AsTask());
+        _ = runtime.Codecs.GetCodec<int>();
+        await last.DisposeAsync();
+        await ExpectAsync<ObjectDisposedException>(() => Task.FromResult(runtime.Codecs.GetCodec<int>()), _ => true);
+        Check(first.State == NodeState.Stopped && last.State == NodeState.Stopped, "Unstarted nodes did not stop.");
+    }
+
+    [Test]
+    [Arguments(0)]
+    [Arguments(1)]
+    public async Task StopDuringListenerPreparationDrainsPublishedChangesAndReleasesStartWaiters(int paused)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = guard.Token;
+        var listeners = new[] { new FailingAcceptLoop(), new FailingAcceptLoop() };
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async ValueTask<IServerTransportListener> Prepare(int index, CancellationToken stopping)
+        {
+            if (index == paused)
+            {
+                using var registration = stopping.Register(() => cancelled.TrySetResult());
+                entered.TrySetResult();
+                // Return a resource even after cancellation. Rollback still owns it.
+                await release.Task.WaitAsync(ct);
+            }
+            return listeners[index];
+        }
+
+        await using var node = SharpLinkNode.CreateBuilder()
+            .Listen("first", token => Prepare(0, token)).Listen("last", token => Prepare(1, token))
+            .AllowAnonymous("first", "last").Build();
+        var start = node.StartAsync(ct);
+        await entered.Task.WaitAsync(ct);
+        var joined = node.StartAsync(ct);
+        var first = new Counter(1);
+        var second = new Counter(2);
+        await using var service = await node.CreateServiceAsync<INodeV5Counter>(first, Expose.On("first"), ct);
+        var replacement = await service.ReplaceServiceAsync(second, 1, ct);
+        Task stop;
+        try
+        {
+            Check(node.State == NodeState.Starting, "Admission opened before all listeners were ready.");
+            stop = node.StopAsync(TimeSpan.FromSeconds(15), ct);
+            await cancelled.Task.WaitAsync(ct);
+            using var observer = new CancellationTokenSource();
+            var another = node.StopAsync(TimeSpan.Zero, observer.Token);
+            observer.Cancel();
+            await ExpectAsync<OperationCanceledException>(() => another, e => e.CancellationToken == observer.Token);
+            var late = await service.TryReplaceServiceAsync(first, cancellationToken: ct);
+            Check(late.Code == RpcChangeCode.InvalidState && !stop.IsCompleted && node.State == NodeState.Draining,
+                "A second observer interrupted shutdown or published a late replacement.");
+        }
+        finally { release.TrySetResult(); }
+        await stop.WaitAsync(ct);
+        foreach (var waiter in new[] { start, joined })
+            await ExpectAsync<OperationCanceledException>(() => waiter, _ => true);
+        var removed = await service.RemoveServiceAsync(cancellationToken: ct);
+        Check(node.State == NodeState.Stopped && node.Fault == null &&
+            listeners[0].Disposed == 1 && listeners[1].Disposed == paused &&
+            removed.Revision == 3 && removed == service.LastChange && removed.Retirement.ReferencesReleased &&
+            replacement.Retirement.ReferencesReleased && first.Released == 0 && second.Released == 0,
+            "Interrupted startup did not roll back its resources and drain both service generations.");
+    }
+}
