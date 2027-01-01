@@ -58,20 +58,21 @@ public sealed partial class NodeV5Tests
 
         // Prequeue both replies so the pump runs synchronously up to the held write.
         var pump = writer.RunAsync(guard.Token);
-        try
-        {
-            Check(stream.Tail.Equals(tail), "The stream never received the retained reply buffer.");
-            Check(!pump.IsCompleted && !submitted.IsCompleted && !queued.IsCompleted &&
-                pool.Returns == 0 && writer.ResidentBytes == tail.Length + 48,
-                "The timer failure released a reply before its physical write settled.");
-            Check(stream.Token.IsCancellationRequested, "The pending write was not asked to stop.");
-        }
-        finally { stream.Resume.TrySetResult(); }
+        // Snapshot the held state, then settle every receipt before asserting
+        // so a premature failure cannot leave unobserved tasks behind.
+        var received = stream.Tail.Equals(tail);
+        var retained = !pump.IsCompleted && !submitted.IsCompleted && !queued.IsCompleted &&
+            pool.Returns == 0 && writer.ResidentBytes == tail.Length + 48;
+        var cancelled = stream.Token.IsCancellationRequested;
+        stream.Resume.TrySetResult();
 
         await ExpectAsync<InvalidOperationException>(() => pump.WaitAsync(guard.Token), e => ReferenceEquals(e, clock.Failure));
         await ExpectAsync<RpcDeliveryException>(() => submitted.WaitAsync(guard.Token),
             e => e.OutcomeUnknown && ReferenceEquals(e.InnerException, clock.Failure));
         await ExpectAsync<RpcDeliveryException>(() => queued.WaitAsync(guard.Token), e => !e.OutcomeUnknown);
+        Check(received, "The stream never received the retained reply buffer.");
+        Check(retained, "The timer failure released a reply before its physical write settled.");
+        Check(cancelled, "The pending write was not asked to stop.");
         Check(pool.Returns == 1 && writer.ResidentBytes == 0, "Writer teardown leaked a buffer or a byte reservation.");
     }
 }
