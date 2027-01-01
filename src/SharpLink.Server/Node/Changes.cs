@@ -79,9 +79,30 @@ public readonly record struct ChangeResult<T>(T? Value, RpcChangeException? Erro
     }
 }
 
+/// <summary>One revision of a particular registration or policy on a particular node.
+/// Keep all three fields when saving or forwarding a change condition. A revision number
+/// alone carries no information about its publisher or owner.</summary>
+public readonly record struct RpcChangeRevision(Guid PublisherEpoch, Guid RegistrationId, long Revision)
+{
+    // Epoch and owner are immutable on the receiver. Forward the original
+    // number so the existing commit check also detects races during preparation.
+    internal bool Matches(RpcChangeRevision current, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        return this == current;
+    }
+
+    internal long Require(RpcChangeRevision current, CancellationToken token)
+        => Matches(current, token) ? Revision : throw SharpLinkNode.Conflict();
+}
+
 /// <summary>Identifies one local publication and the retirement of its displaced generations.</summary>
 public sealed record ChangeReceipt(Guid OperationId, Guid PublisherEpoch, Guid RegistrationId,
-    long Revision, Retirement Retirement, IReadOnlyList<long> AffectedContracts);
+    long Revision, Retirement Retirement, IReadOnlyList<long> AffectedContracts)
+{
+    /// <summary>The published revision, independent of later changes to the owner.</summary>
+    public RpcChangeRevision RevisionStamp => new(PublisherEpoch, RegistrationId, Revision);
+}
 
 internal sealed class DrainCounter
 {

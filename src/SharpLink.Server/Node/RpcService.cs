@@ -20,6 +20,8 @@ public abstract class RpcRegistration : IAsyncDisposable
     public Guid RegistrationId { get; } = Guid.NewGuid();
     /// <summary>Gets the latest committed revision observed by this handle.</summary>
     public long Revision => Volatile.Read(ref Version);
+    /// <summary>Current revision scoped to this node and service registration.</summary>
+    public RpcChangeRevision RevisionStamp => new(Node.PublisherEpoch, RegistrationId, Revision);
     /// <summary>Gets the most recent publication receipt.</summary>
     public ChangeReceipt LastChange { get; internal set; } = null!;
 
@@ -164,6 +166,8 @@ public sealed partial class RpcRollout
     public long Revision => Volatile.Read(ref Version);
     /// <summary>Gets the stable owner identity.</summary>
     public Guid RegistrationId => Owner.RegistrationId;
+    /// <summary>Last revision observed by this rollout, even after its candidate leaves staging.</summary>
+    public RpcChangeRevision RevisionStamp => new(Owner.Node.PublisherEpoch, RegistrationId, Revision);
 
     /// <summary>Gets this rollout's candidate generation for one contract while it is staged.</summary>
     public RpcGenerationId GetCandidateGeneration(long contractId) => Owner.Node.GetGeneration(Owner, this, contractId);

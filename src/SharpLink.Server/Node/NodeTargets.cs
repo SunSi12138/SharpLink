@@ -184,6 +184,8 @@ public sealed class RpcTarget : IAsyncDisposable
     public Guid RegistrationId { get; } = Guid.NewGuid();
     /// <summary>Latest successful local revision.</summary>
     public long Revision => Volatile.Read(ref Version);
+    /// <summary>Local registration revision, independent of the resolver's source revision.</summary>
+    public RpcChangeRevision RevisionStamp => new(_node.PublisherEpoch, RegistrationId, Revision);
     /// <summary>Current qualified session and endpoint counts.</summary>
     public NodeTargetStatus Status => _node.TargetStatus(this);
     /// <summary>Local counters across all revisions of this registration.</summary>
@@ -231,7 +233,7 @@ public sealed class RpcTarget : IAsyncDisposable
         TimeSpan timeout, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(resolver);
-        return ChangeAsync(null, resolver, timeout, null, cancellationToken);
+        return RefreshAtAsync(resolver, timeout, null, cancellationToken);
     }
 
     /// <summary>Attempts a resolver refresh. Stale revisions return Conflict, insufficient warm-up capacity
@@ -243,6 +245,18 @@ public sealed class RpcTarget : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(resolver);
         return TryChangeAsync(null, resolver, timeout, null, cancellationToken);
     }
+
+    internal ValueTask<ChangeReceipt?> RefreshAtAsync(Func<CancellationToken, ValueTask<NodeTargetResolution>> resolver,
+        TimeSpan timeout, long? expectedRevision, CancellationToken cancellationToken)
+        => ChangeAsync(null, resolver, timeout, expectedRevision, cancellationToken);
+
+    // Preserve structured timeout/capacity errors and the resolver's own exceptions.
+    internal ValueTask<ChangeResult<ChangeReceipt>> TryChangeAtAsync(NodeTargetOptions? options,
+        Func<CancellationToken, ValueTask<NodeTargetResolution>>? resolver, TimeSpan timeout,
+        RpcChangeRevision expectedChange, CancellationToken cancellationToken)
+        => expectedChange.Matches(RevisionStamp, cancellationToken)
+            ? TryChangeAsync(options, resolver, timeout, expectedChange.Revision, cancellationToken)
+            : new(new ChangeResult<ChangeReceipt>(null, SharpLinkNode.Conflict()));
 
     private async ValueTask<ChangeResult<ChangeReceipt>> TryChangeAsync(NodeTargetOptions? options,
         Func<CancellationToken, ValueTask<NodeTargetResolution>>? resolver, TimeSpan timeout,

@@ -96,6 +96,8 @@ public sealed partial class SharpLinkNode
 
     /// <summary>Gets the current admission policy revision.</summary>
     public long AdmissionRevision => Volatile.Read(ref _admissionRevision);
+    /// <summary>Current admission policy revision and owner, including the initial revision zero.</summary>
+    public RpcChangeRevision AdmissionRevisionStamp => new(PublisherEpoch, _admissionOwner, AdmissionRevision);
 
     /// <summary>Gets an instantaneous read of business execution and queue ownership.</summary>
     public NodeAdmissionSnapshot AdmissionSnapshot

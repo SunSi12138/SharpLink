@@ -46,6 +46,8 @@ public sealed partial class SharpLinkNode
 
     /// <summary>Current revision shared by the inbound and outbound interceptor catalogs.</summary>
     public long InterceptorRevision => Volatile.Read(ref _pipelineRevision);
+    /// <summary>Current interceptor policy revision and owner, including the initial revision zero.</summary>
+    public RpcChangeRevision InterceptorRevisionStamp => new(PublisherEpoch, _pipelineOwner, InterceptorRevision);
 
     /// <summary>Publishes one ordered interceptor chain. Existing calls retain their original chain through stream disposal.</summary>
     public ValueTask<ChangeReceipt> ReplaceInterceptorsAsync(IEnumerable<SharpLinkInterceptorRegistration> registrations,

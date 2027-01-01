@@ -190,7 +190,7 @@ public sealed partial class SharpLinkNode
         finally { assets.Release(); }
     }
 
-    private static RpcChangeException Conflict() => new(RpcChangeCode.Conflict, "Registration revision or owner changed.");
+    internal static RpcChangeException Conflict() => new(RpcChangeCode.Conflict, "Registration revision or owner changed.");
 
     internal ChangeReceipt Change(RpcRegistration owner, long expected, Func<Dictionary<long, ServiceGeneration>> build,
         CancellationToken token, bool partial = false, RpcRollout? stage = null)

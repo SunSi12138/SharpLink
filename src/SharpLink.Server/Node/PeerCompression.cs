@@ -19,6 +19,8 @@ public sealed partial class SharpLinkNode
 
     /// <summary>Current sending policy revision, shared by requests and responses.</summary>
     public long CompressionRevision => Volatile.Read(ref _compressionRevision);
+    /// <summary>Current compression policy revision and owner, including the initial revision zero.</summary>
+    public RpcChangeRevision CompressionRevisionStamp => new(PublisherEpoch, _compressionOwner, CompressionRevision);
 
     /// <summary>Current usage and savings across all session directions.</summary>
     public NodeCompressionSnapshot CompressionSnapshot
