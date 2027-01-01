@@ -33,6 +33,7 @@
     <ProjectReference Include="..\SharpLink.AotSmoke\SharpLink.AotSmoke.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\SharpLink.BreakingContracts\SharpLink.BreakingContracts.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\SharpLink.CanarySchemaAlias\SharpLink.CanarySchemaAlias.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\SharpLink.CanarySchemaCandidate\SharpLink.CanarySchemaCandidate.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\SharpLink.CanarySchemaPrimary\SharpLink.CanarySchemaPrimary.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\SharpLink.CanarySchemaV1\SharpLink.CanarySchemaV1.csproj" ReferenceOutputAssembly="false" />
     <ProjectReference Include="..\SharpLink.CanarySchemaV2\SharpLink.CanarySchemaV2.csproj" ReferenceOutputAssembly="false" />

@@ -197,13 +197,20 @@ public sealed partial class SharpLinkNode
         var published = false;
         try
         {
+            // Primary maps and method facts are immutable after publication. Run
+            // generated schema accessors outside the node gate, then recheck the
+            // revision before publishing any of the candidate's verified views.
+            bool compatible = true;
+            if (stage != null)
+            {
+                Dictionary<long, ServiceGeneration> snapshot;
+                lock (_gate) snapshot = Current();
+                compatible = candidate.Count == snapshot.Count && snapshot.All(pair =>
+                    candidate.TryGetValue(pair.Key, out var replacement) && replacement.Preserves(pair.Value));
+            }
             lock (_gate)
             {
-                CheckMutable(token);
-                if (owner.Version != expected || owner.Removed != null) throw Conflict();
-                if (owner.Staged != null)
-                    throw new RpcChangeException(RpcChangeCode.RolloutInProgress, "Finish the current rollout first.");
-                var current = owner.Primary;
+                var current = Current();
                 foreach (var (id, item) in candidate)
                 {
                     if (_directory.TryGetValue(id, out var existing) && existing != owner)
@@ -223,10 +230,7 @@ public sealed partial class SharpLinkNode
                     throw new ArgumentException("Exposure refers to an unknown method.");
                 if (stage != null)
                 {
-                    if (candidate.Count != current.Count || current.Any(pair =>
-                        !candidate.TryGetValue(pair.Key, out var replacement) ||
-                        pair.Value.Contract.Methods.Any(m => !replacement.Contract.Methods.Any(n =>
-                            n.MethodId == m.MethodId && n.SignatureHash == m.SignatureHash && n.Kind == m.Kind))))
+                    if (!compatible)
                         throw new RpcChangeException(RpcChangeCode.Incompatible, "A staged generation must support all current methods.");
                     owner.Staged = candidate;
                     owner.Rollout = stage;
@@ -245,6 +249,15 @@ public sealed partial class SharpLinkNode
             }
         }
         finally { if (!published) lock (_gate) Retire(candidate.Values); }
+
+        Dictionary<long, ServiceGeneration> Current()
+        {
+            CheckMutable(token);
+            if (owner.Version != expected || owner.Removed != null) throw Conflict();
+            if (owner.Staged != null)
+                throw new RpcChangeException(RpcChangeCode.RolloutInProgress, "Finish the current rollout first.");
+            return owner.Primary;
+        }
     }
 
     internal RpcGenerationId GetGeneration(RpcRegistration owner, RpcRollout? rollout, long contract)

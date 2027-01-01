@@ -37,7 +37,7 @@ internal sealed class ServiceMethod(string name, RpcGeneratedPreparedMethod prep
     internal RpcMethodDescriptor Descriptor => Prepared.Descriptor;
 }
 
-internal sealed class ServiceGeneration
+internal sealed partial class ServiceGeneration
 {
     private readonly IServiceProvider _services;
     private readonly Func<IServiceProvider, object> _factory;

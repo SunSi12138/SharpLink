@@ -62,8 +62,8 @@ public sealed partial class PeerSession
             {
                 var method = reader.ReadInt64();
                 var signature = reader.ReadUInt64();
-                var descriptor = service.Contract.Methods.FirstOrDefault(m => m.MethodId == method && m.SignatureHash == signature);
-                if (descriptor == null || !methods.TryAdd(method, signature))
+                var descriptor = service.Contract.Methods.FirstOrDefault(m => m.MethodId == method);
+                if (descriptor == null || !service.Accepts(descriptor, signature, hash) || !methods.TryAdd(method, signature))
                     throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "Unknown method signature.");
                 if (!exposure.Permits(descriptor.Name, Authentication)) denied.Add(method);
             }
