@@ -135,9 +135,13 @@ class ReleaseInteropTests(unittest.TestCase):
                 self.assertEqual(receipt["dynamicMerge"], cells[path]["results"]["merge"])
             dynamic = cells[folder / "net10.0/dynamic.json"]
             for change in (dict(run="8"), dict(attempt="1"), dict(commit="stale"), dict(packages={}),
+                           dict(status="failed"), dict(error="peer failed"),
                            dict(rid="osx-arm64"), dict(framework="net11.0"), dict(results={})):
-                with patch.dict(dynamic, change), self.assertRaises(ValueError):
+                with self.subTest(change=change), patch.dict(dynamic, change), self.assertRaises(ValueError):
                     check()
+            with patch.dict(dynamic), self.assertRaises(ValueError):
+                del dynamic["run"], dynamic["attempt"]
+                check()
             stale = dynamic["packages"].copy()
             stale[next(iter(stale))] = "c" * 64
             with patch.dict(dynamic, packages=stale), self.assertRaises(ValueError):

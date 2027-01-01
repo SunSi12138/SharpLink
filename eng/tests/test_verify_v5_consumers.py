@@ -1,6 +1,7 @@
 """Negative controls for the isolated 5.0 package consumers."""
 
 import base64
+from copy import deepcopy
 import hashlib
 from pathlib import Path
 import runpy
@@ -47,10 +48,33 @@ class ConsumerTests(unittest.TestCase):
                 "path": identity.lower(),
                 "sha512": base64.b64encode(hashlib.sha512(data).digest()).decode(),
             }
-            self.targets[identity] = {"type": "package"}
+            dlls = ("SharpLink.Client", "SharpLink.Server") if name == "SharpLink.Core" else (name,)
+            paths = {f"lib/{self.framework}/{dll}.dll": {"related": ".xml"} for dll in dlls}
+            self.targets[identity] = {"type": "package", "compile": paths, "runtime": paths.copy()}
 
     def check(self):
         CONSUMERS["verify_assets"](self.assets, self.framework, self.references, self.version, self.feed, self.cache)
+
+    def test_dynamic_restore_must_select_exact_target_dlls_before_native_publish(self):
+        self.references = ("SharpLink.DynamicClient",)
+        for tfm, other in (("net10.0", "net11.0"), ("net11.0", "net10.0")):
+            self.framework = tfm
+            self.assets["project"]["frameworks"][tfm] = self.project
+            self.targets = self.assets["targets"][tfm] = {}
+            self.populate()
+            self.check()
+            self.framework = f"{tfm}/linux-x64"
+            self.targets = self.assets["targets"][self.framework] = deepcopy(self.targets)
+            self.check()
+            core = self.targets[f"SharpLink.Core/{self.version}"]
+            dynamic = self.targets[f"SharpLink.DynamicClient/{self.version}"]
+            wrong = {f"lib/{other}/SharpLink.DynamicClient.dll": {}}
+            for row, change in ((dynamic, {"compile": wrong}), (dynamic, {"runtime": wrong}),
+                                (dynamic, {"runtimeTargets": wrong}),
+                                (core, {"runtime": {f"lib/{tfm}/SharpLink.Client.dll": {}}}),
+                                (core, {"compile": {**core["compile"], f"lib/{tfm}/extra.dll": {}}})):
+                with self.subTest(tfm=tfm, change=change), patch.dict(row, change), self.assertRaises(ValueError):
+                    self.check()
 
     def test_old_abi_control_requires_the_specific_generator_error_and_no_other_failure(self):
         diagnostic = ("CSC : error SHARPLINK068: Assembly 'Api6Plugin, Version=1.0.0.0' uses an incompatible "

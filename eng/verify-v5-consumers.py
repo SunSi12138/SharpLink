@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import tempfile
 
-from package_inventory import DEPENDENCIES, TARGETS, consumer_config, is_product
+from package_inventory import DEPENDENCIES, TARGETS, assemblies, consumer_config, is_product
 
 ROOT = Path(__file__).resolve().parents[1]
 # SharpPack is a meta-package. Its core and generator can also leak separately
@@ -56,7 +56,8 @@ def closure(references):
 def verify_assets(assets, framework, references, version, feed, cache):
     # Core-only and Core+Sdk have identical transitive graphs. Check the actual
     # entry points as well so an implicit SDK reference cannot mask a broken Core.
-    project = assets["project"]["frameworks"][framework.partition("/")[0]]
+    tfm = framework.partition("/")[0]
+    project = assets["project"]["frameworks"][tfm]
     direct = {name for name in project["dependencies"] if is_product(name)}
     if direct != set(references):
         raise ValueError(f"Expected direct references {references}, got {sorted(direct)}")
@@ -76,6 +77,16 @@ def verify_assets(assets, framework, references, version, feed, cache):
         if (record["sha512"] != base64.b64encode(digest).decode() or
                 hashlib.sha512(restored.read_bytes()).digest() != digest):
             raise ValueError(f"Package bytes differ from local feed: {key}")
+        # Each archive contains both TFMs. NativeAOT consumes these selections
+        # before publishing a single executable with no managed DLLs to compare.
+        selected = libraries[key]
+        paths = {f"lib/{tfm}/{dll}.dll" for dll in assemblies(name)}
+        for group in ("compile", "runtime"):
+            entries = selected.get(group)
+            if not isinstance(entries, dict) or entries.keys() != paths:
+                raise ValueError(f"Unexpected {group} assets for {key} on {framework}: {entries}")
+        if selected.get("runtimeTargets"):
+            raise ValueError(f"Unexpected RID-specific assets for {key} on {framework}")
     web = {key for key, item in libraries.items() if "Microsoft.AspNetCore.App" in item.get("frameworkReferences", [])}
     expected_web = {f"SharpLink.Interop.JsonRpc/{version}"} if "SharpLink.Interop.JsonRpc" in references else set()
     if web != expected_web:

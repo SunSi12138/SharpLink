@@ -73,6 +73,11 @@ def read_cell(root, batch, jobs, kind, axis):
     require(job["conclusion"] == step["conclusion"] == "success", name)
     raw = (root / axis / f"{kind}.json").read_bytes()
     data = decode(raw)
+    if kind == "dynamic":
+        # A dynamic report is written only on success. Reject appended failure diagnostics.
+        require(type(data) is dict and set(data) == {
+            "commit", "run", "attempt", "framework", "rid", "packages", "results"
+        }, f"{name} report fields")
     for key in ("commit", "run", "attempt"):
         require(data.get(key) == str(batch[key]), f"{name} {key}")
     ids = {"codecs": CODECS["PEER"] + CODECS["STATIC"], "stream-matrix": (MATRIX["PACKAGE"],),
