@@ -5,6 +5,7 @@ public sealed partial class PeerSession
     private sealed partial class PeerCall
     {
         private bool _dispatching;
+        private bool? _earlyDisconnect;
         private Task? _deadlineReply;
         private PeerReplyMetadata? _metadata;
         private NodeTelemetry.Scope? _trace;
@@ -21,7 +22,12 @@ public sealed partial class PeerSession
                 _dispatching = true;
                 // A short budget may expire before admission returns. No user
                 // code can run before attaching the sample and trace here.
-                if (TimedOut) ExpireInbound();
+                if (_earlyDisconnect is { } disconnected)
+                {
+                    trace?.CancelInbound(disconnected);
+                    _trace = null;
+                }
+                else if (TimedOut) ExpireInbound();
                 else if (Token.IsCancellationRequested) CancelInboundTrace();
             }
         }
@@ -31,8 +37,15 @@ public sealed partial class PeerSession
         // still belong to dispatch until the handler actually returns.
         private void CancelInboundTrace()
         {
-            if (_finished || _trace == null) return;
-            _trace.CancelInbound(_session._closed.IsCancellationRequested);
+            if (_finished) return;
+            // A Cancel can precede EOF while admission or activity creation
+            // is still pending. Preserve its cause until the scope attaches.
+            if (!_dispatching)
+            {
+                _earlyDisconnect ??= _session._closed.IsCancellationRequested;
+                return;
+            }
+            _trace?.CancelInbound(_session._closed.IsCancellationRequested);
             _trace = null;
         }
 

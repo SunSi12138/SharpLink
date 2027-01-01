@@ -228,6 +228,10 @@ public sealed partial class PeerSession
         {
             lock (_gate)
             {
+                // A disconnect can close the readers before the session's
+                // asynchronous cancellation reaches this call. Settle the
+                // inbound trace before _finished suppresses that notification.
+                if (error != null && !_outgoing && !TimedOut) CancelInboundTrace();
                 _finished = true;
                 if (_streams != null)
                     foreach (var (_, stream) in _streams)
