@@ -181,9 +181,13 @@ def exercise(work, options):
                 ("timeout", 6, "Timed out."),
                 ("cancelled", 130, "Cancelled."),
             ):
+                started = time.monotonic()
                 result = invoke("ProbeAsync", "--json", json.dumps({"fail": status == "error"}),
                                 "--streams", streams, "--timeout", "5" if status == "timeout" else "60",
                                 expect=exit_code, interrupt=prefix if status == "cancelled" else None)
+                elapsed = time.monotonic() - started
+                if status == "timeout" and not 4 <= elapsed < 20:
+                    raise ValueError(f"Five second timeout completed in {elapsed:.3f} seconds")
                 check_stream(result, prefix, status)
                 if diagnostic not in result.stderr or "private probe failure" in result.stderr:
                     raise ValueError(f"Wrong or unsafe diagnostic for {status}")

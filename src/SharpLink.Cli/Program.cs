@@ -88,7 +88,9 @@ internal static partial class Program
         }
         catch (Exception ex)
         {
-            var code = ExitCode(ex, cancellationToken, connecting, readingSchema);
+            var terminal = ex as StreamFailure;
+            var failure = terminal?.InnerException ?? ex;
+            var code = terminal?.Code ?? ExitCode(failure, cancellationToken, connecting, readingSchema);
             var message = code switch
             {
                 2 => "Invalid input or unsupported schema.",
@@ -98,11 +100,11 @@ internal static partial class Program
                 6 => "Timed out.",
                 _ => "Cancelled."
             };
-            if (ex is SharpLinkException rpc && Enum.IsDefined(rpc.Code))
+            if (failure is SharpLinkException rpc && Enum.IsDefined(rpc.Code))
                 message += $" ({rpc.Code})";
-            if (ex.Data["SchemaPath"] is string path)
+            if (failure.Data["SchemaPath"] is string path)
                 message += $" Check {path}.";
-            if (ex.Data["MaxSchemaBytes"] is int limit)
+            if (failure.Data["MaxSchemaBytes"] is int limit)
                 message += $" Schema limit is {limit} bytes.";
             // Transport, JSON and file exceptions may contain secrets, peer text or local paths.
             await error.WriteLineAsync(message);

@@ -459,7 +459,24 @@ public sealed class SharpLinkCliTests
     [Test]
     [Arguments(false)]
     [Arguments(true)]
-    public async Task StreamTerminalMatchesTheDeadlineOrUserInterruptExitCode(bool interrupt)
+    public Task StreamTerminalMatchesTheDeadlineOrUserInterruptExitCode(bool interrupt)
+        => VerifyStreamTerminalAsync(interrupt, false);
+
+    [Test]
+    public Task DeadlineTerminalRemainsFinalWhenTheUserInterruptsDuringItsWrite()
+        => VerifyStreamTerminalAsync(false, true);
+
+    private sealed class InterruptOnTerminal(CancellationTokenSource caller) : StringWriter
+    {
+        public override async Task WriteLineAsync(string? value)
+        {
+            await base.WriteLineAsync(value);
+            if (value?.Contains("\"type\":\"terminal\"", StringComparison.Ordinal) == true)
+                await caller.CancelAsync();
+        }
+    }
+
+    private static async Task VerifyStreamTerminalAsync(bool interrupt, bool late)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var token = guard.Token;
@@ -470,7 +487,7 @@ public sealed class SharpLinkCliTests
             new CliCalculator { Paused = paused }, Expose.On("cli"), token);
         await server.StartAsync(token);
         using var caller = new CancellationTokenSource();
-        using var output = new StringWriter();
+        using var output = late ? new InterruptOnTerminal(caller) : new StringWriter();
         using var error = new StringWriter();
         var run = CliProgram.RunAsync(["call", server.GetLocalEndPoint("cli")!.ToString()!,
             typeof(ICliCalculator).FullName!, "RepeatAsync", "--streams", """{"rows":[17]}""",
@@ -478,6 +495,7 @@ public sealed class SharpLinkCliTests
         await paused.Task.WaitAsync(token);
         if (interrupt) await caller.CancelAsync();
         Check(await run.WaitAsync(token) == (interrupt ? 130 : 6));
+        Check(caller.IsCancellationRequested == (interrupt || late));
         Check(error.ToString().StartsWith(interrupt ? "Cancelled." : "Timed out.", StringComparison.Ordinal));
         var lines = output.ToString().Trim().ReplaceLineEndings("\n").Split('\n');
         Check(lines.Length == 2 && lines[0] == """{"type":"item","seq":0,"data":17}""");

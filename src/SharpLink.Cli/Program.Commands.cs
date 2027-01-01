@@ -132,7 +132,7 @@ internal static partial class Program
                     throw new UsageException("The supplied stream names do not match the method.");
                 if (array.ValueKind != JsonValueKind.Array)
                     throw new UsageException("Expected a JSON array for every input stream.");
-                streams.Add(field.Name, Values(array, field.Slot, diagnostics, ct));
+                streams.Add(field.Name, Values(array, field.Slot, diagnostics));
             }
         }
         if (!streaming)
@@ -161,7 +161,9 @@ internal static partial class Program
         catch (Exception failure)
         {
             exit = ExitCode(failure, caller);
-            throw;
+            // The terminal and the process must report the same outcome, even if
+            // an interrupt arrives while the terminal is written or uploads drain.
+            throw new StreamFailure(failure, exit);
         }
         finally
         {
@@ -177,8 +179,15 @@ internal static partial class Program
         }
     }
 
+    private sealed class StreamFailure(Exception error, int code) : Exception("The stream terminated.", error)
+    {
+        internal int Code { get; } = code;
+    }
+
+    // The sender passes its per-upload token to GetAsyncEnumerator. It already
+    // includes call cancellation and is set before the credit wait wakes.
     private static async IAsyncEnumerable<ReadOnlyMemory<byte>> Values(
-        JsonElement array, int slot, TextWriter? diagnostics, [EnumeratorCancellation] CancellationToken ct)
+        JsonElement array, int slot, TextWriter? diagnostics, [EnumeratorCancellation] CancellationToken ct = default)
     {
         var count = 0;
         var completed = false;
