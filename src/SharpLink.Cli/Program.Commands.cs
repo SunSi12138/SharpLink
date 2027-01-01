@@ -91,9 +91,14 @@ internal static partial class Program
     {
         var schema = SharpLinkSchemaCodec.Decode(document.Utf8Json.Span);
         var name = schema.Namespace.Length == 0 ? schema.ContractName : schema.Namespace + "." + schema.ContractName;
-        if (document.Entry.ContractId != schema.ContractId || document.Entry.ContractName != name ||
-            document.Entry.AssemblyHash.IsEmpty)
+        if (document.Entry.ContractId != schema.ContractId || document.Entry.ContractName != name)
             throw new InvalidDataException("The document does not match its discovery entry.");
+        if (document.Entry.AssemblyHash.IsEmpty || document.Entry.AssemblyHash != schema.AssemblyHash)
+        {
+            var error = new InvalidDataException("The document owner does not match its discovery entry.");
+            error.Data["SchemaPath"] = "assemblyHash";
+            throw error;
+        }
         return schema;
     }
 
