@@ -333,6 +333,8 @@ internal sealed class InterceptorBudget
     }
 
     internal CancellationToken WaitToken => _stop.WaitToken;
+    // After CloseAsync returns, an interrupted read or disposal can still own the iterator.
+    internal Task? Pending => Volatile.Read(ref _pending);
 
     internal Exception Failure() => _stop.CallerCancellation is { IsCancellationRequested: true } caller
         ? new OperationCanceledException(caller) : PeerSession.Deadline();

@@ -43,6 +43,13 @@ internal interface IStreamLifetime
 {
     void Retain();
     void Release();
+
+    static bool TransferTo<T>(IAsyncEnumerator<T> reader, IStreamLifetime lease)
+    {
+        if (reader is not Client.IPhysicalOutput output) return false;
+        output.OnReleased(lease.Release);
+        return true;
+    }
 }
 
 // Both providers snapshot by ordinal name, then dispatch by declared stream slot.

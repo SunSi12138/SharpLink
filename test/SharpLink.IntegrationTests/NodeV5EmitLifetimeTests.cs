@@ -33,7 +33,11 @@ public sealed partial class NodeV5Tests
         }
     }
 
-    private static async Task WithEmitView(Func<SharpLinkDynamicClient, EmitV5Service, CancellationToken, Task> test)
+    private static Task WithEmitView(Func<SharpLinkDynamicClient, EmitV5Service, CancellationToken, Task> test)
+        => WithEmitView((view, service, _, _, ct) => test(view, service, ct));
+
+    private static async Task WithEmitView(
+        Func<SharpLinkDynamicClient, EmitV5Service, SharpLinkNode, PeerSession, CancellationToken, Task> test)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var ct = guard.Token;
@@ -46,7 +50,7 @@ public sealed partial class NodeV5Tests
         await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
         await using var peer = await client.OpenSessionAsync("out", ct);
         var view = await SharpLinkDynamicClient.CreateAsync(peer, nameof(IEmitV5), ct);
-        await test(view, service, ct);
+        await test(view, service, client, peer, ct);
         GC.KeepAlive(view);
     }
 
@@ -126,6 +130,109 @@ public sealed partial class NodeV5Tests
             var arguments = range.CreateArguments(1);
             var output = range.InvokeServerStreamingAsync(arguments, ct);
             return (new(arguments), claim ? output.GetAsyncEnumerator(ct) : null);
+        }
+    });
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public Task PausedEmitReaderReleasesPlanAfterCancellationOrDisconnect(bool disconnect)
+        => WithEmitView(async (view, _, _, peer, ct) =>
+    {
+        using var cancel = new CancellationTokenSource();
+        using var plan = view.CreatePlan(DynamicExecutionPolicy.EmitRequired, new SharpLinkEmitProvider());
+        var lifetime = ObserveEmitPlan(plan.BindMethod("ProductAsync"));
+        var range = plan.BindMethod("RangeAsync");
+        await using var reader = range.InvokeServerStreamingAsync(range.CreateArguments(100), ct)
+            .GetAsyncEnumerator(cancel.Token);
+        Check(await reader.MoveNextAsync() && reader.Current is 0, "Missing first scalar.");
+
+        using var other = view.CreatePlan(DynamicExecutionPolicy.EmitRequired, new SharpLinkEmitProvider());
+        var dto = ObserveEmitPlan(other.BindMethod("ProductAsync"));
+        var products = other.BindMethod("ProductsAsync");
+        await using var product = products.InvokeServerStreamingAsync(products.CreateArguments(false), cancel.Token)
+            .GetAsyncEnumerator();
+        Check(await product.MoveNextAsync() && product.Current is ITuple, "Missing first product.");
+        plan.Dispose();
+        other.Dispose();
+        Check(!lifetime.Unloading.IsCompleted && !dto.Unloading.IsCompleted, "Paused readers still own live calls.");
+        if (disconnect)
+        {
+            peer.Abort();
+            await peer.Completion.WaitAsync(ct);
+        }
+        else await cancel.CancelAsync();
+
+        // Neither DisposeAsync nor another MoveNext can be required to retire
+        // the native call, or to release the captured argument DTO.
+        await Task.WhenAll(lifetime.Unloading, dto.Unloading).WaitAsync(ct);
+        await CollectEmitReferences(() => lifetime.Alive, ct);
+        Check(!lifetime.Alive && reader.Current is 0, "A closed scalar reader retained a plan or lost Current.");
+        Check(dto.Type.IsAlive && product.Current is ITuple, "Native cleanup cleared a user-visible DTO.");
+        await product.DisposeAsync();
+        await CollectEmitReferences(() => dto.Alive, ct);
+        Check(!dto.Alive, "A disposed reader still retained its product.");
+        if (disconnect)
+            await ExpectAsync<SharpLinkException>(() => reader.MoveNextAsync().AsTask(),
+                e => e.Code == SharpLinkErrorCode.Unavailable);
+        else await ExpectAsync<OperationCanceledException>(() => reader.MoveNextAsync().AsTask(), _ => true);
+    });
+
+    [Test]
+    public Task EmitLeaseWaitsForReplacementReaderDisposalAfterCancellation()
+        => WithEmitView(async (view, _, client, _, ct) =>
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disposing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var exits = 0;
+        await client.ReplaceInterceptorsAsync([SharpLinkInterceptorRegistration.Around<object?, IAsyncEnumerable<object?>>(
+            (_, _, _) => ValueTask.FromResult(Replacement()))], outbound: true, cancellationToken: ct);
+        using var cancel = new CancellationTokenSource();
+        using var plan = view.CreatePlan(DynamicExecutionPolicy.EmitRequired, new SharpLinkEmitProvider());
+        var lifetime = ObserveEmitPlan(plan.BindMethod("ProductAsync"));
+        await using var reader = plan.BindMethod("EmptyAsync").InvokeServerStreamingAsync(cancellationToken: cancel.Token)
+            .GetAsyncEnumerator();
+        try
+        {
+            Check(await reader.MoveNextAsync() && reader.Current is 42, "Missing replacement output.");
+            var next = reader.MoveNextAsync().AsTask();
+            await entered.Task.WaitAsync(ct);
+            plan.Dispose();
+            await cancel.CancelAsync();
+            await ExpectAsync<OperationCanceledException>(() => next.WaitAsync(ct), _ => !ct.IsCancellationRequested);
+            await reader.DisposeAsync();
+            Check(!lifetime.Unloading.IsCompleted && !disposing.Task.IsCompleted,
+                "Logical cancellation released a still executing reader.");
+            resume.TrySetResult();
+            await disposing.Task.WaitAsync(ct);
+            Check(!lifetime.Unloading.IsCompleted, "The plan unloaded while DisposeAsync was blocked.");
+        }
+        finally
+        {
+            resume.TrySetResult();
+            release.TrySetResult();
+        }
+        await lifetime.Unloading.WaitAsync(ct);
+        await CollectEmitReferences(() => lifetime.Alive, ct);
+        Check(!lifetime.Alive && exits == 1, "Replacement cleanup retained or disposed the stream twice.");
+
+        async IAsyncEnumerable<object?> Replacement()
+        {
+            try
+            {
+                yield return 42;
+                entered.TrySetResult();
+                await resume.Task.WaitAsync(ct);
+                yield return 43;
+            }
+            finally
+            {
+                disposing.TrySetResult();
+                await release.Task.WaitAsync(ct);
+                Interlocked.Increment(ref exits);
+            }
         }
     });
 

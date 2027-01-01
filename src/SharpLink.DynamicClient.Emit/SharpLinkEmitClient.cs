@@ -72,11 +72,11 @@ public sealed class SharpLinkEmitClient : IDynamicExecution
     // Keep the captured native invocation (including DTO arguments and input
     // codecs) only while both the plan and its dormant reader are live. Dropping
     // an unused stream must not accumulate invocations on a long-lived plan.
-    private sealed record PendingOutput(IAsyncEnumerable<object?> Source, Codec Response, RpcMethodDescriptor Method);
+    private sealed record PendingOutput(IAsyncEnumerable<object?> Source, bool Array, bool Nullable);
     private readonly ConditionalWeakTable<OutputReader, PendingOutput> _pending = new();
 
-    // SingleReader transfers this handle to exactly one consumer. The inner
-    // iterator owns the active lease and detaches itself on every terminal path.
+    // SingleReader transfers this handle to exactly one consumer. The lease
+    // follows the native reader when it supports autonomous cleanup.
     private sealed class OutputReader(SharpLinkEmitClient owner) : IAsyncEnumerable<object?>, IAsyncEnumerator<object?>
     {
         private SharpLinkEmitClient? _owner = owner;
@@ -105,23 +105,34 @@ public sealed class SharpLinkEmitClient : IDynamicExecution
             return _active?.DisposeAsync() ?? default;
         }
 
-        private async IAsyncEnumerator<object?> Read()
+        // Keep acquisition out of the iterator state machine. After a native
+        // cancellation, a suspended reader needs only Current and the failure.
+        private IAsyncEnumerator<object?> Open(ref State? lease, out bool array, out bool nullable)
         {
             var client = _owner!;
             _owner = null;
+            var state = client.Current;
+            state.Retain();
+            lease = state;
+            if (!client._pending.Remove(this, out var call) ||
+                !ReferenceEquals(Volatile.Read(ref client._state), state))
+                throw new ObjectDisposedException(nameof(SharpLinkEmitClient));
+            (array, nullable) = (call.Array, call.Nullable);
+            var reader = call.Source.GetAsyncEnumerator(_token);
+            _token = default;
+            if (IStreamLifetime.TransferTo(reader, state)) lease = null;
+            return reader;
+        }
+
+        private async IAsyncEnumerator<object?> Read()
+        {
             State? lease = null;
             try
             {
-                // Dispose can race the transfer out of the pending table,
-                // including while another active call still holds the plan.
-                var state = client.Current;
-                state.Retain();
-                lease = state;
-                if (!client._pending.Remove(this, out var call) ||
-                    !ReferenceEquals(Volatile.Read(ref client._state), state))
-                    throw new ObjectDisposedException(nameof(SharpLinkEmitClient));
-                await foreach (var item in call.Source.WithCancellation(_token).ConfigureAwait(false))
-                    yield return Project(call.Response, call.Method, item);
+                var reader = Open(ref lease, out var array, out var nullable);
+                await using (reader.ConfigureAwait(false))
+                    while (await reader.MoveNextAsync().ConfigureAwait(false))
+                        yield return Project(array, nullable, reader.Current);
             }
             finally
             {
@@ -260,7 +271,8 @@ public sealed class SharpLinkEmitClient : IDynamicExecution
                 return null;
             }
             var response = At(state, schema.ResponseTypeIndex);
-            return Project(response, method, await Send(Transport(response)).ConfigureAwait(false));
+            return Project(response.ImmutableResponse is not null, method.ResponseNullable,
+                await Send(Transport(response)).ConfigureAwait(false));
 
             ValueTask<T> Send<T>(IRpcCodec<T> codec) => streams is null
                 ? channel.InvokeUnaryAsync(method, value, request, codec, metadata, token)
@@ -299,7 +311,7 @@ public sealed class SharpLinkEmitClient : IDynamicExecution
             ? channel.InvokeServerStreamingAsync(method, value, request, codec, metadata, token)
             : channel.InvokeDuplexStreamingAsync(method, value, request, codec, inputs, metadata, token);
         var reader = new OutputReader(this);
-        _pending.Add(reader, new(output, response, method));
+        _pending.Add(reader, new(output, response.ImmutableResponse is not null, method.ResponseNullable));
         // Dispose might have cleared the table before this insertion.
         if (!ReferenceEquals(Volatile.Read(ref _state), state))
         {
@@ -321,11 +333,11 @@ public sealed class SharpLinkEmitClient : IDynamicExecution
     private static IRpcCodec<object?> Transport(Codec response)
         => response.ImmutableResponse is { } immutable ? immutable : response;
 
-    private static object? Project(Codec response, RpcMethodDescriptor method, object? result)
+    private static object? Project(bool array, bool nullable, object? result)
     {
-        if (result is null && !method.ResponseNullable)
+        if (result is null && !nullable)
             throw RpcGeneratedCodecWire.DataLoss("Unexpected null result.");
-        return response.ImmutableResponse is null ? result : Codec.ArrayResponse.Project(result);
+        return array ? Codec.ArrayResponse.Project(result) : result;
     }
 
     /// <summary>Stops new calls. The last active reader or producer releases the collectible context.</summary>

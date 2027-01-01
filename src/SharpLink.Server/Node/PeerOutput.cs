@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
+using SharpLink.Client;
 
 namespace SharpLink;
 
@@ -24,10 +25,11 @@ internal sealed class PeerOutput<T>(Func<IOutputLifetime, IAsyncEnumerable<T>> c
         return new Reader(create, cancellationToken);
     }
 
-    private sealed class Reader : IAsyncEnumerator<T>, IOutputLifetime
+    private sealed class Reader : IAsyncEnumerator<T>, IOutputLifetime, IPhysicalOutput
     {
         private readonly Lock _gate = new();
-        private readonly IAsyncEnumerator<T> _source;
+        private IAsyncEnumerator<T>? _source;
+        private Action? _onReleased;
         private Task? _release;
         private InterceptorBudget? _budget;
         private bool _moving, _finished;
@@ -36,6 +38,8 @@ internal sealed class PeerOutput<T>(Func<IOutputLifetime, IAsyncEnumerable<T>> c
 
         internal Reader(Func<IOutputLifetime, IAsyncEnumerable<T>> create, CancellationToken token)
             => _source = create(this).GetAsyncEnumerator(token);
+
+        void IPhysicalOutput.OnReleased(Action release) => _onReleased = release;
 
         public CancellationTokenRegistration ObserveBudget(InterceptorBudget budget)
         {
@@ -67,7 +71,7 @@ internal sealed class PeerOutput<T>(Func<IOutputLifetime, IAsyncEnumerable<T>> c
             bool yielded = false;
             try
             {
-                if (!await _source.MoveNextAsync().ConfigureAwait(false)) return false;
+                if (!await _source!.MoveNextAsync().ConfigureAwait(false)) return false;
                 Current = _source.Current;
                 yielded = true;
                 return true;
@@ -80,10 +84,35 @@ internal sealed class PeerOutput<T>(Func<IOutputLifetime, IAsyncEnumerable<T>> c
                     _finished = !yielded;
                     if (yielded && Failure != null) _release ??= Task.Run(ReleaseAsync);
                 }
+                if (!yielded) Finish();
             }
         }
 
-        private async Task ReleaseAsync() => await _source.DisposeAsync().ConfigureAwait(false);
+        private async Task ReleaseAsync()
+        {
+            try { await _source!.DisposeAsync().ConfigureAwait(false); }
+            finally { Finish(); }
+        }
+
+        // Either the last MoveNext or the serialized Dispose owns this exit.
+        // Keep Current and the terminal error available to a paused consumer,
+        // but drop the iterator that captured request arguments and codecs.
+        private void Finish()
+        {
+            _source = null;
+            var release = _onReleased;
+            _onReleased = null;
+            if (release == null) return;
+            if (_budget?.Pending is { IsCompleted: false } pending)
+                _ = ReleaseAfterAsync(pending, release);
+            else release();
+        }
+
+        private static async Task ReleaseAfterAsync(Task pending, Action release)
+        {
+            await pending.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            release();
+        }
 
         public ValueTask DisposeAsync()
         {
