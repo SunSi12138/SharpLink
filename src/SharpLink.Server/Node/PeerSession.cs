@@ -290,7 +290,7 @@ public sealed partial class PeerSession : IPeerSession
     {
         try
         {
-            await _writer.Send(new(PeerOp.GoAway, Remote, 0, PeerFrame.Encode(w => w.Write(boundary)))).ConfigureAwait(false);
+            await _writer.SendControl(new(PeerOp.GoAway, Remote, 0, PeerFrame.Encode(w => w.Write(boundary)))).ConfigureAwait(false);
             // The reader keeps dispatching replies while both endpoints drain.
             // A stalled approval or an unanswered control must not hold the
             // transport forever. Late user code still owns its node lease.
@@ -301,7 +301,7 @@ public sealed partial class PeerSession : IPeerSession
             // An accepted proposal between phases has no active query. It
             // cannot acquire new grants during drain or report a clean close.
             if (Volatile.Read(ref _coordination) != null || _closed.IsCancellationRequested) return false;
-            await _writer.Send(new(PeerOp.Drained, Remote, 0, [])).ConfigureAwait(false);
+            await _writer.SendControl(new(PeerOp.Drained, Remote, 0, [])).ConfigureAwait(false);
             await _remoteDrain.Task.WaitAsync(_node.Limits.HandshakeTimeout, _node.Clock).ConfigureAwait(false);
             return true;
         }
@@ -367,7 +367,7 @@ public sealed partial class PeerSession : IPeerSession
             switch (frame.Kind)
             {
                 case PeerOp.Bind when !local:
-                    _ = ReplyToBindAsync(frame);
+                    _ = ReplyToInputAsync(frame);
                     break;
                 case PeerOp.BindAck when local:
                     CompleteControl(false, frame.Id, frame.Body);
@@ -424,7 +424,8 @@ public sealed partial class PeerSession : IPeerSession
                     if (_peerBoundary == null || !_remoteDrain.TrySetResult()) throw PeerFrame.Protocol();
                     break;
                 case PeerOp.Ping when !local:
-                    ControlSend(new(PeerOp.Pong, Remote, frame.Id, frame.Body));
+                    if (frame.Body.Length <= sizeof(long)) ControlSend(new(PeerOp.Pong, Remote, frame.Id, frame.Body));
+                    else _ = ReplyToInputAsync(frame);
                     break;
                 case PeerOp.Pong when local: break;
                 default: throw PeerFrame.Protocol();
@@ -432,26 +433,55 @@ public sealed partial class PeerSession : IPeerSession
         }
     }
 
-    private async Task ReplyToBindAsync(PeerFrame request)
+    // Never wait on the reader. A delayed Bind retains its incoming view
+    // (or Ping its challenge) against the receive budget, not a second
+    // queue of encoded replies outside the writer's byte accounting.
+    private async Task ReplyToInputAsync(PeerFrame request)
     {
         using var control = BeginControl();
-        try { await _writer.Send(CreateBindingResponse(request)).ConfigureAwait(false); }
+        int retained = request.Body.Length;
+        try
+        {
+            var total = Interlocked.Add(ref _buffered, retained);
+            Task flush;
+            try
+            {
+                if (total > _node.Limits.ReceiveBytes) throw PeerWriter.Capacity();
+                flush = QueueInputReply(request);
+            }
+            catch (SharpLinkException error) when (request.Kind == PeerOp.Bind)
+            {
+                Interlocked.Add(ref _buffered, -retained);
+                retained = 0;
+                flush = _writer.SendError(Remote, request.Id, error, kind: PeerOp.BindAck);
+            }
+            request = default;
+            await flush.ConfigureAwait(false);
+        }
         catch (Exception) { Abort(); }
+        finally { if (retained != 0) Interlocked.Add(ref _buffered, -retained); }
+    }
+
+    private Task QueueInputReply(PeerFrame request)
+    {
+        if (request.Kind == PeerOp.Ping)
+            return _writer.SendWhenReady(PeerOp.Pong, Remote, request.Id, request.Body.Length, () => request.Body);
+        var count = BinaryPrimitives.ReadInt32LittleEndian(request.Body.AsSpan(24));
+        if (count < 1 || count > _node.Limits.MaxRoutes || 16L * count > request.Body.Length - 28)
+            throw PeerFrame.Protocol();
+        return _writer.SendWhenReady(PeerOp.BindAck, Remote, request.Id, 8 + 24 * count,
+            () => CreateBindingResponse(request).Body);
     }
 
     private void ControlSend(PeerFrame frame)
     {
-        try
-        {
-            var pending = _writer.Send(frame);
-            if (!pending.IsCompletedSuccessfully) _ = Observe(pending);
-        }
+        try { _ = ObserveControlAsync(_writer.SendControl(frame)); }
         catch { Abort(); }
+    }
 
-        async Task Observe(Task pending)
-        {
-            try { await pending.ConfigureAwait(false); } catch { Abort(); }
-        }
+    private async Task ObserveControlAsync(Task pending)
+    {
+        try { await pending.ConfigureAwait(false); } catch { Abort(); }
     }
 
     private void CompleteControl(bool query, long id, byte[] value, ushort operation = 0)
@@ -491,7 +521,7 @@ public sealed partial class PeerSession : IPeerSession
     internal Task<byte[]> QueryAsync(ushort op, byte[] payload, CancellationToken token)
         => ExchangeAsync(true, Envelope(op, payload), token);
 
-    private static byte[] Envelope(ushort op, byte[] payload) => PeerFrame.Encode(w =>
+    internal static byte[] Envelope(ushort op, byte[] payload) => PeerFrame.Encode(w =>
     {
         w.Write(op);
         w.Write(payload.Length);
@@ -505,7 +535,7 @@ public sealed partial class PeerSession : IPeerSession
         {
             var error = new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
                 SharpLinkErrorDetails.ResourceExhausted.PerConnectionCallCapacity, "Concurrent control capacity exhausted.");
-            await _writer.Send(new(PeerOp.Control, Remote, id, Envelope(operation, PeerFrame.Result(error))))
+            await _writer.SendError(Remote, id, error, kind: PeerOp.Control, operation: operation)
                 .ConfigureAwait(false);
         }
         catch (Exception) { Abort(); }
@@ -532,7 +562,7 @@ public sealed partial class PeerSession : IPeerSession
         {
             try
             {
-                byte[] response;
+                Task flush;
                 try
                 {
                     if (!IsActive) throw Unavailable();
@@ -544,12 +574,13 @@ public sealed partial class PeerSession : IPeerSession
                         10 or 11 or 12 => await CoordinateAsync(op, data).ConfigureAwait(false),
                         _ => throw PeerFrame.Protocol()
                     };
-                    response = PeerFrame.Result(null, payload);
-                    if (response.Length > _maxPayload - 6 || op == 8 && response.Length - 8 > _node.Limits.MaxSchemaListBytes)
-                        response = PeerFrame.Result(new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Schema too large."));
+                    flush = QueueQueryReply(frame.Id, op, payload);
                 }
-                catch (Exception error) { response = PeerFrame.Result(error); }
-                await _writer.Send(new(PeerOp.Control, Remote, frame.Id, Envelope(op, response))).ConfigureAwait(false);
+                catch (Exception error)
+                {
+                    flush = _writer.SendError(Remote, frame.Id, error, kind: PeerOp.Control, operation: op);
+                }
+                await flush.ConfigureAwait(false);
             }
             catch (Exception) { Abort(); }
             finally
@@ -558,6 +589,31 @@ public sealed partial class PeerSession : IPeerSession
                 control.Dispose();
             }
         });
+    }
+
+    private Task QueueQueryReply(long id, ushort op, byte[] payload)
+    {
+        // Six bytes of control envelope and eight bytes of result status.
+        if (payload.Length > _writer.MaxBodySize(PeerOp.Control) - 14) throw PeerWriter.Capacity();
+        if (op == 8 && payload.Length > _node.Limits.MaxSchemaListBytes)
+            throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Schema too large.");
+        // Discovery can report overload without retaining a large encoded
+        // snapshot. Stateful operations must acknowledge the applied result.
+        if (op is 8 or 9)
+            return _writer.Send(new(PeerOp.Control, Remote, id, Envelope(op, PeerFrame.Result(null, payload))));
+        if (op == 6)
+        {
+            var revision = BinaryPrimitives.ReadInt64LittleEndian(payload);
+            return _writer.SendWhenReady(PeerOp.Control, Remote, id, 22,
+                () => Envelope(op, PeerFrame.Result(null, PeerFrame.Encode(w => w.Write(revision)))));
+        }
+        if (op == 10)
+        {
+            var target = Volatile.Read(ref _coordination)?.Local ?? throw Unavailable();
+            return _writer.SendWhenReady(PeerOp.Control, Remote, id, 14 + payload.Length,
+                () => Envelope(op, PeerFrame.Result(null, target.Encode())));
+        }
+        return _writer.SendWhenReady(PeerOp.Control, Remote, id, 14, () => Envelope(op, PeerFrame.Result(null)));
     }
 
     private PeerFrame CreateBindingResponse(PeerFrame frame, bool negotiating = false)
@@ -596,11 +652,14 @@ public sealed partial class PeerSession : IPeerSession
             }
             if (denied.Count == count || (negotiating || !hash.IsEmpty) && denied.Count > 0)
                 throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Method access denied.");
+            // A denied method still has a slot in the reply. A successful
+            // BindAck must fit before we allocate or recycle any routes.
+            if (24L * count + 8 > _writer.MaxBodySize(PeerOp.BindAck)) throw PeerWriter.Capacity();
             return _node.GrantRoutes(this, service, revision, () =>
             {
                 lock (_bindings)
                 {
-                    if (Routes.Count + count - denied.Count > _node.Limits.MaxRoutes || 24L * count + 8 > _maxPayload ||
+                    if (Routes.Count + count - denied.Count > _node.Limits.MaxRoutes ||
                         _lastSlot + (uint)Math.Max(0, count - Reusable.Count) > 0xFFFFFF)
                         throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Route capacity exhausted.");
                     var reply = PeerFrame.Encode(writer =>
@@ -718,16 +777,12 @@ public sealed partial class PeerSession : IPeerSession
         }
     }
 
-    private Task ReleaseAsync(BoundRoutes bound) => _writer.Send(ReleaseFrame(bound));
-
-    private PeerFrame ReleaseFrame(BoundRoutes bound)
-    {
-        var release = PeerFrame.Encode(writer =>
-        {
-            foreach (var route in bound.Routes.Values) writer.Write(route);
-        });
-        return new(PeerOp.Release, _origin, 0, release);
-    }
+    private Task ReleaseAsync(BoundRoutes bound) =>
+        _writer.SendWhenReady(PeerOp.Release, _origin, 0, checked(8 * bound.Routes.Count),
+            () => PeerFrame.Encode(writer =>
+            {
+                foreach (var route in bound.Routes.Values) writer.Write(route);
+            }));
 
     private void RetireBinding(BoundRoutes binding)
     {
@@ -741,7 +796,8 @@ public sealed partial class PeerSession : IPeerSession
                 binding.Retired = true;
                 // Enqueue Release before another Bind can reuse this cache key.
                 // A forwarded retirement may leave the peer's own routes live.
-                ControlSend(ReleaseFrame(binding));
+                try { _ = ObserveControlAsync(ReleaseAsync(binding)); }
+                catch { Abort(); }
                 break;
             }
         }

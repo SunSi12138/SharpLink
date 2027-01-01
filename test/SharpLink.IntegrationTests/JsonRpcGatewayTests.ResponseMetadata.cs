@@ -22,6 +22,31 @@ public sealed partial class JsonRpcGatewayTests
         """{"code":-32004,"message":"ResourceExhausted","data":{"code":"ResourceExhausted","detailCode":0}}""";
 
     [Test]
+    public async Task NativePeerFreezesResponseMetadataAndDoesNotExposeAWriterToOneWay()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var pipe = "n5-meta-" + Guid.NewGuid().ToString("N");
+        await using var server = SharpLinkNode.CreateBuilder().ListenPipe("api", pipe).AllowAnonymous("api").Build();
+        var service = new MetadataService();
+        await using var registered = await server.CreateServiceAsync<IJsonResponseMetadata>(service, Expose.On("api"), ct);
+        await using var client = SharpLinkNode.CreateBuilder().DialPipe("peer", pipe).AllowAnonymous("peer").Build();
+        await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
+        var peer = await client.ConnectAsync("peer", ct);
+        var proxy = peer.GetProxy<IJsonResponseMetadata>();
+        // The service sets empty metadata before the non-empty value and
+        // rejects writes for the opposite response shape.
+        Check(await proxy.ReadAsync().AsTask().WaitAsync(ct) == 42);
+        await proxy.AckAsync().AsTask().WaitAsync(ct);
+        ExpectRejectedWrite(() => service.Retained.SetResponseHeaders(service.Private));
+        await using var stream = proxy.ItemsAsync().GetAsyncEnumerator(ct);
+        Check(await stream.MoveNextAsync() && stream.Current == 42 && !await stream.MoveNextAsync());
+        await proxy.NotifyAsync().AsTask().WaitAsync(ct);
+        while (!Volatile.Read(ref service.Notified)) await Task.Delay(1, ct);
+        Check(peer.IsActive);
+    }
+
+    [Test]
     [Arguments(false)]
     [Arguments(true)]
     public async Task RegisteredResponseMetadataValidatesUnaryHeadersLocally(bool oversized)

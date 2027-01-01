@@ -184,12 +184,37 @@ public sealed partial class PeerSession
         return _node.SendPolicy(response);
     }
 
+    private static bool MayCompress(int length,
+        [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] CompressionSendPolicySnapshot? policy)
+        => policy is { Enabled: true } && length >= policy.MinimumPayloadBytes && length > 5;
+
+    // Encoding precedes admission to the send queue. Give a provider the
+    // remaining logical budget, then refresh it again before submission.
+    private ReadOnlyMemory<byte> EncodeRequest(ReadOnlyMemory<byte> bytes, CompressionSendPolicySnapshot policy,
+        RpcDeadline deadline, CancellationToken caller)
+    {
+        caller.ThrowIfCancellationRequested();
+        var remaining = deadline.GetRemaining(_node.Clock);
+        if (remaining <= TimeSpan.Zero) throw Deadline();
+        using var budget = new DeadlineCancellation(remaining, _node.Clock, caller, _closed.Token);
+        try
+        {
+            budget.Token.ThrowIfCancellationRequested();
+            var encoded = EncodeBusiness(bytes, false, policy, budget.Token);
+            budget.Token.ThrowIfCancellationRequested();
+            return encoded;
+        }
+        catch (OperationCanceledException) when (budget.TimedOut) { throw Deadline(); }
+        catch (OperationCanceledException) when (caller.IsCancellationRequested) { throw new OperationCanceledException(caller); }
+        catch (OperationCanceledException) when (_closed.IsCancellationRequested) { throw Unavailable(); }
+    }
+
     private ReadOnlyMemory<byte> EncodeBusiness(ReadOnlyMemory<byte> bytes, bool response, CompressionSendPolicySnapshot? policy,
         CancellationToken token)
     {
         if (bytes.Length > _maxPayload) throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Business payload too large.");
         if (_compression is not { } compression) return bytes;
-        if (policy is { Enabled: true } && bytes.Length >= policy.MinimumPayloadBytes && bytes.Length > 5)
+        if (MayCompress(bytes.Length, policy))
         {
             var writer = _node.RuntimeContext.Buffers.Rent(bytes.Length);
             try

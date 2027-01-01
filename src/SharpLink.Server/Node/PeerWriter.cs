@@ -44,9 +44,28 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
         }
     }
 
+    // Pending progress messages carry a recipe and no encoded output. Only
+    // the single writer invokes it, outside the lock, after reserving Size.
+    private sealed class Deferred(int size, Func<byte[]> encode)
+        : TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+    {
+        internal readonly int Size = size;
+        internal readonly Func<byte[]> Encode = encode;
+    }
+
     private sealed record Work(PeerFrame Frame, TaskCompletionSource Completion, long Started, CancellationToken Withdraw,
         RpcDeadline? Deadline, RouteSelection? Selection, NodeTelemetry.Scope? Attempt, IRequestSubmission? Submission)
     {
+        internal int Size => Completion is Deferred pending ? pending.Size : Frame.Size;
+
+        internal PeerFrame Materialize()
+        {
+            if (Completion is not Deferred pending) return Frame;
+            var message = Frame with { Body = pending.Encode() };
+            if (message.Size > pending.Size) throw Capacity();
+            return message;
+        }
+
         internal void Fail(Exception error)
         {
             Frame.Tail?.Dispose();
@@ -56,6 +75,11 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
         }
     }
     private readonly Queue<Work>[] _lanes = [new(), new(), new(), new()];
+    // Bound metadata independently in each direction of progress. A peer
+    // flooding rejected requests cannot consume the control waiters too.
+    internal const int MaxProgressWaitersPerLane = 1024;
+    private Queue<Work>[]? _waiting;
+    private int _waitingBurst;
     private readonly SemaphoreSlim _ready = new(0, 1);
     private readonly Lock _gate = new();
     private readonly long[] _served = new long[4];
@@ -63,10 +87,83 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
     internal int ResidentBytes { get { lock (_gate) return _bytes; } }
     private bool _closed;
 
+    private int Limit(int lane) => limits.SendBytes - (lane == 0 ? 0 :
+        limits.ControlReserve + (lane == 1 ? 0 : limits.ResponseReserve));
+
+    // The negotiated maximum describes the body. The writer charges the
+    // entire frame, including its header, to the locally derived lane.
+    internal int MaxBodySize(PeerOp kind)
+    {
+        var empty = new PeerFrame(kind, 0, 0, []);
+        return Math.Min(maxPayload, Limit(empty.Lane) - empty.Size);
+    }
+
+    internal static SharpLinkException Capacity() => new(SharpLinkErrorCode.ResourceExhausted,
+        SharpLinkErrorDetails.ResourceExhausted.SendQueueCapacity, "Frame exceeds available send capacity.");
+
     internal Task Send(PeerFrame frame, CancellationToken withdraw = default, RpcDeadline? deadline = null,
         RouteSelection? selection = null, NodeTelemetry.Scope? attempt = null, IRequestSubmission? submission = null)
     {
         return Enqueue(frame, withdraw, deadline, selection, attempt, submission, null);
+    }
+
+    internal Task SendWhenReady(PeerOp kind, byte origin, long id, int bodySize, Func<byte[]> encode,
+        CancellationToken withdraw = default)
+    {
+        var header = new PeerFrame(kind, origin, id, []);
+        if (header.Lane > 1) throw new ArgumentException("Only controls and replies may wait.", nameof(kind));
+        if (bodySize < 0 || bodySize > MaxBodySize(kind)) throw Capacity();
+        return Enqueue(header, withdraw, null, null, null, null, null, new Deferred(header.Size + bodySize, encode));
+    }
+
+    internal Task SendControl(PeerFrame frame, CancellationToken withdraw = default)
+    {
+        if (frame.Kind is not (PeerOp.Cancel or PeerOp.Credit or PeerOp.GoAway or PeerOp.Drained or
+            PeerOp.Invalidate or PeerOp.Pong) || frame.Tail != null || frame.Body.Length > sizeof(long))
+            throw new ArgumentException("Expected a fixed-size control.", nameof(frame));
+        return Enqueue(frame, withdraw, null, null, null, null, null, canDefer: true);
+    }
+
+    internal Task SendError(byte origin, long id, Exception error, bool admission = false,
+        PeerOp kind = PeerOp.Response, ushort operation = 0)
+    {
+        if (kind is not (PeerOp.Response or PeerOp.BindAck or PeerOp.Control))
+            throw new ArgumentException("Expected a result message.", nameof(kind));
+        var status = admission ? PeerFrame.AdmissionResult(error) : PeerFrame.Result(error);
+        if (kind == PeerOp.Control) status = PeerSession.Envelope(operation, status);
+        return Enqueue(new(kind, origin, id, status), default, null, null, null, null, null, canDefer: true);
+    }
+
+    // Retain only the protocol fields, never an exception, buffer or lease.
+    private static Deferred DelayFixed(PeerFrame frame)
+    {
+        if (frame.Kind is PeerOp.Response or PeerOp.BindAck or PeerOp.Control)
+        {
+            bool query = frame.Kind == PeerOp.Control;
+            ushort operation = query ? BinaryPrimitives.ReadUInt16LittleEndian(frame.Body) : (ushort)0;
+            var result = frame.Body.AsSpan(query ? 6 : 0);
+            var status = (SharpLinkErrorCode)BinaryPrimitives.ReadInt32LittleEndian(result);
+            var detail = BinaryPrimitives.ReadUInt16LittleEndian(result[4..]);
+            var refusal = PeerFrame.IsAdmissionRefusal(result);
+            return new(frame.Size, () =>
+            {
+                var failure = new SharpLinkException(status, detail, "Request rejected.");
+                if (query) return PeerSession.Envelope(operation, PeerFrame.Result(failure));
+                return refusal ? PeerFrame.AdmissionResult(failure) : PeerFrame.Result(failure);
+            });
+        }
+        if (frame.Body.Length == 0) return new(frame.Size, static () => []);
+        int length = frame.Body.Length;
+        Span<byte> field = stackalloc byte[sizeof(long)];
+        field.Clear();
+        frame.Body.CopyTo(field);
+        var value = BinaryPrimitives.ReadInt64LittleEndian(field);
+        return new(frame.Size, () =>
+        {
+            Span<byte> bytes = stackalloc byte[sizeof(long)];
+            BinaryPrimitives.WriteInt64LittleEndian(bytes, value);
+            return bytes[..length].ToArray();
+        });
     }
 
     internal void SendItem(PeerFrame frame, ItemWindow window)
@@ -76,24 +173,41 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
     }
 
     private Task Enqueue(PeerFrame frame, CancellationToken withdraw, RpcDeadline? deadline, RouteSelection? selection,
-        NodeTelemetry.Scope? attempt, IRequestSubmission? submission, ItemWindow? window)
+        NodeTelemetry.Scope? attempt, IRequestSubmission? submission, ItemWindow? window, Deferred? deferred = null,
+        bool canDefer = false)
     {
         bool wake;
         Work work;
         lock (_gate)
         {
             if (_closed) throw PeerSession.Unavailable();
-            var available = limits.SendBytes - _bytes - (frame.Lane == 0 ? 0 :
-                limits.ControlReserve + (frame.Lane == 1 ? 0 : limits.ResponseReserve));
-            if (frame.BodySize > maxPayload || frame.Size > available)
-                throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted,
-                    SharpLinkErrorDetails.ResourceExhausted.SendQueueCapacity, "Frame exceeds available send capacity.");
-            work = new Work(frame, window ?? new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
-                NodeTelemetry.Queued(), withdraw, deadline, selection, attempt, submission);
+            int lane = frame.Lane;
+            int size = deferred?.Size ?? frame.Size;
+            if (frame.BodySize > maxPayload || size > Limit(lane)) throw Capacity();
+            var wait = size > Limit(lane) - _bytes || _waiting != null;
+            if (wait)
+            {
+                if (deferred == null && !canDefer) throw Capacity();
+                _waiting ??= [new(), new()];
+                if (_waiting[lane].Count >= MaxProgressWaitersPerLane) throw Capacity();
+                deferred ??= DelayFixed(frame);
+                frame = frame with { Body = [] };
+            }
+            TaskCompletionSource completion = (TaskCompletionSource?)deferred ?? window ??
+                new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            work = new Work(frame, completion, NodeTelemetry.Queued(), withdraw, deadline, selection, attempt, submission);
+            if (wait)
+            {
+                // At least one admitted write owns the pump whenever a
+                // waiter exists. Its release will retry admission.
+                _waiting![lane].Enqueue(work);
+                AdmitWaiting();
+                return completion.Task;
+            }
             frame.Tail?.Retain();
             window?.AddItem();
-            _bytes += frame.Size;
-            _lanes[frame.Lane].Enqueue(work);
+            _bytes += size;
+            _lanes[lane].Enqueue(work);
             // Only an idle pump needs a wakeup. The in-flight turn remains
             // counted until its physical completion or withdrawal.
             wake = ++_pending == 1;
@@ -102,6 +216,30 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
         // append to this turn without competing with the semaphore wakeup.
         if (wake) _ready.Release();
         return work.Completion.Task;
+    }
+
+    // Called under _gate. Accumulate room for the next eligible head so
+    // a stream of smaller messages cannot postpone a large reply forever.
+    private void AdmitWaiting()
+    {
+        while (_waiting != null)
+        {
+            bool control = _waiting[0].Count > 0;
+            bool reply = _waiting[1].Count > 0;
+            if (!control && !reply)
+            {
+                _waiting = null;
+                _waitingBurst = 0;
+                return;
+            }
+            int lane = control && (!reply || _waitingBurst < 16) ? 0 : 1;
+            var next = _waiting[lane].Peek();
+            if (next.Size > Limit(lane) - _bytes) return;
+            _waitingBurst = lane == 0 && reply ? _waitingBurst + 1 : 0;
+            _bytes += next.Size;
+            ++_pending;
+            _lanes[lane].Enqueue(_waiting[lane].Dequeue());
+        }
     }
 
     // A cancelled logical control/credit wait can leave a physical write
@@ -130,7 +268,7 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
     {
         if (_burst < 16 && _lanes[0].Count > 0)
         {
-            if (_lanes[0].Peek().Frame.Size > room) return null;
+            if (_lanes[0].Peek().Size > room) return null;
             ++_burst;
             return _lanes[0].Dequeue();
         }
@@ -144,7 +282,7 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
                 selected = lane;
         }
         // Preserve both the lane cursor and control burst across a batch boundary.
-        if (_lanes[selected].Peek().Frame.Size > room) return null;
+        if (_lanes[selected].Peek().Size > room) return null;
         _burst = 0;
         if (selected == 0) return _lanes[0].Dequeue();
         for (int lane = 1; lane <= 3; lane++)
@@ -192,12 +330,15 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
         return true;
     }
 
-    private bool Release(int count, int bytes)
+    private bool Release(int count, int bytes, bool failed = false)
     {
         lock (_gate)
         {
             _bytes -= bytes;
-            return (_pending -= count) == 0;
+            _pending -= count;
+            if (failed) _closed = true;
+            else if (_waiting != null) AdmitWaiting();
+            return _pending == 0;
         }
     }
 
@@ -235,18 +376,19 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
                         // individual submission. Never invoke them under _gate.
                         if (!Prepare(current))
                         {
-                            idle = Release(1, current.Frame.Size);
+                            idle = Release(1, current.Size);
                             current = null;
                             break;
                         }
+                        var frame = current.Materialize();
                         var work = current;
                         current = null;
                         batch[count++] = work;
-                        bytes += work.Frame.Size;
-                        if (work.Frame.Lane != 0) _served[work.Frame.Lane] += work.Frame.Size;
+                        bytes += work.Size;
+                        if (frame.Lane != 0) _served[frame.Lane] += frame.Size;
                         work.Attempt?.Submitted();
-                        work.Frame.WritePrefix(output);
-                        if (work.Frame.Tail != null) break;
+                        frame.WritePrefix(output);
+                        if (frame.Tail != null) break;
                     } while (more && count < BatchFrames && bytes < BatchBytes && !token.IsCancellationRequested);
 
                     if (count == 0) continue;
@@ -271,7 +413,7 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
                     // The entry under validation never reached the pipe.
                     if (current != null)
                     {
-                        Release(1, current.Frame.Size);
+                        Release(1, current.Size, failed: true);
                         current.Fail(new RpcDeliveryException(false, error));
                     }
                     failure = error;
@@ -281,7 +423,7 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
                 {
                     // Hold every byte reservation until the one physical flush
                     // settles. Any prefix may have reached the remote endpoint.
-                    if (count > 0) idle = Release(count, bytes);
+                    if (count > 0) idle = Release(count, bytes, failure != null);
                     for (int i = 0; i < count; ++i)
                     {
                         var submitted = batch[i];
@@ -306,9 +448,15 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
                     while (queue.TryDequeue(out var discarded))
                     {
                         --_pending;
-                        _bytes -= discarded.Frame.Size;
+                        _bytes -= discarded.Size;
                         discarded.Fail(new RpcDeliveryException(false));
                     }
+                if (_waiting != null)
+                {
+                    foreach (var queue in _waiting)
+                        while (queue.TryDequeue(out var waiter)) waiter.Fail(new RpcDeliveryException(false));
+                    _waiting = null;
+                }
             }
         }
     }

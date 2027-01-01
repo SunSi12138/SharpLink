@@ -1,5 +1,12 @@
 namespace SharpLink;
 
+// Framework-only callbacks publish terminal state without waiting for user
+// cancellation handlers. They must never run application code or block.
+internal interface ICallCancellationObserver
+{
+    void OnCancellation(DeadlineCancellation reason);
+}
+
 // Never link a user-visible token directly to a timer or a caller's token.
 // CancelAsync publishes cancellation synchronously, then invokes registrations
 // off the timer/caller thread. Only a cancellation with callbacks needs a task.
@@ -11,6 +18,7 @@ internal sealed class DeadlineCancellation : IDisposable
     private readonly ITimer? _timer;
     private readonly CancellationTokenRegistration _callerRegistration, _closedRegistration;
     private readonly CancellationToken _caller;
+    private readonly ICallCancellationObserver? _observer;
     private readonly CancellationTokenSource? _wait;
 
     private readonly CancellationTokenSource _source = new();
@@ -21,9 +29,10 @@ internal sealed class DeadlineCancellation : IDisposable
     internal CancellationToken WaitToken => (_wait ?? _source).Token;
 
     internal DeadlineCancellation(TimeSpan remaining, TimeProvider clock, CancellationToken caller,
-        CancellationToken closed = default, bool separateWait = false)
+        CancellationToken closed = default, bool separateWait = false, ICallCancellationObserver? observer = null)
     {
         _caller = caller;
+        _observer = observer;
         // Interceptors can register a blocking callback after WaitAsync has
         // started. Keep that waiter's token private to the framework.
         if (separateWait) _wait = new();
@@ -41,6 +50,7 @@ internal sealed class DeadlineCancellation : IDisposable
     {
         if (Interlocked.CompareExchange(ref _state, cause, 0) != 0) return;
         var callbacks = _source.CancelAsync();
+        _observer?.OnCancellation(this);
         _wait?.Cancel();
         if (callbacks.IsCompletedSuccessfully) CompleteCallbacks();
         else _ = ObserveAsync(callbacks);

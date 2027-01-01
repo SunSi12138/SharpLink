@@ -78,7 +78,7 @@ public sealed partial class JsonRpcBridgeDispatcher
 
             private async Task ProduceAsync(CancellationToken token)
             {
-                using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, _finished.Token);
+                using var linked = new DeadlineCancellation(Timeout.InfiniteTimeSpan, TimeProvider.System, token, _finished.Token);
                 try
                 {
                     // The peer can accept while the opening write is still flushing.
@@ -96,7 +96,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                 var field = _method.Streams!.Single(f => f.Slot == streamId - 1);
                 var producer = _slots[field.Name];
                 if (Interlocked.Exchange(ref producer.Claimed, 1) != 0) throw Invalid();
-                using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, producer.Stop.Token);
+                using var linked = new DeadlineCancellation(Timeout.InfiniteTimeSpan, TimeProvider.System, cancellationToken, producer.Stop.Token);
                 var token = linked.Token;
                 try
                 {

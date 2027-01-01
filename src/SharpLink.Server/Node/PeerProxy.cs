@@ -41,7 +41,7 @@ public sealed partial class PeerEndpoint : IPeerEndpoint
     public string? TenantId { get; }
     /// <summary>Gets the scope required for selection.</summary>
     public string? RequiredScope { get; }
-    internal PeerSession[] Snapshot() => _node.Snapshot().Where(s => s.PeerId == PeerId &&
+    internal PeerSession[] Snapshot() => _node.Snapshot().Where(s => s.CanInvoke && s.PeerId == PeerId &&
         s.Authentication?.TenantId == TenantId && (RequiredScope == null || s.Authentication?.HasScope(RequiredScope) == true)).ToArray();
 
     /// <summary>Selects an eligible session if available.</summary>
@@ -120,7 +120,9 @@ public sealed partial class PeerSession
         SharpLinkMetadata? metadata, RpcDeadline deadline, CancellationToken token, NodeTelemetry.Scope? attempt)
     {
         var policy = CapturePolicy(false);
-        var encoded = EncodeBusiness(request.Body, false, policy, token);
+        var encoded = MayCompress(request.Body.Length, policy)
+            ? EncodeRequest(request.Body, policy, deadline, token)
+            : EncodeBusiness(request.Body, false, policy, token);
         var remaining = deadline.GetRemaining(_node.Clock);
         if (remaining == TimeSpan.Zero) throw Deadline();
         if (!routes.Binding.Routes.TryGetValue(method.MethodId, out var route))
@@ -264,8 +266,7 @@ public sealed partial class PeerSession
             retry?.Observe(bytes);
             if (!flush.IsCompletedSuccessfully) await flush.WaitAsync(call.Token).ConfigureAwait(false);
             completed = true;
-            var response = PeerFrame.ReadResult(bytes, out var headers);
-            metadata?.Observation?.RecordHeaders(headers);
+            var response = PeerFrame.ReadResult(bytes, out _, metadata?.Observation);
             return DecodeBusiness(response, call.Token);
         }
         catch (Exception error)
@@ -310,11 +311,10 @@ public sealed partial class PeerSession
                         using var cancellation = call.ObserveResultCancellation();
                         var result = await call.Result.Task.ConfigureAwait(false);
                         completed = true;
-                        var tail = PeerFrame.ReadResult(result, out var trailers);
+                        var tail = PeerFrame.ReadResult(result, out _, metadata?.Observation, trailers: true);
                         call.ValidateOutputEnd();
                         using var decoded = DecodeBusiness(tail, call.Token);
                         if (!decoded.Bytes.IsEmpty) throw PeerFrame.Protocol();
-                        metadata?.Observation?.RecordTrailers(trailers);
                         break;
                     }
                 }

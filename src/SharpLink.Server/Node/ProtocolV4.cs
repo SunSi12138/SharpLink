@@ -268,11 +268,14 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
         });
     }
 
-    internal static ReadOnlyMemory<byte> ReadResult(byte[] result, out SharpLinkMetadata? metadata)
+    internal static ReadOnlyMemory<byte> ReadResult(byte[] result, out SharpLinkMetadata? metadata,
+        SharpLinkInvocationObservation? observation = null, bool trailers = false)
     {
         if (result.Length >= 8 && BinaryPrimitives.ReadUInt64LittleEndian(result) == 0)
         {
             metadata = null;
+            if (trailers) observation?.RecordTrailers(null);
+            else observation?.RecordHeaders(null);
             return result.AsMemory(8);
         }
         using var reader = Decode(result);
@@ -280,6 +283,10 @@ internal readonly record struct PeerFrame(PeerOp Kind, byte Origin, long Id, byt
         var detail = reader.ReadUInt16();
         metadata = ReadMetadata(reader);
         if (!Enum.IsDefined(status)) throw Protocol();
+        // Headers and trailers belong to the received terminal, including
+        // well-formed application failures observed by outbound interceptors.
+        if (trailers) observation?.RecordTrailers(metadata);
+        else observation?.RecordHeaders(metadata);
         if (status != default) throw new SharpLinkException(status, detail, $"Peer returned {status}.");
         return result.AsMemory((int)reader.BaseStream.Position);
     }

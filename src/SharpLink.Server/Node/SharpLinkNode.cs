@@ -237,8 +237,7 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
 
     private async Task<PeerSession> DialAsync(string name, IClientTransportFactory factory, CancellationToken token)
     {
-        using var timeout = new CancellationTokenSource(Limits.HandshakeTimeout, Clock);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, _stopping.Token, token);
+        using var linked = new DeadlineCancellation(Limits.HandshakeTimeout, Clock, token, _stopping.Token);
         ITransportConnection connection;
         try { connection = await factory.ConnectAsync(linked.Token).ConfigureAwait(false); }
         catch { lock (_gate) --_handshakes; throw; }
@@ -249,13 +248,13 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
     {
         try
         {
-            using var timeout = new CancellationTokenSource(Limits.HandshakeTimeout, Clock);
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, _stopping.Token, token);
+            using var linked = new DeadlineCancellation(Limits.HandshakeTimeout, Clock, token, _stopping.Token);
             if (connection is ITransportSecurityHandshake handshake)
                 await handshake.AuthenticateAsync(linked.Token).ConfigureAwait(false);
             var session = await PeerSession.NegotiateAsync(this, endpoint, connection, dialer, linked.Token).ConfigureAwait(false);
             lock (_gate)
             {
+                linked.Token.ThrowIfCancellationRequested();
                 if (_state != NodeState.Running) throw new OperationCanceledException();
                 session.CheckNegotiatedRoutes();
                 _sessions.Add(session.SessionId, session);

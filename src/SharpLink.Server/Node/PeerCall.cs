@@ -59,7 +59,7 @@ public sealed partial class PeerSession
         }
     }
 
-    private sealed class PeerCall : IRpcClientStreamSink, IRpcGeneratedServerBridge, IResponseMetadataWriter, IRequestSubmission
+    private sealed class PeerCall : IRpcClientStreamSink, IRpcGeneratedServerBridge, ICallCancellationObserver, IRequestSubmission
     {
         private readonly PeerSession _session;
         private readonly byte _origin;
@@ -109,7 +109,8 @@ public sealed partial class PeerSession
         }
         private bool _finished;
         private CancellationTokenSource? _outputSlotWaiter;
-        private SharpLinkMetadata? _headers, _trailers;
+        private Task? _deadlineReply;
+        private PeerReplyMetadata? _metadata;
         private bool _outgoing => _origin == _session._origin;
         private bool HasOutput => _method.Kind is RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming;
         private readonly TaskCompletionSource<byte[]>? _result;
@@ -146,34 +147,66 @@ public sealed partial class PeerSession
         {
             _policy = policy;
             (_session, _origin, _id, _method) = (session, origin, id, method);
-            _stop = new(remaining, session._node.Clock, token, session._closed.Token,
-                separateWait: _outgoing && method.HasClientStreams);
-            Token = _stop.Token;
             if (_outgoing) _result = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            _stop = new(remaining, session._node.Clock, token, session._closed.Token,
+                separateWait: _outgoing && method.HasClientStreams,
+                observer: method.Kind == RpcMethodKind.Unary ? this : null);
+            Token = _stop.Token;
             if (_outgoing && method.HasClientStreams && method.Kind != RpcMethodKind.OneWay)
                 _upload = CancellationTokenSource.CreateLinkedTokenSource(Token);
         }
 
-        public void Write(long generation, bool trailers, SharpLinkMetadata metadata)
+        void ICallCancellationObserver.OnCancellation(DeadlineCancellation reason)
+        {
+            if (_outgoing)
+            {
+                if (!Result.Task.IsCompleted) CancelResult(reason);
+                return;
+            }
+            if (!reason.TimedOut) return;
+            lock (_gate)
+            {
+                if (_finished) return;
+                _finished = true;
+                // A handler can outlive its caller. Report expiry once, but
+                // keep the physical call and service lease until it exits.
+                _metadata?.Close();
+                _deadlineReply = SendTimeoutAsync();
+            }
+        }
+
+        private async Task SendTimeoutAsync()
+        {
+            try { await _session._writer.SendError(_origin, _id, Deadline()).ConfigureAwait(false); }
+            catch (Exception) { _session.Abort(); }
+        }
+
+        internal RpcGeneratedEntryDeadline CreateEntry(SharpLinkCallContextSnapshot context, bool usesContext)
+        {
+            var entry = new RpcGeneratedEntryDeadline(context, default);
+            if (!usesContext || _method.Kind == RpcMethodKind.OneWay) return entry;
+            lock (_gate)
+            {
+                Token.ThrowIfCancellationRequested();
+                _metadata = new PeerReplyMetadata(_id, HasOutput, _session._writer.MaxBodySize(PeerOp.Response));
+                return entry.WithResponseWriter(_metadata, _id);
+            }
+        }
+
+        internal Task? CommitResponse()
         {
             lock (_gate)
             {
-                if (_finished || generation != _id || trailers != HasOutput ||
-                    (trailers ? _trailers : _headers) != null)
-                    throw new InvalidOperationException("Response metadata is no longer writable.");
-                if (trailers) _trailers = metadata;
-                else _headers = metadata;
+                _finished = true;
+                return _deadlineReply;
             }
         }
 
         internal byte[] Response(Exception? failure, ReadOnlyMemory<byte> body)
         {
+            var metadata = _metadata?.Close();
             if (failure == null) body = _session.EncodeBusiness(body, true, _policy, Token);
-            lock (_gate)
-            {
-                _finished = true;
-                return PeerFrame.Result(failure, body, HasOutput ? _trailers : _headers);
-            }
+            return PeerFrame.Result(failure, body, metadata);
         }
 
         internal void Cancel() => _stop.Stop();
@@ -201,15 +234,24 @@ public sealed partial class PeerSession
         }
 
         internal CancellationTokenRegistration ObserveResultCancellation()
-            => WaitToken.UnsafeRegister(static state =>
+            => _method.Kind == RpcMethodKind.Unary ? default : WaitToken.UnsafeRegister(static state =>
             {
                 var call = (PeerCall)state!;
-                if (call.TimedOut) call.Result.TrySetException(Deadline());
-                else if (call._stop.CallerCancellation is { IsCancellationRequested: true } caller)
-                    call.Result.TrySetCanceled(caller);
-                else if (call._session._closed.IsCancellationRequested) call.Result.TrySetException(call.Disconnected());
-                else call.Result.TrySetCanceled(call.Token);
+                call.CancelResult(call._stop);
             }, this);
+
+        private void CancelResult(DeadlineCancellation reason)
+        {
+            bool faulted = false;
+            if (reason.TimedOut) faulted = Result.TrySetException(Deadline());
+            else if (reason.CallerCancellation is { IsCancellationRequested: true } caller)
+                Result.TrySetCanceled(caller);
+            else if (_session._closed.IsCancellationRequested) faulted = Result.TrySetException(Disconnected());
+            else Result.TrySetCanceled(Token);
+            // Cancellation can race admission, even before the writer is
+            // obtained and the reply can be awaited.
+            if (faulted) _ = Result.Task.Exception;
+        }
 
         internal void Complete(byte[] result)
         {
@@ -220,6 +262,7 @@ public sealed partial class PeerSession
                 catch (Exception error) { Fail(error); return; }
                 throw PeerFrame.Protocol();
             }
+            if (Token.IsCancellationRequested && !Result.Task.IsCompleted) CancelResult(_stop);
             if (!Result.TrySetResult(result)) return;
             if (_upload != null) CancelObserved(_upload);
             CloseReaders(null);
@@ -399,7 +442,7 @@ public sealed partial class PeerSession
                         stream.Width = width;
                     }
                     if (grant.CreditCount != count) grant = PeerFrame.Credit(_origin, _id, id, count);
-                    await PeerWriter.WaitForFlushAsync(_session._writer.Send(grant, linked.Token), linked.Token).ConfigureAwait(false);
+                    await PeerWriter.WaitForFlushAsync(_session._writer.SendControl(grant, linked.Token), linked.Token).ConfigureAwait(false);
                     for (int i = 0; i < count; i++)
                     {
                         linked.Token.ThrowIfCancellationRequested();
@@ -589,7 +632,7 @@ public sealed partial class PeerSession
         // AcceptCall still owns the admission lock. Register before returning
         // to the reader so Drained cannot pass a queued rejection.
         using var pending = BeginControl();
-        try { await _writer.Send(new(PeerOp.Response, Remote, id, PeerFrame.Result(error))).ConfigureAwait(false); }
+        try { await _writer.SendError(Remote, id, error).ConfigureAwait(false); }
         catch (Exception) { Abort(); }
     }
 
@@ -610,8 +653,8 @@ public sealed partial class PeerSession
             {
                 terminal = error;
                 if (method.Kind != RpcMethodKind.OneWay)
-                    flush = _writer.Send(new(PeerOp.Response, Remote, call.Id, PeerFrame.AdmissionResult(call.TimedOut ? Deadline() : error)));
-                else if (call.NeedsInputStop) flush = _writer.Send(new(PeerOp.Cancel, Remote, call.Id, []));
+                    flush = call.CommitResponse() ?? _writer.SendError(Remote, call.Id, call.TimedOut ? Deadline() : error, admission: true);
+                else if (call.NeedsInputStop) flush = _writer.SendControl(new(PeerOp.Cancel, Remote, call.Id, []));
                 return;
             }
             NodeTelemetry.Lease(1);
@@ -630,15 +673,16 @@ public sealed partial class PeerSession
                         DecodeBusiness(args.First, call.Token);
                     args = new ReadOnlySequence<byte>(decoded.Bytes);
                     await lease.ActivateAsync(SessionId).ConfigureAwait(false);
-                    var deadline = new RpcGeneratedEntryDeadline(context, default).WithResponseWriter(call, call.Id);
+                    var deadline = call.CreateEntry(context, lease.Method.UsesCallContextValue);
                     await lease.ExecuteAsync(call, call.Id, args, buffer, call.Token, deadline)
                         .ConfigureAwait(false);
                 }
                 catch (Exception error) { failure = call.TimedOut ? Deadline() : error; }
+                if (call.TimedOut || context.LocalRpcDeadline.IsExpired(_node.Clock)) failure = Deadline();
                 terminal = failure;
                 if (method.Kind == RpcMethodKind.OneWay)
                 {
-                    if (call.NeedsInputStop) flush = _writer.Send(new(PeerOp.Cancel, Remote, call.Id, []));
+                    if (call.NeedsInputStop) flush = _writer.SendControl(new(PeerOp.Cancel, Remote, call.Id, []));
                 }
                 else
                 {
@@ -647,9 +691,21 @@ public sealed partial class PeerSession
                         owner = new(pool, buffer);
                     try { response = call.Response(failure, failure == null && owner == null ? buffer.WrittenMemory : default); }
                     catch (Exception error) { terminal = error; response = PeerFrame.Result(error); }
-                    if (response.Length > _maxPayload - (owner?.Length ?? 0))
+                    if (call.CommitResponse() is { } expired)
                     {
-                        terminal = new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Response exceeds frame capacity.");
+                        flush = expired;
+                        terminal = Deadline();
+                        if (!_closed.IsCancellationRequested) lease.CompleteHealth(terminal, call.Token, true);
+                        return;
+                    }
+                    if (call.TimedOut && terminal is not SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded })
+                    {
+                        terminal = Deadline();
+                        response = PeerFrame.Result(terminal);
+                    }
+                    if (response.Length > _writer.MaxBodySize(PeerOp.Response) - (terminal == null ? owner?.Length ?? 0 : 0))
+                    {
+                        terminal = PeerWriter.Capacity();
                         response = PeerFrame.Result(terminal);
                     }
                     if (!_closed.IsCancellationRequested)
@@ -657,8 +713,8 @@ public sealed partial class PeerSession
                     try { flush = _writer.Send(new(PeerOp.Response, Remote, call.Id, response, terminal == null ? owner : null)); }
                     catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.ResourceExhausted)
                     {
-                        terminal = error;
-                        flush = _writer.Send(new(PeerOp.Response, Remote, call.Id, PeerFrame.Result(error)));
+                        terminal ??= error;
+                        flush = _writer.SendError(Remote, call.Id, terminal);
                     }
                 }
             }

@@ -176,8 +176,7 @@ public sealed partial class PeerSession
     {
         if (_approve == null) throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Coordination disabled.");
         using var tail = _node.HoldProducer();
-        using var deadline = new CancellationTokenSource(_node.Limits.HandshakeTimeout, _node.Clock);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, _closed.Token);
+        using var linked = new DeadlineCancellation(_node.Limits.HandshakeTimeout, _node.Clock, _closed.Token);
         if (op == 10)
         {
             var proposal = PromotionTarget.Decode(payload, _node.Limits.MaxRoutes);
@@ -186,11 +185,14 @@ public sealed partial class PeerSession
                 throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Promotion declined.");
             linked.Token.ThrowIfCancellationRequested();
             var local = _node.Offer(this, rollout, proposal.Offer.OperationId);
+            var encoded = local.Encode();
+            // Do not install a proposal whose approval can never reach the peer.
+            if (encoded.Length > _writer.MaxBodySize(PeerOp.Control) - 14) throw PeerWriter.Capacity();
             var candidate = new Coordination(rollout, local, proposal);
             if (Interlocked.CompareExchange(ref _coordination, candidate, null) != null)
                 throw new SharpLinkException(SharpLinkErrorCode.Aborted, "Another coordination is active.");
             _ = ExpireCoordinationAsync(candidate);
-            return local.Encode();
+            return encoded;
         }
         var pending = Volatile.Read(ref _coordination);
         if (pending == null || pending.Initiator || pending.Remote is not { } remote) throw PeerFrame.Protocol();
@@ -236,11 +238,12 @@ public sealed partial class PeerSession
                 if (routes[i] >> 24 == 0 || (routes[i] & 0xFFFFFF) == 0) throw PeerFrame.Protocol();
             }
             PeerFrame.Finish(reply);
-            var release = PeerFrame.Encode(writer =>
-            {
-                foreach (var route in routes) writer.Write(route);
-            });
-            await PeerWriter.WaitForFlushAsync(_writer.Send(new(PeerOp.Release, _origin, 0, release)), token).ConfigureAwait(false);
+            var flush = _writer.SendWhenReady(PeerOp.Release, _origin, 0, checked(routes.Length * 8),
+                () => PeerFrame.Encode(writer =>
+                {
+                    foreach (var route in routes) writer.Write(route);
+                }));
+            await PeerWriter.WaitForFlushAsync(flush, token).ConfigureAwait(false);
         }
     }
 }

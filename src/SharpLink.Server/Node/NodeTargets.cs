@@ -199,9 +199,9 @@ public sealed class RpcTarget : IAsyncDisposable
         cancellationToken.ThrowIfCancellationRequested();
         using var change = _node.BeginTargetChange(this, expectedRevision);
         var deadline = timeout == Timeout.InfiniteTimeSpan ? default : RpcDeadline.Create(timeout, _node.Clock);
-        using var limit = new CancellationTokenSource(timeout, _node.Clock);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(limit.Token, cancellationToken, change.Lifetime);
-        var token = linked.Token;
+        using var limit = new DeadlineCancellation(timeout, _node.Clock, cancellationToken, change.Lifetime,
+            separateWait: resolver != null);
+        var token = limit.Token;
         TargetSet? next = null;
         try
         {
@@ -211,7 +211,7 @@ public sealed class RpcTarget : IAsyncDisposable
                 // A resolver may block synchronously or ignore cancellation. Only the
                 // observer publishes, and the old revision owns any physical tail.
                 var pending = Task.Run(async () => await resolver(token).ConfigureAwait(false), token);
-                try { snapshot = await pending.WaitAsync(token).ConfigureAwait(false); }
+                try { snapshot = await pending.WaitAsync(limit.WaitToken).ConfigureAwait(false); }
                 catch
                 {
                     change.Tail = ObserveAsync(pending);
@@ -233,8 +233,10 @@ public sealed class RpcTarget : IAsyncDisposable
         }
         catch (OperationCanceledException) when (change.Lifetime.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         { throw new RpcChangeException(RpcChangeCode.Conflict, "The target revision was retired."); }
-        catch (OperationCanceledException) when (limit.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (limit.TimedOut && !cancellationToken.IsCancellationRequested)
         { throw new TimeoutException("Target change timed out."); }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        { throw new OperationCanceledException(cancellationToken); }
         finally
         {
             if (next != null) change.Tail = next.Retire(unpublished: true).WhenReleased;
@@ -249,7 +251,7 @@ public sealed class RpcTarget : IAsyncDisposable
 
     /// <summary>Closes this target to new calls and starts retiring its pool.</summary>
     public ValueTask<ChangeReceipt> RemoveAsync(long? expectedRevision = null, CancellationToken cancellationToken = default)
-        => new(_node.PublishTarget(this, expectedRevision, null, null, cancellationToken));
+        => new(_node.PublishTarget(this, expectedRevision ?? Revision, null, null, cancellationToken));
 
     /// <inheritdoc />
     public async ValueTask DisposeAsync() => await (await RemoveAsync().ConfigureAwait(false)).Retirement.WhenReleased.ConfigureAwait(false);

@@ -5,6 +5,32 @@ namespace SharpLink.IntegrationTests;
 public sealed partial class NodeV5Tests
 {
     [Test]
+    public async Task IdentityEndpointWaitsForTheInvocableDirectionWithinItsTenant()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var pipe = "n5-direction-" + Guid.NewGuid().ToString("N");
+        var verifier = SharpLinkAuthenticator.CreateServer((_, _) => ValueTask.FromResult(
+            SharpLinkAuthenticationResult.Authenticate(new SharpLinkAuthenticationContext("peer", "tenant", ["read"]))));
+        await using var server = SharpLinkNode.CreateBuilder().ListenPipe("service", pipe).ListenPipe("sender", pipe + "-out")
+            .AllowAnonymous("service", "sender").OutboundOnly("sender").Build();
+        await using var service = await server.CreateServiceAsync<INodeV5Counter>(new Counter(1), Expose.On("service"), ct);
+        await using var client = SharpLinkNode.CreateBuilder().DialPipe("out", pipe + "-out").DialPipe("hub", pipe)
+            .Authenticate("hub", verifier).Authenticate("out", verifier).Build();
+        await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
+        var first = await client.ConnectAsync("out", ct);
+        var endpoint = client.Peers.GetEndpoint("peer", "tenant", "read");
+        Check(first.PeerId == "peer" && !first.CanInvoke && !endpoint.TryGetSession(out _),
+            "An inbound-only session was offered as a callable peer.");
+        var proxy = endpoint.CreateProxy<INodeV5Counter>(new() { WaitForReconnect = true });
+        var pending = proxy.Service.Add(41, ct).AsTask();
+        Check(!pending.IsCompleted, "A non-callable session ended a reconnect wait.");
+        var second = await client.ConnectAsync("hub", ct);
+        Check(await pending.WaitAsync(ct) == 42 && first.IsActive && endpoint.TryGetSession(out var selected) &&
+            ReferenceEquals(selected, second), "The callable peer was not selected.");
+    }
+
+    [Test]
     public async Task TargetWithoutRequiredContractsStillNeedsAnInvocableDirection()
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
