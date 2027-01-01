@@ -70,8 +70,12 @@ public sealed partial class NodeV5Tests
             new RpcChangeException(RpcChangeCode.Conflict, "Resolver reported a conflict.")
         ];
         foreach (var failure in failures)
+        {
+            await ExpectAsync<Exception>(() => target.RefreshAsync(_ => ValueTask.FromException<NodeTargetResolution>(failure),
+                timeout, ct).AsTask(), e => ReferenceEquals(e, failure));
             await ExpectAsync<Exception>(() => target.TryRefreshAsync(_ => ValueTask.FromException<NodeTargetResolution>(failure),
                 timeout, ct).AsTask(), e => ReferenceEquals(e, failure));
+        }
         Check(!node.TryGetTarget("other", out _) && node.GetTarget("target") == target && target.Revision == 1,
             "A failed or cancelled change altered the target registry.");
     }
@@ -99,13 +103,62 @@ public sealed partial class NodeV5Tests
             // The timed-out dial still holds the only physical slot.
             var blocked = await target.TryReplaceAsync(options, timeout, 1, ct);
             var refresh = await target.TryRefreshAsync(_ => ValueTask.FromResult(new NodeTargetResolution(4, options)), timeout, ct);
-            await ExpectAsync<SharpLinkException>(() => target.ReplaceAsync(options, timeout, 1, ct).AsTask(),
-                e => e.Code == SharpLinkErrorCode.Unavailable);
+            await ExpectAsync<RpcChangeException>(() => target.ReplaceAsync(options, timeout, 1, ct).AsTask(),
+                e => e.Code == RpcChangeCode.Unavailable);
+            await ExpectAsync<RpcChangeException>(() => target.RefreshAsync(
+                _ => ValueTask.FromResult(new NodeTargetResolution(4, options)), timeout, ct).AsTask(),
+                e => e.Code == RpcChangeCode.Unavailable);
             Check(expired.Code == RpcChangeCode.DeadlineExceeded && blocked.Code == RpcChangeCode.Unavailable &&
                 refresh.Code == RpcChangeCode.Unavailable && dial.Count == 1 && target.Revision == 1,
                 "Warm-up refusal or timeout changed the published pool.");
         }
         finally { dial.Return.TrySetResult(); }
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task DirectTargetChangesReportFrameworkDeadlinesAndRetainPhysicalTails(bool resolving)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var clock = new ManualTimeProvider();
+        var dial = new FrozenTargetDialer();
+        await using var node = SharpLinkNode.CreateBuilder().ConfigureRuntime(b => b.UseTimeProvider(clock))
+            .Dial("wait", () => dial).AllowAnonymous("wait").Build();
+        await node.StartAsync(ct);
+        await using var target = await node.CreateTargetAsync("target", new([]), ct);
+        var original = target.Current;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<NodeTargetResolution>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var timeout = TimeSpan.FromSeconds(1);
+        try
+        {
+            Task pending = resolving
+                ? target.RefreshAsync(_ =>
+                {
+                    started.TrySetResult();
+                    return new(release.Task);
+                }, timeout, ct).AsTask()
+                : target.ReplaceAsync(new(["wait"]), timeout, 1, ct).AsTask();
+            Task ready = resolving ? started.Task : dial.Started.Task;
+            await ready.WaitAsync(ct);
+            clock.Advance(timeout);
+            await ExpectAsync<RpcChangeException>(() => pending.WaitAsync(ct), e => e.Code == RpcChangeCode.DeadlineExceeded);
+            Check(target.Revision == 1 && target.Current == original && dial.Count == (resolving ? 0 : 1),
+                "A timed-out change altered the target.");
+            var removed = await target.RemoveAsync(1, ct);
+            Check(!removed.Retirement.WhenReleased.IsCompleted, "The late operation escaped physical retirement.");
+            release.SetResult(new(4, new([])));
+            dial.Return.TrySetResult();
+            await removed.Retirement.WaitAsync(ct);
+            Check(target.Revision == 2 && !node.TryGetTarget("target", out _), "The late operation republished the target.");
+        }
+        finally
+        {
+            dial.Return.TrySetResult();
+            release.TrySetCanceled();
+        }
     }
 
     [Test]

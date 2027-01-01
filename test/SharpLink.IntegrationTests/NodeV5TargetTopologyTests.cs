@@ -74,8 +74,8 @@ public sealed partial class NodeV5Tests
         }
         finally { dial.Return.TrySetResult(); }
 
-        Task Refused() => ExpectAsync<SharpLinkException>(() => target.ReplaceAsync(new(["a"]),
-            Timeout.InfiniteTimeSpan, cancellationToken: ct).AsTask(), e => e.Code == SharpLinkErrorCode.Unavailable);
+        Task Refused() => ExpectAsync<RpcChangeException>(() => target.ReplaceAsync(new(["a"]),
+            Timeout.InfiniteTimeSpan, cancellationToken: ct).AsTask(), e => e.Code == RpcChangeCode.Unavailable);
     }
 
     [Test]
@@ -95,8 +95,8 @@ public sealed partial class NodeV5Tests
         Check(await stream.MoveNextAsync() && stream.Current == 2, "The initial stream was not delivered.");
         var receipt = await target.ReplaceAsync(new([]), Timeout.InfiniteTimeSpan, cancellationToken: ct);
         var growth = new NodeTargetOptions(["a"]) { SessionsPerEndpoint = 2 };
-        await ExpectAsync<SharpLinkException>(() => target.ReplaceAsync(growth, Timeout.InfiniteTimeSpan,
-            cancellationToken: ct).AsTask(), e => e.Code == SharpLinkErrorCode.Unavailable);
+        await ExpectAsync<RpcChangeException>(() => target.ReplaceAsync(growth, Timeout.InfiniteTimeSpan,
+            cancellationToken: ct).AsTask(), e => e.Code == RpcChangeCode.Unavailable);
         Check(!receipt.Retirement.ReferencesReleased && await stream.MoveNextAsync() && stream.Current == 3,
             "An empty snapshot bypassed the no-overlap limit or cut the old stream.");
         await stream.DisposeAsync();

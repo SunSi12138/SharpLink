@@ -70,8 +70,8 @@ public sealed partial class NodeV5Tests
         Check(target.Status is { ReadyEndpoints: 1, ReadySessions: 2, IsReady: true }, "Endpoint and session counts were conflated.");
         var proxy = target.GetProxy<INodeV5Counter>();
         Check(await proxy.Add(30, ct) == 42, "Initial target unusable.");
-        await ExpectAsync<TimeoutException>(() => target.ReplaceAsync(new(["b"]), TimeSpan.FromMilliseconds(100),
-            cancellationToken: ct).AsTask(), _ => true);
+        await ExpectAsync<RpcChangeException>(() => target.ReplaceAsync(new(["b"]), TimeSpan.FromMilliseconds(100),
+            cancellationToken: ct).AsTask(), e => e.Code == RpcChangeCode.DeadlineExceeded);
         Check(target.Revision == 1 && await proxy.Add(30, ct) == 42, "An unready candidate was published.");
         var empty = await target.RefreshAsync(_ => ValueTask.FromResult(new NodeTargetResolution(5, new([]))),
             TimeSpan.FromSeconds(1), ct);

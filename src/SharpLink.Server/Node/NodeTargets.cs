@@ -218,6 +218,7 @@ public sealed class RpcTarget : IAsyncDisposable
     public T GetProxy<T>() where T : IService => CreateProxy<T>().Service;
 
     /// <summary>Warms a replacement pool, publishes on readiness and drains the old sessions.</summary>
+    /// <exception cref="RpcChangeException">Warm-up capacity is unavailable, the deadline elapsed or the change was rejected.</exception>
     public async ValueTask<ChangeReceipt> ReplaceAsync(NodeTargetOptions options, TimeSpan timeout,
         long? expectedRevision = null, CancellationToken cancellationToken = default)
         => (await ChangeAsync(options, null, timeout, expectedRevision, cancellationToken).ConfigureAwait(false))!;
@@ -229,6 +230,7 @@ public sealed class RpcTarget : IAsyncDisposable
         => TryChangeAsync(options, null, timeout, expectedRevision, cancellationToken);
 
     /// <summary>Ignores stale resolver results. Resolution failure leaves the unexpired snapshot intact.</summary>
+    /// <exception cref="RpcChangeException">The framework rejected the change or its deadline elapsed. Resolver exceptions propagate unchanged.</exception>
     public ValueTask<ChangeReceipt?> RefreshAsync(Func<CancellationToken, ValueTask<NodeTargetResolution>> resolver,
         TimeSpan timeout, CancellationToken cancellationToken = default)
     {
@@ -283,7 +285,7 @@ public sealed class RpcTarget : IAsyncDisposable
         try
         {
             var receipt = await ChangeAsync(options, resolver == null ? null : Resolve, timeout, expectedRevision,
-                cancellationToken, structured: true).ConfigureAwait(false);
+                cancellationToken).ConfigureAwait(false);
             return receipt == null ? new(null, new RpcChangeException(RpcChangeCode.Conflict, "The resolver revision is stale."))
                 : new(receipt, null);
         }
@@ -292,7 +294,7 @@ public sealed class RpcTarget : IAsyncDisposable
 
     private async ValueTask<ChangeReceipt?> ChangeAsync(NodeTargetOptions? options,
         Func<CancellationToken, ValueTask<NodeTargetResolution>>? resolver, TimeSpan timeout,
-        long? expectedRevision, CancellationToken cancellationToken, bool structured = false)
+        long? expectedRevision, CancellationToken cancellationToken)
     {
         ValidateChangeTimeout(timeout);
         cancellationToken.ThrowIfCancellationRequested();
@@ -323,11 +325,7 @@ public sealed class RpcTarget : IAsyncDisposable
             if (deadline.IsExpired(_node.Clock)) throw TimedOut();
             token.ThrowIfCancellationRequested();
             next = _node.PrepareTarget(options!, snapshot?.ExpiresAt, Current.Pool);
-            try { next.Start(); }
-            catch (SharpLinkException error) when (structured && error.Code == SharpLinkErrorCode.Unavailable)
-            {
-                throw new RpcChangeException(RpcChangeCode.Unavailable, error.Message);
-            }
+            next.Start();
             await next.WaitForPublicationAsync(token).ConfigureAwait(false);
             // A clock can synchronously remove or replace this target. Sample
             // before ownership checks and share one instant across all sessions.
@@ -348,9 +346,8 @@ public sealed class RpcTarget : IAsyncDisposable
             if (next != null) change.Tail = next.Retire(unpublished: true).WhenReleased;
         }
 
-        Exception TimedOut() => structured
-            ? new RpcChangeException(RpcChangeCode.DeadlineExceeded, "Target change timed out.")
-            : new TimeoutException("Target change timed out.");
+        static RpcChangeException TimedOut()
+            => new(RpcChangeCode.DeadlineExceeded, "Target change timed out.");
 
         static async Task ObserveAsync(Task work)
         {

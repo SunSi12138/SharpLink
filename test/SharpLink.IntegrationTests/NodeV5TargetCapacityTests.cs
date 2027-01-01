@@ -95,9 +95,9 @@ public sealed partial class NodeV5Tests
         Check(!switched.Retirement.ReferencesReleased && node.RegisteredSessionCount == 2 &&
             target.Status is { ReadySessions: 1, ReadyEndpoints: 1, Revision: 2 } &&
             await proxy.Add(30, ct) == 42, "New work escaped the reduced pool.");
-        await ExpectAsync<SharpLinkException>(() =>
+        await ExpectAsync<RpcChangeException>(() =>
             target.ReplaceAsync(new(["a"]), Timeout.InfiniteTimeSpan, cancellationToken: ct).AsTask(),
-            e => e.Code == SharpLinkErrorCode.Unavailable);
+            e => e.Code == RpcChangeCode.Unavailable);
         Check(await items.MoveNextAsync() && items.Current == 3 && await items.MoveNextAsync() && items.Current == 4 &&
             !await items.MoveNextAsync(), "An accepted stream was cut off or migrated.");
         await switched.Retirement.WaitAsync(ct);
@@ -126,9 +126,9 @@ public sealed partial class NodeV5Tests
         await target.WaitForReadyAsync(Timeout.InfiniteTimeSpan, ct);
         try
         {
-            await ExpectAsync<SharpLinkException>(() => target.ReplaceAsync(
+            await ExpectAsync<RpcChangeException>(() => target.ReplaceAsync(
                 new(["a", "b"]) { MinimumReadyEndpoints = minimum }, Timeout.InfiniteTimeSpan, cancellationToken: ct).AsTask(),
-                e => e.Code == SharpLinkErrorCode.Unavailable);
+                e => e.Code == RpcChangeCode.Unavailable);
             Check(target.Status is { Revision: 1, IsReady: true } && node.RegisteredSessionCount == 1 && blocked.Count == 0,
                 "The unpublishable candidate dialed or displaced a healthy generation.");
         }

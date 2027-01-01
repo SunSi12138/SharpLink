@@ -78,7 +78,7 @@ internal sealed class TargetPool(NodeLimits limits)
                 // An empty registration can grow without any surge allowance.
                 var available = pool.Surge == 0 && pool._reserved != 0 ? 0 : Ceiling - pool._reserved;
                 if (available < Math.Max(options.MinimumReadySessions, options.MinimumReadyEndpoints))
-                    throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "Insufficient session capacity to warm this target.");
+                    throw new RpcChangeException(RpcChangeCode.Unavailable, "Insufficient session capacity to warm this target.");
                 _slots = (int)Math.Min(available, _size);
                 pool._reserved += _slots;
             }
