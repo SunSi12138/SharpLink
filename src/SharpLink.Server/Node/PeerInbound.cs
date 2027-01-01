@@ -200,7 +200,10 @@ public sealed partial class PeerSession
                 {
                     CancelInboundTrace();
                     _sample = null;
-                    failure ??= new OperationCanceledException(Token);
+                    // A rate clock can throw after the reader accepted Cancel.
+                    // Keep execution failures once admission has succeeded.
+                    if (failure == null || admission && _stop.StoppedByOwner && failure is not OperationCanceledException)
+                        failure = new OperationCanceledException(Token);
                 }
                 _finished = true;
             }
