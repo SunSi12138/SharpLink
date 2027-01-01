@@ -161,8 +161,15 @@ public sealed class PendingLifecycleValidationProbe
         if (scenario == "metric-plus")
         {
             var call = table.Count == 0 ? null : PendingRequestTableTestFixture.CaptureSinglePendingCall(table);
-            var registered = call is null ? -1 : (int)call.GetType().GetField("_registered",
-                BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(call)!;
+            // Inspect the volatile registration property used by the disposal barrier.
+            // Keep the numeric checkpoint contract with the process watchdog.
+            var registered = call is null ? -1 :
+                call.GetType().GetProperty("IsRegistered")?.GetValue(call) switch
+                {
+                    true => 1,
+                    false => 0,
+                    _ => throw new InvalidOperationException("Missing pending-call registration state.")
+                };
             // This file is written atomically BEFORE Dispose. On a broken baseline the outer
             // watchdog still uses it to distinguish the known published/unregistered hang.
             Write(new
@@ -199,7 +206,8 @@ public sealed class PendingLifecycleValidationProbe
                 operationError = disposeOperationError,
                 active,
                 count,
-                invariant = escaped is null && registered == 1 && owner.Registered == 1 &&
+                invariant = escaped is null && countBefore == 1 && activeBefore == 1 &&
+                    hits == 1 && positiveHits == 1 && negativeHits == 0 && registered == 1 && owner.Registered == 1 &&
                     disposeOperationError == SharpLinkErrorCode.ConnectionClosed.ToString() &&
                     active == 0 && count == 0
             });
@@ -241,6 +249,7 @@ public sealed class PendingLifecycleValidationProbe
             nextSucceeded,
             nextError,
             invariant = escaped is null && operationError is null &&
+                (scenario == "no-listener" ? hits == 0 : hits == 2 && positiveHits == 1 && negativeHits == 1) &&
                 ownerRegisteredBeforeNext == 1 && nextSucceeded &&
                 table.ActiveCount == 0 && table.Count == 0
         });
