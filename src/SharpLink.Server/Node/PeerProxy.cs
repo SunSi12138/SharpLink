@@ -41,8 +41,18 @@ public sealed partial class PeerEndpoint : IPeerEndpoint
     public string? TenantId { get; }
     /// <summary>Gets the scope required for selection.</summary>
     public string? RequiredScope { get; }
-    internal PeerSession[] Snapshot() => _node.Snapshot().Where(s => s.CanInvoke && s.PeerId == PeerId &&
-        s.Authentication?.TenantId == TenantId && (RequiredScope == null || s.Authentication?.HasScope(RequiredScope) == true)).ToArray();
+    internal PeerSession[] Snapshot()
+    {
+        // The node returns a fresh array. Compact it in place without
+        // caching a previous decision about tenant, scope or direction.
+        var sessions = _node.Snapshot();
+        int eligible = 0;
+        foreach (var session in sessions)
+            if (session.CanInvoke && session.PeerId == PeerId && session.Authentication?.TenantId == TenantId &&
+                (RequiredScope == null || session.Authentication?.HasScope(RequiredScope) == true))
+                sessions[eligible++] = session;
+        return eligible == sessions.Length ? sessions : sessions[..eligible];
+    }
 
     /// <summary>Selects an eligible session if available.</summary>
     public bool TryGetSession(out IPeerSession? session)
@@ -73,13 +83,6 @@ internal readonly record struct PeerRequest(byte[] Buffer, bool OwnsPrefix = tru
 {
     internal const int Prefix = 18;
     internal ReadOnlyMemory<byte> Body => Tail?.Bytes ?? Buffer.AsMemory(Prefix);
-}
-
-internal sealed class RetryGuard
-{
-    internal bool FinalReply;
-
-    internal void Observe(ReadOnlySpan<byte> reply) => FinalReply = !PeerFrame.IsAdmissionRefusal(reply);
 }
 
 internal readonly record struct RouteSelection(BoundRoutes Binding, RpcTarget? Target, BoundRoutes[] Cohort)
@@ -121,14 +124,15 @@ public sealed partial class PeerSession
         SharpLinkMetadata? metadata, RpcDeadline deadline, CancellationToken token, NodeTelemetry.Scope? attempt,
         int? outputWidth = null)
     {
-        var policy = CapturePolicy(false);
-        var encoded = MayCompress(request.Body.Length, policy)
-            ? EncodeRequest(request.Body, policy, deadline, token)
-            : EncodeBusiness(request.Body, false, policy, token);
-        var remaining = deadline.GetRemaining(_node.Clock);
-        if (remaining == TimeSpan.Zero) throw Deadline();
         if (!routes.Binding.Routes.TryGetValue(method.MethodId, out var route))
             throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "The method is outside the permitted view.");
+        var policy = CapturePolicy(false);
+        var body = request.Body;
+        var encoded = MayCompress(body.Length, policy)
+            ? EncodeRequest(body, policy, deadline, token)
+            : EncodeBusiness(body, false, policy, token);
+        var remaining = deadline.GetRemaining(_node.Clock);
+        if (remaining == TimeSpan.Zero) throw Deadline();
         byte[] payload;
         PeerPayload? tail = null;
         if (metadata is not { Count: > 0 })
@@ -219,8 +223,16 @@ public sealed partial class PeerSession
         catch (Exception error) { call.FailUpload(error); throw; }
     }
 
-    private async Task FinishAsync(PeerCall call, Task flush, Task producer, bool completed)
+    private async Task FinishAsync(PeerCall call, Task flush, Task producer, bool completed, bool unary = false)
     {
+        // A received and flushed scalar reply has no first credit or
+        // producer left to join. Finish still cancels the call token.
+        if (unary && completed && flush.IsCompletedSuccessfully)
+        {
+            call.Result.Task.Result.Owner?.Dispose();
+            ReleaseCall(call);
+            return;
+        }
         call.Cancel();
         // A consumer can retire a stream before its trailer arrives. Settle
         // its waiter before releasing the result so a concurrent late frame
@@ -246,6 +258,11 @@ public sealed partial class PeerSession
             ControlSend(new(PeerOp.Cancel, _origin, call.Id, []));
         try { await producer.ConfigureAwait(false); }
         catch (Exception) { /* The logical completion already selected its result. */ }
+        ReleaseCall(call);
+    }
+
+    private void ReleaseCall(PeerCall call)
+    {
         call.Finish();
         if (call.Id != 0) _outgoing.TryRemove(call.Id, out _);
         Interlocked.Decrement(ref _pendingCalls);
@@ -265,58 +282,102 @@ public sealed partial class PeerSession
         return error;
     }
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    internal async ValueTask<DecodedPayload> InvokeAsync(RouteSelection routes, RpcMethodDescriptor method,
-        PeerRequest request, SharpLinkMetadata? metadata, IRpcClientStreamWriter? streams, RpcDeadline deadline,
-        CancellationToken token, RetryGuard? retry = null)
+    private DecodedPayload DecodeReply(ReceivedReply reply, SharpLinkMetadata? metadata, CancellationToken token,
+        ref bool retry)
     {
-        var attempt = NodeTelemetry.Begin(false, method, TransportRole, attempt: true);
-        PeerCall call;
-        Task flush;
-        try { (call, flush) = OpenCall(routes, method, request, metadata, deadline, token, attempt); }
-        catch (Exception error) { attempt?.Complete(error); throw; }
-        var producer = Task.CompletedTask;
-        bool completed = false;
-        Exception? failure = null;
-        try
+        // Receipt of a final response rules out replay even when the local
+        // decoder fails. Expansion still runs under the attempt's deadline.
+        var bytes = reply.Bytes;
+        retry = retry && PeerFrame.IsAdmissionRefusal(bytes.Span);
+        var response = PeerFrame.ReadResult(bytes, out _, metadata?.Observation);
+        var decoded = DecodeBusiness(response, token);
+        if (reply.Owner == null || decoded.Owner != null) return decoded;
+        reply.Owner.Retain();
+        return new(decoded.Bytes, reply.Owner);
+    }
+
+    private static T Deserialize<T>(RpcMethodDescriptor method, IRpcCodec<T>? codec, DecodedPayload decoded)
+    {
+        using (decoded)
         {
-            if (method.Kind == RpcMethodKind.OneWay)
+            if (!method.HasResponsePayload) return default!;
+            var result = codec!.Deserialize(new ReadOnlySequence<byte>(decoded.Bytes));
+            if (result == null && !method.ResponseNullable)
+                throw new SharpLinkException(SharpLinkErrorCode.DataLoss, "Unexpected null response.");
+            return result!;
+        }
+    }
+
+    // Route selection, submission and result decoding share a single waiter.
+    // The logical request survives retries, while the writer keeps a separate
+    // reference for each accepted frame until its physical receipt settles.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    internal static async ValueTask<T> InvokeAsync<T>(PeerChannel channel, RpcMethodDescriptor method,
+        RpcDeadline deadline, PeerRequest request, IRpcCodec<T>? codec, IRpcClientStreamWriter? streams,
+        SharpLinkMetadata? metadata, CancellationToken token, NodeTelemetry.Scope? trace, int maxAttempts = 1)
+    {
+        using var payload = request.Tail;
+        for (int number = 1; ; ++number)
+        {
+            var routes = await channel.ChooseAsync(method.MethodId, deadline, token).ConfigureAwait(false);
+            var session = routes.Session;
+            trace?.Select(session.TransportRole);
+            bool retry = number < maxAttempts;
+            var attempt = NodeTelemetry.Begin(false, method, session.TransportRole, attempt: true);
+            PeerCall? call = null;
+            Task? flush = null;
+            var producer = Task.CompletedTask;
+            bool completed = false;
+            Exception? failure = null;
+            DecodedPayload decoded = default;
+            try
             {
-                await flush.WaitAsync(call.Token).ConfigureAwait(false);
-                producer = UploadAsync(call, streams);
-                await producer.WaitAsync(call.WaitToken).ConfigureAwait(false);
+                (call, flush) = session.OpenCall(routes, method, request, metadata, deadline, token, attempt);
+                if (method.Kind == RpcMethodKind.OneWay)
+                {
+                    await flush.WaitAsync(call.Token).ConfigureAwait(false);
+                    producer = session.UploadAsync(call, streams);
+                    await producer.WaitAsync(call.WaitToken).ConfigureAwait(false);
+                    completed = true;
+                    return default!;
+                }
+
+                if (method.HasClientStreams)
+                {
+                    // Do not start the producer after a response closed the upload.
+                    if (!flush.IsCompleted && !call.Result.Task.IsCompleted)
+                        await Task.WhenAny(flush, call.Result.Task).ConfigureAwait(false);
+                    if (flush.IsCompletedSuccessfully && !call.Result.Task.IsCompleted)
+                        producer = session.UploadAsync(call, streams);
+                }
+                var reply = await call.Result.Task.ConfigureAwait(false);
                 completed = true;
-                return default;
+                decoded = session.DecodeReply(reply, metadata, call.Token, ref retry);
+            }
+            catch (Exception error)
+            {
+                failure = call == null ? error : session.Classify(error, call, routes.Binding, token);
+                if (!retry || failure is not SharpLinkException
+                    { Code: SharpLinkErrorCode.ResourceExhausted or SharpLinkErrorCode.Unavailable })
+                {
+                    if (ReferenceEquals(error, failure)) throw;
+                    throw failure;
+                }
+            }
+            finally
+            {
+                attempt?.Complete(failure);
+                if (call != null) _ = session.FinishAsync(call, flush!, producer, completed,
+                    unary: method.Kind == RpcMethodKind.Unary && !method.HasClientStreams);
             }
 
-            if (method.HasClientStreams)
-            {
-                // A handler may return before reading any input. Do not start
-                // its producer after a response already closed the upload.
-                if (!flush.IsCompleted && !call.Result.Task.IsCompleted)
-                    await Task.WhenAny(flush, call.Result.Task).ConfigureAwait(false);
-                if (flush.IsCompletedSuccessfully && !call.Result.Task.IsCompleted)
-                    producer = UploadAsync(call, streams);
-            }
-            var reply = await call.Result.Task.ConfigureAwait(false);
-            completed = true;
-            var bytes = reply.Bytes;
-            retry?.Observe(bytes.Span);
-            var response = PeerFrame.ReadResult(bytes, out _, metadata?.Observation);
-            var decoded = DecodeBusiness(response, CancellationToken.None);
-            // The proxy decodes after this attempt releases its references.
-            // Expanded data has a separate owner independent of the wire bytes.
-            if (reply.Owner == null || decoded.Owner != null) return decoded;
-            reply.Owner.Retain();
-            return new(decoded.Bytes, reply.Owner);
+            // Deserialization runs after attempt cleanup and is never retried.
+            if (failure == null) return Deserialize(method, codec, decoded);
+            request = request with { OwnsPrefix = false };
+            var delay = TimeSpan.FromMilliseconds(10 * number);
+            if (deadline.WouldExpireBeforeOrAt(delay, session._node.Clock)) throw Deadline();
+            await Task.Delay(delay, session._node.Clock, token).ConfigureAwait(false);
         }
-        catch (Exception error)
-        {
-            failure = Classify(error, call, routes.Binding, token);
-            if (ReferenceEquals(error, failure)) throw;
-            throw failure;
-        }
-        finally { attempt?.Complete(failure); _ = FinishAsync(call, flush, producer, completed); }
     }
 
     internal async IAsyncEnumerable<T> StreamAsync<T>(RouteSelection routes, RpcMethodDescriptor method,
@@ -523,7 +584,7 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
     private static SharpLinkException DeniedMethod()
         => new(SharpLinkErrorCode.AuthorizationDenied, "The method is outside the permitted view.");
 
-    private ValueTask<RouteSelection> ChooseAsync(long method, RpcDeadline deadline, CancellationToken token)
+    internal ValueTask<RouteSelection> ChooseAsync(long method, RpcDeadline deadline, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         if (_fixedSession != null && Volatile.Read(ref _routes) is [{ Retired: false } single] published &&
@@ -535,6 +596,29 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
         return ChooseFromPoolAsync(method, deadline, token);
     }
 
+    // Published cohorts are immutable. Reuse the original array when every
+    // route qualifies. Only a partial grant or retirement needs a subset.
+    private static BoundRoutes[] ReadyRoutes(BoundRoutes[] published, PeerSession[] current, long method, out int active)
+    {
+        active = 0;
+        int count = 0;
+        var ready = published;
+        for (int i = 0; i < published.Length; i++)
+        {
+            var route = published[i];
+            if (route.Retired || !current.Contains(route.Session)) continue;
+            ++active;
+            if (!route.Routes.ContainsKey(method)) continue;
+            if (count != i)
+            {
+                if (ready == published) ready = (BoundRoutes[])published.Clone();
+                ready[count] = route;
+            }
+            ++count;
+        }
+        return count == published.Length ? published : ready[..count];
+    }
+
     private async ValueTask<RouteSelection> ChooseFromPoolAsync(long method, RpcDeadline deadline, CancellationToken token)
     {
         while (true)
@@ -542,18 +626,17 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
             token.ThrowIfCancellationRequested();
             var published = Volatile.Read(ref _routes);
             var current = snapshot();
-            var active = published.Where(x => !x.Retired && current.Contains(x.Session)).ToArray();
-            var ready = active.Where(x => x.Routes.ContainsKey(method)).ToArray();
+            var ready = ReadyRoutes(published, current, method, out var active);
             if (Qualifies(ready))
             {
                 var selected = options is { BalancePreparedEndpoints: false }
                     ? ready[0] : ready[(uint)Interlocked.Increment(ref _cursor) % (uint)ready.Length];
                 return new(selected, _target, ready);
             }
-            if (active.Length != 0 && (active.Length == current.Length || options?.RequireExplicitPreparation == true))
+            if (active != 0 && (active == current.Length || options?.RequireExplicitPreparation == true))
             {
                 if (ready.Length == 0) throw DeniedMethod();
-                if (active.Length == current.Length) throw PeerSession.Unavailable();
+                if (active == current.Length) throw PeerSession.Unavailable();
             }
             if (current.Length == 0 && options?.WaitForReconnect != true) throw PeerSession.Unavailable();
             if (options?.RequireExplicitPreparation == true)
@@ -635,42 +718,14 @@ internal sealed partial class PeerChannel(SharpLinkNode node, Func<PeerSession[]
     private async ValueTask NotifyAsync(RpcMethodDescriptor method, RpcDeadline deadline, PeerRequest request,
         IRpcClientStreamWriter streams, SharpLinkMetadata? metadata, CancellationToken token, NodeTelemetry.Scope? trace)
     {
-        var routes = await ChooseAsync(method.MethodId, deadline, token).ConfigureAwait(false);
-        trace?.Select(routes.Session.TransportRole);
-        using var response = await routes.Session.InvokeAsync(routes, method, request, metadata, PinUpload(streams), deadline, token).ConfigureAwait(false);
+        await PeerSession.InvokeAsync<SharpLinkNoResponse>(this, method, deadline, request, null,
+            PinUpload(streams), metadata, token, trace).ConfigureAwait(false);
     }
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<T> InvokeAsync<T>(RpcMethodDescriptor method, RpcDeadline deadline, PeerRequest request,
+    private ValueTask<T> InvokeAsync<T>(RpcMethodDescriptor method, RpcDeadline deadline, PeerRequest request,
         IRpcCodec<T> codec, IRpcClientStreamWriter? streams, SharpLinkMetadata? metadata, CancellationToken token, NodeTelemetry.Scope? trace)
-    {
-        using var payload = request.Tail;
-        var retry = method.IsIdempotent && method.Kind == RpcMethodKind.Unary && node.Limits.MaxIdempotentAttempts > 1
-            ? new RetryGuard() : null;
-        for (int attempt = 1; ; ++attempt)
-        {
-            var routes = await ChooseAsync(method.MethodId, deadline, token).ConfigureAwait(false);
-            trace?.Select(routes.Session.TransportRole);
-            try
-            {
-                using var response = await routes.Session.InvokeAsync(routes, method, request, metadata, PinUpload(streams), deadline, token, retry)
-                    .ConfigureAwait(false);
-                if (!method.HasResponsePayload) return default!;
-                var result = codec.Deserialize(new ReadOnlySequence<byte>(response.Bytes));
-                if (result == null && !method.ResponseNullable)
-                    throw new SharpLinkException(SharpLinkErrorCode.DataLoss, "Unexpected null response.");
-                return result!;
-            }
-            catch (SharpLinkException e) when (retry is { FinalReply: false } &&
-                attempt < node.Limits.MaxIdempotentAttempts && e.Code is SharpLinkErrorCode.ResourceExhausted or SharpLinkErrorCode.Unavailable)
-            {
-                request = request with { OwnsPrefix = false };
-                var delay = TimeSpan.FromMilliseconds(10 * attempt);
-                if (deadline.WouldExpireBeforeOrAt(delay, node.Clock)) throw PeerSession.Deadline();
-                await Task.Delay(delay, node.Clock, token).ConfigureAwait(false);
-            }
-        }
-    }
+        => PeerSession.InvokeAsync(this, method, deadline, request, codec, PinUpload(streams), metadata, token, trace,
+            method.IsIdempotent && method.Kind == RpcMethodKind.Unary ? node.Limits.MaxIdempotentAttempts : 1);
 
     public IAsyncEnumerable<TResponse> InvokeServerStreamingAsync<TRequest, TResponse>(RpcMethodDescriptor method,
         in TRequest request, IRpcCodec<TRequest> requestCodec, IRpcCodec<TResponse> responseCodec,
