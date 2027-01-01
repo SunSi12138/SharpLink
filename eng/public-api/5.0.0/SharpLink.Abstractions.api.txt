@@ -437,6 +437,7 @@ namespace SharpLink.Abstractions.Generated
         public SharpLink.Abstractions.RpcMethodKind Kind { get; }
         public long MethodId { get; }
         public string Name { get; init; }
+        public ulong? NativeSignatureHash { get; init; }
         public string RequestSchema { get; init; }
         public string ResponseSchema { get; init; }
         public ulong SignatureHash { get; init; }
