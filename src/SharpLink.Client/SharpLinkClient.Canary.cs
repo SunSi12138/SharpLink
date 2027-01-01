@@ -99,7 +99,7 @@ internal sealed partial class SharpLinkClient
 
     private static HandshakeMethod[] CaptureMethodSignatures(ClientProxyRegistration registration)
         => registration.Descriptor.Methods.Select(static method =>
-            new HandshakeMethod(method.MethodId, method.SignatureHash)).ToArray();
+            new HandshakeMethod(method.MethodId, method.NativeBinding)).ToArray();
 
     internal void WatchGeneration(SharpLinkVersionConnection? selector, long contractId, ISharpLinkGenerationRouter? router)
     {

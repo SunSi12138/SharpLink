@@ -57,6 +57,14 @@ public sealed record SharpLinkGeneratedMethodDescriptor(
     /// <summary>Gets the high 64 bits of the generated RPC method hash, including final payload codec identities.</summary>
     public ulong SignatureHash { get; init; }
 
+    /// <summary>
+    /// Gets the static codec signature when it differs from the discovery signature.
+    /// Optional tagged references can have stricter projections than the CLR codec.
+    /// </summary>
+    public ulong? NativeSignatureHash { get; init; }
+
+    internal ulong NativeBinding => NativeSignatureHash ?? SignatureHash;
+
     /// <summary>Gets the generated method identifier from the invocation facts.</summary>
     public long MethodId => Invocation.MethodId;
 

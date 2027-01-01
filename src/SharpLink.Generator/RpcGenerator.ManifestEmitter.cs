@@ -250,8 +250,11 @@ public partial class RpcGenerator
                 sb.AppendLine($"                    \"{EscapeString(method.RequestSchema)}\",");
                 sb.AppendLine($"                    \"{EscapeString(method.ResponseSchema)}\",");
                 sb.AppendLine($"                    \"{method.Fingerprint}\",");
-                var signatureHash = methods[methodIndex++].MethodHash.High.ToString(InvariantCulture);
-                sb.AppendLine($"                    {GetMethodDescriptorExpression(contract, method)}) {{ SignatureHash = {signatureHash}UL }},");
+                var identityMethod = methods[methodIndex++];
+                var signatureHash = identityMethod.MethodHash.High.ToString(InvariantCulture);
+                var native = identityMethod.WireHash.High == identityMethod.MethodHash.High ? "" :
+                    $", NativeSignatureHash = {identityMethod.WireHash.High.ToString(InvariantCulture)}UL";
+                sb.AppendLine($"                    {GetMethodDescriptorExpression(contract, method)}) {{ SignatureHash = {signatureHash}UL{native} }},");
             }
             sb.AppendLine("            }),");
             sb.AppendLine($"            static (channel, codecs) => __CreateProxy_{GetContractArtifactIdentity(contract)}(channel, codecs),");

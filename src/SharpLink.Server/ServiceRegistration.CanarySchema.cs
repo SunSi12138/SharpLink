@@ -7,7 +7,7 @@ internal sealed partial class ServiceRegistration
     // Native codec IDs deliberately erase optional reference annotations. An older
     // Schema reader, however, rejects null even in an optional field when present.
     // Read only the two local manifests, before publication and outside the registry lock.
-    private bool PreservesSchemaOf(ServiceRegistration primary)
+    internal bool PreservesSchemaOf(ServiceRegistration primary)
     {
         if (ReferenceEquals(_schemaSource, primary._schemaSource) && ContractType == primary.ContractType)
             return true;

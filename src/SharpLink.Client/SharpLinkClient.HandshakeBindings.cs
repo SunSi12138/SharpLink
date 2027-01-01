@@ -91,7 +91,7 @@ internal sealed partial class SharpLinkClient
             for (var i = 0; i < methods.Length; i++)
             {
                 var method = descriptor.Methods[i];
-                methods[i] = new(method.MethodId, method.SignatureHash);
+                methods[i] = new(method.MethodId, method.NativeBinding);
             }
             bindings[index++] = new(new(descriptor.ContractId, registration.AssemblyFingerprint, default), methods, required);
         }

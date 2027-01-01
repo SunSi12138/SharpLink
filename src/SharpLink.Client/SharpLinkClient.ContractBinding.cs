@@ -112,10 +112,10 @@ internal sealed partial class SharpLinkClient
         // and let the registry compare the generated signatures atomically.
         if (registration.ContractPreparationState.SupersededFingerprint != remoteHash &&
             contract.Methods.Count is > 0 and <= ContractBindingWire.MaxMethodRoutes &&
-            contract.Methods.All(static method => method.SignatureHash != 0) &&
+            contract.Methods.All(static method => method.SignatureHash != 0 && method.NativeBinding != 0) &&
             ContractBindingWire.AckBytes + ContractBindingWire.MethodRouteBytes * contract.Methods.Count <= session.NegotiatedMaxFramePayloadBytes)
             return contract.Methods.Select(static method =>
-                new HandshakeMethod(method.MethodId, method.SignatureHash)).ToArray();
+                new HandshakeMethod(method.MethodId, method.NativeBinding)).ToArray();
 
         throw new SharpLinkException(
             SharpLinkErrorCode.FailedPrecondition,

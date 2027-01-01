@@ -47,11 +47,11 @@ internal sealed partial class ServiceRegistration
         SharpLinkGeneratedContractDescriptor candidate)
     {
         if (primary.Methods.Count == 0 || candidate.Methods.Count < primary.Methods.Count ||
-            primary.Methods.Any(static method => method.SignatureHash == 0) ||
-            candidate.Methods.Any(static method => method.SignatureHash == 0))
+            primary.Methods.Any(static method => method.SignatureHash == 0 || method.NativeBinding == 0) ||
+            candidate.Methods.Any(static method => method.SignatureHash == 0 || method.NativeBinding == 0))
             return false;
-        var required = primary.Methods.ToDictionary(static method => method.MethodId, static method => method.SignatureHash);
-        var available = candidate.Methods.ToDictionary(static method => method.MethodId, static method => method.SignatureHash);
+        var required = primary.Methods.ToDictionary(static method => method.MethodId, static method => method.NativeBinding);
+        var available = candidate.Methods.ToDictionary(static method => method.MethodId, static method => method.NativeBinding);
         foreach (var (methodId, expectedHash) in required)
         {
             if (!available.TryGetValue(methodId, out var actualHash) || actualHash != expectedHash)
