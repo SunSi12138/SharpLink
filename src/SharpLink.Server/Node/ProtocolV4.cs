@@ -389,11 +389,13 @@ public sealed partial class PeerSession
         {
             foreach (var provider in providers) w.Write(provider.WireProfile);
         });
+        var localSupported = endpoint.Approve == null ? 3UL : 7UL;
+        var localRequired = endpoint.Portable ? 3UL : 1UL;
         var hello = PeerFrame.Encode(w =>
         {
             w.Write(SharpLinkGeneratedManifestVersions.ProtocolMinor);
-            w.Write(endpoint.Approve == null ? 3UL : 7UL);
-            w.Write(endpoint.Portable ? 3UL : 1UL);
+            w.Write(localSupported);
+            w.Write(localRequired);
             w.Write(limits.MaxPayloadBytes);
             w.Write(limits.ReceiveBytes);
             w.Write((ushort)1);
@@ -425,8 +427,7 @@ public sealed partial class PeerSession
         var required = reader.ReadUInt64();
         if (minor < SharpLinkGeneratedManifestVersions.MinimumCompatibleMinor ||
             minor > SharpLinkGeneratedManifestVersions.ProtocolMinor ||
-            (supported & 1) == 0 || (required & ~3UL) != 0 || (required & ~supported) != 0 ||
-            endpoint.Portable && (supported & 2) == 0)
+            (localRequired & ~supported) != 0 || (required & ~localSupported) != 0 || (required & ~supported) != 0)
             throw PeerFrame.Protocol();
         var size = reader.ReadInt32();
         var receive = reader.ReadInt32();

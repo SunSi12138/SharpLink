@@ -167,7 +167,16 @@ public sealed partial class NodeV5Tests
     [Arguments("pipe", false)]
     [Arguments("shared", true)]
     [Arguments("shared", false)]
-    public async Task IndependentPeerVerifiesDuplexV4PayloadsOnRealTransports(string carrier, bool nodeDialer)
+    public Task IndependentPeerVerifiesDuplexV4PayloadsOnRealTransports(string carrier, bool nodeDialer)
+        => CheckDuplexWireAsync(carrier, nodeDialer, requireCoordination: false);
+
+    [Test]
+    [Arguments(true)]
+    [Arguments(false)]
+    public Task AuthenticatedPeerMayRequireAdvertisedCoordinationInEitherGreeting(bool nodeDialer)
+        => CheckDuplexWireAsync("tcp", nodeDialer, requireCoordination: true);
+
+    private static async Task CheckDuplexWireAsync(string carrier, bool nodeDialer, bool requireCoordination)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var ct = guard.Token;
@@ -218,7 +227,7 @@ public sealed partial class NodeV5Tests
         var wire = new WirePeer(connection, ct);
         byte local = (byte)(nodeDialer ? 0 : 1);
         byte remote = (byte)(1 - local);
-        await ExchangeWireGreetingsAsync(wire, local, remote, contract, published);
+        await ExchangeWireGreetingsAsync(wire, local, remote, contract, published, requireCoordination);
         var peer = await opening.WaitAsync(ct);
         Check(peer.CompressionProfile == "test.rle/v1" && peer.PeerId == "peer" && peer.IsActive,
             "Session was published without its negotiated profile or identity.");
@@ -231,13 +240,17 @@ public sealed partial class NodeV5Tests
     }
 
     private static async Task ExchangeWireGreetingsAsync(WirePeer wire, byte local, byte remote,
-        SharpLinkGeneratedContractDescriptor contract, TaskCompletionSource<PeerSession> published)
+        SharpLinkGeneratedContractDescriptor contract, TaskCompletionSource<PeerSession> published, bool requireCoordination)
     {
         byte[] greeting = [.. WireHello(7), 1, 0, 2, 0, 0, 0, 0xAA, 0xBB,
             2, 0, 12, 0, 0, 0, 11, .. "test.rle/v1"u8];
         if (local == 0) (await wire.ReadAsync(0, 0, 0)).End(greeting);
+        // Only the independent peer requires coordination. The node advertises
+        // support in both roles without making the capability mandatory.
+        var peerGreeting = greeting.ToArray();
+        if (requireCoordination) peerGreeting[10] = 5;
         // Unknown optional extension after the two known singleton fields.
-        await wire.WriteAsync(remote, 0, 0, [.. greeting, 0x66, 0, 2, 0, 0, 0, 3, 4], fragment: true);
+        await wire.WriteAsync(remote, 0, 0, [.. peerGreeting, 0x66, 0, 2, 0, 0, 0, 3, 4], fragment: true);
         if (local == 1) (await wire.ReadAsync(1, 0, 0)).End(greeting);
 
         byte[] ready = [3, 0, 0, 0, 0, 0];
@@ -553,6 +566,7 @@ public sealed partial class NodeV5Tests
     [Test]
     [Arguments("minor")]
     [Arguments("required-capability")]
+    [Arguments("coordination-disabled")]
     [Arguments("required-extension")]
     [Arguments("duplicate-credentials")]
     [Arguments("short-extension")]
@@ -577,6 +591,7 @@ public sealed partial class NodeV5Tests
         {
             "minor" => [1, 0, .. hello[2..]],
             "required-capability" => [.. hello[..10], .. I64(9), .. hello[18..]],
+            "coordination-disabled" => [.. hello[..2], .. I64(7), .. I64(5), .. hello[18..]],
             "required-extension" => [.. hello, 0x45, 0x80, 0, 0, 0, 0],
             "duplicate-credentials" => [.. hello, 1, 0, 0, 0, 0, 0],
             "short-extension" => [.. hello, 0x45, 0, 2, 0, 0, 0, 1],
