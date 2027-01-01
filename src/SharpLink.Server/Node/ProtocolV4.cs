@@ -378,7 +378,7 @@ public sealed partial class PeerSession
     public bool PortableOnly { get; private set; }
 
     internal static async Task<PeerSession> NegotiateAsync(SharpLinkNode node, NodeEndpoint endpoint,
-        ITransportConnection connection, bool dialer, CancellationToken token)
+        ITransportConnection connection, bool dialer, SharpLinkNode.HandshakeAdmission admission, CancellationToken token)
     {
         var limits = node.Limits;
         var payload = endpoint.Credentials == null ? ReadOnlyMemory<byte>.Empty :
@@ -460,6 +460,7 @@ public sealed partial class PeerSession
                 connection.LocalEndPoint, connection.RemoteEndPoint), token).ConfigureAwait(false);
             if (!auth.IsAuthenticated || auth.Context == null || auth.Context.IsExpiredOn(node.Clock))
             {
+                admission.Reject();
                 var rejected = new SharpLinkException(SharpLinkErrorCode.AuthenticationRejected, "Peer authentication failed.");
                 var error = new PeerFrame(PeerOp.Control, origin, 0, Envelope(4, PeerFrame.Result(rejected)));
                 await error.FlushAsync(connection.Output, token).ConfigureAwait(false);
@@ -476,7 +477,7 @@ public sealed partial class PeerSession
             _approve = endpoint.Approve,
             _canCoordinate = identity != null && (supported & 4) != 0
         };
-        await peer.ExchangeRequiredAsync(dialer, endpoint.RequiredContracts, token).ConfigureAwait(false);
+        await peer.ExchangeRequiredAsync(dialer, endpoint.RequiredContracts, admission, token).ConfigureAwait(false);
         if (profiles != null)
         {
             foreach (var match in providers.OrderBy(p => p.WireProfile, StringComparer.Ordinal))

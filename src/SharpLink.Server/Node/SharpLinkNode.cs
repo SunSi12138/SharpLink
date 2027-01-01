@@ -299,28 +299,44 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
             return await OpenAsync(_endpoints[name], connection, true, linked.Token, pool).ConfigureAwait(false);
     }
 
+    // A terminal rejection can still have a reply to deliver. Both the
+    // protocol and the outer cleanup report that decision, even if writing
+    // the reply fails. They share this one transition per transport.
+    internal sealed class HandshakeAdmission(SharpLinkNode node, TargetPool? pool)
+    {
+        private bool _rejected;
+
+        internal void Reject()
+        {
+            lock (node._gate)
+            {
+                if (_rejected) return;
+                _rejected = true;
+                node.EndHandshake(pool);
+                ++node._discardingConnections;
+            }
+        }
+    }
+
     private async Task<PeerSession> OpenAsync(NodeEndpoint endpoint, ITransportConnection connection, bool dialer,
         CancellationToken token = default, TargetPool? pool = null)
     {
         DeadlineCancellation? linked = null;
+        var admission = new HandshakeAdmission(this, pool);
         PeerSession session;
         try
         {
             linked = new(Limits.HandshakeTimeout, Clock, token, _stopping.Token);
             if (connection is ITransportSecurityHandshake handshake)
                 await handshake.AuthenticateAsync(linked.Token).ConfigureAwait(false);
-            session = await PeerSession.NegotiateAsync(this, endpoint, connection, dialer, linked.Token).ConfigureAwait(false);
+            session = await PeerSession.NegotiateAsync(this, endpoint, connection, dialer, admission, linked.Token).ConfigureAwait(false);
             CheckReady(session, linked.Token, publishing: true, pool);
         }
         catch
         {
             // Return only the handshake permit. Cleanup can block or fail, and still
             // owns one connection until DisposeAsync finishes in either direction.
-            lock (_gate)
-            {
-                EndHandshake(pool);
-                ++_discardingConnections;
-            }
+            admission.Reject();
             try
             {
                 linked?.Dispose();

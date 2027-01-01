@@ -191,7 +191,8 @@ public sealed partial class PeerSession
         return frame.Body[6..];
     }
 
-    private async Task<PeerFrame> ConfirmInventoryAsync(PeerFrame frame, CancellationToken token)
+    private async Task<PeerFrame> ConfirmInventoryAsync(PeerFrame frame, SharpLinkNode.HandshakeAdmission admission,
+        CancellationToken token)
     {
         // Only the authenticated endpoint that supports explicit promotion
         // may answer. The handshake never executes or replays a promotion.
@@ -203,6 +204,7 @@ public sealed partial class PeerSession
         try { _node.VerifyInventory(this, item); }
         catch (SharpLinkException error)
         {
+            admission.Reject();
             var rejected = new PeerFrame(PeerOp.Control, Remote, 0, Envelope(13, PeerFrame.Result(error)));
             await RejectHandshakeAsync(rejected, token).ConfigureAwait(false);
             throw;

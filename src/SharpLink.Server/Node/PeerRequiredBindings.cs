@@ -4,11 +4,12 @@ namespace SharpLink;
 
 public sealed partial class PeerSession
 {
-    private async Task ExchangeRequiredAsync(bool dialer, Type[]? required, CancellationToken token)
+    private async Task ExchangeRequiredAsync(bool dialer, Type[]? required, SharpLinkNode.HandshakeAdmission admission,
+        CancellationToken token)
     {
         if (!CanInvoke && required is { Length: > 0 })
             throw new SharpLinkException(SharpLinkErrorCode.Unimplemented, "The peer disabled a required direction.");
-        var exchange = new RequiredExchange(this, token);
+        var exchange = new RequiredExchange(this, admission, token);
         // Keep the dialer's first turn. Once the listener has answered a Bind it
         // can begin its own requests without waiting for the dialer's Ready.
         if (!dialer) await exchange.AcceptAsync(untilFirstBind: required is { Length: > 0 }).ConfigureAwait(false);
@@ -65,7 +66,7 @@ public sealed partial class PeerSession
 
     // One reader and at most one request per direction. Neither the binding
     // transaction numbers nor the recovery receipts are globally unique.
-    private sealed class RequiredExchange(PeerSession peer, CancellationToken token)
+    private sealed class RequiredExchange(PeerSession peer, SharpLinkNode.HandshakeAdmission admission, CancellationToken token)
     {
         private long _lastBind;
         private bool _ready;
@@ -100,7 +101,7 @@ public sealed partial class PeerSession
                 return null;
             }
             if (_lastBind == 0 && frame is { Kind: PeerOp.Control, Id: 0 } && frame.Body is [13, 0, ..])
-                return await peer.ConfirmInventoryAsync(frame, token).ConfigureAwait(false);
+                return await peer.ConfirmInventoryAsync(frame, admission, token).ConfigureAwait(false);
             if (frame.Kind != PeerOp.Bind || frame.Id <= _lastBind) throw PeerFrame.Protocol();
             _lastBind = frame.Id;
             var reply = peer.CreateBindingResponse(frame, negotiating: true);
@@ -108,6 +109,7 @@ public sealed partial class PeerSession
             try { PeerFrame.ReadResult(reply.Body, out _); }
             catch (SharpLinkException)
             {
+                admission.Reject();
                 await peer.RejectHandshakeAsync(reply, token).ConfigureAwait(false);
                 throw;
             }
