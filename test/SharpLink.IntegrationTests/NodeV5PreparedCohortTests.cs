@@ -119,4 +119,44 @@ public sealed partial class NodeV5Tests
                 $"Unexpected prepared session rotation: {string.Join(",", seen)}.");
         }
     }
+
+    [Test]
+    public async Task StrictIdentityReportsNotPreparedWithoutMaskingSubmittedDelivery()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var requests = new Pipe();
+        var replies = new Pipe();
+        await using var remote = new DrainPipe(replies, requests);
+        await using var node = SharpLinkNode.CreateBuilder().UseLimits(new() { MaxIdempotentAttempts = 2 })
+            .Dial("wire", () => new DrainPipeFactory(new DrainPipe(requests, replies)))
+            .Authenticate("wire", RolloutIdentity("east")).Build();
+        var wire = new WirePeer(remote, ct);
+        await using var peer = await OpenBudgetPeerAsync(node, wire, ct);
+        var strict = new RpcProxyOptions { RequireExplicitPreparation = true };
+        var other = node.Peers.GetEndpoint("peer", "west").CreateProxy<IObservedRead>(strict);
+        await ExpectAsync<SharpLinkException>(() => other.Service.Load(ct).AsTask(),
+            error => error.Code == SharpLinkErrorCode.NotPrepared);
+
+        var endpoint = node.Peers.GetEndpoint("peer", "east");
+        var proxy = endpoint.CreateProxy<IObservedRead>(strict);
+        var pinned = peer.CreateProxy<IObservedRead>(strict);
+        var timeout = TimeSpan.FromSeconds(5);
+        var preparing = proxy.PrepareAsync(timeout, ct).AsTask();
+        await wire.GrantAsync(0, 1, node.ResolveContract(typeof(IObservedRead)).Contract, 0x1000001);
+        await preparing.WaitAsync(ct);
+        await pinned.PrepareAsync(timeout, ct);
+        var pending = proxy.Service.Load(ct).AsTask();
+        await wire.ReadAsync(4, 0, 1);
+        peer.Abort();
+        await peer.Completion.WaitAsync(ct);
+        await ExpectAsync<RpcDeliveryException>(() => pending.WaitAsync(ct), error => error.OutcomeUnknown);
+
+        await ExpectAsync<SharpLinkException>(() => proxy.Service.Load(ct).AsTask(),
+            error => error.Code == SharpLinkErrorCode.NotPrepared);
+        await ExpectAsync<SharpLinkException>(() => pinned.Service.Load(ct).AsTask(),
+            error => error.Code == SharpLinkErrorCode.Unavailable);
+        await ExpectAsync<SharpLinkException>(() => endpoint.GetProxy<IObservedRead>().Load(ct).AsTask(),
+            error => error.Code == SharpLinkErrorCode.Unavailable);
+    }
 }
