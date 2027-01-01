@@ -202,7 +202,8 @@ public sealed partial class SharpLinkNode
     }
 
     // The caller holds _gate during both route creation and session publication.
-    internal void ValidateGrant(PeerSession session, long contract, long generation, DateTimeOffset? now = null)
+    // A surviving generation can have a different weight by the time Ready is published.
+    internal int ValidateGrant(PeerSession session, long contract, long generation, DateTimeOffset? now = null)
     {
         if (_state != NodeState.Running || !_directory.TryGetValue(contract, out var owner) ||
             !Visible(owner, session.EndpointName, session.Authentication, now) ||
@@ -210,18 +211,21 @@ public sealed partial class SharpLinkNode
             (owner.Staged?.GetValueOrDefault(contract)?.Generation != generation ||
              owner.Rollout?.Windows.GetValueOrDefault((session.SessionId, contract))?.Current.Suspended == true))
             throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "The route changed during binding.");
+        // Compare the share of this generation even if a promotion changed its role.
+        if (owner.Staged == null) return 100;
+        return owner.Primary[contract].Generation == generation ? 100 - owner.Weight : owner.Weight;
     }
 
-    internal PeerFrame GrantRoutes(PeerSession session, ServiceGeneration service, long revision, Func<PeerFrame> grant)
+    internal PeerFrame GrantRoutes(PeerSession session, ServiceGeneration service, long revision, Func<int, PeerFrame> grant)
     {
         lock (_gate)
         {
             var contract = service.Contract.ContractId;
-            ValidateGrant(session, contract, service.Generation);
+            var weight = ValidateGrant(session, contract, service.Generation);
             // The selected generation may still exist after a concurrent weight change.
             if (_directory[contract].Version != revision)
                 throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "The rollout changed during binding.");
-            return grant();
+            return grant(weight);
         }
     }
 

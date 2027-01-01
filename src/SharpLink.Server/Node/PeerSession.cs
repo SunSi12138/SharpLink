@@ -128,16 +128,22 @@ public sealed partial class PeerSession : IPeerSession
     internal static SharpLinkException Unavailable(Exception? cause = null)
         => new(SharpLinkErrorCode.Unavailable, "The peer session is unavailable.", cause);
 
+    // One entry per required inbound Bind, not per method. These grants cannot
+    // receive catalog invalidations until this session enters the node directory.
+    private List<(long Contract, long Generation, int Weight)>? _provisionalGrants;
+
     // Called under the publication lock before the reader starts. Earlier BindAck
     // frames may predate a concurrent service replacement on this node.
     internal void CheckNegotiatedRoutes(bool publishing, DateTimeOffset? now)
     {
         if (Authentication?.IsExpiredOn(_node.Clock, now) == true)
             throw new SharpLinkException(SharpLinkErrorCode.AuthenticationRejected, "Session identity expired.");
-        if (CanReceive)
-            foreach (var route in Routes.Values)
-                _node.ValidateGrant(this, route.Contract, route.Generation, now);
+        if (_provisionalGrants != null)
+            foreach (var grant in _provisionalGrants)
+                if (_node.ValidateGrant(this, grant.Contract, grant.Generation, now) != grant.Weight)
+                    throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "The rollout weight changed during negotiation.");
         CheckRecovery(publishing, now);
+        if (publishing) _provisionalGrants = null;
     }
 
     internal void Start()

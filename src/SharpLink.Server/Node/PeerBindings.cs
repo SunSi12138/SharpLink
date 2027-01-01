@@ -69,7 +69,7 @@ public sealed partial class PeerSession
             // A denied method still has a slot in the reply. A successful
             // BindAck must fit before we allocate or recycle any routes.
             if (24L * count + 8 > _writer.MaxBodySize(PeerOp.BindAck)) throw PeerWriter.Capacity();
-            return _node.GrantRoutes(this, service, revision, () =>
+            return _node.GrantRoutes(this, service, revision, weight =>
             {
                 // A schema Bind may be byte-for-byte identical on both generations.
                 // Only a verification of the committed target can bypass the freeze.
@@ -96,6 +96,7 @@ public sealed partial class PeerSession
                             writer.Write(route);
                         }
                     });
+                    if (negotiating) (_provisionalGrants ??= []).Add((contract, service.Generation, weight));
                     return new(PeerOp.BindAck, Remote, frame.Id, PeerFrame.Result(null, reply));
                 }
             });
