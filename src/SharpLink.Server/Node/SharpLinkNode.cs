@@ -292,21 +292,23 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
         catch { await connection.DisposeAsync().ConfigureAwait(false); throw; }
     }
 
+    // A custom clock can stop the node or change a registration. Read it
+    // before taking _gate. A null sample leaves system time to the locked check.
+    private DateTimeOffset? SampleExpiryClock(PeerSession session)
+        => session.Authentication?.ExpiresAt != null && !ReferenceEquals(Clock, TimeProvider.System)
+            ? Clock.GetUtcNow() : null;
+
     // A BindAck is provisional. A catalog change during the other end's turn
     // is not delivered to this session yet, as it is still outside _sessions.
     internal void CheckReady(PeerSession session, CancellationToken token, bool publishing)
     {
-        // A custom clock can stop the node or withdraw an earlier grant. Take
-        // one sample before the gate and check the entire snapshot after it.
         token.ThrowIfCancellationRequested();
-        var expires = session.Authentication?.ExpiresAt;
-        DateTimeOffset? now = expires != null && !ReferenceEquals(Clock, TimeProvider.System)
-            ? Clock.GetUtcNow() : null;
+        var now = SampleExpiryClock(session);
         lock (_gate)
         {
             token.ThrowIfCancellationRequested();
             if (_state != NodeState.Running) throw new OperationCanceledException();
-            if (expires != null) now ??= TimeProvider.System.GetUtcNow();
+            if (session.Authentication?.ExpiresAt != null) now ??= TimeProvider.System.GetUtcNow();
             session.CheckNegotiatedRoutes(publishing, now);
             if (!publishing) return;
             _sessions.Add(session.SessionId, session);

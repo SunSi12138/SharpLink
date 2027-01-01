@@ -71,10 +71,12 @@ public sealed partial class SharpLinkNode
         var identity = peer.Authentication ?? throw PeerFrame.Protocol();
         var item = new PromotionRecovery(peer.EndpointName, identity.Subject, identity.TenantId,
             PromotionInventory.Expected(local), PromotionInventory.Expected(remote));
+        token.ThrowIfCancellationRequested();
+        var now = SampleExpiryClock(peer);
         lock (_gate)
         {
             token.ThrowIfCancellationRequested();
-            if (!peer.IsActive) throw PeerSession.Unavailable();
+            if (!peer.IsActiveAt(now)) throw PeerSession.Unavailable();
             if (_recoveries.Any(entry => entry.Matches(peer) && entry.Local.Registration == local.Offer.RegistrationId))
                 throw new SharpLinkException(SharpLinkErrorCode.Aborted, "Previous promotion is still awaiting recovery.");
             if (_recoveries.Count >= Limits.MaxSessions ||
@@ -104,7 +106,11 @@ public sealed partial class SharpLinkNode
             return _recoveries.Count == 0 ? [] : _recoveries.Where(item => item.Matches(peer)).ToArray();
     }
 
-    internal void VerifyInventory(PeerSession peer, PromotionInventory target, DateTimeOffset? now = null)
+    internal void VerifyInventory(PeerSession peer, PromotionInventory target)
+        => VerifyInventory(peer, target, SampleExpiryClock(peer));
+
+    // CheckRecovery already holds _gate and must reuse CheckReady's sample.
+    private void VerifyInventory(PeerSession peer, PromotionInventory target, DateTimeOffset? now)
     {
         lock (_gate)
         {

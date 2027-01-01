@@ -61,13 +61,14 @@ public sealed partial class SharpLinkNode
 {
     internal void VerifyCommittedTarget(PeerSession session, RpcRollout rollout, PromotionTarget target)
     {
+        var now = SampleExpiryClock(session);
         lock (_gate)
         {
             var offer = target.Offer;
             var owner = rollout.Owner;
-            if (_state != NodeState.Running || !session.IsActive || PublisherEpoch != offer.PublisherEpoch ||
+            if (_state != NodeState.Running || !session.IsActiveAt(now) || PublisherEpoch != offer.PublisherEpoch ||
                 owner.RegistrationId != offer.RegistrationId || owner.Revision != offer.Revision + 1 ||
-                owner.Primary.Count != offer.Contracts.Count || !Visible(owner, session.EndpointName, session.Authentication))
+                owner.Primary.Count != offer.Contracts.Count || !Visible(owner, session.EndpointName, session.Authentication, now))
                 throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "Promotion ownership changed.");
             for (var i = 0; i < offer.Contracts.Count; i++)
             {
@@ -80,12 +81,13 @@ public sealed partial class SharpLinkNode
 
     internal PromotionTarget Offer(PeerSession session, RpcRollout rollout, Guid operation)
     {
+        var now = SampleExpiryClock(session);
         lock (_gate)
         {
             var owner = rollout.Owner;
-            if (owner.Node != this || owner.Rollout != rollout || owner.Staged == null || !session.IsActive)
+            if (owner.Node != this || owner.Rollout != rollout || owner.Staged == null || !session.IsActiveAt(now))
                 throw Conflict();
-            if (!Visible(owner, session.EndpointName, session.Authentication) ||
+            if (!Visible(owner, session.EndpointName, session.Authentication, now) ||
                 !owner.Staged.Values.All(service =>
                     service.Contract.Methods.All(method => owner.Exposure.Permits(method.Name, session.Authentication))))
                 throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Promotion is outside the permitted scope.");

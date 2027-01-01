@@ -199,10 +199,11 @@ public sealed partial class SharpLinkNode
     internal (ServiceGeneration Service, Expose Exposure, long Revision) Select(PeerSession session, long contract,
         RpcGenerationSelection? selection, bool schema)
     {
+        var now = SampleExpiryClock(session);
         lock (_gate)
         {
             if (_state != NodeState.Running || !_directory.TryGetValue(contract, out var owner) ||
-                !Visible(owner, session.EndpointName, session.Authentication))
+                !Visible(owner, session.EndpointName, session.Authentication, now))
                 throw new SharpLinkException(SharpLinkErrorCode.NotFound, "The contract is unavailable.");
             if (selection != null && (owner.Exposure.GenerationScope is not { } scope || session.Authentication?.HasScope(scope) != true))
                 throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Generation selection is not permitted.");
@@ -211,7 +212,7 @@ public sealed partial class SharpLinkNode
             {
                 if (target.PublisherEpoch != PublisherEpoch || target.RegistrationId != owner.RegistrationId)
                     throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "The target registration changed.");
-                ValidateGrant(session, contract, target.Generation);
+                ValidateGrant(session, contract, target.Generation, now);
                 var primary = owner.Primary[contract];
                 service = primary.Generation == target.Generation ? primary : owner.Staged![contract];
             }
@@ -223,7 +224,7 @@ public sealed partial class SharpLinkNode
 
     // The caller holds _gate during both route creation and session publication.
     // A surviving generation can have a different weight by the time Ready is published.
-    internal int ValidateGrant(PeerSession session, long contract, long generation, DateTimeOffset? now = null)
+    internal int ValidateGrant(PeerSession session, long contract, long generation, DateTimeOffset? now)
     {
         if (_state != NodeState.Running || !_directory.TryGetValue(contract, out var owner) ||
             !Visible(owner, session.EndpointName, session.Authentication, now) ||
@@ -238,10 +239,11 @@ public sealed partial class SharpLinkNode
 
     internal PeerFrame GrantRoutes(PeerSession session, ServiceGeneration service, long revision, Func<int, PeerFrame> grant)
     {
+        var now = SampleExpiryClock(session);
         lock (_gate)
         {
             var contract = service.Contract.ContractId;
-            var weight = ValidateGrant(session, contract, service.Generation);
+            var weight = ValidateGrant(session, contract, service.Generation, now);
             // The selected generation may still exist after a concurrent weight change.
             if (_directory[contract].Version != revision)
                 throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "The rollout changed during binding.");
