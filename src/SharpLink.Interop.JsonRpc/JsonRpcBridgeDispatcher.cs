@@ -102,8 +102,6 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
             {
                 await using var lease = (RpcServiceCall<TContract>)call.NodeLease!;
                 call.NodeLease = null; // The physical execution owns it, including a detached timeout.
-                // The logical terminal result also includes JSON conversion and timeout.
-                if (!call.Notification) call.Health = lease.DetachHealth();
                 var prepared = lease.Method;
                 var entry = call.CreateGeneratedEntry(in prepared, _options.MaxMetadataBytes);
                 using var output = new BoundedWriter(_options.MaxJsonPayloadBytes);
@@ -120,7 +118,7 @@ public sealed partial class JsonRpcBridgeDispatcher : IAsyncDisposable
                 _localCatalog.Routes[name] = _localCatalog.Routes[name] with
                 {
                     Acquire = async call => await registration.AcquireGatewayAsync(endpoint, method.MethodId,
-                        call.Context, call.Token, call.Notification, call.Cancellation).ConfigureAwait(false)
+                        call.Context, call.Token, call.Notification, call.Cancellation, call).ConfigureAwait(false)
                 };
             }
             _localCatalog.Schemas[schema.ContractName] = _localCatalog.Schemas[schema.ContractName] with

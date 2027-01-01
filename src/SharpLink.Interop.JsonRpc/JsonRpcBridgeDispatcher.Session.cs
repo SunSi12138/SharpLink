@@ -280,7 +280,7 @@ public sealed partial class JsonRpcBridgeDispatcher
         }
     }
 
-    internal sealed class Call : IDisposable
+    internal sealed class Call : IDisposable, IGatewayHealthObserver
     {
         private readonly DeadlineCancellation _deadline;
         private readonly bool _expiresFirst;
@@ -294,11 +294,22 @@ public sealed partial class JsonRpcBridgeDispatcher
         internal IAsyncDisposable? NodeLease { get; set; }
         internal bool Notification { get; init; }
         internal DeadlineCancellation Cancellation => _deadline;
-        internal RolloutWindow? Health { get; set; }
+
+        private static readonly object HealthClosed = new();
+        private object? _health; // null, the admitted RolloutWindow, or HealthClosed
+
+        void IGatewayHealthObserver.AttachHealth(RolloutWindow sample)
+        {
+            // Only cancellation of the private wait can win before this handoff.
+            // Use the winning cause, not the time at which late admission resumed.
+            if (Interlocked.CompareExchange(ref _health, sample, null) == HealthClosed &&
+                _deadline.TimedOut && !_expiresFirst)
+                sample.Complete(null, Token, expired: true);
+        }
+
         internal void CompleteHealth(Exception? failure)
         {
-            if (Health is not { } sample) return;
-            Health = null;
+            if (Interlocked.Exchange(ref _health, HealthClosed) is not RolloutWindow sample) return;
             var expired = !_expiresFirst && (_deadline.TimedOut || Context.LocalRpcDeadline.IsExpired(TimeProvider.System));
             sample.Complete(failure, Token, expired);
         }

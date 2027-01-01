@@ -39,6 +39,12 @@ public abstract class RpcRegistration : IAsyncDisposable
         => await Node.Remove(this, null, default).Retirement.WhenReleased.ConfigureAwait(false);
 }
 
+// A gateway can settle a reply while the service factory is still running.
+internal interface IGatewayHealthObserver
+{
+    void AttachHealth(RolloutWindow sample);
+}
+
 /// <summary>Owns a single generated contract.</summary>
 public sealed class RpcService<T> : RpcRegistration where T : class, IService
 {
@@ -89,7 +95,7 @@ public sealed class RpcService<T> : RpcRegistration where T : class, IService
 
     internal async ValueTask<RpcServiceCall<T>> AcquireGatewayAsync(string endpoint, long methodId,
         SharpLinkCallContextSnapshot context, CancellationToken token, bool notification = false,
-        DeadlineCancellation? cancellation = null)
+        DeadlineCancellation? cancellation = null, IGatewayHealthObserver? health = null)
     {
         token.ThrowIfCancellationRequested();
         var lease = await Node.AcquireAsync<T>(this, endpoint, context.Authentication, context.SessionId, 0, methodId, null, token, cancellation)
@@ -97,12 +103,15 @@ public sealed class RpcService<T> : RpcRegistration where T : class, IService
         NodeTelemetry.Lease(1);
         try
         {
+            if (!notification && health is not null && lease.DetachHealth() is { } sample)
+                health.AttachHealth(sample);
+            token.ThrowIfCancellationRequested();
             await lease.ActivateAsync(context.SessionId).ConfigureAwait(false);
             return lease;
         }
         catch (Exception error)
         {
-            if (!notification)
+            if (!notification && health is null)
                 lease.CompleteHealth(error, token, context.DeadlineTimeProvider is { } clock && context.LocalRpcDeadline.IsExpired(clock));
             await lease.DisposeAsync().ConfigureAwait(false);
             throw;
