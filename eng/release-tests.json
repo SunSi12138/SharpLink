@@ -4,8 +4,8 @@
     "sha256": "60b4d9068034c2f50498aa94b2895aea436b71eeaff5def3e030b2906cfe8c95"
   },
   "SharpLink.Generator.Tests": {
-    "total": 360,
-    "sha256": "5c60206dfec190d50a1eb0f409d96717efec149ec6eb977b6ed0cf3298e247f2"
+    "total": 361,
+    "sha256": "c6d941d55a408e736f8d01d88888f562d6cd319e1d607b12b0f1aa985fdf16ca"
   },
   "SharpLink.LoadTest.Tests": {
     "total": 77,
@@ -16,7 +16,7 @@
     "sha256": "6a6a8de96af99045bcaaa40591feae1874a74201a9f07be19b7070065b34562e"
   },
   "SharpLink.IntegrationTests": {
-    "total": 1859,
-    "sha256": "bbc296ee7110fe57fa5932a38e385c113965514d1a8153c2d28c047b65589887"
+    "total": 1878,
+    "sha256": "276771d86faaf394b99564cf6678fb0a6948f58da9df2db65729d02916b8dbec"
   }
 }
