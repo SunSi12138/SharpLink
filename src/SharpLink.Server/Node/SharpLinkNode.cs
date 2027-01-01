@@ -382,15 +382,15 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
         // expires during an uncooperative listener or credential callback.
         lock (_gate)
         {
-            // When reporting overflow, count the snapshot only through stopWork.
-            // Any cleanup registered since the snapshot still belongs to disposal.
-            if (_omittedFailures != 0) _retirements.ExceptWith(retirements);
+            // Count the snapshot only through stopWork. Any cleanup registered
+            // since the snapshot still belongs to disposal.
+            _retirements.ExceptWith(retirements);
             _retirements.Add(stopWork);
         }
         try { await stopWork.WaitAsync(deadline.GetRemaining(Clock), Clock, hostDeadline).ConfigureAwait(false); }
-        catch (Exception) when (_omittedFailures != 0 && stopWork.IsFaulted) { throw stopWork.Exception!; }
+        catch (Exception) when (stopWork.Exception is { InnerExceptions.Count: > 1 } failures) { throw failures; }
         catch (TimeoutException) when (!stopWork.IsFaulted) { }
-        catch (OperationCanceledException) when (hostDeadline.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (hostDeadline.IsCancellationRequested && !stopWork.IsFaulted) { }
         finally
         {
             // Gateway executions have no transport to abort. Signal them and
@@ -439,7 +439,7 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
                         }
                         var cleanup = Task.WhenAll(tails);
                         try { await cleanup.ConfigureAwait(false); }
-                        catch (Exception) when (_omittedFailures != 0 && cleanup.IsFaulted) { throw cleanup.Exception!; }
+                        catch (Exception) when (cleanup.Exception is { InnerExceptions.Count: > 1 } failures) { throw failures; }
                         finally { foreach (var module in imports) DropModule(module); }
                     }
                     finally

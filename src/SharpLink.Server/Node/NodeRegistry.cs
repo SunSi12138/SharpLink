@@ -353,8 +353,8 @@ public sealed partial class SharpLinkNode
         return true;
     }
 
-    // Called under the node gate. Sweep on registration as well as completion
-    // so a delayed callback cannot move an older failure past a newer one.
+    // Order failures by observation under the node gate. Registration also
+    // sweeps completed tasks whose callbacks have not yet acquired the gate.
     private void TrackRetirement(Task task)
     {
         if (_state is NodeState.Draining or NodeState.Stopped or NodeState.Faulted)

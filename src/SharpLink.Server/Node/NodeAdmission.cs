@@ -446,21 +446,39 @@ public sealed partial class SharpLinkNode
             {
                 var idle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 _sessionClosing.Add(sessionId, idle);
-                var release = ReleaseAfterCallsAsync(idle.Task);
-                TrackRetirement(release);
-                return deferBusy ? ValueTask.CompletedTask : new(release);
+                var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                TrackRetirement(release.Task);
+                _ = ReleaseAfterCallsAsync(idle.Task, release);
+                return deferBusy ? ValueTask.CompletedTask : new(release.Task);
             }
         }
-        return new(ReleaseInstancesAsync());
+        return new(Task.WhenAll(ReleaseInstances()));
 
-        Task ReleaseInstancesAsync() =>
-            Task.WhenAll(current.Select(generation => generation.CloseSessionAsync(sessionId).AsTask()));
+        IEnumerable<Task> ReleaseInstances() =>
+            current.Select(generation => generation.CloseSessionAsync(sessionId).AsTask());
 
-        async Task ReleaseAfterCallsAsync(Task idle)
+        async Task ReleaseAfterCallsAsync(Task idle, TaskCompletionSource release)
         {
-            await idle.ConfigureAwait(false);
-            try { await ReleaseInstancesAsync().ConfigureAwait(false); }
-            finally { lock (_gate) _sessionClosing.Remove(sessionId); }
+            // No caller can cancel physical cleanup. Start every release before
+            // joining them and preserve each exception, including cancellation
+            // from user disposal that WhenAll would hide behind a sibling fault.
+            List<Exception>? failures = null;
+            try
+            {
+                await idle.ConfigureAwait(false);
+                foreach (var task in ReleaseInstances().ToArray())
+                {
+                    try { await task.ConfigureAwait(false); }
+                    catch (Exception error) { (failures ??= []).Add(error); }
+                }
+            }
+            catch (Exception error) { (failures ??= []).Add(error); }
+            lock (_gate)
+            {
+                _sessionClosing.Remove(sessionId);
+                if (failures == null) release.SetResult();
+                else release.SetException(failures);
+            }
         }
     }
 }
