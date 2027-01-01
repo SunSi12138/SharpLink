@@ -489,4 +489,135 @@ public sealed partial class NodeV5Tests
         await b.DisposeAsync();
         Check(shared.Usage == default && implementation.Usage == default, "Implicit module holders leaked.");
     }
+
+    [Test, NotInParallel]
+    [Arguments("withdraw")]
+    [Arguments("cancel")]
+    [Arguments("stop")]
+    public async Task InterruptedGroupUpgradeNeverPublishesThePreparedRevision(string interruption)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = guard.Token;
+        using var load = new ModuleLoadContext();
+        var directory = BuildPaths.Output("SharpLink.DynamicServices");
+        var contracts = load.LoadFromAssemblyPath(Path.Combine(directory, "SharpLink.DynamicPlugin.Contracts.dll"));
+        var services = load.LoadFromAssemblyPath(Path.Combine(directory, "SharpLink.DynamicPlugin.Services.dll"));
+        var type = contracts.GetType("SharpLink.DynamicPlugin.IDynamicPluginService", true)!;
+        var control = services.GetType("SharpLink.DynamicPlugin.DynamicPluginService", true)!;
+        var pipe = $"module-interrupt-{Guid.NewGuid():N}";
+        await using var provider = new ServiceCollection().AddSingleton(TimeProvider.System).BuildServiceProvider();
+        await using var server = SharpLinkNode.CreateBuilder().ListenPipe("api", pipe).AllowAnonymous("api")
+            .AllowDiscovery("api").UseServiceProvider(provider).Build();
+        await using var client = SharpLinkNode.CreateBuilder().DialPipe("hub", pipe).AllowAnonymous("hub").Build();
+        await using var caller = await client.ImportModuleAsync(contracts, ct);
+        await using var group = await server.CreateServiceAsync(services, Expose.On("api"), ct);
+        await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
+        var session = await client.ConnectAsync("hub", ct);
+        var proxy = ModuleProxy(session, type);
+        var descriptor = client.ResolveContract(type).Contract;
+        var view = new ContractView(descriptor.ContractId, default, descriptor.Methods);
+        var binding = await session.Bind(view).WaitAsync(ct);
+        var original = new Dictionary<long, ServiceGeneration>(group.Primary);
+        var receipt = group.LastChange;
+        var incoming = server.Peers.Sessions.Single();
+        var catalog = server.Discover(incoming, out var revision);
+        await Invoke();
+        var candidate = await InterruptPreparedGroupAsync(server, group, descriptor.ContractId, interruption, ct);
+        await CheckModuleCollected(candidate);
+        if (interruption != "stop")
+        {
+            var current = server.Discover(incoming, out var after);
+            Check(group.Revision == 1 && group.LastChange == receipt && group.Staged == null && group.Rollout == null &&
+                group.Primary.Count == original.Count && original.All(item => group.Primary[item.Key] == item.Value) &&
+                after == revision && current.Count == catalog.Count && current.Count == original.Count &&
+                current.All(entry => entry.Manifest == original[entry.Contract.ContractId].Manifest),
+                "A rejected upgrade changed the published revision or part of the catalog.");
+            await Invoke();
+            Check(!binding.Retired && ReferenceEquals(binding, await session.Bind(view).WaitAsync(ct)),
+                "A rejected upgrade invalidated the existing route.");
+            await group.DisposeAsync().AsTask().WaitAsync(ct);
+        }
+        else Check(server.State == NodeState.Stopped && server.Fault == null, "Stop failed during preparation.");
+
+        Check(group.Revision == 2 && group.Removed == group.LastChange && group.LastChange.Retirement.ReferencesReleased &&
+            original.Values.All(generation => generation.Assets.Usage == default) &&
+            (int)control.GetProperty("Disposed")!.GetValue(null)! == 1,
+            "The original group was displaced or did not retire exactly once.");
+
+        async Task Invoke()
+        {
+            var call = (ValueTask<int>)type.GetMethod("UnaryAsync")!.Invoke(proxy, [41, ct])!;
+            Check(await call.AsTask().WaitAsync(ct) == 42, "The original group could not serve its bound route.");
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task<WeakReference> InterruptPreparedGroupAsync(SharpLinkNode node, RpcServiceGroup group,
+        long contractId, string interruption, CancellationToken ct)
+    {
+        using var load = new ModuleLoadContext();
+        var directory = BuildPaths.Output("SharpLink.ReplacementServices");
+        var contracts = load.LoadFromAssemblyPath(Path.Combine(directory, "SharpLink.DynamicPlugin.Contracts.dll"));
+        var services = load.LoadFromAssemblyPath(Path.Combine(directory, "SharpLink.DynamicPlugin.Services.dll"));
+        await using var dependency = await node.ImportModuleAsync(contracts, ct);
+        using var cancel = new CancellationTokenSource();
+        using var resume = new ManualResetEventSlim();
+        var ready = new TaskCompletionSource<Dictionary<long, ServiceGeneration>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Use the same preparation and commit as ReplaceServiceAsync. Pause only
+        // after every candidate generation has retained its private graph.
+        var update = Task.Run(() => node.Change(group, 1, () =>
+        {
+            var next = node.Group(services);
+            ready.SetResult(next);
+            resume.Wait(ct);
+            return next;
+        }, cancel.Token));
+        if (await Task.WhenAny(ready.Task, update).WaitAsync(ct) == update) await update;
+        var candidate = await ready.Task.WaitAsync(ct);
+        Task? disposal = null;
+        try
+        {
+            var next = candidate[contractId];
+            Check(candidate.Count > 1 && next.Manifest.RpcAssemblyHash != group.Primary[contractId].Manifest.RpcAssemblyHash &&
+                next.Assets.Items[contracts] == dependency.Assets && dependency.Usage == new RpcModuleUsage(1, 1, 0, 0) &&
+                next.Assets.Usage == new RpcModuleUsage(0, 0, candidate.Count, 0),
+                "The replacement did not prepare a distinct revision with its own dependency.");
+            if (interruption == "withdraw")
+            {
+                await dependency.DisposeAsync();
+                Check(dependency.Usage == new RpcModuleUsage(0, 1, 0, 0), "Withdrawal lost the prepared group's lease.");
+            }
+            else if (interruption == "cancel") cancel.Cancel();
+            else
+            {
+                var stopped = node.StopAsync(TimeSpan.FromSeconds(10), ct);
+                var joined = node.StopAsync(TimeSpan.Zero, ct);
+                disposal = Task.WhenAll(node.DisposeAsync().AsTask(), node.DisposeAsync().AsTask());
+                await Task.WhenAll(stopped, joined).WaitAsync(ct);
+                Check(!disposal.IsCompleted && group.Revision == 2 && group.Removed == group.LastChange &&
+                    dependency.Usage == new RpcModuleUsage(1, 1, 0, 0),
+                    "Disposal released a prepared replacement before the writer left.");
+            }
+        }
+        finally { resume.Set(); }
+
+        if (interruption == "cancel")
+            await ExpectAsync<OperationCanceledException>(() => update.WaitAsync(ct), e => e.CancellationToken == cancel.Token);
+        else
+            await ExpectAsync<RpcChangeException>(() => update.WaitAsync(ct),
+                e => e.Code == (interruption == "stop" ? RpcChangeCode.InvalidState : RpcChangeCode.Conflict));
+        if (disposal != null) await disposal.WaitAsync(ct);
+        else
+        {
+            await Task.WhenAll(candidate.Values.Select(item => item.Drain.Completion.Task)).WaitAsync(ct);
+            if (interruption == "cancel")
+                Check(dependency.Usage == new RpcModuleUsage(1, 0, 0, 0), "Cancellation revoked the explicit import.");
+            await dependency.DisposeAsync();
+            CheckProxyWithdrawn(node, candidate[contractId].Contract.ContractType);
+        }
+        Check(dependency.Usage == default && candidate.Values.All(item => item.Drain.Completion.Task.IsCompletedSuccessfully &&
+            item.Assets.Usage == default && item.Assets.Items.Count == 0),
+            "Rejected generations retained their implementation or contract owner.");
+        return new WeakReference(load);
+    }
 }
