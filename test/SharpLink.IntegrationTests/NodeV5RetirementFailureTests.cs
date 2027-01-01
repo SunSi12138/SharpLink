@@ -1,3 +1,5 @@
+using SharpLink.UnitTests.Runtime;
+
 namespace SharpLink.IntegrationTests;
 
 public sealed partial class NodeV5Tests
@@ -22,6 +24,51 @@ public sealed partial class NodeV5Tests
         await ExpectAsync<IOException>(() => owner.DisposeAsync().AsTask(), e => ReferenceEquals(e, error));
         try { await ExpectAsync<IOException>(() => node.StopAsync(TimeSpan.FromSeconds(5)), e => ReferenceEquals(e, error)); }
         finally { await ExpectAsync<IOException>(() => node.DisposeAsync().AsTask(), e => ReferenceEquals(e, error)); }
+    }
+
+    [Test]
+    [Arguments(false, false)]
+    [Arguments(false, true)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public async Task StopSeparatesObservationDeadlinesFromDisposalErrors(bool hosted, bool cleanupFirst)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var host = new CancellationTokenSource();
+        var ct = guard.Token;
+        var clock = new ManualTimeProvider();
+        var node = SharpLinkNode.CreateBuilder().Gateway("api").AllowAnonymous("api")
+            .ConfigureRuntime(runtime => runtime.UseTimeProvider(clock)).Build();
+        await node.StartAsync(ct);
+        Exception failure = hosted ? new OperationCanceledException("cleanup") : new TimeoutException("cleanup");
+        var owner = await node.CreateServiceAsync<IJsonQuotaProbe>(_ => new FailingRetirement(failure),
+            RpcLifetime.Singleton, Expose.On("api"), ct);
+        var method = node.ResolveContract(typeof(IJsonQuotaProbe)).Contract.Methods.Single().MethodId;
+        await using var lease = await owner.AcquireGatewayAsync("api", method, new("active", null), ct);
+        var grace = hosted ? node.Limits.CallTimeout : TimeSpan.FromSeconds(1);
+        var stop = hosted ? node.StopHostedAsync(host.Token) : node.StopAsync(grace, ct);
+        try
+        {
+            while (!clock.HasActiveTimerAt(grace.Ticks)) await Task.Delay(1, ct);
+            if (cleanupFirst)
+            {
+                await lease.DisposeAsync();
+                await ExpectAsync<Exception>(() => stop.WaitAsync(ct), e => ReferenceEquals(e, failure));
+            }
+            else
+            {
+                if (hosted) await host.CancelAsync();
+                else clock.Advance(grace);
+                await stop.WaitAsync(ct);
+                Check(!owner.LastChange.Retirement.WhenReleased.IsCompleted, "Stop lost the held lease.");
+            }
+            Check(node.State == NodeState.Stopped, "Shutdown did not close admission.");
+        }
+        finally
+        {
+            await lease.DisposeAsync();
+            await ExpectAsync<Exception>(() => node.DisposeAsync().AsTask().WaitAsync(ct), e => ReferenceEquals(e, failure));
+        }
     }
 
     [Test, NotInParallel]
@@ -118,6 +165,8 @@ public sealed partial class NodeV5Tests
             await closing;
         }
         Check(opened == 258 && first != null, "A replacement session reused a disposed service.");
+        // Reopening can beat the final retirement continuation. Sweep before probing GC.
+        await node.UpdateAdmissionAsync(new(4, 4, 4, 4), cancellationToken: ct);
         for (int i = 0; i < 20 && first!.IsAlive; ++i)
         {
             GC.Collect();
