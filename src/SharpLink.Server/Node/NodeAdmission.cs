@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 namespace SharpLink;
 
 /// <summary>Business execution quotas shared by native sessions and local gateways.</summary>
@@ -31,8 +33,42 @@ public sealed partial class SharpLinkNode
         get { lock (_gate) return _rejections; }
     }
 
+    // Under the node gate, repeated calls on a single partition need no
+    // hashing. Other active partitions share a lazily allocated dictionary.
+    // A vacant first slot must never split a key already in that dictionary.
+    private sealed class ActiveCounts<TKey> where TKey : notnull
+    {
+        private TKey _first = default!;
+        private int _calls;
+        private Dictionary<TKey, int>? _others;
+        internal int Count => (_calls == 0 ? 0 : 1) + (_others?.Count ?? 0);
+
+        private bool IsFirst(TKey key) => _calls != 0 && EqualityComparer<TKey>.Default.Equals(_first, key);
+
+        internal int Get(TKey key) => IsFirst(key) ? _calls : _others?.GetValueOrDefault(key) ?? 0;
+
+        internal void Enter(TKey key)
+        {
+            if (IsFirst(key)) ++_calls;
+            else if (_calls == 0 && _others?.ContainsKey(key) != true) (_first, _calls) = (key, 1);
+            else ++CollectionsMarshal.GetValueRefOrAddDefault(_others ??= [], key, out _);
+        }
+
+        internal bool Leave(TKey key)
+        {
+            if (IsFirst(key))
+            {
+                if (--_calls != 0) return false;
+                _first = default!;
+                return true;
+            }
+            var others = _others!;
+            return --CollectionsMarshal.GetValueRefOrNullRef(others, key) == 0 && others.Remove(key);
+        }
+    }
+
     private readonly Guid _admissionOwner = Guid.NewGuid();
-    private readonly Dictionary<(long Contract, long Method), int> _byMethod = [];
+    private readonly ActiveCounts<(long Contract, long Method)> _byMethod = new();
     private NodeAdmissionPolicy _policy;
     private long _admissionRevision, _dropped;
     private int _queued;
@@ -87,10 +123,10 @@ public sealed partial class SharpLinkNode
         _capacity = null;
     }
 
-    private readonly Dictionary<long, int> _byContract = [];
-    private readonly Dictionary<(long, string?, string), int> _byIdentity = [];
+    private readonly ActiveCounts<long> _byContract = new();
+    private readonly ActiveCounts<(long, string?, string)> _byIdentity = new();
     private int _calls;
-    private readonly Dictionary<string, int> _physicalCalls = [];
+    private readonly ActiveCounts<string> _physicalCalls = new();
     private readonly Dictionary<string, TaskCompletionSource> _sessionClosing = [];
 
     private bool Visible(RpcRegistration owner, string endpoint, SharpLinkAuthenticationContext? auth)
@@ -199,7 +235,7 @@ public sealed partial class SharpLinkNode
 
     internal async ValueTask<RpcServiceCall<T>> AcquireAsync<T>(RpcRegistration? registration, string endpoint,
         SharpLinkAuthenticationContext? auth, string sessionId, long contract, long methodId, long? generation, CancellationToken token,
-        DeadlineCancellation? cancellation = null, NodeTelemetry.AdmissionTiming? timing = null)
+        DeadlineCancellation? cancellation = null, NodeTelemetry.AdmissionTiming? timing = null, RpcServiceCall<T>? slot = null)
     {
         var queued = false;
         // Gateway admission runs on the caller. Native requests capture
@@ -214,7 +250,7 @@ public sealed partial class SharpLinkNode
                 lock (_gate)
                 {
                     token.ThrowIfCancellationRequested();
-                    var lease = TryAcquire<T>(registration, endpoint, auth, sessionId, contract, methodId, generation, cancellation, out delay);
+                    var lease = TryAcquire<T>(registration, endpoint, auth, sessionId, contract, methodId, generation, cancellation, slot, out delay);
                     if (lease != null) return lease;
                     if (!queued)
                     {
@@ -242,80 +278,84 @@ public sealed partial class SharpLinkNode
     }
 
     private RpcServiceCall<T>? TryAcquire<T>(RpcRegistration? registration, string endpoint, SharpLinkAuthenticationContext? auth,
-        string sessionId, long contract, long methodId, long? generation, DeadlineCancellation? cancellation, out TimeSpan delay)
+        string sessionId, long contract, long methodId, long? generation, DeadlineCancellation? cancellation,
+        RpcServiceCall<T>? slot, out TimeSpan delay)
     {
-        lock (_gate)
+        System.Diagnostics.Debug.Assert(_gate.IsHeldByCurrentThread);
+        if (_state != NodeState.Running || _sessionClosing.ContainsKey(sessionId))
+            throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "Node or session is draining.");
+        if (registration != null)
         {
-            if (_state != NodeState.Running || _sessionClosing.ContainsKey(sessionId))
-                throw new SharpLinkException(SharpLinkErrorCode.Unavailable, "Node or session is draining.");
-            if (registration != null)
-            {
-                if (!_endpoints.TryGetValue(endpoint, out var policy) || policy.Listen != null || policy.Dial != null)
-                    throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Invalid gateway endpoint.");
-                contract = registration.Primary.Keys.SingleOrDefault();
-            }
-            if (!_directory.TryGetValue(contract, out var owner) || registration != null && registration != owner)
-                throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "The service was retired.");
-            if (!Visible(owner, endpoint, auth))
-                throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Method access denied.");
-            var service = generation == null ? Select(owner, contract, sessionId) :
-                owner.Primary[contract].Generation == generation ? owner.Primary[contract] : owner.Staged?[contract];
-            if (service == null || generation != null && service.Generation != generation ||
-                !service.Methods.TryGetValue(methodId, out var method))
-                throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "The method route was retired.");
-            if (owner.Exposure.MethodScopes.Count > 0 &&
-                !owner.Exposure.Permits(service.Contract.Methods.Single(m => m.MethodId == methodId).Name, auth))
-                throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Method access denied.");
-            var candidate = service == owner.Staged?.GetValueOrDefault(contract);
-            if (candidate && owner.Rollout?.Windows.GetValueOrDefault((sessionId, contract))?.Current.Suspended == true)
-                throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "This candidate binding is suspended.");
-            var identity = auth?.Subject ?? string.Empty;
-            var key = (contract, auth?.TenantId, identity);
-            var contractCalls = _byContract.GetValueOrDefault(contract);
-            var identityCalls = _byIdentity.GetValueOrDefault(key);
-            var methodCalls = _byMethod.GetValueOrDefault((contract, methodId));
-            delay = RateDelay();
-            var rateLimited = delay != Timeout.InfiniteTimeSpan;
-            var partitionLimited = identityCalls == 0 && _byIdentity.Count >= _policy.MaxActiveIdentities;
-            if (rateLimited || partitionLimited || _calls >= _policy.MaxCalls || contractCalls >= _policy.MaxCallsPerContract ||
-                methodCalls >= _policy.MaxCallsPerMethod || identityCalls >= _policy.MaxCallsPerIdentity)
-            {
-                if (method.Descriptor.Kind == RpcMethodKind.OneWay) ++_dropped;
-                else if (_policy.MaxQueue > 0) return null;
-                var detail = SharpLinkErrorDetails.ResourceExhausted.AdmissionConcurrency;
-                if (_calls >= _policy.MaxCalls)
-                    _rejections = _rejections with { Node = _rejections.Node + 1 };
-                else if (contractCalls >= _policy.MaxCallsPerContract)
-                    _rejections = _rejections with { Contract = _rejections.Contract + 1 };
-                else if (methodCalls >= _policy.MaxCallsPerMethod)
-                    _rejections = _rejections with { Method = _rejections.Method + 1 };
-                else if (partitionLimited || identityCalls >= _policy.MaxCallsPerIdentity)
-                {
-                    detail = SharpLinkErrorDetails.ResourceExhausted.AdmissionPartitionCapacity;
-                    _rejections = partitionLimited
-                        ? _rejections with { Partition = _rejections.Partition + 1 }
-                        : _rejections with { Identity = _rejections.Identity + 1 };
-                }
-                else
-                {
-                    detail = SharpLinkErrorDetails.ResourceExhausted.AdmissionRate;
-                    _rejections = _rejections with { Rate = _rejections.Rate + 1 };
-                }
-                throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, detail, "Business capacity exhausted.");
-            }
-            ++_windowCalls;
-            _byMethod[(contract, methodId)] = methodCalls + 1;
-            _calls++;
-            _physicalCalls[sessionId] = _physicalCalls.GetValueOrDefault(sessionId) + 1;
-            _byContract[contract] = contractCalls + 1;
-            _byIdentity[key] = identityCalls + 1;
-            var stream = method.Descriptor.HasClientStreams || method.Descriptor.Kind is RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming;
-            service.Acquire(stream);
-            var sample = candidate && method.Descriptor.Kind != RpcMethodKind.OneWay ? owner.Rollout?.Sample(sessionId, contract) : null;
-            var lease = new RpcServiceCall<T>(this, service, method, identity, auth?.TenantId, sessionId, stream, _inbound.Enter(stream), sample);
-            service.Drain.Track(_gate, lease, cancellation);
-            return lease;
+            if (!_endpoints.TryGetValue(endpoint, out var policy) || policy.Listen != null || policy.Dial != null)
+                throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Invalid gateway endpoint.");
+            contract = registration.Primary.Keys.SingleOrDefault();
         }
+        if (!_directory.TryGetValue(contract, out var owner) || registration != null && registration != owner)
+            throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "The service was retired.");
+        if (!Visible(owner, endpoint, auth))
+            throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Method access denied.");
+        var service = generation == null ? Select(owner, contract, sessionId) : owner.Primary[contract];
+        if (generation != null && service.Generation != generation) service = owner.Staged?[contract];
+        if (service == null || generation != null && service.Generation != generation ||
+            !service.Methods.TryGetValue(methodId, out var method))
+            throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "The method route was retired.");
+        if (owner.Exposure.MethodScopes.Count > 0 &&
+            !owner.Exposure.Permits(MethodName(service, methodId), auth))
+            throw new SharpLinkException(SharpLinkErrorCode.AuthorizationDenied, "Method access denied.");
+        var candidate = service == owner.Staged?.GetValueOrDefault(contract);
+        if (candidate && owner.Rollout?.Windows.GetValueOrDefault((sessionId, contract))?.Current.Suspended == true)
+            throw new SharpLinkException(SharpLinkErrorCode.RouteRetired, "This candidate binding is suspended.");
+        var identity = auth?.Subject ?? string.Empty;
+        var key = (contract, auth?.TenantId, identity);
+        var contractCalls = _byContract.Get(contract);
+        var identityCalls = _byIdentity.Get(key);
+        var methodCalls = _byMethod.Get((contract, methodId));
+        delay = RateDelay();
+        var rateLimited = delay != Timeout.InfiniteTimeSpan;
+        var partitionLimited = identityCalls == 0 && _byIdentity.Count >= _policy.MaxActiveIdentities;
+        if (rateLimited || partitionLimited || _calls >= _policy.MaxCalls || contractCalls >= _policy.MaxCallsPerContract ||
+            methodCalls >= _policy.MaxCallsPerMethod || identityCalls >= _policy.MaxCallsPerIdentity)
+        {
+            if (method.Descriptor.Kind == RpcMethodKind.OneWay) ++_dropped;
+            else if (_policy.MaxQueue > 0) return null;
+            var detail = SharpLinkErrorDetails.ResourceExhausted.AdmissionConcurrency;
+            if (_calls >= _policy.MaxCalls)
+                _rejections = _rejections with { Node = _rejections.Node + 1 };
+            else if (contractCalls >= _policy.MaxCallsPerContract)
+                _rejections = _rejections with { Contract = _rejections.Contract + 1 };
+            else if (methodCalls >= _policy.MaxCallsPerMethod)
+                _rejections = _rejections with { Method = _rejections.Method + 1 };
+            else if (partitionLimited || identityCalls >= _policy.MaxCallsPerIdentity)
+            {
+                detail = SharpLinkErrorDetails.ResourceExhausted.AdmissionPartitionCapacity;
+                _rejections = partitionLimited
+                    ? _rejections with { Partition = _rejections.Partition + 1 }
+                    : _rejections with { Identity = _rejections.Identity + 1 };
+            }
+            else
+            {
+                detail = SharpLinkErrorDetails.ResourceExhausted.AdmissionRate;
+                _rejections = _rejections with { Rate = _rejections.Rate + 1 };
+            }
+            throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, detail, "Business capacity exhausted.");
+        }
+        ++_windowCalls;
+        _byMethod.Enter((contract, methodId));
+        _calls++;
+        _physicalCalls.Enter(sessionId);
+        _byContract.Enter(contract);
+        _byIdentity.Enter(key);
+        var stream = method.Descriptor.HasClientStreams || method.Descriptor.Kind is RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming;
+        service.Acquire(stream);
+        var sample = candidate && method.Descriptor.Kind != RpcMethodKind.OneWay ? owner.Rollout?.Sample(sessionId, contract) : null;
+        var lease = slot ?? new RpcServiceCall<T>(this);
+        lease.Initialize(service, method, identity, auth?.TenantId, sessionId, stream, _inbound.Enter(stream), sample);
+        service.Drain.Track(_gate, lease, cancellation);
+        return lease;
+
+        // Only scoped methods need a name lookup or a captured predicate.
+        static string MethodName(ServiceGeneration service, long id)
+            => service.Contract.Methods.Single(m => m.MethodId == id).Name;
     }
 
     internal void Return(ServiceGeneration service, long methodId, string identity, string? tenant, string sessionId, bool stream, object lease)
@@ -325,15 +365,11 @@ public sealed partial class SharpLinkNode
             var contract = service.Contract.ContractId;
             var key = (contract, tenant, identity);
             --_calls;
-            if (--_physicalCalls[sessionId] == 0)
-            {
-                _physicalCalls.Remove(sessionId);
-                _sessionClosing.GetValueOrDefault(sessionId)?.TrySetResult();
-            }
-            if (--_byMethod[(contract, methodId)] == 0) _byMethod.Remove((contract, methodId));
+            if (_physicalCalls.Leave(sessionId)) _sessionClosing.GetValueOrDefault(sessionId)?.TrySetResult();
+            _byMethod.Leave((contract, methodId));
             SignalCapacity();
-            if (--_byContract[contract] == 0) _byContract.Remove(contract);
-            if (--_byIdentity[key] == 0) _byIdentity.Remove(key);
+            _byContract.Leave(contract);
+            _byIdentity.Leave(key);
             service.Drain.Untrack(lease);
             service.Release(stream);
         }
@@ -349,7 +385,7 @@ public sealed partial class SharpLinkNode
                 owner.Rollout?.Windows.Remove((sessionId, contract));
             current = _directory.Values.Distinct().SelectMany(AllGenerations).ToArray();
             foreach (var generation in current) generation.HoldCleanup();
-            if (_physicalCalls.ContainsKey(sessionId))
+            if (_physicalCalls.Get(sessionId) != 0)
             {
                 var idle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 _sessionClosing.Add(sessionId, idle);

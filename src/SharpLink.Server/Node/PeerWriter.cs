@@ -12,6 +12,13 @@ internal interface IRequestSubmission
     void WriteFailed(Exception error);
 }
 
+// An accepted response has exactly one physical outcome. A writer may
+// signal during teardown under its gate. Never run user work on that stack.
+internal interface IReplyCompletion
+{
+    void Flushed(Exception? error);
+}
+
 // All producers await physical flush. A dependent Cancel or End can never
 // overtake the request or item that precedes it, even across different lanes.
 internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPayload, TimeProvider? clock = null)
@@ -58,7 +65,8 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
     private sealed class Work
     {
         internal PeerFrame Frame;
-        internal TaskCompletionSource Completion = null!;
+        internal TaskCompletionSource? Completion;
+        internal IReplyCompletion? Reply;
         internal long Started;
         internal CancellationToken Withdraw;
         internal RpcDeadline? Deadline;
@@ -69,7 +77,8 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
         internal void Reset()
         {
             Frame = default;
-            Completion = null!;
+            Completion = null;
+            Reply = null;
             Started = 0;
             Withdraw = default;
             Deadline = null;
@@ -91,8 +100,9 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
         internal void Fail(Exception error)
         {
             Frame.Tail?.Dispose();
-            if (Completion is ItemWindow window) window.Release(error);
-            else Completion.TrySetException(error);
+            if (Reply != null) Reply.Flushed(error);
+            else if (Completion is ItemWindow window) window.Release(error);
+            else Completion!.TrySetException(error);
             Submission?.WriteFailed(error);
         }
     }
@@ -133,6 +143,14 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
         RouteSelection? selection = null, NodeTelemetry.Scope? attempt = null, IRequestSubmission? submission = null)
     {
         return Enqueue(frame, withdraw, deadline, selection, attempt, submission, null);
+    }
+
+    // No withdrawal, deferred encoding, or submission callback for replies.
+    // The dispatch holds its own lifetime until the writer signals it.
+    internal void SendResponse(PeerFrame frame, IReplyCompletion reply)
+    {
+        if (frame.Kind != PeerOp.Response) throw new ArgumentException("Expected a reply.", nameof(frame));
+        _ = EnqueueCore(frame, default, null, null, null, null, null, reply: reply);
     }
 
     // A successful result can still turn into a capacity failure. Reserve
@@ -235,9 +253,14 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
     private Task Enqueue(PeerFrame frame, CancellationToken withdraw, RpcDeadline? deadline, RouteSelection? selection,
         NodeTelemetry.Scope? attempt, IRequestSubmission? submission, ItemWindow? window, Deferred? deferred = null,
         bool canDefer = false, bool reserved = false)
+        => EnqueueCore(frame, withdraw, deadline, selection, attempt, submission, window, deferred, canDefer, reserved)!;
+
+    private Task? EnqueueCore(PeerFrame frame, CancellationToken withdraw, RpcDeadline? deadline, RouteSelection? selection,
+        NodeTelemetry.Scope? attempt, IRequestSubmission? submission, ItemWindow? window, Deferred? deferred = null,
+        bool canDefer = false, bool reserved = false, IReplyCompletion? reply = null)
     {
         bool wake;
-        Task receipt;
+        Task? receipt;
         lock (_gate)
         {
             // Transfer the reservation to the published work or refund it
@@ -256,18 +279,19 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
                 deferred ??= DelayFixed(frame);
                 frame = frame with { Body = [] };
             }
-            TaskCompletionSource completion = (TaskCompletionSource?)deferred ?? window ??
+            TaskCompletionSource? completion = reply != null ? null : (TaskCompletionSource?)deferred ?? window ??
                 new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var work = _spare.TryPop(out var spare) ? spare : new Work();
             work.Frame = frame;
             work.Completion = completion;
+            work.Reply = reply;
             work.Started = NodeTelemetry.Queued();
             work.Withdraw = withdraw;
             work.Deadline = deadline;
             work.Selection = selection;
             work.Attempt = attempt;
             work.Submission = submission;
-            receipt = completion.Task;
+            receipt = completion?.Task;
             if (wait)
             {
                 // Admitted work or a reserved response will drive the
@@ -403,7 +427,7 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
             _burst = 16;
         }
         work.Frame.Tail?.Dispose();
-        work.Completion.TrySetCanceled(work.Withdraw);
+        work.Completion!.TrySetCanceled(work.Withdraw);
         return false;
     }
 
@@ -538,8 +562,9 @@ internal sealed class PeerWriter(PipeWriter output, NodeLimits limits, int maxPa
                         if (failure == null)
                         {
                             submitted.Frame.Tail?.Dispose();
-                            if (submitted.Completion is ItemWindow window) window.Release();
-                            else submitted.Completion.TrySetResult();
+                            if (submitted.Reply != null) submitted.Reply.Flushed(null);
+                            else if (submitted.Completion is ItemWindow window) window.Release();
+                            else submitted.Completion!.TrySetResult();
                         }
                         else submitted.Fail(new RpcDeliveryException(true, failure));
                         submitted.Reset();

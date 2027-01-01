@@ -1,0 +1,118 @@
+using System.IO.Pipelines;
+using SharpLink.UnitTests.Runtime;
+
+namespace SharpLink.IntegrationTests;
+
+public sealed partial class NodeV5Tests
+{
+    private sealed class ReplyProbe : IReplyCompletion
+    {
+        internal readonly TaskCompletionSource<Exception?> Outcome = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal int Signals;
+
+        public void Flushed(Exception? error)
+        {
+            Interlocked.Increment(ref Signals);
+            Outcome.TrySetResult(error);
+        }
+    }
+
+    [Test]
+    public async Task DirectRepliesSignalOnePhysicalOutcomeAndNeverSignalARejectedWrite()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var pipe = new Pipe(new PipeOptions(pauseWriterThreshold: 1, resumeWriterThreshold: 1));
+        var clock = new ManualTimeProvider();
+        var limits = new NodeLimits { SendTimeout = TimeSpan.FromSeconds(2) };
+        var writer = new PeerWriter(pipe.Writer, limits, 1024, clock);
+        var rejected = new ReplyProbe();
+        var success = new ReplyProbe();
+        var submitted = new ReplyProbe();
+        var queued = new ReplyProbe();
+
+        await ExpectAsync<SharpLinkException>(() =>
+        {
+            writer.SendResponse(new(PeerOp.Response, 0, 1, new byte[1025]), rejected);
+            return Task.CompletedTask;
+        }, error => error.Code == SharpLinkErrorCode.ResourceExhausted);
+
+        writer.SendResponse(new(PeerOp.Response, 0, 2, new byte[8]), success);
+        var pump = writer.RunAsync(ct);
+        var read = await pipe.Reader.ReadAsync(ct);
+        Check(success.Signals == 0 && writer.ResidentBytes == 24, "A blocked response completed early.");
+        pipe.Reader.AdvanceTo(read.Buffer.End);
+        Check(await success.Outcome.Task.WaitAsync(ct) == null, "The first flush failed.");
+
+        writer.SendResponse(new(PeerOp.Response, 0, 3, new byte[8]), submitted);
+        read = await pipe.Reader.ReadAsync(ct);
+        writer.SendResponse(new(PeerOp.Response, 0, 4, new byte[8]), queued);
+        Check(writer.ResidentBytes == 48 && submitted.Signals == 0 && queued.Signals == 0, "Response holds were lost.");
+        while (!clock.HasActiveTimerAt(limits.SendTimeout.Ticks)) await Task.Delay(1, ct);
+        clock.Advance(limits.SendTimeout);
+        await ExpectAsync<OperationCanceledException>(() => pump.WaitAsync(ct), _ => !ct.IsCancellationRequested);
+        Check(await submitted.Outcome.Task.WaitAsync(ct) is RpcDeliveryException { OutcomeUnknown: true } &&
+            await queued.Outcome.Task.WaitAsync(ct) is RpcDeliveryException { OutcomeUnknown: false },
+            "The writer lost the physical submission boundary.");
+        Check(writer.ResidentBytes == 0 && success.Signals == 1 && queued.Signals == 1 &&
+            submitted.Signals == 1 && rejected.Signals == 0, "A reply was lost, repeated or accepted after rejection.");
+        pipe.Reader.AdvanceTo(read.Buffer.End);
+        await pipe.Writer.CompleteAsync();
+        await pipe.Reader.CompleteAsync();
+    }
+
+    private sealed class DelayedReturn : IJsonQuotaProbe, IAsyncDisposable
+    {
+        internal readonly TaskCompletionSource Disposing = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal CancellationToken InvocationToken;
+
+        public ValueTask<int> Hold(int id, CancellationToken cancellationToken)
+        {
+            InvocationToken = cancellationToken;
+            return new(id);
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            Disposing.SetResult();
+            return new(Release.Task);
+        }
+    }
+
+    [Test]
+    public async Task EarlyUnaryReplyKeepsTheInvocationAliveAcrossLaterDispatches()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var pipe = "n5-direct-" + Guid.NewGuid().ToString("N");
+        await using var server = SharpLinkNode.CreateBuilder().ListenPipe("rpc", pipe).AllowAnonymous("rpc").Build();
+        await using var client = SharpLinkNode.CreateBuilder().DialPipe("rpc", pipe).AllowAnonymous("rpc").Build();
+        var held = new DelayedReturn();
+        var calls = 0;
+        await using var registration = await server.CreateServiceAsync<IJsonQuotaProbe>(_ =>
+        {
+            if (Interlocked.Increment(ref calls) == 1) return held;
+            var next = new DelayedReturn();
+            next.Release.SetResult();
+            return next;
+        }, RpcLifetime.Call, Expose.On("rpc"), ct);
+        await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
+        var proxy = (await client.ConnectAsync("rpc", ct)).GetProxy<IJsonQuotaProbe>();
+        try
+        {
+            var first = proxy.Hold(0, ct).AsTask();
+            await held.Disposing.Task.WaitAsync(ct);
+            Check(await first.WaitAsync(ct) == 0, "A reply waited for service disposal.");
+            for (var i = 1; i <= 64; ++i)
+                Check(await proxy.Hold(i, ct) == i, "A reused dispatch returned a stale result.");
+            while (server.AdmissionSnapshot.Active > 1) await Task.Delay(1, ct);
+            Check(server.AdmissionSnapshot.Active == 1 && !held.InvocationToken.IsCancellationRequested,
+                "A completed flush released the outstanding scope or cancelled its token.");
+        }
+        finally { held.Release.TrySetResult(); }
+        while (!held.InvocationToken.IsCancellationRequested || server.AdmissionSnapshot.Active != 0)
+            await Task.Delay(1, ct);
+        Check(calls == 65 && await proxy.Hold(65, ct) == 65, "Late cleanup affected a new invocation.");
+    }
+}

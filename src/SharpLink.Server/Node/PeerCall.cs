@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
 
 namespace SharpLink;
 
@@ -76,6 +77,7 @@ public sealed partial class PeerSession
         internal RpcDeliveryException Disconnected(Exception? cause = null)
             => new(Interlocked.CompareExchange(ref _submission, 2, 0) == 1, cause);
         internal bool TimedOut => _stop.TimedOut;
+        internal RpcMethodDescriptor Method => _method;
         internal long Id => _id;
         // Only the session writer assigns an ID under the admission lock.
         // The timer may fire before publication but never reads this ID.
@@ -360,7 +362,7 @@ public sealed partial class PeerSession
                 metadata = PeerFrame.ReadMetadata(reader);
                 offset = checked((int)reader.BaseStream.Position);
             }
-            var args = new ReadOnlySequence<byte>(body[offset..]);
+            var args = body[offset..];
             (long Contract, long Generation, RpcMethodDescriptor Method) target;
             lock (_bindings)
                 if (!Routes.TryGetValue(route, out target))
@@ -369,15 +371,14 @@ public sealed partial class PeerSession
             reserved = true;
             if (Interlocked.Add(ref _buffered, body.Length) > _node.Limits.ReceiveBytes)
                 throw new SharpLinkException(SharpLinkErrorCode.ResourceExhausted, "Request buffer capacity exhausted.");
+            var deadline = RpcDeadline.Create(remaining, _node.Clock);
             var call = new PeerCall(this, Remote, frame.Id, target.Method, remaining, default, CapturePolicy(true));
-            if (!_inbound!.Calls.TryAdd(frame.Id, call)) throw PeerFrame.Protocol();
-            var context = new SharpLinkCallContextSnapshot(SessionId, Authentication,
-                RpcDeadline.Create(remaining, _node.Clock), _node.Clock, metadata);
+            var dispatch = _inbound!.Register(this, call);
             var timing = NodeTelemetry.StartAdmission();
             var pending = _node.AcquireAsync<object>(null, EndpointName, Authentication, SessionId, target.Contract,
-                target.Method.MethodId, target.Generation, call.Token, call.Cancellation, timing);
+                target.Method.MethodId, target.Generation, call.Token, call.Cancellation, timing, dispatch.Lease);
             frame.Tail?.Retain();
-            _ = DispatchAsync(call, pending, target.Method, args, body.Length, context, timing, frame.Tail);
+            dispatch.Queue(call, new(pending, args, body.Length, deadline, metadata, timing, frame.Tail));
         }
         catch (Exception error)
         {
@@ -395,27 +396,30 @@ public sealed partial class PeerSession
         catch (Exception) { Abort(); }
     }
 
-    private async Task DispatchAsync(PeerCall call, ValueTask<RpcServiceCall<object>> pending, RpcMethodDescriptor method,
-        ReadOnlySequence<byte> args, int bytes, SharpLinkCallContextSnapshot context, NodeTelemetry.AdmissionTiming? timing,
-        PeerPayload? input)
+    private readonly record struct InboundInvocation(ValueTask<RpcServiceCall<object>> Pending,
+        ReadOnlyMemory<byte> Arguments, int Bytes, RpcDeadline Deadline, SharpLinkMetadata? Metadata,
+        NodeTelemetry.AdmissionTiming? Timing, PeerPayload? Input);
+
+    // A directly receipted response can finish the invocation synchronously.
+    // The dispatch keeps the call registered until both owners are done.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask ExecuteInboundAsync(PeerCall call, InboundInvocation request, InboundDispatch dispatch)
     {
-        // Leave the session reader before any activation, codec or user work.
-        await Task.Yield();
         var pool = _node.RuntimeContext.Buffers;
-        var trace = NodeTelemetry.Begin(true, method, TransportRole, started: timing?.Started ?? 0);
+        var trace = NodeTelemetry.Begin(true, call.Method, TransportRole, started: request.Timing?.Started ?? 0);
         RpcServiceCall<object>? lease = null;
         Task? flush = null;
         try
         {
             Exception? failure = null;
-            try { lease = await pending.ConfigureAwait(false); }
+            try { lease = await request.Pending.ConfigureAwait(false); }
             catch (Exception error) { failure = error; }
             call.BeginInbound(trace, lease);
             if (lease != null) NodeTelemetry.Lease(1);
-            timing?.Publish();
+            request.Timing?.Publish();
             if (lease == null || call.Token.IsCancellationRequested)
             {
-                flush = call.Reply(context, failure, admission: lease == null);
+                flush = call.Reply(dispatch, request.Deadline, failure, admission: lease == null);
                 return;
             }
             var buffer = pool.Rent(_maxPayload);
@@ -428,19 +432,18 @@ public sealed partial class PeerSession
                     // The eight-byte form has no business envelope, even when
                     // compression was selected. Longer requests must still carry
                     // the negotiated discriminator for an empty argument list.
-                    using var decoded = bytes == sizeof(ulong) ? new DecodedPayload(default) :
-                        DecodeBusiness(args.First, call.Token);
-                    args = new ReadOnlySequence<byte>(decoded.Bytes);
+                    using var decoded = request.Bytes == sizeof(ulong) ? new DecodedPayload(default) :
+                        DecodeBusiness(request.Arguments, call.Token);
                     await lease.ActivateAsync(SessionId).ConfigureAwait(false);
-                    var deadline = call.CreateEntry(context, lease.Method.UsesCallContextValue);
-                    await lease.ExecuteAsync(call, call.Id, args, buffer, call.Token, deadline)
+                    var entry = call.CreateEntry(request.Deadline, request.Metadata, lease.Method);
+                    await lease.ExecuteAsync(call, call.Id, new(decoded.Bytes), buffer, call.Token, entry)
                         .ConfigureAwait(false);
                 }
                 catch (Exception error) { failure = error; }
-                if (failure == null && method.Kind != RpcMethodKind.OneWay &&
+                if (failure == null && call.Method.Kind != RpcMethodKind.OneWay &&
                     _compression == null && PeerPayload.ShouldRetain(buffer))
                     owner = new(pool, buffer);
-                flush = call.Reply(context, failure, body: failure == null && owner == null ? buffer.WrittenMemory : default,
+                flush = call.Reply(dispatch, request.Deadline, failure, body: failure == null && owner == null ? buffer.WrittenMemory : default,
                     owner: owner);
             }
             finally
@@ -458,20 +461,11 @@ public sealed partial class PeerSession
         {
             // Cancellation may precede the physical handler's return. The
             // request belongs to that handler until the invocation exits.
-            input?.Dispose();
-            Interlocked.Add(ref _buffered, -bytes);
+            request.Input?.Dispose();
+            Interlocked.Add(ref _buffered, -request.Bytes);
             try { if (lease != null) await lease.DisposeAsync().ConfigureAwait(false); }
             catch (Exception ex) { System.Diagnostics.Trace.TraceError("Service release failed: {0}", ex); }
-            // The writer owns the response until flush. Keep the physical
-            // call registered until flush, but never charge a completed service
-            // and a released scope for time waiting on the transport.
-            if (flush != null)
-            {
-                try { await flush.ConfigureAwait(false); }
-                catch (Exception) { Abort(); }
-            }
-            _inbound!.Calls.TryRemove(call.Id, out _);
-            call.Finish();
+            if (flush != null) await flush.ConfigureAwait(false);
         }
     }
 

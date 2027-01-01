@@ -7,6 +7,7 @@ internal sealed class ActivatedService(object instance, bool owned, IServiceScop
     // view. Only the cached owner can dispose the instance or its scope.
     private readonly ActivatedService? _borrowed = owned || scope != null ? new(instance, false, null) : null;
     internal ActivatedService Borrowed => _borrowed ?? this;
+    internal bool NeedsRelease => _borrowed != null;
 
     /// <summary>Releases this owner and waits for outstanding cleanup.</summary>
     public async ValueTask DisposeAsync()
@@ -45,6 +46,10 @@ internal sealed class ServiceGeneration
     internal readonly FrozenDictionary<long, RpcGeneratedPreparedMethod> Methods;
     internal bool Portable => Manifest is ISharpLinkGeneratedSchemaManifest schema && schema.IsPortableContract(Contract.ContractType);
     internal readonly DrainCounter Drain = new();
+    // Only publish a successful singleton activation. The original Lazy still
+    // serializes creation and owns cleanup until the last generation lease.
+    private ActivatedService? _singleton;
+    internal ActivatedService? Singleton => Volatile.Read(ref _singleton);
 
     internal ServiceGeneration(long generation, IServiceProvider services, ModuleAssets assets, Type type,
         Func<IServiceProvider, object> factory, RpcLifetime lifetime, bool owned, bool reusedImport = false,
@@ -93,6 +98,7 @@ internal sealed class ServiceGeneration
         try
         {
             var owner = await cached.Value.ConfigureAwait(false);
+            if (_lifetime == RpcLifetime.Singleton) Volatile.Write(ref _singleton, owner.Borrowed);
             return owner.Borrowed;
         }
         catch { _instances.TryRemove(new(key, cached)); throw; }
@@ -211,6 +217,7 @@ internal sealed class ServiceGeneration
     {
         await _unused.Task.ConfigureAwait(false);
         Drain.Clear();
+        Volatile.Write(ref _singleton, null);
         List<Exception>? failures = null;
         foreach (var key in _instances.Keys)
         {
@@ -225,44 +232,85 @@ internal sealed class ServiceGeneration
     }
 }
 
-internal sealed class RpcServiceCall<T>(SharpLinkNode node, ServiceGeneration service, RpcGeneratedPreparedMethod method,
-    string identity, string? tenant, string session, bool stream, NodePipeline pipeline, RolloutWindow? sample) : IAsyncDisposable
+// A gateway receives its own lease. On a native session only the private
+// dispatch owns this slot, and it cannot be reused until disposal has returned.
+internal sealed class RpcServiceCall<T>(SharpLinkNode node) : IAsyncDisposable
 {
     private int _disposed;
     private ActivatedService? _activated;
+    private ServiceGeneration _service = null!;
+    private NodePipeline _pipeline = null!;
+    private string _identity = null!, _session = null!;
+    private string? _tenant;
+    private bool _stream;
+    private RolloutWindow? _sample;
     internal T Instance => (T)_activated!.Instance;
-    internal RpcGeneratedPreparedMethod Method { get; } = method;
+    internal RpcGeneratedPreparedMethod Method { get; private set; }
+
+    internal void Initialize(ServiceGeneration service, RpcGeneratedPreparedMethod method, string identity,
+        string? tenant, string session, bool stream, NodePipeline pipeline, RolloutWindow? sample)
+    {
+        System.Diagnostics.Debug.Assert(_service == null && _activated == null);
+        _disposed = 0;
+        _service = service;
+        Method = method;
+        _identity = identity;
+        _tenant = tenant;
+        _session = session;
+        _stream = stream;
+        _pipeline = pipeline;
+        _sample = sample;
+    }
+
     internal ValueTask ExecuteAsync(IRpcGeneratedServerBridge bridge, long requestId, ReadOnlySequence<byte> arguments,
         IBufferWriter<byte>? output, CancellationToken token, in RpcGeneratedEntryDeadline entry)
     {
         var deadline = entry;
-        if (pipeline.Chain != null)
+        if (_pipeline.Chain != null)
         {
             bridge = new InterceptingBridge(bridge);
-            deadline = entry.WithTypedInterceptors(new(pipeline.Chain, requestId, null, null));
+            deadline = entry.WithTypedInterceptors(new(_pipeline.Chain, requestId, null, null));
         }
         return Method.Execute(Instance!, bridge, Method.Descriptor, requestId, arguments, output, token, deadline);
     }
 
     // Only the terminal outcome counts. Activation and response encoding can
     // fail outside ExecuteAsync, and a gateway can finish before its handler.
-    private RolloutWindow? _sample = sample;
     internal RolloutWindow? DetachHealth() => _sample == null ? null : Interlocked.Exchange(ref _sample, null);
     internal void CompleteHealth(Exception? failure, CancellationToken token, bool expired)
         => DetachHealth()?.Complete(failure, token, expired);
 
-    internal async ValueTask ActivateAsync(string sessionId)
-        => _activated = await service.ActivateAsync(sessionId).ConfigureAwait(false);
+    internal ValueTask ActivateAsync(string sessionId)
+    {
+        if (_service.Singleton is not { } instance) return ActivateUncachedAsync(sessionId);
+        _activated = instance;
+        return default;
+    }
+
+    private async ValueTask ActivateUncachedAsync(string sessionId)
+        => _activated = await _service.ActivateAsync(sessionId).ConfigureAwait(false);
 
     /// <summary>Releases this owner and waits for outstanding cleanup.</summary>
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        try { if (_activated != null) await _activated.DisposeAsync().ConfigureAwait(false); }
+        try
+        {
+            if (_activated is { NeedsRelease: true } owner) await owner.DisposeAsync().ConfigureAwait(false);
+        }
         finally
         {
-            pipeline.Leave(stream);
-            node.Return(service, Method.Descriptor.MethodId, identity, tenant, session, stream, this);
+            _pipeline.Leave(_stream);
+            node.Return(_service, Method.Descriptor.MethodId, _identity, _tenant, _session, _stream, this);
+            // A retired service, pipeline or method may own a collectible module.
+            // Drop all generation references before waiting for the transport.
+            _service = null!;
+            _pipeline = null!;
+            _activated = null;
+            _sample = null;
+            _identity = _session = null!;
+            _tenant = null;
+            Method = default;
             NodeTelemetry.Lease(-1);
         }
     }

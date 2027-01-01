@@ -25,10 +25,18 @@ public sealed partial class PeerSession
             }
         }
 
-        internal RpcGeneratedEntryDeadline CreateEntry(SharpLinkCallContextSnapshot context, bool usesContext)
+        internal RpcGeneratedEntryDeadline CreateEntry(in RpcDeadline deadline, SharpLinkMetadata? metadata,
+            in RpcGeneratedPreparedMethod method)
         {
-            var entry = new RpcGeneratedEntryDeadline(context, default);
-            if (!usesContext || _method.Kind == RpcMethodKind.OneWay) return entry;
+            // Even a handler without a context parameter may have typed
+            // interceptors. Both paths carry the original admission deadline.
+            var clock = _session._node.Clock;
+            var entry = _method.Kind == RpcMethodKind.Unary && method.CanOmitCallContext
+                ? new RpcGeneratedEntryDeadline(new SharpLinkCallContextValue(
+                    _session.SessionId, _session.Authentication, metadata, deadline, clock))
+                : new RpcGeneratedEntryDeadline(new SharpLinkCallContextSnapshot(
+                    _session.SessionId, _session.Authentication, deadline, clock, metadata), default);
+            if (!method.UsesCallContextValue || _method.Kind == RpcMethodKind.OneWay) return entry;
             lock (_gate)
             {
                 Token.ThrowIfCancellationRequested();
@@ -142,7 +150,7 @@ public sealed partial class PeerSession
             trace?.Complete(failure);
         }
 
-        internal Task Reply(SharpLinkCallContextSnapshot context, Exception? failure, bool admission = false,
+        internal Task? Reply(InboundDispatch dispatch, in RpcDeadline deadline, Exception? failure, bool admission = false,
             ReadOnlyMemory<byte> body = default, PeerPayload? owner = null)
         {
             PeerFrame response = default;
@@ -157,7 +165,7 @@ public sealed partial class PeerSession
                 catch (Exception error) { failure = error; }
             }
 
-            bool expired = TimedOut || context.LocalRpcDeadline.IsExpired(_session._node.Clock);
+            bool expired = TimedOut || deadline.IsExpired(_session._node.Clock);
             lock (_gate)
             {
                 if (TimedOut || expired && !Token.IsCancellationRequested) ExpireInbound();
@@ -180,9 +188,10 @@ public sealed partial class PeerSession
             {
                 try
                 {
-                    return _sample == null && _trace == null
-                        ? _session._writer.Send(response)
-                        : _session._writer.SendReply(response, ReportSuccess);
+                    if (_sample != null || _trace != null)
+                        return _session._writer.SendReply(response, ReportSuccess);
+                    dispatch.SendResponse(response);
+                    return null;
                 }
                 catch (SharpLinkException error) when (error.Code == SharpLinkErrorCode.ResourceExhausted)
                 {

@@ -30,7 +30,31 @@ public sealed partial class PeerSession : IPeerSession
     {
         internal readonly Dictionary<ulong, (long Contract, long Generation, RpcMethodDescriptor Method)> Routes = [];
         internal readonly Stack<ulong> Reusable = [];
-        internal readonly ConcurrentDictionary<long, PeerCall> Calls = [];
+        private readonly Lock _gate = new();
+        private readonly Dictionary<long, PeerCall> _calls = [];
+        private readonly Stack<InboundDispatch> _spare = [];
+
+        internal bool IsEmpty { get { lock (_gate) return _calls.Count == 0; } }
+        internal PeerCall? Find(long id) { lock (_gate) return _calls.GetValueOrDefault(id); }
+        internal PeerCall[] Snapshot() { lock (_gate) return [.. _calls.Values]; }
+
+        internal InboundDispatch Register(PeerSession session, PeerCall call)
+        {
+            lock (_gate)
+            {
+                if (!_calls.TryAdd(call.Id, call)) throw PeerFrame.Protocol();
+                return _spare.TryPop(out var spare) ? spare : new(session);
+            }
+        }
+
+        internal void Remove(long id, InboundDispatch dispatch)
+        {
+            lock (_gate)
+            {
+                _calls.Remove(id);
+                if (_spare.Count < 128) _spare.Push(dispatch);
+            }
+        }
     }
 
     private InboundDirection? _inbound;
@@ -50,12 +74,12 @@ public sealed partial class PeerSession : IPeerSession
 
     private PeerCall? FindCall(bool local, long id)
     {
-        return (local ? _outgoing : _inbound?.Calls)?.GetValueOrDefault(id);
+        return local ? _outgoing.GetValueOrDefault(id) : _inbound?.Find(id);
     }
 
     private bool HasCalls()
     {
-        return Volatile.Read(ref _pendingCalls) != 0 || _inbound?.Calls.IsEmpty == false;
+        return Volatile.Read(ref _pendingCalls) != 0 || _inbound?.IsEmpty == false;
     }
     private readonly CancellationTokenSource _closed = new();
     private readonly TaskCompletionSource _remoteDrain = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -157,7 +181,7 @@ public sealed partial class PeerSession : IPeerSession
             lock (_send)
             {
                 outgoing = [.. _outgoing.Values];
-                incoming = _inbound == null ? [] : [.. _inbound.Calls.Values];
+                incoming = _inbound?.Snapshot() ?? [];
             }
             foreach (var call in outgoing) call.Fail(call.Disconnected());
             foreach (var call in incoming) call.Fail(Unavailable());
