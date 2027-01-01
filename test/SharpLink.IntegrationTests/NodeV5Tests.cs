@@ -162,22 +162,99 @@ public sealed partial class NodeV5Tests
     }
 
     [Test]
-    public async Task FailedStartReturnsAllListenersAndFaultsNode()
+    public Task FailedStartReturnsAllListenersAndFaultsNode() => QueueCallDuringStartupAsync(fail: true);
+
+    [Test]
+    public Task QueuedCallRunsOnceAfterTheLastListenerBinds() => QueueCallDuringStartupAsync(fail: false);
+
+    private sealed class StartupListener : IServerTransportListener
     {
+        private readonly SocketServerTransportListener _inner = new(new IPEndPoint(IPAddress.Loopback, 0));
+        internal int Accepts, Disposals;
+        public EndPoint? LocalEndPoint => _inner.LocalEndPoint;
+        public ValueTask<ITransportConnection> AcceptAsync(CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref Accepts);
+            return _inner.AcceptAsync(cancellationToken);
+        }
+        public ValueTask DisposeAsync()
+        {
+            Interlocked.Increment(ref Disposals);
+            return _inner.DisposeAsync();
+        }
+    }
+
+    private static async Task QueueCallDuringStartupAsync(bool fail)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var ct = guard.Token;
         using var occupied = new TcpListener(IPAddress.Loopback, 0);
         occupied.Start();
-        var port = ((IPEndPoint)occupied.LocalEndpoint).Port;
-        IPEndPoint? first = null;
-        await using var node = SharpLinkNode.CreateBuilder().Listen("a", _ =>
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        StartupListener first = null!;
+        await using var node = SharpLinkNode.CreateBuilder()
+            .Listen("a", _ => ValueTask.FromResult<IServerTransportListener>(first = new StartupListener()))
+            .Listen("b", async _ =>
+            {
+                entered.TrySetResult();
+                await release.Task.WaitAsync(ct);
+                return new SocketServerTransportListener(fail ? occupied.LocalEndpoint : new IPEndPoint(IPAddress.Loopback, 0));
+            }).AllowAnonymous("a", "b").Build();
+        int activations = 0, calls = 0;
+        var instance = new Counter(1)
         {
-            var listener = new SocketServerTransportListener(new IPEndPoint(IPAddress.Loopback, 0));
-            first = (IPEndPoint)listener.LocalEndPoint!;
-            return ValueTask.FromResult<IServerTransportListener>(listener);
-        }).ListenTcp("b", IPAddress.Loopback, port).AllowAnonymous("a", "b").Build();
-        await ExpectAsync<SocketException>(() => node.StartAsync(), _ => true);
-        Check(node.State == NodeState.Faulted && node.Fault is SocketException, "Lost startup failure.");
-        using var rebound = new TcpListener(first!);
-        rebound.Start();
+            Nested = (value, _) => { Interlocked.Increment(ref calls); return ValueTask.FromResult(value); }
+        };
+        await using var service = await node.CreateServiceAsync<INodeV5Counter>(_ =>
+        {
+            Interlocked.Increment(ref activations);
+            return instance;
+        }, RpcLifetime.Singleton, Expose.On("a"), ct);
+        var contract = node.ResolveContract(typeof(INodeV5Counter)).Contract;
+        var add = contract.Methods.Single(m => m.Name == nameof(INodeV5Counter.Add));
+        var start = node.StartAsync(ct);
+        await entered.Task.WaitAsync(ct);
+        var joined = node.StartAsync(ct);
+        var address = (IPEndPoint)first.LocalEndPoint!;
+        await using var factory = new SocketClientTransportFactory(address);
+        await using var connection = await factory.ConnectAsync(ct);
+        var wire = new WirePeer(connection, ct);
+        // Queue the complete opening exchange and first Add in the TCP backlog.
+        // The successful case checks the route grant and the same request bytes.
+        byte[] hello = [.. WireHello(3), 1, 0, 0, 0, 0, 0];
+        const long route = 0x1000001;
+        try
+        {
+            await wire.WriteAsync(0, 0, 0, hello);
+            await wire.WriteAsync(2, 0, 1, WireView(contract.ContractId, add));
+            await wire.QueryAsync(0, 0, 3, []);
+            await wire.WriteAsync(4, 0, 1, WireRequest(route, I32(41)));
+            Check(node.State == NodeState.Starting && !start.IsCompleted && !joined.IsCompleted &&
+                first.Accepts == 0 && activations == 0 && calls == 0, "The first listener opened admission early.");
+        }
+        finally { release.TrySetResult(); }
+
+        if (fail)
+        {
+            foreach (var waiter in new[] { start, joined })
+                await ExpectAsync<SocketException>(() => waiter, e => ReferenceEquals(e, node.Fault));
+            using var rebound = new TcpListener(address);
+            rebound.Start();
+            await node.DisposeAsync().AsTask().WaitAsync(ct);
+            Check(node.State == NodeState.Faulted && first.Disposals == 1 && first.Accepts == 0 &&
+                node.RegisteredSessionCount == 0 && activations == 0 && calls == 0 && instance.Released == 0 &&
+                service.Revision == 2 && service.LastChange.Retirement.ReferencesReleased,
+                "Failed startup accepted a queued call or leaked a listener or service.");
+            return;
+        }
+        await Task.WhenAll(start, joined);
+        (await wire.ReadAsync(1, 0, 0)).End(hello);
+        (await wire.ReadAsync(3, 0, 1)).End([.. new byte[8], .. MethodBytes(add), .. I64(route)]);
+        (await wire.ReadAsync(16, 1, 0)).End([3, 0, 0, 0, 0, 0]);
+        (await wire.ReadAsync(5, 0, 1)).End([.. new byte[9], .. I32(42)]);
+        Check(node.State == NodeState.Running && first.Accepts > 0 && activations == 1 && calls == 1,
+            "The queued call was not dispatched exactly once after publication.");
     }
 
     [Test]
