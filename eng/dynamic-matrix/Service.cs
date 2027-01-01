@@ -67,7 +67,17 @@ public sealed class Store : IMatrix
         Posted.TrySetResult(total);
     }
 
-    public async IAsyncEnumerable<int> JoinAsync(IAsyncEnumerable<int> left, IAsyncEnumerable<int> right,
+    internal Matrix.JoinProbe? NextProbe;
+
+    public IAsyncEnumerable<int> JoinAsync(IAsyncEnumerable<int> left, IAsyncEnumerable<int> right,
+        CancellationToken token)
+    {
+        if (Volatile.Read(ref NextProbe) == null) return Join(left, right, token);
+        var probe = Interlocked.Exchange(ref NextProbe, null)!;
+        return probe.Wrap(Join, left, right, token);
+    }
+
+    private async IAsyncEnumerable<int> Join(IAsyncEnumerable<int> left, IAsyncEnumerable<int> right,
         [EnumeratorCancellation] CancellationToken token)
     {
         Interlocked.Increment(ref Joins);

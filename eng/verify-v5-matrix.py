@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import re
 import runpy
 import shutil
 from statistics import median
@@ -28,8 +29,7 @@ PACKAGE = "SharpLink.DynamicClient.Emit"
 BACKENDS = ("static", "interpreted", "emit")
 METHODS = {"ProductAsync": 0, "RowsAsync": 16, "SumAsync": 0, "PostAsync": 0, "JoinAsync": 16}
 TRACES = ["uploads", "fault-before", "fault-after", "oversize", "single-reader-empty", "producer-before",
-          "half-close",
-          "producer-fault", "cancel", "dispose", "credit-race", "retire"]
+          "half-close", "producer-fault", "cancel", "dispose", "credit-race", "cancel-before-credit", "retire"]
 
 
 def verify_binaries(output, framework, feed, version, references=(PACKAGE,)):
@@ -71,31 +71,39 @@ def build(root, framework, feed, version):
     return output / "Matrix.dll"
 
 
+def exact(actual, wanted):
+    # Python numeric equality accepts true and 1.0 as a single terminal.
+    if type(actual) is not type(wanted):
+        return False
+    if isinstance(wanted, dict):
+        return actual.keys() == wanted.keys() and all(exact(actual[k], v) for k, v in wanted.items())
+    if isinstance(wanted, list):
+        return len(actual) == len(wanted) and all(exact(a, b) for a, b in zip(actual, wanted))
+    return actual == wanted
+
+
 def validate_matrix(result):
     rows = result["results"]
     if set(rows) != set(BACKENDS) or result["disconnects"] != list(BACKENDS):
         raise ValueError("Incomplete replay")
-    race = dict(inputBytes=65536, outputBytes=65536,
-                left=dict(Items=2, Ends=1, Cancellations=0, Disposals=1),
-                right=dict(Items=1, Ends=0, Cancellations=1, Disposals=1),
-                output=dict(Items=2, Ends=0, Cancellations=1, Disposals=1))
-    counts = dict(Products=2, Rows=4, Sums=1, Posts=1, ValidPosts=1, Joins=7, JoinExits=7)
-    expected = dict(traces=TRACES, creditRace=race, counts=counts, ReservedStreamBytes=0, remoteBytes=0)
-
-    def exact(actual, wanted):
-        # Numeric equality alone accepts true and 1.0 as a single terminal.
-        if isinstance(wanted, dict):
-            return (isinstance(actual, dict) and actual.keys() == wanted.keys() and
-                    all(exact(actual[key], value) for key, value in wanted.items()))
-        return type(actual) is type(wanted) and actual == wanted
-
-    for row in rows.values():
+    slots = dict(left=dict(Items=2, Ends=1, Cancellations=0, Disposals=1),
+                 right=dict(Items=1, Ends=0, Cancellations=1, Disposals=1),
+                 output=dict(Items=2, Ends=0, Cancellations=1, Disposals=1))
+    race = dict(inputBytes=65536, outputBytes=65536, pausedCancellations=0, server=slots, **slots)
+    # With no grant the sender is between pulls. Only the cancelled disposal
+    # is observable there. The server must still see the cancelled right read.
+    before = dict(race, inputBytes=0, pausedCancellations=1, right=dict(slots["right"], Cancellations=0))
+    counts = dict(Products=2, Rows=4, Sums=1, Posts=1, ValidPosts=1, Joins=8, JoinExits=8)
+    expected = dict(traces=TRACES, creditRace=race, cancelBeforeCredit=before, counts=counts,
+                    Active=0, Queued=0, ReservedStreamBytes=0, remoteBytes=0)
+    for backend, row in rows.items():
         if not exact(row, expected):
-            raise ValueError(f"Unexpected replay: {row}")
+            raise ValueError(f"Unexpected {backend} replay: {row}")
     unload = result["unload"]
-    expected = dict(generations=8, types=0, assemblies=0, contexts=0)
-    if any(type(unload.get(key)) is not int or unload[key] != n for key, n in expected.items()):
-        raise ValueError(f"Live Emit references: {unload}")
+    cycles = unload["cycles"]
+    if (type(cycles) is not int or not 0 <= cycles <= 20 or
+            not exact(unload, dict(generations=8, cycles=cycles, types=0, assemblies=0, contexts=0))):
+        raise ValueError(f"Invalid Emit unload: {unload}")
 
 
 def type_vectors():
@@ -129,7 +137,7 @@ def type_vectors():
 def validate_types(service, client):
     # Schema v1, including both GeneratedMap and both GeneratedNullable nodes.
     kinds = [2, 8, 10, 21, 22, 23, 24, 26, 26, 27, 27, 28, 29, 30]
-    if service != {"Calls": 32} or client["layouts"] != [256 + kind for kind in kinds]:
+    if not exact(service, {"Calls": 32}) or not exact(client["layouts"], [256 + kind for kind in kinds]):
         raise ValueError(f"Unexpected corpus dispatch or layout: {service} {client['layouts']}")
     expected = dict(type_vectors())
     if client["rows"].keys() != expected.keys():
@@ -237,43 +245,90 @@ async def exchange(binary, host_args, client_args):
         await stop(host)
 
 
-async def exercise(binary, framework, calls, warmup, rounds):
-    def payload(row):
-        if not row["runtime"].startswith(f".NET {framework[3:]}."):
-            raise ValueError("Runtime differs from the requested target")
-        return row["result"]
-
-    replay = await run(binary, "matrix", uuid.uuid4().hex)
-    try:
-        matrix = await read(replay)
-        validate_matrix(payload(matrix))
-    finally:
-        await stop(replay)
-    type_host, type_client = await exchange(binary, ("type-host",), ("types",))
-    validate_types(payload(type_host), payload(type_client))
-    raw = []
-    metrics = {name: [] for name in BACKENDS}
+def rotations(rounds):
     for i in range(rounds):
         offset = i % len(BACKENDS)
         for backend in BACKENDS[offset:] + BACKENDS[:offset]:
-            total = calls + warmup + 1
-            service, result = await exchange(binary, ("host", total), ("profile", backend, warmup, calls))
-            if payload(service) != {key: total for key in ("Products", "Rows", "Sums", "Posts", "ValidPosts", "Joins", "JoinExits")}:
-                raise ValueError("Missing or duplicated business calls")
-            metrics[backend].append(summarize(payload(result), backend, calls))
-            raw.append(dict(round=i + 1, host=service, client=result))
+            yield i + 1, backend
+
+
+def check_workload(framework, calls, warmup, rounds):
+    if (framework not in TARGETS or any(type(n) is not int for n in (calls, warmup, rounds)) or
+            calls < 100 or warmup < 1 or rounds < 5):
+        raise ValueError("A supported target and at least 100 samples after warmup and five rounds are required")
+
+
+def summarize_results(data, framework, calls, warmup, rounds):
+    check_workload(framework, calls, warmup, rounds)
+    runtime = data["matrix"]["runtime"]
+    if not re.fullmatch(rf"\.NET {re.escape(framework[3:])}\.\d+", runtime):
+        raise ValueError("Runtime differs from the requested target")
+    pipes = set()
+
+    def payload(row, host=None):
+        pipe = row["pipe"]
+        if row["runtime"] != runtime or type(row["serverGC"]) is not bool:
+            raise ValueError("Mismatched runtime or missing GC mode")
+        if host is None:
+            if not re.fullmatch("[0-9a-f]{32}", pipe) or pipe in pipes:
+                raise ValueError("Missing or reused matrix pipe")
+            pipes.add(pipe)
+        elif pipe != host["pipe"]:
+            raise ValueError("Mismatched client and host pipes")
+        return row["result"]
+
+    validate_matrix(payload(data["matrix"]))
+    host = data["types"]["host"]
+    validate_types(payload(host), payload(data["types"]["client"], host))
+    raw = data["raw"]
+    if not isinstance(raw, list) or len(raw) != rounds * len(BACKENDS):
+        raise ValueError("Incomplete measurement rotations")
+    metrics = {name: [] for name in BACKENDS}
+    counts = dict.fromkeys(("Products", "Rows", "Sums", "Posts", "ValidPosts", "Joins", "JoinExits"),
+                           calls + warmup + 1)
+    for row, (number, backend) in zip(raw, rotations(rounds), strict=True):
+        if not exact(row["round"], number) or not exact(payload(row["host"]), counts):
+            raise ValueError(f"Wrong round or dispatch counts for round {number} {backend}")
+        client = payload(row["client"], row["host"])
+        metrics[backend].append(summarize(client, backend, calls))
 
     def bounds(values):
         return dict(min=min(values), median=median(values), max=max(values))
 
-    summary = {backend: {stage: {key: bounds([row[stage][key] for row in rows]) for key in fields}
-                         for stage, fields in rows[0].items()} for backend, rows in metrics.items()}
-    return dict(matrix=matrix, types=dict(host=type_host, client=type_client), summary=summary, raw=raw)
+    return {backend: {stage: {key: bounds([row[stage][key] for row in rows]) for key in fields}
+                      for stage, fields in rows[0].items()} for backend, rows in metrics.items()}
+
+
+def validate_results(data, framework, calls, warmup, rounds):
+    """Recheck a saved report against the caller's workload and recompute all bounds."""
+    try:
+        if any(not exact(data[key], value) for key, value in
+               dict(framework=framework, calls=calls, warmup=warmup, rounds=rounds).items()):
+            raise ValueError("Unexpected matrix workload")
+        if not exact(data["summary"], summarize_results(data, framework, calls, warmup, rounds)):
+            raise ValueError("Matrix summary differs from raw samples")
+    except (KeyError, TypeError, AttributeError, OverflowError) as error:
+        raise ValueError("Malformed matrix results") from error
+
+
+async def exercise(binary, framework, calls, warmup, rounds):
+    replay = await run(binary, "matrix", uuid.uuid4().hex)
+    try:
+        matrix = await read(replay)
+    finally:
+        await stop(replay)
+    type_host, type_client = await exchange(binary, ("type-host",), ("types",))
+    raw = []
+    for number, backend in rotations(rounds):
+        host, client = await exchange(binary, ("host", calls + warmup + 1), ("profile", backend, warmup, calls))
+        raw.append(dict(round=number, host=host, client=client))
+    data = dict(matrix=matrix, types=dict(host=type_host, client=type_client), raw=raw)
+    data["summary"] = summarize_results(data, framework, calls, warmup, rounds)
+    return data
 
 
 def verify(feed, framework, output, calls, warmup, rounds):
-    if calls < 100 or warmup < 1 or rounds < 5:
-        raise ValueError("At least 100 samples after warmup and five interleaved rounds are required")
+    check_workload(framework, calls, warmup, rounds)
     version = json.loads((ENG / "release-versions.json").read_text())["release"]
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ENG, text=True).strip()
     feed = feed.resolve(strict=True)

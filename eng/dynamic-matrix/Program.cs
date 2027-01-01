@@ -63,6 +63,7 @@ internal static partial class Matrix
         }
         Console.WriteLine(JsonSerializer.Serialize(new
         {
+            pipe,
             runtime = RuntimeInformation.FrameworkDescription,
             serverGC = System.Runtime.GCSettings.IsServerGC,
             result

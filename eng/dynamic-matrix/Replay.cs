@@ -105,7 +105,7 @@ internal static partial class Matrix
             while (server.AdmissionSnapshot.Active != 0 || server.AdmissionSnapshot.Queued != 0 ||
                 peer.ReservedStreamBytes != 0 || remote.ReservedStreamBytes != 0)
                 await Task.Delay(1, ct);
-            Check(service.Joins == joins && service.JoinExits == joins && peer.IsActive,
+            Check(service.Joins == joins && service.JoinExits == joins && peer.IsActive && remote.IsActive,
                 $"{name}: unbalanced service, unexpected replay or session loss. {Counts(service)}");
             traces.Add(name);
         }
@@ -225,8 +225,11 @@ internal static partial class Matrix
         }
 
         joins++;
-        var creditRace = await CreditRace(scope, calls);
+        var creditRace = await CreditRace(scope, calls, cancelFirst: false);
         await Drained("credit-race");
+        joins++;
+        var cancelBeforeCredit = await CreditRace(scope, calls, cancelFirst: true);
+        await Drained("cancel-before-credit");
 
         await using (var reader = calls.Rows(3, ct).GetAsyncEnumerator(ct))
         {
@@ -245,7 +248,12 @@ internal static partial class Matrix
         await Drained("retire");
         Check(service.Products == 2 && service.Rows == 4 && service.Sums == 1 && service.Posts == 1,
             $"Unexpected dispatch counts: {Counts(service)}");
-        return new { traces, creditRace, counts = Counts(service), peer.ReservedStreamBytes, remoteBytes = remote.ReservedStreamBytes };
+        var admission = server.AdmissionSnapshot;
+        return new
+        {
+            traces, creditRace, cancelBeforeCredit, counts = Counts(service),
+            admission.Active, admission.Queued, peer.ReservedStreamBytes, remoteBytes = remote.ReservedStreamBytes
+        };
     }
 
     private static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
