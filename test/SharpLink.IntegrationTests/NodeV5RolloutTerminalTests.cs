@@ -144,4 +144,50 @@ public sealed partial class JsonRpcGatewayTests
         while (node.AdmissionSnapshot.Active != 0) await Task.Delay(5, ct);
         Check(rollout.GetHealth(gateway.LocalSessionId, contract) == expected);
     }
+
+    [Test]
+    [Arguments(false, false)]
+    [Arguments(false, true)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public async Task V5HealthSettlesWhileTheCandidateFactoryIsStillBlocked(bool deadline, bool lateFailure)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var candidate = new JsonGateway();
+        await using var node = SharpLinkNode.CreateBuilder().Gateway("json").AllowAnonymous("json").Build();
+        await using var service = await node.CreateServiceAsync<IJsonGateway>(new JsonGateway(), Expose.On("json"), ct);
+        var contract = service.LastChange.AffectedContracts.Single();
+        var rollout = await service.StageServiceAsync(_ =>
+        {
+            entered.SetResult();
+            release.Task.Wait(ct);
+            if (lateFailure) throw new InvalidOperationException("Late activation failure.");
+            return candidate;
+        }, RpcLifetime.Call, cancellationToken: ct);
+        await rollout.SetWeightAsync(100, cancellationToken: ct);
+        // Keep the window open so suspension cannot hide a second completion.
+        await rollout.UpdateHealthAsync(new(), cancellationToken: ct);
+        await node.StartAsync(ct);
+        await using var gateway = new JsonRpcBridgeDispatcher();
+        gateway.RegisterService(service, "json");
+        var expected = deadline ? new RpcRolloutHealth(1, 1, false) : default;
+        try
+        {
+            var request = deadline ? Label.Insert(1, ""_meta":{"timeoutMs":750},") : Label;
+            var pending = gateway.HandleMessageAsync(Encoding.UTF8.GetBytes(request), ct).AsTask();
+            await entered.Task.WaitAsync(ct);
+            Check(rollout.GetHealth(gateway.LocalSessionId, contract) == default);
+            if (!deadline)
+                await gateway.HandleMessageAsync("""{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":2}}"""u8.ToArray(), ct);
+            var reply = Parse((await pending.WaitAsync(TimeSpan.FromSeconds(4), ct))!);
+            Check(Error(reply) == (deadline ? -32002 : -32001));
+            Check(node.AdmissionSnapshot.Active == 1 && rollout.GetHealth(gateway.LocalSessionId, contract) == expected);
+        }
+        finally { release.TrySetResult(); }
+        while (node.AdmissionSnapshot.Active != 0) await Task.Delay(5, ct);
+        Check(candidate.LabelCalls == 0 && rollout.GetHealth(gateway.LocalSessionId, contract) == expected);
+    }
 }
