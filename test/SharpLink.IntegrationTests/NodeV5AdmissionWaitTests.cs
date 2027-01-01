@@ -139,4 +139,84 @@ public sealed partial class NodeV5Tests
                 "A queued callback acquired a business lease.");
         }
     }
+
+    [Test]
+    public async Task QueuedRateWaitersKeepOneIdentityPartitionBetweenPhysicalLeases()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        await using var node = SharpLinkNode.CreateBuilder().Gateway("api").AllowAnonymous("api")
+            .ConfigureRuntime(runtime => runtime.UseTimeProvider(new ManualTimeProvider())).Build();
+        await using var service = await node.CreateServiceAsync<IJsonQuotaProbe>(new QuotaProbe(), Expose.On("api"), ct);
+        var policy = new NodeAdmissionPolicy(1, 1, 1, 1, MaxQueue: 2, MaxCallsPerSecond: 1, MaxActiveIdentities: 1);
+        await node.UpdateAdmissionAsync(policy, cancellationToken: ct);
+        await node.StartAsync(ct);
+        var method = node.ResolveContract(typeof(IJsonQuotaProbe)).Contract.Methods.Single().MethodId;
+
+        await using var owner = await service.AcquireGatewayAsync("api", method, new("owner", null), ct);
+        var first = UseAsync("first", cancel.Token);
+        var last = UseAsync("last", ct);
+        await owner.DisposeAsync();
+        Check(node.AdmissionSnapshot is { Active: 0, Queued: 2, IdentityPartitions: 1 },
+            "Physical release evicted an identity with two rate waiters.");
+        await cancel.CancelAsync();
+        await ExpectAsync<OperationCanceledException>(() => first, _ => !ct.IsCancellationRequested);
+        Check(node.AdmissionSnapshot is { Active: 0, Queued: 1, IdentityPartitions: 1 },
+            "One cancellation evicted another session's partition.");
+
+        // The clock is frozen. Allow just one more admission in the same window.
+        await node.UpdateAdmissionAsync(policy with { MaxCallsPerSecond = 2 }, cancellationToken: ct);
+        await last.WaitAsync(ct);
+        Check(node.AdmissionSnapshot == default && node.AdmissionRejections == default,
+            "The last waiter retained a partition or consumed an extra permit.");
+
+        async Task UseAsync(string session, CancellationToken token)
+        {
+            await using var lease = await service.AcquireGatewayAsync("api", method, new(session, null), token);
+            Check(node.AdmissionSnapshot is { Active: 1, Queued: 0, IdentityPartitions: 1 },
+                "A waiter acquired a duplicate partition.");
+        }
+    }
+
+    [Test]
+    public async Task CancellingTheLastMethodWaiterReturnsItsPartitionAndWakesAnotherTenant()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        await using var node = SharpLinkNode.CreateBuilder().Gateway("api").AllowAnonymous("api")
+            .ConfigureRuntime(runtime => runtime.UseTimeProvider(new ManualTimeProvider())).Build();
+        await using var service = await node.CreateServiceAsync<INodeV5Counter>(new Counter(1), Expose.On("api"), ct);
+        var policy = new NodeAdmissionPolicy(4, 4, 1, 4, MaxQueue: 2, MaxCallsPerSecond: 3, MaxActiveIdentities: 3);
+        await node.UpdateAdmissionAsync(policy, cancellationToken: ct);
+        await node.StartAsync(ct);
+        var methods = node.ResolveContract(typeof(INodeV5Counter)).Contract.Methods;
+        var count = methods.Single(m => m.Name == "Count").MethodId;
+        var add = methods.Single(m => m.Name == "Add").MethodId;
+        var north = new SharpLinkAuthenticationContext("user", "north");
+        await using var blocker = await service.AcquireGatewayAsync("api", count, new("blocker", null), ct);
+        await using var owner = await service.AcquireGatewayAsync("api", add, new("owner", north), ct);
+        var waiting = UseAsync("waiting", count, north, cancel.Token);
+        await owner.DisposeAsync();
+        await node.UpdateAdmissionAsync(policy with { MaxActiveIdentities = 2 }, cancellationToken: ct);
+        var other = UseAsync("other", add, new SharpLinkAuthenticationContext("user", "south"), ct);
+        Check(!other.IsCompleted && node.AdmissionSnapshot is { Active: 1, Queued: 2, IdentityPartitions: 2 },
+            "A new tenant displaced an admitted partition or claimed one by queueing.");
+
+        // Count stays busy. Only cancellation of its last north waiter can free a partition for Add.
+        await cancel.CancelAsync();
+        await ExpectAsync<OperationCanceledException>(() => waiting, _ => !ct.IsCancellationRequested);
+        await other.WaitAsync(ct);
+        Check(node.AdmissionSnapshot is { Active: 1, Queued: 0, IdentityPartitions: 1 },
+            "The waiting tenant did not return its partition.");
+        await blocker.DisposeAsync();
+        Check(node.AdmissionSnapshot == default && node.AdmissionRejections == default,
+            "Tightening or cancellation leaked admission capacity.");
+
+        async Task UseAsync(string session, long method, SharpLinkAuthenticationContext identity, CancellationToken token)
+        {
+            await using var lease = await service.AcquireGatewayAsync("api", method, new(session, identity), token);
+        }
+    }
 }
