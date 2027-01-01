@@ -67,7 +67,8 @@ def run(directory):
                             "--results-directory", str(directory / folder)], check=True)
 
 
-def check_measurements(rows):
+def check_measurements(rows, implementation=None):
+    cells = {}
     expected = {(kind, count, width) for kind in ("array", "list") for count in (64, 256, 1024)
                 for width in (4 + 16 * count, 64, 7, 1)}
     for row in rows:
@@ -77,8 +78,14 @@ def check_measurements(rows):
         require(key in expected and all(type(n) is int for n in key[1:]) and item["exactRoundtrip"] is True
                 and type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed > 0,
                 f"Missing or invalid DateTimeOffset cell {key}")
+        if implementation:
+            size = item.get("allocatedBytesPerOperation")
+            require(item.get("implementation") == implementation and type(size) in (int, float)
+                    and math.isfinite(size) and size >= 0, f"Invalid {implementation} measurement {key}")
+            cells[key] = elapsed, size
         expected.remove(key)
     require(not expected, f"Incomplete DateTimeOffset grid {expected}")
+    return cells
 
 
 def check_outputs(root):
@@ -118,10 +125,25 @@ def check_outputs(root):
     require(not readers and fragments == codec["performance"], "Wrong fragmentation evidence")
     check_measurements(fragments["measurements"])
     result, summary = load("offset/report"), load("offset/summary")
+    cells = {}
     for key in ("candidate", "baseline"):
-        check_measurements(result[key + "Measurements"])
+        cells[key] = check_measurements(result[key + "Measurements"], key)
         require(summary[key + "Cells"] == 24, f"Wrong {key} count")
     require(len(result["comparisons"]) == summary["comparisonCells"] == 24, "Incomplete codec algorithm checks")
+    # Reconcile the probe's Compare() output. The ratio itself has no performance threshold.
+    for row in result["comparisons"]:
+        key = row.get("collection"), row.get("count"), row.get("fragmentSize")
+        require(key in cells["baseline"] and all(type(n) is int for n in key[1:]),
+                f"Missing or duplicate DateTimeOffset comparison {key}")
+        baseline, before = cells["baseline"].pop(key)
+        candidate, after = cells["candidate"].pop(key)
+        _, count, width = key
+        expected = dict(segmentCount=(4 + 16 * count + width - 1) // width,
+                        baselineNanoseconds=baseline, candidateNanoseconds=candidate,
+                        speedupRatio=baseline / candidate, baselineAllocatedBytes=before,
+                        candidateAllocatedBytes=after, allocationDeltaBytes=after - before)
+        require(all(type(row.get(k)) in (int, float) and row[k] == v for k, v in expected.items()),
+                f"Inconsistent DateTimeOffset comparison {key}")
 
 
 def receipt(root, discovery, commit, run_id, attempt):
@@ -140,6 +162,7 @@ def receipt(root, discovery, commit, run_id, attempt):
         listings[suite] = cases
     traces = list(root.rglob("*.tunit-report.json"))
     matrix = plan()
+    order = list(matrix)
     require(len(traces) == len(matrix), "Wrong number of isolated worker reports")
     seen, executions = set(), {}
     for path in traces:
@@ -158,6 +181,11 @@ def receipt(root, discovery, commit, run_id, attempt):
         require(re.fullmatch("[0-9a-f]{32}", gen) and gen not in seen, "Reused isolated publication")
         seen.add(gen)
         executions[folder] = dict(uid=uid, publication=gen, startMs=body["startTimeMs"])
+    # The drivers wait for each worker before launching the next. A UID alone
+    # cannot distinguish the different scenarios or time zones of the same test.
+    for prior, current in zip(order, order[1:]):
+        require(executions[prior]["startMs"] < executions[current]["startMs"],
+                f"Unexpected isolated worker order: {prior}, {current}")
     files = [p for p in root.rglob("*.json") if p != root / "receipt.json"]
     # Each process has one native report. Every unit worker adds a sidecar
     # and each of the three unit drivers adds its own summary.

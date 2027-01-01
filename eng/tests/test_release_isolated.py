@@ -27,6 +27,8 @@ def single_case(suite, generation, key):
     group["tests"] = group["tests"][:1]
     group["tests"][0].update(id=suite + "." + key, displayName=key)
     report["spans"] = report["spans"][:2]
+    for span in report["spans"]:
+        span["startTimeMs"] += generation * 1000
     for tag in report["spans"][0]["tags"]:
         if tag["key"] == "tunit.test.node_uid":
             tag["value"] = suite + "." + key
@@ -73,8 +75,16 @@ class IsolatedTests(unittest.TestCase):
         write(self.root / "pending/summary.json", dict(mode="regression", scenarios=scenarios, reports=probes))
         grid = [dict(collection=k, count=n, fragmentSize=f, medianNanoseconds=1, exactRoundtrip=True)
                 for k in ("array", "list") for n in (64, 256, 1024) for f in (4 + 16 * n, 1, 7, 64)]
+        baseline = [dict(row, implementation="baseline", allocatedBytesPerOperation=10) for row in grid]
+        candidate = [dict(row, implementation="candidate", medianNanoseconds=2, allocatedBytesPerOperation=8)
+                     for row in grid]
+        comparisons = [dict(collection=row["collection"], count=row["count"], fragmentSize=row["fragmentSize"],
+                            segmentCount=1 + (3 + 16 * row["count"]) // row["fragmentSize"],
+                            baselineNanoseconds=1, candidateNanoseconds=2, speedupRatio=0.5,
+                            baselineAllocatedBytes=10, candidateAllocatedBytes=8, allocationDeltaBytes=-2)
+                       for row in grid]
         write(self.root / "offset/report.json",
-              dict(complete, candidateMeasurements=grid, baselineMeasurements=grid, comparisons=[{}] * 24))
+              dict(complete, candidateMeasurements=candidate, baselineMeasurements=baseline, comparisons=comparisons))
         write(self.root / "offset/summary.json", dict(complete, candidateCells=24, baselineCells=24, comparisonCells=24))
         fragmentation = dict(complete, measurements=grid)
         write(self.root / "codec/datetimeoffset-fragmentation.json", fragmentation)
@@ -125,6 +135,25 @@ class IsolatedTests(unittest.TestCase):
         last.unlink()
         with self.assertRaisesRegex(ValueError, "Wrong number"):
             self.replay()
+
+    def test_repeated_uid_reports_cannot_be_swapped_before_attestation(self):
+        first, second = self.traces[:2]
+        original = first.read_bytes()
+        first.write_bytes(second.read_bytes())
+        second.write_bytes(original)
+        with self.assertRaisesRegex(ValueError, "order"):
+            self.receipt()
+
+    def test_offset_comparisons_must_reconcile_with_both_measurements(self):
+        path = self.root / "offset/report.json"
+        result = read(path)
+        rows = result["comparisons"]
+        for changes in (dict(comparisons=[{}] * 24), dict(comparisons=[rows[1]] + rows[1:]),
+                        dict(comparisons=[dict(rows[0], speedupRatio=2)] + rows[1:]),
+                        dict(baselineMeasurements=result["candidateMeasurements"])):
+            with self.assertRaises(ValueError):
+                write(path, dict(result, **changes))
+                self.receipt()
 
     def test_native_trace_cannot_be_skipped_or_substituted(self):
         path = self.traces[0]
