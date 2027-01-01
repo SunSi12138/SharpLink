@@ -307,7 +307,6 @@ public sealed partial class JsonRpcBridgeDispatcher
                 {
                     Output = new OutputStream(name, session.Options, route, session, session._inputEnded,
                         limits, outputCredit);
-                    call.Credit = Output.Credit;
                 }
                 _eof = session._inputEnded.Register(call.Cancel);
             }
@@ -419,7 +418,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                 return response;
             }
 
-            internal void DiscardInputs()
+            private void DiscardInputs()
             {
                 foreach (var input in _inputs) input.Close(discard: true);
             }
@@ -432,6 +431,14 @@ public sealed partial class JsonRpcBridgeDispatcher
                 // A OneWay receipt ends the wire call, but unread items remain charged
                 // to the session until the handler consumes them or Call.Release runs.
                 if (!Received) DiscardInputs();
+            }
+
+            // The negotiated stream reservation bounds physical work, including
+            // cancelled producers and handlers still draining a OneWay upload.
+            internal void Release()
+            {
+                if (Received) DiscardInputs();
+                Output?.Credit.Dispose();
                 Interlocked.Decrement(ref _session._streamCount);
             }
         }

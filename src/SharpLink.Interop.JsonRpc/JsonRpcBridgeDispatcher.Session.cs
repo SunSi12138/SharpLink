@@ -140,7 +140,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                 {
                     if (!hasId || batch is not null || !SupportsStreams || route is null) throw StreamingUnavailable();
                     incoming = OpenIncoming(route, call, descriptor, wrapped);
-                    if (route.HasInputs) call.Upload = incoming;
+                    call.Stream = incoming;
                 }
                 else if (wrapped || route?.HasInputs == true || route?.HasOutput == true)
                     throw StreamingUnavailable();
@@ -172,8 +172,11 @@ public sealed partial class JsonRpcBridgeDispatcher
                 var arguments = EncodeArguments(route, parameters);
                 using var scope = JsonRpcPeer.Enter(send is null ? null : new JsonRpcPeer(
                     (callback, data, token) => InvokeCallbackAsync(callback, data, token, call.Token)), _peer);
-                if (route.Acquire is not null)
-                    call.NodeLease = await route.Acquire(call).ConfigureAwait(false);
+                if (route.Acquire is { } acquire)
+                {
+                    if (incoming is null) call.NodeLease = await acquire(call).ConfigureAwait(false);
+                    else await call.AcquireStreamAsync(acquire).ConfigureAwait(false);
+                }
                 call.Token.ThrowIfCancellationRequested();
                 if (incoming is not null)
                 {
@@ -211,7 +214,7 @@ public sealed partial class JsonRpcBridgeDispatcher
                 call?.Dispose();
                 if (counted) Interlocked.Decrement(ref _running);
                 if (counted) batch?.Release();
-                if (call?.NodeLease is { } unusedLease)
+                if (incoming is null && call?.NodeLease is { } unusedLease)
                     await unusedLease.DisposeAsync().ConfigureAwait(false);
             }
         }
@@ -263,7 +266,7 @@ public sealed partial class JsonRpcBridgeDispatcher
             if (method == "$/cancelRequest")
             {
                 if (parameters.TryGetProperty("id", out var id) && IdKey(id) is { } key
-                    && _active.TryGetValue(key, out var target))
+                    && _active.TryGetValue(key, out var target) && target.Stream?.Received != true)
                     target.Cancel();
             }
         }
@@ -273,13 +276,13 @@ public sealed partial class JsonRpcBridgeDispatcher
     {
         private readonly DeadlineCancellation _deadline;
         private readonly bool _expiresFirst;
-        private Task<ReadOnlyMemory<byte>>? _execution;
+        private Task? _execution;
         private ResponseMetadataSlot? _responseMetadata;
         internal AdmissionLease? Lease { private get; set; }
         internal AdmissionProgram? Program { private get; set; }
         internal AdmissionLease? SharedLease { private get; set; }
-        internal SemaphoreSlim? Credit { private get; set; }
-        internal Session.IncomingCall? Upload { get; set; }
+        internal Session.IncomingCall? Stream { get; set; }
+        internal Session.IncomingCall? Upload => Stream is { InputCount: > 0 } upload ? upload : null;
         internal IAsyncDisposable? NodeLease { get; set; }
         internal bool Notification { get; init; }
         internal DeadlineCancellation Cancellation => _deadline;
@@ -317,11 +320,25 @@ public sealed partial class JsonRpcBridgeDispatcher
             return entry.WithResponseWriter(slot, slot.Generation);
         }
 
+        // A node service factory can block before accepted. Publish neither acceptance
+        // nor the lease on the wire path if cancellation wins while activation runs.
+        internal Task AcquireStreamAsync(Func<Call, ValueTask<IAsyncDisposable>> acquire)
+        {
+            _execution = ActivateAsync();
+            return _execution.WaitAsync(_deadline.WaitToken);
+
+            async Task ActivateAsync()
+            {
+                await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+                NodeLease = await acquire(this).ConfigureAwait(false);
+            }
+        }
+
         // Stream handlers and their first MoveNext can block before returning a ValueTask.
         // Transfer lease, health and metadata ownership first, then let ExecuteAsync install
         // a private deadline wait independently of the physical stream execution.
         internal ConfiguredTaskAwaitable YieldForStream()
-            => Task.CompletedTask.ConfigureAwait(Upload is not null || Credit is not null
+            => Task.CompletedTask.ConfigureAwait(Stream is not null
                 ? ConfigureAwaitOptions.ForceYielding : ConfigureAwaitOptions.None);
 
         internal ValueTask<ReadOnlyMemory<byte>> ExecuteAsync(Route route, ReadOnlyMemory<byte> arguments, OutputStream? stream)
@@ -330,10 +347,11 @@ public sealed partial class JsonRpcBridgeDispatcher
             if (pending.IsCompletedSuccessfully) return pending;
             // Convert an IValueTaskSource only once. The transport may have to stop waiting
             // before the method returns, including methods that declare no CancellationToken.
-            _execution = pending.AsTask();
+            var execution = pending.AsTask();
+            _execution = execution;
             if (Upload is { OneWay: true } upload)
-                return upload.WaitForReceiptAsync(_execution, _deadline.WaitToken);
-            return new ValueTask<ReadOnlyMemory<byte>>(_execution.WaitAsync(_deadline.WaitToken));
+                return upload.WaitForReceiptAsync(execution, _deadline.WaitToken);
+            return new ValueTask<ReadOnlyMemory<byte>>(execution.WaitAsync(_deadline.WaitToken));
         }
 
         internal void Cancel() => _deadline.Stop();
@@ -358,7 +376,7 @@ public sealed partial class JsonRpcBridgeDispatcher
         {
             // A timed-out method may still be running when its response closes.
             _responseMetadata?.Close(null);
-            if (_execution is { IsCompleted: false } pending)
+            if (_execution is { } pending && (!pending.IsCompleted || Stream is not null && NodeLease is not null))
             {
                 _ = DrainAsync(pending);
                 return;
@@ -370,15 +388,24 @@ public sealed partial class JsonRpcBridgeDispatcher
 
         private async Task DrainAsync(Task pending)
         {
-            try { await pending.ConfigureAwait(false); }
+            try
+            {
+                await pending.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                // Activation can finish after the terminal, or acceptance can fail
+                // before the generated route takes ownership of this lease.
+                if (Stream is not null && NodeLease is { } unused)
+                {
+                    await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+                    await unused.DisposeAsync().ConfigureAwait(false);
+                }
+            }
             catch (Exception) { /* The call already delivered its terminal outcome. */ }
             finally { Release(); }
         }
 
         private void Release()
         {
-            if (Upload is { Received: true } upload) upload.DiscardInputs();
-            Credit?.Dispose();
+            Stream?.Release();
             _deadline.Dispose();
             // Release the server permit before its generation. The gateway runtime stays
             // alive until the final local lease drains, including detached execution.

@@ -22,6 +22,8 @@ public sealed partial class JsonRpcGatewayTests
         internal readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly TaskCompletionSource<int> Saved = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal CancellationToken Seen;
+        internal bool IgnoreInputs { get; init; }
+        internal bool ReturnEarly { get; init; }
 
         public async IAsyncEnumerable<int> Block([EnumeratorCancellation] CancellationToken cancellationToken)
         {
@@ -37,6 +39,8 @@ public sealed partial class JsonRpcGatewayTests
         {
             Entered.SetResult();
             await Release.Task.WaitAsync(guard);
+            if (ReturnEarly) return;
+            if (IgnoreInputs) throw new InvalidOperationException("Unread items must be released.");
             var sum = 0;
             await foreach (var item in x) sum += item;
             await foreach (var item in y) sum += item;
@@ -176,5 +180,149 @@ public sealed partial class JsonRpcGatewayTests
         Check(await service.Saved.Task.WaitAsync(ct) == (buffered ? 3 : 0));
         await CheckAdmissionReleasedAsync(gateway, ct);
         Check(session.BufferedStreamBytes == 0);
+    }
+
+    [Test]
+    public async Task StreamDeadlinePrecedesBlockedNodeActivationAndKeepsTheLeaseUntilExit()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var service = new HeldIncoming(ct);
+        var activating = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var node = SharpLinkNode.CreateBuilder().Gateway("json").AllowAnonymous("json").Build();
+        await using var registration = await node.CreateServiceAsync<IJsonInboundLifetime>(_ =>
+        {
+            activating.SetResult();
+            service.Release.Task.Wait(ct);
+            return service;
+        }, RpcLifetime.Call, Expose.On("json"), ct);
+        await node.StartAsync(ct);
+        await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions { MaxActiveStreams = 1 });
+        gateway.RegisterService(registration, "json");
+        gateway.RegisterService<IJsonGateway>(new JsonGateway());
+        var frames = new List<JsonElement>();
+        var session = new JsonRpcBridgeDispatcher.Session(gateway, "blocked-factory", null, send: (frame, _) =>
+        {
+            frames.Add(Parse(frame));
+            return default;
+        });
+        async Task<JsonElement> DispatchAsync(string json)
+            => Parse((await session.DispatchAsync(Encoding.UTF8.GetBytes(json), ct))!);
+        await NegotiateOutputAsync(session, ct);
+        var active = DispatchAsync("""
+            {"jsonrpc":"2.0","id":8,"method":"IJsonInboundLifetime.Block","_meta":{"timeoutMs":750,"streams":{"version":1,"call":"d:1","inputs":[],"outputCredit":1}}}
+            """);
+        try
+        {
+            await activating.Task.WaitAsync(ct);
+            var retired = await registration.ReplaceServiceAsync(new HeldIncoming(ct), cancellationToken: ct);
+            var terminal = await active.WaitAsync(TimeSpan.FromSeconds(4), ct);
+            Check(terminal.GetProperty("id").GetInt32() == 8 && Error(terminal) == -32002);
+            Check(frames.Count == 0 && !retired.Retirement.WhenReleased.IsCompleted);
+            Check(node.AdmissionSnapshot.Active == 1 && !service.Entered.Task.IsCompleted);
+            Check((await DispatchAsync(Add)).GetProperty("result").GetInt32() == 42);
+            Check(Error(await DispatchAsync(OpenRange(9, 1, 2))) == -32004);
+            service.Release.SetResult();
+            await retired.Retirement.WhenReleased.WaitAsync(ct);
+        }
+        finally { service.Release.TrySetResult(); }
+        Check(node.AdmissionSnapshot.Active == 0 && !service.Entered.Task.IsCompleted && frames.Count == 0);
+    }
+
+    private const string SaveOpen = """
+        {"jsonrpc":"2.0","id":8,"method":"sharplink.stream.open","params":{"method":"IJsonInboundLifetime.Save"},"_meta":{"streams":{"version":1,"call":"d:7","inputs":["x","y"]}}}
+        """;
+    private const string SaveEndY = """
+        {"jsonrpc":"2.0","method":"$/stream/complete","params":{"call":"d:7","slot":"y","count":0}}
+        """;
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task OneWayReceiptKeepsTheStreamAndUnreadBytesUntilTheFaultingHandlerExits(bool cancelAfterReceipt)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var service = new HeldIncoming(ct) { IgnoreInputs = true };
+        await using var node = SharpLinkNode.CreateBuilder().Gateway("json").AllowAnonymous("json").Build();
+        await using var registration = await node.CreateServiceAsync<IJsonInboundLifetime>(new HeldIncoming(ct), Expose.On("json"), ct);
+        var contract = registration.LastChange.AffectedContracts.Single();
+        var rollout = await registration.StageServiceAsync(service, cancellationToken: ct);
+        await rollout.SetWeightAsync(100, cancellationToken: ct);
+        await rollout.UpdateHealthAsync(new(), cancellationToken: ct);
+        await node.StartAsync(ct);
+        await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions { MaxActiveStreams = 1 });
+        gateway.RegisterService(registration, "json");
+        gateway.RegisterService<IJsonGateway>(new JsonGateway());
+        var accepted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var flush = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var frames = new List<JsonElement>();
+        var session = new JsonRpcBridgeDispatcher.Session(gateway, "receipt-drain", null, send: async (frame, _) =>
+        {
+            frames.Add(Parse(frame));
+            accepted.TrySetResult();
+            await flush.Task.WaitAsync(ct);
+        });
+        Task<byte[]?> DispatchAsync(string json) => session.DispatchAsync(Encoding.UTF8.GetBytes(json), ct).AsTask();
+        await NegotiateOutputAsync(session, ct);
+        var active = DispatchAsync(SaveOpen);
+        var expected = new RpcRolloutHealth(1, 0, false);
+        try
+        {
+            await accepted.Task.WaitAsync(ct);
+            Check(frames.Single().GetProperty("method").ValueEquals("$/stream/accepted"));
+            Check(await DispatchAsync(FlowItem) is null && await DispatchAsync(FlowEnd) is null);
+            Check(await DispatchAsync(SaveEndY) is null);
+            // Keep the writer paused until the reader has observed both complete frames.
+            if (cancelAfterReceipt) Check(await DispatchAsync(Cancel) is null);
+            flush.SetResult();
+            CheckEnvelope(Parse((await active.WaitAsync(ct))!), """{"jsonrpc":"2.0","id":8,"result":null}""");
+            await service.Entered.Task.WaitAsync(ct);
+            Check(rollout.GetHealth("receipt-drain", contract) == expected && node.AdmissionSnapshot.Active == 1);
+            Check(session.BufferedStreamBytes == sizeof(int));
+            Check(Error(Parse((await DispatchAsync(OpenRange(9, 1, 8)))!)) == -32004);
+            Check(Parse((await DispatchAsync(Add))!).GetProperty("result").GetInt32() == 42);
+        }
+        finally
+        {
+            flush.TrySetResult();
+            service.Release.TrySetResult();
+        }
+        while (node.AdmissionSnapshot.Active != 0 || session.BufferedStreamBytes != 0) await Task.Delay(5, ct);
+        Check(rollout.GetHealth("receipt-drain", contract) == expected && frames.Count == 1);
+        CheckOutputResult(Parse((await DispatchAsync(OpenRange(10, 1, 9)))!), 10, "d:9", 1);
+        Check(frames.Count == 4);
+    }
+
+    [Test]
+    public async Task OneWayEarlyReturnStopsOnlyTheUnfinishedSlot()
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        var service = new HeldIncoming(ct) { ReturnEarly = true };
+        await using var gateway = new JsonRpcBridgeDispatcher();
+        gateway.RegisterService<IJsonInboundLifetime>(service);
+        var frames = new List<JsonElement>();
+        var session = new JsonRpcBridgeDispatcher.Session(gateway, "early-stop", null, send: (frame, _) =>
+        {
+            frames.Add(Parse(frame));
+            return default;
+        });
+        Task<byte[]?> DispatchAsync(string json) => session.DispatchAsync(Encoding.UTF8.GetBytes(json), ct).AsTask();
+        await NegotiateOutputAsync(session, ct);
+        var active = DispatchAsync(SaveOpen);
+        try
+        {
+            await service.Entered.Task.WaitAsync(ct);
+            Check(await DispatchAsync(FlowItem) is null && await DispatchAsync(SaveEndY) is null);
+            Check(session.BufferedStreamBytes == sizeof(int));
+        }
+        finally { service.Release.TrySetResult(); }
+        CheckEnvelope(Parse((await active.WaitAsync(ct))!), """{"jsonrpc":"2.0","id":8,"result":null}""");
+        Check(frames.Count == 2 && frames[0].GetProperty("method").ValueEquals("$/stream/accepted"));
+        Check(frames[1].GetProperty("method").ValueEquals("$/stream/stop"));
+        var parameters = frames[1].GetProperty("params");
+        Check(parameters.GetProperty("slot").ValueEquals("x") && parameters.GetProperty("call").ValueEquals("d:7"));
+        Check(await DispatchAsync(FlowEnd) is null && session.BufferedStreamBytes == 0);
     }
 }
