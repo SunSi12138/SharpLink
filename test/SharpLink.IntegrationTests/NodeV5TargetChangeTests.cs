@@ -115,6 +115,75 @@ public sealed partial class NodeV5Tests
         finally { dial.Return.TrySetResult(); }
     }
 
+    private sealed class ReentrantEndpointList(Action onCopy) : IReadOnlyList<string>
+    {
+        public int Count => 1;
+        public string this[int index] => index == 0 ? "wait" : throw new ArgumentOutOfRangeException(nameof(index));
+        public IEnumerator<string> GetEnumerator()
+        {
+            onCopy();
+            yield return this[0];
+        }
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
+    [Test]
+    [Arguments(false, "cancel")]
+    [Arguments(true, "cancel")]
+    [Arguments(false, "timeout")]
+    [Arguments(true, "timeout")]
+    [Arguments(false, "remove")]
+    [Arguments(true, "remove")]
+    public async Task TargetChangeRechecksBudgetAndRevisionAfterCopyingEndpoints(bool direct, string operation)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = guard.Token;
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var clock = new ManualTimeProvider();
+        var dial = new FrozenTargetDialer();
+        await using var node = SharpLinkNode.CreateBuilder().ConfigureRuntime(b => b.UseTimeProvider(clock))
+            .UseLimits(new() { MaxTargetSurgeSessions = 0 }).Dial("wait", () => dial).AllowAnonymous("wait").Build();
+        await node.StartAsync(ct);
+        await using var target = await node.CreateTargetAsync("target", new(["wait"]), ct);
+        var original = target.Current;
+        var timeout = TimeSpan.FromSeconds(1);
+        Task<ChangeReceipt>? removal = null;
+        try
+        {
+            await dial.Started.Task.WaitAsync(ct);
+            // The original dial occupies the only slot. A stale attempt at
+            // reservation would mask the rejection with Unavailable.
+            var options = new NodeTargetOptions(new ReentrantEndpointList(() =>
+            {
+                if (operation == "cancel") caller.Cancel();
+                else if (operation == "timeout") clock.Advance(timeout);
+                else removal = target.RemoveAsync(1, ct).AsTask();
+            }));
+            if (operation == "cancel")
+            {
+                Task pending = direct ? target.ReplaceAsync(options, timeout, 1, caller.Token).AsTask()
+                    : target.TryReplaceAsync(options, timeout, 1, caller.Token).AsTask();
+                await ExpectAsync<OperationCanceledException>(() => pending.WaitAsync(ct), e => e.CancellationToken == caller.Token);
+            }
+            else
+            {
+                var expected = operation == "timeout" ? RpcChangeCode.DeadlineExceeded : RpcChangeCode.Conflict;
+                if (direct)
+                    await ExpectAsync<RpcChangeException>(() => target.ReplaceAsync(options, timeout, 1, ct).AsTask().WaitAsync(ct),
+                        e => e.Code == expected);
+                else
+                {
+                    var result = await target.TryReplaceAsync(options, timeout, 1, ct).AsTask().WaitAsync(ct);
+                    Check(result.Code == expected && !result.Succeeded, "The capacity check masked the change rejection.");
+                }
+            }
+            if (removal != null) await removal.WaitAsync(ct);
+            Check(target.Revision == (operation == "remove" ? 2 : 1) && target.Current == original && dial.Count == 1,
+                "A superseded change started a dial or published a candidate.");
+        }
+        finally { dial.Return.TrySetResult(); }
+    }
+
     [Test]
     [Arguments(false)]
     [Arguments(true)]

@@ -325,6 +325,12 @@ public sealed class RpcTarget : IAsyncDisposable
             if (deadline.IsExpired(_node.Clock)) throw TimedOut();
             token.ThrowIfCancellationRequested();
             next = _node.PrepareTarget(options!, snapshot?.ExpiresAt, Current.Pool);
+            // Copying endpoint and contract lists can re-enter the node. Do
+            // not reserve capacity or start dials for an obsolete change.
+            var expired = deadline.IsExpired(_node.Clock);
+            token.ThrowIfCancellationRequested();
+            if (expired) throw TimedOut();
+            if (Revision != change.Revision) throw SharpLinkNode.Conflict();
             next.Start();
             await next.WaitForPublicationAsync(token).ConfigureAwait(false);
             // A clock can synchronously remove or replace this target. Sample
