@@ -33,6 +33,49 @@ internal sealed class PeerOutput<T>(Func<IOutputLifetime, IAsyncEnumerable<T>> c
         return new Reader(create, cancellationToken);
     }
 
+    // A stage can keep either next's enumerable or an unstarted reader.
+    // Serialize claiming it with closing the enclosing call, then let the
+    // reader's own gate arbitrate the first pull and physical disposal.
+    internal sealed class Continuation : IAsyncEnumerable<T>
+    {
+        private readonly Lock _gate = new();
+        private IAsyncEnumerable<T>? _source;
+        private Reader? _reader;
+        private bool _closed;
+
+        internal IAsyncEnumerable<T> Attach(IAsyncEnumerable<T> source)
+        {
+            lock (_gate)
+            {
+                if (_closed) throw new InvalidOperationException("The enclosing RPC has ended.");
+                _source = source;
+                return this;
+            }
+        }
+
+        public IAsyncEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = default)
+        {
+            lock (_gate)
+            {
+                var source = _source ?? throw new InvalidOperationException("The RPC stream is no longer available.");
+                _source = null;
+                return _reader = new Reader(source.GetAsyncEnumerator(cancellationToken));
+            }
+        }
+
+        internal Task? Close()
+        {
+            lock (_gate)
+            {
+                _closed = true;
+                _source = null;
+                var reader = _reader;
+                _reader = null;
+                return reader?.Close();
+            }
+        }
+    }
+
     private sealed class Reader : IAsyncEnumerator<T>, IOutputLifetime, IPhysicalOutput
     {
         private readonly Lock _gate = new();
@@ -46,6 +89,8 @@ internal sealed class PeerOutput<T>(Func<IOutputLifetime, IAsyncEnumerable<T>> c
 
         internal Reader(Func<IOutputLifetime, IAsyncEnumerable<T>> create, CancellationToken token)
             => _source = create(this).GetAsyncEnumerator(token);
+
+        internal Reader(IAsyncEnumerator<T> source) => _source = source;
 
         void IPhysicalOutput.OnReleased(Action release) => _onReleased = release;
 
@@ -122,6 +167,21 @@ internal sealed class PeerOutput<T>(Func<IOutputLifetime, IAsyncEnumerable<T>> c
         {
             await pending.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             release();
+        }
+
+        // Only used for next's private reader. A detached MoveNext owns
+        // the iterator until it exits, even if the replacement reached EOF.
+        internal Task? Close()
+        {
+            lock (_gate)
+            {
+                if (_finished || _release != null) return _release;
+                Failure ??= new InvalidOperationException("The enclosing RPC has ended.");
+                if (!_moving) return _release = Task.Run(ReleaseAsync);
+                var drained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _onReleased = drained.SetResult;
+                return drained.Task;
+            }
         }
 
         public ValueTask DisposeAsync()

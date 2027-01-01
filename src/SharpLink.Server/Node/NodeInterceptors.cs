@@ -308,6 +308,7 @@ internal sealed partial class PeerChannel
         where TStreams : struct, IRpcClientStreamWriter
     {
         var watch = owner.ObserveBudget(budget);
+        var next = new PeerOutput<TResponse>.Continuation();
         IAsyncEnumerator<TResponse>? reader = null;
         try
         {
@@ -348,13 +349,13 @@ internal sealed partial class PeerChannel
                 // The stream is lazy. Control returns to the interceptor until
                 // the first pull starts preparation.
                 progress?.Stage(RpcFailureStage.Interceptor);
-                return new(new SingleUseStream<TResponse>(source));
+                return new(next.Attach(source));
             }
         }
         finally
         {
             watch.Dispose();
-            await budget.CloseAsync(() => reader?.DisposeAsync() ?? default).ConfigureAwait(false);
+            await budget.CloseAsync(() => reader?.DisposeAsync() ?? default, next.Close()).ConfigureAwait(false);
         }
     }
 }
@@ -414,7 +415,7 @@ internal sealed class InterceptorBudget
         catch (OperationCanceledException) when (Token.IsCancellationRequested) { throw Failure(); }
     }
 
-    internal async ValueTask CloseAsync(Func<ValueTask> dispose)
+    internal async ValueTask CloseAsync(Func<ValueTask> dispose, Task? next)
     {
         var prior = _pending;
         var closing = Task.Run(async () =>
@@ -424,7 +425,9 @@ internal sealed class InterceptorBudget
             // be obtaining it while the caller is observing the deadline.
             await dispose().ConfigureAwait(false);
         });
-        _pending = closing;
+        // A detached next must retain the pipeline, module and dynamic plan
+        // without keeping the caller waiting on the abandoned read.
+        _pending = next == null || next.IsCompletedSuccessfully ? closing : Task.WhenAll(closing, next);
         try { await closing.WaitAsync(_stop.WaitToken).ConfigureAwait(false); }
         catch (OperationCanceledException) when (Token.IsCancellationRequested) { }
     }
