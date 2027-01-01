@@ -18,6 +18,7 @@ public sealed partial class NodeV5Tests
     [Arguments("emit", true)]
     [Arguments("gateway", false)]
     [Arguments("gateway", true)]
+    [Arguments("gateway-flushing", true)]
     public async Task DuplexHalfCloseAndLastCreditHaveOneTerminalAcrossAdapters(string adapter, bool cancel)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(20));
@@ -32,7 +33,8 @@ public sealed partial class NodeV5Tests
         await using var client = SharpLinkNode.CreateBuilder().DialPipe("hub", pipe).AllowAnonymous("hub").UseLimits(limits).Build();
         await Task.WhenAll(server.StartAsync(ct), client.StartAsync(ct));
         var peer = await client.OpenSessionAsync("hub", ct);
-        if (adapter == "gateway") await GatewayLastCreditAsync(peer, cancel, ct);
+        if (adapter is "gateway" or "gateway-flushing")
+            await GatewayLastCreditAsync(peer, cancel, adapter == "gateway-flushing", ct);
         else if (adapter == "generated")
         {
             var proxy = peer.GetProxy<INodeV5OutputLifecycle>();
@@ -106,18 +108,31 @@ public sealed partial class NodeV5Tests
         }
     }
 
-    private static async Task GatewayLastCreditAsync(PeerSession peer, bool cancel, CancellationToken ct)
+    private static async Task GatewayLastCreditAsync(PeerSession peer, bool cancel, bool pauseCredit, CancellationToken ct)
     {
         var proxy = peer.CreateProxy<INodeV5OutputLifecycle>();
         await proxy.PrepareAsync(TimeSpan.FromSeconds(5), ct);
         await using var gateway = new JsonRpcBridgeDispatcher(new JsonRpcBridgeOptions { StreamWindow = 1 });
         gateway.RegisterProxy(proxy);
         var frames = Channel.CreateBounded<JsonElement>(8);
-        var session = new JsonRpcBridgeDispatcher.Session(gateway, "last-credit", null, send: (message, _) =>
+        var flushing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var rightCredits = 0;
+        var session = new JsonRpcBridgeDispatcher.Session(gateway, "last-credit", null, send: async (message, token) =>
         {
             using var doc = JsonDocument.Parse(message);
-            Check(frames.Writer.TryWrite(doc.RootElement.Clone()), "Unexpected stream traffic.");
-            return default;
+            var frame = doc.RootElement;
+            if (frame.GetProperty("method").ValueEquals("$/stream/credit"))
+            {
+                CheckCredit(frame.GetProperty("params"));
+                if (++rightCredits == 2 && pauseCredit)
+                {
+                    // The writer owns this grant, but the remote producer has not seen it.
+                    flushing.SetResult();
+                    await resume.Task.WaitAsync(token);
+                }
+            }
+            Check(frames.Writer.TryWrite(frame.Clone()), "Unexpected stream traffic.");
         });
         await session.DispatchAsync("""
             {"jsonrpc":"2.0","id":1,"method":"sharplink.capabilities","params":{"extensions":["streams/1"],"window":1,"maxActiveStreams":4,"maxItemBytes":4096}}
@@ -137,8 +152,25 @@ public sealed partial class NodeV5Tests
         await SendAsync("item", new { call = "d:1", slot = "right", seq = 1, data = 3 });
         await SendAsync("credit", new { call = "d:1", slot = "$out", credit = 1 });
         CheckItem(await ReadAsync("item"), 1, 3);
+        if (pauseCredit)
+        {
+            try
+            {
+                await flushing.Task.WaitAsync(ct);
+                Check(!terminal.IsCompleted && Volatile.Read(ref ActiveStreams(session)) == 1,
+                    "The gateway retired the duplex call before cancellation.");
+                await SendAsync("cancel", new { call = "d:1" });
+                await terminal.WaitAsync(ct);
+                Check(!frames.Reader.TryPeek(out _) && Volatile.Read(ref PendingCalls(peer)) == 1,
+                    "Cancellation delivered the paused grant or released the blocked upload.");
+            }
+            finally { resume.TrySetResult(); }
+        }
         CheckCredit(await ReadAsync("credit"));
-        if (cancel) await SendAsync("cancel", new { call = "d:1" });
+        if (cancel)
+        {
+            if (!pauseCredit) await SendAsync("cancel", new { call = "d:1" });
+        }
         else
         {
             await SendAsync("complete", new { call = "d:1", slot = "right", count = 2 });
@@ -150,6 +182,15 @@ public sealed partial class NodeV5Tests
             ? root.GetProperty("error").GetProperty("code").GetInt32() == -32001
             : root.GetProperty("result").GetProperty("count").GetInt32() == 2), "Wrong duplex terminal.");
         Check(!frames.Reader.TryRead(out _) && session.BufferedStreamBytes == 0, "Gateway retained a tail or input.");
+        while (Volatile.Read(ref PendingCalls(peer)) != 0 || Volatile.Read(ref ActiveStreams(session)) != 0)
+            await Task.Delay(1, ct);
+        Check(rightCredits == 2 && !frames.Reader.TryRead(out _) && session.BufferedStreamBytes == 0,
+            "Gateway lost or duplicated credit, or retained a tail or input.");
+
+        [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_pendingCalls")]
+        static extern ref int PendingCalls(PeerSession peer);
+        [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_streamCount")]
+        static extern ref int ActiveStreams(JsonRpcBridgeDispatcher.Session session);
 
         async Task SendAsync(string action, object parameters)
         {
