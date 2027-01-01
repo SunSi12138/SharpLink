@@ -11,6 +11,7 @@ public partial class RpcGenerator
         private readonly Dictionary<string, int> _states = new(StringComparer.Ordinal);
         private readonly Dictionary<string, SharpPackSidecarModel> _sidecars = new(StringComparer.Ordinal);
         private readonly List<SharpPackCollectionModel> _collections = [];
+        private readonly HashSet<ITypeSymbol> _imported = new(SymbolEqualityComparer.Default);
         private readonly List<SharpPackIntegrationDiagnosticModel> _diagnostics = [];
         private readonly HashSet<string> _diagnosticKeys = new(StringComparer.Ordinal);
 
@@ -54,14 +55,7 @@ public partial class RpcGenerator
             if (type.TypeKind is TypeKind.Pointer or TypeKind.FunctionPointer || type.IsRefLikeType)
                 return Fail(typeName, path, "pointer, function-pointer, and ref-like shapes are not supported", location);
 
-            // Use the same closed collection shapes as SchemaBuilder. Byte sequences
-            // are scalar Bytes, and Nullable is a presence marker, not an entry.
-            if (DtoAnalysisState.TryGetCollection(type, out var kind, out var element, out _, out _) &&
-                kind != GeneratedCodecKind.Nullable && element?.SpecialType != SpecialType.System_Byte &&
-                _compilation.IsSymbolAccessibleWithin(type, _compilation.Assembly))
-            {
-                _collections.Add(new SharpPackCollectionModel(typeName, kind));
-            }
+            RecordCollection(type);
 
             if (type is IArrayTypeSymbol array)
             {
@@ -87,7 +81,7 @@ public partial class RpcGenerator
                 _states[typeName] = 1;
                 var ok = true;
                 foreach (var dependency in
-                         GetCurrentCompilationSharpPackGeneratedDependencies(
+                         GetSharpPackGeneratedDependencies(
                              _compilation,
                              named))
                 {
@@ -107,6 +101,7 @@ public partial class RpcGenerator
 
             if (HasExistingSharpPackSupport(named))
             {
+                CollectImportedCollections(named, 0);
                 _states[typeName] = 2;
                 return true;
             }
@@ -186,6 +181,51 @@ public partial class RpcGenerator
             _sidecars[typeName] = sidecar;
             _states[typeName] = 2;
             return true;
+        }
+
+        private void RecordCollection(ITypeSymbol type)
+        {
+            // Use the same closed collection shapes as SchemaBuilder. Byte sequences
+            // are scalar Bytes, and Nullable is a presence marker, not an entry.
+            if (DtoAnalysisState.TryGetCollection(type, out var kind, out var element, out _, out _) &&
+                kind != GeneratedCodecKind.Nullable && element?.SpecialType != SpecialType.System_Byte &&
+                _compilation.IsSymbolAccessibleWithin(type, _compilation.Assembly))
+            {
+                _collections.Add(new SharpPackCollectionModel(GetTypeName(type), kind));
+            }
+        }
+
+        // A referenced SharpPack-generated object supplies its own formatter, but
+        // its nested collections still resolve against the calling manifest's context.
+        // Keep this walk separate from sidecar selection and wire identity analysis.
+        private void CollectImportedCollections(ITypeSymbol type, int depth)
+        {
+            if (depth > DtoAnalysisState.MaximumDepth || type.IsUnmanagedType ||
+                type.TypeKind == TypeKind.Error || ContainsTypeParameter(type) || !_imported.Add(type))
+                return;
+
+            RecordCollection(type);
+            if (type is IArrayTypeSymbol array)
+            {
+                CollectImportedCollections(array.ElementType, depth + 1);
+                return;
+            }
+            if (type is not INamedTypeSymbol named)
+                return;
+            if (IsSharpPackKnownGenericType(named))
+            {
+                foreach (var argument in named.TypeArguments)
+                    CollectImportedCollections(argument, depth + 1);
+                return;
+            }
+
+            // A hand-written factory has no inferred member contract.
+            if (!HasAttribute(named, "SharpPack", "SharpPackUnionAttribute") &&
+                (!TryGetSharpPackGenerateType(named, out var generation) ||
+                 generation == SharpPackGenerateTypeNoGenerate))
+                return;
+            foreach (var dependency in GetSharpPackGeneratedDependencies(_compilation, named))
+                CollectImportedCollections(dependency.Type, depth + 1);
         }
 
         private bool TryBuildSidecar(

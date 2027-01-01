@@ -5,6 +5,60 @@ namespace SharpLink.Generator.Tests;
 public partial class RpcAnalyzerTests
 {
     [Test]
+    public void ImportedSharpPackableMembersShouldShareTheHostCollectionBudget()
+    {
+        // Simulate the metadata exposed by a referenced SharpPack-generated assembly.
+        var vendor = CreateSharpPackVendorReference("""
+#nullable enable
+using System.Collections.Generic;
+using SharpPack;
+
+namespace Vendor;
+
+[SharpPackable]
+public sealed class Box<T> : ISharpPackFormatterFactory<Box<T>>
+{
+    public List<T>? Items { get; set; }
+    public Box<T>? Next { get; set; }
+    public byte[]? Data { get; set; }
+    [SharpPackIgnore] public long[]? Ignored { get; set; }
+    public static SharpPackFormatter<Box<T>> CreateFormatter() => throw new System.NotSupportedException();
+}
+""");
+        var source = BuildSharpPackContractSource(
+            """
+    global::System.Threading.Tasks.Task<LocalRoot> EchoAsync(
+        LocalRoot request,
+        global::System.Threading.CancellationToken cancellationToken);
+""",
+            """
+[global::SharpPack.SharpPackable]
+public partial class LocalRoot
+{
+    public global::Vendor.Box<int[]>? First { get; set; }
+    public global::Vendor.Box<string[]>? Second { get; set; }
+}
+""");
+
+        var result = RunSharpPackAndCompile("SharpPackImportedCollections", source, [vendor]);
+        EnsureNoSharpPackErrors(result);
+        var generated = GetSharpPackGeneratedSource(result.DriverRunResult);
+        foreach (var type in new[] { "int[]", "string[]" })
+        {
+            Ensure(generated.Contains($"builder.Register<{type}>", StringComparison.Ordinal),
+                "the imported element array participates in the host budget");
+            Ensure(generated.Contains($"builder.Register<global::System.Collections.Generic.List<{type}>>",
+                    StringComparison.Ordinal),
+                "each distinct constructed list participates in the host budget");
+        }
+        Ensure(!generated.Contains("builder.Register<global::Vendor.Box", StringComparison.Ordinal),
+            "the referenced formatter remains authoritative");
+        Ensure(!generated.Contains("builder.Register<byte[]>", StringComparison.Ordinal) &&
+               !generated.Contains("builder.Register<long[]>", StringComparison.Ordinal),
+            "byte strings and ignored members consume no entries");
+    }
+
+    [Test]
     public void CurrentSharpPackableContextDependenciesShouldGenerateExternalSidecar()
     {
         var vendor = CreateSharpPackVendorReference("""

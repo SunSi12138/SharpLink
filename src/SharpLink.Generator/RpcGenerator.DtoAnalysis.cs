@@ -26,7 +26,7 @@ public partial class RpcGenerator
 
     private sealed partial class DtoAnalysisState
     {
-        private const int MaximumDepth = 64;
+        internal const int MaximumDepth = 64;
         private readonly Compilation _compilation;
         private readonly CancellationToken _cancellationToken;
         private readonly bool _contractMode;
