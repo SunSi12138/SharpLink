@@ -108,9 +108,10 @@ public sealed partial class NodeV5Tests
     }
 
     [Test]
-    [Arguments(false)]
-    [Arguments(true)]
-    public async Task SubmittedRetryCanReselectButCannotWaitForReconnect(bool replacementDuringBackoff)
+    [Arguments(false, false)]
+    [Arguments(true, false)]
+    [Arguments(true, true)]
+    public async Task SubmittedRetryCanReselectButCannotWaitForReconnect(bool replacementDuringBackoff, bool strict)
     {
         using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var ct = guard.Token;
@@ -132,9 +133,18 @@ public sealed partial class NodeV5Tests
         var wire = new WirePeer(remote, ct);
         await using var peer = await OpenBudgetPeerAsync(node, wire, ct);
         var contract = node.ResolveContract(typeof(IObservedRead)).Contract;
-        var proxy = node.Peers.GetEndpoint("peer").CreateProxy<IObservedRead>(new() { WaitForReconnect = true }).Service;
+        var handle = node.Peers.GetEndpoint("peer").CreateProxy<IObservedRead>(
+            new() { RequireExplicitPreparation = strict, WaitForReconnect = !strict });
+        var proxy = handle.Service;
+        var timeout = TimeSpan.FromSeconds(5);
+        if (strict)
+        {
+            var preparing = handle.PrepareAsync(timeout, ct).AsTask();
+            await wire.GrantAsync(0, 1, contract, 0x1000001);
+            await preparing.WaitAsync(ct);
+        }
         var pending = proxy.Load(ct).AsTask();
-        await wire.GrantAsync(0, 1, contract, 0x1000001);
+        if (!strict) await wire.GrantAsync(0, 1, contract, 0x1000001);
         await wire.ReadAsync(4, 0, 1);
         peer.Abort();
         await peer.Completion.WaitAsync(ct);
@@ -143,6 +153,18 @@ public sealed partial class NodeV5Tests
         Check(!pending.IsCompleted, "An idempotent retry failed before its backoff.");
         if (replacementDuringBackoff) await node.OpenSessionAsync("replacement", ct);
         clock.Advance(backoff);
+        if (strict)
+        {
+            // The first call reached the wire. Only a fresh call can report missing preparation.
+            await ExpectAsync<RpcDeliveryException>(() => pending.WaitAsync(ct), e => e.OutcomeUnknown);
+            await ExpectAsync<SharpLinkException>(() => proxy.Load(ct).AsTask(),
+                e => e.Code == SharpLinkErrorCode.NotPrepared);
+            Check(handler.Executions == 0, "A strict retry used an unprepared replacement.");
+            await handle.PrepareAsync(timeout, ct);
+            Check((await proxy.Load(ct)).Length == 4096 && handler.Executions == 1,
+                "The explicitly prepared replacement was unavailable.");
+            return;
+        }
         if (replacementDuringBackoff)
         {
             Check((await pending.WaitAsync(ct)).Length == 4096 && handler.Executions == 1,
