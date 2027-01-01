@@ -182,6 +182,9 @@ public sealed partial class JsonRpcBridgeDispatcher
             if (!ValidSegment(schema.ContractName) || !entry.ContractName.Split('.').All(ValidSegment) ||
                 schema.Methods.Any(static method => !ValidSegment(method.Name)))
                 throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "Invalid backend route name.");
+            if (entry.AssemblyHash != schema.AssemblyHash)
+                throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition, "Backend schema owner changed.");
+            SchemaChannelProjection.RequireBindings(schema);
             var descriptors = SchemaChannelProjection.Project(entry, schema);
             var channel = session is not null
                 ? session.CreateSchemaChannel(entry, Array.AsReadOnly(descriptors))

@@ -28,6 +28,7 @@ public static class DynamicClientBuilderExtensions
 public sealed partial class SharpLinkDynamicClient
 {
     private readonly IRpcContractChannel _channel;
+    private readonly bool _matchesOwner;
     private readonly FrozenDictionary<string, Method> _methods;
 
     /// <summary>Gets the validated contract and its immutable type and method tables.</summary>
@@ -36,6 +37,7 @@ public sealed partial class SharpLinkDynamicClient
     private SharpLinkDynamicClient(ISharpLinkSchemaPeer client, SharpLinkSchemaEntry entry, SharpLinkContractSchema schema)
     {
         Schema = schema;
+        _matchesOwner = entry.AssemblyHash == schema.AssemblyHash;
         var descriptors = SchemaChannelProjection.Project(entry, schema);
         _channel = client.CreateSchemaChannel(entry, Array.AsReadOnly(descriptors));
         var methods = new Method[descriptors.Length];
@@ -138,7 +140,12 @@ public sealed partial class SharpLinkDynamicClient
 
     /// <summary>Prepares the native contract binding eagerly. The first call otherwise binds on demand.</summary>
     public ValueTask PrepareAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
-        => _channel.PrepareAsync(timeout, cancellationToken);
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        EnsureOwner();
+        SchemaChannelProjection.RequireBindings(Schema);
+        return _channel.PrepareAsync(timeout, cancellationToken);
+    }
 
     /// <summary>Invokes a unary or one-way method. Acknowledgements and notifications return the JSON literal null.</summary>
     public async ValueTask<byte[]> InvokeAsync(string methodName, ReadOnlyMemory<byte> utf8Arguments = default,
@@ -186,10 +193,21 @@ public sealed partial class SharpLinkDynamicClient
     {
         cancellationToken.ThrowIfCancellationRequested();
         var method = Find(name);
+        EnsureOwner();
+        if (method.Schema.CodecIdentity is null)
+            throw Mismatch("This offline description has no method binding. Fetch the current schema.");
         var streamsOutput = method.Invocation.Kind is RpcMethodKind.ServerStreaming or RpcMethodKind.DuplexStreaming;
         if (method.Invocation.HasClientStreams != input || streamsOutput != output)
             throw Invalid($"The selected invocation shape does not match '{name}'.");
         return method;
+    }
+
+    // Offline views can inspect layouts. A live invocation additionally requires
+    // the owner from the generated document, even if a cached entry was refreshed.
+    private void EnsureOwner()
+    {
+        if (!_matchesOwner)
+            throw Mismatch("This schema does not match the advertised assembly. Fetch the current schema.");
     }
 
     internal SchemaMethodDescriptor Lookup(string name) => Find(name).Schema;

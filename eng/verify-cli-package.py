@@ -405,6 +405,20 @@ def offline_roundtrip(work, path, version):
     schema.write_text(json.dumps(missing_enum), encoding="utf-8")
     run(*pull, "--force", expect=2, diagnostic="Check types[")
     preserved()
+    schema.write_bytes(b" " * (256 * 1024 + 1))
+    run(*pull, "--force", expect=2, diagnostic="Check $.")
+    preserved()
+    malformed = json.loads(json.dumps(invalid))
+    index, owner = next((i, t) for i, t in enumerate(malformed["types"]) if len(t.get("fields", ())) >= 2)
+    owner["fields"][1]["name"] = owner["fields"][0]["name"]
+    schema.write_text(json.dumps(malformed), encoding="utf-8")
+    run(*pull, "--force", expect=2, diagnostic=f"Check types[{index}].fields[1].")
+    preserved()
+    stale = json.loads(json.dumps(invalid))
+    stale["methods"][0]["signatureHash"] ^= 1
+    schema.write_text(json.dumps(stale), encoding="utf-8")
+    run(*pull, "--force", expect=2, diagnostic="Check methods[0].")
+    preserved()
     invalid["assemblyName"] = "Offline.Contracts\n#error invalid"
     schema.write_text(json.dumps(invalid), encoding="utf-8")
     run(*pull, "--force", expect=2)

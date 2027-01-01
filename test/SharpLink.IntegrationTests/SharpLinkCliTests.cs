@@ -191,6 +191,12 @@ public sealed class SharpLinkCliTests
         // index as its response to exercise the already-populated type cache.
         var methods = schema.Methods.Select(m => m.Name == nameof(ICliRoundTrip.ProductAsync)
             ? m with { ResponseTypeIndex = state.TypeIndex, ResponseNullable = true } : m).ToArray();
+        // The stale signature must fail on its own. Re-sign this local
+        // fixture to reach the distinct standalone-codec validation too.
+        Reject(schema with { Methods = methods });
+        var index = Array.FindIndex(methods, m => m.Name == nameof(ICliRoundTrip.ProductAsync));
+        var signature = new RpcSchemaShape(schema.Types).Signature(methods[index], methods[index].CodecIdentity!);
+        methods[index] = methods[index] with { SignatureHash = Convert.ToUInt64(signature[..16], 16) };
         try { ContractSource.Generate(schema with { Methods = methods }); }
         catch (InvalidDataException error) when (error.Message == "Inconsistent nullable codec.") { return; }
         throw new InvalidOperationException("Expected a standalone nullable enum codec rejection.");
@@ -303,6 +309,37 @@ public sealed class SharpLinkCliTests
         {
             folder.Delete(recursive: true);
         }
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task OfflinePullIdentifiesInvalidInputBeforeReplacingTheOutput(bool oversized)
+    {
+        using var guard = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var folder = Directory.CreateTempSubdirectory("sharplink-cli-path-");
+        try
+        {
+            var input = Path.Combine(folder.FullName, "in.json");
+            var output = Path.Combine(folder.FullName, "Contract.cs");
+            var invalid = oversized ? new string(' ', new SharpLinkSchemaValidationOptions().MaxSchemaBytes + 1) :
+                """
+                {"contractName":"I","version":"","contractId":1,"methods":[],
+                 "types":[{"name":"bool","kind":1},{"name":"R","kind":23,"isPortable":false,
+                 "fields":[{"slot":0,"name":"x","fieldId":1,"typeIndex":0},
+                           {"slot":1,"name":"x","fieldId":2,"typeIndex":0}]}]}
+                """;
+            await File.WriteAllTextAsync(input, invalid, guard.Token);
+            await File.WriteAllTextAsync(output, "original", guard.Token);
+            using var stdout = new StringWriter();
+            using var stderr = new StringWriter();
+            var code = await CliProgram.RunAsync(["pull", "--schema", input, "--output", output, "--force"],
+                stdout, stderr, guard.Token);
+            Check(code == 2 && stdout.ToString().Length == 0);
+            Check(stderr.ToString().Contains(oversized ? "Check $." : "Check types[1].fields[1].", StringComparison.Ordinal));
+            Check(await File.ReadAllTextAsync(output, guard.Token) == "original" && folder.GetFiles().Length == 2);
+        }
+        finally { folder.Delete(recursive: true); }
     }
 
     [Test]

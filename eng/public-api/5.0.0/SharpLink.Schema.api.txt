@@ -42,6 +42,7 @@ namespace SharpLink.Schema
                     long? TimeoutTicks = default,
                     string? ParameterLayout = null,
                     bool HasStreamResponse = false) { }
+        public string? CodecIdentity { get; init; }
         public bool HasCancellationToken { get; init; }
         public bool HasStreamResponse { get; init; }
         public bool HasTimeoutAttribute { get; init; }
@@ -116,6 +117,7 @@ namespace SharpLink.Schema
     public sealed class SharpLinkContractSchema : System.IEquatable<SharpLink.Schema.SharpLinkContractSchema>
     {
         public SharpLinkContractSchema(string ContractName, string Version, long ContractId, System.Collections.Generic.IReadOnlyList<SharpLink.Schema.SchemaTypeDescriptor> Types, System.Collections.Generic.IReadOnlyList<SharpLink.Schema.SchemaMethodDescriptor> Methods, string Namespace = "", string AssemblyName = "") { }
+        public SharpLink.Abstractions.RpcHash128 AssemblyHash { get; init; }
         public string AssemblyName { get; init; }
         public long ContractId { get; init; }
         public string ContractName { get; init; }

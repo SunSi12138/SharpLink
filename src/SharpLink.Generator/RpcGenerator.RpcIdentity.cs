@@ -13,7 +13,8 @@ public partial class RpcGenerator
 
     private sealed record RpcMethodIdentityModel(
         long MethodId,
-        RpcHashValue MethodHash);
+        RpcHashValue MethodHash,
+        RpcHashValue WireHash);
 
     private static RpcAssemblyIdentityModel BuildRpcAssemblyIdentity(
         string assemblyLogicalIdentity,
@@ -53,7 +54,8 @@ public partial class RpcGenerator
             .OrderBy(static method => method.Hash)
             .Select(method => new RpcMethodIdentityModel(
                 method.Hash,
-                BuildMethodHash(method, codecHashes)))
+                BuildMethodHash(method, codecHashes),
+                BuildMethodHash(method, codecHashes, wire: true)))
             .ToImmutableArray();
         var parts = new List<string>
         {
@@ -64,7 +66,7 @@ public partial class RpcGenerator
         foreach (var method in methods)
         {
             parts.Add(method.MethodId.ToString(InvariantCulture));
-            parts.Add(method.MethodHash.ToHex());
+            parts.Add(method.WireHash.ToHex());
         }
 
         return new RpcContractIdentityModel(
@@ -74,6 +76,16 @@ public partial class RpcGenerator
     }
 
     private static RpcHashValue BuildMethodHash(
+        RpcMethodModel method,
+        IReadOnlyDictionary<string, RpcHashValue> codecHashes, bool wire = false)
+    {
+        var codec = BuildCodecMethodHash(method, codecHashes);
+        return method.SchemaShape is { } shape
+            ? Hashing.GetSemanticHash(RpcSchemaShape.Bind(codec.ToHex(), wire ? shape.Wire : shape.Projection))
+            : codec;
+    }
+
+    private static RpcHashValue BuildCodecMethodHash(
         RpcMethodModel method,
         IReadOnlyDictionary<string, RpcHashValue> codecHashes)
     {

@@ -79,7 +79,14 @@ public readonly record struct SchemaMethodDescriptor(
     bool HasTimeoutAttribute = false,
     long? TimeoutTicks = null,
     string? ParameterLayout = null,
-    bool HasStreamResponse = false);
+    bool HasStreamResponse = false)
+{
+    /// <summary>
+    /// Gets the 128-bit identity of the chosen method codecs as lowercase hexadecimal.
+    /// Generated bindings combine it with the reachable schema. Offline descriptions may omit it.
+    /// </summary>
+    public string? CodecIdentity { get; init; }
+}
 
 /// <summary>Pure-data, non-executable description of one SharpLink RPC contract (RFC-003 Part B).</summary>
 /// <param name="ContractName">Logical contract name (e.g. <c>Pricing</c>).</param>
@@ -98,6 +105,9 @@ public sealed record SharpLinkContractSchema(
     string Namespace = "",
     string AssemblyName = "")
 {
+    /// <summary>The publishing manifest's exact RPC identity, or zero for an offline description.</summary>
+    public RpcHash128 AssemblyHash { get; init; }
+
     /// <summary>Optional enum declarations for source generation, absent on legacy schemas.</summary>
     public IReadOnlyList<SchemaEnumDescriptor>? Enums { get; init; }
 }

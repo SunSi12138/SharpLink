@@ -43,7 +43,7 @@ public static class SharpLinkSchemaCodec
             using var doc = JsonDocument.Parse(utf8Json.ToArray(),
                 new JsonDocumentOptions { MaxDepth = 8, AllowDuplicateProperties = false });
             var root = doc.RootElement;
-            Members(root, "contractName", "version", "contractId", "types", "methods", "namespace", "assemblyName", "enums");
+            Members(root, "contractName", "version", "contractId", "types", "methods", "namespace", "assemblyName", "assemblyHash", "enums");
             var types = root.GetProperty("types");
             var methods = root.GetProperty("methods");
             if (types.GetArrayLength() > Math.Min(options.MaxTypes, SharpLinkSchemaValidator.Defaults.MaxTypes) ||
@@ -67,7 +67,7 @@ public static class SharpLinkSchemaCodec
             {
                 Members(m, "name", "methodId", "signatureHash", "requestTypeIndex", "responseTypeIndex",
                     "isOneWay", "kind", "isIdempotent", "streamParameterName", "streams", "responseNullable",
-                    "hasCancellationToken", "hasTimeoutAttribute", "timeoutTicks", "parameterLayout", "hasStreamResponse");
+                    "hasCancellationToken", "hasTimeoutAttribute", "timeoutTicks", "parameterLayout", "hasStreamResponse", "codecIdentity");
                 routes[i++] = new SchemaMethodDescriptor(
                     Text(m, "name"), m.GetProperty("methodId").GetInt64(), m.GetProperty("signatureHash").GetUInt64(),
                     m.GetProperty("requestTypeIndex").GetInt32(), m.GetProperty("responseTypeIndex").GetInt32(),
@@ -77,7 +77,10 @@ public static class SharpLinkSchemaCodec
                     Flag(m, "hasCancellationToken"), Flag(m, "hasTimeoutAttribute"),
                     m.TryGetProperty("timeoutTicks", out var ticks) ? ticks.GetInt64() : null,
                     m.TryGetProperty("parameterLayout", out _) ? Text(m, "parameterLayout") : null,
-                    Flag(m, "hasStreamResponse"));
+                    Flag(m, "hasStreamResponse"))
+                {
+                    CodecIdentity = m.TryGetProperty("codecIdentity", out _) ? Text(m, "codecIdentity") : null
+                };
             }
 
             var result = new SharpLinkContractSchema(
@@ -86,6 +89,7 @@ public static class SharpLinkSchemaCodec
                 root.TryGetProperty("namespace", out _) ? Text(root, "namespace") : "",
                 root.TryGetProperty("assemblyName", out _) ? Text(root, "assemblyName") : "")
             {
+                AssemblyHash = root.TryGetProperty("assemblyHash", out _) ? ReadHash(Text(root, "assemblyHash")) : default,
                 Enums = ReadEnums(root, table.Length)
             };
             SharpLinkSchemaValidator.ValidateGraph(result, options);
@@ -95,6 +99,14 @@ public static class SharpLinkSchemaCodec
         {
             throw new SharpLinkException(SharpLinkErrorCode.ProtocolViolation, "Invalid contract schema JSON.", error);
         }
+    }
+
+    private static RpcHash128 ReadHash(string value)
+    {
+        if (value.Length != 32 || value.AsSpan().ContainsAnyExcept("0123456789abcdef"))
+            throw Invalid("Invalid assembly identity.");
+        var result = new RpcHash128(Convert.ToUInt64(value[..16], 16), Convert.ToUInt64(value[16..], 16));
+        return result.IsEmpty ? throw Invalid("Empty assembly identity.") : result;
     }
 
     internal static void CheckSize(int size, SharpLinkSchemaValidationOptions options)
@@ -174,6 +186,7 @@ public static class SharpLinkSchemaCodec
         w.WriteNumber("contractId", schema.ContractId);
         if (schema.Namespace.Length != 0) w.WriteString("namespace", schema.Namespace);
         if (schema.AssemblyName.Length != 0) w.WriteString("assemblyName", schema.AssemblyName);
+        if (!schema.AssemblyHash.IsEmpty) w.WriteString("assemblyHash", schema.AssemblyHash.ToString());
         w.WriteStartArray("types");
         foreach (var t in schema.Types)
         {
@@ -195,6 +208,7 @@ public static class SharpLinkSchemaCodec
             w.WriteString("name", m.Name);
             w.WriteNumber("methodId", m.MethodId);
             w.WriteNumber("signatureHash", m.SignatureHash);
+            if (m.CodecIdentity is not null) w.WriteString("codecIdentity", m.CodecIdentity);
             w.WriteNumber("requestTypeIndex", m.RequestTypeIndex);
             w.WriteNumber("responseTypeIndex", m.ResponseTypeIndex);
             w.WriteBoolean("isOneWay", m.IsOneWay);

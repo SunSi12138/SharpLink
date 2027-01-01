@@ -46,6 +46,7 @@ internal sealed record DtoGenerationResult(
         ImmutableArray<GeneratedCodecHashModel>.Empty;
     public ImmutableArray<FinalCodecAutoLayoutDiagnosticModel> UnsafeBlitAutoLayoutDiagnostics { get; init; } =
         ImmutableArray<FinalCodecAutoLayoutDiagnosticModel>.Empty;
+    public ImmutableArray<MethodShape> SchemaShapes { get; init; } = [];
     public string AssemblyLogicalIdentity { get; init; } = string.Empty;
 }
 
@@ -84,7 +85,8 @@ internal sealed class DtoGenerationResultComparer : IEqualityComparer<DtoGenerat
                 return false;
         }
         if (!x.FinalCodecBoundTypes.SequenceEqual(y.FinalCodecBoundTypes, StringComparer.Ordinal) ||
-            !x.StandaloneEnumHashes.SequenceEqual(y.StandaloneEnumHashes))
+            !x.StandaloneEnumHashes.SequenceEqual(y.StandaloneEnumHashes) ||
+            !x.SchemaShapes.SequenceEqual(y.SchemaShapes))
             return false;
         for (var index = 0; index < x.CodecHashes.Length; index++)
         {
@@ -135,6 +137,8 @@ internal sealed class DtoGenerationResultComparer : IEqualityComparer<DtoGenerat
     {
         var hash = 17;
         hash = unchecked(hash * 31 + StringComparer.Ordinal.GetHashCode(obj.AssemblyLogicalIdentity));
+        foreach (var shape in obj.SchemaShapes)
+            hash = unchecked(hash * 31 + shape.GetHashCode());
         foreach (var codec in obj.Codecs)
         {
             hash = unchecked(hash * 31 + StringComparer.Ordinal.GetHashCode(codec.TypeName));

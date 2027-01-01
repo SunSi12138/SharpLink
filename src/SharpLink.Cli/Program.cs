@@ -100,6 +100,8 @@ internal static partial class Program
                 message += $" ({rpc.Code})";
             if (ex.Data["SchemaPath"] is string path)
                 message += $" Check {path}.";
+            if (ex.Data["MaxSchemaBytes"] is int limit)
+                message += $" Schema limit is {limit} bytes.";
             // Transport, JSON and file exceptions may contain secrets, peer text or local paths.
             await error.WriteLineAsync(message);
             return code;
@@ -158,11 +160,22 @@ internal static partial class Program
     private static async Task<SharpLinkContractSchema> ReadSchemaAsync(string path, CancellationToken ct)
     {
         await using var file = File.OpenRead(path);
-        if (file.Length > new SharpLinkSchemaValidationOptions().MaxSchemaBytes)
-            throw new InvalidDataException("Schema file exceeds the size limit.");
+        var maxBytes = new SharpLinkSchemaValidationOptions().MaxSchemaBytes;
+        if (file.Length > maxBytes)
+        {
+            var error = new InvalidDataException("Schema file exceeds the size limit.");
+            error.Data["SchemaPath"] = "$";
+            error.Data["MaxSchemaBytes"] = maxBytes;
+            throw error;
+        }
         var bytes = new byte[checked((int)file.Length)];
         await file.ReadExactlyAsync(bytes, ct);
-        return SharpLinkSchemaCodec.Decode(bytes);
+        try { return SharpLinkSchemaCodec.Decode(bytes); }
+        catch (SharpLinkException error)
+        {
+            error.Data["SchemaPath"] ??= "$";
+            throw;
+        }
     }
 
     private static async Task WriteAsync(string value, Options options, TextWriter output, CancellationToken ct)

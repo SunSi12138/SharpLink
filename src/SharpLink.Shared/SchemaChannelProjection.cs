@@ -34,6 +34,14 @@ internal static class SchemaChannelProjection
         return client.CreateSchemaChannel(entry.ContractName, entry.ContractId, entry.AssemblyHash, descriptors);
     }
 
+    internal static void RequireBindings(SharpLinkContractSchema schema)
+    {
+        foreach (var method in schema.Methods)
+            if (method.CodecIdentity is null)
+                throw new SharpLinkException(SharpLinkErrorCode.FailedPrecondition,
+                    $"Method '{method.Name}' has no schema binding. Fetch the current schema.");
+    }
+
     internal static SharpLinkGeneratedMethodDescriptor[] Project(SharpLinkSchemaEntry entry, SharpLinkContractSchema schema)
     {
         var name = schema.Namespace.Length == 0 ? schema.ContractName : schema.Namespace + "." + schema.ContractName;

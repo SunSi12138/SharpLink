@@ -12,6 +12,8 @@ internal sealed partial class ContractSource(SharpLinkContractSchema schema, Con
     private const int MaxSourceLength = 1024 * 1024;
     private const string AsyncSequence = "System.Collections.Generic.IAsyncEnumerable";
     private readonly StringBuilder _source = new();
+    private readonly RpcSchemaShape _shapes = new(schema.Types);
+    private readonly RpcSchemaShape _wireShapes = new(schema.Types, wire: true);
     private readonly Dictionary<int, Payload> _payloads = [];
     private readonly HashSet<int> _arguments = [];
     private readonly HashSet<string> _names = assembly?.Names ?? new(StringComparer.Ordinal);
@@ -24,7 +26,13 @@ internal sealed partial class ContractSource(SharpLinkContractSchema schema, Con
 
     internal static string Generate(SharpLinkContractSchema schema)
     {
-        SharpLinkSchemaValidator.Validate(schema);
+        try { SharpLinkSchemaValidator.Validate(schema); }
+        catch (SharpLink.Abstractions.SharpLinkException error) when (error.Data["SchemaPath"] is string path)
+        {
+            var invalid = new InvalidDataException(error.Message, error);
+            invalid.Data["SchemaPath"] = path;
+            throw invalid;
+        }
         return new ContractSource(schema).Render();
     }
 
@@ -142,9 +150,11 @@ internal sealed partial class ContractSource(SharpLinkContractSchema schema, Con
             Require(!method.ResponseNullable && !outputStream, "A stream or nullable result requires a payload.");
             semantic.Add("response:void");
         }
-        var signature = Hash(semantic);
+        var codec = Hash(semantic);
+        Require(codec == method.CodecIdentity, $"Reconstructed codec identity differs for {method.Name}.");
+        var signature = _shapes.Signature(method, codec);
         _contractParts.Add(method.MethodId.ToString(Invariant));
-        _contractParts.Add(signature);
+        _contractParts.Add(_wireShapes.Signature(method, codec));
         Require(ulong.Parse(signature[..16], NumberStyles.HexNumber, Invariant) == method.SignatureHash,
             $"Reconstructed signature differs from the advertised signature of {method.Name}.");
 

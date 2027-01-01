@@ -54,7 +54,9 @@ public partial class RpcGenerator
                 return;
 
             var enriched = new List<(string Contract, string Data)>();
-            var contracts = GetContractModels(models);
+            var contracts = GetContractModels(AttachSchemaShapes(models, generation));
+            var owner = BuildRpcAssemblyIdentity(generation.AssemblyLogicalIdentity, contracts,
+                generation.CodecHashes).AssemblyHash.ToHex();
             var entries = new List<(string Contract, string Data, bool Portable)>();
             foreach (var symbol in symbols.OrderBy(static item => GetTypeName(item), StringComparer.Ordinal))
             {
@@ -65,7 +67,7 @@ public partial class RpcGenerator
                     if (contract is null)
                         throw new SchemaError("the interface must be a valid [RpcContract]");
                     var schema = new SchemaBuilder(generation, integration, spc.CancellationToken);
-                    var document = schema.Encode(symbol, contract);
+                    var document = schema.Encode(symbol, contract, owner);
                     if (schema.RequiredConflict is { } conflict)
                     {
                         spc.ReportDiagnostic(Diagnostic.Create(RequiredSchemaConflictRule,
@@ -142,7 +144,7 @@ public partial class RpcGenerator
         internal (string Member, bool RejectsNull)? RequiredConflict { get; private set; }
         internal string? WithEnumMembers { get; private set; }
 
-        internal string Encode(INamedTypeSymbol symbol, RpcInterfaceModel contract)
+        internal string Encode(INamedTypeSymbol symbol, RpcInterfaceModel contract, string owner)
         {
             var marker = symbol.GetAttributes().FirstOrDefault(static attribute =>
                 IsAttribute(attribute, "SharpLink.Abstractions", "SharpLinkDiscoverableAttribute"));
@@ -166,17 +168,17 @@ public partial class RpcGenerator
                 routes.Add(DescribeMethod(method, methods[method.Name]));
             }
 
-            var original = Document(symbol, contract, version, routes, false);
+            var original = Document(symbol, contract, owner, version, routes, false);
             if (_enums.Count != 0)
             {
                 // Preserve the valid legacy document if the optional declarations exceed its budget.
-                try { WithEnumMembers = Document(symbol, contract, version, routes, true); }
+                try { WithEnumMembers = Document(symbol, contract, owner, version, routes, true); }
                 catch (SchemaError) { WithEnumMembers = null; }
             }
             return original;
         }
 
-        private string Document(INamedTypeSymbol symbol, RpcInterfaceModel contract, string version,
+        private string Document(INamedTypeSymbol symbol, RpcInterfaceModel contract, string owner, string version,
             List<Route> routes, bool includeEnumMembers)
         {
             using var stream = new MemoryStream();
@@ -192,6 +194,7 @@ public partial class RpcGenerator
             if (separator >= 0)
                 json.WriteString("namespace", fullName.Substring(0, separator));
             json.WriteString("assemblyName", symbol.ContainingAssembly.Identity.Name);
+            json.WriteString("assemblyHash", owner);
             json.WriteStartArray("types");
             foreach (var type in _types)
             {
@@ -290,7 +293,10 @@ public partial class RpcGenerator
             json.WriteStartObject();
             json.WriteString("name", method.Name);
             json.WriteNumber("methodId", method.Hash);
+            if (method.SchemaShape is null)
+                throw new SchemaError($"method '{method.Name}' has no schema binding");
             json.WriteNumber("signatureHash", BuildMethodHash(method, _hashes).High);
+            json.WriteString("codecIdentity", BuildCodecMethodHash(method, _hashes).ToHex());
             json.WriteNumber("requestTypeIndex", request);
             json.WriteNumber("responseTypeIndex", response);
             json.WriteBoolean("isOneWay", method.IsOneWay);
@@ -301,9 +307,8 @@ public partial class RpcGenerator
             if (method.HasCancellationToken) json.WriteBoolean("hasCancellationToken", true);
             if (method.HasTimeoutAttribute) json.WriteBoolean("hasTimeoutAttribute", true);
             if (method.TimeoutTicks is { } ticks) json.WriteNumber("timeoutTicks", ticks);
-            if (streams.Count != 0 && request != -1)
-                json.WriteString("parameterLayout", new string(method.Parameters.Where(static p => !p.IsControl)
-                    .Select(static p => p.IsStream ? 's' : 'v').ToArray()));
+            if (ParameterLayout(route) is { } layout)
+                json.WriteString("parameterLayout", layout);
             if (kind == 5 && method.IsStreamReturn) json.WriteBoolean("hasStreamResponse", true);
             if (streams.Count != 0)
                 WriteFields(json, "streams", streams);

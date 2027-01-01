@@ -45,7 +45,10 @@ public partial class RpcGenerator
             if (includeSerializable && HasAttribute(type, "SharpLink.Sdk", "RpcSerializableAttribute"))
                 AddRoot(roots, type);
             if (includeContracts && type.TypeKind == TypeKind.Interface && HasRpcContractAttribute(type))
+            {
+                _schemaContracts.Add(type);
                 CollectContractPayloadRoots(type, roots);
+            }
 
             foreach (var nested in type.GetTypeMembers())
                 CollectCurrentAssemblyRoots(nested, roots, includeSerializable, includeContracts);

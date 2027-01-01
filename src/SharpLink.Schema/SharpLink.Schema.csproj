@@ -5,6 +5,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../SharpLink.Shared/SchemaTypeKind.cs" Link="SchemaTypeKind.cs" />
+    <Compile Include="../SharpLink.Shared/RpcSchemaShape.cs" Link="RpcSchemaShape.cs" />
     <Compile Include="../SharpLink.Shared/ImmutableArraySchema.cs" Link="ImmutableArraySchema.cs" />
     <ProjectReference Include="../SharpLink.Abstractions/SharpLink.Abstractions.csproj" />
   </ItemGroup>

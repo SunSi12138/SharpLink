@@ -1,5 +1,3 @@
-using System.Security.Cryptography;
-using System.Text;
 using SharpLink.Schema;
 using K = SharpLink.Schema.SchemaTypeKind;
 
@@ -175,14 +173,7 @@ internal sealed partial class ContractSource
         return new Payload("global::" + type.Name, type.Name, Hash(parts), Reference: reference, ManagedStruct: !reference);
     }
 
-    private static string Hash(IEnumerable<string> parts)
-    {
-        var canonical = new StringBuilder();
-        foreach (var part in parts)
-            canonical.Append(part.Length.ToString(Invariant)).Append(':').Append(part);
-        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(canonical.ToString()));
-        return Convert.ToHexStringLower(hash.AsSpan(0, 16));
-    }
+    private static string Hash(IEnumerable<string> parts) => RpcSchemaShape.Hash(parts);
 
     private static long Id(string identity)
     {
