@@ -23,6 +23,7 @@ internal sealed class DeadlineCancellation : IDisposable
 
     private readonly CancellationTokenSource _source = new();
     internal CancellationToken Token => _source.Token;
+    internal bool StoppedByOwner => (Volatile.Read(ref _state) & CauseMask) == Stopped;
     internal bool TimedOut => (Volatile.Read(ref _state) & CauseMask) == Deadline;
     internal CancellationToken CallerCancellation =>
         (Volatile.Read(ref _state) & CauseMask) == Caller ? _caller : default;

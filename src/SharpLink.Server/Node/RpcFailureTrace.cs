@@ -138,7 +138,7 @@ internal sealed class RpcFailureTrace
         _request?.Flushed == true ? RpcFailureStage.AwaitReply : RpcFailureStage.Write;
 
     internal Snapshot Capture(Exception error, bool attempt, CancellationToken caller = default,
-        bool attemptDeadline = false, bool logicalDeadline = false)
+        bool attemptDeadline = false, bool logicalDeadline = false, bool stopped = false)
     {
         lock (_gate)
         {
@@ -148,7 +148,7 @@ internal sealed class RpcFailureTrace
             var origin = _source;
             var cancelledByCaller = error is OperationCanceledException cancelled && caller.IsCancellationRequested &&
                 cancelled.CancellationToken == caller;
-            if (!attempt && _nextFailure != null && !Matches(_nextFailure, error) && !cancelledByCaller &&
+            if (!attempt && !stopped && _nextFailure != null && !Matches(_nextFailure, error) && !cancelledByCaller &&
                 !(logicalDeadline && error is SharpLinkException { Code: SharpLinkErrorCode.DeadlineExceeded }))
             {
                 origin = "application";
@@ -161,13 +161,13 @@ internal sealed class RpcFailureTrace
             }
             var upload = Matches(_upload, error);
             if (upload) stage = RpcFailureStage.Upload;
-            var code = attemptDeadline ? SharpLinkErrorCode.DeadlineExceeded : error switch
+            var code = stopped ? SharpLinkErrorCode.Unavailable : attemptDeadline ? SharpLinkErrorCode.DeadlineExceeded : error switch
             {
                 SharpLinkException sharp => sharp.Code,
                 OperationCanceledException => SharpLinkErrorCode.Cancelled,
                 _ => _inbound ? SharpLinkErrorCode.RemoteError : SharpLinkErrorCode.Internal
             };
-            var source = attemptDeadline ? "deadline" : origin ?? error switch
+            var source = stopped ? "framework" : attemptDeadline ? "deadline" : origin ?? error switch
             {
                 SharpLinkException { FromPeerResult: true } when !_inbound && stage == RpcFailureStage.Prepare => "remote",
                 RpcDeliveryException when !_inbound => "transport",

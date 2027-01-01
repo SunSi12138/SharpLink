@@ -12,6 +12,10 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
     private readonly Dictionary<string, PeerSession> _sessions = [];
     private readonly HashSet<Task> _workers = [];
     private readonly CancellationTokenSource _stopping = new();
+    // Unlike listener shutdown, interrupting calls waits for the shared grace
+    // period. This also reaches previously retired chains without a session.
+    private readonly CancellationTokenSource _interruptInterceptors = new();
+    internal CancellationToken InterceptorShutdown => _interruptInterceptors.Token;
     // Displaced generations can outlive both the active catalog and the bounded
     // change history. Keep only their counters until no calls remain.
     private readonly List<DrainCounter> _retiringCalls = [];
@@ -408,7 +412,12 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
             // sources, leaving their actual cleanup attached to stopWork.
             foreach (var counter in retiring) counter.RequestCancellation();
             foreach (var session in sessions) session.Abort();
-            lock (_gate) if (_state != NodeState.Faulted) _state = NodeState.Stopped;
+            var interrupt = _interruptInterceptors.CancelAsync();
+            lock (_gate)
+            {
+                if (!interrupt.IsCompletedSuccessfully) _retirements.Add(interrupt);
+                if (_state != NodeState.Faulted) _state = NodeState.Stopped;
+            }
         }
     }
 
@@ -454,6 +463,7 @@ public sealed partial class SharpLinkNode : IAsyncDisposable
                     }
                     finally
                     {
+                        _interruptInterceptors.Dispose();
                         _stopping.Dispose();
                         if (_ownsRuntime) RuntimeContext.Dispose();
                         RuntimeContext.ReleaseEndpoint();

@@ -162,7 +162,7 @@ internal sealed partial class PeerChannel
                     token, pipeline, trace).ConfigureAwait(false);
 
             trace?.Failure?.Stage(RpcFailureStage.Interceptor);
-            budget = new(deadline, Node.Clock, token);
+            budget = new(deadline, Node.Clock, token, Node.InterceptorShutdown);
             return await InterceptScalarAsync(method, deadline, request, codec, response, streams, metadata,
                 pipeline, budget, trace).ConfigureAwait(false);
         }
@@ -261,7 +261,7 @@ internal sealed partial class PeerChannel
                 if (pipeline.Chain?.AppliesTo(method) == true)
                 {
                     trace?.Failure?.Stage(RpcFailureStage.Interceptor);
-                    budget = new(deadline, Node.Clock, token);
+                    budget = new(deadline, Node.Clock, token, Node.InterceptorShutdown);
                     output = InterceptOutputAsync(method, deadline, request, codec, response, streams,
                         metadata, pipeline, trace, owner, budget);
                 }
@@ -381,11 +381,11 @@ internal sealed class InterceptorBudget
 
     internal DeadlineCancellation Cancellation => _stop;
 
-    internal InterceptorBudget(RpcDeadline deadline, TimeProvider clock, CancellationToken caller)
+    internal InterceptorBudget(RpcDeadline deadline, TimeProvider clock, CancellationToken caller, CancellationToken shutdown)
     {
         _deadline = deadline;
         _clock = clock;
-        _stop = new(deadline.GetRemaining(clock), clock, caller, separateWait: true);
+        _stop = new(deadline.GetRemaining(clock), clock, caller, shutdown, separateWait: true);
         Token = _stop.Token;
     }
 
@@ -412,6 +412,7 @@ internal sealed class InterceptorBudget
         // Never wait for an interrupted MoveNext or a user cancellation callback.
         if (Token.IsCancellationRequested && Volatile.Read(ref _output)?.Interrupt(Token) is { } failure)
             return failure;
+        if (_stop.StoppedByOwner) return PeerSession.Unavailable();
         return _stop.CallerCancellation is { IsCancellationRequested: true } caller
             ? new OperationCanceledException(caller) : PeerSession.Deadline();
     }

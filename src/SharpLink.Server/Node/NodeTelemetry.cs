@@ -78,9 +78,11 @@ public static class NodeTelemetry
         {
             // An attempt observes the budget's token. It can be signalled by
             // the outer timer before the transport's own timer has run.
-            var expired = _attempt && interceptor?.TimedOut == true && error is OperationCanceledException cancelled &&
-                cancelled.CancellationToken == caller;
-            var result = abandoned ? "abandoned" : expired ? "deadline" : error switch
+            var budgetCancelled = _attempt && error is OperationCanceledException cancelled && cancelled.CancellationToken == caller;
+            var expired = budgetCancelled && interceptor?.TimedOut == true;
+            var stopped = interceptor?.StoppedByOwner == true && (budgetCancelled || !_attempt &&
+                error is SharpLinkException { Code: SharpLinkErrorCode.Unavailable, FromPeerResult: false } and not RpcDeliveryException);
+            var result = abandoned ? "abandoned" : stopped ? "unavailable" : expired ? "deadline" : error switch
             {
                 null => "ok",
                 OperationCanceledException or SharpLinkException { Code: SharpLinkErrorCode.Cancelled } => "cancelled",
@@ -91,7 +93,7 @@ public static class NodeTelemetry
             };
             Publish(result, _attempt ? 0 : Stopwatch.GetTimestamp(), submitted,
                 error == null || Failure == null ? null : (progress ?? Failure).Capture(error, _attempt, caller, expired,
-                    !_attempt && interceptor?.TimedOut == true));
+                    !_attempt && interceptor?.TimedOut == true, stopped));
         }
 
         private void Publish(string result, long ended, bool submitted, RpcFailureTrace.Snapshot? failure)
