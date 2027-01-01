@@ -180,4 +180,43 @@ public partial class IntegrationBehaviorTests
             emit.GetCodec(index).Deserialize(new ReadOnlySequence<byte>(data))) is SharpLinkException
         { Code: SharpLinkErrorCode.DataLoss }, $"reject malformed payload at {index}");
     }
+
+    [Test]
+    public async Task EmitGeneratedStringPreservesClrCodeUnitsWithoutRelaxingPortableText()
+    {
+        await using var client = SharpLinkClientBuilder.Create().UseTcp("127.0.0.1", 1)
+            .UseRequestTimeout().BuildSchemaOnlyClient();
+        var document = CachedSchema(SchemaManifest());
+        var schema = SharpLinkSchemaCodec.Decode(document.Utf8Json.Span) with
+        {
+            Types = [new("string", K.GeneratedString, false), new("string", K.String)],
+            Enums = null,
+            Methods = [new("Generated", 100, 100, -1, 0), new("Portable", 101, 101, -1, 1)]
+        };
+        var view = SharpLinkDynamicClient.Create(client, document with { Utf8Json = SharpLinkSchemaCodec.Encode(schema) });
+        using var emit = new SharpLinkEmitClient(view);
+        using var context = new SharpLinkRuntimeContextBuilder().Build();
+        var canonical = context.Codecs.GetCodec<string?>();
+        var text = new string(['\uD800', 'X', '\uDC00']);
+        Verify(text, [6, 0, 0, 0, 0, 0xD8, 0x58, 0, 0, 0xDC]);
+        Verify(null, [255, 255, 255, 255]);
+        Verify("", [0, 0, 0, 0]);
+        Reject(0, [1, 0, 0, 0, 0x58]); // Odd byte count.
+        Reject(0, [254, 255, 255, 255]);
+        Reject(1, [1, 0, 0, 0, 0, 0xD8]); // Invalid portable UTF-16.
+        Reject(1, [252, 255, 255, 255, 1, 0, 0, 0, 0xED, 0xA0, 0x80]); // Invalid UTF-8.
+        Ensure(CaptureException(() => emit.GetCodec(1).Serialize(text, new ArrayBufferWriter<byte>())) is
+            SharpLinkException { Code: SharpLinkErrorCode.InvalidArgument }, "Portable text accepted an isolated surrogate.");
+
+        void Verify(string? value, byte[] expected)
+        {
+            var bytes = CodecVectorChecks.RoundTrip("CLR string", canonical, value, expected);
+            var echoed = CodecVectorChecks.RoundTrip("Emit string", emit.GetCodec(0), value, bytes);
+            Ensure(canonical.Deserialize(new ReadOnlySequence<byte>(echoed)) == value, "Changed UTF-16 code units.");
+        }
+
+        void Reject(int index, byte[] bytes) => Ensure(CaptureException(() =>
+            emit.GetCodec(index).Deserialize(new ReadOnlySequence<byte>(bytes))) is SharpLinkException
+        { Code: SharpLinkErrorCode.DataLoss }, "Accepted an invalid string payload.");
+    }
 }
