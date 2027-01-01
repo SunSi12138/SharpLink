@@ -47,7 +47,11 @@ class MatrixTests(unittest.TestCase):
     def test_replay_requires_three_matching_backends_and_physical_release(self):
         def row():
             return dict(traces=MATRIX["TRACES"], ReservedStreamBytes=0, remoteBytes=0,
-                        counts=dict(Products=2, Rows=4, Posts=1, ValidPosts=1, Sums=1, Joins=7, JoinExits=7))
+                        counts=dict(Products=2, Rows=4, Posts=1, ValidPosts=1, Sums=1, Joins=7, JoinExits=7),
+                        creditRace=dict(inputBytes=65536, outputBytes=65536,
+                                        left=dict(Items=2, Ends=1, Cancellations=0, Disposals=1),
+                                        right=dict(Items=1, Ends=0, Cancellations=1, Disposals=1),
+                                        output=dict(Items=2, Ends=0, Cancellations=1, Disposals=1)))
 
         results = {backend: row() for backend in MATRIX["BACKENDS"]}
         unload = dict(generations=8, types=0, assemblies=0, contexts=0)
@@ -58,7 +62,15 @@ class MatrixTests(unittest.TestCase):
                                (unload, dict(generations=0)), (results["interpreted"], dict(remoteBytes=1)),
                                (results["static"], dict(traces=[])), (results["emit"]["counts"], dict(Joins=8)),
                                (unload, dict(contexts=False)), (results["static"], dict(ReservedStreamBytes=False)),
-                               (results["interpreted"]["counts"], dict(ValidPosts=True))):
+                               (results["interpreted"]["counts"], dict(ValidPosts=True)),
+                               (results["static"], dict(creditRace={})),
+                               (results["emit"]["creditRace"], dict(inputBytes=0)),
+                               (results["interpreted"]["creditRace"], dict(outputBytes=0)),
+                               (results["static"]["creditRace"]["left"], dict(Ends=2)),
+                               (results["emit"]["creditRace"]["right"], dict(Cancellations=True)),
+                               (results["emit"]["creditRace"]["right"], dict(Items=2)),
+                               (results["interpreted"]["creditRace"]["output"], dict(Disposals=2)),
+                               (results["interpreted"]["creditRace"]["output"], dict(Ends=1))):
             with self.subTest(change=change), patch.dict(target, change), self.assertRaises(ValueError):
                 check(result)
 

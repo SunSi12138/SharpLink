@@ -155,7 +155,7 @@ internal static partial class Matrix
         }
         await Drained("producer-before");
 
-        foreach (var mode in new[] { "half-close", "producer-fault", "cancel", "dispose", "credit-race" })
+        foreach (var mode in new[] { "half-close", "producer-fault", "cancel", "dispose" })
         {
             joins++;
             using var cancel = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -214,15 +214,8 @@ internal static partial class Matrix
                 }
                 else
                 {
-                    if (mode == "credit-race") release.SetResult();
                     await cancel.CancelAsync();
-                    try
-                    {
-                        Check(await move && mode == "credit-race" && calls.Decode(reader.Current) == -8,
-                            "Cancelled stream succeeded.");
-                        _ = await reader.MoveNextAsync();
-                        throw new InvalidDataException("Missing cancellation.");
-                    }
+                    try { _ = await move; throw new InvalidDataException("Missing cancellation."); }
                     catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
                 }
             }
@@ -230,6 +223,10 @@ internal static partial class Matrix
             Check(exits == 1, "Wrong producer exit count.");
             await Drained(mode);
         }
+
+        joins++;
+        var creditRace = await CreditRace(scope, calls);
+        await Drained("credit-race");
 
         await using (var reader = calls.Rows(3, ct).GetAsyncEnumerator(ct))
         {
@@ -248,7 +245,7 @@ internal static partial class Matrix
         await Drained("retire");
         Check(service.Products == 2 && service.Rows == 4 && service.Sums == 1 && service.Posts == 1,
             $"Unexpected dispatch counts: {Counts(service)}");
-        return new { traces, counts = Counts(service), peer.ReservedStreamBytes, remoteBytes = remote.ReservedStreamBytes };
+        return new { traces, creditRace, counts = Counts(service), peer.ReservedStreamBytes, remoteBytes = remote.ReservedStreamBytes };
     }
 
     private static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);

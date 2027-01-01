@@ -75,10 +75,22 @@ def validate_matrix(result):
     rows = result["results"]
     if set(rows) != set(BACKENDS) or result["disconnects"] != list(BACKENDS):
         raise ValueError("Incomplete replay")
+    race = dict(inputBytes=65536, outputBytes=65536,
+                left=dict(Items=2, Ends=1, Cancellations=0, Disposals=1),
+                right=dict(Items=1, Ends=0, Cancellations=1, Disposals=1),
+                output=dict(Items=2, Ends=0, Cancellations=1, Disposals=1))
+    counts = dict(Products=2, Rows=4, Sums=1, Posts=1, ValidPosts=1, Joins=7, JoinExits=7)
+    expected = dict(traces=TRACES, creditRace=race, counts=counts, ReservedStreamBytes=0, remoteBytes=0)
+
+    def exact(actual, wanted):
+        # Numeric equality alone accepts true and 1.0 as a single terminal.
+        if isinstance(wanted, dict):
+            return (isinstance(actual, dict) and actual.keys() == wanted.keys() and
+                    all(exact(actual[key], value) for key, value in wanted.items()))
+        return type(actual) is type(wanted) and actual == wanted
+
     for row in rows.values():
-        counts = dict(Products=2, Rows=4, Sums=1, Posts=1, ValidPosts=1, Joins=7, JoinExits=7)
-        if (row != dict(traces=TRACES, counts=counts, ReservedStreamBytes=0, remoteBytes=0) or
-                any(type(n) is not int for n in (*row["counts"].values(), row["ReservedStreamBytes"], row["remoteBytes"]))):
+        if not exact(row, expected):
             raise ValueError(f"Unexpected replay: {row}")
     unload = result["unload"]
     expected = dict(generations=8, types=0, assemblies=0, contexts=0)
